@@ -276,7 +276,8 @@ pub(crate) fn read_only_path_digest(
 }
 
 fn path_digest(path: &Path, project_root: &Path, save_cache: bool) -> Result<PathDigest, DevError> {
-    let meta = std::fs::metadata(path)?;
+    let meta = std::fs::metadata(path)
+        .map_err(|e| DevError::io_at("cannot inspect digest input", path, e))?;
     if meta.is_dir() {
         // Deliberately not cached against the directory's own mtime: a
         // directory's mtime tracks its entry list, not its contents, so a file
@@ -310,7 +311,9 @@ fn hash_file_cached(
 ) -> Result<Xxh128, DevError> {
     // Resolve through the regular-file probe for both hits and misses. The
     // descriptor identifies the filesystem and the bytes to read on a miss.
-    let Some((mut file, opened)) = open_regular(path, symlinks)? else {
+    let Some((mut file, opened)) = open_regular(path, symlinks)
+        .map_err(|e| DevError::io_at("cannot open digest input", path, e))?
+    else {
         return Err(DevError::Preflight(vec![format!(
             "{} is no longer a regular file: no digest can cover it",
             crate::output::path(path)
@@ -362,13 +365,17 @@ fn hash_file_stable(
     before: FileStamp,
     symlinks: LeafSymlinks,
 ) -> Result<Xxh128, DevError> {
-    let hasher = hash_stream(FILE_HASH_BUFFER_BYTES, |buf| file.read(buf))?;
-    let after = FileStamp::of(&file.metadata()?);
+    let hasher = hash_stream(FILE_HASH_BUFFER_BYTES, |buf| file.read(buf))
+        .map_err(|e| DevError::io_at("cannot read digest input", path, e))?;
+    let after = file
+        .metadata()
+        .map_err(|e| DevError::io_at("cannot recheck the open digest input", path, e))?;
     let named = match symlinks {
         LeafSymlinks::Follow => std::fs::metadata(path),
         LeafSymlinks::Reject => std::fs::symlink_metadata(path),
-    }?;
-    if before != after || !named.is_file() || before != FileStamp::of(&named) {
+    }
+    .map_err(|e| DevError::io_at("cannot recheck the digest input path", path, e))?;
+    if before != FileStamp::of(&after) || !named.is_file() || before != FileStamp::of(&named) {
         return Err(DevError::Preflight(vec![format!(
             "{} changed while it was hashed: something wrote or replaced it during the read, \
              so no digest describes it; run again once nothing writes it",
@@ -391,14 +398,31 @@ pub fn bytes_digest(bytes: &[u8]) -> FileDigest {
 }
 
 fn hash_file(path: &Path) -> Result<Xxh128, DevError> {
-    let Some((mut file, _)) = open_regular(path, LeafSymlinks::Follow)? else {
+    let Some((mut file, _)) = open_regular(path, LeafSymlinks::Follow)
+        .map_err(|e| DevError::io_at("cannot open digest input", path, e))?
+    else {
         return Err(DevError::Preflight(vec![format!(
             "{} is not a regular file: no digest can cover it",
             crate::output::path(path)
         )]));
     };
-    let hasher = hash_stream(FILE_HASH_BUFFER_BYTES, |buf| file.read(buf))?;
+    let hasher = hash_stream(FILE_HASH_BUFFER_BYTES, |buf| file.read(buf))
+        .map_err(|e| DevError::io_at("cannot read digest input", path, e))?;
     Ok(Xxh128(hasher.digest128().to_be_bytes()))
+}
+
+#[cfg(test)]
+#[test]
+fn missing_digest_input_keeps_its_path_and_os_error() {
+    let root = crate::test_scratch::scratch("preflight", "missing_digest_input");
+    let missing = root.join("missing");
+    assert!(matches!(
+        compute_file_digest(&missing),
+        Err(DevError::IoContext { action, path: Some(path), source })
+            if action == "cannot open digest input"
+                && path == missing
+                && source.raw_os_error() == Some(libc::ENOENT)
+    ));
 }
 
 const HISTORICAL_DIGEST_MAX_BYTES: u64 = 256 * 1024 * 1024;
@@ -722,14 +746,15 @@ fn collect_tree_entries(
     let mut pending = vec![root.to_owned()];
     while let Some(dir) = pending.pop() {
         let entries =
-            std::fs::read_dir(&dir).map_err(|e| tree_io("cannot open directory", &dir, e))?;
+            std::fs::read_dir(&dir).map_err(|e| DevError::io_at("cannot open directory", &dir, e))?;
         for entry in entries {
-            let entry = entry.map_err(|e| tree_io("cannot read directory entry in", &dir, e))?;
+            let entry =
+                entry.map_err(|e| DevError::io_at("cannot read directory entry in", &dir, e))?;
             let path = entry.path();
             // Inspect links as entries, so the digest records their text.
             let meta = entry
                 .metadata()
-                .map_err(|e| tree_io("cannot inspect", &path, e))?;
+                .map_err(|e| DevError::io_at("cannot inspect", &path, e))?;
             if meta.is_dir() {
                 pending.push(path);
                 continue;
@@ -740,19 +765,14 @@ fn collect_tree_entries(
                 .to_string_lossy()
                 .into_owned();
             let digest = if meta.is_symlink() {
-                let target =
-                    std::fs::read_link(&path).map_err(|e| tree_io("cannot read link", &path, e))?;
+                let target = std::fs::read_link(&path)
+                    .map_err(|e| DevError::io_at("cannot read link", &path, e))?;
                 let mut hasher = Xxh3::new();
                 hasher.update(b"symlink\0");
                 hasher.update(target.as_os_str().as_encoded_bytes());
                 Xxh128(hasher.digest128().to_be_bytes())
             } else if meta.is_file() {
-                hash_file_cached(&path, LeafSymlinks::Reject, cache).map_err(
-                    |error| match error {
-                        DevError::Io(source) => tree_io("cannot hash", &path, source),
-                        other => other,
-                    },
-                )?
+                hash_file_cached(&path, LeafSymlinks::Reject, cache)?
             } else {
                 // Special files have no finite content a pin can describe.
                 return Err(DevError::Preflight(vec![format!(
@@ -765,14 +785,6 @@ fn collect_tree_entries(
         }
     }
     Ok(())
-}
-
-#[allow(clippy::needless_pass_by_value)] // Called with the error a `map_err` hands over.
-fn tree_io(action: &str, path: &Path, source: std::io::Error) -> DevError {
-    DevError::Io(std::io::Error::new(
-        source.kind(),
-        format!("{action} {}: {source}", crate::output::path(path)),
-    ))
 }
 
 /// Metadata used to check a read and to match a cache entry.

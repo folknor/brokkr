@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use crate::boot_clock::{BootInstant, RunEnd};
 pub use crate::cargo_env::SpawnProfile;
-use crate::error::DevError;
+use crate::error::{DevError, WaitFailure};
 use crate::lockfile::{ChildRegistration, LockGuard};
 use crate::shutdown::ChildIsolation;
 
@@ -28,14 +28,14 @@ const CARGO_CAPTURE_BYTES: usize = 128 * 1024 * 1024;
 
 /// Why a child stopped. The supervisor assigns this once at the event that
 /// ended the run, so callers do not reconstruct it from competing flags.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum Ending {
     Exited(i32),
     Signalled(i32),
     StopMarker(String),
     Deadline(Duration),
     Interrupted,
-    WaitFailed(String),
+    WaitFailed(WaitFailure),
 }
 
 impl Ending {
@@ -51,8 +51,10 @@ impl Ending {
     /// The ending of a child reaped outside the supervisor (a plain
     /// `Command::output`): its exit code or killing signal.
     pub fn from_exit_status(status: &ExitStatus) -> Self {
+        use std::os::unix::process::ExitStatusExt;
+
         Self::from_status(status)
-            .unwrap_or_else(|| Self::WaitFailed("wait returned no exit code or signal".to_owned()))
+            .unwrap_or_else(|| Self::WaitFailed(WaitFailure::UnexpectedStatus(status.into_raw())))
     }
 
     pub fn exit_code(&self) -> Option<i32> {
@@ -113,9 +115,9 @@ pub enum IterationVerdict {
 pub fn verdict(ending: &Ending, program: &str, stderr: &[u8], exits: Exits) -> IterationVerdict {
     match ending {
         Ending::Interrupted => IterationVerdict::Interrupted,
-        Ending::WaitFailed(message) => IterationVerdict::Failed(DevError::Spawn {
+        Ending::WaitFailed(failure) => IterationVerdict::Failed(DevError::Wait {
             program: program.to_owned(),
-            error: std::io::Error::other(message.clone()),
+            failure: failure.clone(),
         }),
         Ending::Deadline(limit) => IterationVerdict::Failed(DevError::ChildFailure {
             program: program.to_owned(),
@@ -197,8 +199,9 @@ impl CapturedOutput {
 /// Run a subprocess, capturing stdout and stderr.
 ///
 /// Returns `CapturedOutput` on success (even if the process exited non-zero).
-/// Returns `DevError::Spawn` if the process could not be spawned, or a
-/// `DevError::ChildFailure` if capture exceeded its bound or did not close.
+/// Returns `DevError::Spawn` on startup failure, `DevError::Wait` on a failed
+/// wait, or `DevError::ChildFailure` if capture exceeded its bound or did not
+/// close.
 ///
 /// A plain child: `[cargo_env]` is never evaluated for it. A cargo launch goes
 /// through [`run_cargo`], which says so explicitly.
@@ -1003,7 +1006,7 @@ pub(crate) fn supervise_child_with_stdout(
                     (isolation, group_fd.as_ref()),
                     observed_child,
                     operation,
-                    &error,
+                    error,
                 );
                 child_elapsed = Some(RunEnd::now(start));
                 break Some(ending);
@@ -1255,7 +1258,7 @@ fn stop_at_marker(
                     Ending::Deadline(duration),
                 );
             }
-            Err(error) => return finish_wait_failure(child, isolation, false, "waitid", &error),
+            Err(error) => return finish_wait_failure(child, isolation, false, "waitid", error),
         }
     }
     let Some(grace) = options.stop_grace else {
@@ -1278,7 +1281,7 @@ fn stop_at_marker(
             },
             _,
         ) => {
-            return finish_wait_failure(child, isolation, observed_child, "waitid", &error);
+            return finish_wait_failure(child, isolation, observed_child, "waitid", error);
         }
         _ => Ending::StopMarker(marker),
     };
@@ -1305,7 +1308,7 @@ fn terminate_and_wait(
         options.poll_interval,
         None,
     ) {
-        return finish_wait_failure(child, isolation, observed_child, "waitid", &error);
+        return finish_wait_failure(child, isolation, observed_child, "waitid", error);
     }
     reap_with_ending(child, Some(ending))
 }
@@ -1313,7 +1316,11 @@ fn terminate_and_wait(
 fn reap_with_ending(child: &mut std::process::Child, ending: Option<Ending>) -> Ending {
     match child.wait() {
         Ok(status) => ending.unwrap_or_else(|| Ending::from_exit_status(&status)),
-        Err(error) => Ending::WaitFailed(format!("wait for PID {}: {error}", child.id())),
+        Err(error) => Ending::WaitFailed(WaitFailure::Syscall {
+            operation: "wait",
+            pid: child.id(),
+            source: std::sync::Arc::new(error),
+        }),
     }
 }
 
@@ -1324,8 +1331,8 @@ fn finish_wait_failure(
     child: &mut std::process::Child,
     (isolation, pidfd): Signalling<'_>,
     observed_child: bool,
-    operation: &str,
-    error: &std::io::Error,
+    operation: &'static str,
+    error: std::io::Error,
 ) -> Ending {
     let pid = child.id();
     let retried = (error.raw_os_error() != Some(libc::ECHILD)).then(|| child.try_wait());
@@ -1341,7 +1348,11 @@ fn finish_wait_failure(
     if matches!(retried, Some(Ok(None))) && child.kill().is_ok() {
         child.wait().ok();
     }
-    Ending::WaitFailed(format!("{operation} for PID {pid}: {error}"))
+    Ending::WaitFailed(WaitFailure::Syscall {
+        operation,
+        pid,
+        source: std::sync::Arc::new(error),
+    })
 }
 
 /// End a child with SIGKILL to its group (when it has one), optionally
@@ -1483,7 +1494,7 @@ pub(crate) fn supervise_group_leader(
                     (isolation, group_fd.as_ref()),
                     observed_child || observed_in_grace,
                     "waitid",
-                    &error,
+                    error,
                 );
             }
             return reap_with_ending(&mut child, Some(Ending::Interrupted));
@@ -1507,7 +1518,7 @@ pub(crate) fn supervise_group_leader(
                     (isolation, group_fd.as_ref()),
                     observed_child,
                     "waitid",
-                    &error,
+                    error,
                 );
             }
         }
@@ -1938,6 +1949,23 @@ mod tests {
     }
 
     #[test]
+    fn wait_verdict_preserves_the_operation_pid_and_os_error() {
+        let ending = Ending::WaitFailed(WaitFailure::Syscall {
+            operation: "waitid",
+            pid: 42,
+            source: std::sync::Arc::new(std::io::Error::from_raw_os_error(libc::ECHILD)),
+        });
+
+        assert!(matches!(
+            verdict(&ending, "example", b"", Exits::SUCCESS),
+            IterationVerdict::Failed(DevError::Wait {
+                program,
+                failure: WaitFailure::Syscall { operation: "waitid", pid: 42, source },
+            }) if program == "example" && source.raw_os_error() == Some(libc::ECHILD)
+        ));
+    }
+
+    #[test]
     fn probe_distinguishes_exit_timeout_and_incomplete_capture() {
         assert_eq!(check_probe_capture(&Ending::Exited(0), false), Ok(()));
         assert_eq!(
@@ -1955,7 +1983,10 @@ mod tests {
                 ProbeFailure::TimedOut,
             ),
             (Ending::Interrupted, ProbeFailure::Interrupted),
-            (Ending::WaitFailed(String::new()), ProbeFailure::WaitFailed),
+            (
+                Ending::WaitFailed(WaitFailure::Recorded(String::new())),
+                ProbeFailure::WaitFailed,
+            ),
         ] {
             assert_eq!(check_probe_capture(&ending, true), Err(failure));
         }
@@ -2066,7 +2097,7 @@ mod tests {
             },
             Ending::Interrupted,
         );
-        assert_eq!(ending, Ending::Interrupted);
+        assert!(matches!(ending, Ending::Interrupted));
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "the leader's exit ends the grace"
@@ -2104,7 +2135,7 @@ mod tests {
             !chatty.captured.ending.is_deadline(),
             "progress must keep resetting the clock"
         );
-        assert_eq!(chatty.captured.ending, Ending::Exited(0));
+        assert!(matches!(chatty.captured.ending, Ending::Exited(0)));
         assert!(chatty.captured.elapsed > idle);
 
         let quiet = run_captured_with_idle_deadline(
@@ -2138,7 +2169,7 @@ mod tests {
         )
         .unwrap();
         assert!(!result.captured.ending.is_deadline());
-        assert_eq!(result.captured.ending, Ending::Exited(0));
+        assert!(matches!(result.captured.ending, Ending::Exited(0)));
     }
 
     #[test]
@@ -2166,7 +2197,7 @@ mod tests {
                 None
             },
         );
-        assert_eq!(run.ending, Ending::Exited(0));
+        assert!(matches!(run.ending, Ending::Exited(0)));
         assert!(
             run.elapsed >= Duration::from_millis(50),
             "{:?}",
@@ -2194,10 +2225,10 @@ mod tests {
         .unwrap();
         let elapsed = start.elapsed();
         assert!(result.captured.ending.is_deadline());
-        assert_eq!(
+        assert!(matches!(
             result.captured.ending,
-            Ending::Deadline(Duration::from_millis(250))
-        );
+            Ending::Deadline(limit) if limit == Duration::from_millis(250)
+        ));
         // Should finish well inside one poll interval after the deadline,
         // plus a healthy slack budget for slow CI hardware.
         assert!(
@@ -2235,7 +2266,7 @@ mod tests {
                 Some("M".to_owned())
             },
         );
-        assert_eq!(run.ending, Ending::Deadline(limit));
+        assert!(matches!(run.ending, Ending::Deadline(actual) if actual == limit));
         assert!(start.elapsed() < Duration::from_secs(5));
     }
 

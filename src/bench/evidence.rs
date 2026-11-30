@@ -105,7 +105,7 @@ pub(crate) fn child_ending(ending: &Ending) -> store::ChildEnding {
         },
         Ending::Interrupted => store::ChildEnding::Interrupted,
         Ending::WaitFailed(why) => store::ChildEnding::WaitFailed {
-            reason: why.clone(),
+            reason: why.to_string(),
         },
     }
 }

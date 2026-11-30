@@ -43,6 +43,10 @@ pub(crate) fn load_chain(
                 program: format!("{program} in {}", output::path(root)),
                 error,
             },
+            DevError::Wait { program, failure } => DevError::Wait {
+                program: format!("{program} in {}", output::path(root)),
+                failure,
+            },
             other => other,
         })
     };

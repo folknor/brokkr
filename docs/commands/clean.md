@@ -249,6 +249,9 @@ If persistent worktrees exist, a routine clean names them and points at
 prints `nothing to clean` after complete scans and when neither maintenance
 nor a cargo sweep has reported removals.
 
+An incomplete maintenance scan reports the number of directory and entry
+failures, with the operation, path and cause of the first failure.
+
 ## After an interrupt
 
 No clean runs after an interrupted command (Ctrl-C, `brokkr kill`). A sweep

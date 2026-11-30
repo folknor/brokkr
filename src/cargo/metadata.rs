@@ -312,6 +312,15 @@ fn with_workspace_target<T>(
 pub(crate) fn clone_error(error: &DevError) -> DevError {
     match error {
         DevError::Io(error) => DevError::Io(std::io::Error::new(error.kind(), error.to_string())),
+        DevError::IoContext {
+            action,
+            path,
+            source,
+        } => DevError::IoContext {
+            action: action.clone(),
+            path: path.clone(),
+            source: Arc::clone(source),
+        },
         DevError::Config(message) => DevError::Config(message.clone()),
         DevError::Usage(message) => DevError::Usage(message.clone()),
         DevError::WrongProject {
@@ -344,6 +353,10 @@ pub(crate) fn clone_error(error: &DevError) -> DevError {
             program: program.clone(),
             error: std::io::Error::new(error.kind(), error.to_string()),
         },
+        DevError::Wait { program, failure } => DevError::Wait {
+            program: program.clone(),
+            failure: failure.clone(),
+        },
         DevError::Reported(label) => DevError::Reported(label.clone()),
         DevError::Refused(label) => DevError::Refused(label.clone()),
         DevError::Lock(crate::error::LockError::Other(message)) => {
@@ -353,6 +366,7 @@ pub(crate) fn clone_error(error: &DevError) -> DevError {
             crate::error::LockError::Acquisition(clone_lock_refusal(refusal)),
         ),
         DevError::Database(message) => DevError::Database(message.clone()),
+        DevError::Sqlite(source) => DevError::Sqlite(Arc::clone(source)),
         DevError::Verify(message) => DevError::Verify(message.clone()),
         DevError::ExitCode(code) => DevError::ExitCode(*code),
         DevError::CargoEnv(label) => DevError::CargoEnv(label.clone()),
@@ -475,6 +489,10 @@ fn metadata_command_error(error: DevError, invocation: &str, locked: bool) -> De
         DevError::Spawn { error, .. } => DevError::Spawn {
             program: invocation.to_owned(),
             error,
+        },
+        DevError::Wait { failure, .. } => DevError::Wait {
+            program: invocation.to_owned(),
+            failure,
         },
         DevError::ChildFailure { failure, .. } => DevError::ChildFailure {
             program: invocation.to_owned(),

@@ -315,7 +315,9 @@ fn decode_ending(text: &str) -> Option<Ending> {
             .ok()
             .map(|ms| Ending::Deadline(std::time::Duration::from_millis(ms))),
         "stop_marker" => Some(Ending::StopMarker(value.to_owned())),
-        "wait_failed" => Some(Ending::WaitFailed(value.to_owned())),
+        "wait_failed" => Some(Ending::WaitFailed(crate::error::WaitFailure::Recorded(
+            value.to_owned(),
+        ))),
         _ => None,
     }
 }

@@ -290,7 +290,7 @@ fn run_helper(
 pub(crate) use crate::bench::store::ResetStage as Stage;
 
 /// What one trim of one filesystem did, as the helper reported it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct Trim {
     /// The helper's protocol, from its first line.
     pub protocol: Option<u32>,
@@ -852,7 +852,10 @@ mod tests {
 
     #[test]
     fn a_wait_failure_marks_the_reap_unconfirmed() {
-        let t = run(OK, Ending::WaitFailed("ECHILD".to_owned()));
+        let t = run(
+            OK,
+            Ending::WaitFailed(crate::error::WaitFailure::Recorded("ECHILD".to_owned())),
+        );
         assert!(t.reap_unconfirmed());
         assert!(!t.completed());
         let reset = t.to_reset(Path::new("/scratch"), None, None);

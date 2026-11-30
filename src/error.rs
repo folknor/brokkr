@@ -1,10 +1,12 @@
 //! `DevError`, one variant per failure kind, its rendering policy, and the
 //! process exit codes a handler result resolves to.
 
+use std::borrow::Cow;
 use std::error::Error as StdError;
 use std::fmt;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub(crate) const EXIT_SUCCESS: i32 = 0;
@@ -27,6 +29,7 @@ impl<'a> ProcessVerdict<'a> {
             DevError::ExitCode(code) => Self::SilentExit(*code),
             DevError::Interrupted => Self::SilentExit(EXIT_INTERRUPTED),
             DevError::Io(_)
+            | DevError::IoContext { .. }
             | DevError::Config(_)
             | DevError::Usage(_)
             | DevError::WrongProject { .. }
@@ -37,10 +40,12 @@ impl<'a> ProcessVerdict<'a> {
             | DevError::Subprocess { .. }
             | DevError::ChildFailure { .. }
             | DevError::Spawn { .. }
+            | DevError::Wait { .. }
             | DevError::Reported(_)
             | DevError::Refused(_)
             | DevError::Lock(_)
             | DevError::Database(_)
+            | DevError::Sqlite(_)
             | DevError::Verify(_)
             | DevError::CargoEnv(_) => Self::Failure(error),
         }
@@ -409,11 +414,53 @@ pub enum ChildFailureKind {
     OutputDrain { grace: Duration },
 }
 
+/// A live wait keeps the syscall and its source. History stores the
+/// rendered reason, and readers can still distinguish it from a live error.
+#[derive(Debug, Clone)]
+pub enum WaitFailure {
+    Syscall {
+        operation: &'static str,
+        pid: u32,
+        source: Arc<io::Error>,
+    },
+    UnexpectedStatus(i32),
+    Recorded(String),
+}
+
+impl fmt::Display for WaitFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Syscall { operation, pid, source } => {
+                write!(f, "{operation} for PID {pid}: {source}")
+            }
+            Self::UnexpectedStatus(raw) => {
+                write!(f, "wait returned no exit code or signal (status {raw:#x})")
+            }
+            Self::Recorded(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl StdError for WaitFailure {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        match self {
+            Self::Syscall { source, .. } => Some(source.as_ref()),
+            Self::UnexpectedStatus(_) | Self::Recorded(_) => None,
+        }
+    }
+}
+
 /// No `Box` wrapping - this is a binary, not a library. Keeping it simple.
 #[derive(Debug)]
 pub enum DevError {
     /// An I/O error.
     Io(io::Error),
+    /// An I/O failure with the operation and, when applicable, its path.
+    IoContext {
+        action: Cow<'static, str>,
+        path: Option<PathBuf>,
+        source: Arc<io::Error>,
+    },
     /// Configuration file parse or validation error.
     Config(String),
     /// Invalid command usage discovered during dispatch, a command failure
@@ -447,12 +494,14 @@ pub enum DevError {
         program: String,
         failure: ChildFailureKind,
     },
-    /// A subprocess could not be started (or waited on) at all - `program` is
+    /// A subprocess could not be started - `program` is
     /// missing, not executable, or the OS refused. Distinct from
     /// [`DevError::Subprocess`] because a spawn failure also has no exit code,
     /// and rendering the two alike made a missing `curl` read as
     /// `curl killed by signal: No such file or directory`.
     Spawn { program: String, error: io::Error },
+    /// A child started, but brokkr could not confirm how it ended.
+    Wait { program: String, failure: WaitFailure },
     /// A failure whose full diagnostic the failing site already printed. The
     /// label is a short name for it (`"gremlins found"`), for summaries that
     /// list what failed - never the detail itself.
@@ -470,8 +519,10 @@ pub enum DevError {
     Refused(String),
     /// Lock file conflict (another dev instance is running).
     Lock(LockError),
-    /// Database error (SQLite operations).
+    /// A database policy, data, or schema failure.
     Database(String),
+    /// A failure returned by SQLite, including its result code.
+    Sqlite(Arc<rusqlite::Error>),
     /// A verification check found a mismatch or unexpected result.
     Verify(String),
     /// Exit with this code without printing a diagnostic at the entry point.
@@ -495,6 +546,17 @@ impl fmt::Display for DevError {
         let policy = self.rendering_policy();
         match self {
             DevError::Io(err) => write_message(f, policy, &err.to_string()),
+            DevError::IoContext {
+                action,
+                path,
+                source,
+            } => {
+                write!(f, "{}: {action}", prefix(policy, "io"))?;
+                if let Some(path) = path {
+                    write!(f, " {}", crate::output::path(path))?;
+                }
+                write!(f, ": {source}")
+            }
             DevError::Config(msg) => write_message(f, policy, msg),
             DevError::Usage(msg) => write_message(f, policy, msg),
             DevError::WrongProject {
@@ -546,9 +608,13 @@ impl fmt::Display for DevError {
                 ),
             },
             DevError::Spawn { program, error } => write!(f, "could not run {program}: {error}"),
+            DevError::Wait { program, failure } => {
+                write!(f, "could not wait for {program}: {failure}")
+            }
             DevError::Reported(label) | DevError::Refused(label) => write!(f, "{label}"),
             DevError::Lock(msg) => write_message(f, policy, &msg.to_string()),
             DevError::Database(msg) => write_message(f, policy, msg),
+            DevError::Sqlite(source) => write!(f, "{}: {source}", prefix(policy, "database")),
             DevError::Verify(msg) => write_message(f, policy, msg),
             DevError::CargoEnv(label) => write!(f, "{label}"),
             DevError::ExitCode(_) => Ok(()),
@@ -558,6 +624,14 @@ impl fmt::Display for DevError {
 }
 
 impl DevError {
+    pub(crate) fn io_at(action: &'static str, path: &Path, source: io::Error) -> Self {
+        Self::IoContext {
+            action: action.into(),
+            path: Some(path.to_owned()),
+            source: Arc::new(source),
+        }
+    }
+
     /// The single source of truth for category prefixes and whether the full
     /// diagnostic was already emitted.
     pub fn rendering_policy(&self) -> RenderingPolicy {
@@ -567,9 +641,10 @@ impl DevError {
             | Self::Subprocess { .. }
             | Self::ChildFailure { .. }
             | Self::Spawn { .. }
+            | Self::Wait { .. }
             | Self::ExitCode(_)
             | Self::Interrupted => RenderingPolicy::Bare,
-            Self::Io(_) => RenderingPolicy::Prefixed("io"),
+            Self::Io(_) | Self::IoContext { .. } => RenderingPolicy::Prefixed("io"),
             Self::Config(_) => RenderingPolicy::Prefixed("config"),
             Self::Usage(_) => RenderingPolicy::Prefixed("usage"),
             Self::WrongProject { .. } => RenderingPolicy::Prefixed("wrong project"),
@@ -578,7 +653,7 @@ impl DevError {
             Self::ContractViolation(_) => RenderingPolicy::Prefixed("contract violation"),
             Self::Preflight(_) => RenderingPolicy::Prefixed("preflight failed"),
             Self::Lock(_) => RenderingPolicy::Prefixed("lock"),
-            Self::Database(_) => RenderingPolicy::Prefixed("database"),
+            Self::Database(_) | Self::Sqlite(_) => RenderingPolicy::Prefixed("database"),
             Self::Verify(_) => RenderingPolicy::Prefixed("verify"),
         }
     }
@@ -606,6 +681,9 @@ impl StdError for DevError {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match self {
             DevError::Io(err) | DevError::Spawn { error: err, .. } => Some(err),
+            DevError::IoContext { source, .. } => Some(source.as_ref()),
+            DevError::Sqlite(source) => Some(source.as_ref()),
+            DevError::Wait { failure, .. } => Some(failure),
             DevError::Lock(err) => Some(err),
             DevError::Config(_)
             | DevError::Usage(_)
@@ -650,7 +728,7 @@ impl From<serde_json::Error> for DevError {
 
 impl From<rusqlite::Error> for DevError {
     fn from(err: rusqlite::Error) -> DevError {
-        DevError::Database(err.to_string())
+        DevError::Sqlite(Arc::new(err))
     }
 }
 

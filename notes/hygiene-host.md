@@ -92,11 +92,11 @@ Quiet, stream reservation, status enablement, renderer, log file and log reserva
 Enforcement: explicit session and stream ownership with a structured event fan-out. A typed `RunLogKind` with one reservation owner.
 Reported by: host-fs-output, config-cli-startup.
 
-## HOST-027 - Errors lose their operation, path or cause
+## HOST-027 - Reported failures and cached errors can lose their evidence
 
-Sites: `src/error.rs`, `src/preflight/digest.rs`, `src/output/child.rs`, `src/scope.rs`, `src/history_cmd.rs`, `src/maintenance.rs`, `src/reservations/launch.rs`, `src/cargo/rustc.rs`, `src/cargo/metadata.rs`.
-`DevError::Reported` and `CargoEnv` carry a label and rely on an earlier side effect they can't prove happened. Plain `Io` keeps errno but often arrives without filename or operation, as in digest opens and reads. `Ending::WaitFailed(String)` becomes `DevError::Spawn`, losing errno and calling a wait failure a start failure. `From<rusqlite::Error>` flattens to strings. `io_error` in reservations rebuilds an `io::Error` from kind and text. Metadata enumerates `DevError` variants to clone errors, rustc turns unfamiliar ones into `Build`, and both recreate I/O errors from kind and text. Scope maps all Git-status failures to `Unknown`. `TreeSnapshot::write_file` returns an I/O error without the path. Maintenance treats unreadable directories as empty.
-Enforcement: errors that carry action, identity, cause and evidence, rendered once at the boundary. A scoped rule against stringifying a typed error before it crosses its API.
+Sites: `src/error.rs`, `src/cargo/metadata.rs`, `src/cargo_env.rs`.
+`DevError::Reported` and `CargoEnv` carry a label and rely on earlier output they cannot prove happened. Check's repeated background verdict and audit inventory still use the metadata module's exhaustive error-copy helper. The helper shares contextual I/O, wait and SQLite causes, but still rebuilds plain I/O, spawn and lock causes from kind and text. Low-level helpers returning plain I/O still rely on callers to add context.
+Enforcement: keep the evidence in the reported verdict or require the rendering boundary to supply a receipt. Share cached failures without reconstructing their causes, and extend the scoped source rule as more APIs preserve typed context.
 Reported by: host-fs-output, results-server-and-stores, process-and-reservations, cargo-integration, config-cli-startup.
 
 ## HOST-029 - The tunables inventory is partial

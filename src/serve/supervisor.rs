@@ -184,7 +184,9 @@ fn write_ending(generation: &Path, ending: &Ending) -> std::io::Result<()> {
         Ending::Exited(code) => serde_json::json!({"kind": "exited", "code": code}),
         Ending::Signalled(signal) => serde_json::json!({"kind": "signalled", "signal": signal}),
         Ending::Interrupted => serde_json::json!({"kind": "interrupted"}),
-        Ending::WaitFailed(why) => serde_json::json!({"kind": "wait_failed", "reason": why}),
+        Ending::WaitFailed(why) => {
+            serde_json::json!({"kind": "wait_failed", "reason": why.to_string()})
+        }
         Ending::StopMarker(marker) => serde_json::json!({"kind": "stop_marker", "marker": marker}),
         Ending::Deadline(limit) => serde_json::json!({
             "kind": "deadline",

@@ -230,3 +230,12 @@ paths = ["src/**/*.rs"]
 exclude = ["src/output/console.rs"]
 region = "string"
 message = "use output::warn rather than embedding a warning tag in another level"
+
+[[textlint]]
+name = "preserve-io-error-causes"
+pattern = '\bio::Error::new\s*\(\s*\w+\.kind\(\),\s*(?:format!\s*\(|\w+\.to_string\(\))'
+paths = ["src/preflight/digest.rs", "src/scope.rs", "src/reservations/launch.rs", "src/history.rs", "src/maintenance.rs"]
+region = "code"
+multiline = true
+test_code = "skip"
+message = "keep the original I/O error as a source and attach context through DevError"

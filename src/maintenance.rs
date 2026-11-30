@@ -16,6 +16,7 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 use crate::clean::layout::ProjectState;
+use crate::error::DevError;
 use crate::launch;
 use crate::lockfile::MaintenancePhase;
 use crate::output;
@@ -277,7 +278,7 @@ impl Scan<'_> {
             Ok(handle) => handle,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return,
             Err(e) => {
-                self.errors.directory(&dir.report, e);
+                self.errors.directory("cannot open", &dir.report, e);
                 return;
             }
         };
@@ -297,8 +298,14 @@ impl Scan<'_> {
         mut visit: impl FnMut(&mut Self, &Location, &str, FileType),
     ) {
         self.open_dir(dir, |scan, pinned| {
-            let Some(entries) = scan.errors.read_dir(&pinned.lookup, &dir.report) else {
-                return;
+            let entries = match fs::read_dir(&pinned.lookup) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    // The directory is already open. ENOENT here can mean
+                    // procfs is unavailable, so it is a failed scan too.
+                    scan.errors.directory("cannot list", &dir.report, e);
+                    return;
+                }
             };
             // Finish the listing before recovery changes the directory. Keep
             // only candidates and descent points. A cutoff could strand a
@@ -308,7 +315,7 @@ impl Scan<'_> {
                 let entry = match entry {
                     Ok(entry) => entry,
                     Err(e) => {
-                        scan.errors.entry(&dir.report, e);
+                        scan.errors.entry_at("cannot read an entry in", &dir.report, e);
                         continue;
                     }
                 };
@@ -335,7 +342,7 @@ impl Scan<'_> {
 pub(crate) struct ScanErrors {
     directories: usize,
     entries: usize,
-    first: Option<(PathBuf, io::Error)>,
+    first: Option<DevError>,
 }
 
 impl ScanErrors {
@@ -344,22 +351,26 @@ impl ScanErrors {
             Ok(entries) => Some(entries),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => {
-                self.directory(report, e);
+                self.directory("cannot list", report, e);
                 None
             }
         }
     }
 
-    pub(crate) fn directory(&mut self, path: &Path, error: io::Error) {
+    fn directory(&mut self, action: &'static str, path: &Path, error: io::Error) {
         self.directories += 1;
-        self.remember(path, error);
+        self.remember(action, path, error);
     }
 
     pub(crate) fn entry(&mut self, path: &Path, error: io::Error) {
         if error.kind() != io::ErrorKind::NotFound {
-            self.entries += 1;
-            self.remember(path, error);
+            self.entry_at("cannot inspect", path, error);
         }
+    }
+
+    fn entry_at(&mut self, action: &'static str, path: &Path, error: io::Error) {
+        self.entries += 1;
+        self.remember(action, path, error);
     }
 
     /// Finish reading a shallow listing before the caller can remove entries.
@@ -375,7 +386,7 @@ impl ScanErrors {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(e) => {
-                    self.entry(dir, e);
+                    self.entry_at("cannot read an entry in", dir, e);
                     continue;
                 }
             };
@@ -390,9 +401,9 @@ impl ScanErrors {
         found
     }
 
-    fn remember(&mut self, path: &Path, error: io::Error) {
+    fn remember(&mut self, action: &'static str, path: &Path, error: io::Error) {
         if self.first.is_none() {
-            self.first = Some((path.to_owned(), error));
+            self.first = Some(DevError::io_at(action, path, error));
         }
     }
 
@@ -401,12 +412,11 @@ impl ScanErrors {
     }
 
     pub(crate) fn report(&self, subject: &str, write: impl FnOnce(&str)) {
-        if let Some((path, error)) = &self.first {
+        if let Some(error) = &self.first {
             write(&format!(
-                "{subject} incomplete ({} and {}), first at {} ({error})",
+                "{subject} incomplete ({} and {}), first failure: {error}",
                 output::count(self.directories, "directory failure"),
                 output::count(self.entries, "entry failure"),
-                output::path(path),
             ));
         }
     }
@@ -495,5 +505,21 @@ mod tests {
         assert!(session.is_dir());
         assert_eq!(std::fs::read(plan).unwrap(), b"plan");
         assert!(!launch.join("probes").exists());
+    }
+
+    #[test]
+    fn an_unopenable_store_keeps_its_path_and_cause() {
+        let root = crate::test_scratch::scratch("maintenance", "unopenable_store");
+        let harness = root.join("harness");
+        std::fs::write(&harness, b"not a directory").unwrap();
+
+        let scan = scan_in(Some(&harness), None, None, false, &mut |_, _, _| {});
+        assert!(matches!(
+            scan.first,
+            Some(DevError::IoContext { action, path: Some(path), source })
+                if action == "cannot open"
+                    && path == harness
+                    && source.raw_os_error() == Some(libc::ENOTDIR)
+        ));
     }
 }

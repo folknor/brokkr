@@ -116,6 +116,14 @@ it runs. Stored error text includes a script-bench run's failure reason and
 the unreadable reason of a capture or a stderr tail. A new store of error
 text must do the same.
 
+`DevError::io_at` keeps the action, native path and original I/O error
+together until rendering. The original error supplies the OS error code
+through `Error::source`. SQLite errors also keep their result code and
+source so callers such as the history recorder can classify them directly.
+The child supervisor distinguishes wait failures from spawn failures. A
+failed wait keeps its operation, child PID and original cause. Bench and serve
+records use the rendered reason, and older sidecar rows still decode as text.
+
 The anchor is fixed once at startup. Before that, and in unit tests, every
 path prints absolute. The run log's own header records the absolute
 invocation cwd, so its relative lines stay resolvable.

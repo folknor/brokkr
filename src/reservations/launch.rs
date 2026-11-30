@@ -100,10 +100,7 @@ impl LaunchSpec {
         let scan = store.scan();
         let spell = |path: &Path| {
             Spelled::of(path, &self.cwd).map_err(|e| {
-                io_error(
-                    &format!("cannot resolve launch path {}", crate::output::path(path)),
-                    e,
-                )
+                DevError::io_at("cannot resolve launch path", path, e)
             })
         };
         let mut resources: Vec<Resource> = Vec::new();
@@ -144,14 +141,12 @@ impl LaunchSpec {
             .map_err(|e| io_error("cannot create a launch lease", e))?;
         for (offset, path) in disposable.iter().enumerate() {
             if let Err(e) = lease.claim_disposable(first_disposable + offset) {
-                let released = lease.release();
-                return Err(io_error(
-                    &format!(
-                        "cannot create the disposable file {}",
-                        crate::output::path(path)
-                    ),
-                    released.err().unwrap_or(e),
-                ));
+                if let Err(error) = lease.release() {
+                    crate::output::warn(&format!(
+                        "the failed launch could not release its lease: {error}"
+                    ));
+                }
+                return Err(DevError::io_at("cannot create the disposable file", path, e));
             }
         }
         if let Some((dir, _)) = &private {
@@ -238,21 +233,22 @@ pub(super) fn make_private_dir(
     match lease.create_private_directory(dir) {
         Ok(identity) => Ok((lease, identity)),
         Err(e) => {
-            let released = lease.release();
-            Err(io_error(
-                &format!(
-                    "cannot create the private directory {}",
-                    crate::output::path(dir)
-                ),
-                released.err().unwrap_or(e),
-            ))
+            if let Err(error) = lease.release() {
+                crate::output::warn(&format!(
+                    "the failed launch could not release its lease: {error}"
+                ));
+            }
+            Err(DevError::io_at("cannot create the private directory", dir, e))
         }
     }
 }
 
-#[allow(clippy::needless_pass_by_value)] // Called with the error a `map_err` hands over.
-pub(super) fn io_error(context: &str, e: io::Error) -> DevError {
-    DevError::Io(io::Error::new(e.kind(), format!("{context}: {e}")))
+pub(super) fn io_error(action: &str, source: io::Error) -> DevError {
+    DevError::IoContext {
+        action: action.to_owned().into(),
+        path: None,
+        source: std::sync::Arc::new(source),
+    }
 }
 
 /// Refuse when any reservation's resource overlaps one of `ours` and either
@@ -320,7 +316,7 @@ pub(crate) fn hold_reads(paths: &[&Path]) -> Result<ReadHold, DevError> {
         .map(|path| {
             Spelled::in_current_dir(path)
                 .map(|s| Resource::new(&s, Access::Read, Disposition::Reserve))
-                .map_err(|e| io_error(&format!("cannot resolve {}", crate::output::path(path)), e))
+                .map_err(|e| DevError::io_at("cannot resolve", path, e))
         })
         .collect::<Result<Vec<_>, _>>()?;
     refuse_conflicts(&scan, &resources)?;
@@ -354,13 +350,7 @@ impl Drop for ReadHold {
 #[cfg(test)]
 fn check_placement(location: &Path, writes: &[PathBuf], cwd: &Path) -> Result<(), DevError> {
     let here = mount_identity(location).map_err(|e| {
-        io_error(
-            &format!(
-                "cannot place a private directory in {}",
-                crate::output::path(location)
-            ),
-            e,
-        )
+        DevError::io_at("cannot place a private directory in", location, e)
     })?;
     for output in writes {
         let absolute = cwd.join(output);
@@ -368,13 +358,7 @@ fn check_placement(location: &Path, writes: &[PathBuf], cwd: &Path) -> Result<()
             continue;
         };
         let there = mount_identity(parent).map_err(|e| {
-            io_error(
-                &format!(
-                    "cannot inspect the directory of output {}",
-                    crate::output::path(output)
-                ),
-                e,
-            )
+            DevError::io_at("cannot inspect the output directory", parent, e)
         })?;
         if !here.same_mount(&there) {
             return Err(DevError::Config(format!(

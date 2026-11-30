@@ -707,6 +707,10 @@ outcomes shortens the run:
 | `ProseOnly` | markdown and nothing else: shortened |
 | `Code` | anything else: full run |
 
+If Git status fails, the check log records why brokkr could not classify the
+tree. If the separate read for diagnostic priority fails, the log records
+that failure and brokkr shows every diagnostic without edit priority.
+
 These waive the shortcut:
 
 - `--force-rust`, `--gate`, and any `--profile` (and so any `certifies`

@@ -49,7 +49,23 @@ pub(crate) fn test_git_tree(module: &str, name: &str) -> PathBuf {
 /// `None` when git cannot be asked (not a repository); callers then treat
 /// every error as a candidate.
 pub fn unstaged_files(project_root: &Path) -> Option<HashSet<PathBuf>> {
-    crate::git::TreeState::read_unstaged(project_root).ok()
+    match crate::git::TreeState::read_unstaged(project_root) {
+        Ok(paths) => Some(paths),
+        Err(error) => {
+            log_status_failure(
+                "cannot prioritize working tree diagnostics for",
+                project_root,
+                &error,
+            );
+            None
+        }
+    }
+}
+
+fn log_status_failure(action: &str, root: &Path, error: &DevError) {
+    if !matches!(error, DevError::Interrupted) {
+        crate::output::detail(&format!("{action} {}: {error}", crate::output::path(root)));
+    }
 }
 
 /// What kind of work is uncommitted in the working tree.
@@ -86,8 +102,13 @@ pub enum Dirt {
 /// all count: what matters is whether anything not yet committed could change
 /// how the code builds, and an untracked `.rs` file certainly can.
 pub fn dirt(project_root: &Path) -> Dirt {
-    crate::git::TreeState::read_for_check(project_root)
-        .map_or(Dirt::Unknown, |state| state.for_check())
+    match crate::git::TreeState::read_for_check(project_root) {
+        Ok(state) => state.for_check(),
+        Err(error) => {
+            log_status_failure("cannot classify working tree for", project_root, &error);
+            Dirt::Unknown
+        }
+    }
 }
 
 /// One check invocation's view of the working tree. Git paths are enumerated
@@ -117,7 +138,11 @@ impl TreeSnapshot {
                 return Err(crate::error::DevError::Interrupted);
             }
             Err(error) => {
-                crate::output::detail(&error.to_string());
+                log_status_failure(
+                    "cannot prioritize working tree diagnostics for",
+                    project_root,
+                    &error,
+                );
                 None
             }
         };
@@ -149,16 +174,11 @@ impl TreeSnapshot {
     /// an unknown presence is not evidence of a live selector. An observation,
     /// not a lock: the file can still go before a scanner reads it. Uncached.
     pub(crate) fn presence(&self, rel: &Path) -> Result<bool, crate::error::DevError> {
-        match std::fs::metadata(self.root.join(rel)) {
+        let path = self.root.join(rel);
+        match std::fs::metadata(&path) {
             Ok(_) => Ok(true),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(crate::error::DevError::Io(std::io::Error::new(
-                error.kind(),
-                format!(
-                    "cannot tell whether {} exists: {error}",
-                    crate::output::path(rel)
-                ),
-            ))),
+            Err(error) => Err(DevError::io_at("cannot check the presence of", &path, error)),
         }
     }
 
@@ -199,10 +219,7 @@ impl TreeSnapshot {
             Ok(bytes) => Some(Arc::from(bytes)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => {
-                return Err(crate::error::DevError::Io(std::io::Error::new(
-                    error.kind(),
-                    format!("cannot read {}: {error}", crate::output::path(rel)),
-                )));
+                return Err(DevError::io_at("cannot read", &self.root.join(rel), error));
             }
         };
         contents.insert(key, bytes.clone());
@@ -234,10 +251,7 @@ impl TreeSnapshot {
                 Ok(Some(source))
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(DevError::Io(io::Error::new(
-                error.kind(),
-                format!("cannot read {}: {error}", crate::output::path(rel)),
-            ))),
+            Err(error) => Err(DevError::io_at("cannot read", &self.root.join(rel), error)),
         }
     }
 
@@ -260,10 +274,7 @@ impl TreeSnapshot {
                 // A failed write can still change the file. Refresh it on
                 // the next read instead of returning stale cached bytes.
                 contents.remove(&source.key);
-                Err(DevError::Io(io::Error::new(
-                    error.kind(),
-                    format!("cannot rewrite {}: {error}", crate::output::path(rel)),
-                )))
+                Err(DevError::io_at("cannot rewrite", &self.root.join(rel), error))
             }
         }
     }

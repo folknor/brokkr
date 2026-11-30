@@ -78,26 +78,24 @@ impl StoreError {
     /// recorder stays quiet about it.
     pub fn is_environmental(&self) -> bool {
         use rusqlite::ErrorCode;
+        let unwritable_io = |e: &std::io::Error| {
+            matches!(
+                e.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+            )
+        };
+        let unwritable_sqlite = |e: &rusqlite::Error| {
+            matches!(
+                e.sqlite_error_code(),
+                Some(ErrorCode::CannotOpen | ErrorCode::ReadOnly | ErrorCode::PermissionDenied)
+            )
+        };
         match self {
-            StoreError::Io(e) => matches!(
-                e.kind(),
-                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
-            ),
-            StoreError::Sqlite(rusqlite::Error::SqliteFailure(f, _)) => matches!(
-                f.code,
-                ErrorCode::CannotOpen | ErrorCode::ReadOnly | ErrorCode::PermissionDenied
-            ),
-            StoreError::Other(DevError::Io(e)) => matches!(
-                e.kind(),
-                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
-            ),
-            StoreError::Other(DevError::Database(message)) => {
-                let message = message.to_ascii_lowercase();
-                message.contains("unable to open database file")
-                    || message.contains("readonly database")
-                    || message.contains("permission denied")
-            }
-            _ => false,
+            StoreError::Io(e) | StoreError::Other(DevError::Io(e)) => unwritable_io(e),
+            StoreError::Sqlite(e) => unwritable_sqlite(e),
+            StoreError::Other(DevError::Sqlite(e)) => unwritable_sqlite(e),
+            StoreError::Other(DevError::IoContext { source, .. }) => unwritable_io(source),
+            StoreError::Other(_) => false,
         }
     }
 }
@@ -142,7 +140,9 @@ impl HistoryDb {
     }
 
     fn open_query_path(path: &Path) -> Result<Self, DevError> {
-        if !path.exists() {
+        if !path.try_exists().map_err(|e| {
+            DevError::io_at("cannot inspect the command history database", path, e)
+        })? {
             let conn = Connection::open_in_memory()?;
             conn.execute_batch(CREATE_TABLE)?;
             conn.execute_batch(CREATE_INDEXES)?;
@@ -163,7 +163,9 @@ impl HistoryDb {
     pub fn open_typed() -> Result<Self, StoreError> {
         let path = db_path().map_err(StoreError::Other)?;
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            std::fs::create_dir_all(parent).map_err(|e| {
+                StoreError::Other(DevError::io_at("cannot create the history directory", parent, e))
+            })?;
         }
         let conn = crate::db::store::open_read_write(&path, "command history", SCHEMA_VERSION)
             .map_err(StoreError::Other)?;
@@ -1074,6 +1076,19 @@ mod tests {
         assert!(sqlite(rusqlite::ffi::SQLITE_READONLY).is_environmental());
         assert!(sqlite(rusqlite::ffi::SQLITE_CANTOPEN).is_environmental());
         assert!(!sqlite(rusqlite::ffi::SQLITE_CORRUPT).is_environmental());
+        let through_shared_store = |code, message: &str| {
+            StoreError::Other(
+                rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(code),
+                    Some(message.to_owned()),
+                )
+                .into(),
+            )
+        };
+        assert!(through_shared_store(rusqlite::ffi::SQLITE_READONLY, "custom error text")
+            .is_environmental());
+        assert!(!through_shared_store(rusqlite::ffi::SQLITE_CORRUPT, "permission denied")
+            .is_environmental());
     }
 
     #[test]
