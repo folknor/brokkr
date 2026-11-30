@@ -81,6 +81,7 @@ on the same file exits at once naming the lock. On startup stderr shows
 the bound address, protocol and effective admission limits. Failure logs
 carry a server-local request ID where a connection was accepted. Busy
 replies and connection-cap refusals have separate cumulative counts.
+The server can drop log messages if stderr stalls and the queue fills.
 There is no access log.
 
 The server exits `1` when it can't start (an unusable path, a held lock, a

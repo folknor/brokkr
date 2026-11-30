@@ -461,3 +461,4 @@ overview of prepared HTML: sections, image dimensions, text previews and
 suggested CSS selectors for `html-extract`. `--depth` limits ordinary rows.
 Deeper sections still appear, with their selectors when you pass
 `--selectors`. The outline goes to stdout and operator messages go to stderr.
+The command fails if writing or flushing the outline fails.

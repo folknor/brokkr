@@ -1,7 +1,7 @@
 //! Exhaustive command policy shared by dispatch, help and the manual.
 //!
 //! Each `CommandSpec` records a command's applicability, config need, lock
-//! policy, worktree selection, disk gate, default mode, run log and tool
+//! policy, worktree selection, disk gate, stdout ownership, run log and tool
 //! probes; `COMMANDS` lists every `CommandId` so registry checks can prove
 //! the catalogue complete. Dispatch decides `reads_only` once per invocation
 //! and feeds it to project state, lock, run-log and tree selection. A read-only
@@ -41,6 +41,14 @@ pub(crate) enum WorktreePolicy {
     Direct,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum StdoutPolicy {
+    Console,
+    Reserved,
+    InstallNames,
+    DepsJson,
+}
+
 macro_rules! worktree_policy {
     () => {
         WorktreePolicy::None
@@ -58,11 +66,12 @@ pub(crate) struct CommandSpec {
     pub disk_gate: bool,
     pub run_log: Option<&'static str>,
     pub tools: &'static [&'static str],
+    pub stdout: StdoutPolicy,
     pub worktree: WorktreePolicy,
 }
 
 macro_rules! commands {
-    ($($variant:ident => ($name:literal, $applies:expr, $config:ident, $lock:ident, $gate:literal, $log:expr, $tools:expr $(, $worktree:ident)?)),* $(,)?) => {
+    ($($variant:ident => ($name:literal, $applies:expr, $config:ident, $lock:ident, $gate:literal, $log:expr, $tools:expr; $stdout:ident $(, $worktree:ident)?)),* $(,)?) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub(crate) enum CommandId { $($variant),* }
         impl CommandId {
@@ -70,7 +79,7 @@ macro_rules! commands {
                 match self { $(Self::$variant => &CommandSpec {
                     name: $name, applies: $applies, config: ConfigNeed::$config,
                     lock: LockPolicy::$lock, disk_gate: $gate,
-                    run_log: $log, tools: $tools,
+                    run_log: $log, tools: $tools, stdout: StdoutPolicy::$stdout,
                     worktree: worktree_policy!($($worktree)?),
                 }),* }
             }
@@ -83,38 +92,38 @@ macro_rules! commands {
 }
 
 commands! {
-Check => ("check", Visibility::Any, Optional, Blocking, true, Some(crate::run_log::run_log_kind::CHECK), &["cargo"]),
-Clippy => ("clippy", Visibility::Any, Optional, Blocking, true, Some(crate::run_log::run_log_kind::MEASURE), &["cargo"]),
-Fmt => ("fmt", Visibility::Any, Optional, None, true, Some(crate::run_log::run_log_kind::MEASURE), &["cargo"]),
-Run => ("run", Visibility::Any, Optional, Blocking, true, Some(crate::run_log::run_log_kind::MEASURE), &["cargo"], Direct),
-Serve => ("serve", Visibility::Any, Optional, Blocking, true, Some(crate::run_log::run_log_kind::MEASURE), &["cargo"], Direct),
-Build => ("build", Visibility::Any, Optional, Blocking, true, Some(crate::run_log::run_log_kind::MEASURE), &["cargo"], Direct),
-Install => ("install", Visibility::Any, Optional, Blocking, true, Some(crate::run_log::run_log_kind::MEASURE), &["cargo"]),
-Wc => ("wc", Visibility::Any, Optional, None, true, None, &[]),
-Man => ("man", Visibility::Any, None, None, true, None, &[]),
-Crit => ("crit", Visibility::Any, Optional, None, true, Some(crate::run_log::run_log_kind::CRIT), &["cargo"], Direct),
-Bench => ("bench", Visibility::Any, Required, Blocking, true, Some(crate::run_log::run_log_kind::SCRIPT_BENCH), &["cargo"], Direct),
-Deps => ("deps", Visibility::Any, Optional, Blocking, true, Some(crate::run_log::run_log_kind::MEASURE), &["cargo"]),
-Env => ("env", Visibility::Any, Required, None, false, Some(crate::run_log::run_log_kind::MEASURE), &["cargo"]),
-Results => ("results", Visibility::Any, Required, None, true, None, &[]),
-Sidecar => ("sidecar", Visibility::Any, Required, None, true, None, &[]),
-Clean => ("clean", Visibility::Any, Required, Blocking, false, Some(crate::run_log::run_log_kind::MEASURE), &["cargo"]),
-Lock => ("lock", Visibility::Any, None, None, true, None, &[]),
-Strays => ("strays", Visibility::Any, None, None, true, None, &[]),
-Guard => ("guard", Visibility::Any, None, None, true, None, &[]),
-Fstrim => ("fstrim", Visibility::Any, Optional, Blocking, false, Some(crate::run_log::run_log_kind::MEASURE), &[]),
-Kill => ("kill", Visibility::Any, None, None, true, None, &[]),
-History => ("history", Visibility::Any, None, None, true, None, &[]),
-Invalidate => ("invalidate", Visibility::Except(MEASURED_DB_ABSENT), Required, None, true, None, &[]),
-Visual => ("visual", Visibility::Only(&[Project::Litehtml, Project::Sluggrs]), Required, Blocking, true, Some(crate::run_log::run_log_kind::MEASURE), &["cargo", "node"]),
-Test => ("test", Visibility::Any, Required, Blocking, true, Some(crate::run_log::run_log_kind::TEST), &["cargo"]),
-List => ("list", Visibility::Only(&[Project::Litehtml, Project::Sluggrs]), Required, None, true, None, &[]),
-Approve => ("approve", Visibility::Only(&[Project::Litehtml, Project::Sluggrs]), Required, Blocking, true, Some(crate::run_log::run_log_kind::MEASURE), &["cargo"]),
-Report => ("report", Visibility::Only(&[Project::Litehtml, Project::Sluggrs]), Required, None, true, None, &[]),
-VisualStatus => ("visual-status", Visibility::Only(&[Project::Litehtml, Project::Sluggrs]), Required, None, true, None, &[]),
-Prepare => ("prepare", Visibility::Only(&[Project::Litehtml]), Required, Blocking, true, Some(crate::run_log::run_log_kind::MEASURE), &["cargo", "node", "pnpm"]),
-HtmlExtract => ("html-extract", Visibility::Only(&[Project::Litehtml]), Required, None, true, None, &[]),
-Outline => ("outline", Visibility::Only(&[Project::Litehtml]), Required, None, true, None, &[]),}
+Check => ("check", Visibility::Any, Optional, Blocking, true, Some(crate::run_log::run_log_kind::CHECK), &["cargo"]; Console),
+Clippy => ("clippy", Visibility::Any, Optional, Blocking, true, Some(crate::run_log::run_log_kind::MEASURE), &["cargo"]; Console),
+Fmt => ("fmt", Visibility::Any, Optional, None, true, Some(crate::run_log::run_log_kind::MEASURE), &["cargo"]; Console),
+Run => ("run", Visibility::Any, Optional, Blocking, true, Some(crate::run_log::run_log_kind::MEASURE), &["cargo"]; Reserved, Direct),
+Serve => ("serve", Visibility::Any, Optional, Blocking, true, Some(crate::run_log::run_log_kind::MEASURE), &["cargo"]; Console, Direct),
+Build => ("build", Visibility::Any, Optional, Blocking, true, Some(crate::run_log::run_log_kind::MEASURE), &["cargo"]; Reserved, Direct),
+Install => ("install", Visibility::Any, Optional, Blocking, true, Some(crate::run_log::run_log_kind::MEASURE), &["cargo"]; InstallNames),
+Wc => ("wc", Visibility::Any, Optional, None, true, None, &[]; Console),
+Man => ("man", Visibility::Any, None, None, true, None, &[]; Reserved),
+Crit => ("crit", Visibility::Any, Optional, None, true, Some(crate::run_log::run_log_kind::CRIT), &["cargo"]; Console, Direct),
+Bench => ("bench", Visibility::Any, Required, Blocking, true, Some(crate::run_log::run_log_kind::SCRIPT_BENCH), &["cargo"]; Console, Direct),
+Deps => ("deps", Visibility::Any, Optional, Blocking, true, Some(crate::run_log::run_log_kind::MEASURE), &["cargo"]; DepsJson),
+Env => ("env", Visibility::Any, Required, None, false, Some(crate::run_log::run_log_kind::MEASURE), &["cargo"]; Reserved),
+Results => ("results", Visibility::Any, Required, None, true, None, &[]; Reserved),
+Sidecar => ("sidecar", Visibility::Any, Required, None, true, None, &[]; Reserved),
+Clean => ("clean", Visibility::Any, Required, Blocking, false, Some(crate::run_log::run_log_kind::MEASURE), &["cargo"]; Console),
+Lock => ("lock", Visibility::Any, None, None, true, None, &[]; Console),
+Strays => ("strays", Visibility::Any, None, None, true, None, &[]; Console),
+Guard => ("guard", Visibility::Any, None, None, true, None, &[]; Console),
+Fstrim => ("fstrim", Visibility::Any, Optional, Blocking, false, Some(crate::run_log::run_log_kind::MEASURE), &[]; Console),
+Kill => ("kill", Visibility::Any, None, None, true, None, &[]; Console),
+History => ("history", Visibility::Any, None, None, true, None, &[]; Reserved),
+Invalidate => ("invalidate", Visibility::Except(MEASURED_DB_ABSENT), Required, None, true, None, &[]; Console),
+Visual => ("visual", Visibility::Only(&[Project::Litehtml, Project::Sluggrs]), Required, Blocking, true, Some(crate::run_log::run_log_kind::MEASURE), &["cargo", "node"]; Console),
+Test => ("test", Visibility::Any, Required, Blocking, true, Some(crate::run_log::run_log_kind::TEST), &["cargo"]; Console),
+List => ("list", Visibility::Only(&[Project::Litehtml, Project::Sluggrs]), Required, None, true, None, &[]; Console),
+Approve => ("approve", Visibility::Only(&[Project::Litehtml, Project::Sluggrs]), Required, Blocking, true, Some(crate::run_log::run_log_kind::MEASURE), &["cargo"]; Console),
+Report => ("report", Visibility::Only(&[Project::Litehtml, Project::Sluggrs]), Required, None, true, None, &[]; Console),
+VisualStatus => ("visual-status", Visibility::Only(&[Project::Litehtml, Project::Sluggrs]), Required, None, true, None, &[]; Console),
+Prepare => ("prepare", Visibility::Only(&[Project::Litehtml]), Required, Blocking, true, Some(crate::run_log::run_log_kind::MEASURE), &["cargo", "node", "pnpm"]; Console),
+HtmlExtract => ("html-extract", Visibility::Only(&[Project::Litehtml]), Required, None, true, None, &[]; Console),
+Outline => ("outline", Visibility::Only(&[Project::Litehtml]), Required, None, true, None, &[]; Reserved),}
 
 static INVOCATION: std::sync::OnceLock<CommandId> = std::sync::OnceLock::new();
 pub(crate) fn set_invocation(command: CommandId) {
@@ -140,6 +149,22 @@ pub(crate) fn visible_to(vis: &Visibility, project: &Project) -> bool {
     }
 }
 impl CommandSpec {
+    /// Reserve stdout for report data or an inherited child before narration.
+    pub(crate) fn reserves_stdout(&self, command: &super::Command) -> bool {
+        use super::Command;
+
+        match self.stdout {
+            StdoutPolicy::Console => false,
+            StdoutPolicy::Reserved => true,
+            StdoutPolicy::InstallNames => {
+                matches!(command, Command::Install(super::InstallCmd { names: true, .. }))
+            }
+            StdoutPolicy::DepsJson => {
+                matches!(command, Command::Deps(super::DepsCmd { json: true, .. }))
+            }
+        }
+    }
+
     /// Whether dispatch sets up the project-local state directory. This
     /// policy is about creating the directory and its marker. Results marks
     /// use the bench store, visual queries import only from existing project

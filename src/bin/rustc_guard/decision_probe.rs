@@ -77,7 +77,7 @@ impl<'a> Case<'a> {
     }
 }
 
-pub(super) fn emit() -> io::Result<()> {
+pub(super) fn emit(out: impl io::Write) -> io::Result<()> {
     let paths = ProtocolPaths::from_home(Some(Path::new("")))
         .ok_or_else(|| io::Error::other("cannot resolve lock paths from a fixture home"))?;
     let nonce = Nonce::parse(MATCHING_NONCE)
@@ -95,7 +95,7 @@ pub(super) fn emit() -> io::Result<()> {
         "compile_lock": paths.compile_lock,
         "cases": cases,
     });
-    serde_json::to_writer(io::stdout().lock(), &plan).map_err(io::Error::other)
+    serde_json::to_writer(out, &plan).map_err(io::Error::other)
 }
 
 fn record(auth: &str, draining: bool) -> io::Result<String> {

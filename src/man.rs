@@ -25,7 +25,6 @@
 mod render;
 mod sections;
 
-use std::io::IsTerminal;
 
 use crate::cli::CommandId;
 use crate::project::Project;
@@ -228,7 +227,7 @@ fn visible_to_project(visibility: &crate::cli::Visibility, project: Option<&Proj
 
 /// Colour is on only when stdout is a real terminal and `NO_COLOR` is unset.
 fn no_color() -> bool {
-    std::env::var_os("NO_COLOR").is_some() || !std::io::stdout().is_terminal()
+    std::env::var_os("NO_COLOR").is_some() || !crate::output::stdout_is_terminal()
 }
 
 /// A doc with at least this many `##` sections is indexed rather than dumped

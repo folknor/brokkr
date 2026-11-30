@@ -252,15 +252,15 @@ mod tests {
         assert_eq!(
             lines,
             vec![
-                "[test]    summary: 6 runs - 0 PASS, 6 FAIL",
-                "[test]      2x [default, lib:p] a: x @ src/a.rs:1:1",
-                "[test]         + [default, test:cli] b: y @ tests/cli.rs:2:2",
-                "[test]      1x [ffi, lib:p] a: x @ src/a.rs:1:1",
-                "[test]         + [ffi, test:cli] b: y @ tests/cli.rs:2:2",
-                "[test]      1x [ffi, lib:p] a: x @ src/a.rs:1:1",
-                "[test]         + [ffi, test:cli] b: y @ tests/cli.rs:2:2",
-                "[test]      1x [doc] d",
-                "[test]      1x [doc] unknown failure",
+                "summary: 6 runs - 0 PASS, 6 FAIL",
+                "  2x [default, lib:p] a: x @ src/a.rs:1:1",
+                "     + [default, test:cli] b: y @ tests/cli.rs:2:2",
+                "  1x [ffi, lib:p] a: x @ src/a.rs:1:1",
+                "     + [ffi, test:cli] b: y @ tests/cli.rs:2:2",
+                "  1x [ffi, lib:p] a: x @ src/a.rs:1:1",
+                "     + [ffi, test:cli] b: y @ tests/cli.rs:2:2",
+                "  1x [doc] d",
+                "  1x [doc] unknown failure",
             ]
         );
     }
@@ -278,14 +278,14 @@ mod tests {
             report(Outcome::Fail, at("boom", "src/b.rs:1:1")),
         ];
         let lines = format_repeat_summary(&one_sweep(reports));
-        assert_eq!(lines[0], "[test]    summary: 5 runs - 2 PASS, 3 FAIL");
+        assert_eq!(lines[0], "summary: 5 runs - 2 PASS, 3 FAIL");
         assert_eq!(
             lines[1],
-            "[test]      2x [test:t] flaky: rolled 0 @ src/a.rs:7:9"
+            "  2x [test:t] flaky: rolled 0 @ src/a.rs:7:9"
         );
         assert_eq!(
             lines[2],
-            "[test]      1x [test:t] flaky: boom @ src/b.rs:1:1"
+            "  1x [test:t] flaky: boom @ src/b.rs:1:1"
         );
         assert_eq!(lines.len(), 3);
     }
@@ -304,11 +304,11 @@ mod tests {
             report(Outcome::Fail, vec![b, a]),
         ];
         let lines = format_repeat_summary(&one_sweep(reports));
-        assert_eq!(lines[1], "[test]      1x [lib:p] a: x @ src/a.rs:1:1");
-        assert_eq!(lines[2], "[test]      2x [lib:p] a: x @ src/a.rs:1:1");
+        assert_eq!(lines[1], "  1x [lib:p] a: x @ src/a.rs:1:1");
+        assert_eq!(lines[2], "  2x [lib:p] a: x @ src/a.rs:1:1");
         assert_eq!(
             lines[3],
-            "[test]         + [test:cli] b: y @ tests/cli.rs:2:2"
+            "     + [test:cli] b: y @ tests/cli.rs:2:2"
         );
         assert_eq!(lines.len(), 4);
     }
@@ -653,7 +653,7 @@ mod tests {
     fn repeat_summary_all_pass_has_no_group_lines() {
         let reports = vec![report(Outcome::Pass, vec![]), report(Outcome::Pass, vec![])];
         let lines = format_repeat_summary(&one_sweep(reports));
-        assert_eq!(lines, vec!["[test]    summary: 2 runs - 2 PASS, 0 FAIL"]);
+        assert_eq!(lines, vec!["summary: 2 runs - 2 PASS, 0 FAIL"]);
     }
 
     #[test]
@@ -668,9 +668,9 @@ mod tests {
         let lines = format_repeat_summary(&one_sweep(reports));
         assert_eq!(
             lines[0],
-            "[test]    summary: 4 runs - 1 PASS, 1 FAIL, 1 BUILD FAILED, 1 SKIP"
+            "summary: 4 runs - 1 PASS, 1 FAIL, 1 BUILD FAILED, 1 SKIP"
         );
-        assert_eq!(lines[1], "[test]      1x unknown failure");
+        assert_eq!(lines[1], "  1x unknown failure");
     }
 
     #[test]

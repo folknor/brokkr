@@ -232,6 +232,17 @@ paths = ["src/**/*.rs"]
 exclude = ["src/output/console.rs"]
 message = "send operator messages through the matching output printer"
 
+# Standard stream handles belong to the console and standalone adapters.
+# Methods on child captures are separate from opening the process streams.
+[[textlint]]
+name = "standard-streams-use-output"
+pattern = '(?:^|[^.\w])(?:stdout|stderr)\s*\(\s*\)'
+paths = ["src/**/*.rs"]
+exclude = ["src/output/console.rs", "src/bin/fstrim_helper.rs", "src/bin/results_server/main.rs", "src/bin/rustc_guard.rs"]
+region = "code"
+multiline = true
+message = "write operator messages, captured child lines and stdout data through crate::output"
+
 [[textlint]]
 name = "warnings-use-output-levels"
 pattern = '\[warn\]|WARNING:'

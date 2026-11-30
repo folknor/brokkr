@@ -694,8 +694,9 @@ write (sccache, say), and `--remove` unsets brokkr's own. The command works
 with no `brokkr.toml`.
 
 `brokkr-rustc-guard` exits 1 when it refuses a compile, 2 when called
-without a wrapped command, and 127 when it can't exec the wrapped compiler,
-including the version handshake on an old guard.
+without a wrapped command or when it can't write its handshake, and 127
+when it can't exec the wrapped compiler. The handshake uses stdout and
+diagnostics use stderr.
 
 ### Descendant refusal
 

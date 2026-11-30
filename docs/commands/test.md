@@ -203,8 +203,10 @@ default and strategy-features)`.
 
 ## Output
 
-`brokkr test` streams the test's own stdout and stderr live. It strips
-test-harness framing lines:
+`brokkr test` streams the test's own stdout and stderr live and tees the
+displayed lines to the run log. Later repeats buffer their lines until the
+outcome is known, then replay any displayed lines on their original
+streams. brokkr strips test-harness framing lines:
 
 - standalone `ok` and `FAILED` verdict lines
 - the duplicate empty `failures:` header

@@ -48,7 +48,8 @@ pub(crate) fn maybe_run() -> Option<i32> {
     let entry = std::path::PathBuf::from(args.next()?);
     let fd: RawFd = args.next()?.to_str()?.parse().ok()?;
     // Stdout is a one-byte notification pipe when readiness was requested.
-    // The common output renderer sends all supervisor diagnostics to stderr.
+    // The common output renderer sends all supervisor diagnostics, including
+    // the server's ending notice, to stderr.
     output::reserve_stdout();
     Some(match run(&entry, fd) {
         Ok(()) => 0,

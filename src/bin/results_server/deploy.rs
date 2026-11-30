@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use ureq::http::Uri;
 
-use crate::{endpoint, fs_regular, identity, wire};
+use crate::{deploy_notice, endpoint, fs_regular, identity, wire};
 
 /// Where the declaration lives, relative to the home directory.
 pub(crate) const DECLARATION: &str = ".config/brokkr-results-server/deploy.toml";
@@ -75,15 +75,6 @@ fn default_timeout() -> u64 {
 /// of a deadline it reached arrives before the watchdog's.
 const GRACE: Duration = Duration::from_secs(1);
 
-/// The one line deploy says when it is done. Best effort: the deploy has
-/// happened or not by now, and a closed stdout changes neither.
-fn say(message: &str) {
-    use std::io::Write;
-    match writeln!(std::io::stdout(), "brokkr-results-server: {message}") {
-        Ok(()) | Err(_) => {}
-    }
-}
-
 /// The command: find the declaration under `$HOME` and act on it. The
 /// work runs on a thread of its own and the caller waits for it until the
 /// deadline (and [`GRACE`]), so nothing it blocks on, a spawn, a reap or a
@@ -110,7 +101,7 @@ pub(crate) fn run() -> Result<(), String> {
             }
         })??;
     let Some(declaration) = declaration else {
-        say(&format!(
+        deploy_notice(&format!(
             "no {} here: this host serves no results server; nothing to deploy",
             path.display()
         ));
@@ -135,7 +126,7 @@ pub(crate) fn run() -> Result<(), String> {
         ),
         error => error.to_string(),
     })??;
-    say(&format!(
+    deploy_notice(&format!(
         "the declared endpoint answers with this build ({digest})"
     ));
     Ok(())

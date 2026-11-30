@@ -28,17 +28,15 @@ Operator messages default to stdout. Sidecar query provenance, including its
 errors and warnings, goes to stderr so query data on stdout stays parseable.
 The `wc` warning about unreadable files also goes to stderr.
 
-Some commands reserve stdout for data or for a program's inherited output.
-Examples include `brokkr build`, `brokkr man`, `brokkr outline`,
-`brokkr results UUID --json`, `brokkr run`, `brokkr sidecar` and
-`brokkr deps --json`. These commands call
-`console::reserve_stdout` at startup, before any lock is taken. From then on:
+The command catalogue specifies which commands reserve stdout for data or
+a program's inherited output. Startup applies that policy after parsing
+and before reporting project detection warnings or taking a lock.
+Reservation sends console messages to stderr, disables the status line
+and leaves stdout available for the report or program.
 
-- every line through the console renderer goes to stderr
-- the transient status line is off
-- command data still goes to stdout
-
-A child with inherited streams still writes where it likes.
+The detached serve supervisor reserves stdout for readiness notifications
+before running the server. It sends its own notices to stderr. A child
+with inherited streams controls where it writes.
 
 ## Shutdown warnings
 
@@ -63,18 +61,23 @@ stderr through the same bounded renderer path and continues the command.
 
 ## Data output
 
-Genuine data output keeps its existing stream and bytes. The crate denies
-Clippy's `print_stdout` and `print_stderr`, and function-scoped exceptions
-cover JSON, tables, outline and subprocess protocols. Those exceptions don't
-permit operator narration. Textlint also rejects hand-written operator
-prefixes and warning tags.
+Data output keeps its format. Clippy denies `print_stdout` and
+`print_stderr`, with function-scoped exceptions for data and subprocess
+protocols. Textlint rejects hand-written operator prefixes, warning tags
+and direct `stdout()` or `stderr()` calls outside the console and
+standalone executable adapters.
 
-`build`, `history`, `results` and `deps --json` reports fail if a data write or flush fails. `man` also fails on these errors, except
-when a downstream reader such as a pager closes the pipe early. In that
-case `man` stops writing and exits successfully.
+`build`, `env`, `history`, `outline`, `results` and `deps --json` fail if a
+data write or flush fails, including on a broken pipe. `man` treats a
+broken pipe as successful completion for readers such as pagers that may
+close early. The guard's handshake and decision fixtures use stdout and
+exit 2 on a failed write or flush. Guard diagnostics use one best-effort
+stderr writer.
 
-Inherited child streams stay owned by the child. A caller that replays a
-captured stream does so after the child exits.
+Focused test forwarders send displayed lines through the renderer without
+a prefix. Live output and repeat replay keep each line on the child's
+stream and tee it to the run log. The repeat buffer keeps both streams in
+the order their reader callbacks recorded them.
 
 ## Durations
 

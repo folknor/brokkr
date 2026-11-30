@@ -122,20 +122,6 @@ fn shed_inherited_run_env() {
     }
 }
 
-fn reserves_stdout(command: &Command) -> bool {
-    matches!(
-        command,
-        Command::Build(_)
-            | Command::Run(_)
-            | Command::Man(_)
-            | Command::Install(cli::InstallCmd { names: true, .. })
-            | Command::Results(cli::ResultsCmd { json: true, .. })
-            | Command::Sidecar(_)
-            | Command::Deps(cli::DepsCmd { json: true, .. })
-            | Command::Outline(_)
-    )
-}
-
 pub(crate) fn main() {
     if let Some(code) = test_runner::maybe_run_harness_shim() {
         std::process::exit(code);
@@ -194,18 +180,16 @@ pub(crate) fn main() {
             .map_or(cwd.as_path(), |d| d.project_root.as_path());
         output::set_path_anchor(&cwd, root);
     }
+    let (cli, command_id, invocation) = parse_cli(detection.as_ref().map(|d| &d.project), raw_argv);
+    cli::set_invocation(command_id);
+    if command_id.spec().reserves_stdout(&cli.command) {
+        output::reserve_stdout();
+    }
     for (path, error) in skipped_configs {
         output::startup_warn(&format!(
             "could not inspect {}, skipping it ({error})",
             output::path(&path)
         ));
-    }
-    let (cli, command_id, invocation) = parse_cli(detection.as_ref().map(|d| &d.project), raw_argv);
-    cli::set_invocation(command_id);
-    // Reserve stdout for data and inherited program output before any command
-    // handler can print narration or an error.
-    if reserves_stdout(&cli.command) {
-        output::reserve_stdout();
     }
     if let Err(error) = home {
         ProcessVerdict::Failure(&error).finish();
@@ -1045,6 +1029,11 @@ mod tests {
     #[test]
     fn data_commands_reserve_stdout() {
         for (args, reserved) in [
+            (&["env"][..], true),
+            (&["history"][..], true),
+            (&["results"][..], true),
+            (&["results", "abc", "--json"][..], true),
+            (&["outline", "input.html"][..], true),
             (&["sidecar", "abc"][..], true),
             (&["sidecar", "abc", "--human"][..], true),
             (&["sidecar", "--compare", "abc", "def"][..], true),
@@ -1056,7 +1045,9 @@ mod tests {
             (&["install"][..], false),
         ] {
             let parsed = Cli::try_parse_from(["brokkr"].into_iter().chain(args.iter().copied()));
-            assert!(matches!(parsed, Ok(cli) if reserves_stdout(&cli.command) == reserved));
+            let id = cli::CommandId::from_name(args[0]);
+            assert!(matches!((parsed, id), (Ok(cli), Some(id))
+                if id.spec().reserves_stdout(&cli.command) == reserved));
         }
     }
 }

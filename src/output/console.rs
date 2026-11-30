@@ -89,7 +89,7 @@ pub fn write_stdout(text: &str) -> std::io::Result<()> {
     write_stdout_bytes(text.as_bytes())
 }
 
-fn write_stdout_bytes(bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_stdout_bytes(bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let _held = RENDER
         .lock()
@@ -122,11 +122,15 @@ pub fn close_run_log() {
 /// Turn the status line on when stdout is a terminal. Off otherwise: a pipe or
 /// a file (the LLM case) gets persistent lines only.
 pub fn enable_status_line() {
-    use std::io::IsTerminal;
     if STDOUT_RESERVED.load(Ordering::Relaxed) {
         return;
     }
-    STATUS_ENABLED.store(std::io::stdout().is_terminal(), Ordering::Relaxed);
+    STATUS_ENABLED.store(stdout_is_terminal(), Ordering::Relaxed);
+}
+
+pub(crate) fn stdout_is_terminal() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdout().is_terminal()
 }
 
 /// Clear any drawn status line and stop drawing one.
@@ -249,8 +253,8 @@ fn lock_patiently<T>(m: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
 /// Which console stream a persistent line goes to. The status line lives on
 /// stdout; a stderr line still clears and redraws it, since both share the
 /// terminal.
-#[derive(Clone, Copy)]
-enum Stream {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stream {
     Out,
     Err,
 }
@@ -304,7 +308,7 @@ fn render_stderr(text: &[u8]) {
     err.flush().ok();
 }
 
-/// Print an already-prefixed block to `stream` and tee it to the run log.
+/// Print a block to `stream` and tee it to the run log.
 /// The whole block goes out under one renderer hold, so nothing can split it.
 fn emit_text(stream: Stream, text: &str) {
     emit_text_with_priority(stream, text, false);
@@ -354,6 +358,11 @@ pub fn plain(msg: &str) {
 /// Narration for the test command, including its verdicts.
 pub fn test_msg(msg: &str) {
     emit_tag("[test]", msg);
+}
+
+/// Forward one displayed child line with its stream and without a prefix.
+pub(crate) fn child_line(stream: Stream, line: &str) {
+    emit_text(stream, &format!("{line}\n"));
 }
 
 pub fn build_msg(msg: &str) {
@@ -525,7 +534,7 @@ pub fn warn(msg: &str) {
     }
 }
 
-/// Startup diagnostics precede CLI parsing and stdout reservation.
+/// Startup diagnostics use stderr even for invocations with no stream policy.
 pub(crate) fn startup_warn(msg: &str) {
     emit_text(Stream::Err, &prefixed("[warn]    ", msg));
 }
@@ -855,7 +864,9 @@ mod channel_tests {
             }
             // Simulate a drawn terminal status line even though stdout is a pipe.
             RENDER.lock().unwrap().drawn = true;
-            test_msg("clears status");
+            child_line(Stream::Out, "child stdout");
+            child_line(Stream::Err, "child stderr");
+            test_msg("test footer");
             sidecar_info("query provenance");
             warn_forced("late bookkeeping");
             {
@@ -881,7 +892,11 @@ mod channel_tests {
         let log = std::fs::read_to_string(path).unwrap();
         assert!(stdout.contains("[result]  unretrievable result\n"));
         assert!(stdout.contains("[warn]    visible warning\n"));
-        assert!(stdout.contains("\r\x1b[2K[test]    clears status\n"));
+        assert!(stdout.contains("\r\x1b[2Kchild stdout\n[test]    test footer\n"));
+        assert!(!stdout.contains("child stderr"));
+        assert!(stderr.contains("child stderr\n"));
+        assert!(!stderr.contains("child stdout"));
+        assert!(log.contains("child stdout\nchild stderr\n[test]    test footer\n"));
         assert_eq!(log.matches("logged action").count(), 12);
         assert!(!log.contains('\x1b'));
         assert!(stderr.contains("[sidecar] query provenance\n"));

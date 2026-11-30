@@ -1,8 +1,6 @@
 //! Streaming output cleanup, repeat suppression, and reproduction labels.
 
-use std::io::Write;
-
-use crate::output;
+use crate::output::{self, Stream};
 use crate::test_runner;
 
 use super::run::SweepPlan;
@@ -55,7 +53,7 @@ impl RepeatState {
 /// Display destination for the streamed test output: live (run 1) or
 /// buffered (repeats), where the buffer is flushed - or dropped for an
 /// already-seen failure - once the outcome is known.
-pub(super) type LineSink = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+pub(super) type LineSink = std::sync::Arc<std::sync::Mutex<Vec<(Stream, String)>>>;
 
 /// Print a failed run's invocation on the console: the reproduction line. A
 /// passing run's goes to the run log only. Once per distinct line per sweep,
@@ -105,9 +103,8 @@ pub(super) fn lone_test_tag(
     )
 }
 
-/// Flush a repeat-run display buffer to stdout, or drop it when the
-/// failure block was already shown by an earlier run. No-op in live
-/// (run 1) mode where `sink` is `None`.
+/// Replay a repeat's display buffer with each line's original stream.
+/// Drop the buffer if an earlier run already showed the same failure.
 pub(super) fn flush_sink(sink: Option<LineSink>, suppress: bool) {
     let Some(s) = sink else { return };
     if suppress {
@@ -117,14 +114,9 @@ pub(super) fn flush_sink(sink: Option<LineSink>, suppress: bool) {
         .lock()
         .map(|mut v| std::mem::take(&mut *v))
         .unwrap_or_default();
-    if lines.is_empty() {
-        return;
+    for (stream, line) in lines {
+        output::child_line(stream, &line);
     }
-    let mut out = std::io::stdout().lock();
-    for l in &lines {
-        writeln!(out, "{l}").ok();
-    }
-    out.flush().ok();
 }
 
 pub(super) fn make_stdout_forwarder(sink: Option<LineSink>) -> impl FnMut(&str) + Send + 'static {
@@ -136,15 +128,13 @@ pub(super) fn make_stdout_forwarder(sink: Option<LineSink>) -> impl FnMut(&str) 
         }
         if let Some(s) = &sink {
             if let Ok(mut v) = s.lock() {
-                v.extend(lines);
+                v.extend(lines.into_iter().map(|line| (Stream::Out, line)));
             }
             return;
         }
-        let mut out = std::io::stdout().lock();
-        for l in &lines {
-            writeln!(out, "{l}").ok();
+        for line in lines {
+            output::child_line(Stream::Out, &line);
         }
-        out.flush().ok();
     }
 }
 
@@ -234,13 +224,11 @@ pub(super) fn make_stderr_forwarder(
                 prev_blank = is_blank;
                 if let Some(s) = &sink {
                     if let Ok(mut v) = s.lock() {
-                        v.push(line.to_owned());
+                        v.push((Stream::Err, line.to_owned()));
                     }
                     return;
                 }
-                let mut err = std::io::stderr().lock();
-                writeln!(err, "{line}").ok();
-                err.flush().ok();
+                output::child_line(Stream::Err, line);
             }
         }
     }
@@ -410,7 +398,7 @@ mod tests {
             "warning: doctest diagnostic",
             "error[E0425]: cannot find value",
         ]
-        .map(str::to_owned);
+        .map(|line| (Stream::Err, line.to_owned()));
         assert_eq!(
             sink.lock().expect("stderr buffer").as_slice(),
             expected.as_slice()

@@ -1646,7 +1646,6 @@ pub(crate) fn extract(
 // Outline command
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::print_stdout)] // Data output; preserve its bytes and stdout stream.
 pub(crate) fn outline(
     project_root: &Path,
     input: &str,
@@ -1687,10 +1686,11 @@ pub(crate) fn outline(
         return captured.check_success(&format!("outline for {input}"));
     }
 
-    // Outline output goes to stdout from the script.
+    // The outline owns stdout. Keep the script's line endings and report
+    // a failed write, including a broken pipe.
     let stdout = String::from_utf8_lossy(&captured.stdout);
     if !stdout.is_empty() {
-        print!("{stdout}");
+        output::write_stdout(&stdout)?;
     }
 
     let stderr = String::from_utf8_lossy(&captured.stderr);

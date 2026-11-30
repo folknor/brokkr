@@ -34,8 +34,9 @@ file. `invalidate`, which reads nothing else, is hidden from litehtml's
 Bare `brokkr results` prints up to `-n` rows from each store (default 20).
 Typed rows appear first in reverse insertion order. Script-bench runs
 follow in reverse start-time order. With no results database and no
-script-bench run of the project, it prints `no results yet (run a benchmark
-first)`.
+script-bench run of the project, it reports `no results yet (run a benchmark
+first)` on stderr. Report data goes to stdout and notices such as omitted
+matches and sidecar hints go to stderr.
 
 The typed table shows an env column when any listed row has captured
 environment variables.

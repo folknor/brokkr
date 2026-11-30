@@ -31,7 +31,7 @@ listens on loopback behind a TLS proxy.
 
 The source files:
 
-- **`main.rs`**: the two subcommands, `Limits` and startup
+- **`main.rs`**: the two subcommands, `Limits`, startup and diagnostic output
 - **`owner.rs`**: the file's ownership
 - **`worker.rs`**: the single worker and the job state machine
 - **`http.rs`**: the HTTP layer
@@ -41,6 +41,12 @@ The source files:
 - **`tests.rs`**: the server against its contract over real loopback HTTP
 - **`deploy_tests.rs`**: deploy against such a server
 - **`test_scratch.rs`**: the private test process's scratch directory
+
+The serve log hands messages to one stderr writer through a queue of 256
+lines. Producers drop a message when the queue is full or the receiver is
+gone. Pending lines can be lost on exit. Startup and terminal failures
+write to stderr on the main thread. Deploy completion writes to stdout
+through the same formatter. Stream write failures are best effort.
 
 ## Owning the file
 

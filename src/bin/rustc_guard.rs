@@ -36,7 +36,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
@@ -79,14 +79,13 @@ mod user_dirs {
     include!("../user_dirs/paths.rs");
 }
 
-#[allow(clippy::print_stdout, clippy::print_stderr)] // Data or subprocess protocol output; preserve its bytes and stream.
 fn main() {
     let mut args = std::env::args_os();
     let _self = args.next();
     let Some(real) = args.next() else {
-        eprintln!(
-            "brokkr-rustc-guard: no wrapped command given (cargo invokes this as `guard <rustc> <args...>`)"
-        );
+        diagnostic(format_args!(
+            "no wrapped command given (cargo invokes this as `guard <rustc> <args...>`)"
+        ));
         std::process::exit(2);
     };
     let rest: Vec<OsString> = args.collect();
@@ -132,19 +131,19 @@ fn main() {
         Decision::Unleased(why) => {
             // Fail open, and say so. This execution is outside the exclusion
             // guarantee: brokkr may be measuring alongside it and cannot know.
-            eprintln!(
-                "brokkr-rustc-guard: {why}; compiling without a lease, outside brokkr's \
+            diagnostic(format_args!(
+                "{why}; compiling without a lease, outside brokkr's \
                  exclusion guarantee"
-            );
+            ));
             None
         }
         Decision::Refused { lease, why } => {
             drop(lease);
-            eprintln!(
-                "brokkr-rustc-guard: refusing to compile - {why}. `brokkr lock` shows the \
+            diagnostic(format_args!(
+                "refusing to compile - {why}. `brokkr lock` shows the \
                  holder; {}=1 overrides.",
                 child_env::CARGO_OVERRIDE_ENV
-            );
+            ));
             // A refused invocation carrying a `--print` or version request is
             // one `classify` did not recognize as a query - which means cargo
             // may PERSIST this refusal in its rustc info cache and replay it
@@ -159,14 +158,14 @@ fn main() {
                         || matches!(s, "-vV" | "-V" | "--version")
                 })
             }) {
-                eprintln!(
-                    "brokkr-rustc-guard: note: cargo may cache this refusal in \
+                diagnostic(format_args!(
+                    "note: cargo may cache this refusal in \
                      .rustc_info.json under its target directory and replay it after the \
                      hold ends; if you are reading this with no brokkr running, re-probe with \
                      {}=0 {}=1",
                     child_env::RUSTC_INFO_CACHE_ENV,
                     child_env::CARGO_OVERRIDE_ENV
-                );
+                ));
             }
             std::process::exit(1);
         }
@@ -189,30 +188,34 @@ fn main() {
 // Answer the handshake and fixture request without accessing the live
 // lock infrastructure. An old guard treats the flag as the wrapped
 // executable and ordinarily reports an exec failure (127).
-#[allow(clippy::print_stdout, clippy::print_stderr)] // Guard protocol output.
 fn report_info(args: &[OsString]) -> bool {
-    match args {
-        [] => println!("{}", protocol::guard_handshake()),
-        [arg] if arg == OsStr::new(decision_probe::ARG) => {
-            if let Err(error) = decision_probe::emit() {
-                eprintln!("brokkr-rustc-guard: could not write decision fixtures: {error}");
-                std::process::exit(2);
-            }
-        }
+    let mut out = io::stdout().lock();
+    let written = match args {
+        [] => writeln!(out, "{}", protocol::guard_handshake()),
+        [arg] if arg == OsStr::new(decision_probe::ARG) => decision_probe::emit(&mut out),
         _ => return false,
+    };
+    if let Err(error) = written.and_then(|()| out.flush()) {
+        diagnostic(format_args!("could not write the guard protocol: {error}"));
+        std::process::exit(2);
     }
     true
 }
 
+/// Keep diagnostics on stderr and preserve the wrapper's chosen outcome
+/// when Cargo has already closed its reader.
+fn diagnostic(message: fmt::Arguments<'_>) {
+    writeln!(io::stderr().lock(), "brokkr-rustc-guard: {message}").ok();
+}
+
 // Successful exec leaves cargo observing rustc's own exit or signal. A
 // failed exec is a wrapper error, with the same status for queries and builds.
-#[allow(clippy::print_stderr)] // Wrapper protocol output.
 fn exec_compiler(mut cmd: Command) -> ! {
     let err = cmd.exec();
-    eprintln!(
-        "brokkr-rustc-guard: exec {} failed: {err}",
+    diagnostic(format_args!(
+        "exec {} failed: {err}",
         cmd.get_program().to_string_lossy()
-    );
+    ));
     std::process::exit(127);
 }
 

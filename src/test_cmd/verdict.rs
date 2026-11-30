@@ -1,7 +1,6 @@
 //! Test outcome classification and user-facing verdicts.
 
 use std::cell::RefCell;
-use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
@@ -195,10 +194,7 @@ pub(super) fn format_repeat_summary(reports: &[SweepReport<'_>]) -> Vec<String> 
     if skipped > 0 {
         parts.push(format!("{skipped} SKIP"));
     }
-    let mut lines = vec![format!(
-        "[test]    summary: {total} runs - {}",
-        parts.join(", ")
-    )];
+    let mut lines = vec![format!("summary: {total} runs - {}", parts.join(", "))];
 
     // (group key, display lines, count) - insertion order, the first-seen
     // run's failures represent the group.
@@ -230,10 +226,10 @@ pub(super) fn format_repeat_summary(reports: &[SweepReport<'_>]) -> Vec<String> 
     for (_, display, n) in groups {
         let mut display = display.into_iter();
         if let Some(first) = display.next() {
-            lines.push(format!("[test]      {n}x {first}"));
+            lines.push(format!("  {n}x {first}"));
         }
         for more in display {
-            lines.push(format!("[test]         + {more}"));
+            lines.push(format!("     + {more}"));
         }
     }
     lines
@@ -540,7 +536,6 @@ pub(super) fn run_one(
     flush_sink(sink, false);
     replay_stderr(false);
     output::test_msg(&format!("PASS {tag} ({wall})"));
-    std::io::stdout().flush().ok();
     Ok(RunReport::bare(Outcome::Pass))
 }
 
@@ -656,7 +651,6 @@ pub(super) fn report_hung(
             shape.tag
         ));
     }
-    std::io::stdout().flush().ok();
     RunReport::timed_out(
         shape.target,
         format!("hung test exceeded {}s", hung.ceiling.as_secs()),
@@ -727,7 +721,7 @@ fn discovery_mismatch(
 pub(super) fn stop_for_budget(reports: &[SweepReport<'_>], repeat: u32, label: &str) -> DevError {
     if repeat > 1 {
         for line in format_repeat_summary(reports) {
-            output::plain(&line);
+            output::test_msg(&line);
         }
     }
     // The hung test's FAIL line and diagnosis already printed. Its budget
@@ -779,7 +773,6 @@ impl DocBuildFailure {
             output::error(&self.diagnostics);
         }
         output::test_msg(&self.verdict);
-        std::io::stdout().flush().ok();
     }
 }
 
@@ -805,7 +798,6 @@ pub(super) fn report_incomplete(
          Observed {passed} passed, {failed} failed, {ignored} ignored. The observation stream \
          stopped before it could establish a complete run."
     ));
-    std::io::stdout().flush().ok();
     RunReport {
         outcome: Outcome::Fail,
         timed_out: false,
@@ -941,7 +933,6 @@ pub(super) fn print_fail_footer(
             output::test_msg(&format!("  {}", f.describe()));
         }
     }
-    std::io::stdout().flush().ok();
 }
 
 #[cfg(test)]
@@ -1047,7 +1038,10 @@ mod tests {
             }
             assert!(
                 sink.lock()
-                    .is_ok_and(|lines| { lines.iter().map(String::as_str).eq(expected) })
+                    .is_ok_and(|lines| {
+                        lines.iter().map(|(stream, line)| (*stream, line.as_str()))
+                            .eq(expected.into_iter().map(|line| (output::Stream::Out, line)))
+                    })
             );
         }
     }

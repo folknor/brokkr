@@ -18,6 +18,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
@@ -344,14 +345,14 @@ pub(crate) fn describe(pressure: &Pressure<'_>) -> Vec<String> {
 /// filesystem's free space, the stores whose filesystem could not be read,
 /// and the same pressure findings `brokkr check` gives, over the stores it
 /// probes and nothing else.
-#[allow(clippy::print_stdout)] // Data output, like the rest of `brokkr env`.
-pub(crate) fn print_env(state_root: &Path) {
+pub(crate) fn write_env(out: &mut impl Write, state_root: &Path) -> io::Result<Vec<String>> {
     let stores = state_stores(state_root);
     let width = stores.iter().map(|s| s.name.len()).max().unwrap_or(0) + 1;
-    println!(
+    writeln!(
+        out,
         "{:<12} allocated; stores can share files, so the rows do not sum",
         "state:"
-    );
+    )?;
     let mut absent = Vec::new();
     for store in &stores {
         let size = match usage(&store.path) {
@@ -369,20 +370,22 @@ pub(crate) fn print_env(state_root: &Path) {
                 None => output::format_bytes(u.bytes),
             },
         };
-        println!(
+        writeln!(
+            out,
             "{:<12} {:<width$}  {size:>12}  {}",
             "",
             format!("{}:", store.name),
             output::path(&store.path),
-        );
+        )?;
     }
     if !absent.is_empty() {
-        println!("{:<12} absent: {}", "", absent.join(", "));
+        writeln!(out, "{:<12} absent: {}", "", absent.join(", "))?;
     }
     let probe = probe(&stores);
     for (fs, on) in &probe.filesystems {
         let names: Vec<&str> = on.iter().map(|s| s.name).collect();
-        println!(
+        writeln!(
+            out,
             "{:<12} {}  {} free / {} ({:.1}%)  {}",
             "",
             fs.mount_point.display(),
@@ -390,14 +393,15 @@ pub(crate) fn print_env(state_root: &Path) {
             output::format_bytes(fs.total_bytes),
             crate::host::storage::percent(fs.free_bytes, fs.total_bytes),
             names.join(", "),
-        );
+        )?;
     }
     for store in &probe.unavailable {
-        println!("{:<12} {}: filesystem could not be read", "", store.name);
+        writeln!(out, "{:<12} {}: filesystem could not be read", "", store.name)?;
     }
-    for finding in pressure(&probe) {
-        output::warn(&describe(&finding).join("\n"));
-    }
+    Ok(pressure(&probe)
+        .iter()
+        .map(|finding| describe(finding).join("\n"))
+        .collect())
 }
 
 /// `brokkr check`'s report: a warning per filesystem under pressure, and

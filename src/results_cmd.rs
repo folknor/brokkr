@@ -2,6 +2,8 @@
 //! rows as a compact table (or as a detailed block when a UUID prefix
 //! resolves to a single row). Script-bench runs are delegated to
 //! `bench::results`.
+//! Report values go to stdout. Notices such as empty matches and sidecar
+//! hints go through the console and use stderr in this command.
 
 use std::path::Path;
 

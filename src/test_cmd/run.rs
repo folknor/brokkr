@@ -260,7 +260,7 @@ pub(super) fn run_sweeps(
 
     if repeat > 1 {
         for line in format_repeat_summary(&reports) {
-            output::plain(&line);
+            output::test_msg(&line);
         }
     }
 

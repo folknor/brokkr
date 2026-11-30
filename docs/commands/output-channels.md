@@ -66,15 +66,15 @@ Lines go to stdout, with these exceptions on stderr:
 - sidecar provenance errors and warnings
 - the `wc` warning about unreadable files
 - operator messages from commands that reserve stdout for data or a program,
-  including `build`, `run`, `install --names`, `man`, `sidecar`, `deps --json`
-  and `results UUID --json`
+  including `build`, `run`, `install --names`, `man`, `env`, `history`,
+  `outline`, `results`, `sidecar` and `deps --json`
 
 Some details, such as the reason for skipping a diagnostic with an unknown
 severity, go only to an open run log. Non-fatal bookkeeping failures are
 warnings.
 
-JSON, query tables, outline and other data output keep their exact bytes and
-streams. Formatting for operator prose doesn't touch data:
+JSON, query tables, outlines and other data output use stdout. Formatting
+for operator prose doesn't touch data:
 
 - Human-readable durations appear in operator prose only, never in stored
   metrics or table formats.
@@ -82,8 +82,8 @@ streams. Formatting for operator prose doesn't touch data:
   invoked from in operator lines and in the run log, whose header records
   that directory. Stored values, argv and data output keep it absolute.
 
-A captured child's output isn't shown while the child runs. Where brokkr
-shows it, it replays the captured bytes after the child exits.
+Commands can replay captured output after the child exits. Focused tests
+also show filtered child output live. See "Output" in `brokkr man test`.
 
 ## Transport channels
 

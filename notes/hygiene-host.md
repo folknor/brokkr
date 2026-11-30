@@ -71,11 +71,11 @@ Quiet, forced and sidecar paths hand-spell padded tags while `tag_prefix` owns t
 Enforcement: typed tag, severity, location, duration and command-event fields, one argv renderer (shell-quoted, redacted), and collision-aware short ids. A source rule for `Path::display` in diagnostics. Snapshot tests for layout boundaries.
 Reported by: check-orchestration, test-runner, convention-gates, launch-and-install, lock, config-cli-startup, host-fs-output, results-server-and-stores, worktree-clean-git-deps, visual-projects, bench.
 
-## HOST-023 - Output sinks bypass the channel or lack stream ownership
+## HOST-023 - Final diagnostics can repeat an already-reported failure
 
-Sites: `src/test_cmd/display.rs`, `src/test_cmd/verdict.rs`, `src/env.rs`, `src/health.rs`, `src/results_cmd.rs`, `src/history_cmd.rs`, `src/litehtml/cmd.rs`, `src/install_step/mod.rs`, `src/serve/supervisor.rs`, `src/bin/results_server/main.rs`, `src/bin/results_server/deploy.rs`, `src/bin/rustc_guard.rs`, `src/main_parts/bootstrap.rs`.
-Focused test live forwarders and the repeat buffer write directly to stdout and stderr, skipping teeing and status coordination, and repeats merge both streams into stdout. The repeat summary embeds its own `[test]` prefix. `env` and health tables use `println!` and `env` appends warnings to that stream. Results emits a notice through `println!` in its data renderer. Outline prints email previews via `print!` with no stdout reservation, so warnings interleave. Install and serve append notices outside the console policy. The results server logs with `eprintln!` and deploy with `writeln!`, each hand-spelling the process prefix with different write-error handling, and the logger can block an async request. The guard repeats its exec-failure renderer and code `127`, and its print exemption covers human stderr as well as handshake stdout. At top level, startup prints every `DevError`, including ones already printed, while check's selected mode suppresses the repeat. For stdout-reservation defects see `bugs.md` (sidecar, deps --json).
-Enforcement: a data-stream mode on the command spec before any startup output, fallible injected writers with a deliberate broken-pipe policy, one diagnostic adapter per executable, and a text or structural rule reserving direct writes for console and subprocess protocols.
+Sites: `src/main_parts/bootstrap.rs`, `src/error.rs`, `src/test_cmd/verdict.rs`, `src/check_cmd/verdict.rs`.
+Top-level dispatch can print a second diagnostic for a failure the command already reported. Selected checks suppress errors marked as already printed. Some producers use the same marker for a first diagnostic, such as focused tests with no name matches, so suppressing it globally would hide the reason.
+Enforcement: audit the producers and distinguish first diagnostics from failures whose evidence reached the renderer before choosing the final process output. See the reported-failure evidence entry below.
 Reported by: test-runner, launch-and-install, lock, results-server-and-stores, config-cli-startup, host-fs-output, visual-projects.
 
 ## HOST-025 - Console and run-log state depend on call order

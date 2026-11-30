@@ -1,4 +1,6 @@
 //! Implementation of the `history` command and best-effort history recording.
+//! History tables and detail records own stdout. Notices go through the
+//! console on stderr.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 

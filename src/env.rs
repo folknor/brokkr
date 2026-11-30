@@ -2,6 +2,7 @@
 //! own store sizes into one report and formats it. The host probes are
 //! `host`'s, the store observations `health`'s.
 
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -137,7 +138,11 @@ pub(crate) fn cmd_env(
     if crate::shutdown::should_unwind() {
         return Err(DevError::Interrupted);
     }
-    print(&info);
+    let mut report = Vec::new();
+    write_report(&mut report, &info)?;
+    writeln!(report, "{:<12} {}", "fstrim:", crate::fstrim::env_status())?;
+    let pressure = crate::health::write_env(&mut report, project_root.as_path())?;
+    output::write_stdout_bytes(&report)?;
     if let Err(reason) = target_dir {
         output::warn(&format!("target storage is unavailable ({reason})"));
     }
@@ -146,8 +151,9 @@ pub(crate) fn cmd_env(
             "worktree slot check unavailable ({reason}); the target row assumes this is not a brokkr worktree"
         ));
     }
-    print_fstrim(&crate::fstrim::env_status());
-    crate::health::print_env(project_root.as_path());
+    for warning in pressure {
+        output::warn(&warning);
+    }
     if let Some(note) = host.unmatched_note(&hostname) {
         output::warn(&format!(
             "{note}. Host-specific settings are ignored and defaults apply."
@@ -235,49 +241,53 @@ fn collect_user_config(sources: &crate::config::ConfigSources) -> Option<UserCon
     }
 }
 
-/// Print environment info in formatted output.
-pub fn print(info: &EnvInfo) {
-    print_header(info);
-    print_drives(info);
-    print_storage(info);
-    print_tools(info);
-    print_datasets(info);
+/// Format the host report as stdout data.
+fn write_report(out: &mut impl Write, info: &EnvInfo) -> io::Result<()> {
+    write_header(out, info)?;
+    write_drives(out, info)?;
+    write_storage(out, info)?;
+    write_tools(out, info)?;
+    write_datasets(out, info)
 }
 
-#[allow(clippy::print_stdout)] // Data output; preserve its bytes and stdout stream.
-fn print_header(info: &EnvInfo) {
-    println!("{:<12} {}", "hostname:", info.hostname);
-    println!(
+fn write_header(out: &mut impl Write, info: &EnvInfo) -> io::Result<()> {
+    writeln!(out, "{:<12} {}", "hostname:", info.hostname)?;
+    writeln!(
+        out,
         "{:<12} {}",
         "kernel:",
         info.kernel.version.as_deref().unwrap_or("unknown")
-    );
-    println!("{:<12} {}", "cpu:", info.cpu.summary());
+    )?;
+    writeln!(out, "{:<12} {}", "cpu:", info.cpu.summary())?;
     let probe = info.default_parallel;
-    println!(
+    writeln!(
+        out,
         "{:<12} {}",
         "l3 domain:",
         l3_domain(probe, info.cpu.model.as_deref().unwrap_or("unknown")),
-    );
-    println!("{:<12} {}", "parallel:", default_parallel_budget(probe));
-    println!(
+    )?;
+    writeln!(out, "{:<12} {}", "parallel:", default_parallel_budget(probe))?;
+    writeln!(
+        out,
         "{:<12} {}",
         "governor:",
         info.cpu.governor.as_deref().unwrap_or("unknown")
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "{:<12} {} ({} available)",
         "memory:",
         format_optional_gib(info.memory.total_mb),
         format_optional_gib(info.memory.available_mb),
-    );
-    println!(
+    )?;
+    writeln!(
+        out,
         "{:<12} {} ({} free)",
         "swap:",
         format_optional_gib(info.memory.swap_total_mb),
         format_optional_gib(info.memory.swap_free_mb),
-    );
-    println!("{:<12} {}", "io_uring:", info.kernel.io_uring.status());
+    )?;
+    writeln!(out, "{:<12} {}", "io_uring:", info.kernel.io_uring.status())?;
     if let Some(uc) = &info.user_config {
         let summary = if uc.present {
             format!(
@@ -289,14 +299,16 @@ fn print_header(info: &EnvInfo) {
         } else {
             format!("{} (absent)", crate::output::path(&uc.path))
         };
-        println!("{:<12} {}", "user cfg:", summary);
+        writeln!(out, "{:<12} {}", "user cfg:", summary)?;
         if let Some(server) = &uc.results_server {
-            println!(
+            writeln!(
+                out,
                 "{:<12} {server} (results server; bench.db unused)",
                 "bench runs:"
-            );
+            )?;
         }
     }
+    Ok(())
 }
 
 fn l3_domain(probe: crate::cpu_topology::CoreProbe, cpu_model: &str) -> String {
@@ -333,21 +345,20 @@ fn format_optional_gib(mib: Option<u64>) -> String {
     mib.map_or_else(|| "unknown".to_owned(), format_gib)
 }
 
-#[allow(clippy::print_stdout)] // Data output; preserve its bytes and stdout stream.
-fn print_drives(info: &EnvInfo) {
+fn write_drives(out: &mut impl Write, info: &EnvInfo) -> io::Result<()> {
     let parts: Vec<String> = info
         .drives
         .iter()
         .map(|(label, dtype)| format!("{label}={dtype}"))
         .collect();
-    println!("{:<12} {}", "drives:", parts.join("  "));
+    writeln!(out, "{:<12} {}", "drives:", parts.join("  "))
 }
 
-#[allow(clippy::print_stdout)] // Data output; preserve its bytes and stdout stream.
-fn print_storage(info: &EnvInfo) {
+fn write_storage(out: &mut impl Write, info: &EnvInfo) -> io::Result<()> {
     for line in storage_lines(&info.storage) {
-        println!("{line}");
+        writeln!(out, "{line}")?;
     }
+    Ok(())
 }
 
 /// The `storage:` rows. A row repeating the previous row's mount folds to
@@ -439,27 +450,21 @@ fn free_share(free: u64, total: u64) -> String {
     }
 }
 
-#[allow(clippy::print_stdout)] // Data output; preserve its bytes and stdout stream.
-fn print_tools(info: &EnvInfo) {
+fn write_tools(out: &mut impl Write, info: &EnvInfo) -> io::Result<()> {
     let parts: Vec<String> = info
         .tools
         .iter()
         .map(|(name, ver)| format!("{name} {ver}"))
         .collect();
-    println!("{:<12} {}", "tools:", parts.join("  "));
+    writeln!(out, "{:<12} {}", "tools:", parts.join("  "))
 }
 
-#[allow(clippy::print_stdout)] // Data output; preserve its bytes and stdout stream.
-fn print_fstrim(status: &str) {
-    println!("{:<12} {status}", "fstrim:");
-}
-
-#[allow(clippy::print_stdout)] // Data output; preserve its bytes and stdout stream.
-fn print_datasets(info: &EnvInfo) {
+fn write_datasets(out: &mut impl Write, info: &EnvInfo) -> io::Result<()> {
     for (i, (name, status)) in info.datasets.iter().enumerate() {
         let label = if i == 0 { "datasets:" } else { "" };
-        println!("{:<12} {}", label, format_dataset(name, status));
+        writeln!(out, "{:<12} {}", label, format_dataset(name, status))?;
     }
+    Ok(())
 }
 
 fn format_dataset(name: &str, status: &DatasetStatus) -> String {

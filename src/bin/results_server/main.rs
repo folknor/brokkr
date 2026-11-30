@@ -44,10 +44,11 @@ mod test_scratch;
 #[cfg(test)]
 mod tests;
 
+use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
@@ -173,10 +174,41 @@ impl Limits {
     }
 }
 
-/// One line on stderr, which a service manager's journal keeps.
-#[allow(clippy::print_stderr)] // The server's log is its stderr.
+const LOG_QUEUE_LINES: usize = 256;
+static SERVE_LOG: OnceLock<mpsc::SyncSender<String>> = OnceLock::new();
+
+/// The standalone executable owns diagnostic framing. Reporting is best
+/// effort so a stream error cannot change the serve or deploy outcome.
+fn report(mut out: impl io::Write, message: &str) {
+    if writeln!(out, "brokkr-results-server: {message}").is_ok() {
+        out.flush().ok();
+    }
+}
+
+pub(crate) fn deploy_notice(message: &str) {
+    report(io::stdout().lock(), message);
+}
+
+fn start_log() -> Result<(), String> {
+    let (send, receive) = mpsc::sync_channel::<String>(LOG_QUEUE_LINES);
+    std::thread::Builder::new()
+        .name("results-server-log".into())
+        .spawn(move || {
+            for message in receive {
+                report(io::stderr().lock(), &message);
+            }
+        })
+        .map_err(|error| format!("cannot start the diagnostic writer: {error}"))?;
+    SERVE_LOG
+        .set(send)
+        .map_err(|_| "the diagnostic writer is already running".into())
+}
+
+/// Queue one stderr line without waiting for a blocked journal or full queue.
 pub(crate) fn log(message: &str) {
-    eprintln!("brokkr-results-server: {message}");
+    if let Some(send) = SERVE_LOG.get() {
+        send.try_send(message.to_owned()).ok();
+    }
 }
 
 fn main() -> ExitCode {
@@ -187,7 +219,7 @@ fn main() -> ExitCode {
     match ran {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            log(&message);
+            report(io::stderr().lock(), &message);
             ExitCode::FAILURE
         }
     }
@@ -196,6 +228,7 @@ fn main() -> ExitCode {
 fn serve(args: &ServeArgs) -> Result<(), String> {
     let limits = Limits::DEFAULT;
     let budget = limits.validate()?;
+    start_log()?;
     let identity = identity::for_serve(elf_section::own_stamp);
     // Tokio sizes its I/O pool. The store runs on one dedicated worker.
     let runtime = tokio::runtime::Builder::new_multi_thread()
