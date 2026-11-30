@@ -103,7 +103,9 @@ group need a kernel scope for containment.
 
 Capture enforces the layout byte limit before transferring the dump from
 Chrome. Publication, digest verification and scoring also bound their
-reads. The litehtml store retains a bounded tail of successful capture
+reads. Reference publication fills, validates and hashes each copy through
+its file descriptor. All three replacements and the old sidecar's removal
+use the same opened directory. See [Atomic file replacement](atomic-replacement.md). The litehtml store retains a bounded tail of successful capture
 stderr with the run and fixture. `report` displays that tail beneath the
 fixture row. Private phase markers are excluded from stream diagnostics.
 
@@ -223,9 +225,10 @@ Git checkout independently of the local store. The fingerprint records
 provenance, and the published PNG remains the comparison baseline across
 config changes.
 
-Brokkr stages every selected PNG before publishing any of them. Each rename
-updates one Git-visible path, so an interruption or write failure during
-publication can leave a prefix of the batch in place. Brokkr pins a legacy
+Brokkr stages every selected PNG before publishing any of them. Each stage
+uses a private sibling file. Each rename updates one Git-visible path, so an
+interruption or write failure during publication can leave a prefix of the
+batch in place. See [Atomic file replacement](atomic-replacement.md). Brokkr pins a legacy
 record to the previous image's bytes before replacing that image.
 
 After a successful rename, brokkr confirms publication in SQLite. A visual

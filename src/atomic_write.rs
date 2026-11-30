@@ -3,21 +3,17 @@
 //! ([`replace_durable`], [`create_dir_all_durable`]) also confirms the
 //! publication survives a crash when the parent directory is durable.
 //!
-//! A plain `std::fs::write` truncates first and fills second, so a kill (or a
-//! full disk) between the two leaves a truncated file no later run can load.
-//! Both paths write a sibling temp file, fsync it, rename it over the target
-//! and fsync the directory, the last three through one descriptor of the
-//! target's directory, so a reader sees the old bytes or the new ones, never
-//! a prefix. A leftover at the temp name (a killed run's file, or a link) is
-//! removed before anything writes there: a temp file this module fills itself
-//! is then created exclusively, never through a link, and written and
-//! published through its descriptor, and a streamed writer is handed a name
-//! that holds nothing, so it creates a fresh file. Any temp file must still be
-//! the inode at its name and linked nowhere else when it is published, or
-//! nothing is published, and one found to be another writer's is left to it.
-//! A link put at the name while a streamed writer runs is beyond this. This
-//! module is the one copy of that sequence; a hand-rolled temp-and-rename
-//! elsewhere is a bug.
+//! The transaction keeps the destination directory open from staging through
+//! publication and cleanup. Buffered and streamed writers fill an exclusively
+//! created sibling with private permissions. Publication sets the selected
+//! permission bits, syncs the file, checks the staging entry's identity and
+//! link count, renames it and syncs the directory. The new inode gets its
+//! owner, group and other filesystem metadata at creation.
+//!
+//! Callers must control the staging directory's entries. Linux rename and
+//! unlink take names, so identity checks catch a replaced entry at the time
+//! of the check. They do not fence a concurrent directory mutator between
+//! that check and the syscall. This module owns the replacement sequence.
 //!
 //! Two tiers, told apart by what survives a crash (power loss, kernel panic),
 //! on a journaling filesystem that keeps a rename atomic:
@@ -28,7 +24,7 @@
 //!   Whether the new bytes survive is best effort: the directory fsync is
 //!   attempted, a failure is warned about and the call still succeeds, since
 //!   the target has already changed. A filesystem that refuses directory
-//!   fsync outright (`EINVAL`, `EOPNOTSUPP`) is not warned about.
+//!   fsync outright (`EINVAL`, `EOPNOTSUPP`) gets a run-log detail.
 //! - Durable ([`replace_durable`]): success also means the directory fsync
 //!   happened, so the new bytes survive a crash - provided the directory
 //!   itself is durably reachable, which [`create_dir_all_durable`] establishes
@@ -37,46 +33,35 @@
 
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
-use std::io::Write;
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 const PER_PROCESS_STAGE_PREFIX: &str = "tmp-";
 
-/// Atomically replace `path` with `contents`.
-///
-/// An existing target is resolved through any symlink first, so the link
-/// survives and its target is what gets replaced, and the target's permissions
-/// carry over. The temp file is `.<name>.tmp-<pid>-<n>` beside the target - hidden
-/// and extension-less, so no `*.toml` directory scan ever picks it up - and is
-/// removed on any failure before the rename. Crash survival of the new bytes
-/// is best effort (the module doc's atomic tier).
-pub(crate) fn replace(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    let mut staged = Staged::per_process(path)?;
-    let file = staged.write_new(contents)?;
-    staged.finish(Some(file))
+/// Resolve an existing target before replacing it and carry over its mode.
+/// A dangling final symlink is replaced at its own entry. A new regular file
+/// gets the directory's ordinary creation permissions.
+pub(crate) fn replace(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let destination = Destination::open(path, Leaf::FollowExisting)?;
+    write(destination, contents, Mode::Inherit, crate::output::warn)
 }
 
-/// Atomically replace the final entry at `path`, using `mode` when supplied.
+/// Replace the final entry, using `mode` or ordinary creation permissions.
 /// A symlink at that entry is replaced without reading or writing its target.
-pub(crate) fn replace_no_follow(
-    path: &Path,
-    contents: &[u8],
-    mode: Option<u32>,
-) -> std::io::Result<()> {
-    replace_no_follow_with_log_policy(path, contents, mode, false)
+pub(crate) fn replace_no_follow(path: &Path, contents: &[u8], mode: Option<u32>) -> io::Result<()> {
+    let destination = Destination::open(path, Leaf::Replace)?;
+    let mode = mode.map_or(Mode::Create, Mode::Exact);
+    write(destination, contents, mode, crate::output::warn)
 }
 
 /// Remove per-process stages for `target` as spelled, without following its
 /// final component. The caller must exclude all writers to that target for
 /// the duration of the scan and removal. The target itself is kept.
 pub(crate) fn clear_per_process_stages(target: &Path) -> std::io::Result<()> {
-    let prefix = format!(
-        "{}{PER_PROCESS_STAGE_PREFIX}",
-        stage_prefix(&file_name(target)?)
-    );
+    let prefix = stage_name(&file_name(target)?, PER_PROCESS_STAGE_PREFIX);
     let dir = match open_dir(parent_dir(target)) {
         Ok(dir) => dir,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -94,9 +79,8 @@ pub(crate) fn clear_per_process_stages(target: &Path) -> std::io::Result<()> {
             }
         };
         let name = entry.file_name();
-        if let Some(tail) = name
-            .to_str()
-            .and_then(|name| name.strip_prefix(prefix.as_str()))
+        if let Some(tail) = name.as_bytes().strip_prefix(prefix.as_bytes())
+            && let Ok(tail) = std::str::from_utf8(tail)
             && let Some((pid, n)) = tail.split_once('-')
             && let (Ok(pid), Ok(n)) = (pid.parse::<u32>(), n.parse::<u64>())
             && pid != 0
@@ -111,74 +95,47 @@ pub(crate) fn clear_per_process_stages(target: &Path) -> std::io::Result<()> {
     result
 }
 
-/// The same replacement with best-effort durability and cleanup failures
-/// sent to the run log. The caller still handles publication errors.
-///
-/// A regular file at the entry keeps its permissions, read before the temp
-/// file exists so the new bytes are never more widely readable than the old
-/// ones; a symlink or an absent entry gets the creation default. This is the
-/// writer for files brokkr owns under the checkout's `.brokkr`, which a
-/// checked-out tree can supply: a link there is replaced, its target never
-/// written.
-pub(crate) fn replace_no_follow_logged(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    let mode = regular_mode(path)?;
-    replace_no_follow_with_log_policy(path, contents, mode, true)
-}
-
-/// The permission bits of the regular file at `path`, not following a final
-/// symlink. `None` for a symlink, another file type, or no entry.
-fn regular_mode(path: &Path) -> std::io::Result<Option<u32>> {
-    let dir = match open_dir(parent_dir(path)) {
-        Ok(dir) => dir,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    match stat_at(&dir, &file_name(path)?, false) {
-        Ok(st) if st.st_mode & libc::S_IFMT == libc::S_IFREG => Ok(Some(st.st_mode & 0o7777)),
-        Ok(_) => Ok(None),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
-fn replace_no_follow_with_log_policy(
-    path: &Path,
-    contents: &[u8],
-    mode: Option<u32>,
-    log_only: bool,
-) -> std::io::Result<()> {
-    let mut staged = Staged::with_suffix(path, &per_process_suffix(), false)?;
-    staged.mode = TargetMode::Explicit(mode);
-    staged.log_cleanup_failure = log_only;
-    let file = staged.write_new(contents)?;
-    staged.finish_with_reporter(
-        Some(file),
-        if log_only {
-            crate::output::detail
-        } else {
-            crate::output::warn
-        },
+/// Replace brokkr-owned state, inheriting a regular entry's mode. A final
+/// symlink is replaced as an entry. Send sync and cleanup failures to the log.
+pub(crate) fn replace_no_follow_logged(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let destination = Destination::open(path, Leaf::Replace)?;
+    write(
+        destination,
+        contents,
+        Mode::InheritRegular,
+        crate::output::detail,
     )
 }
 
+fn write(
+    destination: Destination,
+    contents: &[u8],
+    mode: Mode,
+    report: fn(&str),
+) -> io::Result<()> {
+    let mut staged = Staged::new(destination, &per_process_suffix(), mode)?;
+    staged.file().write_all(contents)?;
+    staged.commit_with_reporter(report)
+}
+
 /// Atomically restore a symlink entry with its original link text.
-pub(crate) fn replace_symlink(path: &Path, link: &Path) -> std::io::Result<()> {
-    let mut staged = Staged::with_suffix(path, &per_process_suffix(), false)?;
-    // Keep cleanup on this descriptor even if the directory is moved.
-    staged.leave_tmp = true;
-    let dir = open_dir(&staged.dir)?;
-    let tmp_name = file_name(&staged.tmp)?;
-    let target_name = file_name(&staged.target)?;
-    clear_at(&dir, &tmp_name)?;
-    // If another writer takes the name before creation, symlinkat fails
-    // and leaves that entry alone.
-    symlink_at(link, &dir, &tmp_name)?;
-    let renamed = rename_at(&dir, &tmp_name, &target_name); // gate: brokkr's own file
+pub(crate) fn replace_symlink(path: &Path, link: &Path) -> io::Result<()> {
+    let destination = Destination::open(path, Leaf::Replace)?;
+    let dir = &destination.dir;
+    let name = stage_name(&destination.name, &per_process_suffix());
+    clear_at(dir, &name)?;
+    symlink_at(link, dir, &name)?;
+    let symlink = open_at(dir, &name, libc::O_PATH | libc::O_NOFOLLOW)?;
+    let meta = symlink.metadata()?;
+    if !meta.is_symlink() || !same_entry(dir, &name, &meta)? {
+        return Err(changed_stage(&destination.path.with_file_name(name)));
+    }
+    let renamed = rename_at(dir, &name, &destination.name); // gate: brokkr's own file
     if renamed.is_err() {
-        drop(clear_at(&dir, &tmp_name));
+        drop(clear_owned_at(dir, &name, &meta));
     }
     renamed?;
-    DirSync::sync(&dir).report_if_failed(&staged.target, &staged.dir, crate::output::warn);
+    DirSync::sync(dir).report_if_failed(&destination, crate::output::warn);
     Ok(())
 }
 
@@ -198,50 +155,32 @@ impl std::fmt::Display for DurableError {
             Self::Unpublished(e) => write!(f, "{e}"),
             Self::Unconfirmed { dir, error } => write!(
                 f,
-                "replaced, but syncing {} failed: {error}; whether the new contents \
-                 survive a crash is unconfirmed",
+                "replaced, but syncing {} failed: {error}. Crash durability is unconfirmed",
                 crate::output::path(dir)
             ),
         }
     }
 }
 
-/// Replace `path` with `contents` as [`replace`] does, and succeed only once
-/// the directory fsync happened, so the new bytes survive a crash provided
-/// the directory is durably reachable ([`create_dir_all_durable`]).
-///
-/// Unlike [`replace`], the target is never resolved: the new file is
-/// published at `path` itself, in the directory whose reachability the
-/// caller established, and a target found to be a symlink is refused (one
-/// that appears after that check is replaced, never followed, since the
-/// rename does not follow it). A filesystem refusing directory fsync is
-/// [`DurableError::Unconfirmed`], never success.
+/// Replace the entry at `path` and require a successful directory fsync.
+/// Refuse a final symlink in the opened directory before staging. A link
+/// installed later can only be replaced as an entry. The caller establishes
+/// the durability of the parent path ([`create_dir_all_durable`]).
 pub(crate) fn replace_durable(path: &Path, contents: &[u8]) -> Result<(), DurableError> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(DurableError::Unpublished(std::io::Error::other(format!(
-                "{} is a symlink, which a durable replacement refuses",
-                crate::output::path(path)
-            ))));
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(DurableError::Unpublished(e)),
-    }
-    let mut staged = Staged::with_suffix(path, &per_process_suffix(), false)
+    let destination =
+        Destination::open(path, Leaf::RefuseSymlink).map_err(DurableError::Unpublished)?;
+    let mut staged = Staged::new(destination, &per_process_suffix(), Mode::Inherit)
         .map_err(DurableError::Unpublished)?;
-    let file = staged
-        .write_new(contents)
+    staged
+        .file()
+        .write_all(contents)
         .map_err(DurableError::Unpublished)?;
-    let dir = staged.dir.clone();
-    match staged
-        .publish(Some(file))
-        .map_err(DurableError::Unpublished)?
-    {
+    match staged.publish().map_err(DurableError::Unpublished)? {
         DirSync::Synced => Ok(()),
-        DirSync::Unsupported(error) | DirSync::Failed(error) => {
-            Err(DurableError::Unconfirmed { dir, error })
-        }
+        DirSync::Unsupported(error) | DirSync::Failed(error) => Err(DurableError::Unconfirmed {
+            dir: parent_dir(&staged.destination.path).to_path_buf(),
+            error,
+        }),
     }
 }
 
@@ -292,31 +231,90 @@ pub(crate) fn create_dir_all_durable(anchor: &Path, dir: &Path) -> std::io::Resu
     current.sync_all()
 }
 
-/// A sibling temp file that becomes the target on [`Staged::commit`], for a
-/// caller that writes directly to the staging path. Dropped uncommitted, it
-/// removes the temp file.
-///
-/// Target resolution, permission carry-over and the fsync/rename/dir-fsync
-/// sequence are the ones [`replace`] documents - `replace` is built on this -
-/// and so is its atomic tier.
-///
-/// The staging sequence operates on files the caller owns outside the
-/// reservation layer, so it can complete independently of the lease store.
-pub(crate) struct Staged {
-    target: PathBuf,
-    dir: PathBuf,
-    tmp: PathBuf,
-    mode: TargetMode,
-    committed: bool,
-    /// Skip pathname cleanup when `tmp` belongs to another writer or cleanup
-    /// uses a directory descriptor.
-    leave_tmp: bool,
-    log_cleanup_failure: bool,
+/// How to select the directory and entry a rename may replace.
+#[derive(Clone, Copy)]
+pub(crate) enum Leaf {
+    FollowExisting,
+    Replace,
+    RefuseSymlink,
 }
 
-enum TargetMode {
+struct Destination {
+    path: PathBuf,
+    dir: File,
+    name: OsString,
+}
+
+impl Destination {
+    fn open(path: &Path, leaf: Leaf) -> io::Result<Self> {
+        let path = if matches!(leaf, Leaf::FollowExisting) {
+            match std::fs::canonicalize(path) {
+                Ok(resolved) => resolved,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => path.to_path_buf(),
+                Err(e) => return Err(e),
+            }
+        } else {
+            path.to_path_buf()
+        };
+        let name = file_name(&path)?;
+        let dir = open_dir(parent_dir(&path))?;
+        let destination = Self { path, dir, name };
+        if matches!(leaf, Leaf::RefuseSymlink)
+            && destination
+                .stat()?
+                .is_some_and(|st| st.st_mode & libc::S_IFMT == libc::S_IFLNK)
+        {
+            return Err(io::Error::other(format!(
+                "{} is a symlink, which a durable replacement refuses",
+                crate::output::path(&destination.path)
+            )));
+        }
+        Ok(destination)
+    }
+
+    fn stat(&self) -> io::Result<Option<libc::stat>> {
+        match stat_at(&self.dir, &self.name) {
+            Ok(st) => Ok(Some(st)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Measure what creating a regular file here with `0o666` gives us.
+    /// The empty probe accounts for both umask and inherited access control
+    /// lists without briefly exposing the writable staging inode.
+    fn creation_mode(&self) -> io::Result<u32> {
+        let name = stage_name(&self.name, &per_process_suffix());
+        let empty = create_at(&self.dir, &name, 0o666)?;
+        let meta = empty.metadata()?;
+        clear_owned_at(&self.dir, &name, &meta)?;
+        Ok(meta.mode() & 0o7777)
+    }
+}
+
+/// A sibling file owned by the transaction. Callers fill its descriptor
+/// directly. Dropping it before publication removes its entry if still owned.
+pub(crate) struct Staged {
+    destination: Destination,
+    name: OsString,
+    file: File,
+    mode: Option<u32>,
+    committed: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Mode {
+    /// Preserve the selected entry's mode, with creation defaults for a
+    /// missing entry or a final symlink.
     Inherit,
-    Explicit(Option<u32>),
+    /// Inherit only from regular files in checkout-owned state.
+    InheritRegular,
+    /// Ordinary creation permissions in the destination directory.
+    Create,
+    /// Exact permission bits, after writing.
+    Exact(u32),
+    /// Keep the private creation permissions.
+    Private,
 }
 
 /// What the directory fsync after a publication came to.
@@ -339,214 +337,163 @@ impl DirSync {
         }
     }
 
-    fn report_if_failed(self, target: &Path, dir: &Path, report: fn(&str)) {
-        if let Self::Failed(e) = self {
-            report(&format!(
-                "{} was replaced, but syncing {} failed: {e}; whether the new contents \
-                 survive a crash is unconfirmed",
-                crate::output::path(target),
-                crate::output::path(dir)
-            ));
-        }
+    fn report_if_failed(self, destination: &Destination, report: fn(&str)) {
+        let (error, report) = match self {
+            Self::Synced => return,
+            Self::Unsupported(e) => (e, crate::output::detail as fn(&str)),
+            Self::Failed(e) => (e, report),
+        };
+        report(&format!(
+            "{} was replaced, but syncing {} failed: {error}. Crash durability is unconfirmed",
+            crate::output::path(&destination.path),
+            crate::output::path(parent_dir(&destination.path))
+        ));
     }
 }
 
 impl Staged {
-    /// Temp file `.<name>.tmp-<pid>-<n>`: unique per write, so two processes
-    /// or two threads replacing the same file never write into one temp
-    /// file. A kill leaves it behind under a name a later run only reuses
-    /// after the pid comes round again, and then removes first - fine for
-    /// small files.
-    pub(crate) fn per_process(path: &Path) -> std::io::Result<Self> {
-        Self::with_suffix(path, &per_process_suffix(), true)
+    /// Keep at most one interrupted stage per target at `.<name>.partial`.
+    /// The caller's command hold must serialize all writers to this name.
+    pub(crate) fn stable(path: &Path, leaf: Leaf) -> io::Result<Self> {
+        let destination = Destination::open(path, leaf)?;
+        Self::new(destination, "partial", Mode::Inherit)
     }
 
-    /// Temp file `.<name>.partial`: every retry reuses the same name so killed
-    /// writes leave at most one partial per target. The caller must serialise
-    /// writers to that target because they share the staging path.
-    ///
-    /// Every streamed constructor removes a leftover at the temp name before
-    /// handing the name out, so the writer creates a fresh file rather than
-    /// writing through a stale link into a live one.
-    pub(crate) fn stable(path: &Path) -> std::io::Result<Self> {
-        let staged = Self::with_suffix(path, "partial", true)?;
-        clear(&staged.tmp)?;
+    /// Stage another spelled entry in the same opened directory.
+    pub(crate) fn stable_sibling(&self, name: &OsStr) -> io::Result<Self> {
+        if Path::new(name).file_name() != Some(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a sibling name",
+            ));
+        }
+        let destination = Destination {
+            path: self.destination.path.with_file_name(name),
+            dir: self.destination.dir.try_clone()?,
+            name: name.to_owned(),
+        };
+        Self::new(destination, "partial", Mode::Inherit)
+    }
+
+    /// Stage private brokkr state at its spelled entry under the command hold.
+    pub(crate) fn stable_private(path: &Path) -> io::Result<Self> {
+        let destination = Destination::open(path, Leaf::Replace)?;
+        Self::new(destination, "partial", Mode::Private)
+    }
+
+    fn new(destination: Destination, suffix: &str, mode: Mode) -> io::Result<Self> {
+        let mode = match mode {
+            Mode::Inherit | Mode::InheritRegular => {
+                let existing = destination
+                    .stat()?
+                    .filter(|st| match st.st_mode & libc::S_IFMT {
+                        libc::S_IFREG => true,
+                        libc::S_IFLNK => false,
+                        _ => matches!(mode, Mode::Inherit),
+                    });
+                Some(match existing {
+                    Some(st) => st.st_mode & 0o7777,
+                    None => destination.creation_mode()?,
+                })
+            }
+            Mode::Create => Some(destination.creation_mode()?),
+            Mode::Exact(bits) => Some(bits),
+            Mode::Private => None,
+        };
+        let name = stage_name(&destination.name, suffix);
+        let file = create_at(&destination.dir, &name, 0o600)?;
+        let staged = Self {
+            destination,
+            name,
+            file,
+            mode,
+            committed: false,
+        };
+        if staged.file.metadata()?.mode() & 0o077 != 0 {
+            return Err(io::Error::other(format!(
+                "{} could not be created with private permissions",
+                crate::output::path(&staged.path())
+            )));
+        }
         Ok(staged)
     }
 
-    /// With `resolve`, an existing target is canonicalized, so a symlinked one
-    /// is replaced where it leads; without, `path` is the target as spelled.
-    fn with_suffix(path: &Path, suffix: &str, resolve: bool) -> std::io::Result<Self> {
-        let target = if resolve {
-            match std::fs::canonicalize(path) {
-                Ok(p) => p,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_path_buf(),
-                Err(e) => return Err(e),
-            }
-        } else {
-            path.to_path_buf()
-        };
-        let dir = parent_dir(&target).to_path_buf();
-        let prefix = stage_prefix(target.file_name().unwrap_or_default());
-        let tmp = dir.join(format!("{prefix}{suffix}"));
-        Ok(Self {
-            target,
-            dir,
-            tmp,
-            mode: TargetMode::Inherit,
-            committed: false,
-            leave_tmp: false,
-            log_cleanup_failure: false,
-        })
+    pub(crate) fn file(&mut self) -> &mut File {
+        &mut self.file
     }
 
-    /// Where the writer puts the new bytes.
-    pub(crate) fn tmp_path(&self) -> &Path {
-        &self.tmp
+    /// A label for errors while filling or validating the stage.
+    fn path(&self) -> PathBuf {
+        self.destination.path.with_file_name(&self.name)
     }
 
-    /// Make the temp file the target: carry the target's permissions over,
-    /// fsync, rename, fsync the directory. On failure the temp file is removed
-    /// (by the drop) and the target is untouched. A failed directory fsync is
-    /// not a failure - the target has changed by then - but is warned about:
-    /// whether the new bytes survive a crash is unconfirmed.
-    pub(crate) fn commit(self) -> std::io::Result<()> {
-        self.finish(None)
+    /// Retire a commit marker before replacing the files it describes.
+    pub(crate) fn retire_target(&self) -> io::Result<()> {
+        clear_at(&self.destination.dir, &self.destination.name)
     }
 
-    /// The atomic tier's commit, of the temp file `file` when this module
-    /// filled it, else of the one at the temp name.
-    fn finish(self, file: Option<File>) -> std::io::Result<()> {
-        self.finish_with_reporter(file, crate::output::warn)
+    pub(crate) fn commit(self) -> io::Result<()> {
+        self.commit_with_reporter(crate::output::warn)
     }
 
-    fn finish_with_reporter(self, file: Option<File>, report: fn(&str)) -> std::io::Result<()> {
-        let (target, dir) = (self.target.clone(), self.dir.clone());
-        self.publish(file)?.report_if_failed(&target, &dir, report);
+    fn commit_with_reporter(mut self, report: fn(&str)) -> io::Result<()> {
+        self.publish()?.report_if_failed(&self.destination, report);
         Ok(())
     }
 
-    /// Create the temp file afresh and fill it with `contents`, for the
-    /// plain writes this module fills itself: a leftover at its name (a
-    /// killed run's, or a link put there) is removed first, and the new one
-    /// is created exclusively and never through a link, so the bytes land in
-    /// an inode nothing else names. The caller publishes this descriptor. A
-    /// name taken between the removal and the creation is another writer's
-    /// and is left to it.
-    fn write_new(&mut self, contents: &[u8]) -> std::io::Result<File> {
-        let dir = open_dir(&self.dir)?;
-        let name = file_name(&self.tmp)?;
-        clear_at(&dir, &name)?;
-        // A mode known up front bounds the temp file from creation, so the
-        // bytes are never readable more widely than the published file will
-        // be; publication then sets the exact mode the umask may have narrowed.
-        // Inherited mode is looked up at publication. It shares the creation
-        // default with an explicitly absent target mode.
-        let creation = match self.mode {
-            TargetMode::Explicit(Some(mode)) => mode & 0o666,
-            _ => 0o666,
-        };
-        let created = open_at_mode(
-            &dir,
-            &name,
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
-            creation,
-        );
-        let mut file = match created {
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                self.leave_tmp = true;
-                return Err(e);
-            }
-            other => other?,
-        };
-        file.write_all(contents)?;
-        Ok(file)
-    }
-
-    /// The commit sequence, through one descriptor of the directory opened
-    /// before anything changes, so the temp file synced, the rename and the
-    /// directory fsync all address the same directory. The temp file - `file`,
-    /// or the one at the temp name, opened without following a link - must
-    /// still be the inode at the temp name and have no other link, or nothing
-    /// is published. An `Err` means nothing was published; once the rename
-    /// succeeds the write is committed, and the directory fsync's outcome is
-    /// returned for the tier to judge.
-    fn publish(mut self, file: Option<File>) -> std::io::Result<DirSync> {
-        let dir = open_dir(&self.dir)?;
-        let tmp_name = file_name(&self.tmp)?;
-        let target_name = file_name(&self.target)?;
-        let tmp_shown = self.tmp.clone();
-        let foreign = std::cell::Cell::new(false);
-        let publish = || -> std::io::Result<()> {
-            let f = match file {
-                Some(f) => f,
-                None => open_file_at(&dir, &tmp_name)?,
-            };
-            let meta = f.metadata()?;
-            let at_name = stat_at(&dir, &tmp_name, false)?;
-            if (at_name.st_dev, at_name.st_ino) != (meta.dev(), meta.ino()) {
-                foreign.set(true);
-                return Err(std::io::Error::other(format!(
-                    "{} is no longer the temp file this write filled",
-                    crate::output::path(&tmp_shown)
-                )));
-            }
-            if meta.nlink() != 1 {
-                return Err(std::io::Error::other(format!(
-                    "{} has another link, so publishing it would change another file",
-                    crate::output::path(&tmp_shown)
-                )));
-            }
-            let mode = match self.mode {
-                TargetMode::Inherit => mode_at(&dir, &target_name),
-                TargetMode::Explicit(mode) => mode,
-            };
-            if let Some(mode) = mode {
-                f.set_permissions(std::fs::Permissions::from_mode(mode))?;
-            }
-            f.sync_all()?;
-            drop(f);
-            rename_at(&dir, &tmp_name, &target_name) // gate: brokkr's own file
-        };
-        let published = publish();
-        if foreign.get() {
-            self.leave_tmp = true;
+    fn publish(&mut self) -> io::Result<DirSync> {
+        let dir = &self.destination.dir;
+        let meta = self.file.metadata()?;
+        let path = self.path();
+        // Check before changing the inode's permissions as well as after sync.
+        check_stage(dir, &self.name, &meta, &path)?;
+        if let Some(mode) = self.mode
+            && mode != meta.mode() & 0o7777
+        {
+            self.file
+                .set_permissions(std::fs::Permissions::from_mode(mode))?;
         }
-        published?;
+        self.file.sync_all()?;
+        check_stage(dir, &self.name, &meta, &path)?;
+        rename_at(dir, &self.name, &self.destination.name)?; // gate: brokkr's own file
         self.committed = true;
-        Ok(DirSync::sync(&dir))
+        Ok(DirSync::sync(dir))
     }
 }
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        // A temp name left alone belongs to another writer or uses
-        // descriptor-based cleanup.
-        if self.committed || self.leave_tmp {
+        if self.committed {
             return;
         }
-        if let Err(error) = clear(&self.tmp)
-            && self.log_cleanup_failure
-        {
+        let cleanup = self
+            .file
+            .metadata()
+            .and_then(|meta| clear_owned_at(&self.destination.dir, &self.name, &meta));
+        if let Err(error) = cleanup {
             crate::output::detail(&format!(
                 "could not remove the temporary file {} for {}: {error}",
-                crate::output::path(&self.tmp),
-                crate::output::path(&self.target)
+                crate::output::path(&self.path()),
+                crate::output::path(&self.destination.path)
             ));
         }
     }
 }
 
-/// `tmp-<pid>-<n>`, the suffix of [`Staged::per_process`]'s temp name, `n`
-/// counting this process's writes.
+/// `tmp-<pid>-<n>`, with `n` counting this process's writes.
 fn per_process_suffix() -> String {
     static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     format!("{PER_PROCESS_STAGE_PREFIX}{}-{n}", std::process::id())
 }
 
-fn stage_prefix(name: &OsStr) -> String {
-    format!(".{}.", name.to_string_lossy())
+fn stage_name(name: &OsStr, suffix: &str) -> OsString {
+    let mut bytes = Vec::with_capacity(name.len() + suffix.len() + 2);
+    bytes.push(b'.');
+    bytes.extend_from_slice(name.as_bytes());
+    bytes.push(b'.');
+    bytes.extend_from_slice(suffix.as_bytes());
+    OsString::from_vec(bytes)
 }
 
 fn parent_dir(target: &Path) -> &Path {
@@ -554,16 +501,6 @@ fn parent_dir(target: &Path) -> &Path {
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
-}
-
-/// Remove whatever is at a temp name before a writer is handed it - a link
-/// is removed, never followed; absent is fine.
-fn clear(tmp: &Path) -> std::io::Result<()> {
-    let removed = std::fs::remove_file(tmp); // gate: under its write's reservation, the gate, or Plain
-    match removed {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
 }
 
 fn file_name(path: &Path) -> std::io::Result<OsString> {
@@ -616,9 +553,15 @@ fn open_at_mode(
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-/// The temp file, for its permissions and fsync, never through a symlink.
-fn open_file_at(dir: &File, name: &OsStr) -> std::io::Result<File> {
-    open_at(dir, name, libc::O_WRONLY | libc::O_NOFOLLOW)
+/// Remove an interrupted stage and create a new inode exclusively.
+fn create_at(dir: &File, name: &OsStr, mode: u32) -> io::Result<File> {
+    clear_at(dir, name)?;
+    open_at_mode(
+        dir,
+        name,
+        libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
+        mode,
+    )
 }
 
 /// A child directory; a symlink is only followed when `follow`.
@@ -627,29 +570,31 @@ fn open_dir_at(dir: &File, name: &OsStr, follow: bool) -> std::io::Result<File> 
     open_at(dir, name, libc::O_RDONLY | libc::O_DIRECTORY | nofollow)
 }
 
-/// `fstatat` of a name in `dir`, following a symlink only when `follow`.
-fn stat_at(dir: &File, name: &OsStr, follow: bool) -> std::io::Result<libc::stat> {
+/// `fstatat` of an entry in `dir`, with the final symlink kept as an entry.
+fn stat_at(dir: &File, name: &OsStr) -> io::Result<libc::stat> {
     let name = c_name(name)?;
-    let flags = if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
     // SAFETY: zeroed is a valid `stat`, which the call overwrites on success.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: an open descriptor, a NUL-terminated name and a live `stat`.
-    if unsafe { libc::fstatat(dir.as_raw_fd(), name.as_ptr(), &mut st, flags) } != 0 {
+    if unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
         return Err(std::io::Error::last_os_error());
     }
     Ok(st)
-}
-
-/// The target's permission bits, when it exists and can be inspected.
-fn mode_at(dir: &File, name: &OsStr) -> Option<u32> {
-    stat_at(dir, name, true).ok().map(|st| st.st_mode & 0o7777)
 }
 
 /// Whether `name` in `dir` is a symlink. The open that follows tells a
 /// symlink apart only by `ENOTDIR`, the same errno as a file, so the type is
 /// asked for first.
 fn is_symlink_at(dir: &File, name: &OsStr) -> std::io::Result<bool> {
-    stat_at(dir, name, false).map(|st| st.st_mode & libc::S_IFMT == libc::S_IFLNK)
+    stat_at(dir, name).map(|st| st.st_mode & libc::S_IFMT == libc::S_IFLNK)
 }
 
 fn mkdir_at(dir: &File, name: &OsStr) -> std::io::Result<()> {
@@ -670,6 +615,21 @@ fn clear_at(dir: &File, name: &OsStr) -> std::io::Result<()> {
         if error.kind() != std::io::ErrorKind::NotFound {
             return Err(error);
         }
+    }
+    Ok(())
+}
+
+fn same_entry(dir: &File, name: &OsStr, meta: &std::fs::Metadata) -> io::Result<bool> {
+    match stat_at(dir, name) {
+        Ok(at_name) => Ok((at_name.st_dev, at_name.st_ino) == (meta.dev(), meta.ino())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn clear_owned_at(dir: &File, name: &OsStr, meta: &std::fs::Metadata) -> io::Result<()> {
+    if same_entry(dir, name, meta)? {
+        clear_at(dir, name)?;
     }
     Ok(())
 }
@@ -718,27 +678,41 @@ pub(crate) fn publish_prepared(
     to: &OsStr,
 ) -> std::io::Result<()> {
     let meta = staged.metadata()?;
-    let at_name = stat_at(from_dir, from, false)?;
-    let shown = Path::new(from).display();
-    if !meta.is_file() || (at_name.st_dev, at_name.st_ino) != (meta.dev(), meta.ino()) {
-        return Err(std::io::Error::other(format!(
-            "staged file {shown} is no longer the file this write filled"
-        )));
-    }
-    if meta.nlink() != 1 {
-        return Err(std::io::Error::other(format!(
-            "staged file {shown} has another link, so publishing it would change another file"
-        )));
-    }
+    check_stage(from_dir, from, &meta, Path::new(from))?;
     rename_between(from_dir, from, to_dir, to)
+}
+
+fn changed_stage(path: &Path) -> io::Error {
+    io::Error::other(format!(
+        "{} is no longer the staging file this write created",
+        crate::output::path(path)
+    ))
+}
+
+fn check_stage(dir: &File, name: &OsStr, meta: &std::fs::Metadata, path: &Path) -> io::Result<()> {
+    let st = match stat_at(dir, name) {
+        Ok(st) => st,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(changed_stage(path)),
+        Err(e) => return Err(e),
+    };
+    if !meta.is_file() || (st.st_dev, st.st_ino) != (meta.dev(), meta.ino()) {
+        return Err(changed_stage(path));
+    }
+    if st.st_nlink != 1 {
+        return Err(io::Error::other(format!(
+            "{} has another link, so publishing it would change another file",
+            crate::output::path(path)
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::{
-        DurableError, Staged, create_dir_all_durable, replace, replace_durable,
-        replace_no_follow_logged,
+        Destination, DurableError, Leaf, Mode, Staged, create_dir_all_durable, replace,
+        replace_durable, replace_no_follow_logged,
     };
 
     #[test]
@@ -819,6 +793,9 @@ mod tests {
         assert_eq!(mode & 0o7777, 0o750);
     }
 
+    use std::io::Write as _;
+    use std::os::unix::fs::{MetadataExt as _, symlink};
+
     #[test]
     fn a_link_at_the_temp_name_never_receives_the_bytes() {
         let dir = crate::test_scratch::scratch("atomic_write", "temp_alias");
@@ -826,35 +803,112 @@ mod tests {
         let other = dir.join("other.toml");
         std::fs::write(&path, "old").unwrap();
         std::fs::write(&other, "theirs").unwrap();
-        let mut staged = Staged::per_process(&path).unwrap();
-        std::os::unix::fs::symlink(&path, staged.tmp_path()).unwrap();
-        let file = staged.write_new(b"one").unwrap();
-        staged.finish(Some(file)).unwrap();
+        let tmp = dir.join(".pins.toml.test-stage");
+        symlink(&path, &tmp).unwrap();
+        let destination = Destination::open(&path, Leaf::Replace).unwrap();
+        let mut staged = Staged::new(destination, "test-stage", Mode::Inherit).unwrap();
+        staged.file().write_all(b"one").unwrap();
+        staged.commit().unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "one");
-        let mut staged = Staged::per_process(&path).unwrap();
-        std::fs::hard_link(&other, staged.tmp_path()).unwrap();
-        let file = staged.write_new(b"two").unwrap();
-        staged.finish(Some(file)).unwrap();
+        std::fs::hard_link(&other, &tmp).unwrap();
+        let destination = Destination::open(&path, Leaf::Replace).unwrap();
+        let mut staged = Staged::new(destination, "test-stage", Mode::Inherit).unwrap();
+        staged.file().write_all(b"two").unwrap();
+        staged.commit().unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "two");
         assert_eq!(std::fs::read_to_string(&other).unwrap(), "theirs");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
     }
 
     #[test]
-    fn a_stream_temp_name_is_cleared_and_a_linked_one_never_published() {
+    fn commit_refuses_a_hard_link_to_the_stage() {
         let dir = crate::test_scratch::scratch("atomic_write", "stream_alias");
         let path = dir.join("tool.jar");
-        let other = dir.join("other.jar");
-        std::fs::write(&other, "theirs").unwrap();
-        std::fs::hard_link(&other, dir.join(".tool.jar.partial")).unwrap();
-        // The constructor removes the leftover link before any writer runs.
-        let staged = Staged::stable(&path).unwrap();
-        assert!(!staged.tmp_path().exists());
-        // One linked after the writer ran is refused at commit.
-        std::fs::hard_link(&other, staged.tmp_path()).unwrap();
+        let mut staged = Staged::stable(&path, Leaf::Replace).unwrap();
+        staged.file().write_all(b"ours").unwrap();
+        let alias = dir.join("alias.jar");
+        std::fs::hard_link(staged.path(), &alias).unwrap();
+
         assert!(staged.commit().is_err());
         assert!(!path.exists());
-        assert_eq!(std::fs::read_to_string(&other).unwrap(), "theirs");
+        assert!(!dir.join(".tool.jar.partial").exists());
+        assert_eq!(std::fs::read_to_string(alias).unwrap(), "ours");
+    }
+
+    #[test]
+    fn a_substituted_stage_is_neither_published_nor_removed() {
+        let dir = crate::test_scratch::scratch("atomic_write", "foreign_stage");
+        let path = dir.join("target");
+        let mut staged = Staged::stable(&path, Leaf::Replace).unwrap();
+        let tmp = staged.path();
+        let moved = dir.join("moved");
+        std::fs::rename(&tmp, &moved).unwrap();
+        std::fs::write(&tmp, "foreign").unwrap();
+        staged.file().write_all(b"ours").unwrap();
+
+        assert!(staged.commit().is_err());
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_to_string(tmp).unwrap(), "foreign");
+        assert_eq!(std::fs::read_to_string(moved).unwrap(), "ours");
+    }
+
+    #[test]
+    fn directory_rename_keeps_publication_and_cleanup_on_the_opened_directory() {
+        let dir = crate::test_scratch::scratch("atomic_write", "pinned_parent");
+        let original = dir.join("original");
+        let moved = dir.join("moved");
+        std::fs::create_dir(&original).unwrap();
+        let mut publish = Staged::stable(&original.join("publish"), Leaf::Replace).unwrap();
+        let discard = Staged::stable(&original.join("discard"), Leaf::Replace).unwrap();
+        let discard_name = discard.path().file_name().unwrap().to_owned();
+        std::fs::rename(&original, &moved).unwrap();
+        std::fs::create_dir(&original).unwrap();
+        std::fs::write(original.join(&discard_name), "foreign").unwrap();
+
+        publish.file().write_all(b"ours").unwrap();
+        publish.commit().unwrap();
+        drop(discard);
+
+        assert_eq!(
+            std::fs::read_to_string(moved.join("publish")).unwrap(),
+            "ours"
+        );
+        assert!(!original.join("publish").exists());
+        assert!(!moved.join(&discard_name).exists());
+        assert_eq!(
+            std::fs::read_to_string(original.join(discard_name)).unwrap(),
+            "foreign"
+        );
+    }
+
+    #[test]
+    fn new_files_stage_privately_and_publish_with_ordinary_creation_mode() {
+        let dir = crate::test_scratch::scratch("atomic_write", "new_mode");
+        let path = dir.join("target");
+        let control = dir.join("control");
+        std::fs::write(&control, "").unwrap();
+        let expected = std::fs::metadata(control).unwrap().mode() & 0o7777;
+        let mut staged = Staged::stable(&path, Leaf::Replace).unwrap();
+
+        assert_eq!(staged.file().metadata().unwrap().mode() & 0o077, 0);
+        staged.file().write_all(b"ours").unwrap();
+        staged.commit().unwrap();
+
+        assert_eq!(std::fs::metadata(path).unwrap().mode() & 0o7777, expected);
+    }
+
+    #[test]
+    fn a_dangling_final_symlink_is_replaced_as_an_entry() {
+        let dir = crate::test_scratch::scratch("atomic_write", "dangling");
+        let path = dir.join("target");
+        let missing = dir.join("missing");
+        symlink(&missing, &path).unwrap();
+
+        replace(&path, b"ours").unwrap();
+
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "ours");
+        assert!(!missing.exists());
     }
 
     #[test]
@@ -871,14 +925,14 @@ mod tests {
         let path = dir.join("planet.osm.pbf");
         std::fs::write(&path, "old").unwrap();
         {
-            let staged = Staged::stable(&path).unwrap();
+            let mut staged = Staged::stable(&path, Leaf::Replace).unwrap();
             // Distinct from the `.with_extension("tmp")` shape, which mapped
             // `a.osm.pbf` and `a.osm.gz` onto one `a.osm.tmp`.
             assert_eq!(
-                staged.tmp_path().file_name().unwrap(),
+                staged.path().file_name().unwrap(),
                 ".planet.osm.pbf.partial"
             );
-            std::fs::write(staged.tmp_path(), "half").unwrap();
+            staged.file().write_all(b"half").unwrap();
         }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
@@ -888,8 +942,8 @@ mod tests {
     fn a_committed_stage_replaces_the_target() {
         let dir = crate::test_scratch::scratch("atomic_write", "committed");
         let path = dir.join("tool.jar");
-        let staged = Staged::stable(&path).unwrap();
-        std::fs::write(staged.tmp_path(), "whole").unwrap();
+        let mut staged = Staged::stable(&path, Leaf::Replace).unwrap();
+        staged.file().write_all(b"whole").unwrap();
         staged.commit().unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "whole");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);

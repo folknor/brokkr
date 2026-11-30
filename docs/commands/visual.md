@@ -205,9 +205,11 @@ brokkr renders the pipeline at that same width. The pixel diff pads the
 smaller image, so mismatched viewports could otherwise produce a score.
 
 brokkr captures in `.brokkr/litehtml-capture/ID/` and copies the replacement
-files beside their destinations. It checks the viewport width, decodes the
-PNG and validates the layout before removing the published sidecar. It then
-replaces the PNG and layout and installs the new sidecar last.
+files into private staging files beside their destinations. It checks the
+viewport width, decodes the PNG and validates the layout before removing the
+published sidecar. It then replaces the PNG and layout and installs the new
+sidecar last. Replacements carry over the existing regular files' permission
+bits, and new files get the directory's ordinary creation permissions.
 
 The sidecar is the commit marker. It records a fresh reference id and
 digests of both artifacts, so editing either artifact invalidates the

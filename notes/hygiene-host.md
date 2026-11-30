@@ -57,11 +57,11 @@ The gate probes `<build root>/target` plus a nonempty ambient `CARGO_TARGET_DIR`
 Enforcement: give one admission check the planned write destinations from the build plan, and report unknown probes. See also `hygiene-cargo.md` (target and build dir isolation).
 Reported by: cargo-integration, lock, config-cli-startup, host-fs-output, worktree-clean-git-deps, launch-and-install.
 
-## HOST-018 - Atomic replacement's ownership and metadata policy is implicit
+## HOST-018 - Stable atomic replacement depends on caller exclusion
 
 Sites: `src/atomic_write.rs`.
-`Staged::stable` hands out a predictable sibling name, and its single-writer rule is only a comment. The module reopens the directory between write and publication, and drop removes a pathname rather than the inode it created. The pre-rename identity check is separated from rename by chmod and fsync. Ordinary replacement follows an existing symlink but replaces the link itself when the target is missing. Durable replacement refuses a final symlink but trusts intermediate links. Buffered temp files use `0o666` less umask when the target mode is inherited at publication or the explicit mode is absent. With a known explicit mode, creation uses that mode masked with `0o666` and narrowed by the umask. Streamed writers choose their own creation mode. Owner, group, ACLs and xattrs aren't carried, a failed mode read silently leaves defaults, and unsupported directory fsync is silent in the atomic tier.
-Enforcement: keep the directory and staged-file capability through the transaction, make destination authority, temp permissions and durability explicit, and default to private staging.
+Stable staging still relies on the caller's command hold to exclude writers to the same staging name. Descriptor-relative identity checks detect substituted entries before rename and cleanup, with a race against anyone else able to mutate the directory. Durable replacement also relies on the caller's guarantee that the parent remains durably reachable through any intermediate symlinks.
+Enforcement: claim stable names inside the staging API and define an authority model for directories with independent mutators.
 Reported by: host-fs-output, convention-gates, visual-projects.
 
 ## HOST-020 - Directory pins use the legacy tree encoding

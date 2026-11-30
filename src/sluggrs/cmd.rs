@@ -874,12 +874,11 @@ fn prepare_approval<'a>(
             .then(|| image_digest(&bytes))
     });
 
-    let staged = crate::atomic_write::Staged::stable(&approved_png)?;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(staged.tmp_path())?
-        .write_all(&bytes)?;
+    let mut staged = crate::atomic_write::Staged::stable(
+        &approved_png,
+        crate::atomic_write::Leaf::FollowExisting,
+    )?;
+    staged.file().write_all(&bytes)?;
     Ok(StagedApproval {
         id: &snapshot.id,
         previous_digest,

@@ -239,13 +239,9 @@ impl SeedJournal {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        let staged = crate::atomic_write::Staged::stable(&self.path)?;
-        let mut file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(staged.tmp_path())?;
+        let mut staged = crate::atomic_write::Staged::stable_private(&self.path)?;
+        // The clone keeps the journal's flock across publication.
+        let mut file = staged.file().try_clone()?;
         file.try_lock().map_err(io::Error::from)?;
         {
             let mut writer = BufWriter::new(&mut file);

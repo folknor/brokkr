@@ -1,9 +1,9 @@
 //! A fixture's published Chrome reference: `chrome.png`, `chrome.json` and the
 //! `chrome.meta.json` sidecar in `fixtures/<id>/`.
 //!
-//! Capture prepares all three replacement files beside their destinations.
-//! Under the command lock, publication takes the old marker away before
-//! replacing either artifact and commits the new marker last. The fixed
+//! Capture fills, validates and hashes private staging files through their
+//! descriptors. Under the command lock, publication removes the old marker
+//! before replacing either artifact and commits the new marker last. The fixed
 //! filenames require separate renames, so an interrupted publication fails
 //! closed if it stops after marker removal. Unlocked readers can see that
 //! interval as an unusable reference.
@@ -13,10 +13,10 @@
 //! still match their digests. Legacy markers can lack digests or an id.
 
 use std::fs::{File, Metadata};
-use std::io::{self, Read as _, Seek as _};
+use std::io::{self, Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 
-use crate::atomic_write::Staged;
+use crate::atomic_write::{Leaf, Staged};
 use crate::error::DevError;
 use crate::fs_probe::{LeafSymlinks, open_regular, read_regular};
 use crate::visual::compare::{MAX_ENCODED_PNG_BYTES, decode_png_reader};
@@ -138,41 +138,40 @@ pub(crate) fn publish(staging: &Path, dir: &Path, width: u32) -> Result<String, 
 
     // Copy before retiring the marker. Each partial file is beside its
     // destination, so the capture cache can live on another filesystem.
-    let png = Staged::stable(&published.png)?;
-    let json = Staged::stable(&published.json)?;
-    let marker = Staged::stable(&published.meta)?;
-    copy_artifact(&staged.png, png.tmp_path(), MAX_ENCODED_PNG_BYTES)?;
-    copy_artifact(&staged.json, json.tmp_path(), MAX_LAYOUT_BYTES)?;
+    let mut png = Staged::stable(&published.png, Leaf::Replace)?;
+    let mut json = png.stable_sibling(JSON.as_ref())?;
+    let mut marker = png.stable_sibling(META.as_ref())?;
+    copy_artifact(&staged.png, png.file(), MAX_ENCODED_PNG_BYTES)?;
+    copy_artifact(&staged.json, json.file(), MAX_LAYOUT_BYTES)?;
     let id = crate::db::generate_uuid()?;
     stamp_id(&mut meta, &id);
-    stamp_artifacts(&mut meta, png.tmp_path(), json.tmp_path())?;
-    std::fs::write(marker.tmp_path(), meta_bytes(&meta)?)?;
+    stamp_open_artifacts(
+        &mut meta,
+        (png.file(), &published.png),
+        (json.file(), &published.json),
+    )?;
+    marker.file().write_all(&meta_bytes(&meta)?)?;
 
     // Digests let readers reject a partial replacement under an old marker.
     // Retire the marker before either rename so legacy markers without digests
     // cannot validate a partial replacement left on disk. Generation directories
     // would require a migration to remove this already fail-closed window.
-    match std::fs::remove_file(&published.meta) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(DevError::Verify(format!(
-                "cannot retire the published {}: {e}; the old reference is left as it was",
-                crate::output::path(&published.meta)
-            )));
-        }
-    }
+    marker.retire_target().map_err(|e| {
+        DevError::Verify(format!(
+            "cannot retire the published {}: {e}. The old reference is left as it was",
+            crate::output::path(&published.meta)
+        ))
+    })?;
     png.commit()?;
     json.commit()?;
     marker.commit()?;
     Ok(id)
 }
 
-fn copy_artifact(source: &Path, destination: &Path, limit: u64) -> Result<(), DevError> {
+fn copy_artifact(source: &Path, destination: &mut File, limit: u64) -> Result<(), DevError> {
     let (input, info) = open_artifact(source)?;
     check_artifact_size(source, info.len(), limit)?;
-    let mut output = File::create_new(destination)?;
-    let len = io::copy(&mut input.take(limit + 1), &mut output)?;
+    let len = io::copy(&mut input.take(limit + 1), destination)?;
     check_artifact_size(source, len, limit)
 }
 
@@ -230,12 +229,22 @@ fn stamp_artifacts(
     png: &Path,
     json: &Path,
 ) -> Result<(), DevError> {
-    // Validate and hash through the same open descriptors.
     let (mut image, _) = open_artifact(png)?;
-    decode_png_reader(&mut image, png)?;
+    let (mut layout, _) = open_artifact(json)?;
+    stamp_open_artifacts(meta, (&mut image, png), (&mut layout, json))
+}
+
+fn stamp_open_artifacts(
+    meta: &mut serde_json::Map<String, serde_json::Value>,
+    (image, png): (&mut File, &Path),
+    (layout, json): (&mut File, &Path),
+) -> Result<(), DevError> {
+    // Validate and hash through the same open descriptors used for copying.
     image.rewind()?;
-    let (mut layout, info) = open_artifact(json)?;
-    super::compare::validate_reference_layout(&layout, info.len(), json)?;
+    decode_png_reader(&mut *image, png)?;
+    image.rewind()?;
+    layout.rewind()?;
+    super::compare::validate_reference_layout(layout, layout.metadata()?.len(), json)?;
     layout.rewind()?;
     meta.insert(
         PNG_DIGEST.into(),
