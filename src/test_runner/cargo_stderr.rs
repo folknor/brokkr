@@ -1,4 +1,4 @@
-//! The failed-target evidence in a serial `cargo test` run's stderr.
+//! Cargo test stderr phrases and the failed-target reports built from them.
 //!
 //! Cargo runs every target in turn, prints a status banner before each
 //! (`     Running ...`, `   Doc-tests NAME`) and, when one fails, its own
@@ -108,15 +108,17 @@ pub(super) fn cargo_evidence(stderr: &str) -> CargoEvidence {
     let mut free_from = 0usize;
     let mut banner: Option<(Vec<String>, usize)> = None;
     let mut first_banner: Option<usize> = None;
+    let mut last_banner = CargoLine::Other;
     let mut seen_wrapper = false;
     let mut i = 0;
     while i < lines.len() {
         let line = &lines[i];
-        if let Some(kind) = banner_kind(line) {
-            let joins = kind == Banner::Running
-                && banner.as_ref().is_some_and(|(b, body)| {
-                    *body == i && b.last().is_some_and(|l| l.starts_with("Doc-tests "))
-                });
+        let kind = CargoLine::parse_plain(line);
+        if kind.is_launch() {
+            let joins = kind == CargoLine::Running
+                && last_banner == CargoLine::DocTests
+                && banner.as_ref().is_some_and(|(_, body)| *body == i);
+            last_banner = kind;
             if joins {
                 if let Some((b, body)) = banner.as_mut() {
                     b.push(line.trim().to_owned());
@@ -129,7 +131,7 @@ pub(super) fn cargo_evidence(stderr: &str) -> CargoEvidence {
             i += 1;
             continue;
         }
-        if is_wrapper(line) {
+        if matches!(kind, CargoLine::TestFailed | CargoLine::DoctestFailed) {
             let block_end = wrapper_block_end(lines, i);
             let (banner_lines, body, body_unconfirmed) = match banner.take() {
                 Some((b, start)) if start >= free_from => (b, trim_blank(&lines[start..i]), false),
@@ -161,74 +163,132 @@ pub(super) fn cargo_evidence(stderr: &str) -> CargoEvidence {
         first_banner
     };
     let unmatched = stretch.and_then(|from| {
-        let trigger = (from..lines.len()).find(|&k| lines[k].starts_with("error:"))?;
+        let trigger = (from..lines.len()).find(|&k| {
+            matches!(
+                CargoLine::parse_plain(&lines[k]),
+                CargoLine::Error | CargoLine::TestFailed | CargoLine::DoctestFailed
+            )
+        })?;
         Some(trim_blank(&lines[trigger..]))
     });
 
     CargoEvidence { targets, unmatched }
 }
 
-#[derive(PartialEq, Eq)]
-enum Banner {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CargoLine {
     Running,
     DocTests,
+    Finished,
+    Progress,
+    TestFailed,
+    DoctestFailed,
+    ProcessExit {
+        command: String,
+        signal: Option<String>,
+    },
+    BacktraceHint,
+    Error,
+    Other,
 }
 
-/// A cargo status line: its label right-aligned to width 12.
-fn banner_kind(line: &str) -> Option<Banner> {
-    for (label, kind) in [
-        ("Running", Banner::Running),
-        ("Doc-tests", Banner::DocTests),
-    ] {
-        if has_status_shape(line, label) {
-            return Some(kind);
+impl CargoLine {
+    pub(crate) fn parse(line: &str) -> Self {
+        if line.as_bytes().contains(&0x1b) {
+            Self::parse_plain(&strip_ansi(line))
+        } else {
+            Self::parse_plain(line)
         }
     }
-    None
+
+    fn parse_plain(line: &str) -> Self {
+        // Cargo's progress display may put several messages on the same line.
+        // Leave it intact so a diagnostic after a carriage return stays visible.
+        if line.contains('\r') {
+            return Self::Other;
+        }
+        if let Some(command) = line.strip_prefix("     Running ")
+            && ((command.starts_with('`') && command.ends_with('`'))
+                || command
+                    .strip_suffix(')')
+                    .and_then(|s| s.rsplit_once(" ("))
+                    .is_some_and(|(target, executable)| {
+                        target.ends_with(".rs") && !executable.is_empty()
+                    }))
+        {
+            return Self::Running;
+        }
+        if line
+            .strip_prefix("   Doc-tests ")
+            .is_some_and(|name| !name.is_empty())
+        {
+            return Self::DocTests;
+        }
+        if let Some(profile) = line.strip_prefix("    Finished ")
+            && profile.starts_with('`')
+            && profile.contains(" target(s) in ")
+        {
+            return Self::Finished;
+        }
+        if [
+            "Compiling",
+            "Checking",
+            "Downloading",
+            "Downloaded",
+            "Locking",
+            "Updating",
+            "Blocking",
+        ]
+        .iter()
+        .any(|label| has_status_shape(line, label))
+        {
+            return Self::Progress;
+        }
+
+        let text = line.trim_start();
+        if text.starts_with("error: test failed, to rerun pass ") {
+            return Self::TestFailed;
+        }
+        if text.starts_with("error: doctest failed, to rerun pass ") {
+            return Self::DoctestFailed;
+        }
+        if let Some((command, tail)) = text
+            .strip_prefix("process didn't exit successfully: `")
+            .and_then(|rest| rest.rsplit_once("` ("))
+            && let Some(reason) = tail.strip_suffix(')')
+        {
+            return Self::ProcessExit {
+                command: command.to_owned(),
+                signal: reason.strip_prefix("signal: ").map(str::to_owned),
+            };
+        }
+        if text.starts_with(
+            "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace",
+        ) {
+            return Self::BacktraceHint;
+        }
+        if text.starts_with("error:") || text.starts_with("error[") {
+            return Self::Error;
+        }
+        Self::Other
+    }
+
+    pub(crate) fn is_launch(&self) -> bool {
+        matches!(self, Self::Running | Self::DocTests)
+    }
+
+    pub(crate) fn is_status(&self) -> bool {
+        self.is_launch() || matches!(self, Self::Progress | Self::Finished)
+    }
 }
 
-/// `line` is cargo's status line for `label`: the label right-aligned to
-/// width 12, then a space. Cargo prints every status this way; a test
-/// binary's own text starting with the same word is not padded to it.
+/// Cargo right-aligns progress labels to width 12.
 fn has_status_shape(line: &str, label: &str) -> bool {
-    let Some(pad) = 12usize.checked_sub(label.len()) else {
-        return false;
-    };
+    let pad = 12 - label.len();
     line.len() > 12
         && line.as_bytes()[..pad].iter().all(|b| *b == b' ')
         && line[pad..].starts_with(label)
         && line.as_bytes()[12] == b' '
-}
-
-/// True for a cargo build or per-target status line (`Compiling`,
-/// `Finished`, `Running`, `Doc-tests` and the other progress labels), judged
-/// on the line with its colour codes dropped. Only the width-12 shape counts,
-/// so a target's own `Running cleanup failed` is not one. A line holding a
-/// carriage return (forced progress updates) is never one: dropping it could
-/// drop a diagnostic in another segment.
-pub(super) fn is_cargo_status_line(line: &str) -> bool {
-    if line.contains('\r') {
-        return false;
-    }
-    let plain = strip_ansi(line);
-    [
-        "Running",
-        "Doc-tests",
-        "Compiling",
-        "Checking",
-        "Downloading",
-        "Downloaded",
-        "Finished",
-        "Locking",
-        "Updating",
-    ]
-    .iter()
-    .any(|label| has_status_shape(&plain, label))
-}
-
-fn is_wrapper(line: &str) -> bool {
-    line.starts_with("error: test failed, to rerun pass ")
-        || line.starts_with("error: doctest failed, to rerun pass ")
 }
 
 /// The index after a wrapper's block: the wrapper, then blank lines, any
@@ -244,7 +304,7 @@ fn wrapper_block_end(lines: &[String], wrapper: usize) -> usize {
         } else if line == "Caused by:" {
             in_cause = true;
             k += 1;
-        } else if in_cause && line.starts_with(' ') && banner_kind(line).is_none() {
+        } else if in_cause && line.starts_with(' ') && !CargoLine::parse_plain(line).is_launch() {
             k += 1;
         } else if line.starts_with("note: test exited abnormally") {
             in_cause = false;
@@ -400,6 +460,66 @@ fn strip_ansi(line: &str) -> String {
 mod tests {
     use super::*;
     use crate::test_runner::filter_cargo_test;
+
+    #[test]
+    fn cargo_status_fixtures_cover_toolchain_layout_and_colour_changes() {
+        for line in [
+            "     Running unittests src/lib.rs (target/debug/deps/example-abc)",
+            "     Running tests/stream.rs (target/debug/build/example-abc/out/stream-abc)",
+            "     Running `rustdoc --test src/lib.rs`",
+            "     \u{1b}[1m\u{1b}[32mRunning\u{1b}[0m tests/a.rs (target/debug/deps/a-1)",
+        ] {
+            assert_eq!(CargoLine::parse(line), CargoLine::Running, "{line}");
+        }
+        for line in [
+            "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.10s",
+            "    \u{1b}[1m\u{1b}[32mFinished\u{1b}[0m `release` profile [optimized] target(s) in 1m 01s",
+        ] {
+            assert_eq!(CargoLine::parse(line), CargoLine::Finished, "{line}");
+        }
+        for line in [
+            "Running cleanup failed",
+            "    Finished setup",
+            "    Finished `test` profile target(s) in 0.1s\rtest diagnostic",
+        ] {
+            assert_eq!(CargoLine::parse(line), CargoLine::Other, "{line}");
+        }
+        assert_eq!(
+            CargoLine::parse("   Doc-tests example"),
+            CargoLine::DocTests
+        );
+    }
+
+    #[test]
+    fn cargo_diagnostic_fixtures_distinguish_build_and_test_failures() {
+        for (line, kind) in [
+            ("error[E0425]: cannot find value", CargoLine::Error),
+            ("error: could not compile `example`", CargoLine::Error),
+            (
+                "error: test failed, to rerun pass `--lib`",
+                CargoLine::TestFailed,
+            ),
+            (
+                "error: doctest failed, to rerun pass `--doc`",
+                CargoLine::DoctestFailed,
+            ),
+            (
+                "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace",
+                CargoLine::BacktraceHint,
+            ),
+            ("thread 'foo' panicked at src/lib.rs:1:1:", CargoLine::Other),
+            ("note: something else entirely", CargoLine::Other),
+            (
+                "  process didn't exit successfully: `path to executable` (signal: 6, SIGABRT: process abort signal)",
+                CargoLine::ProcessExit {
+                    command: "path to executable".into(),
+                    signal: Some("6, SIGABRT: process abort signal".into()),
+                },
+            ),
+        ] {
+            assert_eq!(CargoLine::parse(line), kind, "{line}");
+        }
+    }
 
     const NAMED_FAILURE: &str = "\
 running 2 tests
@@ -558,8 +678,9 @@ error: doctest failed, to rerun pass `--doc`
     #[test]
     fn a_long_body_is_bounded_and_says_so() {
         let body: String = (0..5000).map(|n| format!("line {n}\n")).collect();
-        let stderr =
-            format!("     Running x (y)\n{body}error: test failed, to rerun pass `--lib`\n");
+        let stderr = format!(
+            "     Running unittests src/lib.rs (target/debug/deps/example)\n{body}error: test failed, to rerun pass `--lib`\n"
+        );
         let out = cargo_evidence(&stderr).render();
         assert!(out.len() < BODY_CAP + 2048, "{}", out.len());
         assert!(out.contains("bytes of stderr omitted"));

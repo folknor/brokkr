@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{HungTest, RunContext, StderrCaptureLoss, StreamEnd};
+use super::{CargoLine, HungTest, RunContext, StderrCaptureLoss, StreamEnd};
 use crate::error::DevError;
 
 /// Read `pipe` into a shared buffer on a new thread until EOF or `cancel`.
@@ -122,13 +122,12 @@ pub(super) fn drain_stderr<F, G>(
     cancel: &AtomicBool,
     mut forward_line: F,
     start: Instant,
-    on_build_finished: G,
+    mut on_build_finished: Option<G>,
 ) -> Result<(), StderrCaptureLoss>
 where
     F: FnMut(&str),
     G: FnOnce(Duration),
 {
-    let mut on_build_finished = Some(on_build_finished);
     let mut read_buf = [0_u8; 4096];
     let mut line = Vec::<u8>::new();
 
@@ -151,7 +150,7 @@ where
                 }
                 let text = String::from_utf8_lossy(&line).into_owned();
                 if on_build_finished.is_some()
-                    && is_cargo_finished_line(&text)
+                    && CargoLine::parse(&text) == CargoLine::Finished
                     && let Some(cb) = on_build_finished.take()
                 {
                     cb(start.elapsed());
@@ -314,10 +313,6 @@ pub(super) fn join_drains<T>(
             (drain.label, joined)
         })
         .collect()
-}
-
-fn is_cargo_finished_line(line: &str) -> bool {
-    line.trim_start().starts_with("Finished ")
 }
 
 /// A process's direct children, for tests that wait on a spawned tree.

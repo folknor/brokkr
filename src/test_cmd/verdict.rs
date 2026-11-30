@@ -9,11 +9,10 @@ use crate::cargo_filter;
 use crate::check_cmd;
 use crate::error::{DevError, EXIT_FAILURE};
 use crate::output;
-use crate::test_runner::{self, LaneVerdict};
+use crate::test_runner::{self, CargoLine, LaneVerdict};
 
 use super::display::{
-    LineSink, RepeatState, flush_sink, is_cargo_doctest_line, is_cargo_running_line,
-    make_stderr_forwarder, make_stdout_forwarder, stderr_indicates_compile_error,
+    LineSink, RepeatState, flush_sink, make_stderr_forwarder, make_stdout_forwarder,
     suppressed_stderr_diagnostics,
 };
 
@@ -580,18 +579,19 @@ fn cargo_build_failed(status: Option<Result<bool, ()>>, stderr_lines: &[&str]) -
     if let Some(Ok(succeeded)) = status {
         return !succeeded;
     }
-    let reached_launch = stderr_lines
-        .iter()
-        .copied()
-        .any(|line| line.trim_start().starts_with("Finished ") || cargo_launch_banner(line));
-    !reached_launch
-        && stderr_lines
-            .iter()
-            .any(|line| stderr_indicates_compile_error(line))
+    let mut error = false;
+    for line in stderr_lines {
+        let kind = CargoLine::parse(line);
+        if kind.is_launch() || kind == CargoLine::Finished {
+            return false;
+        }
+        error |= kind == CargoLine::Error;
+    }
+    error
 }
 
 fn cargo_launch_banner(line: &str) -> bool {
-    is_cargo_doctest_line(line) || is_cargo_running_line(line)
+    CargoLine::parse(line).is_launch()
 }
 
 /// Every completed test's wall, then the test a blown budget killed: its

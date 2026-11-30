@@ -704,7 +704,7 @@ mod serial_record_tests {
   '{"type":"suite","event":"started","test_count":1}' \
   '{"type":"test","event":"started","name":"example"}' \
   '{"type":"test","event":"ok","name":"example"}' \
-  '{"type":"suite","event":"ok","passed":1,"failed":0,"ignored":0,"filtered_out":0}'
+  '{"type":"suite","event":"ok","passed":1,"failed":0,"ignored":0,"measured":0,"filtered_out":0}'
 sleep 10 </dev/null 2>/dev/null &
 exit 0
 "#,
@@ -735,7 +735,7 @@ exit 0
         let parsed = parse_test_output(&stdout.lines().collect::<Vec<_>>());
         assert!(parsed.is_complete());
         assert_eq!(parsed.passed, 1);
-        assert!(!super::zero_test_run(&parsed));
+        assert_eq!(run.outcome.summary_counts(), (1, 0));
         assert_eq!(lane_verdict(&run.outcome), LaneVerdict::Incomplete);
         assert!(run.outcome.incomplete_reason().contains("before it reached EOF"));
     }
@@ -2648,51 +2648,6 @@ warning: `b` (manifest) generated 1 warning
         assert!(line.contains("profile release"), "got: {line}");
         // An unpinned sweep says nothing - it is the command's default.
         assert!(!describe(&crate::profile::PlannedSweep::from(crate::profile::SweepDecl::default()), true, &Selection::Bare).contains("profile"));
-    }
-
-    fn parsed(passed: usize, failed: usize, ignored: usize, filtered_out: usize, suites: usize) -> crate::test_runner::ParsedTestResults {
-        crate::test_runner::ParsedTestResults {
-            failures: Vec::new(),
-            passed,
-            failed,
-            ignored,
-            filtered_out,
-            suites,
-            duration: None,
-            completeness: crate::test_runner::Completeness::Complete,
-        }
-    }
-
-    #[test]
-    fn zero_test_run_flags_zero_suites() {
-        // Cargo exited 0 but the parser never saw a `test result:` line.
-        // Either parse failure or `--test cli_x` matched no test crate.
-        assert!(zero_test_run(&parsed(0, 0, 0, 0, 0)));
-    }
-
-    #[test]
-    fn zero_test_run_flags_all_filtered_out() {
-        // The classic silent-wrong-run shape: `--skip` or the positional
-        // name filter excluded every test in the matched suite(s).
-        assert!(zero_test_run(&parsed(0, 0, 0, 5, 1)));
-    }
-
-    #[test]
-    fn zero_test_run_does_not_flag_empty_suite() {
-        // A package that legitimately defines no tests reports
-        // `0 passed; 0 filtered out` over one suite. Not a wrong run.
-        assert!(!zero_test_run(&parsed(0, 0, 0, 0, 1)));
-    }
-
-    #[test]
-    fn zero_test_run_does_not_flag_normal_pass() {
-        assert!(!zero_test_run(&parsed(12, 0, 0, 3, 1)));
-    }
-
-    #[test]
-    fn zero_test_run_does_not_flag_only_ignored() {
-        // `#[ignore]` tests still count - the user opted in.
-        assert!(!zero_test_run(&parsed(0, 0, 4, 0, 1)));
     }
 
     #[test]

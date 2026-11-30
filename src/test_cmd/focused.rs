@@ -31,21 +31,10 @@ use crate::output::ConsoleSession;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use serde_json::Value;
-
 use crate::check_cmd::{DirectRuntime, TestBinary};
 use crate::error::DevError;
 use crate::test_runner;
 use crate::test_runner::ceilings::LISTING_WALL_TIMEOUT;
-
-/// One entry a harness reported in discovery.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Listed {
-    pub(super) name: String,
-}
-
-/// The libtest flags a discovery listing runs with.
-const DISCOVERY_ARGS: [&str; 5] = test_runner::LibtestArgs::discovery_argv();
 
 /// What one package manifest says about harness generation, per target.
 #[derive(Debug, Default)]
@@ -169,7 +158,8 @@ pub(super) fn discover(
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_os_str()))
         .collect();
-    let args = DISCOVERY_ARGS.map(str::to_owned);
+    let discovery_args = test_runner::LibtestArgs::listing_args(&[], true);
+    let args: Vec<_> = discovery_args.iter().map(|arg| (*arg).to_owned()).collect();
     let command = crate::output::CommandLine {
         program: binary.executable.as_ref(),
         args: &args,
@@ -179,7 +169,7 @@ pub(super) fn discover(
     let run = test_runner::run_listing(
         console,
         &binary.executable,
-        &DISCOVERY_ARGS,
+        &discovery_args,
         &cwd,
         &env_pairs,
         LISTING_WALL_TIMEOUT,
@@ -204,27 +194,8 @@ pub(super) fn discover(
             }
         ))
     };
-    if run.timed_out {
-        return Err(fail(format!(
-            "the listing ran past {}s and was killed - a libtest listing answers at once, so a \
-             static constructor or a custom harness is doing work (or hanging) first",
-            LISTING_WALL_TIMEOUT.as_secs()
-        )));
-    }
-    if run.unsettled {
-        return Err(fail(
-            "its output did not close after it exited, so the listing may be truncated".into(),
-        ));
-    }
-    if !run.status.success() {
-        return Err(fail(format!(
-            "the listing exited unsuccessfully ({})",
-            run.status
-        )));
-    }
-    let stdout = std::str::from_utf8(&run.stdout)
-        .map_err(|_| fail("the listing was not valid UTF-8".into()))?;
-    let names = parse_discovery(stdout)
+    let names = run
+        .decode(test_runner::discovery::Format::Json)
         .map_err(fail)?
         .into_iter()
         .map(|listed| listed.name)
@@ -234,86 +205,6 @@ pub(super) fn discover(
         cwd,
         env: envelope,
     })
-}
-
-/// Parse a libtest JSON discovery stream into its entries.
-///
-/// The stream must open with one `discovery` record, list entries, and close
-/// with one `completed` record whose counts agree with what was listed.
-/// Lines that are not libtest records (a static constructor printing to
-/// stdout) are passed over; what makes a listing trustworthy is the bracket
-/// and the counts, not the absence of noise.
-fn parse_discovery(stdout: &str) -> Result<Vec<Listed>, String> {
-    let mut started = false;
-    let mut completed = false;
-    let mut entries = Vec::new();
-    let (mut tests, mut benches, mut ignored) = (0_u64, 0_u64, 0_u64);
-    for line in stdout.lines() {
-        let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
-            continue;
-        };
-        let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
-        let event = val.get("event").and_then(Value::as_str).unwrap_or("");
-        match (kind, event) {
-            ("suite", "discovery") => {
-                if started {
-                    return Err("the listing opened discovery twice".into());
-                }
-                started = true;
-            }
-            ("test" | "benchmark", "discovered") => {
-                if !started || completed {
-                    return Err("an entry arrived outside the discovery sequence".into());
-                }
-                let Some(name) = val.get("name").and_then(Value::as_str) else {
-                    return Err("a discovered entry carried no name".into());
-                };
-                if val.get("ignore").and_then(Value::as_bool) == Some(true) {
-                    ignored += 1;
-                }
-                if kind == "test" {
-                    tests += 1;
-                } else {
-                    benches += 1;
-                }
-                entries.push(Listed {
-                    name: name.to_owned(),
-                });
-            }
-            ("suite", "completed") => {
-                if !started || completed {
-                    return Err("the listing closed discovery without opening it".into());
-                }
-                completed = true;
-                let count = |k: &str| val.get(k).and_then(Value::as_u64);
-                if count("tests") != Some(tests)
-                    || count("benchmarks") != Some(benches)
-                    || count("ignored") != Some(ignored)
-                {
-                    return Err(format!(
-                        "the listing's counts ({} tests, {} benchmarks, {} ignored) disagree with \
-                         the {} entries it listed",
-                        count("tests").unwrap_or(0),
-                        count("benchmarks").unwrap_or(0),
-                        count("ignored").unwrap_or(0),
-                        entries.len()
-                    ));
-                }
-            }
-            _ => {}
-        }
-    }
-    if !started {
-        return Err(
-            "it produced no libtest discovery output - not a libtest harness, or a \
-                    custom one that ignores `--list --format json`"
-                .into(),
-        );
-    }
-    if !completed {
-        return Err("the discovery sequence never completed - the listing was cut short".into());
-    }
-    Ok(entries)
 }
 
 /// Match the invocation's substring against the discovered full name.
@@ -326,87 +217,6 @@ pub(super) fn matches(name: &str, filter: &str) -> bool {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-
-    fn stream(lines: &[&str]) -> String {
-        lines.join("\n")
-    }
-
-    const OPEN: &str = r#"{ "type": "suite", "event": "discovery" }"#;
-
-    fn entry(kind: &str, name: &str, ignore: bool) -> String {
-        format!(
-            r#"{{ "type": "{kind}", "event": "discovered", "name": "{name}", "ignore": {ignore}, "ignore_message": "", "source_path": "src/lib.rs", "start_line": 1, "start_col": 1, "end_line": 1, "end_col": 2 }}"#
-        )
-    }
-
-    fn close(tests: u64, benches: u64, ignored: u64) -> String {
-        format!(
-            r#"{{ "type": "suite", "event": "completed", "tests": {tests}, "benchmarks": {benches}, "total": {}, "ignored": {ignored} }}"#,
-            tests + benches
-        )
-    }
-
-    #[test]
-    fn a_complete_listing_yields_tests_benchmarks_and_ignored_alike() {
-        let s = stream(&[
-            OPEN,
-            &entry("test", "a::one", false),
-            &entry("test", "a::two", true),
-            &entry("benchmark", "b::bench", false),
-            &close(2, 1, 1),
-        ]);
-        let names: Vec<String> = parse_discovery(&s)
-            .unwrap()
-            .into_iter()
-            .map(|l| l.name)
-            .collect();
-        assert_eq!(names, vec!["a::one", "a::two", "b::bench"]);
-    }
-
-    // An empty harness is a real, empty listing - bracketed and counted.
-    #[test]
-    fn an_empty_listing_is_still_a_listing() {
-        assert_eq!(
-            parse_discovery(&stream(&[OPEN, &close(0, 0, 0)])).unwrap(),
-            Vec::new()
-        );
-    }
-
-    // The cases terse output cannot tell apart from a smaller real listing.
-    #[test]
-    fn silence_truncation_and_miscounts_are_errors_not_empty_listings() {
-        assert!(
-            parse_discovery("")
-                .unwrap_err()
-                .contains("no libtest discovery output")
-        );
-        assert!(parse_discovery("my own harness ran\n").is_err());
-        let truncated = stream(&[OPEN, &entry("test", "a::one", false)]);
-        assert!(
-            parse_discovery(&truncated)
-                .unwrap_err()
-                .contains("never completed")
-        );
-        let miscounted = stream(&[OPEN, &entry("test", "a::one", false), &close(2, 0, 0)]);
-        assert!(
-            parse_discovery(&miscounted)
-                .unwrap_err()
-                .contains("disagree")
-        );
-    }
-
-    // A static constructor printing to stdout does not invalidate a listing
-    // whose bracket and counts are intact.
-    #[test]
-    fn constructor_noise_around_a_complete_listing_is_passed_over() {
-        let s = stream(&[
-            "logger initialised",
-            OPEN,
-            &entry("test", "a::one", false),
-            &close(1, 0, 0),
-        ]);
-        assert_eq!(parse_discovery(&s).unwrap().len(), 1);
-    }
 
     #[test]
     fn matching_is_libtests_contains_or_equals() {

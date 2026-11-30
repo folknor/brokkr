@@ -357,6 +357,7 @@ where
     let stderr_tap = primary.clone();
     let program_t = program.to_owned();
     let stderr_console = console.clone();
+    let cargo_stderr = launch == Launch::Cargo;
     let stderr_thread = thread::spawn(move || {
         let capture = drain_stderr(
             stderr_pipe,
@@ -364,12 +365,12 @@ where
             &cancel_t,
             forward_stderr_line,
             start,
-            move |elapsed| {
+            cargo_stderr.then_some(move |elapsed| {
                 if let Ok(mut slot) = build_elapsed_t.lock() {
                     *slot = Some(elapsed);
                 }
                 on_build_finished(elapsed);
-            },
+            }),
         );
         if let Err(reason) = capture {
             stderr_console.detail(&format!("{program_t} stderr {reason}"));

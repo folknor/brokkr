@@ -547,13 +547,14 @@ fn binary_list(
     env_refs: &[(&str, &str)],
     runtime: &DirectRuntime,
 ) -> Result<Listing, DevError> {
-    let args = test_runner::LibtestArgs::listing_args(libtest_args);
+    use test_runner::discovery::{Format, Kind};
+
     let (cwd, env_owned) = runtime.envelope(binary, env_refs)?;
     let env: Vec<_> = env_owned
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_os_str()))
         .collect();
-    let command = || {
+    let command = |args: &[&str]| {
         let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
         output::CommandLine {
             program: binary.executable.as_ref(),
@@ -562,129 +563,57 @@ fn binary_list(
         }
         .with_environment(env.iter().map(|&(key, _)| key), &[])
     };
-    // Launched as a test run is (own process group, run token, hold
-    // capability), with its output bounded after exit: see `run_listing`.
-    let run = crate::test_runner::run_listing(
-        console,
-        &binary.executable,
-        &args,
-        &cwd,
-        &env,
-        LISTING_WALL_TIMEOUT,
-        &crate::test_runner::RunContext::process(console),
-    )
-    .inspect_err(|error| {
-        if !matches!(error, DevError::Interrupted) {
-            console.error(&format!("failing command: {}", command()));
-        }
-    })?;
-    let failed = |reason: String, stderr: &str| {
+    let launch = |args: &[&str]| {
+        test_runner::run_listing(
+            console,
+            &binary.executable,
+            args,
+            &cwd,
+            &env,
+            LISTING_WALL_TIMEOUT,
+            &test_runner::RunContext::process(console),
+        )
+        .inspect_err(|error| {
+            if !matches!(error, DevError::Interrupted) {
+                console.error(&format!("failing command: {}", command(args)));
+            }
+        })
+    };
+    let mut args = test_runner::LibtestArgs::listing_args(libtest_args, true);
+    let mut run = launch(&args)?;
+    if run.refused_json() {
+        args = test_runner::LibtestArgs::listing_args(libtest_args, false);
+        run = launch(&args)?;
+    }
+    let entries = run.decode(Format::JsonOrText).map_err(|reason| {
         DevError::ReportedDiagnostic(console.report_errors([
-            format!("failing command: {}", command()),
-            reason,
-            stderr.to_owned(),
-        ]))
-    };
-    if run.unsettled {
-        return Err(failed(
-            "the listing's output did not close after it exited - something it started still \
-             holds the pipe - so the listing may be truncated and is not used".into(),
-            "",
-        ));
-    }
-    let captured = run;
-    if captured.timed_out {
-        return Err(failed(
+            format!("failing command: {}", command(&args)),
             format!(
-                "the listing ran past {}s and was killed - a libtest `--list` answers at once, so a \
-                 static constructor or a custom harness is doing work (or hanging) before it lists",
-                LISTING_WALL_TIMEOUT.as_secs()
+                "{} did not produce a complete libtest listing: {reason}",
+                output::path(Path::new(&binary.executable))
             ),
-            "",
-        ));
+            String::from_utf8_lossy(&run.stderr).into_owned(),
+        ]))
+    })?;
+    let mut listing = Listing::default();
+    for entry in entries {
+        match entry.kind {
+            Kind::Test => listing.tests.push(entry.name),
+            Kind::Benchmark => listing.benchmarks.push(entry.name),
+        }
     }
-
-    if !captured.success() {
-        return Err(failed(
-            format!("the listing exited unsuccessfully ({})", captured.status),
-            &String::from_utf8_lossy(&captured.stderr),
-        ));
+    for names in [&mut listing.tests, &mut listing.benchmarks] {
+        names.sort();
+        names.dedup();
     }
-    // A listing that is not a libtest listing must fail enumeration rather than
-    // contribute an empty set. Silently treating "this binary does not speak
-    // --list" as "this binary has no tests" is how a coverage audit certifies a
-    // universe it never saw - and a green audit is taken as evidence.
-    let stdout = String::from_utf8_lossy(&captured.stdout);
-    let Some(listing) = Listing::parse(&stdout) else {
-        return Err(failed(format!(
-            "{} did not produce a complete libtest listing (no `N tests, M benchmarks` tally, or \
-             one that disagrees with the entries listed above it). A target \
-             built with `harness = false`, or any custom harness that ignores `--list`, cannot be \
-             enumerated - so it cannot be audited or run through the isolated lane. Exclude the \
-             target from this sweep, or give it a libtest harness.",
-            output::path(Path::new(&binary.executable))
-        ), ""));
-    };
     Ok(listing)
 }
 
-/// One binary's `--list` answer: its tests, and its `#[bench]` functions -
-/// not tests, but executed once in test mode by a `cargo test` run.
+/// One binary's `--list` answer: its tests and its benchmark functions.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Listing {
     pub(crate) tests: Vec<String>,
     pub(crate) benchmarks: Vec<String>,
-}
-
-impl Listing {
-    /// Read the names and verify the text tally from the same listing.
-    /// Require a tally even for an empty listing so a custom harness that
-    /// ignores `--list` cannot silently shrink a coverage universe. Keep
-    /// checking raw row counts before sorting and deduplicating the names.
-    /// Focused discovery has a separate, framed libtest JSON protocol.
-    fn parse(stdout: &str) -> Option<Self> {
-        let mut tallied = None::<(u64, u64)>;
-        let mut listed = (0_u64, 0_u64);
-        let mut listing = Self::default();
-        for line in stdout.lines().map(str::trim) {
-            if let Some((tests, benchmarks)) = list_tally(line) {
-                let (total_tests, total_benchmarks) = tallied.unwrap_or_default();
-                tallied = Some((
-                    total_tests.checked_add(tests)?,
-                    total_benchmarks.checked_add(benchmarks)?,
-                ));
-            } else if let Some(name) = line.strip_suffix(": test") {
-                listed.0 = listed.0.checked_add(1)?;
-                if !name.is_empty() {
-                    listing.tests.push(name.to_owned());
-                }
-            } else if let Some(name) = line.strip_suffix(": benchmark") {
-                listed.1 = listed.1.checked_add(1)?;
-                if !name.is_empty() {
-                    listing.benchmarks.push(name.to_owned());
-                }
-            }
-        }
-        if tallied != Some(listed) {
-            return None;
-        }
-        for names in [&mut listing.tests, &mut listing.benchmarks] {
-            names.sort();
-            names.dedup();
-        }
-        Some(listing)
-    }
-}
-
-/// The closing `N tests, M benchmarks` tally, with either noun inflection.
-fn list_tally(line: &str) -> Option<(u64, u64)> {
-    let (tests, benches) = line.split_once(", ")?;
-    let counted = |part: &str, noun: &str, plural: &str| {
-        let (n, word) = part.split_once(' ')?;
-        let n = n.parse::<u64>().ok()?;
-        (word == noun || word == plural).then_some(n)
-    };
-    Some((counted(tests, "test", "tests")?, counted(benches, "benchmark", "benchmarks")?))
 }
 
 /// One classified Cargo target selector, as [`filter_binaries`] evaluates it.

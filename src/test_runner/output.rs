@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-use super::cargo_stderr::{CargoEvidence, cargo_evidence, is_cargo_status_line};
+use super::cargo_stderr::{CargoEvidence, CargoLine, cargo_evidence};
 
 // --- Shared test output parser ---
 
@@ -80,6 +80,7 @@ impl ParsedTestResults {
     }
 
     /// Tests actually accounted for. Meaningless unless [`Self::is_complete`].
+    #[cfg(test)]
     pub fn accounted(&self) -> usize {
         self.passed + self.failed + self.ignored
     }
@@ -211,12 +212,8 @@ pub(crate) fn parse_test_output_with_stderr(
             open_suite_verdicts.push(name.to_owned());
         }
 
-        let trimmed = line.trim_start();
         if suite_start
             || line.starts_with("running ")
-            || trimmed.starts_with("Compiling")
-            || trimmed.starts_with("Downloading")
-            || trimmed.starts_with("Finished")
             || (line.starts_with("test ") && line.ends_with("... ok"))
         {
             continue;
@@ -614,7 +611,7 @@ fn render_test(stdout: &str, stderr: &str, origin: &StderrOrigin) -> TestReport 
     // `test failed` / `process didn't exit successfully` wrapper. Those
     // live only in stderr, so the compact "all passed" summary would
     // bury the one thing the user needs to see.
-    let harness_failure = stderr_has_harness_failure(stderr);
+    let harness_failure = stderr_has_harness_failure(stderr, !direct);
 
     // All passed by libtest's count - compact summary, unless the
     // process aborted around it (in which case surface the abort too).
@@ -623,7 +620,7 @@ fn render_test(stdout: &str, stderr: &str, origin: &StderrOrigin) -> TestReport 
     // non-zero `failed` tally means the parser could not attribute the
     // failures, not that there were none, and routing that to the compact
     // "all passed" summary is how a red run reads as green-ish.
-    if parsed.failures.is_empty() && parsed.failed == 0 && parsed.suites > 0 {
+    if parsed.failures.is_empty() && parsed.failed == 0 && parsed.is_complete() {
         // A direct launch reaches here only failed, and its stderr may hold
         // the reason in a shape no harness marker matches, so all of it shows.
         if direct {
@@ -763,12 +760,14 @@ fn harness_crashes(stdout: &str, stderr: &str) -> Vec<String> {
     let mut out: Vec<String> = stderr
         .lines()
         .filter_map(|l| {
-            let rest = l
-                .trim_start()
-                .strip_prefix("process didn't exit successfully: `")?;
-            let (cmd, tail) = rest.split_once('`')?;
-            let signal = tail.trim().strip_prefix("(signal: ")?.strip_suffix(')')?;
-            let mut words = cmd.split_whitespace();
+            let CargoLine::ProcessExit {
+                command,
+                signal: Some(signal),
+            } = CargoLine::parse(l)
+            else {
+                return None;
+            };
+            let mut words = command.split_whitespace();
             let mut exe = words.next()?;
             // Under harness isolation cargo names its runner - brokkr, then
             // the shim marker (`test_runner::harness_shim::RUNNER_ARG`) -
@@ -799,15 +798,15 @@ fn harness_crashes(stdout: &str, stderr: &str) -> Vec<String> {
 /// wrapper. The renderer only runs on a failed verdict (which, on the
 /// serial lane, can come with cargo exiting zero), so these are the
 /// failure-without-a-FAILED-line cases.
-fn stderr_has_harness_failure(stderr: &str) -> bool {
+fn stderr_has_harness_failure(stderr: &str, cargo: bool) -> bool {
     stderr.lines().any(|l| {
-        let t = l.trim_start();
-        t.starts_with("error: test failed")
-            || t.starts_with("error: doctest failed")
-            || t.starts_with("process didn't exit successfully")
-            || t.contains("(signal:")
-            || t.contains("non-unwinding panic")
-            || t.contains("panic in a destructor")
+        (cargo
+            && matches!(
+                CargoLine::parse(l),
+                CargoLine::TestFailed | CargoLine::DoctestFailed | CargoLine::ProcessExit { .. }
+            ))
+            || l.contains("non-unwinding panic")
+            || l.contains("panic in a destructor")
     })
 }
 
@@ -820,7 +819,7 @@ fn stderr_has_harness_failure(stderr: &str) -> bool {
 fn harness_failure_excerpt(stderr: &str) -> String {
     let kept: String = stderr
         .lines()
-        .filter(|line| !is_cargo_status_line(line))
+        .filter(|line| !CargoLine::parse(line).is_status())
         .map(|line| format!("{line}\n"))
         .collect();
     whole_stderr(&kept)

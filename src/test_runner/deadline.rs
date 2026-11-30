@@ -3,7 +3,7 @@
 //! collect, stop, collect, kill sequence every watchdog enforces a verdict by.
 
 use crate::output::ConsoleSession;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -378,21 +378,8 @@ pub(super) struct TestTracker {
     /// until the runner retires its tracker, the no-completion clock covers
     /// tests whose start events might have been lost.
     pub(super) executing: bool,
-    /// When brokkr last saw *new* lifecycle progress: a suite announcing itself,
-    /// or the first sighting of a test starting or completing. Bounded by the
-    /// per-test cap - see [`TestTracker::timed_out`] for why a no-progress clock
-    /// is needed on top of the per-test one, and `observe_start` for why only
-    /// first sightings count.
+    /// The last accepted suite start, test start or terminal record.
     pub(super) last_progress: Instant,
-    /// Names whose start has been counted since the last accepted suite start,
-    /// so a repeated start within that suite cannot refresh the clock.
-    pub(super) seen: HashSet<String>,
-    /// Names whose completion has been counted, for the same reason.
-    pub(super) finished: HashSet<String>,
-    /// Whether a suite is open - started and not yet summarised. A suite-started
-    /// record arriving while one is already open is not a boundary, and must not
-    /// reset the once-per-name sets: see [`TestTracker::observe_suite_start`].
-    pub(super) in_suite: bool,
     /// When the in-flight set last changed (or the run began): the start of
     /// the current no-test-in-flight window, which [`IDLE_TIMEOUT`] bounds.
     pub(super) idle_since: Instant,
@@ -405,35 +392,20 @@ impl Default for TestTracker {
             completed: Vec::new(),
             executing: false,
             last_progress: Instant::now(),
-            seen: HashSet::new(),
-            finished: HashSet::new(),
-            in_suite: false,
             idle_since: Instant::now(),
         }
     }
 }
 
 impl TestTracker {
+    /// The protocol reducer has admitted the start. Age the test from the
+    /// observation even if it took the suite time to reach its first test.
     pub(super) fn observe_start(&mut self, name: String) {
-        // Refreshes the no-completion clock on the first report of this name
-        // within the suite.
-        //
-        // It must refresh at all, or the clock false-kills honest runs: a suite
-        // that announces itself at t=0, starts its first test at t=2 and finishes
-        // it at t=19 has broken no budget, yet a clock armed only by the suite
-        // event fires at t=20 and kills a healthy test.
-        //
-        // Replaying a start or completion for the same name buys no further
-        // refresh within the suite. A test can report new names on stdout or
-        // report a summary and start another suite, so the wall clock still
-        // bounds a stream that keeps claiming progress.
-        let first_sighting = self.seen.insert(name.clone());
-        self.current.entry(name).or_insert_with(Instant::now);
-        self.idle_since = Instant::now();
+        let now = Instant::now();
+        self.current.insert(name, now);
+        self.idle_since = now;
+        self.last_progress = now;
         self.executing = true;
-        if first_sighting {
-            self.last_progress = Instant::now();
-        }
     }
 
     /// A test finished. `ran` is false for an `ignored` result: libtest emits
@@ -444,57 +416,23 @@ impl TestTracker {
     /// timing history - counting it there reported ignored tests as passed and
     /// made an all-`#[ignore]` binary look like it had run something.
     pub(super) fn observe_result(&mut self, name: &str, ran: bool) {
-        let first_completion = self.finished.insert(name.to_owned());
         if let Some(started) = self.current.remove(name)
             && ran
         {
             self.completed.push((name.to_owned(), started.elapsed()));
         }
-        self.idle_since = Instant::now();
-        self.executing = true;
-        // Once per name, for the forgery reason above.
-        if first_completion {
-            self.last_progress = Instant::now();
-        }
+        let now = Instant::now();
+        self.idle_since = now;
+        self.last_progress = now;
     }
 
-    /// A suite announced itself: test execution has begun, so the per-test cap
-    /// applies from here even before any individual test is seen starting.
+    /// A suite began. The no-completion clock applies until this process
+    /// exits, including the period between its final summary and exit.
     pub(super) fn observe_suite_start(&mut self) {
+        let now = Instant::now();
         self.executing = true;
-        self.idle_since = Instant::now();
-        // Honoured only when no suite is open.
-        //
-        // Resetting on every suite-started record was an unbounded forgery
-        // channel: a hung test could print `suite/started` then `test/started` on
-        // a loop, and each cycle cleared the once-per-name guard and refreshed the
-        // clock, so the per-test ceiling never fired. A real stream opens a suite,
-        // runs it, closes it with `suite/ok` or `suite/failed`, and only then
-        // opens the next; a second start with the previous suite still open is
-        // not a suite boundary.
-        if self.in_suite {
-            return;
-        }
-        self.in_suite = true;
-        self.last_progress = Instant::now();
-        // Names are unique within a suite, not within an invocation: cargo runs
-        // every test binary of a selection in ONE invocation, and the same path
-        // legitimately exists in two of them (`tests::works` in a lib's unit
-        // tests and in an integration target). Keeping the once-per-name sets
-        // across the whole stream meant the second binary's occurrence refreshed
-        // nothing, so a healthy test could be killed for a name an earlier binary
-        // had already spent.
-        self.seen.clear();
-        self.finished.clear();
-    }
-
-    /// A suite reported its summary, so the next suite-started record is
-    /// accepted as a boundary. See [`Self::observe_suite_start`].
-    pub(super) fn observe_suite_end(&mut self) {
-        // A live test can print the same summary. Disarming the no-completion
-        // clock here would give a test whose start was lost the idle window.
-        // The runner can retire a tracker when its process actually exits.
-        self.in_suite = false;
+        self.idle_since = now;
+        self.last_progress = now;
     }
 
     /// How long until the soonest thing this tracker bounds comes due, so the

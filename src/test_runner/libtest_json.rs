@@ -5,7 +5,10 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 
 use super::procgroup::{pipe_is_empty, read_chunk_or_idle};
-use super::{BuildGate, Chunk, ObsEvent, StreamEnd, StreamTap, TestResult, TestTracker};
+use super::{
+    BuildGate, Chunk, ObsEvent, ProtocolIssue, StreamEnd, StreamOutcome, StreamSource, StreamTap,
+    TestResult, TestTracker,
+};
 use serde_json::Value;
 
 /// Line-buffered drain of the parallel runner's stdout, which is libtest's
@@ -40,10 +43,7 @@ where
     F: FnMut(&str),
     D: FnMut(bool),
 {
-    let mut recon = JsonReconstructor {
-        tap,
-        ..JsonReconstructor::default()
-    };
+    let mut recon = JsonReconstructor::new(tap);
     let emit = |out: &[String], buf: &Mutex<Vec<u8>>, forward_line: &mut F| {
         for text in out {
             if let Ok(mut b) = buf.lock() {
@@ -79,7 +79,7 @@ where
                 if line.last() == Some(&b'\r') {
                     line.pop();
                 }
-                let out = recon.observe(&String::from_utf8_lossy(&line), tracker);
+                let out = recon.observe(&line, tracker);
                 emit(&out, buf, &mut forward_line);
                 line.clear();
             } else {
@@ -89,7 +89,7 @@ where
     };
     let framed = line.is_empty();
     if !framed {
-        let out = recon.observe(&String::from_utf8_lossy(&line), tracker);
+        let out = recon.unframed(&line);
         emit(&out, buf, &mut forward_line);
     }
     recon.report(ObsEvent::StreamEnded { end });
@@ -97,7 +97,7 @@ where
 }
 
 /// Turns libtest's JSON event stream back into the human libtest text the
-/// downstream parsers ([`crate::test_runner::parse_test_output`],
+/// downstream parsers ([`super::output::parse_test_output`],
 /// [`crate::test_runner::filter_test`]) expect, while driving the
 /// [`TestTracker`] the watchdog ages.
 ///
@@ -121,6 +121,7 @@ pub(super) struct JsonReconstructor {
     /// reported - text this reconstructor synthesizes (a dead suite's closure)
     /// is display, never evidence.
     pub(super) tap: Option<StreamTap>,
+    state: StreamOutcome,
 }
 
 /// Split a stdout line into any leading test output and a trailing libtest
@@ -147,152 +148,267 @@ pub(super) struct JsonReconstructor {
 /// record's `{` parses cleanly through end-of-line, so the later boundary is the
 /// correct one. Scanning left to right would hand the earlier, wrong object back.
 ///
-/// # What is deliberately not attempted
-///
-/// A candidate is accepted only if the suffix parses whole as one JSON value and
-/// carries a *recognised* libtest `type`/`event` pair. Arbitrary JSON is not an
-/// event merely because it has a `type` field, and cargo's own
-/// `--message-format=json` records (`reason`, no `type`) pass through untouched.
-///
-/// A test can print a byte-for-byte valid libtest record on the shared stream.
-/// The parser will treat it as a lifecycle event. That can change the
-/// watchdog's in-flight deadlines as well as the reported test activity.
-pub(super) fn split_trailing_event(line: &str) -> Option<(&str, Value)> {
-    if !line.contains('{') {
-        return None;
-    }
-    let mut candidates: Vec<usize> = line.match_indices('{').map(|(i, _)| i).collect();
-    candidates.reverse();
-    for start in candidates {
-        let Ok(val) = serde_json::from_str::<Value>(line[start..].trim_end()) else {
-            continue;
-        };
-        let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
-        let event = val.get("event").and_then(Value::as_str).unwrap_or("");
-        if !is_known_libtest_event(kind, event) {
-            // Parsed, but not one of ours. Do not keep scanning left for a
-            // "better" object: a valid non-event JSON tail means the line is not
-            // an event line.
-            return None;
+/// An object with an unrelated schema is ordinary output. Libtest and test
+/// code share the stdout descriptor, so a correctly shaped record in a
+/// valid position is indistinguishable from a record emitted by libtest.
+pub(super) fn trailing_record(line: &[u8]) -> Option<(&[u8], Value)> {
+    for (start, byte) in line.iter().enumerate().rev() {
+        if *byte == b'{'
+            && let Ok(record) = serde_json::from_slice(&line[start..])
+        {
+            return Some((&line[..start], record));
         }
-        // Verbatim, deliberately not trimmed: trailing spaces before the record
-        // are the test's own output, and downstream status-line filtering
-        // classifies a prefix by its exact text.
-        return Some((&line[..start], val));
     }
     None
 }
 
-/// The `type`/`event` pairs libtest actually emits. Anything else is not an
-/// event, however JSON-shaped.
-fn is_known_libtest_event(kind: &str, event: &str) -> bool {
+fn is_execution_record(value: &Value) -> bool {
     matches!(
-        (kind, event),
-        ("suite", "started" | "ok" | "failed")
-            | ("test", "started" | "ok" | "failed" | "ignored" | "timeout")
+        value.get("type").and_then(Value::as_str),
+        Some("suite" | "test" | "bench")
     )
 }
 
+#[derive(Default)]
+pub(super) struct SuiteSummary {
+    passed: u64,
+    failed: u64,
+    ignored: u64,
+    aborted: bool,
+    measured: u64,
+    filtered_out: u64,
+    exec_time: f64,
+}
+
+impl SuiteSummary {
+    pub(super) fn aborted(failed: u64) -> Self {
+        Self {
+            failed,
+            aborted: true,
+            ..Self::default()
+        }
+    }
+}
+
+struct Record {
+    event: ObsEvent,
+    captured: Option<String>,
+    summary: Option<SuiteSummary>,
+}
+
+impl Record {
+    fn decode(value: &Value) -> Result<Self, String> {
+        let field = |key| format!("missing or invalid {key} field");
+        let count = |key| {
+            value
+                .get(key)
+                .and_then(Value::as_u64)
+                .ok_or_else(|| field(key))
+        };
+        let name = || {
+            value
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| field("name"))
+        };
+        let number = |key| {
+            value
+                .get(key)
+                .and_then(Value::as_f64)
+                .ok_or_else(|| field(key))
+        };
+        let kind = value["type"].as_str();
+        let event = value.get("event").and_then(Value::as_str);
+        let mut captured = None;
+        let mut summary = None;
+        let event = match (kind, event) {
+            (Some("suite"), Some("started")) => ObsEvent::SuiteStarted {
+                test_count: count("test_count")?,
+            },
+            (Some("suite"), Some(verb @ ("ok" | "failed"))) => {
+                let parsed = SuiteSummary {
+                    aborted: false,
+                    passed: count("passed")?,
+                    failed: count("failed")?,
+                    ignored: count("ignored")?,
+                    measured: count("measured")?,
+                    filtered_out: count("filtered_out")?,
+                    exec_time: if value.get("exec_time").is_some() {
+                        number("exec_time")?
+                    } else {
+                        0.0
+                    },
+                };
+                if (verb == "failed") != (parsed.failed != 0) {
+                    return Err("the suite verdict disagrees with its failed count".into());
+                }
+                let event = ObsEvent::LibtestSuiteFinished {
+                    passed: parsed.passed,
+                    failed: parsed.failed,
+                    ignored: parsed.ignored,
+                    measured: parsed.measured,
+                    filtered_out: parsed.filtered_out,
+                };
+                summary = Some(parsed);
+                event
+            }
+            (Some("test"), Some("started")) => ObsEvent::Started { name: name()? },
+            (Some("test"), Some("timeout")) => ObsEvent::SlowWarning { name: name()? },
+            (Some("test"), Some(verb @ ("ok" | "failed" | "ignored"))) => {
+                let result = match verb {
+                    "ok" => TestResult::Ok,
+                    "ignored" => TestResult::Ignored,
+                    _ => TestResult::Failed,
+                };
+                captured = value
+                    .get("stdout")
+                    .map(|stdout| {
+                        stdout
+                            .as_str()
+                            .map(str::to_owned)
+                            .ok_or_else(|| field("stdout"))
+                    })
+                    .transpose()?;
+                ObsEvent::Finished {
+                    name: name()?,
+                    result,
+                }
+            }
+            (Some("bench"), None) if value.get("event").is_none() => {
+                number("median")?;
+                number("deviation")?;
+                ObsEvent::Measured { name: name()? }
+            }
+            _ => return Err("unrecognised type and event combination".into()),
+        };
+        Ok(Self {
+            event,
+            captured,
+            summary,
+        })
+    }
+}
+
 impl JsonReconstructor {
-    /// Consume one raw stdout line, updating `tracker` and returning the human
-    /// libtest lines to emit for it (possibly none, or several).
-    pub(super) fn observe(&mut self, line: &str, tracker: &Mutex<TestTracker>) -> Vec<String> {
-        let Some((prefix, val)) = split_trailing_event(line) else {
-            // No libtest event on this line: test output, a stray print, or
-            // cargo's own `--message-format=json` record (which has `reason`
-            // and no `type`). Pass through untouched.
-            return vec![line.to_owned()];
+    pub(super) fn new(tap: Option<StreamTap>) -> Self {
+        let source = tap
+            .as_ref()
+            .map_or(StreamSource::Process, StreamTap::source);
+        Self {
+            tap,
+            state: StreamOutcome::for_source(source),
+            failures: Vec::new(),
+        }
+    }
+
+    pub(super) fn suite_open(&self) -> bool {
+        self.state.suite_open()
+    }
+
+    pub(super) fn unframed(&self, line: &[u8]) -> Vec<String> {
+        self.report_malformed_candidate(line, "record ended before its newline");
+        vec![String::from_utf8_lossy(line).into_owned()]
+    }
+
+    fn report_malformed_candidate(&self, line: &[u8], message: &str) {
+        let lossy = String::from_utf8_lossy(line);
+        if trailing_record(lossy.as_bytes()).is_some_and(|(_, record)| is_execution_record(&record))
+        {
+            self.report(ObsEvent::RejectedLibtest {
+                issue: ProtocolIssue::MalformedRecord {
+                    detail: message.to_owned(),
+                },
+            });
+        }
+    }
+
+    /// Decode and reduce one framed line before updating clocks or rendering.
+    pub(super) fn observe(
+        &mut self,
+        line: impl AsRef<[u8]>,
+        tracker: &Mutex<TestTracker>,
+    ) -> Vec<String> {
+        let line = line.as_ref();
+        let Some((prefix, value)) =
+            trailing_record(line).filter(|(_, value)| is_execution_record(value))
+        else {
+            if std::str::from_utf8(line).is_err() {
+                self.report_malformed_candidate(line, "record was not valid UTF-8");
+            }
+            return vec![String::from_utf8_lossy(line).into_owned()];
         };
-        let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
-        let event = val.get("event").and_then(Value::as_str).unwrap_or("");
-        // Output that ran into the event keeps its own line, verbatim and first.
-        let mut out = if prefix.is_empty() {
-            Vec::new()
-        } else {
-            vec![prefix.to_owned()]
+        let record = match Record::decode(&value) {
+            Ok(record) => record,
+            Err(detail) => {
+                self.report(ObsEvent::RejectedLibtest {
+                    issue: ProtocolIssue::MalformedRecord { detail },
+                });
+                return vec![String::from_utf8_lossy(line).into_owned()];
+            }
         };
-        out.extend(self.observe_event(kind, event, &val, tracker));
+        let accepted = self.state.accept(&record.event);
+        let mut out = Vec::new();
+        if !prefix.is_empty() {
+            out.push(String::from_utf8_lossy(prefix).into_owned());
+        }
+        match accepted {
+            Ok(()) => {
+                if matches!(record.event, ObsEvent::Measured { .. }) {
+                    // Keep libtest's measurement and optional throughput
+                    // fields in the display output.
+                    out.push(String::from_utf8_lossy(&line[prefix.len()..]).into_owned());
+                }
+                self.apply(record, tracker, &mut out);
+            }
+            Err(issue) => self.report(ObsEvent::RejectedLibtest { issue }),
+        }
         out
     }
 
-    /// Handle one recognised libtest event.
-    fn observe_event(
-        &mut self,
-        kind: &str,
-        event: &str,
-        val: &Value,
-        tracker: &Mutex<TestTracker>,
-    ) -> Vec<String> {
-        let count = |key: &str| val.get(key).and_then(Value::as_u64).unwrap_or(0);
-        match (kind, event) {
-            ("suite", "started") => {
+    fn apply(&mut self, record: Record, tracker: &Mutex<TestTracker>, out: &mut Vec<String>) {
+        let event = record.event;
+        match &event {
+            ObsEvent::SuiteStarted { test_count } => {
                 self.failures.clear();
-                // Execution has begun: the per-test cap now bounds the whole run,
-                // so a lost start record cannot buy a test the idle ceiling.
                 if let Ok(mut t) = tracker.lock() {
                     t.observe_suite_start();
                 }
-                let test_count = count("test_count");
-                self.report(ObsEvent::SuiteStarted { test_count });
-                vec![String::new(), format!("running {test_count} tests")]
+                out.extend([String::new(), format!("running {test_count} tests")]);
             }
-            ("suite", _) => {
-                // A summary closes the suite, so the next suite-started record is
-                // a real boundary rather than a replay.
+            ObsEvent::LibtestSuiteFinished { .. } => {
+                if let Some(summary) = record.summary {
+                    out.extend(self.render_suite_summary(&summary));
+                }
+            }
+            ObsEvent::Started { name } => {
                 if let Ok(mut t) = tracker.lock() {
-                    t.observe_suite_end();
+                    t.observe_start(name.clone());
                 }
-                self.report(ObsEvent::SuiteFinished {
-                    passed: count("passed"),
-                    failed: count("failed"),
-                    ignored: count("ignored"),
-                });
-                self.render_suite_summary(val, event)
             }
-            ("test", "started") => {
-                if let Some(name) = val.get("name").and_then(Value::as_str) {
-                    if let Ok(mut t) = tracker.lock() {
-                        t.observe_start(name.to_owned());
+            ObsEvent::Finished { name, result } => {
+                if let Ok(mut t) = tracker.lock() {
+                    t.observe_result(name, *result != TestResult::Ignored);
+                }
+                let label = match result {
+                    TestResult::Ok => "ok",
+                    TestResult::Ignored => "ignored",
+                    _ => {
+                        self.failures.push((name.clone(), record.captured));
+                        "FAILED"
                     }
-                    self.report(ObsEvent::Started {
-                        name: name.to_owned(),
-                    });
-                }
-                Vec::new()
-            }
-            ("test", "ok") => {
-                let name = self.finish(val, tracker, TestResult::Ok);
-                name.map(|n| vec![format!("test {n} ... ok")])
-                    .unwrap_or_default()
-            }
-            ("test", "ignored") => {
-                // Not a run: see `TestTracker::observe_result`.
-                let name = self.finish(val, tracker, TestResult::Ignored);
-                name.map(|n| vec![format!("test {n} ... ignored")])
-                    .unwrap_or_default()
-            }
-            ("test", "failed") => {
-                let Some(name) = self.finish(val, tracker, TestResult::Failed) else {
-                    return Vec::new();
                 };
-                let captured = val.get("stdout").and_then(Value::as_str).map(str::to_owned);
-                self.failures.push((name.clone(), captured));
-                vec![format!("test {name} ... FAILED")]
+                out.push(format!("test {name} ... {label}"));
             }
-            // libtest's slow-test warning. The test is still running, so it
-            // changes nothing in the tracker - but it is reported rather than
-            // dropped: under brokkr's 20s cap a test can only get there by a
-            // budget that was not enforced, which accounting must see.
-            ("test", "timeout") => {
-                if let Some(name) = val.get("name").and_then(Value::as_str) {
-                    self.report(ObsEvent::SlowWarning {
-                        name: name.to_owned(),
-                    });
+            ObsEvent::Measured { name } => {
+                if let Ok(mut t) = tracker.lock() {
+                    t.observe_result(name, true);
                 }
-                Vec::new()
             }
-            _ => Vec::new(),
+            _ => {}
         }
+        self.report(event);
     }
 
     fn report(&self, event: ObsEvent) {
@@ -301,34 +417,17 @@ impl JsonReconstructor {
         }
     }
 
-    /// Clear a completed test from the tracker, report its terminal record and
-    /// return its name. An ignored result does not count as completed.
-    fn finish(
-        &self,
-        val: &Value,
-        tracker: &Mutex<TestTracker>,
-        result: TestResult,
-    ) -> Option<String> {
-        let name = val.get("name").and_then(Value::as_str)?.to_owned();
-        if let Ok(mut t) = tracker.lock() {
-            t.observe_result(&name, result != TestResult::Ignored);
-        }
-        self.report(ObsEvent::Finished {
-            name: name.clone(),
-            result,
-        });
-        Some(name)
-    }
-
-    /// Render the end-of-suite `failures:` block (if any) plus the
-    /// `test result:` summary line from a `suite` `ok`/`failed` event.
-    pub(super) fn render_suite_summary(&mut self, val: &Value, event: &str) -> Vec<String> {
-        let count = |key: &str| val.get(key).and_then(Value::as_u64).unwrap_or(0);
-        let (passed, failed) = (count("passed"), count("failed"));
-        let (ignored, measured) = (count("ignored"), count("measured"));
-        let filtered_out = count("filtered_out");
-        let exec_time = val.get("exec_time").and_then(Value::as_f64).unwrap_or(0.0);
-
+    /// Render a decoded or display-only suite summary.
+    pub(super) fn render_suite_summary(&mut self, summary: &SuiteSummary) -> Vec<String> {
+        let SuiteSummary {
+            passed,
+            failed,
+            ignored,
+            measured,
+            filtered_out,
+            exec_time,
+            aborted,
+        } = summary;
         let mut out = Vec::new();
         if !self.failures.is_empty() {
             out.push(String::new());
@@ -353,7 +452,7 @@ impl JsonReconstructor {
         }
         self.failures.clear();
 
-        let verb = if failed > 0 || event == "failed" {
+        let verb = if *failed > 0 || *aborted {
             "FAILED"
         } else {
             "ok"

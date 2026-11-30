@@ -17,10 +17,29 @@ pub(crate) enum LaneVerdict {
     Stopped,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum ProtocolIssue {
+    MalformedRecord {
+        detail: String,
+    },
     OverlappingSuite,
+    TestOutsideSuite {
+        name: String,
+    },
+    SuiteCapacityExceeded {
+        announced: u64,
+        name: String,
+    },
+    SuiteCountMismatch {
+        announced: u64,
+        observed: u64,
+    },
     SuiteSummaryWithoutOpen,
+    SuiteMeasurementsMismatch {
+        reported: u64,
+        observed: u64,
+    },
     SuiteTotalsMismatch {
         reported: (u64, u64, u64),
         observed: (u64, u64, u64),
@@ -49,10 +68,27 @@ pub(crate) enum ProtocolIssue {
 impl std::fmt::Display for ProtocolIssue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::MalformedRecord { detail } => write!(f, "malformed libtest record: {detail}"),
+            Self::TestOutsideSuite { name } => write!(f, "{name} reported outside a suite"),
+            Self::SuiteCapacityExceeded { announced, name } => write!(
+                f,
+                "{name} started after the suite had already started its announced {announced} tests"
+            ),
+            Self::SuiteCountMismatch {
+                announced,
+                observed,
+            } => write!(
+                f,
+                "a suite announced {announced} tests but reported {observed} terminal results"
+            ),
             Self::OverlappingSuite => f.write_str("a suite started inside an open suite"),
             Self::SuiteSummaryWithoutOpen => {
                 f.write_str("a suite summary arrived with no open suite")
             }
+            Self::SuiteMeasurementsMismatch { reported, observed } => write!(
+                f,
+                "a suite claimed {reported} measurements; its records show {observed}"
+            ),
             Self::SuiteTotalsMismatch {
                 reported: (passed, failed, ignored),
                 observed: (observed_passed, observed_failed, observed_ignored),
@@ -97,10 +133,14 @@ pub(crate) struct StreamOutcome {
     suites_started: u64,
     suites_finished: u64,
     suite_open: bool,
+    announced: u64,
+    suite_starts: u64,
     /// The slot records land in now. Opened only by a valid suite start, so an
     /// overlapping start keeps the open suite's namespace.
     slot: Slot,
     suite_counts: (u64, u64, u64),
+    suite_measured: u64,
+    filtered_out: u64,
     tests: BTreeMap<(Slot, String), TestObservation>,
     /// The slots each name appeared in, so recurrence and lookup by name do
     /// not scan the stream.
@@ -126,8 +166,12 @@ impl Default for StreamOutcome {
             suites_started: 0,
             suites_finished: 0,
             suite_open: false,
+            announced: 0,
+            suite_starts: 0,
             slot: Slot::Outside,
             suite_counts: (0, 0, 0),
+            suite_measured: 0,
+            filtered_out: 0,
             tests: BTreeMap::new(),
             slots_by_name: BTreeMap::new(),
             end: None,
@@ -159,6 +203,8 @@ impl ExecutionOutcome {
             event,
             ObsEvent::SuiteStarted { .. }
                 | ObsEvent::SuiteFinished { .. }
+                | ObsEvent::LibtestSuiteFinished { .. }
+                | ObsEvent::Measured { .. }
                 | ObsEvent::Started { .. }
                 | ObsEvent::Finished { .. }
         );
@@ -201,6 +247,18 @@ impl ExecutionOutcome {
             .flat_map(|stream| stream.tests.values())
             .filter(|test| test.terminal.is_some())
             .count()
+    }
+
+    /// Summaries validated by the reducer and the tests those suites filtered out.
+    pub(crate) fn summary_counts(&self) -> (u64, u64) {
+        self.streams
+            .values()
+            .fold((0, 0), |(suites, filtered), stream| {
+                (
+                    suites + stream.suites_finished,
+                    filtered.saturating_add(stream.filtered_out),
+                )
+            })
     }
 
     /// Each terminal record's name, retaining occurrences across streams and suites.
@@ -364,94 +422,222 @@ impl ExecutionOutcome {
 }
 
 impl StreamOutcome {
+    pub(super) fn for_source(source: StreamSource) -> Self {
+        Self {
+            source,
+            ..Self::default()
+        }
+    }
+
+    /// Validate an input record before it can reach the clock or the journal.
+    pub(super) fn accept(&mut self, event: &ObsEvent) -> Result<(), ProtocolIssue> {
+        self.reduce(event, true)
+    }
+
     fn observe(&mut self, event: &ObsEvent) {
+        if let Err(issue) = self.reduce(event, false) {
+            self.issues.push(issue);
+        }
+    }
+
+    /// Older journals can contain raw terminal evidence that lacked a start,
+    /// or repeat a name across slots. Keep those observations with their
+    /// anomalies on replay. Live rejection leaves the lifecycle state intact.
+    fn reduce(&mut self, event: &ObsEvent, live: bool) -> Result<(), ProtocolIssue> {
         match event {
-            ObsEvent::SuiteStarted { .. } => {
+            ObsEvent::SuiteStarted { test_count } => {
                 if self.suite_open {
-                    self.issues.push(ProtocolIssue::OverlappingSuite);
-                } else {
-                    self.slot = Slot::Suite(self.suites_started);
+                    return Err(ProtocolIssue::OverlappingSuite);
                 }
+                self.slot = Slot::Suite(self.suites_started);
                 self.suite_open = true;
                 self.suites_started += 1;
+                self.announced = *test_count;
+                self.suite_starts = 0;
                 self.suite_counts = (0, 0, 0);
+                self.suite_measured = 0;
             }
-            ObsEvent::Started { name } => {
-                self.note_slot(name);
-                let state = self.tests.entry((self.slot, name.clone())).or_default();
-                if state.terminal.is_some() {
-                    self.issues
-                        .push(ProtocolIssue::StartAfterTerminal { name: name.clone() });
-                } else if state.started {
-                    self.issues
-                        .push(ProtocolIssue::DuplicateStart { name: name.clone() });
-                }
-                state.started = true;
-            }
-            ObsEvent::Finished { name, result } => {
-                self.note_slot(name);
-                let state = self.tests.entry((self.slot, name.clone())).or_default();
-                if state.terminal.is_some() {
-                    self.issues
-                        .push(ProtocolIssue::RepeatedTerminal { name: name.clone() });
-                } else if !state.started {
-                    self.issues
-                        .push(ProtocolIssue::TerminalWithoutStart { name: name.clone() });
-                }
-                if state.terminal.is_none() {
-                    state.terminal = Some(*result);
-                }
-                if self.suite_open {
-                    match result {
-                        TestResult::Ok => self.suite_counts.0 += 1,
-                        TestResult::Ignored => self.suite_counts.2 += 1,
-                        _ => self.suite_counts.1 += 1,
-                    }
-                }
-            }
-            ObsEvent::StreamEnded { end } => self.end = Some(*end),
-            ObsEvent::Exited { code, signal } => self.exit = Some((*code, *signal)),
-            ObsEvent::Killed { cause, .. } => self.kills.push(*cause),
-            ObsEvent::RunFailed { reason } => self.run_failures.push(*reason),
-            ObsEvent::AttributionRefused { refusal } => self.refusals.push(refusal.clone()),
+            ObsEvent::Started { name } => return self.start(name, live),
+            ObsEvent::Finished { name, result } => return self.finish(name, *result, false, live),
+            ObsEvent::Measured { name } => return self.finish(name, TestResult::Ok, true, live),
             ObsEvent::SuiteFinished {
                 passed,
                 failed,
                 ignored,
             } => {
-                if !self.suite_open {
-                    self.issues.push(ProtocolIssue::SuiteSummaryWithoutOpen);
-                } else if self.suite_counts != (*passed, *failed, *ignored) {
-                    self.issues.push(ProtocolIssue::SuiteTotalsMismatch {
-                        reported: (*passed, *failed, *ignored),
-                        observed: self.suite_counts,
+                return self.close((*passed, *failed, *ignored), 0, 0);
+            }
+            ObsEvent::LibtestSuiteFinished {
+                passed,
+                failed,
+                ignored,
+                measured,
+                filtered_out,
+            } => {
+                return self.close((*passed, *failed, *ignored), *measured, *filtered_out);
+            }
+            ObsEvent::RejectedLibtest { issue } => return Err(issue.clone()),
+            ObsEvent::StreamEnded { end } => self.end = Some(*end),
+            ObsEvent::Exited { code, signal } => self.exit = Some((*code, *signal)),
+            ObsEvent::Killed { cause, .. } => self.kills.push(*cause),
+            ObsEvent::RunFailed { reason } => self.run_failures.push(*reason),
+            ObsEvent::AttributionRefused { refusal } => self.refusals.push(refusal.clone()),
+            ObsEvent::SlowWarning { name } if live => {
+                if !self
+                    .tests
+                    .get(&(self.slot, name.clone()))
+                    .is_some_and(|test| test.started && test.terminal.is_none())
+                {
+                    return Err(ProtocolIssue::MalformedRecord {
+                        detail: format!("slow warning for {name:?} without a running test"),
                     });
                 }
-                self.suite_open = false;
-                self.slot = Slot::Outside;
-                self.suites_finished += 1;
             }
-            // A decline alone is policy evidence. It opens no stdout pipe.
             ObsEvent::SlowWarning { .. }
             | ObsEvent::DoctestDeclined { .. }
             | ObsEvent::StderrCaptureLost { .. } => {}
         }
+        Ok(())
     }
 
-    /// Before `name`'s first record in the current slot: on a stream that
-    /// carries one binary, the name already reported in another slot is that
-    /// binary's harness running it again. Raised once per slot it recurs in.
-    fn note_slot(&mut self, name: &str) {
-        let slots = self.slots_by_name.entry(name.to_owned()).or_default();
-        if slots.contains(&self.slot) {
-            return;
-        }
-        if !slots.is_empty() && !matches!(self.source, StreamSource::Cargo) {
-            self.issues.push(ProtocolIssue::NameAcrossSlots {
+    fn start(&mut self, name: &str, live: bool) -> Result<(), ProtocolIssue> {
+        if live && !self.suite_open {
+            return Err(ProtocolIssue::TestOutsideSuite {
                 name: name.to_owned(),
             });
         }
-        slots.push(self.slot);
+        let key = (self.slot, name.to_owned());
+        if let Some(state) = self.tests.get(&key) {
+            if state.terminal.is_some() {
+                return Err(ProtocolIssue::StartAfterTerminal {
+                    name: name.to_owned(),
+                });
+            }
+            if state.started {
+                return Err(ProtocolIssue::DuplicateStart {
+                    name: name.to_owned(),
+                });
+            }
+        }
+        if live && self.suite_starts >= self.announced {
+            return Err(ProtocolIssue::SuiteCapacityExceeded {
+                announced: self.announced,
+                name: name.to_owned(),
+            });
+        }
+        let slot = self.note_slot(name, live);
+        if live && slot.is_err() {
+            return slot;
+        }
+        self.tests.entry(key).or_default().started = true;
+        self.suite_starts += 1;
+        slot
+    }
+
+    fn finish(
+        &mut self,
+        name: &str,
+        result: TestResult,
+        measured: bool,
+        live: bool,
+    ) -> Result<(), ProtocolIssue> {
+        if live && !self.suite_open {
+            return Err(ProtocolIssue::TestOutsideSuite {
+                name: name.to_owned(),
+            });
+        }
+        let key = (self.slot, name.to_owned());
+        let started = self.tests.get(&key).is_some_and(|test| test.started);
+        if live && !started {
+            return Err(ProtocolIssue::TerminalWithoutStart {
+                name: name.to_owned(),
+            });
+        }
+        let slot = self.note_slot(name, live);
+        if live && slot.is_err() {
+            return slot;
+        }
+        let state = self.tests.entry(key).or_default();
+        if state.terminal.is_some() {
+            return Err(ProtocolIssue::RepeatedTerminal {
+                name: name.to_owned(),
+            });
+        }
+        state.terminal = Some(result);
+        if measured {
+            self.suite_measured += 1;
+        } else if self.suite_open {
+            match result {
+                TestResult::Ok => self.suite_counts.0 += 1,
+                TestResult::Ignored => self.suite_counts.2 += 1,
+                _ => self.suite_counts.1 += 1,
+            }
+        }
+        slot?;
+        if started {
+            Ok(())
+        } else {
+            Err(ProtocolIssue::TerminalWithoutStart {
+                name: name.to_owned(),
+            })
+        }
+    }
+
+    fn close(
+        &mut self,
+        reported: (u64, u64, u64),
+        measured: u64,
+        filtered_out: u64,
+    ) -> Result<(), ProtocolIssue> {
+        if !self.suite_open {
+            return Err(ProtocolIssue::SuiteSummaryWithoutOpen);
+        }
+        if self.suite_counts != reported {
+            return Err(ProtocolIssue::SuiteTotalsMismatch {
+                reported,
+                observed: self.suite_counts,
+            });
+        }
+        if self.suite_measured != measured {
+            return Err(ProtocolIssue::SuiteMeasurementsMismatch {
+                reported: measured,
+                observed: self.suite_measured,
+            });
+        }
+        let observed = reported.0 + reported.1 + reported.2 + measured;
+        // Libtest's own --fail-fast can close a red suite early. Require
+        // the summary to match every observed result even in that case.
+        if observed > self.announced || (observed < self.announced && reported.1 == 0) {
+            return Err(ProtocolIssue::SuiteCountMismatch {
+                announced: self.announced,
+                observed,
+            });
+        }
+        self.suite_open = false;
+        self.slot = Slot::Outside;
+        self.suites_finished += 1;
+        self.filtered_out = self.filtered_out.saturating_add(filtered_out);
+        Ok(())
+    }
+
+    /// Record a name's first occurrence in a slot. The shared Cargo stream
+    /// can reuse a name in a later binary, each with its own suite.
+    fn note_slot(&mut self, name: &str, live: bool) -> Result<(), ProtocolIssue> {
+        let slots = self.slots_by_name.entry(name.to_owned()).or_default();
+        if slots.contains(&self.slot) {
+            return Ok(());
+        }
+        let repeated = !slots.is_empty() && !matches!(self.source, StreamSource::Cargo);
+        if !repeated || !live {
+            slots.push(self.slot);
+        }
+        if repeated {
+            Err(ProtocolIssue::NameAcrossSlots {
+                name: name.to_owned(),
+            })
+        } else {
+            Ok(())
+        }
     }
 
     fn label(&self, id: u64) -> String {

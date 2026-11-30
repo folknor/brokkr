@@ -3,6 +3,7 @@
 use crate::output::ConsoleSession;
 use crate::output::Stream;
 use crate::test_runner;
+use crate::test_runner::CargoLine;
 
 use super::run::SweepPlan;
 
@@ -223,16 +224,20 @@ pub(super) fn make_stderr_forwarder(
     let mut prev_blank = true;
     let console = console.clone();
     move |line| {
-        let want = if is_cargo_running_line(line) {
-            in_test_phase = true;
-            false
-        } else if is_cargo_doctest_line(line) {
-            in_test_phase = true;
-            true
-        } else if in_test_phase {
-            !is_test_phase_noise(line)
-        } else {
-            keep_stderr_compile_line(line, &mut in_compile_block)
+        let kind = CargoLine::parse(line);
+        let want = match kind {
+            CargoLine::Running if !direct => {
+                in_test_phase = true;
+                false
+            }
+            CargoLine::DocTests if !direct => {
+                in_test_phase = true;
+                true
+            }
+            CargoLine::BacktraceHint => false,
+            CargoLine::TestFailed if in_test_phase && !direct => false,
+            _ if in_test_phase => true,
+            _ => keep_stderr_compile_line(line, &mut in_compile_block),
         };
         if want {
             let is_blank = line.trim().is_empty();
@@ -250,10 +255,6 @@ pub(super) fn make_stderr_forwarder(
     }
 }
 
-pub(super) fn is_cargo_doctest_line(line: &str) -> bool {
-    line.trim_start().starts_with("Doc-tests ")
-}
-
 /// Recover diagnostic blocks filtered before a missing launch banner.
 /// Cargo and rustdoc share stderr, and build status arrives on a different
 /// pipe. Replay after a failed run so a scheduling race between the drains
@@ -267,58 +268,15 @@ pub(super) fn suppressed_stderr_diagnostics<'a>(
         let in_diagnostic = in_block || starts_compile_diagnostic(line);
         if !keep_stderr_compile_line(line, &mut in_block)
             && in_diagnostic
-            && !is_test_phase_noise(line)
+            && !matches!(
+                CargoLine::parse(line),
+                CargoLine::BacktraceHint | CargoLine::TestFailed
+            )
         {
             diagnostics.push(line);
         }
     }
     diagnostics.join("\n")
-}
-
-/// Pure-noise lines in the test phase of stderr: the backtrace hint
-/// (brokkr's footer already carries the panic message/location) and
-/// cargo's rerun suggestion (brokkr *is* the rerun tool).
-pub(super) fn is_test_phase_noise(line: &str) -> bool {
-    let t = line.trim_start();
-    t.starts_with("note: run with `RUST_BACKTRACE=1`")
-        || t.starts_with("error: test failed, to rerun pass")
-}
-
-/// Recognize a Cargo or rustc error diagnostic in the pre-build fallback.
-/// Cargo's "test failed" diagnostic identifies an execution failure even
-/// when a crash prevents libtest from writing a result.
-pub(super) fn stderr_indicates_compile_error(line: &str) -> bool {
-    let t = line.trim_start();
-    t.starts_with("error[") || (t.starts_with("error:") && !t.contains("test failed"))
-}
-
-/// Cargo's per-suite launch line: `Running unittests src/lib.rs
-/// (<binary path>)` or `Running tests/bar.rs (<binary path>)`.
-///
-/// Matched by shape rather than the bare "Running " prefix, so a test's own
-/// eprintln! that happens to start with "Running " still passes through. The
-/// shape is the *source* target - `unittests <path>.rs` or `<path>.rs` -
-/// followed by a parenthesized filesystem path, and deliberately says nothing
-/// about where in the target dir that binary lives. It used to require
-/// `/deps/`, which silently stopped matching when cargo moved compiled units
-/// out of `target/<profile>/deps/` and under `target/<profile>/build/<pkg>/
-/// <hash>/out/`. Because this predicate is what flips the stderr forwarder
-/// into test-phase mode, a miss meant every line of a whole test run was
-/// filtered as if it were still cargo compile chatter: the `Running` lines
-/// leaked, `note: run with RUST_BACKTRACE=1` leaked, and a test's own
-/// `warning:`-prefixed output was eaten as a compile-warning block.
-pub(super) fn is_cargo_running_line(line: &str) -> bool {
-    let Some(rest) = line.trim_start().strip_prefix("Running ") else {
-        return false;
-    };
-    let Some(inner) = rest.strip_suffix(')') else {
-        return false;
-    };
-    let Some((target, path)) = inner.rsplit_once(" (") else {
-        return false;
-    };
-    let target = target.strip_prefix("unittests ").unwrap_or(target);
-    target.ends_with(".rs") && path.contains('/')
 }
 
 /// Strip test-harness framing on stdout. The test's own `println!` output,
@@ -364,12 +322,7 @@ pub(super) fn keep_stderr_compile_line(line: &str, in_block: &mut bool) -> bool 
         *in_block = true;
         return false;
     }
-    if trimmed.starts_with("Compiling ")
-        || trimmed.starts_with("Downloading ")
-        || trimmed.starts_with("Checking ")
-        || trimmed.starts_with("Finished ")
-        || trimmed.starts_with("Blocking ")
-    {
+    if CargoLine::parse(line).is_status() {
         return false;
     }
     if trimmed.contains("generated") && trimmed.contains("warning") {
@@ -387,7 +340,11 @@ pub(super) fn keep_stderr_compile_line(line: &str, in_block: &mut bool) -> bool 
 
 fn starts_compile_diagnostic(line: &str) -> bool {
     let line = line.trim_start();
-    line.starts_with("warning:") || line.starts_with("error:") || line.starts_with("error[")
+    line.starts_with("warning:")
+        || matches!(
+            CargoLine::parse(line),
+            CargoLine::Error | CargoLine::TestFailed | CargoLine::DoctestFailed
+        )
 }
 
 #[cfg(test)]

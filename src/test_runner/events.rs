@@ -1,5 +1,6 @@
 //! Typed observations emitted by libtest streams.
 
+use super::ProtocolIssue;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -223,6 +224,14 @@ pub(crate) enum ObsEvent {
         failed: u64,
         ignored: u64,
     },
+    /// The full libtest summary. Older journals used `SuiteFinished`.
+    LibtestSuiteFinished {
+        passed: u64,
+        failed: u64,
+        ignored: u64,
+        measured: u64,
+        filtered_out: u64,
+    },
     Started {
         name: String,
     },
@@ -230,10 +239,18 @@ pub(crate) enum ObsEvent {
         name: String,
         result: TestResult,
     },
+    /// A native benchmark's terminal record in libtest's benchmark mode.
+    Measured {
+        name: String,
+    },
     /// libtest's `test/timeout`: a test past libtest's own 60s warning. Not a
     /// terminal record - the test is still running.
     SlowWarning {
         name: String,
+    },
+    /// A libtest record failed schema or lifecycle validation.
+    RejectedLibtest {
+        issue: ProtocolIssue,
     },
     StreamEnded {
         end: StreamEnd,
@@ -304,6 +321,10 @@ impl StreamTap {
             stream: next_stream_id(),
             source,
         }
+    }
+
+    pub(super) fn source(&self) -> StreamSource {
+        self.source.clone()
     }
 
     pub(crate) fn emit(&self, event: ObsEvent) {

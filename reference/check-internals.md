@@ -359,30 +359,25 @@ names as context only.
 
 ### What the cap can prove
 
-The cap is enforced from a clock fed by libtest's *announcements*, and those
-share one stdout stream with whatever the tests write to it. A test can
-bypass libtest's capture with ordinary safe Rust,
-`write!(std::io::stdout(), "x")`, because libtest installs Rust's capture
-mechanism rather than redirecting the process's OS descriptor. A subprocess
-started with `Command::status()` inherits the descriptor outright. Output with
-no trailing newline gets libtest's next record concatenated onto its line.
-brokkr recovers that case (see `split_trailing_event`), and a record that
-still goes unparsed is a lost event.
+The clocks advance on validated libtest JSON records. An accepted suite
+start, test start or terminal result refreshes the no-completion clock.
+A passing summary must account for every announced test. Libtest's
+`--fail-fast` can close a failed suite early, so the reducer checks a failed
+summary against all results it received. The reducer rejects duplicate
+names, out-of-order events and starts beyond the announced count. A
+summary leaves the no-completion clock armed until the process exits.
 
-Those records also *refresh* the clocks, so a test that emits them could
-otherwise buy itself unlimited time: re-emitting one completion on a timer
-would reset the no-progress clock forever. brokkr therefore counts a refresh
-**once per test name**: each reported name refreshes the clock once per event
-kind within a suite. A reported summary followed by another suite start
-clears both name sets. Within a suite, a forger can spend only as many
-refreshes as distinct names it invents, and a replayed record buys nothing.
+Libtest shares stdout with test code. Writes to the OS descriptor and output
+from subprocesses bypass libtest's capture. When output lacks a trailing
+newline, brokkr looks for a complete JSON object at the end of the line and
+preserves the preceding bytes as display output. Records that fail schema
+or lifecycle checks reach the journal as rejected records, with the cause.
 
-The residual limit is this: on a shared harness, the cap is enforced through a
-stream the tests can write to. A determined test that invents a fresh
-plausible name every twenty seconds is bounded by the sweep backstop, not by
-twenty seconds. An unforgeable per-test cap needs the process to be the unit
-of one test, which the isolated lane, the nextest lane and
-`brokkr test --timeout` give you.
+A byte-for-byte valid record in a valid position can still change the clock.
+A dedicated libtest descriptor would separate ordinary test output from
+events. The sweep wall bounds a shared process even when it prints valid
+lifecycle records. An authoritative per-test wall belongs to a process running one
+test, as in the isolated lane, nextest and `brokkr test --timeout`.
 
 That limit affects the **name**, not the entitlement to kill. If a test's
 terminal event is lost, either that test really has burned its budget, or
@@ -3375,14 +3370,17 @@ invariant, and none is ever deduplicated away:
 - a suite starting inside an open suite
 - a stream its writer closed with the suite still open and nothing recorded
   to explain it
-- suite totals that disagree with the individual records
+- malformed records and lifecycle events outside a suite
+- suite totals that disagree with the announced count or individual results
 - libtest's slow-test warning (past 60s, under a 20s cap)
 - test records on a stream the plan can't attribute
 - an attribution error from the shim
 
 Across streams there's one more: an execution reported by a second stream
-(`duplicate_execution`, see "Identities"). A terminal record without a start
-still records its outcome.
+(`duplicate_execution`, see "Identities"). A newly rejected libtest result
+has no execution outcome. An older journal can retain an outcome from a
+terminal record that lacked a start. Replay retains that result and records
+the anomaly.
 
 A test's identity on a stream is its **slot and name**. The slot is the suite
 it was reported in, opened only by a valid suite start, so an overlapping
@@ -3410,14 +3408,14 @@ test activity has its own report. `brokkr test` uses the same record lines
 and reports a signal or an unexplained nonzero exit in cargo's words when
 it has the process status or cargo's exit diagnostic.
 
-A serial sweep requires a typed `Pass` and a successful cargo exit before
-it checks the summary for a zero-test run. For a pass, a stream with test
-activity or a recorded process exit must reach EOF. A drain cancellation or
+A serial sweep requires a typed `Pass` and a successful cargo exit. The
+sweep checks validated suite summaries and terminal records for a zero-test
+run. For a pass, a stream with test activity or a recorded process exit must reach EOF. A drain cancellation or
 read error on any observation stream blocks a pass, even before the first
 test record. A doctest decline opens no pipe and owes no EOF.
 
 Serial success totals for passed and ignored tests come from terminal
-observations. The filtered-out count still comes from the summary.
+observations. The filtered-out count comes from the validated JSON summary.
 
 ### The green invariant
 
@@ -3571,10 +3569,18 @@ and its tests run like any other. One that doesn't fails the lane or the
 enumeration cleanly ("did not produce a complete libtest listing"), never
 contributing an empty set.
 
-A text listing is complete only when its closing `N tests, M benchmarks`
-tallies, summed, equal the raw count of `: test` and `: benchmark` rows. Both
-totals are checked before the names are sorted and deduplicated, and a listing
-with no tally is refused even when empty.
+Check inventory and focused discovery share a UTF-8 listing decoder.
+A JSON listing opens with `suite/discovery` and closes with
+`suite/completed`. The decoder requires a unique name and boolean ignore
+flag on each entry. It checks the final test, benchmark, total and ignored
+counts against the decoded entries.
+
+Check also understands text listings from custom harnesses. Each closing
+test and benchmark tally must match the rows since the previous tally.
+Check requests JSON first and retries with plain `--list` when the harness
+explicitly rejects a JSON option before emitting stdout. Focused discovery
+requires JSON. Both commands report a timeout ahead of incomplete pipe
+capture, then check the exit status and decode the finished capture.
 
 The one added exposure is a **serial lane under a partial profile**, which
 runs its binaries only through cargo and still has an inventory. There, a
@@ -3657,12 +3663,16 @@ harnesses discovered before the first test runs. Then one lane per sweep and
 sweep's lane expects nothing. A timeout, a watchdog kill or an interrupt
 prints the same report as a `check` run.
 
-The stderr forwarder uses cargo's launch banners to end compile filtering.
-`Running` starts the test phase for binary harnesses. `Doc-tests` starts it
-for rustdoc and stays visible. To classify a doc-only failure, brokkr
-requests a JSON `build-finished` record from cargo. It suppresses cargo's
-machine records on stdout through that record and keeps rendered compiler
-diagnostics on stderr. If cargo exits unsuccessfully without a build status,
+One Cargo stderr adapter classifies launch banners, build completion,
+failure wrappers, process exits and backtrace hints. Its fixtures cover
+coloured and plain banners, verbose rustdoc launches, and target paths
+under both `deps` and build-script output directories. The stderr forwarder
+ends compile filtering at a launch banner and keeps `Doc-tests` visible.
+The build timer uses the same `Finished` classification.
+
+To classify a doc-only failure, brokkr requests a JSON `build-finished`
+record from cargo. It suppresses cargo's machine records on stdout through
+that record and keeps rendered compiler diagnostics on stderr. If cargo exits unsuccessfully without a build status,
 a launch banner or test activity, brokkr falls back to stderr error
 diagnostics. Cargo can fail before it emits a build status. If the build
 succeeded or the runner observed test activity, but no launch banner

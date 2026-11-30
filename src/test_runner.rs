@@ -17,6 +17,7 @@ mod cargo_stderr;
 pub(crate) mod ceilings;
 mod context;
 mod deadline;
+pub(crate) mod discovery;
 mod events;
 mod evidence;
 pub(crate) use evidence::EVIDENCE_POLICIES;
@@ -38,6 +39,7 @@ mod harness_shim;
 pub(crate) use harness_shim::HARNESS_SHIM_POLICIES;
 
 pub(crate) use budget::Budget;
+pub(crate) use cargo_stderr::CargoLine;
 pub(crate) use context::RunContext;
 #[cfg(test)]
 pub(crate) use context::StopSignal;
@@ -60,9 +62,10 @@ use libtest_json::JsonReconstructor;
 pub(crate) use outcome::{
     ExecutionOutcome, LaneVerdict, ProtocolIssue, StreamOutcome, lane_verdict,
 };
+#[cfg(test)]
+pub(crate) use output::parse_test_output;
 pub(crate) use output::{
-    Completeness, ParsedTestResults, filter_cargo_test, filter_test, parse_test_output,
-    parse_test_output_with_stderr, signal_stderr_tail,
+    filter_cargo_test, filter_test, parse_test_output_with_stderr, signal_stderr_tail,
 };
 pub(crate) use plan::{
     BuildGate, GATE_PENDING_BOUND, GateState, HashSite, LibraryDoctest, StrictPlan,

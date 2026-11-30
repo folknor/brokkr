@@ -160,38 +160,6 @@ mod tests {
     }
 
     #[test]
-    fn test_phase_noise_strips_backtrace_hint_and_rerun_line() {
-        assert!(is_test_phase_noise(
-            "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace"
-        ));
-        assert!(is_test_phase_noise(
-            "error: test failed, to rerun pass `-p brokkr --bin brokkr`"
-        ));
-        // Real panic content and other notes survive.
-        assert!(!is_test_phase_noise(
-            "thread 'foo' panicked at src/x.rs:1:1:"
-        ));
-        assert!(!is_test_phase_noise("note: something else entirely"));
-        assert!(!is_test_phase_noise("error: a genuine test eprintln"));
-    }
-
-    #[test]
-    fn compile_error_detector_ignores_cargo_test_failure_line() {
-        // Cargo's test-failure line is a hard-crash/failure signal, not a
-        // build failure - must NOT be classified as a compile error.
-        assert!(!stderr_indicates_compile_error(
-            "error: test failed, to rerun pass '--bin foo'"
-        ));
-        // A real rustc error still counts.
-        assert!(stderr_indicates_compile_error(
-            "error: cannot find value `x` in this scope"
-        ));
-        assert!(stderr_indicates_compile_error(
-            "error[E0425]: cannot find value `x` in this scope"
-        ));
-    }
-
-    #[test]
     fn repeat_state_first_sighting_only_once_per_signature() {
         let state = RepeatState::default();
         assert!(state.first_sighting("src/a.rs:1:1"));
@@ -759,42 +727,6 @@ mod tests {
     }
 
     #[test]
-    fn cargo_running_line_matches_suite_launch_shapes() {
-        assert!(is_cargo_running_line(
-            "     Running unittests src/bin/bench.rs (/media/folk/Banan/cargo/debug/deps/bench-d5eda320d87aa0a1)"
-        ));
-        assert!(is_cargo_running_line(
-            "     Running tests/montecarlo_threads.rs (/x/target/debug/deps/montecarlo_threads-dcc49cf)"
-        ));
-    }
-
-    #[test]
-    fn cargo_running_line_matches_the_depsless_target_layout() {
-        // Cargo no longer puts compiled units under `target/<profile>/deps/`;
-        // a `/deps/` substring requirement made this predicate - and with it
-        // the whole test-phase stderr filter - dead on such a toolchain.
-        assert!(is_cargo_running_line(
-            "     Running unittests src/lib.rs (target/debug/build/broadarrow-daemon/87f43d5b0d3f3d44/out/broadarrow_daemon-87f43d5b0d3f3d44)"
-        ));
-        assert!(is_cargo_running_line(
-            "     Running tests/boot_event_stream.rs (target/unify-package/debug/build/broadarrow-daemon/77ac71235dfced6c/out/boot_event_stream-77ac71235dfced6c)"
-        ));
-    }
-
-    #[test]
-    fn cargo_running_line_spares_test_output() {
-        // A test's own eprintln! starting with "Running " lacks the
-        // `<target>.rs (<path>)` shape and must pass through.
-        assert!(!is_cargo_running_line("Running 500 monte carlo paths"));
-        assert!(!is_cargo_running_line("Running phase 2 (warmup)"));
-        assert!(!is_cargo_running_line("   Compiling brokkr v0.1.0"));
-        // Parenthesized, but the pre-paren token is prose, not a source file.
-        assert!(!is_cargo_running_line("Running the sweep (a/b/c)"));
-        // A source-file-shaped target with no path in the parens.
-        assert!(!is_cargo_running_line("Running tests/foo.rs (cached)"));
-    }
-
-    #[test]
     fn stderr_filter_strips_compile_progress() {
         let mut in_block = false;
         assert!(!keep_stderr_compile_line(
@@ -802,7 +734,7 @@ mod tests {
             &mut in_block
         ));
         assert!(!keep_stderr_compile_line(
-            "   Downloading crates ...",
+            " Downloading crates ...",
             &mut in_block
         ));
         assert!(!keep_stderr_compile_line(

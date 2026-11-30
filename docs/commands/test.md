@@ -89,7 +89,8 @@ the rest but left out of the search. Then:
    start or end marker: a binary that ignored `--list` and exited 0, or a
    listing cut short, reads like a real, smaller listing. A JSON listing
    opens with a `discovery` record and closes with a `completed` record
-   whose counts must agree with what it listed. A listing that fails, times
+   whose counts must agree with what it listed. Each entry needs a unique
+   name and a boolean ignore flag. A listing that fails, times
    out (20s), loses either output stream, or never completes stops the run
    with the command that produced it. brokkr never reads it as a harness
    with no match. Listings run one at a time because concurrent listing
@@ -314,10 +315,10 @@ FAIL pkg::mod::tests::full_name [default, lib:pkg] (0.25s; filter: full) - MSG @
 Every other failure set keeps the filter-led tag. A failing harness's `[run]`
 line, printed after its footer, names the working directory it runs from.
 
-A failure counts as a test only when libtest's own verdict names it, in a
-detail block or the `failures:` roster, not by a panic's thread name, which
-a test can rename. Where discovery listed the harness, the name must also be
-one it listed.
+A failed test needs a named terminal result in the libtest JSON stream.
+Brokkr validates that the test started in the open suite before accepting
+its result. Where discovery listed the harness, the name must also appear
+in that listing.
 
 A hung test leads its `FAIL` line the same way when its name is a verified
 identity: a run that held exactly one test, named by the resolver

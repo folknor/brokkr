@@ -94,13 +94,6 @@ Reported by: process-and-reservations, bench.
 
 ## Test runner
 
-## PROC-048 - Discovery and execution decode the same protocol differently
-
-Sites: `src/test_cmd/focused.rs`, `src/check_cmd/binaries.rs`, `src/test_runner/libtest_json.rs`, `src/test_runner/outcome.rs`, `src/test_runner/deadline.rs`, `src/test_cmd/display.rs`, `src/test_runner/output.rs`, `reference/check-internals.md`.
-Focused discovery requires JSON open and close records, UTF-8 and agreed counts, but accepts duplicate names and treats missing `ignore` as false. Check's `binary_list` uses a terse tally, lossy UTF-8 and a separate benchmark parser. Both use `run_listing` but order timeout against unsettled output differently. In execution, malformed counters become zero, nameless test events disappear, unknown records become output, and the reducer ignores the announced `test_count`. Test output shares the channel that drives clock transitions, so a new name or apparent suite boundary in output can change a kill decision. Cargo's `Finished`, `Running`, failure and backtrace strings are interpreted separately for filtering, timing, build failure and crash reports.
-Enforcement: one typed discovery decoder and one validated event stream driving a single state machine, with a version-tested text adapter for the remaining phrases.
-Reported by: test-runner.
-
 ## PROC-052 - The test-code classifier is a second module and cfg interpreter
 
 Sites: `src/test_code/graph.rs`, `src/test_code/cfg.rs`, `src/test_code/facts.rs`, `src/textlint.rs`.

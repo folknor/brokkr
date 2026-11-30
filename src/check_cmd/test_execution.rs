@@ -1534,43 +1534,23 @@ fn run_one_test_sweep(
         note_warning(console, &warnings, &sweep.label);
     }
 
-    // Successful exit, but a profile/filter combo could still have
-    // collected zero tests - cargo exits 0 with `0 passed; 0 failed`
-    // and the user thinks `brokkr check` validated something. Fail
-    // loudly when at least one suite ran but every test was filtered
-    // out, since that's the silent-wrong-run shape. Suites = 0 (parse
-    // failure) is also fatal: we can't tell what cargo did.
-    let stdout_lines: Vec<&str> = stdout.lines().collect();
-    let parsed = crate::test_runner::parse_test_output(&stdout_lines);
-    if zero_test_run(&parsed) {
+    // A green lane can still select no tests. An empty suite is legitimate,
+    // but a filter that excluded every available test is a wrong run.
+    let (suites, filtered_out) = outcome.summary_counts();
+    let suites = usize::try_from(suites)
+        .map_err(|_| DevError::Build("observed suite count exceeds usize".into()))?;
+    let filtered_out = usize::try_from(filtered_out)
+        .map_err(|_| DevError::Build("filtered test count exceeds usize".into()))?;
+    if outcome.terminal_count() == 0 && filtered_out > 0 {
         let label = if multi {
             format!(" (sweep: {})", sweep.label)
         } else {
             String::new()
         };
         console.error(&format!(
-            "cargo test: zero tests ran{label} ({}, {} filtered out) - \
+            "cargo test: zero tests ran{label} ({}, {filtered_out} filtered out) - \
              a profile/filter combo collected no work; treat as a wrong-run.",
-            output::count(parsed.suites, "suite"),
-            parsed.filtered_out,
-        ));
-        console.error(&full_command);
-        return Ok(false);
-    }
-
-    // The legacy summaries also need to agree before we use their
-    // filtered-out count.
-    if let crate::test_runner::Completeness::Incomplete { reason } = &parsed.completeness {
-        let label = if multi {
-            format!(" (sweep: {})", sweep.label)
-        } else {
-            String::new()
-        };
-        console.error(&format!(
-            "cargo test: the test stream did not finish reporting{label}: {reason}. Observed \
-             {} passed, {} failed, {} ignored. The process exited successfully, so this is a \
-             harness that stopped talking rather than a failing test - treat as a wrong-run.",
-            parsed.passed, parsed.failed, parsed.ignored
+            output::count(suites, "suite"),
         ));
         console.error(&full_command);
         return Ok(false);
@@ -1579,20 +1559,17 @@ fn run_one_test_sweep(
     // The symmetric close to "running tests" above: always account for how
     // many tests actually ran, 0 or thousands - into the phase's grouped test
     // line, and per unit into the run log. On a green run every counted test
-    // passed (a failure returns early). The wrong-run shapes were already
-    // caught by `zero_test_run`, so a 0 here is a *legitimate* empty run, and
-    // the grouped line names it rather than letting it vanish into the total;
-    // on an explicit `-p` spot-check it also earns a warning, since `--tests`
+    // passed. The grouped line includes empty runs. An explicit `-p`
+    // spot-check also names them in a warning, since `--tests`
     // excludes doctests and an all-doctest crate greens on clippy alone.
     let (passed, _, ignored) = outcome.counts();
     let passed = usize::try_from(passed)
         .map_err(|_| DevError::Build("observed pass count exceeds usize".into()))?;
     let ignored = usize::try_from(ignored)
         .map_err(|_| DevError::Build("observed ignored count exceeds usize".into()))?;
-    note_tests(console, passed, ignored, parsed.filtered_out);
+    note_tests(console, passed, ignored, filtered_out);
     console.detail(&format!(
-        "test {unit}: {passed} passed, {ignored} ignored, {} filtered out",
-        parsed.filtered_out
+        "test {unit}: {passed} passed, {ignored} ignored, {filtered_out} filtered out"
     ));
     if passed == 0 {
         let why = if ignored > 0 {
@@ -1630,33 +1607,3 @@ fn built_line(console: &ConsoleSession, unit: &str, elapsed: std::time::Duration
     console.detail(&msg);
     console.status(&msg);
 }
-
-/// True when a successful `cargo test` run actually validated nothing.
-///
-/// Two distinct shapes:
-/// - `suites == 0`: parser found no `test result:` line at all (cargo
-///   succeeded but emitted unexpected output, or all suites were
-///   filtered out by `--test cli_x` matching nothing). Treat as fatal:
-///   we can't tell what ran.
-/// - `passed + failed + ignored == 0` while at least one suite ran and
-///   `filtered_out > 0`: every test in the matched suites was excluded
-///   by the libtest filter (`--skip` / positional name). The user
-///   thinks they tested something; they didn't.
-///
-/// A suite that legitimately defines zero tests (`#[cfg(test)] mod`
-/// with no `#[test]`s) prints `running 0 tests` + `0 filtered out` and
-/// is *not* flagged - that's a real, if empty, run.
-fn zero_test_run(p: &crate::test_runner::ParsedTestResults) -> bool {
-    if p.suites == 0 {
-        return true;
-    }
-    // A truncated stream is not a zero-test run - it is a run that stopped
-    // reporting, and its zeros mean "never said" rather than "nothing matched".
-    // Calling it a wrong-run would blame the filter for a crash; the caller's
-    // exit-status and timeout paths own that case.
-    if !p.is_complete() {
-        return false;
-    }
-    p.accounted() == 0 && p.filtered_out > 0
-}
-

@@ -124,6 +124,7 @@ pub(crate) enum AnomalyKind {
     UnplannedTest,
     OverlappingSuite,
     MissingSuiteClosure,
+    MalformedLibtestRecord,
     SuiteTotalsMismatch,
     /// libtest's slow-test warning: past 60s under a 20s cap.
     SlowWarning,
@@ -686,6 +687,13 @@ fn reconcile_records(
                                 TestResult::Ignored => doctests.ignored += 1,
                                 _ => doctests.failed += 1,
                             },
+                            ObsEvent::RejectedLibtest { issue } => {
+                                anomaly(
+                                    AnomalyKind::MalformedLibtestRecord,
+                                    Some(*lane),
+                                    AnomalyDetail::ExternalMessage(format!("doctest stream: {issue}")),
+                                );
+                            }
                             // Policy evidence, not a stream: it presents nothing
                             // a carrier owes, and is never held to a suite.
                             ObsEvent::DoctestDeclined { package } => {
@@ -714,9 +722,12 @@ fn reconcile_records(
                             }
                             ObsEvent::SuiteStarted { .. }
                             | ObsEvent::SuiteFinished { .. }
+                            | ObsEvent::LibtestSuiteFinished { .. }
+                            | ObsEvent::Measured { .. }
                             | ObsEvent::Started { .. }
                             | ObsEvent::Finished { .. }
                             | ObsEvent::SlowWarning { .. }
+                            | ObsEvent::RejectedLibtest { .. }
                                 if !st.reported_unattributed =>
                             {
                                 st.reported_unattributed = true;
@@ -750,7 +761,12 @@ fn reconcile_records(
                             );
                         }
                     }
-                    ObsEvent::Finished { name, result } => {
+                    ObsEvent::Finished { name, .. } | ObsEvent::Measured { name } => {
+                        let result = match event {
+                            ObsEvent::Finished { result, .. } => *result,
+                            // Benchmarks that libtest measured ran to completion.
+                            _ => TestResult::Ok,
+                        };
                         let key = ExecKey::new(*lane, resolution.as_deref(), &unit, name);
                         if expected.contains_key(&key) {
                             if let Some(d) = duplicate(&mut execs, &key, *stream) {
@@ -759,14 +775,14 @@ fn reconcile_records(
                             let e = execs.entry(key).or_default();
                             if !e.finished && e.owner == Some(*stream) {
                                 e.finished = true;
-                                if *result == TestResult::Failed
+                                if result == TestResult::Failed
                                     && matches!(origin, StreamOrigin::Engine { .. })
                                     && let JournalRecord::ObservedWithSignal { signal, .. } = rec
                                 {
                                     e.signal = Some(*signal);
                                 }
                             }
-                        } else if !(*result == TestResult::Ignored && ignored_selected.contains(&key))
+                        } else if !(result == TestResult::Ignored && ignored_selected.contains(&key))
                             && !outside_claim.contains(&key)
                         {
                             anomaly(
@@ -783,11 +799,13 @@ fn reconcile_records(
                     ),
                     ObsEvent::SuiteStarted { .. }
                     | ObsEvent::SuiteFinished { .. }
+                    | ObsEvent::LibtestSuiteFinished { .. }
                     | ObsEvent::StreamEnded { .. }
                     | ObsEvent::Exited { .. }
                     | ObsEvent::Killed { .. }
                     | ObsEvent::RunFailed { .. }
                     | ObsEvent::DoctestDeclined { .. }
+                    | ObsEvent::RejectedLibtest { .. }
                     | ObsEvent::StderrCaptureLost { .. } => {}
                     ObsEvent::AttributionRefused { refusal } => {
                         anomaly(
@@ -883,6 +901,16 @@ fn reconcile_records(
         };
         for issue in outcome.issues() {
             let (kind, detail) = match issue {
+                ProtocolIssue::MalformedRecord { .. } | ProtocolIssue::TestOutsideSuite { .. } => (
+                    AnomalyKind::MalformedLibtestRecord,
+                    AnomalyDetail::ExternalMessage(format!("{}: {issue}", unit.id())),
+                ),
+                ProtocolIssue::SuiteCapacityExceeded { .. }
+                | ProtocolIssue::SuiteCountMismatch { .. }
+                | ProtocolIssue::SuiteMeasurementsMismatch { .. } => (
+                    AnomalyKind::SuiteTotalsMismatch,
+                    AnomalyDetail::ExternalMessage(format!("{}: {issue}", unit.id())),
+                ),
                 ProtocolIssue::OverlappingSuite => (
                     AnomalyKind::OverlappingSuite,
                     AnomalyDetail::OverlappingSuite { unit: (*unit).clone() },
@@ -937,7 +965,11 @@ fn reconcile_records(
             || lane_terms.contains_key(&st.lane)
             || !run_terms.is_empty();
         let observed = reduced(st, &lane_outcomes);
-        if observed.is_some_and(|o| o.suite_open() && o.end() == Some(StreamEnd::Eof)) && !explained {
+        if !explained && observed.is_some_and(|outcome| {
+            outcome.suite_open()
+                && outcome.issues().is_empty()
+                && outcome.end() == Some(StreamEnd::Eof)
+        }) {
             anomaly(
                 AnomalyKind::MissingSuiteClosure,
                 Some(st.lane),

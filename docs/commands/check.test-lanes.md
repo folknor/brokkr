@@ -532,8 +532,10 @@ and marks the accounting incomplete. The test results still come from
 stdout and the process status. Brokkr rejects a listing if reading either
 pipe fails or a pipe stays open past the drain grace.
 
-For a libtest text listing, brokkr checks the reported test and benchmark
-totals against the listed rows before deduplicating names.
+Brokkr requests JSON test listings and checks the closing counts and unique
+names. Custom harnesses may return text listings with matching test and
+benchmark tallies. If a custom harness rejects the JSON options before it
+writes stdout, brokkr retries its listing with plain `--list`.
 
 A support build inventory requires valid artifact records and a successful
 build-finished record.

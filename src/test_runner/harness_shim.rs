@@ -1300,10 +1300,7 @@ fn drain_harness(
     tap: Option<StreamTap>,
 ) {
     let mut reader = fs::File::from(reader);
-    let mut recon = JsonReconstructor {
-        tap,
-        ..JsonReconstructor::default()
-    };
+    let mut recon = JsonReconstructor::new(tap);
     let mut pending = Vec::new();
     let mut block: Vec<String> = Vec::new();
     let mut bytes = [0_u8; 4096];
@@ -1326,7 +1323,7 @@ fn drain_harness(
         }
     };
     if !pending.is_empty() {
-        block.extend(render_line(&mut pending, &mut recon, tracker));
+        block.extend(recon.unframed(&pending));
     }
     // Display only: the closure is synthesized text, so it goes to the
     // rendered block and never to the sink - the reconstructor reports only
@@ -1353,7 +1350,7 @@ fn render_line(
     if pending.last() == Some(&b'\r') {
         pending.pop();
     }
-    let rendered = recon.observe(&String::from_utf8_lossy(pending), tracker);
+    let rendered = recon.observe(&*pending, tracker);
     pending.clear();
     rendered
 }
@@ -1373,12 +1370,12 @@ fn close_unfinished_suite(
     recon: &mut JsonReconstructor,
     tracker: &Mutex<TestTracker>,
 ) -> Vec<String> {
+    if !recon.suite_open() {
+        return Vec::new();
+    }
     let Ok(t) = tracker.lock() else {
         return Vec::new();
     };
-    if !t.in_suite {
-        return Vec::new();
-    }
     let mut suspects: Vec<String> = t.current.keys().cloned().collect();
     drop(t);
     suspects.sort();
@@ -1389,9 +1386,8 @@ fn close_unfinished_suite(
             suspects.join(", ")
         ));
     }
-    let failed = recon.failures.len();
-    let summary = serde_json::json!({ "passed": 0, "failed": failed, "ignored": 0 });
-    out.extend(recon.render_suite_summary(&summary, "failed"));
+    let summary = super::libtest_json::SuiteSummary::aborted(recon.failures.len() as u64);
+    out.extend(recon.render_suite_summary(&summary));
     out
 }
 

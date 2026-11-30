@@ -420,8 +420,7 @@ mod isolate_tests {
     #![allow(clippy::unwrap_used)]
 
     use super::{
-        BinaryUnit, IsolatedCase, IsolatedPlan, TestBinary, isolated_args, list_tally,
-        Listing, plan_runnable,
+        BinaryUnit, IsolatedCase, IsolatedPlan, TestBinary, isolated_args, plan_runnable,
     };
     use std::path::PathBuf;
 
@@ -524,100 +523,5 @@ mod isolate_tests {
             isolated_args("module::case", true).last(),
             Some(&"--include-ignored")
         );
-    }
-
-    #[test]
-    fn list_output_keeps_test_names_only() {
-        // Interleaved cargo status lines, per-binary summaries, and
-        // benchmark listings must all fall away; duplicate names inside
-        // one listing are counted once.
-        let stdout = "\
-serial_tests::test_logging_to_file: test
-serial_tests::test_module_level_filtering: test
-
-2 tests, 0 benchmarks
-logging::macros::tests::test_colored_logging_macros: test
-serial_tests::test_logging_to_file: test
-some_bench: benchmark
-2 tests, 1 benchmark
-";
-        let names = Listing::parse(stdout).expect("a real libtest listing").tests;
-        assert_eq!(
-            names,
-            vec![
-                "logging::macros::tests::test_colored_logging_macros",
-                "serial_tests::test_logging_to_file",
-                "serial_tests::test_module_level_filtering",
-            ]
-        );
-    }
-
-    /// A real listing that happens to contain nothing: empty, but a listing.
-    #[test]
-    fn list_output_empty_on_no_matches() {
-        assert_eq!(
-            Listing::parse("0 tests, 0 benchmarks\n").map(|listing| listing.tests),
-            Some(Vec::new()),
-            "an empty libtest listing is still a listing"
-        );
-        // Benchmarks are counted but are not test names.
-        assert_eq!(
-            Listing::parse("b: benchmark\n0 tests, 1 benchmark\n").map(|listing| listing.tests),
-            Some(Vec::new())
-        );
-    }
-
-    /// A tally that disagrees with the entries above it is a listing cut
-    /// short, not a smaller one - accepting it certified a partial universe.
-    #[test]
-    fn a_tally_that_disagrees_with_the_entries_is_not_a_listing() {
-        assert_eq!(Listing::parse("a: test\n2 tests, 0 benchmarks\n"), None);
-        assert_eq!(Listing::parse("1 test, 1 benchmark\n"), None);
-        assert_eq!(
-            Listing::parse("a: test\nb: test\n2 tests, 0 benchmarks\n").map(|listing| listing.tests),
-            Some(vec!["a".to_owned(), "b".to_owned()])
-        );
-    }
-
-    #[test]
-    fn overflowing_tallies_are_rejected() {
-        let too_many_tests = format!("{} tests, 0 benchmarks\n1 test, 0 benchmarks", u64::MAX);
-        let too_many_benchmarks = format!("0 tests, {} benchmarks\n0 tests, 1 benchmark", u64::MAX);
-        assert_eq!(Listing::parse(&too_many_tests), None);
-        assert_eq!(Listing::parse(&too_many_benchmarks), None);
-    }
-
-    /// Output that is not a libtest listing at all must be distinguishable from
-    /// one containing no tests. A `harness = false` target, or any custom harness
-    /// that ignores `--list` and exits 0, used to contribute an empty set - and
-    /// the coverage audit would then certify a universe it never saw.
-    #[test]
-    fn non_libtest_output_is_not_an_empty_listing() {
-        assert_eq!(Listing::parse(""), None, "silence is not a listing");
-        assert_eq!(
-            Listing::parse("running my own harness\nall good\n"),
-            None,
-            "a custom harness that ignores --list is not an empty listing"
-        );
-        // Names but no tally: a truncated listing, not a complete empty one.
-        assert_eq!(Listing::parse("a::b: test\n"), None);
-    }
-
-    #[test]
-    fn benchmarks_are_listed_apart_from_tests() {
-        let stdout = "a::t: test\nb::parse: benchmark\n1 test, 1 benchmark\n";
-        let listing = Listing::parse(stdout).expect("a real libtest listing");
-        assert_eq!(listing.tests, vec!["a::t".to_owned()]);
-        assert_eq!(listing.benchmarks, vec!["b::parse".to_owned()]);
-    }
-
-    #[test]
-    fn the_tally_line_is_recognised_in_both_singular_and_plural() {
-        assert_eq!(list_tally("0 tests, 0 benchmarks"), Some((0, 0)));
-        assert_eq!(list_tally("1 test, 1 benchmark"), Some((1, 1)));
-        assert_eq!(list_tally("12 tests, 3 benchmarks"), Some((12, 3)));
-        assert_eq!(list_tally("2 tests"), None);
-        assert_eq!(list_tally("some tests, some benchmarks"), None);
-        assert_eq!(list_tally("a::b: test"), None);
     }
 }

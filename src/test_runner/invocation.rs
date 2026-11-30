@@ -205,41 +205,41 @@ impl LibtestArgs {
     pub(crate) fn ignored_listing_args<'a>(args: &[&'a str]) -> Vec<&'a str> {
         Self::with_flag(
             libtest_args(args.iter().copied()).filter(|arg| !arg.ignored_mode()),
-            "--ignored",
+            &["--ignored"],
         )
     }
 
-    pub(crate) fn listing_args<'a>(args: &[&'a str]) -> Vec<&'a str> {
-        Self::with_flag(libtest_args(args.iter().copied()), "--list")
+    pub(crate) fn listing_args<'a>(args: &[&'a str], json: bool) -> Vec<&'a str> {
+        let mut flags = vec!["--list"];
+        if json {
+            if !libtest_args(args.iter().copied()).any(LibtestArg::enables_unstable) {
+                flags.extend(UNSTABLE_OPTIONS);
+            }
+            flags.extend(JSON_FORMAT);
+        }
+        Self::with_flag(libtest_args(args.iter().copied()), &flags)
     }
 
     fn with_flag<'a>(
         mut args: impl Iterator<Item = LibtestArg<'a>>,
-        flag: &'a str,
+        flags: &[&'a str],
     ) -> Vec<&'a str> {
         let mut out = Vec::new();
         while let Some(arg) = args.next() {
-            // Insert before the option boundary or a dangling option.
-            // In the latter case the harness must see the missing operand
-            // instead of consuming an injected `--list` as its value.
+            // Insert before the option boundary or a dangling option. The
+            // harness must diagnose a missing operand itself.
             if matches!(arg, LibtestArg::Separator)
                 || matches!(arg, LibtestArg::Option(token, None) if takes_separate_operand(token))
             {
-                out.push(flag);
+                out.extend(flags);
                 out.extend(arg.tokens());
-                out.extend(args.by_ref().flat_map(LibtestArg::tokens));
+                out.extend(args.flat_map(LibtestArg::tokens));
                 return out;
             }
             out.extend(arg.tokens());
         }
-        out.push(flag);
+        out.extend(flags);
         out
-    }
-
-    pub(crate) const fn discovery_argv() -> [&'static str; 5] {
-        let [unstable_flag, unstable_value] = UNSTABLE_OPTIONS;
-        let [format_flag, format] = JSON_FORMAT;
-        ["--list", unstable_flag, unstable_value, format_flag, format]
     }
 
     fn reserved(arg: &str) -> DevError {

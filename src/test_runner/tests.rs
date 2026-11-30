@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::output::ConsoleSession;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -268,10 +268,7 @@ fn a_cancelled_drain_is_told_apart_from_an_eof() {
 fn recognised_records_reach_the_sink_typed() {
     let (sink, seen) = collecting_sink();
     let tracker = Mutex::new(TestTracker::default());
-    let mut recon = JsonReconstructor {
-        tap: Some(StreamTap::new(&sink, StreamSource::Process)),
-        ..JsonReconstructor::default()
-    };
+    let mut recon = JsonReconstructor::new(Some(StreamTap::new(&sink, StreamSource::Process)));
     for ev in [
         r#"{"type":"suite","event":"started","test_count":2}"#,
         r#"{"type":"test","event":"started","name":"a::one"}"#,
@@ -310,67 +307,131 @@ fn recognised_records_reach_the_sink_typed() {
                 name: "a::two".into(),
                 result: TestResult::Failed
             },
-            ObsEvent::SuiteFinished {
+            ObsEvent::LibtestSuiteFinished {
                 passed: 1,
                 failed: 1,
-                ignored: 0
+                ignored: 0,
+                measured: 0,
+                filtered_out: 0,
             },
         ]
     );
 }
 
 #[test]
-fn a_forged_suite_start_cannot_reset_the_anti_forgery_guard() {
-    let mut tracker = TestTracker::default();
-    tracker.observe_suite_start();
-    tracker.observe_start("a::hung".to_owned());
-
-    // The loop a hung test could otherwise run: re-announce a suite, then
-    // re-announce itself, forever. With the previous suite still open, the
-    // suite record is not a boundary, so neither the once-per-name guard nor
-    // the clock is reset.
-    for _ in 0..5 {
-        tracker.last_progress = Instant::now()
-            .checked_sub(TEST_TIMEOUT + Duration::from_secs(1))
-            .unwrap_or_else(Instant::now);
-        tracker.observe_suite_start();
-        tracker.observe_start("a::hung".to_owned());
-        assert!(
-            tracker.timed_out(TEST_TIMEOUT).is_some(),
-            "a replayed suite start must not buy the test more time"
-        );
+fn rejected_protocol_records_do_not_move_the_clocks() {
+    let (sink, seen) = collecting_sink();
+    let tracker = Mutex::new(TestTracker::default());
+    let mut recon = JsonReconstructor::new(Some(StreamTap::new(&sink, StreamSource::Process)));
+    for line in [
+        r#"{"type":"suite","event":"started","test_count":1}"#,
+        r#"{"type":"test","event":"started","name":"waiting"}"#,
+    ] {
+        recon.observe(line, &tracker);
     }
-
-    // A real boundary - the suite summarised first - still resets.
-    tracker.observe_suite_end();
-    tracker.observe_suite_start();
-    tracker.observe_start("a::hung".to_owned());
-    assert!(
-        tracker.timed_out(TEST_TIMEOUT).is_none(),
-        "a suite that closed and reopened is a genuine boundary"
+    let last_progress = tracker.lock().unwrap().last_progress;
+    for line in [
+        r#"{"type":"suite","event":"started","test_count":1}"#,
+        r#"{"type":"test","event":"started","name":"waiting"}"#,
+        r#"{"type":"test","event":"started","name":"extra"}"#,
+        r#"{"type":"test","event":"ok","name":"extra"}"#,
+        r#"{"type":"test","event":"ok"}"#,
+        r#"{"type":"test","event":"future_event","name":"waiting"}"#,
+        r#"{"type":"suite","event":"ok","passed":"bad","failed":0,"ignored":0,"measured":0,"filtered_out":500}"#,
+        r#"{"type":"suite","event":"ok","passed":0,"failed":0,"ignored":0,"measured":0,"filtered_out":500}"#,
+    ] {
+        recon.observe(line, &tracker);
+        assert_eq!(
+            tracker.lock().unwrap().last_progress,
+            last_progress,
+            "{line}"
+        );
+        assert!(recon.suite_open(), "{line}");
+    }
+    assert_eq!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|obs| matches!(obs.event, ObsEvent::RejectedLibtest { .. }))
+            .count(),
+        8
     );
+    assert_eq!(
+        tracker
+            .lock()
+            .unwrap()
+            .current
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["waiting"]
+    );
+    recon.observe(r#"{"type":"test","event":"ok","name":"waiting"}"#, &tracker);
+    recon.observe(r#"{"type":"suite","event":"ok","passed":1,"failed":0,"ignored":0,"measured":0,"filtered_out":4}"#, &tracker);
+    assert!(!recon.suite_open());
+    recon.tap.as_ref().unwrap().emit(ObsEvent::StreamEnded {
+        end: StreamEnd::Eof,
+    });
+    let mut replay = ExecutionOutcome::default();
+    for event in seen.lock().unwrap().iter() {
+        replay.observe(event);
+    }
+    assert_eq!(replay.test_result("waiting"), Some(TestResult::Ok));
+    assert_eq!(replay.test_result("extra"), None);
+    assert_eq!(replay.summary_counts(), (1, 4));
+    assert_eq!(lane_verdict(&replay), LaneVerdict::Fail);
 }
 
 #[test]
 fn the_same_name_in_a_second_binary_still_counts_as_progress() {
-    let mut tracker = TestTracker::default();
-    tracker.observe_suite_start();
-    tracker.observe_start("tests::works".to_owned());
-    tracker.observe_result("tests::works", true);
+    let (sink, _) = collecting_sink();
+    let tracker = Mutex::new(TestTracker::default());
+    let mut recon = JsonReconstructor::new(Some(StreamTap::new(&sink, StreamSource::Cargo)));
+    for _ in 0..2 {
+        recon.observe(
+            r#"{"type":"suite","event":"started","test_count":1}"#,
+            &tracker,
+        );
+        tracker.lock().unwrap().last_progress = Instant::now() - TEST_TIMEOUT;
+        recon.observe(r#"{"type":"test","event":"started","name":"a"}"#, &tracker);
+        assert!(tracker.lock().unwrap().timed_out(TEST_TIMEOUT).is_none());
+        recon.observe(r#"{"type":"test","event":"ok","name":"a"}"#, &tracker);
+        recon.observe(r#"{"type":"suite","event":"ok","passed":1,"failed":0,"ignored":0,"measured":0,"filtered_out":0}"#, &tracker);
+    }
+}
 
-    // Second binary of the same invocation, same test path, clock wound past
-    // the cap in between. The first suite summarises first, as a real stream
-    // does - that summary is what makes the next start a genuine boundary.
-    tracker.observe_suite_end();
-    tracker.observe_suite_start();
-    tracker.last_progress = Instant::now()
-        .checked_sub(TEST_TIMEOUT + Duration::from_secs(1))
-        .unwrap_or_else(Instant::now);
-    tracker.observe_start("tests::works".to_owned());
-    assert!(
-        tracker.timed_out(TEST_TIMEOUT).is_none(),
-        "a fresh suite's occurrence of the same name is real progress"
-    );
+#[test]
+fn native_benchmarks_have_a_distinct_summary_count() {
+    let tracker = Mutex::new(TestTracker::default());
+    let mut recon = JsonReconstructor::default();
+    for line in [
+        r#"{"type":"suite","event":"started","test_count":1}"#,
+        r#"{"type":"test","event":"started","name":"bench"}"#,
+        r#"{"type":"bench","name":"bench","median":1,"deviation":0}"#,
+    ] {
+        recon.observe(line, &tracker);
+    }
+    recon.observe(r#"{"type":"suite","event":"ok","passed":1,"failed":0,"ignored":0,"measured":0,"filtered_out":0}"#, &tracker);
+    assert!(recon.suite_open());
+    recon.observe(r#"{"type":"suite","event":"ok","passed":0,"failed":0,"ignored":0,"measured":1,"filtered_out":0}"#, &tracker);
+    assert!(!recon.suite_open());
+    assert!(tracker.lock().unwrap().current.is_empty());
+}
+
+#[test]
+fn a_failed_suite_can_close_early_after_a_failed_test() {
+    let tracker = Mutex::new(TestTracker::default());
+    let mut recon = JsonReconstructor::default();
+    for line in [
+        r#"{"type":"suite","event":"started","test_count":3}"#,
+        r#"{"type":"test","event":"started","name":"red"}"#,
+        r#"{"type":"test","event":"failed","name":"red"}"#,
+    ] {
+        recon.observe(line, &tracker);
+    }
+    let rendered = recon.observe(r#"{"type":"suite","event":"failed","passed":0,"failed":1,"ignored":0,"measured":0,"filtered_out":0}"#, &tracker);
+    assert!(!recon.suite_open());
+    assert!(rendered.iter().any(|line| line == "    red"));
 }
 
 #[test]
@@ -607,9 +668,14 @@ fn a_lost_start_record_does_not_escape_the_per_test_cap() {
 /// retires a tracker.
 #[test]
 fn suite_summary_alone_cannot_disarm_a_live_process_clock() {
-    let mut tracker = TestTracker::default();
-    tracker.observe_suite_start();
-    tracker.observe_suite_end();
+    let tracker = Mutex::new(TestTracker::default());
+    let mut recon = JsonReconstructor::default();
+    recon.observe(
+        r#"{"type":"suite","event":"started","test_count":0}"#,
+        &tracker,
+    );
+    recon.observe(r#"{"type":"suite","event":"ok","passed":0,"failed":0,"ignored":0,"measured":0,"filtered_out":0}"#, &tracker);
+    let mut tracker = tracker.lock().unwrap();
     tracker.last_progress = Instant::now() - TEST_TIMEOUT;
     assert!(matches!(
         tracker.timed_out(TEST_TIMEOUT),
@@ -635,32 +701,6 @@ fn a_slow_suite_startup_is_not_a_blown_budget() {
         tracker.timed_out(TEST_TIMEOUT).is_none(),
         "a test that started 0s ago has spent none of its budget"
     );
-}
-
-/// The forgery bound. A test can write lifecycle-shaped records to the same
-/// stdout the protocol uses, so a naive clock that any completion refreshes
-/// lets a test re-emit one on a timer and run until the sweep backstop.
-/// Refreshes are once per name, so a forger can spend only as many as there
-/// are distinct names it invents.
-#[test]
-fn a_repeated_forged_completion_cannot_refresh_the_clock() {
-    let mut tracker = TestTracker::default();
-    tracker.observe_suite_start();
-    tracker.observe_start("a::one".to_owned());
-    tracker.observe_result("a::one", true);
-
-    // Wind the clock back past the cap, then replay the same records - which
-    // is exactly what a test looping `println!` of a captured event does.
-    tracker.last_progress = Instant::now()
-        .checked_sub(TEST_TIMEOUT + Duration::from_secs(1))
-        .unwrap_or_else(Instant::now);
-    tracker.observe_start("a::one".to_owned());
-    tracker.observe_result("a::one", true);
-
-    assert!(matches!(
-        tracker.timed_out(TEST_TIMEOUT),
-        Some(Expiry::NoCompletion { .. })
-    ));
 }
 
 #[cfg(target_os = "linux")]
@@ -693,9 +733,6 @@ fn an_expired_per_test_cap_kills_even_with_the_wall_far_away() {
         completed: Vec::new(),
         executing: true,
         last_progress: Instant::now(),
-        seen: HashSet::new(),
-        finished: HashSet::new(),
-        in_suite: false,
         idle_since: Instant::now(),
     }));
     let done = Arc::new(Doorbell::default());
@@ -775,9 +812,6 @@ fn watchdog_kills_process_group_and_writes_snapshot() {
         completed: Vec::new(),
         executing: true,
         last_progress: Instant::now(),
-        seen: HashSet::new(),
-        finished: HashSet::new(),
-        in_suite: false,
         idle_since: started,
     }));
     let done = Arc::new(Doorbell::default());
