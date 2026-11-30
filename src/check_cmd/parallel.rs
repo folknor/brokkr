@@ -341,6 +341,8 @@ fn run_parallel_sweep(
     commands: bool,
     timings: Option<&mut Vec<TestTiming>>,
 ) -> Result<bool, DevError> {
+    // The cache domain supplies a slot count. Workers and test binaries
+    // inherit affinity so a sweep keeps the CPU placement set by its caller.
     let (budget, budget_provenance) = lane_budget.resolve();
     let sweep_started = Instant::now();
     announce_sweep(

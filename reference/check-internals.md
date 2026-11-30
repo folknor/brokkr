@@ -2520,7 +2520,8 @@ forms are:
   cores in the affinity set when no usable domain is found, then to logical
   parallelism if no usable physical count is available. Both default count
   paths use SMT sibling masks when usable and package and core IDs
-  otherwise. `brokkr env` shows
+  otherwise. The ID fallback can merge cores with reused IDs. It preserves
+  the unset budget on hosts with unusable masks. `brokkr env` shows
   the effective budget on `parallel:` and marks an unavailable `l3 domain:`
   as `not detected`.
 - **`budget = "cores"`**: every allowed physical core, counted as distinct SMT
@@ -2534,10 +2535,13 @@ provides the final count and provenance for the plan line, which prints
 
 `cpu_topology::current` reads one lazy snapshot per invocation. Online
 inventory and both physical-core policies reuse the same sibling-mask reads.
-The default uses the first allowed CPU with a usable L3 cache. That choice
-sets concurrency, and scheduling follows the existing affinity. The CPU
-list decoder rejects a malformed or oversized list as a whole. It stores
-normalized ranges so sparse IDs take space only for the listed ranges.
+The default uses the first allowed CPU with a usable L3 cache. CPU ID order
+gives a deterministic count when domains differ in size. The snapshot keeps
+the count and its source. The lane uses that count for slot admission, and
+its workers and children inherit the caller's CPU affinity.
+
+The CPU list decoder rejects a malformed or oversized list as a whole. It
+stores normalized ranges so sparse IDs take space only for the listed ranges.
 
 `brokkr env` uses the online thread count, with the procfs CPU inventory as
 a fallback. Its frequency range comes from the first CPU with readable
@@ -2545,7 +2549,9 @@ limits in the online affinity set. If only the online or affinity list is
 available, that list supplies the candidates. Nextest listing, default
 nextest execution and test-plan hashing share the snapshot's operating
 system logical parallelism, with one as their fallback. The explicit cgroup
-quota cap applies to the physical-core policies.
+quota cap applies when constructing a host-relative libtest budget, including
+its logical fallback. Applying that cap to the shared OS count would change
+the default concurrency of existing nextest sweeps.
 
 The lane writes two lines to the run log, however many binaries run:
 

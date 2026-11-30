@@ -74,15 +74,13 @@ impl CpuTopology {
 
         let online_cores = online.as_ref().and_then(|cpus| sibling_groups(cpus, &masks));
         let affinity_cores = effective.and_then(|cpus| sibling_groups(cpus, &masks));
-        let l3 = default_affinity.and_then(|cpus| {
-            cpus.iter().find_map(|cpu| l3_cores_at(cpu_root, cpu, cpus, &masks))
-        });
-        let default_count = l3.or(affinity_cores).or_else(|| {
-            default_affinity.and_then(|cpus| physical_cores_at(cpu_root, cpus, &masks))
-        });
-        let logical_fallback = os_parallelism.map_or(FALLBACK_PARALLEL_LIBTEST, |n| {
+        let logical_fallback = CoreCount::LogicalFallback(os_parallelism.map_or(FALLBACK_PARALLEL_LIBTEST, |n| {
             u32::try_from(n.get()).unwrap_or(u32::MAX)
-        });
+        }));
+        let default_count = default_affinity
+            .and_then(|cpus| default_libtest_count(cpu_root, cpus, &masks, affinity_cores))
+            .unwrap_or(logical_fallback);
+        let all_cores = affinity_cores.map_or(logical_fallback, CoreCount::Affinity);
         let online_threads = online.as_ref().and_then(|cpus| u32::try_from(cpus.count()).ok());
         let frequency_cpus = match (online, allowed) {
             (Some(_), Some(_)) => online_allowed,
@@ -93,8 +91,8 @@ impl CpuTopology {
         Self {
             online_threads,
             online_cores,
-            cache_domain: CoreProbe::new(default_count, l3.is_some(), logical_fallback, quota),
-            all_cores: CoreProbe::new(affinity_cores, false, logical_fallback, quota),
+            cache_domain: CoreProbe::new(default_count, quota),
+            all_cores: CoreProbe::new(all_cores, quota),
             frequency_cpus,
             os_parallelism,
         }
@@ -106,10 +104,18 @@ impl CpuTopology {
         self.frequency_cpus.iter().flat_map(CpuList::iter)
     }
 
-    /// The logical-CPU policy used by nextest and artifact hash readers.
-    pub(crate) fn logical_parallelism(&self) -> usize {
+    /// The OS logical count for nextest and artifact hashing. Applying the
+    /// libtest quota cap here would change nextest's default in-flight count.
+    pub(crate) fn os_logical_parallelism(&self) -> usize {
         self.os_parallelism.map_or(1, NonZeroUsize::get)
     }
+}
+
+#[derive(Clone, Copy)]
+enum CoreCount {
+    CacheDomain(u32),
+    Affinity(u32),
+    LogicalFallback(u32),
 }
 
 /// How a host-relative budget was counted, for the lane's plan line.
@@ -126,14 +132,16 @@ pub(crate) struct CoreProbe {
 }
 
 impl CoreProbe {
-    fn new(detected: Option<u32>, l3: bool, logical_fallback: u32, quota: Option<u32>) -> Self {
-        let counted = detected.unwrap_or(logical_fallback);
+    fn new(count: CoreCount, quota: Option<u32>) -> Self {
+        let counted = match count {
+            CoreCount::CacheDomain(n) | CoreCount::Affinity(n) | CoreCount::LogicalFallback(n) => n,
+        };
         Self {
             budget: quota.map_or(counted, |q| counted.min(q)),
             counted,
-            cache_domain_detected: l3,
+            cache_domain_detected: matches!(count, CoreCount::CacheDomain(_)),
             quota,
-            topology_fallback: detected.is_none(),
+            topology_fallback: matches!(count, CoreCount::LogicalFallback(_)),
         }
     }
 }
@@ -181,10 +189,29 @@ fn sibling_groups(cpus: &CpuList, masks: &SiblingMasks) -> Option<u32> {
     u32::try_from(groups.len()).ok()
 }
 
-/// Sibling masks distinguish cores even when two dies reuse IDs. Keep the
-/// default lane's package/core fallback for systems with incomplete masks.
-/// It can merge reused IDs, so machine inventory and "cores" require masks.
-fn physical_cores_at(cpu_root: &Path, cpus: &CpuList, masks: &SiblingMasks) -> Option<u32> {
+fn default_libtest_count(
+    cpu_root: &Path,
+    cpus: &CpuList,
+    masks: &SiblingMasks,
+    affinity_cores: Option<u32>,
+) -> Option<CoreCount> {
+    // CPU ID order keeps the default deterministic on hosts with differently
+    // sized domains. Keep only the count so the lane inherits CPU placement.
+    cpus.iter()
+        .find_map(|cpu| l3_cores_at(cpu_root, cpu, cpus, masks))
+        .map(CoreCount::CacheDomain)
+        .or_else(|| {
+            affinity_cores
+                .or_else(|| default_libtest_cores_at(cpu_root, cpus, masks))
+                .map(CoreCount::Affinity)
+        })
+}
+
+/// Keep the unset budget's package/core fallback when sibling masks are
+/// unusable. Dropping it would change the in-flight count on those hosts.
+/// Reused IDs can merge cores, so inventory and `budget = "cores"` use
+/// sibling groups for their physical counts.
+fn default_libtest_cores_at(cpu_root: &Path, cpus: &CpuList, masks: &SiblingMasks) -> Option<u32> {
     if let Some(count) = sibling_groups(cpus, masks) {
         return Some(count);
     }
@@ -221,7 +248,7 @@ fn l3_cores_at(cpu_root: &Path, cpu: u32, allowed: &CpuList, masks: &SiblingMask
         if !shared.contains(cpu) {
             return None;
         }
-        physical_cores_at(cpu_root, &allowed.intersection(&shared)?, masks)
+        default_libtest_cores_at(cpu_root, &allowed.intersection(&shared)?, masks)
     })
 }
 

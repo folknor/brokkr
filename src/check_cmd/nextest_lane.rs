@@ -696,7 +696,7 @@ pub(crate) fn assemble_nextest_lane(
         // `All`, explicitly: the synthesized config has no default-filter,
         // and the concept must never re-enter through a bound.
         FilterBound::All,
-        crate::cpu_topology::current().logical_parallelism(),
+        crate::cpu_topology::current().os_logical_parallelism(),
         ListProgressOptions::new(
             ShowProgress::None,
             ShowTerminalProgress::from_cargo_configs(&cargo_configs, false),
@@ -895,13 +895,13 @@ fn run_nextest_engine(
         max_fail: 1,
         terminate: nextest_runner::config::elements::TerminateMode::Immediate,
     });
-    // Zero and unset use the same logical count as listing. Supply it
-    // explicitly so the engine never runs a separate host probe.
+    // Zero and unset keep the OS logical default used by existing sweeps.
+    // Use the same snapshot as listing so the engine skips its own probe.
     let count = match threads.filter(|&n| n > 0) {
         Some(n) => usize::try_from(n).map_err(|_| {
             DevError::Config(format!("test_threads = {n} does not fit the engine's count"))
         })?,
-        None => crate::cpu_topology::current().logical_parallelism(),
+        None => crate::cpu_topology::current().os_logical_parallelism(),
     };
     runner_builder.set_test_threads(nextest_runner::config::elements::TestThreads::Count(count));
     let run_id = nextest_runner::helpers::force_or_new_run_id();

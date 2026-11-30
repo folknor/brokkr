@@ -16,7 +16,7 @@ use crate::preflight::digest::hash_stream;
 const MAX_HASH_READERS: u32 = 8;
 
 pub(crate) fn hash_reader_count() -> u32 {
-    let logical = crate::cpu_topology::current().logical_parallelism();
+    let logical = crate::cpu_topology::current().os_logical_parallelism();
     u32::try_from(logical).unwrap_or(u32::MAX).min(MAX_HASH_READERS)
 }
 

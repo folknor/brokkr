@@ -223,12 +223,12 @@ sweep runs and claims comes from `brokkr.toml`.
 brokkr owns the compile shape: selection, features, unification pin, profile
 and `[lints]` allows. It translates the sweep's `skip` and `only` into the
 engine's own filters, and maps the profile's `test_threads` onto the
-engine's in-flight count. Unset or zero uses the host's available logical
-parallelism, or one if the operating system can't report it. `harness` is
-execution policy and never part of the build shape, so a nextest and a
-libtest sweep of equal compile inputs share the target dir and dedupe in
-clippy. Use it for a sweep that needs process isolation, run concurrently
-instead of as one cargo spawn per test.
+engine's in-flight count. Unset or zero uses the operating system's available
+logical parallelism, or one if that count is unavailable. The explicit
+cgroup quota cap applies when brokkr calculates host-relative libtest
+budgets. The `harness` value controls execution, so nextest and libtest
+sweeps with equal compile inputs share the target dir and dedupe in clippy.
+Use nextest for a sweep that needs concurrent process isolation.
 
 A nextest sweep is legal under a `certifies = "complete"` profile. The
 `prepare` phase takes a nextest lane's selection from the engine's own
@@ -832,7 +832,8 @@ affinity. `brokkr env` prints a detected domain's core count on its
 for the default budget.
 
 The default budget groups CPUs by their SMT sibling masks. If a mask is
-unusable or the masks disagree, brokkr counts by package and core IDs.
+unusable or the masks disagree, brokkr counts by package and core IDs. Two
+cores in a package that reuse an ID then count as one.
 
 brokkr also caps the default budget by the cgroup v2 `cpu.max` quotas in the
 calling thread's group and its visible ancestors: quota divided by period,
@@ -872,11 +873,11 @@ counts logical CPUs, and the plan line says so. Like the default, `"cores"`
 is resolved per run and shown in the log only, so whether a config loads
 never depends on it.
 
-Neither budget pins tests to a domain. The default only sizes the lane as if
-it ran in one. `"cores"` sizes it for the whole part, and accepts that more
-tests in flight means more of them pay cross-die latency, a cost a starved
-pole outweighs. A latency-bound suite that wants more than the core count
-still needs an explicit number.
+The lane and its test processes inherit CPU affinity. The default sizes the
+lane using one domain. `"cores"` sizes it for the whole allowed set, and
+accepts that more tests in flight means more of them pay cross-die latency.
+A starved pole outweighs that cost. A latency-bound suite that wants more
+than the core count still needs an explicit number.
 
 There is no per-host budget, since host sections take host options only. A
 host that needs a different fixed number can include a machine-local file

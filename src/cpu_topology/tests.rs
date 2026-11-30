@@ -38,11 +38,11 @@ fn multisocket_sparse_affinity_and_reused_core_ids_under_a_quota() {
     assert_eq!(snapshot.online_threads, Some(8));
     assert_eq!(snapshot.online_cores, Some(4));
     assert_eq!(snapshot.frequency_cpus().collect::<Vec<_>>(), [1, 4, 5, 100, 104]);
-    assert_eq!(snapshot.cache_domain, CoreProbe::new(Some(2), true, 5, Some(1)));
-    assert_eq!(snapshot.all_cores, CoreProbe::new(Some(4), false, 5, Some(1)));
+    assert_eq!(snapshot.cache_domain, CoreProbe::new(CoreCount::CacheDomain(2), Some(1)));
+    assert_eq!(snapshot.all_cores, CoreProbe::new(CoreCount::Affinity(4), Some(1)));
     assert_eq!(snapshot.cache_domain.budget, 1);
     assert_eq!(snapshot.all_cores.budget, 1);
-    assert_eq!(snapshot.logical_parallelism(), 5);
+    assert_eq!(snapshot.os_logical_parallelism(), 5);
 }
 
 #[test]
@@ -57,21 +57,31 @@ fn missing_and_conflicting_masks_preserve_the_two_libtest_fallbacks() {
     let read = || CpuTopology::read(&status, &root, NonZeroUsize::new(3), Some(2));
     let snapshot = read();
     assert_eq!(snapshot.online_cores, None);
-    assert_eq!(snapshot.all_cores, CoreProbe::new(None, false, 3, Some(2)));
+    assert_eq!(snapshot.all_cores, CoreProbe::new(CoreCount::LogicalFallback(3), Some(2)));
     assert_eq!(snapshot.cache_domain, snapshot.all_cores);
 
     write(&root, "cpu0/topology/core_id", "0");
     write(&root, "cpu1/topology/core_id", "0");
     write(&root, "cpu2/topology/core_id", "1");
     let snapshot = read();
-    assert_eq!(snapshot.cache_domain, CoreProbe::new(Some(2), false, 3, Some(2)));
-    assert_eq!(snapshot.all_cores, CoreProbe::new(None, false, 3, Some(2)));
+    assert_eq!(snapshot.cache_domain, CoreProbe::new(CoreCount::Affinity(2), Some(2)));
+    assert_eq!(snapshot.all_cores, CoreProbe::new(CoreCount::LogicalFallback(3), Some(2)));
+
+    // Missing masks in the first usable L3 domain allow the unset budget to
+    // count IDs, even if they collapse cores from different dies.
+    write(&root, "cpu2/topology/core_cpus_list", "");
+    write(&root, "cpu2/topology/core_id", "0");
+    write(&root, "cpu0/cache/index3/level", "3");
+    write(&root, "cpu0/cache/index3/shared_cpu_list", "0-2");
+    let snapshot = read();
+    assert_eq!(snapshot.cache_domain, CoreProbe::new(CoreCount::CacheDomain(1), Some(2)));
+    assert_eq!(snapshot.all_cores, CoreProbe::new(CoreCount::LogicalFallback(3), Some(2)));
 
     write(&root, "status", "Cpus_allowed_list:\t0,broken\n");
     let snapshot = CpuTopology::read(&status, &root, None, None);
-    assert_eq!(snapshot.cache_domain, CoreProbe::new(None, false, 4, None));
+    assert_eq!(snapshot.cache_domain, CoreProbe::new(CoreCount::LogicalFallback(4), None));
     assert_eq!(snapshot.all_cores, snapshot.cache_domain);
-    assert_eq!(snapshot.logical_parallelism(), 1);
+    assert_eq!(snapshot.os_logical_parallelism(), 1);
 }
 
 #[test]

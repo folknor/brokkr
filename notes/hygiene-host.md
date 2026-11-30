@@ -35,13 +35,6 @@ The embedded nextest engine uses replacement text for the host and target libdir
 Enforcement: native libdirs upstream in nextest and a lossless path field in Cargo's artifact and metadata formats.
 Reported by: cargo-integration, launch-and-install, bench.
 
-## HOST-008 - The default parallel budget sizes for L3 without pinning
-
-Sites: `src/cpu_topology.rs`, `src/check_cmd/parallel.rs`.
-The shared snapshot sizes an unset libtest budget from the first usable L3 domain in affinity. The lane and its children retain their existing affinity. The default's package/core ID fallback can still merge reused IDs when sibling masks are missing. Nextest and hashing use the snapshot's OS logical count, while auto-sized libtest budgets also apply the visible cgroup v2 quota.
-Enforcement: a user decision before changing the default domain or pinning work there, retiring the package/core fallback, or changing the logical default for existing nextest sweeps.
-Reported by: check-orchestration, test-runner, config-cli-startup, host-fs-output.
-
 ## HOST-010 - Byte availability omits inodes, write size and quota
 
 Sites: `src/host/storage.rs`, `src/disk_gate.rs`.
