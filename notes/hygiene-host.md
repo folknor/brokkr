@@ -98,11 +98,11 @@ Top-level dispatch can print a second diagnostic for a failure the command alrea
 Enforcement: audit the producers and distinguish first diagnostics from failures whose evidence reached the renderer before choosing the final process output. See the reported-failure evidence entry below.
 Reported by: test-runner, launch-and-install, lock, results-server-and-stores, config-cli-startup, host-fs-output, visual-projects.
 
-## HOST-025 - Console and run-log state depend on call order
+## HOST-025 - Console producers use a process-wide session
 
 Sites: `src/output/console.rs`.
-Console producers still address a process-wide session and pass rendered text.
-Enforcement: pass the session explicitly to output producers and carry structured events through fan-out.
+The shared printers submit typed events to a process-wide session.
+Enforcement: pass the session explicitly to output producers.
 Reported by: host-fs-output, config-cli-startup.
 
 ## HOST-027 - Reported failures can lose their evidence

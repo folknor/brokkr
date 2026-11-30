@@ -9,13 +9,10 @@ use std::time::Duration;
 use crate::run_log::LiveRunLog;
 
 // --- Prefixed output ---
-// Every prefixed printer goes through `emit_text`, so each line reaches the run
-// log and the renderer (which keeps a drawn status line intact) - none writes
-// to the console directly. Prefixed output defaults to stdout; `sidecar_msg`
-// narration is stderr. Late bookkeeping warnings also use stderr to preserve
-// a final JSON trailer; their bounded path still attempts both log and renderer.
-// Other stderr users are free-standing output (a subcommand's own report, the
-// man pager), not prefixed lines.
+// The printers submit events to the session. It selects the destinations and
+// frames a message once for delivery to the log and console. Prefixed output
+// defaults to stdout. Sidecar narration and late bookkeeping use stderr to
+// preserve stdout data. Shutdown delivery uses bounded mutex waits.
 //
 // The prefix is "[tag]" padded to 10 columns, so messages align for the usual
 // short tags; a longer tag ("[download]") is followed by one space and
@@ -81,23 +78,14 @@ pub fn data_stdout(line: &str) {
 
 /// One line of a command's data on stdout, teed to the run log.
 pub fn try_data_stdout(line: &str) -> std::io::Result<()> {
-    write_data_record(line.as_bytes())
+    CONSOLE.write_data_record(line.as_bytes())
 }
 
 /// A single path record on stdout, ending with an LF. The reader consumes
 /// through EOF and removes the final byte, since a path can contain LF.
 pub(crate) fn try_path_stdout(path: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt as _;
-    write_data_record(path.as_os_str().as_bytes())
-}
-
-fn write_data_record(bytes: &[u8]) -> std::io::Result<()> {
-    let mut record = Vec::with_capacity(bytes.len() + 1);
-    record.extend_from_slice(bytes);
-    record.push(b'\n');
-    let mut renderer = lock(&CONSOLE.renderer);
-    report_log_failure(Some(&mut renderer), append_log(&record, false, false));
-    write_data(&record)
+    CONSOLE.write_data_record(path.as_os_str().as_bytes())
 }
 
 /// Write data verbatim and report errors from either the write or flush.
@@ -164,17 +152,7 @@ fn clear_status_line(renderer: &mut Renderer) {
 /// innermost activity on the live hold (`lockfile::activity::narrate`), which
 /// is how `brokkr lock` from another shell sees the same line.
 pub fn status(msg: &str) {
-    crate::lockfile::activity::narrate(msg);
-    let mut renderer = lock(&CONSOLE.renderer);
-    if !renderer.status_enabled {
-        return;
-    }
-    let line: String = format!("{}{msg}", Tag::Status.prefix())
-        .chars()
-        .take(STATUS_WIDTH)
-        .collect();
-    renderer.status = Some(line);
-    render(&mut renderer, Stream::Out, b"");
+    CONSOLE.emit(ConsoleEvent::Status(msg));
 }
 
 /// Narration for the run log only: what a passing run no longer prints but a
@@ -183,8 +161,7 @@ pub fn status(msg: &str) {
 /// command that opens one (such as `check`, `test`, `bench` or `crit`); code
 /// shared with commands that do not must use [`detail_or_console`].
 pub fn detail(msg: &str) {
-    let text = prefixed(&Tag::Run.prefix(), msg);
-    report_log_failure(None, append_log(text.as_bytes(), false, false));
+    CONSOLE.emit(ConsoleEvent::LogOnly(msg));
 }
 
 /// Use [`detail`] with an open run log or a `[run]` console line otherwise.
@@ -192,13 +169,7 @@ pub fn detail(msg: &str) {
 /// worktrees) that also runs under commands with no run log, where a
 /// log-only line would vanish.
 pub fn detail_or_console(msg: &str) {
-    let text = prefixed(&Tag::Run.prefix(), msg);
-    let mut renderer = lock(&CONSOLE.renderer);
-    let logged = append_log(text.as_bytes(), false, false);
-    if !matches!(logged, Ok(true)) {
-        report_log_failure(Some(&mut renderer), logged);
-        render(&mut renderer, Stream::Out, text.as_bytes());
-    }
+    CONSOLE.emit(ConsoleEvent::LogOrConsole(msg));
 }
 
 /// `prefix` on every line of `msg`, newline-terminated.
@@ -214,41 +185,6 @@ fn prefixed(prefix: &str, msg: &str) -> String {
         out.push('\n');
     }
     out
-}
-
-/// Append under one log guard. A missing or busy log returns `Ok(false)`.
-fn append_log(text: &[u8], forced: bool, error: bool) -> io::Result<bool> {
-    let mut guard = if forced {
-        let Some(guard) = lock_patiently(&CONSOLE.log) else {
-            return Ok(false);
-        };
-        guard
-    } else {
-        lock(&CONSOLE.log)
-    };
-    let Some(log) = guard.as_mut() else {
-        return Ok(false);
-    };
-    if let Err(error) = log.append(text, error) {
-        guard.take();
-        return Err(error);
-    }
-    Ok(true)
-}
-
-/// A failed write closed the log. Report once, directly to the console.
-fn report_log_failure(renderer: Option<&mut Renderer>, logged: io::Result<bool>) {
-    if let Err(error) = logged {
-        let warning = prefixed(
-            &Tag::Warn.prefix(),
-            &format!("could not write run log: {error}. Continuing without a run log"),
-        );
-        if let Some(renderer) = renderer {
-            render(renderer, Stream::Err, warning.as_bytes());
-        } else {
-            render_shutdown_warning(warning.as_bytes());
-        }
-    }
 }
 
 /// Try a console or log mutex for about a second, then give up.
@@ -320,22 +256,176 @@ fn render_stderr(text: &[u8]) {
     err.flush().ok();
 }
 
-/// Print a block to `stream` and tee it to the run log.
-/// The whole block goes out under one renderer hold, so nothing can split it.
-fn emit_text(stream: Stream, text: &str) {
-    emit_text_with_priority(stream, text, false);
+#[derive(Clone, Copy)]
+enum Message<'a> {
+    Tagged(Tag, &'a str),
+    Plain(&'a str),
+    ChildLine(&'a str),
 }
 
-fn emit_text_with_priority(stream: Stream, text: &str, error: bool) {
-    let mut renderer = lock(&CONSOLE.renderer);
-    let text = text.as_bytes();
-    report_log_failure(Some(&mut renderer), append_log(text, false, error));
-    render(&mut renderer, stream, text);
+impl Message<'_> {
+    fn frame(&self) -> String {
+        match self {
+            Self::Tagged(tag, msg) => prefixed(&tag.prefix(), msg),
+            Self::Plain(msg) => prefixed("", msg),
+            // Child callbacks supply a single line. Keep its bytes, including
+            // any trailing CR, and append the line terminator.
+            Self::ChildLine(line) => format!("{line}\n"),
+        }
+    }
 }
 
-/// Print a persistent block (every line prefixed) and tee it to the run log.
-fn emit(prefix: &str, msg: &str) {
-    emit_text(Stream::Out, &prefixed(prefix, msg));
+#[derive(Clone, Copy)]
+enum LogPriority {
+    Normal,
+    Error,
+}
+
+#[derive(Clone, Copy)]
+enum MutexWait {
+    Block,
+    Bounded,
+}
+
+#[derive(Clone, Copy)]
+enum ConsoleEvent<'a> {
+    Tee {
+        message: Message<'a>,
+        stream: Stream,
+        priority: LogPriority,
+    },
+    LogOnly(&'a str),
+    LogOrConsole(&'a str),
+    ShutdownWarning(&'a str),
+    ShutdownError(&'a str),
+    Status(&'a str),
+}
+
+impl ConsoleSession {
+    fn write_data_record(&self, bytes: &[u8]) -> io::Result<()> {
+        let mut record = Vec::with_capacity(bytes.len() + 1);
+        record.extend_from_slice(bytes);
+        record.push(b'\n');
+        let mut renderer = lock(&self.renderer);
+        let logged = self.append_log(&record, LogPriority::Normal, MutexWait::Block);
+        self.report_log_failure(Some(&mut renderer), logged);
+        write_data(&record)
+    }
+
+    fn emit(&self, event: ConsoleEvent<'_>) {
+        match event {
+            ConsoleEvent::Tee {
+                message,
+                stream,
+                priority,
+            } => {
+                let text = message.frame();
+                let mut renderer = lock(&self.renderer);
+                let logged = self.append_log(text.as_bytes(), priority, MutexWait::Block);
+                self.report_log_failure(Some(&mut renderer), logged);
+                render(&mut renderer, stream, text.as_bytes());
+            }
+            ConsoleEvent::LogOnly(msg) => {
+                let text = Message::Tagged(Tag::Run, msg).frame();
+                let logged =
+                    self.append_log(text.as_bytes(), LogPriority::Normal, MutexWait::Block);
+                self.report_log_failure(None, logged);
+            }
+            ConsoleEvent::LogOrConsole(msg) => {
+                let text = Message::Tagged(Tag::Run, msg).frame();
+                let mut renderer = lock(&self.renderer);
+                let logged =
+                    self.append_log(text.as_bytes(), LogPriority::Normal, MutexWait::Block);
+                if !matches!(logged, Ok(true)) {
+                    self.report_log_failure(Some(&mut renderer), logged);
+                    render(&mut renderer, Stream::Out, text.as_bytes());
+                }
+            }
+            ConsoleEvent::ShutdownWarning(msg) => {
+                self.emit_shutdown(Message::Tagged(Tag::Warn, msg), LogPriority::Normal);
+            }
+            ConsoleEvent::ShutdownError(msg) => {
+                self.emit_shutdown(Message::Tagged(Tag::Error, msg), LogPriority::Error);
+            }
+            ConsoleEvent::Status(msg) => self.show_status(msg),
+        }
+    }
+
+    fn show_status(&self, msg: &str) {
+        crate::lockfile::activity::narrate(msg);
+        let mut renderer = lock(&self.renderer);
+        if !renderer.status_enabled {
+            return;
+        }
+        let line = format!("{}{msg}", Tag::Status.prefix())
+            .chars()
+            .take(STATUS_WIDTH)
+            .collect();
+        renderer.status = Some(line);
+        render(&mut renderer, Stream::Out, b"");
+    }
+
+    /// Append under one log guard. A missing or busy log returns `Ok(false)`.
+    fn append_log(&self, text: &[u8], priority: LogPriority, wait: MutexWait) -> io::Result<bool> {
+        let mut guard = match wait {
+            MutexWait::Block => lock(&self.log),
+            MutexWait::Bounded => {
+                let Some(guard) = lock_patiently(&self.log) else {
+                    return Ok(false);
+                };
+                guard
+            }
+        };
+        let Some(log) = guard.as_mut() else {
+            return Ok(false);
+        };
+        if let Err(error) = log.append(text, matches!(priority, LogPriority::Error)) {
+            guard.take();
+            return Err(error);
+        }
+        Ok(true)
+    }
+
+    /// A failed write closed the log. Report once, directly to the console.
+    fn report_log_failure(&self, renderer: Option<&mut Renderer>, logged: io::Result<bool>) {
+        if let Err(error) = logged {
+            let warning = format!("could not write run log: {error}. Continuing without a run log");
+            let text = Message::Tagged(Tag::Warn, &warning).frame();
+            if let Some(renderer) = renderer {
+                render(renderer, Stream::Err, text.as_bytes());
+            } else {
+                self.render_shutdown_warning(text.as_bytes());
+            }
+        }
+    }
+
+    fn emit_shutdown(&self, message: Message<'_>, priority: LogPriority) {
+        let text = message.frame();
+        let mut renderer = lock_patiently(&self.renderer);
+        let logged = self.append_log(text.as_bytes(), priority, MutexWait::Bounded);
+        self.report_log_failure(renderer.as_deref_mut(), logged);
+        match renderer {
+            Some(mut renderer) => render(&mut renderer, Stream::Err, text.as_bytes()),
+            None if matches!(priority, LogPriority::Normal) => render_stderr(text.as_bytes()),
+            None => {}
+        }
+    }
+
+    fn render_shutdown_warning(&self, text: &[u8]) {
+        if let Some(mut renderer) = lock_patiently(&self.renderer) {
+            render(&mut renderer, Stream::Err, text);
+        } else {
+            render_stderr(text);
+        }
+    }
+}
+
+fn tee(stream: Stream, message: Message<'_>, priority: LogPriority) {
+    CONSOLE.emit(ConsoleEvent::Tee {
+        message,
+        stream,
+        priority,
+    });
 }
 
 #[derive(Clone, Copy)]
@@ -394,20 +484,20 @@ fn tag_prefix(tag: &str) -> String {
 }
 
 fn emit_tag(tag: Tag, msg: &str) {
-    emit(&tag.prefix(), msg);
+    tee(Stream::Out, Message::Tagged(tag, msg), LogPriority::Normal);
 }
 
 /// A shutdown error on stderr, so a late message leaves the JSON trailer
 /// intact. The waits for the log and renderer mutexes are bounded, but the
 /// writes can still block. Skip a busy renderer.
 pub fn error_forced(msg: &str) {
-    emit_shutdown(&prefixed(&Tag::Error.prefix(), msg), true);
+    CONSOLE.emit(ConsoleEvent::ShutdownError(msg));
 }
 
 /// Print `msg` with no tag, through the renderer and into the run log - for
 /// machine-readable lines such as `check --json`'s trailer.
 pub fn plain(msg: &str) {
-    emit("", msg);
+    tee(Stream::Out, Message::Plain(msg), LogPriority::Normal);
 }
 
 /// Narration for the test command, including its verdicts.
@@ -417,7 +507,7 @@ pub fn test_msg(msg: &str) {
 
 /// Forward one displayed child line with its stream and without a prefix.
 pub(crate) fn child_line(stream: Stream, line: &str) {
-    emit_text(stream, &format!("{line}\n"));
+    tee(stream, Message::ChildLine(line), LogPriority::Normal);
 }
 
 pub fn build_msg(msg: &str) {
@@ -466,7 +556,11 @@ pub fn guard_msg(msg: &str) {
 
 /// Sidecar narration stays off its query data stream on stdout.
 pub fn sidecar_msg(msg: &str) {
-    emit_text(Stream::Err, &prefixed(&Tag::Sidecar.prefix(), msg));
+    tee(
+        Stream::Err,
+        Message::Tagged(Tag::Sidecar, msg),
+        LogPriority::Normal,
+    );
 }
 
 /// Sidecar narration for requested provenance.
@@ -474,14 +568,22 @@ pub use sidecar_msg as sidecar_info;
 
 /// A warning about a query's data, kept off the query's stdout stream.
 pub fn query_warn(msg: &str) {
-    emit_text(Stream::Err, &prefixed(&Tag::Warn.prefix(), msg));
+    tee(
+        Stream::Err,
+        Message::Tagged(Tag::Warn, msg),
+        LogPriority::Normal,
+    );
 }
 
 pub use query_warn as sidecar_warn;
 
 /// An error in sidecar provenance, kept off the query data stream.
 pub fn sidecar_error(msg: &str) {
-    emit_text_with_priority(Stream::Err, &prefixed(&Tag::Error.prefix(), msg), true);
+    tee(
+        Stream::Err,
+        Message::Tagged(Tag::Error, msg),
+        LogPriority::Error,
+    );
 }
 
 pub fn litehtml_msg(msg: &str) {
@@ -522,7 +624,11 @@ impl VisualConsole {
             "  ERROR {item} ({} at {path}): {reason}",
             failure.phase.label()
         );
-        emit_text_with_priority(Stream::Out, &prefixed(&self.tag().prefix(), &line), true);
+        tee(
+            Stream::Out,
+            Message::Tagged(self.tag(), &line),
+            LogPriority::Error,
+        );
     }
 }
 
@@ -583,7 +689,11 @@ pub fn error(msg: &str) {
 
 /// Render an invocation-wide error even during a lane-local capture.
 pub(crate) fn error_now(msg: &str) {
-    emit_text_with_priority(Stream::Out, &prefixed(&Tag::Error.prefix(), msg), true);
+    tee(
+        Stream::Out,
+        Message::Tagged(Tag::Error, msg),
+        LogPriority::Error,
+    );
 }
 
 /// Print a warning message. Multi-line messages get each line prefixed.
@@ -596,7 +706,11 @@ pub fn warn(msg: &str) {
 
 /// Startup diagnostics use stderr even for invocations with no stream policy.
 pub(crate) fn startup_warn(msg: &str) {
-    emit_text(Stream::Err, &prefixed(&Tag::Warn.prefix(), msg));
+    tee(
+        Stream::Err,
+        Message::Tagged(Tag::Warn, msg),
+        LogPriority::Normal,
+    );
 }
 
 /// A late bookkeeping warning on stderr, with bounded log and renderer waits.
@@ -605,26 +719,7 @@ pub(crate) fn startup_warn(msg: &str) {
 /// This is ordinary thread code, never an async signal handler.
 pub fn warn_forced(msg: &str) {
     if !msg.is_empty() {
-        emit_shutdown(&prefixed(&Tag::Warn.prefix(), msg), false);
-    }
-}
-
-fn emit_shutdown(text: &str, error: bool) {
-    let text = text.as_bytes();
-    let mut renderer = lock_patiently(&CONSOLE.renderer);
-    report_log_failure(renderer.as_deref_mut(), append_log(text, true, error));
-    match renderer {
-        Some(mut renderer) => render(&mut renderer, Stream::Err, text),
-        None if !error => render_stderr(text),
-        None => {}
-    }
-}
-
-fn render_shutdown_warning(text: &[u8]) {
-    if let Some(mut renderer) = lock_patiently(&CONSOLE.renderer) {
-        render(&mut renderer, Stream::Err, text);
-    } else {
-        render_stderr(text);
+        CONSOLE.emit(ConsoleEvent::ShutdownWarning(msg));
     }
 }
 
@@ -762,14 +857,17 @@ mod count_tests {
         assert_eq!(super::tag_prefix("[ratatoskr]"), "[ratatoskr] ");
         assert_eq!(super::tag_prefix("[dry-run]"), "[dry-run] ");
         assert_eq!(
-            super::prefixed(&super::Tag::Lock.prefix(), "a\nb"),
+            super::Message::Tagged(super::Tag::Lock, "a\nb").frame(),
             "[lock]    a\n[lock]    b\n"
         );
         assert_eq!(
-            super::prefixed(&super::Tag::Sidecar.prefix(), "a\nb"),
+            super::Message::Tagged(super::Tag::Sidecar, "a\nb").frame(),
             "[sidecar] a\n[sidecar] b\n"
         );
-        assert_eq!(super::prefixed(&super::Tag::Error.prefix(), ""), "[error]\n");
+        assert_eq!(
+            super::Message::Tagged(super::Tag::Error, "").frame(),
+            "[error]\n"
+        );
     }
 }
 
@@ -949,6 +1047,9 @@ mod channel_tests {
             child_line(Stream::Out, "child stdout");
             child_line(Stream::Err, "child stderr");
             test_msg("test footer");
+            run_msg("tagged one\r\ntagged two");
+            plain("plain one\r\nplain two");
+            child_line(Stream::Out, "child with CR\r");
             sidecar_info("query provenance");
             warn_forced("late bookkeeping");
             {
@@ -980,6 +1081,10 @@ mod channel_tests {
         assert!(stderr.contains("child stderr\n"));
         assert!(!stderr.contains("child stdout"));
         assert!(log.contains("child stdout\nchild stderr\n[test]    test footer\n"));
+        let framing =
+            "[run]     tagged one\n[run]     tagged two\nplain one\nplain two\nchild with CR\r\n";
+        assert!(stdout.contains(framing));
+        assert!(log.contains(framing));
         assert_eq!(log.matches("logged action").count(), 12);
         assert!(!log.contains('\x1b'));
         assert!(stderr.contains("[sidecar] query provenance\n"));

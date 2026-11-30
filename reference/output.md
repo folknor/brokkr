@@ -16,8 +16,11 @@ operator messages use the console printers. The channel owns:
 
 `output::result_msg` and `output::result_forced` share one result renderer.
 Use `output::detail` for details that belong only in an open run log.
-The console's typed tag supplies framing for ordinary, forced, log-only and
-status messages.
+The printers submit typed events to `ConsoleSession`. Events identify the
+framing and delivery policy, including the console stream and log retention
+priority for teed messages. The session frames each message once for its
+destinations. Status events also update the calling thread's lock activity.
+Focused test lines keep their bytes and gain a final LF.
 
 `output::capture_errors` defers lane-local errors. The first `[cargo_env]`
 failure applies to the whole invocation, so it goes straight to the console
