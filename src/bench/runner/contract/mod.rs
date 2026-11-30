@@ -365,17 +365,13 @@ impl Session {
                 params::arm_labels(&arms).join("; ")
             )));
         }
-        let bound = arms.remove(0);
+
         // A splice the arm cannot resolve refuses the run before validate(),
         // as the real binder's check does.
-        if let Err(why) = bound.rustflags(bench.rustflags.as_deref()) {
-            return unconsumed(spec, 0, 0).map(|()| {
-                refused(
-                    "bind",
-                    DevError::Config(format!("bench {}: {why}", bench.name)),
-                )
-            });
+        if let Err(error) = super::resolve_flags(bench, &mut arms, &[String::new()]) {
+            return unconsumed(spec, 0, 0).map(|()| refused("bind", error));
         }
+        let bound = arms.remove(0);
         // A contradiction is the spec's whatever the script calls; only an
         // absent name waits for a call that needs it.
         let program = program(spec, bench);
@@ -413,46 +409,13 @@ impl Session {
             .map_err(|_| fixture_fault("run(): the suite's source cache is poisoned"))?
             .script(console, bench)?;
         let config = Arc::new(view.lua());
-        if let Some(why) = crate::bench::unvalidated(bench, script.has_validate()) {
-            unconsumed(spec, 0, 0)?;
-            return Ok(Ended::at(
-                "validate",
-                "refused",
-                Some(format!("[bench.{}] {why}", bench.name)),
-            ));
+        if let Err(error) = super::require_validation(bench, &script) {
+            return unconsumed(spec, 0, 0).map(|()| refused("validate", error));
         }
-        if script.has_validate() {
-            let host = super::validate::ValidateHost {
-                config: Arc::clone(&config),
-            };
-            let (ran, _) = lua::run_hook(
-                console,
-                lua::Hook::Validate,
-                &script,
-                &bound.preflight_args(),
-                host,
-            );
+        for hook in super::pure_hooks(&script) {
+            let ran = super::pure_hook(console, hook, &script, &bound, &config);
             modules.extend(ran.modules);
-            if let Some(ended) = hook_ended("validate", ran.outcome, None)? {
-                unconsumed(spec, 0, 0)?;
-                return Ok(ended);
-            }
-        }
-        // The pure decision runs as a real one does; the trim itself is
-        // the host's and never runs here.
-        if script.has_fstrim() {
-            let host = super::validate::ValidateHost {
-                config: Arc::clone(&config),
-            };
-            let (ran, _) = lua::run_hook(
-                console,
-                lua::Hook::Fstrim,
-                &script,
-                &bound.preflight_args(),
-                host,
-            );
-            modules.extend(ran.modules);
-            if let Some(ended) = hook_ended("fstrim", ran.outcome, None)? {
+            if let Some(ended) = hook_ended(hook.name(), ran.outcome, None)? {
                 unconsumed(spec, 0, 0)?;
                 return Ok(ended);
             }
@@ -471,13 +434,8 @@ impl Session {
                 shared,
                 observed: Vec::new(),
             };
-            let (ran, host) = lua::run_hook(
-                console,
-                lua::Hook::Preflight,
-                &script,
-                &bound.preflight_args(),
-                host,
-            );
+            let (ran, host) =
+                super::preparation_hook(console, lua::Hook::Preflight, &script, &bound, host);
             modules.extend(ran.modules);
             preflight_calls.extend(host.observed);
             preflight_used = spec.preflight_calls.len() - host.responses.len();

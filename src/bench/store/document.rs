@@ -9,6 +9,7 @@
 //! a newer writer extended is refused rather than stored without its new
 //! fields.
 
+use super::cargo_flags;
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 
@@ -164,8 +165,8 @@ impl Placement {
             Self::None => additions.is_empty(),
             Self::Env { key, value } => {
                 let tokens = match key.as_str() {
-                    "CARGO_ENCODED_RUSTFLAGS" => super::cargo_flags::decode_encoded_flags(value),
-                    "RUSTFLAGS" => super::cargo_flags::decode_plain_flags(value),
+                    cargo_flags::ENCODED_RUSTFLAGS => cargo_flags::decode_encoded_flags(value),
+                    cargo_flags::RUSTFLAGS => cargo_flags::decode_plain_flags(value),
                     _ => return false,
                 };
                 tokens.len() >= additions.len()
@@ -182,7 +183,7 @@ impl Placement {
                     return false;
                 };
                 if flag != "--config"
-                    || !matches!(key, "build.rustflags" | "target.\"cfg(all())\".rustflags")
+                    || !matches!(key, cargo_flags::BUILD_CONFIG | cargo_flags::TARGET_CONFIG)
                 {
                     return false;
                 }
@@ -856,6 +857,12 @@ crate::policy::declare! {
         "Run-wide sidecar marker cap";
         const RUN_COUNTERS: Count(usize) = 20_000;
         "Run-wide sidecar counter cap";
+        /// Maximum raw or serialized bytes of one hotpath report.
+        pub(crate) const REPORT_BYTES: Bytes(usize) = 16 * 1024 * 1024;
+        "Bench per-child report cap";
+        /// Maximum serialized hotpath report bytes in one run.
+        pub(crate) const RUN_REPORT_BYTES: Bytes(usize) = 128 * 1024 * 1024;
+        "Bench run-wide report cap";
     }
 }
 
@@ -926,9 +933,9 @@ pub struct HotpathCapture {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
-pub enum CaptureOutcome {
+pub enum CaptureOutcome<T = serde_json::Value> {
     /// The report, as parsed: a JSON object.
-    Captured { report: serde_json::Value },
+    Captured { report: T },
     /// The report file was still empty: nothing wrote one.
     Missing,
     /// The report was read but is not one brokkr can take.
@@ -939,14 +946,56 @@ pub enum CaptureOutcome {
     OverBudget,
 }
 
-impl CaptureOutcome {
-    pub(super) fn name(&self) -> &'static str {
+/// The status names shared by the script result and the SQLite codec.
+/// Historical migration SQL keeps its original literal constraints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CaptureStatus {
+    Captured,
+    Missing,
+    Invalid,
+    Unreadable,
+    OverBudget,
+}
+
+impl CaptureStatus {
+    pub(crate) fn name(self) -> &'static str {
         match self {
-            Self::Captured { .. } => "captured",
+            Self::Captured => "captured",
             Self::Missing => "missing",
-            Self::Invalid { .. } => "invalid",
-            Self::Unreadable { .. } => "unreadable",
+            Self::Invalid => "invalid",
+            Self::Unreadable => "unreadable",
             Self::OverBudget => "over_budget",
+        }
+    }
+
+    pub(super) fn parse(name: &str) -> Option<Self> {
+        [
+            Self::Captured,
+            Self::Missing,
+            Self::Invalid,
+            Self::Unreadable,
+            Self::OverBudget,
+        ]
+        .into_iter()
+        .find(|status| status.name() == name)
+    }
+}
+
+impl<T> CaptureOutcome<T> {
+    pub(crate) fn status(&self) -> CaptureStatus {
+        match self {
+            Self::Captured { .. } => CaptureStatus::Captured,
+            Self::Missing => CaptureStatus::Missing,
+            Self::Invalid { .. } => CaptureStatus::Invalid,
+            Self::Unreadable { .. } => CaptureStatus::Unreadable,
+            Self::OverBudget => CaptureStatus::OverBudget,
+        }
+    }
+
+    pub(crate) fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Invalid { reason } | Self::Unreadable { reason } => Some(reason),
+            _ => None,
         }
     }
 }
@@ -1246,6 +1295,21 @@ impl RunDocument {
                 "stderr tails of {tails} raw bytes, past the {STDERR_RUN_BYTES} a run keeps"
             )));
         }
+        let mut reports_left = RUN_REPORT_BYTES;
+        for report in self
+            .iterations
+            .iter()
+            .flat_map(|i| &i.children)
+            .filter_map(|child| match &child.hotpath.as_ref()?.outcome {
+                CaptureOutcome::Captured { report } => Some(report),
+                _ => None,
+            })
+        {
+            let size = report_len(report, REPORT_BYTES.min(reports_left)).ok_or_else(|| {
+                refuse("captured hotpath reports exceed the per-report or run-wide byte budget")
+            })?;
+            reports_left -= size;
+        }
         self.validate_outcome()
     }
 
@@ -1278,16 +1342,12 @@ impl RunDocument {
             }
         }
         if let Some(flags) = &self.build.rustflags {
-            // The rule `rustflags` tokens load under: none empty, none
-            // holding a NUL or cargo's 0x1f separator.
-            if let Some(token) = flags
+            if let Some((token, problem)) = flags
                 .additions
                 .iter()
-                .find(|t| t.is_empty() || t.contains(['\0', '\u{1f}']))
+                .find_map(|token| cargo_flags::token_problem(token).map(|problem| (token, problem)))
             {
-                return Err(refuse(format!(
-                    "rustflags token {token:?} is empty or holds a NUL or 0x1f"
-                )));
+                return Err(refuse(format!("rustflags token {token:?} {problem}")));
             }
             match (&flags.placement, flags.additions.is_empty()) {
                 (Some(Placement::None), false) => {
@@ -1614,6 +1674,28 @@ impl Iteration {
         }
         Ok(())
     }
+}
+
+/// Compact serialized size, capped without allocating another report.
+pub(crate) fn report_len(report: &serde_json::Value, limit: usize) -> Option<usize> {
+    struct Count(usize);
+
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(bytes.len())
+                .ok_or_else(|| std::io::Error::other("report exceeds its byte budget"))?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut remaining = Count(limit);
+    serde_json::to_writer(&mut remaining, report).ok()?;
+    Some(limit - remaining.0)
 }
 
 impl HotpathCapture {

@@ -21,6 +21,8 @@
 
 use crate::lockfile::LockGuard;
 use crate::output::ConsoleSession;
+mod capture;
+mod completion;
 pub(crate) mod contract;
 mod host;
 pub(crate) use host::BENCH_HOST_POLICIES;
@@ -34,6 +36,7 @@ mod validate;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use super::lua;
@@ -272,81 +275,75 @@ fn require_bench_hold(hold: Option<&LockGuard>) -> Result<&LockGuard, DevError> 
 fn run_arms(
     console: &ConsoleSession,
     args: &BenchArgs,
-    Target { bench, given }: Target<'_>,
+    target: Target<'_>,
     measurement: store::Measurement,
     detection: &Detection,
     invocation: &crate::db::RunInvocation,
     hold: Option<&LockGuard>,
 ) -> Result<(), DevError> {
-    let name = bench.name.as_str();
     let hostname = crate::config::hostname()?;
-    // What the run stores is what the view derives from: the composed table,
-    // the hostname and the live project root.
     let view = view::build(
         detection.config_sources.composed(),
         &hostname,
         detection.project_root.as_path(),
     );
-    // Every refusal from here to the first attempt is before anything is
-    // stored, and covers every arm: an invocation is refused whole.
-    let mut arms = params::bind(bench, &given, &view)?;
-    let frozen = freeze(console, bench)?;
-    let (config, labels, validated, trims) = validate(console, name, bench, &view, &frozen, &arms)?;
+    let config = Arc::new(view.lua());
+    let mut entry = prepare_bench(console, target, &view, &config, |error| error)?;
+    let bench = entry.bench;
+    let name = &bench.name;
     let container = iteration_container(console, detection, &hostname)?;
+    let revisions = Revisions::resolve(console, args, detection)?;
+    let commit = &revisions.commits[0];
     if args.dry_run {
-        return dry_run(
+        digest_inputs(
             console,
-            name,
-            args,
-            measurement,
-            bench,
-            &frozen,
+            std::slice::from_mut(&mut entry),
             detection,
-            &mut arms,
-            &labels,
-            &trims,
-        );
+            params::Depth::PinsOnly,
+        )?;
+        return dry_run(console, args, measurement, &entry, detection, commit);
     }
     let hold = require_bench_hold(hold)?;
-    let helper = trim_helper(console, &trims)?;
-    // Opened, or for a results server probed, before anything is built or
-    // run and before a stop is caught: a run with nowhere to go is never
-    // measured.
-    let mut destination = Destination::open(console, &detection.config)?;
-    let inputs_held = hold_inputs(console, &arms, detection.project_root.as_path())?;
-    let keep = crate::context::worktree_keep(&detection.config)?;
-    let tree = crate::tree_policy::TreePolicy::of(&detection.config);
-    let Prepared { commit, modules } = preflight_and_digest(
+    let trims = entry.trims.clone();
+    let Prepared {
+        mut destination,
+        inputs_held,
+        helper,
+        keep,
+        tree,
+        mut modules,
+        sinces,
+    } = prepare(
         console,
-        name,
-        args,
         detection,
-        &frozen,
-        &mut arms,
-        &labels,
+        std::slice::from_mut(&mut entry),
         &config,
-        validated,
-        inputs_held.as_ref(),
+        &revisions,
+        &BTreeSet::from([(0, 0)]),
+        &trims,
     )?;
+    let modules = modules.remove(&(0, 0)).ok_or_else(|| {
+        DevError::Internal("the bench preparation returned no arm modules".into())
+    })?;
+    let since = &sinces[0];
+    let PreparedBench {
+        frozen,
+        arms,
+        labels,
+        ..
+    } = entry;
     // The whole invocation from here, worktree setup and publication
     // included: a stop that lands between two children, during the build or
     // while publishing is recorded rather than taking the default action, so
     // the attempt is still published (interrupted, unless something it
     // observed decided it).
     let _interrupts = crate::shutdown::SigtermGuard::install(console);
-    // A preflight may have run anything: the first arm is admitted as every
-    // later one is.
-    if frozen.script.has_preflight() {
-        admit_next(console, name, args, detection, &commit)?;
-    }
     let argv = crate::history::redact_secret_argv(&invocation.argv);
     let total = arms.len();
     let mut failed: Vec<&str> = Vec::new();
     for (index, bound) in arms.iter().enumerate() {
         let label = labels[index].as_str();
-        if index > 0
-            && let Err(error) = admit_next(console, name, args, detection, &commit)
-        {
+        if let Err(error) = admit_build(console, name, detection, commit, revisions.live) {
             not_run(console, name, &labels[index..]);
             return Err(error);
         }
@@ -378,7 +375,7 @@ fn run_arms(
             fstrim: helper.as_ref().filter(|_| trims[index]),
         };
         let started = Instant::now();
-        let document = match attempt.run(console, &commit, &tree, keep) {
+        let document = match attempt.run(console, commit, &tree, keep, since.clone()) {
             Ok(document) => document,
             Err(error) => {
                 not_run(console, name, &labels[index..]);
@@ -660,194 +657,296 @@ fn summary(
     Err(DevError::ExitCode(crate::error::EXIT_FAILURE))
 }
 
-/// Reserve every arm's bound files for reading, before any preflight can
-/// look at them and before any is hashed, held until the last arm ends (the
-/// returned hold), so no lease writes one between its digest and the last
-/// iteration.
-fn hold_inputs(
-    console: &ConsoleSession,
-    arms: &[params::Bound],
-    base: &Path,
-) -> Result<Option<std::sync::Arc<crate::reservations::ReadHold>>, DevError> {
-    let union = params::union_inputs(arms);
-    if union.is_empty() {
-        return Ok(None);
+/// The frozen revisions and the invocation-wide identities of later
+/// `since()` operands. Each commit under test has its own ancestry cache.
+struct Revisions {
+    live: bool,
+    commits: Vec<crate::git::Commit>,
+    refs: Vec<String>,
+    repo: PathBuf,
+    resolved: host::ResolvedRevisions,
+}
+
+impl Revisions {
+    fn resolve(
+        console: &ConsoleSession,
+        args: &BenchArgs,
+        detection: &Detection,
+    ) -> Result<Self, DevError> {
+        let live = args.commits.is_empty();
+        let refs = if live {
+            vec!["HEAD".to_owned()]
+        } else {
+            args.commits.clone()
+        };
+        let repo = detection.build_root.as_path();
+        let mut commits = Vec::with_capacity(refs.len());
+        for reference in &refs {
+            let commit = crate::git::resolve_commit(console, repo, reference)?;
+            if let Some(at) = commits.iter().position(|seen| *seen == commit) {
+                return Err(DevError::Usage(format!(
+                    "--commit {} and --commit {reference} are one commit, {}: competitors must differ",
+                    refs[at],
+                    commit.as_str()
+                )));
+            }
+            commits.push(commit);
+        }
+        let resolved = Arc::new(std::sync::Mutex::new(
+            refs.iter().cloned().zip(commits.iter().cloned()).collect(),
+        ));
+        Ok(Self {
+            live,
+            commits,
+            refs,
+            repo: repo.to_path_buf(),
+            resolved,
+        })
     }
-    crate::reservations::hold_reads(console, &union, base)
-        .map(|held| Some(std::sync::Arc::new(held)))
+
+    fn since(&self, index: usize) -> host::Since {
+        host::Since::with_revisions(
+            &self.repo,
+            self.commits[index].clone(),
+            Arc::clone(&self.resolved),
+        )
+    }
 }
 
-/// What every arm shares once its preflight passed and its inputs are
-/// hashed.
-struct Prepared {
-    commit: crate::git::Commit,
-    /// Each arm's library modules its preflight asked for.
-    modules: Vec<BTreeSet<String>>,
-}
-
-/// The invocation's commit and each arm's modules, those its `validate()`
-/// asked for (`validated`) joined by its preflight's, once every arm's
-/// preflight passed and its inputs are hashed. An unknown revision is
-/// refused before any project code runs.
-#[allow(clippy::too_many_arguments)]
-fn preflight_and_digest(
-    console: &ConsoleSession,
-    name: &str,
-    args: &BenchArgs,
-    detection: &Detection,
-    frozen: &Frozen,
-    arms: &mut [params::Bound],
-    labels: &[String],
-    config: &std::sync::Arc<lua::Value>,
+struct PreparedBench<'a> {
+    bench: &'a Bench,
+    given: params::Given,
+    frozen: Frozen,
+    arms: Vec<params::Bound>,
+    labels: Vec<String>,
     validated: Vec<BTreeSet<String>>,
-    inputs_held: Option<&std::sync::Arc<crate::reservations::ReadHold>>,
-) -> Result<Prepared, DevError> {
-    // Under dispatch's hold, before the preflight launches anything: a run
-    // beside a `brokkr serve` generation would measure the server too.
-    crate::serve::refuse_measurement(console, "a script bench")?;
-    let commit = crate::git::resolve_commit(
-        console,
-        detection.build_root.as_path(),
-        args.commit().unwrap_or("HEAD"),
-    )?;
-    // A stop during a preflight is recorded, so its child is stopped with its
-    // process group and the Lua it runs sees it; one that lands as the
-    // window closes is read in the same step that closes it.
-    let guard = crate::shutdown::SigtermGuard::install(console);
-    let mut since = host::Since::new(detection.build_root.as_path(), commit.clone());
-    let preflighted = preflight_arms(
-        console,
-        name,
+    trims: Vec<bool>,
+}
+
+fn prepare_bench<'a>(
+    console: &ConsoleSession,
+    Target { bench, given }: Target<'a>,
+    view: &view::View,
+    config: &Arc<lua::Value>,
+    bind_error: impl FnOnce(DevError) -> DevError,
+) -> Result<PreparedBench<'a>, DevError> {
+    let mut arms = params::bind(bench, &given, view).map_err(bind_error)?;
+    let frozen = freeze(console, bench)?;
+    require_validation(bench, &frozen.script)?;
+    let labels = params::arm_labels(&arms);
+    resolve_flags(bench, &mut arms, &labels)?;
+    let mut entry = PreparedBench {
+        bench,
+        given,
         frozen,
+        validated: vec![BTreeSet::new(); arms.len()],
+        trims: vec![false; arms.len()],
         arms,
         labels,
-        config,
-        detection,
-        &mut since,
-        inputs_held,
-    );
-    if guard.leave() {
-        return Err(DevError::Interrupted);
+    };
+    entry.prepare_pure(console, config)?;
+    Ok(entry)
+}
+
+impl PreparedBench<'_> {
+    /// Run each pure hook across all arms before advancing to the next one.
+    fn prepare_pure(
+        &mut self,
+        console: &ConsoleSession,
+        config: &Arc<lua::Value>,
+    ) -> Result<(), DevError> {
+        let script = &self.frozen.script;
+        let guard = crate::shutdown::SigtermGuard::install(console);
+        let ran = (|| {
+            for hook in pure_hooks(script) {
+                let mut refusals = Vec::new();
+                for (index, bound) in self.arms.iter().enumerate() {
+                    if crate::shutdown::should_unwind() {
+                        return Err(DevError::Interrupted);
+                    }
+                    let ran = pure_hook(console, hook, script, bound, config);
+                    self.validated[index].extend(ran.modules);
+                    if let lua::HookOutcome::Decided(trim) = ran.outcome {
+                        self.trims[index] = trim;
+                    }
+                    judge(
+                        hook,
+                        &shown(&self.bench.name, &self.labels[index]),
+                        ran.outcome,
+                        &mut refusals,
+                    )?;
+                }
+                settle((), refusals)?;
+            }
+            Ok(())
+        })();
+        if guard.leave() {
+            return Err(DevError::Interrupted);
+        }
+        ran
     }
-    let modules = preflighted?
-        .into_iter()
-        .zip(validated)
-        .map(|(mut preflight, validate)| {
-            preflight.extend(validate);
-            preflight
-        })
-        .collect();
-    // Hashed under the default action, as ever: a stop during it ends the
-    // invocation at once, nothing stored.
-    params::digest_arms(
+}
+
+fn pure_hooks(script: &lua::Script) -> impl Iterator<Item = lua::Hook> {
+    [
+        script.has_validate().then_some(lua::Hook::Validate),
+        script.has_fstrim().then_some(lua::Hook::Fstrim),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+fn pure_hook(
+    console: &ConsoleSession,
+    hook: lua::Hook,
+    script: &lua::Script,
+    bound: &params::Bound,
+    config: &Arc<lua::Value>,
+) -> lua::Hooked {
+    preparation_hook(
         console,
-        arms,
-        params::Depth::Every(inputs_held.map(std::sync::Arc::as_ref)),
-        detection.project_root.as_path(),
-        &detection.config_sources,
-    )?;
-    Ok(Prepared { commit, modules })
+        hook,
+        script,
+        bound,
+        validate::ValidateHost {
+            config: Arc::clone(config),
+        },
+    )
+    .0
 }
 
-/// `config()`'s table, the arm labels, each arm's `validate()` modules and
-/// each arm's `fstrim()` answer, once every arm validated: a bench whose
-/// `validated` params have no `validate()` to check them is refused first.
-type Validated = (
-    std::sync::Arc<lua::Value>,
-    Vec<String>,
-    Vec<BTreeSet<String>>,
-    Vec<bool>,
-);
-
-fn validate(
+fn preparation_hook<H: lua::Host>(
     console: &ConsoleSession,
-    name: &str,
+    hook: lua::Hook,
+    script: &lua::Script,
+    bound: &params::Bound,
+    host: H,
+) -> (lua::Hooked, H) {
+    lua::run_hook(console, hook, script, &bound.preflight_args(), host)
+}
+
+fn require_validation(bench: &Bench, script: &lua::Script) -> Result<(), DevError> {
+    match super::unvalidated(bench, script.has_validate()) {
+        Some(why) => Err(DevError::Config(format!("[bench.{}] {why}", bench.name))),
+        None => Ok(()),
+    }
+}
+
+fn resolve_flags(
     bench: &Bench,
-    view: &view::View,
-    frozen: &Frozen,
-    arms: &[params::Bound],
-) -> Result<Validated, DevError> {
-    if let Some(why) = super::unvalidated(bench, frozen.script.has_validate()) {
-        return Err(DevError::Config(format!("[bench.{name}] {why}")));
+    arms: &mut [params::Bound],
+    labels: &[String],
+) -> Result<(), DevError> {
+    let mut refusals = Vec::new();
+    for (bound, label) in arms.iter_mut().zip(labels) {
+        match bound.rustflags(bench.rustflags.as_deref()) {
+            Ok(flags) => bound.resolved_flags = flags,
+            Err(why) => refusals.push(format!("{}: {why}", shown(&bench.name, label))),
+        }
     }
-    let config = std::sync::Arc::new(view.lua());
-    let labels = params::arm_labels(arms);
-    // Every arm's flags resolve before anything runs, each refusal named.
-    let refusals: Vec<String> = arms
-        .iter()
-        .zip(&labels)
-        .filter_map(|(bound, label)| {
-            bound
-                .rustflags(bench.rustflags.as_deref())
-                .err()
-                .map(|why| format!("{}: {why}", shown(name, label)))
-        })
-        .collect();
     match refusals.len() {
-        0 => {}
-        1 => return Err(DevError::Config(refusals.concat())),
-        _ => return Err(DevError::Preflight(refusals)),
+        0 => Ok(()),
+        1 => Err(DevError::Config(refusals.concat())),
+        _ => Err(DevError::Preflight(refusals)),
     }
-    let mut modules = validate_arms(console, name, frozen, arms, &labels, &config)?;
-    let (trims, asked) = fstrim_arms(console, name, frozen, arms, &labels, &config)?;
-    for (validated, fstrim) in modules.iter_mut().zip(asked) {
-        validated.extend(fstrim);
-    }
-    Ok((config, labels, modules, trims))
 }
 
-/// Ask the script's `fstrim()`, when it declares one, for every arm in a
-/// fresh State as `validate()` runs: whether each iteration of that arm
-/// starts on a freshly trimmed scratch filesystem. The answers are frozen
-/// before anything is built; a script error or a refusal in any arm
-/// refuses the invocation whole. Returns each arm's answer and the library
-/// modules it asked for.
-fn fstrim_arms(
+/// Each bench and commit's per-arm library modules from preparation.
+type Modules = BTreeMap<(usize, usize), Vec<BTreeSet<String>>>;
+
+/// The effects held through execution and publication of a prepared invocation.
+struct Prepared {
+    destination: Destination,
+    inputs_held: Option<Arc<crate::reservations::ReadHold>>,
+    helper: Option<crate::fstrim::Helper>,
+    keep: usize,
+    tree: crate::tree_policy::TreePolicy,
+    modules: Modules,
+    sinces: Vec<host::Since>,
+}
+
+fn prepare(
     console: &ConsoleSession,
-    name: &str,
-    frozen: &Frozen,
-    arms: &[params::Bound],
-    labels: &[String],
-    config: &std::sync::Arc<lua::Value>,
-) -> Result<(Vec<bool>, Vec<BTreeSet<String>>), DevError> {
-    if !frozen.script.has_fstrim() {
-        return Ok((vec![false; arms.len()], vec![BTreeSet::new(); arms.len()]));
-    }
+    detection: &Detection,
+    entries: &mut [PreparedBench<'_>],
+    config: &Arc<lua::Value>,
+    revisions: &Revisions,
+    needed: &BTreeSet<(usize, usize)>,
+    trims: &[bool],
+) -> Result<Prepared, DevError> {
+    let destination = Destination::open(console, &detection.config)?;
+    let union = params::union_inputs(entries.iter().flat_map(|entry| &entry.arms));
+    let inputs_held = if union.is_empty() {
+        None
+    } else {
+        Some(Arc::new(crate::reservations::hold_reads(
+            console,
+            &union,
+            detection.project_root.as_path(),
+        )?))
+    };
+    let helper = trim_helper(console, trims)?;
+    let keep = crate::context::worktree_keep(&detection.config)?;
+    let tree = crate::tree_policy::TreePolicy::of(&detection.config);
+    crate::serve::refuse_measurement(console, "a script bench")?;
     let guard = crate::shutdown::SigtermGuard::install(console);
     let ran = (|| {
-        let mut refusals = Vec::new();
-        let mut answers = Vec::with_capacity(arms.len());
-        let mut modules = Vec::with_capacity(arms.len());
-        for (index, bound) in arms.iter().enumerate() {
-            if crate::shutdown::should_unwind() {
-                return Err(DevError::Interrupted);
-            }
-            let host = validate::ValidateHost {
-                config: std::sync::Arc::clone(config),
-            };
-            let (ran, _) = lua::run_hook(
+        let mut modules = BTreeMap::new();
+        // Each commit's ancestry answers are shared with its iterations.
+        let sinces: Vec<_> = (0..revisions.commits.len())
+            .map(|index| revisions.since(index))
+            .collect();
+        for &(b, k) in needed {
+            let entry = &entries[b];
+            let mut found = preflight_arms(
                 console,
-                lua::Hook::Fstrim,
-                &frozen.script,
-                &bound.preflight_args(),
-                host,
-            );
-            modules.push(ran.modules);
-            let shown = shown(name, &labels[index]);
-            match ran.outcome {
-                lua::HookOutcome::Decided(answer) => answers.push(answer),
-                outcome => {
-                    answers.push(false);
-                    judge(lua::Hook::Fstrim, &shown, outcome, &mut refusals)?;
-                }
+                entry,
+                config,
+                detection,
+                &sinces[k],
+                inputs_held.as_ref(),
+            )?;
+            for (found, validated) in found.iter_mut().zip(&entry.validated) {
+                found.extend(validated.iter().cloned());
             }
+            modules.insert((b, k), found);
         }
-        settle(modules, refusals).map(|modules| (answers, modules))
+        Ok::<_, DevError>((modules, sinces))
     })();
     if guard.leave() {
         return Err(DevError::Interrupted);
     }
-    ran
+    let (modules, sinces) = ran?;
+    digest_inputs(
+        console,
+        entries,
+        detection,
+        params::Depth::Every(inputs_held.as_deref()),
+    )?;
+    Ok(Prepared {
+        destination,
+        inputs_held,
+        helper,
+        keep,
+        tree,
+        modules,
+        sinces,
+    })
+}
+
+fn digest_inputs(
+    console: &ConsoleSession,
+    entries: &mut [PreparedBench<'_>],
+    detection: &Detection,
+    depth: params::Depth<'_>,
+) -> Result<(), DevError> {
+    params::digest_arms(
+        console,
+        entries.iter_mut().flat_map(|entry| &mut entry.arms),
+        depth,
+        detection.project_root.as_path(),
+        &detection.config_sources,
+    )
 }
 
 /// Refuse to go on once a run stored a reset whose helper brokkr could not
@@ -883,64 +982,6 @@ fn trim_helper(
     crate::fstrim::require_ready(console)
         .map(Some)
         .map_err(|why| DevError::Refused(format!("fstrim() asks for a trimmed scratch: {why}")))
-}
-
-/// The bench's `rustflags` under one arm, which [`validate()`] already
-/// resolved for every arm.
-fn arm_rustflags(bench: &Bench, bound: &params::Bound) -> Result<Option<Vec<String>>, DevError> {
-    bound
-        .rustflags(bench.rustflags.as_deref())
-        .map_err(DevError::Config)
-}
-
-/// Run the script's `validate()`, when it declares one, for every arm in a
-/// fresh State, as soon as the params bound: each arm's refusal collected,
-/// and any refuses the invocation whole, before anything is opened, held,
-/// built or stored. Returns each arm's library modules it asked for.
-fn validate_arms(
-    console: &ConsoleSession,
-    name: &str,
-    frozen: &Frozen,
-    arms: &[params::Bound],
-    labels: &[String],
-    config: &std::sync::Arc<lua::Value>,
-) -> Result<Vec<BTreeSet<String>>, DevError> {
-    if !frozen.script.has_validate() {
-        return Ok(vec![BTreeSet::new(); arms.len()]);
-    }
-    // Pure Lua can spin: a stop is recorded, so the watcher interrupts it.
-    let guard = crate::shutdown::SigtermGuard::install(console);
-    let ran = (|| {
-        let mut refusals = Vec::new();
-        let mut modules = Vec::with_capacity(arms.len());
-        for (index, bound) in arms.iter().enumerate() {
-            if crate::shutdown::should_unwind() {
-                return Err(DevError::Interrupted);
-            }
-            let host = validate::ValidateHost {
-                config: std::sync::Arc::clone(config),
-            };
-            let (ran, _) = lua::run_hook(
-                console,
-                lua::Hook::Validate,
-                &frozen.script,
-                &bound.preflight_args(),
-                host,
-            );
-            modules.push(ran.modules);
-            judge(
-                lua::Hook::Validate,
-                &shown(name, &labels[index]),
-                ran.outcome,
-                &mut refusals,
-            )?;
-        }
-        settle(modules, refusals)
-    })();
-    if guard.leave() {
-        return Err(DevError::Interrupted);
-    }
-    ran
 }
 
 /// How one arm is named in a hook's refusal.
@@ -980,15 +1021,12 @@ fn judge(
 
 /// Every arm's hook run: a stop the last one did not see wins over its
 /// refusals, and any refusal refuses the invocation whole.
-fn settle(
-    modules: Vec<BTreeSet<String>>,
-    refusals: Vec<String>,
-) -> Result<Vec<BTreeSet<String>>, DevError> {
+fn settle<T>(value: T, refusals: Vec<String>) -> Result<T, DevError> {
     if crate::shutdown::should_unwind() {
         return Err(DevError::Interrupted);
     }
     if refusals.is_empty() {
-        Ok(modules)
+        Ok(value)
     } else {
         Err(DevError::Preflight(refusals))
     }
@@ -999,31 +1037,23 @@ fn settle(
 /// to its pin, each arm and what it would build named. A dry run leaves
 /// the inputs unreserved so it can run alongside other commands without
 /// writing a lease. It skips preflight because preflight may launch programs.
-#[allow(clippy::too_many_arguments)] // the bound invocation, each part its own
 fn dry_run(
     console: &ConsoleSession,
-    name: &str,
     args: &BenchArgs,
     measurement: store::Measurement,
-    bench: &Bench,
-    frozen: &Frozen,
+    entry: &PreparedBench<'_>,
     detection: &Detection,
-    arms: &mut [params::Bound],
-    labels: &[String],
-    trims: &[bool],
+    commit: &crate::git::Commit,
 ) -> Result<(), DevError> {
-    let commit = crate::git::resolve_commit(
-        console,
-        detection.build_root.as_path(),
-        args.commit().unwrap_or("HEAD"),
-    )?;
-    params::digest_arms(
-        console,
+    let PreparedBench {
+        bench,
+        frozen,
         arms,
-        params::Depth::PinsOnly,
-        detection.project_root.as_path(),
-        &detection.config_sources,
-    )?;
+        labels,
+        trims,
+        ..
+    } = entry;
+    let name = &bench.name;
     let profile = bench.profile.clone().unwrap_or_else(|| {
         crate::runnables::build_profile(console, detection.config.bin.as_ref(), None)
     });
@@ -1069,9 +1099,12 @@ fn dry_run(
             None | Some("") => String::new(),
             Some(label) => format!(" ({label})"),
         };
-        let mut flags = arm_rustflags(bench, arm)?.map_or_else(String::new, |flags| {
-            format!(", rustflags [{}]", flags.join(" "))
-        });
+        let mut flags = arm
+            .resolved_flags
+            .as_ref()
+            .map_or_else(String::new, |flags| {
+                format!(", rustflags [{}]", flags.join(" "))
+            });
         if trims.get(index).copied().unwrap_or(false) {
             flags.push_str(", trims scratch before each iteration");
         }
@@ -1096,21 +1129,22 @@ fn dry_run(
 /// arm passed before the build began, not that what it checked still holds
 /// when the arm runs. Returns each arm's library modules its preflight asked
 /// for, which that arm's document records.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Preflight reads the frozen script, resolved config and labelled arm inputs."
-)]
 fn preflight_arms(
     console: &ConsoleSession,
-    name: &str,
-    frozen: &Frozen,
-    arms: &[params::Bound],
-    labels: &[String],
-    config: &std::sync::Arc<lua::Value>,
+    entry: &PreparedBench<'_>,
+    config: &Arc<lua::Value>,
     detection: &Detection,
-    since: &mut host::Since,
-    inputs_held: Option<&std::sync::Arc<crate::reservations::ReadHold>>,
+    since: &host::Since,
+    inputs_held: Option<&Arc<crate::reservations::ReadHold>>,
 ) -> Result<Vec<BTreeSet<String>>, DevError> {
+    let PreparedBench {
+        bench,
+        frozen,
+        arms,
+        labels,
+        ..
+    } = entry;
+    let name = &bench.name;
     if !frozen.script.has_preflight() {
         return Ok(vec![BTreeSet::new(); arms.len()]);
     }
@@ -1124,18 +1158,11 @@ fn preflight_arms(
             console: console.clone(),
             config: std::sync::Arc::clone(config),
             cwd: detection.project_root.as_path().to_path_buf(),
-            since: std::mem::replace(since, since.blank()),
+            since: since.clone(),
             inputs: bound.inputs(),
             inputs_held: inputs_held.cloned(),
         };
-        let (ran, host) = lua::run_hook(
-            console,
-            lua::Hook::Preflight,
-            &frozen.script,
-            &bound.preflight_args(),
-            host,
-        );
-        *since = host.since;
+        let (ran, _) = preparation_hook(console, lua::Hook::Preflight, &frozen.script, bound, host);
         modules.push(ran.modules);
         judge(
             lua::Hook::Preflight,
@@ -1147,32 +1174,27 @@ fn preflight_arms(
     settle(modules, refusals)
 }
 
-/// Whether the arm after a published one may start: not once a stop is
-/// pending, and, without `--commit`, only while HEAD is still the commit
-/// resolved for the invocation, since every arm builds the live tree and
-/// records that sha. A move during an arm's own build fails that arm
-/// (`Attempt::built_as_recorded`); this refuses the arms after it.
-fn admit_next(
+/// Live builds must start at the commit frozen for the invocation.
+fn admit_build(
     console: &ConsoleSession,
     name: &str,
-    args: &BenchArgs,
     detection: &Detection,
     commit: &crate::git::Commit,
+    live: bool,
 ) -> Result<(), DevError> {
     if crate::shutdown::should_unwind() {
         return Err(DevError::Interrupted);
     }
-    if args.commit().is_some() {
-        return Ok(());
-    }
-    let head = crate::git::resolve_commit(console, detection.build_root.as_path(), "HEAD")?;
-    if head != *commit {
-        return Err(DevError::Refused(format!(
-            "bench {name}: HEAD moved from {} to {} during the run, so the arms left would be \
-             recorded under a commit they did not build",
-            commit.as_str(),
-            head.as_str()
-        )));
+    if live {
+        let head = crate::git::resolve_commit(console, detection.build_root.as_path(), "HEAD")?;
+        if head != *commit {
+            return Err(DevError::Refused(format!(
+                "bench {name}: HEAD moved from {} to {} during the run, so the next live build would be recorded \
+                 under a commit it did not build",
+                commit.as_str(),
+                head.as_str()
+            )));
+        }
     }
     Ok(())
 }
@@ -1510,6 +1532,7 @@ impl Attempt<'_> {
         commit: &crate::git::Commit,
         tree: &crate::tree_policy::TreePolicy,
         keep: usize,
+        since: host::Since,
     ) -> Result<store::RunDocument, DevError> {
         let uuid = crate::db::generate_uuid()?;
         let mut document = self.document(console, commit, &uuid);
@@ -1517,7 +1540,6 @@ impl Attempt<'_> {
         // not, is stored with its source once the attempt is decided.
         let mut modules = self.preflight_modules.clone();
         if let Some(program) = self.build_into(console, commit, tree, keep, &mut document) {
-            let since = host::Since::new(self.detection.build_root.as_path(), commit.clone());
             self.iterate(console, &program, &mut document, &mut modules, since);
         }
         self.settle_config(&mut document, &modules);
@@ -1647,12 +1669,10 @@ impl Attempt<'_> {
                 artifact: None,
                 lfs_pointers: None,
                 lockfile: None,
-                // Resolved for every arm before anything ran (`validate`).
                 rustflags: self
                     .bound
-                    .rustflags(self.bench.rustflags.as_deref())
-                    .ok()
-                    .flatten()
+                    .resolved_flags
+                    .clone()
                     .map(|additions| store::Rustflags {
                         additions,
                         placement: None,

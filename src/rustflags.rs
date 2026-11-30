@@ -107,14 +107,14 @@ impl FlagKind {
 
     fn plain_env(self) -> &'static str {
         match self {
-            Self::Rustc => "RUSTFLAGS",
+            Self::Rustc => cargo_flags::RUSTFLAGS,
             Self::Rustdoc => "RUSTDOCFLAGS",
         }
     }
 
     fn encoded_env(self) -> &'static str {
         match self {
-            Self::Rustc => "CARGO_ENCODED_RUSTFLAGS",
+            Self::Rustc => cargo_flags::ENCODED_RUSTFLAGS,
             Self::Rustdoc => "CARGO_ENCODED_RUSTDOCFLAGS",
         }
     }
@@ -218,12 +218,15 @@ impl RustflagsEnv {
         if key == encoded {
             let mut parts = decode_encoded_flags(existing);
             parts.extend(additions.iter().cloned());
-            return Ok(Some((key.to_owned(), parts.join("\u{1f}"))));
+            return Ok(Some((key.to_owned(), cargo_flags::encode_flags(&parts))));
         }
         if !additions.iter().all(|a| survives_plain_split(a)) {
             let mut parts = decode_plain_flags(existing);
             parts.extend(additions.iter().cloned());
-            return Ok(Some((encoded.to_owned(), parts.join("\u{1f}"))));
+            return Ok(Some((
+                encoded.to_owned(),
+                cargo_flags::encode_flags(&parts),
+            )));
         }
         let mut value = existing.to_owned();
         for flag in additions {
@@ -305,7 +308,7 @@ impl RustflagsEnv {
     }
 }
 
-use crate::bench::store::cargo_flags::{decode_encoded_flags, decode_plain_flags};
+use crate::bench::store::cargo_flags::{self, decode_encoded_flags, decode_plain_flags};
 
 /// Whether one argument comes back unchanged from cargo's decoding of a plain
 /// `RUSTFLAGS` / `RUSTDOCFLAGS` value: split on spaces, each piece trimmed,
@@ -1346,10 +1349,12 @@ impl Sink {
     }
 
     fn config_key(self, kind: FlagKind) -> String {
-        match self {
-            Self::TargetConfig => format!("target.\"cfg(all())\".{}", kind.key()),
-            Self::BuildConfig => format!("build.{}", kind.key()),
-            Self::EncodedEnv | Self::Env => unreachable!("environment sink has no config key"),
+        match (self, kind) {
+            (Self::TargetConfig, FlagKind::Rustc) => cargo_flags::TARGET_CONFIG.to_owned(),
+            (Self::BuildConfig, FlagKind::Rustc) => cargo_flags::BUILD_CONFIG.to_owned(),
+            (Self::TargetConfig, _) => format!("target.\"cfg(all())\".{}", kind.key()),
+            (Self::BuildConfig, _) => format!("build.{}", kind.key()),
+            (Self::EncodedEnv | Self::Env, _) => unreachable!("environment sink has no config key"),
         }
     }
 }
@@ -1877,7 +1882,7 @@ fn effective_env_rustflags(env: EffectiveEnv<'_>) -> Option<EffectiveRustflags> 
     let Some(value) = value.to_str() else {
         return Some(UNDECIDED_RUSTFLAGS);
     };
-    let (source, flags) = if key == "CARGO_ENCODED_RUSTFLAGS" {
+    let (source, flags) = if key == cargo_flags::ENCODED_RUSTFLAGS {
         ("env:CARGO_ENCODED_RUSTFLAGS", decode_encoded_flags(value))
     } else {
         ("env:RUSTFLAGS", decode_plain_flags(value))

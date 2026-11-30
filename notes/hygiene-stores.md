@@ -17,20 +17,6 @@ Findings from the hygiene hunt: values with more than one owner, and assumptions
 
 ## Bench
 
-## STORE-002 - Bench preparation is reconstructed per mode
-
-Sites: `src/bench/runner/mod.rs`, `src/bench/runner/rounds/mod.rs`, `src/bench/runner/host.rs`, `src/bench/runner/contract/mod.rs`, `src/bench/params.rs`, `src/bench/store/document.rs`.
-Arms and rounds each arrange destination opening, input holds, serve refusal, preflight, digesting and the live-HEAD check. Arms drops the preflight `Since` cache and starts another, while rounds passes it on, and `since()` caches raw revision spellings, so a moving ref gives mode-dependent answers. The contract driver sequences the steps again. A `rustflags` splice is checked in arm validation, resolved again for planning, and again for the document, where `.ok().flatten()` turns an error into absent flags. The flag grammar also lives in store validation, which decodes Cargo's flag names separately. Free and `from` defaults are only partly checked at load, and a malformed pin survives until bound, then hashes the file before parsing the pin. The many-choices bind defect is in `bugs.md`.
-Enforcement: one prepared invocation with real and virtual effects, parsed pins and resolved flags kept on the arm, revision identity resolved where the invocation freezes it, and one flags codec.
-Reported by: bench.
-
-## STORE-005 - Real and virtual hosts diverge on completion and capture
-
-Sites: `src/bench/runner/preflight.rs`, `src/bench/runner/host.rs`, `src/bench/runner/contract/host.rs`, `src/bench/store/document.rs`, `src/bench/json.rs`, `src/bench/view.rs`, `src/bench/lua.rs`.
-Each constructs results, classifies exec errors, names the program and disposes of leases separately. Contract responses model exits, signals and marker stops but can't drive deadline, borrow-release, invalid-report or over-budget paths. The contract host duplicates the one-component name rule, preview and tail slicing, spool names and hotpath status strings, and the capture vocabulary is spelled across the real host, Lua, store, SQL decoder and fixture host. A report is decoded once for Lua and again for storage. The store checks only that a capture is an object. The `2^53` boundary is spelled in TOML projection, both JSON conversions, Lua argv and `filesize`, config bounds and fixture decoding, and depth 64 is in both Lua and the store. The preflight and virtual hosts repeat refusals the Lua phase gate makes unreachable, and the measured supervisor gets a preview cap that binds nothing. Capture-status defects are in `bugs.md`.
-Enforcement: a shared completion policy and capture status type, a fake supervisor and lease, named depth and byte policies with asserted relationships, and phase-specific host interfaces.
-Reported by: bench.
-
 ## STORE-008 - Pairing keys and document validity have several decoders
 
 Sites: `src/bench/store/document.rs`, `src/bench/store/marks.rs`, `src/bench/results/compare.rs`, `src/bench/results/rounds.rs`, `src/bench/store/read.rs`, `src/bench/store/write.rs`, `src/bench/runner/stored_config.rs`, `src/bench/results/config_diff.rs`, `src/bench/results/annotations.rs`.

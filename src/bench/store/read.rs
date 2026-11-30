@@ -6,6 +6,7 @@ use std::num::NonZeroU32;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::StoreError;
+use super::document::CaptureStatus;
 use super::document::{
     BoundParam, Build, CacheFile, CacheMode, CachePreparation, CaptureOutcome, Child,
     ChildBootInterval, ChildEnding, Clock, Conditions, DeviceCounters, Evidence, Executable,
@@ -621,14 +622,16 @@ fn load_capture(conn: &Connection, child_id: i64) -> Result<Option<HotpathCaptur
     let Some((stage, occurrence, status, reason, report)) = row else {
         return Ok(None);
     };
-    let outcome = match (status.as_str(), reason, report) {
-        ("captured", None, Some(report)) => CaptureOutcome::Captured {
+    let outcome = match (CaptureStatus::parse(&status), reason, report) {
+        (Some(CaptureStatus::Captured), None, Some(report)) => CaptureOutcome::Captured {
             report: json(&report)?,
         },
-        ("missing", None, None) => CaptureOutcome::Missing,
-        ("invalid", Some(reason), None) => CaptureOutcome::Invalid { reason },
-        ("unreadable", Some(reason), None) => CaptureOutcome::Unreadable { reason },
-        ("over_budget", None, None) => CaptureOutcome::OverBudget,
+        (Some(CaptureStatus::Missing), None, None) => CaptureOutcome::Missing,
+        (Some(CaptureStatus::Invalid), Some(reason), None) => CaptureOutcome::Invalid { reason },
+        (Some(CaptureStatus::Unreadable), Some(reason), None) => {
+            CaptureOutcome::Unreadable { reason }
+        }
+        (Some(CaptureStatus::OverBudget), None, None) => CaptureOutcome::OverBudget,
         _ => return Err(unreadable("hotpath capture")),
     };
     Ok(Some(HotpathCapture {

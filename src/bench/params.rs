@@ -359,15 +359,55 @@ struct BoundValue {
     /// text.
     flags: Option<Vec<String>>,
     /// The entry, when it is a file entry: the run's input.
-    file: Option<FileNode>,
+    file: Option<BoundFile>,
     /// The file's digest, once preflight computed it.
     digest: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BoundFile {
+    field: &'static str,
+    path: PathBuf,
+    pin: Option<Xxh128>,
+    pin_at: Segments,
+    tree: Option<TreeDigestVersion>,
+}
+
+impl BoundFile {
+    fn bind(file: &FileNode) -> Result<Self, Why> {
+        if file.path.to_str().is_none() {
+            return Err(format!(
+                "names {}, which is not UTF-8 and a script cannot pass on",
+                crate::output::path(&file.path)
+            )
+            .into());
+        }
+        let pin = file
+            .pin
+            .as_deref()
+            .map(|pin| {
+                pin.parse().map_err(|error| {
+                    let at = view::shown(&file.pin_at);
+                    format!("the pin {at} = {pin:?} is not a digest: {error}")
+                })
+            })
+            .transpose()?;
+        Ok(Self {
+            field: file.field,
+            path: file.path.clone(),
+            pin,
+            pin_at: file.pin_at.clone(),
+            tree: file.tree,
+        })
+    }
 }
 
 /// Every bound param, by name. An unbound param is absent.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Bound {
     params: BTreeMap<String, Binding>,
+    /// Resolved before hooks, then used for planning, building and storage.
+    pub(super) resolved_flags: Option<Vec<String>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -759,16 +799,7 @@ fn resolve(
     let mut values = Vec::new();
     for key in select(table, &path, items, view)? {
         let at: Segments = [path.clone(), vec![key.clone()]].concat();
-        let file = view.file(&at).cloned();
-        if let Some(file) = &file
-            && file.path.to_str().is_none()
-        {
-            return Err(format!(
-                "names {}, which is not UTF-8 and a script cannot pass on",
-                crate::output::path(&file.path)
-            )
-            .into());
-        }
+        let file = view.file(&at).map(BoundFile::bind).transpose()?;
         // `select` returns only keys of this table.
         let Some(entry) = table.get(&key) else {
             return Err(format!("lost the key {key:?} it selected").into());
@@ -903,9 +934,9 @@ fn keys_of(table: &toml::Table) -> String {
 /// Every arm's bound files, each once, in first-seen order: what the run's
 /// read hold reserves. Each arm keeps its own ordered [`Bound::inputs`],
 /// which its handles index.
-pub(crate) fn union_inputs(arms: &[Bound]) -> Vec<PathBuf> {
+pub(crate) fn union_inputs<'a>(arms: impl IntoIterator<Item = &'a Bound>) -> Vec<PathBuf> {
     let mut seen = BTreeSet::new();
-    arms.iter()
+    arms.into_iter()
         .flat_map(Bound::inputs)
         .filter(|path| seen.insert(path.clone()))
         .collect()
@@ -915,9 +946,9 @@ pub(crate) fn union_inputs(arms: &[Bound]) -> Vec<PathBuf> {
 /// Each binding's shape and pin are judged on their own, since two entries
 /// may name one file with different pins; only a file's content hash is
 /// computed once.
-pub(crate) fn digest_arms(
+pub(crate) fn digest_arms<'a>(
     console: &ConsoleSession,
-    arms: &mut [Bound],
+    arms: impl IntoIterator<Item = &'a mut Bound>,
     depth: Depth<'_>,
     project_root: &Path,
     sources: &ConfigSources,
@@ -1002,7 +1033,7 @@ impl Bound {
         self.files().map(|file| file.path.clone()).collect()
     }
 
-    fn files(&self) -> impl Iterator<Item = &FileNode> {
+    fn files(&self) -> impl Iterator<Item = &BoundFile> {
         self.params
             .values()
             .flat_map(|binding| binding.values.iter())
@@ -1087,7 +1118,7 @@ impl Bound {
         &self,
         parts: Option<&[crate::config::bench::FlagPart]>,
     ) -> Result<Option<Vec<String>>, String> {
-        use crate::config::bench::{FlagPart, flag_token_problem};
+        use crate::config::bench::FlagPart;
         let Some(parts) = parts else {
             return Ok(None);
         };
@@ -1116,7 +1147,7 @@ impl Bound {
                         ));
                     };
                     for token in items {
-                        if let Some(problem) = flag_token_problem(token) {
+                        if let Some(problem) = store::cargo_flags::token_problem(token) {
                             return Err(format!(
                                 "rustflags splices --{name}: token {token:?} in {shown}.{} \
                                  {problem}",
@@ -1206,7 +1237,7 @@ type InputDigests = HashMap<(PathBuf, Option<TreeDigestVersion>), Xxh128>;
 fn digest_one(
     console: &ConsoleSession,
     what: &str,
-    file: &FileNode,
+    file: &BoundFile,
     depth: Depth<'_>,
     project_root: &Path,
     sources: &ConfigSources,
@@ -1281,14 +1312,9 @@ fn digest_one(
             digest
         }
     };
-    let Some(pin) = &file.pin else {
+    let Some(expected) = file.pin else {
         return Ok(Some(digest.to_string()));
     };
-    let expected: Xxh128 = pin.parse().map_err(|e| {
-        DevError::Config(format!(
-            "{what}: the pin {pin_at} = {pin:?} is not a digest: {e}"
-        ))
-    })?;
     if expected != digest {
         let segments: Vec<&str> = file.pin_at.iter().map(String::as_str).collect();
         let set_in = sources

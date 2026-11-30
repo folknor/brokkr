@@ -23,7 +23,7 @@
 #[path = "../../cargo_flags.rs"]
 pub(crate) mod cargo_flags;
 mod document;
-pub(crate) use document::DOCUMENT_POLICIES;
+pub(crate) use document::{DOCUMENT_POLICIES, REPORT_BYTES, RUN_REPORT_BYTES, report_len};
 mod error;
 mod list;
 mod marks;

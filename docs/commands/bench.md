@@ -494,15 +494,23 @@ so a misspelt one fails the case rather than test less:
   section to. A number with an integral value within 2^53 is a TOML
   integer, any other a float. Absent, the host has no section. Its name in
   the view is `contract-test`.
-- **`calls`**: one response per call `bench()` makes, in order. A response
-  has `exit`, `signal` or `stopped_at`, at most one, with `exit = 0` when
-  none is given. It also has `stdout`, `stderr`, `outputs` (the contents of
-  files the child writes, by the name the script gave `output()`) and
-  `hotpath` (the report a marked call captured; a marked call without one
-  captured nothing, `missing`).
-- **`preflight_calls`**: one response per call `preflight()` makes: `exit`
-  or `signal`, `stdout`, `stderr`, or `start_error = {operation = "resolve"
-  | "execute", message = ...}` for a program that never started.
+- **`calls`**: one response per call `bench()` makes, in order. Give at most
+  one of `exit`, `signal`, `stopped_at`, `deadline_expired = true` and
+  `wait_error = "REASON"`. The default is `exit = 0`. A deadline expiry
+  requires a deadline on the call. `release_error = "REASON"` simulates a
+  failed borrow release after the child ends.
+- **Call output**: a response can give `stdout` and `stderr`. A `calls`
+  response can also give `outputs`, with contents by the name the script
+  gave `output()`.
+- **Report fixtures**: for a marked call, give `hotpath` for a report
+  table, `hotpath_json` for raw report text, or
+  `hotpath_over_budget = true` to simulate an oversized file. A marked
+  call without a report fixture has an empty report file.
+- **`preflight_calls`**: one response per call `preflight()` makes. It
+  accepts `exit`, `signal`, `deadline_expired`, `wait_error`,
+  `release_error`, `stdout` and `stderr` as above. To simulate a program
+  that never started, give `start_error = {operation = "resolve" |
+  "execute", message = ...}` on its own.
 - **`since`**: `since(sha)`'s answer for each sha, `true` or `false`.
 - **`files`**: each input's contents, by its path as the script sees it.
   Only a bound input may be given; outputs, scratch and spools start empty,
@@ -547,9 +555,10 @@ fails the case at its `run`:
 - a declared response no call asked for, since the script skipped what its
   test meant to exercise
 - a `stopped_at` the call didn't name as its `stop_at`
+- a `deadline_expired` for a call that gives no deadline
 - an `outputs` name that is no `output()` name, or that the call doesn't
   declare written
-- a `hotpath` report for a call not marked
+- a report fixture for a call without a `hotpath` stage
 - a `since()` with no answer
 - an input read, sized or given as stdin without contents in `files`
 - a `files` path that is no bound input
@@ -855,9 +864,10 @@ The builtins are:
 - **`since(sha)`**: whether the commit under test, the `--commit` one else
   the checkout's HEAD, is `sha` or descends from it. A sha git can't
   resolve fails the iteration. Only inside `bench()` and `preflight()`,
-  never at top level or in `validate()`. brokkr asks git about each sha
-  once per run, so inside `bench()` the git call falls in the first
-  iteration's wall only.
+  never at top level or in `validate()`. brokkr uses the revision identities
+  it resolved to plan the invocation. Other spellings resolve on first use
+  and keep that identity through preflight and measurement. Each commit
+  under test checks ancestry once per resolved commit.
 - **`config()`**: a fresh copy of the resolved config (`brokkr man
   bench-config`, The resolved view): this host's datasets, `data`, `host`
   and every other table as composed, file paths absolute. Allowed at top
@@ -1117,8 +1127,10 @@ copies into `record` count separately, and nothing bounds a whole run
 against the 256 MiB a results server takes in one publication.
 
 The result has `hotpath_status`, the report as Lua values in `hotpath` when
-captured, and `hotpath_error` for invalid and unreadable. A capture is never
-a builtin failure: the script still sees the child's exit and output.
+captured, and `hotpath_error` for invalid and unreadable. A returned result includes
+the child's exit and output even when the report is missing, invalid,
+unreadable or over budget. A deadline or failed borrow release can end the
+call before it returns a result. The stored child still has its capture.
 
 Each capture is identified by its stage and its occurrence: the stage's
 marked calls so far in the iteration, counted from 1 whatever became of

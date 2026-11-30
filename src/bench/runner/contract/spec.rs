@@ -33,6 +33,9 @@ pub(super) enum Ending {
     Signal(i32),
     /// At this `stop_at` marker, which the call must have asked for.
     StoppedAt(String),
+    /// The call's declared deadline expires.
+    Deadline,
+    WaitFailed(String),
 }
 
 /// What one call of `bench()` answers.
@@ -45,7 +48,25 @@ pub(super) struct Response {
     pub(super) outputs: BTreeMap<String, Vec<u8>>,
     /// The hotpath report a marked call captured; a marked call without one
     /// captured nothing (`missing`).
-    pub(super) hotpath: Option<Value>,
+    pub(super) hotpath: Option<Report>,
+    pub(super) lease: Lease,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum Report {
+    Table(Value),
+    Json(Vec<u8>),
+    OverBudget,
+}
+
+/// A lease's release observation, supplied without creating a real lease.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Lease(pub(super) Option<String>);
+
+impl Lease {
+    pub(super) fn release(self) -> Result<(), String> {
+        self.0.map_or(Ok(()), Err)
+    }
 }
 
 /// What one call of `preflight()` answers.
@@ -54,12 +75,12 @@ pub(super) struct PreflightResponse {
     pub(super) ending: PreflightEnding,
     pub(super) stdout: Vec<u8>,
     pub(super) stderr: Vec<u8>,
+    pub(super) lease: Lease,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum PreflightEnding {
-    Exit(i32),
-    Signal(i32),
+    Ran(Ending),
     /// The program never started: `resolve` or `execute`, and the message.
     StartError {
         operation: &'static str,
@@ -101,6 +122,18 @@ impl Fields {
             Some(Value::Text(text)) => Ok(Some(text)),
             Some(other) => Err(format!(
                 "{}.{key} is {}: expected a string",
+                self.what,
+                shape(&other)
+            )),
+        }
+    }
+
+    fn flag(&mut self, key: &str) -> Result<bool, String> {
+        match self.take(key) {
+            None => Ok(false),
+            Some(Value::Bool(flag)) => Ok(flag),
+            Some(other) => Err(format!(
+                "{}.{key} is {}: expected a boolean",
                 self.what,
                 shape(&other)
             )),
@@ -196,7 +229,7 @@ pub(super) fn parse(spec: Value) -> Result<Spec, String> {
         .collect::<Result<_, _>>()?;
     let program = fields.text("program")?;
     if let Some(name) = &program
-        && (name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']))
+        && !crate::reservations::one_component(name)
     {
         return Err(format!(
             "the spec's program {name:?} is no file name: it is the build's, as a binary() \
@@ -280,16 +313,25 @@ fn ending(fields: &mut Fields, stops: bool) -> Result<Ending, String> {
     } else {
         None
     };
-    match (exit, signal, stopped) {
-        (None, None, None) => Ok(Ending::Exit(0)),
-        (Some(code), None, None) => Ok(Ending::Exit(code)),
-        (None, Some(signal), None) => Ok(Ending::Signal(signal)),
-        (None, None, Some(marker)) => Ok(Ending::StoppedAt(marker)),
-        _ => Err(format!(
-            "{} gives more than one of exit, signal and stopped_at: a child ends one way",
+    let deadline = fields.flag("deadline_expired")?;
+    let wait = fields.text("wait_error")?;
+    let mut selected = [
+        exit.map(Ending::Exit),
+        signal.map(Ending::Signal),
+        stopped.map(Ending::StoppedAt),
+        deadline.then_some(Ending::Deadline),
+        wait.map(Ending::WaitFailed),
+    ]
+    .into_iter()
+    .flatten();
+    let ending = selected.next().unwrap_or(Ending::Exit(0));
+    if selected.next().is_some() {
+        return Err(format!(
+            "{} gives more than one ending: a child ends one way",
             fields.what
-        )),
+        ));
     }
+    Ok(ending)
 }
 
 fn response(value: Value, what: &str) -> Result<Response, String> {
@@ -310,7 +352,7 @@ fn response(value: Value, what: &str) -> Result<Response, String> {
         .collect::<Result<_, _>>()?;
     let hotpath = match fields.take("hotpath") {
         None => None,
-        Some(report @ Value::Table(_)) => Some(report),
+        Some(report @ Value::Table(_)) => Some(Report::Table(report)),
         Some(other) => {
             return Err(format!(
                 "{what}.hotpath is {}: expected the captured report, a table",
@@ -318,6 +360,18 @@ fn response(value: Value, what: &str) -> Result<Response, String> {
             ));
         }
     };
+    let json = fields
+        .text("hotpath_json")?
+        .map(|text| Report::Json(text.into_bytes()));
+    let over = fields
+        .flag("hotpath_over_budget")?
+        .then_some(Report::OverBudget);
+    let mut reports = [hotpath, json, over].into_iter().flatten();
+    let hotpath = reports.next();
+    if reports.next().is_some() {
+        return Err(format!("{what} gives more than one hotpath report fixture"));
+    }
+    let lease = Lease(fields.text("release_error")?);
     fields.done()?;
     Ok(Response {
         ending,
@@ -325,6 +379,7 @@ fn response(value: Value, what: &str) -> Result<Response, String> {
         stderr,
         outputs,
         hotpath,
+        lease,
     })
 }
 
@@ -348,14 +403,12 @@ fn preflight_response(value: Value, what: &str) -> Result<PreflightResponse, Str
             Some(PreflightEnding::StartError { operation, message })
         }
     };
-    let ends = has(&fields, "exit") || has(&fields, "signal");
+    let ends = ["exit", "signal", "deadline_expired", "wait_error"]
+        .iter()
+        .any(|key| has(&fields, key));
     let ended = ending(&mut fields, false)?;
     let ending = match start {
-        None => match ended {
-            Ending::Exit(code) => PreflightEnding::Exit(code),
-            Ending::Signal(signal) => PreflightEnding::Signal(signal),
-            Ending::StoppedAt(_) => unreachable!("a preflight response reads no stopped_at"),
-        },
+        None => PreflightEnding::Ran(ended),
         Some(start) if !ends => start,
         Some(_) => {
             return Err(format!(
@@ -363,10 +416,11 @@ fn preflight_response(value: Value, what: &str) -> Result<PreflightResponse, Str
             ));
         }
     };
+    let lease = Lease(fields.text("release_error")?);
     let stdout = fields.bytes("stdout")?;
     let stderr = fields.bytes("stderr")?;
     if matches!(ending, PreflightEnding::StartError { .. })
-        && (!stdout.is_empty() || !stderr.is_empty())
+        && (!stdout.is_empty() || !stderr.is_empty() || lease.0.is_some())
     {
         return Err(format!(
             "{what} gives start_error and output: a program that never started wrote none"
@@ -377,6 +431,7 @@ fn preflight_response(value: Value, what: &str) -> Result<PreflightResponse, Str
         ending,
         stdout,
         stderr,
+        lease,
     })
 }
 

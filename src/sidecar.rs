@@ -1912,7 +1912,6 @@ pub(crate) fn supervise_sidecar(
     stop_marker: Option<StopRequest>,
     stop_grace: Option<Duration>,
     deadline: Option<Duration>,
-    capture_cap: child::CaptureCap,
     mut sampler: impl SidecarSampler,
 ) -> OpenCapture {
     // The shared child supervisor owns process polling and process-group
@@ -1940,7 +1939,6 @@ pub(crate) fn supervise_sidecar(
     let label = format!("sidecar run {}", run_idx + 1);
     let options = child::ChildOptions {
         poll_interval: fifo.tunables.sample_interval,
-        capture_cap,
         stop_grace,
         ..child::ChildOptions::MEASUREMENT
     };

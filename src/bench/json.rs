@@ -14,19 +14,15 @@
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 
 use super::lua::{MAX_STRING_BYTES, Value};
-use super::store::MAX_RECORD_DEPTH;
+pub(super) use super::store::MAX_RECORD_DEPTH as MAX_DEPTH;
 
 crate::policy::declare! {
     JSON_POLICIES in "src/bench/json.rs" {
-        /// The deepest a value may nest, the root being level 1: the bench store
-        /// refuses a record past 64 levels.
-        pub(crate) const MAX_DEPTH: Count(usize) = 64;
-        "Bench JSON depth cap";
         /// The largest text `json.encode` produces. It must fit in a Lua string.
         pub(crate) const MAX_ENCODED: Bytes(usize) = 16 * 1024 * 1024;
         "Encoded bench JSON byte cap";
         /// 2^53 is the end of the contiguous range of exact Lua integers.
-        pub(super) const EXACT_INTEGER: Count(u64) = 1 << 53;
+        pub(crate) const EXACT_INTEGER: Count(u64) = 1 << 53;
         "Lua exact integer magnitude cap";
     }
 }
@@ -37,7 +33,6 @@ pub(super) const EXACT_INTEGER_F64: f64 = EXACT_INTEGER as f64;
 const _: () = {
     assert!(EXACT_INTEGER == 1 << f64::MANTISSA_DIGITS);
     assert!(MAX_ENCODED <= MAX_STRING_BYTES);
-    assert!(MAX_DEPTH == MAX_RECORD_DEPTH);
 };
 
 /// `value` as JSON: object keys sorted, a whole number within 2^53 written
@@ -137,26 +132,90 @@ pub(crate) fn record(value: &Value) -> Result<serde_json::Map<String, serde_json
 
 /// `json.decode`: one JSON document, only whitespace after it.
 pub(crate) fn decode(text: &[u8]) -> Result<Value, String> {
+    parse(text).map(Node::into_lua)
+}
+
+/// A strict JSON report and its Lua projection from the same parse.
+pub(super) fn decode_report(text: &[u8]) -> Result<(serde_json::Value, Value), String> {
+    let node = parse(text)?;
+    if !matches!(node, Node::Object(_)) {
+        return Err("the report is not a JSON object".into());
+    }
+    Ok((node.as_json(), node.into_lua()))
+}
+
+fn parse(text: &[u8]) -> Result<Node, String> {
     let parsed: Parsed = serde_json::from_slice(text).map_err(|e| e.to_string())?;
     let value = parsed.0?;
-    if depth(&value) > MAX_DEPTH {
+    if value.depth() > MAX_DEPTH {
         return Err(format!("nests deeper than {MAX_DEPTH} levels"));
     }
     Ok(value)
 }
 
-/// How many arrays and objects nest at the deepest point.
-fn depth(value: &Value) -> usize {
-    match value {
-        Value::List(items) => 1 + items.iter().map(depth).max().unwrap_or(0),
-        Value::Table(fields) => 1 + fields.iter().map(|(_, v)| depth(v)).max().unwrap_or(0),
-        _ => 0,
+// Retain the integer token and input field order through the Lua projection.
+enum Node {
+    Null,
+    Bool(bool),
+    Signed(i64),
+    Unsigned(u64),
+    Text(String),
+    Float(f64),
+    Array(Vec<Self>),
+    Object(Vec<(String, Self)>),
+}
+
+impl Node {
+    fn depth(&self) -> usize {
+        match self {
+            Self::Array(items) => 1 + items.iter().map(Self::depth).max().unwrap_or(0),
+            Self::Object(fields) => 1 + fields.iter().map(|(_, v)| v.depth()).max().unwrap_or(0),
+            _ => 0,
+        }
+    }
+
+    fn as_json(&self) -> serde_json::Value {
+        match self {
+            Self::Array(items) => {
+                serde_json::Value::Array(items.iter().map(Self::as_json).collect())
+            }
+            Self::Object(fields) => serde_json::Value::Object(
+                fields
+                    .iter()
+                    .map(|(key, node)| (key.clone(), node.as_json()))
+                    .collect(),
+            ),
+            Self::Null => serde_json::Value::Null,
+            Self::Bool(b) => serde_json::Value::Bool(*b),
+            Self::Signed(n) => serde_json::Value::from(*n),
+            Self::Unsigned(n) => serde_json::Value::from(*n),
+            Self::Text(text) => serde_json::Value::String(text.clone()),
+            Self::Float(n) => serde_json::Value::from(*n),
+        }
+    }
+
+    fn into_lua(self) -> Value {
+        match self {
+            Self::Array(items) => Value::List(items.into_iter().map(Self::into_lua).collect()),
+            Self::Object(fields) => Value::Table(
+                fields
+                    .into_iter()
+                    .map(|(key, node)| (key, node.into_lua()))
+                    .collect(),
+            ),
+            Self::Null => Value::Null,
+            Self::Bool(b) => Value::Bool(b),
+            Self::Signed(n) => integer(i128::from(n)),
+            Self::Unsigned(n) => integer(i128::from(n)),
+            Self::Float(n) => Value::Number(n),
+            Self::Text(text) => Value::Text(text),
+        }
     }
 }
 
 /// A decoded value, or the strictness refusal found inside it (carried out
 /// of the visitor so its text is ours, not serde's position-suffixed one).
-struct Parsed(Result<Value, String>);
+struct Parsed(Result<Node, String>);
 
 impl<'de> serde::Deserialize<'de> for Parsed {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -174,31 +233,31 @@ impl<'de> Visitor<'de> for ParsedVisitor {
     }
 
     fn visit_unit<E: de::Error>(self) -> Result<Parsed, E> {
-        Ok(Parsed(Ok(Value::Null)))
+        Ok(Parsed(Ok(Node::Null)))
     }
 
     fn visit_bool<E: de::Error>(self, v: bool) -> Result<Parsed, E> {
-        Ok(Parsed(Ok(Value::Bool(v))))
+        Ok(Parsed(Ok(Node::Bool(v))))
     }
 
     fn visit_i64<E: de::Error>(self, v: i64) -> Result<Parsed, E> {
-        Ok(Parsed(Ok(integer(i128::from(v)))))
+        Ok(Parsed(Ok(Node::Signed(v))))
     }
 
     fn visit_u64<E: de::Error>(self, v: u64) -> Result<Parsed, E> {
-        Ok(Parsed(Ok(integer(i128::from(v)))))
+        Ok(Parsed(Ok(Node::Unsigned(v))))
     }
 
     fn visit_f64<E: de::Error>(self, v: f64) -> Result<Parsed, E> {
-        Ok(Parsed(Ok(Value::Number(v))))
+        Ok(Parsed(Ok(Node::Float(v))))
     }
 
     fn visit_str<E: de::Error>(self, v: &str) -> Result<Parsed, E> {
-        Ok(Parsed(Ok(Value::Text(v.to_owned()))))
+        Ok(Parsed(Ok(Node::Text(v.to_owned()))))
     }
 
     fn visit_string<E: de::Error>(self, v: String) -> Result<Parsed, E> {
-        Ok(Parsed(Ok(Value::Text(v))))
+        Ok(Parsed(Ok(Node::Text(v))))
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Parsed, A::Error> {
@@ -212,12 +271,12 @@ impl<'de> Visitor<'de> for ParsedVisitor {
         }
         Ok(Parsed(match refused {
             Some(why) => Err(why),
-            None => Ok(Value::List(items)),
+            None => Ok(Node::Array(items)),
         }))
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Parsed, A::Error> {
-        let mut fields: Vec<(String, Value)> = Vec::new();
+        let mut fields = Vec::new();
         let mut seen = std::collections::BTreeSet::new();
         let mut refused = None;
         while let Some((key, item)) = map.next_entry::<String, Parsed>()? {
@@ -232,7 +291,7 @@ impl<'de> Visitor<'de> for ParsedVisitor {
         }
         Ok(Parsed(match refused {
             Some(why) => Err(why),
-            None => Ok(Value::Table(fields)),
+            None => Ok(Node::Object(fields)),
         }))
     }
 }

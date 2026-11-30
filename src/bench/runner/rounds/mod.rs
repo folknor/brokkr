@@ -35,15 +35,16 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use super::{
-    Attempt, BenchArgs, Destination, Target, check_measurement, find, freeze, hold_inputs, host,
-    iteration_container, not_run, preflight_arms, publish_arm, validate,
+    Attempt, BenchArgs, Destination, Modules, Prepared, PreparedBench as Entry, Revisions, Target,
+    admit_build, check_measurement, digest_inputs, find, host, iteration_container, not_run,
+    prepare, prepare_bench, publish_arm,
 };
 use crate::bench::{lua, params, store, view};
 use crate::config::bench::Bench;
 use crate::error::DevError;
 use crate::output;
 use crate::project::Detection;
-use plan::{Entry, Grid, Recipe};
+use plan::{Grid, Recipe};
 
 /// What makes two builds one: the tree, everything cargo is asked, and the
 /// profiling features the bench bars from what cargo resolves, which the
@@ -76,9 +77,7 @@ struct Planned<'a> {
     config: std::sync::Arc<lua::Value>,
     hostname: String,
     measurement: store::Measurement,
-    /// No `--commit`: the one build is the live tree's.
-    live: bool,
-    commits: Vec<crate::git::Commit>,
+    revisions: Revisions,
     grid: Grid,
     builds: Vec<BuildKey>,
     plan: store::Plan,
@@ -208,48 +207,6 @@ fn shared_params(error: DevError, axis: &Axis<'_>) -> DevError {
     }
 }
 
-/// Every ref resolved once, before anything runs, with its label: the sha
-/// is what each build checks out and records. Two refs naming one commit
-/// are refused, since the competitors would not differ.
-fn resolve_commits(
-    console: &ConsoleSession,
-    args: &BenchArgs,
-    detection: &Detection,
-) -> Result<(Vec<crate::git::Commit>, Vec<String>), DevError> {
-    let refs: Vec<&str> = if args.commits.is_empty() {
-        vec!["HEAD"]
-    } else {
-        args.commits.iter().map(String::as_str).collect()
-    };
-    let mut commits: Vec<crate::git::Commit> = Vec::with_capacity(refs.len());
-    for reference in &refs {
-        let commit =
-            crate::git::resolve_commit(console, detection.build_root.as_path(), reference)?;
-        if let Some(at) = commits.iter().position(|c| *c == commit) {
-            return Err(DevError::Usage(format!(
-                "--commit {} and --commit {reference} are one commit, {}: competitors must \
-                 differ",
-                refs[at],
-                commit.as_str()
-            )));
-        }
-        commits.push(commit);
-    }
-    let labels = refs
-        .iter()
-        .zip(&commits)
-        .map(|(reference, commit)| {
-            let short = crate::db::short_uuid(commit.as_str());
-            if commit.as_str().starts_with(&reference.to_ascii_lowercase()) {
-                short.clone()
-            } else {
-                format!("{short} ({reference})")
-            }
-        })
-        .collect();
-    Ok((commits, labels))
-}
-
 /// Bind, validate and plan the invocation: refused whole, nothing stored,
 /// when any of it fails.
 fn plan_invocation<'a>(
@@ -270,27 +227,29 @@ fn plan_invocation<'a>(
         &hostname,
         detection.project_root.as_path(),
     );
-    let mut entries = Vec::with_capacity(targets.len());
-    let mut config = None;
-    for Target { bench, given } in targets {
-        let arms =
-            params::bind(bench, &given, &view).map_err(|error| shared_params(error, &axis))?;
-        let frozen = freeze(console, bench)?;
-        let (this, labels, validated, trims) =
-            validate(console, &bench.name, bench, &view, &frozen, &arms)?;
-        config.get_or_insert(this);
-        entries.push(Entry {
-            bench,
-            frozen,
-            arms,
-            labels,
-            given,
-            validated,
-            trims,
-        });
-    }
-    let config = config.ok_or_else(|| DevError::Internal("--rounds bound no bench".into()))?;
-    let (commits, commit_labels) = resolve_commits(console, args, detection)?;
+    let config = std::sync::Arc::new(view.lua());
+    let entries = targets
+        .into_iter()
+        .map(|target| {
+            prepare_bench(console, target, &view, &config, |error| {
+                shared_params(error, &axis)
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let revisions = Revisions::resolve(console, args, detection)?;
+    let commit_labels: Vec<_> = revisions
+        .refs
+        .iter()
+        .zip(&revisions.commits)
+        .map(|(reference, commit)| {
+            let short = crate::db::short_uuid(commit.as_str());
+            if commit.as_str().starts_with(&reference.to_ascii_lowercase()) {
+                short
+            } else {
+                format!("{short} ({reference})")
+            }
+        })
+        .collect();
     let grid = match axis {
         Axis::Param(param) => plan::by_param(&entries[0], param)?,
         Axis::Build => plan::by_build(&entries[0], &commit_labels)?,
@@ -314,7 +273,7 @@ fn plan_invocation<'a>(
                 default_features: bench.default_features,
                 hotpath_features: bench.hotpath_features.clone(),
                 alloc_features: bench.alloc_features.clone(),
-                rustflags: super::arm_rustflags(bench, &entry.arms[recipe.arm])?,
+                rustflags: entry.arms[recipe.arm].resolved_flags.clone(),
             };
             indices.push(u32::try_from(plan::intern(&mut builds, key)).unwrap_or(u32::MAX));
         }
@@ -334,8 +293,7 @@ fn plan_invocation<'a>(
         config,
         hostname,
         measurement,
-        live: args.commits.is_empty(),
-        commits,
+        revisions,
         grid,
         builds,
         plan,
@@ -385,15 +343,12 @@ fn dry_run(
     planned: &mut Planned<'_>,
     detection: &Detection,
 ) -> Result<(), DevError> {
-    for entry in &mut planned.entries {
-        params::digest_arms(
-            console,
-            &mut entry.arms,
-            params::Depth::PinsOnly,
-            detection.project_root.as_path(),
-            &detection.config_sources,
-        )?;
-    }
+    digest_inputs(
+        console,
+        &mut planned.entries,
+        detection,
+        params::Depth::PinsOnly,
+    )?;
     let (grid, plan) = (&planned.grid, &planned.plan);
     console.dry_run_msg(&format!(
         "bench {}: {} rounds of {} competitors by {} in {}, {} each, {}",
@@ -460,8 +415,12 @@ fn dry_run(
             build.target.as_deref().unwrap_or("[bin] default"),
             build.profile,
             build.features.join(", "),
-            crate::db::short_uuid(planned.commits[build.commit].as_str()),
-            if planned.live { "" } else { " in a worktree" }
+            crate::db::short_uuid(planned.revisions.commits[build.commit].as_str()),
+            if planned.revisions.live {
+                ""
+            } else {
+                " in a worktree"
+            }
         ));
     }
     console.dry_run_msg("ok");
@@ -473,71 +432,6 @@ fn builds_line(row: &[u32]) -> String {
     let numbers: Vec<String> = row.iter().map(|b| (b + 1).to_string()).collect();
     format!("builds {}", numbers.join(", "))
 }
-
-/// Each bench's preflight for each commit its cells run, its modules joined
-/// to the arm's `validate()` ones, every commit's `since()` answers kept in
-/// `sinces`; then every bound file digested.
-fn preflight_and_digest(
-    console: &ConsoleSession,
-    planned: &mut Planned<'_>,
-    detection: &Detection,
-    sinces: &mut [host::Since],
-    inputs_held: Option<&std::sync::Arc<crate::reservations::ReadHold>>,
-) -> Result<Modules, DevError> {
-    crate::serve::refuse_measurement(console, "a script bench")?;
-    let needed: BTreeSet<(usize, usize)> = planned
-        .grid
-        .recipes
-        .iter()
-        .flatten()
-        .map(|r| (r.bench, r.commit))
-        .collect();
-    let mut modules = BTreeMap::new();
-    let guard = crate::shutdown::SigtermGuard::install(console);
-    let ran = (|| {
-        for &(b, k) in &needed {
-            let entry = &planned.entries[b];
-            let found = preflight_arms(
-                console,
-                &entry.bench.name,
-                &entry.frozen,
-                &entry.arms,
-                &entry.labels,
-                &planned.config,
-                detection,
-                &mut sinces[k],
-                inputs_held,
-            )?;
-            let joined: Vec<BTreeSet<String>> = found
-                .into_iter()
-                .zip(entry.validated.iter().cloned())
-                .map(|(mut preflight, validate)| {
-                    preflight.extend(validate);
-                    preflight
-                })
-                .collect();
-            modules.insert((b, k), joined);
-        }
-        Ok::<(), DevError>(())
-    })();
-    if guard.leave() {
-        return Err(DevError::Interrupted);
-    }
-    ran?;
-    for entry in &mut planned.entries {
-        params::digest_arms(
-            console,
-            &mut entry.arms,
-            params::Depth::Every(inputs_held.map(std::sync::Arc::as_ref)),
-            detection.project_root.as_path(),
-            &detection.config_sources,
-        )?;
-    }
-    Ok(modules)
-}
-
-/// Each (bench, commit)'s arms' library modules, preflight and validate.
-type Modules = BTreeMap<(usize, usize), Vec<BTreeSet<String>>>;
 
 /// What every cell and build shares once preparation is done.
 struct Run<'p, 'a> {
@@ -567,7 +461,7 @@ impl Run<'_, '_> {
             inputs: bound.inputs(),
             inputs_held: self.inputs_held,
             config: std::sync::Arc::clone(&self.planned.config),
-            committed: !self.planned.live,
+            committed: !self.planned.revisions.live,
             hostname: &self.planned.hostname,
             container: &self.container,
             iterations: self.planned.iterations,
@@ -611,36 +505,29 @@ fn execute(
     invocation: &crate::db::RunInvocation,
     hold: &super::LockGuard,
 ) -> Result<(), DevError> {
-    // Opened, or probed, before anything is built or run.
-    let mut destination = Destination::open(console, &detection.config)?;
-    let every_arm: Vec<params::Bound> = planned
-        .entries
-        .iter()
-        .flat_map(|e| e.arms.clone())
-        .collect();
-    let inputs_held = hold_inputs(console, &every_arm, detection.project_root.as_path())?;
+    let recipes = planned.grid.recipes.iter().flatten();
     // Only the arms a cell runs count: an arm no workload plans never trims.
-    let planned_trims: Vec<bool> = planned
-        .grid
-        .recipes
-        .iter()
-        .flatten()
+    let trims: Vec<bool> = recipes
+        .clone()
         .map(|r| planned.entries[r.bench].trims[r.arm])
         .collect();
-    let helper = super::trim_helper(console, &planned_trims)?;
-    let keep = crate::context::worktree_keep(&detection.config)?;
-    let tree = crate::tree_policy::TreePolicy::of(&detection.config);
-    let mut sinces: Vec<host::Since> = planned
-        .commits
-        .iter()
-        .map(|commit| host::Since::new(detection.build_root.as_path(), commit.clone()))
-        .collect();
-    let modules = preflight_and_digest(
+    let needed = recipes.map(|r| (r.bench, r.commit)).collect();
+    let Prepared {
+        mut destination,
+        inputs_held,
+        helper,
+        keep,
+        tree,
+        modules,
+        sinces,
+    } = prepare(
         console,
-        &mut planned,
         detection,
-        &mut sinces,
-        inputs_held.as_ref(),
+        &mut planned.entries,
+        &planned.config,
+        &planned.revisions,
+        &needed,
+        &trims,
     )?;
     // Worktree setup, builds, iterations and publication: a stop is
     // recorded, so the run in flight is still published.
@@ -658,14 +545,7 @@ fn execute(
     };
     let mut failed: Vec<String> = Vec::new();
     let made = build_all(console, &run, &tree, keep, &mut destination, &mut failed)?;
-    run_cells(
-        console,
-        &run,
-        &made,
-        &mut sinces,
-        &mut destination,
-        &mut failed,
-    )?;
+    run_cells(console, &run, &made, &sinces, &mut destination, &mut failed)?;
     let id = &run.invocation;
     // The bench tag uses the persistent console renderer, as do per-run
     // receipts. Both retrieval hints are visible at every verbosity.
@@ -702,11 +582,17 @@ fn build_all(
             .first_cell_of(u32::try_from(index).unwrap_or(u32::MAX))
             .map_or((0, 0), |(w, c)| (w as usize, c as usize));
         let recipe = planned.grid.recipes[workload][competitor];
-        let commit = &planned.commits[build.commit];
+        let commit = &planned.revisions.commits[build.commit];
         // A live build is of HEAD as resolved for the invocation: once a
         // preflight or an earlier build may have moved it, it is read again
         // before this build starts, as after it.
-        if let Err(error) = live_head_holds(console, planned, run.detection, commit) {
+        if let Err(error) = admit_build(
+            console,
+            planned.names,
+            run.detection,
+            commit,
+            planned.revisions.live,
+        ) {
             not_run(console, planned.names, &["every cell".to_owned()]);
             return Err(error);
         }
@@ -754,33 +640,6 @@ fn build_all(
     Ok(made)
 }
 
-/// Whether a live build may start: not once a stop is pending, and only
-/// while HEAD is still `commit`. A `--commit` build checks out its sha.
-fn live_head_holds(
-    console: &ConsoleSession,
-    planned: &Planned<'_>,
-    detection: &Detection,
-    commit: &crate::git::Commit,
-) -> Result<(), DevError> {
-    if crate::shutdown::should_unwind() {
-        return Err(DevError::Interrupted);
-    }
-    if !planned.live {
-        return Ok(());
-    }
-    let head = crate::git::resolve_commit(console, detection.build_root.as_path(), "HEAD")?;
-    if head != *commit {
-        return Err(DevError::Refused(format!(
-            "bench {}: HEAD moved from {} to {} before the build, so it would be recorded \
-             under a commit it did not build",
-            planned.names,
-            commit.as_str(),
-            head.as_str()
-        )));
-    }
-    Ok(())
-}
-
 /// Every cell, workload by workload, round by round, each round's order
 /// reversed from the last; a blocked slot is skipped, a failed cell does not
 /// stop the rest, a stop or a publication failure does.
@@ -788,7 +647,7 @@ fn run_cells(
     console: &ConsoleSession,
     run: &Run<'_, '_>,
     made: &[Option<Built>],
-    sinces: &mut [host::Since],
+    sinces: &[host::Since],
     destination: &mut Destination,
     failed: &mut Vec<String>,
 ) -> Result<(), DevError> {
@@ -871,19 +730,23 @@ fn cell(
     recipe: &Recipe,
     built: &Built,
     slot: store::Slot,
-    sinces: &mut [host::Since],
+    sinces: &[host::Since],
 ) -> Result<store::RunDocument, DevError> {
     let attempt = run.attempt(recipe);
-    let commit = &run.planned.commits[recipe.commit];
+    let commit = &run.planned.revisions.commits[recipe.commit];
     let uuid = crate::db::generate_uuid()?;
     let mut document = attempt.document(console, commit, &uuid);
     document.build = built.build.clone();
     document.dirty = built.dirty;
     document.schedule = Some(run.schedule(slot, store::Phase::Measure));
     let mut asked = attempt.preflight_modules.clone();
-    let since = &mut sinces[recipe.commit];
-    let lent = std::mem::replace(since, since.blank());
-    *since = attempt.iterate(console, &built.program, &mut document, &mut asked, lent);
+    attempt.iterate(
+        console,
+        &built.program,
+        &mut document,
+        &mut asked,
+        sinces[recipe.commit].clone(),
+    );
     attempt.settle_config(&mut document, &asked);
     Ok(document)
 }

@@ -1697,15 +1697,14 @@ caps, and script budgets at call sites covered by the index.
 | Lua stop poll | 10 ms | Fixed | `src/bench/lua.rs` |
 | Bench host trace reading cap | 100000 | Fixed | `src/bench/host_trace.rs` |
 | Bench child report stop grace | 30s | Fixed | `src/bench/runner/host.rs` |
-| Bench per-child report cap | 16777216 bytes | Fixed | `src/bench/runner/host.rs` |
-| Bench run-wide report cap | 134217728 bytes | Fixed | `src/bench/runner/host.rs` |
 | Bench per-child stderr tail cap | 65536 bytes | Fixed | `src/bench/store/document.rs` |
 | Bench run-wide stderr tail cap | 16777216 bytes | Fixed | `src/bench/store/document.rs` |
 | Run-wide sidecar call census cap | 4096 | Fixed | `src/bench/store/document.rs` |
 | Run-wide sidecar sample cap | 100000 | Fixed | `src/bench/store/document.rs` |
 | Run-wide sidecar marker cap | 10000 | Fixed | `src/bench/store/document.rs` |
 | Run-wide sidecar counter cap | 20000 | Fixed | `src/bench/store/document.rs` |
-| Bench JSON depth cap | 64 | Fixed | `src/bench/json.rs` |
+| Bench per-child report cap | 16777216 bytes | Fixed | `src/bench/store/document.rs` |
+| Bench run-wide report cap | 134217728 bytes | Fixed | `src/bench/store/document.rs` |
 | Encoded bench JSON byte cap | 16777216 bytes | Fixed | `src/bench/json.rs` |
 | Lua exact integer magnitude cap | 9007199254740992 | Fixed | `src/bench/json.rs` |
 | Stored bench record depth cap | 64 | Fixed | `src/bench/store/mod.rs` |

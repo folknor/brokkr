@@ -19,7 +19,7 @@ pub(crate) mod cache;
 pub(crate) mod evidence;
 mod external;
 pub(crate) mod host_trace;
-mod json;
+pub(crate) mod json;
 pub(crate) use json::JSON_POLICIES;
 mod library;
 mod lua;

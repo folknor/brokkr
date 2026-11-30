@@ -736,22 +736,21 @@ file = "child.bin"
 [data.pins.p]
 file = "p.bin"
 xxhash = 123
+
+[data.pins.q]
+file = "q.bin"
 "#;
     let f = fixture(console, "nested", body);
-    std::fs::write(f.dir.join("child.bin"), b"c").unwrap();
-    std::fs::write(f.dir.join("p.bin"), b"p").unwrap();
-    let mut bound = one(&f, &[]);
-    assert_eq!(
-        bound.inputs(),
-        [f.dir.join("p.bin"), f.dir.join("child.bin")]
-    );
-    let err = bound
-        .digest(console, &f.dir, &f.sources)
-        .unwrap_err()
-        .to_string();
+    let given = parse(&f.bench, &[]).unwrap();
+    let err = bind(&f.bench, &given, &f.view).unwrap_err().to_string();
     assert!(
         err.contains("not a digest") && err.contains("data.pins.p.xxhash"),
         "{err}"
+    );
+    let bound = one(&f, &["--bad", "q"]);
+    assert_eq!(
+        bound.inputs(),
+        [f.dir.join("q.bin"), f.dir.join("child.bin")]
     );
 
     let body = r#"

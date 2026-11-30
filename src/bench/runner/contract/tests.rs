@@ -19,7 +19,18 @@ const SCRIPT: &str = r#"
 function validate(params)
   if params.mode == "bad" then fail("mode bad is not one the bench runs") end
 end
+function preflight(params)
+  if params.mode == "probe" then binary_with({program = "probe", deadline = 2}):ok() end
+end
 function bench(params, keys)
+  if params.mode == "probe" then return end
+  if params.mode == "capture" then
+    local r = binary_with({hotpath = "main", deadline = 2}):ok()
+    record.status = r.hotpath_status
+    record.error = r.hotpath_error
+    if r.hotpath then record.big = r.hotpath.big end
+    return
+  end
   local out = output("counts.json")
   local options = {}
   if params.stop then options.stop_at = params.stop end
@@ -191,6 +202,44 @@ test(\"passes\", function() assert(run(spec()).outcome == \"completed\") end)
         );
         assert!(finding.contains(says), "{case}: {finding}");
     }
+}
+
+#[test]
+fn fixture_children_drive_completion_and_report_policy() {
+    let console = &ConsoleSession::new();
+    let source = format!(
+        "{SPEC}{}",
+        r#"
+local function captures(response)
+  return run(spec({params = {"--mode", "capture"}, calls = {response}}))
+end
+test("strict JSON", function()
+  local good = captures({hotpath_json = '{"big":18446744073709551615}'})
+  assert(good.record.status == "captured", good.reason)
+  assert(good.record.big == "18446744073709551615")
+  local invalid = captures({hotpath_json = '{"x":1,"x":2}'})
+  assert(invalid.record.status == "invalid")
+  assert(string.find(invalid.record.error, "given twice") ~= nil)
+  local over = captures({hotpath_over_budget = true})
+  assert(over.record.status == "over_budget")
+end)
+test("deadline and borrow", function()
+  local result = captures({deadline_expired = true, release_error = "still held"})
+  assert(result.outcome == "failed")
+  assert(string.find(result.reason, "passed its deadline") ~= nil)
+  assert(string.find(result.reason, "holds its borrow") ~= nil)
+end)
+test("preflight deadline", function()
+  local result = run(spec({params = {"--mode", "probe"}, calls = {},
+                           preflight_calls = {{deadline_expired = true}}}))
+  assert(result.stage == "preflight")
+  assert(result.outcome == "refused")
+  assert(string.find(result.reason, "passed its deadline") ~= nil)
+end)
+"#
+    );
+    let found = findings(console, "completion", &source);
+    assert!(found.is_empty(), "{found:#?}");
 }
 
 /// A file that declares no case, or fails outside one, is a finding; a

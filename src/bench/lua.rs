@@ -256,34 +256,7 @@ impl Host for Probe {
     fn stop_requested() -> bool {
         false
     }
-    fn begin_block(&mut self, _at: Instant) {
-        match *self {}
-    }
-    fn binary(&mut self, _: Vec<Word>, _: CallOptions) -> Result<CallOutcome, Abort> {
-        match *self {}
-    }
-    fn since(&mut self, _: &str) -> Result<bool, Abort> {
-        match *self {}
-    }
-    fn output(&mut self, _: &str) -> Result<HandleRef, Abort> {
-        match *self {}
-    }
-    fn scratch(&mut self, _: &str) -> Result<HandleRef, Abort> {
-        match *self {}
-    }
     fn config(&mut self) -> Result<Arc<Value>, Abort> {
-        match *self {}
-    }
-    fn read(&mut self, _: usize) -> Result<Vec<u8>, Abort> {
-        match *self {}
-    }
-    fn write(&mut self, _: usize, _: &[u8]) -> Result<(), Abort> {
-        match *self {}
-    }
-    fn filesize(&mut self, _: usize) -> Result<u64, Abort> {
-        match *self {}
-    }
-    fn page_cache(&mut self, _: &str, _: CacheMode) -> Result<Option<String>, Abort> {
         match *self {}
     }
 }
@@ -463,7 +436,7 @@ pub(crate) struct CallOptions {
 }
 
 /// What one `binary()` call hands back to the script.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct CallOutcome {
     /// The program's file name, for messages (`result:ok()`).
     pub(crate) program: String,
@@ -502,12 +475,7 @@ pub(crate) struct StartFailure {
 /// What a marked call's result carries of its capture: `hotpath_status`
 /// always, `hotpath` the report as Lua values when captured, and
 /// `hotpath_error` the reason when invalid or unreadable.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Capture {
-    pub(crate) status: &'static str,
-    pub(crate) report: Option<Value>,
-    pub(crate) error: Option<String>,
-}
+pub(crate) type Capture = super::store::CaptureOutcome<Value>;
 
 /// Why a builtin ended the sample.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -535,33 +503,41 @@ impl std::fmt::Display for Abort {
 
 impl std::error::Error for Abort {}
 
-/// What the runner decides for a script's builtins. A call reaching here
-/// has its arguments read and checked; whether it may run at top level is
-/// decided here too (`binary`, `output`, `scratch`, `read`, `write` and
-/// `filesize` raise there).
+/// The common host used at top level and by pure hooks.
 pub(crate) trait Host: Send + 'static {
-    /// A pending stop, asked first by every builtin but `print`.
     fn stop(&mut self) -> Result<(), Abort>;
-    /// Whether a stop is pending, asked from a watcher thread while the
-    /// sample runs, so a script spinning in pure Lua is interrupted too.
+    /// Observed from the watcher thread, including during pure Lua.
     fn stop_requested() -> bool;
-    /// `bench()` is about to be called: the block starts now.
-    fn begin_block(&mut self, at: Instant);
+    fn config(&mut self) -> Result<Arc<Value>, Abort>;
+
+    fn preflight_effects(&mut self) -> Option<&mut dyn PreflightEffects> {
+        None
+    }
+
+    fn iteration_effects(&mut self) -> Option<&mut dyn IterationEffects> {
+        None
+    }
+}
+
+/// Effects shared by a preflight and an iteration, under their call policy.
+pub(crate) trait LaunchEffects {
     fn binary(&mut self, words: Vec<Word>, options: CallOptions) -> Result<CallOutcome, Abort>;
     fn since(&mut self, sha: &str) -> Result<bool, Abort>;
+}
+
+pub(crate) trait PreflightEffects: LaunchEffects {
+    /// The detectable prerequisites of preparing the named input.
+    fn page_cache(&mut self, path: &str, mode: CacheMode) -> Result<Option<String>, Abort>;
+}
+
+pub(crate) trait IterationEffects: LaunchEffects {
+    fn begin_block(&mut self, at: Instant);
     fn output(&mut self, name: &str) -> Result<HandleRef, Abort>;
     fn scratch(&mut self, name: &str) -> Result<HandleRef, Abort>;
-    /// The resolved config, for `config()`; allowed at top level.
-    fn config(&mut self) -> Result<Arc<Value>, Abort>;
     /// The whole file a handle names, at most [`MAX_STRING_BYTES`].
     fn read(&mut self, handle: usize) -> Result<Vec<u8>, Abort>;
-    /// Replace the file an output handle names with `contents`.
     fn write(&mut self, handle: usize, contents: &[u8]) -> Result<(), Abort>;
     fn filesize(&mut self, handle: usize) -> Result<u64, Abort>;
-    /// `page_cache(path, mode)`, inside `preflight()` alone: `None` when
-    /// the detectable prerequisites of preparing that bound input in `mode`
-    /// hold, else why not.
-    fn page_cache(&mut self, path: &str, mode: CacheMode) -> Result<Option<String>, Abort>;
 }
 
 /// How one sample ended.
@@ -985,10 +961,14 @@ fn sample<H: Host>(state: &mut State, script: &Script, args: &Args, marks: &Mark
         return failed(format!("cannot make the keys table: {error}"), None);
     }
     let start = Instant::now();
-    if let Some(ctx) = ctx::<H>(state) {
-        ctx.phase = Phase::Bench;
-        ctx.host.begin_block(start);
-    }
+    let Some(context) = ctx::<H>(state) else {
+        return failed("bench() has no host context".to_owned(), None);
+    };
+    let Some(host) = context.host.iteration_effects() else {
+        return failed("bench() has no iteration host".to_owned(), None);
+    };
+    host.begin_block(start);
+    context.phase = Phase::Bench;
     let called = state.call(ArgCount::Fixed(2), RetCount::Fixed(1));
     let wall = start.elapsed();
     if let Some(ctx) = ctx::<H>(state) {
@@ -1234,7 +1214,7 @@ fn stop_first<H: Host>(state: &mut State) -> Result<(), Error> {
 }
 
 /// The host, for a builtin only `bench()` may call.
-fn bench_host<'a, H: Host>(state: &'a mut State, name: &str) -> Result<&'a mut H, Error> {
+fn require_bench<H: Host>(state: &mut State, name: &str) -> Result<(), Error> {
     let phase = ctx::<H>(state).map(|c| c.phase);
     if phase != Some(Phase::Bench) {
         let place = phase.map_or("at a chunk's top level", Phase::place);
@@ -1243,19 +1223,23 @@ fn bench_host<'a, H: Host>(state: &'a mut State, name: &str) -> Result<&'a mut H
             format!("{name}() is only available inside bench(), not {place}"),
         ));
     }
-    match ctx::<H>(state) {
-        Some(ctx) => Ok(&mut ctx.host),
-        None => Err(raise_failed(state, format!("{name}(): no bench context"))),
-    }
+    Ok(())
+}
+
+fn with_iteration<H: Host, T>(
+    state: &mut State,
+    name: &str,
+    call: impl FnOnce(&mut dyn IterationEffects) -> T,
+) -> Result<T, Error> {
+    ctx::<H>(state)
+        .and_then(|ctx| ctx.host.iteration_effects())
+        .map(call)
+        .ok_or_else(|| raise_failed(state, format!("{name}(): no iteration host")))
 }
 
 /// The host, for a call: inside `bench()` any, inside `preflight()` only an
 /// external program's, since the build does not exist yet.
-fn launch_host<'a, H: Host>(
-    state: &'a mut State,
-    name: &str,
-    external: bool,
-) -> Result<&'a mut H, Error> {
+fn require_launch<H: Host>(state: &mut State, name: &str, external: bool) -> Result<(), Error> {
     let phase = ctx::<H>(state).map(|c| c.phase);
     match phase {
         Some(Phase::Bench) => {}
@@ -1277,15 +1261,12 @@ fn launch_host<'a, H: Host>(
             ));
         }
     }
-    match ctx::<H>(state) {
-        Some(ctx) => Ok(&mut ctx.host),
-        None => Err(raise_failed(state, format!("{name}(): no bench context"))),
-    }
+    Ok(())
 }
 
 /// The host, for `since()`: a git question, asked inside `bench()` and
 /// `preflight()` only, so a chunk's top level and `validate()` stay pure.
-fn git_host<'a, H: Host>(state: &'a mut State, name: &str) -> Result<&'a mut H, Error> {
+fn require_git<H: Host>(state: &mut State, name: &str) -> Result<(), Error> {
     let phase = ctx::<H>(state).map(|c| c.phase);
     if !matches!(phase, Some(Phase::Bench | Phase::Preflight)) {
         let place = phase.map_or("at a chunk's top level", Phase::place);
@@ -1294,10 +1275,27 @@ fn git_host<'a, H: Host>(state: &'a mut State, name: &str) -> Result<&'a mut H, 
             format!("{name}() is only available inside bench() and preflight(), not {place}"),
         ));
     }
-    match ctx::<H>(state) {
-        Some(ctx) => Ok(&mut ctx.host),
-        None => Err(raise_failed(state, format!("{name}(): no bench context"))),
-    }
+    Ok(())
+}
+
+fn with_launch<H: Host, T>(
+    state: &mut State,
+    name: &str,
+    call: impl FnOnce(&mut dyn LaunchEffects) -> T,
+) -> Result<T, Error> {
+    let host: Option<&mut dyn LaunchEffects> = ctx::<H>(state).and_then(|ctx| match ctx.phase {
+        Phase::Bench => ctx
+            .host
+            .iteration_effects()
+            .map(|host| host as &mut dyn LaunchEffects),
+        Phase::Preflight => ctx
+            .host
+            .preflight_effects()
+            .map(|host| host as &mut dyn LaunchEffects),
+        _ => None,
+    });
+    host.map(call)
+        .ok_or_else(|| raise_failed(state, format!("{name}(): no launch host")))
 }
 
 impl Phase {
@@ -1352,7 +1350,8 @@ fn string_arg(state: &mut State, idx: isize, function: &str) -> Result<String, E
 fn lua_since<H: Host>(state: &mut State) -> Result<u8, Error> {
     stop_first::<H>(state)?;
     let sha = string_arg(state, 1, "since")?;
-    let answer = git_host::<H>(state, "since")?.since(&sha);
+    require_git::<H>(state, "since")?;
+    let answer = with_launch::<H, _>(state, "since", |host| host.since(&sha))?;
     match answer {
         Ok(yes) => {
             state.push_boolean(yes)?;
@@ -1430,10 +1429,10 @@ enum Found {
 }
 
 fn find_module<H: Host>(state: &mut State, name: &str) -> Result<Found, String> {
-    let Some(ctx) = ctx::<H>(state) else {
+    let Some(context) = ctx::<H>(state) else {
         return Err("require(): no bench context".into());
     };
-    let modules = &mut ctx.modules;
+    let modules = &mut context.modules;
     if let Some(export) = modules.loaded.get(name) {
         return Ok(Found::Loaded(Arc::clone(export)));
     }
@@ -1493,22 +1492,22 @@ fn lua_fail<H: Host>(state: &mut State) -> Result<u8, Error> {
 }
 
 fn lua_output<H: Host>(state: &mut State) -> Result<u8, Error> {
-    make_handle::<H>(state, "output", H::output)
+    make_handle::<H>(state, "output", |host, name| host.output(name))
 }
 
 fn lua_scratch<H: Host>(state: &mut State) -> Result<u8, Error> {
-    make_handle::<H>(state, "scratch", H::scratch)
+    make_handle::<H>(state, "scratch", |host, name| host.scratch(name))
 }
 
 fn make_handle<H: Host>(
     state: &mut State,
     function: &str,
-    make: impl FnOnce(&mut H, &str) -> Result<HandleRef, Abort>,
+    make: impl FnOnce(&mut dyn IterationEffects, &str) -> Result<HandleRef, Abort>,
 ) -> Result<u8, Error> {
     stop_first::<H>(state)?;
-    bench_host::<H>(state, function)?;
+    require_bench::<H>(state, function)?;
     let name = string_arg(state, 1, function)?;
-    let made = make(bench_host::<H>(state, function)?, &name);
+    let made = with_iteration::<H, _>(state, function, |host| make(host, &name))?;
     let handle = made.map_err(|abort| raise(state, abort))?;
     push_handle(state, &handle)?;
     Ok(1)
@@ -1828,16 +1827,16 @@ fn words_from(state: &mut State, first: isize) -> Result<Vec<Word>, Error> {
 
 fn lua_binary<H: Host>(state: &mut State) -> Result<u8, Error> {
     stop_first::<H>(state)?;
-    launch_host::<H>(state, "binary", false)?;
+    require_launch::<H>(state, "binary", false)?;
     let words = words_from(state, 1)?;
     call_binary::<H>(state, "binary", words, CallOptions::default())
 }
 
 fn lua_binary_with<H: Host>(state: &mut State) -> Result<u8, Error> {
     stop_first::<H>(state)?;
-    launch_host::<H>(state, "binary_with", true)?;
+    require_launch::<H>(state, "binary_with", true)?;
     let options = options_at(state, 1)?;
-    launch_host::<H>(state, "binary_with", options.program.is_some())?;
+    require_launch::<H>(state, "binary_with", options.program.is_some())?;
     let words = words_from(state, 2)?;
     call_binary::<H>(state, "binary_with", words, options)
 }
@@ -2134,7 +2133,8 @@ fn call_binary<H: Host>(
 ) -> Result<u8, Error> {
     let ok = ctx::<H>(state).map(|c| c.ok);
     let external = options.program.is_some();
-    let outcome = launch_host::<H>(state, function, external)?.binary(words, options);
+    require_launch::<H>(state, function, external)?;
+    let outcome = with_launch::<H, _>(state, function, |host| host.binary(words, options))?;
     let outcome = outcome.map_err(|abort| raise(state, abort))?;
     state.new_table()?;
     let table = top(state);
@@ -2180,14 +2180,19 @@ fn call_binary<H: Host>(
         set_str(state, table, "stopped_at", marker.as_bytes())?;
     }
     if let Some(capture) = &outcome.hotpath {
-        set_str(state, table, "hotpath_status", capture.status.as_bytes())?;
-        if let Some(report) = &capture.report {
+        set_str(
+            state,
+            table,
+            "hotpath_status",
+            capture.status().name().as_bytes(),
+        )?;
+        if let Capture::Captured { report } = capture {
             let marks = marks::<H>(state)?;
             state.push_string("hotpath")?;
             push_value(state, report, &marks)?;
             state.set_table_raw(table)?;
         }
-        if let Some(error) = &capture.error {
+        if let Some(error) = capture.reason() {
             set_str(state, table, "hotpath_error", error.as_bytes())?;
         }
     }
@@ -2220,9 +2225,9 @@ fn set_bool(state: &mut State, table: isize, key: &str, value: bool) -> Result<(
 /// `read(h)`: the whole file a handle names, as a string.
 fn lua_read<H: Host>(state: &mut State) -> Result<u8, Error> {
     stop_first::<H>(state)?;
-    bench_host::<H>(state, "read")?;
+    require_bench::<H>(state, "read")?;
     let handle = handle_arg(state, 1, "read")?;
-    let read = bench_host::<H>(state, "read")?.read(handle);
+    let read = with_iteration::<H, _>(state, "read", |host| host.read(handle))?;
     let bytes = read.map_err(|abort| raise(state, abort))?;
     state.push_bytes(&bytes)?;
     Ok(1)
@@ -2231,7 +2236,7 @@ fn lua_read<H: Host>(state: &mut State) -> Result<u8, Error> {
 /// `write(h, data)`: an output's file replaced by `data`.
 fn lua_write<H: Host>(state: &mut State) -> Result<u8, Error> {
     stop_first::<H>(state)?;
-    bench_host::<H>(state, "write")?;
+    require_bench::<H>(state, "write")?;
     let handle = handle_arg(state, 1, "write")?;
     if state.typ(2) != LuaType::String {
         return Err(raise_failed(
@@ -2243,7 +2248,7 @@ fn lua_write<H: Host>(state: &mut State) -> Result<u8, Error> {
         ));
     }
     let contents = state.to_bytes(2)?.to_vec();
-    let written = bench_host::<H>(state, "write")?.write(handle, &contents);
+    let written = with_iteration::<H, _>(state, "write", |host| host.write(handle, &contents))?;
     written.map_err(|abort| raise(state, abort))?;
     Ok(0)
 }
@@ -2251,9 +2256,9 @@ fn lua_write<H: Host>(state: &mut State) -> Result<u8, Error> {
 /// `filesize(h)`: the size in bytes of the file a handle names.
 fn lua_filesize<H: Host>(state: &mut State) -> Result<u8, Error> {
     stop_first::<H>(state)?;
-    bench_host::<H>(state, "filesize")?;
+    require_bench::<H>(state, "filesize")?;
     let handle = handle_arg(state, 1, "filesize")?;
-    let size = bench_host::<H>(state, "filesize")?.filesize(handle);
+    let size = with_iteration::<H, _>(state, "filesize", |host| host.filesize(handle))?;
     let size = size.map_err(|abort| raise(state, abort))?;
     if size > json::EXACT_INTEGER {
         return Err(raise_failed(
@@ -2308,9 +2313,9 @@ fn lua_page_cache<H: Host>(state: &mut State) -> Result<u8, Error> {
             ));
         }
     };
-    let answer = match ctx::<H>(state) {
-        Some(ctx) => ctx.host.page_cache(&path, mode),
-        None => Err(Abort::Failed("page_cache(): no bench context".into())),
+    let answer = match ctx::<H>(state).and_then(|ctx| ctx.host.preflight_effects()) {
+        Some(host) => host.page_cache(&path, mode),
+        None => Err(Abort::Failed("page_cache(): no preflight host".into())),
     };
     match answer.map_err(|abort| raise(state, abort))? {
         None => state.push_nil()?,
@@ -2630,33 +2635,8 @@ impl<D: Driver> Host for Suite<D> {
     fn stop_requested() -> bool {
         D::stop_requested()
     }
-    fn begin_block(&mut self, _at: Instant) {}
-    fn binary(&mut self, _: Vec<Word>, _: CallOptions) -> Result<CallOutcome, Abort> {
-        Err(suite_refused("binary"))
-    }
-    fn since(&mut self, _: &str) -> Result<bool, Abort> {
-        Err(suite_refused("since"))
-    }
-    fn output(&mut self, _: &str) -> Result<HandleRef, Abort> {
-        Err(suite_refused("output"))
-    }
-    fn scratch(&mut self, _: &str) -> Result<HandleRef, Abort> {
-        Err(suite_refused("scratch"))
-    }
     fn config(&mut self) -> Result<Arc<Value>, Abort> {
         Err(suite_refused("config"))
-    }
-    fn read(&mut self, _: usize) -> Result<Vec<u8>, Abort> {
-        Err(suite_refused("read"))
-    }
-    fn write(&mut self, _: usize, _: &[u8]) -> Result<(), Abort> {
-        Err(suite_refused("write"))
-    }
-    fn filesize(&mut self, _: usize) -> Result<u64, Abort> {
-        Err(suite_refused("filesize"))
-    }
-    fn page_cache(&mut self, _: &str, _: CacheMode) -> Result<Option<String>, Abort> {
-        Err(suite_refused("page_cache"))
     }
 }
 

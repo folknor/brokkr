@@ -20,11 +20,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::PREVIEW_BYTES;
+use super::completion::{
+    Completion, not_started, preflight_start_error, program_name, release_unspawned,
+};
 use super::host::{Since, stop_pending, stopping};
 use crate::bench::external;
-use crate::bench::lua::{self, Abort, CallOptions, CallOutcome, HandleRef, Word};
-use crate::error::DevError;
-use crate::output::child::Ending;
+use crate::bench::lua::{self, Abort, CallOptions, CallOutcome, Word};
 use crate::process::spawn::{ChildPolicy, ExactSpawnError};
 
 /// The builtins' side for one arm's preflight.
@@ -38,12 +39,6 @@ pub(super) struct PreflightHost {
     /// The arm's bound inputs, the only paths `page_cache()` takes.
     pub(super) inputs: Vec<PathBuf>,
     pub(super) inputs_held: Option<Arc<crate::reservations::ReadHold>>,
-}
-
-/// A builtin `bench()` alone may call, reached from a preflight: the Lua
-/// seam refuses it first, so this is never the reason a script sees.
-fn bench_only(name: &str) -> Abort {
-    Abort::Failed(format!("{name}() is only available inside bench()"))
 }
 
 impl PreflightHost {
@@ -101,8 +96,8 @@ impl PreflightHost {
             Err((error, lease)) => {
                 drop(guard);
                 // Never spawned: the lease has no holder to wait for.
-                drop(lease.finish(console));
-                return start_failed(name, program_str, &error);
+                release_unspawned(console, lease.finish(console));
+                return preflight_start_error(name, program_str, &error);
             }
         };
         let (run, released) = child.supervise(
@@ -135,135 +130,18 @@ impl PreflightHost {
             },
             |lease, _| lease.finish(console),
         );
-        finished(name, program, run, released)
-    }
-}
-
-fn start_failed(name: &str, program: &str, error: &ExactSpawnError) -> Result<CallOutcome, Abort> {
-    match error {
-        ExactSpawnError::Exec(error) if refuses_program(error) => Ok(not_started(
-            name,
-            "execute",
-            error.raw_os_error(),
-            format!("execute: {program}: {error}"),
-        )),
-        ExactSpawnError::Exec(error) => Err(Abort::Machinery(format!(
-            "cannot start {name}: execute: {error}"
-        ))),
-        // The launch gate refused it under a committed stop.
-        ExactSpawnError::Setup(DevError::Interrupted) => Err(Abort::Interrupted),
-        ExactSpawnError::Setup(error) => {
-            Err(Abort::Machinery(format!("cannot start {name}: {error}")))
-        }
-    }
-}
-
-/// What the script sees of a reaped preflight child once its lease was
-/// released (`released`), or why the preflight ends.
-fn finished(
-    name: &str,
-    program: &Path,
-    run: crate::output::child::SupervisedChild,
-    released: Result<(), DevError>,
-) -> Result<CallOutcome, Abort> {
-    let (exit, signal) = match &run.ending {
-        Ending::Exited(code) => (Some(*code), None),
-        Ending::Signalled(signal) => (None, Some(*signal)),
-        Ending::Interrupted => return Err(Abort::Interrupted),
-        // The probe's declared bound passed: the preflight refuses, as a
-        // failed `r:ok()` does, rather than reading as a script error.
-        Ending::Deadline(limit) => {
-            let mut why = super::host::overdue(&short(program), *limit);
-            if let Err(e) = &released {
-                why.push_str(&format!(
-                    ", and something it started still holds its lease: {e}"
-                ));
-            }
-            return Err(Abort::Fail(why));
-        }
-        other => {
-            return Err(Abort::Machinery(format!(
-                "{name} ended unexpectedly: {other:?}"
-            )));
-        }
-    };
-    released.map_err(|e| {
-        Abort::Machinery(format!(
-            "{name} exited but something it started still holds its lease: {e}"
-        ))
-    })?;
-    Ok(CallOutcome {
-        program: short(program),
-        exit,
-        signal,
-        stdout: run.stdout,
-        // A stream that failed to drain may be missing output past the cut.
-        stdout_truncated: run.stdout_truncated || run.stdout_drain_issue.is_some(),
-        stderr: run.stderr,
-        stderr_truncated: run.stderr_truncated || run.stderr_drain_issue.is_some(),
-        stderr_tail: None,
-        stdout_file: None,
-        stderr_file: None,
-        hotpath: None,
-        stopped_at: None,
-        start_error: None,
-    })
-}
-
-fn short(program: &Path) -> String {
-    program.file_name().map_or_else(
-        || program.display().to_string(), // display-contract: child observation label
-        |n| n.to_string_lossy().into_owned(),
-    )
-}
-
-/// Whether `execve`'s refusal is an answer about the program: not there or
-/// not reachable, not permitted, no format the kernel runs, a missing or
-/// broken interpreter or loader, busy being written. A resource failure
-/// (memory, argument space, open files) is brokkr's, and stays terminal.
-fn refuses_program(error: &std::io::Error) -> bool {
-    matches!(
-        error.raw_os_error(),
-        Some(
-            libc::ENOENT
-                | libc::ENOTDIR
-                | libc::ELOOP
-                | libc::ENAMETOOLONG
-                | libc::EACCES
-                | libc::EPERM
-                | libc::ENOEXEC
-                | libc::ELIBBAD
-                | libc::EISDIR
-                | libc::ETXTBSY
-        )
-    )
-}
-
-/// A program that never started, as the script reads it.
-fn not_started(
-    name: &str,
-    operation: &'static str,
-    errno: Option<i32>,
-    message: String,
-) -> CallOutcome {
-    CallOutcome {
-        program: name.to_owned(),
-        exit: None,
-        signal: None,
-        stdout: Vec::new(),
-        stdout_truncated: false,
-        stderr: Vec::new(),
-        stderr_truncated: false,
-        stderr_tail: None,
-        stdout_file: None,
-        stderr_file: None,
-        hotpath: None,
-        stopped_at: None,
-        start_error: Some(lua::StartFailure {
-            operation,
-            errno,
-            message,
-        }),
+        Completion::Preflight { requested: name }
+            .finish(program_name(program), &run.ending, released, |()| {
+                Ok(CallOutcome {
+                    stdout: run.stdout,
+                    // A failed drain may have lost output beyond the preview.
+                    stdout_truncated: run.stdout_truncated || run.stdout_drain_issue.is_some(),
+                    stderr: run.stderr,
+                    stderr_truncated: run.stderr_truncated || run.stderr_drain_issue.is_some(),
+                    ..CallOutcome::default()
+                })
+            })
+            .map(|(outcome, ())| outcome)
     }
 }
 
@@ -276,8 +154,17 @@ impl lua::Host for PreflightHost {
         stop_pending()
     }
 
-    fn begin_block(&mut self, _at: Instant) {}
+    fn config(&mut self) -> Result<Arc<lua::Value>, Abort> {
+        stopping()?;
+        Ok(Arc::clone(&self.config))
+    }
 
+    fn preflight_effects(&mut self) -> Option<&mut dyn lua::PreflightEffects> {
+        Some(self)
+    }
+}
+
+impl lua::LaunchEffects for PreflightHost {
     fn binary(&mut self, words: Vec<Word>, options: CallOptions) -> Result<CallOutcome, Abort> {
         let console = &self.console;
         stopping()?;
@@ -290,32 +177,9 @@ impl lua::Host for PreflightHost {
         stopping()?;
         self.since.ask(console, sha)
     }
+}
 
-    fn output(&mut self, _: &str) -> Result<HandleRef, Abort> {
-        Err(bench_only("output"))
-    }
-
-    fn scratch(&mut self, _: &str) -> Result<HandleRef, Abort> {
-        Err(bench_only("scratch"))
-    }
-
-    fn config(&mut self) -> Result<Arc<lua::Value>, Abort> {
-        stopping()?;
-        Ok(Arc::clone(&self.config))
-    }
-
-    fn read(&mut self, _: usize) -> Result<Vec<u8>, Abort> {
-        Err(bench_only("read"))
-    }
-
-    fn write(&mut self, _: usize, _: &[u8]) -> Result<(), Abort> {
-        Err(bench_only("write"))
-    }
-
-    fn filesize(&mut self, _: usize) -> Result<u64, Abort> {
-        Err(bench_only("filesize"))
-    }
-
+impl lua::PreflightEffects for PreflightHost {
     fn page_cache(&mut self, path: &str, mode: lua::CacheMode) -> Result<Option<String>, Abort> {
         stopping()?;
         crate::bench::policy::page_cache_input(&self.inputs, path)?;

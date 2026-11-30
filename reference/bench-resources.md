@@ -280,6 +280,12 @@ It's held until the last arm ends, its publication included, and lent to
 no child. Each arm's iterations still list that arm's own inputs, in its
 handles' order, a file two of its values share listed for each.
 
+The arms and rounds runners prepare the same invocation state. They open
+the destination and hold the union of bound inputs before preflight. The
+contract driver runs the same hook calls and binding checks with fixtures
+for child, file and revision observations. It has no publication, input
+reservation or filesystem digest to perform.
+
 The read hold pins each input with a descriptor before preflight. The
 digest, preflight page-cache checks, and iteration reads by brokkr use
 that object. Iteration admission and declared calls refuse an input

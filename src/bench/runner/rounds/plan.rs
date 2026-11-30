@@ -4,23 +4,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::super::Frozen;
+use super::Entry;
 use crate::bench::{params, store};
 use crate::config::bench::Bench;
 use crate::error::DevError;
-
-/// One bench of the invocation, bound and validated.
-pub(super) struct Entry<'a> {
-    pub(super) bench: &'a Bench,
-    pub(super) frozen: Frozen,
-    pub(super) arms: Vec<params::Bound>,
-    pub(super) labels: Vec<String>,
-    pub(super) given: params::Given,
-    /// Each arm's `validate()` modules.
-    pub(super) validated: Vec<BTreeSet<String>>,
-    /// Each arm's `fstrim()` answer.
-    pub(super) trims: Vec<bool>,
-}
 
 /// One planned cell's recipe: which bench, which of its arms, which commit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

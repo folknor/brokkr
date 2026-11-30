@@ -1048,6 +1048,47 @@ fn a_preflight_refusal_refuses_every_arm_before_any_build() {
     }
 }
 
+#[test]
+fn preflight_freezes_since_for_arms_and_rounds() {
+    let console = &ConsoleSession::new();
+    let _serial = crate::test_scratch::process_global_lock();
+    let config = r#"
+project = "e2e-frozen-since"
+[bench.probe]
+profile = "dev"
+params.mode = { free = true }
+script = """
+function preflight()
+  if not since("fixture-ref") then fail("the fixture ref is not an ancestor") end
+  binary_with({program = "git"}, "update-ref", "-d", "refs/heads/fixture-ref"):ok()
+end
+function bench()
+  if not since("fixture-ref") then fail("the fixture ref moved") end
+  record.frozen = true
+end
+"""
+"#;
+    let fixture = Fixture::with_files(console, "frozen-since", &[("brokkr.toml", config)]);
+    let _hold = crate::lockfile::test_hold(
+        console,
+        &fixture.detection.project_root,
+        &fixture.detection.build_root,
+    );
+    let params = ["--mode", "a,b"];
+    git(console, &fixture.root, &["branch", "fixture-ref"]);
+    let arms = fixture.bench(console, "frozen-arms", "probe", 1, &params);
+    assert!(arms.result.is_ok(), "{}", arms.console);
+    git(console, &fixture.root, &["branch", "fixture-ref"]);
+    let rounds = fixture.rounds(console, "frozen-rounds", "probe", 1, "mode", &params);
+    assert!(rounds.result.is_ok(), "{}", rounds.console);
+    let runs = fixture.stored();
+    assert_eq!(runs.len(), 4);
+    for run in runs {
+        assert_eq!(run.outcome, store::RunOutcome::Completed);
+        assert_eq!(run.iterations[0].record.as_ref().unwrap()["frozen"], true);
+    }
+}
+
 /// `validate()` and `choices` refuse a value before anything is opened,
 /// preflighted, built or stored, in every arm; `--dry-run` binds, validates
 /// and names every arm, never reaching the preflight, which a run then meets;

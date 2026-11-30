@@ -8,7 +8,7 @@
 //! marker FIFO per child drained while the borrow's release waits for every
 //! holder. A call's `stop_at` reaches the sidecar supervisor as an exact
 //! marker, with a SIGTERM grace on a hotpath call so the child can write its
-//! report, and its `deadline` as the wall limit, worded by [`overdue`].
+//! report, and its `deadline` as the wall limit.
 //! Sidecar evidence, stderr snapshots, hotpath reports and host-trace
 //! readings each draw on a run-wide [`Budget`]. The host trace
 //! (`crate::bench::host_trace`) is read around each sample.
@@ -22,6 +22,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::PREVIEW_BYTES;
+use super::capture;
+use super::completion::{
+    Completion, exact_spawn_error, measured_start_error, program_name, release_unspawned,
+};
 use crate::bench::evidence;
 use crate::bench::external::{self, ResolvedProgram};
 use crate::bench::host_trace;
@@ -35,40 +39,43 @@ use crate::child_env::{
 };
 use crate::error::DevError;
 use crate::launch::probed::Program;
-use crate::output::child::Ending;
-use crate::process::spawn::{ChildPolicy, ExactSpawnError, ReservedChild};
+use crate::process::spawn::{ChildPolicy, ReservedChild};
 
-/// `since()`'s answers for one run: the commit under test, the live repo
-/// that knows every commit, and each sha's answer once asked.
+/// The first resolution of each revision spelling in one invocation.
+pub(super) type ResolvedRevisions = Arc<std::sync::Mutex<BTreeMap<String, crate::git::Commit>>>;
+
+/// Frozen revision identities across an invocation and ancestry answers for
+/// one commit under test, shared by its preflight and iterations.
+#[derive(Clone)]
 pub(super) struct Since {
     repo: PathBuf,
     under_test: crate::git::Commit,
-    answers: BTreeMap<String, bool>,
+    revisions: ResolvedRevisions,
+    answers: Arc<std::sync::Mutex<BTreeMap<crate::git::Commit, bool>>>,
 }
 
 impl Since {
+    #[cfg(test)]
     pub(super) fn new(repo: &Path, under_test: crate::git::Commit) -> Self {
+        Self::with_revisions(repo, under_test, ResolvedRevisions::default())
+    }
+
+    pub(super) fn with_revisions(
+        repo: &Path,
+        under_test: crate::git::Commit,
+        revisions: ResolvedRevisions,
+    ) -> Self {
         Self {
             repo: repo.to_path_buf(),
             under_test,
-            answers: BTreeMap::new(),
+            revisions,
+            answers: Arc::default(),
         }
     }
 
-    /// The same commit and repo with no answers yet: what stands in while
-    /// this one is lent to a hook.
-    pub(super) fn blank(&self) -> Self {
-        Self::new(&self.repo, self.under_test.clone())
-    }
-
-    /// Whether the commit under test descends from `sha` (or is it). The sha
-    /// is resolved first, so one git cannot name is an error, never a no.
-    pub(super) fn ask(&mut self, console: &ConsoleSession, sha: &str) -> Result<bool, Abort> {
-        if let Some(answer) = self.answers.get(sha) {
-            return Ok(*answer);
-        }
-        // A git the stop ended or refused is the stop's, not a failure;
-        // every other error keeps its meaning, a stop racing it or not.
+    /// A dynamic spelling resolves when first asked. Subsequent queries use
+    /// the frozen commit, and aliases of that commit share an ancestry answer.
+    pub(super) fn ask(&self, console: &ConsoleSession, sha: &str) -> Result<bool, Abort> {
         let failed = |e: DevError| match e {
             DevError::Spawn { error, .. } if error.kind() == std::io::ErrorKind::Interrupted => {
                 Abort::Interrupted
@@ -76,11 +83,29 @@ impl Since {
             DevError::Interrupted => Abort::Interrupted,
             e => Abort::Failed(format!("since({sha:?}): {e}")),
         };
-        let ancestor = crate::git::resolve_commit(console, &self.repo, sha).map_err(failed)?;
+        let poisoned =
+            |_| Abort::Machinery("since(): the invocation's git cache is poisoned".into());
+        let ancestor = {
+            let mut revisions = self.revisions.lock().map_err(poisoned)?;
+            if let Some(commit) = revisions.get(sha) {
+                commit.clone()
+            } else {
+                let commit =
+                    crate::git::resolve_commit(console, &self.repo, sha).map_err(failed)?;
+                revisions.insert(sha.to_owned(), commit.clone());
+                commit
+            }
+        };
+        let mut answers = self.answers.lock().map_err(|_| {
+            Abort::Machinery("since(): the invocation's ancestry cache is poisoned".into())
+        })?;
+        if let Some(answer) = answers.get(&ancestor) {
+            return Ok(*answer);
+        }
         stopping()?;
         let answer = crate::git::is_ancestor(console, &self.repo, &ancestor, &self.under_test)
             .map_err(failed)?;
-        self.answers.insert(sha.to_owned(), answer);
+        answers.insert(ancestor, answer);
         Ok(answer)
     }
 }
@@ -204,9 +229,8 @@ fn reset_iteration(
     }
     let container_path =
         crate::output::with_absolute_paths(|| crate::output::path(at.container).to_string());
-    let open_container = || {
-        crate::output::with_absolute_paths(|| crate::fstrim::open_target(at.container))
-    };
+    let open_container =
+        || crate::output::with_absolute_paths(|| crate::fstrim::open_target(at.container));
     let container = match open_container() {
         Ok(container) => container,
         Err(why) => return refuse(why),
@@ -376,7 +400,7 @@ pub(super) struct Budget {
 impl Budget {
     /// A whole run's.
     pub(super) const RUN: Self = Self {
-        reports: RUN_REPORT_BYTES,
+        reports: store::RUN_REPORT_BYTES,
         stderr: store::STDERR_RUN_BYTES,
         host_readings: crate::bench::host_trace::RUN_READINGS,
         sidecar: store::SidecarCounts::RUN,
@@ -390,21 +414,8 @@ crate::policy::declare! {
         /// group is SIGKILLed.
         const STOP_REPORT_GRACE: Seconds = 30;
         "Bench child report stop grace";
-        /// The most one hotpath report may hold.
-        pub(super) const REPORT_BYTES: Bytes(usize) = 16 * 1024 * 1024;
-        "Bench per-child report cap";
-        /// The most every report of a run may hold together as the store
-        /// serializes them: half the 256 MiB a results server takes in one
-        /// publication, which bounds the reports, not the whole run.
-        pub(super) const RUN_REPORT_BYTES: Bytes(usize) = 128 * 1024 * 1024;
-        "Bench run-wide report cap";
     }
 }
-
-const _: () = {
-    assert!(REPORT_BYTES <= RUN_REPORT_BYTES);
-    assert!(RUN_REPORT_BYTES as u64 <= store::wire::MAX_REQUEST_BYTES / 2);
-};
 
 /// Observe an existing obstacle without creating or reserving anything.
 pub(super) fn container_obstacle(container: &Path) -> Option<String> {
@@ -805,62 +816,6 @@ struct IterationHost {
 }
 
 impl IterationHost {
-    /// What became of a finished marked call's report at `path`, read once
-    /// nothing holds the call's borrow, and its projection for the script.
-    /// Never an error: a failure is the capture's outcome.
-    fn capture(
-        &mut self,
-        console: &ConsoleSession,
-        path: &Path,
-    ) -> (store::CaptureOutcome, lua::Capture) {
-        let limit = REPORT_BYTES.min(self.budget.reports);
-        let read = match self.resources() {
-            Ok(resources) => resources.read_report(console, path, limit),
-            Err(Abort::Interrupted) => Err(DevError::Interrupted),
-            Err(other) => Err(DevError::Internal(other.to_string())),
-        };
-        let outcome = match read {
-            Err(error) => store::CaptureOutcome::Unreadable {
-                reason: crate::output::with_absolute_paths(|| error.to_string()),
-            },
-            Ok(None) => store::CaptureOutcome::OverBudget,
-            Ok(Some(bytes)) if bytes.is_empty() => store::CaptureOutcome::Missing,
-            Ok(Some(bytes)) => match decode_report(&bytes) {
-                Err(reason) => store::CaptureOutcome::Invalid { reason },
-                Ok((report, projection)) => {
-                    // JSON reserialization can grow the original bytes.
-                    if let Some(stored) = stored_len_within(&report, limit) {
-                        self.budget.reports -= stored;
-                        return (
-                            store::CaptureOutcome::Captured { report },
-                            lua::Capture {
-                                status: "captured",
-                                report: Some(projection),
-                                error: None,
-                            },
-                        );
-                    }
-                    store::CaptureOutcome::OverBudget
-                }
-            },
-        };
-        let (status, error) = match &outcome {
-            store::CaptureOutcome::Captured { .. } => ("captured", None),
-            store::CaptureOutcome::Missing => ("missing", None),
-            store::CaptureOutcome::Invalid { reason } => ("invalid", Some(reason.clone())),
-            store::CaptureOutcome::Unreadable { reason } => ("unreadable", Some(reason.clone())),
-            store::CaptureOutcome::OverBudget => ("over_budget", None),
-        };
-        (
-            outcome,
-            lua::Capture {
-                status,
-                report: None,
-                error,
-            },
-        )
-    }
-
     fn resources(&mut self) -> Result<&mut Resources, Abort> {
         self.resources
             .as_mut()
@@ -898,9 +853,7 @@ impl IterationHost {
                 program.path.as_path()
             });
         let program_str = program.to_string_lossy().into_owned();
-        let short = program
-            .file_name()
-            .map_or_else(|| program_str.clone(), |n| n.to_string_lossy().into_owned());
+        let short = program_name(program);
         let mut admitted = self
             .resources()?
             .call(
@@ -932,7 +885,7 @@ impl IterationHost {
             Ok(cache) => cache,
             Err(abort) => {
                 // Never spawned: the borrow has no holder to wait for.
-                finish_unspawned(console, admitted);
+                release_unspawned(console, admitted.finish(console));
                 return Err(abort);
             }
         };
@@ -949,7 +902,7 @@ impl IterationHost {
         let start = match crate::boot_clock::RunStart::now() {
             Ok(start) => start,
             Err(error) => {
-                finish_unspawned(console, admitted);
+                release_unspawned(console, admitted.finish(console));
                 return Err(failed("the boot clock could not be read", &error));
             }
         };
@@ -975,12 +928,8 @@ impl IterationHost {
                 let (error, admitted) = *refused;
                 drop(guard);
                 // Never spawned: the borrow has no holder to wait for.
-                finish_unspawned(console, admitted);
-                // The launch gate refused it under a committed stop.
-                if matches!(error, DevError::Interrupted) {
-                    return Err(Abort::Interrupted);
-                }
-                return Err(failed(&format!("cannot start {short}"), &error));
+                release_unspawned(console, admitted.finish(console));
+                return Err(measured_start_error(&short, error));
             }
         };
         let ((pid, open), finished) = child.supervise(
@@ -1005,11 +954,6 @@ impl IterationHost {
                     // A ceiling on the child's lifetime from `start`, the stop's
                     // grace included.
                     call.deadline,
-                    // Both streams go to spools, so the pipe cap binds nothing.
-                    crate::output::child::CaptureCap {
-                        stdout: PREVIEW_BYTES,
-                        stderr: PREVIEW_BYTES,
-                    },
                     sampler,
                 );
                 drop(registration);
@@ -1043,18 +987,23 @@ impl IterationHost {
             _ => None,
         };
         self.children.push(child);
-        let spool = finished.map_err(|e| {
-            // An overdue child's kill explains the rest, so it is named first.
-            let how = match &run.data.ending {
-                Ending::Deadline(limit) => format!("{}, and", overdue(&short, *limit)),
-                _ => format!("{short} exited but"),
-            };
-            failed(
-                &format!("{how} something it started still holds its borrow"),
-                &e,
-            )
-        })?;
-        let mut outcome = call_outcome(short, &run, &spool, stderr)?;
+        let (mut outcome, spool) =
+            Completion::Measured.finish(short.clone(), &run.data.ending, finished, |spool| {
+                let stdout = spool.preview(PREVIEW_BYTES).map_err(|e| {
+                    Abort::Failed(format!("cannot read {short}'s stdout spool: {e}"))
+                })?;
+                let (stderr, stderr_tail) = stderr.map_err(|e| {
+                    Abort::Failed(format!("cannot read {short}'s stderr spool: {e}"))
+                })?;
+                Ok(CallOutcome {
+                    stdout: stdout.bytes,
+                    stdout_truncated: stdout.truncated,
+                    stderr: stderr.bytes,
+                    stderr_truncated: stderr.truncated,
+                    stderr_tail: Some(stderr_tail),
+                    ..CallOutcome::default()
+                })
+            })?;
         call.ended(&outcome.program, &outcome)?;
         outcome.stdout_file = Some(self.give(resources::spool_handle(&spool))?);
         outcome.stderr_file = Some(self.give(resources::spool_handle(&stderr_spool))?);
@@ -1077,21 +1026,15 @@ impl IterationHost {
         let seen = self.stages.entry(stage.to_owned()).or_insert(0);
         *seen += 1;
         let occurrence = *seen;
-        let (outcome, shown) = if released {
-            self.capture(console, path)
-        } else {
-            let reason = "something the child started still held its borrow".to_owned();
-            (
-                store::CaptureOutcome::Unreadable {
-                    reason: reason.clone(),
-                },
-                lua::Capture {
-                    status: "unreadable",
-                    report: None,
-                    error: Some(reason),
-                },
-            )
-        };
+        let captured = capture::collect(&mut self.budget.reports, released, |limit| {
+            let read = self
+                .resources
+                .as_mut()
+                .ok_or_else(|| DevError::Internal("the iteration's resources are gone".into()))
+                .and_then(|resources| resources.read_report(console, path, limit));
+            read.map_err(|error| crate::output::with_absolute_paths(|| error.to_string()))
+        });
+        let (outcome, shown) = capture::split(captured);
         child.hotpath = Some(store::HotpathCapture {
             stage: stage.to_owned(),
             occurrence,
@@ -1326,12 +1269,6 @@ fn no_written_alias(
 
 /// Finish a call that never spawned: the borrow has no holder to wait for.
 /// A failed finish is warned about; the caller's abort stays the result.
-fn finish_unspawned(console: &ConsoleSession, call: crate::reservations::Call) {
-    if let Err(error) = call.finish(console) {
-        console.warn(&error.to_string());
-    }
-}
-
 /// The descriptors a call's child writes its stdout and stderr through, and
 /// its stderr spool, kept apart from the call so it is read whether or not
 /// the borrow's release succeeds.
@@ -1453,16 +1390,7 @@ fn spawn_child(
             command
                 .spawn_reserved(console, admitted)
                 .map_err(|(error, admitted)| {
-                    let error = match error {
-                        ExactSpawnError::Setup(error) => error,
-                        ExactSpawnError::Exec(error) => DevError::Spawn {
-                            program: crate::output::with_absolute_paths(|| {
-                                format!("{} (execute)", crate::output::path(program.path.as_path()))
-                            }),
-                            error,
-                        },
-                    };
-                    Box::new((error, admitted))
+                    Box::new((exact_spawn_error(program.path.as_path(), error), admitted))
                 })
         }
     }
@@ -1495,25 +1423,6 @@ fn external_program(
     Ok((resolved, executable))
 }
 
-/// A report's serialized length, if it fits the capture limit.
-fn stored_len_within(report: &serde_json::Value, limit: usize) -> Option<usize> {
-    let len = serde_json::to_vec(report).ok()?.len();
-    (len <= limit).then_some(len)
-}
-
-#[test]
-fn stored_report_size_can_exceed_the_raw_size() -> Result<(), String> {
-    let raw = br#"{"count":1e9}"#;
-    let (report, _) = decode_report(raw)?;
-    let stored = serde_json::to_vec(&report)
-        .map_err(|error| error.to_string())?
-        .len();
-    assert!(stored > raw.len());
-    assert_eq!(stored_len_within(&report, raw.len()), None);
-    assert_eq!(stored_len_within(&report, stored), Some(stored));
-    Ok(())
-}
-
 /// Hotpath reads its destination as UTF-8 with `std::env::var`.
 fn utf8_report(path: &Path) -> Result<&str, Abort> {
     path.to_str().ok_or_else(|| {
@@ -1536,69 +1445,6 @@ fn hotpath_env(report: &str) -> [(&'static str, &str); 3] {
         (HOTPATH_OUTPUT_FORMAT_ENV, "json"),
         (HOTPATH_OUTPUT_PATH_ENV, report),
     ]
-}
-
-/// A report as the store keeps it, a JSON object as parsed, and as the
-/// script sees it, through the strict decoding `json.decode` uses; refused
-/// when either refuses it.
-fn decode_report(bytes: &[u8]) -> Result<(serde_json::Value, lua::Value), String> {
-    let projection = crate::bench::json::decode(bytes)?;
-    let report: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-    if !report.is_object() {
-        return Err("the report is not a JSON object".to_owned());
-    }
-    Ok((report, projection))
-}
-
-/// Why a call whose child outlived its `deadline` ends its sample or its
-/// preflight: the call's declared bound passed, as a failed `r:ok()` is a
-/// failure rather than a script error.
-pub(super) fn overdue(short: &str, limit: std::time::Duration) -> String {
-    format!(
-        "{short} passed its deadline of {}: brokkr killed its process group",
-        crate::output::format_duration(limit)
-    )
-}
-
-/// What the script sees of a finished child, or why the sample ends.
-fn call_outcome(
-    short: String,
-    run: &crate::sidecar::SidecarRunResult,
-    spool: &crate::reservations::Spool,
-    stderr: Result<(crate::reservations::Preview, Vec<u8>), String>,
-) -> Result<CallOutcome, Abort> {
-    // A stop marker wins over whatever the child did after it: the phase it
-    // ends was complete, and the rest is what the stop cuts short.
-    let (exit, signal, stopped_at) = match &run.data.ending {
-        Ending::Exited(code) => (Some(*code), None, None),
-        Ending::Signalled(signal) => (None, Some(*signal), None),
-        Ending::StopMarker(marker) => (None, None, Some(marker.clone())),
-        Ending::Interrupted => return Err(Abort::Interrupted),
-        Ending::Deadline(limit) => return Err(Abort::Fail(overdue(&short, *limit))),
-        Ending::WaitFailed(why) => {
-            return Err(Abort::Failed(format!("waiting for {short} failed: {why}")));
-        }
-    };
-    let preview = spool
-        .preview(PREVIEW_BYTES)
-        .map_err(|e| Abort::Failed(format!("cannot read {short}'s stdout spool: {e}")))?;
-    let (stderr, stderr_tail) =
-        stderr.map_err(|e| Abort::Failed(format!("cannot read {short}'s stderr spool: {e}")))?;
-    Ok(CallOutcome {
-        program: short,
-        exit,
-        signal,
-        stdout: preview.bytes,
-        stdout_truncated: preview.truncated,
-        stderr: stderr.bytes,
-        stderr_truncated: stderr.truncated,
-        stderr_tail: Some(stderr_tail),
-        stdout_file: None,
-        stderr_file: None,
-        hotpath: None,
-        stopped_at,
-        start_error: None,
-    })
 }
 
 /// Whether a stop is pending: Ctrl-C, `brokkr kill`, or a committed stop
@@ -1648,11 +1494,17 @@ impl lua::Host for IterationHost {
         stop_pending()
     }
 
-    fn begin_block(&mut self, at: Instant) {
-        self.block_start = Some(at);
-        self.block_start_boot = crate::boot_clock::BootInstant::now().ok();
+    fn config(&mut self) -> Result<Arc<lua::Value>, Abort> {
+        stopping()?;
+        Ok(Arc::clone(&self.config))
     }
 
+    fn iteration_effects(&mut self) -> Option<&mut dyn lua::IterationEffects> {
+        Some(self)
+    }
+}
+
+impl lua::LaunchEffects for IterationHost {
     fn binary(&mut self, words: Vec<Word>, options: CallOptions) -> Result<CallOutcome, Abort> {
         let console = &self.console.clone();
         stopping()?;
@@ -1664,6 +1516,32 @@ impl lua::Host for IterationHost {
         let console = &self.console;
         stopping()?;
         self.since.ask(console, sha)
+    }
+}
+
+impl lua::IterationEffects for IterationHost {
+    fn begin_block(&mut self, at: Instant) {
+        self.block_start = Some(at);
+        self.block_start_boot = crate::boot_clock::BootInstant::now().ok();
+    }
+
+    fn output(&mut self, name: &str) -> Result<HandleRef, Abort> {
+        stopping()?;
+        let handle = self
+            .resources()?
+            .output(name)
+            .map_err(|e| Abort::Failed(format!("output({name:?}): {e}")))?;
+        self.give(handle)
+    }
+
+    fn scratch(&mut self, name: &str) -> Result<HandleRef, Abort> {
+        let console = &self.console.clone();
+        stopping()?;
+        let handle = self
+            .resources()?
+            .scratch(console, name)
+            .map_err(|e| Abort::Failed(format!("scratch({name:?}): {e}")))?;
+        self.give(handle)
     }
 
     fn read(&mut self, index: usize) -> Result<Vec<u8>, Abort> {
@@ -1691,37 +1569,6 @@ impl lua::Host for IterationHost {
         self.resources()?
             .filesize(console, &handle)
             .map_err(|e| Abort::Failed(format!("filesize(): {e}")))
-    }
-
-    fn page_cache(&mut self, _: &str, _: lua::CacheMode) -> Result<Option<String>, Abort> {
-        // The seam refuses it inside bench() first.
-        Err(Abort::Failed(
-            "page_cache() is only available inside preflight()".into(),
-        ))
-    }
-
-    fn output(&mut self, name: &str) -> Result<HandleRef, Abort> {
-        stopping()?;
-        let handle = self
-            .resources()?
-            .output(name)
-            .map_err(|e| Abort::Failed(format!("output({name:?}): {e}")))?;
-        self.give(handle)
-    }
-
-    fn scratch(&mut self, name: &str) -> Result<HandleRef, Abort> {
-        let console = &self.console.clone();
-        stopping()?;
-        let handle = self
-            .resources()?
-            .scratch(console, name)
-            .map_err(|e| Abort::Failed(format!("scratch({name:?}): {e}")))?;
-        self.give(handle)
-    }
-
-    fn config(&mut self) -> Result<Arc<lua::Value>, Abort> {
-        stopping()?;
-        Ok(Arc::clone(&self.config))
     }
 }
 

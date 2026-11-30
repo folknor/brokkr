@@ -155,8 +155,9 @@ bytes in the child environment, including any non-UTF-8 bytes.
 
 A sidecar run is `supervise_sidecar`, which samples and drains until the
 child ends and hands back an `OpenCapture`, then `OpenCapture::finish`,
-which closes the capture into a `SidecarRunResult`. `OpenCapture` owns the
-FIFO from the child's end. A script-bench call pumps it while its borrow's
+which closes the capture into a `SidecarRunResult`. The child writes
+stdout and stderr directly to spools. The runner reads their previews
+after supervision. `OpenCapture` owns the FIFO from the child's end. A script-bench call pumps it while its borrow's
 release waits; if the release fails, the capture closes without a last
 drain and is marked as possibly missing records.
 

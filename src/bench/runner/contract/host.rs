@@ -9,17 +9,17 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
 
 use super::super::PREVIEW_BYTES;
+use super::super::capture;
+use super::super::completion::{Completion, not_started, program_name};
 use super::super::host::{stop_pending, stopping};
-use super::spec::{Ending, PreflightEnding, PreflightResponse, Response};
-use crate::bench::lua::{
-    self, Abort, CallOptions, CallOutcome, HandleRef, StartFailure, Value, Word,
-};
+use super::spec::{Ending, PreflightEnding, PreflightResponse, Report, Response};
+use crate::bench::lua::{self, Abort, CallOptions, CallOutcome, HandleRef, Value, Word};
 use crate::bench::policy::{self, Calls, Declared};
 use crate::bench::resources::{Handle, Origin};
-use crate::reservations::{Access, NameArea, Names};
+use crate::output::child::Ending as ChildEnding;
+use crate::reservations::{Access, NameArea, Names, Preview, SpoolStream, one_component};
 
 /// Where a virtual iteration's outputs, scratch and spools live: a path
 /// nothing on disk holds, the same on every host.
@@ -55,17 +55,41 @@ impl Shared {
     }
 }
 
-/// The file name a call's program is shown by, as the real hosts show it.
-fn short(program: &str) -> String {
-    Path::new(program)
-        .file_name()
-        .map_or_else(|| program.to_owned(), |n| n.to_string_lossy().into_owned())
+/// A fake supervisor returns the same observations as a real supervisor.
+fn supervise(
+    ending: Ending,
+    deadline: Option<std::time::Duration>,
+    stop_at: Option<&str>,
+) -> Result<ChildEnding, String> {
+    match ending {
+        Ending::Exit(code) => Ok(ChildEnding::Exited(code)),
+        Ending::Signal(signal) => Ok(ChildEnding::Signalled(signal)),
+        Ending::StoppedAt(marker) if stop_at == Some(marker.as_str()) => {
+            Ok(ChildEnding::StopMarker(marker))
+        }
+        Ending::StoppedAt(marker) => Err(format!(
+            "stops at {marker:?}, and the call asked to stop at {}: a child ends at a marker              only when its call names it in stop_at",
+            stop_at.map_or_else(|| "no marker".to_owned(), |m| format!("{m:?}"))
+        )),
+        Ending::Deadline => deadline
+            .map(ChildEnding::Deadline)
+            .ok_or_else(|| "expires at its deadline, and the call declares no deadline".into()),
+        Ending::WaitFailed(why) => Ok(ChildEnding::WaitFailed(
+            crate::error::WaitFailure::Recorded(why),
+        )),
+    }
 }
 
-/// The first `PREVIEW_BYTES` of `bytes`, and whether that cut it.
-fn preview(bytes: &[u8]) -> (Vec<u8>, bool) {
-    let cut = bytes.len().min(PREVIEW_BYTES);
-    (bytes[..cut].to_vec(), cut < bytes.len())
+fn previews(stdout: &[u8], stderr: &[u8]) -> CallOutcome {
+    let stdout = Preview::from_bytes(stdout, PREVIEW_BYTES);
+    let stderr = Preview::from_bytes(stderr, PREVIEW_BYTES);
+    CallOutcome {
+        stdout: stdout.bytes,
+        stdout_truncated: stdout.truncated,
+        stderr: stderr.bytes,
+        stderr_truncated: stderr.truncated,
+        ..CallOutcome::default()
+    }
 }
 
 /// One `preflight()` call as observed.
@@ -111,19 +135,26 @@ pub(super) struct VirtualPreflight {
     pub(super) observed: Vec<Value>,
 }
 
-fn bench_only(name: &str) -> Abort {
-    Abort::Failed(format!("{name}() is only available inside bench()"))
-}
-
 impl lua::Host for VirtualPreflight {
     fn stop(&mut self) -> Result<(), Abort> {
         stopping()
     }
+
     fn stop_requested() -> bool {
         stop_pending()
     }
-    fn begin_block(&mut self, _at: Instant) {}
 
+    fn config(&mut self) -> Result<Arc<Value>, Abort> {
+        stopping()?;
+        Ok(Arc::clone(&self.config))
+    }
+
+    fn preflight_effects(&mut self) -> Option<&mut dyn lua::PreflightEffects> {
+        Some(self)
+    }
+}
+
+impl lua::LaunchEffects for VirtualPreflight {
     fn binary(&mut self, words: Vec<Word>, options: CallOptions) -> Result<CallOutcome, Abort> {
         stopping()?;
         let call = policy::declare_preflight(words, options)?;
@@ -136,61 +167,38 @@ impl lua::Host for VirtualPreflight {
                 self.observed.len() - 1
             )));
         };
-        let program = short(&call.program);
-        let (stdout, stdout_truncated) = preview(&response.stdout);
-        let (stderr, stderr_truncated) = preview(&response.stderr);
-        let mut outcome = CallOutcome {
-            program: program.clone(),
-            exit: None,
-            signal: None,
-            stdout,
-            stdout_truncated,
-            stderr,
-            stderr_truncated,
-            stderr_tail: None,
-            stdout_file: None,
-            stderr_file: None,
-            hotpath: None,
-            stopped_at: None,
-            start_error: None,
-        };
         match response.ending {
-            PreflightEnding::Exit(code) => outcome.exit = Some(code),
-            PreflightEnding::Signal(signal) => outcome.signal = Some(signal),
-            PreflightEnding::StartError { operation, message } => {
-                outcome.program = call.program.clone();
-                outcome.start_error = Some(StartFailure {
-                    operation,
-                    errno: None,
-                    message: format!("{operation}: {}: {message}", call.program),
-                });
+            PreflightEnding::StartError { operation, message } => Ok(not_started(
+                &call.program,
+                operation,
+                None,
+                format!("{operation}: {}: {message}", call.program),
+            )),
+            PreflightEnding::Ran(ending) => {
+                let ending = supervise(ending, call.deadline, None).map_err(|why| {
+                    self.shared
+                        .fault(format!("preflight_calls[{}] {why}", self.observed.len()))
+                })?;
+                Completion::Preflight {
+                    requested: &call.program,
+                }
+                .finish(
+                    program_name(Path::new(&call.program)),
+                    &ending,
+                    response.lease.release(),
+                    |()| Ok(previews(&response.stdout, &response.stderr)),
+                )
+                .map(|(outcome, ())| outcome)
             }
         }
-        Ok(outcome)
     }
 
     fn since(&mut self, sha: &str) -> Result<bool, Abort> {
         self.shared.since(sha)
     }
-    fn output(&mut self, _: &str) -> Result<HandleRef, Abort> {
-        Err(bench_only("output"))
-    }
-    fn scratch(&mut self, _: &str) -> Result<HandleRef, Abort> {
-        Err(bench_only("scratch"))
-    }
-    fn config(&mut self) -> Result<Arc<Value>, Abort> {
-        stopping()?;
-        Ok(Arc::clone(&self.config))
-    }
-    fn read(&mut self, _: usize) -> Result<Vec<u8>, Abort> {
-        Err(bench_only("read"))
-    }
-    fn write(&mut self, _: usize, _: &[u8]) -> Result<(), Abort> {
-        Err(bench_only("write"))
-    }
-    fn filesize(&mut self, _: usize) -> Result<u64, Abort> {
-        Err(bench_only("filesize"))
-    }
+}
+
+impl lua::PreflightEffects for VirtualPreflight {
     fn page_cache(&mut self, path: &str, _: lua::CacheMode) -> Result<Option<String>, Abort> {
         stopping()?;
         policy::page_cache_input(&self.inputs, path)?;
@@ -206,6 +214,7 @@ pub(super) struct VirtualIteration {
     pub(super) program: Result<String, String>,
     pub(super) calls: Calls,
     pub(super) names: Names,
+    report_bytes_left: usize,
     pub(super) responses: VecDeque<Response>,
     /// Every virtual file by path: the inputs the spec gave contents for,
     /// the outputs written, the spools.
@@ -232,6 +241,7 @@ impl VirtualIteration {
             program,
             calls: Calls::new(handles),
             names: Names::default(),
+            report_bytes_left: crate::bench::store::RUN_REPORT_BYTES,
             responses,
             files: files
                 .into_iter()
@@ -336,8 +346,8 @@ impl VirtualIteration {
     }
 
     /// The spool of call `n`'s `stream`, holding `bytes`, as a handle.
-    fn spool(&mut self, stream: &str, n: usize, bytes: &[u8]) -> Result<HandleRef, Abort> {
-        let path = Path::new(ITERATION_ROOT).join(stream).join(n.to_string());
+    fn spool(&mut self, stream: SpoolStream, n: usize, bytes: &[u8]) -> Result<HandleRef, Abort> {
+        let path = stream.path(Path::new(ITERATION_ROOT), n);
         self.files.insert(path.clone(), bytes.to_vec());
         self.calls.handles.give(Handle::new(path, Origin::Spool))
     }
@@ -347,12 +357,22 @@ impl lua::Host for VirtualIteration {
     fn stop(&mut self) -> Result<(), Abort> {
         stopping()
     }
+
     fn stop_requested() -> bool {
         stop_pending()
     }
-    fn begin_block(&mut self, _at: Instant) {}
 
-    #[allow(clippy::too_many_lines)] // One call in a run's order: declare, admit, answer.
+    fn config(&mut self) -> Result<Arc<Value>, Abort> {
+        stopping()?;
+        Ok(Arc::clone(&self.config))
+    }
+
+    fn iteration_effects(&mut self) -> Option<&mut dyn lua::IterationEffects> {
+        Some(self)
+    }
+}
+
+impl lua::LaunchEffects for VirtualIteration {
     fn binary(&mut self, words: Vec<Word>, options: CallOptions) -> Result<CallOutcome, Abort> {
         stopping()?;
         let declared = self.calls.declare(words, options)?;
@@ -363,9 +383,9 @@ impl lua::Host for VirtualIteration {
             self.contents(stdin, "binary_with(): stdin")?;
         }
         let program = match declared.program.as_deref() {
-            Some(external) => short(external),
+            Some(external) => program_name(Path::new(external)),
             None => match &self.program {
-                Ok(name) => name.clone(),
+                Ok(name) => program_name(Path::new(name)),
                 Err(why) => {
                     let why = format!("cannot name the build a binary() call runs: {why}");
                     return Err(self.shared.fault(why));
@@ -379,30 +399,14 @@ impl lua::Host for VirtualIteration {
                 n - 1
             )));
         };
-        let (exit, signal, stopped_at) = match &response.ending {
-            Ending::Exit(code) => (Some(*code), None, None),
-            Ending::Signal(signal) => (None, Some(*signal), None),
-            Ending::StoppedAt(marker) => {
-                if declared.stop_at.as_deref() != Some(marker.as_str()) {
-                    return Err(self.shared.fault(format!(
-                        "calls[{n}] stops at {marker:?}, and the call asked to stop at {}: a \
-                         child ends at a marker only when its call names it in stop_at",
-                        declared
-                            .stop_at
-                            .as_deref()
-                            .map_or_else(|| "no marker".to_owned(), |m| format!("{m:?}"))
-                    )));
-                }
-                (None, None, Some(marker.clone()))
-            }
-        };
+        let ending = supervise(
+            response.ending,
+            declared.deadline,
+            declared.stop_at.as_deref(),
+        )
+        .map_err(|why| self.shared.fault(format!("calls[{n}] {why}")))?;
         for (name, contents) in &response.outputs {
-            let one_component = !name.is_empty()
-                && name != "."
-                && name != ".."
-                && !name.contains('/')
-                && !name.contains('\0');
-            if !one_component {
+            if !one_component(name) {
                 return Err(self.shared.fault(format!(
                     "calls[{n}].outputs names {name:?}, which is no name output() takes"
                 )));
@@ -422,6 +426,7 @@ impl lua::Host for VirtualIteration {
             }
             self.files.insert(path, contents.clone());
         }
+        let released = response.lease.release();
         let hotpath = match (&declared.hotpath, response.hotpath) {
             (None, Some(_)) => {
                 return Err(self.shared.fault(format!(
@@ -429,46 +434,43 @@ impl lua::Host for VirtualIteration {
                 )));
             }
             (None, None) => None,
-            (Some(_), Some(report)) => Some(lua::Capture {
-                status: "captured",
-                report: Some(report),
-                error: None,
-            }),
-            (Some(_), None) => Some(lua::Capture {
-                status: "missing",
-                report: None,
-                error: None,
-            }),
+            (Some(_), report) => {
+                let outcome = capture::collect(
+                    &mut self.report_bytes_left,
+                    released.is_ok(),
+                    |_| match report {
+                        None => Ok(Some(Vec::new())),
+                        Some(Report::OverBudget) => Ok(None),
+                        Some(Report::Json(bytes)) => Ok(Some(bytes)),
+                        Some(Report::Table(table)) => crate::bench::json::to_json(&table)
+                            .and_then(|json| {
+                                serde_json::to_vec(&json).map_err(|error| error.to_string())
+                            })
+                            .map(Some),
+                    },
+                );
+                Some(capture::split(outcome).1)
+            }
         };
-        let (stdout, stdout_truncated) = preview(&response.stdout);
-        let (stderr, stderr_truncated) = preview(&response.stderr);
-        let tail = response.stderr[response.stderr.len().saturating_sub(PREVIEW_BYTES)..].to_vec();
-        let stdout_file = self.spool("stdout", n - 1, &response.stdout)?;
-        let stderr_file = self.spool("stderr", n - 1, &response.stderr)?;
-        // Judged after the response's effects are checked, so a malformed
-        // fixture is still a fault rather than hidden behind the failure.
-        let outcome = CallOutcome {
-            program,
-            exit,
-            signal,
-            stdout,
-            stdout_truncated,
-            stderr,
-            stderr_truncated,
-            stderr_tail: Some(tail),
-            stdout_file: Some(stdout_file),
-            stderr_file: Some(stderr_file),
-            hotpath,
-            stopped_at,
-            start_error: None,
-        };
+        let (mut outcome, ()) = Completion::Measured.finish(program, &ending, released, |()| {
+            let mut outcome = previews(&response.stdout, &response.stderr);
+            outcome.stderr_tail = Some(Preview::tail_bytes(&response.stderr, PREVIEW_BYTES));
+            Ok(outcome)
+        })?;
         declared.ended(&outcome.program, &outcome)?;
+        outcome.stdout_file = Some(self.spool(SpoolStream::Stdout, n - 1, &response.stdout)?);
+        outcome.stderr_file = Some(self.spool(SpoolStream::Stderr, n - 1, &response.stderr)?);
+        outcome.hotpath = hotpath;
         Ok(outcome)
     }
 
     fn since(&mut self, sha: &str) -> Result<bool, Abort> {
         self.shared.since(sha)
     }
+}
+
+impl lua::IterationEffects for VirtualIteration {
+    fn begin_block(&mut self, _at: std::time::Instant) {}
 
     fn output(&mut self, name: &str) -> Result<HandleRef, Abort> {
         self.make(NameArea::Out, Origin::Output, name, "output")
@@ -476,11 +478,6 @@ impl lua::Host for VirtualIteration {
 
     fn scratch(&mut self, name: &str) -> Result<HandleRef, Abort> {
         self.make(NameArea::Scratch, Origin::Scratch, name, "scratch")
-    }
-
-    fn config(&mut self) -> Result<Arc<Value>, Abort> {
-        stopping()?;
-        Ok(Arc::clone(&self.config))
     }
 
     fn read(&mut self, index: usize) -> Result<Vec<u8>, Abort> {
@@ -519,11 +516,5 @@ impl lua::Host for VirtualIteration {
             .map_err(|e| Abort::Failed(format!("filesize(): {e}")))?;
         let bytes = self.contents(&handle, "filesize()")?;
         Ok(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
-    }
-
-    fn page_cache(&mut self, _: &str, _: lua::CacheMode) -> Result<Option<String>, Abort> {
-        Err(Abort::Failed(
-            "page_cache() is only available inside preflight()".into(),
-        ))
     }
 }

@@ -251,6 +251,27 @@ impl NameArea {
     }
 }
 
+pub(crate) fn one_component(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\0'])
+}
+
+/// The output stream a call spools, using the same names on real and
+/// virtual iterations.
+pub(crate) enum SpoolStream {
+    Stdout,
+    Stderr,
+}
+
+impl SpoolStream {
+    pub(crate) fn path(self, root: &Path, index: usize) -> PathBuf {
+        let area = match self {
+            Self::Stdout => Area::Stdout,
+            Self::Stderr => Area::Stderr,
+        };
+        root.join(area.name()).join(index.to_string())
+    }
+}
+
 /// The output and scratch names one iteration gave out: each is one path
 /// component, given once per area. The one rule a real iteration and the
 /// virtual one a contract test runs (`crate::bench::contract`) both apply.
@@ -267,12 +288,7 @@ impl Names {
     }
 
     fn available(&self, area: NameArea, name: &str) -> Result<(NameArea, String), DevError> {
-        let one_component = !name.is_empty()
-            && name != "."
-            && name != ".."
-            && !name.contains('/')
-            && !name.contains('\0');
-        if !one_component {
+        if !one_component(name) {
             return Err(DevError::Config(format!(
                 "{name:?} is not a name for an iteration's {}: it must be one path component",
                 area.name()
@@ -470,8 +486,8 @@ impl Iteration {
         report: bool,
     ) -> Result<Call, DevError> {
         let name = self.calls.to_string();
-        let spool_path = self.dir.join(Area::Stdout.name()).join(&name);
-        let stderr_path = self.dir.join(Area::Stderr.name()).join(&name);
+        let spool_path = SpoolStream::Stdout.path(&self.dir, self.calls);
+        let stderr_path = SpoolStream::Stderr.path(&self.dir, self.calls);
         let work_path = self.dir.join(Area::Work.name()).join(&name);
         let report_path = report.then(|| self.dir.join(Area::Profile.name()).join(&name));
         let stdin = stdin
@@ -942,6 +958,34 @@ pub(crate) struct Preview {
     pub(crate) truncated: bool,
 }
 
+fn preview_size(size: u64, limit: usize) -> usize {
+    usize::try_from(size).unwrap_or(usize::MAX).min(limit)
+}
+
+fn tail_start(size: u64, take: usize) -> u64 {
+    size - u64::try_from(take).unwrap_or(size)
+}
+
+impl Preview {
+    fn new(bytes: Vec<u8>, size: u64) -> Self {
+        Self {
+            truncated: (bytes.len() as u64) < size,
+            bytes,
+        }
+    }
+
+    pub(crate) fn from_bytes(bytes: &[u8], limit: usize) -> Self {
+        let size = bytes.len() as u64;
+        Self::new(bytes[..preview_size(size, limit)].to_vec(), size)
+    }
+
+    pub(crate) fn tail_bytes(bytes: &[u8], limit: usize) -> Vec<u8> {
+        let size = bytes.len() as u64;
+        let take = preview_size(size, limit);
+        bytes[usize::try_from(tail_start(size, take)).unwrap_or(0)..].to_vec()
+    }
+}
+
 impl Spool {
     pub(crate) fn path(&self) -> &Path {
         &self.path
@@ -962,12 +1006,9 @@ impl Spool {
 
     /// Read the head at a size already observed for this spool's tail.
     pub(crate) fn preview_at(&self, limit: usize, size: u64) -> io::Result<Preview> {
-        let take = usize::try_from(size).unwrap_or(usize::MAX).min(limit);
+        let take = preview_size(size, limit);
         let bytes = self.read_range(0, take, size)?;
-        Ok(Preview {
-            truncated: size > u64::try_from(take).unwrap_or(u64::MAX),
-            bytes,
-        })
+        Ok(Preview::new(bytes, size))
     }
 
     /// The last `limit` bytes as of one observation of the spool's size,
@@ -976,8 +1017,8 @@ impl Spool {
     /// error, never a shorter tail passed off as the end.
     pub(crate) fn tail(&self, limit: usize) -> io::Result<Tail> {
         let size = self.size()?;
-        let take = usize::try_from(size).unwrap_or(usize::MAX).min(limit);
-        let start = size - u64::try_from(take).unwrap_or(size);
+        let take = preview_size(size, limit);
+        let start = tail_start(size, take);
         let bytes = self.read_range(start, take, size)?;
         Ok(Tail {
             bytes,

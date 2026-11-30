@@ -86,20 +86,6 @@ pub enum FlagPart {
     Splice(String),
 }
 
-/// Why a rustflags token cannot travel to rustc: cargo's encoded form
-/// separates tokens with 0x1f, and no environment value holds a NUL.
-pub fn flag_token_problem(token: &str) -> Option<&'static str> {
-    if token.is_empty() {
-        Some("is empty")
-    } else if token.contains('\0') {
-        Some("holds a NUL")
-    } else if token.contains('\u{1f}') {
-        Some("holds 0x1f, cargo's encoded-flags separator")
-    } else {
-        None
-    }
-}
-
 /// Where a bench's Lua lives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BenchScript {
@@ -601,7 +587,9 @@ fn typed_shape(at: &str, raw: &RawParam) -> Result<bool, String> {
 
 /// A `choices` or typed default judged here as binding would judge it, so
 /// one that loads binds: every item in the domain, none twice. An unsplit
-/// default is one item. Any other domain's default is judged at bind.
+/// default is one item. Free and `from` defaults are judged when selected.
+/// Their bind-time grammar is part of the load contract: rejecting unused
+/// defaults here would also refuse configs that load and override them.
 fn check_default(at: &str, domain: &Domain, default: &str, split: bool) -> Result<(), String> {
     if !matches!(domain, Domain::Choices(_)) && !domain.typed() {
         return Ok(());
@@ -642,7 +630,7 @@ fn number_domain(
     let bound = |key: &str, value: Option<&toml::Value>| match value {
         None => Ok(None),
         Some(toml::Value::Float(f)) if f.is_finite() => Ok(Some(FloatBound(*f))),
-        Some(toml::Value::Integer(i)) if i.unsigned_abs() <= 1 << 53 => {
+        Some(toml::Value::Integer(i)) if i.unsigned_abs() <= crate::bench::json::EXACT_INTEGER => {
             Ok(Some(FloatBound(*i as f64)))
         }
         Some(other) => Err(format!(
@@ -849,10 +837,12 @@ fn parse_rustflags(
 ) -> Result<Vec<FlagPart>, String> {
     list.iter()
         .map(|item| match item {
-            toml::Value::String(token) => match flag_token_problem(token) {
-                Some(problem) => Err(format!("rustflags token {token:?} {problem}")),
-                None => Ok(FlagPart::Literal(token.clone())),
-            },
+            toml::Value::String(token) => {
+                match crate::bench::store::cargo_flags::token_problem(token) {
+                    Some(problem) => Err(format!("rustflags token {token:?} {problem}")),
+                    None => Ok(FlagPart::Literal(token.clone())),
+                }
+            }
             toml::Value::Table(table) => {
                 let name = match (table.len(), table.get("from_param")) {
                     (1, Some(toml::Value::String(name))) => name,

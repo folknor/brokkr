@@ -361,7 +361,7 @@ fn insert_capture(
             child_id,
             capture.stage,
             capture.occurrence,
-            capture.outcome.name(),
+            capture.outcome.status().name(),
             reason,
             report
         ],

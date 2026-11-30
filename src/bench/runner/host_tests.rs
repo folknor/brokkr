@@ -680,7 +680,7 @@ fn a_marked_call_stores_its_report_on_the_child() {
     );
     assert!(iteration.children[0].env["HOTPATH_OUTPUT_PATH"].contains("/profile/"));
     assert!(iteration.children[1].hotpath.is_none());
-    assert_eq!(left.reports, RUN_REPORT_BYTES - REPORT.len());
+    assert_eq!(left.reports, store::RUN_REPORT_BYTES - REPORT.len());
 }
 
 /// A marked call stopped at its marker gets one SIGTERM before any SIGKILL,

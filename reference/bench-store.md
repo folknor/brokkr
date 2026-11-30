@@ -401,10 +401,16 @@ marked calls so far in the iteration, from 1, whatever became of each, so
 within an iteration a stage's occurrences run 1..n in launch order. The
 outcome is one of:
 
-- `captured` with the report: a JSON object as the child wrote it and the
-  reader's parser takes it, nested at most 64 deep, as a record
-- `missing`, `invalid` or `unreadable`, each with its reason
-- `over_budget`
+- `captured` with the report, a JSON object nested at most 64 levels deep
+- `missing` for an empty report
+- `invalid` or `unreadable`, with a reason
+- `over_budget` when the raw or serialized report exceeds the capture budget
+
+The supervisor's ending and the lease release decide whether a call returns
+to Lua. A measured call records its child and capture first. The real and
+fixture hosts apply the same decision and capture rules. One strict JSON
+parse produces both the stored report and the Lua values. The Lua projection
+represents wide integer tokens as decimal strings.
 
 An unmarked child has none. A `completed` run measured `hotpath` or `alloc`
 holds a capture in every iteration, and every capture it holds is
@@ -533,6 +539,8 @@ Publication also refuses what wouldn't read back as it came:
 
 - a record or a captured report nesting deeper than 64 levels; the
   reader's JSON parser stops at 128
+- captured reports above 16 MiB each or 128 MiB in total, measured as
+  compact JSON
 - a capture count past SQLite's signed 64-bit range
 
 ## Derived, not submitted

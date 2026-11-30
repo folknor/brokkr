@@ -466,10 +466,12 @@ refused param's dependents under it. The refusals:
 - an `integer`, `number` or `bbox` item outside its domain, naming the item
   and why (the width, the bounds, or the bbox rule it breaks)
 - a value that isn't a key under its path, with the valid keys listed; for a
-  `default`, the refusal says so. A default is judged only when it's used,
+  `default`, the refusal says so. brokkr checks a `from` default when it
+  selects it,
   so a dependent default (`indexed`) may be missing under some parents as
   long as the command line then gives the param. It's refused when it's used
-  under any parent that lacks it.
+  under any parent that lacks it. List syntax for a free or `from` default
+  is also checked at binding, so a command-line value can replace it.
 - a `default_only` param the command line doesn't give whose table, in some
   arm, holds no key or several, with the keys it holds listed
 - a key given twice, after lists, repeats, ranges and `all` are expanded
@@ -504,7 +506,8 @@ reading, and refuses when another reservation writes one. The inputs stay
 reserved until the last arm ends. brokkr then hashes each (XXH128, through
 the hash cache), hashing a file several arms share once.
 
-brokkr checks each input against its pin:
+brokkr parses each selected entry's pin during binding. After preflight,
+it checks each input against that pin:
 
 - A pinned entry must match its pin, or brokkr refuses the invocation,
   naming the file, both digests and where the pin was set.

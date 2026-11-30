@@ -30,12 +30,27 @@ impl Host for Fake {
             Ok(())
         }
     }
+
     fn stop_requested() -> bool {
         false
     }
-    fn begin_block(&mut self, _at: Instant) {
-        self.blocks += 1;
+
+    fn config(&mut self) -> Result<std::sync::Arc<Value>, Abort> {
+        Ok(std::sync::Arc::new(
+            self.config.clone().unwrap_or(Value::Table(Vec::new())),
+        ))
     }
+
+    fn preflight_effects(&mut self) -> Option<&mut dyn PreflightEffects> {
+        Some(self)
+    }
+
+    fn iteration_effects(&mut self) -> Option<&mut dyn IterationEffects> {
+        Some(self)
+    }
+}
+
+impl LaunchEffects for Fake {
     fn binary(&mut self, words: Vec<Word>, options: CallOptions) -> Result<CallOutcome, Abort> {
         self.calls.push(words);
         let options_hotpath = options.hotpath.is_some();
@@ -54,34 +69,17 @@ impl Host for Fake {
                 path: "/it/stdout/0".into(),
             }),
             stderr_file: None,
-            hotpath: options_hotpath.then(|| Capture {
-                status: "captured",
-                report: Some(Value::Table(vec![(
+            hotpath: options_hotpath.then(|| Capture::Captured {
+                report: Value::Table(vec![(
                     "functions_timing".into(),
                     Value::Table(vec![("calls".into(), Value::Number(3.0))]),
-                )])),
-                error: None,
+                )]),
             }),
             stopped_at: self.stopped_at.clone(),
             start_error: None,
         })
     }
-    fn read(&mut self, handle: usize) -> Result<Vec<u8>, Abort> {
-        self.files
-            .get(&handle)
-            .cloned()
-            .ok_or_else(|| Abort::Failed(format!("read(): no file {handle}")))
-    }
-    fn write(&mut self, handle: usize, contents: &[u8]) -> Result<(), Abort> {
-        self.files.insert(handle, contents.to_vec());
-        Ok(())
-    }
-    fn filesize(&mut self, handle: usize) -> Result<u64, Abort> {
-        Ok(self.files.get(&handle).map_or(0, |f| f.len() as u64))
-    }
-    fn page_cache(&mut self, path: &str, mode: CacheMode) -> Result<Option<String>, Abort> {
-        Ok((path != "/ok").then(|| format!("{path} cannot be {}", mode.name())))
-    }
+
     fn since(&mut self, sha: &str) -> Result<bool, Abort> {
         self.since.push(sha.to_owned());
         if sha == "bad" {
@@ -89,22 +87,47 @@ impl Host for Fake {
         }
         Ok(sha == "old")
     }
+}
+
+impl PreflightEffects for Fake {
+    fn page_cache(&mut self, path: &str, mode: CacheMode) -> Result<Option<String>, Abort> {
+        Ok((path != "/ok").then(|| format!("{path} cannot be {}", mode.name())))
+    }
+}
+
+impl IterationEffects for Fake {
+    fn begin_block(&mut self, _at: Instant) {
+        self.blocks += 1;
+    }
+
     fn output(&mut self, name: &str) -> Result<HandleRef, Abort> {
         Ok(HandleRef {
             index: 7,
             path: format!("/it/out/{name}"),
         })
     }
+
     fn scratch(&mut self, name: &str) -> Result<HandleRef, Abort> {
         Ok(HandleRef {
             index: 8,
             path: format!("/it/scratch/{name}"),
         })
     }
-    fn config(&mut self) -> Result<std::sync::Arc<Value>, Abort> {
-        Ok(std::sync::Arc::new(
-            self.config.clone().unwrap_or(Value::Table(Vec::new())),
-        ))
+
+    fn read(&mut self, handle: usize) -> Result<Vec<u8>, Abort> {
+        self.files
+            .get(&handle)
+            .cloned()
+            .ok_or_else(|| Abort::Failed(format!("read(): no file {handle}")))
+    }
+
+    fn write(&mut self, handle: usize, contents: &[u8]) -> Result<(), Abort> {
+        self.files.insert(handle, contents.to_vec());
+        Ok(())
+    }
+
+    fn filesize(&mut self, handle: usize) -> Result<u64, Abort> {
+        Ok(self.files.get(&handle).map_or(0, |f| f.len() as u64))
     }
 }
 
@@ -1220,36 +1243,51 @@ impl Host for Spinner {
     fn stop(&mut self) -> Result<(), Abort> {
         Ok(())
     }
+
     fn stop_requested() -> bool {
         true
     }
-    fn begin_block(&mut self, _at: Instant) {}
-    fn binary(&mut self, _: Vec<Word>, _: CallOptions) -> Result<CallOutcome, Abort> {
-        Err(Abort::Failed("no binary".into()))
-    }
-    fn since(&mut self, _: &str) -> Result<bool, Abort> {
-        Ok(false)
-    }
-    fn output(&mut self, _: &str) -> Result<HandleRef, Abort> {
-        Err(Abort::Failed("no output".into()))
-    }
-    fn scratch(&mut self, _: &str) -> Result<HandleRef, Abort> {
-        Err(Abort::Failed("no scratch".into()))
-    }
+
     fn config(&mut self) -> Result<std::sync::Arc<Value>, Abort> {
         Ok(std::sync::Arc::new(Value::Table(Vec::new())))
     }
+
+    fn iteration_effects(&mut self) -> Option<&mut dyn IterationEffects> {
+        Some(self)
+    }
+}
+
+impl LaunchEffects for Spinner {
+    fn binary(&mut self, _: Vec<Word>, _: CallOptions) -> Result<CallOutcome, Abort> {
+        Err(Abort::Failed("no binary".into()))
+    }
+
+    fn since(&mut self, _: &str) -> Result<bool, Abort> {
+        Ok(false)
+    }
+}
+
+impl IterationEffects for Spinner {
+    fn begin_block(&mut self, _at: Instant) {}
+
+    fn output(&mut self, _: &str) -> Result<HandleRef, Abort> {
+        Err(Abort::Failed("no output".into()))
+    }
+
+    fn scratch(&mut self, _: &str) -> Result<HandleRef, Abort> {
+        Err(Abort::Failed("no scratch".into()))
+    }
+
     fn read(&mut self, _: usize) -> Result<Vec<u8>, Abort> {
         Err(Abort::Failed("no read".into()))
     }
+
     fn write(&mut self, _: usize, _: &[u8]) -> Result<(), Abort> {
         Ok(())
     }
+
     fn filesize(&mut self, _: usize) -> Result<u64, Abort> {
         Ok(0)
-    }
-    fn page_cache(&mut self, _: &str, _: CacheMode) -> Result<Option<String>, Abort> {
-        Ok(None)
     }
 }
 

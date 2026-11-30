@@ -6,13 +6,38 @@
 //! build composed and what the store judges it handed cargo are read by one
 //! rule.
 
+pub(crate) const RUSTFLAGS: &str = "RUSTFLAGS";
+pub(crate) const ENCODED_RUSTFLAGS: &str = "CARGO_ENCODED_RUSTFLAGS";
+pub(crate) const BUILD_CONFIG: &str = "build.rustflags";
+pub(crate) const TARGET_CONFIG: &str = "target.\"cfg(all())\".rustflags";
+
+const ENCODED_SEPARATOR: char = '\u{1f}';
+
+/// Why a rustflags token cannot travel to rustc: cargo's encoded form
+/// separates tokens with 0x1f, and no environment value holds a NUL.
+pub(crate) fn token_problem(token: &str) -> Option<&'static str> {
+    if token.is_empty() {
+        Some("is empty")
+    } else if token.contains('\0') {
+        Some("holds a NUL")
+    } else if token.contains(ENCODED_SEPARATOR) {
+        Some("holds 0x1f, cargo's encoded-flags separator")
+    } else {
+        None
+    }
+}
+
+pub(crate) fn encode_flags(tokens: &[String]) -> String {
+    tokens.join(&ENCODED_SEPARATOR.to_string())
+}
+
 /// A `CARGO_ENCODED_*` value: an empty value is no arguments; otherwise every
 /// 0x1f-separated field is one, empty fields included.
 pub(crate) fn decode_encoded_flags(value: &str) -> Vec<String> {
     if value.is_empty() {
         Vec::new()
     } else {
-        value.split('\u{1f}').map(str::to_owned).collect()
+        value.split(ENCODED_SEPARATOR).map(str::to_owned).collect()
     }
 }
 
