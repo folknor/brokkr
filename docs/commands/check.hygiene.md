@@ -481,18 +481,14 @@ side knows. A holder in another PID namespace can't be sampled from here, and
 
 ### Queue
 
-Waiters take the lock in ticket creation order. A command can pass a live
-older waiter once its heartbeat is at least one second old. The passed
-waiter gets a new ticket at the back of the queue when it resumes. If brokkr
-can't remove the older ticket, it reports the error and the waiter keeps its
-place. A command that doesn't wait for the lock refuses while a waiter is
-ahead of it, even in the moment after a release. brokkr compares ticket
-sequence numbers numerically, including ones another brokkr wrote without
-zero padding.
+Waiters take the lock in the order brokkr publishes their queue places.
+A later waiter can pass an older one after observing a full second without
+a heartbeat change. The passed waiter rejoins at the back when it resumes.
+An immediate attempt refuses while a live waiter is ahead.
 
-A small mutex beside the queue serializes admission. A command stopped while
-it holds that mutex stops admission until it resumes or dies, though
-`brokkr kill` still cancels waiters.
+A mutex serializes admission. If a command stops while holding that mutex,
+admission waits for it to resume or exit. You can still inspect the queue
+and cancel waiters.
 
 After the holder's lines, or `no active lock`, `brokkr lock` prints one
 `queued:` line per brokkr command waiting for the lock, in admission order.
@@ -502,10 +498,9 @@ with no `brokkr.toml` shows as `(no brokkr.toml)` in place of a project, the
 holder too. A waiter whose cancel committed but which hasn't yet let go shows
 as `queued, cancelled`.
 
-Waiter records must be regular files. An unreadable waiter record shows its
-token in a warning. A live record over 32 MiB counts as unreadable. A queue
-read error
-also appears as a warning.
+An unreadable waiter record shows its token in a warning. brokkr reads
+up to 32 MiB per record and 64 MiB across the listing. It also warns if
+it can't read the admission order.
 
 Then `brokkr lock` prints one `serve:` line per live `brokkr serve` server,
 since a serve holds no lock but makes every measurement refuse. It only
@@ -740,13 +735,13 @@ fills in:
 | `lock: ..., and the holder runs in a PID or time namespace this process cannot verify` | The holder didn't answer its control socket, and the direct SIGTERM fallback needs your namespace. | Stop the session that owns the holder, or run the kill from the holder's namespace. |
 | `lock: cannot claim acquisition ID for a direct stop` | The termination file is unavailable or a stop already claims the acquisition. | Run `brokkr lock` to see the holder. Retry, use the cooperative stop, or stop the session that owns the holder. |
 | `lock: stop delivered but not confirmed` | The holder got the stop but didn't answer, and kill couldn't confirm that it released the lock. | Run `brokkr lock` to see whether it is stopping. Use `brokkr kill --hard` if it is wedged. |
-| `lock: the lock is held, but its holder's record cannot be read` | brokkr couldn't read a stable, parseable holder record within the 32 MiB limit, so kill couldn't determine its scope. | Wait a moment and rerun `brokkr kill`. |
+| `lock: the lock is held, but its holder's record cannot be read` | brokkr couldn't read a live holder record within the 32 MiB limit, so kill couldn't determine its scope. | Wait a moment and rerun `brokkr kill`. |
 | `lock: cannot take the brokkr lock independently while the hold you were started under is active` | A locked brokkr was started beneath the command holding the lock (see "Descendant refusal"). | Run the inner command outside the outer one, or invoke `target/debug/brokkr` directly. |
 | `lock: refusing to take the brokkr lock from inside a compilation brokkr admitted` | A build script or proc macro ran brokkr inside a compile the guard admitted. | Run the brokkr command outside the build. |
 | `lock: the brokkr lock is held ... and this command does not wait for it` | A command that doesn't wait found the lock held. | Rerun once `brokkr lock` shows no holder. |
 | `lock: commands are queued for the brokkr lock and this command does not wait for it` | A command that doesn't wait found a waiter ahead of it (see "Queue"). | Rerun once `brokkr lock` shows no `queued:` line. |
 | `lock: compilation leases did not drain within Ns` | A compile admitted before this hold still holds its lease (see "guard"). | Run `brokkr strays` to find it, stop it, and rerun. |
-| `lock: cannot record this command in the brokkr lock queue` | The queue directory couldn't be written. `cannot claim this command's place` and `cannot read or update the brokkr lock queue's admission order` are the same failure later in the wait. | Fix the cause in the parenthesized error, then rerun. |
+| `lock: cannot record this command in the brokkr lock queue` | brokkr couldn't join the queue. Later queue failures include a failed heartbeat, admission update or claim. | Fix the cause in the parenthesized error, then rerun. |
 | `cancelled by brokkr kill while waiting for the brokkr lock; this command did not run` | A `brokkr kill` in this command's scope cancelled it while it was queued (see "kill"). | Rerun the command. |
 | `stopped by brokkr kill; this command starts no new work` | A `brokkr kill` stopped this command, and it then tried to take the lock or start work under it. It exits 130, as an interrupt does. | Rerun the command. |
 | `strays: cannot verify the local PID namespace` | `brokkr strays` couldn't verify that procfs numbers its own PID namespace. | Rerun from a shell with procfs mounted for its own PID namespace. |

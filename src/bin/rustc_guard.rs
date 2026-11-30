@@ -241,8 +241,8 @@ fn exec_compiler(mut cmd: Command) -> ! {
 ///
 /// Read while holding the shared compile lease, which blocks publication of a
 /// new capability. Parse first-occurrence-wins, matching the writer's format.
-/// A holder emits identity and `auth` first and keeps them byte-identical
-/// across its rewrites after capability publication.
+/// The holder writes this line to the flock inode and keeps it unchanged
+/// throughout the live hold.
 fn read_auth(file: &File, path: &Path) -> Result<Option<AuthHash>, AuthReadError> {
     let mut reader = BufReader::with_capacity(1024, file.take(MAX_AUTH_PREFIX_BYTES));
     let mut line = Vec::new();

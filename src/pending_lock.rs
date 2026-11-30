@@ -159,22 +159,23 @@ pub(crate) fn try_sweep_pending(
     now: impl FnOnce() -> SystemTime,
 ) -> io::Result<()> {
     sweep_if(path, access, |metadata| {
-        let Ok(modified) = metadata.modified() else {
-            return false;
-        };
-        // Allow small clock skew without keeping far-future residue until the
-        // clock catches up. The flock still protects a publisher that took it.
-        let distance = match now().duration_since(modified) {
-            Ok(age) => age,
-            Err(ahead) => ahead.duration(),
-        };
-        distance >= PENDING_GRACE
+        pending_aged(metadata, now).unwrap_or(false)
     })
 }
 
-/// Best-effort removal of a published record whose exclusive flock is free.
-pub(crate) fn sweep_unlocked(path: &Path, access: LockAccess) {
-    drop(sweep_if(path, access, |_| true));
+/// Age eligibility only. A flock still protects a publisher that took it.
+pub(crate) fn pending_aged(
+    metadata: &Metadata,
+    now: impl FnOnce() -> SystemTime,
+) -> io::Result<bool> {
+    let modified = metadata.modified()?;
+    // Allow small clock skew without keeping far-future residue until the
+    // clock catches up.
+    let distance = match now().duration_since(modified) {
+        Ok(age) => age,
+        Err(ahead) => ahead.duration(),
+    };
+    Ok(distance >= PENDING_GRACE)
 }
 
 fn sweep_if(

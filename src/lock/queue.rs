@@ -2,76 +2,32 @@
 //! `brokkr kill` can find and cancel a queued command and `brokkr lock` can
 //! list the queue.
 //!
-//! # The record and its liveness proof
+//! A waiter prepares a flocked record before publishing its token and
+//! sequence together in the order file. That atomic replacement is arrival.
+//! The record's flock proves liveness across PID namespaces. Its name stays
+//! stable through forfeiture and rejoin, so cancellation can always rename
+//! it to `TOKEN.cancel`. Claim unlinks the same name once the holder can
+//! answer a stop. A cancel and a claim cannot both win.
 //!
-//! A blocking acquirer joins before its first flock attempt, so every waiter
-//! is recorded, whether or not it ever prints the wait line. It
-//! creates `<token>.pending`, takes an exclusive flock on it, writes its
-//! record and renames it to `<token>.queued`. The flock is the liveness proof,
-//! as in `crate::test_orphans`: the kernel drops it however the waiter dies,
-//! and it answers the same from every PID namespace that shares the
-//! filesystem. A `.queued` or `.cancel` file whose flock can be taken belongs
-//! to a dead waiter and is swept. A `.pending` file also has to meet the age
-//! check in [`pending_lock::sweep_pending`]. A join that loses its own pending
-//! file to such a sweep starts again under a fresh token. A join that cannot
-//! complete refuses the acquisition: a waiter never waits unrecorded.
+//! Admission reads the bounded order and checks waiters outside the mutex.
+//! It then takes `admit.lock` without waiting, checks the order inode, tries
+//! the global flock and commits one replacement retiring the passed places.
+//! A waiter whose heartbeat stops changing for a second can be passed. Each
+//! observer measures this interval on its own monotonic clock, so clock
+//! offsets across time namespaces and wall-clock changes cannot affect it.
+//! A missed or failed flock try retires no place.
 //!
-//! # Cancelling
-//!
-//! Both sides act on the one name `<token>.queued`, and `rename` and `unlink`
-//! of one name are atomic against each other, so exactly one side wins:
-//!
-//! - `brokkr kill` renames it to `<token>.cancel`. Success commits the cancel.
-//! - The waiter, each poll round, looks for its `.queued` name; gone means
-//!   cancelled, and it ends its wait as interrupted.
-//! - The waiter that wins the flock claims its place by unlinking `.queued`,
-//!   only once its holder record and control socket are published, so a kill
-//!   that loses the race finds an addressable holder instead. A claim that
-//!   finds the name gone was cancelled: it releases the flock without doing
-//!   any work.
-//!
-//! No signal is sent, so a cancel works across PID namespaces, and a waiter
-//! that is stopped (SIGSTOP) when its cancel commits can never run. Only "no
-//! such file" is a verdict; any other error is reported as one.
-//!
-//! # Admission order
-//!
-//! The record above is the waiter's stable identity: cancellation and claim
-//! act on it alone and it never moves. Order lives in a separate index: one
-//! empty `<seq>-<token>.ticket` file per waiter that holds a place, created,
-//! deleted and (for any decision) scanned only under the `admit.lock` flock,
-//! which is never unlinked. A waiter's seq is one past the largest ticket
-//! still holding a place when it was created, so arrival is ticket creation.
-//!
-//! A waiter tries the exclusive flock on `brokkr.lock` only under
-//! `admit.lock`, and only when every older ticket belongs to a waiter that is
-//! gone (record absent, cancelled, or unflocked) or stale: its record's mtime,
-//! which a live waiter refreshes every poll round ([`Ticket::heartbeat`]), is
-//! older than [`HEARTBEAT_GRACE`] as observed under the mutex. A successful
-//! try retires passed stale tickets, the winner's own, and any gone tickets
-//! found in the scan. A failed deletion is reported. A live waiter whose
-//! ticket could not be removed keeps its place. Gone waiters hold no place
-//! even if their tickets remain on disk. A failed flock try costs nobody a
-//! place. A waiter that finds its ticket gone has forfeited and rejoins at
-//! the tail; its record, and so its cancellability, never changed. The
-//! invariant: at a successful exclusive try, every older ticket was already
-//! gone or was observed stale under the mutex.
-//!
-//! A waiter reads the index without the mutex first and takes it (never
-//! blocking on it) only when that read says it may be next, so younger
-//! waiters do not crowd the head out of the mutex. A process stopped while it
-//! holds `admit.lock` stops admission until it resumes or dies; cancellation
-//! does not need the mutex and keeps working.
-//!
-//! Each lock has a distinct queue in its layout. Queue paths used during
-//! admission are resolved through an open private directory.
+//! The mutex covers a fixed number of filesystem operations, which can
+//! still stall in the kernel or while their caller is stopped. Cancellation
+//! uses only the record name and does not need the mutex. A coordinator
+//! with its own lifetime would add a service dependency to every hold.
 
 use crate::output::ConsoleSession;
 use crate::user_dirs::PrivateDir;
-use std::fs::File;
-use std::io::{self, Write as _};
-use std::os::unix::fs::OpenOptionsExt as _;
-use std::os::unix::io::AsRawFd as _;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{self, Read as _, Seek as _, Write as _};
+use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -87,8 +43,11 @@ const QUEUED_EXT: &str = "queued";
 /// A waiter whose cancel committed and that has not yet let go of its record.
 const CANCEL_EXT: &str = "cancel";
 
-/// A waiter's place in the admission order (see the module doc).
-const TICKET_EXT: &str = "ticket";
+const ORDER: &str = "order";
+const MAX_TICKETS: usize = 1024;
+const MAX_SWEEP_ENTRIES: usize = 4096;
+const MAX_ORDER_BYTES: u64 = 64 * 1024;
+const HEARTBEAT_BYTES: usize = std::mem::size_of::<u64>();
 /// The admission mutex, under the queue directory. Never unlinked.
 const ADMIT_LOCK: &str = "admit.lock";
 
@@ -146,32 +105,58 @@ fn entry_path(dir: &Path, token: &RunToken, ext: &str) -> PathBuf {
     dir.join(format!("{}.{ext}", token.as_str()))
 }
 
-/// This waiter's place in the queue. Dropping it leaves the queue: both of
-/// its names are removed, whichever one it holds by then.
+/// Owns the waiter record until admission is claimed or the wait ends.
 pub(super) struct Ticket {
     dir: PathBuf,
     directory: PrivateDir,
+    console: ConsoleSession,
     token: RunToken,
-    /// Holds the exclusive flock that proves this waiter is alive.
     file: File,
+    pulse: u64,
+    observations: Observations,
 }
 
 impl Ticket {
-    /// Publish `record` in `dir`, sweeping what dead waiters left first.
-    pub(super) fn join(dir: &Path, record: &WaiterRecord) -> io::Result<Self> {
+    pub(super) fn join(
+        console: &ConsoleSession,
+        dir: &Path,
+        record: &WaiterRecord,
+    ) -> io::Result<Self> {
         let directory = PrivateDir::create(dir)?;
         let dir = directory.fd_path();
-        sweep(&dir);
+        if let Err(error) = sweep(&dir) {
+            console.warn(&format!("cannot sweep lock queue records: {error}"));
+        }
         let bytes = record.encode()?;
         for _ in 0..JOIN_ATTEMPTS {
-            match Self::try_join(&dir, &bytes) {
+            match Self::prepare(&dir, &bytes) {
                 Ok((token, file)) => {
-                    return Ok(Self {
+                    let ticket = Self {
                         dir,
                         directory,
+                        console: console.clone(),
                         token,
                         file,
-                    });
+                        pulse: 0,
+                        observations: Observations::default(),
+                    };
+                    loop {
+                        let mut order = Order::load(&ticket.dir)?;
+                        order.prune(&ticket.dir);
+                        order.append(&ticket.token)?;
+                        if order.commit(&ticket.dir, ticket.open_mutex()?, &mut || Ok(true))?
+                            == Commit::Taken
+                        {
+                            return Ok(ticket);
+                        }
+                        if crate::shutdown::should_unwind() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "stopped while joining the lock queue",
+                            ));
+                        }
+                        std::thread::sleep(super::hold_protocol::LOCK_POLL);
+                    }
                 }
                 Err(PublishError::Raced(_)) => {}
                 Err(PublishError::Failed(e)) => return Err(e),
@@ -182,325 +167,365 @@ impl Ticket {
         )))
     }
 
-    fn try_join(dir: &Path, bytes: &[u8]) -> Result<(RunToken, File), PublishError> {
-        let token = RunToken::mint().ok_or_else(|| {
-            PublishError::Failed(io::Error::other("no entropy for a queue token"))
-        })?;
+    fn prepare(dir: &Path, bytes: &[u8]) -> Result<(RunToken, File), PublishError> {
+        let token = mint_token().map_err(PublishError::Failed)?;
         let file = pending_lock::publish_with(
             &entry_path(dir, &token, PENDING_EXT),
             &entry_path(dir, &token, QUEUED_EXT),
-            |file| file.write_all(bytes),
-            |from, to| std::fs::rename(from, to),
+            |file| {
+                file.write_all(&0u64.to_le_bytes())?;
+                file.write_all(bytes)
+            },
+            |from, to| fs::rename(from, to),
         )?;
         Ok((token, file))
     }
 
-    /// Whether a `brokkr kill` has cancelled this waiter: its `.queued` name
-    /// is gone. Any error other than "no such file" is an error, not a verdict.
-    pub(super) fn cancelled(&self) -> io::Result<bool> {
-        match std::fs::symlink_metadata(entry_path(&self.dir, &self.token, QUEUED_EXT)) {
-            Ok(_) => Ok(false),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
-            Err(e) => Err(e),
-        }
+    fn open_mutex(&self) -> io::Result<File> {
+        self.directory.file(ADMIT_LOCK.as_ref(), true)
     }
 
-    /// Claim this waiter's place once it holds the flock: `Ok(true)` claimed,
-    /// so no cancel can commit any more; `Ok(false)` a cancel committed first.
+    pub(super) fn cancelled(&self) -> io::Result<bool> {
+        present(&entry_path(&self.dir, &self.token, QUEUED_EXT)).map(|present| !present)
+    }
+
     pub(super) fn claim(&self) -> io::Result<bool> {
-        match std::fs::remove_file(entry_path(&self.dir, &self.token, QUEUED_EXT)) {
+        match fs::remove_file(entry_path(&self.dir, &self.token, QUEUED_EXT)) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
         }
     }
 
-    /// Refresh this waiter's heartbeat: its record's mtime, through the held
-    /// descriptor, so it works whichever name the record has.
-    pub(super) fn heartbeat(&self) -> io::Result<()> {
-        // SAFETY: a null times pointer sets both stamps to now; the fd is ours.
-        if unsafe { libc::futimens(self.file.as_raw_fd(), std::ptr::null()) } == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
+    pub(super) fn heartbeat(&mut self) -> io::Result<()> {
+        self.pulse = self
+            .pulse
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("queue heartbeat counter exhausted"))?;
+        self.file.write_all_at(&self.pulse.to_le_bytes(), 0)
     }
 
-    /// One admission round: `try_lock` is the non-blocking exclusive try on
-    /// `brokkr.lock`, run only when this waiter is next (see the module doc).
-    /// `Ok(true)` means it succeeded; `Ok(false)` that this waiter is not next,
-    /// the mutex was busy, or the lock is held. Joins the index on the first
-    /// round that gets the mutex, and rejoins at the tail after a forfeit.
     pub(super) fn admit(
-        &self,
-        console: &ConsoleSession,
+        &mut self,
         try_lock: &mut dyn FnMut() -> io::Result<bool>,
     ) -> io::Result<bool> {
-        // The lockless look: only a waiter that may be next takes the mutex.
-        let lookahead = index(&self.dir)?;
-        if let Some(mine) = lookahead
+        let mut order = Order::load(&self.dir)?;
+        let mine = order
+            .tickets
             .iter()
-            .position(|ticket| ticket.token == self.token)
-        {
-            for ticket in &lookahead[..mine] {
-                if place(&self.dir, &ticket.token)? == Place::Fresh {
-                    return Ok(false);
-                }
+            .find(|ticket| ticket.token == self.token)
+            .map(|ticket| ticket.seq);
+        let Some(mine) = mine.filter(|seq| *seq > order.retired) else {
+            if !self.cancelled()? {
+                order.prune(&self.dir);
+                order.append(&self.token)?;
+                order.commit(&self.dir, self.open_mutex()?, &mut || Ok(true))?;
             }
-        }
-        let Some(admit) = Admit::try_take(&self.directory)? else {
             return Ok(false);
         };
-        let mut gone = Vec::new();
-        let mut index = settled_index(&self.dir, &mut gone)?;
-        let mine = match index.iter().position(|ticket| ticket.token == self.token) {
-            Some(mine) => mine,
-            None => {
-                // First round under the mutex, or a forfeit: take the tail.
-                // Arrival is this creation, so the turn is evaluated at once.
-                // Wrapping would place this waiter ahead of older ones.
-                // Renumbering live tickets in place would expose a partial
-                // order if interrupted. Refuse while the live tail is at MAX.
-                let seq = match index.last() {
-                    None => 0,
-                    Some(tail) => tail.seq.checked_add(1).ok_or_else(|| {
-                        io::Error::other("the queue ticket sequence is exhausted")
-                    })?,
-                };
-                index.push(create_ticket(&self.dir, seq, &self.token)?);
-                index.len() - 1
-            }
-        };
-        let ahead = &index[..mine];
-        for ticket in ahead {
-            if place(&self.dir, &ticket.token)? == Place::Fresh {
+        let tested = Instant::now();
+        if order.has_predecessor(&self.dir, Some(mine), &mut self.observations)? {
+            return Ok(false);
+        }
+        order.retired = mine;
+        let mut try_if_current = || {
+            if tested.elapsed() >= super::hold_protocol::LOCK_POLL {
                 return Ok(false);
             }
-        }
-        if !try_lock()? {
-            return Ok(false);
-        }
-        retire_tickets(console, gone.iter().chain(&index[..=mine]), admit);
-        Ok(true)
+            try_lock()
+        };
+        Ok(order.commit(&self.dir, self.open_mutex()?, &mut try_if_current)? == Commit::Taken)
     }
 }
 
-/// A non-blocking acquisition's admission: `try_lock` runs only when no live
-/// waiter holds a fresh place. `Ok(Some(true))` it succeeded and stale
-/// places were retired where possible, `Ok(Some(false))` the lock is held,
-/// `Ok(None)` a waiter is ahead or the mutex is busy. The directory is created
-/// if missing: an empty queue is decided under the mutex like any other,
-/// since a waiter may be creating it at the same moment.
 #[cfg(test)]
 pub(super) fn admit_nonblocking(
-    console: &ConsoleSession,
     dir: &Path,
     try_lock: &mut dyn FnMut() -> io::Result<bool>,
 ) -> io::Result<Option<bool>> {
     let directory = PrivateDir::create(dir)?;
-    let path = directory.fd_path();
-    let dir = path.as_path();
-    let Some(admit) = Admit::try_take(&directory)? else {
+    let dir = directory.fd_path();
+    let mut order = Order::load(&dir)?;
+    let mut observations = Observations::default();
+    if order.has_predecessor(&dir, None, &mut observations)? {
         return Ok(None);
-    };
-    let mut gone = Vec::new();
-    let index = settled_index(dir, &mut gone)?;
-    for ticket in &index {
-        if place(dir, &ticket.token)? == Place::Fresh {
-            return Ok(None);
-        }
     }
-    if !try_lock()? {
-        return Ok(Some(false));
-    }
-    retire_tickets(console, gone.iter().chain(&index), admit);
-    Ok(Some(true))
+    order.retired = order.last;
+    let mutex = directory.file(ADMIT_LOCK.as_ref(), true)?;
+    Ok(match order.commit(&dir, mutex, try_lock)? {
+        Commit::Taken => Some(true),
+        Commit::Busy => Some(false),
+        Commit::Retry => None,
+    })
 }
 
-/// The held admission mutex; dropping it releases the flock.
-struct Admit {
-    _file: File,
+fn mint_token() -> io::Result<RunToken> {
+    RunToken::mint().ok_or_else(|| io::Error::other("no entropy for a queue token"))
 }
 
-impl Admit {
-    fn try_take(dir: &PrivateDir) -> io::Result<Option<Self>> {
-        let file = dir.file(std::ffi::OsStr::new(ADMIT_LOCK), true)?;
-        Ok(try_exclusive(&file)?.then_some(Self { _file: file }))
-    }
-}
-
-struct IndexedTicket {
+struct Place {
     seq: u64,
     token: RunToken,
-    // The numeric sequence can have several spellings. Retire the exact
-    // name we placed or scanned, including tickets from other binaries.
-    path: PathBuf,
 }
 
-fn ticket_path(dir: &Path, seq: u64, token: &RunToken) -> PathBuf {
-    dir.join(format!("{seq:020}-{}.{TICKET_EXT}", token.as_str()))
+#[derive(Default)]
+struct Order {
+    /// The open file pins the snapshot's inode through the commit comparison.
+    source: Option<(File, (u64, u64))>,
+    last: u64,
+    retired: u64,
+    tickets: Vec<Place>,
 }
 
-fn create_ticket(dir: &Path, seq: u64, token: &RunToken) -> io::Result<IndexedTicket> {
-    let path = ticket_path(dir, seq, token);
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-        .map(drop)?;
-    Ok(IndexedTicket {
-        seq,
-        token: token.clone(),
-        path,
-    })
+#[derive(PartialEq, Eq)]
+enum Commit {
+    Taken,
+    Busy,
+    Retry,
 }
 
-/// The exclusive try already succeeded. Keep it even if only some of the
-/// ticket deletions succeed, and release the admission mutex before printing.
-fn retire_tickets<'a>(
-    console: &ConsoleSession,
-    tickets: impl IntoIterator<Item = &'a IndexedTicket>,
-    admit: Admit,
-) {
-    let mut failures = Vec::new();
-    for ticket in tickets {
-        if let Err(error) = std::fs::remove_file(&ticket.path)
-            && error.kind() != io::ErrorKind::NotFound
-        {
-            failures.push((&ticket.path, error));
-        }
-    }
-    drop(admit);
-    for (path, error) in failures {
-        console.warn(&format!(
-            "cannot remove lock queue ticket {}: {error}",
-            crate::output::path(path)
-        ));
-    }
-}
-
-/// Every ticket under `dir`, in seq order.
-fn index(dir: &Path) -> io::Result<Vec<IndexedTicket>> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e),
-    };
-    let mut out = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(stem) = name
-            .to_str()
-            .and_then(|n| n.strip_suffix(TICKET_EXT))
-            .and_then(|n| n.strip_suffix('.'))
-        else {
-            continue;
+impl Order {
+    fn load(dir: &Path) -> io::Result<Self> {
+        let file = match open_lock(&dir.join(ORDER), LockAccess::ReadOnly) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => return Err(error),
         };
-        let Some((seq, token)) = stem.split_once('-') else {
-            continue;
-        };
-        if let (Ok(seq), Some(token)) = (seq.parse::<u64>(), RunToken::parse(token)) {
-            out.push(IndexedTicket {
-                seq,
-                token,
-                path: entry.path(),
-            });
+        let meta = file.metadata()?;
+        let mut text = String::new();
+        (&file)
+            .take(MAX_ORDER_BYTES + 1)
+            .read_to_string(&mut text)?;
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid lock queue order");
+        if text.len() as u64 > MAX_ORDER_BYTES || !text.ends_with('\n') {
+            return Err(invalid());
+        }
+        let mut lines = text.lines();
+        let (last, retired) = lines
+            .next()
+            .and_then(|line| line.split_once(' '))
+            .and_then(|(last, retired)| Some((last.parse().ok()?, retired.parse().ok()?)))
+            .filter(|(last, retired)| retired <= last)
+            .ok_or_else(invalid)?;
+        let mut tickets: Vec<Place> = Vec::new();
+        let mut seen = HashSet::new();
+        for line in lines {
+            let (seq, token) = line
+                .split_once(' ')
+                .and_then(|(seq, token)| Some((seq.parse::<u64>().ok()?, RunToken::parse(token)?)))
+                .filter(|(seq, _)| {
+                    *seq > tickets.last().map_or(0, |ticket| ticket.seq) && *seq <= last
+                })
+                .ok_or_else(invalid)?;
+            if tickets.len() == MAX_TICKETS || !seen.insert(token.clone()) {
+                return Err(invalid());
+            }
+            tickets.push(Place { seq, token });
+        }
+        Ok(Self {
+            source: Some((file, (meta.dev(), meta.ino()))),
+            last,
+            retired,
+            tickets,
+        })
+    }
+
+    fn append(&mut self, token: &RunToken) -> io::Result<()> {
+        self.tickets.retain(|ticket| &ticket.token != token);
+        if self.tickets.len() >= MAX_TICKETS {
+            return Err(io::Error::other("the lock queue is full"));
+        }
+        self.last = self
+            .last
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("the queue ticket sequence is exhausted"))?;
+        self.tickets.push(Place {
+            seq: self.last,
+            token: token.clone(),
+        });
+        Ok(())
+    }
+
+    fn prune(&mut self, dir: &Path) {
+        // Cancellation never takes the order mutex. Keep its bounded
+        // entry until a later transaction observes that the record is gone.
+        // An unreadable record still belongs in the listing.
+        self.tickets
+            .retain(|ticket| !matches!(live_record(dir, &ticket.token), Ok(None)));
+    }
+
+    fn has_predecessor(
+        &self,
+        dir: &Path,
+        before: Option<u64>,
+        observations: &mut Observations,
+    ) -> io::Result<bool> {
+        let ahead = |seq| seq > self.retired && before.is_none_or(|mine| seq < mine);
+        observations.0.retain(|seq, _| ahead(*seq));
+        for ticket in self.tickets.iter().filter(|ticket| ahead(ticket.seq)) {
+            let Some(file) = live_file(&entry_path(dir, &ticket.token, QUEUED_EXT))? else {
+                continue;
+            };
+            let mut pulse = [0; HEARTBEAT_BYTES];
+            file.read_exact_at(&mut pulse, 0)?;
+            if observations.fresh(ticket.seq, u64::from_le_bytes(pulse), Instant::now()) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn commit(
+        &self,
+        dir: &Path,
+        mutex: File,
+        try_lock: &mut dyn FnMut() -> io::Result<bool>,
+    ) -> io::Result<Commit> {
+        let stage = entry_path(dir, &mint_token()?, PENDING_EXT);
+        let path = dir.join(ORDER);
+        let expected = self.source.as_ref().map(|(_, id)| *id);
+        let mut outcome = Commit::Retry;
+        let mut entered = false;
+        let rejected = || io::Error::from(io::ErrorKind::WouldBlock);
+        let result = pending_lock::publish_with(
+            &stage,
+            &path,
+            |file| {
+                writeln!(file, "{} {}", self.last, self.retired)?;
+                for ticket in &self.tickets {
+                    writeln!(file, "{} {}", ticket.seq, ticket.token.as_str())?;
+                }
+                Ok(())
+            },
+            |from, to| {
+                let mutex = mutex;
+                if !try_exclusive(&mutex)? || order_id(to)? != expected {
+                    return Err(rejected());
+                }
+                // Only constant-size work under this descriptor's flock.
+                if !try_lock()? {
+                    outcome = Commit::Busy;
+                    return Err(rejected());
+                }
+                entered = true;
+                fs::rename(from, to)?;
+                outcome = Commit::Taken;
+                Ok(())
+            },
+        );
+        match result {
+            Ok(_) => Ok(outcome),
+            Err(PublishError::Raced(_)) if !entered => Ok(Commit::Retry),
+            Err(PublishError::Failed(error))
+                if !entered
+                    && error.kind() == io::ErrorKind::WouldBlock
+                    && error.get_ref().is_none()
+                    && error.raw_os_error().is_none() =>
+            {
+                Ok(outcome)
+            }
+            Err(PublishError::Failed(error) | PublishError::Raced(error)) => Err(error),
         }
     }
-    out.sort_by(|a, b| (a.seq, a.token.as_str()).cmp(&(b.seq, b.token.as_str())));
-    Ok(out)
 }
 
-/// The admission index, with gone tickets saved for cleanup after a taken
-/// lock. Liveness decides whether a ticket holds a place. Deferring unlink
-/// failures keeps them out of admission and avoids warning every poll round.
-fn settled_index(dir: &Path, gone: &mut Vec<IndexedTicket>) -> io::Result<Vec<IndexedTicket>> {
-    let mut out = Vec::new();
-    for ticket in index(dir)? {
-        if place(dir, &ticket.token)? == Place::Gone {
-            gone.push(ticket);
-        } else {
-            out.push(ticket);
+fn order_id(path: &Path) -> io::Result<Option<(u64, u64)>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(Some((meta.dev(), meta.ino()))),
+        Ok(_) => Err(io::Error::other("lock queue order is not a regular file")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[derive(Default)]
+struct Observations(HashMap<u64, (u64, Instant)>);
+
+impl Observations {
+    fn fresh(&mut self, seq: u64, pulse: u64, now: Instant) -> bool {
+        let sample = self.0.entry(seq).or_insert((pulse, now));
+        if sample.0 != pulse {
+            *sample = (pulse, now);
         }
+        now.duration_since(sample.1) < HEARTBEAT_GRACE
     }
-    Ok(out)
-}
-
-/// Where a ticket's waiter stands, read from its stable record.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Place {
-    /// Live, heartbeat within [`HEARTBEAT_GRACE`].
-    Fresh,
-    /// Live, heartbeat older than the grace: may be passed.
-    Stale,
-    /// Exited, cancelled or claimed: holds no place.
-    Gone,
-}
-
-fn place(dir: &Path, token: &RunToken) -> io::Result<Place> {
-    let file = match open_lock(&entry_path(dir, token, QUEUED_EXT), LockAccess::ReadOnly) {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Place::Gone),
-        Err(e) => return Err(e),
-    };
-    if try_shared(&file)? {
-        return Ok(Place::Gone);
-    }
-    let age = file
-        .metadata()?
-        .modified()?
-        .elapsed()
-        .unwrap_or(Duration::ZERO);
-    Ok(if age >= HEARTBEAT_GRACE {
-        Place::Stale
-    } else {
-        Place::Fresh
-    })
 }
 
 impl Drop for Ticket {
     fn drop(&mut self) {
-        // Whichever name this waiter holds by now; a claimed ticket holds
-        // neither.
-        drop(std::fs::remove_file(entry_path(
-            &self.dir,
-            &self.token,
-            QUEUED_EXT,
-        )));
-        drop(std::fs::remove_file(entry_path(
-            &self.dir,
-            &self.token,
-            CANCEL_EXT,
-        )));
+        for ext in [QUEUED_EXT, CANCEL_EXT] {
+            if let Err(error) = remove_if_present(&entry_path(&self.dir, &self.token, ext)) {
+                self.console
+                    .warn(&format!("cannot remove lock queue record: {error}"));
+            }
+        }
     }
 }
 
-/// Remove what dead waiters left: every `.queued` and `.cancel` file whose
-/// exclusive flock this process can take, and every `.pending` one past its
-/// grace whose flock it can take. Best effort: a file that cannot be locked
-/// or inspected stays.
-fn sweep(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
+fn live_file(path: &Path) -> io::Result<Option<File>> {
+    match open_lock(path, LockAccess::ReadOnly) {
+        Ok(file) => Ok((!try_shared(&file)?).then_some(file)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn live_record(dir: &Path, token: &RunToken) -> io::Result<Option<(File, Standing)>> {
+    if let Some(file) = live_file(&entry_path(dir, token, QUEUED_EXT))? {
+        return Ok(Some((file, Standing::Waiting)));
+    }
+    Ok(live_file(&entry_path(dir, token, CANCEL_EXT))?.map(|file| (file, Standing::Cancelling)))
+}
+
+fn sweep(dir: &Path) -> io::Result<()> {
+    let mut result = Ok(());
+    for entry in fs::read_dir(dir)?.take(MAX_SWEEP_ENTRIES) {
+        let entry = entry?;
         let name = entry.file_name();
-        let Some((stem, ext)) = name.to_str().and_then(|n| n.split_once('.')) else {
+        let Some((stem, ext)) = name.to_str().and_then(|name| name.split_once('.')) else {
             continue;
         };
         if RunToken::parse(stem).is_none() {
+            // Empty ticket files from the former index are reclaimable.
+            if ext == "ticket"
+                && let Some((seq, token)) = stem.split_once('-')
+                && seq.parse::<u64>().is_ok()
+                && RunToken::parse(token).is_some()
+            {
+                result = result.and(remove_if_present(&entry.path()));
+            }
             continue;
         }
         let path = entry.path();
-        match ext {
-            QUEUED_EXT | CANCEL_EXT => pending_lock::sweep_unlocked(&path, LockAccess::ReadOnly),
-            PENDING_EXT => {
-                pending_lock::sweep_pending(&path, LockAccess::ReadOnly, SystemTime::now);
-            }
-            _ => {}
-        }
+        let swept = match ext {
+            QUEUED_EXT | CANCEL_EXT | PENDING_EXT => sweep_record(&path, ext == PENDING_EXT),
+            _ => Ok(()),
+        };
+        result = result.and(swept);
+    }
+    result
+}
+
+fn sweep_record(path: &Path, pending: bool) -> io::Result<()> {
+    let file = match open_lock(path, LockAccess::ReadOnly) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let meta = file.metadata()?;
+    if pending && !pending_lock::pending_aged(&meta, SystemTime::now)? {
+        return Ok(());
+    }
+    if try_exclusive(&file)? && order_id(path)? == Some((meta.dev(), meta.ino())) {
+        remove_if_present(path)?;
+    }
+    Ok(())
+}
+
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
     }
 }
 
@@ -523,94 +548,69 @@ pub struct Entry {
     pub record: Result<WaiterRecord, String>,
 }
 
-/// Every live entry under `dir`, in admission order (unreadable ones last). Reads
-/// only: nothing is swept. A missing directory is an empty queue; one that
-/// cannot be read is an error.
+/// Read the committed order, then the live records it references.
 pub fn list(dir: &Path) -> io::Result<Vec<Entry>> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e),
-    };
+    let order = Order::load(dir)?;
     let mut out = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some((stem, ext)) = name.to_str().and_then(|n| n.split_once('.')) else {
-            continue;
-        };
-        let Some(token) = RunToken::parse(stem) else {
-            continue;
-        };
-        let standing = match ext {
-            QUEUED_EXT => Standing::Waiting,
-            CANCEL_EXT => Standing::Cancelling,
-            _ => continue,
-        };
-        let file = match open_lock(&entry.path(), LockAccess::ReadOnly) {
-            Ok(file) => file,
-            // Left the queue since the directory was read.
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                out.push(Entry {
-                    token,
-                    standing,
-                    record: Err(format!("cannot open its record: {e}")),
-                });
-                continue;
-            }
-        };
-        // A shared probe conflicts only with the waiter's exclusive flock.
-        let record = match try_shared(&file) {
-            // Nobody holds it: a dead waiter's leftover.
-            Ok(true) => continue,
-            // Through the descriptor already open: the record is immutable,
-            // and its name can go (a claim, another kill's rename) at any
-            // moment without making it unreadable.
-            Ok(false) => read_record(&file)
-                .map_err(|e| format!("cannot read its record: {e}"))
-                .and_then(|bytes| {
-                    WaiterRecord::decode(&bytes).ok_or_else(|| "its record does not decode".into())
-                }),
-            Err(e) => Err(format!("cannot probe its flock: {e}")),
+    let mut bytes_left = MAX_RECORD_BYTES * 2;
+    for ticket in order
+        .tickets
+        .iter()
+        .filter(|ticket| ticket.seq > order.retired)
+        .chain(
+            order
+                .tickets
+                .iter()
+                .filter(|ticket| ticket.seq <= order.retired),
+        )
+    {
+        let (standing, record) = match live_record(dir, &ticket.token) {
+            Ok(Some((file, standing))) => (
+                standing,
+                read_record(file, &mut bytes_left)
+                    .map_err(|e| format!("cannot read its record: {e}"))
+                    .and_then(|bytes| {
+                        WaiterRecord::decode(&bytes)
+                            .ok_or_else(|| "its record does not decode".into())
+                    }),
+            ),
+            Ok(None) => continue,
+            Err(e) => (
+                Standing::Waiting,
+                Err(format!("cannot inspect its record: {e}")),
+            ),
         };
         out.push(Entry {
-            token,
+            token: ticket.token.clone(),
             standing,
             record,
         });
     }
-    // Admission order: a waiter with a place by its seq, then those without
-    // one (joining, forfeited, or just admitted) by when they joined. Best
-    // effort: `brokkr kill` cancels from this list, and needs only the
-    // records, so an unreadable index costs the order and nothing else.
-    let seqs: std::collections::HashMap<RunToken, u64> = index(dir)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|ticket| (ticket.token, ticket.seq))
-        .collect();
-    out.sort_by_key(|e| {
-        let seq = seqs.get(&e.token).copied();
-        (
-            seq.is_none(),
-            seq,
-            e.record.as_ref().map_or(u64::MAX, |r| r.joined),
-            e.token.as_str().to_owned(),
-        )
-    });
     Ok(out)
 }
 
-fn read_record(file: &File) -> io::Result<Vec<u8>> {
-    use std::io::Read as _;
-    let oversized = || io::Error::new(io::ErrorKind::InvalidData, "waiter record exceeds 32 MiB");
-    if file.metadata()?.len() > MAX_RECORD_BYTES {
+fn read_record(mut file: File, bytes_left: &mut u64) -> io::Result<Vec<u8>> {
+    let size = file
+        .metadata()?
+        .len()
+        .saturating_sub(HEARTBEAT_BYTES as u64);
+    let limit = (*bytes_left).min(MAX_RECORD_BYTES);
+    let oversized = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "waiter record exceeds the remaining queue read budget",
+        )
+    };
+    if size > limit {
         return Err(oversized());
     }
+    file.seek(io::SeekFrom::Start(HEARTBEAT_BYTES as u64))?;
     let mut bytes = Vec::new();
-    // Check the actual read as well, in case the file grew after metadata().
-    file.take(MAX_RECORD_BYTES + 1).read_to_end(&mut bytes)?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_RECORD_BYTES {
+    let result = file.take(limit + 1).read_to_end(&mut bytes);
+    let read = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    *bytes_left = bytes_left.saturating_sub(read);
+    result?;
+    if read > limit {
         return Err(oversized());
     }
     Ok(bytes)
@@ -682,7 +682,7 @@ pub fn confirm(committed: &[&Committed], budget: Duration) -> Vec<io::Result<boo
         if settled || Instant::now() >= deadline {
             return released;
         }
-        std::thread::sleep(CANCEL_POLL);
+        std::thread::sleep(CANCEL_POLL.min(deadline.saturating_duration_since(Instant::now())));
     }
 }
 
@@ -713,7 +713,7 @@ mod tests {
     #[test]
     fn a_joined_waiter_is_listed_and_leaves_on_drop() {
         let dir = crate::test_scratch::scratch("lock_queue", "join");
-        let ticket = Ticket::join(&dir, &record("p")).unwrap();
+        let ticket = join(&dir, "p");
         let listed = list(&dir).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].standing, Standing::Waiting);
@@ -728,9 +728,10 @@ mod tests {
                 .as_deref(),
             Some("p")
         );
+        let token = ticket.token.clone();
         drop(ticket);
         assert!(list(&dir).unwrap().is_empty());
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        assert!(!entry_path(&dir, &token, QUEUED_EXT).exists());
     }
 
     /// The handshake: a committed cancel is seen by the waiter, makes its
@@ -738,7 +739,7 @@ mod tests {
     #[test]
     fn a_committed_cancel_wins_over_the_claim() {
         let dir = crate::test_scratch::scratch("lock_queue", "cancel");
-        let ticket = Ticket::join(&dir, &record("p")).unwrap();
+        let ticket = join(&dir, "p");
         let token = list(&dir).unwrap().remove(0).token;
         let Cancel::Committed(committed) = cancel(&dir, &token).unwrap() else {
             panic!("the cancel must commit");
@@ -765,7 +766,7 @@ mod tests {
     #[test]
     fn a_claim_wins_over_a_later_cancel() {
         let dir = crate::test_scratch::scratch("lock_queue", "claim");
-        let ticket = Ticket::join(&dir, &record("p")).unwrap();
+        let ticket = join(&dir, "p");
         let token = list(&dir).unwrap().remove(0).token;
         assert!(ticket.claim().unwrap());
         assert!(
@@ -783,216 +784,153 @@ mod tests {
         }
     }
 
-    fn tokens(dir: &Path) -> Vec<RunToken> {
-        index(dir)
+    fn join(dir: &Path, scope: &str) -> Ticket {
+        Ticket::join(&ConsoleSession::new(), dir, &record(scope)).unwrap()
+    }
+
+    #[test]
+    fn an_exhausted_sequence_refuses_a_new_ticket() {
+        let dir = scratch("sequence_exhausted");
+        fs::write(dir.join(ORDER), format!("{} 0\n", u64::MAX)).unwrap();
+        let error = Ticket::join(&ConsoleSession::new(), &dir, &record("p"))
+            .err()
+            .expect("sequence is exhausted");
+        assert!(error.to_string().contains("sequence is exhausted"));
+        assert!(list(&dir).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_prepared_waiter_becomes_visible_with_its_place() {
+        let dir = scratch("join_visibility");
+        let (staged, _file) = Ticket::prepare(&dir, &record("staged").encode().unwrap())
+            .unwrap_or_else(|_| panic!("prepare failed"));
+        let later = join(&dir, "later");
+        let seen = list(&dir).unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].token, later.token);
+
+        let mut order = Order::load(&dir).unwrap();
+        order.append(&staged).unwrap();
+        assert!(
+            order
+                .commit(&dir, later.open_mutex().unwrap(), &mut || Ok(true))
+                .unwrap()
+                == Commit::Taken
+        );
+        let seen: Vec<_> = list(&dir)
             .unwrap()
             .into_iter()
-            .map(|ticket| ticket.token)
-            .collect()
-    }
-
-    /// Set a ticket's heartbeat back past the grace, as a stopped waiter's.
-    fn age(ticket: &Ticket) {
-        let old = std::time::SystemTime::now() - HEARTBEAT_GRACE * 5;
-        ticket.file.set_modified(old).unwrap();
+            .map(|entry| entry.token)
+            .collect();
+        assert_eq!(seen, [later.token.clone(), staged]);
     }
 
     #[test]
-    fn an_exhausted_sequence_refuses_a_new_ticket_without_trying_the_lock() {
-        let console = &crate::output::ConsoleSession::new();
-        let dir = scratch("sequence_exhausted");
-        let older = Ticket::join(&dir, &record("p")).unwrap();
-        let younger = Ticket::join(&dir, &record("p")).unwrap();
-        create_ticket(&dir, u64::MAX, &older.token).unwrap();
+    fn committing_against_an_obsolete_snapshot_cannot_try_the_lock() {
+        let dir = scratch("stale_order");
+        let snapshot = Order::load(&dir).unwrap();
+        let newer = join(&dir, "newer");
         let calls = std::cell::Cell::new(0);
-        let error = younger
-            .admit(console, &mut try_lock(&calls, true))
-            .unwrap_err();
-        assert!(error.to_string().contains("sequence is exhausted"));
+        let tried = snapshot
+            .commit(
+                &dir,
+                newer.open_mutex().unwrap(),
+                &mut try_lock(&calls, true),
+            )
+            .unwrap();
+        assert!(tried == Commit::Retry);
         assert_eq!(calls.get(), 0);
-        assert_eq!(tokens(&dir), std::slice::from_ref(&older.token));
     }
 
     #[test]
-    fn a_max_sequence_ticket_is_listed_before_an_unplaced_waiter() {
-        let dir = scratch("sequence_list_order");
-        let unplaced = Ticket::join(&dir, &record("unplaced")).unwrap();
-        let mut later = record("placed");
-        later.joined += 1;
-        let placed = Ticket::join(&dir, &later).unwrap();
-        create_ticket(&dir, u64::MAX, &placed.token).unwrap();
-
-        let listed: Vec<_> = list(&dir).unwrap().into_iter().map(|e| e.token).collect();
-        assert_eq!(listed, [placed.token.clone(), unplaced.token.clone()]);
-    }
-
-    #[test]
-    fn a_gone_ticket_that_cannot_be_unlinked_does_not_use_a_sequence() {
-        let console = &crate::output::ConsoleSession::new();
-        let dir = scratch("gone_cleanup_failure");
-        let dead = Ticket::join(&dir, &record("gone")).unwrap();
-        let stuck = ticket_path(&dir, u64::MAX, &dead.token);
-        std::fs::create_dir(&stuck).unwrap();
-        drop(dead);
-
-        let calls = std::cell::Cell::new(0);
-        let waiter = Ticket::join(&dir, &record("waiting")).unwrap();
-        assert!(!waiter.admit(console, &mut try_lock(&calls, false)).unwrap());
-        assert_eq!(calls.get(), 1);
-        assert!(ticket_path(&dir, 0, &waiter.token).is_file());
-        assert!(waiter.admit(console, &mut try_lock(&calls, true)).unwrap());
-        assert!(waiter.claim().unwrap());
-        assert_eq!(
-            admit_nonblocking(console, &dir, &mut try_lock(&calls, true)).unwrap(),
-            Some(true)
-        );
-        assert_eq!(calls.get(), 3);
-        assert!(stuck.is_dir());
-        assert!(!ticket_path(&dir, 0, &waiter.token).exists());
-    }
-
-    #[test]
-    fn a_taken_lock_survives_partial_ticket_cleanup() {
-        let console = &crate::output::ConsoleSession::new();
-        for blocking in [true, false] {
-            let name = if blocking {
-                "cleanup_wait"
-            } else {
-                "cleanup_nowait"
-            };
-            let dir = scratch(name);
-            let first = Ticket::join(&dir, &record("p")).unwrap();
-            let second = Ticket::join(&dir, &record("p")).unwrap();
-            create_ticket(&dir, 0, &first.token).unwrap();
-            // A directory with a ticket name is indexed but cannot be unlinked.
-            let stuck = ticket_path(&dir, 1, &second.token);
-            std::fs::create_dir(&stuck).unwrap();
-            age(&first);
-            age(&second);
-            let calls = std::cell::Cell::new(0);
-            if blocking {
-                let winner = Ticket::join(&dir, &record("p")).unwrap();
-                assert!(winner.admit(console, &mut try_lock(&calls, true)).unwrap());
-            } else {
-                assert_eq!(
-                    admit_nonblocking(console, &dir, &mut try_lock(&calls, true)).unwrap(),
-                    Some(true)
-                );
-            }
-            assert_eq!(calls.get(), 1);
-            assert_eq!(tokens(&dir), std::slice::from_ref(&second.token));
-            std::fs::remove_dir(stuck).unwrap();
-        }
-    }
-
-    /// The younger of two placed waiters never tries the lock while the older
-    /// one is live, however the lock stands; the older one then takes it.
-    #[test]
-    fn waiters_are_admitted_in_arrival_order() {
-        let console = &crate::output::ConsoleSession::new();
+    fn waiters_are_admitted_in_committed_arrival_order() {
         let dir = scratch("fifo");
         let calls = std::cell::Cell::new(0);
-        let older = Ticket::join(&dir, &record("p")).unwrap();
-        assert!(!older.admit(console, &mut try_lock(&calls, false)).unwrap());
-        let younger = Ticket::join(&dir, &record("p")).unwrap();
-        assert!(
-            !younger
-                .admit(console, &mut try_lock(&calls, false))
-                .unwrap()
-        );
-        assert_eq!(calls.get(), 1, "the younger waiter was not next");
-        assert_eq!(tokens(&dir), [older.token.clone(), younger.token.clone()]);
-        // The lock is free now; still only the older waiter may try.
-        assert!(!younger.admit(console, &mut try_lock(&calls, true)).unwrap());
-        assert_eq!(calls.get(), 1);
-        assert!(older.admit(console, &mut try_lock(&calls, true)).unwrap());
-        assert_eq!(tokens(&dir), std::slice::from_ref(&younger.token));
-        assert!(younger.admit(console, &mut try_lock(&calls, true)).unwrap());
-    }
-
-    /// A stale head keeps its place through a failed try, loses it only to a
-    /// successful one, and rejoins behind every waiter placed meanwhile.
-    #[test]
-    fn a_stale_head_is_passed_only_by_a_taken_lock_and_rejoins_at_the_tail() {
-        let console = &crate::output::ConsoleSession::new();
-        let dir = scratch("stale-head");
-        let calls = std::cell::Cell::new(0);
-        let head = Ticket::join(&dir, &record("p")).unwrap();
-        assert!(!head.admit(console, &mut try_lock(&calls, false)).unwrap());
-        let passer = Ticket::join(&dir, &record("p")).unwrap();
-        assert!(!passer.admit(console, &mut try_lock(&calls, false)).unwrap());
-        age(&head);
-        // The lock is held: the passer tries and fails, and nobody forfeits.
-        assert!(!passer.admit(console, &mut try_lock(&calls, false)).unwrap());
-        assert_eq!(tokens(&dir), [head.token.clone(), passer.token.clone()]);
-        assert!(passer.admit(console, &mut try_lock(&calls, true)).unwrap());
-        assert!(tokens(&dir).is_empty(), "the stale place was forfeited");
-        let third = Ticket::join(&dir, &record("p")).unwrap();
-        assert!(!third.admit(console, &mut try_lock(&calls, false)).unwrap());
-        // The head resumes: its place is gone, so it takes the tail.
-        head.heartbeat().unwrap();
-        let before = calls.get();
-        assert!(!head.admit(console, &mut try_lock(&calls, true)).unwrap());
-        assert_eq!(calls.get(), before, "the rejoined head is not next");
-        assert_eq!(tokens(&dir), [third.token.clone(), head.token.clone()]);
-    }
-
-    /// A non-blocking try refuses behind a live place even with the lock
-    /// free, and on an absent queue decides under the mutex and tries.
-    #[test]
-    fn a_nonblocking_try_does_not_pass_a_waiter() {
-        let console = &crate::output::ConsoleSession::new();
-        let dir = scratch("nonblocking");
-        let calls = std::cell::Cell::new(0);
-        let absent = dir.join("absent");
+        let mut older = join(&dir, "older");
+        let mut younger = join(&dir, "younger");
+        assert!(!younger.admit(&mut try_lock(&calls, true)).unwrap());
         assert_eq!(
-            admit_nonblocking(console, &absent, &mut try_lock(&calls, true)).unwrap(),
-            Some(true)
-        );
-        assert!(absent.join(ADMIT_LOCK).exists());
-        let waiter = Ticket::join(&dir, &record("p")).unwrap();
-        assert!(!waiter.admit(console, &mut try_lock(&calls, false)).unwrap());
-        let before = calls.get();
-        assert_eq!(
-            admit_nonblocking(console, &dir, &mut try_lock(&calls, true)).unwrap(),
+            admit_nonblocking(&dir, &mut try_lock(&calls, true)).unwrap(),
             None
         );
-        assert_eq!(calls.get(), before, "it never tried the lock");
-        // A stale waiter is passed, and only by a taken lock.
-        age(&waiter);
         assert_eq!(
-            admit_nonblocking(console, &dir, &mut try_lock(&calls, false)).unwrap(),
-            Some(false)
+            calls.get(),
+            0,
+            "both attempts ran before the older waiter's first try"
         );
-        assert_eq!(tokens(&dir), std::slice::from_ref(&waiter.token));
-        assert_eq!(
-            admit_nonblocking(console, &dir, &mut try_lock(&calls, true)).unwrap(),
-            Some(true)
-        );
-        assert!(tokens(&dir).is_empty());
+        assert!(older.admit(&mut try_lock(&calls, true)).unwrap());
+        assert!(older.claim().unwrap());
+        assert!(younger.admit(&mut try_lock(&calls, true)).unwrap());
     }
 
-    /// A dead or cancelled waiter's place is swept, not waited behind.
+    #[test]
+    fn a_stale_head_is_passed_only_by_a_taken_lock_and_rejoins_at_the_tail() {
+        let dir = scratch("stale-head");
+        let mut head = join(&dir, "head");
+        let mut passer = join(&dir, "passer");
+        let calls = std::cell::Cell::new(0);
+        let seq = Order::load(&dir).unwrap().tickets[0].seq;
+        let old = Instant::now().checked_sub(HEARTBEAT_GRACE).unwrap();
+        passer.observations.0.insert(seq, (head.pulse, old));
+        // A new heartbeat wins over a full quiet interval.
+        head.heartbeat().unwrap();
+        assert!(!passer.admit(&mut try_lock(&calls, false)).unwrap());
+        assert_eq!(calls.get(), 0);
+        head.file
+            .set_modified(SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
+        passer.observations.0.insert(seq, (head.pulse, old));
+        assert!(!passer.admit(&mut try_lock(&calls, false)).unwrap());
+        assert_eq!(Order::load(&dir).unwrap().retired, 0);
+
+        assert!(passer.admit(&mut try_lock(&calls, true)).unwrap());
+        assert!(passer.claim().unwrap());
+        let second = join(&dir, "second");
+        assert!(!head.admit(&mut try_lock(&calls, true)).unwrap());
+        let order = Order::load(&dir).unwrap();
+        assert_eq!(order.tickets[0].token, second.token);
+        assert_eq!(order.tickets[1].token, head.token);
+        assert!(matches!(
+            cancel(&dir, &head.token).unwrap(),
+            Cancel::Committed(_)
+        ));
+        assert!(!head.claim().unwrap());
+    }
+
     #[test]
     fn a_gone_waiters_place_does_not_block() {
-        let console = &crate::output::ConsoleSession::new();
         let dir = scratch("gone");
-        let calls = std::cell::Cell::new(0);
-        let dead = Ticket::join(&dir, &record("p")).unwrap();
-        assert!(!dead.admit(console, &mut try_lock(&calls, false)).unwrap());
-        let cancelled = Ticket::join(&dir, &record("p")).unwrap();
-        assert!(
-            !cancelled
-                .admit(console, &mut try_lock(&calls, false))
-                .unwrap()
-        );
-        let me = Ticket::join(&dir, &record("p")).unwrap();
+        let dead = join(&dir, "dead");
+        let cancelled = join(&dir, "cancelled");
+        let mut me = join(&dir, "me");
         drop(dead);
         assert!(matches!(
             cancel(&dir, &cancelled.token).unwrap(),
             Cancel::Committed(_)
         ));
-        assert!(me.admit(console, &mut try_lock(&calls, true)).unwrap());
+        assert!(me.admit(&mut || Ok(true)).unwrap());
+    }
+
+    #[test]
+    fn cancellation_remains_available_while_the_admission_mutex_is_held() {
+        let dir = scratch("cancel_while_admitting");
+        let waiter = join(&dir, "waiter");
+        let mutex = waiter.open_mutex().unwrap();
+        assert!(try_exclusive(&mutex).unwrap());
+        let token = list(&dir).unwrap().remove(0).token;
+        assert!(matches!(
+            cancel(&dir, &token).unwrap(),
+            Cancel::Committed(_)
+        ));
+        assert!(!waiter.claim().unwrap());
+    }
+
+    #[test]
+    fn an_unreadable_order_is_an_error() {
+        let dir = scratch("bad_order");
+        fs::write(dir.join(ORDER), "invalid").unwrap();
+        assert!(list(&dir).is_err());
+        assert!(admit_nonblocking(&dir, &mut || panic!("must not try the lock")).is_err());
     }
 
     fn scratch(name: &str) -> PathBuf {
@@ -1008,9 +946,9 @@ mod tests {
         let dead = entry_path(&dir, &token, QUEUED_EXT);
         std::fs::write(&dead, record("gone").encode().unwrap()).unwrap();
         assert!(list(&dir).unwrap().is_empty());
-        let live = Ticket::join(&dir, &record("p")).unwrap();
+        let live = join(&dir, "p");
         assert!(!dead.exists(), "the join swept the dead record");
-        sweep(&dir);
+        sweep(&dir).unwrap();
         assert_eq!(
             list(&dir).unwrap().len(),
             1,

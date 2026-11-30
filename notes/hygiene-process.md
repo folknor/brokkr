@@ -58,20 +58,6 @@ Reported by: process-and-reservations, lock.
 
 A shared home across machines can give the same flock to processes whose PIDs and sockets belong to different kernels.
 
-## PROC-020 - Queue order and liveness rest on mtime and a mutex over I/O
-
-Sites: `src/lock/queue.rs`, `src/lock/hold_protocol.rs`, `docs/commands/check.hygiene.md`.
-A record becomes visible to `kill` before its waiter has a ticket, and a later or nonblocking waiter can take `admit.lock` first. The reference defines arrival as ticket creation, the docs say join order. A cancelled ticket can leave an index entry. `admit.lock` covers directory scans, metadata, opens, flock attempts and ticket changes, so a stalled operation blocks everyone. Heartbeat liveness uses mtime: a forward clock jump forfeits a healthy waiter, a future mtime keeps a stopped one fresh, and heartbeat failures are discarded. Scans are unbounded and records are read to EOF. Sweeps swallow errors, and an unreadable index silently changes order. Queue defects are in `bugs.md`.
-Enforcement: one queue transaction or coordinator with a sequence number and a monotonic clock, and interleaving tests.
-Reported by: lock.
-
-## PROC-021 - The holder file and socket publish different snapshots
-
-Sites: `src/lock/mod.rs`, `src/lock/record.rs`, `src/lock/hold_protocol.rs`, `src/disk_gate.rs`.
-A failed live metadata write clears file fields while `LockInner::publish` still sends the original snapshot, so status can show children hard kill has dropped. The file is rewritten in place (write then truncate) with double reads, which can match a paused partial write. `LockState` is held over process checks, writes, socket publication and warnings. Service setup and the disk gate run before the holder address is published, and release drops the service before restoring cgroup and tree, leaving windows with an unaddressable flock. The acquired line prints before drain and tree activation finish, though the docs say it avoids announcing a later-abandoned acquisition. The 120 s drain budget can be exceeded by synchronous reap, I/O or `EINTR`.
-Enforcement: stable flock inode for exclusion, a bounded atomic acquisition-tagged snapshot published elsewhere, and one deadline through bounded operations.
-Reported by: lock.
-
 ## Reservations
 
 ## fstrim

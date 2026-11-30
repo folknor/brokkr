@@ -14,6 +14,7 @@ use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use crate::error::{DevError, EXIT_FAILURE};
 use crate::output;
@@ -281,11 +282,15 @@ fn protection(pid: u32, comm: &str) -> Protection {
     }
 }
 
-fn read_proc(report_incomplete: impl FnOnce(&str)) -> Result<HashMap<u32, ProcEntry>, ScanRefusal> {
+fn read_proc(
+    scope: ReapScope<'_>,
+    report_incomplete: impl FnOnce(&str),
+) -> Result<HashMap<u32, ProcEntry>, ScanRefusal> {
     if !crate::process::procfs_is_own_namespace() {
         return Err(ScanRefusal::ProcNamespace);
     }
-    let snapshot = crate::process::ProcTable::snapshot().map_err(ScanRefusal::Proc)?;
+    let snapshot =
+        crate::process::ProcTable::snapshot_while(|| scope.active()).map_err(ScanRefusal::Proc)?;
     // Report gaps while retaining verified candidates. An unrelated unreadable
     // row cannot prevent recovery from a visible blocker. A root still needs
     // a complete ancestry chain, a fresh identity and, for automatic reaps,
@@ -296,6 +301,7 @@ fn read_proc(report_incomplete: impl FnOnce(&str)) -> Result<HashMap<u32, ProcEn
     }
     let table: HashMap<_, _> = snapshot
         .iter()
+        .take_while(|_| scope.active())
         .map(|(&pid, stat)| {
             (
                 pid.get(),
@@ -308,6 +314,7 @@ fn read_proc(report_incomplete: impl FnOnce(&str)) -> Result<HashMap<u32, ProcEn
             )
         })
         .collect();
+    scope.check()?;
     let mut cursor = table.get(&std::process::id());
     for _ in 0..=ANCESTRY_DEPTH_LIMIT {
         let Some(entry) = cursor else { break };
@@ -331,10 +338,14 @@ fn parent_of<'a>(table: &'a HashMap<u32, ProcEntry>, child: &ProcEntry) -> Optio
 
 /// Find visible cargo-family candidates, leaves first. Stop when the ancestry
 /// is protected or cannot be verified from this snapshot.
-fn classify(table: &HashMap<u32, ProcEntry>, ownership: Ownership) -> Vec<Stray> {
+fn classify(
+    table: &HashMap<u32, ProcEntry>,
+    ownership: Ownership,
+    scope: ReapScope<'_>,
+) -> Vec<Stray> {
     let exemptions = ownership.exemptions(table);
     let mut strays = Vec::new();
-    for (&pid, entry) in table {
+    for (&pid, entry) in table.iter().take_while(|_| scope.active()) {
         if !is_cargo_family(&entry.comm)
             || entry.protection != Protection::None
             || ownership.owns(pid, &exemptions)
@@ -407,10 +418,30 @@ impl FileId {
 enum ReapScope<'a> {
     Host,
     TargetDirs(&'a [PathBuf]),
-    CompileLease(FileId),
+    CompileLease { file: FileId, deadline: Instant },
 }
 
 impl ReapScope<'_> {
+    fn active(self) -> bool {
+        match self {
+            Self::CompileLease { deadline, .. } => {
+                Instant::now() < deadline && !crate::shutdown::should_unwind()
+            }
+            _ => true,
+        }
+    }
+
+    fn check(self) -> Result<(), ScanRefusal> {
+        if self.active() {
+            Ok(())
+        } else {
+            Err(ScanRefusal::Proc(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "the compile drain stopped the stray reap",
+            )))
+        }
+    }
+
     fn includes(self, stray: &Stray) -> bool {
         let proc = PathBuf::from(format!("/proc/{}", stray.pid));
         if !same_user(&proc) {
@@ -438,7 +469,7 @@ impl ReapScope<'_> {
                 }
                 has_scoped_lock(&proc, self)
             }
-            Self::CompileLease(_) => has_scoped_lock(&proc, self),
+            Self::CompileLease { .. } => has_scoped_lock(&proc, self),
         }
     }
 }
@@ -455,32 +486,39 @@ fn has_scoped_lock(proc: &Path, scope: ReapScope<'_>) -> bool {
     let Ok(entries) = fs::read_dir(proc.join("fdinfo")) else {
         return false;
     };
-    entries.flatten().any(|entry| {
-        let Ok(file) = fs::File::open(entry.path()) else {
-            return false;
-        };
-        // The lock rows precede fd-specific output (which can be large for
-        // epoll and inotify). Ignore a partial row at the end of the read.
-        let mut info = String::new();
-        if file.take(MAX_FDINFO_BYTES).read_to_string(&mut info).is_err() {
-            return false;
-        }
-        fdinfo_flocks(&info).any(|(mode, id)| match scope {
-            ReapScope::CompileLease(lease) => mode == "READ" && id == lease,
-            ReapScope::TargetDirs(dirs) => {
-                let Ok(path) = fs::read_link(proc.join("fd").join(entry.file_name())) else {
-                    return false;
-                };
-                let name = path.file_name().and_then(|name| name.to_str());
-                matches!(
-                    name,
-                    Some(".cargo-lock" | ".cargo-build-lock" | ".cargo-artifact-lock")
-                ) && dirs.iter().any(|dir| path.starts_with(dir))
-                    && FileId::from_path(&path) == Some(id)
+    entries
+        .take_while(|_| scope.active())
+        .flatten()
+        .any(|entry| {
+            let Ok(file) = fs::File::open(entry.path()) else {
+                return false;
+            };
+            // The lock rows precede fd-specific output (which can be large for
+            // epoll and inotify). Ignore a partial row at the end of the read.
+            let mut info = String::new();
+            if file
+                .take(MAX_FDINFO_BYTES)
+                .read_to_string(&mut info)
+                .is_err()
+            {
+                return false;
             }
-            ReapScope::Host => false,
+            fdinfo_flocks(&info).any(|(mode, id)| match scope {
+                ReapScope::CompileLease { file, .. } => mode == "READ" && id == file,
+                ReapScope::TargetDirs(dirs) => {
+                    let Ok(path) = fs::read_link(proc.join("fd").join(entry.file_name())) else {
+                        return false;
+                    };
+                    let name = path.file_name().and_then(|name| name.to_str());
+                    matches!(
+                        name,
+                        Some(".cargo-lock" | ".cargo-build-lock" | ".cargo-artifact-lock")
+                    ) && dirs.iter().any(|dir| path.starts_with(dir))
+                        && FileId::from_path(&path) == Some(id)
+                }
+                ReapScope::Host => false,
+            })
         })
-    })
 }
 
 fn fdinfo_flocks(info: &str) -> impl Iterator<Item = (&str, FileId)> {
@@ -501,10 +539,12 @@ fn find(
     scope: ReapScope<'_>,
     report_incomplete: impl FnOnce(&str),
 ) -> Result<Vec<Stray>, ScanRefusal> {
-    let table = read_proc(report_incomplete)?;
-    let mut strays = classify(&table, current_ownership(&table)?);
-    strays
-        .retain(|stray| scope.includes(stray) && crate::process::identity_matches(stray.identity));
+    let table = read_proc(scope, report_incomplete)?;
+    let mut strays = classify(&table, current_ownership(&table)?, scope);
+    strays.retain(|stray| {
+        scope.active() && scope.includes(stray) && crate::process::identity_matches(stray.identity)
+    });
+    scope.check()?;
     Ok(strays)
 }
 
@@ -514,11 +554,12 @@ fn collect_descendants(
     table: &HashMap<u32, ProcEntry>,
     roots: &[(usize, ProcIdentity)],
     ownership: Ownership,
+    scope: ReapScope<'_>,
     live: impl Fn(ProcIdentity) -> bool,
 ) -> Vec<(usize, ProcIdentity)> {
     let exemptions = ownership.exemptions(table);
     let mut children: HashMap<u32, Vec<&ProcEntry>> = HashMap::new();
-    for entry in table.values() {
+    for entry in table.values().take_while(|_| scope.active()) {
         children.entry(entry.ppid).or_default().push(entry);
     }
     let mut seen: HashSet<_> = roots
@@ -530,7 +571,9 @@ fn collect_descendants(
         .map(|&(depth, identity)| (depth, 0, identity))
         .collect();
     let mut out = Vec::new();
-    while let Some((depth, distance, parent)) = pending.pop() {
+    while scope.active()
+        && let Some((depth, distance, parent)) = pending.pop()
+    {
         let Some(kids) = children.get(&parent.pid().get()) else {
             continue;
         };
@@ -540,7 +583,7 @@ fn collect_descendants(
         {
             continue;
         }
-        for child in kids {
+        for child in kids.iter().take_while(|_| scope.active()) {
             let pid = child.identity.pid().get();
             if child.protection != Protection::None
                 || child.identity.start() < parent.start()
@@ -579,15 +622,16 @@ fn kill<'a>(
     // Selection and delivery use different points in time. The manual list
     // may take time to print, and an automatic root may have entered a
     // protected tree or stopped blocking the hold while we checked its fds.
-    let table = read_proc(report_incomplete)?;
+    let table = read_proc(scope, report_incomplete)?;
     let ownership = current_ownership(&table)?;
-    let fresh: HashMap<_, _> = classify(&table, ownership)
+    let fresh: HashMap<_, _> = classify(&table, ownership, scope)
         .into_iter()
         .map(|stray| (stray.identity, stray))
         .collect();
     let mut report = ReapReport::default();
     let mut targets = Vec::new();
     for stray in strays {
+        scope.check()?;
         if let Some(now) = fresh.get(&stray.identity).filter(|now| {
             now.comm == stray.comm
                 && scope.includes(now)
@@ -609,8 +653,13 @@ fn kill<'a>(
         .iter()
         .map(|&(depth, identity, _)| (depth, identity))
         .collect();
-    let descendants =
-        collect_descendants(&table, &roots, ownership, crate::process::identity_matches);
+    let descendants = collect_descendants(
+        &table,
+        &roots,
+        ownership,
+        scope,
+        crate::process::identity_matches,
+    );
     targets.extend(
         descendants
             .into_iter()
@@ -620,11 +669,12 @@ fn kill<'a>(
     // The manual scan can race a lock handoff. Recheck after the slow procfs
     // work. An atomic handoff between lock acquisition and arbitrary signals
     // would need a protocol shared with acquirers.
+    scope.check()?;
     if current_ownership(&table)? != ownership {
         return Err(ScanRefusal::UnknownHolder);
     }
-    for (_, identity, stray) in targets {
-        match signal(identity, stray.map(|s| s.comm.as_str())) {
+    for (_, identity, stray) in targets.into_iter().take_while(|_| scope.active()) {
+        match signal(identity, stray.map(|s| s.comm.as_str()), scope) {
             SignalResult::Sent => {
                 if let Some(stray) = stray {
                     report.roots_signalled += 1;
@@ -650,7 +700,11 @@ enum SignalResult {
     Unsent(String),
 }
 
-fn signal(identity: ProcIdentity, expected_comm: Option<&str>) -> SignalResult {
+fn signal(
+    identity: ProcIdentity,
+    expected_comm: Option<&str>,
+    scope: ReapScope<'_>,
+) -> SignalResult {
     let pid = identity.pid();
     let reason = match ProcStat::read(pid) {
         Ok(stat) => {
@@ -664,6 +718,9 @@ fn signal(identity: ProcIdentity, expected_comm: Option<&str>) -> SignalResult {
                 return SignalResult::Unsent(
                     "process name, ownership or protection changed".into(),
                 );
+            }
+            if !scope.active() {
+                return SignalResult::Unsent("the compile drain stopped the stray reap".into());
             }
             match crate::process::kill_verified(identity, libc::SIGKILL) {
                 Ok(crate::process::Delivery::Signalled) => return SignalResult::Sent,
@@ -800,10 +857,12 @@ pub fn reap_after_lock(console: &ConsoleSession, build_root: &crate::project::Bu
 
 /// Try to clear earlier compilers with a visible share of the lease flock.
 /// The exclusive flock in acquisition is still the proof that it drained.
-pub fn reap_for_drain(console: &ConsoleSession, lease: std::os::fd::RawFd) {
-    let signalled = FileId::from_path(Path::new(&format!("/proc/self/fd/{lease}")))
-        .is_some_and(|lease| reap_automatically(console, ReapScope::CompileLease(lease)));
-    if !signalled {
+pub fn reap_for_drain(console: &ConsoleSession, lease: std::os::fd::RawFd, deadline: Instant) {
+    let signalled =
+        FileId::from_path(Path::new(&format!("/proc/self/fd/{lease}"))).is_some_and(|file| {
+            reap_automatically(console, ReapScope::CompileLease { file, deadline })
+        });
+    if !signalled && Instant::now() < deadline && !crate::shutdown::should_unwind() {
         console.lock_msg("stray reap sent no signals to visible compile lease holders");
     }
 }
@@ -926,7 +985,7 @@ mod tests {
             (40, 30, "rustfmt"),
         ]);
         t.get_mut(&20).unwrap().protection = Protection::Tree;
-        assert!(classify(&t, foreign()).is_empty());
+        assert!(classify(&t, foreign(), ReapScope::Host).is_empty());
     }
 
     #[test]
@@ -944,8 +1003,9 @@ mod tests {
                 Ownership {
                     me: 999_999,
                     holder: Some(20),
-                    foreign_ns: None
-                }
+                    foreign_ns: None,
+                },
+                ReapScope::Host,
             )
             .is_empty()
         );
@@ -956,8 +1016,9 @@ mod tests {
                 Ownership {
                     me: 20,
                     holder: Some(20),
-                    foreign_ns: None
-                }
+                    foreign_ns: None,
+                },
+                ReapScope::Host,
             )
             .is_empty()
         );
@@ -975,7 +1036,10 @@ mod tests {
             (30, 20, "cargo"),
             (40, 30, "rustc"),
         ]);
-        let pids: Vec<u32> = classify(&t, foreign()).iter().map(|s| s.pid).collect();
+        let pids: Vec<u32> = classify(&t, foreign(), ReapScope::Host)
+            .iter()
+            .map(|s| s.pid)
+            .collect();
         assert_eq!(pids, vec![40, 30]);
     }
 
@@ -996,10 +1060,13 @@ mod tests {
             foreign_ns: None,
         };
         // Neither the caller Cargo nor our child Cargo is a stray.
-        let pids: Vec<u32> = classify(&t, own).iter().map(|s| s.pid).collect();
+        let pids: Vec<u32> = classify(&t, own, ReapScope::Host)
+            .iter()
+            .map(|s| s.pid)
+            .collect();
         assert!(pids.is_empty());
 
-        let out = collect_descendants(&t, &[(0, t[&10].identity)], own, |_| true);
+        let out = collect_descendants(&t, &[(0, t[&10].identity)], own, ReapScope::Host, |_| true);
         let reached: Vec<u32> = out
             .iter()
             .map(|(_, identity)| identity.pid().get())
@@ -1021,7 +1088,7 @@ mod tests {
         ]);
         // Both roots cover 30; it must appear once.
         let roots = [(0, t[&10].identity), (1, t[&20].identity)];
-        let out = collect_descendants(&t, &roots, foreign(), |_| true);
+        let out = collect_descendants(&t, &roots, foreign(), ReapScope::Host, |_| true);
         let mut pids: Vec<u32> = out
             .iter()
             .map(|(_, identity)| identity.pid().get())
@@ -1039,7 +1106,7 @@ mod tests {
             (10, 1, "rust-analyzer"),
             (20, 10, "cargo"),
         ]);
-        let strays = classify(&t, foreign());
+        let strays = classify(&t, foreign(), ReapScope::Host);
         assert_eq!(strays.len(), 1);
         assert_eq!(strays[0].identity.start().get(), 2_000);
     }
@@ -1062,7 +1129,7 @@ mod tests {
             (30, 20, "build_script_bu"),
             (31, 20, "build_script_bu"),
         ]);
-        let strays = classify(&t, foreign());
+        let strays = classify(&t, foreign(), ReapScope::Host);
         let pids: Vec<u32> = strays.iter().map(|s| s.pid).collect();
         assert_eq!(pids, vec![30, 31, 20]);
         assert!(
@@ -1092,7 +1159,7 @@ mod tests {
             (30, 20, "build_script_bu"),
             (31, 20, "build_script_bu"),
         ]);
-        let strays = classify(&t, foreign());
+        let strays = classify(&t, foreign(), ReapScope::Host);
         let line = reap_line(&ReapReport {
             roots_signalled: strays.len(),
             strays_signalled: strays.iter().collect(),

@@ -19,11 +19,9 @@
 //!
 //! Two requests, one line each: `status <id>` and `stop <id>`.
 //!
-//! - **status** answers from `/proc/self` and from a snapshot the holder
-//!   publishes whenever it rewrites the lock file. It never reads another
-//!   process's `/proc` entry, so procfs numbering never enters into it. The
-//!   snapshot is taken with `try_lock`; contention answers `busy`. A status
-//!   reply is not proof the hold is still live - the flock probe is.
+//! - **status** answers from `/proc/self` and the same acquisition snapshot
+//!   used by file readers. If the acquisition no longer has a readable
+//!   owner record, the reply is `busy`. Only the flock proves a live hold.
 //! - **stop** commits the process to stopping: under the service's `live`
 //!   mutex it sets the sticky stop flag (`crate::shutdown::commit_stop`, which
 //!   no guard clears and which every acquisition and admission path checks),
@@ -120,8 +118,7 @@ impl Verb {
     }
 }
 
-/// The mutable part, republished by the holder whenever it rewrites the lock
-/// file.
+/// The part of the canonical holder snapshot carried in a status reply.
 #[derive(Clone, Copy, Default)]
 pub struct Snapshot {
     pub draining: bool,
@@ -139,7 +136,7 @@ struct Shared {
     /// accepting another request, so a retry never delivers a second signal.
     stop_result: OnceLock<Option<String>>,
     identity: Identity,
-    snapshot: Mutex<Snapshot>,
+    snapshot: Box<dyn Fn() -> Option<Snapshot> + Send + Sync>,
     started: Instant,
     /// The hold's activities, launch cohorts and marker.
     observed: Arc<Observed>,
@@ -154,7 +151,7 @@ pub struct Service {
     path: PathBuf,
     termination: Option<termination::Owner>,
     // Keep the directory descriptor alive through Drop's unlink.
-    _directory: PrivateDir,
+    directory: PrivateDir,
 }
 
 /// A fresh public acquisition id. A separate draw from the capability nonce.
@@ -168,18 +165,19 @@ fn socket_path(dir: &PrivateDir, id: &AcqId) -> PathBuf {
 
 /// The caller holds this layout's flock, so it can retire sockets left by
 /// previous acquisitions. Only validated socket and termination names are removed.
-fn sweep_leftovers(dir: &PrivateDir) {
+fn sweep_leftovers(dir: &PrivateDir, current: &Path) {
     use std::os::unix::fs::FileTypeExt as _;
     let Ok(entries) = std::fs::read_dir(dir.fd_path()) else {
         return;
     };
-    for entry in entries.flatten() {
+    for entry in entries.take(4096).flatten() {
         let filename = entry.file_name();
         let Some(name) = filename.to_str() else {
             continue;
         };
         let valid = name.strip_suffix(".sock").and_then(AcqId::parse).is_some();
-        if valid && entry.file_type().is_ok_and(|kind| kind.is_socket()) {
+        if valid && entry.path() != current && entry.file_type().is_ok_and(|kind| kind.is_socket())
+        {
             std::fs::remove_file(entry.path()).ok();
         } else {
             termination::sweep(&entry, name);
@@ -188,7 +186,6 @@ fn sweep_leftovers(dir: &PrivateDir) {
 }
 
 fn bind(id: &AcqId, dir: PrivateDir) -> Result<(UnixListener, PathBuf, PrivateDir), DevError> {
-    sweep_leftovers(&dir);
     let path = socket_path(&dir, id);
     let error = |source| {
         DevError::Lock(LockError::acquisition(AcquireRefusal::SocketBind {
@@ -209,7 +206,12 @@ fn bind(id: &AcqId, dir: PrivateDir) -> Result<(UnixListener, PathBuf, PrivateDi
 impl Service {
     /// Bind and start serving. The socket is only reachable once this returns,
     /// so it is never published before it can answer.
-    pub fn start(id: &AcqId, identity: Identity, state: &PrivateDir) -> Result<Self, DevError> {
+    pub fn start(
+        id: &AcqId,
+        identity: Identity,
+        state: &PrivateDir,
+        snapshot: impl Fn() -> Option<Snapshot> + Send + Sync + 'static,
+    ) -> Result<Self, DevError> {
         // Map the launch gate before any stop can be accepted, so committing
         // one never waits on a launcher mapping it first.
         crate::shutdown::launch_gate();
@@ -235,10 +237,7 @@ impl Service {
             live: Mutex::new(true),
             stop_result: OnceLock::new(),
             identity,
-            snapshot: Mutex::new(Snapshot {
-                draining: true,
-                ..Snapshot::default()
-            }),
+            snapshot: Box::new(snapshot),
             started: Instant::now(),
             collector: Arc::new(Collector::new(Arc::clone(&observed))),
             observed,
@@ -269,7 +268,7 @@ impl Service {
             // The socket still works on filesystems without OFD locks.
             // A direct signal needs positive proof from this file.
             termination: termination::Owner::start(&directory, id).ok(),
-            _directory: directory,
+            directory,
         })
     }
 
@@ -278,13 +277,10 @@ impl Service {
         Arc::clone(&self.shared.observed)
     }
 
-    /// Republish the mutable snapshot status replies are built from.
-    pub fn update(&self, snapshot: Snapshot) {
-        *self
-            .shared
-            .snapshot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
+    /// Run after publishing the control address so a directory scan cannot
+    /// delay addressing a draining holder.
+    pub(crate) fn sweep_leftovers(&self) {
+        sweep_leftovers(&self.directory, &self.path);
     }
 }
 
@@ -473,12 +469,8 @@ fn write_signal_error(stream: &UnixStream, error: Option<&str>, deadline: Instan
 // Vendored clients require mocks, codex_session and threads in status replies.
 // Keep emitting these keys until those clients accept their absence.
 fn write_status(shared: &Shared, out: &mut impl Write) -> io::Result<()> {
-    // The writer replaces this Copy value whole. A poisoned slot still
-    // contains a complete snapshot, and a later publication can replace it.
-    let snapshot = match shared.snapshot.try_lock() {
-        Ok(slot) => *slot,
-        Err(std::sync::TryLockError::Poisoned(error)) => *error.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => return writeln!(out, "{BUSY}"),
+    let Some(snapshot) = (shared.snapshot)() else {
+        return writeln!(out, "{BUSY}");
     };
     let own_cpu = self_cpu();
     let own_rss = self_rss_kb();
@@ -998,7 +990,7 @@ mod tests {
             live: Mutex::new(true),
             stop_result: OnceLock::new(),
             identity: Identity::capture(Default::default(), String::new(), String::new()),
-            snapshot: Mutex::new(Snapshot::default()),
+            snapshot: Box::new(|| Some(Snapshot::default())),
             started: Instant::now(),
             collector: Arc::new(Collector::new(Arc::clone(&observed))),
             observed,
@@ -1137,13 +1129,15 @@ mod tests {
         let root = crate::test_scratch::scratch("lock-service", "socket");
         let long = root.join("a".repeat(150));
         let state = PrivateDir::create(&long).unwrap();
-        let service = Service::start(&id, identity, &state).unwrap();
-        service.update(Snapshot {
-            draining: false,
-            progress: Some((2, 5)),
-            has_child: true,
-            mocks: 1,
-        });
+        let service = Service::start(&id, identity, &state, || {
+            Some(Snapshot {
+                draining: false,
+                progress: Some((2, 5)),
+                has_child: true,
+                mocks: 1,
+            })
+        })
+        .unwrap();
         let Reply::Status(s) = request_in(&state, &id, Verb::Status, REPLY_ALLOWANCE) else {
             panic!("status")
         };

@@ -4,45 +4,43 @@
 //! 1. The flock wait. A blocking acquirer joins the lock queue first and
 //!    tries the flock only on its turn; a non-blocking try that would pass a
 //!    live waiter refuses with `QueueBusy`.
-//! 2. The control service starts.
-//! 3. The drain: a draining record is published, the queue place is
-//!    claimed, the invocation's run log opens, then earlier compile leases
-//!    are waited out.
-//! 4. The context's tree policy, when it carries one, is activated, and the
-//!    capability hash, when enabled, is published. Activation comes before
-//!    the hold is registered, so a re-entering acquisition never finds a
-//!    half-edited hold; the tree policy's reservation is what lets the
-//!    watchdog see the edits from their first mutation. Dispatch and
-//!    `with_worktree` acquire without a tree and edit through
-//!    `LockGuard::edit_tree` once the hold is live.
-//! 5. The hold goes live: it enters the accounting cgroup before anything is
-//!    spawned, then runs the post-hold reaps and warnings.
+//! 2. Publish empty compile authorization, start the service and publish
+//!    the draining owner. Until publication, the waiter remains cancellable.
+//! 3. Claim the queue place and open the invocation's run log. Earlier
+//!    compile leases drain against one deadline.
+//! 4. Activate any supplied tree policy, then publish live authorization.
+//!    Dispatch and `with_worktree` can also edit through a live guard.
+//! 5. Enter the accounting cgroup, register the live hold and run the fresh
+//!    hold hooks. A waiter announces acquisition after those steps.
 //!
 //! Write admission belongs to the operation that knows its destinations.
-//! Until the live owner takes the descriptor, the pre-live owner invalidates
-//! any record it published.
+//! Cargo and staging paths have their own disk gates after holder publication.
 
 use crate::output::ConsoleSession;
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::os::unix::io::{AsRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::TryLockError;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use super::record::{read_lock_contents, rewrite_from_state};
+use super::record::{RecordPaths, RecordWriter, write_auth};
 use super::schema::{Identity, Scope};
 use super::{
     AcqId, AuthHash, LockContext, LockGuard, LockInfo, LockInner, LockState, Nonce, held_at,
-    held_registry, same_agent_hint, snapshot_of,
+    held_registry, same_agent_hint,
 };
 use crate::error::{AcquireRefusal, DevError, EntropyPurpose, LockError, MetadataStage};
 use crate::user_dirs::{LockLayout, PrivateDir};
 
-/// The control socket a fresh hold starts: its acquisition id and the service.
-type ServiceStart =
-    fn(&Identity, &PrivateDir) -> Result<Option<(AcqId, crate::lock_service::Service)>, DevError>;
+/// The control socket a fresh hold starts.
+type ServiceStart = fn(
+    &AcqId,
+    &Identity,
+    &Arc<RecordPaths>,
+) -> Result<Option<crate::lock_service::Service>, DevError>;
 
 type Drain = fn(&ConsoleSession, &LockLayout, &PrivateDir) -> Result<Option<OwnedFd>, DevError>;
 
@@ -133,7 +131,7 @@ pub(super) const HOST_EFFECTS_FOR_COMMAND: HoldEffects = HoldEffects {
 /// What remains is the flock, re-entry, and the lock-file metadata.
 #[cfg(test)]
 pub(super) const INERT: HoldEffects = HoldEffects {
-    service: |_, _| Ok(None),
+    service: |_, _, _| Ok(None),
     drain: |_, _, _| Ok(None),
     tree: no_tree,
     mint_capability: false,
@@ -143,16 +141,30 @@ pub(super) const INERT: HoldEffects = HoldEffects {
 };
 
 fn host_service(
+    id: &AcqId,
     identity: &Identity,
-    dir: &PrivateDir,
-) -> Result<Option<(AcqId, crate::lock_service::Service)>, DevError> {
-    let id = crate::lock_service::mint_id().ok_or_else(|| {
-        DevError::Lock(LockError::acquisition(AcquireRefusal::Entropy {
-            purpose: EntropyPurpose::AcquisitionId,
-        }))
-    })?;
-    let service = crate::lock_service::Service::start(&id, identity.clone(), dir)?;
-    Ok(Some((id, service)))
+    records: &Arc<RecordPaths>,
+) -> Result<Option<crate::lock_service::Service>, DevError> {
+    let my_records = Arc::clone(records);
+    let my_id = id.clone();
+    let service = crate::lock_service::Service::start(
+        id,
+        identity.clone(),
+        records.directory(),
+        move || {
+            let record = my_records.read()?;
+            if record.acq_id.as_ref() != Some(&my_id) {
+                return None;
+            }
+            Some(crate::lock_service::Snapshot {
+                draining: record.draining,
+                progress: record.progress,
+                has_child: !record.children.is_empty(),
+                mocks: 0,
+            })
+        },
+    )?;
+    Ok(Some(service))
 }
 
 /// Refuse to start or continue an acquisition once this process has committed
@@ -304,139 +316,125 @@ pub(super) fn acquire_at_with(
             source,
         }))
     };
-    let directory = layout.directory(true).map_err(open_error)?;
-    let owned = OwnedFd::from(layout.lock(&directory, true).map_err(open_error)?);
+    let directory = Arc::new(layout.directory(true).map_err(open_error)?);
+    let fd = layout.lock(&directory, true).map_err(open_error)?;
     let queue = directory.fd_path().join(layout.queue_name());
+    let records = Arc::new(RecordPaths::new(&layout, Arc::clone(&directory)));
     let identity = identity_of(ctx);
+    let acq_id = crate::lock_service::mint_id().ok_or_else(|| {
+        DevError::Lock(LockError::acquisition(AcquireRefusal::Entropy {
+            purpose: EntropyPurpose::AcquisitionId,
+        }))
+    })?;
     let mut flocked = Flocked {
+        records: RecordWriter::new(Arc::clone(&records)),
+        fd,
         service: None,
-        unpublish: Unpublish {
-            console: console.clone(),
-            fd: owned.as_raw_fd(),
-            armed: false,
-        },
-        fd: owned,
         path: path.to_owned(),
         ticket: None,
-        waited: false,
     };
-    match wait {
+    let waited = match wait {
         FlockWait::Block => {
             let inherited = crate::hold::inherited_capability_hash();
-            let (ticket, waited) = wait_for_flock(
+            let (ticket, did_wait) = wait_for_flock(
                 console,
                 flocked.fd.as_raw_fd(),
                 inherited.as_ref(),
                 &queue,
+                &records,
                 &|| waiter_record(&identity),
             )?;
             flocked.ticket = Some(ticket);
-            flocked.waited = waited;
+            did_wait
         }
         #[cfg(test)]
-        FlockWait::NonBlocking => try_flock(console, flocked.fd.as_raw_fd(), &queue)?,
-    }
+        FlockWait::NonBlocking => {
+            try_flock(flocked.fd.as_raw_fd(), &queue, &records)?;
+            false
+        }
+    };
     // A stop accepted while this thread waited on the flock.
     refuse_if_stopping(console)?;
     // Each transition consumes its predecessor. Their order therefore stays
     // visible here and cannot be rearranged without changing the types.
-    let flocked = flocked.start_service(&identity, &directory, effects.service)?;
-    let drained = flocked.drain(console, ctx, identity, &layout, &directory, effects.drain)?;
+    let draining = flocked.publish_draining(identity, acq_id, effects.service)?;
+    let drained = draining.drain(console, ctx, &layout, &directory, effects.drain)?;
     let authorized = drained.authorize(console, effects.tree, effects.mint_capability, ctx)?;
     let guard = authorized.into_live(console, effects.cgroup, effects.maintenance);
     // Hooks can consult or re-enter the now-registered hold.
     drop(pending);
+    if let Some(service) = &guard.inner.service {
+        service.sweep_leftovers();
+    }
     (effects.after_fresh_hold)(console, ctx.build_root);
+    refuse_if_stopping(console)?;
+    if waited {
+        // Keep the fixed wording that confirms exclusion for the command.
+        console.lock_msg(
+            "acquired - you now hold the global brokkr lock for the duration of this command",
+        );
+    }
     Ok(guard)
 }
 
 /// A fresh exclusive flock before the draining record is published.
 struct Flocked {
-    // Fields are dropped in declaration order. The service must stop first,
-    // while the exclusive flock still prevents another acquisition from
-    // replacing it; then whatever this acquisition published is invalidated,
-    // still under the flock; then the flock goes.
-    service: Option<(AcqId, crate::lock_service::Service)>,
-    unpublish: Unpublish,
-    fd: OwnedFd,
+    // Retire the service, then invalidate the records and close the flock.
+    service: Option<crate::lock_service::Service>,
+    records: RecordWriter,
+    fd: File,
     path: PathBuf,
-    /// This acquisition's place in the lock queue, when it waited: kept past
-    /// the flock until the holder record is published, then claimed
-    /// ([`Self::drain`]).
     ticket: Option<super::queue::Ticket>,
-    /// Whether the acquisition waited, so it printed the wait line and owes
-    /// the acquired one.
-    waited: bool,
-}
-
-/// The pre-live owner's duty to invalidate the lock record it wrote: armed
-/// before the first rewrite (a failed rewrite can still have written part of
-/// a record), disarmed when [`LockInner`] takes the descriptor and the duty
-/// with it. Without it a refused or cancelled acquisition left a complete
-/// draining record naming itself, which a reader could take for the next
-/// acquirer's before that one rewrote it.
-struct Unpublish {
-    console: ConsoleSession,
-    fd: RawFd,
-    armed: bool,
-}
-
-impl Drop for Unpublish {
-    fn drop(&mut self) {
-        let console = &self.console;
-        if self.armed {
-            super::record::invalidate_metadata(console, self.fd);
-        }
-    }
 }
 
 impl Flocked {
-    /// The service is brought up while the acquisition is in progress so
-    /// another brokkr can stop a hold that is waiting for compilers to drain.
-    fn start_service(
+    fn publish_draining(
         mut self,
-        identity: &Identity,
-        directory: &PrivateDir,
-        start: ServiceStart,
-    ) -> Result<Self, DevError> {
-        self.service = start(identity, directory)?;
-        Ok(self)
-    }
-
-    /// Publish a draining record, claim the queue place, then obtain the
-    /// exclusive compile lease.
-    ///
-    /// The claim comes after the publish so a `brokkr kill` that loses the
-    /// cancel race to it (`super::queue`) finds a holder record and a live
-    /// control socket to stop instead of a holder it cannot address. A cancel
-    /// that won makes the claim fail: the acquisition ends as interrupted
-    /// before any work, and the drop invalidates the record and releases the
-    /// flock.
-    fn drain(
-        mut self,
-        console: &ConsoleSession,
-        ctx: &LockContext<'_>,
         identity: Identity,
-        layout: &LockLayout,
-        directory: &PrivateDir,
-        drain: Drain,
-    ) -> Result<Drained, DevError> {
+        acq_id: AcqId,
+        start: ServiceStart,
+    ) -> Result<Draining, DevError> {
+        let metadata_error = |source| {
+            DevError::Lock(LockError::acquisition(AcquireRefusal::MetadataPublish {
+                stage: MetadataStage::Draining,
+                source,
+            }))
+        };
+        write_auth(&self.fd, None).map_err(metadata_error)?;
+        self.service = start(&acq_id, &identity, &self.records.paths)?;
         let state = LockState {
-            identity,
-            acq_id: self.service.as_ref().map(|(id, _)| id.clone()),
+            identity: Arc::new(identity),
+            acq_id,
             auth: None,
             draining: true,
             children: Vec::new(),
             progress: None,
         };
-        self.unpublish.armed = true;
-        rewrite_from_state(self.fd.as_raw_fd(), &state).map_err(|source| {
-            DevError::Lock(LockError::acquisition(AcquireRefusal::MetadataPublish {
-                stage: MetadataStage::Draining,
-                source,
-            }))
-        })?;
-        if let Some(ticket) = self.ticket.take() {
+        self.records.publish_owner(&state).map_err(metadata_error)?;
+        Ok(Draining {
+            flocked: self,
+            state,
+        })
+    }
+}
+
+/// The holder can answer a stop. Before claiming its queue place, kill
+/// can still win the cancel race by renaming the waiter's record.
+struct Draining {
+    flocked: Flocked,
+    state: LockState,
+}
+
+impl Draining {
+    fn drain(
+        mut self,
+        console: &ConsoleSession,
+        ctx: &LockContext<'_>,
+        layout: &LockLayout,
+        directory: &PrivateDir,
+        drain: Drain,
+    ) -> Result<Drained, DevError> {
+        if let Some(ticket) = self.flocked.ticket.take() {
             match ticket.claim() {
                 Ok(true) => {}
                 Ok(false) => {
@@ -449,20 +447,6 @@ impl Flocked {
                     )));
                 }
             }
-            // A stop accepted over the socket since the publish.
-            refuse_if_stopping(console)?;
-        }
-        if self.waited {
-            // Wording fixed on purpose - do not shorten or "improve" it.
-            // These two lines have been revised many times, and every terser
-            // version was misread by agents: without "you now hold the global
-            // brokkr lock for the duration of this command", an agent
-            // concludes its runs are contested and that other projects'
-            // brokkr commands are loading the machine during its benchmarks.
-            // They are not - the lock excludes them.
-            console.lock_msg(
-                "acquired - you now hold the global brokkr lock for the duration of this command",
-            );
         }
         refuse_if_stopping(console)?;
         if let Some(log) = ctx.run_log {
@@ -471,10 +455,8 @@ impl Flocked {
         let compile_lease = drain(console, layout, directory)?;
         Ok(Drained {
             compile_lease,
-            // `compile_lease` is declared first so an acquisition refused
-            // during authorization releases it before its flocked state.
-            flocked: self,
-            state,
+            flocked: self.flocked,
+            state: self.state,
         })
     }
 }
@@ -516,12 +498,17 @@ impl Drained {
         };
         self.state.auth = nonce.as_ref().map(Nonce::auth_hash);
         self.state.draining = false;
-        rewrite_from_state(self.flocked.fd.as_raw_fd(), &self.state).map_err(|source| {
+        let metadata_error = |source| {
             DevError::Lock(LockError::acquisition(AcquireRefusal::MetadataPublish {
                 stage: MetadataStage::Capability,
                 source,
             }))
-        })?;
+        };
+        self.flocked
+            .records
+            .publish_owner(&self.state)
+            .map_err(metadata_error)?;
+        write_auth(&self.flocked.fd, self.state.auth.as_ref()).map_err(metadata_error)?;
 
         drop(self.compile_lease.take());
         Ok(Authorized {
@@ -554,45 +541,34 @@ impl Authorized {
         maintenance: bool,
     ) -> LockGuard {
         let Flocked {
-            service,
-            mut unpublish,
+            records,
             fd,
+            service,
             path,
             ticket: _,
-            waited: _,
         } = self.flocked;
-        // Moved out right after the descriptor, so an unwind from here on
-        // drops the edits (a later local) before the descriptor.
         let tree = self.tree;
-        // The live owner invalidates on release from here on.
-        unpublish.armed = false;
-        let acq = service.as_ref().map(|(id, _)| id.clone());
-        let service = service.map(|(_, service)| service);
-        if let Some(service) = &service {
-            service.update(snapshot_of(&self.state));
-        }
         let observed = service.as_ref().map(crate::lock_service::Service::observed);
-        // Before anything is spawned under the hold, so every child is born
-        // inside the group. Optional: `None` wherever delegation is absent.
-        let cgroup = acq
+        // Enter before anything spawns, so every child starts in the group.
+        let cgroup = service
             .as_ref()
-            .and_then(|id| enter_cgroup(console, id))
+            .and_then(|_| enter_cgroup(console, &self.state.acq_id))
             .map(|(hold, view)| {
                 if let Some(observed) = &observed {
                     observed.set_cgroup(view);
                 }
                 hold
             });
-        drop(unpublish);
         let capability = self.nonce.map(crate::hold::Capability::new);
         let inner = Arc::new(LockInner {
             console: console.clone(),
+            records: Mutex::new(records),
             fd,
+            service,
             path,
             state: Mutex::new(self.state),
             tree,
             capability,
-            service,
             observed,
             cgroup,
         });
@@ -651,9 +627,8 @@ crate::policy::declare! {
 ///
 /// # Why poll rather than block
 ///
-/// The record can be unreadable for a moment while the holder rewrites it
-/// (child pid, progress), and a single look before a blocking `flock` would
-/// then commit to the very wait this exists to prevent. Each round retries the
+/// A holder may still be publishing its address on the first attempt.
+/// Polling gives a descendant another chance to recognize its ancestor. Each round retries the
 /// flock, then re-reads the holder; acquisition wins over whatever stale record
 /// is on disk (a dead ancestor's flock is gone with it - the descriptor is
 /// close-on-exec). A shutdown requested while waiting ends the wait.
@@ -676,10 +651,15 @@ pub(super) fn wait_for_flock(
     fd: RawFd,
     inherited: Option<&AuthHash>,
     queue: &Path,
+    records: &RecordPaths,
     record: &dyn Fn() -> super::queue::WaiterRecord,
 ) -> Result<(super::queue::Ticket, bool), DevError> {
-    let ticket = super::queue::Ticket::join(queue, &record()).map_err(|source| {
-        DevError::Lock(LockError::acquisition(AcquireRefusal::QueueJoin { source }))
+    let mut ticket = super::queue::Ticket::join(console, queue, &record()).map_err(|source| {
+        if crate::shutdown::should_unwind() {
+            DevError::Interrupted
+        } else {
+            DevError::Lock(LockError::acquisition(AcquireRefusal::QueueJoin { source }))
+        }
     })?;
     // Counted however the wait ends - admitted, cancelled or interrupted - so
     // a command killed in the queue still reports the time it spent there.
@@ -702,35 +682,34 @@ pub(super) fn wait_for_flock(
             }
         }
         if let Some(mine) = inherited
-            && let Some(info) = ancestor_holder(fd, mine)
+            && let Some(info) = ancestor_holder(fd, records, mine)
         {
             return Err(DevError::Lock(LockError::acquisition(nested_refusal(
                 &info,
             ))));
         }
-        // Best effort: a heartbeat that cannot be written risks only this
-        // waiter's place, never another's.
-        drop(ticket.heartbeat());
+        ticket.heartbeat().map_err(|source| {
+            DevError::Lock(LockError::acquisition(AcquireRefusal::QueueAdmit {
+                source,
+            }))
+        })?;
         // This is acquisition, not observation: it must establish exclusive
         // ownership. The shared probe used by status and the rustc guard would
         // allow two brokkr commands to proceed together.
-        let admitted = ticket
-            .admit(console, &mut || exclusive_try(fd))
-            .map_err(|source| {
-                DevError::Lock(LockError::acquisition(AcquireRefusal::QueueAdmit {
-                    source,
-                }))
-            })?;
+        let admitted = ticket.admit(&mut || exclusive_try(fd)).map_err(|source| {
+            DevError::Lock(LockError::acquisition(AcquireRefusal::QueueAdmit {
+                source,
+            }))
+        })?;
         if admitted {
             return Ok((ticket, *waited));
         }
         if !*waited {
             *waited = true;
-            // Deliberately terse, and fixed wording (see the acquired line
-            // in `Flocked::drain`): who holds the lock and how busy it is
-            // lives in `brokkr lock`, which re-samples on every invocation.
+            // Keep the fixed wording. `brokkr lock` samples the holder and
+            // shows how busy it is.
             console.lock_msg("waiting for the brokkr lock ...");
-            if let Some(hint) = read_lock_contents(fd).as_ref().and_then(same_agent_hint) {
+            if let Some(hint) = records.read().as_ref().and_then(same_agent_hint) {
                 console.lock_msg(&hint);
             }
         }
@@ -758,17 +737,14 @@ impl Drop for WaitClock {
 
 /// One non-blocking exclusive try on `fd`: `Ok(true)` taken, `Ok(false)` held.
 fn exclusive_try(fd: RawFd) -> std::io::Result<bool> {
-    loop {
-        // SAFETY: an fd the acquisition owns for the duration of the call.
-        if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(true);
-        }
-        let err = std::io::Error::last_os_error();
-        match err.raw_os_error() {
-            Some(libc::EINTR) => {}
-            Some(libc::EWOULDBLOCK) => return Ok(false),
-            _ => return Err(err),
-        }
+    // SAFETY: the acquisition owns fd. An interrupt is a missed poll.
+    if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::EWOULDBLOCK | libc::EINTR) => Ok(false),
+        _ => Err(error),
     }
 }
 
@@ -777,12 +753,14 @@ fn exclusive_try(fd: RawFd) -> std::io::Result<bool> {
 /// probe through a descriptor of its own, since a record alone can be a dead
 /// holder's residue; any failure to establish it is "no", and the next round
 /// looks again.
-fn ancestor_holder(fd: RawFd, mine: &AuthHash) -> Option<LockInfo> {
+fn ancestor_holder(fd: RawFd, records: &RecordPaths, mine: &AuthHash) -> Option<LockInfo> {
     let probe = std::fs::File::open(format!("/proc/self/fd/{fd}")).ok()?;
     if super::lock_probe::try_shared(probe.as_raw_fd()).ok()? {
         return None;
     }
-    read_lock_contents(fd).filter(|info| info.auth.as_ref() == Some(mine))
+    records
+        .read()
+        .filter(|info| info.auth.as_ref() == Some(mine))
 }
 
 /// Say why a waiter is giving up: the exit status alone (130) does not tell an
@@ -811,13 +789,13 @@ fn waiter_record(identity: &Identity) -> super::queue::WaiterRecord {
 /// [`AcquireRefusal::QueueBusy`]. Without a queue directory nobody can be
 /// waiting, so the try is plain.
 #[cfg(test)]
-fn try_flock(console: &ConsoleSession, fd: RawFd, queue: &Path) -> Result<(), DevError> {
+fn try_flock(fd: RawFd, queue: &Path, records: &RecordPaths) -> Result<(), DevError> {
     let mut try_lock = || exclusive_try(fd);
-    let outcome = super::queue::admit_nonblocking(console, queue, &mut try_lock);
+    let outcome = super::queue::admit_nonblocking(queue, &mut try_lock);
     match outcome {
         Ok(Some(true)) => Ok(()),
         Ok(Some(false)) => {
-            let holder = read_lock_contents(fd).map(|info| info.identity.command);
+            let holder = records.read().map(|info| info.identity.command);
             Err(DevError::Lock(LockError::acquisition(
                 AcquireRefusal::Busy { holder },
             )))
@@ -837,19 +815,6 @@ fn nested_refusal(holder: &LockInfo) -> AcquireRefusal {
         command: holder.identity.command.clone(),
     }
 }
-
-#[derive(Clone, Copy)]
-struct DrainPolicy {
-    budget: Duration,
-    reap_after: Duration,
-    poll: Duration,
-}
-
-const DEFAULT_DRAIN_POLICY: DrainPolicy = DrainPolicy {
-    budget: DRAIN_BUDGET,
-    reap_after: DRAIN_REAP_AFTER,
-    poll: DRAIN_POLL,
-};
 
 /// Wait for every participating compilation lease to be released, and return
 /// the exclusive descriptor that proves it.
@@ -879,54 +844,76 @@ fn drain_compile_leases(
     layout: &LockLayout,
     directory: &PrivateDir,
 ) -> Result<OwnedFd, DevError> {
+    let start = Instant::now();
+    let deadline = start + DRAIN_BUDGET;
+    let reap_at = start + DRAIN_REAP_AFTER;
     let path = layout.compile_path();
-    let owned = OwnedFd::from(layout.compile(directory).map_err(|source| {
+    let opened = layout.compile(directory);
+    // Linux filesystem and procfs syscalls have no per-call deadline.
+    // Reap under this acquisition so a worker cannot signal after handoff.
+    check_drain_deadline(deadline)?;
+    let owned = OwnedFd::from(opened.map_err(|source| {
         DevError::Lock(LockError::acquisition(AcquireRefusal::CompileLeaseOpen {
             path: path.clone(),
             source,
         }))
     })?);
-    let policy = DEFAULT_DRAIN_POLICY;
-    let start = Instant::now();
-    let mut reaped = false;
+    wait_for_compile_lease(
+        &path,
+        deadline,
+        reap_at,
+        || exclusive_try(owned.as_raw_fd()),
+        || crate::stray::reap_for_drain(console, owned.as_raw_fd(), deadline),
+    )?;
+    Ok(owned)
+}
+
+fn check_drain_deadline(deadline: Instant) -> Result<(), DevError> {
+    if crate::shutdown::should_unwind() {
+        Err(DevError::Interrupted)
+    } else if Instant::now() >= deadline {
+        Err(DevError::Lock(LockError::acquisition(
+            AcquireRefusal::DrainTimeout {
+                waited: DRAIN_BUDGET,
+            },
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+fn wait_for_compile_lease(
+    path: &Path,
+    deadline: Instant,
+    reap_at: Instant,
+    mut probe: impl FnMut() -> std::io::Result<bool>,
+    reap: impl FnOnce(),
+) -> Result<(), DevError> {
+    let mut reap = Some(reap);
     loop {
-        let rc = unsafe { libc::flock(owned.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc == 0 {
-            return Ok(owned);
+        check_drain_deadline(deadline)?;
+        let outcome = probe();
+        check_drain_deadline(deadline)?;
+        if outcome.map_err(|source| {
+            DevError::Lock(LockError::acquisition(AcquireRefusal::CompileLeaseFlock {
+                path: path.to_owned(),
+                source,
+            }))
+        })? {
+            return Ok(());
         }
-        let err = std::io::Error::last_os_error();
-        match err.raw_os_error() {
-            Some(libc::EWOULDBLOCK) => {}
-            Some(libc::EINTR) => continue,
-            // Any other flock failure is infrastructure, not contention. The
-            // holder side fails closed here on purpose: brokkr must never run
-            // protected work believing it has exclusion it never obtained.
-            _ => {
-                return Err(DevError::Lock(LockError::acquisition(
-                    AcquireRefusal::CompileLeaseFlock { path, source: err },
-                )));
-            }
+        if Instant::now() >= reap_at
+            && let Some(reap) = reap.take()
+        {
+            reap();
+            continue;
         }
-        // A stop accepted over the control socket while draining: the record
-        // is published, so a kill can reach this hold before it does any work.
-        if crate::shutdown::should_unwind() {
-            return Err(DevError::Interrupted);
-        }
-        // Silent wait: an IDE check in flight at acquisition is the ordinary
-        // case, and the reap below reports anything it kills on its own.
-        let waited = start.elapsed();
-        if waited >= policy.budget {
-            return Err(DevError::Lock(LockError::acquisition(
-                AcquireRefusal::DrainTimeout {
-                    waited: policy.budget,
-                },
-            )));
-        }
-        if !reaped && waited >= policy.reap_after {
-            reaped = true;
-            crate::stray::reap_for_drain(console, owned.as_raw_fd());
-        }
-        std::thread::sleep(policy.poll);
+        let next = if reap.is_some() {
+            reap_at.min(deadline)
+        } else {
+            deadline
+        };
+        std::thread::sleep(DRAIN_POLL.min(next.saturating_duration_since(Instant::now())));
     }
 }
 
@@ -990,6 +977,32 @@ mod tests {
     use super::shell_quote;
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt as _;
+
+    #[test]
+    fn reaping_cannot_restart_the_drain_deadline() {
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(100);
+        let attempts = std::cell::Cell::new(0);
+        let result = super::wait_for_compile_lease(
+            std::path::Path::new("compile.lock"),
+            deadline,
+            start,
+            || {
+                attempts.set(attempts.get() + 1);
+                Ok(false)
+            },
+            || std::thread::sleep(deadline.saturating_duration_since(Instant::now())),
+        );
+        assert!(matches!(
+            result,
+            Err(super::DevError::Lock(super::LockError::Acquisition(
+                super::AcquireRefusal::DrainTimeout { .. }
+            )))
+        ));
+        assert_eq!(attempts.get(), 1);
+    }
 
     #[test]
     fn invocation_arguments_are_literal_shell_words() {

@@ -14,6 +14,7 @@
 //! the real ones.
 
 use crate::output::ConsoleSession;
+use std::fs::File;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -39,7 +40,7 @@ use self::hold_protocol::{HoldEffects, INERT, LOCK_POLL, wait_for_flock};
 pub(crate) use self::lock_record as schema;
 pub use self::lock_record::Record as LockInfo;
 pub use self::presentation::{same_agent_hint, verified_uptime_for};
-use self::record::{invalidate_metadata, publish, read_lock_contents};
+use self::record::{RecordPaths, RecordWriter, write_auth};
 use self::schema::{Identity, RecordedProcess};
 
 pub(crate) mod lock_record {
@@ -62,13 +63,12 @@ pub(crate) use lock_probe::protocol::{GUARD_HANDSHAKE_PREFIX, GUARD_INFO_ARG, GU
 pub(crate) use lock_probe::{AcqId, AuthHash, Nonce, RunToken};
 pub(crate) use lock_record::{escape_value, unescape_value};
 
-/// Mutable lock-file state - maintained while brokkr holds the lock so
-/// `brokkr lock` (from another invocation) can see the current child PIDs.
+/// The current acquisition state, copied for publication outside its mutex.
+#[derive(Clone)]
 struct LockState {
-    identity: Identity,
-    /// This acquisition's public ID, naming its control socket. Inert test
-    /// holds have no control service or ID.
-    acq_id: Option<AcqId>,
+    identity: Arc<Identity>,
+    /// This acquisition's public ID, naming its control socket.
+    acq_id: AcqId,
     /// Hash of this acquisition's capability nonce (`crate::hold`). `None`
     /// during the drain and throughout an inert test hold. Empty `auth` makes
     /// the drain safe: a guard that reads it refuses, so no
@@ -87,6 +87,20 @@ struct LockState {
     children: Vec<Arc<RecordedProcess>>,
     /// The nested-guard fixture publishes progress through the legacy field.
     progress: Option<(u32, u32)>,
+}
+
+impl LockState {
+    fn record(&self) -> LockInfo {
+        LockInfo {
+            identity: self.identity.as_ref().clone(),
+            acq_id: Some(self.acq_id.clone()),
+            auth: self.auth.clone(),
+            draining: self.draining,
+            children: self.children.iter().map(|child| **child).collect(),
+            mocks: Vec::new(),
+            progress: self.progress,
+        }
+    }
 }
 
 impl RecordedProcess {
@@ -122,7 +136,10 @@ impl RecordedProcess {
 /// the flock is released only when the *last* guard drops.
 struct LockInner {
     console: ConsoleSession,
-    fd: OwnedFd,
+    // Make the records inactive before closing the global flock.
+    records: Mutex<RecordWriter>,
+    fd: File,
+    service: Option<crate::lock_service::Service>,
     /// The lock file this flock is on. Re-entry matches on it, so a test
     /// lock on a scratch path can never alias the real global lock.
     path: PathBuf,
@@ -137,9 +154,6 @@ struct LockInner {
     /// The compilation capability belongs to this hold. Nested guards share
     /// the `LockInner`, and dropping the last guard drops this nonce with it.
     capability: Option<crate::hold::Capability>,
-    /// This acquisition's control socket. Dropped first on release, while the
-    /// flock is still held: a stop that has not committed by then is refused.
-    service: Option<crate::lock_service::Service>,
     /// What the hold says about its work (`observe`), shared with the
     /// service; `None` for a hold that runs no service (tests).
     observed: Option<Arc<observe::Observed>>,
@@ -155,39 +169,42 @@ impl LockInner {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Rewrite the lock file and the service's status snapshot from `state`.
-    fn publish(&self, console: &ConsoleSession, state: &LockState) {
-        publish(console, self.fd.as_raw_fd(), state);
-        if let Some(service) = &self.service {
-            service.update(snapshot_of(state));
+    /// Serialize publishers, taking the latest state after obtaining the
+    /// publication mutex. Procfs checks, filesystem writes and warnings can
+    /// all stall without holding the state mutex.
+    fn publish(&self, console: &ConsoleSession) {
+        let result = {
+            let mut records = self.records.lock().unwrap_or_else(PoisonError::into_inner);
+            let state = self.state().clone();
+            records.publish_snapshot(&state)
+        };
+        if let Err(error) = result {
+            console.warn_forced(&format!("lock: failed to write lock metadata: {error}"));
         }
     }
-}
 
-fn snapshot_of(state: &LockState) -> crate::lock_service::Snapshot {
-    crate::lock_service::Snapshot {
-        draining: state.draining,
-        progress: state.progress,
-        has_child: !state.children.is_empty(),
-        mocks: 0,
+    fn prune_gone_children(&self) {
+        let observed = self.state().children.clone();
+        let gone: std::collections::HashSet<_> = observed
+            .iter()
+            .filter(|child| child.gone())
+            .map(Arc::as_ptr)
+            .collect();
+        if !gone.is_empty() {
+            self.state()
+                .children
+                .retain(|child| !gone.contains(&Arc::as_ptr(child)));
+        }
     }
 }
 
 impl Drop for LockInner {
     fn drop(&mut self) {
-        let console = &self.console;
-        // End the control service first: after this no stop can commit
-        // against this acquisition, and the socket path is gone.
-        drop(self.service.take());
-        // Invalidate the metadata while we still hold the flock. A reader
-        // during the release/re-acquire handoff then sees an empty file and
-        // fails closed, instead of a complete, still-verifiable record of a
-        // holder that no longer holds anything - which `kill` could
-        // otherwise legitimately verify and signal. This covers normal
-        // release; abnormal termination (SIGKILL) leaves metadata behind,
-        // but the kernel has released the flock so `status()`'s probe
-        // reports no holder and the next acquirer rewrites it.
-        invalidate_metadata(console, self.fd.as_raw_fd());
+        if let Err(error) = write_auth(&self.fd, None) {
+            self.console.warn_forced(&format!(
+                "lock: failed to withdraw compile authorization: {error}"
+            ));
+        }
         // Move the holder back out of its accounting cgroup while the flock
         // is still held, so the next acquisition's sweep never races it.
         drop(self.cgroup.take());
@@ -195,7 +212,9 @@ impl Drop for LockInner {
         // release. Doing it before the close keeps the edited window inside the
         // locked window, so a concurrent brokkr can never observe it.
         drop(self.tree.take());
-        // Released by closing the descriptor (the `OwnedFd` field), never by
+        // Retire direct-stop authority under the flock, after cleanup.
+        drop(self.service.take());
+        // Released by closing the descriptor, never by
         // an explicit `LOCK_UN`: the flock belongs to the open file
         // description, so a privileged trim that inherited a duplicate of it
         // (`crate::fstrim`) keeps the lock held until it exits, whatever path
@@ -314,10 +333,12 @@ impl LockGuard {
             inner: &self.inner,
             child: Arc::new(RecordedProcess::capture(pid)?),
         };
-        let mut state = self.inner.state();
-        state.children.retain(|tracked| !tracked.gone());
-        state.children.push(Arc::clone(&registration.child));
-        self.inner.publish(console, &state);
+        self.inner.prune_gone_children();
+        self.inner
+            .state()
+            .children
+            .push(Arc::clone(&registration.child));
+        self.inner.publish(console);
         Some(registration)
     }
 
@@ -328,9 +349,8 @@ impl LockGuard {
         if total <= 1 {
             return;
         }
-        let mut state = self.inner.state();
-        state.progress = Some((run, total));
-        self.inner.publish(console, &state);
+        self.inner.state().progress = Some((run, total));
+        self.inner.publish(console);
     }
 }
 
@@ -343,11 +363,12 @@ pub(crate) struct ChildRegistration<'a> {
 
 impl Drop for ChildRegistration<'_> {
     fn drop(&mut self) {
-        let mut state = self.inner.state();
-        state
+        self.inner
+            .state()
             .children
-            .retain(|tracked| !Arc::ptr_eq(tracked, &self.child) && !tracked.gone());
-        self.inner.publish(&self.inner.console, &state);
+            .retain(|tracked| !Arc::ptr_eq(tracked, &self.child));
+        self.inner.prune_gone_children();
+        self.inner.publish(&self.inner.console);
     }
 }
 
@@ -745,11 +766,11 @@ pub(crate) fn current_hold_cgroup_parent() -> std::io::Result<Option<OwnedFd>> {
 pub fn status() -> Result<Option<LockInfo>, DevError> {
     let layout = layout()?;
     // Linux flock permits the shared probe on a read-only descriptor.
-    let file = match layout
-        .directory(false)
-        .and_then(|dir| layout.lock(&dir, false))
-    {
-        Ok(file) => file,
+    let (directory, file) = match layout.directory(false).and_then(|dir| {
+        let file = layout.lock(&dir, false)?;
+        Ok((dir, file))
+    }) {
+        Ok(open) => open,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
             return Err(DevError::Lock(LockError::from(format!(
@@ -772,15 +793,10 @@ pub fn status() -> Result<Option<LockInfo>, DevError> {
         }
     }
 
-    // Someone holds it. Read the contents.
-    let info = read_lock_contents(fd);
-
-    let Some(info) = info else {
-        // Could not parse - report as unknown holder.
-        return Ok(Some(LockInfo::default()));
-    };
-
-    Ok(Some(info))
+    // Someone holds it. A missing or inactive record means the holder
+    // has yet to publish its address, or has already withdrawn it.
+    let records = RecordPaths::new(&layout, Arc::new(directory));
+    Ok(Some(records.read().unwrap_or_default()))
 }
 
 /// Confirm release by an idle flock or a different, valid acquisition id.
@@ -822,18 +838,33 @@ mod tests {
     /// A holder on `path` publishing `auth`, as a second descriptor of this
     /// process stands in for another process: flock locks are per open file
     /// description, so the two contend exactly as two processes would.
-    fn foreign_holder(path: &Path, auth: Option<&AuthHash>) -> OwnedFd {
-        std::fs::write(
-            path,
-            format!(
-                "pid=1\nproject=outer\ncommand=run\nauth={}\n",
-                auth.map_or("", AuthHash::as_str)
-            ),
-        )
-        .unwrap();
+    fn record_paths(path: &Path) -> Arc<RecordPaths> {
+        let layout = LockLayout::at(path);
+        Arc::new(RecordPaths::new(
+            &layout,
+            Arc::new(layout.directory(true).unwrap()),
+        ))
+    }
+
+    fn foreign_holder(path: &Path, auth: Option<&AuthHash>) -> (RecordWriter, OwnedFd) {
         let fd = open_lock_file(path);
         assert_eq!(unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) }, 0);
-        unsafe { OwnedFd::from_raw_fd(fd) }
+        let mut writer = RecordWriter::new(record_paths(path));
+        writer
+            .publish_owner(&LockState {
+                identity: Arc::new(Identity::capture(
+                    schema::Scope::new(Some("outer"), path),
+                    "run".into(),
+                    String::new(),
+                )),
+                acq_id: AcqId::mint().unwrap(),
+                auth: auth.cloned(),
+                draining: false,
+                children: Vec::new(),
+                progress: None,
+            })
+            .unwrap();
+        (writer, unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
     fn waiter(path: &Path) -> OwnedFd {
@@ -880,7 +911,15 @@ mod tests {
     ) -> Result<(queue::Ticket, bool), DevError> {
         // Only the descendant check reads the lock path, through a probe of
         // its own; the fd names the same file in every caller here.
-        wait_for_flock(console, fd.as_raw_fd(), inherited, queue, &waiter_record)
+        let path = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))?;
+        wait_for_flock(
+            console,
+            fd.as_raw_fd(),
+            inherited,
+            queue,
+            &record_paths(&path),
+            &waiter_record,
+        )
     }
 
     #[test]
@@ -1270,15 +1309,12 @@ mod tests {
         let child = nested.register_child(console, 4242).unwrap();
         nested.set_progress(console, 2, 5);
 
-        let contents = std::fs::read_to_string(&path).unwrap();
-        assert!(contents.contains("child_pid=4242"), "got: {contents}");
-        assert!(contents.contains("progress=2/5"), "got: {contents}");
-
-        // Every key stays present (always-emit format), with an empty child
-        // value once the registration ends.
+        let records = record_paths(&path);
+        let stored = records.read().unwrap();
+        assert_eq!(stored.children[0].pid.get(), 4242);
+        assert_eq!(stored.progress, Some((2, 5)));
         drop(child);
-        let contents = std::fs::read_to_string(&path).unwrap();
-        assert!(contents.contains("child_pid=\n"), "got: {contents}");
+        assert!(records.read().unwrap().children.is_empty());
     }
 
     /// One thread can publish multiple children. Dropping a registration on
@@ -1297,18 +1333,13 @@ mod tests {
             .get();
         let first = guard.register_child(console, me).unwrap();
         let _second = guard.register_child(console, parent).unwrap();
-        let info = parse_lock_contents(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let info = record_paths(&path).read().unwrap();
         let pids: Vec<u32> = info.children.iter().map(|child| child.pid.get()).collect();
         assert_eq!(pids, vec![me, parent]);
-        let contents = std::fs::read_to_string(&path).unwrap();
-        assert!(
-            contents.contains(&format!("child_pid={me}\n")),
-            "{contents}"
-        );
         std::thread::scope(|scope| {
             scope.spawn(move || drop(first)).join().unwrap();
         });
-        let info = parse_lock_contents(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let info = record_paths(&path).read().unwrap();
         let pids: Vec<u32> = info.children.iter().map(|child| child.pid.get()).collect();
         assert_eq!(pids, vec![parent]);
     }
@@ -1343,17 +1374,41 @@ mod tests {
         assert!(flock_is_held(&path));
     }
 
-    /// Release invalidates the metadata (truncate-to-zero under the flock),
-    /// so a reader during the handoff fails closed instead of verifying a
-    /// holder that no longer holds anything.
     #[test]
-    fn release_truncates_metadata() {
+    fn opening_an_old_record_during_the_next_bootstrap_cannot_name_the_old_holder() {
         let console = &crate::output::ConsoleSession::new();
-        let path = tmp_lock("release-truncate.lock");
+        let path = tmp_lock("release-record.lock");
+        let records = record_paths(&path);
         let guard = acquire_at(console, &path, &ctx(), &INERT).unwrap();
-        assert!(!std::fs::read_to_string(&path).unwrap().is_empty());
+        assert!(records.read().is_some());
         drop(guard);
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        // A successor has taken the permanent flock and has yet to publish.
+        let fd = waiter(&path);
+        assert_eq!(
+            unsafe { libc::flock(fd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        assert!(records.read().is_none());
+    }
+
+    #[test]
+    fn a_failed_snapshot_update_withdraws_the_previous_children() {
+        let console = &crate::output::ConsoleSession::new();
+        let path = tmp_lock("failed-snapshot.lock");
+        let records = record_paths(&path);
+        let guard = acquire_at(console, &path, &ctx(), &INERT).unwrap();
+        let child = guard.register_child(console, std::process::id()).unwrap();
+        guard.set_progress(console, 1, 2);
+        let before = records.read().unwrap();
+        assert_eq!(before.children.len(), 1);
+        // Block the staging write while leaving the old snapshot at its name.
+        std::fs::create_dir(path.with_extension("snapshot.pending")).unwrap();
+        drop(child);
+        let after = records.read().unwrap();
+        assert_eq!(before.acq_id, after.acq_id);
+        assert!(after.children.is_empty());
+        assert!(after.progress.is_none());
+        assert!(!after.draining);
     }
 
     /// The holder's own identity tokens verify against its live /proc entry.
@@ -1362,8 +1417,7 @@ mod tests {
         let console = &crate::output::ConsoleSession::new();
         let path = tmp_lock("identity.lock");
         let _guard = acquire_at(console, &path, &ctx(), &INERT).unwrap();
-        let contents = std::fs::read_to_string(&path).unwrap();
-        let info = parse_lock_contents(&contents).unwrap();
+        let info = record_paths(&path).read().unwrap();
         assert_eq!(info.pid(), std::process::id());
         let identity = info.process_identity().expect("recorded identity decodes");
         let boot = info.identity.host.boot.expect("recorded boot id");
@@ -1390,8 +1444,7 @@ mod tests {
         assert!(BootId::new("").is_none());
     }
 
-    /// First occurrence wins: a stale tail (old longer record surviving
-    /// between write and truncate) must not override the fresh prefix.
+    /// Retain first-occurrence decoding for input with repeated fields.
     #[test]
     fn first_occurrence_parsing_ignores_stale_tail() {
         let text = "pid=100\nstarttime=5\nboot_id=b\nchild_pid=\nchild_starttime=\nmock_pids=\nprogress=\nproject=fresh\ncommand=run\nroot=/r\nargs=\nchild_pid=999\nproject=stale\n";

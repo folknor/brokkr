@@ -946,18 +946,16 @@ a lease setup failure and runs the compiler outside the exclusion guarantee.
 
 Acquisition does this before the hold is usable:
 
-1. Publish identity with `auth=` **empty** and `draining=1`. A guard reading
-   an empty `auth` refuses, so nothing new is admitted while brokkr clears.
-   That is the anti-starvation property, obtained from the publication order
-   rather than from a separate intent flag a crashed writer could leave
-   behind.
+1. Write the empty `auth` line to the permanent `brokkr.lock` inode and
+   publish the draining holder's address beside it. The empty hash stops
+   admission of new participating compiles while the lease drains.
 2. Take the **exclusive** `compile.lock`, draining earlier leases. Those
    belong to compilers admitted under an earlier hold, and to compilers
    started while no hold existed (an IDE check, a hand-typed `cargo`). After
    a short initial window the stray reap runs once, then the wait resumes
-   under the configured drain budget. The reap targets Cargo-family processes
-   with visible shared flocks on `compile.lock`. Only the exclusive flock
-   proves the drain completed.
+   against the original monotonic deadline. The reap targets Cargo-family
+   processes with visible shared flocks on `compile.lock`. Only the
+   exclusive flock proves the drain completed.
 3. Mint the nonce and publish its hash *while still holding the exclusive
    lease*. A guard paused before taking its share then resumes, reads the new
    hash under its share, and can't turn an earlier hold's nonce into an
@@ -974,6 +972,13 @@ proceed into measurement. This isn't a transient busy signal. A lease lives as
 long as *any* process keeps the descriptor, and a detached helper can extend
 it without bound under a name no cargo-family scan matches, so an unchanged
 blocker fails every retry.
+
+The deadline covers opening the lease, interrupted flock retries, sleeps
+and the stray reap. The reap checks it during the census, descriptor scan
+and signal loop. Synchronous Linux filesystem and procfs calls can
+overrun the deadline if the kernel stalls. The hold checks expiry before
+accepting a lease, and it keeps ownership through the reap so a worker
+cannot signal after the next acquisition starts.
 
 ### The decision order
 
@@ -1184,10 +1189,9 @@ knows. The acquisition waits as usual for:
 - a later hold after the inherited one was released
 - a holder still draining, which publishes no hash yet
 
-The wait polls every 100 ms rather than blocking in `flock`. A record that is
-momentarily unreadable while the holder rewrites it then can't commit the
-waiter to an uninspectable wait, and a shutdown requested while waiting ends
-it. Same-process re-entry is checked first and is unaffected.
+The wait polls every 100 ms. Each poll checks the acquisition record,
+including one that appeared after the holder took the flock. A shutdown
+request ends the wait. Same-process re-entry is checked first.
 
 `brokkr run` keeps holding the lock while its program runs: its serialization
 against benchmarks and its `brokkr lock` and `kill` tracking are the point. A
@@ -1374,37 +1378,49 @@ record holds:
 - its state root
 - its command line
 
-The queue uses `src/pending_lock.rs` to take an exclusive flock on
-`~/.brokkr/queue/TOKEN.pending`, write the waiter record, and rename it to
-`TOKEN.queued`. The flock is its liveness proof, as for the test-run tokens.
-If a sweep takes the pending flock or removes the pending name first, the
-join retries with a fresh token, up to three attempts. A join that can't
-complete refuses the acquisition: a waiter never waits unrecorded, since a
-kill could neither see nor cancel it.
+The queue uses `src/pending_lock.rs` to flock and fill `TOKEN.pending`,
+then rename it to `TOKEN.queued`. A sweep that wins the pending file race
+makes the join retry with a fresh token, up to three attempts. The record
+becomes visible to queue readers when its token and numeric sequence
+appear together in the atomically replaced order file.
 
-The queue opens waiter records and `admit.lock` as regular files, without
-following final symlinks or waiting on FIFOs. A contended waiter record is
-size-checked first and read through its descriptor up to a fixed cap; a
-record over it stays visible as an unreadable live waiter. A sweep checks
-that the name still refers to the file it locked before removing it. A pending file is
-eligible when its modification time differs from the current time by at
-least 60s in either direction.
+The order file holds at most 1,024 entries. Admission checks predecessors
+and prepares the new order outside `admit.lock`. Under the mutex, it
+validates the old order's pinned inode, tries the global flock and
+publishes the replacement. A successful flock try advances the retirement
+sequence in one replacement. A stale waiter rejoins at the tail using the
+same record. Cancels and claims remove the waiter from admission at once.
+Later joins and rejoins prune the resulting entries after the record is
+gone, including entries left by a crashed process.
 
-The queue also decides admission order: waiters take the lock in arrival
-order, through ordered tickets decided under `admit.lock`, with a heartbeat
-that lets a stale place be passed. The index orders tickets by numeric
-sequence and then token. Retirement removes the exact filename the index
-read, including unpadded sequence spellings. The module docs under `src/lock/` state
-that protocol.
+The record's flock proves liveness across namespaces. Its first eight
+bytes hold a heartbeat counter. An observer uses its own monotonic clock
+to time how long the counter stays unchanged. A failed heartbeat write
+refuses the wait. The mutex covers a fixed number of filesystem operations,
+and a stopped caller or a stalled kernel can still hold it. Cancellation
+and observation can proceed independently.
 
-Observation never creates lock state. The holder probe opens the existing
-`brokkr.lock` read-only for a shared-flock test, and a missing file reads as
-idle. For a held lock, brokkr compares two reads of regular-file metadata,
-with a 32 MiB cap per read. A record beyond the cap reads as an unknown holder.
-The holder's control socket tracks a bounded number of partial requests
-at once while one reporting worker streams status, with one status job
-queued behind it. A stop commits once per acquisition, answers before it
-signals, and replays the same commitment and signal outcome to a retry.
+Queue listing reads at most 32 MiB per record and 64 MiB in total. An
+unreadable live record remains visible as an error. An unreadable order
+file fails the listing and admission. Each join sweeps at most 4,096
+directory entries and reports cleanup errors. An unlocked pending file
+is eligible for removal when its modification time differs from the
+current wall time by 60s in either direction. This age protects record
+staging and has no role in admission.
+
+Observation never creates lock state. A shared probe of the permanent
+`brokkr.lock` inode decides whether the lock is held. It stores only the
+compile authorization line. The adjacent owner record and mutable snapshot
+are each tagged with the acquisition ID, capped at 32 MiB and replaced
+atomically. Each is readable as live metadata while its inode is flocked.
+A failed child update drops the mutable record's flock, so both file and
+socket readers use the owner record without its previous child census.
+Neither file replacement nor invalidation touches the global flock.
+
+The holder limits the number of partial requests on its socket. One worker
+streams status with one job queued behind it. A stop commits once per
+acquisition, answers before sending the signal and replays the result on
+retry.
 
 The holder also opens an acquisition-specific termination file beside its
 socket. Its first open file description (OFD) byte lock proves the service
@@ -1442,19 +1458,17 @@ reports it.
 
 ### Claim order
 
-The claim comes after the draining holder record is published and the
-control socket is up, and before the compile-lease drain or anything else the
-hold does. A kill that loses the race therefore reads a holder it can address
-and stop. A cancel that wins makes the claim fail, and the acquisition ends
-before any work, with its published record invalidated, its socket gone and
-the flock released.
+The claim follows publication of the draining owner record and a bound
+control socket. Until then, the waiter remains cancellable through the
+queue. The global flock and the control address require separate kernel
+operations. A concurrent status query can see an unknown holder during
+bootstrap, and a kill can still cancel that waiter.
 
-The pre-live owner invalidates whatever record it wrote. An acquisition
-refused at any later step (a drain timeout, a cancel) therefore leaves no
-record naming itself for a reader to take for the next acquirer's. brokkr
-prints the fixed acquired line after the claim, so a waiter never says it
-holds a lock it then gives up. The drain polls the shutdown flag, so a stop
-accepted over the socket after the claim ends the acquisition there too.
+The compile drain, tree activation and destination disk checks happen with
+the holder address published. brokkr prints the acquired line only after
+the drain and any tree activation done by the fresh hold. Release keeps
+the control address through cgroup and tree restoration, then retires
+the service and closes the record descriptors and the flock.
 
 ### Kill coverage
 
@@ -1608,8 +1622,6 @@ caps, and script budgets at call sites covered by the index.
 | Lock client socket I/O deadline | 2s | Fixed | `src/lock/service.rs` |
 | Lock reply allowance | 65536 bytes | Fixed | `src/lock/service.rs` |
 | Lock executable text allowance | 25165824 bytes | Fixed | `src/lock/service.rs` |
-| Lock record stability attempts | 3 | Fixed | `src/lock/record.rs` |
-| Lock record stability retry interval | 10 ms | Fixed | `src/lock/record.rs` |
 | Holder lock record size cap | 33554432 bytes | Fixed | `src/lock/record.rs` |
 | Rustc guard probe deadline | 3s | Fixed | `src/guard.rs` |
 | Lock status extension cap | 24576 bytes | Fixed | `src/lock/report.rs` |

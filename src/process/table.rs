@@ -191,14 +191,30 @@ impl ProcTable {
     /// Capture readable numeric process entries under `/proc`. Callers
     /// deciding whether evidence is sufficient should check `incomplete()`.
     pub fn snapshot() -> io::Result<Self> {
-        Self::snapshot_at(Path::new("/proc"))
+        Self::snapshot_while(|| true)
     }
 
     pub(crate) fn snapshot_at(procfs: &Path) -> io::Result<Self> {
-        let entries = std::fs::read_dir(procfs)?.map(|entry| entry.map(|entry| entry.file_name()));
-        Ok(Self::from_entries(entries, |pid| {
-            ProcStat::read_at(procfs, pid)
-        }))
+        Self::snapshot_at_while(procfs, || true)
+    }
+
+    pub(crate) fn snapshot_while(active: impl Fn() -> bool) -> io::Result<Self> {
+        Self::snapshot_at_while(Path::new("/proc"), active)
+    }
+
+    fn snapshot_at_while(procfs: &Path, active: impl Fn() -> bool) -> io::Result<Self> {
+        let entries = std::fs::read_dir(procfs)?
+            .take_while(|_| active())
+            .map(|entry| entry.map(|entry| entry.file_name()));
+        let table = Self::from_entries(entries, |pid| ProcStat::read_at(procfs, pid));
+        if active() {
+            Ok(table)
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "process census was stopped",
+            ))
+        }
     }
 
     fn from_entries(
@@ -295,10 +311,9 @@ mod tests {
 
     #[test]
     fn task_name_bytes_do_not_hide_identity_or_turn_missing_rss_into_zero() {
-        let stat = ProcStat::parse_bytes(
-            b"101 (work) er\xff) S 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 5 0",
-        )
-        .expect("valid stat with a non-UTF-8 name");
+        let stat =
+            ProcStat::parse_bytes(b"101 (work) er\xff) S 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 5 0")
+                .expect("valid stat with a non-UTF-8 name");
         assert_eq!(stat.identity().pid().get(), 101);
         assert_eq!(stat.start().get(), 5);
         assert_eq!(stat.rss_pages(), None);

@@ -1,214 +1,180 @@
-//! Conversion between typed lock state and the stable lock-file wire record
-//! (`lock_record_codec.rs`), plus the record's reads and writes.
+//! Atomic holder metadata beside the permanent flock inode. An immutable
+//! owner record keeps the control address available if a child update fails.
+//! The mutable snapshot and the owner record are each valid only while their
+//! own inode is flocked. Closing a descriptor invalidates it even when the
+//! directory has become read-only or the writer is killed.
 
-use crate::output::ConsoleSession;
-use std::os::unix::io::RawFd;
+use std::fs::{self, File};
+use std::io::{self, Read as _, Write};
+use std::os::unix::fs::FileExt as _;
+use std::path::PathBuf;
+use std::sync::Arc;
 
-use super::{LockInfo, LockState};
+use super::{AuthHash, LockInfo, LockState};
+use crate::pending_lock::{self, LockAccess, PublishError, open_lock, try_shared};
+use crate::user_dirs::{LockLayout, PrivateDir};
 
 crate::policy::declare! {
     RECORD_POLICIES in "src/lock/record.rs" {
-        const READ_STABILITY_ATTEMPTS: Count(usize) = 3;
-        "Lock record stability attempts";
-        const READ_STABILITY_RETRY: Milliseconds = 10;
-        "Lock record stability retry interval";
-        // Allow room for escaped argv and a large child census. Reject an oversized
-        // record as unreadable, since a prefix could omit fields used to scope kills.
+        // Allow room for escaped argv and a large child census.
         const MAX_LOCK_RECORD_BYTES: Bytes(usize) = 32 * 1024 * 1024;
         "Holder lock record size cap";
     }
 }
 
-/// Publish updated state to the lock file, degrading safely on failure: a
-/// state update that cannot be written must not leave the *previous* state
-/// standing, because that state may advertise a child PID we no
-/// longer track - which `kill --hard` could legitimately verify and signal.
-/// So on failure the metadata is invalidated (truncated to zero, readers
-/// fail closed) and the run continues; a later successful update republishes
-/// in full, since every rewrite carries the complete state.
-pub(super) fn publish(console: &ConsoleSession, fd: RawFd, state: &LockState) {
-    if let Err(e) = rewrite_from_state(fd, state) {
-        invalidate_mutable_metadata(console, fd, state);
-        console.warn_forced(&format!("lock: failed to write lock metadata: {e}"));
+pub(super) struct RecordPaths {
+    owner: PathBuf,
+    snapshot: PathBuf,
+    directory: Arc<PrivateDir>,
+}
+
+impl RecordPaths {
+    pub(super) fn new(layout: &LockLayout, directory: Arc<PrivateDir>) -> Self {
+        let path = |suffix: &str| {
+            let mut name = layout
+                .lock_path()
+                .file_name()
+                .unwrap_or_default()
+                .to_owned();
+            name.push(suffix);
+            directory.fd_path().join(name)
+        };
+        Self {
+            owner: path(".holder"),
+            snapshot: path(".snapshot"),
+            directory,
+        }
+    }
+
+    pub(super) fn directory(&self) -> &PrivateDir {
+        &self.directory
+    }
+
+    pub(super) fn read(&self) -> Option<LockInfo> {
+        let owner = read_record(&self.owner)?;
+        let base = read_record(&self.snapshot)
+            .filter(|snapshot| snapshot.acq_id == owner.acq_id && !owner.draining)
+            .unwrap_or(owner);
+        Some(base)
     }
 }
 
-/// Clear the mutable record while preserving this hold's authorization.
-///
-/// Truncating the whole file here - which is what this used to do - would strip
-/// `auth` from a hold that is still live and still driving compilers, so every
-/// subsequent child of the *current* holder would be refused by the guard: a
-/// bookkeeping failure would silently become an inability to compile. So the
-/// identity and authorization block is rewritten and only the mutable tail
-/// (children and progress) is cleared, which is the part that could otherwise
-/// advertise a PID we no longer track to `kill --hard`.
-///
-/// If even that write fails there is nothing honest left but full
-/// invalidation: readers fail closed, and this holder's own later compiles are
-/// refused. That is the correct direction - a reader trusting a stale child PID
-/// is worse than a build that stops.
-fn invalidate_mutable_metadata(console: &ConsoleSession, fd: RawFd, state: &LockState) {
-    let cleared = LockState {
-        identity: state.identity.clone(),
-        acq_id: state.acq_id.clone(),
-        auth: state.auth.clone(),
-        draining: state.draining,
-        children: Vec::new(),
-        progress: None,
-    };
-    if let Err(e) = rewrite_from_state(fd, &cleared) {
-        invalidate_metadata(console, fd);
-        console.warn_forced(&format!("lock: failed to preserve lock authorization: {e}"));
+pub(super) struct RecordWriter {
+    pub(super) paths: Arc<RecordPaths>,
+    owner: Option<File>,
+    snapshot: Option<File>,
+}
+
+impl RecordWriter {
+    pub(super) fn new(paths: Arc<RecordPaths>) -> Self {
+        Self {
+            paths,
+            owner: None,
+            snapshot: None,
+        }
+    }
+
+    pub(super) fn publish_owner(&mut self, state: &LockState) -> io::Result<()> {
+        self.owner = Some(publish_record(&self.paths.owner, &state.record())?);
+        Ok(())
+    }
+
+    /// On failure both file and socket readers fall back to the owner
+    /// record. The previous child census loses its flock even if the
+    /// filesystem won't let us replace or remove the snapshot.
+    pub(super) fn publish_snapshot(&mut self, state: &LockState) -> io::Result<()> {
+        let result = if state.children.is_empty() && state.progress.is_none() {
+            Ok(None)
+        } else {
+            publish_record(&self.paths.snapshot, &state.record()).map(Some)
+        };
+        self.snapshot = None;
+        self.snapshot = result?;
+        Ok(())
     }
 }
 
-/// Truncate the metadata to zero length so readers fail closed. Used on
-/// release (while still holding the flock) and after a failed publish.
-pub(super) fn invalidate_metadata(console: &ConsoleSession, fd: RawFd) {
-    unsafe {
-        if libc::ftruncate(fd, 0) == -1 {
-            console.warn_forced(&format!(
-                "lock: failed to invalidate lock metadata: {}",
-                std::io::Error::last_os_error()
-            ));
+/// The compile guard only reads this short line, with its shared lease.
+/// Publishing the live hash requires the exclusive compile lease. The
+/// preceding empty line stops new foreign compiles while that lease drains.
+pub(super) fn write_auth(file: &File, auth: Option<&AuthHash>) -> io::Result<()> {
+    let line = format!(
+        "{}={}\n",
+        super::schema::AUTH,
+        auth.map_or("", AuthHash::as_str)
+    );
+    file.write_all_at(line.as_bytes(), 0)?;
+    file.set_len(line.len() as u64)
+}
+
+fn publish_record(path: &std::path::Path, record: &LockInfo) -> io::Result<File> {
+    let stage = path.with_extension(format!(
+        "{}.pending",
+        path.extension()
+            .and_then(std::ffi::OsStr::to_str)
+            .unwrap_or_default()
+    ));
+    // Only the global exclusive holder writes either slot. A fixed staging
+    // name lets its successor reclaim a stage left by a killed writer.
+    match fs::remove_file(&stage) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    pending_lock::publish_with(
+        &stage,
+        path,
+        |file| {
+            record.write(&mut BoundedRecord {
+                file,
+                left: MAX_LOCK_RECORD_BYTES,
+            })
+        },
+        |from, to| fs::rename(from, to),
+    )
+    .map_err(|error| match error {
+        PublishError::Raced(error) | PublishError::Failed(error) => error,
+    })
+}
+
+struct BoundedRecord<'a> {
+    file: &'a mut File,
+    left: usize,
+}
+
+impl Write for BoundedRecord<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() > self.left {
+            return Err(io::Error::other("holder record exceeds 32 MiB"));
         }
+        let written = self.file.write(buf)?;
+        self.left -= written;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
     }
 }
 
-/// Rewrite the lock file contents from the given state.
-///
-/// Fields are newline-separated `key=value` pairs, **every key always
-/// emitted** (empty value = unset). Always-emit is load-bearing: readers
-/// parse first-occurrence-wins, so a fresh empty `child_pid=` line shadows
-/// any stale `child_pid=1234` tail left between the write and the truncate -
-/// without it, clearing a field would leave no fresh occurrence to win.
-/// Identity fields come first and are byte-identical on every rewrite by one
-/// holder, so a torn read can never mix two holders' identities; the
-/// unbounded `args=` line is last so truncation only ever sacrifices it.
-/// Textual values are escaped ([`crate::lockfile::escape_value`]) because paths and argv can
-/// contain newlines, which would otherwise inject lines into the format.
-pub(super) fn rewrite_from_state(fd: RawFd, state: &LockState) -> std::io::Result<()> {
-    // `auth` and `draining` ride with the identity block, ahead of every
-    // mutable field: the authorization record must never be the line a
-    // truncation sacrifices, and it must be byte-identical across a holder's
-    // rewrites so a torn read cannot blend two holders' capabilities.
-    let mut contents = Vec::new();
-    LockInfo {
-        identity: state.identity.clone(),
-        acq_id: state.acq_id.clone(),
-        auth: state.auth.clone(),
-        draining: state.draining,
-        children: state.children.iter().map(|tracked| **tracked).collect(),
-        mocks: Vec::new(),
-        progress: state.progress,
-    }
-    .write(&mut contents)?;
-
-    // Write first, then truncate. The inverse order (truncate → write) gave
-    // a concurrent `brokkr lock` reader a window to read 0 bytes and print
-    // an unknown holder. Writing first means any reader sees either the old
-    // full contents or a valid new prefix (plus stale trailing bytes, which
-    // first-occurrence parsing renders harmless). Note this is coherence
-    // best-effort, not a snapshot guarantee - readers double-read and fail
-    // closed on change (see `read_lock_contents`).
-    let bytes = contents.as_slice();
-    unsafe {
-        if libc::lseek(fd, 0, libc::SEEK_SET) == -1 {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
-    let mut written = 0usize;
-    while written < bytes.len() {
-        let n = unsafe { libc::write(fd, bytes[written..].as_ptr().cast(), bytes.len() - written) };
-        if n < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            return Err(err);
-        }
-        if n == 0 {
-            return Err(std::io::Error::other("zero-byte write to lock file"));
-        }
-        #[allow(clippy::cast_sign_loss)]
-        {
-            written += n as usize;
-        }
-    }
-    // Trim any stale tail from a previous longer write - only after the
-    // whole buffer landed, and to the full intended length, so a failure
-    // above never truncates to a partial record.
-    unsafe {
-        #[allow(clippy::cast_possible_wrap)]
-        if libc::ftruncate(fd, bytes.len() as libc::off_t) == -1 {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
-    Ok(())
-}
-
-/// Read lock file contents and parse the key=value fields.
-///
-/// Reads the file **twice** and requires byte-identical contents, retrying a
-/// few times, before parsing - stated narrowly, this rejects metadata that
-/// changes between reads; it cannot prove identical reads are untorn (a
-/// writer descheduled mid-write is stable). The remaining torn shapes are
-/// defused by the format instead: identity fields are a byte-identical
-/// prefix per holder, every key is always emitted, and parsing is
-/// first-occurrence-wins so a stale tail can never override a fresh prefix.
-pub(super) fn read_lock_contents(fd: RawFd) -> Option<LockInfo> {
-    // SAFETY: the caller owns a live descriptor and `stat` is an out buffer.
-    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(fd, &raw mut stat) } != 0
-        || stat.st_mode & libc::S_IFMT != libc::S_IFREG
-        || usize::try_from(stat.st_size).ok()? > MAX_LOCK_RECORD_BYTES
-    {
+fn read_record(path: &std::path::Path) -> Option<LockInfo> {
+    let file = open_lock(path, LockAccess::ReadOnly).ok()?;
+    if try_shared(&file).ok()? || file.metadata().ok()?.len() > MAX_LOCK_RECORD_BYTES as u64 {
         return None;
     }
-    for attempt in 0..READ_STABILITY_ATTEMPTS {
-        if attempt > 0 {
-            std::thread::sleep(READ_STABILITY_RETRY);
-        }
-        let first = read_file_bytes(fd)?;
-        let second = read_file_bytes(fd)?;
-        if first == second && !first.is_empty() {
-            let text = std::str::from_utf8(&first).ok()?;
-            return parse_lock_contents(text);
-        }
+    let mut text = String::new();
+    file.take(MAX_LOCK_RECORD_BYTES as u64 + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    if text.len() > MAX_LOCK_RECORD_BYTES {
+        return None;
     }
-    None
+    let record = LockInfo::decode(&text)?;
+    record.acq_id.as_ref()?;
+    Some(record)
 }
 
-/// One bounded read of the lock file from offset 0.
-fn read_file_bytes(fd: RawFd) -> Option<Vec<u8>> {
-    let mut contents: Vec<u8> = Vec::with_capacity(2048);
-    let mut chunk = [0u8; 2048];
-    loop {
-        // Read one extra byte to detect growth past the limit after fstat.
-        let remaining = (MAX_LOCK_RECORD_BYTES + 1 - contents.len()).min(chunk.len());
-        let offset = libc::off_t::try_from(contents.len()).ok()?;
-        let n = unsafe { libc::pread(fd, chunk.as_mut_ptr().cast(), remaining, offset) };
-        if n < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            return None;
-        }
-        if n == 0 {
-            break;
-        }
-        let len = usize::try_from(n).ok()?;
-        if len > MAX_LOCK_RECORD_BYTES - contents.len() {
-            return None;
-        }
-        contents.extend_from_slice(&chunk[..len]);
-    }
-    Some(contents)
-}
-
-/// Parse the shared holder record. First occurrence of each key wins.
-/// An empty optional field is absent, and a malformed value fails decoding.
+#[cfg(test)]
 pub(super) fn parse_lock_contents(text: &str) -> Option<LockInfo> {
     LockInfo::decode(text)
 }

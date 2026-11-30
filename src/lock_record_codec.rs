@@ -397,8 +397,7 @@ pub(crate) fn write_path(out: &mut impl Write, key: &str, path: &Path) -> io::Re
         text(out, key, text_path)?;
         return writeln!(out, "{key}_bytes=");
     }
-    // Emit both keys every time. The empty text field shadows stale bytes
-    // when the holder rewrites a shorter record in place.
+    // Preserve the two-key encoding for every path, including native bytes.
     writeln!(out, "{key}=")?;
     write!(out, "{key}_bytes=")?;
     for byte in path.as_os_str().as_bytes() {

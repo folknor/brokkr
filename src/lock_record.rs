@@ -6,8 +6,7 @@
 
 use std::collections::HashMap;
 
-/// The published capability hash. Emitted among the identity lines, ahead of
-/// everything a holder rewrites, so a torn read cannot blend two holders'.
+/// The capability hash, also written on the permanent lock inode for the guard.
 pub const AUTH: &str = super::lock_probe::protocol::AUTH_KEY;
 
 /// Split a record into `key -> raw value`, first occurrence winning: a value
