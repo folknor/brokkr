@@ -1184,6 +1184,11 @@ The spawn checks it under the failure lock, so a failure recorded by another
 thread refuses a cargo that has not yet started. A plain child and a direct
 snapshot executable carry none.
 
+The first failure's diagnostic, phase and available source error stay in a
+shared `FailureRecord`. Admission refusals and the final verdict reuse that
+record. The first recorder releases the failure lock before rendering the
+diagnostic, which bypasses lane-local capture.
+
 The output runners use that policy, and its rendered environment feeds
 nextest's generated config. Direct `Command` construction in other subsystems
 is outside this choke point. Don't assume those paths carry the hold
@@ -2702,13 +2707,14 @@ passes are:
    parallel. Under a complete claim a lane's universe builds first, then its
    `build_packages` support builds, then its shape. Nothing is hashed, listed
    or executed in this step. A lane whose build fails here is reported in step
-   2 and not built again. The warm-up reports the first `[cargo_env]` failure
-   as soon as the attempt returns, even if shutdown skips inventory. Grouping
+   2 and not built again. Recording the first `[cargo_env]` failure prints
+   it during warm-up, even if shutdown skips inventory. Grouping
    keys each lane by the target directory Cargo resolves under its
    environment; forwarded `--target-dir`, `--config` or `--manifest-path`
    makes warm-up one chain. A serial lane's explicit `--target-dir` also
    supplies the support-build argument and the runtime lookup directory. The
-   `background` script checks are joined at the end of this step.
+   `background` script checks are joined at the end of this step. The final
+   verdict reuses the original join failure when it checks the result again.
 2. **Inventory.** Lane by lane in configured order, with nothing else running.
    See "The lane snapshot" for what this step reads and checks. Each lane ends
    this pass with one inventory disposition: `prepared` (including any

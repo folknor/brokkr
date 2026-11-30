@@ -677,10 +677,11 @@ The rules for entries:
   not UTF-8, more than one line or has a control character, or output that
   didn't close. Failure to read Cargo configuration during the conflict
   check also fails the spawn. brokkr prints the first failure once, with
-  the command, directory and stderr for evaluation failures. brokkr checks
-  for a recorded failure before and after preparing each cargo invocation
-  that needs evaluation, and again as it spawns that cargo. The command exits non-zero even if a caller
-  handled the failed build and carried on.
+  the command, directory and stderr for evaluation failures. You see this
+  failure during test preparation even if brokkr defers lane diagnostics.
+  brokkr checks for a recorded failure before and after preparing each cargo
+  invocation that needs evaluation, and again as it spawns that cargo. The
+  command exits non-zero even if a caller handled the failed build.
 - **Build inputs, not test environment.** brokkr sets the value on cargo, so
   build scripts and rustc see it, and a test `cargo test` runs inherits it.
   The lanes that execute test binaries directly don't set it. Tests must not

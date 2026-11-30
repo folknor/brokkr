@@ -577,8 +577,13 @@ pub fn error(msg: &str) {
             .is_some()
     });
     if !held {
-        emit_text_with_priority(Stream::Out, &prefixed(&Tag::Error.prefix(), msg), true);
+        error_now(msg);
     }
+}
+
+/// Render an invocation-wide error even during a lane-local capture.
+pub(crate) fn error_now(msg: &str) {
+    emit_text_with_priority(Stream::Out, &prefixed(&Tag::Error.prefix(), msg), true);
 }
 
 /// Print a warning message. Multi-line messages get each line prefixed.

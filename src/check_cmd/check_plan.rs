@@ -449,8 +449,8 @@ fn audit_branch<T>(
 /// keep the glob that picked it live.
 struct AuditPaths<'a> {
     root: &'a Path,
-    inventory: std::cell::OnceCell<Result<Vec<PathBuf>, DevError>>,
-    presence: std::collections::HashMap<PathBuf, std::io::Result<bool>>,
+    inventory: std::cell::OnceCell<Result<Vec<PathBuf>, std::sync::Arc<DevError>>>,
+    presence: std::collections::HashMap<PathBuf, Result<bool, std::sync::Arc<DevError>>>,
 }
 
 impl<'a> AuditPaths<'a> {
@@ -459,23 +459,25 @@ impl<'a> AuditPaths<'a> {
     }
 
     fn present(&mut self, interested: impl Fn(&Path) -> bool) -> Result<Vec<PathBuf>, DevError> {
-        let files = self.inventory.get_or_init(|| crate::gremlins::tracked_files(self.root));
-        let files = files.as_ref().map_err(crate::cargo::metadata::clone_error)?;
+        let files = self.inventory.get_or_init(|| {
+            crate::gremlins::tracked_files(self.root).map_err(std::sync::Arc::new)
+        });
+        let files = files.as_ref().map_err(DevError::from_shared)?;
         let mut present = Vec::new();
         for rel in files.iter().filter(|path| interested(path)) {
             if crate::shutdown::should_unwind() {
                 return Err(DevError::Interrupted);
             }
             let observed = self.presence.entry(rel.clone()).or_insert_with(|| {
-                audit_path_presence(&self.root.join(rel))
+                let path = self.root.join(rel);
+                audit_path_presence(&path).map_err(|source| {
+                    std::sync::Arc::new(DevError::io_at("cannot check existence of", &path, source))
+                })
             });
             match observed {
                 Ok(true) => present.push(rel.clone()),
                 Ok(false) => {}
-                Err(error) => return Err(DevError::Io(std::io::Error::new(
-                    error.kind(),
-                    format!("cannot tell whether {} exists: {error}", output::path(rel)),
-                ))),
+                Err(error) => return Err(DevError::from_shared(error)),
             }
         }
         Ok(present)
@@ -884,6 +886,15 @@ sweeps = ["b"]
         assert_eq!(findings.len(), 1);
         assert!(findings[0].contains("text paths") && findings[0].contains("loop.txt"));
         assert_eq!(paths.presence.len(), 3);
+        let first = paths.matching(&text_globs).unwrap_err();
+        let second = paths.matching(&text_globs).unwrap_err();
+        assert!(std::ptr::eq(first.original(), second.original()));
+        assert_eq!(
+            std::error::Error::source(&first)
+                .and_then(|source| source.downcast_ref::<std::io::Error>())
+                .and_then(std::io::Error::raw_os_error),
+            Some(libc::ELOOP)
+        );
     }
 
     #[test]
@@ -894,7 +905,7 @@ sweeps = ["b"]
         let empty = crate::globs::build_set(&[], "paths").unwrap();
         assert!(paths.matching(&empty).unwrap().is_empty());
         assert!(paths.inventory.get().is_none());
-        paths.inventory.set(Err(DevError::Build("injected inventory failure".into()))).unwrap();
+        paths.inventory.set(Err(std::sync::Arc::new(DevError::Build("injected inventory failure".into())))).unwrap();
         let rust_globs = crate::globs::build_set(&["*.rs".into()], "paths").unwrap();
         assert!(audit_branch(&mut findings, "path selectors", || {
             paths.matching(&rust_globs)

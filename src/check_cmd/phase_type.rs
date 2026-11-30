@@ -59,9 +59,9 @@ enum PhaseFailure {
 
 impl PhaseFailure {
     fn for_phase(phase: Phase, error: crate::error::DevError) -> Self {
-        match error {
+        match error.original() {
             crate::error::DevError::Reported(_) => Self::Findings(phase),
-            other => other.into(),
+            _ => error.into(),
         }
     }
 
@@ -78,12 +78,12 @@ impl PhaseFailure {
 
 impl From<crate::error::DevError> for PhaseFailure {
     fn from(error: crate::error::DevError) -> Self {
-        match error {
-            error @ crate::error::DevError::Reported(_) => Self::Printed(error),
+        match error.original() {
+            crate::error::DevError::Reported(_) => Self::Printed(error),
             crate::error::DevError::Interrupted | crate::error::DevError::ExitCode(_) => {
                 Self::Stopped(error)
             }
-            other => Self::Error(other),
+            _ => Self::Error(error),
         }
     }
 }

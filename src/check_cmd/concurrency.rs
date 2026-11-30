@@ -225,7 +225,7 @@ enum BackgroundState {
     Inert,
     Running(Vec<(ScriptCheck, std::io::Result<BackgroundWorker>)>),
     /// Joined and reported; the verdict a second join returns.
-    Joined(Result<(), DevError>),
+    Joined(Result<(), std::sync::Arc<DevError>>),
 }
 
 impl BackgroundScripts {
@@ -262,18 +262,14 @@ impl BackgroundScripts {
     /// failure block. Later calls return the same verdict without printing.
     /// The caller uses this result for both failure selection and attribution.
     fn join(&self) -> Result<(), DevError> {
-        let running = match self.state.replace(BackgroundState::Inert) {
+        let verdict = match self.state.replace(BackgroundState::Inert) {
             BackgroundState::Inert => return Ok(()),
-            BackgroundState::Joined(verdict) => {
-                let again = clone_verdict(&verdict);
-                self.state.replace(BackgroundState::Joined(verdict));
-                return again;
-            }
-            BackgroundState::Running(running) => running,
+            BackgroundState::Joined(verdict) => verdict,
+            BackgroundState::Running(running) => join_background(running).map_err(std::sync::Arc::new),
         };
-        let verdict = join_background(running);
-        self.state.replace(BackgroundState::Joined(clone_verdict(&verdict)));
-        verdict
+        let result = verdict.as_ref().copied().map_err(DevError::from_shared);
+        self.state.replace(BackgroundState::Joined(verdict));
+        result
     }
 }
 
@@ -406,10 +402,11 @@ mod concurrency_tests {
                 Err(std::io::Error::other("injected start failure")),
             )])),
         };
-        for _ in 0..2 {
-            assert!(matches!(background.join(), Err(DevError::Reported(message))
-                if message == "script-check: gate: could not start its runner: injected start failure"));
-        }
+        let first = background.join().unwrap_err();
+        let second = background.join().unwrap_err();
+        assert!(matches!(first.original(), DevError::Reported(message)
+            if message == "script-check: gate: could not start its runner: injected start failure"));
+        assert!(std::ptr::eq(first.original(), second.original()));
     }
 
     /// A snapshot names exactly the files whose content moved.
@@ -430,15 +427,5 @@ mod concurrency_tests {
         assert!(drift[0].contains("changed") && drift[1].contains("gone"), "{drift:?}");
         assert!(drift.iter().any(|l| l.contains("changed") && l.contains("other content")));
         assert!(drift.iter().any(|l| l.contains("gone") && l.contains("could not be read")));
-    }
-}
-
-/// A joined verdict, for a second caller. A failure was printed by the first
-/// join, so the copy is `Reported`; an interrupt stays an interrupt.
-fn clone_verdict(v: &Result<(), DevError>) -> Result<(), DevError> {
-    match v {
-        Ok(()) => Ok(()),
-        Err(DevError::Interrupted) => Err(DevError::Interrupted),
-        Err(error) => Err(crate::cargo::metadata::clone_error(error)),
     }
 }

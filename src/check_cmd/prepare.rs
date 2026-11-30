@@ -2089,13 +2089,9 @@ pub(crate) fn build_profile(
         let Some(attempt) = selection.attempt(LaneIdx::new(i)) else {
             return Err(DevError::Build(format!("sweep '{}' is not attempted", sweep.label)));
         };
-        let (built, mut held) = output::capture_errors(|| {
+        let (built, held) = output::capture_errors(|| {
             build_lane(inputs, sweep, attempt, extra_args, Some(&universes))
         });
-        // This failure already applies to the invocation. Print its detail
-        // while it is still available even if shutdown skips the inventory.
-        // The remaining errors belong to their lane's preparation outcome.
-        crate::cargo_env::replay_captured_failure(&mut held);
         if matches!(built, Err(DevError::Interrupted)) || crate::shutdown::should_unwind() {
             return Err(DevError::Interrupted);
         }
@@ -2408,12 +2404,11 @@ pub(crate) fn prepare_profile(
         };
         // On a non-certifying run, hold preparation output and let the lane
         // report its failure when it runs instead of listing twice.
-        let (attempted, mut held) = if certifying {
+        let (attempted, held) = if certifying {
             (attempt(preparer), Vec::new())
         } else {
             output::capture_errors(|| attempt(preparer))
         };
-        crate::cargo_env::replay_captured_failure(&mut held);
         let prepared = match attempted {
             Ok(prepared) => {
                 if !held.is_empty() {

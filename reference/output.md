@@ -19,6 +19,10 @@ Use `output::detail` for details that belong only in an open run log.
 The console's typed tag supplies framing for ordinary, forced, log-only and
 status messages.
 
+`output::capture_errors` defers lane-local errors. The first `[cargo_env]`
+failure applies to the whole invocation, so it goes straight to the console
+and run log through `output::error_now`.
+
 Dispatch owns one typed log reservation for the command. The fresh hold
 that receives it opens and prunes logs under the flock. Directory work
 runs before the console attaches the file, outside both output mutexes.
@@ -144,6 +148,9 @@ a stderr tail. A new store of error text must do the same.
 together until rendering. The original error supplies the OS error code
 through `Error::source`. SQLite errors also keep their result code and
 source so callers such as the history recorder can classify them directly.
+The check audit shares Git inventory and path probe failures across its
+selectors. Reusing the original error preserves the source chain and keeps
+the path available for rendering.
 The child supervisor distinguishes wait failures from spawn failures. A
 failed wait keeps its operation, child PID and original cause. Bench and serve
 records use the rendered reason, and older sidecar rows still decode as text.

@@ -47,6 +47,7 @@ impl<'a> ProcessVerdict<'a> {
             | DevError::Database(_)
             | DevError::Sqlite(_)
             | DevError::Verify(_)
+            | DevError::Shared(_)
             | DevError::CargoEnv(_) => Self::Failure(error),
         }
     }
@@ -450,7 +451,7 @@ impl StdError for WaitFailure {
     }
 }
 
-/// No `Box` wrapping - this is a binary, not a library. Keeping it simple.
+/// A command failure. Cached failures can share their original error.
 #[derive(Debug)]
 pub enum DevError {
     /// An I/O error.
@@ -529,12 +530,12 @@ pub enum DevError {
     /// Passthrough commands forward child codes. Commands with their own
     /// summaries use this to return a verdict they have already shown.
     ExitCode(i32),
-    /// A `[cargo_env]` command could not produce its variable for a cargo
-    /// invocation, or an earlier one could not and cargo is refused for the
-    /// rest of the run. Like [`DevError::Reported`], the label only: the
-    /// detail (the variable, command, directory and why) was printed once,
-    /// when the failure was recorded. See [`crate::cargo_env`].
-    CargoEnv(String),
+    /// The first `[cargo_env]` failure. Its record retains the diagnostic
+    /// and is shared by all Cargo launches refused on its account.
+    CargoEnv(Arc<crate::cargo_env::FailureRecord>),
+    /// A cached failure shared with its original causes intact. Use
+    /// [`DevError::from_shared`] so stops retain their own variants.
+    Shared(Arc<DevError>),
     /// `brokkr kill` requested a cooperative shutdown (SIGTERM). The bench
     /// aborted mid-run, partial sidecar data was stored under the `dirty`
     /// alias, and `main` exits 130.
@@ -616,7 +617,8 @@ impl fmt::Display for DevError {
             DevError::Database(msg) => write_message(f, policy, msg),
             DevError::Sqlite(source) => write!(f, "{}: {source}", prefix(policy, "database")),
             DevError::Verify(msg) => write_message(f, policy, msg),
-            DevError::CargoEnv(label) => write!(f, "{label}"),
+            DevError::CargoEnv(_) => f.write_str("cargo_env failed"),
+            DevError::Shared(error) => error.fmt(f),
             DevError::ExitCode(_) => Ok(()),
             DevError::Interrupted => write!(f, "interrupted by shutdown request"),
         }
@@ -624,6 +626,22 @@ impl fmt::Display for DevError {
 }
 
 impl DevError {
+    pub(crate) fn from_shared(error: &Arc<Self>) -> Self {
+        match error.as_ref() {
+            Self::Interrupted => Self::Interrupted,
+            Self::ExitCode(code) => Self::ExitCode(*code),
+            Self::Shared(original) => Self::Shared(Arc::clone(original)),
+            _ => Self::Shared(Arc::clone(error)),
+        }
+    }
+
+    pub(crate) fn original(&self) -> &Self {
+        match self {
+            Self::Shared(error) => error.original(),
+            error => error,
+        }
+    }
+
     pub(crate) fn io_at(action: &'static str, path: &Path, source: io::Error) -> Self {
         Self::IoContext {
             action: action.into(),
@@ -637,6 +655,7 @@ impl DevError {
     pub fn rendering_policy(&self) -> RenderingPolicy {
         match self {
             Self::Reported(_) | Self::CargoEnv(_) => RenderingPolicy::AlreadyPrinted,
+            Self::Shared(error) => error.rendering_policy(),
             Self::Refused(_)
             | Self::Subprocess { .. }
             | Self::ChildFailure { .. }
@@ -685,6 +704,8 @@ impl StdError for DevError {
             DevError::Sqlite(source) => Some(source.as_ref()),
             DevError::Wait { failure, .. } => Some(failure),
             DevError::Lock(err) => Some(err),
+            DevError::CargoEnv(record) => Some(record.as_ref()),
+            DevError::Shared(error) => error.source(),
             DevError::Config(_)
             | DevError::Usage(_)
             | DevError::WrongProject { .. }
@@ -696,7 +717,6 @@ impl StdError for DevError {
             | DevError::ChildFailure { .. }
             | DevError::Database(_)
             | DevError::Verify(_)
-            | DevError::CargoEnv(_)
             | DevError::Reported(_)
             | DevError::Refused(_)
             | DevError::ExitCode(_)

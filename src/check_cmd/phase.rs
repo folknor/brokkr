@@ -171,7 +171,10 @@ pub(crate) fn cmd_check(
     let (outcome, failing_phase) = resolve_phase_outcome(
         outcome,
         background.join(),
-        crate::cargo_env::failure().map(|(_, phase)| phase),
+        crate::cargo_env::failure().map(|record| {
+            let phase = record.phase;
+            (DevError::CargoEnv(record), phase)
+        }),
     );
 
     if timings {
@@ -215,7 +218,7 @@ pub(crate) fn cmd_check(
 fn resolve_phase_outcome(
     foreground: Result<(), CheckFailure>,
     background: Result<(), DevError>,
-    cargo_env: Option<Option<Phase>>,
+    cargo_env: Option<(DevError, Option<Phase>)>,
 ) -> (Result<(), DevError>, Option<Phase>) {
     let phase = foreground.as_ref().err().and_then(|failure| failure.phase);
     let foreground = foreground.map_err(|failure| failure.error.into_dev_error());
@@ -236,7 +239,7 @@ fn resolve_phase_outcome(
         }
         (Err(error), Ok(())) => (Err(error), phase),
         (Ok(()), Ok(())) => match cargo_env {
-            Some(phase) => (Err(DevError::Reported("cargo_env failed".into())), phase),
+            Some((error, phase)) => (Err(error), phase),
             None => (Ok(()), None),
         },
     }
@@ -1764,7 +1767,7 @@ mod phase_outcome_tests {
                     DevError::Build("foreground build failed".into()).into(),
                 )),
                 Err(DevError::Reported("script-check failed".into())),
-                Some(Some(Phase::Prepare)),
+                Some((DevError::Refused("saved cargo_env failure".into()), Some(Phase::Prepare))),
             )
         });
         assert!(matches!(result, Err(DevError::Reported(message)) if message == "script-check failed"));
@@ -1775,17 +1778,17 @@ mod phase_outcome_tests {
 
     #[test]
     fn saved_cargo_env_failure_only_supplies_a_missing_failure() {
-        let cargo_env = Some(Some(Phase::Prepare));
+        let cargo_env = || Some((DevError::Refused("saved cargo_env failure".into()), Some(Phase::Prepare)));
         let (result, phase) = resolve_phase_outcome(
             Err(CheckFailure::at(Phase::Test, PhaseFailure::Findings(Phase::Test))),
             Ok(()),
-            cargo_env,
+            cargo_env(),
         );
         assert!(matches!(result, Err(DevError::Reported(message)) if message == "test failed"));
         assert_eq!(phase, Some(Phase::Test));
 
-        let (result, phase) = resolve_phase_outcome(Ok(()), Ok(()), cargo_env);
-        assert!(matches!(result, Err(DevError::Reported(_))));
+        let (result, phase) = resolve_phase_outcome(Ok(()), Ok(()), cargo_env());
+        assert!(matches!(result, Err(DevError::Refused(message)) if message == "saved cargo_env failure"));
         assert_eq!(phase, Some(Phase::Prepare));
     }
 
@@ -1794,7 +1797,7 @@ mod phase_outcome_tests {
         let (result, phase) = resolve_phase_outcome(
             Err(CheckFailure::at(Phase::Clippy, PhaseFailure::Findings(Phase::Clippy))),
             Err(DevError::Interrupted),
-            Some(Some(Phase::Prepare)),
+            None,
         );
         assert!(matches!(result, Err(DevError::Interrupted)));
         assert_eq!(phase, Some(Phase::Clippy));

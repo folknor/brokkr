@@ -105,11 +105,15 @@ Console producers still address a process-wide session and pass rendered text.
 Enforcement: pass the session explicitly to output producers and carry structured events through fan-out.
 Reported by: host-fs-output, config-cli-startup.
 
-## HOST-027 - Reported failures and cached errors can lose their evidence
+## HOST-027 - Reported failures can lose their evidence
 
-Sites: `src/error.rs`, `src/cargo/metadata.rs`, `src/cargo_env.rs`.
-`DevError::Reported` and `CargoEnv` carry a label and rely on earlier output they cannot prove happened. Check's repeated background verdict and audit inventory still use the metadata module's exhaustive error-copy helper. The helper shares contextual I/O, wait and SQLite causes, but still rebuilds plain I/O, spawn and lock causes from kind and text. Low-level helpers returning plain I/O still rely on callers to add context.
-Enforcement: keep the evidence in the reported verdict or require the rendering boundary to supply a receipt. Share cached failures without reconstructing their causes, and extend the scoped source rule as more APIs preserve typed context.
+Sites: `src/error.rs` and `DevError::Reported` producers.
+The generic reported verdict still holds a summary label and depends on the
+producer to render its evidence. Low-level helpers returning plain I/O
+still rely on callers to add operational context.
+Enforcement: keep the evidence in the reported verdict or require a receipt
+from the rendering boundary. Extend the scoped source rule as more APIs
+preserve typed context.
 Reported by: host-fs-output, results-server-and-stores, process-and-reservations, cargo-integration, config-cli-startup.
 
 ## HOST-029 - Tunable policies are not uniformly typed

@@ -70,6 +70,9 @@
 //!   layer's `if_exists` guard.
 
 use std::collections::BTreeMap;
+use std::error::Error;
+use std::fmt;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -123,12 +126,30 @@ pub(crate) struct Invocation {
 static ACTIVE: Mutex<Weak<Invocation>> = Mutex::new(Weak::new());
 
 #[derive(Default)]
-struct FailureState(Mutex<Option<FailureRecord>>);
+struct FailureState(Mutex<Option<Arc<FailureRecord>>>);
 
-#[derive(Debug, Clone)]
-struct FailureRecord {
+/// Evidence for the first failure, shared by the invocation and each refusal.
+#[derive(Debug)]
+pub struct FailureRecord {
     message: String,
-    phase: Option<Phase>,
+    source: Option<Box<dyn Error + Send + Sync>>,
+    pub(crate) phase: Option<Phase>,
+}
+
+impl fmt::Display for FailureRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "cargo_env: {}", self.message)?;
+        if let Some(source) = &self.source {
+            write!(f, ": {source}")?;
+        }
+        Ok(())
+    }
+}
+
+impl Error for FailureRecord {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.source.as_deref().map(|source| source as &dyn Error)
+    }
 }
 
 impl Invocation {
@@ -169,8 +190,8 @@ impl Admission {
     /// callbacks belong outside this closure.
     pub(crate) fn at_spawn<T>(&self, spawn: impl FnOnce() -> T) -> Result<T, DevError> {
         let failure = self.0.as_ref().map(|invocation| invocation.failed.lock());
-        if failure.as_deref().is_some_and(Option::is_some) {
-            return Err(DevError::CargoEnv(REPORTED.into()));
+        if let Some(record) = failure.as_deref().and_then(Option::as_ref) {
+            return Err(DevError::CargoEnv(Arc::clone(record)));
         }
         let result = spawn();
         drop(failure);
@@ -183,8 +204,8 @@ pub(crate) fn current_phase() -> Option<Phase> {
     crate::check_cmd::current_phase()
 }
 
-/// The phase a recorded failure happened in, if one is recorded.
-pub fn failure() -> Option<(String, Option<Phase>)> {
+/// The invocation's first failure, including the phase when known.
+pub(crate) fn failure() -> Option<Arc<FailureRecord>> {
     active_invocation()?.failed.failure()
 }
 
@@ -193,7 +214,7 @@ pub fn failure() -> Option<(String, Option<Phase>)> {
 /// interrupt or a propagated exit code keeps its own meaning.
 pub fn seal(result: Result<(), DevError>) -> Result<(), DevError> {
     match (result, failure()) {
-        (Ok(()), Some(_)) => Err(DevError::CargoEnv(REPORTED.into())),
+        (Ok(()), Some(record)) => Err(DevError::CargoEnv(record)),
         (r, _) => r,
     }
 }
@@ -251,7 +272,8 @@ fn prepare(
         Some(d) => d.to_path_buf(),
         None => std::env::current_dir().map_err(|error| {
             failed.record(
-                &format!("could not determine the cargo launch directory: {error}"),
+                "could not determine the cargo launch directory".into(),
+                Some(Box::new(error)),
                 phase,
             )
         })?,
@@ -284,9 +306,14 @@ fn prepare(
                 ));
                 continue;
             }
-            Err(why) => {
+            Err((guard, error)) => {
                 return Err(failed.record(
-                    &format!("{name}: if_exists {why} (in {})", output::path(&dir)),
+                    format!(
+                        "{name}: if_exists {} could not be checked (in {})",
+                        output::path(guard),
+                        output::path(&dir)
+                    ),
+                    Some(Box::new(error)),
                     phase,
                 ));
             }
@@ -305,10 +332,21 @@ fn prepare(
             Err(Failure::Interrupted) => return Err(DevError::Interrupted),
             Err(Failure::Failed(why)) => {
                 return Err(failed.record(
-                    &format!(
+                    format!(
                         "{name}: `{command}` (in {}) {why}",
                         crate::output::path(&dir)
                     ),
+                    None,
+                    phase,
+                ));
+            }
+            Err(Failure::Capture(error)) => {
+                return Err(failed.record(
+                    format!(
+                        "{name}: `{command}` (in {}) could not be started or waited on",
+                        output::path(&dir)
+                    ),
+                    Some(Box::new(error)),
                     phase,
                 ));
             }
@@ -327,45 +365,24 @@ fn prepare(
 /// fault must not silently unset the variable.
 /// A missing path is valid in any checkout, including the live tree. Load
 /// time has no information to distinguish a typo from an optional input.
-fn applies(entry: &Entry, dir: &Path) -> Result<bool, String> {
+fn applies<'a>(entry: &'a Entry, dir: &Path) -> Result<bool, (&'a Path, io::Error)> {
     let Some(guard) = &entry.if_exists else {
         return Ok(true);
     };
     dir.join(guard)
         .try_exists()
-        .map_err(|e| format!("{} could not be checked: {e}", crate::output::path(guard)))
-}
-
-/// The label every `[cargo_env]` error carries. Only the first failure's
-/// detail is printed.
-const REPORTED: &str = "cargo_env failed";
-const FAILURE_PREFIX: &str = "cargo_env: ";
-
-/// Publish the invocation's first diagnostic when a caller has held it back
-/// with lane-local errors. Only the capture that owns the diagnostic can
-/// replay it. Removing that line keeps the lane from reporting it again.
-pub(crate) fn replay_captured_failure(held: &mut Vec<String>) {
-    if !held.is_empty()
-        && let Some((message, _)) = failure()
-        && let Some(index) = held
-            .iter()
-            .position(|line| line.strip_prefix(FAILURE_PREFIX) == Some(message.as_str()))
-    {
-        output::error(&held.remove(index));
-    }
+        .map_err(|error| (guard.as_path(), error))
 }
 
 impl FailureState {
-    fn lock(&self) -> MutexGuard<'_, Option<FailureRecord>> {
+    fn lock(&self) -> MutexGuard<'_, Option<Arc<FailureRecord>>> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn failure(&self) -> Option<(String, Option<Phase>)> {
-        self.lock()
-            .as_ref()
-            .map(|record| (record.message.clone(), record.phase))
+    fn failure(&self) -> Option<Arc<FailureRecord>> {
+        self.lock().clone()
     }
 
     fn check_config(
@@ -375,28 +392,33 @@ impl FailureState {
     ) -> Result<(), DevError> {
         match result {
             Ok(None) => Ok(()),
-            Ok(Some(conflict)) => Err(self.record(&conflict, phase)),
+            Ok(Some(conflict)) => Err(self.record(conflict, None, phase)),
             Err(DevError::Interrupted) => Err(DevError::Interrupted),
             Err(error) => Err(self.record(
-                &format!("could not check cargo configuration: {error}"),
+                "could not check cargo configuration".into(),
+                Some(Box::new(error)),
                 phase,
             )),
         }
     }
 
-    /// Print the first failure so callers can propagate or tolerate the error
-    /// without losing its detail or printing it again.
-    fn record(&self, message: &str, phase: Option<Phase>) -> DevError {
+    /// Latch the first failure for admission, then publish it outside the
+    /// lock. Its effect is invocation-wide even inside speculative work.
+    fn record(
+        &self,
+        message: String,
+        source: Option<Box<dyn Error + Send + Sync>>,
+        phase: Option<Phase>,
+    ) -> DevError {
         let mut failed = self.lock();
-        if failed.is_none() {
-            *failed = Some(FailureRecord {
-                message: message.to_owned(),
-                phase,
-            });
-            drop(failed);
-            output::error(&format!("{FAILURE_PREFIX}{message}"));
+        if let Some(record) = failed.as_ref() {
+            return DevError::CargoEnv(Arc::clone(record));
         }
-        DevError::CargoEnv(REPORTED.into())
+        let record = Arc::new(FailureRecord { message, source, phase });
+        *failed = Some(Arc::clone(&record));
+        drop(failed);
+        output::error_now(&record.to_string());
+        DevError::CargoEnv(record)
     }
 }
 
@@ -718,6 +740,7 @@ fn conflict_message(name: &str, source: &str) -> String {
 enum Failure {
     Interrupted,
     Failed(String),
+    Capture(DevError),
 }
 
 /// Run one entry's command and return its value.
@@ -752,7 +775,7 @@ fn evaluate(
     let stopped = signal_guard.leave();
     let capture = captured.map_err(|error| match error {
         DevError::Interrupted => Failure::Interrupted,
-        other => Failure::Failed(format!("could not be started or waited on: {other}")),
+        other => Failure::Capture(other),
     })?;
     if stopped {
         return Err(Failure::Interrupted);
@@ -960,15 +983,15 @@ mod tests {
             command: "true".into(),
             if_exists: None,
         };
-        assert_eq!(applies(&plain, &dir), Ok(true));
-        assert_eq!(applies(&guarded("scripts/id.py"), &dir), Ok(false));
+        assert!(applies(&plain, &dir).unwrap());
+        assert!(!applies(&guarded("scripts/id.py"), &dir).unwrap());
         std::fs::create_dir_all(dir.join("scripts")).unwrap();
         std::fs::write(dir.join("scripts/id.py"), "").unwrap();
-        assert_eq!(applies(&guarded("scripts/id.py"), &dir), Ok(true));
+        assert!(applies(&guarded("scripts/id.py"), &dir).unwrap());
         // A directory exists; a dangling symlink does not.
-        assert_eq!(applies(&guarded("scripts"), &dir), Ok(true));
+        assert!(applies(&guarded("scripts"), &dir).unwrap());
         std::os::unix::fs::symlink(dir.join("nowhere"), dir.join("dangling")).unwrap();
-        assert_eq!(applies(&guarded("dangling"), &dir), Ok(false));
+        assert!(!applies(&guarded("dangling"), &dir).unwrap());
     }
 
     #[test]
@@ -1106,28 +1129,37 @@ mod tests {
         let filename = "config_load_failure/.cargo/config.toml";
         assert!(matches!(&result, Err(DevError::Config(message)) if message.contains(filename)));
 
-        let failed = FailureState::default();
+        let invocation = Arc::new(Invocation {
+            entries: BTreeMap::new(),
+            failed: FailureState::default(),
+        });
+        let admission = Admission(Some(Arc::clone(&invocation)));
+        let failed = &invocation.failed;
         let phase = Some(Phase::Prepare);
         assert!(matches!(
             failed.check_config(Err(DevError::Interrupted), phase),
             Err(DevError::Interrupted)
         ));
         assert!(failed.failure().is_none());
-        assert!(matches!(
-            failed.check_config(result, phase),
-            Err(DevError::CargoEnv(label)) if label == REPORTED
-        ));
-        let (message, recorded_phase) = failed.failure().unwrap();
-        assert_eq!(recorded_phase, phase);
-        assert!(message.contains("could not check cargo configuration"));
-        assert!(message.contains(filename));
+        let ((first, inner), outer) = output::capture_errors(|| {
+            output::capture_errors(|| failed.check_config(result, phase).unwrap_err())
+        });
+        assert!(inner.is_empty() && outer.is_empty());
+        let record = failed.failure().unwrap();
+        assert_eq!(record.phase, phase);
+        assert!(record.to_string().contains("could not check cargo configuration"));
+        assert!(record.to_string().contains(filename));
+        assert_eq!(first.to_string(), "cargo_env failed");
+        assert!(matches!(record.source().and_then(|source| source.downcast_ref::<DevError>()),
+            Some(DevError::Config(message)) if message.contains(filename)));
 
-        assert!(
-            failed
-                .check_config(Ok(Some("later conflict".into())), None)
-                .is_err()
-        );
-        assert_eq!(failed.failure(), Some((message, phase)));
+        let later = failed.check_config(Ok(Some("later conflict".into())), None).unwrap_err();
+        let mut spawned = false;
+        let refused = admission.at_spawn(|| spawned = true).unwrap_err();
+        assert!(!spawned);
+        for error in [first, later, refused] {
+            assert!(matches!(error, DevError::CargoEnv(found) if Arc::ptr_eq(&found, &record)));
+        }
     }
 
     #[test]
