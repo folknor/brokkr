@@ -6,6 +6,7 @@
 //! viewport and the pipeline's `--width`, so a result is never scored at a
 //! width other than its reference's.
 
+use crate::lockfile::LockGuard;
 use crate::output::ConsoleSession;
 use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
@@ -821,9 +822,13 @@ fn resolve_fixtures<'a>(
     }
 }
 
-fn build_pipeline(console: &ConsoleSession, build_root: &Path) -> Result<PathBuf, DevError> {
+fn build_pipeline(
+    console: &ConsoleSession,
+    lock: &LockGuard,
+    build_root: &Path,
+) -> Result<PathBuf, DevError> {
     let config = build::BuildConfig::release(None);
-    build::cargo_build(console, &config, build_root).map(|artifact| artifact.path)
+    build::cargo_build(console, lock, &config, build_root).map(|artifact| artifact.path)
 }
 
 // ---------------------------------------------------------------------------
@@ -834,8 +839,10 @@ fn build_pipeline(console: &ConsoleSession, build_root: &Path) -> Result<PathBuf
 /// `build_root` is the code tree cargo and git run in. They differ only under
 /// the one-level-up layout, where using `project_root` for the build and the
 /// commit stamp built and described the wrong tree.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn test(
     console: &ConsoleSession,
+    lock: &LockGuard,
     project_root: &Path,
     build_root: &Path,
     included_config_files: &[PathBuf],
@@ -854,7 +861,7 @@ pub(crate) fn test(
     )?;
 
     // Build the pipeline binary once.
-    let binary = build_pipeline(console, build_root)?;
+    let binary = build_pipeline(console, lock, build_root)?;
 
     // Materialize the capture script once if --recapture was requested; it
     // stays in the versioned per-user cache for later runs.

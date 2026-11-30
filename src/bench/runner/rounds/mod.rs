@@ -91,13 +91,15 @@ pub(super) fn run(
     intent: Intent<'_>,
     detection: &Detection,
     invocation: &crate::db::RunInvocation,
+    hold: Option<&super::LockGuard>,
 ) -> Result<(), DevError> {
     let mut planned = plan_invocation(console, args, intent, detection)?;
     let container = iteration_container(console, detection, &planned.hostname)?;
     if args.dry_run {
         return dry_run(console, &mut planned, detection);
     }
-    execute(console, planned, container, detection, invocation)
+    let hold = super::require_bench_hold(hold)?;
+    execute(console, planned, container, detection, invocation, hold)
 }
 
 enum Axis<'a> {
@@ -537,6 +539,7 @@ type Modules = BTreeMap<(usize, usize), Vec<BTreeSet<String>>>;
 
 /// What every cell and build shares once preparation is done.
 struct Run<'p, 'a> {
+    hold: &'p super::LockGuard,
     planned: &'p Planned<'a>,
     detection: &'p Detection,
     container: PathBuf,
@@ -552,6 +555,7 @@ impl Run<'_, '_> {
         let entry = &self.planned.entries[recipe.bench];
         let bound = &entry.arms[recipe.arm];
         Attempt {
+            hold: self.hold,
             detection: self.detection,
             bench: entry.bench,
             frozen: &entry.frozen,
@@ -601,6 +605,7 @@ fn execute(
     container: PathBuf,
     detection: &Detection,
     invocation: &crate::db::RunInvocation,
+    hold: &super::LockGuard,
 ) -> Result<(), DevError> {
     // Opened, or probed, before anything is built or run.
     let mut destination = Destination::open(console, &detection.config)?;
@@ -631,6 +636,7 @@ fn execute(
     // recorded, so the run in flight is still published.
     let _interrupts = crate::shutdown::SigtermGuard::install(console);
     let run = Run {
+        hold,
         planned: &planned,
         detection,
         container,

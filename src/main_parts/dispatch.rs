@@ -80,7 +80,7 @@ pub(super) fn run(
         }
         None => None,
     };
-    let mut _lock = match lock_policy {
+    let mut lock = match lock_policy {
         cli::LockPolicy::None => None,
         cli::LockPolicy::Blocking => {
             let Some(project_root) = state_root else {
@@ -112,7 +112,7 @@ pub(super) fn run(
     // A fresh hold's maintenance phase, before the command does anything:
     // what killed brokkr commands left goes now, and nothing this one makes
     // can be swept.
-    let maintenance_reported = _lock
+    let maintenance_reported = lock
         .as_mut()
         .and_then(lockfile::LockGuard::take_maintenance)
         .is_some_and(|phase| {
@@ -140,7 +140,7 @@ pub(super) fn run(
     context::set_configured_tree(tree.filter(|_| !reads_only || needs_tree_lock));
     let historical = spec.uses_worktree(&cli.command)?;
     // The edit borrows the hold, so it is undone before the hold can go.
-    let _tree = match (&_lock, detection) {
+    let _tree = match (&lock, detection) {
         (Some(lock), Some(d)) if !historical => Some(lock.edit_tree(
             console,
             d.build_root.as_path(),
@@ -269,6 +269,9 @@ pub(super) fn run(
             };
             run_serve(
                 console,
+                lock.as_ref().ok_or_else(|| {
+                    DevError::Internal("serve start requires the brokkr lock".into())
+                })?,
                 &ServeRequest {
                     target,
                     choice: profile_choice(
@@ -367,7 +370,12 @@ pub(super) fn run(
             .ok_or_else(|| {
                 DevError::Internal("bench request was not parsed before dispatch".into())
             })?
-            .run(console, require_detection(detection)?, invocation),
+            .run(
+                console,
+                require_detection(detection)?,
+                invocation,
+                lock.as_ref(),
+            ),
         Command::Deps(cli::DepsCmd {
             json,
             no_fail,
@@ -749,13 +757,14 @@ fn run_project(
             // otherwise contaminate) and what activates the armed tree
             // policy. It was the one cargo-driving command reaching
             // its handler unlocked.
-            let _lock = context::reenter_command_lock(console)?;
+            let lock = context::reenter_command_lock(console)?;
             // The whole run: build, Chrome capture, renderer children and the
             // scoring between them all poll the flag or finish quickly.
             let _interrupts = crate::shutdown::SigtermGuard::install(console);
             match project_config {
                 ProjectConfig::Litehtml(litehtml_config) => litehtml::cmd::test(
                     console,
+                    &lock,
                     project_root,
                     build_root,
                     detection.config_sources.included(),
@@ -765,6 +774,7 @@ fn run_project(
                 ),
                 ProjectConfig::Sluggrs(sluggrs_config) => sluggrs::cmd::test(
                     console,
+                    &lock,
                     project_root,
                     build_root,
                     detection.config_sources.included(),

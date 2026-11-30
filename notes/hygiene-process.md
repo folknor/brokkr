@@ -43,13 +43,6 @@ Reported by: all thirteen scopes.
 
 ## Child environment and launch
 
-## PROC-005 - Publication and child tracking depend on call order
-
-Sites: `src/build.rs`, `src/output/child.rs`, `src/maintenance.rs`, `src/lock/mod.rs`, `src/lock/activity.rs`.
-`Probe::prepare` now takes a guard, install recovery takes one, and the helper staging sweep takes the helper cache's `Publication` flock authority. Guarded build entry points (`cargo_build_on`, `cargo_build_probed_on`, `cargo_captured_on`, `BuiltArtifact::probe_on`, `install_step::preflight_on`) exist. Still open: no caller uses them yet. `src/runnables.rs`, `src/main_parts/bootstrap.rs`, `src/main_parts/dispatch.rs`, the bench runner, `src/litehtml/cmd.rs` and `src/sluggrs/cmd.rs` still call the ambient adapters, and snapshot publication takes no guard.
-Enforcement: thread the command's guard to those callers, then delete the ambient adapters and `cargo_hold`.
-Reported by: launch-and-install, lock.
-
 ## Processes, signals and reaping
 
 ## PROC-006 - Process identity verification sits outside the signalling API

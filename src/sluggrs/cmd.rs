@@ -1,5 +1,6 @@
 //! Command dispatch for sluggrs visual snapshot testing.
 
+use crate::lockfile::LockGuard;
 use crate::output::ConsoleSession;
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -280,7 +281,11 @@ fn resolve_snapshots<'a>(
     }
 }
 
-fn build_snapshot_binary(console: &ConsoleSession, build_root: &Path) -> Result<PathBuf, DevError> {
+fn build_snapshot_binary(
+    console: &ConsoleSession,
+    lock: &LockGuard,
+    build_root: &Path,
+) -> Result<PathBuf, DevError> {
     let config = build::BuildConfig {
         package: None,
         bin: None,
@@ -290,7 +295,7 @@ fn build_snapshot_binary(console: &ConsoleSession, build_root: &Path) -> Result<
         all_features: false,
         profile: crate::build::RustProfile::Release,
     };
-    build::cargo_build(console, &config, build_root).map(|artifact| artifact.path)
+    build::cargo_build(console, lock, &config, build_root).map(|artifact| artifact.path)
 }
 
 /// The renderer's current protocol is a JSON record on stdout. Ordinary log
@@ -652,6 +657,7 @@ impl Subject for SnapshotRunner<'_> {
 /// one-level-up layout.
 pub(crate) fn test(
     console: &ConsoleSession,
+    lock: &LockGuard,
     project_root: &Path,
     build_root: &Path,
     included_config_files: &[PathBuf],
@@ -667,7 +673,7 @@ pub(crate) fn test(
     )?;
     let snapshots = resolve_snapshots(sluggrs_config, args.fixture.as_deref(), args.all)?;
 
-    let binary = build_snapshot_binary(console, build_root)?;
+    let binary = build_snapshot_binary(console, lock, build_root)?;
 
     let run_id = crate::db::generate_uuid()?;
     let dirty = !git_info.is_clean;

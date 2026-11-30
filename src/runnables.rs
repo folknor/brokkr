@@ -8,6 +8,7 @@
 //! `profile`/`debug` default shared by both commands (release when unset,
 //! matching `brokkr test`; `--debug`/`--release`/`--profile` override).
 
+use crate::lockfile::LockGuard;
 use crate::output::ConsoleSession;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -256,7 +257,7 @@ pub fn cmd_run(
     choice: Option<crate::build::RustProfile>,
     feat: &FeatureArgs<'_>,
     args: &[String],
-    lock: Option<&crate::lockfile::LockGuard>,
+    lock: &LockGuard,
 ) -> Result<(), DevError> {
     // Discovery, the captured build and the launching Cargo share the pins.
     let env = worktree_env(console, build_root)?;
@@ -264,7 +265,6 @@ pub fn cmd_run(
     let Some(target) = resolve_target(console, &discovered, cfg, name)? else {
         return Ok(());
     };
-    let lock = lock.ok_or_else(|| DevError::Internal("run requires the brokkr lock".into()))?;
 
     let purpose = crate::build_purpose::Purpose::Run;
     let shape = crate::build_purpose::resolve(crate::build_purpose::Request {
@@ -295,6 +295,7 @@ pub fn cmd_run(
     let launch = prepare_launch(console, build_root, run_dir, &inputs)?;
     crate::build::cargo_captured(
         console,
+        lock,
         &build_args,
         crate::build::CargoCaptureEnv::Prepared(&inputs),
         build_root,
@@ -446,8 +447,9 @@ impl PendingLaunch {
     pub(crate) fn probe(
         self,
         console: &ConsoleSession,
+        lock: &LockGuard,
     ) -> Result<crate::launch::probed::Program, DevError> {
-        let env = self.built.probe(console, &self.path)?;
+        let env = self.built.probe(console, lock, &self.path)?;
         Ok(crate::launch::probed::Program {
             path: self.path,
             env,
@@ -456,8 +458,10 @@ impl PendingLaunch {
 }
 
 /// Build and snapshot a target that will be launched directly.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_build_probed(
     console: &ConsoleSession,
+    lock: &LockGuard,
     build_root: &Path,
     store: &Path,
     cfg: Option<&BinConfig>,
@@ -470,8 +474,8 @@ pub(crate) fn cmd_build_probed(
         return Ok(None);
     };
     let config = build_config(target, build_profile(console, cfg, choice), feat);
-    let built = crate::build::cargo_build_probed(console, &config, build_root, None)?;
-    let (path, _) = snapshot_executable(console, &build_root.join(&built.path), store)?;
+    let built = crate::build::cargo_build_probed(console, lock, &config, build_root, None)?;
+    let (path, _) = snapshot_executable(console, lock, &build_root.join(&built.path), store)?;
     let path = std::path::absolute(path)?;
     Ok(Some(PendingLaunch { path, built }))
 }
@@ -489,8 +493,8 @@ pub(crate) fn cmd_run_built(
     use crate::launch::probed::{PeerLauncher, peer_additions};
 
     let name = outer.built.target.clone();
-    let peer = peer.probe(console)?;
-    let outer = outer.probe(console)?;
+    let peer = peer.probe(console, lock)?;
+    let outer = outer.probe(console, lock)?;
     let launcher = PeerLauncher::new(console)?;
     let env = outer
         .env
@@ -517,8 +521,10 @@ pub(crate) fn cmd_run_built(
 /// candidates is a refusal after the index: a command whose output is a path
 /// has nothing to print when it chose nothing, and exiting 0 would hand a
 /// script an empty value.
+#[allow(clippy::too_many_arguments)]
 pub fn cmd_build(
     console: &ConsoleSession,
+    lock: &LockGuard,
     build_root: &Path,
     store: &Path,
     cfg: Option<&BinConfig>,
@@ -533,8 +539,8 @@ pub fn cmd_build(
         ));
     };
     let build = build_config(target, build_profile(console, cfg, choice), feat);
-    let exe = crate::build::cargo_build(console, &build, build_root)?;
-    snapshot_executable(console, &exe.path, store).map(|(path, _)| path)
+    let exe = crate::build::cargo_build(console, lock, &build, build_root)?;
+    snapshot_executable(console, lock, &exe.path, store).map(|(path, _)| path)
 }
 
 fn build_config(
@@ -601,9 +607,11 @@ pub(crate) fn resolve_build_target(
 /// digest directory. An earlier regular file with matching bytes and
 /// permissions is reused. The file keeps its name, so it is the same executable
 /// under another directory - which is all it is: a program that looks beside
-/// itself for siblings or resources sees the snapshot directory.
+/// itself for siblings or resources sees the snapshot directory. The hold
+/// serializes publication with other writers and maintenance.
 pub(crate) fn snapshot_executable(
     console: &ConsoleSession,
+    _hold: &LockGuard,
     exe: &Path,
     store: &Path,
 ) -> Result<(PathBuf, String), DevError> {
@@ -952,7 +960,7 @@ pub fn cmd_install(
     steps: Option<crate::install_step::Steps<'_>>,
     choice: Option<crate::build::RustProfile>,
     unlocked: bool,
-    lock: Option<&crate::lockfile::LockGuard>,
+    lock: &LockGuard,
 ) -> Result<(), DevError> {
     let purpose = crate::build_purpose::Purpose::Install;
     // Resolve the profile once and share it across all install packages.
@@ -965,7 +973,7 @@ pub fn cmd_install(
     for package in &selected {
         stamps.push(crate::build_info::sample(console, &package.package_dir)?);
     }
-    let plan = crate::install_step::preflight(console, steps, build_root)?;
+    let plan = crate::install_step::preflight(console, lock, steps, build_root)?;
 
     // A lock cargo cannot find is a lock `--locked` would only make it abort
     // over. Look where cargo does: every package discovered here is a member
@@ -1054,6 +1062,7 @@ pub fn cmd_install(
         }
         let stdout = crate::build::cargo_captured(
             console,
+            lock,
             &cargo_args,
             crate::build::CargoCaptureEnv::Evaluate(&env),
             build_root,
@@ -1412,6 +1421,9 @@ mod tests {
         let console = &crate::output::ConsoleSession::new();
         use std::os::unix::fs::{PermissionsExt, symlink};
 
+        let _serial = crate::test_scratch::process_global_lock();
+        let (project, build) = crate::project::detect_roots().unwrap();
+        let lock = &crate::lockfile::test_hold(console, &project, &build);
         let root = crate::test_scratch::scratch("runnables", "snapshot");
         let exe = root.join("target/release/tool");
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
@@ -1419,7 +1431,7 @@ mod tests {
 
         std::fs::write(&exe, b"first build").unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let (first, digest) = snapshot_executable(console, &exe, &store).unwrap();
+        let (first, digest) = snapshot_executable(console, lock, &exe, &store).unwrap();
         assert_eq!(first.file_name().unwrap(), "tool", "the name is kept");
         assert_eq!(
             first.parent().unwrap(),
@@ -1427,14 +1439,23 @@ mod tests {
             "named by its digest"
         );
         // The same bytes again reuse the snapshot rather than rewrite it.
-        assert_eq!(snapshot_executable(console, &exe, &store).unwrap().0, first);
+        assert_eq!(
+            snapshot_executable(console, lock, &exe, &store).unwrap().0,
+            first
+        );
 
         std::fs::write(&first, b"edited snapshot").unwrap();
-        assert_eq!(snapshot_executable(console, &exe, &store).unwrap().0, first);
+        assert_eq!(
+            snapshot_executable(console, lock, &exe, &store).unwrap().0,
+            first
+        );
         assert_eq!(std::fs::read(&first).unwrap(), b"first build");
 
         std::fs::set_permissions(&first, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(snapshot_executable(console, &exe, &store).unwrap().0, first);
+        assert_eq!(
+            snapshot_executable(console, lock, &exe, &store).unwrap().0,
+            first
+        );
         assert_eq!(
             std::fs::metadata(&first).unwrap().permissions().mode() & 0o7777,
             0o755
@@ -1442,13 +1463,16 @@ mod tests {
 
         std::fs::remove_file(&first).unwrap();
         symlink(&exe, &first).unwrap();
-        assert_eq!(snapshot_executable(console, &exe, &store).unwrap().0, first);
+        assert_eq!(
+            snapshot_executable(console, lock, &exe, &store).unwrap().0,
+            first
+        );
         assert!(std::fs::symlink_metadata(&first).unwrap().is_file());
 
         // A rebuild replaces the uplifted file; the snapshot a script holds
         // keeps the bytes it was handed, and the new build gets its own.
         std::fs::write(&exe, b"second build").unwrap();
-        let (second, _) = snapshot_executable(console, &exe, &store).unwrap();
+        let (second, _) = snapshot_executable(console, lock, &exe, &store).unwrap();
         assert_ne!(second, first);
         assert_eq!(std::fs::read(&first).unwrap(), b"first build");
         assert_eq!(std::fs::read(&second).unwrap(), b"second build");
@@ -1468,7 +1492,7 @@ mod tests {
         std::fs::write(&exe, b"third build").unwrap();
         let digest = crate::preflight::compute_file_digest(&exe).unwrap();
         std::fs::write(store.join(digest.to_string()), b"in the way").unwrap();
-        assert!(snapshot_executable(console, &exe, &store).is_err());
+        assert!(snapshot_executable(console, lock, &exe, &store).is_err());
         assert_eq!(
             staged(&store),
             0,

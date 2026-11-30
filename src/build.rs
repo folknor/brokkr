@@ -9,7 +9,8 @@
 //! with target and build dir both in a per-recipe
 //! `.brokkr-targets/.rustflags-v1-bench-HASH` under the checkout's target
 //! base, claimed through `crate::isolated_target`. `project_info` reads the shared metadata
-//! snapshot ([`crate::cargo::metadata`]).
+//! snapshot ([`crate::cargo::metadata`]). Build and launch probe entry
+//! points borrow the command hold for admission and child registration.
 //!
 //! The profile types:
 //!
@@ -377,15 +378,7 @@ pub fn project_info(
 /// Build a crate and return the compiled executable and its build identity.
 ///
 /// Requires the brokkr lock and picks the executable from Cargo's JSON output.
-pub fn cargo_build(
-    console: &ConsoleSession,
-    config: &BuildConfig,
-    project_root: &Path,
-) -> Result<BuiltArtifact, DevError> {
-    cargo_build_on(console, &cargo_hold(console)?, config, project_root)
-}
-
-pub(crate) fn cargo_build_on(
+pub(crate) fn cargo_build(
     console: &ConsoleSession,
     hold: &LockGuard,
     config: &BuildConfig,
@@ -397,17 +390,6 @@ pub(crate) fn cargo_build_on(
         let selector = recipe.executable_selector(console, config.package.as_ref(), target)?;
         let (captured, elapsed) = recipe.capture(console, &recipe.args("build"), None, hold)?;
         finish_build(console, &captured, elapsed, &selector, None)
-    })
-}
-
-/// Bridge callers that already hold the lock but have no guard parameter yet.
-fn cargo_hold(console: &ConsoleSession) -> Result<LockGuard, DevError> {
-    crate::lockfile::require_hold(console, || {
-        DevError::Lock(
-            "refusing to run cargo outside the brokkr lock - this is a brokkr bug: \
-             the command that reached this Cargo spawn must take the lock first"
-                .into(),
-        )
     })
 }
 
@@ -514,21 +496,6 @@ impl RustflagsInjection {
 /// Build a target that will be snapshotted and launched with a cargo probe.
 pub(crate) fn cargo_build_probed(
     console: &ConsoleSession,
-    config: &BuildConfig,
-    project_root: &Path,
-    injection: Option<&RustflagsInjection>,
-) -> Result<BuiltArtifact, DevError> {
-    cargo_build_probed_on(
-        console,
-        &cargo_hold(console)?,
-        config,
-        project_root,
-        injection,
-    )
-}
-
-pub(crate) fn cargo_build_probed_on(
-    console: &ConsoleSession,
     hold: &LockGuard,
     config: &BuildConfig,
     project_root: &Path,
@@ -549,14 +516,6 @@ pub(crate) fn cargo_build_probed_on(
 
 impl BuiltArtifact {
     pub(crate) fn probe(
-        &self,
-        console: &ConsoleSession,
-        snapshot: &Path,
-    ) -> Result<crate::launch::probed::FrozenEnv, DevError> {
-        self.probe_on(console, &cargo_hold(console)?, snapshot)
-    }
-
-    pub(crate) fn probe_on(
         &self,
         console: &ConsoleSession,
         hold: &LockGuard,
@@ -854,25 +813,6 @@ pub(crate) enum CargoCaptureEnv<'a> {
 /// says. Returns cargo's captured JSON stdout, which `install` reads for the
 /// bins Cargo built.
 pub(crate) fn cargo_captured(
-    console: &ConsoleSession,
-    args: &[String],
-    env: CargoCaptureEnv<'_>,
-    project_root: &Path,
-    failure: &str,
-    compiler: CompilerWarnings,
-) -> Result<Vec<u8>, DevError> {
-    cargo_captured_on(
-        console,
-        &cargo_hold(console)?,
-        args,
-        env,
-        project_root,
-        failure,
-        compiler,
-    )
-}
-
-pub(crate) fn cargo_captured_on(
     console: &ConsoleSession,
     hold: &LockGuard,
     args: &[String],

@@ -130,20 +130,7 @@ fn refused(step: &str, msg: &str) -> DevError {
 /// Recover interrupted installs and check every step, before any package is
 /// installed. `steps` is `None` in a tree with no `brokkr.toml`, which still
 /// recovers: the registry is per user, not per project.
-pub fn preflight<'a>(
-    console: &ConsoleSession,
-    steps: Option<Steps<'a>>,
-    build_root: &'a Path,
-) -> Result<Plan<'a>, DevError> {
-    // The runnable already holds this lock. Use the live hold so journal
-    // recovery can finish if a stop arrives before preflight.
-    let hold = crate::lockfile::live_hold().ok_or_else(|| {
-        DevError::Internal("install preflight reached without the brokkr lock".into())
-    })?;
-    preflight_on(console, &hold, steps, build_root)
-}
-
-pub(crate) fn preflight_on<'a>(
+pub(crate) fn preflight<'a>(
     console: &ConsoleSession,
     hold: &LockGuard,
     steps: Option<Steps<'a>>,
@@ -237,11 +224,7 @@ impl Plan<'_> {
     }
 
     /// Run every step in order. The first failure stops the rest.
-    pub fn execute(
-        &self,
-        console: &ConsoleSession,
-        lock: Option<&crate::lockfile::LockGuard>,
-    ) -> Result<(), DevError> {
+    pub fn execute(&self, console: &ConsoleSession, lock: &LockGuard) -> Result<(), DevError> {
         for step in self.steps {
             match &step.action {
                 InstallAction::Run { command } => self.run(console, &step.name, command, lock)?,
@@ -256,7 +239,7 @@ impl Plan<'_> {
         console: &ConsoleSession,
         step: &str,
         command: &str,
-        lock: Option<&crate::lockfile::LockGuard>,
+        lock: &LockGuard,
     ) -> Result<(), DevError> {
         console.install_msg(&format!("{step}: sh -c {command}"));
         let out = output::run_passthrough_in(
@@ -266,7 +249,7 @@ impl Plan<'_> {
             Some(self.build_root),
             &[],
             output::SpawnProfile::Plain,
-            lock,
+            Some(lock),
         )
         .map_err(|e| match e {
             DevError::Interrupted => e,
@@ -1184,7 +1167,7 @@ mod tests {
             };
             let hold = hold(console);
             preflight_with(console, &hold, Some(s), &self.project, Some(self.home()))?
-                .execute(console, Some(&hold))
+                .execute(console, &hold)
         }
     }
 
@@ -1243,7 +1226,7 @@ mod tests {
             .expect("preflight");
 
             let armed = fs::fault::arm(op, skip, 1, libc::EIO);
-            let msg = message(plan.execute(console, Some(&hold)));
+            let msg = message(plan.execute(console, &hold));
             assert_eq!(armed.fired(), 1, "{name}");
             assert_eq!(armed.renamed(), 0, "{name}");
             drop(armed);
@@ -1262,7 +1245,7 @@ mod tests {
             assert!(!dest.exists(), "{name}");
             assert!(!w.home.join("state/install").exists(), "{name}");
 
-            plan.execute(console, Some(&hold)).expect("retry copy");
+            plan.execute(console, &hold).expect("retry copy");
             assert_eq!(
                 std::fs::read(dest.join("SKILL.md")).expect("payload"),
                 b"v1"

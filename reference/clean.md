@@ -137,7 +137,9 @@ during the operation.
 `src/maintenance.rs` removes the files a SIGKILLed lock holder leaves, the
 next time dispatch takes a fresh hold for a command whose spec locks. It
 runs only there because only lock holders create those files, so a fresh
-hold proves their writers are gone.
+hold proves their writers are gone. Snapshot publication and install
+preflight require the caller to pass its `LockGuard`. The guard serializes
+those operations with other command writers and their recovery passes.
 
 Each writing store owns the enumerator that recognizes its leftovers, such
 as the launch store's scan in `src/launch/`. Maintenance supplies the

@@ -4,6 +4,7 @@ use super::dispatch::run;
 use crate::cli::{Cli, Command};
 use crate::command_args::parse_env_overrides;
 use crate::error::{DevError, EXIT_SUCCESS, ProcessVerdict};
+use crate::lockfile::LockGuard;
 use crate::output::ConsoleSession;
 use crate::output::duration_ms;
 use crate::project::Project;
@@ -396,7 +397,7 @@ pub(super) fn run_install(
         steps,
         choice,
         unlocked,
-        Some(&lock),
+        &lock,
     )
 }
 
@@ -457,7 +458,7 @@ pub(super) fn run_program(
             choice.cloned(),
             feat,
             args,
-            Some(&lock),
+            &lock,
         )
     };
     let Some(commit) = commit else {
@@ -532,12 +533,19 @@ fn run_with(
         // layout for each recipe, including runtime library search paths.
         let peer = trees.build_peer(
             console,
+            &lock,
             peer_root.map(project::BuildRoot::as_path),
             with,
             choice.cloned(),
         )?;
-        let outer =
-            trees.build_probed(console, outer_root.as_path(), name, choice.cloned(), feat)?;
+        let outer = trees.build_probed(
+            console,
+            &lock,
+            outer_root.as_path(),
+            name,
+            choice.cloned(),
+            feat,
+        )?;
         match outer {
             Some(outer) => {
                 runnables::cmd_run_built(console, peer, outer, trees.live.as_path(), args, &lock)
@@ -564,7 +572,11 @@ pub(super) struct ServeRequest<'a> {
 
 /// Build and probe the server and any peer under the dispatch hold, then
 /// hand their snapshots and recorded environments to the serve supervisor.
-pub(super) fn run_serve(console: &ConsoleSession, req: &ServeRequest<'_>) -> Result<(), DevError> {
+pub(super) fn run_serve(
+    console: &ConsoleSession,
+    lock: &LockGuard,
+    req: &ServeRequest<'_>,
+) -> Result<(), DevError> {
     crate::serve::preflight_start(req.name)?;
     let fallback = project::detect_roots()?;
     let trees = ProgramTrees::resolve(req.detection, &fallback)?;
@@ -575,6 +587,7 @@ pub(super) fn run_serve(console: &ConsoleSession, req: &ServeRequest<'_>) -> Res
             .map(|with| {
                 trees.build_peer(
                     console,
+                    lock,
                     peer_root.map(project::BuildRoot::as_path),
                     with,
                     req.choice.clone(),
@@ -584,14 +597,17 @@ pub(super) fn run_serve(console: &ConsoleSession, req: &ServeRequest<'_>) -> Res
         let program = trees
             .build_probed(
                 console,
+                lock,
                 outer_root.as_path(),
                 Some(req.target),
                 req.choice.clone(),
                 req.feat,
             )?
             .ok_or_else(|| DevError::Internal("serve did not resolve its target".into()))?;
-        let with = with.map(|pending| pending.probe(console)).transpose()?;
-        let program = program.probe(console)?;
+        let with = with
+            .map(|pending| pending.probe(console, lock))
+            .transpose()?;
+        let program = program.probe(console, lock)?;
         let project = trees.project.map_or("brokkr", Project::name);
         // The slots admission chose, held off removal for the generation's
         // life, not only while these roots are active.
@@ -716,6 +732,7 @@ impl<'a> ProgramTrees<'a> {
     fn build_probed(
         &self,
         console: &ConsoleSession,
+        lock: &LockGuard,
         root: &std::path::Path,
         name: Option<&str>,
         choice: Option<crate::build::RustProfile>,
@@ -723,6 +740,7 @@ impl<'a> ProgramTrees<'a> {
     ) -> Result<Option<runnables::PendingLaunch>, DevError> {
         runnables::cmd_build_probed(
             console,
+            lock,
             root,
             &self.state.state().artifacts_dir(),
             self.bin,
@@ -735,13 +753,14 @@ impl<'a> ProgramTrees<'a> {
     fn build_peer(
         &self,
         console: &ConsoleSession,
+        lock: &LockGuard,
         root: Option<&std::path::Path>,
         with: &WithTarget<'_>,
         choice: Option<crate::build::RustProfile>,
     ) -> Result<runnables::PendingLaunch, DevError> {
         let root =
             root.ok_or_else(|| DevError::Internal("a peer must have a build root".into()))?;
-        self.build_probed(console, root, Some(with.name), choice, &with.feat)?
+        self.build_probed(console, lock, root, Some(with.name), choice, &with.feat)?
             .ok_or_else(|| DevError::Internal("the launch did not resolve its peer target".into()))
     }
 }
@@ -803,9 +822,10 @@ fn build_snapshot(
     let store = crate::clean::layout::ProjectState::new(project_root.as_path()).artifacts_dir();
     match commit {
         None => {
-            let _lock = context::reenter_command_lock(console)?;
+            let lock = context::reenter_command_lock(console)?;
             runnables::cmd_build(
                 console,
+                &lock,
                 build_root.as_path(),
                 &store,
                 bin_cfg,
@@ -825,8 +845,17 @@ fn build_snapshot(
             keep,
             None,
             |wt| {
-                let _lock = context::reenter_command_lock(console)?;
-                runnables::cmd_build(console, wt.as_path(), &store, bin_cfg, name, choice, feat)
+                let lock = context::reenter_command_lock(console)?;
+                runnables::cmd_build(
+                    console,
+                    &lock,
+                    wt.as_path(),
+                    &store,
+                    bin_cfg,
+                    name,
+                    choice,
+                    feat,
+                )
             },
         ),
     }

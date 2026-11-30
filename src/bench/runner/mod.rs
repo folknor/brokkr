@@ -19,6 +19,7 @@
 //! Whatever the attempt reached is published, a failed build or an
 //! interrupted iteration included; the command then fails if any arm did.
 
+use crate::lockfile::LockGuard;
 use crate::output::ConsoleSession;
 pub(crate) mod contract;
 mod host;
@@ -228,6 +229,7 @@ impl Request<'_> {
         console: &ConsoleSession,
         detection: &Detection,
         invocation: &crate::db::RunInvocation,
+        hold: Option<&LockGuard>,
     ) -> Result<(), DevError> {
         match self.intent {
             Intent::List => {
@@ -252,12 +254,17 @@ impl Request<'_> {
                 measurement,
                 detection,
                 invocation,
+                hold,
             ),
             Intent::Rounds(intent) => {
-                rounds::run(console, self.args, intent, detection, invocation)
+                rounds::run(console, self.args, intent, detection, invocation, hold)
             }
         }
     }
+}
+
+fn require_bench_hold(hold: Option<&LockGuard>) -> Result<&LockGuard, DevError> {
+    hold.ok_or_else(|| DevError::Internal("a measured bench requires the brokkr lock".into()))
 }
 
 /// `brokkr bench NAME` without `--rounds`: each arm its own run, in order.
@@ -268,6 +275,7 @@ fn run_arms(
     measurement: store::Measurement,
     detection: &Detection,
     invocation: &crate::db::RunInvocation,
+    hold: Option<&LockGuard>,
 ) -> Result<(), DevError> {
     let name = bench.name.as_str();
     let hostname = crate::config::hostname()?;
@@ -298,6 +306,7 @@ fn run_arms(
             &trims,
         );
     }
+    let hold = require_bench_hold(hold)?;
     let helper = trim_helper(console, &trims)?;
     // Opened, or for a results server probed, before anything is built or
     // run and before a stop is caught: a run with nowhere to go is never
@@ -340,6 +349,7 @@ fn run_arms(
             format!("{name} ({label})")
         };
         let attempt = Attempt {
+            hold,
             detection,
             bench,
             frozen: &frozen,
@@ -1446,6 +1456,7 @@ fn report_iteration(console: &ConsoleSession, label: &str, iteration: &store::It
 
 /// Everything one attempt is made of before it runs.
 struct Attempt<'a> {
+    hold: &'a LockGuard,
     detection: &'a Detection,
     bench: &'a Bench,
     frozen: &'a Frozen,
@@ -1831,7 +1842,7 @@ impl Attempt<'_> {
             profile: profile.clone(),
         };
         let built = match document.build.rustflags.as_mut() {
-            None => crate::build::cargo_build_probed(console, &build, build_root, None)?,
+            None => crate::build::cargo_build_probed(console, self.hold, &build, build_root, None)?,
             Some(recipe) => {
                 let injection = crate::build::RustflagsInjection::place(
                     console,
@@ -1848,7 +1859,13 @@ impl Attempt<'_> {
                         store::Placement::Config { args: args.clone() }
                     }
                 });
-                crate::build::cargo_build_probed(console, &build, build_root, Some(&injection))?
+                crate::build::cargo_build_probed(
+                    console,
+                    self.hold,
+                    &build,
+                    build_root,
+                    Some(&injection),
+                )?
             }
         };
         // The bytes cargo built against, read once it succeeded: a seed may
@@ -1894,11 +1911,12 @@ impl Attempt<'_> {
                 .artifacts_dir();
         let (program, digest) = crate::runnables::snapshot_executable(
             console,
+            self.hold,
             &build_root.join(&built.path),
             &artifacts,
         )?;
         document.build.artifact = Some(digest);
-        let env = built.probe(console, &program)?;
+        let env = built.probe(console, self.hold, &program)?;
         Ok(crate::launch::probed::Program { path: program, env })
     }
 

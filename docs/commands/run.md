@@ -600,7 +600,8 @@ build progress and errors go to stderr.
 pick exactly one target fails after printing the same index `run` prints.
 It writes no path to stdout.
 
-brokkr hashes the snapshot copy to choose its directory. A later build
+brokkr publishes the snapshot under the same lock it holds for the build.
+It hashes the copy to choose its directory. A later build
 reuses a regular file there if its digest and permissions match. If the
 cache contains a changed file or a symlink, brokkr replaces the entry.
 The file keeps its name, so you get the executable in another directory.

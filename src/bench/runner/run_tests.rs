@@ -451,9 +451,16 @@ impl Fixture {
         let mut argv = vec!["brokkr".to_owned(), "bench".to_owned(), bench.to_owned()];
         argv.extend(args.params.iter().cloned());
         let invocation = crate::db::RunInvocation::from_argv(argv);
+        let hold = (!dry_run).then(|| {
+            crate::lockfile::test_hold(
+                console,
+                &self.detection.project_root,
+                &self.detection.build_root,
+            )
+        });
         let result = args
             .request(&self.detection.config.benches)
-            .and_then(|request| request.run(console, &self.detection, &invocation));
+            .and_then(|request| request.run(console, &self.detection, &invocation, hold.as_ref()));
         assert!(
             !crate::shutdown::should_unwind(),
             "a stop outlived the invocation that caught it"
