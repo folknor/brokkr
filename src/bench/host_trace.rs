@@ -133,22 +133,22 @@ impl Sampler {
                 let (lock, wake) = &*flag;
                 let mut readings = Vec::new();
                 let mut capped = false;
-                let Ok(mut stopped) = lock.lock() else {
-                    return (readings, capped);
-                };
                 loop {
+                    let Ok(stopped) = lock.lock() else {
+                        return (readings, capped);
+                    };
                     // A stop signalled before this thread first took the
                     // lock has already notified: never wait past it.
                     if *stopped {
                         return (readings, capped);
                     }
-                    let Ok((guard, timeout)) = wake.wait_timeout(stopped, INTERVAL) else {
+                    let Ok((stopped, timeout)) = wake.wait_timeout(stopped, INTERVAL) else {
                         return (readings, capped);
                     };
-                    stopped = guard;
                     if *stopped {
                         return (readings, capped);
                     }
+                    drop(stopped);
                     if !timeout.timed_out() {
                         continue;
                     }
@@ -173,7 +173,9 @@ impl Sampler {
     /// Stop and join: the readings kept and whether any were dropped.
     pub(crate) fn finish(mut self, console: &ConsoleSession) -> (Vec<Reading>, bool) {
         self.signal();
-        // Boundary readings still describe the iteration when periodic
+        // Joining waits for any read already in progress. The stop flag
+        // can be set independently of that read. Boundary readings still
+        // describe the iteration when periodic
         // sampling fails. The document has no sampler-status field.
         match self.thread.take().map(std::thread::JoinHandle::join) {
             Some(Ok(result)) => result,
@@ -394,7 +396,8 @@ impl CellCursor {
     /// Clear a failed cell's stale predecessor, reporting a removal error
     /// so the caller can say that the older entry may still be there.
     fn clear(&self) -> io::Result<()> {
-        let removed = std::fs::remove_file(&self.path); // gate: brokkr's own state, no launch uses it
+        // The held global lock authorizes changes to this fixed diagnostic file.
+        let removed = std::fs::remove_file(&self.path);
         match removed {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             result => result,

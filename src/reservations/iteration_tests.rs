@@ -16,7 +16,6 @@ const SH: &str = "/bin/sh";
 
 /// A scan of the process's test store, inside the critical section.
 fn scan(console: &ConsoleSession) -> Scan {
-    let _serial = super::serialize().unwrap();
     super::store().unwrap().scan(console)
 }
 

@@ -12,18 +12,11 @@
 //! can take exclusively has no holder left. Reclamation then removes the
 //! private resources whose ownership the record establishes.
 //!
-//! A script-bench call's borrow is the one exception to durability, and is
-//! named apart for it: `<id>.borrow.lock` and `<id>.borrow.record`. A borrow
-//! holds no private resource and pins its owner only while held, and a power
-//! loss leaves nothing held, so nothing needs its record across one; its
-//! files are written and removed without a sync, which would otherwise cost
-//! every `binary()` call several fsyncs inside the measured block. Its name
-//! is what lets a scan clear the residue a power loss can leave (a torn or
-//! empty record, a record without its lock): a free borrow-named lease is
-//! removed without reading its record, and a borrow-named record or
-//! temporary with no lock beside it is removed. A held one must hold a valid
-//! borrow record. A borrow under the ordinary names, which a brokkr before
-//! the split wrote, is read and reclaimed as any ordinary lease is.
+//! Borrows and write claims use `<id>.borrow.lock` and `<id>.borrow.record`.
+//! They own no private resources. A borrow pins its owner only while held.
+//! Power loss releases every hold, so a scan can clear free transient
+//! leases without reading their records. A held transient lease needs a
+//! valid record. Legacy borrows under the ordinary names remain readable.
 
 use crate::output::ConsoleSession;
 use std::collections::BTreeSet;
@@ -44,7 +37,7 @@ use crate::pending_lock::{
     PENDING_EXT, open_lock, try_exclusive,
 };
 
-use super::paths::Spelled;
+use super::paths::{Identity, Spelled};
 
 const RECORD_VERSION: u32 = 2;
 /// Adds the state of a private directory and the identity of its parent.
@@ -68,6 +61,7 @@ crate::policy::declare! {
     }
 }
 
+const SERIAL_NAME: &str = ".serial";
 const LOCK_EXT: &str = "lock";
 const RECORD_EXT: &str = "record";
 const TMP_EXT: &str = "record.tmp";
@@ -75,8 +69,7 @@ const BORROW_LOCK_EXT: &str = "borrow.lock";
 const BORROW_RECORD_EXT: &str = "borrow.record";
 const BORROW_TMP_EXT: &str = "borrow.record.tmp";
 
-/// Which names a lease's files carry, and with them whether they are
-/// durable: an ordinary lease's are; a borrow's are not (the module doc).
+/// The filenames and durability policy for a lease.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Durable,
@@ -86,7 +79,7 @@ enum Kind {
 impl Kind {
     fn of(tie: &Tie) -> Self {
         match tie {
-            Tie::Borrow(_) => Self::Borrow,
+            Tie::Borrow(_) | Tie::Mutation => Self::Borrow,
             Tie::None | Tie::Owner => Self::Durable,
         }
     }
@@ -141,6 +134,8 @@ pub(crate) struct Resource {
     /// The symlinks the path's resolution goes through.
     #[serde(default)]
     via: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Identity::is_empty")]
+    path_identity: Identity,
     /// Absent in records predating the directory allocation protocol.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     directory: Option<DirectoryState>,
@@ -163,6 +158,7 @@ impl Resource {
             disposition,
             identity: None,
             via: path.via.clone(),
+            path_identity: path.identity.clone(),
             directory: None,
         }
     }
@@ -178,6 +174,7 @@ impl Resource {
             self.lexical.clone(),
             self.resolved.clone(),
             self.via.clone(),
+            self.path_identity.clone(),
         )
     }
 
@@ -247,11 +244,18 @@ struct Record {
     /// The owner a borrow belongs to (`Tie::Borrow`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     borrows_from: Option<String>,
+    /// A short-lived write claim with no owner or private resources.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    mutation: bool,
 }
 
 impl Record {
     fn decode(self, id: &str, kind: Kind) -> io::Result<Recorded> {
         let tie = match (self.version, self.owner, self.borrows_from) {
+            (RECORD_VERSION, false, None) if self.mutation && kind == Kind::Borrow => Tie::Mutation,
+            (_, _, _) if self.mutation => {
+                return Err(io::Error::other("invalid mutation claim record"));
+            }
             (1 | RECORD_VERSION | DIRECTORY_RECORD_VERSION, false, None) => Tie::None,
             (RECORD_VERSION | DIRECTORY_RECORD_VERSION, true, None) => Tie::Owner,
             (RECORD_VERSION, false, Some(owner))
@@ -267,18 +271,20 @@ impl Record {
             }
             (version, _, _) => return Err(io::Error::other(format!("record version {version}"))),
         };
-        if kind == Kind::Borrow && !matches!(tie, Tie::Borrow(_)) {
+        if kind == Kind::Borrow && !matches!(tie, Tie::Borrow(_) | Tie::Mutation) {
             return Err(io::Error::other(
                 "a borrow-named lease whose record is no borrow",
             ));
         }
-        if matches!(tie, Tie::Borrow(_))
+        if matches!(tie, Tie::Borrow(_) | Tie::Mutation)
             && self
                 .resources
                 .iter()
                 .any(|r| r.disposition == Disposition::Private)
         {
-            return Err(io::Error::other("a borrow holding a private resource"));
+            return Err(io::Error::other(
+                "a transient lease holding a private resource",
+            ));
         }
         let has_directory = validate_resources(&self.resources)?;
         if self.version == DIRECTORY_RECORD_VERSION {
@@ -305,8 +311,7 @@ impl Record {
     }
 }
 
-/// How a lease relates to others. A launch's or a staged write's lease stands
-/// alone. An iteration owner lease is held by brokkr alone and never lent; each
+/// How a lease relates to others. A launch or a write claim stands alone. An iteration owner lease is held by brokkr alone and never lent; each
 /// of its children inherits a borrow naming it instead, and while any borrow
 /// is held the owner is kept even when its own lock is free, so a brokkr that
 /// died under a running child never has its iteration reclaimed under it.
@@ -315,6 +320,7 @@ pub(crate) enum Tie {
     None,
     Owner,
     Borrow(String),
+    Mutation,
 }
 
 /// A published lease as its record states it.
@@ -476,10 +482,9 @@ impl Store {
 
     /// The store's serial lock, flocked exclusively on return: `.serial`, a
     /// name no scan parses as a lease. Waits at most [`SERIAL_WAIT`] for
-    /// another process's critical section (a long gated removal, a release
-    /// waiting out its window), then fails rather than hang outside every
-    /// time ceiling. A store directory made here is made durably.
-    pub(crate) fn serial_lock(&self) -> io::Result<File> {
+    /// a competing transaction. Each open has an independent flock, so the
+    /// same wait limit applies between threads.
+    fn serial_lock(&self) -> io::Result<File> {
         let root = match self.pin_root() {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 self.ensure_root()?;
@@ -487,7 +492,7 @@ impl Store {
             }
             result => result?,
         };
-        let lock = descriptor_path(root).join(".serial");
+        let lock = descriptor_path(root).join(SERIAL_NAME);
         let file = open_lock(&lock, ReadWriteCreate)?;
         let deadline = Instant::now() + SERIAL_WAIT;
         loop {
@@ -514,11 +519,10 @@ impl Store {
     }
 
     /// Make the store directory exist durably: the whole chain from the
-    /// anchor down to it is synced on every creation of a lease, not only the
-    /// call that made it, since an earlier creation may have died before its
-    /// syncs - existence is no evidence of durability - and a power loss must
-    /// not lose the store while a private directory it names survives on
-    /// another filesystem.
+    /// anchor down to it is synced before private allocation. An earlier
+    /// creation may have died before syncing the chain. The lease record
+    /// must survive a power loss even when its private directory is on a
+    /// different filesystem.
     fn ensure_root(&self) -> io::Result<()> {
         if let Some(root) = self.pinned.get() {
             self.verify_root(root)?;
@@ -556,10 +560,29 @@ impl Store {
         Ok(())
     }
 
+    pub(super) fn transaction(&self) -> io::Result<Transaction<'_>> {
+        Ok(Transaction {
+            store: self,
+            _serial: self.serial_lock()?,
+        })
+    }
+}
+
+/// Authority to inspect and change a single reservation realm. A scan that
+/// reclaims releases this flock while its individual claims do that work.
+pub(super) struct Transaction<'a> {
+    store: &'a Store,
+    _serial: File,
+}
+
+impl Transaction<'_> {
     /// Create a lease holding `resources`: the lock file, created under a
     /// pending name, flocked, then renamed to its final name, then the
-    /// record, all durable on return.
-    pub(crate) fn create(
+    /// record, all durable on return. The scan and publication share a
+    /// transaction so a claimant cannot act on a stale inventory. Durable
+    /// record and lock syncs preserve recovery ordering. Moving these out
+    /// too would require a persistent intermediate state for the scanner.
+    pub(super) fn create(
         &self,
         console: &ConsoleSession,
         resources: Vec<Resource>,
@@ -567,16 +590,24 @@ impl Store {
         self.create_tied(console, resources, Tie::None)
     }
 
-    /// [`Store::create`] for a lease tied to others: an iteration owner, or a
+    pub(super) fn create_mutation(
+        &self,
+        console: &ConsoleSession,
+        resources: Vec<Resource>,
+    ) -> io::Result<Lease> {
+        self.create_tied(console, resources, Tie::Mutation)
+    }
+
+    /// [`Self::create`] for a lease tied to others: an iteration owner, or a
     /// borrow of one. A borrow never holds a private resource: what it uses
     /// is its owner's to remove.
-    pub(crate) fn create_tied(
+    pub(super) fn create_tied(
         &self,
         console: &ConsoleSession,
         resources: Vec<Resource>,
         tie: Tie,
     ) -> io::Result<Lease> {
-        if matches!(tie, Tie::Borrow(_))
+        if matches!(tie, Tie::Borrow(_) | Tie::Mutation)
             && resources
                 .iter()
                 .any(|r| r.disposition == Disposition::Private)
@@ -590,15 +621,7 @@ impl Store {
         }
         validate_resources(&resources)?;
         let kind = Kind::of(&tie);
-        if kind == Kind::Durable {
-            self.ensure_root()?;
-        }
-        // A borrow's owner already made the store durably.
-        if kind == Kind::Borrow && self.pinned.get().is_none() {
-            // Raw store callers can also create a borrow without an owner.
-            std::fs::create_dir_all(&self.root)?;
-        }
-        let root = self.pin_root()?;
+        let root = self.store.pin_root()?;
         let pinned = descriptor_path(root);
         let id = crate::lockfile::RunToken::mint()
             .ok_or_else(|| io::Error::other("no entropy for a lease id"))?
@@ -606,7 +629,7 @@ impl Store {
             .to_owned();
         let pending = lease_path(&pinned, &id, PENDING_EXT);
         let lock_path = lease_path(&pinned, &id, kind.lock());
-        Self::ensure_unused_id(&pinned, &id)?;
+        Store::ensure_unused_id(&pinned, &id)?;
         let file = pending_lock::publish(&pending, &lock_path, |pending, lock| {
             publish_lock(console, pending, lock)
         })
@@ -614,7 +637,7 @@ impl Store {
             if e.kind() == io::ErrorKind::WouldBlock {
                 io::Error::other(format!(
                     "a freshly created lease {} is locked by someone else",
-                    crate::output::path(&self.path(&id, PENDING_EXT))
+                    crate::output::path(&self.store.path(&id, PENDING_EXT))
                 ))
             } else {
                 e
@@ -624,7 +647,7 @@ impl Store {
             root.sync_all()?;
         }
         let lease = Lease {
-            store: self.clone(),
+            store: self.store.clone(),
             id,
             file: Some(file),
             resources,
@@ -648,7 +671,9 @@ impl Store {
                         );
                     }
                 }
-                Kind::Borrow => self.remove_borrow_or_warn(console, &pinned, &lease.id),
+                Kind::Borrow => self
+                    .store
+                    .remove_borrow_or_warn(console, &pinned, &lease.id),
             }
             return Err(e);
         }
@@ -663,7 +688,7 @@ impl Store {
     ) -> io::Result<Lease> {
         if owner.tie != Tie::Owner
             || owner.file.is_none()
-            || !Arc::ptr_eq(&owner.store.pinned, &self.pinned)
+            || !Arc::ptr_eq(&owner.store.pinned, &self.store.pinned)
         {
             return Err(io::Error::other(
                 "a borrow needs a held owner in the same lease store",
@@ -672,59 +697,118 @@ impl Store {
         self.create_tied(console, resources, Tie::Borrow(owner.id.clone()))
     }
 
-    /// Reclaim free leases and report anything held or kept for inspection.
-    /// An absent store holds none. An unreadable store may hold leases.
-    ///
-    /// Two phases, so the order the directory lists leases in decides
-    /// nothing: every lease is classified first, each free one with its
-    /// exclusive flock kept, then the free ones are decided. A free lease
-    /// never becomes held again (nothing holds its description to pass on),
-    /// so a borrow seen held and freed since only delays its owner's
-    /// reclamation, and one seen free cannot revive to need it. The one
-    /// exception to the order is a free borrow-named lease, removed as phase
-    /// one meets it: it owns nothing and pins nothing, so nothing waits on
-    /// deciding it.
-    pub(crate) fn scan(&self, console: &ConsoleSession) -> Scan {
-        let mut scan = Scan::default();
-        let Some(root) = self.inventory_root(&mut scan) else {
-            return scan;
-        };
-        let pinned = descriptor_path(root);
-        let inventory = self.classify(console, &pinned, &mut scan);
-        for free in inventory.free {
-            match owner_kept(&free.id, &free.recorded.tie, &inventory.pins, &scan) {
-                Some(retained) => scan.reservations.push(Reservation {
-                    id: free.id,
-                    resources: free.recorded.resources,
-                    retained,
-                }),
-                None => {
-                    if let Err(e) = reclaim(&pinned, &free.id, &free.recorded.resources) {
-                        scan.reservations.push(Reservation {
-                            id: free.id,
-                            resources: free.recorded.resources,
-                            retained: Some(e.to_string()),
-                        });
-                    }
+    /// Claim free leases under the transaction, reclaim their private paths
+    /// with only their own flocks, and refresh the inventory before admission.
+    pub(super) fn scan(self, console: &ConsoleSession) -> io::Result<(Self, Scan)> {
+        let store = self.store;
+        // The inventory is needed while deciding admission. Recursive
+        // cleanup only needs each free lease's flock after classification.
+        let mut transaction = self;
+        let mut failures = std::collections::BTreeMap::new();
+        let mut residue = Vec::new();
+        loop {
+            let pinned = descriptor_path(store.pin_root()?);
+            let mut scan = Scan::default();
+            let inventory = store.classify(console, &pinned, &mut scan);
+            let mut claims = Vec::new();
+            for free in inventory.free {
+                let retained = owner_kept(&free.id, &free.recorded.tie, &inventory.pins, &scan)
+                    .or_else(|| failures.get(&free.id).map(|why: &String| Some(why.clone())));
+                match retained {
+                    Some(retained) => scan.reservations.push(Reservation {
+                        id: free.id,
+                        resources: free.recorded.resources,
+                        retained,
+                    }),
+                    None => claims.push(free),
                 }
             }
-            drop(free.lock);
+            residue.append(&mut scan.residue);
+            if claims.is_empty() {
+                scan.residue = residue;
+                return Ok((transaction, scan));
+            }
+            drop(transaction);
+            for claim in claims {
+                let reclamation = Reclamation {
+                    _lock: claim.lock,
+                    id: &claim.id,
+                    resources: &claim.recorded.resources,
+                };
+                if let Err(e) = reclamation.finish(store, &pinned, Kind::Durable) {
+                    failures.insert(claim.id, e.to_string());
+                }
+            }
+            transaction = store.transaction()?;
         }
-        scan
     }
 
-    fn inventory_root(&self, scan: &mut Scan) -> Option<&File> {
-        match self.pin_root() {
-            Ok(root) => Some(root),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => {
-                scan.unknown.push((
-                    "*".into(),
-                    format!("the lease store cannot be opened: {e}").into(),
-                ));
-                None
+    fn forget(&self, root: &Path, id: &str, kind: Kind) -> io::Result<()> {
+        match kind {
+            Kind::Durable => {
+                remove_synced(&lease_path(root, id, RECORD_EXT), root)?;
+                remove_synced(&lease_path(root, id, LOCK_EXT), root)
             }
+            Kind::Borrow => remove_borrow(root, id),
         }
+    }
+
+    /// Decide whether a free lease can be reclaimed. Keep the per-lease
+    /// flock across removal so another scan sees a live reservation.
+    fn claim_release(
+        &self,
+        console: &ConsoleSession,
+        lease: &Lease,
+        pinned: &Path,
+    ) -> io::Result<Release> {
+        let kind = Kind::of(&lease.tie);
+        let lock_path = lease_path(pinned, &lease.id, kind.lock());
+        let file = match open_lock(&lock_path, ReadWrite) {
+            Ok(file) => file,
+            // Another transaction already reclaimed it.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Release::Gone),
+            Err(e) => return Err(e),
+        };
+        if !try_exclusive(&file)? {
+            return Ok(Release::Held);
+        }
+        if lease.tie == Tie::Owner
+            && let Some(why) = self.store.owner_release_blocked(console, pinned, &lease.id)
+        {
+            return Err(io::Error::other(why));
+        }
+        Ok(Release::Claimed(file))
+    }
+}
+
+enum Release {
+    Gone,
+    Held,
+    Claimed(File),
+}
+
+impl Store {
+    #[cfg(test)]
+    fn create(&self, console: &ConsoleSession, resources: Vec<Resource>) -> io::Result<Lease> {
+        self.transaction()?.create(console, resources)
+    }
+
+    #[cfg(test)]
+    fn create_tied(
+        &self,
+        console: &ConsoleSession,
+        resources: Vec<Resource>,
+        tie: Tie,
+    ) -> io::Result<Lease> {
+        self.transaction()?.create_tied(console, resources, tie)
+    }
+
+    #[cfg(test)]
+    pub(super) fn scan(&self, console: &ConsoleSession) -> Scan {
+        self.transaction()
+            .and_then(|tx| tx.scan(console))
+            .expect("fixture transaction")
+            .1
     }
 
     /// Phase one of a scan: held leases become reservations and their
@@ -1001,7 +1085,7 @@ impl Inventory {
                 self.owners.insert(id.to_owned());
                 scan.reservations.push(reservation);
             }
-            Tie::None => scan.reservations.push(reservation),
+            Tie::None | Tie::Mutation => scan.reservations.push(reservation),
         }
     }
 
@@ -1087,14 +1171,19 @@ impl Lease {
 
     /// Own the proposed directory before publishing it at its advertised
     /// path. The staging name is reserved for this lease, under its parent.
-    pub(super) fn create_private_directory(&mut self, advertised: &Path) -> io::Result<(u64, u64)> {
+    pub(super) fn create_private_directory(
+        &mut self,
+        advertised: &Path,
+        proposal: &Spelled,
+    ) -> io::Result<(u64, u64)> {
+        self.store.ensure_root()?;
         let index = self
             .resources
             .iter()
             .position(|r| r.directory == Some(DirectoryState::Proposed))
             .ok_or_else(|| io::Error::other("the lease has no proposed private directory"))?;
         let path = self.resources[index].resolved.clone();
-        let parent = open_private_parent(&path)?;
+        let parent = open_directory(&descriptor_path(proposal.new_entry_parent()?), 0)?;
         let parent_id = identity_of(&parent.metadata()?);
         let pinned = descriptor_path(&parent);
         let name = path
@@ -1155,6 +1244,7 @@ impl Lease {
             }
             self.resources[index].directory =
                 Some(DirectoryState::Reclaimable { parent: parent_id });
+            self.resources[index].path_identity.created(identity);
             self.publish()?;
             Ok(identity)
         })();
@@ -1209,8 +1299,9 @@ impl Lease {
             owner: self.tie == Tie::Owner,
             borrows_from: match &self.tie {
                 Tie::Borrow(owner) => Some(owner.clone()),
-                Tie::None | Tie::Owner => None,
+                Tie::None | Tie::Owner | Tie::Mutation => None,
             },
+            mutation: self.tie == Tie::Mutation,
         };
         let text = serde_json::to_vec(&record).map_err(io::Error::other)?;
         check_record_size(text.len() as u64)?;
@@ -1268,43 +1359,43 @@ impl Lease {
         console: &ConsoleSession,
         wait: &mut dyn FnMut(),
     ) -> io::Result<()> {
-        drop(self.file.take());
         let kind = Kind::of(&self.tie);
         let pinned = descriptor_path(self.store.pin_root()?);
-        let lock_path = lease_path(&pinned, &self.id, kind.lock());
         let deadline = Instant::now() + RELEASE_WINDOW;
+        // Give up our hold and make the first claim without leaving a gap
+        // for another scanner to start reclaiming this lease.
+        let mut transaction = self.store.transaction()?;
+        drop(self.file.take());
         loop {
-            let file = match open_lock(&lock_path, ReadWrite) {
-                Ok(file) => file,
-                // Another process's scan found the lease free once this one
-                // gave up its hold, and reclaimed it: nothing is left to do.
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-                Err(e) => return Err(e),
-            };
-            if try_exclusive(&file)? {
-                if self.tie == Tie::Owner
-                    && let Some(why) = self.store.owner_release_blocked(console, &pinned, &self.id)
-                {
-                    drop(file);
-                    return Err(io::Error::other(why));
+            let decision = transaction.claim_release(console, &self, &pinned)?;
+            drop(transaction);
+            match decision {
+                Release::Gone => return Ok(()),
+                Release::Claimed(file) => {
+                    return Reclamation {
+                        _lock: file,
+                        id: &self.id,
+                        resources: &self.resources,
+                    }
+                    .finish(&self.store, &pinned, kind);
                 }
-                let result = match kind {
-                    Kind::Durable => reclaim(&pinned, &self.id, &self.resources),
-                    Kind::Borrow => remove_borrow(&pinned, &self.id),
-                };
-                drop(file);
-                return result;
-            }
-            drop(file);
-            if Instant::now() >= deadline {
-                return Err(io::Error::other(format!(
-                    "lease {} is still held after its child exited: some process kept its \
-                     descriptor, so its private directories are kept",
-                    crate::output::path(&self.store.path(&self.id, kind.lock()))
-                )));
+                Release::Held if Instant::now() >= deadline => {
+                    let kept = if kind == Kind::Borrow {
+                        "the reservation stays recorded"
+                    } else {
+                        "its private resources are kept"
+                    };
+                    return Err(io::Error::other(format!(
+                        "lease {} is still held after its child exited: some process kept its \
+                         descriptor, so {kept}",
+                        crate::output::path(&self.store.path(&self.id, kind.lock()))
+                    )));
+                }
+                Release::Held => {}
             }
             wait();
             std::thread::sleep(RELEASE_POLL);
+            transaction = self.store.transaction()?;
         }
     }
 }
@@ -1374,26 +1465,38 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Remove private resources first. Any failure keeps the record and lock
-/// for the next scan. Remove the record before removing the lock.
-fn reclaim(root: &Path, id: &str, resources: &[Resource]) -> io::Result<()> {
-    for resource in resources
-        .iter()
-        .filter(|r| r.disposition == Disposition::Private)
-    {
-        match resource.directory {
-            Some(DirectoryState::Proposed) => {}
-            Some(DirectoryState::Created { parent }) => {
-                reclaim_directory(id, resource, parent, false)?;
-            }
-            Some(DirectoryState::Reclaimable { parent }) => {
-                reclaim_directory(id, resource, parent, true)?;
-            }
-            None => remove_legacy_private(resource)?,
-        }
+/// Exclusive claim on a free lease. Keep its record visible during cleanup.
+struct Reclamation<'a> {
+    _lock: File,
+    id: &'a str,
+    resources: &'a [Resource],
+}
+
+impl Reclamation<'_> {
+    fn finish(self, store: &Store, pinned: &Path, kind: Kind) -> io::Result<()> {
+        self.remove_private()?;
+        store.transaction()?.forget(pinned, self.id, kind)
     }
-    remove_synced(&lease_path(root, id, RECORD_EXT), root)?;
-    remove_synced(&lease_path(root, id, LOCK_EXT), root)
+
+    fn remove_private(&self) -> io::Result<()> {
+        for resource in self
+            .resources
+            .iter()
+            .filter(|r| r.disposition == Disposition::Private)
+        {
+            match resource.directory {
+                Some(DirectoryState::Proposed) => {}
+                Some(DirectoryState::Created { parent }) => {
+                    reclaim_directory(self.id, resource, parent, false)?;
+                }
+                Some(DirectoryState::Reclaimable { parent }) => {
+                    reclaim_directory(self.id, resource, parent, true)?;
+                }
+                None => remove_legacy_private(resource)?,
+            }
+        }
+        Ok(())
+    }
 }
 
 fn private_stage_name(id: &str) -> String {
@@ -1465,7 +1568,7 @@ fn reclaim_directory(
             }
             // Rename can move a replacement from the public name. Verify
             // what moved before deleting anything. The staging name is used
-            // only by brokkr under the store's serial lock.
+            // only by the holder of this lease's reclamation claim.
             if directory_matches(&stage, identity)? != Some(true) {
                 rename_noreplace(&stage, &live).map_err(|e| {
                     io::Error::other(format!(
@@ -1562,6 +1665,14 @@ mod tests {
         )
     }
 
+    fn assert_no_lease_files(store: &Store) {
+        let names: Vec<_> = std::fs::read_dir(store.root())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [SERIAL_NAME]);
+    }
+
     #[test]
     fn a_held_lease_is_a_reservation_and_a_released_one_is_reclaimed() {
         let console = &crate::output::ConsoleSession::new();
@@ -1590,7 +1701,7 @@ mod tests {
             root.join("out").exists(),
             "a reserved output's directory is never removed"
         );
-        assert_eq!(std::fs::read_dir(store.root()).unwrap().count(), 0);
+        assert_no_lease_files(&store);
     }
 
     /// A lease whose holder died without releasing is reclaimed by the next
@@ -1723,7 +1834,7 @@ mod tests {
         for dir in &dirs {
             assert!(!dir.exists(), "reclaimed with its owner: {}", dir.display());
         }
-        assert_eq!(std::fs::read_dir(store.root()).unwrap().count(), 0);
+        assert_no_lease_files(&store);
     }
 
     /// Crash after the child exited: neither lease was released, neither is
@@ -1741,7 +1852,7 @@ mod tests {
             "{scan:?}"
         );
         assert!(!dir.exists());
-        assert_eq!(std::fs::read_dir(store.root()).unwrap().count(), 0);
+        assert_no_lease_files(&store);
     }
 
     /// An owner's release while a borrow of it is still held is refused and
@@ -1902,7 +2013,7 @@ mod tests {
         }
         owner.release(console).unwrap();
         assert!(!dir.exists());
-        assert_eq!(std::fs::read_dir(store.root()).unwrap().count(), 0);
+        assert_no_lease_files(&store);
     }
 
     /// Residue that cannot be removed (a directory where a borrow's record

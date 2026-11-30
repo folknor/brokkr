@@ -56,7 +56,7 @@ ways (the candidate is the input's object or one of its directories, or
 the input is a directory above the candidate) and by lexical path. It
 protects data, not spelling: a route through a candidate, by `..` or a
 link inside it, may be cut. A bind mount between candidate and input is
-outside it, as it is outside the reservation gate. It replaced a lexical
+outside this configured-input check. It replaced a lexical
 PBF and OSC exclusion on merged-cache names, which an alias or a
 case-folding filesystem defeated. Worktree purge, isolated targets,
 `cargo clean`, maintenance, lease reclamation and serve reconciliation
@@ -252,7 +252,9 @@ directory removal and prune, after which the registration must be gone.
 The target dir goes before the checkout because the slot is the only route
 back to it: no allocation record exists, so a failure after the target leaves
 a slot the next purge finds. An interrupted furnish, between creating the
-target and writing the link, is the one gap. Git runs under the reservation
-gate's serial lock with no deadline (see the mutation runner's comment); a
-removal that held a launch-visible claim instead would let unrelated
-admissions proceed meanwhile, and does not exist yet.
+target and writing the link, is the one gap. The reservation transaction
+claims the checkout, slot and target before any deletion. Recursive
+removal and Git run while the claim blocks overlapping admissions.
+Unrelated admissions can proceed. Git inherits the claim and requires the
+registered pathname. brokkr rechecks its identity before invoking Git. That
+check can race changes by an independent Git client.

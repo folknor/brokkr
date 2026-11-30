@@ -117,7 +117,7 @@ fn pin_existing_ancestor(path: &Path) -> io::Result<File> {
     }
 }
 
-fn mount_id(file: &File) -> io::Result<MountId> {
+pub(crate) fn mount_id(file: &File) -> io::Result<MountId> {
     let mut stat: libc::statx = unsafe { std::mem::zeroed() };
     // SAFETY: the descriptor stays open and stat is a valid output buffer.
     if unsafe {

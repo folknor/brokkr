@@ -23,6 +23,7 @@ fn run(console: &ConsoleSession, source: &str, params: &lua::Args) -> lua::HookO
         cwd: root.clone(),
         since: Since::new(&root, "0".repeat(40).parse().unwrap()),
         inputs: Vec::new(),
+        inputs_held: None,
     };
     lua::run_hook(console, lua::Hook::Preflight, &script(source), params, host)
         .0
@@ -43,6 +44,7 @@ fn page_cache_checks_a_bound_input_and_refuses_any_other_path() {
         cwd: root.clone(),
         since: Since::new(&root, "0".repeat(40).parse().unwrap()),
         inputs: vec![input.clone(), gone.clone()],
+        inputs_held: None,
     };
     let source = format!(
         "function preflight()\n\

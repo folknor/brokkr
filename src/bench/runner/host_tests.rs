@@ -18,6 +18,7 @@ fn setup<'a>(script: &'a lua::Script, root: &'a Path, container: &'a Path) -> It
         script,
         args: &NO_ARGS,
         inputs: &[],
+        inputs_held: None,
         config: Arc::new(lua::Value::Table(Vec::new())),
         program: &PROGRAM,
         cwd: root,

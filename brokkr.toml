@@ -220,22 +220,6 @@ expect = "all guard decision paths behaved as specified"
 match = "last-line"
 stage = "pre-test"
 
-# A deletion, rename or replacement of a reserved path goes
-# through the reservation gate (src/reservations), which refuses while a
-# launch's lease covers the path. Measured scratch and script-bench state
-# must not reach std::fs around it.
-[[textlint]]
-name = "reserved-mutations-through-the-gate"
-pattern = '\bfs::(?:remove_file|remove_dir_all|rename)\b'
-paths = ["src/atomic_write.rs", "src/bench/**/*.rs"]
-region = "code"
-test_code = "skip"
-# A raw call carries this marker with its reason: the operation a
-# crate::reservations::mutate closure performs under the
-# gate, or a file that is brokkr's own state, which no launch uses.
-allow_marker = "// gate:"
-message = "delete, rename or replace through crate::reservations, which refuses while a launch's lease covers the path"
-
 # Procfs CPU and start counters share one source of clock tick units.
 [[textlint]]
 name = "procfs-clock-tick-source"

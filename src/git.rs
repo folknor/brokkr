@@ -16,7 +16,7 @@ mod tree_state;
 
 pub(crate) use command::{
     ReadDeadline, checkout_root, fold_nul_records, is_ignored, run, run_mutation, run_read,
-    visible_paths,
+    run_reserved_mutation, visible_paths,
 };
 pub(crate) use tree_state::TreeState;
 

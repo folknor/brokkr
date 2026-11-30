@@ -92,6 +92,7 @@ pub(super) struct IterationSetup<'a> {
     pub(super) args: &'a lua::Args,
     /// The bound file params' paths, the iteration's inputs.
     pub(super) inputs: &'a [PathBuf],
+    pub(super) inputs_held: Option<&'a crate::reservations::ReadHold>,
     /// `config()`'s table.
     pub(super) config: Arc<lua::Value>,
     /// The snapshot used by calls without `program`.
@@ -461,6 +462,7 @@ fn open_resources(
     console: &ConsoleSession,
     container: &Path,
     inputs: &[PathBuf],
+    inputs_held: Option<&crate::reservations::ReadHold>,
 ) -> Result<Resources, DevError> {
     // The iteration owns the outputs, scratch and spools on this filesystem.
     // Its children can choose other paths at runtime.
@@ -468,7 +470,7 @@ fn open_resources(
         crate::disk_gate::check_paths(console, &[("bench iteration storage", container)])
     })?;
     std::fs::create_dir_all(container)?;
-    Resources::open(console, container, inputs)
+    Resources::open(console, container, inputs, inputs_held)
 }
 
 /// The iteration's result when its directory could not be admitted.
@@ -493,7 +495,8 @@ pub(super) fn run_iteration(
     let budget = setup.budget;
     // Builds can prepare scratch, and its lease conflicts can change.
     // The real creation and admission therefore use the path at iteration time.
-    let resources = match open_resources(console, setup.container, setup.inputs) {
+    let resources = match open_resources(console, setup.container, setup.inputs, setup.inputs_held)
+    {
         Ok(resources) => resources,
         Err(error) => return unadmitted_result(setup.container, &error, since, budget),
     };

@@ -482,6 +482,7 @@ fn preflight_and_digest(
     planned: &mut Planned<'_>,
     detection: &Detection,
     sinces: &mut [host::Since],
+    inputs_held: Option<&std::sync::Arc<crate::reservations::ReadHold>>,
 ) -> Result<Modules, DevError> {
     crate::serve::refuse_measurement(console, "a script bench")?;
     let needed: BTreeSet<(usize, usize)> = planned
@@ -505,6 +506,7 @@ fn preflight_and_digest(
                 &planned.config,
                 detection,
                 &mut sinces[k],
+                inputs_held,
             )?;
             let joined: Vec<BTreeSet<String>> = found
                 .into_iter()
@@ -526,7 +528,7 @@ fn preflight_and_digest(
         params::digest_arms(
             console,
             &mut entry.arms,
-            params::Depth::Every,
+            params::Depth::Every(inputs_held.map(std::sync::Arc::as_ref)),
             detection.project_root.as_path(),
             &detection.config_sources,
         )?;
@@ -545,6 +547,7 @@ struct Run<'p, 'a> {
     container: PathBuf,
     argv: Vec<String>,
     modules: Modules,
+    inputs_held: Option<&'p crate::reservations::ReadHold>,
     invocation: String,
     /// The pinned trim helper when any planned cell's arm trims.
     helper: Option<crate::fstrim::Helper>,
@@ -562,6 +565,7 @@ impl Run<'_, '_> {
             bound,
             args: bound.args(),
             inputs: bound.inputs(),
+            inputs_held: self.inputs_held,
             config: std::sync::Arc::clone(&self.planned.config),
             committed: !self.planned.live,
             hostname: &self.planned.hostname,
@@ -614,7 +618,7 @@ fn execute(
         .iter()
         .flat_map(|e| e.arms.clone())
         .collect();
-    let _inputs_held = hold_inputs(console, &every_arm)?;
+    let inputs_held = hold_inputs(console, &every_arm, detection.project_root.as_path())?;
     // Only the arms a cell runs count: an arm no workload plans never trims.
     let planned_trims: Vec<bool> = planned
         .grid
@@ -631,7 +635,13 @@ fn execute(
         .iter()
         .map(|commit| host::Since::new(detection.build_root.as_path(), commit.clone()))
         .collect();
-    let modules = preflight_and_digest(console, &mut planned, detection, &mut sinces)?;
+    let modules = preflight_and_digest(
+        console,
+        &mut planned,
+        detection,
+        &mut sinces,
+        inputs_held.as_ref(),
+    )?;
     // Worktree setup, builds, iterations and publication: a stop is
     // recorded, so the run in flight is still published.
     let _interrupts = crate::shutdown::SigtermGuard::install(console);
@@ -642,6 +652,7 @@ fn execute(
         container,
         argv: crate::history::redact_secret_argv(&invocation.argv),
         modules,
+        inputs_held: inputs_held.as_deref(),
         invocation: crate::db::generate_uuid()?,
         helper,
     };

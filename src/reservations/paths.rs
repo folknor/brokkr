@@ -1,26 +1,18 @@
-//! Path identity for overlap tests: two spellings of every path, so a
-//! reservation and a mutation are compared however each was written.
-//!
-//! The resolved form is what the kernel would reach: components are walked
-//! in order from the root, and every symlink met - in the path or inside any
-//! link's target - is expanded where it stands, so a symlink is followed
-//! before a later `..` pops it (`link/../x` names `x` beside the link's
-//! target, not beside the link). Each link expanded is kept in `via`, since
-//! removing it, or a directory holding it, cuts the path. The part that does
-//! not exist yet is appended, `..` there popping the path built so far. The
-//! lexical form is
-//! absolute with `.` and `..` folded textually; it is kept only as a second
-//! spelling, which can widen an overlap but never narrows one. Two paths
-//! overlap when any form of one equals, lies inside or encloses any form of
-//! the other. A resolution error other than a missing component is an error,
-//! never a weaker identity. Bind-mount aliases are outside this identity (see
-//! the module docs).
+//! Resolve reservation paths component by component from an explicit base.
+//! Keep lexical and resolved spellings, the symlinks traversed, and the
+//! identities along the walk. Existing entries use descriptor-relative
+//! lookups. Missing suffixes are prospective spellings for future outputs.
 
+use std::ffi::{CStr, CString, OsString};
+use std::fs::File;
 use std::io;
+use std::os::fd::{AsRawFd as _, FromRawFd as _};
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 /// Both forms of one path, and every symlink resolution went through.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct Spelled {
     pub(crate) lexical: PathBuf,
     pub(crate) resolved: PathBuf,
@@ -28,47 +20,151 @@ pub(crate) struct Spelled {
     /// itself: removing one, or a directory holding one, cuts the path as
     /// surely as removing its end.
     pub(crate) via: Vec<PathBuf>,
+    pub(super) identity: Identity,
+    pin: Option<Arc<File>>,
+    missing_parent: Option<Arc<File>>,
+}
+
+type Inode = (u64, u64);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct Identity {
+    ancestors: Vec<Inode>,
+    missing: PathBuf,
+    links: Vec<Inode>,
+}
+
+impl Identity {
+    pub(super) fn is_empty(&self) -> bool {
+        self.ancestors.is_empty()
+    }
+
+    pub(super) fn created(&mut self, id: Inode) {
+        self.ancestors.push(id);
+        self.missing.clear();
+    }
+
+    fn contains(&self, other: &Self, other_path: &Path) -> bool {
+        let Some(id) = self.ancestors.last() else {
+            return false;
+        };
+        // Each recorded identity corresponds to a component of the resolved
+        // spelling, with the root counting as its first component.
+        other.ancestors.iter().enumerate().any(|(index, ancestor)| {
+            if ancestor != id {
+                return false;
+            }
+            let mut suffix = other_path.components();
+            suffix.nth(index);
+            suffix.as_path().starts_with(&self.missing)
+        })
+    }
+
+    fn cuts_link(&self, other: &Self) -> bool {
+        self.missing.as_os_str().is_empty()
+            && self
+                .ancestors
+                .last()
+                .is_some_and(|id| other.links.contains(id))
+    }
 }
 
 impl Spelled {
     /// Spell `path`, relative paths against `cwd`.
     pub(crate) fn of(path: &Path, cwd: &Path) -> io::Result<Self> {
         if path.is_absolute() {
-            return Self::of_absolute(path);
+            return resolve(path);
         }
-        Self::of_absolute(&cwd.join(path))
-    }
-
-    /// An absolute operand can still resolve when the current directory is gone.
-    pub(super) fn in_current_dir(path: &Path) -> io::Result<Self> {
-        if path.is_absolute() {
-            return Self::of_absolute(path);
+        if !cwd.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path base must be absolute",
+            ));
         }
-        let cwd = std::env::current_dir().map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!("cannot read the current directory: {error}"),
-            )
-        })?;
-        Self::of_absolute(&cwd.join(path))
-    }
-
-    fn of_absolute(path: &Path) -> io::Result<Self> {
-        let (resolved, via) = resolve(path)?;
-        Ok(Self {
-            lexical: lexical(path),
-            resolved,
-            via,
-        })
+        resolve(&cwd.join(path))
     }
 
     /// Spell an already absolute path recorded earlier.
-    pub(crate) fn recorded(lexical: PathBuf, resolved: PathBuf, via: Vec<PathBuf>) -> Self {
+    pub(super) fn recorded(
+        lexical: PathBuf,
+        resolved: PathBuf,
+        via: Vec<PathBuf>,
+        identity: Identity,
+    ) -> Self {
         Self {
             lexical,
             resolved,
             via,
+            identity,
+            pin: None,
+            missing_parent: None,
         }
+    }
+
+    pub(super) fn pin(&self) -> io::Result<&File> {
+        self.pin
+            .as_deref()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+    }
+
+    pub(super) fn new_entry_parent(&self) -> io::Result<&File> {
+        self.missing_parent.as_deref().ok_or_else(|| {
+            io::Error::other("a new entry requires a pinned parent and an absent name")
+        })
+    }
+
+    /// Recheck the pathname at a boundary which still takes names, such
+    /// as handing the input to a child in argv.
+    pub(super) fn verify(&self, path: &Path) -> io::Result<()> {
+        use super::store::identity_of;
+        let named = std::fs::metadata(path)?;
+        if identity_of(&named) != identity_of(&self.pin()?.metadata()?) {
+            return Err(io::Error::other(
+                "the path no longer names the admitted input",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn open_regular(&self) -> io::Result<File> {
+        use crate::fs_probe::{PathPin, Pinned, ProcRoot};
+        match PathPin::from_file(self.pin()?.try_clone()?).inspect()? {
+            Pinned::Regular(pin) => pin
+                .reopen_verified(&ProcRoot::acquire()?)
+                .map(|(file, _)| file),
+            Pinned::Other(_) => Err(io::Error::other("the admitted path is not a regular file")),
+        }
+    }
+
+    /// A replacement of a regular entry writes a fresh inode at this name.
+    /// Preserve the parent and its suffix, so aliases of the old file do
+    /// not make this look like a write through the old inode. Preserve
+    /// resolution through symlinks for the iteration's read-only veto.
+    pub(super) fn replacing_entry(mut self, path: &Path) -> io::Result<Self> {
+        use super::store::identity_of;
+        let entry = match std::fs::symlink_metadata(path) {
+            Ok(entry) => entry,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(self),
+            Err(e) => return Err(e),
+        };
+        if entry.is_file()
+            && self.identity.missing.as_os_str().is_empty()
+            && self.identity.ancestors.last() == Some(&identity_of(&entry))
+            && let Some(name) = self.resolved.file_name()
+        {
+            self.identity.ancestors.pop();
+            self.identity.missing.push(name);
+        }
+        Ok(self)
+    }
+
+    pub(super) fn contains_resolved(&self, other: &Self) -> bool {
+        // A recorded existing owner requires its original identity. Legacy
+        // and prospective paths have only the recorded spelling to compare.
+        if self.identity.missing.as_os_str().is_empty() && !self.identity.is_empty() {
+            return self.identity.contains(&other.identity, &other.resolved);
+        }
+        other.resolved.starts_with(&self.resolved)
     }
 
     /// Whether either path's forms equal, contain or enclose the other's, or
@@ -84,7 +180,12 @@ impl Spelled {
                 .iter()
                 .any(|link| forms.iter().any(|form| link.starts_with(form)))
         };
-        ends || cuts(&theirs, &self.via) || cuts(&mine, &other.via)
+        ends || cuts(&theirs, &self.via)
+            || cuts(&mine, &other.via)
+            || self.identity.contains(&other.identity, &other.resolved)
+            || other.identity.contains(&self.identity, &self.resolved)
+            || self.identity.cuts_link(&other.identity)
+            || other.identity.cuts_link(&self.identity)
     }
 }
 
@@ -103,69 +204,143 @@ fn lexical(absolute: &Path) -> PathBuf {
     out
 }
 
-/// The kernel's walk: components in order from the root, each symlink met -
-/// in the path itself or in any link's target, at any depth - recorded where
-/// it lives and replaced by its target's components (an absolute target
-/// restarting from the root). The part that does not exist yet is appended
-/// as written. More than 40 link expansions is a loop, as for the kernel.
-fn resolve(absolute: &Path) -> io::Result<(PathBuf, Vec<PathBuf>)> {
+/// Walk existing components through pinned parents. Once a missing suffix
+/// has been popped, resume lookups from the last existing directory.
+fn resolve(absolute: &Path) -> io::Result<Spelled> {
+    use super::store::identity_of;
     use std::collections::VecDeque;
-    enum Step {
-        Up,
-        Name(std::ffi::OsString),
-    }
-    fn steps(path: &Path) -> impl Iterator<Item = Step> + '_ {
-        path.components().filter_map(|part| match part {
-            Component::ParentDir => Some(Step::Up),
-            Component::Normal(name) => Some(Step::Name(name.to_os_string())),
-            Component::RootDir | Component::Prefix(_) | Component::CurDir => None,
-        })
-    }
-    let mut pending: VecDeque<Step> = steps(absolute).collect();
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let steps = |path: &Path| {
+        path.components()
+            .filter_map(|part| match part {
+                Component::ParentDir | Component::Normal(_) => Some(part.as_os_str().to_owned()),
+                _ => None,
+            })
+            .collect::<VecDeque<_>>()
+    };
+    let mut pending = steps(absolute);
+    let root = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH)
+        .open("/")?;
+    let mut ids = vec![identity_of(&root.metadata()?)];
+    let mut pins = vec![root];
     let mut out = PathBuf::from("/");
+    let mut missing = PathBuf::new();
     let mut via = Vec::new();
-    let mut existing = true;
-    let mut expansions = 0;
-    while let Some(step) = pending.pop_front() {
-        let name = match step {
-            Step::Up => {
-                out.pop();
-                continue;
+    let mut links = Vec::new();
+    while let Some(name) = pending.pop_front() {
+        if name == ".." {
+            if !missing.pop() && pins.len() > 1 {
+                pins.pop();
+                ids.pop();
             }
-            Step::Name(name) => name,
-        };
-        let candidate = out.join(&name);
-        if !existing {
-            out = candidate;
+            out.pop();
             continue;
         }
-        match std::fs::symlink_metadata(&candidate) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                expansions += 1;
-                if expansions > 40 {
-                    return Err(io::Error::other(format!(
-                        "too many symbolic links resolving {}",
-                        crate::output::path(absolute)
-                    )));
-                }
-                let target = std::fs::read_link(&candidate)?;
-                via.push(candidate);
-                if target.is_absolute() {
-                    out = PathBuf::from("/");
-                }
-                for step in steps(&target).collect::<Vec<_>>().into_iter().rev() {
-                    pending.push_front(step);
+        if !missing.as_os_str().is_empty() {
+            missing.push(&name);
+            out.push(&name);
+            continue;
+        }
+        let parent = pins
+            .last()
+            .ok_or_else(|| io::Error::other("missing root descriptor"))?;
+        let name_c = CString::new(name.as_bytes())?;
+        match pin_at(parent, &name_c) {
+            Ok(file) => {
+                let meta = file.metadata()?;
+                if meta.is_symlink() {
+                    if via.len() == 40 {
+                        return Err(io::Error::from_raw_os_error(libc::ELOOP));
+                    }
+                    let target = read_link(&file)?;
+                    via.push(out.join(&name));
+                    links.extend(&ids);
+                    links.push(identity_of(&meta));
+                    if target.is_absolute() {
+                        pins.truncate(1);
+                        ids.truncate(1);
+                        out = PathBuf::from("/");
+                    }
+                    let mut target_steps = steps(&target);
+                    target_steps.append(&mut pending);
+                    pending = target_steps;
+                } else {
+                    if !meta.is_dir() && !pending.is_empty() {
+                        return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+                    }
+                    ids.push(identity_of(&meta));
+                    pins.push(file);
+                    out.push(name);
                 }
             }
-            Ok(_) => out = candidate,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                existing = false;
-                out = candidate;
+                missing.push(&name);
+                out.push(name);
             }
             Err(e) => return Err(e),
         }
     }
-    Ok((out, via))
+    let mut last = pins.pop().map(Arc::new);
+    let pin = if missing.as_os_str().is_empty() {
+        last.take()
+    } else {
+        None
+    };
+    let missing_parent = if missing.components().count() == 1 {
+        last
+    } else {
+        None
+    };
+    Ok(Spelled {
+        lexical: lexical(absolute),
+        resolved: out,
+        via,
+        pin,
+        missing_parent,
+        identity: Identity {
+            ancestors: ids,
+            missing,
+            links,
+        },
+    })
+}
+
+pub(super) fn pin_at(parent: &File, name: &CStr) -> io::Result<File> {
+    // SAFETY: the parent descriptor and name are valid throughout the call.
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: openat returned a new descriptor.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn read_link(link: &File) -> io::Result<PathBuf> {
+    // Linux filesystem and procfs symlink targets fit in PATH_MAX.
+    let mut buf = [0_u8; libc::PATH_MAX as usize];
+    // SAFETY: the link was opened with O_PATH | O_NOFOLLOW and the buffer is writable.
+    let len = unsafe {
+        libc::readlinkat(
+            link.as_raw_fd(),
+            c"".as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    let len = usize::try_from(len).map_err(|_| io::Error::last_os_error())?;
+    if len == buf.len() {
+        return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
+    }
+    Ok(PathBuf::from(OsString::from_vec(buf[..len].to_vec())))
 }
 
 #[cfg(test)]
@@ -191,6 +366,18 @@ mod tests {
         assert!(dir.overlaps(&inside) && inside.overlaps(&dir));
         assert!(dir.overlaps(&dir));
         assert!(!dir.overlaps(&sibling), "a name prefix is not containment");
+    }
+
+    #[test]
+    fn resolution_resumes_after_a_missing_suffix_is_popped() {
+        let root = crate::test_scratch::scratch("reservations", "resume-walk");
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::os::unix::fs::symlink("real", root.join("link")).unwrap();
+
+        let via = Spelled::of(Path::new("missing/deeper/../../link/output"), &root).unwrap();
+        let direct = Spelled::of(Path::new("real/output"), &root).unwrap();
+        assert_eq!(via.resolved, direct.resolved);
+        assert!(via.overlaps(&direct));
     }
 
     /// A symlinked ancestor compares by where it points, for a path below it

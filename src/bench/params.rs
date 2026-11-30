@@ -918,7 +918,7 @@ pub(crate) fn union_inputs(arms: &[Bound]) -> Vec<PathBuf> {
 pub(crate) fn digest_arms(
     console: &ConsoleSession,
     arms: &mut [Bound],
-    depth: Depth,
+    depth: Depth<'_>,
     project_root: &Path,
     sources: &ConfigSources,
 ) -> Result<(), DevError> {
@@ -1022,7 +1022,7 @@ impl Bound {
         let mut errors = Vec::new();
         self.digest_with(
             console,
-            Depth::Every,
+            Depth::Every(None),
             project_root,
             sources,
             &mut HashMap::new(),
@@ -1038,7 +1038,7 @@ impl Bound {
     fn digest_with(
         &mut self,
         console: &ConsoleSession,
-        depth: Depth,
+        depth: Depth<'_>,
         project_root: &Path,
         sources: &ConfigSources,
         hashed: &mut InputDigests,
@@ -1189,10 +1189,10 @@ impl Bound {
 }
 
 /// How far [`digest_arms`] reads the bound files.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Depth {
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Depth<'a> {
     /// Every file hashed, its digest recorded: a run.
-    Every,
+    Every(Option<&'a crate::reservations::ReadHold>),
     /// Every file's shape checked, only a pinned one hashed against its pin:
     /// a dry run. Inputs can change during the checks because taking a read
     /// hold would write a lease and could refuse the preview.
@@ -1207,14 +1207,19 @@ fn digest_one(
     console: &ConsoleSession,
     what: &str,
     file: &FileNode,
-    depth: Depth,
+    depth: Depth<'_>,
     project_root: &Path,
     sources: &ConfigSources,
     hashed: &mut InputDigests,
 ) -> Result<Option<String>, DevError> {
     let pin_at = view::shown(&file.pin_at);
     let pins_only = matches!(depth, Depth::PinsOnly);
-    let meta = std::fs::metadata(&file.path).map_err(|e| {
+    let pinned = match depth {
+        Depth::Every(Some(held)) => Some(held.digest_path(&file.path)?),
+        Depth::Every(None) | Depth::PinsOnly => None,
+    };
+    let digest_path = pinned.as_deref().unwrap_or(&file.path);
+    let meta = std::fs::metadata(digest_path).map_err(|e| {
         DevError::Preflight(vec![format!(
             "{what}: {} cannot be read: {e}",
             crate::output::path(&file.path)
@@ -1254,10 +1259,16 @@ fn digest_one(
             } else {
                 preflight::cached_path_digest(
                     console,
-                    &file.path,
+                    digest_path,
                     project_root,
                     tree.unwrap_or_default(),
-                )?
+                )
+                .map_err(|error| {
+                    DevError::Preflight(vec![format!(
+                        "{what}: cannot digest {}: {error}",
+                        crate::output::path(&file.path)
+                    )])
+                })?
             };
             if matches!(digest, PathDigest::Tree(_)) != tree.is_some() {
                 return Err(DevError::Preflight(vec![format!(

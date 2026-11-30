@@ -23,10 +23,9 @@
 //!   trees holding a pbfhogg backup. Admission refuses a launch whose resources overlap a
 //!   reservation when either side writes.
 //!
-//! One critical section (`serialize`: a process-wide mutex and an exclusive
-//! flock on the store's serial lock) makes each scan with the admission,
-//! release or gated mutation it decides atomic, within a process and across
-//! brokkr processes, holders of the global lock or not.
+//! A transaction flocks the store's serial lock to decide which leases
+//! can be admitted or reclaimed. A mutation or cleanup holds its own lease
+//! flock while acting, leaving room for unrelated transactions.
 //!
 //! A script-bench iteration is the one tied shape (`iteration`): an owner
 //! lease brokkr alone holds, naming the run's inputs and the iteration's
@@ -48,8 +47,8 @@
 //! sharing one `HOME` on a local filesystem with kernel `flock` semantics, the
 //! scope of the global lock and the compile lease; it rests on a child
 //! and every process it starts keeping the borrow descriptor it inherited
-//! while it can still use the iteration. Other users, other hosts, bind-mount
-//! aliases of one directory and an NFS `HOME` are outside it.
+//! while it can still use the iteration. Other users, other hosts and an
+//! NFS `HOME` are outside it.
 
 use crate::output::ConsoleSession;
 mod guard;
@@ -61,15 +60,19 @@ mod paths;
 mod store;
 pub(crate) use store::STORE_POLICIES;
 
-pub(crate) use guard::{is_refusal, mutate, remove_dir_all, remove_file, remove_reserved_tree};
+pub(crate) use guard::{
+    Mutation, is_refusal, remove_dir, remove_dir_all, remove_file, remove_reserved_tree,
+};
+#[cfg(test)]
+pub(crate) use iteration::open_input;
 pub(crate) use iteration::{
-    Call, ITERATION_DIR_PREFIX, Iteration, NameArea, Names, Preview, Spool, open_input,
+    Call, ITERATION_DIR_PREFIX, Iteration, NameArea, Names, Preview, Spool,
 };
 pub(crate) use launch::{LaunchSpec, PRIVATE_DIR_PLACEHOLDER, ReadHold, hold_reads};
 pub(crate) use store::Access;
 
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::OnceLock;
 
 /// Reclaim free leases with their private directories. Return one line for
 /// each lease kept, saying why (`brokkr clean` prints them).
@@ -78,11 +81,10 @@ pub(crate) fn reclaim(console: &ConsoleSession) -> Vec<String> {
         // A home from another realm would not identify leases we can reclaim.
         return Vec::new();
     };
-    let _serial = match serialize() {
-        Ok(serial) => serial,
+    let scan = match store.transaction().and_then(|tx| tx.scan(console)) {
+        Ok((_, scan)) => scan,
         Err(e) => return vec![format!("launch leases were not reclaimed: {e}")],
     };
-    let scan = store.scan(console);
     let root = store.root();
     let mut lines: Vec<String> = scan
         .reservations
@@ -187,42 +189,6 @@ fn a_non_utf8_store_path_is_described_without_a_lossy_glob() {
     assert!(message.contains(&format!("file starting with {id}.")));
     assert!(message.ends_with(&format!("in {root:?} by hand")));
     assert!(!message.contains('*'));
-}
-
-static SERIAL: Mutex<()> = Mutex::new(());
-
-/// The reservation critical section: the process-wide mutex, and an
-/// exclusive flock on the store's serial lock, so a scan, an admission, a
-/// release and the gated mutation that follows it are atomic across brokkr
-/// processes too, including ones that do not hold the global brokkr lock (a
-/// staged write in `brokkr guard --install`). Without a configured home,
-/// the mutex alone preserves the local mutation gate. This invocation
-/// cannot create leases, and a process with another home is outside the
-/// reservation realm.
-pub(super) struct Serial {
-    // Declared first: the flock is released before the mutex.
-    _flock: Option<std::fs::File>,
-    _mutex: MutexGuard<'static, ()>,
-}
-
-/// Enter the critical section. Failing to take the store's serial lock fails
-/// the operation, the safe direction: nothing is admitted or mutated without
-/// the exclusion the decision rests on.
-fn serialize() -> std::io::Result<Serial> {
-    let mutex = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
-    let flock = match store() {
-        Some(store) => Some(store.serial_lock().map_err(|e| {
-            std::io::Error::new(
-                e.kind(),
-                format!("the launch lease store's serial lock: {e}"),
-            )
-        })?),
-        None => None,
-    };
-    Ok(Serial {
-        _flock: flock,
-        _mutex: mutex,
-    })
 }
 
 /// Resolve the reservation realm once, including an absent home. The first

@@ -6,14 +6,14 @@
 //! reading with no child. Iterations also use the private-directory helper.
 
 use crate::output::ConsoleSession;
+use std::collections::BTreeMap;
+use std::fs::File;
 use std::io;
 use std::os::fd::BorrowedFd;
-use std::path::Path;
-#[cfg(test)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::paths::Spelled;
-use super::store::{Access, Disposition, Lease, Resource};
+use super::store::{Access, Disposition, Lease, Resource, descriptor_path};
 use crate::error::DevError;
 use crate::process::spawn::SpawnLease;
 
@@ -45,9 +45,12 @@ impl LaunchSpec {
         let store = super::store().ok_or_else(|| {
             DevError::Config("$HOME is not set: the launch lease store has nowhere to live".into())
         })?;
-        let _serial = super::serialize().map_err(|e| io_error("cannot admit a launch", e))?;
-        refuse_conflicts(&store.scan(console), &[])?;
-        let lease = store
+        let (tx, scan) = store
+            .transaction()
+            .and_then(|tx| tx.scan(console))
+            .map_err(|e| io_error("cannot admit a launch", e))?;
+        refuse_conflicts(&scan, &[])?;
+        let lease = tx
             .create(console, Vec::new())
             .map_err(|e| io_error("cannot create a launch lease", e))?;
         Ok(Launched {
@@ -99,8 +102,10 @@ impl LaunchSpec {
         let store = super::store().ok_or_else(|| {
             DevError::Config("$HOME is not set: the launch lease store has nowhere to live".into())
         })?;
-        let _serial = super::serialize().map_err(|e| io_error("cannot admit a launch", e))?;
-        let scan = store.scan(console);
+        let (tx, scan) = store
+            .transaction()
+            .and_then(|tx| tx.scan(console))
+            .map_err(|e| io_error("cannot admit a launch", e))?;
         let spell = |path: &Path| {
             Spelled::of(path, &self.cwd).map_err(|e| {
                 DevError::io_at("cannot resolve launch path", path, e)
@@ -133,15 +138,17 @@ impl LaunchSpec {
                 // Its argv spelling first: nothing after the lease exists may
                 // fail without releasing it.
                 let spelled = crate::utf8_path::path_string(&dir)?;
-                resources.push(Resource::private_directory(&spell(&dir)?));
-                Some((dir, spelled))
+                let proposal = spell(&dir)?;
+                resources.push(Resource::private_directory(&proposal));
+                Some((dir, spelled, proposal))
             }
             None => None,
         };
         refuse_conflicts(&scan, &resources)?;
-        let mut lease = store
+        let mut lease = tx
             .create(console, resources)
             .map_err(|e| io_error("cannot create a launch lease", e))?;
+        drop(tx);
         for (offset, path) in disposable.iter().enumerate() {
             if let Err(e) = lease.claim_disposable(first_disposable + offset) {
                 if let Err(error) = lease.release(console) {
@@ -152,11 +159,11 @@ impl LaunchSpec {
                 return Err(DevError::io_at("cannot create the disposable file", path, e));
             }
         }
-        if let Some((dir, _)) = &private {
-            lease = make_private_dir(console, lease, dir)?.0;
+        if let Some((dir, _, proposal)) = &private {
+            lease = make_private_dir(console, lease, dir, proposal)?.0;
         }
         let args = match &private {
-            Some((_, dir)) => args
+            Some((_, dir, _)) => args
                 .iter()
                 .map(|a| {
                     if a == PRIVATE_DIR_PLACEHOLDER {
@@ -207,8 +214,6 @@ impl Launched {
         let Some(lease) = self.lease.take() else {
             return Ok(());
         };
-        let _serial = super::serialize()
-            .map_err(|e| io_error("the launch could not release its lease", e))?;
         lease
             .release(console)
             .map_err(|e| io_error("the launch could not release its lease", e))
@@ -236,8 +241,9 @@ pub(super) fn make_private_dir(
     console: &ConsoleSession,
     mut lease: Lease,
     dir: &Path,
+    proposal: &Spelled,
 ) -> Result<(Lease, (u64, u64)), DevError> {
-    match lease.create_private_directory(dir) {
+    match lease.create_private_directory(dir, proposal) {
         Ok(identity) => Ok((lease, identity)),
         Err(e) => {
             if let Err(error) = lease.release(console) {
@@ -304,33 +310,68 @@ pub(super) fn conflict(scan: &super::store::Scan, ours: &[Resource]) -> Option<S
 pub(crate) struct ReadHold {
     console: ConsoleSession,
     lease: Option<Lease>,
+    inputs: BTreeMap<PathBuf, Spelled>,
 }
 
-/// Reserve `paths` for reading, refused when any lease writes an overlapping
-/// path or cannot be established. It fails closed: without a lease store
-/// there is no reservation to stand on, so it is refused.
-pub(crate) fn hold_reads(console: &ConsoleSession, paths: &[&Path]) -> Result<ReadHold, DevError> {
+impl ReadHold {
+    pub(super) fn spelled(&self, path: &Path) -> Result<&Spelled, DevError> {
+        self.inputs.get(path).ok_or_else(|| {
+            DevError::Internal(format!(
+                "{} was not pinned by the input reservation",
+                crate::output::path(path)
+            ))
+        })
+    }
+
+    /// Use the held object for the digest, including a tree's root.
+    pub(crate) fn digest_path(&self, path: &Path) -> Result<PathBuf, DevError> {
+        let file = self
+            .spelled(path)?
+            .pin()
+            .map_err(|e| DevError::io_at("cannot inspect bound input", path, e))?;
+        Ok(descriptor_path(file))
+    }
+
+    pub(crate) fn open(&self, path: &Path) -> Result<File, DevError> {
+        self.spelled(path)?
+            .open_regular()
+            .map_err(|e| DevError::io_at("cannot open bound input", path, e))
+    }
+}
+
+/// Reserve paths and pin each input before its digest or any preflight read.
+pub(crate) fn hold_reads(
+    console: &ConsoleSession,
+    paths: &[PathBuf],
+    base: &Path,
+) -> Result<ReadHold, DevError> {
     let store = super::store().ok_or_else(|| {
         DevError::Config("$HOME is not set: the launch lease store has nowhere to live".into())
     })?;
-    let _serial = super::serialize().map_err(|e| io_error("cannot reserve the inputs", e))?;
-    let scan = store.scan(console);
-    let resources = paths
-        .iter()
-        .map(|path| {
-            Spelled::in_current_dir(path)
-                .map(|s| Resource::new(&s, Access::Read, Disposition::Reserve))
-                .map_err(|e| DevError::io_at("cannot resolve", path, e))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let (tx, scan) = store
+        .transaction()
+        .and_then(|tx| tx.scan(console))
+        .map_err(|e| io_error("cannot reserve the inputs", e))?;
+    let mut inputs = BTreeMap::new();
+    let mut resources = Vec::new();
+    for path in paths {
+        let spelled = Spelled::of(path, base)
+            .and_then(|spelled| {
+                spelled.verify(&base.join(path))?;
+                Ok(spelled)
+            })
+            .map_err(|e| DevError::io_at("cannot resolve bound input", path, e))?;
+        resources.push(Resource::new(&spelled, Access::Read, Disposition::Reserve));
+        inputs.insert(path.clone(), spelled);
+    }
     refuse_conflicts(&scan, &resources)?;
+    let lease = tx
+        .create(console, resources)
+        .map_err(|e| io_error("cannot create the input reservation", e))?;
     Ok(ReadHold {
         console: console.clone(),
-        lease: Some(
-            store
-                .create(console, resources)
-                .map_err(|e| io_error("cannot create the input reservation", e))?,
-        ),
+        lease: Some(lease),
+        inputs,
     })
 }
 
@@ -340,10 +381,7 @@ impl Drop for ReadHold {
         let Some(lease) = self.lease.take() else {
             return;
         };
-        // Without the critical section the lease is dropped unreleased: its
-        // descriptor closes, so a later scan finds it free and reclaims it.
-        let released = super::serialize().and_then(|_serial| lease.release(console));
-        if let Err(e) = released {
+        if let Err(e) = lease.release(console) {
             console.warn(&format!(
                 "a bench run could not release its input reservation: {e}"
             ));
@@ -355,18 +393,16 @@ impl Drop for ReadHold {
 /// every output's directory, or a rename from it could not publish.
 #[cfg(test)]
 fn check_placement(location: &Path, writes: &[PathBuf], cwd: &Path) -> Result<(), DevError> {
-    let here = mount_identity(location).map_err(|e| {
-        DevError::io_at("cannot place a private directory in", location, e)
-    })?;
+    let here = mount_identity(location, cwd)
+        .map_err(|e| DevError::io_at("cannot place a private directory in", location, e))?;
     for output in writes {
         let absolute = cwd.join(output);
         let Some(parent) = absolute.parent() else {
             continue;
         };
-        let there = mount_identity(parent).map_err(|e| {
-            DevError::io_at("cannot inspect the output directory", parent, e)
-        })?;
-        if !here.same_mount(&there) {
+        let there = mount_identity(parent, cwd)
+            .map_err(|e| DevError::io_at("cannot inspect the output directory", parent, e))?;
+        if here != there {
             return Err(DevError::Config(format!(
                 "output {} is on another mount than {}, where its private directory would go; \
                  publication uses rename, so one launch cannot write across mounts",
@@ -378,56 +414,59 @@ fn check_placement(location: &Path, writes: &[PathBuf], cwd: &Path) -> Result<()
     Ok(())
 }
 
+/// An actual mount ID is required for rename eligibility, since bind
+/// mounts can have equal device IDs and still reject a cross-mount rename.
 #[cfg(test)]
-struct MountIdentity {
-    dev: u64,
-    mount: Option<u64>,
-}
-
-#[cfg(test)]
-impl MountIdentity {
-    fn same_mount(&self, other: &Self) -> bool {
-        self.dev == other.dev
-            && (self.mount.is_none() || other.mount.is_none() || self.mount == other.mount)
+fn mount_identity(path: &Path, base: &Path) -> io::Result<crate::host::storage::MountId> {
+    let spelled = Spelled::of(path, base)?;
+    let file = spelled.pin()?;
+    if !file.metadata()?.is_dir() {
+        return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
     }
-}
-
-/// The device and, where the kernel reports it, the mount id of `path`.
-#[cfg(test)]
-fn mount_identity(path: &Path) -> io::Result<MountIdentity> {
-    use std::os::unix::ffi::OsStrExt as _;
-    use std::os::unix::fs::MetadataExt as _;
-    let meta = std::fs::metadata(path)?;
-    if !meta.is_dir() {
-        return Err(io::Error::other(format!(
-            "{} is not a directory",
-            crate::output::path(path)
-        )));
-    }
-    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
-    // SAFETY: a zeroed statx is a valid output buffer; the path is a valid C
-    // string for the call's duration.
-    let mut stx: libc::statx = unsafe { std::mem::zeroed() };
-    let rc = unsafe {
-        libc::statx(
-            libc::AT_FDCWD,
-            c_path.as_ptr(),
-            0,
-            libc::STATX_MNT_ID,
-            &raw mut stx,
-        )
-    };
-    let mount = (rc == 0 && stx.stx_mask & libc::STATX_MNT_ID != 0).then_some(stx.stx_mnt_id);
-    Ok(MountIdentity {
-        dev: meta.dev(),
-        mount,
-    })
+    crate::host::storage::mount_id(file)
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn a_retargeted_input_keeps_its_digest_and_refuses_iteration_admission() {
+        use std::io::Read as _;
+        let console = &crate::output::ConsoleSession::new();
+        let _process = crate::test_scratch::process_global_lock();
+        let root = crate::test_scratch::scratch("reservations", "pinned-input");
+        let input = root.join("input");
+        std::fs::write(root.join("before"), b"before").unwrap();
+        std::fs::write(root.join("after"), b"after").unwrap();
+        std::os::unix::fs::symlink("before", &input).unwrap();
+        let inputs = std::slice::from_ref(&input);
+        let held = hold_reads(console, inputs, &root).unwrap();
+        let expected = crate::preflight::digest::compute_file_digest(&input).unwrap();
+
+        std::fs::remove_file(&input).unwrap();
+        std::os::unix::fs::symlink("after", &input).unwrap();
+        let digest_path = held.digest_path(&input).unwrap();
+        assert_eq!(
+            crate::preflight::digest::compute_file_digest(&digest_path).unwrap(),
+            expected
+        );
+        let mut contents = Vec::new();
+        held.open(&input)
+            .unwrap()
+            .read_to_end(&mut contents)
+            .unwrap();
+        assert_eq!(contents, b"before");
+        let refused =
+            super::super::Iteration::admit_with_inputs(console, &root, inputs, Some(&held))
+                .unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("no longer names the admitted input")
+        );
+    }
 
     /// The full cycle against a real child spawned through the choke point
     /// (`process::spawn::spawn_reserved_for_test`). The lease substitutes

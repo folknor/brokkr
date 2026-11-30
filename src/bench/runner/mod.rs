@@ -268,6 +268,7 @@ fn require_bench_hold(hold: Option<&LockGuard>) -> Result<&LockGuard, DevError> 
 }
 
 /// `brokkr bench NAME` without `--rounds`: each arm its own run, in order.
+#[allow(clippy::too_many_lines, reason = "The arms share one invocation preparation and input hold.")]
 fn run_arms(
     console: &ConsoleSession,
     args: &BenchArgs,
@@ -312,11 +313,20 @@ fn run_arms(
     // run and before a stop is caught: a run with nowhere to go is never
     // measured.
     let mut destination = Destination::open(console, &detection.config)?;
-    let _inputs_held = hold_inputs(console, &arms)?;
+    let inputs_held = hold_inputs(console, &arms, detection.project_root.as_path())?;
     let keep = crate::context::worktree_keep(&detection.config)?;
     let tree = crate::tree_policy::TreePolicy::of(&detection.config);
     let Prepared { commit, modules } = preflight_and_digest(
-        console, name, args, detection, &frozen, &mut arms, &labels, &config, validated,
+        console,
+        name,
+        args,
+        detection,
+        &frozen,
+        &mut arms,
+        &labels,
+        &config,
+        validated,
+        inputs_held.as_ref(),
     )?;
     // The whole invocation from here, worktree setup and publication
     // included: a stop that lands between two children, during the build or
@@ -356,6 +366,7 @@ fn run_arms(
             bound,
             args: bound.args(),
             inputs: bound.inputs(),
+            inputs_held: inputs_held.as_deref(),
             config: std::sync::Arc::clone(&config),
             committed: args.commit().is_some(),
             hostname: &hostname,
@@ -658,13 +669,14 @@ fn summary(
 fn hold_inputs(
     console: &ConsoleSession,
     arms: &[params::Bound],
-) -> Result<Option<crate::reservations::ReadHold>, DevError> {
+    base: &Path,
+) -> Result<Option<std::sync::Arc<crate::reservations::ReadHold>>, DevError> {
     let union = params::union_inputs(arms);
     if union.is_empty() {
         return Ok(None);
     }
-    let paths: Vec<&Path> = union.iter().map(PathBuf::as_path).collect();
-    Ok(Some(crate::reservations::hold_reads(console, &paths)?))
+    crate::reservations::hold_reads(console, &union, base)
+        .map(|held| Some(std::sync::Arc::new(held)))
 }
 
 /// What every arm shares once its preflight passed and its inputs are
@@ -690,6 +702,7 @@ fn preflight_and_digest(
     labels: &[String],
     config: &std::sync::Arc<lua::Value>,
     validated: Vec<BTreeSet<String>>,
+    inputs_held: Option<&std::sync::Arc<crate::reservations::ReadHold>>,
 ) -> Result<Prepared, DevError> {
     // Under dispatch's hold, before the preflight launches anything: a run
     // beside a `brokkr serve` generation would measure the server too.
@@ -705,7 +718,15 @@ fn preflight_and_digest(
     let guard = crate::shutdown::SigtermGuard::install(console);
     let mut since = host::Since::new(detection.build_root.as_path(), commit.clone());
     let preflighted = preflight_arms(
-        console, name, frozen, arms, labels, config, detection, &mut since,
+        console,
+        name,
+        frozen,
+        arms,
+        labels,
+        config,
+        detection,
+        &mut since,
+        inputs_held,
     );
     if guard.leave() {
         return Err(DevError::Interrupted);
@@ -723,7 +744,7 @@ fn preflight_and_digest(
     params::digest_arms(
         console,
         arms,
-        params::Depth::Every,
+        params::Depth::Every(inputs_held.map(std::sync::Arc::as_ref)),
         detection.project_root.as_path(),
         &detection.config_sources,
     )?;
@@ -1090,6 +1111,7 @@ fn preflight_arms(
     config: &std::sync::Arc<lua::Value>,
     detection: &Detection,
     since: &mut host::Since,
+    inputs_held: Option<&std::sync::Arc<crate::reservations::ReadHold>>,
 ) -> Result<Vec<BTreeSet<String>>, DevError> {
     if !frozen.script.has_preflight() {
         return Ok(vec![BTreeSet::new(); arms.len()]);
@@ -1106,6 +1128,7 @@ fn preflight_arms(
             cwd: detection.project_root.as_path().to_path_buf(),
             since: std::mem::replace(since, since.blank()),
             inputs: bound.inputs(),
+            inputs_held: inputs_held.cloned(),
         };
         let (ran, host) = lua::run_hook(
             console,
@@ -1464,6 +1487,7 @@ struct Attempt<'a> {
     /// `bench()`'s arguments, the inputs their handles index, `config()`.
     args: lua::Args,
     inputs: Vec<PathBuf>,
+    inputs_held: Option<&'a crate::reservations::ReadHold>,
     config: std::sync::Arc<lua::Value>,
     committed: bool,
     hostname: &'a str,
@@ -1923,17 +1947,10 @@ impl Attempt<'_> {
     /// Every iteration, stopping at the first that does not complete, and
     /// the run's outcome from them.
     ///
-    /// Nothing here re-verifies, between iterations, what the arm holds
-    /// fixed, and nothing needs to: the script, bench_lib, args and config
-    /// are in-memory values each iteration copies from; `program` is one
-    /// content-addressed snapshot nothing in brokkr writes after publication,
-    /// and `brokkr clean`, its only remover, waits on the global lock this
-    /// run holds; bound inputs sit under the run-level read hold. A re-digest
-    /// per launch, a read-only snapshot or a final input digest would guard
-    /// only against ungated outside writers, which the guarantee disclaims.
-    /// Nor does the arm compare what scripts record across iterations: an
-    /// identity a harness reports about its own choices is the harness's to
-    /// keep deterministic, or to bind as a param.
+    /// Each iteration uses the same script, arguments, configuration,
+    /// executable snapshot and input pins. Admission checks that each
+    /// input's pathname still names the pinned object. Hashing each time
+    /// would still leave ungated writers free to write during the sample.
     ///
     /// `since` answers the script's `since()` for the commit under test and
     /// is handed back with what it learned, so the runs of one commit in one
@@ -1960,6 +1977,7 @@ impl Attempt<'_> {
                     script: &self.frozen.script,
                     args: &self.args,
                     inputs: &self.inputs,
+                    inputs_held: self.inputs_held,
                     config: std::sync::Arc::clone(&self.config),
                     program,
                     cwd: self.detection.project_root.as_path(),

@@ -66,7 +66,7 @@ pub(crate) fn run_read(
         .current_dir(cwd)
         .args(args)
         .envs(env.iter().copied());
-    capture(console, command, cwd, operation, deadline, None)
+    capture(console, command, cwd, operation, deadline, None, None)
 }
 
 /// Reduce NUL-terminated stdout records in order. Publish the accumulator
@@ -134,7 +134,7 @@ pub(crate) fn fold_nul_records<T: Send + 'static>(
             chunk = &chunk[end + 1..];
         }
     });
-    capture(console, command, cwd, operation, deadline, Some(sink))?;
+    capture(console, command, cwd, operation, deadline, Some(sink), None)?;
     let (result, pending) = Arc::into_inner(state)
         .ok_or_else(|| DevError::Internal(format!("{label}: stdout reader still owns its result")))?
         .into_inner()
@@ -154,6 +154,27 @@ pub(crate) fn run_mutation(
     operation: &str,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     env: &[(&str, &str)],
+) -> Result<Vec<u8>, DevError> {
+    run_mutation_with(console, cwd, operation, args, env, None)
+}
+
+pub(crate) fn run_reserved_mutation(
+    console: &ConsoleSession,
+    cwd: &Path,
+    operation: &str,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    claim: &crate::reservations::Mutation,
+) -> Result<Vec<u8>, DevError> {
+    run_mutation_with(console, cwd, operation, args, &[], Some(claim))
+}
+
+fn run_mutation_with(
+    console: &ConsoleSession,
+    cwd: &Path,
+    operation: &str,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    env: &[(&str, &str)],
+    claim: Option<&crate::reservations::Mutation>,
 ) -> Result<Vec<u8>, DevError> {
     let mut command = ChildPolicy::plain_command("git");
     command
@@ -175,6 +196,7 @@ pub(crate) fn run_mutation(
         operation,
         ReadDeadline::Unbounded,
         None,
+        claim,
     )
 }
 
@@ -185,6 +207,7 @@ fn capture(
     operation: &str,
     deadline: ReadDeadline,
     stdout_sink: Option<StdoutSink>,
+    claim: Option<&crate::reservations::Mutation>,
 ) -> Result<Vec<u8>, DevError> {
     let label = format!("git {operation} in {}", crate::output::path(cwd));
     let (start, limit) = match deadline {
@@ -210,7 +233,11 @@ fn capture(
     command.stdin(Stdio::null());
     ChildPolicy::plain().apply_runtime_policy(console, &mut command);
     spawn::capture_stdio(&mut command);
-    let child = spawn::spawn(console, command, None).map_err(|error| match error {
+    let spawned = match claim {
+        Some(claim) => spawn::spawn_borrowing(console, command, claim),
+        None => spawn::spawn(console, command, None),
+    };
+    let child = spawned.map_err(|error| match error {
         DevError::Spawn { error, .. } => DevError::Spawn {
             program: label.clone(),
             error,
@@ -416,6 +443,7 @@ mod tests {
             &root,
             "status",
             ReadDeadline::Standard,
+            None,
             None,
         );
         assert!(matches!(

@@ -575,7 +575,7 @@ file = "gone.bin"
     let given = parse(&f.bench, &tokens(&["--w", "x,y"])).unwrap();
     let mut bound = bind(&f.bench, &given, &f.view).unwrap();
     assert_eq!(union_inputs(&bound), [f.dir.join("f.bin")]);
-    let err = digest_arms(console, &mut bound, Depth::Every, &f.dir, &f.sources)
+    let err = digest_arms(console, &mut bound, Depth::Every(None), &f.dir, &f.sources)
         .unwrap_err()
         .to_string();
     assert!(
@@ -584,11 +584,11 @@ file = "gone.bin"
     );
     let given = parse(&f.bench, &tokens(&["--w", "x"])).unwrap();
     let mut bound = bind(&f.bench, &given, &f.view).unwrap();
-    digest_arms(console, &mut bound, Depth::Every, &f.dir, &f.sources).unwrap();
+    digest_arms(console, &mut bound, Depth::Every(None), &f.dir, &f.sources).unwrap();
     // Within one arm too, a refused file does not hide the next.
     let given = parse(&f.bench, &tokens(&["--c", "z,q"])).unwrap();
     let mut bound = bind(&f.bench, &given, &f.view).unwrap();
-    let err = digest_arms(console, &mut bound, Depth::Every, &f.dir, &f.sources)
+    let err = digest_arms(console, &mut bound, Depth::Every(None), &f.dir, &f.sources)
         .unwrap_err()
         .to_string();
     assert!(

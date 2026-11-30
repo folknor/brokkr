@@ -36,6 +36,7 @@ pub(super) struct PreflightHost {
     pub(super) since: Since,
     /// The arm's bound inputs, the only paths `page_cache()` takes.
     pub(super) inputs: Vec<PathBuf>,
+    pub(super) inputs_held: Option<Arc<crate::reservations::ReadHold>>,
 }
 
 /// A builtin `bench()` alone may call, reached from a preflight: the Lua
@@ -317,7 +318,15 @@ impl lua::Host for PreflightHost {
     fn page_cache(&mut self, path: &str, mode: lua::CacheMode) -> Result<Option<String>, Abort> {
         stopping()?;
         crate::bench::policy::page_cache_input(&self.inputs, path)?;
-        let file = match crate::reservations::open_input(Path::new(path)) {
+        let path_buf = Path::new(path);
+        let opened = match self.inputs_held.as_deref() {
+            Some(held) => held.open(path_buf),
+            #[cfg(test)]
+            None => crate::reservations::open_input(path_buf),
+            #[cfg(not(test))]
+            None => return Err(Abort::Failed(format!("{path} has no input reservation"))),
+        };
+        let file = match opened {
             Ok(file) => file,
             Err(e) => return Ok(Some(format!("{path}: {e}"))),
         };

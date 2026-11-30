@@ -15,12 +15,10 @@
 //! stderr spool the caller keeps apart, so what it holds can be snapshotted
 //! even when the release fails.
 //!
-//! A borrow is admitted in three steps, each handle spelled afresh at the
-//! call: a declared write overlapping an input or an earlier call's spool is
-//! refused (both are read-only for the run); every declared path must lie,
-//! as it resolves now, within an owner resource, a write within a written
-//! one; and the ordinary conflict rule applies against every reservation
-//! but the owner itself, sibling borrows included.
+//! A borrow is admitted in three steps. Bound inputs retain their run pin
+//! and other handles are resolved at the call. A call is refused when
+//! it writes a read-only input or spool, exceeds the owner's authority,
+//! or conflicts with another reservation, including a sibling borrow.
 //!
 //! brokkr makes its own files in the iteration through directory descriptors
 //! opened when the iteration was laid out, never following a link, and
@@ -31,7 +29,7 @@
 //! guarantee: handles reserve, they do not confine.
 
 use crate::output::ConsoleSession;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CString, OsStr};
 use std::fs::File;
 use std::io;
@@ -40,9 +38,11 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
-use super::launch::{conflict, io_error, make_private_dir};
+use super::launch::{ReadHold, conflict, io_error, make_private_dir};
 use super::paths::Spelled;
-use super::store::{Access, Disposition, Lease, Resource, Tie, descriptor_path, identity_of};
+use super::store::{
+    Access, Disposition, Lease, Resource, Tie, Transaction, descriptor_path, identity_of,
+};
 use crate::cargo_config_strip::transaction::rename_noreplace;
 use crate::error::DevError;
 use crate::process::spawn::SpawnLease;
@@ -297,6 +297,7 @@ pub(crate) struct Iteration {
     /// The inputs as the caller spelled them, resolved afresh at each
     /// admission (a recorded lexical form has its `..` folded already).
     inputs: Vec<PathBuf>,
+    pinned_inputs: BTreeMap<PathBuf, Spelled>,
     /// The output and scratch names given out, so none is given twice.
     names: Names,
     /// Every spool made, read-only to every later call, each with a
@@ -320,33 +321,55 @@ impl Iteration {
     /// directory made in `location`. Refused when a reservation conflicts,
     /// as a launch is. The caller must place it where every brokkr removal
     /// that can reach it goes through the gate (`reference/bench-resources.md`).
+    #[cfg(test)]
     pub(crate) fn admit(
         console: &ConsoleSession,
         location: &Path,
         inputs: &[PathBuf],
     ) -> Result<Self, DevError> {
+        Self::admit_with_inputs(console, location, inputs, None)
+    }
+
+    pub(crate) fn admit_with_inputs(
+        console: &ConsoleSession,
+        location: &Path,
+        inputs: &[PathBuf],
+        held: Option<&ReadHold>,
+    ) -> Result<Self, DevError> {
         let store = iteration_store()?;
-        let _serial = super::serialize().map_err(|e| io_error("cannot admit an iteration", e))?;
-        let scan = store.scan(console);
+        let (tx, scan) = store
+            .transaction()
+            .and_then(|tx| tx.scan(console))
+            .map_err(|e| io_error("cannot admit an iteration", e))?;
         let mut resources = Vec::new();
+        let mut pinned_inputs = BTreeMap::new();
         for input in inputs {
-            resources.push(Resource::new(
-                &spell(input)?,
-                Access::Read,
-                Disposition::Reserve,
-            ));
+            let spelled = match held {
+                Some(held) => {
+                    let spelled = held.spelled(input)?.clone();
+                    spelled
+                        .verify(input)
+                        .map_err(|e| DevError::io_at("cannot use bound input", input, e))?;
+                    pinned_inputs.insert(input.clone(), spelled.clone());
+                    spelled
+                }
+                None => spell(input)?,
+            };
+            resources.push(Resource::new(&spelled, Access::Read, Disposition::Reserve));
         }
         let token = crate::lockfile::RunToken::mint()
             .ok_or_else(|| DevError::Internal("no entropy for an iteration name".into()))?;
         let dir = location.join(format!("{ITERATION_DIR_PREFIX}{}", token.as_str()));
-        resources.push(Resource::private_directory(&spell(&dir)?));
+        let proposal = spell(&dir)?;
+        resources.push(Resource::private_directory(&proposal));
         if let Some(why) = conflict(&scan, &resources) {
             return Err(DevError::Config(why));
         }
-        let lease = store
+        let lease = tx
             .create_tied(console, resources, Tie::Owner)
             .map_err(|e| io_error("cannot create an iteration lease", e))?;
-        let (lease, identity) = make_private_dir(console, lease, &dir)?;
+        drop(tx);
+        let (lease, identity) = make_private_dir(console, lease, &dir, &proposal)?;
         match lay_out(&dir, identity) {
             Ok(areas) => Ok(Self {
                 console: console.clone(),
@@ -355,6 +378,7 @@ impl Iteration {
                 identity,
                 areas,
                 inputs: inputs.to_vec(),
+                pinned_inputs,
                 names: Names::default(),
                 spools: Vec::new(),
                 calls: 0,
@@ -401,14 +425,11 @@ impl Iteration {
         name: &str,
     ) -> Result<PathBuf, DevError> {
         let claim = self.names.available(NameArea::Scratch, name)?;
-        let store = iteration_store()?;
-        let _serial = super::serialize().map_err(|e| io_error("cannot make scratch", e))?;
         let area = self.verified(Area::Scratch)?;
         let path = area.path.join(name);
-        self.admit_declared(
+        let lease = self.claim_declared(
             console,
-            store,
-            &[Resource::new(
+            vec![Resource::new(
                 &spell(&path)?,
                 Access::Write,
                 Disposition::Reserve,
@@ -423,6 +444,7 @@ impl Iteration {
         made.verify()?;
         drop(made.commit());
         self.names.given.insert(claim);
+        lease.release(console)?;
         Ok(path)
     }
 
@@ -430,7 +452,7 @@ impl Iteration {
     /// each with the access this call needs) and make its spools.
     /// `stdin`, one of `resources` declared for reading, is opened as
     /// [`Iteration::open_file`] opens a file, against the same admission and
-    /// inside the same critical section. Pass the call to the reserved
+    /// while the borrow covers the declared paths. Pass the call to the reserved
     /// spawn, with [`Call::stdout`] and [`Call::stderr`] as its spools and
     /// [`Call::take_stdin`] as its stdin. With
     /// `report`, an empty hotpath report is made under `profile/`, named as
@@ -442,18 +464,21 @@ impl Iteration {
         stdin: Option<&Path>,
         report: bool,
     ) -> Result<Call, DevError> {
-        let store = iteration_store()?;
-        let _serial = super::serialize().map_err(|e| io_error("cannot admit a call", e))?;
         let name = self.calls.to_string();
         let spool_path = self.dir.join(Area::Stdout.name()).join(&name);
         let stderr_path = self.dir.join(Area::Stderr.name()).join(&name);
         let report_path = report.then(|| self.dir.join(Area::Profile.name()).join(&name));
-        let stdin = stdin.map(|path| spell_stdin(path, resources)).transpose()?;
+        let stdin = stdin
+            .map(|path| {
+                verify_stdin(path, resources)?;
+                Ok::<_, DevError>((path, self.spell_call_path(path)?))
+            })
+            .transpose()?;
         let mut declared = Vec::new();
         for (path, access) in resources {
             let spelled = match &stdin {
                 Some((stdin_path, spelled)) if *stdin_path == path.as_path() => spelled.clone(),
-                _ => spell(path)?,
+                _ => self.spell_call_path(path)?,
             };
             declared.push(Resource::new(&spelled, *access, Disposition::Reserve));
         }
@@ -464,7 +489,7 @@ impl Iteration {
                 Disposition::Reserve,
             ));
         }
-        self.admit_declared(console, store, &declared)?;
+        let borrow = self.claim_declared(console, declared)?;
         let stdin = match &stdin {
             Some((path, spelled)) => Some(self.open_admitted(path, spelled)?),
             None => None,
@@ -478,13 +503,6 @@ impl Iteration {
             .as_ref()
             .map(|_| self.create_call_file(console, Area::Profile, &name, libc::O_WRONLY))
             .transpose()?;
-        let owner = self
-            .lease
-            .as_ref()
-            .ok_or_else(|| DevError::Internal("a call on a released iteration".into()))?;
-        let borrow = store
-            .create_borrow(console, declared, owner)
-            .map_err(|e| io_error("cannot create a borrow lease", e))?;
         // Everything fallible has completed. Keep the files and publish
         // both pins and the index together before handing back the call.
         let file = stdout.commit();
@@ -549,14 +567,9 @@ impl Iteration {
         console: &ConsoleSession,
         path: &Path,
     ) -> Result<File, DevError> {
-        let store = iteration_store()?;
-        let _serial = super::serialize().map_err(|e| io_error("cannot open a file", e))?;
-        let spelled = spell(path)?;
-        self.admit_declared(
-            console,
-            store,
-            &[Resource::new(&spelled, Access::Read, Disposition::Reserve)],
-        )?;
+        let spelled = self.spell_call_path(path)?;
+        let declared = [Resource::new(&spelled, Access::Read, Disposition::Reserve)];
+        let _tx = self.admit_declared(console, &declared)?;
         self.open_admitted(path, &spelled)
     }
 
@@ -579,13 +592,12 @@ impl Iteration {
                 )));
             }
         };
-        let store = iteration_store()?;
-        let _serial = super::serialize().map_err(|e| io_error("cannot write a file", e))?;
-        self.admit_declared(
+        let target = spell(path)?.replacing_entry(path)
+            .map_err(|e| DevError::io_at("cannot inspect iteration output", path, e))?;
+        let lease = self.claim_declared(
             console,
-            store,
-            &[Resource::new(
-                &spell(path)?,
+            vec![Resource::new(
+                &target,
                 Access::Write,
                 Disposition::Reserve,
             )],
@@ -613,7 +625,9 @@ impl Iteration {
         // cannot restore the old entry, so leave the published file in place.
         made.rollback.keep = true;
         self.verified(Area::Out)?;
-        made.verify()
+        made.verify()?;
+        lease.release(console)?;
+        Ok(())
     }
 
     /// Where `path` sits in the iteration directory, if it is one entry of
@@ -685,8 +699,6 @@ impl Iteration {
         let Some(lease) = self.lease.take() else {
             return Ok(());
         };
-        let _serial = super::serialize()
-            .map_err(|e| io_error("the iteration could not release its lease", e))?;
         lease
             .release(console)
             .map_err(|e| io_error("the iteration could not release its lease", e))
@@ -701,27 +713,56 @@ impl Iteration {
         }
     }
 
-    /// The three admission steps for `declared`, inside the caller's
-    /// critical section: the read-only veto, authority, and the ordinary
-    /// conflicts against every reservation but this iteration's owner.
+    fn spell_call_path(&self, path: &Path) -> Result<Spelled, DevError> {
+        match self.pinned_inputs.get(path) {
+            Some(pinned) => {
+                // A child receives a pathname. Refuse a stale name before
+                // handing it out. Reads brokkr performs use the held inode.
+                pinned
+                    .verify(path)
+                    .map_err(|e| DevError::io_at("cannot use bound input", path, e))?;
+                Ok(pinned.clone())
+            }
+            None => spell(path),
+        }
+    }
+
+    /// Check the read-only veto, authority and conflicts while holding the
+    /// transaction. The caller can publish a borrow using this authority.
     fn admit_declared(
         &self,
         console: &ConsoleSession,
-        store: &super::store::Store,
         declared: &[Resource],
-    ) -> Result<(), DevError> {
-        let owner = self
-            .lease
-            .as_ref()
-            .ok_or_else(|| DevError::Internal("an admission on a released iteration".into()))?;
+    ) -> Result<Transaction<'static>, DevError> {
+        let store = iteration_store()?;
+        let (tx, mut scan) = store
+            .transaction()
+            .and_then(|tx| tx.scan(console))
+            .map_err(|e| io_error("cannot admit iteration resources", e))?;
+        let owner = self.owner()?;
         let spools: Vec<PathBuf> = self.spools.iter().map(|s| s.path.clone()).collect();
         authorize(owner.resources(), &self.inputs, &spools, declared)?;
-        let mut scan = store.scan(console);
         scan.reservations.retain(|r| r.id != owner.id());
         match conflict(&scan, declared) {
             Some(why) => Err(DevError::Config(why)),
-            None => Ok(()),
+            None => Ok(tx),
         }
+    }
+
+    fn owner(&self) -> Result<&Lease, DevError> {
+        self.lease
+            .as_ref()
+            .ok_or_else(|| DevError::Internal("an admission on a released iteration".into()))
+    }
+
+    fn claim_declared(
+        &self,
+        console: &ConsoleSession,
+        declared: Vec<Resource>,
+    ) -> Result<Lease, DevError> {
+        self.admit_declared(console, &declared)?
+            .create_borrow(console, declared, self.owner()?)
+            .map_err(|e| io_error("cannot create a borrow lease", e))
     }
 
     /// The area's descriptor, once the iteration directory and the area are
@@ -827,8 +868,6 @@ impl Call {
         let Some(lease) = self.lease.take() else {
             return Ok(());
         };
-        let _serial =
-            super::serialize().map_err(|e| io_error("the call could not release its borrow", e))?;
         lease
             .release_with(console, wait)
             .map_err(|e| io_error("the call could not release its borrow", e))
@@ -943,19 +982,16 @@ pub(crate) struct Tail {
     pub(crate) cut: bool,
 }
 
-/// Open a bound input outside any iteration (a preflight's `page_cache()`)
-/// as an iteration opens one: resolved as admission resolves it, then that
-/// resolved form walked without following a link, and refused unless it is
-/// a regular file. Nothing is admitted: the run already holds its read hold
-/// on every bound input.
+/// Exercise preflight's regular-file check in fixtures without a run hold.
+#[cfg(test)]
 pub(crate) fn open_input(path: &Path) -> Result<File, DevError> {
     open_resolved_input(path, &spell(path)?)
 }
 
 fn open_resolved_input(path: &Path, spelled: &Spelled) -> Result<File, DevError> {
-    let (file, identity) = open_regular(path, |flags| open_resolved(&spelled.resolved, flags))?;
-    verify_name(&spelled.resolved, identity, "the file brokkr opened there")?;
-    Ok(file)
+    spelled
+        .open_regular()
+        .map_err(|e| DevError::io_at("cannot open iteration input", path, e))
 }
 
 fn open_regular(
@@ -990,10 +1026,7 @@ fn iteration_store() -> Result<&'static super::store::Store, DevError> {
 }
 
 /// Use one spelling for the stdin's declaration and its admitted open.
-fn spell_stdin<'a>(
-    path: &'a Path,
-    resources: &[(PathBuf, Access)],
-) -> Result<(&'a Path, Spelled), DevError> {
+fn verify_stdin(path: &Path, resources: &[(PathBuf, Access)]) -> Result<(), DevError> {
     if !resources
         .iter()
         .any(|(p, access)| p == path && *access == Access::Read)
@@ -1003,7 +1036,7 @@ fn spell_stdin<'a>(
             crate::output::path(path)
         )));
     }
-    Ok((path, spell(path)?))
+    Ok(())
 }
 
 /// Spell an absolute path.
@@ -1053,7 +1086,7 @@ fn authorize(
         }
         let authorized = owner.iter().any(|o| {
             (o.access == Access::Write || resource.access == Access::Read)
-                && resource.resolved.starts_with(&o.resolved)
+                && o.spelled().contains_resolved(&spelled)
         });
         if !authorized {
             return Err(DevError::Config(format!(
@@ -1160,29 +1193,4 @@ fn open_at(parent: &File, name: impl AsRef<OsStr>, flags: libc::c_int) -> io::Re
 
 fn open_dir_at(parent: &File, name: impl AsRef<OsStr>) -> io::Result<File> {
     open_at(parent, name, libc::O_RDONLY | libc::O_DIRECTORY)
-}
-
-/// Open the absolute, already resolved `path` one component at a time from
-/// `/`, following no link anywhere: a link put on the way since it was
-/// resolved fails the open (`ELOOP` or `ENOTDIR`).
-fn open_resolved(path: &Path, flags: libc::c_int) -> io::Result<File> {
-    let mut names = Vec::new();
-    for part in path.components() {
-        match part {
-            std::path::Component::RootDir => {}
-            std::path::Component::Normal(name) => names.push(name),
-            _ => return Err(io::Error::other("the path is not resolved")),
-        }
-    }
-    let Some((last, parents)) = names.split_last() else {
-        return Err(io::Error::other("the root is not a file"));
-    };
-    let mut dir = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
-        .open("/")?;
-    for name in parents {
-        dir = open_dir_at(&dir, name)?;
-    }
-    open_at(&dir, last, flags)
 }

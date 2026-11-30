@@ -3,64 +3,329 @@
 //! recursive removal of a configured directory a script-bench iteration can
 //! sit under (`reference/bench-resources.md`, Placement and cleanup).
 //!
-//! Each operation takes the process-wide reservation mutex, scans the store
-//! (reclaiming free leases on the way), and refuses when any reservation's
-//! resource overlaps an operand, whatever its access: a deletion is a write,
-//! and a live reader's input is as protected as a writer's output. A lease
-//! whose resources cannot be read blocks every operation, and so does an
-//! operand whose identity cannot be resolved. A recursive removal also
-//! refuses a tree holding a `.pbfhogg-backup-*` entry, which can be the only
-//! copy of a replaced output. The mutex is held through the operation itself,
-//! so no launch in this process is admitted between the check and the act.
-//!
-//! The functions return `io::Result` like the `std::fs` calls they replace; a
-//! refusal is an `io::Error` whose message names the reservation and which
-//! [`is_refusal`] recognizes (its kind is [`io::ErrorKind::ResourceBusy`], but a
-//! genuine `EBUSY` has that kind too), so a caller that sweeps many targets
-//! (`brokkr clean`) can skip one and go on. [`mutate`] runs a caller's own
-//! mutation - several removals, a `git worktree remove` - under the same
-//! refusals with the mutex held through it.
+//! A mutation claims its operands under the store transaction, then acts
+//! through pinned parents while the claim remains visible as a write lease.
+//! Recursive backup checks and filesystem removal run outside the
+//! transaction. Git accepts worktree names, which callers recheck before
+//! asking Git to remove them under the same claim.
 
 use crate::output::ConsoleSession;
+use std::fs::{File, Metadata};
 use std::io;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
-use super::paths::Spelled;
+use super::paths::{Spelled, pin_at};
+use super::store::{Access, Disposition, Lease, Resource, Scan, descriptor_path, identity_of};
 
 /// The name prefix of the backup pbfhogg keeps beside a replaced output.
 pub(crate) const BACKUP_PREFIX: &str = ".pbfhogg-backup-";
 
 pub(crate) fn remove_file(console: &ConsoleSession, path: &Path) -> io::Result<()> {
-    gated(console, &[path], None, || std::fs::remove_file(path))
+    Mutation::claim(console, &[path], &[])?.remove_file(path)
+}
+
+pub(crate) fn remove_dir(console: &ConsoleSession, path: &Path) -> io::Result<()> {
+    let mutation = Mutation::claim(console, &[path], &[])?;
+    std::fs::remove_dir(mutation.target(path)?.checked_entry()?)
 }
 
 pub(crate) fn remove_dir_all(console: &ConsoleSession, path: &Path) -> io::Result<()> {
-    gated(console, &[path], Some(path), || {
-        std::fs::remove_dir_all(path)
-    })
+    Mutation::claim(console, &[path], &[path])?.remove_dir_all(path)
 }
 
-/// [`remove_dir_all`] without the backup walk: for a tree whose path comes
-/// from a project's configuration (the ingest outputs the retired nidhogg
-/// commands left), which a script-bench iteration can sit under but no
-/// pbfhogg backup can, and which may be too large to walk for one.
+/// Remove a configured tree without a pbfhogg backup search.
 pub(crate) fn remove_reserved_tree(console: &ConsoleSession, path: &Path) -> io::Result<()> {
-    gated(console, &[path], None, || std::fs::remove_dir_all(path))
+    Mutation::claim(console, &[path], &[])?.remove_dir_all(path)
 }
 
-/// Run `op`, a mutation made some other way (several removals, a `git
-/// worktree remove`), under the gate: refused as the gate refuses for
-/// `targets`, and for each of `trees` removed recursively, with the
-/// reservation mutex held through all of `op`.
-pub(crate) fn mutate<T, E: From<io::Error>>(
-    console: &ConsoleSession,
-    targets: &[&Path],
-    trees: &[&Path],
-    op: impl FnOnce() -> Result<T, E>,
-) -> Result<T, E> {
-    let _serial = super::serialize()?;
-    refuse(console, targets, trees)?;
-    op()
+/// Exclusive write claim over the paths of a cooperating brokkr mutation.
+pub(crate) struct Mutation {
+    operands: Vec<Operand>,
+    lease: Option<Lease>,
+    console: ConsoleSession,
+    // Without a configured home there is no store that can admit leases.
+    _local: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+impl Mutation {
+    pub(crate) fn claim(
+        console: &ConsoleSession,
+        paths: &[&Path],
+        trees: &[&Path],
+    ) -> io::Result<Self> {
+        static LOCAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let cwd = paths
+            .iter()
+            .chain(trees)
+            .any(|path| path.is_relative())
+            .then(std::env::current_dir)
+            .transpose()?;
+        let base = cwd.as_deref().unwrap_or(Path::new("/"));
+        let store = super::store();
+        let tx = store
+            .map(|store| store.transaction()?.scan(console))
+            .transpose()?;
+        let operands = paths
+            .iter()
+            .map(|path| Operand::open(path, base))
+            .collect::<io::Result<Vec<_>>>()?;
+        let (lease, local) = match tx {
+            Some((tx, scan)) => {
+                let targets = operands.iter().map(|operand| &operand.spelled);
+                refuse_spelled(&scan, targets)?;
+                let resources = operands
+                    .iter()
+                    .map(|operand| {
+                        Resource::new(&operand.spelled, Access::Write, Disposition::Reserve)
+                    })
+                    .collect();
+                (Some(tx.create_mutation(console, resources)?), None)
+            }
+            None => (
+                None,
+                Some(
+                    LOCAL
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                ),
+            ),
+        };
+        let claim = Self {
+            operands,
+            lease,
+            console: console.clone(),
+            _local: local,
+        };
+        for tree in trees {
+            let backup = claim.search_backup(tree, base).map_err(|e| {
+                busy(format!(
+                    "refusing to remove {}: it could not be searched for a pbfhogg backup: {e}",
+                    crate::output::path(tree)
+                ))
+            })?;
+            if let Some(backup) = backup {
+                return Err(busy(format!(
+                    "refusing to remove {}: it holds {}, which pbfhogg kept as the previous copy of \
+                     an output; look at it and remove it by hand",
+                    crate::output::path(tree),
+                    crate::output::path(&backup)
+                )));
+            }
+        }
+        Ok(claim)
+    }
+
+    fn target(&self, path: &Path) -> io::Result<&Operand> {
+        self.operands
+            .iter()
+            .find(|operand| operand.path == path)
+            .ok_or_else(|| {
+                io::Error::other(format!(
+                    "{} is outside the mutation claim",
+                    crate::output::path(path)
+                ))
+            })
+    }
+
+    fn search_backup(&self, tree: &Path, base: &Path) -> io::Result<Option<PathBuf>> {
+        match self.target(tree) {
+            Ok(operand) => operand.backup(),
+            Err(_) => Operand::open(tree, base)?.backup(),
+        }
+    }
+
+    pub(crate) fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
+        std::fs::remove_dir_all(self.target(path)?.checked_entry()?)
+    }
+
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        std::fs::remove_file(self.target(path)?.checked_entry()?)
+    }
+
+    /// Git requires its registered pathname. Check the live entry and
+    /// parent before handing it that name. The claim excludes brokkr
+    /// mutators; it cannot serialize a separate Git or filesystem client.
+    pub(crate) fn check_name(&self, path: &Path) -> io::Result<()> {
+        let operand = self.target(path)?;
+        let entry = match operand.checked_entry() {
+            Ok(entry) => entry,
+            // Git can remove a stale registration whose parent is gone.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return same_entry(
+                    operand.entry_meta(),
+                    std::fs::symlink_metadata(&operand.absolute),
+                );
+            }
+            Err(error) => return Err(error),
+        };
+        match operand.entry_meta() {
+            Ok(meta) if !meta.is_dir() => return Err(changed()),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let original = std::fs::symlink_metadata(&operand.absolute);
+        let pinned = std::fs::symlink_metadata(entry);
+        same_entry(original, pinned)?;
+        let original_parent = std::fs::metadata(operand.absolute.parent().ok_or_else(no_name)?)?;
+        if identity_of(&original_parent) != identity_of(&operand.parent()?.metadata()?) {
+            return Err(changed());
+        }
+        Ok(())
+    }
+}
+
+impl crate::process::spawn::SpawnLease for Mutation {
+    fn child_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        self.lease.as_ref().and_then(Lease::fd)
+    }
+}
+
+impl Drop for Mutation {
+    fn drop(&mut self) {
+        if let Some(lease) = self.lease.take()
+            && let Err(error) = lease.release(&self.console)
+        {
+            self.console
+                .warn(&format!("could not retire a mutation claim: {error}"));
+        }
+    }
+}
+
+struct Operand {
+    path: PathBuf,
+    absolute: PathBuf,
+    spelled: Spelled,
+    parent: Spelled,
+    entry: Option<File>,
+}
+
+impl Operand {
+    fn open(path: &Path, base: &Path) -> io::Result<Self> {
+        if path.as_os_str().is_empty() {
+            return Err(no_name());
+        }
+        let absolute = base.join(path);
+        let raw = absolute.as_os_str().as_bytes();
+        let last = raw
+            .rsplit(|byte| *byte == b'/')
+            .find(|part| !part.is_empty());
+        if last.is_some_and(|part| part == b".") {
+            return Err(no_name());
+        }
+        let name = absolute.file_name().ok_or_else(no_name)?;
+        let parent_name = absolute.parent().ok_or_else(no_name)?;
+        let spelled = Spelled::of(&absolute, Path::new("/")).map_err(|e| {
+            busy(format!(
+                "refusing to change {}: its identity cannot be resolved: {e}",
+                crate::output::path(path)
+            ))
+        })?;
+        let parent = Spelled::of(parent_name, Path::new("/"))?;
+        let name_c = std::ffi::CString::new(name.as_bytes())?;
+        let entry = match parent.pin().and_then(|parent| pin_at(parent, &name_c)) {
+            Ok(file) => Some(file),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        if raw.ends_with(b"/")
+            && let Some(file) = &entry
+            && !file.metadata()?.is_dir()
+        {
+            return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+        }
+        // Compare the admitted end to the operand reached through the
+        // pinned parent. Also check the original path for a missing prefix
+        // cancelled by `..` or for pathname resolution that raced the walk.
+        let operand = Self {
+            path: path.to_owned(),
+            absolute,
+            spelled,
+            parent,
+            entry,
+        };
+        same_entry(
+            operand.spelled.pin().and_then(File::metadata),
+            std::fs::metadata(&operand.absolute),
+        )?;
+        if let Ok(entry) = operand.entry_path() {
+            same_entry(
+                std::fs::metadata(entry),
+                std::fs::metadata(&operand.absolute),
+            )?;
+            same_entry(
+                operand.entry_meta(),
+                std::fs::symlink_metadata(&operand.absolute),
+            )?;
+        }
+        Ok(operand)
+    }
+
+    fn parent(&self) -> io::Result<&File> {
+        self.parent.pin()
+    }
+
+    fn entry_path(&self) -> io::Result<PathBuf> {
+        Ok(descriptor_path(self.parent()?).join(self.absolute.file_name().ok_or_else(no_name)?))
+    }
+
+    fn entry_meta(&self) -> io::Result<Metadata> {
+        self.entry
+            .as_ref()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?
+            .metadata()
+    }
+
+    fn checked_entry(&self) -> io::Result<PathBuf> {
+        let entry = self.entry_path()?;
+        same_entry(self.entry_meta(), std::fs::symlink_metadata(&entry))?;
+        Ok(entry)
+    }
+
+    fn backup(&self) -> io::Result<Option<PathBuf>> {
+        let entry = match self.checked_entry() {
+            Ok(entry) => entry,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        Ok(find_backup(&entry)?.map(|backup| {
+            backup.strip_prefix(&entry).map_or_else(
+                |_| backup.clone(),
+                |suffix| {
+                    if suffix.as_os_str().is_empty() {
+                        self.path.clone()
+                    } else {
+                        self.path.join(suffix)
+                    }
+                },
+            )
+        }))
+    }
+}
+
+fn same_entry(a: io::Result<Metadata>, b: io::Result<Metadata>) -> io::Result<()> {
+    match (a, b) {
+        (Ok(a), Ok(b)) if identity_of(&a) == identity_of(&b) => Ok(()),
+        (Err(a), Err(b))
+            if a.kind() == io::ErrorKind::NotFound && b.kind() == io::ErrorKind::NotFound =>
+        {
+            Ok(())
+        }
+        (Err(e), _) | (_, Err(e)) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Err(changed()),
+    }
+}
+
+fn no_name() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "a mutation needs a named directory entry",
+    )
+}
+
+fn changed() -> io::Error {
+    busy("the mutation operand changed while being checked".to_owned())
 }
 
 /// The payload of a refusal, so [`is_refusal`] tells one from a genuine
@@ -87,51 +352,19 @@ pub(crate) fn is_refusal(error: &io::Error) -> bool {
         .is_some_and(<dyn std::error::Error + Send + Sync>::is::<Refusal>)
 }
 
-fn gated<T>(
-    console: &ConsoleSession,
-    targets: &[&Path],
-    tree: Option<&Path>,
-    op: impl FnOnce() -> io::Result<T>,
-) -> io::Result<T> {
-    let _serial = super::serialize()?;
-    refuse(console, targets, tree.as_slice())?;
-    op()
+#[cfg(test)]
+fn refuse_overlaps(scan: &Scan, targets: &[&Path]) -> io::Result<()> {
+    let targets = targets
+        .iter()
+        .map(|target| Spelled::of(target, Path::new("/")))
+        .collect::<io::Result<Vec<_>>>()?;
+    refuse_spelled(scan, &targets)
 }
 
-/// The refusals of every gated operation, under the caller's mutex.
-pub(super) fn refuse(
-    console: &ConsoleSession,
-    targets: &[&Path],
-    trees: &[&Path],
+fn refuse_spelled<'a>(
+    scan: &Scan,
+    targets: impl IntoIterator<Item = &'a Spelled>,
 ) -> io::Result<()> {
-    // A broken realm fails serialization or inventory. A missing home
-    // keeps the mutex-only gate and the backup check, since this invocation
-    // has no lease realm to scan.
-    if let Some(store) = super::store() {
-        refuse_overlaps(&store.scan(console), targets)?;
-    }
-    for tree in trees {
-        let backup = find_backup(tree).map_err(|e| {
-            busy(format!(
-                "refusing to remove {}: it could not be searched for a pbfhogg backup: {e}",
-                crate::output::path(tree)
-            ))
-        })?;
-        if let Some(backup) = backup {
-            return Err(busy(format!(
-                "refusing to remove {}: it holds {}, which pbfhogg kept as the previous copy of \
-                 an output; look at it and remove it by hand",
-                crate::output::path(tree),
-                crate::output::path(&backup)
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// Refuse for an unknown lease that may still be in use, a reservation
-/// overlapping a target, or a target that cannot be resolved.
-pub(crate) fn refuse_overlaps(scan: &super::store::Scan, targets: &[&Path]) -> io::Result<()> {
     if let Some((id, why)) = scan.blocking_unknown() {
         return Err(busy(format!(
             "lease {id} in the launch lease store cannot be established ({why}); nothing it might \
@@ -139,17 +372,11 @@ pub(crate) fn refuse_overlaps(scan: &super::store::Scan, targets: &[&Path]) -> i
         )));
     }
     for target in targets {
-        let target = Spelled::in_current_dir(target).map_err(|e| {
-            busy(format!(
-                "refusing to change {}: its identity cannot be resolved: {e}",
-                crate::output::path(target)
-            ))
-        })?;
         for reservation in &scan.reservations {
             if let Some(resource) = reservation
                 .resources
                 .iter()
-                .find(|r| r.spelled().overlaps(&target))
+                .find(|r| r.spelled().overlaps(target))
             {
                 let state = match &reservation.retained {
                     None => "is held by a process still running".to_owned(),
@@ -211,6 +438,46 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::super::store::{Access, Disposition, Reservation, Resource, Scan};
     use super::*;
+
+    #[test]
+    fn a_claim_excludes_aliases_without_holding_the_store_lock() {
+        let console = &crate::output::ConsoleSession::new();
+        let _process = crate::test_scratch::process_global_lock();
+        let root = crate::test_scratch::scratch("reservations", "claim-alias");
+        let file = root.join("input");
+        let alias = root.join("alias");
+        let other = root.join("other");
+        std::fs::write(&file, b"input").unwrap();
+        std::fs::hard_link(&file, &alias).unwrap();
+        std::fs::write(&other, b"other").unwrap();
+
+        let claim = Mutation::claim(console, &[&file], &[]).unwrap();
+        assert!(is_refusal(&remove_file(console, &alias).unwrap_err()));
+        remove_file(console, &other).unwrap();
+        drop(claim);
+        remove_file(console, &alias).unwrap();
+    }
+
+    #[test]
+    fn a_mutation_uses_the_admitted_parent_after_rename() {
+        let console = &crate::output::ConsoleSession::new();
+        let _process = crate::test_scratch::process_global_lock();
+        let root = crate::test_scratch::scratch("reservations", "claim-parent");
+        let parent = root.join("parent");
+        let moved = root.join("moved");
+        let file = parent.join("input");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::write(&file, b"original").unwrap();
+        let claim = Mutation::claim(console, &[&file], &[]).unwrap();
+
+        std::fs::rename(&parent, &moved).unwrap();
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::write(&file, b"replacement").unwrap();
+
+        claim.remove_file(&file).unwrap();
+        assert!(!moved.join("input").exists());
+        assert_eq!(std::fs::read(&file).unwrap(), b"replacement");
+    }
 
     #[test]
     fn a_reservation_blocks_its_paths_their_ancestors_and_their_contents() {

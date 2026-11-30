@@ -1388,50 +1388,31 @@ pub(crate) fn remove_one(
     // Retired verify commands left output under the target dir's `verify`,
     // so that is the one tree searched for a
     // pbfhogg backup, rather than the whole checkout and cargo target dir.
-    let mut targets: Vec<&Path> = vec![slot];
+    let mut targets: Vec<&Path> = vec![slot, &checkout];
     targets.extend(dest.as_deref());
     let verify_out = dest
         .as_ref()
         .map(|dest| dest.join(crate::target_namespace::VERIFY));
     let trees: Vec<&Path> = verify_out.iter().map(PathBuf::as_path).collect();
-    crate::reservations::mutate(
-        console,
-        &targets,
-        &trees,
-        || -> Result<Removal, DevError> {
-            if let Some(dest) = &dest {
-                std::fs::remove_dir_all(dest).map_err(|e| {
-                    DevError::Io(std::io::Error::new(
-                        e.kind(),
-                        format!(
-                            "cannot remove worktree target dir {}: {e}",
-                            crate::output::path(dest)
-                        ),
-                    ))
-                })?;
-            }
-            if let Some(why) = remove_checkout(console, git_root, &checkout, registered)? {
-                return Ok(Removal::Kept {
-                    why,
-                    target_removed: dest.is_some(),
-                });
-            }
-            // `remove_dir_all` does not follow symlinks: the dependency links
-            // go, the live checkouts they point at stay.
-            if slot.symlink_metadata().is_ok() {
-                std::fs::remove_dir_all(slot).map_err(|e| {
-                    DevError::Io(std::io::Error::new(
-                        e.kind(),
-                        format!(
-                            "cannot remove worktree slot {}: {e}",
-                            crate::output::path(slot)
-                        ),
-                    ))
-                })?;
-            }
-            Ok(Removal::Removed)
-        },
-    )
+    let claim = crate::reservations::Mutation::claim(console, &targets, &trees)?;
+    if let Some(dest) = &dest {
+        claim
+            .remove_dir_all(dest)
+            .map_err(|e| DevError::io_at("cannot remove worktree target dir", dest, e))?;
+    }
+    if let Some(why) = remove_checkout(console, &claim, git_root, &checkout, registered)? {
+        return Ok(Removal::Kept {
+            why,
+            target_removed: dest.is_some(),
+        });
+    }
+    // Recursive removal unlinks the dependency links in the slot.
+    if slot.symlink_metadata().is_ok() {
+        claim
+            .remove_dir_all(slot)
+            .map_err(|e| DevError::io_at("cannot remove worktree slot", slot, e))?;
+    }
+    Ok(Removal::Removed)
 }
 
 /// Remove a legacy sibling checkout (from before the container) by the same
@@ -1447,14 +1428,11 @@ fn remove_legacy(
         Ok(registered) => registered,
         Err(why) => return Ok(Removal::kept(why)),
     };
-    crate::reservations::mutate(console, &[path], &[], || {
-        Ok(
-            match remove_checkout(console, git_root, path, registered)? {
-                Some(why) => Removal::kept(why),
-                None => Removal::Removed,
-            },
-        )
-    })
+    let claim = crate::reservations::Mutation::claim(console, &[path], &[])?;
+    match remove_checkout(console, &claim, git_root, path, registered)? {
+        Some(why) => Ok(Removal::kept(why)),
+        None => Ok(Removal::Removed),
+    }
 }
 
 /// Why an outstanding serve generation keeps this slot. The served
@@ -1602,7 +1580,10 @@ fn free_registration(
         )));
     }
     let _cleanup = crate::shutdown::CleanupScope::enter();
-    let removed = crate::git::run_mutation(
+    let registered = Path::new(&found.path);
+    let claim = crate::reservations::Mutation::claim(console, &[registered], &[])?;
+    claim.check_name(registered)?;
+    let removed = crate::git::run_reserved_mutation(
         console,
         git_root,
         "worktree remove",
@@ -1613,7 +1594,7 @@ fn free_registration(
             OsStr::new("--"),
             found.path.as_os_str(),
         ],
-        &[],
+        &claim,
     );
     if matches!(removed, Err(DevError::Interrupted)) {
         return Err(DevError::Interrupted);
@@ -1640,9 +1621,9 @@ fn free_registration(
 /// re-read is outside what brokkr can see, since it cannot serialize Git run
 /// by anyone else. After a fallback, prune runs and the exact registration
 /// must then be gone, or a later cut of the path would fail.
-/// Not gated itself: its callers run it under `crate::reservations::mutate`.
 fn remove_checkout(
     console: &ConsoleSession,
+    claim: &crate::reservations::Mutation,
     git_root: &Path,
     path: &Path,
     registered: bool,
@@ -1651,7 +1632,7 @@ fn remove_checkout(
     let _cleanup = crate::shutdown::CleanupScope::enter();
     if !registered {
         if path.symlink_metadata().is_ok() {
-            std::fs::remove_dir_all(path).map_err(|e| {
+            claim.remove_dir_all(path).map_err(|e| {
                 DevError::Io(io::Error::new(
                     e.kind(),
                     format!("cannot remove worktree at {}: {e}", output::path(path)),
@@ -1660,7 +1641,8 @@ fn remove_checkout(
         }
         return Ok(None);
     }
-    let git = crate::git::run_mutation(
+    claim.check_name(path)?;
+    let git = crate::git::run_reserved_mutation(
         console,
         git_root,
         "worktree remove",
@@ -1671,7 +1653,7 @@ fn remove_checkout(
             OsStr::new("--"),
             path.as_os_str(),
         ],
-        &[],
+        claim,
     );
     if matches!(git, Err(DevError::Interrupted)) {
         return Err(DevError::Interrupted);
@@ -1685,7 +1667,7 @@ fn remove_checkout(
         )));
     }
     if path.symlink_metadata().is_ok()
-        && let Err(e) = std::fs::remove_dir_all(path)
+        && let Err(e) = claim.remove_dir_all(path)
     {
         return Err(DevError::Io(io::Error::new(
             e.kind(),
@@ -1695,12 +1677,12 @@ fn remove_checkout(
             ),
         )));
     }
-    let pruned = crate::git::run_mutation(
+    let pruned = crate::git::run_reserved_mutation(
         console,
         git_root,
         "worktree prune",
         ["worktree", "prune"],
-        &[],
+        claim,
     );
     if matches!(pruned, Err(DevError::Interrupted)) {
         return Err(DevError::Interrupted);

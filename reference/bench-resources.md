@@ -45,12 +45,12 @@ cases follow:
 - **Crash after a child's exit**: neither lease is held, and the next scan
   reclaims both: the borrow's record and lock, and the owner's directory.
 
-A scan classifies every lease before it reclaims any, holding each free
-lease's exclusive flock meanwhile, so the order the store lists leases in
-decides nothing. The exception is a free borrow-named lease (below), which
-owns and pins nothing: the scan removes it as it meets it. A free lease
-never becomes held again, so a borrow seen held that exits during the scan
-only delays its owner's reclamation.
+The store transaction classifies leases before it claims free owners.
+A claim holds the free lease's exclusive flock and leaves its record
+visible while removing private resources outside the transaction. Before
+admission, brokkr takes the serial flock again and refreshes the inventory.
+A free borrow-named lease owns and pins nothing, so the scan can retire
+its files as it classifies them.
 
 A possibly held lease with an unreadable record may be a borrow of any
 owner. The scan keeps free owners while such a lease exists. If the scan
@@ -63,7 +63,14 @@ brokkr reads `HOME` once for the reservation realm and pins the store
 directory on its first successful open. The serial flock, lease
 publication, scans, and release use that directory. If the advertised name
 stops reaching it, the reservation operation fails. With no home, brokkr
-cannot create leases, and gated mutations still use the process mutex.
+cannot create leases, and gated mutations use a local mutex.
+
+Inventory, conflict checks and publication share the serial flock. The
+transaction also orders syncs for ordinary records and lock-file retirement
+so a crash leaves enough state to recover their private resources. Moving
+those syncs outside the transaction would require a recoverable intermediate
+state that every scanner understands. Recursive removals, backup searches,
+Git, and release polling and observers run while individual claims are held.
 
 The scan accepts regular records up to 64 MiB and requires absolute
 resource paths.
@@ -71,13 +78,14 @@ Version 1 reads as untied. Version 2 records the owner and borrow ties, and
 version 3 records private directory allocation. A held borrow must name an
 owner in the scan and may reserve paths without owning them.
 
-**A borrow isn't durable.** A borrow owns no private resource and pins its
-owner only while held. Power loss releases every hold, so the record only
-matters to the admissions and scans running beside it. brokkr creates,
-records and removes a borrow without syncing. For other leases, it syncs
-the lock and records before creating the private resources they name.
+Borrows and short-lived mutation claims own no private resources. Power
+loss releases every hold. brokkr publishes and retires these leases without
+syncing. For leases that own private resources, brokkr syncs the store
+directory chain and its record before creating their resources.
 
-A borrow uses `ID.borrow.lock` and `ID.borrow.record`. As with any lease,
+Both transient lease types use `ID.borrow.lock` and `ID.borrow.record`.
+The record distinguishes a borrow of an iteration from a standalone
+write claim. As with any lease,
 brokkr takes the flock on `ID.pending` before renaming it to the lock name.
 The lease and orphan stores share lock publication and cleanup
 (`src/pending_lock.rs`). Publication preserves an existing lock at the
@@ -95,8 +103,8 @@ The borrow names let a scan clear what a power loss can leave:
 - A borrow whose record couldn't be published is removed the same way.
 - A borrow-named record or temporary is removed once its lock and pending
   name are certainly absent.
-- A held borrow-named lease must hold a valid borrow record, else it's
-  unknown.
+- A held borrow-named lease requires a valid borrow or write claim record.
+  Otherwise its resources are unknown.
 
 A borrow under the ordinary names, as older brokkr wrote them, is read,
 pins its owner and is reclaimed as an ordinary lease is.
@@ -106,9 +114,8 @@ pins its owner and is reclaimed as an ordinary lease is.
 A call declares resources: absolute paths, each with the access the call
 needs. It also declares, implicitly, its own stdout and stderr spools for
 writing and, for a call marked `hotpath`, its report (Hotpath reports,
-below). Every path is spelled as it resolves at the call, never as an
-earlier resolution recorded it. Admission runs inside the store's critical
-section, in three steps:
+below). Bound inputs use their run pins. Other paths resolve at the call.
+The store transaction applies three checks before publishing the borrow:
 
 1. **Read-only veto.** A declared write overlapping an input (as recorded,
    and as it resolves now) or an earlier call's spool is refused. This is
@@ -150,27 +157,23 @@ and checking the directory. It records the call index and pins the spools
 only once both spools, any report, and the borrow are ready. On failure
 brokkr tries to remove the entries it can still identify as its own.
 
-The read-only veto resolves each input as the caller spelled it at admission,
-not its recorded form, whose `..` were folded textually. An input that no
-longer resolves refuses the admission.
+The read-only veto checks both the recorded input and the caller's current
+spelling. An unresolvable input name refuses admission.
 
 ## brokkr's own file access
 
 The script's file builtins and a call's stdin are brokkr reading and
 writing through a handle (`docs/commands/bench.md`, Files). Each is
-admitted as a call declaring that one path would be, read or write, inside
-the store's critical section, and acts on the path as that admission
-resolved it. The operations:
+admitted as a call declaring that one path would be. Writes take a borrow
+while staging and publishing the new file. A read takes its descriptor
+under the transaction or under the covering borrow.
 
 - **Opening for reading**: `read()`, `filesize()`, and a call's `stdin`.
-  The stdin is opened against the call's own admission, inside the same
-  critical section, and handed to the child as a fresh descriptor at offset
-  zero. An entry of the iteration opens through its area's held
-  descriptor, after the area is checked to be where its path says, with
-  `O_NOFOLLOW`. Anything else, which authority leaves only an input, opens
-  by walking its resolved path from `/` one component at a time, following
-  no link. A link substituted after the admission resolved the path fails
-  the open, and the file must be a regular one.
+  The call opens stdin under its borrow and hands the child a fresh
+  descriptor at offset zero. brokkr opens an iteration entry through
+  its area's held descriptor with `O_NOFOLLOW`, after checking the
+  advertised directory. It reopens a bound input through the run's
+  descriptor. Both opens require a regular file.
 - **Opening a spool**: a spool opens only as the inode its call wrote. The
   iteration keeps a descriptor on every spool until it ends, so a file a
   child put in its place can't reuse the identity it checks.
@@ -183,16 +186,14 @@ resolved it. The operations:
   call declares written by its own path, and refuses it when it's a
   prepared inode. A declared directory isn't searched. A link a child makes
   afterwards is outside the guarantee, as any child's namespace work is.
-- **A preflight's `page_cache()`** opens a bound input the same way,
-  resolved as admission resolves it and walked without following a link,
-  with no admission: the read hold already covers it.
+- **A preflight's `page_cache()`** reopens the input through the run's read
+  hold.
 - **Writing**: `write()`, an output only. It's admitted as a write, so the
-  read-only veto refuses a name a child turned into a link onto an input.
-  brokkr fills a fresh sibling through `out/`'s held descriptor, then
-  atomically renames it over the output. A directory is refused. The
-  previous entry remains until publication, and only its name is removed
-  when the rename succeeds. A hard link onto an input leaves that input's
-  contents untouched. brokkr verifies the advertised path after publication.
+  read-only veto refuses symlinks to a reserved input. brokkr fills a
+  fresh sibling through `out/`'s held descriptor, then atomically renames
+  it over the output. Replacing a hard link removes that name and
+  preserves the input inode and its contents. A directory is refused.
+  brokkr verifies the advertised path after publication.
 
 The boundary is the namespace's, as for creations. A child moving a held
 directory or replacing a name while brokkr works is detected afterwards,
@@ -270,10 +271,16 @@ It's held until the last arm ends, its publication included, and lent to
 no child. Each arm's iterations still list that arm's own inputs, in its
 handles' order, a file two of its values share listed for each.
 
-Between iterations and during the build, the read hold keeps another lease
-from writing an input. A crash leaves it free, and a scan reclaims it.
-Meanwhile any iteration a surviving child still uses keeps its own owner
-lease, pinned by that child's borrow, and with it the same inputs.
+The read hold pins each input with a descriptor before preflight. The
+digest, preflight page-cache checks, and iteration reads by brokkr use
+that object. Iteration admission and declared calls refuse an input
+name that now resolves to a different object. A child that receives an
+input in argv still opens the pathname itself. A file replacement by an
+independent writer can race that open, and an in-place write can change
+the bytes of a pinned inode.
+
+A crash frees the read hold for reclamation. A surviving child keeps the
+iteration owner and its input reservations alive through its borrow.
 
 A plain dataset can select its tree codec with `tree_digest`. The default
 legacy fold preserves existing pins. It sorts pairs of lossy relative
@@ -312,11 +319,9 @@ request's records, and publishes by atomic replacement. Readers can use
 either complete version during a save. See "Unswept state" in
 `docs/commands/clean.md` for the size and entry limits.
 
-The runner takes the read hold before a script's preflight runs
-(`docs/commands/bench.md`, Preflight), so a preflight child that looks at
-an input's path finds it held against writers. The hold doesn't stop the
-child from writing it: a preflight holds no handle, so whatever it does
-with a path is undeclared, as a literal path is in an iteration.
+A preflight child can write an input because preflight accepts paths as
+strings and the child opens them directly. An iteration child can also
+access files through strings outside its declared resources.
 
 ## Preflight children
 
@@ -446,9 +451,14 @@ from its fixed layout or from configuration. How each operation meets it:
   beside such a target, the default `data/scratch` or a scratch of `data`
   included, is covered.
 - **Worktree removal**, whose target is a checkout, is gated already.
-- **Aliases**: a symlink or a bind mount that leads an ungated operation
-  into the container is outside the guarantee. A gated operation resolves
-  its operands and the reservations, so it stays protected through any
-  symlink.
+- **Aliases**: a gated operation compares lexical paths, resolved paths,
+  traversed symlinks and recorded device and inode identities. Identity
+  matches existing operands reached through hard links, bind mounts and
+  case folding. Missing entries use prospective suffixes under their
+  nearest existing directory. Records without identities use spellings.
 
-Inputs are protected only against gated mutations.
+Filesystem removals act through a pinned parent and recheck the final
+entry. Linux unlink and rename still take entries by name. The recheck
+cannot fence an independent writer between the check and the syscall.
+The reservation gate coordinates cooperating brokkr mutations. Fixed
+service and diagnostic files use their own stores' publication authority.

@@ -824,7 +824,7 @@ fn clean_library_runs(
                 // Not recursive: an entry that appeared since keeps it.
                 None => {
                     c.dir_by(console, &scenario, |p| {
-                        crate::reservations::mutate(console, &[p], &[], || std::fs::remove_dir(p))
+                        crate::reservations::remove_dir(console, p)
                     })?;
                 }
                 Some(Err(e)) => scan.entry(&scenario, e),

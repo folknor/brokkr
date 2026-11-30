@@ -17,6 +17,9 @@
 //! so the identity checks cover the instant of the check. The caller also
 //! owns any transaction that spans multiple replacements. The caller knows
 //! which other writers can reach the directory and can coordinate with them.
+//! This module pins a destination and owns its staging entries. A caller
+//! targeting reserved data needs a reservation claim too. Fixed service
+//! and diagnostic state uses its own store's publication authority.
 //!
 //! Two tiers, told apart by what survives a crash (power loss, kernel panic),
 //! on a journaling filesystem that keeps a rename atomic:
@@ -157,7 +160,7 @@ pub(crate) fn replace_symlink(
     if !meta.is_symlink() || !same_entry(dir, &name, &meta)? {
         return Err(changed_stage(&destination.path.with_file_name(name)));
     }
-    let renamed = rename_at(dir, &name, &destination.name); // gate: brokkr's own file
+    let renamed = rename_at(dir, &name, &destination.name);
     if renamed.is_err() {
         drop(clear_owned_at(dir, &name, &meta));
     }
@@ -524,7 +527,7 @@ impl Staged {
         }
         self.file.sync_all()?;
         check_stage(dir, &self.name, &meta, &path)?;
-        rename_at(dir, &self.name, &self.destination.name)?; // gate: brokkr's own file
+        rename_at(dir, &self.name, &self.destination.name)?;
         self.committed = true;
         Ok(DirSync::sync(dir))
     }

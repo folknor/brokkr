@@ -897,6 +897,19 @@ fn inherit_reservation(console: &ConsoleSession, command: &mut Command, fd: RawF
     crate::test_orphans::stamp(console, command);
 }
 
+/// Spawn a command while its caller retains the reservation for a larger
+/// operation, such as a Git removal followed by filesystem cleanup.
+pub(crate) fn spawn_borrowing(
+    console: &ConsoleSession,
+    mut command: Command,
+    lease: &impl SpawnLease,
+) -> Result<Child, DevError> {
+    if let Some(fd) = lease.child_fd() {
+        inherit_reservation(console, &mut command, fd.as_raw_fd());
+    }
+    spawn(console, command, None)
+}
+
 #[cfg(test)]
 pub(crate) fn spawn_reserved_for_test<L: SpawnLease>(
     console: &ConsoleSession,

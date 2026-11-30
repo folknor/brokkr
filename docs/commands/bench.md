@@ -119,7 +119,8 @@ brokkr refuses the invocation and stores nothing for any of these reasons.
 - a refused scratch placement (see Iteration directory)
 - a local store that can't open or a results server that fails its identity
   check (see Destination)
-- a bound input another reservation writes, or whose pin doesn't match
+- a bound input brokkr can't open, another reservation writes, or whose
+  digest doesn't match its configured pin
 - a live `brokkr serve` server, since a serving process perturbs the
   measurement (`brokkr man serve`)
 - a `--commit` that names no commit
@@ -878,6 +879,11 @@ because of a metatable brokkr made and protected (`getmetatable` answers
 `false`, `setmetatable` refuses), never because of a key, so no table of
 config data or decoded JSON is taken for one. `record` and `json.encode`
 refuse a handle: store `h.path`.
+
+brokkr pins each input before preflight and hashes and reads that same
+object. An iteration or declared call refuses an input path that now
+names a different object. A child receiving a path in its arguments opens
+the file itself.
 
 Every builtin but `print` checks for a pending stop before it looks at its
 arguments (see Interrupts). A builtin's failure ends the iteration with its

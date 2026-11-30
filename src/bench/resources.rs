@@ -161,9 +161,10 @@ impl Resources {
         console: &ConsoleSession,
         location: &Path,
         inputs: &[PathBuf],
+        inputs_held: Option<&crate::reservations::ReadHold>,
     ) -> Result<Self, DevError> {
         Ok(Self {
-            iteration: Iteration::admit(console, location, inputs)?,
+            iteration: Iteration::admit_with_inputs(console, location, inputs, inputs_held)?,
             inputs: inputs
                 .iter()
                 .map(|path| Handle {
@@ -440,7 +441,8 @@ mod tests {
         let root = crate::test_scratch::scratch("bench_resources", "drive");
         let input = root.join("in.txt");
         std::fs::write(&input, b"x").unwrap();
-        let mut resources = Resources::open(console, &root, std::slice::from_ref(&input)).unwrap();
+        let mut resources =
+            Resources::open(console, &root, std::slice::from_ref(&input), None).unwrap();
         let input = resources.inputs()[0].clone();
         assert_eq!(input.origin, Origin::Input);
         let out = resources.output("o").unwrap();

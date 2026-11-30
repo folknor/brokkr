@@ -81,20 +81,6 @@ Reported by: lock.
 
 ## Reservations
 
-## PROC-031 - The reservation transaction is a convention
-
-Sites: `src/reservations/mod.rs`, `src/reservations/store.rs`, `src/reservations/guard.rs`, `src/worktree.rs`, `src/reservations/iteration.rs`, `src/bench/host_trace.rs`, `brokkr.toml`.
-`Store::scan`, `create_tied` and `Lease::release_with` don't require a `Serial` token. The process mutex is taken before the 120 s flock loop with no timeout, and both locks can be held across scans, fsyncs, recursive removal, `git worktree remove`, release polling and an arbitrary observer. The host sampler holds its stop mutex while reading procfs and sysfs. The `reserved-mutations-through-the-gate` rule scans `atomic_write.rs` and bench code for three `fs::` spellings and accepts a marker in place of proof, so it can't see truncating opens, descriptor writes, other spellings, child mutations, or removals in clean or worktree.
-Enforcement: make the transaction a required capability, and claim operands briefly before doing blocking work as the claim holder. Put destructive operations behind types that carry a reservation or a private-directory capability.
-Reported by: process-and-reservations, bench.
-
-## PROC-033 - Path resolution can approve a different path than the one used
-
-Sites: `src/reservations/guard.rs`, `src/reservations/paths.rs`, `src/reservations/launch.rs`, `src/bench/runner/mod.rs`, `src/reservations/iteration.rs`, `reference/bench-resources.md`.
-Guard and read-hold fall back to `/` when `current_dir` fails. `Spelled::resolve` stops at the first missing component even if a later `..` backs out. There's no identity check for hard links, bind mounts or case folding, and a `statx` mount-id failure falls back to device equality. The run-level hold records spellings at admission, and later iterations resolve names again, so a veto can stop a write and still allow a read of different bytes under the old digest.
-Enforcement: one resolver with explicit bases, pinned parent descriptors and identity for existing operands, with digest and read bound to one pinned input.
-Reported by: process-and-reservations.
-
 ## PROC-039 - Writes can escape the reservation boundary
 
 Sites: `src/bench/runner/mod.rs`, `reference/bench-resources.md`, `src/clean.rs`, `src/worktree.rs`, `src/reservations/guard.rs`, `src/bench/runner/host.rs`.
