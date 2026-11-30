@@ -384,7 +384,7 @@ impl BoundFile {
         }
         let pin = file
             .pin
-            .as_deref()
+            .as_ref()
             .map(|pin| {
                 pin.parse().map_err(|error| {
                     let at = view::shown(&file.pin_at);
