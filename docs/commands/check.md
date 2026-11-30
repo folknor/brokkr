@@ -567,7 +567,8 @@ check phases, builds and convention content scans.
 
 Planning can query `cargo metadata --no-deps` and the compiler's target
 information. It reads the Cargo config chain and uses Git status without
-refreshing the on-disk index.
+refreshing the on-disk index. Probe commands disable automatic rustup
+toolchain installation and Cargo's compiler information cache.
 
 The audit inspects tree policy without applying its edits. If a check would
 hide a toolchain pin, rewrite a Cargo config or recover an interrupted edit,

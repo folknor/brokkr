@@ -1,7 +1,7 @@
 //! Native OS inputs shared by the main binary and its private entry points.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -11,7 +11,14 @@ struct Inputs {
     cwd: OnceLock<Result<PathBuf, Arc<io::Error>>>,
     cli_argv: OnceLock<Option<Vec<String>>>,
     env: OnceLock<BTreeMap<OsString, OsString>>,
+    audit_env: OnceLock<BTreeMap<OsString, OsString>>,
 }
+
+const AUDIT_PROBE_ENV: [(&str, &str); 3] = [
+    ("GIT_OPTIONAL_LOCKS", "0"),
+    ("RUSTUP_AUTO_INSTALL", "0"),
+    (crate::child_env::RUSTC_INFO_CACHE_ENV, "0"),
+];
 
 fn inputs() -> &'static Inputs {
     static INPUTS: OnceLock<Inputs> = OnceLock::new();
@@ -20,6 +27,7 @@ fn inputs() -> &'static Inputs {
         cwd: OnceLock::new(),
         cli_argv: OnceLock::new(),
         env: OnceLock::new(),
+        audit_env: OnceLock::new(),
     })
 }
 
@@ -55,8 +63,34 @@ pub(crate) fn cwd() -> io::Result<&'static Path> {
         })
 }
 
-/// The public CLI initializes this after applying its startup environment
-/// policy. The harness shim snapshots its untouched environment.
+/// Freeze the audit probe environment before planning starts. Both the
+/// snapshot and the implicitly inheriting commands use the same defaults.
+pub(crate) fn prepare_audit_environment() {
+    inputs().audit_env.get_or_init(|| {
+        let mut env = inherited_environment().clone();
+        env.extend(AUDIT_PROBE_ENV.map(|(key, value)| (key.into(), value.into())));
+        env
+    });
+}
+
+pub(crate) fn audit_probe_env() -> &'static [(&'static str, &'static str)] {
+    if inputs().audit_env.get().is_some() {
+        &AUDIT_PROBE_ENV
+    } else {
+        &[]
+    }
+}
+
+/// The public CLI scrubs invocation-owned keys before capturing the base.
+/// The harness shim snapshots its untouched environment.
 pub(crate) fn environment() -> &'static BTreeMap<OsString, OsString> {
+    inputs().audit_env.get().unwrap_or_else(inherited_environment)
+}
+
+pub(crate) fn var_os(key: &str) -> Option<OsString> {
+    environment().get(OsStr::new(key)).cloned()
+}
+
+fn inherited_environment() -> &'static BTreeMap<OsString, OsString> {
     inputs().env.get_or_init(|| std::env::vars_os().collect())
 }

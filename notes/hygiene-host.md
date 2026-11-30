@@ -15,17 +15,16 @@ Findings from the hygiene hunt: values with more than one owner, and assumptions
    and they are never deduplicated through git history. Carry the context
    inline instead.
 
-## HOST-006 - Startup still mutates the process environment
+## HOST-006 - Startup still scrubs inherited invocation keys
 
 Sites: `src/main_parts/bootstrap.rs`, `src/startup.rs`, `src/check_cmd/nextest_lane.rs`.
-Inherited run-env scrubbing and audit probe overrides still mutate the
-environment before workers start. Single-key reads and implicit child
-inheritance still use the process environment. In particular, the embedded
-nextest engine builds its own commands and its Cargo environment overlay
-cannot remove an inherited key.
-Enforcement: pass startup environment values to remaining readers and make
-every launch path accept the effective environment, including removals,
-before retiring the early process mutations.
+Startup clears inherited run-env keys before workers start. Some single-key
+reads and child launches still inherit directly from the process. The
+embedded nextest engine builds its own commands for listings and tests, and
+its Cargo environment overlay cannot remove an inherited key.
+Enforcement: move the remaining reads and launches to the startup snapshot.
+Give nextest a launch environment that supports removals before retiring
+the startup scrub.
 Reported by: config-cli-startup, host-fs-output, lock.
 
 ## HOST-007 - Nextest libdirs and Cargo JSON paths lose non-UTF-8 bytes

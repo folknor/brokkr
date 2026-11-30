@@ -407,7 +407,7 @@ impl<'a> EffectiveEnv<'a> {
     }
 
     /// The final value Cargo sees. Removals win over explicit pairs, and
-    /// the last explicit pair wins over the process environment.
+    /// the last explicit pair wins over the invocation's environment.
     pub(crate) fn get_os(self, key: &str) -> Option<std::ffi::OsString> {
         if let Some(env) = self.full {
             return env.get(std::ffi::OsStr::new(key)).cloned();
@@ -420,7 +420,7 @@ impl<'a> EffectiveEnv<'a> {
             .rev()
             .find(|(name, _)| *name == key)
             .map(|(_, value)| std::ffi::OsString::from(*value))
-            .or_else(|| std::env::var_os(key))
+            .or_else(|| crate::startup::var_os(key))
     }
 
     pub(crate) fn contains(self, key: &str) -> bool {

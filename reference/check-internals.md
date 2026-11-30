@@ -42,6 +42,11 @@ and coverage. A test selection refusal also skips preparation. A complete
 claim schedules the coverage audit. Other claims can still report dead
 filters under the `coverage` phase name.
 
+Startup sets the audit probe defaults in the environment snapshot. The
+shared command builder applies the same defaults to children that inherit
+the process environment. `EffectiveEnv` reads the snapshot for its fallback
+values, so Cargo planning sees the same defaults as the probes.
+
 Planning checks the doc-only rules that depend on selected lanes and command
 arguments. The run reports a refusal after conventions, at the build-phase
 boundary. The audit reports the same refusal as a finding. It also checks
@@ -1203,6 +1208,10 @@ catch. The capability goes by the engine's documented route instead. Each
 `CargoConfigs` discovery owns a private, owner-only generated file with forced
 `[env]` entries from the sweep and the shared child policy. The engine applies
 them to every process it spawns, including the rustc-info cache disable.
+
+The engine inherits brokkr's process environment and its Cargo `[env]`
+overlay can only set values. Startup removes inherited sidecar and harness
+attachment keys before any nextest listing or test can inherit them.
 
 brokkr creates each private file exclusively and tries up to 128 names. It
 removes both generated files, the env file and the synthesized nextest

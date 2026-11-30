@@ -350,7 +350,7 @@ impl ChildPolicy {
         unset: &[&str],
         isolation: ChildIsolation<'_>,
     ) -> Result<PreparedCommand, DevError> {
-        let mut cmd = Command::new(program);
+        let mut cmd = Self::plain_command(program);
         cmd.args(args);
         if let Some(cwd) = cwd {
             cmd.current_dir(cwd);
@@ -452,7 +452,10 @@ impl ChildPolicy {
     /// custom streams. `output::child::command_output` and the test-only
     /// `command_status` apply the policy after all caller configuration.
     pub(crate) fn plain_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
-        Command::new(program)
+        let mut command = Command::new(program);
+        // Audit defaults belong to the inherited base, before caller policy.
+        command.envs(crate::startup::audit_probe_env().iter().copied());
+        command
     }
 
     fn needs_parent_death(self) -> bool {

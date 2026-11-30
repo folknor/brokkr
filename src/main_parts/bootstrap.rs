@@ -134,6 +134,8 @@ impl<'a> InvocationMode<'a> {
 }
 
 /// Clear invocation-specific environment at command startup.
+/// Nextest inherits the process environment for listings and tests. Its
+/// Cargo env overlay can set values, but cannot remove inherited keys.
 /// The harness shim instead forwards its environment to the program Cargo
 /// meant to run.
 fn shed_inherited_run_env() {
@@ -215,13 +217,7 @@ fn run_cli() {
     }
     let audit = match &cli.command {
         Command::Check(check) if check.audit => {
-            // SAFETY: startup has not started any threads. These settings
-            // apply only to this invocation and the probes it launches.
-            unsafe {
-                std::env::set_var("GIT_OPTIONAL_LOCKS", "0");
-                std::env::set_var("RUSTUP_AUTO_INSTALL", "0");
-                std::env::set_var(crate::child_env::RUSTC_INFO_CACHE_ENV, "0");
-            }
+            startup::prepare_audit_environment();
             Some(check)
         }
         _ => None,
