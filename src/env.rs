@@ -77,7 +77,7 @@ pub fn collect(
         hostname: paths.hostname.clone(),
         kernel: crate::host::kernel::collect(),
         cpu: crate::host::cpu::collect(),
-        default_parallel: crate::cpu_topology::cache_domain_probe(),
+        default_parallel: crate::cpu_topology::current().cache_domain,
         memory: crate::host::memory::collect(),
         drives: collect_drives(paths),
         storage,

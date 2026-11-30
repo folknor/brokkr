@@ -33,7 +33,7 @@
 //   filterset `not (package(P) & test(~X))`, folding the one predicate
 //   brokkr used to evaluate itself back into the tool.
 // - Brokkr owns CONCURRENCY: the resolved nextest thread count maps onto the
-//   engine's in-flight count (unset = the engine's num-cpus default).
+//   engine's in-flight count (unset or zero uses host logical parallelism).
 // - The engine owns execution and rendering: process-per-test scheduling
 //   and its reporter. Brokkr wraps it in the usual sweep lines, records the
 //   engine's own events (starts, finishes, cancellation) before the reporter
@@ -696,7 +696,7 @@ pub(crate) fn assemble_nextest_lane(
         // `All`, explicitly: the synthesized config has no default-filter,
         // and the concept must never re-enter through a bound.
         FilterBound::All,
-        nextest_runner::config::core::get_num_cpus(),
+        crate::cpu_topology::current().logical_parallelism(),
         ListProgressOptions::new(
             ShowProgress::None,
             ShowTerminalProgress::from_cargo_configs(&cargo_configs, false),
@@ -874,11 +874,6 @@ fn run_nextest_engine(
     np: &NextestPrepared,
     tap: &LaneTap,
 ) -> Result<bool, DevError> {
-    // Concurrency is brokkr policy: the resolved thread count maps onto the
-    // engine's in-flight count. Unset (or 0) leaves the engine's
-    // num-cpus default; there is no serial-by-default here, because
-    // process-per-test needs no watchdog attribution trick - the synthesized
-    // slow-timeout kills a hung test by name at any concurrency.
     let mut runner_builder = TestRunnerBuilder::default();
     // Fail-fast, and this is a trade rather than a preference.
     //
@@ -900,17 +895,15 @@ fn run_nextest_engine(
         max_fail: 1,
         terminate: nextest_runner::config::elements::TerminateMode::Immediate,
     });
-    // Configured zero leaves the engine's own default in effect. Never
-    // construct Count(0), which represents a literal count in the engine.
-    if let Some(n) = threads
-        && n >= 1
-    {
-        let count = i64::from(n).try_into().map_err(|_| {
+    // Zero and unset use the same logical count as listing. Supply it
+    // explicitly so the engine never runs a separate host probe.
+    let count = match threads.filter(|&n| n > 0) {
+        Some(n) => usize::try_from(n).map_err(|_| {
             DevError::Config(format!("test_threads = {n} does not fit the engine's count"))
-        })?;
-        runner_builder
-            .set_test_threads(nextest_runner::config::elements::TestThreads::Count(count));
-    }
+        })?,
+        None => crate::cpu_topology::current().logical_parallelism(),
+    };
+    runner_builder.set_test_threads(nextest_runner::config::elements::TestThreads::Count(count));
     let run_id = nextest_runner::helpers::force_or_new_run_id();
     let runner = runner_builder
         .build(

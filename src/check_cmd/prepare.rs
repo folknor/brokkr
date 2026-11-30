@@ -1946,24 +1946,15 @@ pub(crate) fn snapshot_drift(snapshot: &Snapshot) -> Result<Vec<String>, DevErro
         .collect())
 }
 
-/// The most files hashed at once, across the whole process: every snapshot
-/// or recheck, whoever takes it, draws on this one budget rather than
-/// bringing its own.
-fn hash_readers() -> &'static (Budget, usize) {
-    static READERS: std::sync::OnceLock<(Budget, usize)> = std::sync::OnceLock::new();
-    READERS.get_or_init(|| {
-        let n = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get).clamp(1, 8);
-        (Budget::new(u32::try_from(n).unwrap_or(8)), n)
-    })
-}
-
 /// Hash every path, the reads spread over the process-wide reader budget,
 /// each result at its path's index. Returns once every read has finished, so
 /// a caller's next build still starts after its snapshot. A stop is checked
 /// before each file is taken; once one is seen the batch is `Interrupted`.
 fn hash_all(paths: &[String], site: HashSite) -> Result<Vec<std::io::Result<String>>, DevError> {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let (budget, workers) = hash_readers();
+    use crate::test_runner::{hash_file_until, hash_reader_count};
+
+    let workers = hash_reader_count() as usize;
     let next = AtomicUsize::new(0);
     let slots: Vec<std::sync::Mutex<Option<std::io::Result<String>>>> =
         paths.iter().map(|_| std::sync::Mutex::new(None)).collect();
@@ -1971,14 +1962,15 @@ fn hash_all(paths: &[String], site: HashSite) -> Result<Vec<std::io::Result<Stri
         loop {
             let i = next.fetch_add(1, Ordering::Relaxed);
             let Some(path) = paths.get(i) else { return };
-            let Ok(permit) = budget.acquire(1) else { return };
-            let hash = hash_file_at(site, Path::new(path));
-            drop(permit);
+            if crate::shutdown::should_unwind() {
+                return;
+            }
+            let hash = hash_file_until(site, Path::new(path), crate::shutdown::should_unwind);
             *slots[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hash);
         }
     };
     std::thread::scope(|scope| {
-        for _ in 1..(*workers).min(paths.len()) {
+        for _ in 1..workers.min(paths.len()) {
             if let Err(error) = std::thread::Builder::new().spawn_scoped(scope, work) {
                 output::warn(&format!("snapshot hash worker could not start: {error}"));
                 break;

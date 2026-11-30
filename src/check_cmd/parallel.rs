@@ -88,11 +88,11 @@
 // `-Z unstable-options`). A cargo too old for a pinned `-Zfeature-unification`
 // still fails the prebuild loudly with a named remedy.
 
-use std::sync::{Condvar, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::output::CapturedOutput;
-use crate::test_runner::{effective_test_threads, HungTest, LaneVerdict};
+use crate::test_runner::{Budget, effective_test_threads, HungTest, LaneVerdict};
 
 /// One binary's finished run, buffered so concurrent binaries cannot
 /// interleave their output into an unreadable braid.
@@ -142,61 +142,6 @@ impl BinaryRun {
             elapsed: Duration::ZERO,
             skipped: true,
         }
-    }
-}
-
-/// A counting semaphore for in-flight tests or artifact hash readers.
-///
-/// Claims are clamped to the whole budget by the caller, so a binary can
-/// always eventually be admitted and the wait cannot deadlock on a claim
-/// larger than the pool.
-struct Budget {
-    free: Mutex<u32>,
-    released: Condvar,
-}
-
-impl Budget {
-    fn new(total: u32) -> Self {
-        Self {
-            free: Mutex::new(total),
-            released: Condvar::new(),
-        }
-    }
-
-    fn acquire(&self, n: u32) -> Result<BudgetPermit<'_>, DevError> {
-        self.acquire_until(n, crate::shutdown::should_unwind)
-    }
-
-    fn acquire_until(&self, n: u32, stopped: impl Fn() -> bool) -> Result<BudgetPermit<'_>, DevError> {
-        let mut free = self.free.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        loop {
-            if stopped() {
-                return Err(DevError::Interrupted);
-            }
-            if *free >= n {
-                *free -= n;
-                return Ok(BudgetPermit { budget: self, slots: n });
-            }
-            // A permit return wakes waiters. Poll as well because shutdown
-            // and sibling abort can arrive with no permit about to return.
-            (free, _) = self.released
-                .wait_timeout(free, Duration::from_millis(100))
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-    }
-}
-
-/// The holder owns the slots until drop, including when a worker unwinds.
-/// Returning them on unwind lets the other workers drain the queue.
-struct BudgetPermit<'a> {
-    budget: &'a Budget,
-    slots: u32,
-}
-
-impl Drop for BudgetPermit<'_> {
-    fn drop(&mut self) {
-        *self.budget.free.lock().unwrap_or_else(std::sync::PoisonError::into_inner) += self.slots;
-        self.budget.released.notify_all();
     }
 }
 
@@ -394,7 +339,7 @@ fn run_parallel_sweep(
     commands: bool,
     timings: Option<&mut Vec<TestTiming>>,
 ) -> Result<bool, DevError> {
-    let budget = lane_budget.count;
+    let (budget, budget_provenance) = lane_budget.resolve();
     let sweep_started = Instant::now();
     announce_sweep(
         &format!(
@@ -491,7 +436,7 @@ fn run_parallel_sweep(
         planned.len(),
         if planned.len() == 1 { "binary" } else { "binaries" },
         budget,
-        lane_budget.provenance(),
+        budget_provenance,
         planned.iter().map(|(_, c)| *c).min().unwrap_or(0),
         planned.iter().map(|(_, c)| *c).max().unwrap_or(0),
     );
@@ -917,33 +862,6 @@ mod parallel_lane_tests {
         assert_eq!(cargo_target_selector("bin", "cli"), vec!["--bin", "cli"]);
         assert_eq!(cargo_target_selector("lib", "pkg"), vec!["--lib"]);
         assert_eq!(cargo_target_selector("something-cargo-added-later", "t"), vec!["--lib"]);
-    }
-
-    #[test]
-    fn a_budget_permit_returns_its_whole_slice_on_unwind() {
-        let pool = Budget::new(8);
-        let first = pool.acquire_until(5, || false).unwrap();
-        let unwound = std::panic::catch_unwind(|| {
-            let _second = pool.acquire_until(3, || false).unwrap();
-            assert_eq!(*pool.free.lock().unwrap(), 0);
-            std::panic::resume_unwind(Box::new("worker failed"));
-        });
-        assert!(unwound.is_err());
-        assert_eq!(*pool.free.lock().unwrap(), 3);
-        let second = pool.acquire_until(3, || false).unwrap();
-        assert_eq!(*pool.free.lock().unwrap(), 0);
-        drop((first, second));
-        assert_eq!(*pool.free.lock().unwrap(), 8);
-    }
-
-    #[test]
-    fn a_budget_wait_observes_stop_without_a_release() {
-        let pool = Budget::new(8);
-        let _permit = pool.acquire_until(5, || false).unwrap();
-        let checked = std::cell::Cell::new(false);
-        let result = pool.acquire_until(4, || checked.replace(true));
-        assert!(matches!(result, Err(DevError::Interrupted)));
-        assert_eq!(*pool.free.lock().unwrap(), 3);
     }
 
     fn v(args: &[&str]) -> Vec<String> {

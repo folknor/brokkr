@@ -380,10 +380,9 @@ brokkr and the engine split the work this way:
   on the libtest lanes.
 - **brokkr owns the filters.** See "nextest filters".
 - **brokkr owns concurrency.** The profile's `test_threads` maps onto the
-  engine's in-flight count; unset or 0 is the engine's num-cpus default.
-  There's no serial default here: process-per-test needs no
-  watchdog-attribution trick, and the synthesized `terminate-after` kills a
-  hung test by name at any concurrency.
+  engine's in-flight count. Unset or zero uses the available logical CPU
+  count from the same host snapshot as listing. The synthesized
+  `terminate-after` kills a hung test by name at any concurrency.
 - **The engine owns execution and rendering**: process-per-test scheduling
   and its reporter. brokkr adds the sweep bookends and decides pass or fail
   from the run's outcome. brokkr records every engine event (a start, a

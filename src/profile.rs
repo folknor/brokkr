@@ -367,9 +367,8 @@ impl LaneExec {
         // profile's count is never consulted there, so any count over one
         // reads as control it does not have - `1` as a promise of serial
         // execution, any other value as a tuning that silently does nothing.
-        // Keyed on the presence of `parallel`, not the resolved budget - an
-        // unset budget resolves from the host's topology and cgroup quota,
-        // and whether a config loads must not depend on the machine.
+        // Profile resolution and config validation only need the configured
+        // policy. The parallel runner resolves the count from host facts.
         let inherited = threads_from
             .map(|parent| format!(" (inherited from [test.profiles.{parent}])"))
             .unwrap_or_default();
@@ -955,7 +954,7 @@ pub fn sweep_from_check_entry(entry: &CheckEntry) -> Result<SweepDecl, DevError>
         &entry.name,
         entry.harness,
         entry.doc_only,
-        entry.parallel.map(ParallelBinaries::resolved_budget),
+        entry.parallel.map(ParallelBinaries::lane_budget),
         false,
         None,
         None,
@@ -1463,7 +1462,7 @@ fn build_sweep_decl(
         env.insert(k.clone(), v.clone());
     }
 
-    let parallel_budget = entry.parallel.map(ParallelBinaries::resolved_budget);
+    let parallel_budget = entry.parallel.map(ParallelBinaries::lane_budget);
     let process_isolation = profile.isolation == Some(Isolation::Process);
     let lane_exec = LaneExec::resolve(
         &entry.name,
@@ -2462,13 +2461,11 @@ sweeps = ["all"]
         let LaneExec::Parallel { budget } = resolved[0].lane_exec else {
             panic!("not parallel: {:?}", resolved[0].lane_exec);
         };
-        assert!(budget.count >= 1);
-        assert!(
-            budget.provenance().starts_with(" (cores"),
-            "{}",
-            budget.provenance()
-        );
-        assert_eq!(LaneBudget::fixed(4).provenance(), "");
+        assert_eq!(budget, LaneBudget::Cores);
+        let (count, provenance) = budget.resolve();
+        assert!(count >= 1);
+        assert!(provenance.starts_with(" (cores"), "{provenance}");
+        assert_eq!(LaneBudget::fixed(4).resolve(), (4, String::new()));
 
         for bad in [
             r#"parallel = { budget = "all" }"#,

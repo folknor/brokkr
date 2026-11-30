@@ -254,86 +254,54 @@ pub fn rustflags_target_key(rustflags: &[String]) -> Option<String> {
 }
 
 impl ParallelBinaries {
-    /// The budget to run under: an explicit value, or a count of this
-    /// machine's physical cores - one cache domain when unset, all of them
-    /// for `"cores"` - capped by the calling thread's visible cgroup v2 CPU
-    /// quotas.
-    pub fn resolved_budget(self) -> LaneBudget {
+    /// Keep the configured policy through profile resolution and validation.
+    pub fn lane_budget(self) -> LaneBudget {
         match self.budget {
-            Some(BudgetSpec::Count(n)) => LaneBudget::fixed(n),
-            None => LaneBudget {
-                count: 0,
-                source: BudgetSource::CacheDomain,
-                probe: None,
-            }
-            .probed(crate::cpu_topology::cache_domain_probe()),
-            Some(BudgetSpec::Cores) => LaneBudget {
-                count: 0,
-                source: BudgetSource::Cores,
-                probe: None,
-            }
-            .probed(crate::cpu_topology::all_cores_probe()),
+            Some(BudgetSpec::Count(n)) => LaneBudget::Fixed(n),
+            None => LaneBudget::CacheDomain,
+            Some(BudgetSpec::Cores) => LaneBudget::Cores,
         }
     }
 }
 
-/// Which policy produced a parallel lane's budget.
+/// A parallel lane's concurrency policy, before consulting the host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BudgetSource {
-    Explicit,
+pub enum LaneBudget {
+    Fixed(u32),
     CacheDomain,
     Cores,
 }
 
-/// A parallel lane's resolved in-flight budget and how it was reached, so
-/// the plan line can say what a host-relative number counted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LaneBudget {
-    pub count: u32,
-    pub source: BudgetSource,
-    probe: Option<crate::cpu_topology::CoreProbe>,
-}
-
 impl LaneBudget {
+    #[cfg(test)]
     pub fn fixed(count: u32) -> Self {
-        Self {
-            count,
-            source: BudgetSource::Explicit,
-            probe: None,
+        Self::Fixed(count)
+    }
+
+    /// The in-flight count and the plan line's provenance suffix.
+    pub(crate) fn resolve(self) -> (u32, String) {
+        match self {
+            Self::Fixed(count) => (count, String::new()),
+            Self::CacheDomain => self.probed(crate::cpu_topology::current().cache_domain),
+            Self::Cores => self.probed(crate::cpu_topology::current().all_cores),
         }
     }
 
-    fn probed(self, probe: crate::cpu_topology::CoreProbe) -> Self {
-        Self {
-            count: probe.budget,
-            probe: Some(probe),
-            ..self
-        }
-    }
-
-    /// The plan line's suffix describes the count's source and any quota cap.
-    /// An explicit count has no suffix.
-    pub fn provenance(&self) -> String {
-        let source = match (self.source, self.probe) {
-            (BudgetSource::Explicit, _) => return String::new(),
-            (BudgetSource::CacheDomain, Some(p)) if p.topology_fallback => {
-                "parallelism fallback; no usable topology"
-            }
-            (BudgetSource::CacheDomain, Some(p)) if !p.cache_domain_detected => {
-                "physical cores; no usable L3 domain"
-            }
-            (BudgetSource::CacheDomain, _) => "cache domain",
-            (BudgetSource::Cores, Some(p)) if p.topology_fallback => "cores; no usable topology",
-            (BudgetSource::Cores, _) => "cores",
+    fn probed(self, probe: crate::cpu_topology::CoreProbe) -> (u32, String) {
+        let source = match self {
+            Self::Fixed(count) => return (count, String::new()),
+            Self::CacheDomain if probe.topology_fallback => "parallelism fallback; no usable topology",
+            Self::CacheDomain if !probe.cache_domain_detected => "physical cores; no usable L3 domain",
+            Self::CacheDomain => "cache domain",
+            Self::Cores if probe.topology_fallback => "cores; no usable topology",
+            Self::Cores => "cores",
         };
-        let mut out = format!(" ({source}");
-        if let Some(p) = self.probe
-            && p.budget < p.counted
-        {
-            out.push_str(&format!("; quota capped from {}", p.counted));
+        let mut suffix = format!(" ({source}");
+        if probe.budget < probe.counted {
+            suffix.push_str(&format!("; quota capped from {}", probe.counted));
         }
-        out.push(')');
-        out
+        suffix.push(')');
+        (probe.budget, suffix)
     }
 }
 
@@ -344,11 +312,7 @@ mod lane_budget_tests {
 
     #[test]
     fn default_budget_names_the_count_it_used() {
-        let budget = LaneBudget {
-            count: 0,
-            source: BudgetSource::CacheDomain,
-            probe: None,
-        };
+        let budget = LaneBudget::CacheDomain;
         let l3 = CoreProbe {
             budget: 4,
             counted: 4,
@@ -356,7 +320,7 @@ mod lane_budget_tests {
             quota: None,
             topology_fallback: false,
         };
-        assert_eq!(budget.probed(l3).provenance(), " (cache domain)");
+        assert_eq!(budget.probed(l3), (4, " (cache domain)".into()));
         let physical = CoreProbe {
             budget: 4,
             counted: 8,
@@ -365,8 +329,8 @@ mod lane_budget_tests {
             topology_fallback: false,
         };
         assert_eq!(
-            budget.probed(physical).provenance(),
-            " (physical cores; no usable L3 domain; quota capped from 8)"
+            budget.probed(physical),
+            (4, " (physical cores; no usable L3 domain; quota capped from 8)".into())
         );
         let fallback = CoreProbe {
             cache_domain_detected: false,
@@ -374,8 +338,8 @@ mod lane_budget_tests {
             ..l3
         };
         assert_eq!(
-            budget.probed(fallback).provenance(),
-            " (parallelism fallback; no usable topology)"
+            budget.probed(fallback),
+            (4, " (parallelism fallback; no usable topology)".into())
         );
     }
 }

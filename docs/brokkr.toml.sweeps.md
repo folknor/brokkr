@@ -223,7 +223,8 @@ sweep runs and claims comes from `brokkr.toml`.
 brokkr owns the compile shape: selection, features, unification pin, profile
 and `[lints]` allows. It translates the sweep's `skip` and `only` into the
 engine's own filters, and maps the profile's `test_threads` onto the
-engine's in-flight count (unset means the number of CPUs). `harness` is
+engine's in-flight count. Unset or zero uses the host's available logical
+parallelism, or one if the operating system can't report it. `harness` is
 execution policy and never part of the build shape, so a nextest and a
 libtest sweep of equal compile inputs share the target dir and dedupe in
 clippy. Use it for a sweep that needs process isolation, run concurrently
@@ -822,10 +823,10 @@ cores available in one last-level cache domain: a full CCX or CCD on AMD, or
 the die on Intel when the process can use that whole domain. Hybrid Intel
 parts count P-cores and E-cores alike.
 
-brokkr identifies the L3 cache by its level in sysfs. It intersects the
-cache's CPUs with the calling thread's affinity (`Cpus_allowed_list` in
-procfs), so a cpuset or affinity restriction doesn't count CPUs the process
-can't run on. `brokkr env` prints a detected domain's core count on its
+brokkr reads one CPU topology snapshot per invocation that needs it. It
+looks at allowed CPUs in ID order and uses the first usable cache reporting
+level 3 in sysfs. It intersects the cache's CPUs with the calling thread's
+affinity. `brokkr env` prints a detected domain's core count on its
 `l3 domain:` line. When the domain is unavailable, the line reads
 `not detected` and brokkr counts physical cores across the affinity set
 for the default budget.

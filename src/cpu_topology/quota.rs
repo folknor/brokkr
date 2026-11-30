@@ -1,4 +1,4 @@
-//! Best-effort CPU bandwidth cap for the default test budget.
+//! Best-effort CPU bandwidth cap for host-relative parallel libtest budgets.
 //!
 //! Walk every visible ancestor: an unlimited leaf can still be limited by
 //! its parent. Mount roots can hide further ancestors, which we cannot probe.

@@ -11,6 +11,7 @@
 //! Every libtest lane reads the JSON event stream
 //! (`-Z unstable-options --format json`), so nightly is required.
 
+mod budget;
 mod cargo_stderr;
 pub(crate) mod ceilings;
 mod context;
@@ -30,6 +31,7 @@ mod run;
 #[path = "test_runner/harness_shim.rs"]
 mod harness_shim;
 
+pub(crate) use budget::Budget;
 pub(crate) use context::RunContext;
 #[cfg(test)]
 pub(crate) use context::StopSignal;
@@ -57,7 +59,7 @@ pub(crate) use output::{
 };
 pub(crate) use plan::{
     BuildGate, GATE_PENDING_BOUND, GateState, HashSite, LibraryDoctest, StrictPlan,
-    canonical_package_dir, hash_file, hash_file_at, hash_report,
+    canonical_package_dir, hash_file, hash_file_at, hash_file_until, hash_reader_count, hash_report,
 };
 pub(crate) use procgroup::{Chunk, read_chunk};
 pub(crate) use run::{

@@ -36,11 +36,11 @@ Sweep runtime environment paths, direct-test Cargo `[env]` overlays, the loader 
 Enforcement: native libdirs upstream in nextest, a lossless path field in Cargo's artifact and metadata formats, and `args_os` parsing in the sluggrs snapshot example.
 Reported by: cargo-integration, launch-and-install, bench.
 
-## HOST-008 - CPU budgets are resolved independently by each consumer
+## HOST-008 - The default parallel budget sizes for L3 without pinning
 
-Sites: `src/cpu_topology.rs`, `src/cpu_topology/quota.rs`, `src/config_parts/check.rs`, `src/check_cmd/prepare.rs`, `src/check_cmd/nextest_lane.rs`, `src/host/cpu.rs`, `src/env.rs`.
-Parallel libtest uses physical cores, affinity, cache topology and visible cgroup v2 quota. Nextest uses its own discovery. Hashing samples `available_parallelism().clamp(1, 8)` once for permits and again for workers, and a single-file hash bypasses the permits. The cache probe groups by `(package, core_id)` while `budget = "cores"` uses sibling masks. It assumes `index3` and picks the first usable domain without placing work there. Frequency and governor come from `cpu0` even if it is offline or excluded. CPU-list decoding expands ranges into a `BTreeSet` with no bound and accepts partial malformed lists. Missing sysfs degrades to logical parallelism and finally to four. Profile validation probes hardware at config load. See also `bugs.md` (CPU inventory).
-Enforcement: one host topology snapshot with machine, affinity, cache and effective-budget fields, a bounded range type, and sysfs fixtures (multisocket, repeated core ids, quota-limited, sparse).
+Sites: `src/cpu_topology.rs`, `src/check_cmd/parallel.rs`.
+The shared snapshot sizes an unset libtest budget from the first usable L3 domain in affinity. The lane and its children retain their existing affinity. The default's package/core ID fallback can still merge reused IDs when sibling masks are missing. Nextest and hashing use the snapshot's OS logical count, while auto-sized libtest budgets also apply the visible cgroup v2 quota.
+Enforcement: a user decision before changing the default domain or pinning work there, retiring the package/core fallback, or changing the logical default for existing nextest sweeps.
 Reported by: check-orchestration, test-runner, config-cli-startup, host-fs-output.
 
 ## HOST-010 - Storage identity and unknown space vary by caller

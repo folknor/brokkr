@@ -1,4 +1,8 @@
-//! CPU model and frequency facts read from procfs and sysfs.
+//! CPU model and frequency facts from procfs, sysfs and the CPU snapshot.
+
+use std::path::Path;
+
+use crate::cpu_topology::{self, CPU_ROOT};
 
 /// CPU facts used by the environment report, measurement provenance and bench
 /// baseline stamp.
@@ -38,12 +42,13 @@ impl CpuInfo {
 
 pub(crate) fn collect() -> CpuInfo {
     let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
-    let (model, threads) = parse_cpuinfo(&cpuinfo);
+    let (model, proc_threads) = parse_cpuinfo(&cpuinfo);
+    let topology = cpu_topology::current();
     CpuInfo {
         model,
-        physical_cores: crate::cpu_topology::online_physical_cores(),
-        threads,
-        frequency_range: read_freq_range(),
+        physical_cores: topology.online_cores,
+        threads: topology.online_threads.or(proc_threads),
+        frequency_range: read_freq_range(Path::new(CPU_ROOT), topology.frequency_cpus()),
         boost: read_boost(),
         governor: governor(),
     }
@@ -66,13 +71,17 @@ pub(crate) fn parse_cpuinfo(content: &str) -> (Option<String>, Option<u32>) {
     (model, threads)
 }
 
-fn read_freq_range() -> Option<String> {
-    let min = read_khz("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_min_freq")?;
-    let max = read_khz("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")?;
-    Some(format!("{}-{} GHz", format_ghz(min), format_ghz(max)))
+/// Report the first usable CPU's policy limits within the snapshot's CPU set.
+fn read_freq_range(cpu_root: &Path, mut cpus: impl Iterator<Item = u32>) -> Option<String> {
+    cpus.find_map(|cpu| {
+        let freq = cpu_root.join(format!("cpu{cpu}/cpufreq"));
+        let min = read_khz(&freq.join("cpuinfo_min_freq"))?;
+        let max = read_khz(&freq.join("cpuinfo_max_freq"))?;
+        (min > 0 && min <= max).then(|| format!("{}-{} GHz", format_ghz(min), format_ghz(max)))
+    })
 }
 
-fn read_khz(path: &str) -> Option<u64> {
+fn read_khz(path: &Path) -> Option<u64> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
@@ -81,11 +90,11 @@ pub(crate) fn format_ghz(khz: u64) -> String {
 }
 
 fn read_boost() -> Option<String> {
-    if let Ok(v) = std::fs::read_to_string("/sys/devices/system/cpu/cpufreq/boost") {
+    if let Ok(v) = std::fs::read_to_string(Path::new(CPU_ROOT).join("cpufreq/boost")) {
         let state = if v.trim() == "0" { "off" } else { "on" };
         return Some(format!("boost {state}"));
     }
-    if let Ok(v) = std::fs::read_to_string("/sys/devices/system/cpu/intel_pstate/no_turbo") {
+    if let Ok(v) = std::fs::read_to_string(Path::new(CPU_ROOT).join("intel_pstate/no_turbo")) {
         let state = if v.trim() == "0" { "on" } else { "off" };
         return Some(format!("boost {state}"));
     }
@@ -95,7 +104,7 @@ fn read_boost() -> Option<String> {
 /// One host-wide value only when the visible CPUFreq policies agree.
 pub(crate) fn governor() -> Option<String> {
     let mut common = None;
-    for policy in std::fs::read_dir("/sys/devices/system/cpu/cpufreq").ok()? {
+    for policy in std::fs::read_dir(Path::new(CPU_ROOT).join("cpufreq")).ok()? {
         let policy = policy.ok()?;
         let name = policy.file_name();
         if !name
@@ -113,4 +122,31 @@ pub(crate) fn governor() -> Option<String> {
         common.get_or_insert_with(|| current.to_owned());
     }
     common
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn frequency_limits_follow_the_candidate_cpus() {
+        let root = crate::test_scratch::scratch("host_cpu", "frequency_limits");
+        for (cpu, min, max) in [
+            (0, "800000", "3000000"),
+            (7, "4000000", "3000000"),
+            (9, "1000000", "4200000"),
+        ] {
+            let freq = root.join(format!("cpu{cpu}/cpufreq"));
+            std::fs::create_dir_all(&freq).unwrap();
+            std::fs::write(freq.join("cpuinfo_min_freq"), min).unwrap();
+            std::fs::write(freq.join("cpuinfo_max_freq"), max).unwrap();
+        }
+        assert_eq!(
+            read_freq_range(&root, [6, 7, 9].into_iter()).as_deref(),
+            Some("1.0-4.2 GHz")
+        );
+        assert_eq!(read_freq_range(&root, [6, 7].into_iter()), None);
+    }
 }

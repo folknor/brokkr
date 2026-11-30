@@ -7,10 +7,18 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use super::budget::Budget;
 use crate::preflight::digest::hash_stream;
+
+const MAX_HASH_READERS: u32 = 8;
+
+pub(crate) fn hash_reader_count() -> u32 {
+    let logical = crate::cpu_topology::current().logical_parallelism();
+    u32::try_from(logical).unwrap_or(u32::MAX).min(MAX_HASH_READERS)
+}
 
 /// xxh3-64 of a file's contents, hex, streamed: the identity a plan records
 /// for an executable, and checks again before it runs. Counted under
@@ -30,7 +38,15 @@ pub(crate) fn hash_file(path: &Path) -> std::io::Result<String> {
 /// What is cut instead is rereading within one observation: a caller that
 /// already holds a digest the same check covers forwards it.
 pub(crate) fn hash_file_at(site: HashSite, path: &Path) -> std::io::Result<String> {
-    FileHash::read(path, || false).record(site)
+    hash_file_until(site, path, || false)
+}
+
+pub(crate) fn hash_file_until(
+    site: HashSite,
+    path: &Path,
+    cancelled: impl Fn() -> bool,
+) -> std::io::Result<String> {
+    FileHash::read(path, cancelled).record(site)
 }
 
 /// The read and its cost, held together so a cancelled admission read can
@@ -48,6 +64,19 @@ impl FileHash {
                 return Err(std::io::ErrorKind::Interrupted.into());
             }
             Ok(())
+        };
+        // One pool covers batches, individual reads and shim admission.
+        // Check the caller's stop while waiting and between read chunks.
+        static READERS: OnceLock<Budget> = OnceLock::new();
+        let budget = READERS.get_or_init(|| Budget::new(hash_reader_count()));
+        let Ok(_permit) = budget.acquire_until(1, || {
+            crate::shutdown::should_unwind() || cancelled()
+        }) else {
+            return Self {
+                result: Err(std::io::ErrorKind::Interrupted.into()),
+                bytes: 0,
+                elapsed: Duration::ZERO,
+            };
         };
         let started = Instant::now();
         let mut bytes = 0_u64;

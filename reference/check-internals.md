@@ -2435,9 +2435,9 @@ claims by plan index, largest first, so two runs sharing a measurement key both 
 are stored, not wall time, because wall time depends on the slots granted
 and feeding it back oscillates (see "Parallel allocator rationale").
 
-The budget resolves at profile resolution, where `LaneExec::resolve` keys
-only on the presence of `parallel`, so loading never depends on the host. The
-budget forms are:
+Profile resolution and validation keep the configured `LaneBudget`. The
+parallel runner resolves the budget when it executes the lane. The budget
+forms are:
 
 - **Unset** (`parallel = {}`): the physical cores in one last-level cache
   domain that the calling thread may use. The probe falls back to the physical
@@ -2452,9 +2452,24 @@ budget forms are:
   `available_parallelism()` when any allowed CPU's sibling list is unreadable
   or two lists overlap without matching.
 
-Visible cgroup v2 quotas cap both. `LaneBudget` passes the policy and probe to
-the plan line, which prints it after the number
-(`budget 12 (cores) in flight`); an explicit count prints bare.
+Visible cgroup v2 quotas cap both host-relative policies. `LaneBudget`
+provides the final count and provenance for the plan line, which prints
+`budget 12 (cores) in flight`. An explicit count prints bare.
+
+`cpu_topology::current` reads one lazy snapshot per invocation. Online
+inventory and both physical-core policies reuse the same sibling-mask reads.
+The default uses the first allowed CPU with a usable L3 cache. That choice
+sets concurrency, and scheduling follows the existing affinity. The CPU
+list decoder rejects a malformed or oversized list as a whole. It stores
+normalized ranges so sparse IDs take space only for the listed ranges.
+
+`brokkr env` uses the online thread count, with the procfs CPU inventory as
+a fallback. Its frequency range comes from the first CPU with readable
+limits in the online affinity set. If only the online or affinity list is
+available, that list supplies the candidates. Nextest listing, default
+nextest execution and test-plan hashing share the snapshot's operating
+system logical parallelism, with one as their fallback. The explicit cgroup
+quota cap applies to the physical-core policies.
 
 The lane writes two lines to the run log, however many binaries run:
 
@@ -2715,12 +2730,13 @@ refused. A serial lane's merged and per-resolution fingerprints share one
 digest per bin. A lane prepared at lane entry has no snapshot and reads its
 files.
 
-The reads of one snapshot or recheck are spread over a process-wide budget of
-a few readers and joined before the caller goes on, so a listing never starts
-before its snapshot is complete. Drift lines stay in path order, and a stop
-during the reads is a stop, never drift. The run log has one line per hash
-site for the prepare phase and for the test phase: files, bytes read, and read
-time summed over readers.
+Snapshot workers and the shared permit pool use the logical parallelism
+from the CPU snapshot, capped by `MAX_HASH_READERS` in
+`src/test_runner/plan.rs`. Each plan hash takes a permit, including individual
+reads and harness admission. All snapshot reads finish before the caller
+lists a binary. Drift lines stay in path order. A stop during a recheck
+interrupts the run. For each hash site, the run log reports files, bytes and
+read time summed over readers in each phase.
 
 ### The plan record
 
