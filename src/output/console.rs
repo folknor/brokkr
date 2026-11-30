@@ -2,8 +2,8 @@
 //! rest), run-log teeing and the status line. The channel contract is
 //! `reference/output.md`.
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::io;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use crate::run_log::LiveRunLog;
@@ -28,31 +28,46 @@ use crate::run_log::LiveRunLog;
 // prefixed printer has to go through them: a persistent line written past a
 // drawn status line without clearing it first garbles both.
 //
-// Two locks, never nested: the log writer and the renderer. Forced output
-// bounds acquisition of those mutexes. File writes, stream locks and stream
-// writes can still block, so watchdog timers run separately from output.
+// Teed console events take the renderer first, then the log, so their order
+// agrees in both sinks. The log has its own mutex so the watchdog can still
+// append when a console write is blocked. File and stream writes can block,
+// so watchdog timers run separately from output.
 
 struct Renderer {
     status: Option<String>,
     drawn: bool,
+    status_enabled: bool,
+    stdout_reserved: bool,
 }
 
-static RENDER: Mutex<Renderer> = Mutex::new(Renderer {
-    status: None,
-    drawn: false,
-});
-static RUN_LOG: Mutex<Option<LiveRunLog>> = Mutex::new(None);
-static STATUS_ENABLED: AtomicBool = AtomicBool::new(false);
-/// Set by [`reserve_stdout`]: every console line goes to stderr, and stdout
-/// carries only command data or inherited program output.
-static STDOUT_RESERVED: AtomicBool = AtomicBool::new(false);
+struct ConsoleSession {
+    renderer: Mutex<Renderer>,
+    log: Mutex<Option<LiveRunLog>>,
+}
+
+static CONSOLE: ConsoleSession = ConsoleSession {
+    renderer: Mutex::new(Renderer {
+        status: None,
+        drawn: false,
+        status_enabled: false,
+        stdout_reserved: false,
+    }),
+    log: Mutex::new(None),
+};
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// Reserve stdout for a command's data. Send console lines to stderr and
 /// disable the status line. Set once at startup so a caller capturing stdout
 /// (`bin=$(brokkr build NAME)`) sees only the command data.
 pub fn reserve_stdout() {
-    STDOUT_RESERVED.store(true, Ordering::Relaxed);
-    STATUS_ENABLED.store(false, Ordering::Relaxed);
+    let mut renderer = lock(&CONSOLE.renderer);
+    clear_status_line(&mut renderer);
+    renderer.stdout_reserved = true;
 }
 
 /// A data line for callers that retain their exit status on stdout failure
@@ -80,8 +95,9 @@ fn write_data_record(bytes: &[u8]) -> std::io::Result<()> {
     let mut record = Vec::with_capacity(bytes.len() + 1);
     record.extend_from_slice(bytes);
     record.push(b'\n');
-    log_write_bytes(&record, false, false);
-    write_stdout_bytes(&record)
+    let mut renderer = lock(&CONSOLE.renderer);
+    report_log_failure(Some(&mut renderer), append_log(&record, false, false));
+    write_data(&record)
 }
 
 /// Write data verbatim and report errors from either the write or flush.
@@ -90,10 +106,12 @@ pub fn write_stdout(text: &str) -> std::io::Result<()> {
 }
 
 pub(crate) fn write_stdout_bytes(bytes: &[u8]) -> std::io::Result<()> {
+    let _renderer = lock(&CONSOLE.renderer);
+    write_data(bytes)
+}
+
+fn write_data(bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
-    let _held = RENDER
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut out = std::io::stdout().lock();
     out.write_all(bytes)?;
     out.flush()
@@ -107,25 +125,18 @@ const STATUS_WIDTH: usize = 100;
 /// Start teeing output into a newly created read/write log file. Writes go
 /// straight to the file, with retention applied by the live writer.
 pub fn open_run_log(file: std::fs::File) {
-    *RUN_LOG
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(LiveRunLog::new(file));
+    *lock(&CONSOLE.log) = Some(LiveRunLog::new(file));
 }
 
 pub fn close_run_log() {
-    RUN_LOG
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
+    lock(&CONSOLE.log).take();
 }
 
 /// Turn the status line on when stdout is a terminal. Off otherwise: a pipe or
 /// a file (the LLM case) gets persistent lines only.
 pub fn enable_status_line() {
-    if STDOUT_RESERVED.load(Ordering::Relaxed) {
-        return;
-    }
-    STATUS_ENABLED.store(stdout_is_terminal(), Ordering::Relaxed);
+    let mut renderer = lock(&CONSOLE.renderer);
+    renderer.status_enabled = !renderer.stdout_reserved && stdout_is_terminal();
 }
 
 pub(crate) fn stdout_is_terminal() -> bool {
@@ -135,12 +146,15 @@ pub(crate) fn stdout_is_terminal() -> bool {
 
 /// Clear any drawn status line and stop drawing one.
 pub fn disable_status_line() {
-    let mut r = RENDER
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    r.status = None;
-    render(&mut r, Stream::Out, b"");
-    STATUS_ENABLED.store(false, Ordering::Relaxed);
+    clear_status_line(&mut lock(&CONSOLE.renderer));
+}
+
+fn clear_status_line(renderer: &mut Renderer) {
+    renderer.status_enabled = false;
+    renderer.status = None;
+    if renderer.drawn {
+        render(renderer, Stream::Out, b"");
+    }
 }
 
 /// Show `msg` as the transient status line (a no-op off a terminal). Replaced
@@ -151,27 +165,26 @@ pub fn disable_status_line() {
 /// is how `brokkr lock` from another shell sees the same line.
 pub fn status(msg: &str) {
     crate::lockfile::activity::narrate(msg);
-    if !STATUS_ENABLED.load(Ordering::Relaxed) {
+    let mut renderer = lock(&CONSOLE.renderer);
+    if !renderer.status_enabled {
         return;
     }
     let line: String = format!("[....]    {msg}")
         .chars()
         .take(STATUS_WIDTH)
         .collect();
-    let mut r = RENDER
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    r.status = Some(line);
-    render(&mut r, Stream::Out, b"");
+    renderer.status = Some(line);
+    render(&mut renderer, Stream::Out, b"");
 }
 
 /// Narration for the run log only: what a passing run no longer prints but a
 /// reader investigating one (a slow build, a cross-host comparison) needs.
 /// Dropped when no log is open - so call it only from code that runs under a
-/// command that opens one (`check`, `test`, measured runs, `crit`); code
+/// command that opens one (such as `check`, `test`, `bench` or `crit`); code
 /// shared with commands that do not must use [`detail_or_console`].
 pub fn detail(msg: &str) {
-    log_write(&prefixed("[run]     ", msg), false);
+    let text = prefixed("[run]     ", msg);
+    report_log_failure(None, append_log(text.as_bytes(), false, false));
 }
 
 /// Use [`detail`] with an open run log or a `[run]` console line otherwise.
@@ -179,14 +192,12 @@ pub fn detail(msg: &str) {
 /// worktrees) that also runs under commands with no run log, where a
 /// log-only line would vanish.
 pub fn detail_or_console(msg: &str) {
-    let open = RUN_LOG
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .is_some();
-    if open {
-        detail(msg);
-    } else {
-        run_msg(msg);
+    let text = prefixed("[run]     ", msg);
+    let mut renderer = lock(&CONSOLE.renderer);
+    let logged = append_log(text.as_bytes(), false, false);
+    if !matches!(logged, Ok(true)) {
+        report_log_failure(Some(&mut renderer), logged);
+        render(&mut renderer, Stream::Out, text.as_bytes());
     }
 }
 
@@ -205,39 +216,43 @@ fn prefixed(prefix: &str, msg: &str) -> String {
     out
 }
 
-/// Append to the run log, if one is open. `forced` bounds the wait for the
-/// mutex. The write itself can still block.
-fn log_write(text: &str, forced: bool) {
-    log_write_bytes(text.as_bytes(), forced, false);
+/// Append under one log guard. A missing or busy log returns `Ok(false)`.
+fn append_log(text: &[u8], forced: bool, error: bool) -> io::Result<bool> {
+    let mut guard = if forced {
+        let Some(guard) = lock_patiently(&CONSOLE.log) else {
+            return Ok(false);
+        };
+        guard
+    } else {
+        lock(&CONSOLE.log)
+    };
+    let Some(log) = guard.as_mut() else {
+        return Ok(false);
+    };
+    if let Err(error) = log.append(text, error) {
+        guard.take();
+        return Err(error);
+    }
+    Ok(true)
 }
 
-fn log_write_bytes(text: &[u8], forced: bool, error: bool) {
-    let guard = if forced {
-        lock_patiently(&RUN_LOG)
-    } else {
-        Some(
-            RUN_LOG
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
-    };
-    if let Some(mut guard) = guard
-        && let Some(log) = guard.as_mut()
-        && let Err(error) = log.append(text, error)
-    {
-        guard.take();
-        drop(guard);
-        // The log may end in a partial line. Stop appending and report once.
-        // Send the warning to stderr without attempting another log write.
-        render_shutdown_warning(&prefixed(
+/// A failed write closed the log. Report once, directly to the console.
+fn report_log_failure(renderer: Option<&mut Renderer>, logged: io::Result<bool>) {
+    if let Err(error) = logged {
+        let warning = prefixed(
             "[warn]    ",
-            &format!("could not write run log: {error}; continuing without a run log"),
-        ));
+            &format!("could not write run log: {error}. Continuing without a run log"),
+        );
+        if let Some(renderer) = renderer {
+            render(renderer, Stream::Err, warning.as_bytes());
+        } else {
+            render_shutdown_warning(warning.as_bytes());
+        }
     }
 }
 
 /// Try a console or log mutex for about a second, then give up.
-fn lock_patiently<T>(m: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+fn lock_patiently<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
     for _ in 0..100 {
         match m.try_lock() {
             Ok(g) => return Some(g),
@@ -264,16 +279,13 @@ pub(crate) enum Stream {
 /// closed console pipe cannot interrupt the command or its run-log tee.
 fn render(r: &mut Renderer, stream: Stream, text: &[u8]) {
     use std::io::Write;
-    let stream = if STDOUT_RESERVED.load(Ordering::Relaxed) {
+    let stream = if r.stdout_reserved {
         Stream::Err
     } else {
         stream
     };
     // A stderr-only write needs stdout only to clear or draw a status line.
-    if matches!(stream, Stream::Err)
-        && !r.drawn
-        && (!STATUS_ENABLED.load(Ordering::Relaxed) || r.status.is_none())
-    {
+    if matches!(stream, Stream::Err) && !r.drawn && (!r.status_enabled || r.status.is_none()) {
         render_stderr(text);
         return;
     }
@@ -292,7 +304,7 @@ fn render(r: &mut Renderer, stream: Stream, text: &[u8]) {
             render_stderr(text);
         }
     }
-    if STATUS_ENABLED.load(Ordering::Relaxed)
+    if r.status_enabled
         && let Some(s) = &r.status
     {
         out.write_all(s.as_bytes()).ok();
@@ -315,11 +327,10 @@ fn emit_text(stream: Stream, text: &str) {
 }
 
 fn emit_text_with_priority(stream: Stream, text: &str, error: bool) {
-    log_write_bytes(text.as_bytes(), false, error);
-    let mut r = RENDER
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    render(&mut r, stream, text.as_bytes());
+    let mut renderer = lock(&CONSOLE.renderer);
+    let text = text.as_bytes();
+    report_log_failure(Some(&mut renderer), append_log(text, false, error));
+    render(&mut renderer, stream, text);
 }
 
 /// Print a persistent block (every line prefixed) and tee it to the run log.
@@ -342,11 +353,7 @@ fn emit_tag(tag: &str, msg: &str) {
 /// intact. The waits for the log and renderer mutexes are bounded, but the
 /// writes can still block. Skip a busy renderer.
 pub fn error_forced(msg: &str) {
-    let text = prefixed("[error]   ", msg);
-    log_write_bytes(text.as_bytes(), true, true);
-    if let Some(mut r) = lock_patiently(&RENDER) {
-        render(&mut r, Stream::Err, text.as_bytes());
-    }
+    emit_shutdown(&prefixed("[error]   ", msg), true);
 }
 
 /// Print `msg` with no tag, through the renderer and into the run log - for
@@ -545,19 +552,26 @@ pub(crate) fn startup_warn(msg: &str) {
 /// This is ordinary thread code, never an async signal handler.
 pub fn warn_forced(msg: &str) {
     if !msg.is_empty() {
-        let text = prefixed("[warn]    ", msg);
-        log_write(&text, true);
-        render_shutdown_warning(&text);
+        emit_shutdown(&prefixed("[warn]    ", msg), false);
     }
 }
 
-fn render_shutdown_warning(text: &str) {
-    if let Some(mut r) = lock_patiently(&RENDER) {
-        render(&mut r, Stream::Err, text.as_bytes());
+fn emit_shutdown(text: &str, error: bool) {
+    let text = text.as_bytes();
+    let mut renderer = lock_patiently(&CONSOLE.renderer);
+    report_log_failure(renderer.as_deref_mut(), append_log(text, true, error));
+    match renderer {
+        Some(mut renderer) => render(&mut renderer, Stream::Err, text),
+        None if !error => render_stderr(text),
+        None => {}
+    }
+}
+
+fn render_shutdown_warning(text: &[u8]) {
+    if let Some(mut renderer) = lock_patiently(&CONSOLE.renderer) {
+        render(&mut renderer, Stream::Err, text);
     } else {
-        // Give the warning a chance on stderr. Its lock and write can block.
-        use std::io::Write;
-        std::io::stderr().lock().write_all(text.as_bytes()).ok();
+        render_stderr(text);
     }
 }
 
@@ -817,7 +831,7 @@ mod channel_tests {
             for line in ["first", "second"] {
                 try_data_stdout(line).unwrap();
             }
-            assert!(RUN_LOG.lock().unwrap().is_none());
+            assert!(lock(&CONSOLE.log).is_none());
             return;
         }
         let captured = std::process::Command::new(std::env::current_exe().unwrap())
@@ -845,6 +859,7 @@ mod channel_tests {
         if let Some(path) = std::env::var_os(CHILD_LOG) {
             open_run_log(std::fs::File::create(path).unwrap());
             result_forced("unretrievable result");
+            detail_or_console("available only in the log");
             warn("visible warning");
             for printer in [
                 build_msg,
@@ -863,17 +878,18 @@ mod channel_tests {
                 printer("logged action");
             }
             // Simulate a drawn terminal status line even though stdout is a pipe.
-            RENDER.lock().unwrap().drawn = true;
+            lock(&CONSOLE.renderer).drawn = true;
             child_line(Stream::Out, "child stdout");
             child_line(Stream::Err, "child stderr");
             test_msg("test footer");
             sidecar_info("query provenance");
             warn_forced("late bookkeeping");
             {
-                let _busy = RENDER.lock().unwrap();
+                let _busy = lock(&CONSOLE.renderer);
                 warn_forced("renderer busy during shutdown");
             }
             close_run_log();
+            detail_or_console("visible after closing the log");
             return;
         }
         let path = crate::test_scratch::scratch_path("output", "channel-log");
@@ -906,6 +922,51 @@ mod channel_tests {
         assert!(log.contains("[warn]    renderer busy during shutdown\n"));
         assert!(!stdout.contains("renderer busy during shutdown"));
         assert!(stderr.contains("[warn]    renderer busy during shutdown\n"));
+        assert!(log.contains("available only in the log"));
+        assert!(!stdout.contains("available only in the log"));
+        assert!(stdout.contains("visible after closing the log"));
+    }
+
+    #[test]
+    fn concurrent_console_and_data_records_keep_the_same_order_in_the_log() {
+        const CHILD_LOG: &str = "BROKKR_OUTPUT_TEE_ORDER_TEST_LOG";
+        if let Some(path) = std::env::var_os(CHILD_LOG) {
+            open_run_log(std::fs::File::create(path).unwrap());
+            let start = std::sync::Barrier::new(8);
+            std::thread::scope(|scope| {
+                for thread in 0..8 {
+                    let start = &start;
+                    scope.spawn(move || {
+                        start.wait();
+                        for index in 0..32 {
+                            run_msg(&format!("tee console {thread}-{index}"));
+                            try_data_stdout(&format!("tee data {thread}-{index}")).unwrap();
+                        }
+                    });
+                }
+            });
+            close_run_log();
+            return;
+        }
+        let path = crate::test_scratch::scratch_path("output", "tee-order");
+        let captured = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "output::console::channel_tests::concurrent_console_and_data_records_keep_the_same_order_in_the_log",
+                "--nocapture",
+            ])
+            .env(CHILD_LOG, &path)
+            .output()
+            .unwrap();
+        assert!(captured.status.success());
+        let stdout = String::from_utf8(captured.stdout).unwrap();
+        let log = std::fs::read_to_string(path).unwrap();
+        let records: Vec<_> = stdout
+            .lines()
+            .filter(|line| line.contains("tee "))
+            .collect();
+        assert_eq!(records.len(), 8 * 32 * 2);
+        assert!(records.into_iter().eq(log.lines()));
     }
 
     #[test]

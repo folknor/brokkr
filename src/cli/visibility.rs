@@ -14,6 +14,7 @@
 //! read the same specs.
 
 use crate::project::Project;
+use crate::run_log::RunLogKind;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Visibility {
@@ -64,7 +65,7 @@ pub(crate) struct CommandSpec {
     pub config: ConfigNeed,
     pub lock: LockPolicy,
     pub disk_gate: bool,
-    pub run_log: Option<&'static str>,
+    pub run_log: Option<RunLogKind>,
     pub tools: &'static [&'static str],
     pub stdout: StdoutPolicy,
     pub worktree: WorktreePolicy,
@@ -92,36 +93,36 @@ macro_rules! commands {
 }
 
 commands! {
-Check => ("check", Visibility::Any, Optional, Blocking, true, Some(crate::run_log::run_log_kind::CHECK), &["cargo"]; Console),
-Clippy => ("clippy", Visibility::Any, Optional, Blocking, true, Some(crate::run_log::run_log_kind::MEASURE), &["cargo"]; Console),
-Fmt => ("fmt", Visibility::Any, Optional, None, true, Some(crate::run_log::run_log_kind::MEASURE), &["cargo"]; Console),
-Run => ("run", Visibility::Any, Optional, Blocking, true, Some(crate::run_log::run_log_kind::MEASURE), &["cargo"]; Reserved, Direct),
-Serve => ("serve", Visibility::Any, Optional, Blocking, true, Some(crate::run_log::run_log_kind::MEASURE), &["cargo"]; Console, Direct),
-Build => ("build", Visibility::Any, Optional, Blocking, true, Some(crate::run_log::run_log_kind::MEASURE), &["cargo"]; Reserved, Direct),
-Install => ("install", Visibility::Any, Optional, Blocking, true, Some(crate::run_log::run_log_kind::MEASURE), &["cargo"]; InstallNames),
+Check => ("check", Visibility::Any, Optional, Blocking, true, Some(RunLogKind::Check), &["cargo"]; Console),
+Clippy => ("clippy", Visibility::Any, Optional, Blocking, true, Some(RunLogKind::Shared), &["cargo"]; Console),
+Fmt => ("fmt", Visibility::Any, Optional, None, true, Some(RunLogKind::Shared), &["cargo"]; Console),
+Run => ("run", Visibility::Any, Optional, Blocking, true, Some(RunLogKind::Shared), &["cargo"]; Reserved, Direct),
+Serve => ("serve", Visibility::Any, Optional, Blocking, true, Some(RunLogKind::Shared), &["cargo"]; Console, Direct),
+Build => ("build", Visibility::Any, Optional, Blocking, true, Some(RunLogKind::Shared), &["cargo"]; Reserved, Direct),
+Install => ("install", Visibility::Any, Optional, Blocking, true, Some(RunLogKind::Shared), &["cargo"]; InstallNames),
 Wc => ("wc", Visibility::Any, Optional, None, true, None, &[]; Console),
 Man => ("man", Visibility::Any, None, None, true, None, &[]; Reserved),
-Crit => ("crit", Visibility::Any, Optional, None, true, Some(crate::run_log::run_log_kind::CRIT), &["cargo"]; Console, Direct),
-Bench => ("bench", Visibility::Any, Required, Blocking, true, Some(crate::run_log::run_log_kind::SCRIPT_BENCH), &["cargo"]; Console, Direct),
-Deps => ("deps", Visibility::Any, Optional, Blocking, true, Some(crate::run_log::run_log_kind::MEASURE), &["cargo"]; DepsJson),
-Env => ("env", Visibility::Any, Required, None, false, Some(crate::run_log::run_log_kind::MEASURE), &["cargo"]; Reserved),
+Crit => ("crit", Visibility::Any, Optional, None, true, Some(RunLogKind::Crit), &["cargo"]; Console, Direct),
+Bench => ("bench", Visibility::Any, Required, Blocking, true, Some(RunLogKind::ScriptBench), &["cargo"]; Console, Direct),
+Deps => ("deps", Visibility::Any, Optional, Blocking, true, Some(RunLogKind::Shared), &["cargo"]; DepsJson),
+Env => ("env", Visibility::Any, Required, None, false, Some(RunLogKind::Shared), &["cargo"]; Reserved),
 Results => ("results", Visibility::Any, Required, None, true, None, &[]; Reserved),
 Sidecar => ("sidecar", Visibility::Any, Required, None, true, None, &[]; Reserved),
-Clean => ("clean", Visibility::Any, Required, Blocking, false, Some(crate::run_log::run_log_kind::MEASURE), &["cargo"]; Console),
+Clean => ("clean", Visibility::Any, Required, Blocking, false, Some(RunLogKind::Shared), &["cargo"]; Console),
 Lock => ("lock", Visibility::Any, None, None, true, None, &[]; Console),
 Strays => ("strays", Visibility::Any, None, None, true, None, &[]; Console),
 Guard => ("guard", Visibility::Any, None, None, true, None, &[]; Console),
-Fstrim => ("fstrim", Visibility::Any, Optional, Blocking, false, Some(crate::run_log::run_log_kind::MEASURE), &[]; Console),
+Fstrim => ("fstrim", Visibility::Any, Optional, Blocking, false, Some(RunLogKind::Shared), &[]; Console),
 Kill => ("kill", Visibility::Any, None, None, true, None, &[]; Console),
 History => ("history", Visibility::Any, None, None, true, None, &[]; Reserved),
 Invalidate => ("invalidate", Visibility::Except(MEASURED_DB_ABSENT), Required, None, true, None, &[]; Console),
-Visual => ("visual", Visibility::Only(&[Project::Litehtml, Project::Sluggrs]), Required, Blocking, true, Some(crate::run_log::run_log_kind::MEASURE), &["cargo", "node"]; Console),
-Test => ("test", Visibility::Any, Required, Blocking, true, Some(crate::run_log::run_log_kind::TEST), &["cargo"]; Console),
+Visual => ("visual", Visibility::Only(&[Project::Litehtml, Project::Sluggrs]), Required, Blocking, true, Some(RunLogKind::Shared), &["cargo", "node"]; Console),
+Test => ("test", Visibility::Any, Required, Blocking, true, Some(RunLogKind::Test), &["cargo"]; Console),
 List => ("list", Visibility::Only(&[Project::Litehtml, Project::Sluggrs]), Required, None, true, None, &[]; Console),
-Approve => ("approve", Visibility::Only(&[Project::Litehtml, Project::Sluggrs]), Required, Blocking, true, Some(crate::run_log::run_log_kind::MEASURE), &["cargo"]; Console),
+Approve => ("approve", Visibility::Only(&[Project::Litehtml, Project::Sluggrs]), Required, Blocking, true, Some(RunLogKind::Shared), &["cargo"]; Console),
 Report => ("report", Visibility::Only(&[Project::Litehtml, Project::Sluggrs]), Required, None, true, None, &[]; Console),
 VisualStatus => ("visual-status", Visibility::Only(&[Project::Litehtml, Project::Sluggrs]), Required, None, true, None, &[]; Console),
-Prepare => ("prepare", Visibility::Only(&[Project::Litehtml]), Required, Blocking, true, Some(crate::run_log::run_log_kind::MEASURE), &["cargo", "node", "pnpm"]; Console),
+Prepare => ("prepare", Visibility::Only(&[Project::Litehtml]), Required, Blocking, true, Some(RunLogKind::Shared), &["cargo", "node", "pnpm"]; Console),
 HtmlExtract => ("html-extract", Visibility::Only(&[Project::Litehtml]), Required, None, true, None, &[]; Console),
 Outline => ("outline", Visibility::Only(&[Project::Litehtml]), Required, None, true, None, &[]; Reserved),}
 
@@ -207,10 +208,9 @@ impl CommandSpec {
         self.lock
     }
 
-    /// The run log this invocation writes: none where it takes no lock for
-    /// [`Self::lock_for`]'s reason, since a log is activated and pruned under
-    /// the lock.
-    pub(crate) fn run_log_for(&self, reads_only: bool) -> Option<&'static str> {
+    /// The log kind dispatch reserves for this invocation. Read-only modes
+    /// skip the reservation, including Cargo queries that take a recovery hold.
+    pub(crate) fn run_log_for(&self, reads_only: bool) -> Option<RunLogKind> {
         if reads_only {
             return None;
         }

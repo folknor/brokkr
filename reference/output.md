@@ -17,6 +17,17 @@ operator messages use the console printers. The channel owns:
 `output::result_msg` and `output::result_forced` share one result renderer.
 Use `output::detail` for details that belong only in an open run log.
 
+Dispatch owns one typed log reservation for the command. The fresh hold
+that receives it opens and prunes logs under the flock. Directory work
+runs before the console attaches the file, outside both output mutexes.
+Dispatch closes the log after command cleanup, including any watchdog join.
+
+The console session keeps stream reservation and status state under the
+renderer mutex. Output sent to both sinks holds the renderer while it
+appends to the log, then writes to the stream. Log-only detail takes the
+log mutex alone. `output::detail_or_console` attempts the append once and
+renders a console line if the log is absent or the write fails.
+
 `VisualConsole` renders litehtml and sluggrs progress under their project
 tags and gives item failure diagnostics error priority in an open run log.
 The visual store keeps the diagnostic with its run and item so `report`
@@ -56,8 +67,9 @@ When one of those mutexes is busy:
 
 This exception is for shutdown and finalization, not routine narration.
 
-A run log that fails to accept a write is closed. brokkr warns once on
-stderr through the same bounded renderer path and continues the command.
+When a run log write fails, brokkr closes the log and warns once on
+stderr. With the renderer already held, brokkr writes the warning there.
+Log-only writers use the bounded shutdown warning path.
 
 ## Data output
 

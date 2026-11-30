@@ -1,6 +1,7 @@
 //! Per-invocation run-log reservation and retention.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 /// Retention policy for the human-readable run logs.
@@ -133,88 +134,65 @@ pub(crate) const DEFAULT_RUN_LOG_TUNABLES: RunLogTunables = RunLogTunables {
     name_attempts: 1_000,
 };
 
-/// The kinds of run log, one name prefix (and one retention budget) each.
-pub(crate) mod run_log_kind {
-    pub(crate) const CHECK: &str = "check";
-    pub(crate) const TEST: &str = "test";
-    /// Commands that share one log kind outside check, test, crit and bench.
-    pub(crate) const MEASURE: &str = "measure";
-    /// `brokkr crit`, the criterion runner. Its old `bench-<ms>.log` logs
-    /// have no writer, and their writer already retained at most ten per
-    /// checkout. Criterion's benchmark output was inherited, so it did not
-    /// go into those logs. Preserve them as historical records.
-    pub(crate) const CRIT: &str = "crit";
-    /// `brokkr bench`, a script-bench run. Not `bench`: that prefix names
-    /// the logs crit wrote under its old verb.
-    pub(crate) const SCRIPT_BENCH: &str = "script-bench";
+/// The kinds of run log, one name prefix and retention budget each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RunLogKind {
+    Check,
+    Test,
+    /// Commands that share a retention budget under the `measure-` prefix.
+    Shared,
+    Crit,
+    ScriptBench,
 }
 
-/// Reserved before the lock, activated under it, and dropped after the
-/// watchdog joins. Reserving touches no files: waiting commands cannot prune
-/// the current holder's log. Nested reservations borrow the outer log.
-pub(crate) struct RunLog {
-    owner: bool,
-}
-
-struct LogReservation {
-    root: PathBuf,
-    kind: String,
-    activated: bool,
-}
-
-static LOG_RESERVATION: std::sync::Mutex<Option<LogReservation>> = std::sync::Mutex::new(None);
-
-impl RunLog {
-    pub(crate) fn begin(state_root: &Path, kind: &str) -> Self {
-        let owner = {
-            let mut reservation = LOG_RESERVATION
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if reservation.is_some() {
-                false
-            } else {
-                *reservation = Some(LogReservation {
-                    root: state_root.to_owned(),
-                    kind: kind.to_owned(),
-                    activated: false,
-                });
-                true
-            }
-        };
-        // A reservation made inside an existing hold needs no fresh
-        // acquisition. A stopped hold activates it too: the log records the
-        // command, its refusal and its unwind included, and starts no work.
-        // The guard keeps the hold live, and the flock held, across the
-        // activation's pruning.
-        if let Some(_hold) = crate::lockfile::live_hold() {
-            activate_run_log();
+impl RunLogKind {
+    const fn prefix(self) -> &'static str {
+        match self {
+            Self::Check => "check",
+            Self::Test => "test",
+            Self::Shared => "measure",
+            // Keep historical `bench-` logs outside retention.
+            Self::Crit => "crit",
+            Self::ScriptBench => "script-bench",
         }
-        Self { owner }
     }
 }
 
-/// Called by the real lock's drain hook, after flock and before any toolchain
-/// narration. Re-entrant acquisitions never reopen or prune the log.
-pub(crate) fn activate_run_log() {
-    let mut reservation = LOG_RESERVATION
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(log) = reservation.as_mut()
-        && !log.activated
-    {
-        log.activated = true;
-        open_run_log(&log.root, &log.kind);
+/// Dispatch owns the reservation. The fresh hold that borrows it can
+/// open and prune files, and dispatch drops it after command cleanup.
+pub(crate) struct RunLog<'a> {
+    root: &'a Path,
+    kind: RunLogKind,
+    attempted: AtomicBool,
+}
+
+impl<'a> RunLog<'a> {
+    pub(crate) fn reserve(root: &'a Path, kind: RunLogKind) -> Self {
+        Self {
+            root,
+            kind,
+            attempted: AtomicBool::new(false),
+        }
+    }
+
+    /// The fresh hold calls this under the flock before draining compile
+    /// leases. A later acquisition in the same command keeps the first log.
+    pub(crate) fn activate(&self, _hold: crate::lockfile::HoldAuthority) {
+        if !self.attempted.swap(true, Ordering::Relaxed) {
+            open_run_log_with(
+                self.root,
+                self.kind,
+                &DEFAULT_RUN_LOG_TUNABLES,
+                SystemTime::now,
+            );
+        }
     }
 }
 
-impl Drop for RunLog {
+impl Drop for RunLog<'_> {
     fn drop(&mut self) {
-        if self.owner {
-            let mut reservation = LOG_RESERVATION
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *self.attempted.get_mut() {
             crate::output::close_run_log();
-            reservation.take();
         }
     }
 }
@@ -223,15 +201,9 @@ impl Drop for RunLog {
 /// `<kind>-<ms>.log`, pruning the oldest of that kind so that at most
 /// [`RUN_LOGS_KEPT`] remain. Best-effort: a log that cannot be opened costs the
 /// record, never the run.
-fn open_run_log(state_root: &Path, kind: &str) {
-    open_run_log_with(state_root, kind, &DEFAULT_RUN_LOG_TUNABLES, SystemTime::now);
-}
-
-/// Open with explicit policy and clock inputs so naming and retention do not
-/// depend on a test machine's wall clock or the production retention budget.
 fn open_run_log_with(
     state_root: &Path,
-    kind: &str,
+    kind: RunLogKind,
     tunables: &RunLogTunables,
     now: impl FnOnce() -> SystemTime,
 ) {
@@ -257,7 +229,8 @@ fn open_run_log_with(
         Ok(opened) => opened,
         Err(error) => {
             crate::output::warn(&format!(
-                "could not open a unique {kind} run log in {}: {error}; continuing without a run log",
+                "could not open a unique {} run log in {}: {error}; continuing without a run log",
+                kind.prefix(),
                 crate::output::path(&dir)
             ));
             return;
@@ -281,7 +254,7 @@ fn open_run_log_with(
     failures.extend(remove_logs(prune));
     crate::output::open_run_log(file);
     for failure in failures {
-        crate::output::warn(&format!("{kind} run log retention: {failure}"));
+        crate::output::warn(&format!("{} run log retention: {failure}", kind.prefix()));
     }
     let argv: Vec<String> = std::env::args().collect();
     crate::output::detail(&format!("argv: {}", argv.join(" ")));
@@ -324,13 +297,13 @@ fn collect_log_paths(
 /// If the next decimal name exceeds the filesystem limit, return the error.
 fn create_unique_log(
     dir: &Path,
-    kind: &str,
+    kind: RunLogKind,
     mut stamp: String,
     name_attempts: usize,
 ) -> std::io::Result<(PathBuf, std::fs::File)> {
     let mut attempts_left = name_attempts.max(1);
     loop {
-        let path = dir.join(format!("{kind}-{stamp:0>15}.log"));
+        let path = dir.join(format!("{}-{stamp:0>15}.log", kind.prefix()));
         let opened = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -366,7 +339,7 @@ fn remove_logs(paths: Vec<PathBuf>) -> Vec<String> {
 /// Advance past every visible stamp of this kind. Use the wall time as a
 /// floor when it fits the unsigned filename grammar. With a pre-epoch
 /// clock and no visible logs, start the filename sequence at 1.
-fn next_log_stamp(existing: &[PathBuf], kind: &str, now: SystemTime) -> String {
+fn next_log_stamp(existing: &[PathBuf], kind: RunLogKind, now: SystemTime) -> String {
     let wall_stamp = crate::wall_clock::since_unix_epoch(now)
         .ok()
         .map(|duration| duration.as_millis().to_string());
@@ -407,14 +380,14 @@ fn increment_log_stamp(digits: &str) -> String {
 /// Reserve one retention slot for the current file, even after a clock
 /// rollback. Other kinds never enter this kind's retention budget.
 #[cfg(test)]
-fn logs_to_prune(existing: &[PathBuf], kind: &str, current: &Path) -> Vec<PathBuf> {
+fn logs_to_prune(existing: &[PathBuf], kind: RunLogKind, current: &Path) -> Vec<PathBuf> {
     logs_to_prune_with(existing, kind, current, DEFAULT_RUN_LOG_TUNABLES.retained)
 }
 
 #[cfg(test)]
 fn logs_to_prune_with(
     existing: &[PathBuf],
-    kind: &str,
+    kind: RunLogKind,
     current: &Path,
     retained: usize,
 ) -> Vec<PathBuf> {
@@ -427,7 +400,7 @@ fn logs_to_prune_with(
 
 fn select_logs_to_prune(
     existing: &[PathBuf],
-    kind: &str,
+    kind: RunLogKind,
     current: &Path,
     tunables: &RunLogTunables,
     mut size: impl FnMut(&Path) -> Option<u64>,
@@ -459,11 +432,11 @@ fn select_logs_to_prune(
 }
 
 /// Return the decimal stamp of a log of this kind, with any zero padding.
-fn run_log_digits<'a>(path: &'a Path, kind: &str) -> Option<&'a str> {
+fn run_log_digits(path: &Path, kind: RunLogKind) -> Option<&str> {
     let digits = path
         .file_name()?
         .to_str()?
-        .strip_prefix(kind)?
+        .strip_prefix(kind.prefix())?
         .strip_prefix('-')?
         .strip_suffix(".log")?;
     (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())).then_some(digits)
@@ -488,7 +461,7 @@ mod tests {
             ]
             .into_iter(),
         );
-        let kind = run_log_kind::CHECK;
+        let kind = RunLogKind::Check;
         let current = Path::new("/x/check-000000000000010.log");
         assert_eq!(error.unwrap().to_string(), "entry read failed");
         assert_eq!(next_log_stamp(&seen, kind, UNIX_EPOCH), "10");
@@ -510,7 +483,7 @@ mod tests {
 
         let (seen, error) = list_log_paths(&dir);
         assert!(error.is_none());
-        let kind = run_log_kind::CHECK;
+        let kind = RunLogKind::Check;
         let stamp = next_log_stamp(&seen, kind, UNIX_EPOCH);
         assert_eq!(stamp, "3");
         let (current, _) = create_unique_log(&dir, kind, stamp, 2).unwrap();
@@ -532,7 +505,7 @@ mod tests {
             PathBuf::from(format!("/x/test-1{nines}.log")),
         ];
         assert_eq!(
-            next_log_stamp(&logs, run_log_kind::CHECK, UNIX_EPOCH),
+            next_log_stamp(&logs, RunLogKind::Check, UNIX_EPOCH),
             format!("1{}", "0".repeat(40))
         );
     }
@@ -541,15 +514,15 @@ mod tests {
     fn naming_uses_wall_time_when_it_exceeds_visible_stamps() {
         let logs = [PathBuf::from("/x/check-000000000000012.log")];
         let now = UNIX_EPOCH + std::time::Duration::from_millis(13);
-        assert_eq!(next_log_stamp(&logs, run_log_kind::CHECK, now), "13");
+        assert_eq!(next_log_stamp(&logs, RunLogKind::Check, now), "13");
     }
 
     #[test]
     fn collision_retry_crosses_u128_max_without_overwriting() {
         let dir = crate::test_scratch::scratch("run_log", "collision_past_u128_max");
-        let kind = run_log_kind::CHECK;
+        let kind = RunLogKind::Check;
         let stamp = u128::MAX.to_string();
-        let occupied = dir.join(format!("{kind}-{stamp}.log"));
+        let occupied = dir.join(format!("{}-{stamp}.log", kind.prefix()));
         std::fs::write(&occupied, b"existing log").unwrap();
 
         let error = create_unique_log(&dir, kind, stamp.clone(), 1).unwrap_err();
@@ -571,7 +544,7 @@ mod tests {
             PathBuf::from("/x/check-000000000000002.log"),
         ];
         logs.extend((10..40).map(|stamp| PathBuf::from(format!("/x/test-{stamp:015}.log"))));
-        let pruned = logs_to_prune(&logs, run_log_kind::TEST, &current);
+        let pruned = logs_to_prune(&logs, RunLogKind::Test, &current);
         assert_eq!(pruned.len(), 21);
         assert_eq!(
             pruned.first(),
@@ -588,12 +561,12 @@ mod tests {
             .collect();
         assert_eq!(
             kept.iter()
-                .filter(|path| run_log_digits(path, run_log_kind::TEST).is_some())
+                .filter(|path| run_log_digits(path, RunLogKind::Test).is_some())
                 .count(),
             RUN_LOGS_KEPT
         );
         assert!(kept.contains(&PathBuf::from("/x/check-000000000000002.log")));
-        assert!(logs_to_prune(&kept, run_log_kind::TEST, &current).is_empty());
+        assert!(logs_to_prune(&kept, RunLogKind::Test, &current).is_empty());
     }
 
     #[test]
@@ -604,14 +577,14 @@ mod tests {
         let oversized = PathBuf::from("/x/test-1000000000000000000000000000000000000000.log");
         let logs = vec![current.clone(), newer.clone(), oversized, older.clone()];
         assert_eq!(
-            logs_to_prune_with(&logs, run_log_kind::TEST, &current, 2),
+            logs_to_prune_with(&logs, RunLogKind::Test, &current, 2),
             vec![older, newer]
         );
     }
 
     #[test]
     fn byte_retention_keeps_the_current_log_and_preserves_other_kinds() {
-        let kind = run_log_kind::CHECK;
+        let kind = RunLogKind::Check;
         let current = PathBuf::from("/x/check-1.log");
         let newest = PathBuf::from("/x/check-9.log");
         let oversized = PathBuf::from("/x/check-8.log");
@@ -648,7 +621,7 @@ mod tests {
 
     #[test]
     fn run_log_names_are_recognised_exactly() {
-        let check = run_log_kind::CHECK;
+        let check = RunLogKind::Check;
         assert_eq!(
             run_log_digits(Path::new("/x/check-000001727000000.log"), check),
             Some("000001727000000")
@@ -664,7 +637,7 @@ mod tests {
             assert_eq!(run_log_digits(Path::new(name), check), None);
         }
         assert_eq!(
-            run_log_digits(Path::new("/x/test-12.log"), run_log_kind::TEST),
+            run_log_digits(Path::new("/x/test-12.log"), RunLogKind::Test),
             Some("12")
         );
     }

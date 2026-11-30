@@ -18,8 +18,8 @@ use crate::project::Project;
 use crate::request::{ResultsQuery, SidecarQuery};
 use crate::visual_approve_cmd::cmd_approve;
 use crate::{
-    check_cmd, cli, context, crit_cmd, history_cmd, invalidate_cmd, litehtml, lockfile, output,
-    project, results_cmd, runnables, sidecar_cmd, sluggrs, test_cmd,
+    cli, context, crit_cmd, history_cmd, invalidate_cmd, litehtml, lockfile, output, project,
+    results_cmd, runnables, sidecar_cmd, sluggrs, test_cmd,
 };
 
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
@@ -61,14 +61,16 @@ pub(super) fn run(
         init_project_state(state_root.map(project::ProjectRoot::as_path));
     }
     let lock_policy = spec.lock_for(reads_only);
-    let _log = match spec.run_log_for(reads_only) {
+    // Dispatch owns the log through handler and lock cleanup. The first
+    // fresh hold that carries this reservation opens and prunes the log.
+    let run_log = match spec.run_log_for(reads_only) {
         Some(kind) => {
             let Some(root) = state_root else {
                 return Err(DevError::Internal(
                     "logging commands resolve a state root".to_owned(),
                 ));
             };
-            Some(crate::run_log::RunLog::begin(root.as_path(), kind))
+            Some(crate::run_log::RunLog::reserve(root.as_path(), kind))
         }
         None => None,
     };
@@ -96,6 +98,7 @@ pub(super) fn run(
                 // Activated explicitly below, so it can be skipped for
                 // worktree commands and tracked on the hold.
                 tree: None,
+                run_log: run_log.as_ref(),
             };
             Some(lockfile::acquire_for_command(&ctx)?)
         }
@@ -140,7 +143,14 @@ pub(super) fn run(
     // This hold owns tree activation and restoration for the whole request.
     let cargo_tree_lock = detection
         .filter(|_| needs_tree_lock)
-        .map(|d| context::acquire_cmd_lock(&d.project, &d.project_root, &d.build_root))
+        .map(|d| {
+            context::acquire_cmd_lock(
+                Some(&d.project),
+                &d.project_root,
+                &d.build_root,
+                run_log.as_ref(),
+            )
+        })
         .transpose()?;
     match &cli.command {
         Command::Fmt(cli::FmtCmd { args }) => cmd_fmt(args, cargo_tree_lock.as_ref()),
@@ -322,6 +332,7 @@ pub(super) fn run(
                 args: args.clone(),
             },
             detection,
+            run_log.as_ref(),
         ),
         Command::Bench(_) => bench
             .ok_or_else(|| {
@@ -727,13 +738,6 @@ fn run_project(
             sweep,
             timings,
         }) => {
-            // The lock lives in the config dir (.brokkr); cargo runs
-            // against the code tree (build_root), which differs under
-            // the one-level-up layout.
-            // The run log is reserved before the lock and opened under it (so its narration
-            // lands in it) and outlives the watchdog `test_cmd::run` arms, so
-            // a 124 or 130 keeps everything up to the stop.
-            let _log = check_cmd::RunLog::begin(project_root, check_cmd::run_log_kind::TEST);
             let _lock = context::reenter_command_lock()?;
             // cargo runs in the code tree (build_root); brokkr's own
             // `.brokkr` state (hung-test snapshots) belongs under the

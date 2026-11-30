@@ -43,7 +43,7 @@ mod store;
 
 use std::path::{Path, PathBuf};
 
-use crate::context::{acquire_cmd_lock_opt, with_worktree};
+use crate::context::{acquire_cmd_lock, with_worktree};
 use crate::error::DevError;
 use crate::output;
 use crate::process::spawn::CargoInputs;
@@ -97,7 +97,11 @@ pub struct CritArgs {
 /// Entry point. Startup detection is optional because `crit` also works in a
 /// tree with no `brokkr.toml`; when present, it supplies the already-loaded
 /// config and source provenance used by tree-state policy.
-pub fn run(args: &CritArgs, detection: Option<&crate::project::Detection>) -> Result<(), DevError> {
+pub(crate) fn run(
+    args: &CritArgs,
+    detection: Option<&crate::project::Detection>,
+    run_log: Option<&crate::run_log::RunLog<'_>>,
+) -> Result<(), DevError> {
     // The two roots are distinct and both matter here. `project_root` holds
     // `brokkr.toml` and anchors everything brokkr owns, including `.brokkr/`;
     // `build_root` is the working directory where cargo and git run. They
@@ -196,8 +200,6 @@ pub fn run(args: &CritArgs, detection: Option<&crate::project::Detection>) -> Re
     // `with_worktree` cuts its worktree from the build root, so the tree
     // checked out is the code tree rather than the config directory above it.
     // Worktree, toolchain and target-dir narration is run-log only.
-    let _log =
-        crate::run_log::RunLog::begin(project_root.as_path(), crate::run_log::run_log_kind::CRIT);
     with_worktree(
         project.as_ref(),
         project_root,
@@ -207,11 +209,12 @@ pub fn run(args: &CritArgs, detection: Option<&crate::project::Detection>) -> Re
         false,
         &tree,
         keep,
+        run_log,
         |wt| {
             // The lock context's state root is the *project* root, what
             // `brokkr lock` displays; its build root is the tree this closure
             // builds in, whose `target` the disk gate probes.
-            let _lock = acquire_cmd_lock_opt(project.as_ref(), project_root, wt)?;
+            let _lock = acquire_cmd_lock(project.as_ref(), project_root, wt, run_log)?;
             let build_root = wt.as_path();
 
             let (targets, workspace_root) = discover::discover_some(build_root)?;

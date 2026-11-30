@@ -1442,6 +1442,7 @@ impl Attempt<'_> {
             false,
             tree,
             keep,
+            None,
             |build_root| {
                 document.build.lfs_pointers = build_root.lfs_pointers().map(|found| {
                     found

@@ -38,35 +38,24 @@ fn configured_tree() -> Option<crate::tree_policy::TreeTarget<'static>> {
 /// Re-enter the invocation's hold without inventing a second lock label.
 pub(crate) fn reenter_command_lock() -> Result<lockfile::LockGuard, DevError> {
     let (project_root, build_root) = crate::project::detect_roots()?;
-    acquire_cmd_lock_opt(None, &project_root, &build_root)
+    acquire_cmd_lock(None, &project_root, &build_root, None)
 }
 
 /// Acquire the global per-user lock for a non-bench command.
 ///
 /// Commands that build, write to data/scratch dirs, or run long-lived
 /// processes should call this to prevent concurrent brokkr invocations
-/// from corrupting shared state. The returned guard is held (and the
-/// lock released) until the caller drops it.
+/// from corrupting shared state. The caller holds the lock until it drops
+/// the returned guard. A fresh acquisition opens the dispatch log, if supplied.
 ///
-/// Blocks until the lock is free. If another brokkr holds it, this prints
-/// `[lock] waiting for …` then proceeds once released - so no command ever
-/// exits with a confusing `lock: already locked` error that an agent might
-/// "handle" by bypassing the tool or inventing a polling loop.
+/// If another brokkr holds the lock, this prints a waiting message and
+/// proceeds once it acquires the lock. Without a configured project,
+/// the lock label defaults to `"brokkr"`.
 pub(crate) fn acquire_cmd_lock(
-    project: &Project,
-    project_root: &ProjectRoot,
-    build_root: &BuildRoot,
-) -> Result<lockfile::LockGuard, DevError> {
-    acquire_cmd_lock_opt(Some(project), project_root, build_root)
-}
-
-/// As [`acquire_cmd_lock`], but for commands that run outside a detected
-/// brokkr project (`check` / `test` / `run` in a bare Rust repo). Falls
-/// back to the project label `"brokkr"` when no project is detected.
-pub(crate) fn acquire_cmd_lock_opt(
     project: Option<&Project>,
     project_root: &ProjectRoot,
     build_root: &BuildRoot,
+    run_log: Option<&crate::run_log::RunLog<'_>>,
 ) -> Result<lockfile::LockGuard, DevError> {
     // The stray reap and the stale-guard warning run inside
     // `lockfile::acquire`'s fresh-hold path, so every acquirer gets them -
@@ -77,6 +66,7 @@ pub(crate) fn acquire_cmd_lock_opt(
         project_root,
         build_root,
         tree: configured_tree(),
+        run_log,
     })
 }
 
@@ -134,6 +124,7 @@ pub(crate) fn with_worktree<F, T>(
     dry_run: bool,
     tree: &crate::tree_policy::TreePolicy,
     keep: usize,
+    run_log: Option<&crate::run_log::RunLog<'_>>,
     f: F,
 ) -> Result<T, DevError>
 where
@@ -171,6 +162,7 @@ where
                 project_root,
                 build_root,
                 tree: None,
+                run_log,
             })?;
 
             // Retention runs from `create`'s cut hook: only when a worktree is

@@ -17,8 +17,6 @@
 // Deep lane reporters look up the active command. The watchdog's run
 // handle owns their grouped output state.
 
-pub(crate) use crate::run_log::{RunLog, run_log_kind};
-
 /// One convention phase's green result: its name and, where it has them,
 /// the counts that make the line falsifiable (a rule whose glob stopped
 /// matching shows up as a shrinking number).
@@ -242,8 +240,7 @@ fn cargo_line(commands: bool, line: &str) {
     }
 }
 
-/// Holds a check's report and status line open. The run log is the caller's
-/// ([`RunLog`], reserved before the lock).
+/// Holds a check's report and status line open. Dispatch owns the run log.
 struct RunScope {
     run: Arc<CheckRun>,
 }

@@ -386,9 +386,12 @@ pub struct LockContext<'a> {
     /// from the detected project config. `None` keeps acquisition independent
     /// of any process-global setting.
     pub tree: Option<crate::tree_policy::TreeTarget<'a>>,
+    /// The dispatch reservation to open when this acquisition reaches drain.
+    pub(crate) run_log: Option<&'a crate::run_log::RunLog<'a>>,
 }
 
-/// Proof that the caller holds the global lock, which tree edits require.
+/// Proof that the caller holds the global lock, required for tree edits and
+/// run-log activation.
 /// Only this module mints one: inside a fresh hold's acquisition and in
 /// [`LockGuard::edit_tree`] and [`LockGuard::recover_tree`].
 pub(crate) struct HoldAuthority {
@@ -504,6 +507,7 @@ pub(crate) fn test_hold(
             project_root,
             build_root,
             tree: None,
+            run_log: None,
         },
         &hold_protocol::INERT,
     )
@@ -1223,6 +1227,7 @@ mod tests {
             project_root: &roots.0,
             build_root: &roots.1,
             tree: None,
+            run_log: None,
         }
     }
 

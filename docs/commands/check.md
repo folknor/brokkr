@@ -292,8 +292,9 @@ behave the same way.
 ### Run log
 
 Each run tries to write `.brokkr/check-logs/check-MS.log` under the config
-dir. Other kinds write `test-`, `measure-`, `crit-` and `script-bench-`
-logs beside them. When brokkr opens a log, it keeps that log and up to nine
+dir. Other kinds write `test-`, `crit-` and `script-bench-` logs beside it.
+Commands without a dedicated log kind share the `measure-` prefix and its
+retention budget. When brokkr opens a log, it keeps that log and up to nine
 older regular logs of its kind. The older logs share a 256 MiB budget.
 Legacy `bench-` logs stay outside retention.
 
@@ -302,10 +303,11 @@ omission in the file and keeps the opening context, the start of the first
 explicit error, and recent output. For a single oversized event, it keeps
 the beginning and end. Console and JSON output are unaffected.
 
-brokkr reserves the log before taking the lock and opens it under the lock,
-before the compile-lease drain and toolchain narration. Waiting commands
-can't open or prune logs. An open failure warns and keeps history. Names
-advance past the newest visible same-kind stamp even after a clock rollback.
+brokkr reserves one log before taking the lock. The first fresh hold that
+receives the reservation opens the log before the compile-lease drain and
+toolchain narration. Waiting commands can't open or prune logs. An open
+failure warns and keeps history. Names advance past the newest visible
+same-kind stamp even after a clock rollback.
 Before the Unix epoch, brokkr advances the visible sequence or starts at 1
 when it sees no same-kind logs. If the next name exceeds the filesystem's
 length limit, the open fails and the command continues without a log. If brokkr can't list the whole

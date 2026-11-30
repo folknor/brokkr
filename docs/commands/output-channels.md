@@ -48,6 +48,10 @@ renderer, which keeps a drawn status line intact. Commands such as `check`,
 `.brokkr/check-logs/KIND-MS.log`. See "Run log" in `brokkr man check` for
 what the live log keeps when it reaches its byte limit.
 
+Ordinary output sent to both the console and the log is written in the
+same order to each. Worktree and toolchain details go to the console when
+the run log is unavailable.
+
 Each prefix is padded to ten columns, and a tag of ten or more
 (`[download]`) is followed by one space instead of being cut. The prefixes mean:
 

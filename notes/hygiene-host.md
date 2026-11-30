@@ -89,9 +89,9 @@ Reported by: test-runner, launch-and-install, lock, results-server-and-stores, c
 
 ## HOST-025 - Console and run-log state depend on call order
 
-Sites: `src/output/console.rs`, `src/run_log.rs`, `src/lock/hold_protocol.rs`, `src/context.rs`, `src/cli/visibility.rs`, `src/main_parts/dispatch.rs`.
-Quiet, stream reservation, status enablement, renderer, log file and log reservation are separate globals. `RunLog` infers nesting from a process-global `Option` and holds the reservation mutex across directory I/O, pruning and diagnostics. Log writes happen before renderer acquisition under a separate lock, so disk and screen order can differ. `detail_or_console` can see a log just before it closes. Worktree narration checks quiet before sending, so quiet removes it from the log too. `check`, `test` and `crit` reserve their own logs although dispatch already does. The `measure` log kind comment describes retired modes.
-Enforcement: explicit session and stream ownership with a structured event fan-out. A typed `RunLogKind` with one reservation owner.
+Sites: `src/output/console.rs`.
+Console producers still address a process-wide session and pass rendered text.
+Enforcement: pass the session explicitly to output producers and carry structured events through fan-out.
 Reported by: host-fs-output, config-cli-startup.
 
 ## HOST-027 - Reported failures and cached errors can lose their evidence

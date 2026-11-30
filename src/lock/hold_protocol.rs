@@ -7,7 +7,8 @@
 //! 2. The control service starts.
 //! 3. The free-space gate (`crate::disk_gate`).
 //! 4. The drain: a draining record is published, the queue place is
-//!    claimed, then earlier compile leases are waited out.
+//!    claimed, the invocation's run log opens, then earlier compile leases
+//!    are waited out.
 //! 5. The context's tree policy, when it carries one, is activated, and the
 //!    capability hash, when enabled, is published. Activation comes before
 //!    the hold is registered, so a re-entering acquisition never finds a
@@ -165,7 +166,6 @@ fn refuse_if_stopping() -> Result<(), DevError> {
 }
 
 fn host_drain() -> Result<Option<OwnedFd>, DevError> {
-    crate::run_log::activate_run_log();
     drain_compile_leases().map(Some)
 }
 
@@ -465,6 +465,9 @@ impl Gated {
             );
         }
         refuse_if_stopping()?;
+        if let Some(log) = ctx.run_log {
+            log.activate(super::HoldAuthority::new());
+        }
         let compile_lease = drain()?;
         Ok(Drained {
             compile_lease,

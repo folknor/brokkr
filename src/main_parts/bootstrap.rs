@@ -453,6 +453,7 @@ pub(super) fn run_program(
         false,
         &tree,
         keep,
+        None,
         |wt| launch(wt.as_path(), build_root.as_path(), bin_cfg),
     )
 }
@@ -610,6 +611,7 @@ impl<'a> ProgramTrees<'a> {
             false,
             &self.tree,
             self.keep,
+            None,
             f,
         )
     }
@@ -739,6 +741,7 @@ fn build_snapshot(
             false,
             &tree,
             keep,
+            None,
             |wt| {
                 let _lock = context::reenter_command_lock()?;
                 runnables::cmd_build(wt.as_path(), &store, bin_cfg, name, choice, feat)
@@ -895,9 +898,6 @@ pub(super) fn run_check(
             },
         );
     }
-    // The run log is reserved before the lock and opened under it, so its
-    // narration lands in it. It closes after the watchdog's join.
-    let _log = check_cmd::RunLog::begin(state_root, check_cmd::run_log_kind::CHECK);
     let _lock = context::reenter_command_lock()?;
     // Charge the whole-run ceiling after the lock wait. Disarm it before
     // releasing the hold that owns the tree policy.
