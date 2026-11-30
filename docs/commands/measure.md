@@ -587,10 +587,11 @@ empty queries.
   span measures time between samples. With `--run all`, the header omits it
   because each run has its own sample clock. The header also reports
   abnormal endings and the recorded binary path and digest, when present.
-  With both a path and a valid XXH128 digest, brokkr checks the current file.
-  The check requires an absolute path to a regular file, hashes up to
-  256 MiB and waits up to 2s. The header reports whether the digest matches
-  or why brokkr couldn't verify it.
+  With both a path and a valid XXH128 digest, brokkr automatically checks
+  the current file at that path. The check requires an absolute path to a
+  regular file, hashes up to 256 MiB and waits up to 2s. An in-flight
+  filesystem call can continue past that wait. The header reports whether
+  the digest matches or why brokkr couldn't verify it.
 - **The per-phase summary** (the default view) is a `summary` record, then
   one `phase` record per segment. The human table's columns are Phase,
   Duration, Peak RSS, Peak Anon, Peak Mflt, Disk Read, Disk Write and Avg

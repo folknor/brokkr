@@ -37,13 +37,6 @@ Pbfhogg's reader and brokkr each implement the 64-byte call id, 400-byte sealing
 Enforcement: a small shared codec owning framing, names and single-write emission, shared byte fixtures, and a producer-reported clock identity. Producer sides filed as pbfhogg#85, elivagar#14 and ratatoskr#5.
 Reported by: results-server-and-stores.
 
-## STORE-034 - Typed provenance opens historical paths on today's host
-
-Sites: `src/sidecar_fmt.rs`, `src/preflight/digest.rs`.
-Provenance now requires an absolute path, pins the inode, checks for a regular file, hashes up to 256 MiB within 2 s and reports the reason. Verification is still automatic because the provenance hook has no per-request option, a syscall already in progress can outlast the deadline, and provenance reads the full sample list of the selected run to compute its span even for `--markers`.
-Enforcement: an opt-in verification flag on the request.
-Reported by: results-server-and-stores.
-
 ## Visual projects
 
 ## STORE-036 - Visual approval omits inputs that determine the image

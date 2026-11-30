@@ -610,8 +610,9 @@ fn historical_io(operation: &'static str) -> impl FnOnce(std::io::Error) -> Hist
 }
 
 /// Read a current file named by stored provenance, within a byte and wait
-/// budget. A filesystem syscall can outlast the deadline, so the query
-/// waits on a reply rather than making the worker's syscalls itself.
+/// budget. The worker checks the deadline between filesystem operations.
+/// An in-flight syscall can outlast the deadline, but the query can resume
+/// as soon as its wait for the worker's reply expires.
 pub(crate) fn historical_file_digest(path: &Path) -> Result<FileDigest, HistoricalDigestError> {
     if !path.is_absolute() {
         return Err(HistoricalDigestError::RelativePath);

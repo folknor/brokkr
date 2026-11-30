@@ -221,6 +221,8 @@ pub(crate) fn print_run_info(
         parts.push(format!("commit: {commit}"));
     }
     // Each run has its own sample clock. A session-wide span has no meaning.
+    // Use the same ordered sample query for the header in every view,
+    // including marker exports, so the span has one definition.
     if let Some(run) = run
         && let Some(span) = sample_span(&store.query_sidecar_samples(id, Some(run))?)
     {
@@ -236,8 +238,8 @@ pub(crate) fn print_run_info(
         console.sidecar_error(&line);
     }
 
-    // Every typed view with a provenance header shares this hook. Keep the
-    // check advisory and bound its wait so the view can render.
+    // Check automatically so ordinary inspection warns when the binary has
+    // changed since capture. The advisory check has a byte and wait budget.
     if let Some(path) = &info.binary_path {
         if let Some(hash) = &info.binary_xxh128 {
             let short: String = hash.chars().take(12).collect();
