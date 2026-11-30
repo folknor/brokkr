@@ -10,6 +10,8 @@
 //! `Plain`, `run_cargo` and the profile-taking passthrough, idle and sidecar
 //! spawns `Cargo { phase }`. `supervise_group_leader` is the supervisor
 //! without capture, for a served process-group leader.
+//!
+//! Cargo build runners check disk capacity after preparing the environment.
 
 use std::ffi::OsStr;
 use std::path::Path;
@@ -242,10 +244,10 @@ pub(crate) fn run_cargo_locked(
 ) -> Result<CapturedOutput, DevError> {
     use crate::process::spawn::{self, ChildPolicy};
 
-    let start = Instant::now();
     let isolation = ChildIsolation::Inherit;
     let mut command = ChildPolicy::cargo(None).command("cargo", args, Some(cwd), env, isolation)?;
     crate::disk_gate::check_prepared_cargo(cwd, args, &command)?;
+    let start = Instant::now();
     spawn::capture_stdio(&mut command);
     let (child, registration) = spawn_tracked(Some(hold), |notify| spawn::spawn(command, notify))?;
     let dc = collect_captured(
@@ -1125,9 +1127,12 @@ fn run_captured_limited_unsetting(
     options: ChildOptions,
     allow_capture_truncation: bool,
 ) -> Result<DeadlineCapture, DevError> {
-    let start = Instant::now();
     let policy = crate::process::spawn::ChildPolicy::from_cargo_profile(profile);
     let mut cmd = policy.command_unsetting(program, args, Some(cwd), env, unset, isolation)?;
+    if program == "cargo" && matches!(profile, SpawnProfile::Cargo { .. }) {
+        crate::disk_gate::check_prepared_cargo(cwd, args, &cmd)?;
+    }
+    let start = Instant::now();
     crate::process::spawn::capture_stdio(&mut cmd);
     let child = crate::process::spawn::spawn(cmd, on_spawn)?;
     collect_captured(
@@ -1659,6 +1664,9 @@ pub(crate) fn run_passthrough_full_env(
     lock: &crate::lockfile::LockGuard,
 ) -> Result<PassthroughOutput, DevError> {
     let _guard = crate::shutdown::SigtermGuard::install();
+    if program == Path::new("cargo") {
+        crate::disk_gate::check_cargo(dir, args, env)?;
+    }
     let cmd = crate::process::spawn::ChildPolicy::full_env(
         program,
         args,

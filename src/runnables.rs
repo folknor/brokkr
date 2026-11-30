@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use crate::build_info::InstallRoot;
 use crate::build_purpose::environment::worktree_env;
 use crate::cargo::metadata::{self, PackageId, Query};
 use crate::config::BinConfig;
@@ -583,9 +584,6 @@ pub(crate) fn snapshot_executable(exe: &Path, store: &Path) -> Result<(PathBuf, 
             output::path(exe)
         ))
     })?;
-    // The store sits in the state root; a linked root or store would put
-    // snapshots where maintenance, which never follows them, cannot reclaim.
-    crate::clean::layout::store_dir_under(store.parent().unwrap_or(store), store)?;
     let mut source = std::fs::File::options()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
@@ -597,6 +595,12 @@ pub(crate) fn snapshot_executable(exe: &Path, store: &Path) -> Result<(PathBuf, 
             output::path(exe)
         )));
     }
+    // Validate the state layout before probing the filesystem to which the
+    // staging copy will write. A new store can use its existing ancestor.
+    let state = store.parent().unwrap_or(store);
+    crate::clean::layout::ProjectState::existing_store_dir_under(state, store)?;
+    crate::disk_gate::check_paths(&[("executable snapshot staging", store)])?;
+    crate::clean::layout::store_dir_under(state, store)?;
     let permissions = metadata.permissions();
     let (staging, mut copy) = Staging::create(store)?;
     std::io::copy(&mut source, &mut copy)?;
@@ -978,17 +982,7 @@ pub fn cmd_install(
             && package.bins.as_ref().is_ok_and(|bins| !bins.is_empty());
         planned.push((package, stamp, root, cargo_args, shape.env));
     }
-    // A killed stamp's stage can hold whole binaries in Cargo's bin; clear
-    // it under the lock before Cargo needs the space, stamp or no stamp.
-    let mut swept = Vec::new();
-    for (_, _, root, _, _) in &planned {
-        if let crate::build_info::InstallRoot::Default(root) = root
-            && !swept.contains(root)
-        {
-            crate::build_info::sweep_stages(&root.join("bin"));
-            swept.push(root.clone());
-        }
-    }
+    check_install_publication(planned.iter().map(|(_, _, root, _, _)| root))?;
     let mut objcopy = if needs_objcopy {
         Some(crate::build_info::objcopy()?)
     } else {
@@ -1013,6 +1007,48 @@ pub fn cmd_install(
         stamp_installed(&package, stamp.as_ref(), &root, &stdout, &mut objcopy)?;
     }
     plan.execute(lock)
+}
+
+/// Check each known publication root before the first package installs.
+/// Cargo writes its ledger at the root and stages binaries in bin, which
+/// can reach a separate mount. Unknown config-selected roots stay with Cargo.
+fn check_install_publication<'a>(
+    planned: impl Iterator<Item = &'a InstallRoot>,
+) -> Result<(), DevError> {
+    let mut roots = Vec::new();
+    for root in planned {
+        let (path, sweep) = match root {
+            InstallRoot::Default(path) => (path, true),
+            InstallRoot::Environment(path) => (path, false),
+            InstallRoot::Overridden(_) => continue,
+        };
+        if !roots.contains(&path) {
+            if sweep {
+                // A killed stamp's stage can hold whole binaries. Reclaim
+                // it under the hold before checking available space.
+                crate::build_info::sweep_stages(&path.join("bin"));
+            }
+            roots.push(path);
+        }
+    }
+    let dirs: Vec<_> = roots
+        .into_iter()
+        .flat_map(|root| {
+            [
+                ("Cargo install ledger", root.clone()),
+                // Cargo normalizes its bin destination before publishing.
+                (
+                    "Cargo install binaries",
+                    crate::rustflags::lexical_normalize(&root.join("bin")),
+                ),
+            ]
+        })
+        .collect();
+    let paths: Vec<_> = dirs
+        .iter()
+        .map(|(label, path)| (*label, path.as_path()))
+        .collect();
+    crate::disk_gate::check_paths(&paths)
 }
 
 /// Stamp the bins cargo just installed for `package`, or say why they carry
@@ -1043,15 +1079,19 @@ fn stamp_installed(
         ));
         return Ok(());
     };
-    let root = match root {
-        crate::build_info::InstallRoot::Default(root) => root,
-        crate::build_info::InstallRoot::Overridden(why) => {
-            output::warn(&format!(
-                "{why}, so cargo chose where {}'s bins went - they carry no build stamp",
-                package.name
-            ));
-            return Ok(());
-        }
+    let why = match root {
+        InstallRoot::Default(_) => None,
+        InstallRoot::Environment(_) => Some("CARGO_INSTALL_ROOT is set"),
+        InstallRoot::Overridden(why) => Some(why.as_str()),
+    };
+    if let Some(why) = why {
+        output::warn(&format!(
+            "{why}, so cargo chose where {}'s bins went - they carry no build stamp",
+            package.name
+        ));
+    }
+    let InstallRoot::Default(root) = root else {
+        return Ok(());
     };
     let built = crate::executable_artifact::package_bins(cargo_stdout, &package.id)?;
     let mut names: Vec<&str> = built.iter().map(|a| a.target.as_str()).collect();

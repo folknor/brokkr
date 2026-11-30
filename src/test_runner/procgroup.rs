@@ -59,6 +59,7 @@ pub(super) fn spawn_cargo_process_group(
         env,
         crate::shutdown::ChildIsolation::Inherit,
     )?;
+    crate::disk_gate::check_prepared_cargo(cwd, args, &cmd)?;
     spawn_group(cmd)
 }
 

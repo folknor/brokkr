@@ -5,20 +5,20 @@
 //!    tries the flock only on its turn; a non-blocking try that would pass a
 //!    live waiter refuses with `QueueBusy`.
 //! 2. The control service starts.
-//! 3. The free-space gate (`crate::disk_gate`).
-//! 4. The drain: a draining record is published, the queue place is
+//! 3. The drain: a draining record is published, the queue place is
 //!    claimed, the invocation's run log opens, then earlier compile leases
 //!    are waited out.
-//! 5. The context's tree policy, when it carries one, is activated, and the
+//! 4. The context's tree policy, when it carries one, is activated, and the
 //!    capability hash, when enabled, is published. Activation comes before
 //!    the hold is registered, so a re-entering acquisition never finds a
 //!    half-edited hold; the tree policy's reservation is what lets the
 //!    watchdog see the edits from their first mutation. Dispatch and
 //!    `with_worktree` acquire without a tree and edit through
 //!    `LockGuard::edit_tree` once the hold is live.
-//! 6. The hold goes live: it enters the accounting cgroup before anything is
+//! 5. The hold goes live: it enters the accounting cgroup before anything is
 //!    spawned, then runs the post-hold reaps and warnings.
 //!
+//! Write admission belongs to the operation that knows its destinations.
 //! Until the live owner takes the descriptor, the pre-live owner invalidates
 //! any record it published.
 
@@ -57,9 +57,6 @@ type ServiceStart =
 pub(super) struct HoldEffects {
     /// Start the control socket while the acquisition is draining.
     pub(super) service: ServiceStart,
-    /// Refuse the hold when the disks the command writes to are nearly full.
-    pub(super) disk_gate:
-        fn(crate::cli::CommandId, &crate::project::BuildRoot) -> Result<(), DevError>,
     /// Wait out earlier compilation leases; the returned descriptor is the
     /// exclusive lease held while the capability is published.
     pub(super) drain: fn() -> Result<Option<OwnedFd>, DevError>,
@@ -85,7 +82,6 @@ pub(super) type CgroupEntry =
 /// The effects a real acquisition has.
 pub(super) const HOST_EFFECTS: HoldEffects = HoldEffects {
     service: host_service,
-    disk_gate: crate::disk_gate::check,
     drain: host_drain,
     tree: activate_tree,
     mint_capability: true,
@@ -104,7 +100,6 @@ fn no_tree(_: &LockContext<'_>) -> Result<Option<crate::tree_policy::HeldTree>, 
 
 pub(super) const HOST_EFFECTS_WITHOUT_TREE: HoldEffects = HoldEffects {
     service: host_service,
-    disk_gate: crate::disk_gate::check,
     drain: host_drain,
     tree: no_tree,
     mint_capability: true,
@@ -122,13 +117,11 @@ pub(super) const HOST_EFFECTS_FOR_COMMAND: HoldEffects = HoldEffects {
 
 /// The effects every test hold uses: no drain of the real compile lease
 /// (and so no stray reap, which SIGKILLs host processes), no tree
-/// activation, no capability mint or publication, no post-hold reap, and no
-/// free-space gate (a test must not fail because the host's disk is full).
+/// activation, no capability mint or publication, and no post-hold reap.
 /// What remains is the flock, re-entry, and the lock-file metadata.
 #[cfg(test)]
 pub(super) const INERT: HoldEffects = HoldEffects {
     service: |_| Ok(None),
-    disk_gate: |_, _| Ok(()),
     drain: || Ok(None),
     tree: no_tree,
     mint_capability: false,
@@ -332,8 +325,7 @@ pub(super) fn acquire_at_with(
     // Each transition consumes its predecessor. Their order therefore stays
     // visible here and cannot be rearranged without changing the types.
     let flocked = flocked.start_service(ctx, effects.service)?;
-    let gated = flocked.gate(ctx, effects.disk_gate)?;
-    let drained = gated.drain(ctx, effects.drain)?;
+    let drained = flocked.drain(ctx, effects.drain)?;
     let authorized = drained.authorize(effects.tree, effects.mint_capability, ctx)?;
     let guard = authorized.into_live(effects.cgroup, effects.maintenance);
     // Hooks can consult or re-enter the now-registered hold.
@@ -342,7 +334,7 @@ pub(super) fn acquire_at_with(
     Ok(guard)
 }
 
-/// A fresh exclusive flock, before the free-space gate has admitted work.
+/// A fresh exclusive flock before the draining record is published.
 struct Flocked {
     // Fields are dropped in declaration order. The service must stop first,
     // while the exclusive flock still prevents another acquisition from
@@ -354,7 +346,7 @@ struct Flocked {
     path: PathBuf,
     /// This acquisition's place in the lock queue, when it waited: kept past
     /// the flock until the holder record is published, then claimed
-    /// ([`Gated::drain`]).
+    /// ([`Self::drain`]).
     ticket: Option<super::queue::Ticket>,
     /// Whether the acquisition waited, so it printed the wait line and owes
     /// the acquired one.
@@ -392,27 +384,6 @@ impl Flocked {
         Ok(self)
     }
 
-    /// Check the disk gate after taking the flock and before waiting on any
-    /// compiler lease.
-    fn gate(
-        self,
-        ctx: &LockContext<'_>,
-        gate: fn(crate::cli::CommandId, &crate::project::BuildRoot) -> Result<(), DevError>,
-    ) -> Result<Gated, DevError> {
-        gate(ctx.command, ctx.build_root).map_err(|error| match error {
-            DevError::Preflight(failures) => {
-                DevError::Lock(LockError::acquisition(AcquireRefusal::DiskGate(failures)))
-            }
-            other => other,
-        })?;
-        Ok(Gated(self))
-    }
-}
-
-/// A gated flock. No compiler drain has started yet.
-struct Gated(Flocked);
-
-impl Gated {
     /// Publish a draining record, claim the queue place, then obtain the
     /// exclusive compile lease.
     ///
@@ -427,16 +398,16 @@ impl Gated {
         ctx: &LockContext<'_>,
         drain: fn() -> Result<Option<OwnedFd>, DevError>,
     ) -> Result<Drained, DevError> {
-        let acq_id = self.0.service.as_ref().map(|(id, _)| id);
+        let acq_id = self.service.as_ref().map(|(id, _)| id);
         let state = build_state(ctx, acq_id);
-        self.0.unpublish.armed = true;
-        rewrite_from_state(self.0.fd.as_raw_fd(), &state).map_err(|source| {
+        self.unpublish.armed = true;
+        rewrite_from_state(self.fd.as_raw_fd(), &state).map_err(|source| {
             DevError::Lock(LockError::acquisition(AcquireRefusal::MetadataPublish {
                 stage: MetadataStage::Draining,
                 source,
             }))
         })?;
-        if let Some(ticket) = self.0.ticket.take() {
+        if let Some(ticket) = self.ticket.take() {
             match ticket.claim() {
                 Ok(true) => {}
                 Ok(false) => {
@@ -452,7 +423,7 @@ impl Gated {
             // A stop accepted over the socket since the publish.
             refuse_if_stopping()?;
         }
-        if self.0.waited {
+        if self.waited {
             // Wording fixed on purpose - do not shorten or "improve" it.
             // These two lines have been revised many times, and every terser
             // version was misread by agents: without "you now hold the global
@@ -473,13 +444,13 @@ impl Gated {
             compile_lease,
             // `compile_lease` is declared first so an acquisition refused
             // during authorization releases it before its flocked state.
-            flocked: self.0,
+            flocked: self,
             state,
         })
     }
 }
 
-/// A gated hold whose earlier compilation leases have all drained.
+/// A hold whose earlier compilation leases have all drained.
 struct Drained {
     /// Held until the new capability is published under the exclusive lease.
     compile_lease: Option<OwnedFd>,
@@ -690,7 +661,7 @@ pub(super) fn wait_for_flock(
         if !*waited {
             *waited = true;
             // Deliberately terse, and fixed wording (see the acquired line
-            // in `Gated::drain`): who holds the lock and how busy it is
+            // in `Flocked::drain`): who holds the lock and how busy it is
             // lives in `brokkr lock`, which re-samples on every invocation.
             crate::output::lock_msg("waiting for the brokkr lock ...");
             if let Some(hint) = read_lock_contents(fd).as_ref().and_then(same_agent_hint) {

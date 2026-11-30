@@ -152,6 +152,10 @@ impl Registry {
         Self { anchor, dir }
     }
 
+    pub(super) fn directory(&self) -> &Path {
+        &self.dir
+    }
+
     pub(super) fn file_for(&self, destination: &str) -> PathBuf {
         let digest = tree::sha256_hex(destination.as_bytes());
         self.dir.join(format!("{}.json", &digest[..32]))

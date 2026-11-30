@@ -1,20 +1,21 @@
-//! Free-space policy for build admission and state pressure.
+//! Filesystem capacity policy for planned writes and state pressure.
 //!
-//! Captured Cargo builds check the destinations Cargo reports for their
-//! prepared recipe. Other commands still use an early target probe where
-//! the hold has no recipe. Worktree cuts supply the checkout container
-//! explicitly. A missing observation produces a warning and admits work.
+//! Cargo builds check the destinations Cargo reports for their prepared
+//! recipe. Writers with their own placement supply the paths they will use.
+//! A failed observation warns and admits work. These checks use filesystem
+//! headroom at admission, with no estimate of write size or separate quota
+//! lookup.
 
 use std::path::Path;
 use std::time::Duration;
 
 use crate::error::DevError;
-use crate::host::storage::{Space, StorageInfo, probe_paths};
+use crate::host::storage::{Space, probe_paths};
 use crate::output;
 use crate::output::child::{CaptureCap, ProbeFailure};
 use crate::process::spawn::FullEnv;
 
-/// Refuse a known build destination below this share available to the caller.
+/// Refuse a checked destination below this share available to the caller.
 pub(crate) const MIN_FREE_PERCENT: u64 = 5;
 
 /// Warn about a filesystem holding brokkr state below this share available.
@@ -29,25 +30,6 @@ pub(crate) fn percent(space: Space) -> f64 {
     space.available as f64 * 100.0 / space.total.get() as f64
 }
 
-/// The early fallback for commands whose writes are still checked at hold
-/// acquisition. A captured-build command waits for the recipe, since the
-/// live checkout's default target may be on an unused disk.
-pub(crate) fn check(
-    command: crate::cli::CommandId,
-    build_root: &crate::project::BuildRoot,
-) -> Result<(), DevError> {
-    use crate::cli::CommandId::{Bench, Build, Run, Serve};
-
-    if !command.spec().disk_gate || matches!(command, Bench | Build | Run | Serve) {
-        return Ok(());
-    }
-    let dir = std::env::var_os("CARGO_TARGET_DIR").filter(|d| !d.is_empty());
-    let path = build_root
-        .as_path()
-        .join(dir.as_deref().unwrap_or(std::ffi::OsStr::new("target")));
-    check_paths(&[("target", &path)])
-}
-
 /// Inspect the final environment changes after Cargo setup has evaluated
 /// configured variables and applied explicit removals.
 pub(crate) fn check_prepared_cargo(
@@ -55,6 +37,9 @@ pub(crate) fn check_prepared_cargo(
     args: &[&str],
     command: &std::process::Command,
 ) -> Result<(), DevError> {
+    if !is_cargo_build(cwd, args) {
+        return Ok(());
+    }
     let mut env = FullEnv::inherited();
     env.apply(command);
     check_cargo(cwd, args, &env)
@@ -63,9 +48,7 @@ pub(crate) fn check_prepared_cargo(
 /// Query Cargo in the build's own directory, with the same config inputs
 /// and environment. Workspace metadata runs no build scripts.
 pub(crate) fn check_cargo(cwd: &Path, args: &[&str], env: &FullEnv) -> Result<(), DevError> {
-    if !matches!(args.first(), Some(&("build" | "run")))
-        || !crate::cli::invocation().is_ok_and(|id| id.spec().disk_gate)
-    {
+    if !is_cargo_build(cwd, args) {
         return Ok(());
     }
 
@@ -136,7 +119,23 @@ pub(crate) fn check_cargo(cwd: &Path, args: &[&str], env: &FullEnv) -> Result<()
     check_paths(&paths)
 }
 
-/// Forward the options that these captured build recipes use to choose
+fn is_cargo_build(cwd: &Path, args: &[&str]) -> bool {
+    if !crate::cli::invocation().is_ok_and(|id| id.spec().disk_gate) {
+        return false;
+    }
+    match args.first().copied() {
+        Some("build" | "run" | "check" | "test" | "clippy" | "rustdoc" | "bench") => true,
+        // Install reloads config from the --path package directory while
+        // keeping its cwd. The metadata query can model both when the
+        // package path and cwd are the same. Publication is checked separately.
+        Some("install") => args
+            .windows(2)
+            .any(|pair| pair[0] == "--path" && Path::new(pair[1]) == cwd),
+        _ => false,
+    }
+}
+
+/// Forward the options that these build recipes use to choose
 /// their Cargo configuration. Cargo metadata has no --target-dir option,
 /// so return its operand separately for the environment and path probes.
 fn forward_placement_args<'a>(args: &[&'a str], metadata: &mut Vec<&'a str>) -> Option<&'a str> {
@@ -162,23 +161,19 @@ fn forward_placement_args<'a>(args: &[&'a str], metadata: &mut Vec<&'a str>) -> 
     target
 }
 
-/// Refuse known low space on named destinations. Use one mount snapshot and
-/// report each low mount once. Unknown probes warn and leave admission open.
+/// Refuse known low byte space or exhausted inodes on named destinations.
+/// Use one mount snapshot and report each issue once per mount.
 pub(crate) fn check_paths(paths: &[(&str, &Path)]) -> Result<(), DevError> {
+    if paths.is_empty() {
+        return Ok(());
+    }
     let destinations: Vec<_> = paths.iter().map(|&(_, path)| path).collect();
-    let mut reported_low = std::collections::HashSet::new();
-    let mut low = Vec::new();
+    let mut low_bytes = std::collections::HashSet::new();
+    let mut no_inodes = std::collections::HashSet::new();
+    let mut failures = Vec::new();
     for ((label, path), probe) in paths.iter().zip(probe_paths(&destinations)) {
-        let (mount_id, mount_point, space) = match probe.and_then(|fs| {
-            let StorageInfo {
-                mount_id,
-                mount_point,
-                space,
-                ..
-            } = fs;
-            space.map(|space| (mount_id, mount_point, space))
-        }) {
-            Ok(known) => known,
+        let fs = match probe {
+            Ok(fs) => fs,
             Err(error) => {
                 output::warn(&format!(
                     "could not read free space for {label} ({}) ({error})",
@@ -187,27 +182,41 @@ pub(crate) fn check_paths(paths: &[(&str, &Path)]) -> Result<(), DevError> {
                 continue;
             }
         };
-        if below(space, MIN_FREE_PERCENT) && reported_low.insert(mount_id) {
-            low.push(format!(
-                "{label} ({}) is on {}, which has {} available of {} ({:.1}%)",
+        match fs.space {
+            Ok(space) if below(space, MIN_FREE_PERCENT) && low_bytes.insert(fs.mount_id) => {
+                failures.push(format!(
+                    "{label} ({}) is on {}, which has {} available of {} ({:.1}%, below {MIN_FREE_PERCENT}%)",
+                    output::path(path),
+                    output::path(&fs.mount_point),
+                    output::format_bytes(space.available),
+                    output::format_bytes(space.total.get()),
+                    percent(space),
+                ));
+            }
+            Err(error) => output::warn(&format!(
+                "could not read free space for {label} ({}) ({error})",
                 output::path(path),
-                output::path(&mount_point),
-                output::format_bytes(space.available),
-                output::format_bytes(space.total.get()),
-                percent(space),
+            )),
+            Ok(_) => {}
+        }
+        if fs.available_inodes == Some(0) && no_inodes.insert(fs.mount_id) {
+            failures.push(format!(
+                "{label} ({}) is on {}, which has no available inodes",
+                output::path(path),
+                output::path(&fs.mount_point),
             ));
         }
     }
-    if low.is_empty() {
+    if failures.is_empty() {
         return Ok(());
     }
-    low.push(format!(
-        "refusing to run with less than {MIN_FREE_PERCENT}% free. Free space first: \
-         `brokkr clean` (scratch), `brokkr clean --cargo` (this package's build \
-         artifacts), `brokkr clean --worktrees` (benchmark worktrees, each with its own \
-         target/)"
-    ));
-    Err(DevError::Preflight(low))
+    failures.push(
+        "Free space or inodes with `brokkr clean` for scratch, \
+         `brokkr clean --cargo` for this package's build artifacts, or \
+         `brokkr clean --worktrees` for benchmark worktrees."
+            .into(),
+    );
+    Err(DevError::Preflight(failures))
 }
 
 #[cfg(test)]
@@ -230,19 +239,6 @@ mod tests {
         assert!(!low(5, 100));
         assert!(!low(50, 100));
         assert!(low(0, u64::MAX));
-    }
-
-    #[test]
-    fn exempt_commands_skip_the_early_probe() {
-        let (_, root) = crate::project::detect_roots().unwrap();
-        for command in [
-            crate::cli::CommandId::Clean,
-            crate::cli::CommandId::Env,
-            crate::cli::CommandId::Fstrim,
-        ] {
-            assert!(!command.spec().disk_gate);
-            assert!(check(command, &root).is_ok());
-        }
     }
 
     #[test]

@@ -318,9 +318,10 @@ Worktrees share a pre-existing directory because a sandboxed agent needs
 that directory in its writable roots before it can create a slot there.
 Their isolated target dirs live under the project's own effective target
 dir (`TARGET/brokkr-worktrees/...`), so a worktree build writes to the same
-disk as any other build using that target root. The free-space gate checks
-the worktree container at the cut and uses the Cargo recipe before a
-captured build. See `brokkr man clean` for the disk gate. If a reused
+disk as any other build using that target root. Brokkr checks the slot
+parent and Git's registration directory before a cut, then checks the
+Cargo recipe's destinations before compilation. See `brokkr man clean`
+for the disk gate. If a reused
 slot's target link points outside the current target root, brokkr refuses reuse.
 Remove the link to let brokkr recreate it under the current root.
 
@@ -634,6 +635,10 @@ It then stamps the bins each one installed (see Build stamp) and runs the
 project's `[[install]]` steps (see Post-install steps). `cargo install
 --path` installs every bin the package has, so the selection is by package,
 not by target.
+
+Before the first package installs, brokkr checks capacity for Cargo's
+ledger and bin directory under the default root or `CARGO_INSTALL_ROOT`.
+See `brokkr man clean` for the disk gate.
 
 Each `cargo install` runs with `--color=never --message-format=json` and
 its output captured, as `run`'s build is. A `[build]` line announces it and
@@ -949,6 +954,8 @@ fingerprint. A destination may not:
 brokkr follows a symlinked parent, such as `~/.claude` pointing into a
 dotfiles repo; the destination itself is never a symlink. brokkr creates
 missing parents only once every check has passed.
+When a copy will write, brokkr checks capacity for its staging parent
+and ownership registry before creating any missing parents.
 
 brokkr judges these rules on canonical paths, and also by the identity of
 the destination and its ancestors, so a bind mount or other alias of a

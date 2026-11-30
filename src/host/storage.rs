@@ -31,6 +31,7 @@ pub(crate) struct StorageInfo {
     pub model: Option<String>,
     pub rotational: Option<bool>,
     pub space: Result<Space, Arc<io::Error>>,
+    pub available_inodes: Option<libc::fsfilcnt_t>,
 }
 
 pub(crate) type StorageProbe = Result<StorageInfo, Arc<io::Error>>;
@@ -66,6 +67,10 @@ fn probe_storage(
         .ok()
         .and_then(|meta| block_device(meta.dev()))
         .map_or((None, None), |disk| block_device_info(&disk.node));
+    let (space, available_inodes) = match statvfs(&file) {
+        Ok(stats) => (statvfs_bytes(&stats), inode_availability(&stats)),
+        Err(error) => (Err(error), None),
+    };
     Ok(StorageInfo {
         mount_id: id,
         mount_point: mount.point.clone(),
@@ -74,7 +79,8 @@ fn probe_storage(
         options: storage_options(mount),
         model,
         rotational,
-        space: statvfs_bytes(&file).map_err(Arc::new),
+        space: space.map_err(Arc::new),
+        available_inodes,
     })
 }
 
@@ -140,18 +146,30 @@ fn storage_options(mount: &mountinfo::Mount<'_>) -> String {
     options
 }
 
-fn statvfs_bytes(file: &File) -> io::Result<Space> {
+fn statvfs(file: &File) -> io::Result<libc::statvfs> {
     let mut buf: libc::statvfs = unsafe { std::mem::zeroed() };
     // SAFETY: the descriptor stays open and buf is a valid output buffer.
     if unsafe { libc::fstatvfs(file.as_raw_fd(), &mut buf) } != 0 {
         return Err(io::Error::last_os_error());
     }
+    Ok(buf)
+}
+
+#[allow(clippy::unnecessary_cast, reason = "statvfs field widths vary by libc ABI")]
+fn statvfs_bytes(buf: &libc::statvfs) -> io::Result<Space> {
     let fragment_size = buf.f_frsize as u64;
     let total = (buf.f_blocks as u64).saturating_mul(fragment_size);
     let total = std::num::NonZeroU64::new(total)
         .ok_or_else(|| io::Error::other("filesystem reports zero capacity"))?;
     let available = (buf.f_bavail as u64).saturating_mul(fragment_size);
     Ok(Space { available, total })
+}
+
+/// Filesystems without an inode count can report zero or an all-ones
+/// sentinel. Only a finite, positive total makes zero available meaningful.
+fn inode_availability(buf: &libc::statvfs) -> Option<libc::fsfilcnt_t> {
+    (buf.f_files > 0 && buf.f_files < libc::fsfilcnt_t::MAX && buf.f_favail <= buf.f_files)
+        .then_some(buf.f_favail)
 }
 
 fn block_device_info(disk: &Path) -> (Option<String>, Option<bool>) {
@@ -203,6 +221,21 @@ pub(crate) fn block_device_numbers(node: &Path) -> Option<(u32, u32)> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_available_inodes_requires_a_reported_total() {
+        // SAFETY: statvfs is a C struct containing only integer fields.
+        let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+        assert_eq!(inode_availability(&stats), None);
+        stats.f_files = libc::fsfilcnt_t::MAX;
+        assert_eq!(inode_availability(&stats), None);
+        stats.f_files = 100;
+        assert_eq!(inode_availability(&stats), Some(0));
+        stats.f_favail = 99;
+        assert_eq!(inode_availability(&stats), Some(99));
+        stats.f_favail = libc::fsfilcnt_t::MAX;
+        assert_eq!(inode_availability(&stats), None);
+    }
 
     #[test]
     fn missing_leaf_uses_its_mount_and_a_dangling_symlink_is_unknown() {

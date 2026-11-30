@@ -1077,7 +1077,7 @@ fn include_targets(
 
 /// Cargo's `paths::normalize_path`: `.` dropped and `..` popping its textual
 /// parent, without touching the filesystem.
-fn lexical_normalize(path: &Path) -> PathBuf {
+pub(crate) fn lexical_normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {

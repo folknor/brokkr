@@ -375,12 +375,11 @@ pub struct LockContext<'a> {
     /// scopes a configured hold by its key and an unconfigured one by its
     /// state root, and any string, the empty one included, is a valid key.
     pub project: Option<&'a str>,
-    /// The parsed command; its spec decides the disk-gate exemption and its
-    /// name is what the lock file records.
+    /// The parsed command whose name the lock file records.
     pub command: crate::cli::CommandId,
     /// The config/state root, recorded as the holder's display identity.
     pub project_root: &'a crate::project::ProjectRoot,
-    /// The code tree whose `target` the disk gate probes.
+    /// The code tree for this hold's effects.
     pub build_root: &'a crate::project::BuildRoot,
     /// The build root and policy a fresh hold applies ([`crate::tree_policy`]),
     /// from the detected project config. `None` keeps acquisition independent
@@ -490,7 +489,7 @@ fn lock_home() -> Result<Option<PathBuf>, DevError> {
 
 /// A hold on this test process's scratch lock ([`lock_home`]) with no host
 /// effects: no control service, no drain, no capability of its own, no reap,
-/// no tree policy and no disk gate. It is what [`hold_for_new_work`] finds, so code
+/// and no tree policy. It is what [`hold_for_new_work`] finds, so code
 /// under test may build; a cargo it starts keeps the capability the test
 /// process inherited, which is what admits its compilers.
 #[cfg(test)]
@@ -1077,27 +1076,6 @@ mod tests {
         });
         wait(&me, None, &dir).unwrap();
         release.join().unwrap();
-    }
-
-    /// A refused gate releases the lock: the next acquirer takes it at once.
-    #[test]
-    fn a_refused_disk_gate_releases_the_lock() {
-        fn refuse(_: crate::cli::CommandId, _: &crate::project::BuildRoot) -> Result<(), DevError> {
-            Err(DevError::Preflight(vec!["disk full".to_owned()]))
-        }
-        let path = tmp_lock("disk-gate.lock");
-        let ctx = ctx();
-        let refusing = HoldEffects {
-            disk_gate: refuse,
-            ..INERT
-        };
-        assert!(acquire_at(&path, &ctx, &refusing).is_err());
-        assert!(
-            !flock_is_held(&path),
-            "a refused hold must not keep the flock"
-        );
-        let guard = acquire_at(&path, &ctx, &INERT).unwrap();
-        drop(guard);
     }
 
     /// The fresh-hold hook is where the stray reap and the guard warning live,

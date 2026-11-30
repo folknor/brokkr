@@ -194,6 +194,8 @@ saved something. A run interrupted before that swap leaves the baseline as
 it was; after it, the baseline is the new one. The next run clears the
 stage. A measuring run's HTML report, when criterion writes one, moves with
 the baseline; a comparison's is written into a scratch copy and not kept.
+Brokkr checks capacity in `labels/` before creating the stage. See
+`brokkr man clean` for the disk gate.
 
 A symlink in a criterion tree brokkr copies from, or in the staged tree
 after the run, refuses, as does a symlinked `labels`, `bench` or `.brokkr`

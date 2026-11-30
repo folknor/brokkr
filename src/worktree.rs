@@ -43,8 +43,8 @@
 //! *effective* target dir (`cargo metadata`'s `target_directory`, which already
 //! accounts for `CARGO_TARGET_DIR`, `build.target-dir` and a `target` symlink),
 //! so a worktree build lands on the same disk as every other build of the
-//! project. The worktree cut checks its container. Captured Cargo builds
-//! check the final recipe's directories before compiling.
+//! project. The worktree cut checks the slot parent and Git's registration
+//! directory. Cargo builds check the final recipe's directories before compiling.
 //! Each worktree still gets its own directory there: sharing one with the
 //! live tree lets a reused worktree re-link a stale binary (see
 //! `build::cargo_build`). Builds are pinned to the destination constructed
@@ -56,8 +56,8 @@
 //!
 //! Admission checks that the checkout is pristine after cargo config recovery
 //! and then finds the tracked files left as LFS pointers
-//! ([`crate::worktree_lfs`]). A cut is gated on the container's free
-//! space and runs `git worktree add` with `GIT_LFS_SKIP_DOWNLOAD_ERRORS=1`, so
+//! ([`crate::worktree_lfs`]). A cut checks capacity before it runs
+//! `git worktree add` with `GIT_LFS_SKIP_DOWNLOAD_ERRORS=1`, so
 //! an object the LFS server can't serve stays a pointer instead of failing
 //! the checkout.
 //!
@@ -404,9 +404,7 @@ impl Worktree {
     /// hook runs after a stale slot is removed, or a lost Git registration at
     /// the checkout path is cleared, so a cut that must refuse evicts nothing.
     ///
-    /// A cut is gated on the container's free space, like a build is on its
-    /// target's: the checkout is written there, which may be a different disk
-    /// from the target.
+    /// A cut checks capacity where Git writes the checkout and registration.
     ///
     /// The caller must hold the global lock: this removes and creates
     /// directories another brokkr may be building in.
@@ -488,7 +486,7 @@ impl Worktree {
             )));
         }
 
-        crate::disk_gate::check_paths(&[("worktrees", &container()?)])?;
+        check_cut_capacity(git_root, &dir)?;
 
         // The path is made free before the cut hook, so a replacement that
         // must refuse (a serve pin, a Git lock, a launch lease, a backup)
@@ -1052,6 +1050,25 @@ fn git_file(checkout: &Path) -> Result<Option<(PathBuf, Option<OsString>)>, DevE
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
+}
+
+/// The slot parent can be its own mount. Git registers the linked checkout
+/// in the origin repository, which can be on a separate filesystem.
+fn check_cut_capacity(git_root: &Path, slot_parent: &Path) -> Result<(), DevError> {
+    let mut paths = vec![("worktree slot parent", slot_parent)];
+    let registration;
+    match git_common_dir(git_root) {
+        Ok(common) => {
+            registration = common.join("worktrees");
+            paths.push(("Git worktree registration", &registration));
+        }
+        Err(DevError::Interrupted) => return Err(DevError::Interrupted),
+        Err(error) => output::warn(&format!(
+            "could not locate the Git worktree registration directory for {} ({error})",
+            output::path(git_root)
+        )),
+    }
+    crate::disk_gate::check_paths(&paths)
 }
 
 fn git_common_dir(git_root: &Path) -> Result<PathBuf, DevError> {

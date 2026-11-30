@@ -139,7 +139,6 @@ pub enum AcquireRefusal {
     InsideCompilation {
         marker: &'static str,
     },
-    DiskGate(Vec<String>),
     DrainTimeout {
         waited: Duration,
     },
@@ -240,13 +239,6 @@ impl fmt::Display for AcquireRefusal {
                  compile lease that a new hold must drain. Run the brokkr command outside the \
                  build - a build script or proc macro cannot drive brokkr."
             ),
-            Self::DiskGate(failures) => {
-                f.write_str("preflight failed:")?;
-                for failure in failures {
-                    write!(f, "\n  - {failure}")?;
-                }
-                Ok(())
-            }
             Self::DrainTimeout { waited } => write!(
                 f,
                 "compilation leases did not drain within {}s. A compiler started before this \
@@ -330,7 +322,6 @@ impl std::error::Error for AcquireRefusal {
             | Self::Busy { .. }
             | Self::QueueBusy
             | Self::InsideCompilation { .. }
-            | Self::DiskGate(_)
             | Self::DrainTimeout { .. }
             | Self::Entropy { .. }
             | Self::SocketDirectory { .. } => None,

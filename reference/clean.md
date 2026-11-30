@@ -90,19 +90,29 @@ brokkr-designated directory is how clean spares it, with no special case:
 
 `src/disk_gate.rs` owns the admission and state-pressure thresholds. The
 probe in `src/host/storage.rs` reads one mount table per batch. It gets
-the kernel mount ID and available bytes from the same open path
-descriptor. The ID groups reports even when source names or path
+the kernel mount ID, available bytes and reported inodes from the same
+open path descriptor. The ID groups reports even when source names or path
 spellings differ. Separate bind mounts have their own IDs. Storage and
 bench host sampling both resolve backing block devices from `st_dev` and
 use the parent of a partition.
 
-Captured Cargo builds probe from their effective environment after
-`cargo_env` evaluation. The metadata query uses the same cwd and Cargo
-config arguments. The gate also checks the worktree container at a cut.
-Commands that still gate at lock acquisition use the earlier target
-probe, before the command has resolved a build plan. State pressure is
-advisory. A missing observation produces a warning and leaves
-admission open.
+Cargo build runners probe after `cargo_env` evaluation and caller
+removals. The metadata query uses the launch cwd and Cargo config
+arguments. For an install from a member in another directory, Cargo
+retains its cwd and reloads config from the package path. A metadata
+query has one cwd for both and cannot model that placement.
+
+Worktree cuts check the slot parent and Git's registration directory.
+Executable snapshots, Criterion stages and install copies check the
+directory that holds the staging copy. Install checks the registry for
+copy steps. It checks Cargo's ledger and bin directory when the install
+root comes from the default or the environment.
+
+The hold protocol has no storage probe. State pressure is advisory.
+Missing destination or byte observations warn. The gate uses a zero
+available inode count only with a finite, positive inode total. It
+observes current filesystem figures and cannot promise space for the
+whole operation or account for quotas outside those figures.
 
 ## Store maintenance
 

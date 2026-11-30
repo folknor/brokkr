@@ -642,6 +642,7 @@ mod tests {
             options: "rw".to_owned(),
             model: None,
             rotational: None,
+            available_inodes: None,
             space: if total == 0 {
                 Err(io::Error::other("zero capacity").into())
             } else {

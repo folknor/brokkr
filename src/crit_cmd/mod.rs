@@ -212,8 +212,8 @@ pub(crate) fn run(
         run_log,
         |wt| {
             // The lock context's state root is the *project* root, what
-            // `brokkr lock` displays; its build root is the tree this closure
-            // builds in, whose `target` the disk gate probes.
+            // `brokkr lock` displays. The Cargo launch checks its prepared
+            // target and build directories in the tree selected here.
             let _lock = acquire_cmd_lock(project.as_ref(), project_root, wt, run_log)?;
             let build_root = wt.as_path();
 

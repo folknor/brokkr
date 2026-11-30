@@ -14,23 +14,31 @@ brokkr clean [--worktrees] [--cargo [PKG]] [--all] [--dry-run]
 
 ## Disk gate
 
-Brokkr refuses a build when a filesystem it checks has less than 5% of
-its size available to the caller. Before a captured Cargo build for
-`build`, `run`, `serve` or `bench`, brokkr asks Cargo where that build
-writes its target files and intermediates. This includes Cargo config,
-environment overrides and the isolated destination for a `--commit`
-build. Cutting a worktree also checks the checkout container.
+Brokkr checks capacity before writes with planned destinations. It
+refuses when a checked filesystem has less than 5% of its byte capacity
+available to the caller or reports zero available inodes.
 
-Other locked commands still check the invocation's `target` at lock
-acquisition. A nonempty `CARGO_TARGET_DIR` takes its place, with relative
-values resolved from the invocation directory. `clean`, `env` and
-`fstrim` are exempt.
+Before compilation, brokkr asks Cargo where the prepared command writes
+its target files and intermediates. The probe uses the command's Cargo
+config and environment. This covers validation lanes, benchmark builds
+and isolated `--commit` builds. For `install`, the compilation probe
+applies to packages in Cargo's working directory.
+
+Worktree cuts check the slot parent and Git's registration directory.
+Brokkr also checks executable snapshot and Criterion baseline staging.
+`install` checks known Cargo publication roots, plus the staging parent
+and registry for a copy step that will write. `clean`, `env` and `fstrim`
+can run on a full disk.
 
 Brokkr follows symlinks and checks the nearest existing ancestor of a
 directory it will create. If brokkr cannot determine a destination or
-read its free space, it warns and allows work to proceed. `brokkr env`
-shows free space for configured paths. Its data, scratch and host target
-rows describe storage and can differ from the destinations a build uses.
+read its free bytes, it warns and allows work to proceed based on the
+observations it has. Filesystems without a usable inode total are
+checked for bytes alone. The gate uses current filesystem figures.
+Write sizes and quotas the filesystem does not report remain unknown.
+
+`brokkr env` shows free space for configured paths. Its data, scratch and
+host target rows can differ from the destinations a build uses.
 
 ## Ownership
 

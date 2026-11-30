@@ -161,8 +161,10 @@ pub(crate) enum InstallRoot {
     /// The cargo home: brokkr passes it as `--root`, so cargo and the stamp
     /// agree on the directory by construction, and cargo appends `bin`.
     Default(PathBuf),
-    /// `CARGO_INSTALL_ROOT` or an `install.root` in a config cargo reads:
-    /// install leaves cargo to choose and stamps nothing.
+    /// The explicit environment override, anchored to Cargo's physical cwd
+    /// for capacity checks. Install leaves stamping to the default root.
+    Environment(PathBuf),
+    /// The config leaves the root to Cargo and install stamps nothing.
     Overridden(String),
 }
 
@@ -172,28 +174,26 @@ pub(crate) enum InstallRoot {
 /// cargo's cwd. Reading both is conservative: an override in either keeps
 /// brokkr out of the choice.
 ///
-/// Cargo's `--root` beats both, so the override answer is brokkr's policy of
-/// leaving a user's chosen root alone, not a Cargo necessity. brokkr does not
-/// resolve that root itself to stamp there: Cargo offers no stable query for
-/// it, and its precedence and relative-path anchoring would be modelled
-/// again. Cargo's own install ledger (`.crates2.json`) is no substitute: its
-/// format is internal and it keeps bins from earlier installs of the package.
+/// Cargo's `--root` beats both. Brokkr passes it only for the default
+/// location and stamps the bins there. The environment override gives
+/// brokkr a path for capacity checks. Cargo offers no stable query for the
+/// config-selected root, whose precedence and anchoring Cargo applies.
 pub(crate) fn install_root(
     build_root: &Path,
     package_dir: &Path,
     env: EffectiveEnv<'_>,
 ) -> Result<InstallRoot, DevError> {
-    // The [cargo_env] parser reserves CARGO* names, including this override.
-    if env
+    // Anchor path-valued environment overrides in the cwd Cargo sees. The
+    // [cargo_env] parser reserves CARGO* names, including these overrides.
+    let cwd = rustflags::physical_cwd(build_root)?;
+    if let Some(root) = env
         .get_os("CARGO_INSTALL_ROOT")
-        .is_some_and(|value| !value.is_empty())
+        .filter(|value| !value.is_empty())
     {
-        return Ok(InstallRoot::Overridden("CARGO_INSTALL_ROOT is set".into()));
+        return Ok(InstallRoot::Environment(cwd.join(root)));
     }
     // Cargo keeps its cwd and home when `install --path` reloads config
-    // from the spelled package path. Resolve the physical cwd first so
-    // relative CARGO_HOME and the build chain use Cargo's actual directory.
-    let cwd = rustflags::physical_cwd(build_root)?;
+    // from the spelled package path.
     let home = rustflags::cargo_home(&cwd, env)?;
     let package_dir = cwd.join(package_dir);
     for dir in [&package_dir, &cwd] {

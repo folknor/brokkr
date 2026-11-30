@@ -374,7 +374,13 @@ impl Plan<'_> {
         };
         let mut resolved = resolve(to, &home.home).map_err(|msg| refused(step, &msg))?;
         let mut admission = judge(&resolved)?;
-        if create {
+        if create && !matches!(admission, Admission::Unchanged) {
+            // Stage beside the destination and journal in the registry. An
+            // earlier run step can change either mount before this check.
+            crate::disk_gate::check_paths(&[
+                ("install copy staging", &resolved.parent),
+                ("install copy registry", home.registry.directory()),
+            ])?;
             // Created from the very base the first pass checked, then
             // judged again on what was created.
             resolved = create_parents(&resolved, &home.home).map_err(|msg| refused(step, &msg))?;

@@ -191,9 +191,14 @@ impl Store {
     /// from the state root down real. Whatever an interrupted run left there
     /// is removed first; the lock makes the stage this process's alone.
     pub fn fresh_stage(&self) -> Result<PathBuf, DevError> {
-        crate::clean::layout::store_dir_under(self.state_root(), &self.labels())?;
+        let labels = self.labels();
         let stage = self.stage();
-        remove_owned(&stage)?;
+        // Remove the stale stage before measuring the headroom available for
+        // the new generation. The labels directory is the writer's parent.
+        if crate::clean::layout::ProjectState::existing_store_dir_under(self.state_root(), &labels)? {
+            remove_owned(&stage)?;
+        }
+        crate::disk_gate::check_paths(&[("Criterion staging", &labels)])?;
         crate::clean::layout::store_dir_under(self.state_root(), &Self::criterion_of(&stage))?;
         Ok(stage)
     }
