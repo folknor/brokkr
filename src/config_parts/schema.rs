@@ -127,6 +127,8 @@ pub struct DevConfig {
     /// `None` when the project has no `[bin]` section (discovery still
     /// works; the section only curates ambiguity). See [`BinConfig`].
     pub bin: Option<BinConfig>,
+    /// Named invocations of `brokkr run` from `[program.NAME]`.
+    pub programs: BTreeMap<String, Program>,
     /// `[[install]]` steps `brokkr install` runs after every package's
     /// `cargo install` succeeded, in composed order. Empty when none are
     /// declared. See [`InstallStep`] and [`crate::install_step`].
@@ -213,8 +215,6 @@ pub struct BinConfig {
     /// them. Unset means `gate`. Only meaningful alongside `install`, and
     /// only without a `[member_check]` table, which supersedes it.
     pub install_feature_check: Option<Cadence>,
-    /// Named `brokkr run` shortcuts from `[bin.run.NAME]`.
-    pub run: BTreeMap<String, RunShortcut>,
 }
 
 impl BinConfig {
@@ -227,14 +227,29 @@ impl BinConfig {
     }
 }
 
-/// The target, optional peer and leading program arguments for a run shortcut.
+/// A named run with fixed leading arguments.
+#[derive(Debug, Clone)]
+pub struct Program {
+    pub args: Vec<String>,
+    pub kind: ProgramKind,
+}
+
+#[derive(Debug, Clone)]
+pub enum ProgramKind {
+    Cargo {
+        bin: String,
+        build: ProgramBuild,
+        commands: BTreeMap<String, ProgramBuild>,
+    },
+    Command(Vec<String>),
+}
+
+/// Build settings supplied by a program or one of its argument keys.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RunShortcut {
-    pub bin: String,
-    pub with: Option<String>,
-    #[serde(default)]
-    pub args: Vec<String>,
+pub struct ProgramBuild {
+    pub profile: Option<crate::build::RustProfile>,
+    pub with: Option<Vec<String>>,
 }
 
 /// One `[[install]]` entry: a named post-install step. Exactly one action key

@@ -1,9 +1,10 @@
 //! Top-level and project command dispatch.
 
 use super::bootstrap::{
-    ProgramRequest, ServeRequest, WithTarget, require_detection, run_build, run_check, run_clippy,
+    ServeRequest, WithTarget, require_detection, run_build, run_check, run_clippy,
     run_deps, run_install, run_man, run_program, run_serve, run_wc,
 };
+use super::run_programs::{RunRequest, program_features};
 use crate::bench::runner::{BenchArgs, Request as BenchRequest};
 use crate::clean::CleanOpts;
 use crate::clean::{cargo_clean_package, cmd_clean};
@@ -37,6 +38,10 @@ pub(super) fn run(
         spec.require(&detection.project)?;
     }
     validate_before_dispatch(&cli.command)?;
+    let run = match &cli.command {
+        Command::Run(command) => Some(RunRequest::resolve(console, command, detection)?),
+        _ => None,
+    };
     // Resolve the mode before any project state or lock is created.
     let bench_args = match &cli.command {
         Command::Bench(command) => Some(BenchArgs::from(command)),
@@ -138,7 +143,10 @@ pub(super) fn run(
             .as_ref()
             .is_some_and(|(dir, policy)| cargo_tree_needs_lock(dir, policy));
     context::set_configured_tree(tree.filter(|_| !reads_only || needs_tree_lock));
-    let historical = spec.uses_worktree(&cli.command)?;
+    let historical = match &run {
+        Some(run) => run.uses_worktree_only(),
+        None => spec.uses_worktree(&cli.command)?,
+    };
     // The edit borrows the hold, so it is undone before the hold can go.
     let _tree = match (&lock, detection) {
         (Some(lock), Some(d)) if !historical => Some(lock.edit_tree(
@@ -218,21 +226,10 @@ pub(super) fn run(
             },
         ),
 
-        Command::Run(cli::RunCmd {
-            name,
-            program,
-            args,
-        }) => run_program(
+        Command::Run(_) => run_program(
             console,
-            &ProgramRequest {
-                name: name.as_deref(),
-                choice: profile_choice(program.debug, program.release, program.profile.as_ref())
-                    .as_ref(),
-                feat: &program_features(program),
-                commit: program.commit.as_deref(),
-                with: with_target(program).as_ref(),
-                args,
-            },
+            lock.as_ref().ok_or_else(|| DevError::Internal("run requires the lock".into()))?,
+            run.ok_or_else(|| DevError::Internal("run was not resolved".into()))?,
             detection,
         ),
         Command::Serve(cli::ServeCmd {
@@ -489,26 +486,9 @@ fn validate_before_dispatch(command: &Command) -> Result<(), DevError> {
     Ok(())
 }
 
-/// The program's own feature selection from the shared `run`/`serve` flags.
-fn program_features(program: &cli::ProgramArgs) -> runnables::FeatureArgs<'_> {
-    runnables::FeatureArgs {
-        features: &program.features,
-        all: program.all_features,
-        no_default: program.no_default_features,
-    }
-}
-
-/// The `--with` target the shared `run`/`serve` flags name, if any.
+/// The explicit `--with` target when serving.
 fn with_target(program: &cli::ProgramArgs) -> Option<WithTarget<'_>> {
-    program.with.as_deref().map(|name| WithTarget {
-        name,
-        commit: program.with_commit.as_deref(),
-        feat: runnables::FeatureArgs {
-            features: &program.with_features,
-            all: program.with_all_features,
-            no_default: program.with_no_default_features,
-        },
-    })
+    program.with.as_deref().map(|name| WithTarget::new(name, program))
 }
 
 // The project command table: one arm per subcommand, so its size tracks the CLI's.

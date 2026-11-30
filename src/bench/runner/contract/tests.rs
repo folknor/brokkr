@@ -42,7 +42,7 @@ fn findings(console: &ConsoleSession, name: &str, source: &str) -> Vec<String> {
     std::fs::write(dir.join("cat.lua"), SCRIPT).unwrap();
     std::fs::create_dir_all(dir.join("tests")).unwrap();
     std::fs::write(dir.join("tests/cat.lua"), source).unwrap();
-    let (_, config, _, sources) = crate::config::load_with_sources(console, &dir, &dir).unwrap();
+    let (_, config, _, sources) = crate::config::load_with_sources(console, &dir).unwrap();
     assert_eq!(
         config.bench_tests.as_deref(),
         Some(dir.join("tests").as_path())

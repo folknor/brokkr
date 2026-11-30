@@ -155,7 +155,7 @@ In depth: `brokkr man clippy`."
     /// Run `cargo fmt`. All arguments are forwarded raw.
     #[command(display_order = 0)]
     Fmt(FmtCmd),
-    /// Run a bin or example target by name (`cargo run`).
+    /// Run a configured program, bin or executable example.
     ///
     /// Targets are discovered from cargo metadata across the whole workspace:
     /// every bin and every example is runnable by its target name. The bare
@@ -164,8 +164,8 @@ In depth: `brokkr man clippy`."
     /// forwarded raw to the program after `--`. Flags for brokkr
     /// (`--debug`/`--release`, `--features`) go before the name.
     ///
-    /// A configured run shortcut forwards everything after its name to the
-    /// program. See `[bin.run.NAME]` in `brokkr man config`.
+    /// A configured program forwards everything after its name to the
+    /// program. See `[program.NAME]` in `brokkr man config program`.
     ///
     /// In depth: `brokkr man run`.
     #[command(display_order = 0)]
@@ -751,12 +751,16 @@ pub(crate) struct FmtCmd {
 // `brokkr run`'s arguments; see `Command::Run`.
 #[derive(Args)]
 pub(crate) struct RunCmd {
-    /// Bin or example target name (bare form: `[bin] default`)
+    /// Program, bin or example name (bare form: `[bin] default`)
     // `value_terminator`: a `--` reached while NAME is still unfilled ends
     // NAME empty and starts ARGS, so `run -- ARGS` is the bare form and every
     // later `--` is forwarded literally.
     #[arg(value_terminator = "--")]
     pub(crate) name: Option<String>,
+
+    /// Run this Cargo bin directly, bypassing configured programs
+    #[arg(long, value_name = "NAME", conflicts_with = "name")]
+    pub(crate) bin: Option<String>,
 
     #[command(flatten)]
     pub(crate) program: ProgramArgs,

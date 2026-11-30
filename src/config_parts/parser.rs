@@ -58,8 +58,7 @@ pub fn load(
     console: &ConsoleSession,
     project_root: &Path,
 ) -> Result<(Project, DevConfig, project_config::ProjectConfig), DevError> {
-    let (project, config, project_config, _) =
-        load_with_sources(console, project_root, project_root)?;
+    let (project, config, project_config, _) = load_with_sources(console, project_root)?;
     Ok((project, config, project_config))
 }
 
@@ -100,6 +99,7 @@ fn parse_dev_config(table: &toml::Table, sources: &ConfigSources) -> Result<DevC
     let deps = parse_deps(table)?;
     let lints = parse_lints(table)?;
     let bin = parse_bin(table)?;
+    let programs = parse_programs(table)?;
     let install_steps = parse_install_steps(table)?;
     let member_check = parse_member_check(table, bin.as_ref())?;
     let fixture_lints = parse_fixture_lints(table)?;
@@ -130,6 +130,7 @@ fn parse_dev_config(table: &toml::Table, sources: &ConfigSources) -> Result<DevC
         deps,
         lints,
         bin,
+        programs,
         install_steps,
         member_check,
         fixture_lints,
@@ -275,17 +276,146 @@ fn parse_bin(
                 .into(),
         ));
     }
-    for (name, shortcut) in &cfg.run {
-        if name.is_empty() || name.starts_with('-') || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    Ok(Some(cfg))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProgramRaw {
+    bin: Option<String>,
+    profile: Option<crate::build::RustProfile>,
+    with: Option<Vec<String>>,
+    command: Option<ProgramCommandRaw>,
+    #[serde(default)]
+    args: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ProgramCommandRaw {
+    Argv(Vec<String>),
+    Subcommands(BTreeMap<String, ProgramBuild>),
+}
+
+fn parse_programs(table: &toml::Table) -> Result<BTreeMap<String, Program>, DevError> {
+    let Some(value) = table
+        .get("program")
+        .filter(|value| !is_host_key("program", value))
+    else {
+        return Ok(BTreeMap::new());
+    };
+    let entries = value.as_table().ok_or_else(|| {
+        DevError::Config("[program] must be a table keyed by program name".into())
+    })?;
+    entries
+        .iter()
+        .map(|(name, entry)| {
+            let at = format!("[program.{name}]");
+            if !program_word(name) || name.starts_with('-') {
+                return Err(DevError::Config(format!(
+                    "[program] name {name:?} must be a nonempty word without a leading hyphen"
+                )));
+            }
+            let raw: ProgramRaw = entry
+                .clone()
+                .try_into()
+                .map_err(|e: toml::de::Error| DevError::Config(format!("{at}: {e}")))?;
+            if raw.args.iter().any(|arg| arg.contains('\0')) {
+                return Err(DevError::Config(format!(
+                    "{at} args cannot contain NUL bytes"
+                )));
+            }
+            let kind = parse_program_kind(
+                &at,
+                raw.bin,
+                raw.command,
+                ProgramBuild {
+                    profile: raw.profile,
+                    with: raw.with,
+                },
+            )?;
+            Ok((
+                name.clone(),
+                Program {
+                    args: raw.args,
+                    kind,
+                },
+            ))
+        })
+        .collect()
+}
+
+fn parse_program_kind(
+    at: &str,
+    bin: Option<String>,
+    command: Option<ProgramCommandRaw>,
+    build: ProgramBuild,
+) -> Result<ProgramKind, DevError> {
+    match (bin, command) {
+        (None, Some(ProgramCommandRaw::Argv(argv))) => {
+            if build.profile.is_some() || build.with.is_some() {
+                return Err(DevError::Config(format!(
+                    "{at} profile and with require a bin"
+                )));
+            }
+            if argv.first().is_none_or(|exe| exe.trim().is_empty())
+                || argv.iter().any(|arg| arg.contains('\0'))
+            {
+                return Err(DevError::Config(format!(
+                    "{at} command must be an argv list with a nonblank executable and no NUL bytes"
+                )));
+            }
+            Ok(ProgramKind::Command(argv))
+        }
+        (Some(bin), command) => {
+            let commands = match command {
+                None => BTreeMap::new(),
+                Some(ProgramCommandRaw::Subcommands(commands)) => commands,
+                Some(ProgramCommandRaw::Argv(_)) => {
+                    return Err(DevError::Config(format!(
+                        "{at} set either bin or a command argv list"
+                    )));
+                }
+            };
+            if !program_word(&bin) || bin.starts_with('-') {
+                return Err(DevError::Config(format!("{at} invalid bin name {bin:?}")));
+            }
+            validate_program_peers(at, &build)?;
+            for (sub, settings) in &commands {
+                let at = format!("{at}.command.{sub}");
+                if sub.is_empty() || sub.contains('\0') {
+                    return Err(DevError::Config(format!(
+                        "{at} invalid command name {sub:?}"
+                    )));
+                }
+                validate_program_peers(&at, settings)?;
+            }
+            Ok(ProgramKind::Cargo {
+                bin,
+                build,
+                commands,
+            })
+        }
+        (None, _) => Err(DevError::Config(format!(
+            "{at} set bin or a command argv list"
+        ))),
+    }
+}
+
+fn program_word(name: &str) -> bool {
+    !name.is_empty() && !name.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn validate_program_peers(at: &str, build: &ProgramBuild) -> Result<(), DevError> {
+    let mut seen = std::collections::BTreeSet::new();
+    for peer in build.with.iter().flatten() {
+        if !program_word(peer) || peer.starts_with('-') || !seen.insert(peer) {
             return Err(DevError::Config(format!(
-                "[bin.run] shortcut name {name:?} must be a nonempty word without a leading hyphen"
+                "{at} invalid or repeated with target {peer:?}"
             )));
         }
-        if shortcut.args.iter().any(|arg| arg.contains('\0')) {
-            return Err(DevError::Config(format!("[bin.run.{name}] args cannot contain NUL bytes")));
-        }
     }
-    Ok(Some(cfg))
+    Ok(())
 }
 
 /// Parse the optional `[member_check]` table.
@@ -1160,6 +1290,11 @@ fn parse_hosts(
 /// section. A script bench's resolved view (`crate::bench::view`) drops
 /// exactly these.
 pub(crate) fn is_host_key(key: &str, value: &toml::Value) -> bool {
+    // A legacy host called `program` can use any of the accepted host fields,
+    // including opaque tilegen tables. Give that existing shape precedence.
+    if key == "program" {
+        return parse_host_config(key, value).is_ok();
+    }
     if SECTIONS.contains(&key)
         || project_config::PROJECT_SECTIONS
             .iter()

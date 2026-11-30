@@ -12,17 +12,18 @@ verification and dataset tools run through `run`; its benchmarks use
 None of them requires configuration. Targets come from `cargo metadata
 --no-deps`, so every bin and executable example in the workspace can be run
 by name as soon as it exists. The optional `[bin]` section sets defaults
-and names run shortcuts (`brokkr man config bin`).
+(`brokkr man config bin`). A project can declare named programs under
+`[program.NAME]`, including commands that need no Rust workspace
+(`brokkr man config program`).
 
 This page covers `run` and its features, how a program is launched, the
-`--commit` and `--with` flags, shortcuts, target discovery, the bare form,
+`--commit` and `--with` flags, named programs, target discovery, the bare form,
 argument forwarding, stopping a run, `build`, `install`, the profile, the
 lock and toolchain, unconfigured trees and exit statuses.
 
 ## run
 
-`brokkr run` resolves `NAME` to a discovered target, builds it and runs it.
-It takes these options:
+`brokkr run` resolves `NAME` to a configured program or a discovered target.
 
 ```text
 brokkr run [NAME] [--debug|--release|--profile NAME] [--features LIST]
@@ -30,10 +31,11 @@ brokkr run [NAME] [--debug|--release|--profile NAME] [--features LIST]
            [--with TARGET [--with-commit REF] [--with-features LIST]
             [--with-all-features] [--with-no-default-features]]
            [-- ARGS...]
-brokkr run [OPTIONS] SHORTCUT [ARGS...]
+brokkr run [OPTIONS] PROGRAM [ARGS...]
+brokkr run [OPTIONS] --bin NAME [-- ARGS...]
 ```
 
-From the build root, the working directory, brokkr runs:
+For a Cargo target, brokkr runs this from the build root, the working directory.
 
 ```text
 cargo run --quiet --config 'target.HOST.runner=[BROKKR-LAUNCH, "--plan", PLAN]'
@@ -84,10 +86,11 @@ runner, wrote. This holds under `--commit` and `--with` too.
 
 The target resolves in this order, first match wins:
 
-1. `NAME`, expanded first if it names a shortcut
-2. `[bin] default`
-3. the workspace's sole runnable
-4. an index (see Bare form)
+1. An explicit `--bin NAME` or a configured program named by the positional `NAME`
+2. A Cargo bin or executable example named by the positional `NAME`
+3. The Cargo target named by `[bin] default`
+4. The workspace's sole runnable
+5. An index (see Bare form)
 
 A name that matches nothing is an error that says so. It says `([bin]
 default)` when the name came from config rather than the command line, since
@@ -469,7 +472,8 @@ without `--with`:
 - `--with-no-default-features`
 
 The profile is shared. One `--debug`, `--release` or `--profile`, or the
-`[bin]` default, builds both. brokkr builds the peer first and the outer
+`[bin]` default, builds both. A named program uses its effective profile
+for both (see "Programs"). brokkr builds the peer first and the outer
 program second. It then probes the peer and the outer program in that
 order. Any worktree stays active through its probe.
 
@@ -477,28 +481,52 @@ brokkr launches the outer snapshot from the directory where you invoked
 `brokkr run`. It adds the two peer paths only to that launch. Values for
 those names that you already exported remain ordinary build inputs.
 
-## Shortcuts
+## Programs
 
-Declare `[bin.run.NAME]` in `brokkr.toml` to give a run its own name.
-`brokkr run --help` lists the configured shortcuts and their targets.
-For example, with the `verify` and `download` entries shown in
-`brokkr man config bin-run`, these pairs run the same commands.
+Declare `[program.NAME]` to give a run its own name. The name picks the
+program and its fixed leading arguments. `brokkr run --help` lists the
+configured programs. The fields and examples are in
+`brokkr man config program`.
 
-```sh
-brokkr run verify CHECK --dataset NAME
-brokkr run --with pbfhogg pbfhogg-verify -- CHECK --dataset NAME
+Put brokkr options before the name. Every token after the name reaches the
+program verbatim, including `--help`, `--` and empty arguments. The
+configured `args` come before that tail. When a program shadows a bin in
+the live workspace, brokkr warns as it resolves the name.
+`brokkr run --bin NAME -- ARGS...` selects the Cargo bin directly.
 
-brokkr run download REGION
-brokkr run --with pbfhogg pbfhogg-datasets -- download REGION
-```
+A Cargo program owns its effective profile. `--debug`, `--release` and
+`--profile NAME` may confirm that profile. A different selection is refused
+before any build. The first argument, including any fixed leading argument,
+selects a `command.SUB` table if one matches. Its `profile` and `with`
+replace the respective program settings when present. An omitted profile
+uses the program setting or the usual `[bin]` default.
 
-Put brokkr's options before the shortcut name, including any peer build
-options such as `--with-features`. The shortcut supplies `--with` when it
-declares a peer. After the name, every token goes to the program, including
-`--help`, `--` and empty arguments. The configured `args`, if any, come
-first. brokkr checks the shortcut against the live workspace when it loads
-the config. A `--commit` or `--with-commit` build then resolves the chosen
-target in that commit's workspace as usual.
+A declared `with` list owns the peer selection. An explicit
+`--with TARGET` must match the declared single peer. An empty list clears
+inherited peers and refuses `--with`. With no list at either level, the
+invocation may supply `--with`. A single peer uses the environment
+variables in "--with". Multiple peers use `BROKKR_WITH_EXE_1` and
+`BROKKR_WITH_ARTIFACT_1`, then the same pair with `_2` and so on in list
+order. Each peer uses the effective program profile and the same
+`--with-commit` and peer feature flags.
+
+Cargo programs accept the usual `--commit` and feature flags. The current
+project config declares the program even for historical builds. brokkr
+discovers each selected Cargo target in the tree where it will build it.
+
+### Project commands
+
+A program with a `command` argv list starts the executable directly under
+the global lock. A bare executable name is searched on `PATH`. The
+working directory is the project root holding `brokkr.toml`. Relative
+executable, script, input and output paths are relative to that directory.
+brokkr appends configured `args`, then the invocation's arguments, to the
+command's argv.
+
+Cargo build options are refused for command entries, including `--commit`,
+`--with-commit` and `--with`. Child output goes to the inherited streams.
+The run log records the invocation and completion and history records the
+exit code. See "Stopping a run" for process-group cleanup.
 
 ## Target discovery
 
@@ -554,8 +582,9 @@ their values, parse as usual (`brokkr run --features a,b -- --help`).
 project's queued commands first. It acts in the holder's own project, or in
 another with `--project NAME` or `--all` (`brokkr man hygiene`).
 
-During `run`, brokkr forwards SIGTERM to its direct child and waits up to
-1.5 seconds for that child to exit before sending it SIGKILL:
+During a Cargo-backed `run`, brokkr forwards SIGTERM to its direct child
+and waits up to 1.5 seconds for that child to exit before sending it
+SIGKILL.
 
 - With `--with`, the child is the outer snapshot. A SIGTERM handler in
   that program has the grace period to shut down and print its summary.
@@ -567,9 +596,16 @@ During `run`, brokkr forwards SIGTERM to its direct child and waits up to
   for the program beneath to see it.
 
 A stop observed by the last check before the spawn launches nothing; one
-that arrives after it is delivered to the launched child. Run children
-inherit brokkr's process group, and brokkr doesn't signal their descendants
-on this path, so a shutdown summary isn't guaranteed.
+that arrives after it is delivered to the launched child. Cargo-backed run
+children inherit brokkr's process group. Their own descendants depend on
+their parent to forward the stop.
+
+Configured project commands run in their own process group. On a stop,
+brokkr sends SIGTERM to that group and allows up to 1.5 seconds for the
+leader to finish. brokkr sends SIGKILL to remaining group members when the
+leader exits or the grace expires. Group members also stop when the
+leader exits normally. Commands that need input can read it from a pipe
+or redirected file.
 
 For `brokkr bench`, preflight children included, the same stop sends
 SIGTERM to the child's process group and waits up to 1.5 seconds for the
@@ -1037,7 +1073,8 @@ replace. A gone destination holds no claim, so the record blocks nothing.
 
 ## Profile
 
-`run`, `build` and `install` choose the profile by the following precedence:
+A named Cargo program owns the profile described in "Programs". Raw Cargo
+runs, `build` and `install` choose the profile in this order.
 
 1. `--debug`, `--release` or `--profile NAME`, mutually exclusive, which
    clap rejects together
@@ -1078,7 +1115,7 @@ it lives (`brokkr man serve`).
 With no `brokkr.toml`, the working directory is the project root and there
 is no `[bin]` section. Discovery, the bare index, and the sole-runnable and
 sole-package rules all still work. A `brokkr.toml` can set defaults,
-declare run shortcuts and add post-install steps.
+declare programs and add post-install steps.
 
 ## Exit statuses
 

@@ -1745,8 +1745,26 @@ pub fn run_passthrough_in(
     let _guard = crate::shutdown::SigtermGuard::install(console);
     let policy = crate::process::spawn::ChildPolicy::from_cargo_profile(profile);
     let cmd = policy.command(console, program, args, dir, env, ChildIsolation::Inherit)?;
-    passthrough(console, label, lock, |notify| {
+    passthrough(console, label, lock, ChildIsolation::Inherit, |notify| {
         crate::process::spawn::spawn(console, cmd, notify)
+    })
+}
+
+/// A locked project command with inherited streams and a supervised group.
+pub(crate) fn run_passthrough_group(
+    console: &ConsoleSession,
+    program: &str,
+    args: &[&str],
+    dir: &Path,
+    lock: &LockGuard,
+) -> Result<PassthroughOutput, DevError> {
+    use crate::process::spawn::{self, ChildPolicy};
+
+    let guard = crate::shutdown::SigtermGuard::install(console);
+    let isolation = ChildIsolation::ProcessGroup(&guard);
+    let cmd = ChildPolicy::plain().command(console, program, args, Some(dir), &[], isolation)?;
+    passthrough(console, program, Some(lock), isolation, |notify| {
+        spawn::spawn(console, cmd, notify)
     })
 }
 
@@ -1769,7 +1787,7 @@ pub(crate) fn run_passthrough_full_env(
         env,
         ChildIsolation::Inherit,
     );
-    passthrough(console, &program.to_string_lossy(), Some(lock), |notify| {
+    passthrough(console, &program.to_string_lossy(), Some(lock), ChildIsolation::Inherit, |notify| {
         crate::process::spawn::spawn_full_env(console, cmd, notify)
     })
 }
@@ -1778,6 +1796,7 @@ fn passthrough(
     console: &ConsoleSession,
     label: &str,
     lock: Option<&LockGuard>,
+    isolation: ChildIsolation<'_>,
     spawn: impl FnOnce(Option<&dyn Fn(u32)>) -> Result<std::process::Child, DevError>,
 ) -> Result<PassthroughOutput, DevError> {
     // A stop that landed while the command was prepared launches nothing: the
@@ -1795,9 +1814,7 @@ fn passthrough(
     // SIGTERM disposition: a `brokkr kill` (SIGTERM to brokkr's PID only) then
     // terminated brokkr and orphaned the child, which kept running. Install a
     // `SigtermGuard` and spawn+poll instead so a `brokkr kill` (or terminal
-    // ctrl-C) reaches the child. The child stays in brokkr's process group -
-    // not isolated - so a terminal SIGINT still hits it directly, and the guard
-    // covers the `brokkr kill` case where only brokkr's PID is signalled.
+    // ctrl-C) reaches the child or its group.
     let (child, registration) = spawn_tracked(console, lock, spawn)?;
     let run = supervise_child(
         console,
@@ -1805,8 +1822,11 @@ fn passthrough(
         label,
         start,
         ChildLimit::None,
-        ChildIsolation::Inherit,
-        ChildOptions::DEFAULT,
+        isolation,
+        ChildOptions {
+            cleanup_group_on_exit: isolation.is_process_group(),
+            ..ChildOptions::DEFAULT
+        },
         |_| None,
     );
     drop(registration);

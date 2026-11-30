@@ -15,7 +15,7 @@ struct Fixture {
 fn fixture(console: &ConsoleSession, test_name: &str, body: &str) -> Fixture {
     let dir = crate::test_scratch::scratch("bench_params", test_name);
     std::fs::write(dir.join("brokkr.toml"), format!("project = \"p\"\n{body}")).unwrap();
-    let (_, config, _, sources) = crate::config::load_with_sources(console, &dir, &dir).unwrap();
+    let (_, config, _, sources) = crate::config::load_with_sources(console, &dir).unwrap();
     let view = view::build(sources.composed(), "box", &dir);
     Fixture {
         bench: config.benches["b"].clone(),
@@ -913,7 +913,7 @@ params.osc = { from = "data.sets.{dataset}", default_only = true }
             ),
         )
         .unwrap();
-        let err = crate::config::load_with_sources(console, &dir, &dir)
+        let err = crate::config::load_with_sources(console, &dir)
             .err()
             .unwrap()
             .to_string();

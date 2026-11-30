@@ -10,7 +10,6 @@
 
 use crate::lockfile::LockGuard;
 use crate::output::ConsoleSession;
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -18,7 +17,7 @@ use std::time::Duration;
 use crate::build_info::InstallRoot;
 use crate::build_purpose::environment::worktree_env;
 use crate::cargo::metadata::{self, PackageId, Query};
-use crate::config::{BinConfig, RunShortcut};
+use crate::config::BinConfig;
 use crate::error::{DevError, EXIT_SUCCESS};
 use crate::launch::{Prepared, Receipt};
 use crate::output;
@@ -90,52 +89,19 @@ fn discover(
     runnables_of(&metadata)
 }
 
-/// Check configured shortcuts against the same workspace targets `run` sees.
-pub(crate) fn validate_shortcuts(
-    console: &ConsoleSession,
-    build_root: &Path,
-    shortcuts: &BTreeMap<String, RunShortcut>,
-) -> Result<(), DevError> {
-    if shortcuts.is_empty() {
-        return Ok(());
-    }
-    let discovered = discover(console, build_root, &[])?;
-    for (name, shortcut) in shortcuts {
-        if discovered
+/// An explicit program name can shadow a bin in the live workspace.
+pub(crate) fn warn_shadowed_bin(console: &ConsoleSession, root: &Path, name: &str) {
+    // A command may also run in a project without readable Cargo metadata.
+    if let Ok(workspace) = discover(console, root, &[])
+        && workspace
             .runnables
             .iter()
-            .any(|target| target.name == *name)
-        {
-            return Err(DevError::Config(format!(
-                "[bin.run.{name}] shortcut name conflicts with a runnable Cargo target"
-            )));
-        }
-        for (key, target) in [
-            ("bin", Some(shortcut.bin.as_str())),
-            ("with", shortcut.with.as_deref()),
-        ] {
-            let Some(target) = target else { continue };
-            let count = discovered
-                .runnables
-                .iter()
-                .filter(|r| r.name == target)
-                .count();
-            match count {
-                0 => {
-                    return Err(DevError::Config(format!(
-                        "[bin.run.{name}] {key} names {target:?}, which is not a runnable Cargo target"
-                    )));
-                }
-                1 => {}
-                _ => {
-                    return Err(DevError::Config(format!(
-                        "[bin.run.{name}] {key} names {target:?}, shared by {count} runnable Cargo targets"
-                    )));
-                }
-            }
-        }
+            .any(|target| !target.example && target.name == name)
+    {
+        console.warn(&format!(
+            "program '{name}' shadows Cargo bin '{name}'; use `brokkr run --bin {name}` to run the bin"
+        ));
     }
-    Ok(())
 }
 
 /// Whether an example target builds an executable. Cargo classifies an
@@ -201,6 +167,12 @@ fn index_line(r: &Runnable) -> String {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum TargetName<'a> {
+    Named(Option<&'a str>),
+    Bin(&'a str),
+}
+
 /// Resolve `run`'s target: `name` > `[bin] default` > the sole runnable.
 /// `None` means the bare index was printed and there is nothing to run.
 ///
@@ -211,8 +183,12 @@ fn resolve_target<'a>(
     console: &ConsoleSession,
     discovered: &'a Discovered,
     cfg: Option<&BinConfig>,
-    name: Option<&str>,
+    name: TargetName<'_>,
 ) -> Result<Option<&'a Runnable>, DevError> {
+    let name = match name {
+        TargetName::Named(name) => name,
+        TargetName::Bin(name) => return unique_bin(discovered, name).map(Some),
+    };
     let runnables = discovered.runnables.as_slice();
     let default = cfg.and_then(|c| c.default.as_deref());
     let wanted = name.or(default);
@@ -252,15 +228,7 @@ fn resolve_target<'a>(
                     )));
                 }
                 [one] => *one,
-                many => {
-                    let mut msg = format!("'{n}' names {} targets:\n", many.len());
-                    for r in many {
-                        msg.push_str(&index_line(r));
-                        msg.push('\n');
-                    }
-                    msg.push_str("disambiguate the target names in Cargo.toml");
-                    return Err(DevError::Refused(msg));
-                }
+                many => return Err(ambiguous_target(n, many)),
             }
         }
         None if runnables.is_empty() => {
@@ -285,6 +253,29 @@ fn resolve_target<'a>(
     Ok(Some(target))
 }
 
+fn unique_bin<'a>(discovered: &'a Discovered, name: &str) -> Result<&'a Runnable, DevError> {
+    let bins: Vec<_> = discovered
+        .runnables
+        .iter()
+        .filter(|target| !target.example && target.name == name)
+        .collect();
+    match bins.as_slice() {
+        [bin] => Ok(bin),
+        [] => Err(DevError::Refused(format!("no bin target named '{name}'"))),
+        many => Err(ambiguous_target(name, many)),
+    }
+}
+
+fn ambiguous_target(name: &str, targets: &[&Runnable]) -> DevError {
+    let mut msg = format!("'{name}' names {} targets:\n", targets.len());
+    for target in targets {
+        msg.push_str(&index_line(target));
+        msg.push('\n');
+    }
+    msg.push_str("disambiguate the target names in Cargo.toml");
+    DevError::Refused(msg)
+}
+
 /// `brokkr run [NAME]` and `brokkr run --commit REF [NAME]`: resolve the
 /// runnable in `build_root`, build it with cargo's output captured, then let
 /// cargo launch it through `brokkr-launch`, which runs it in `run_dir`
@@ -302,7 +293,7 @@ pub fn cmd_run(
     build_root: &Path,
     run_dir: &Path,
     cfg: Option<&BinConfig>,
-    name: Option<&str>,
+    name: TargetName<'_>,
     choice: Option<crate::build::RustProfile>,
     feat: &FeatureArgs<'_>,
     args: &[String],
@@ -514,7 +505,7 @@ pub(crate) fn cmd_build_probed(
     build_root: &Path,
     store: &Path,
     cfg: Option<&BinConfig>,
-    name: Option<&str>,
+    name: TargetName<'_>,
     choice: Option<crate::build::RustProfile>,
     feat: &FeatureArgs<'_>,
 ) -> Result<Option<PendingLaunch>, DevError> {
@@ -529,11 +520,30 @@ pub(crate) fn cmd_build_probed(
     Ok(Some(PendingLaunch { path, built }))
 }
 
-/// Probe the peer, probe the outer program, and run the outer snapshot
+/// Run an argv command directly from the project root.
+pub(crate) fn cmd_run_command(
+    console: &ConsoleSession,
+    name: &str,
+    argv: &[String],
+    args: &[String],
+    root: &Path,
+    lock: &LockGuard,
+) -> Result<(), DevError> {
+    let Some((exe, fixed)) = argv.split_first() else {
+        return Err(DevError::Internal(
+            "configured command has no executable".into(),
+        ));
+    };
+    let args: Vec<&str> = fixed.iter().chain(args).map(String::as_str).collect();
+    let ended = output::child::run_passthrough_group(console, exe, &args, root, lock);
+    finish_run(console, name, ended, None)
+}
+
+/// Probe the peers, probe the outer program, and run the outer snapshot
 /// from the live invocation directory.
 pub(crate) fn cmd_run_built(
     console: &ConsoleSession,
-    peer: PendingLaunch,
+    peers: Vec<PendingLaunch>,
     outer: PendingLaunch,
     run_dir: &Path,
     args: &[String],
@@ -542,14 +552,33 @@ pub(crate) fn cmd_run_built(
     use crate::launch::probed::{PeerLauncher, peer_additions};
 
     let name = outer.built.target.clone();
-    let peer = peer.probe(console, lock)?;
+    let peers = peers
+        .into_iter()
+        .map(|peer| peer.probe(console, lock))
+        .collect::<Result<Vec<_>, _>>()?;
     let outer = outer.probe(console, lock)?;
-    let launcher = PeerLauncher::new(console)?;
-    let env = outer
-        .env
-        .with_additions(peer_additions(&launcher.path, &peer.path));
-    // The same map the outer program starts with is the peer plan's base.
-    launcher.install(console, &peer, &env)?;
+    let launchers = peers
+        .iter()
+        .map(|_| PeerLauncher::new(console))
+        .collect::<Result<Vec<_>, _>>()?;
+    let additions =
+        launchers
+            .iter()
+            .zip(&peers)
+            .enumerate()
+            .flat_map(|(index, (launcher, peer))| {
+                peer_additions(&launcher.path, &peer.path).map(|(mut key, value)| {
+                    if peers.len() > 1 {
+                        key.push(format!("_{}", index + 1));
+                    }
+                    (key, value)
+                })
+            });
+    let env = outer.env.with_additions(additions);
+    // The same map the outer program starts with is each peer plan's base.
+    for (launcher, peer) in launchers.iter().zip(&peers) {
+        launcher.install(console, peer, &env)?;
+    }
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let ended = output::child::run_passthrough_full_env(
         console,
@@ -582,7 +611,7 @@ pub fn cmd_build(
     feat: &FeatureArgs<'_>,
 ) -> Result<PathBuf, DevError> {
     let discovered = discover(console, build_root, &worktree_env(console, build_root)?)?;
-    let Some(target) = resolve_target(console, &discovered, cfg, name)? else {
+    let Some(target) = resolve_target(console, &discovered, cfg, TargetName::Named(name))? else {
         return Err(DevError::Refused(
             "no target chosen: name one (`brokkr build <name>`) or set [bin] default".into(),
         ));
@@ -635,7 +664,7 @@ pub(crate) fn resolve_build_target(
         .collect();
     let metadata = metadata::load_fresh(console, build_root, &Query::workspace(), &env, None)?;
     let discovered = runnables_of(&metadata)?;
-    let Some(target) = resolve_target(console, &discovered, cfg, name)? else {
+    let Some(target) = resolve_target(console, &discovered, cfg, TargetName::Named(name))? else {
         return Err(DevError::Refused(
             "no target chosen: name one in the bench's `target` or set [bin] default".into(),
         ));
@@ -1433,7 +1462,7 @@ mod tests {
             .collect();
         assert_eq!(names, [("app", false), ("demo", true)]);
 
-        let shared = resolve_target(console, &d, None, Some("app"))
+        let shared = resolve_target(console, &d, None, TargetName::Named(Some("app")))
             .unwrap()
             .unwrap();
         assert!(
@@ -1441,7 +1470,7 @@ mod tests {
             "a name shared with a library example is the bin's"
         );
         for lib in ["plugin", "mixed"] {
-            let err = resolve_target(console, &d, None, Some(lib))
+            let err = resolve_target(console, &d, None, TargetName::Named(Some(lib)))
                 .err()
                 .unwrap()
                 .to_string();
@@ -1449,14 +1478,14 @@ mod tests {
         }
 
         let only_lib = discovered(&[("plugin", "example", &["cdylib"])]);
-        let err = resolve_target(console, &only_lib, None, Some("plugin"))
+        let err = resolve_target(console, &only_lib, None, TargetName::Named(Some("plugin")))
             .err()
             .unwrap()
             .to_string();
         assert!(err.contains("library example"), "{err}");
         let sole = discovered(&[("app", "bin", &["bin"]), ("plugin", "example", &["lib"])]);
         assert_eq!(
-            resolve_target(console, &sole, None, None)
+            resolve_target(console, &sole, None, TargetName::Named(None))
                 .unwrap()
                 .unwrap()
                 .name,

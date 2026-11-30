@@ -2,5 +2,6 @@
 
 mod bootstrap;
 mod dispatch;
+mod run_programs;
 
 pub(crate) use bootstrap::main;

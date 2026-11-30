@@ -60,6 +60,7 @@ mod tests {
             deps: None,
             lints: None,
             bin: None,
+            programs: BTreeMap::new(),
             install_steps: Vec::new(),
             member_check: None,
             fixture_lints: Vec::new(),
@@ -2600,6 +2601,58 @@ sweeps = ["all"]
         let cfg = parse_dev_config(&root_table("[install]\nport = 3034\n")).unwrap();
         assert!(cfg.install_steps.is_empty());
         assert!(cfg.hosts.contains_key("install"));
+    }
+
+    #[test]
+    fn program_entries_preserve_the_legacy_program_host_shape() {
+        for host in ["[program]\nport = 3034\n", "[program.tilegen]\nport = 3034\n"] {
+            let cfg = parse_dev_config(&root_table(host)).unwrap();
+            assert!(cfg.programs.is_empty());
+            assert!(cfg.hosts.contains_key("program"));
+        }
+
+        let cfg = parse_dev_config(&root_table(r#"
+[host.program]
+port = 3034
+
+[program.corpus]
+bin = "corpus"
+args = ["run"]
+with = ["harness", "collector"]
+
+[program.corpus.command.run]
+profile = "corpus"
+with = []
+
+[program.node]
+command = ["node", "test.mjs"]
+"#)).unwrap();
+        assert!(cfg.hosts.contains_key("program"));
+        let corpus = &cfg.programs["corpus"];
+        let ProgramKind::Cargo { bin, build, commands } = &corpus.kind else {
+            panic!("expected a Cargo program");
+        };
+        assert_eq!(bin, "corpus");
+        assert_eq!(corpus.args, ["run"]);
+        assert_eq!(build.with.as_ref().unwrap(), &["harness", "collector"]);
+        assert_eq!(commands["run"].with, Some(Vec::new()));
+        assert_eq!(commands["run"].profile.as_ref().unwrap().label(), "corpus");
+        assert!(matches!(&cfg.programs["node"].kind, ProgramKind::Command(argv) if argv == &["node", "test.mjs"]));
+    }
+
+    #[test]
+    fn program_entries_refuse_invalid_launch_config() {
+        for declaration in [
+            "command = []",
+            "command = ['']",
+            "command = ['node']\nprofile = 'dev'",
+            "command = ['node']\nbin = 'app'",
+            "bin = 'app'\nwith = ['peer', 'peer']",
+        ] {
+            let toml = format!("[program.app]\n{declaration}\n");
+            let error = parse_dev_config(&root_table(&toml)).unwrap_err().to_string();
+            assert!(error.contains("[program.app]"), "{error}");
+        }
     }
 
     #[test]

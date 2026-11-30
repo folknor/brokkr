@@ -281,6 +281,10 @@ composition:
 alias), `bin`, `member_check`, `fixture_lint`, `disable_toolchain`,
 `cargo_env`, `bench`, `bench_params`, `data`.
 
+The top-level `program` table declares named runs when it has the program
+shape described in `brokkr man config program`. A valid legacy hostname
+table named `program` keeps its host meaning.
+
 A host literally named `bench`, `bench_params` or `data` (the script-bench
 sections, `brokkr man bench-config`) is written `[host.NAME]`.
 
@@ -755,9 +759,8 @@ workspace_dep_ignore = ["lychee", "cargo-*", "backtest"]
 ## bin
 
 The optional `[bin]` table sets shared defaults for `brokkr run` and
-`brokkr install` and names run shortcuts. Both commands discover their
-targets from cargo metadata:
-every workspace bin target, and for `run` every executable example target,
+`brokkr install`. Both commands discover their targets from cargo metadata.
+Every workspace bin target, and for `run` every executable example target,
 is runnable by name with no config at all. The table curates what discovery
 leaves ambiguous:
 
@@ -787,7 +790,6 @@ The keys:
 - **`install_feature_check`**: when `brokkr check` compiles the `install`
   packages' bins under package-mode feature unification. See
   "install_feature_check" below.
-- **`[bin.run.NAME]`** defines a run shortcut. See `brokkr man config bin-run`.
 
 **profile.** `profile` wins over `debug` when both are set, with a warning,
 since `include` composition can leave both set from different layers.
@@ -810,33 +812,64 @@ load error. This is the member-check phase run over the install set: a
 `[member_check]` table supersedes it, and setting both is a load error. See
 `brokkr man test-lanes member_check`.
 
-### run
+## program
 
-Each `[bin.run.NAME]` table gives `brokkr run NAME` a target, an optional
-`--with` peer and optional leading program arguments. For example, declare
-these shortcuts to run the verifier, list library entries or download data.
+Each `[program.NAME]` table declares a named invocation for `brokkr run NAME`.
+The name must be a nonempty word without a leading hyphen. Cargo programs
+set `bin` to the name of a bin or executable example. `args` is an
+optional list of fixed leading arguments. Each string is one argument.
+
+pbfhogg's verifier always takes a pbfhogg peer. piners' corpus alias
+prepends `run` and builds the corpus and harness with the corpus profile.
 
 ```toml
-[bin.run.verify]
+[program.verify]
 bin = "pbfhogg-verify"
-with = "pbfhogg"
+with = ["pbfhogg"]
 
-[bin.run.library]
-bin = "pbfhogg-library"
-with = "pbfhogg-harness"
-args = ["list"]
+[program.corpus]
+bin = "corpus"
+args = ["run"]
 
-[bin.run.download]
-bin = "pbfhogg-datasets"
-with = "pbfhogg"
-args = ["download"]
+[program.corpus.command.run]
+profile = "corpus"
+with = ["corpus-harness"]
 ```
 
-`bin` is required. brokkr checks `bin` and any `with` against Cargo's
-workspace targets when it loads the config. Each must name a unique bin
-or executable example. The shortcut name must be a nonempty word without
-a leading hyphen, and brokkr refuses a name that matches a runnable target.
-Each string in `args` is one argument. See `brokkr man run shortcuts`.
+For a Cargo program, `profile` can name any profile allowed by `[bin] profile`.
+`with` lists distinct Cargo targets in build order. Both can be set on the
+program or overridden per field by a `[program.NAME.command.SUB]` table.
+`SUB` is matched against the first argument after prepending `args`.
+An empty `with` list clears the inherited list. Targets resolve in the
+workspace of each build when you run the program.
+
+The elivagar devkit needs its peer when it runs `tilegen`.
+
+```toml
+[program.devkit]
+bin = "elivagar-devkit"
+
+[program.devkit.command.tilegen]
+with = ["elivagar"]
+```
+
+To run an external executable, set `command` to an argv list with a
+nonblank executable first. The list's remaining elements are fixed
+arguments, followed by any `args` and then the arguments from the
+invocation. brokkr resolves executables and paths when the command runs.
+The following entry runs the oracle script from the project root.
+
+```toml
+[program.earcut-oracle]
+command = ["node", "scripts/validate/earcut-oracle.mjs"]
+```
+
+A command entry accepts `args`. The `bin`, `profile`, `with` and
+`command.SUB` fields belong to Cargo programs. A top-level `program`
+table that is also valid as a legacy hostname table is read as a host.
+For example, a nonempty `[program.tilegen]` table on its own has that
+shape. Use a different program name in that case. See `brokkr man run
+programs`.
 
 ## install
 

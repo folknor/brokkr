@@ -1,47 +1,51 @@
-# Run shortcuts, part 2: project commands under the brokkr lock
+# Project commands under the brokkr lock
 
-Plan for the next step of `brokkr run` shortcuts, plus a read-only scout report of elivagar's Node scripts, the first intended users. Nothing here is verified; the scout did not run anything. The codex sandbox cannot read sibling repositories, so this note carries what it needs.
-
-## Relation to the redesign
-
-Part 1 landed as `[bin.run.NAME]`, a flat alias that refuses a name colliding with a runnable target. `notes/bin-redesign.md` describes the fuller design this should converge on: `[program.NAME]` entries that are their own alias, own the profile and refuse a contradicting flag, carry per-subcommand `command.SUB` tables, win over a same-named bin with a warning at resolution, and are bypassed by `--bin NAME`. No project uses the part 1 spelling yet, so the next step may rename and reshape it freely. Arbitrary-command entries below should be a kind of program entry in that design, not a separate table.
+Named project commands are implemented as `[program.NAME]` entries. The
+design for Cargo-backed entries is in `notes/bin-redesign.md`. The scout
+report below records elivagar's Node scripts before adopting the feature.
+It was based on reading their source and configs.
 
 ## Why
 
-Part 1 (in progress or landed) adds `[bin.run.NAME]` shortcuts in brokkr.toml: `bin` (required), `with` (optional peer) and `args` (optional leading program args), validated at config load against Cargo targets. `brokkr run NAME ARGS...` expands to the long `--with` form, every token after NAME passed to the program verbatim.
+Elivagar's oracle scripts can pin about 250% CPU for around ten minutes,
+according to an operator observation. Running a gate under the global lock
+keeps it away from measured benches and prevents it from reading a PMTiles
+archive while another locked command replaces it. The lock also makes the
+command visible to `brokkr lock` and reachable by `brokkr kill`.
 
-Part 2 lets a project declare an arbitrary command that runs under the brokkr global lock. The point is not Node: it is that a project can say "this command runs under the lock", for anything heavy. Today elivagar's oracle scripts run outside the lock. Some pin about 250% CPU for around ten minutes (user's observation; not documented in elivagar) while agents in other projects try to compile through brokkr, which is exactly the contention the lock exists to prevent. Running outside the lock also means:
+## Implemented contract
 
-- A gate can read a `.pmtiles` archive that a locked brokkr command is writing or replacing, and report a false verdict.
-- Heavy load lands during measured benches.
-- `brokkr lock` does not show them and `brokkr kill` does not reach them; no watchdog or deadline.
-- No run log or history: nothing records which archive and commit a gate judged.
-- The Node toolchain is whatever is on PATH.
+A named command declares its executable and fixed arguments as an argv list.
+A project can declare a generic Node entry, or one entry per script.
 
-## Intended design
+```toml
+[program.node]
+command = ["node"]
 
-User decisions so far:
+[program.earcut-oracle]
+command = ["node", "scripts/validate/earcut-oracle.mjs"]
+```
 
-- A shortcut may name an arbitrary command, not only a Cargo bin. It runs under the global lock with the usual child supervision (every spawn through `ChildPolicy`, so `brokkr kill` reaches the whole tree), run log and history.
-- One generic entry is fine: a project may define a single command, say `node`, and pass the script name as an argument. Per-script entries are also allowed; the project chooses.
+Each configured `args` element and each token after the program name is
+appended to that argv in order. Commands inherit the caller's environment
+under the usual child policy, with the project root as cwd. Relative
+executable, script, archive and output paths use that root. Bare executables
+come from PATH. Loading config validates the argv shape and leaves lookup
+and file existence to launch, so help works even before installing Node or
+checking out the script.
 
-Design points to settle in implementation (recommendations, not decisions):
+Cargo program and command entries share one name space. An explicit program
+name wins over a same-named bin in the live workspace, with a warning when
+Cargo can discover the bin. `--bin NAME` bypasses the program. Cargo build
+flags, including `--commit`, `--with-commit` and `--with`, are refused
+before dispatching the command. A project with no Cargo workspace can use
+command entries.
 
-- `command` is an argv list, never a shell string.
-- It runs with the project root as cwd, so relative script paths resolve the same everywhere. Note relative archive and `-o` arguments then resolve against the project root, not the caller's shell cwd; document it.
-- Command shortcuts and Cargo-bin shortcuts share the `[bin.run.NAME]` namespace; an entry is one kind or the other, never both.
-- Validation at load: nonempty argv, and the same name rules as part 1 (not colliding with a runnable target, nonempty, no leading hyphen). Whether to check that a relative program or script path exists at load is open.
-- `--commit`, `--with-commit` and `--with` make no sense for a command entry; refuse them with a clear message (a worktree checkout would also lack untracked `node_modules`).
-- The verdict is the exit status, recorded in history. A project-level distinction between GATE and ADVISORY, or a per-entry time limit or description shown in help, are possible later fields; new optional keys only, per the config contract.
-- Output is passed through live as `run` does today; it is not captured with a cap the way `script_check` is.
-
-## Existing models in brokkr
-
-- `script_check` (docs/brokkr.toml.conventions.md) runs `sh -c COMMAND` from the code tree under `brokkr check`. Its verdict is an output sentinel (`expect`, `match`, `stream`); any numeric exit code is accepted, a signal-killed shell fails. Capture is capped at 1 MiB per stream, it has a ceiling (watchdog timeout) a ten-minute oracle would hit, and failure output is redacted. It is a check phase, not a standalone run with history, so it cannot express exit-status gates without a wrapper that prints a sentinel.
-- `brokkr run` shortcuts (docs/commands/run.md, docs/brokkr.toml.md) from part 1, with the run log lines `[run] NAME finished after X (exit CODE)` and `[run] NAME interrupted`, currently built around a Cargo-built binary.
-- `[cargo_env]` already runs a non-Cargo command (elivagar's `python3 scripts/source_identity.py`) as an environment provider.
-
-Neither covers "arbitrary command, fixed cwd, exit-status verdict, run history".
+Dispatch holds the normal run lock and opens its run log. The child
+supervisor forwards output through inherited streams, tracks the command's
+process group and stops the remaining group on exit or interruption.
+The command uses the standard runtime summary and history exit status.
+There is no per-program deadline or gate versus advisory setting.
 
 ## Scout report: elivagar's Node scripts
 
@@ -82,7 +86,7 @@ Neither covers "arbitrary command, fixed cwd, exit-status verdict, run history".
 
 - `brokkr.toml` includes `brokkr.d/checks.toml`, `lints.toml`, `benches.toml` and three host files; `[bin] default = "elivagar"`, `install = ["elivagar-cli"]`; `capture_env = ["ELIVAGAR*","MALLOC*"]`; `[cargo_env]` runs `python3 scripts/source_identity.py`.
 - No reference to the `.mjs` scripts anywhere in its brokkr config. `lints.toml` has two Python `[[script_check]]` entries with sentinels plus textlints. `benches.toml` is all Lua script benches and says checking output belongs to the corpus gate and verify, and that custom commands live in-tree and run through `brokkr run`.
-- No `[bin.run.*]` shortcuts yet.
+- The scout predates `[program.NAME]` and found no named programs.
 
 ### Other findings
 
