@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use crate::preflight::{FileDigest, Xxh128};
+use crate::preflight::{FileDigest, TreeDigestVersion, Xxh128};
 
 use serde::de::{self, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -2045,6 +2045,10 @@ pub struct Dataset {
     /// the digest computed from disk, ready to paste back.
     #[serde(default)]
     pub xxh128: Option<Xxh128>,
+    /// Directory codec for the plain path. Bare pins use the legacy codec
+    /// unless this dataset opts into another version.
+    #[serde(default)]
+    pub tree_digest: TreeDigestVersion,
 }
 
 impl Dataset {

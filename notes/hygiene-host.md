@@ -70,13 +70,6 @@ Enforcement: decide which callers need stronger directory authority or
 durable reachability guarantees before restricting their supported layouts.
 Reported by: host-fs-output, convention-gates, visual-projects.
 
-## HOST-020 - Directory pins use the legacy tree encoding
-
-Sites: `src/preflight/digest.rs`, `src/datasets/status.rs`.
-Tree hashing converts relative names lossily, omits empty subdirectories, crosses mounts, and hashes internal links by their raw target text.
-Enforcement: a versioned byte-path tree codec with explicit traversal and coverage semantics that still verifies existing pins.
-Reported by: bench, host-fs-output, visual-projects, results-server-and-stores.
-
 ## HOST-022 - Remaining output presentation owners
 
 Other check phases and harness discovery still assemble command lines outside

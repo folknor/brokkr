@@ -1311,6 +1311,7 @@ capture_env = ["  PBFHOGG*  ", "MALLOC_CONF"]
             expect: DatasetExpect::default(),
             path: None,
             xxh128: None,
+            tree_digest: TreeDigestVersion::Legacy,
         }
     }
 
@@ -1830,6 +1831,7 @@ xxhash = "000000000000000000000000feedface"
             expect: DatasetExpect::default(),
             path: None,
             xxh128: None,
+            tree_digest: TreeDigestVersion::Legacy,
         };
         ds.snapshot.insert(
             "base".into(),
@@ -1878,6 +1880,7 @@ xxhash = "000000000000000000000000feedface"
             expect: DatasetExpect::default(),
             path: None,
             xxh128: None,
+            tree_digest: TreeDigestVersion::Legacy,
         };
         ds.snapshot.insert(
             "bad key".into(),

@@ -636,6 +636,46 @@ xxhash = "00000000000000000000000000000000"
     );
 }
 
+#[test]
+fn a_directory_can_be_bound_with_both_tree_codecs() {
+    let body = r#"
+[bench.b]
+script = "function bench() end"
+params.dataset = { from = "datasets", many = true }
+
+[box.datasets.legacy]
+path = "tree"
+xxh128 = "a9f65c3ec88ec2ee2a0c0985a9c55fb1"
+
+[box.datasets.v1]
+path = "tree"
+tree_digest = "v1"
+xxh128 = "6a7bfd08ada54d9bfe96cf9b44ce993a"
+"#;
+    let f = fixture("tree_codecs", body);
+    let tree = f.dir.join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    std::fs::write(tree.join("input"), b"contents").unwrap();
+    let mut bound = one(&f, &["--dataset", "legacy,v1"]);
+    digest_arms(
+        std::slice::from_mut(&mut bound),
+        Depth::PinsOnly,
+        &f.dir,
+        &f.sources,
+    )
+    .unwrap();
+    let values = &bound.document()["dataset"].values;
+    assert_eq!(
+        values[0].digest.as_deref(),
+        Some("a9f65c3ec88ec2ee2a0c0985a9c55fb1")
+    );
+    assert_eq!(
+        values[1].digest.as_deref(),
+        Some("6a7bfd08ada54d9bfe96cf9b44ce993a")
+    );
+    bound.digest(&f.dir, &f.sources).unwrap();
+}
+
 /// `a` depends on `b`, which depends on `c`: alphabetical binding would
 /// meet each before its parent.
 #[test]

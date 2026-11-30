@@ -5,8 +5,10 @@
 //! descriptor; if its stamp moves during the read, or its path names another
 //! file afterwards, the digest is refused and not cached. A FIFO, device or
 //! socket is refused, whether it is the path digested or inside a tree.
+//! Directory pins select either the legacy fold or the byte-path v1 codec.
 
 mod cache;
+mod tree_v1;
 
 use std::fmt;
 use std::fs::{File, Metadata};
@@ -229,6 +231,16 @@ impl fmt::Display for TreeDigest {
     }
 }
 
+/// The tree codec selected for a dataset's plain path. Existing pins use the
+/// legacy codec by default. The selection only affects directories.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TreeDigestVersion {
+    #[default]
+    Legacy,
+    V1,
+}
+
 /// The shape discovered when hashing a configured path at runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathDigest {
@@ -257,25 +269,32 @@ impl fmt::Display for PathDigest {
 /// Compute a typed digest for a file or directory, preserving which shape was
 /// hashed in the return type, using the hash cache for eligible files.
 ///
-/// A DIRECTORY digests as the fold of its contents - see
-/// [`compute_tree_digest`]. Some inputs are delivered as a directory rather
-/// than a file (a Databento delivery is two `.csv.zst` archives beside three
-/// JSON descriptors, and the consuming CLI takes the directory), and a pin that
-/// could only name one file inside it would either leave the real input
-/// unpinned or read as verified while covering a 4 KB descriptor.
-pub fn cached_path_digest(path: &Path, project_root: &Path) -> Result<PathDigest, DevError> {
-    path_digest(path, project_root, true)
+/// A directory uses the dataset's selected tree codec. Some inputs are
+/// delivered as a directory (a Databento delivery is two `.csv.zst` archives
+/// beside three JSON descriptors). One tree pin can cover the whole delivery.
+pub fn cached_path_digest(
+    path: &Path,
+    project_root: &Path,
+    version: TreeDigestVersion,
+) -> Result<PathDigest, DevError> {
+    path_digest(path, project_root, version, true)
 }
 
 /// Look up existing cache entries and hash misses without publishing them.
 pub(crate) fn read_only_path_digest(
     path: &Path,
     project_root: &Path,
+    version: TreeDigestVersion,
 ) -> Result<PathDigest, DevError> {
-    path_digest(path, project_root, false)
+    path_digest(path, project_root, version, false)
 }
 
-fn path_digest(path: &Path, project_root: &Path, save_cache: bool) -> Result<PathDigest, DevError> {
+fn path_digest(
+    path: &Path,
+    project_root: &Path,
+    version: TreeDigestVersion,
+    save_cache: bool,
+) -> Result<PathDigest, DevError> {
     let meta = std::fs::metadata(path)
         .map_err(|e| DevError::io_at("cannot inspect digest input", path, e))?;
     if meta.is_dir() {
@@ -284,7 +303,16 @@ fn path_digest(path: &Path, project_root: &Path, save_cache: bool) -> Result<Pat
         // rewritten in place leaves it untouched and the cache would serve a
         // digest for data that no longer exists. The per-file caches inside the
         // fold are what keep a multi-gigabyte delivery from being re-read.
-        return compute_tree_digest(path, project_root, save_cache).map(PathDigest::Tree);
+        let mut cache = HashCache::load(project_root);
+        let digest = match version {
+            TreeDigestVersion::Legacy => compute_legacy_tree_digest(path, &mut cache),
+            TreeDigestVersion::V1 => tree_v1::compute(path, &mut cache),
+        };
+        // Keep stable file digests even if a later entry refused the tree.
+        if save_cache {
+            cache.save();
+        }
+        return digest.map(PathDigest::Tree);
     }
     if !meta.is_file() {
         // A FIFO would block, a device hash whatever it yields (forever, for
@@ -311,7 +339,7 @@ fn hash_file_cached(
 ) -> Result<Xxh128, DevError> {
     // Resolve through the regular-file probe for both hits and misses. The
     // descriptor identifies the filesystem and the bytes to read on a miss.
-    let Some((mut file, opened)) = open_regular(path, symlinks)
+    let Some(opened) = open_regular(path, symlinks)
         .map_err(|e| DevError::io_at("cannot open digest input", path, e))?
     else {
         return Err(DevError::Preflight(vec![format!(
@@ -319,14 +347,28 @@ fn hash_file_cached(
             crate::output::path(path)
         )]));
     };
-    let stamp = FileStamp::of(&opened);
+    hash_open_file_cached(path, opened, cache, || match symlinks {
+        LeafSymlinks::Follow => std::fs::metadata(path),
+        LeafSymlinks::Reject => std::fs::symlink_metadata(path),
+    })
+}
+
+/// Hash the opened file. The caller supplies the same traversal policy for
+/// rechecking its name that it used when opening it.
+fn hash_open_file_cached(
+    path: &Path,
+    (mut file, meta): (File, Metadata),
+    cache: &mut HashCache,
+    inspect_name: impl FnOnce() -> std::io::Result<Metadata>,
+) -> Result<Xxh128, DevError> {
+    let stamp = FileStamp::of(&meta);
     let candidate = cache.candidate(&file, stamp);
     if let Some(candidate) = candidate
         && let Some(hit) = cache.lookup(candidate)
     {
         return Ok(hit);
     }
-    let digest = hash_file_stable(path, &mut file, stamp, symlinks)?;
+    let digest = hash_file_stable(path, &mut file, stamp, inspect_name)?;
     if let Some(candidate) = candidate {
         cache.record(candidate, digest);
     }
@@ -363,18 +405,15 @@ fn hash_file_stable(
     path: &Path,
     file: &mut File,
     before: FileStamp,
-    symlinks: LeafSymlinks,
+    inspect_name: impl FnOnce() -> std::io::Result<Metadata>,
 ) -> Result<Xxh128, DevError> {
     let hasher = hash_stream(FILE_HASH_BUFFER_BYTES, |buf| file.read(buf))
         .map_err(|e| DevError::io_at("cannot read digest input", path, e))?;
     let after = file
         .metadata()
         .map_err(|e| DevError::io_at("cannot recheck the open digest input", path, e))?;
-    let named = match symlinks {
-        LeafSymlinks::Follow => std::fs::metadata(path),
-        LeafSymlinks::Reject => std::fs::symlink_metadata(path),
-    }
-    .map_err(|e| DevError::io_at("cannot recheck the digest input path", path, e))?;
+    let named = inspect_name()
+        .map_err(|e| DevError::io_at("cannot recheck the digest input path", path, e))?;
     if before != FileStamp::of(&after) || !named.is_file() || before != FileStamp::of(&named) {
         return Err(DevError::Preflight(vec![format!(
             "{} changed while it was hashed: something wrote or replaced it during the read, \
@@ -671,7 +710,7 @@ mod historical_digest_tests {
     }
 }
 
-/// Compute the XXH128 digest of a directory tree.
+/// Compute the legacy XXH128 digest of a directory tree.
 ///
 /// The digest is a fold over every file beneath `root`, sorted by path relative
 /// to `root`, of `<relative path>\0<file digest>\n`. Sorting is what makes it
@@ -682,8 +721,6 @@ mod historical_digest_tests {
 ///
 /// Per-file digests go through the hash cache, so re-running over an eligible,
 /// unchanged multi-gigabyte delivery can skip reading the files again.
-/// The cache is loaded once for the whole walk and saved only by callers
-/// that publish cache entries.
 ///
 /// Symlinks are recorded by their TARGET TEXT and never followed. Following
 /// them would admit cycles and would silently pull in data from outside the
@@ -691,23 +728,11 @@ mod historical_digest_tests {
 /// The existing encoding uses lossy path text, omits directory entries, and
 /// walks mounted directories. Those rules are part of the configured pins.
 ///
-/// An empty tree is refused. A directory with no files in it is a wrong path
-/// far more often than it is a real input, and a digest over nothing would
-/// verify happily forever.
-fn compute_tree_digest(
-    root: &Path,
-    project_root: &Path,
-    save_cache: bool,
-) -> Result<TreeDigest, DevError> {
+/// A tree with no files or links is refused. The legacy codec treats a
+/// directory with no digestible entries as a likely wrong path.
+fn compute_legacy_tree_digest(root: &Path, cache: &mut HashCache) -> Result<TreeDigest, DevError> {
     let mut entries: Vec<(String, Xxh128)> = Vec::new();
-    let mut cache = HashCache::load(project_root);
-    let walked = collect_tree_entries(root, &mut cache, &mut entries);
-    // Saved even when the walk failed part-way: the digests it did compute
-    // are correct and cost a full read each.
-    if save_cache {
-        cache.save();
-    }
-    walked?;
+    collect_tree_entries(root, cache, &mut entries)?;
 
     if entries.is_empty() {
         return Err(DevError::Preflight(vec![format!(
@@ -745,8 +770,8 @@ fn collect_tree_entries(
     // refuse a previously valid dataset pin, so finish the full walk.
     let mut pending = vec![root.to_owned()];
     while let Some(dir) = pending.pop() {
-        let entries =
-            std::fs::read_dir(&dir).map_err(|e| DevError::io_at("cannot open directory", &dir, e))?;
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|e| DevError::io_at("cannot open directory", &dir, e))?;
         for entry in entries {
             let entry =
                 entry.map_err(|e| DevError::io_at("cannot read directory entry in", &dir, e))?;
@@ -853,6 +878,7 @@ mod sha256_tests {
 mod hash_cache_tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use TreeDigestVersion::Legacy;
 
     /// Backdate a file's mtime so it counts as settled. Its ctime stays "now",
     /// which is what makes the settle check interesting: see below.
@@ -874,15 +900,21 @@ mod hash_cache_tests {
         let file = tree.join("input");
         std::fs::write(&file, b"input").unwrap();
 
-        let file_digest = read_only_path_digest(&file, &root).unwrap();
-        let tree_digest = read_only_path_digest(&tree, &root).unwrap();
+        let file_digest = read_only_path_digest(&file, &root, Legacy).unwrap();
+        let tree_digest = read_only_path_digest(&tree, &root, Legacy).unwrap();
         assert!(
             !crate::clean::layout::ProjectState::new(&root)
                 .root()
                 .exists()
         );
-        assert_eq!(file_digest, cached_path_digest(&file, &root).unwrap());
-        assert_eq!(tree_digest, cached_path_digest(&tree, &root).unwrap());
+        assert_eq!(
+            file_digest,
+            cached_path_digest(&file, &root, Legacy).unwrap()
+        );
+        assert_eq!(
+            tree_digest,
+            cached_path_digest(&tree, &root, Legacy).unwrap()
+        );
     }
 
     #[test]
@@ -893,7 +925,7 @@ mod hash_cache_tests {
         backdate(&file);
         // mtime is an hour old but ctime is now: a same-tick rewrite could
         // still leave the stamp unchanged, so nothing may be recorded yet.
-        let cached = cached_path_digest(&file, &root).unwrap();
+        let cached = cached_path_digest(&file, &root, Legacy).unwrap();
         let PathDigest::File(cached) = cached else {
             panic!("a regular file produced a tree digest");
         };
@@ -907,6 +939,7 @@ mod hash_cache_tests {
 mod tree_hash_tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
+    use TreeDigestVersion::Legacy;
     use std::path::PathBuf;
 
     /// Through the shared allocator, whose fixed per-test path is cleared on
@@ -936,8 +969,8 @@ mod tree_hash_tests {
         // different paths and being read in whatever order readdir gives -
         // which is a filesystem detail, and is why the fold sorts.
         assert_eq!(
-            compute_tree_digest(&a, &base, true).unwrap(),
-            compute_tree_digest(&b, &base, true).unwrap()
+            cached_path_digest(&a, &base, Legacy).unwrap(),
+            cached_path_digest(&b, &base, Legacy).unwrap()
         );
     }
 
@@ -955,7 +988,7 @@ mod tree_hash_tests {
 
         let pin = "0e39edb14a5361e2ae85418ef219d417".parse().unwrap();
         assert_eq!(
-            compute_tree_digest(&root, &base, false).unwrap().value(),
+            read_only_path_digest(&root, &base, Legacy).unwrap().value(),
             pin
         );
     }
@@ -965,9 +998,9 @@ mod tree_hash_tests {
         let base = tmpdir("changed");
         let root = base.join("d");
         delivery(&root);
-        let before = compute_tree_digest(&root, &base, true).unwrap();
+        let before = cached_path_digest(&root, &base, Legacy).unwrap();
         std::fs::write(root.join("mnq-0.csv.zst"), b"different archive").unwrap();
-        assert_ne!(before, compute_tree_digest(&root, &base, true).unwrap());
+        assert_ne!(before, cached_path_digest(&root, &base, Legacy).unwrap());
     }
 
     #[test]
@@ -975,11 +1008,11 @@ mod tree_hash_tests {
         let base = tmpdir("renamed");
         let root = base.join("d");
         delivery(&root);
-        let before = compute_tree_digest(&root, &base, true).unwrap();
+        let before = cached_path_digest(&root, &base, Legacy).unwrap();
         std::fs::rename(root.join("mnq-0.csv.zst"), root.join("mnq-2.csv.zst")).unwrap();
         // Same bytes, different layout. A delivery is its layout too - the
         // consuming CLI resolves files inside it by name.
-        assert_ne!(before, compute_tree_digest(&root, &base, true).unwrap());
+        assert_ne!(before, cached_path_digest(&root, &base, Legacy).unwrap());
     }
 
     #[test]
@@ -987,10 +1020,10 @@ mod tree_hash_tests {
         let base = tmpdir("nested");
         let root = base.join("d");
         delivery(&root);
-        let before = compute_tree_digest(&root, &base, true).unwrap();
+        let before = cached_path_digest(&root, &base, Legacy).unwrap();
         std::fs::create_dir_all(root.join("sub")).unwrap();
         std::fs::write(root.join("sub/extra.json"), b"{}").unwrap();
-        assert_ne!(before, compute_tree_digest(&root, &base, true).unwrap());
+        assert_ne!(before, cached_path_digest(&root, &base, Legacy).unwrap());
     }
 
     #[test]
@@ -998,7 +1031,7 @@ mod tree_hash_tests {
         let base = tmpdir("empty");
         let root = base.join("d");
         std::fs::create_dir_all(&root).unwrap();
-        let err = compute_tree_digest(&root, &base, true).unwrap_err();
+        let err = cached_path_digest(&root, &base, Legacy).unwrap_err();
         let DevError::Preflight(msgs) = err else {
             panic!("expected a preflight refusal, got {err:?}");
         };
@@ -1011,15 +1044,13 @@ mod tree_hash_tests {
         let root = base.join("d");
         delivery(&root);
         // The writable entry point used by bench preflight.
-        let tree = cached_path_digest(&root, &base).unwrap();
-        assert_eq!(
-            tree,
-            PathDigest::Tree(compute_tree_digest(&root, &base, true).unwrap())
-        );
+        let tree = cached_path_digest(&root, &base, Legacy).unwrap();
+        assert!(matches!(tree, PathDigest::Tree(_)));
         // A directory's digest is not any one file's digest - which is exactly
         // the failure mode of pinning `manifest.json` and calling the delivery
         // pinned.
-        let manifest = cached_path_digest(&root.join("manifest.json"), &base).unwrap();
+        let manifest = cached_path_digest(&root.join("manifest.json"), &base, Legacy).unwrap();
+        assert!(matches!(manifest, PathDigest::File(_)));
         assert_ne!(tree.value(), manifest.value());
     }
 }

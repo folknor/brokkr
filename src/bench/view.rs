@@ -28,6 +28,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::{json, lua};
+use crate::preflight::TreeDigestVersion;
 
 /// A config path as segments: a key may hold a dot, so a joined string
 /// would alias two nodes.
@@ -44,9 +45,8 @@ pub(crate) struct FileNode {
     pub(crate) pin: Option<String>,
     /// Where the pin is (or would be) in the composed config.
     pub(crate) pin_at: Segments,
-    /// Whether the path may name a directory, digested as a tree: a plain
-    /// dataset's `path` may; a `file` names a regular file.
-    pub(crate) tree: bool,
+    /// The codec if this is a plain dataset's path and names a directory.
+    pub(crate) tree: Option<TreeDigestVersion>,
 }
 
 #[derive(Debug, Clone)]
@@ -161,7 +161,14 @@ fn dataset_view(
                 pin: dataset.get("xxh128").map(pin_text),
                 pin_at: [raw, &["xxh128".to_owned()]].concat(),
                 path: path.clone(),
-                tree: true,
+                // Live configs have already validated this field. The view
+                // also reads stored TOML, which can predate the selector.
+                tree: Some(
+                    dataset
+                        .get("tree_digest")
+                        .and_then(|version| version.clone().try_into().ok())
+                        .unwrap_or_default(),
+                ),
             },
         );
         dataset.insert("path".into(), path_value(&path));
@@ -228,7 +235,7 @@ fn walk_files(
                     pin: table.get("xxhash").map(pin_text),
                     pin_at: [raw, &["xxhash".to_owned()]].concat(),
                     path: path.clone(),
-                    tree: false,
+                    tree: None,
                 },
             );
         }

@@ -87,11 +87,6 @@ a regular file. A plain `path` may also point to a directory. If an input
 has no pin, `brokkr env` prints the computed digest (`no hash configured,
 actual: ...`). A dataset with no inputs shows `(no files configured)`.
 
-A directory pin covers the files by their relative names and contents. For
-a link inside the tree, brokkr hashes the link target text. The walk includes
-mounted directories and omits empty subdirectories. The pin format maps
-invalid UTF-8 bytes in names to replacement characters.
-
 `brokkr env` can reuse a cached digest for a settled file on a supported local
 filesystem. It reads the file when the cache lacks an eligible entry and
 leaves the cache untouched.
@@ -122,6 +117,27 @@ file = "denmark-4705.osc.gz"
 [plantasjen.datasets.denmark.polygon.copenhagen]
 file = "polygons/copenhagen.geojson"
 ```
+
+## Directory pins
+
+Set `tree_digest = "v1"` on a dataset with a directory `path` to cover native
+relative path bytes, all subdirectories, and regular file contents. An
+empty directory can have a v1 pin. The configured path may resolve through
+symlinks and mounts. Inside the tree, brokkr refuses symlinks, special
+files, and mount crossings, including bind mounts. A v1 walk requires
+Linux `openat2` and procfs.
+
+The default `tree_digest = "legacy"` keeps existing pins verifiable. It
+maps invalid UTF-8 bytes in relative names to replacement characters,
+omits directory entries, crosses mounts, and hashes symlink target text
+without following the link. It refuses a tree with no files or links.
+Both formats ignore permissions, ownership, timestamps, and hard-link
+relationships. Keep the tree stable while brokkr hashes it.
+
+To create a v1 pin or migrate an existing directory pin, set
+`tree_digest = "v1"`, run `brokkr env`, and copy the reported digest into
+`xxh128`. The value is still 32 hexadecimal digits. The selector only
+applies to directories. Regular files keep their content digest.
 
 ## Variant selection
 

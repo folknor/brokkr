@@ -24,6 +24,7 @@ use super::view::{self, FileNode, Segments, View};
 use crate::config::ConfigSources;
 use crate::config::bench::{Bench, Domain, FromSegment, Param};
 use crate::error::DevError;
+use crate::preflight::{self, PathDigest, TreeDigestVersion, Xxh128};
 
 /// What the command line gave after NAME.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1021,14 +1022,14 @@ impl Bound {
 
     /// Digest every bound file: a pinned one must match its pin, an
     /// unpinned one is hashed and recorded, reusing and filling `hashed`,
-    /// each file's content digest by path. Every refusal goes to `errors`,
+    /// each content digest by path and tree codec. Every refusal goes to `errors`,
     /// the remaining files still judged.
     fn digest_with(
         &mut self,
         depth: Depth,
         project_root: &Path,
         sources: &ConfigSources,
-        hashed: &mut HashMap<PathBuf, crate::preflight::Xxh128>,
+        hashed: &mut InputDigests,
         errors: &mut Vec<DevError>,
     ) {
         for (name, binding) in &mut self.params {
@@ -1185,6 +1186,8 @@ pub(crate) enum Depth {
     PinsOnly,
 }
 
+type InputDigests = HashMap<(PathBuf, Option<TreeDigestVersion>), Xxh128>;
+
 /// One bound file's shape checked and, unless `depth` skips it, its content
 /// hashed and held to its pin; the digest, when hashed.
 fn digest_one(
@@ -1194,7 +1197,7 @@ fn digest_one(
     depth: Depth,
     project_root: &Path,
     sources: &ConfigSources,
-    hashed: &mut HashMap<PathBuf, crate::preflight::Xxh128>,
+    hashed: &mut InputDigests,
 ) -> Result<Option<String>, DevError> {
     let what = format!("--{name} {key}");
     let pin_at = view::shown(&file.pin_at);
@@ -1207,11 +1210,11 @@ fn digest_one(
     })?;
     // A FIFO, a device or a socket is no content a digest describes (and
     // hashing `/dev/zero` never ends).
-    if !(meta.is_file() || file.tree && meta.is_dir()) {
+    if !(meta.is_file() || file.tree.is_some() && meta.is_dir()) {
         return Err(DevError::Preflight(vec![format!(
             "{what}: {} is not a regular file{}",
             crate::output::path(&file.path),
-            if file.tree {
+            if file.tree.is_some() {
                 " or a directory, which a dataset's `path` names"
             } else {
                 ", which a `file` entry names"
@@ -1223,24 +1226,36 @@ fn digest_one(
     if pins_only && file.pin.is_none() {
         return Ok(None);
     }
-    // The shape was judged above for this entry; only the content is shared.
-    let digest = match hashed.get(&file.path) {
+    // A tree can be registered more than once with different codecs.
+    let tree = file.tree.filter(|_| meta.is_dir());
+    let cache_key = (file.path.clone(), tree);
+    let digest = match hashed.get(&cache_key) {
         Some(digest) => *digest,
         None => {
             let digest = if pins_only {
-                crate::preflight::digest::read_only_path_digest(&file.path, project_root)?
+                preflight::digest::read_only_path_digest(
+                    &file.path,
+                    project_root,
+                    tree.unwrap_or_default(),
+                )?
             } else {
-                crate::preflight::cached_path_digest(&file.path, project_root)?
+                preflight::cached_path_digest(&file.path, project_root, tree.unwrap_or_default())?
+            };
+            if matches!(digest, PathDigest::Tree(_)) != tree.is_some() {
+                return Err(DevError::Preflight(vec![format!(
+                    "{what}: {} changed between file and directory during verification",
+                    crate::output::path(&file.path)
+                )]));
             }
-            .value();
-            hashed.insert(file.path.clone(), digest);
+            let digest = digest.value();
+            hashed.insert(cache_key, digest);
             digest
         }
     };
     let Some(pin) = &file.pin else {
         return Ok(Some(digest.to_string()));
     };
-    let expected: crate::preflight::Xxh128 = pin.parse().map_err(|e| {
+    let expected: Xxh128 = pin.parse().map_err(|e| {
         DevError::Config(format!(
             "{what}: the pin {pin_at} = {pin:?} is not a digest: {e}"
         ))

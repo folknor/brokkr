@@ -548,9 +548,11 @@ layer beneath, and changes it in four ways:
 A file entry is a table holding a string `file` under `datasets` or `data`,
 pinned by `xxhash`, or a dataset holding a string `path`, pinned by
 `xxh128`. brokkr refuses a pin that isn't a 32-digit XXH128 string when its
-entry is bound. A file entry's subtables may be file entries too, and one
-inside an array has its `file` made absolute, though no `from` path can
-select it. Every other table is left as composed.
+entry is bound. Directory inputs use the dataset's `tree_digest` selector
+described in Directory pins in `brokkr man datasets`. A file entry's
+subtables may be file entries too. An entry inside an array still gets an
+absolute `file` path, though no `from` path can select it. Every other
+table is left as composed.
 
 Paths in `config()` are text. The resolved view shows a replacement character
 for bytes it can't represent as UTF-8. Binding a file through `from` requires

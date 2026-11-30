@@ -57,8 +57,7 @@ fn pin_regular(path: &Path, symlinks: LeafSymlinks) -> io::Result<Option<Regular
 /// so a procfs `NotFound` cannot read as a missing input path.
 fn reopen_named(pin: &RegularPin) -> io::Result<(File, Metadata)> {
     ProcRoot::acquire()
-        .and_then(|root| pin.reopen(&root))
-        .and_then(PendingReopen::verify)
+        .and_then(|root| pin.reopen_verified(&root))
         .map_err(|e| io::Error::other(format!("cannot reopen the pinned file through procfs: {e}")))
 }
 
@@ -94,6 +93,11 @@ pub(crate) struct PendingReopen {
 }
 
 impl PathPin {
+    /// Take an O_PATH descriptor resolved under a caller's traversal policy.
+    pub(crate) fn from_file(file: File) -> Self {
+        Self(file)
+    }
+
     pub(crate) fn open(path: &Path, symlinks: LeafSymlinks) -> io::Result<Self> {
         let flags = libc::O_PATH
             | match symlinks {
@@ -104,7 +108,7 @@ impl PathPin {
             .read(true)
             .custom_flags(flags)
             .open(path)
-            .map(Self)
+            .map(Self::from_file)
     }
 
     /// One `fstat` on the pin.
@@ -125,6 +129,11 @@ impl RegularPin {
     /// The pinned inode's metadata, from the `O_PATH` descriptor.
     pub(crate) fn meta(&self) -> &Metadata {
         &self.meta
+    }
+
+    /// Reopen through a verified procfs root and check the resulting inode.
+    pub(crate) fn reopen_verified(&self, root: &ProcRoot) -> io::Result<(File, Metadata)> {
+        self.reopen(root)?.verify()
     }
 
     /// One readable nonblocking `openat` of `thread-self/fd/N` under the

@@ -275,9 +275,26 @@ from writing an input. A crash leaves it free, and a scan reclaims it.
 Meanwhile any iteration a surviving child still uses keeps its own owner
 lease, pinned by that child's borrow, and with it the same inputs.
 
-A tree digest (a plain dataset's `path` naming a directory) records
-internal links by their target text. So naming the tree neither reserves
-nor digests a file reached through a link out of the tree.
+A plain dataset can select its tree codec with `tree_digest`. The default
+legacy fold preserves existing pins. It sorts pairs of lossy relative
+path text and XXH128 values, then hashes each path, NUL, lowercase hex
+digest, and newline. It hashes links as XXH128 of `symlink\0` followed by
+their native target text. A file reached through a link out of the tree
+is outside both the tree digest and its read hold.
+
+The v1 fold starts with the bytes `brokkr-tree-v1\0`, then appends records
+sorted by their native relative path bytes. Each record starts with an
+ASCII `d` for a directory or `f` for a file, then the path length as an
+unsigned 64-bit little-endian integer, then the path bytes. A file record
+ends with the 16 big-endian bytes of its XXH128 content digest. The root
+has no record. The XXH128 of the complete stream is the tree digest.
+
+For v1, the kernel resolves every entry below the pinned root with
+`openat2` and the no-mount-crossing and no-symlink flags. The walk checks
+each directory's stamp around its listing and refuses unsupported entry
+types. The walk observes entries across time, so an independent writer
+can still change an entry after its check. The lease coordinates brokkr
+writers during a run, and neither codec takes a filesystem snapshot.
 
 A dry run uses any current hash cache entries and keeps cache misses in
 memory. It skips the read hold so it checks the invocation without writing

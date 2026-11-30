@@ -2,7 +2,7 @@
 //! The report may reuse eligible file digests, and leaves the cache untouched.
 
 use crate::config;
-use crate::preflight::{self, FileDigest, PathDigest};
+use crate::preflight::{self, FileDigest, PathDigest, TreeDigestVersion};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -134,7 +134,12 @@ impl config::ResolvedPaths {
             // Plain out-of-git inputs have one configured path and digest.
             // Reporting the computed digest lets the user register the pin.
             if let Some(path) = dataset.resolve_path(project_root) {
-                let status = check_hash_status(&path, dataset.xxh128, project_root, true);
+                let status = check_hash_status(
+                    &path,
+                    dataset.xxh128,
+                    project_root,
+                    Some(dataset.tree_digest),
+                );
                 out.push((name, status));
             } else if out.len() == start {
                 out.push((name, DatasetStatus::NoFiles));
@@ -175,7 +180,7 @@ fn check_file_entries<E: FileEntry>(
             &path,
             entry.xxhash().map(FileDigest::value),
             project_root,
-            false,
+            None,
         );
         out.push((label, status));
     }
@@ -185,19 +190,23 @@ fn check_hash_status(
     path: &Path,
     expected: Option<crate::preflight::Xxh128>,
     project_root: &Path,
-    allow_tree: bool,
+    tree: Option<TreeDigestVersion>,
 ) -> DatasetStatus {
     // Check shape before hashing so a directory registered as `file` does
     // not trigger a tree walk. Bench preflight uses the same file contract.
     match std::fs::metadata(path) {
-        Ok(meta) if !allow_tree && !meta.is_file() => return DatasetStatus::NotRegularFile,
+        Ok(meta) if tree.is_none() && !meta.is_file() => return DatasetStatus::NotRegularFile,
         Ok(_) => {}
         Err(_) => return DatasetStatus::Missing,
     }
-    let digest = match preflight::digest::read_only_path_digest(path, project_root) {
+    let digest = match preflight::digest::read_only_path_digest(
+        path,
+        project_root,
+        tree.unwrap_or_default(),
+    ) {
         // The digester stats the path again. A replacement between the two
         // reads can yield a tree digest, which cannot satisfy a `file` pin.
-        Ok(PathDigest::Tree(_)) if !allow_tree => return DatasetStatus::NotRegularFile,
+        Ok(PathDigest::Tree(_)) if tree.is_none() => return DatasetStatus::NotRegularFile,
         Ok(digest) => digest,
         Err(error) => return DatasetStatus::HashError(first_line(&error.to_string())),
     };
@@ -264,38 +273,44 @@ mod tests {
     }
 
     #[test]
-    fn file_entries_refuse_directories_even_when_the_tree_digest_matches() {
+    fn inventory_uses_the_selected_tree_codec_only_for_plain_paths() {
         let root = crate::test_scratch::scratch("dataset_status", "file_and_tree");
         let delivery = root.join("data/delivery");
         std::fs::create_dir_all(&delivery).unwrap();
         std::fs::write(delivery.join("input"), b"contents").unwrap();
-        let tree_pin = preflight::digest::read_only_path_digest(&delivery, &root).unwrap();
         let paths = paths(
             &root,
-            &format!(
-                r#"
+            r#"
+                [legacy]
+                path = "data/delivery"
+                xxh128 = "a9f65c3ec88ec2ee2a0c0985a9c55fb1"
                 [mixed]
                 path = "data/delivery"
-                xxh128 = "{tree_pin}"
+                tree_digest = "v1"
+                xxh128 = "6a7bfd08ada54d9bfe96cf9b44ce993a"
                 [mixed.pbf.pinned]
                 file = "delivery"
-                xxhash = "{tree_pin}"
+                xxhash = "a9f65c3ec88ec2ee2a0c0985a9c55fb1"
                 [mixed.pbf.unpinned]
                 file = "delivery"
                 [mixed.pbf.regular]
                 file = "delivery/input"
+                [unpinned]
+                path = "data/delivery"
+                tree_digest = "v1"
                 "#,
-            ),
         );
         let rows = paths.dataset_status(&root);
         assert!(matches!(
             rows.as_slice(),
             [
                 (_, DatasetStatus::Verified),
+                (_, DatasetStatus::Verified),
                 (_, DatasetStatus::NotRegularFile),
                 (_, DatasetStatus::Present(PathDigest::File(_))),
                 (_, DatasetStatus::NotRegularFile),
-            ]
+                (_, DatasetStatus::Present(PathDigest::Tree(tree))),
+            ] if tree.to_string() == "6a7bfd08ada54d9bfe96cf9b44ce993a"
         ));
     }
 }

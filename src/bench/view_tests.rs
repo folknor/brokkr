@@ -101,14 +101,17 @@ fn the_selected_hosts_datasets_resolve_and_other_hosts_drop_out() {
         .file(&at(&["datasets", "denmark", "pbf", "indexed"]))
         .unwrap();
     assert_eq!(pbf.field, "file");
-    assert!(!pbf.tree);
+    assert_eq!(pbf.tree, None);
     assert_eq!(pbf.pin.as_deref(), Some("00000000000000000000000000000002"));
     assert_eq!(
         pbf.pin_at,
         at(&["box", "datasets", "denmark", "pbf", "indexed", "xxhash"])
     );
     let delivery = view.file(&at(&["datasets", "delivery"])).unwrap();
-    assert_eq!((delivery.field, delivery.tree), ("path", true));
+    assert_eq!(
+        (delivery.field, delivery.tree),
+        ("path", Some(TreeDigestVersion::Legacy))
+    );
     assert_eq!(
         delivery.pin_at,
         at(&["box", "datasets", "delivery", "xxh128"])
