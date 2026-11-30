@@ -4,6 +4,7 @@
 //! by `evidence`'s collectors while the deadline owner waited at most its
 //! allowances, and writing the snapshot directory touches no target.
 
+use crate::output::ConsoleSession;
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -53,7 +54,12 @@ pub(super) struct Filed {
     pub(super) ceiling: Duration,
 }
 
-pub(super) fn record_hung_test(state_root: &Path, filed: Filed, gathered: &Gathered) -> HungTest {
+pub(super) fn record_hung_test(
+    console: &ConsoleSession,
+    state_root: &Path,
+    filed: Filed,
+    gathered: &Gathered,
+) -> HungTest {
     let component = filed
         .attribution
         .test_name()
@@ -95,7 +101,12 @@ pub(super) fn record_hung_test(state_root: &Path, filed: Filed, gathered: &Gathe
             token.as_str(),
             sanitize_path_component(&component)
         );
-        write_snapshot(&snapshots, &name, &evidence_file(&evidence, gathered))
+        write_snapshot(
+            console,
+            &snapshots,
+            &name,
+            &evidence_file(&evidence, gathered),
+        )
     });
     let (snapshot_dir, snapshot_error) = match snapshot {
         Ok(dir) => (dir, None),
@@ -493,7 +504,12 @@ fn evidence_file(lines: &[String], gathered: &Gathered) -> String {
 }
 
 /// Claim a new snapshot directory before writing and only prune on success.
-fn write_snapshot(root: &Path, name: &str, evidence: &str) -> io::Result<PathBuf> {
+fn write_snapshot(
+    console: &ConsoleSession,
+    root: &Path,
+    name: &str,
+    evidence: &str,
+) -> io::Result<PathBuf> {
     // `root` is the state root's `test-hung`; neither may be a symlink.
     crate::clean::layout::store_dir_under(root.parent().unwrap_or(root), root)?;
     let dir = root.join(name);
@@ -505,11 +521,11 @@ fn write_snapshot(root: &Path, name: &str, evidence: &str) -> io::Result<PathBuf
         .and_then(|_| fs::File::create_new(dir.join(EVIDENCE_FILE)))
         .and_then(|mut file| file.write_all(evidence.as_bytes()));
     if let Err(e) = written {
-        snapshot_cleanup_result(&dir, fs::remove_dir_all(&dir));
+        snapshot_cleanup_result(console, &dir, fs::remove_dir_all(&dir));
         return Err(e);
     }
     fs::remove_file(marker)?;
-    prune_snapshots(root, &dir);
+    prune_snapshots(console, root, &dir);
     Ok(dir)
 }
 
@@ -568,24 +584,24 @@ fn snapshot_modified(entry: &fs::DirEntry) -> io::Result<Option<SystemTime>> {
 
 /// Concurrent pruners use the same ordering. Each removes only entries
 /// for which it saw a full set of newer snapshots, and spares its own.
-fn prune_snapshots(root: &Path, opening: &Path) {
+fn prune_snapshots(console: &ConsoleSession, root: &Path, opening: &Path) {
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
-        Err(e) => return snapshot_cleanup_result(root, Err(e)),
+        Err(e) => return snapshot_cleanup_result(console, root, Err(e)),
     };
     let mut directories = Vec::new();
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
             Err(e) => {
-                snapshot_cleanup_result(root, Err(e));
+                snapshot_cleanup_result(console, root, Err(e));
                 continue;
             }
         };
         match snapshot_modified(&entry) {
             Ok(Some(modified)) => directories.push((modified, entry.path())),
             Ok(None) => {}
-            Err(e) => snapshot_cleanup_result(&entry.path(), Err(e)),
+            Err(e) => snapshot_cleanup_result(console, &entry.path(), Err(e)),
         }
     }
     directories.sort_unstable();
@@ -595,18 +611,18 @@ fn prune_snapshots(root: &Path, opening: &Path) {
         }
         let evidence = path.join(EVIDENCE_FILE);
         if let Err(e) = fs::remove_file(&evidence) {
-            snapshot_cleanup_result(&evidence, Err(e));
+            snapshot_cleanup_result(console, &evidence, Err(e));
             continue;
         }
-        snapshot_cleanup_result(&path, fs::remove_dir(&path));
+        snapshot_cleanup_result(console, &path, fs::remove_dir(&path));
     }
 }
 
-fn snapshot_cleanup_result(path: &Path, result: io::Result<()>) {
+fn snapshot_cleanup_result(console: &ConsoleSession, path: &Path, result: io::Result<()>) {
     if let Err(e) = result
         && e.kind() != io::ErrorKind::NotFound
     {
-        crate::output::detail(&format!(
+        console.detail(&format!(
             "hang snapshot cleanup at {}: {e}",
             crate::output::path(path)
         ));
@@ -827,6 +843,7 @@ mod retention_tests {
 
     #[test]
     fn retention_keeps_the_new_snapshot_and_the_newest_older_ones() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("test_runner_hung", "retention");
         let previous_count = TEST_HUNG_SNAPSHOTS_KEPT + 3;
         let first = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
@@ -846,6 +863,7 @@ mod retention_tests {
         let link = root.join("other-link");
         std::os::unix::fs::symlink(root.join("123-42-test-0"), &link).unwrap();
         let fresh = write_snapshot(
+            console,
             &root,
             "124-43-0123456789abcdef0123456789abcdef-new",
             "new evidence",
@@ -864,9 +882,10 @@ mod retention_tests {
 
     #[test]
     fn a_snapshot_collision_keeps_the_existing_evidence() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("test_runner_hung", "snapshot_collision");
-        let dir = write_snapshot(&root, "123-42-a_test", "first").unwrap();
-        let err = write_snapshot(&root, "123-42-a_test", "second").unwrap_err();
+        let dir = write_snapshot(console, &root, "123-42-a_test", "first").unwrap();
+        let err = write_snapshot(console, &root, "123-42-a_test", "second").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(
             fs::read_to_string(dir.join("evidence.txt")).unwrap(),

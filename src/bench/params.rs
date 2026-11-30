@@ -15,6 +15,7 @@
 //! Every refusal across every arm is collected before any is returned, so
 //! one invocation is refused whole or not at all.
 
+use crate::output::ConsoleSession;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -915,6 +916,7 @@ pub(crate) fn union_inputs(arms: &[Bound]) -> Vec<PathBuf> {
 /// may name one file with different pins; only a file's content hash is
 /// computed once.
 pub(crate) fn digest_arms(
+    console: &ConsoleSession,
     arms: &mut [Bound],
     depth: Depth,
     project_root: &Path,
@@ -923,7 +925,14 @@ pub(crate) fn digest_arms(
     let mut hashed = HashMap::new();
     let mut errors = Vec::new();
     for arm in arms {
-        arm.digest_with(depth, project_root, sources, &mut hashed, &mut errors);
+        arm.digest_with(
+            console,
+            depth,
+            project_root,
+            sources,
+            &mut hashed,
+            &mut errors,
+        );
     }
     digest_refused(errors)
 }
@@ -1006,11 +1015,13 @@ impl Bound {
     #[cfg(test)]
     pub(crate) fn digest(
         &mut self,
+        console: &ConsoleSession,
         project_root: &Path,
         sources: &ConfigSources,
     ) -> Result<(), DevError> {
         let mut errors = Vec::new();
         self.digest_with(
+            console,
             Depth::Every,
             project_root,
             sources,
@@ -1026,6 +1037,7 @@ impl Bound {
     /// the remaining files still judged.
     fn digest_with(
         &mut self,
+        console: &ConsoleSession,
         depth: Depth,
         project_root: &Path,
         sources: &ConfigSources,
@@ -1035,7 +1047,8 @@ impl Bound {
         for (name, binding) in &mut self.params {
             for value in &mut binding.values {
                 let Some(file) = &value.file else { continue };
-                match digest_one(name, &value.key, file, depth, project_root, sources, hashed) {
+                let what = format!("--{name} {}", value.key);
+                match digest_one(console, &what, file, depth, project_root, sources, hashed) {
                     Ok(digest) => value.digest = digest,
                     Err(error) => errors.push(error),
                 }
@@ -1191,15 +1204,14 @@ type InputDigests = HashMap<(PathBuf, Option<TreeDigestVersion>), Xxh128>;
 /// One bound file's shape checked and, unless `depth` skips it, its content
 /// hashed and held to its pin; the digest, when hashed.
 fn digest_one(
-    name: &str,
-    key: &str,
+    console: &ConsoleSession,
+    what: &str,
     file: &FileNode,
     depth: Depth,
     project_root: &Path,
     sources: &ConfigSources,
     hashed: &mut InputDigests,
 ) -> Result<Option<String>, DevError> {
-    let what = format!("--{name} {key}");
     let pin_at = view::shown(&file.pin_at);
     let pins_only = matches!(depth, Depth::PinsOnly);
     let meta = std::fs::metadata(&file.path).map_err(|e| {
@@ -1234,12 +1246,18 @@ fn digest_one(
         None => {
             let digest = if pins_only {
                 preflight::digest::read_only_path_digest(
+                    console,
                     &file.path,
                     project_root,
                     tree.unwrap_or_default(),
                 )?
             } else {
-                preflight::cached_path_digest(&file.path, project_root, tree.unwrap_or_default())?
+                preflight::cached_path_digest(
+                    console,
+                    &file.path,
+                    project_root,
+                    tree.unwrap_or_default(),
+                )?
             };
             if matches!(digest, PathDigest::Tree(_)) != tree.is_some() {
                 return Err(DevError::Preflight(vec![format!(

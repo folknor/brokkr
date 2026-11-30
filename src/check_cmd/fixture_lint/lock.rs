@@ -27,6 +27,7 @@
 //! The journal uses the atomic tier so a directory-fsync limitation does not
 //! prevent seeding. Recovery after power loss depends on the filesystem.
 
+use crate::output::ConsoleSession;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
@@ -86,16 +87,18 @@ impl SavedLock {
         }
     }
 
-    fn restore(self, path: &Path) -> io::Result<()> {
+    fn restore(self, console: &ConsoleSession, path: &Path) -> io::Result<()> {
         match self {
             Self::Absent => match std::fs::remove_file(path) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
                 result => result,
             },
             Self::File { bytes, mode } => {
-                crate::atomic_write::replace_no_follow(path, &bytes, Some(mode))
+                crate::atomic_write::replace_no_follow(console, path, &bytes, Some(mode))
             }
-            Self::Symlink(link) => crate::atomic_write::replace_symlink(path, Path::new(&link)),
+            Self::Symlink(link) => {
+                crate::atomic_write::replace_symlink(console, path, Path::new(&link))
+            }
         }
     }
 }
@@ -133,7 +136,7 @@ impl SeedJournal {
         Ok(Self { checkout, path })
     }
 
-    pub(super) fn recover(&self) -> io::Result<()> {
+    pub(super) fn recover(&self, console: &ConsoleSession) -> io::Result<()> {
         // Only a journal in a real state root is ours to consume; a missing
         // root has nothing to recover.
         if let Some(root) = self.path.parent()
@@ -152,11 +155,11 @@ impl SeedJournal {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(self.error("open", &e)),
         };
-        self.restore_pending(&file)
+        self.restore_pending(console, &file)
             .map_err(|e| self.error("recover", &e))
     }
 
-    fn restore_pending(&self, file: &fs::File) -> io::Result<()> {
+    fn restore_pending(&self, console: &ConsoleSession, file: &fs::File) -> io::Result<()> {
         if !file.metadata()?.is_file() {
             return Err(io::Error::other("expected a regular journal file"));
         }
@@ -194,22 +197,27 @@ impl SeedJournal {
             )));
         }
         let lock = dir.join("Cargo.lock");
-        pending.before.restore(&lock)?;
+        pending.before.restore(console, &lock)?;
         if let Err(e) = crate::atomic_write::clear_per_process_stages(&lock) {
-            crate::output::detail(&format!(
+            console.detail(&format!(
                 "seed_lock: could not clear interrupted writes to {}: {e}",
                 crate::output::path(&lock)
             ));
         }
         self.clear()?;
-        crate::output::run_msg(&format!(
+        console.run_msg(&format!(
             "fixture-lint: restored {} after an interrupted seed",
             crate::output::path(&lock)
         ));
         Ok(())
     }
 
-    fn publish(&self, dir: &Path, before: SavedLock) -> io::Result<(fs::File, SavedLock)> {
+    fn publish(
+        &self,
+        console: &ConsoleSession,
+        dir: &Path,
+        before: SavedLock,
+    ) -> io::Result<(fs::File, SavedLock)> {
         // The checkout is canonical; compare the fixture in the same spelling.
         let dir = dir.canonicalize()?;
         let fixture = dir.strip_prefix(&self.checkout).map_err(io::Error::other)?;
@@ -239,7 +247,7 @@ impl SeedJournal {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        let mut staged = crate::atomic_write::Staged::stable_private(&self.path)?;
+        let mut staged = crate::atomic_write::Staged::stable_private(console, &self.path)?;
         // The clone keeps the journal's flock across publication.
         let mut file = staged.file().try_clone()?;
         file.try_lock().map_err(io::Error::from)?;
@@ -286,6 +294,7 @@ pub(super) fn inherit_journal_lock(
 
 /// Install a fixture-local seed and keep it only if the whole fixture passes.
 pub(super) fn with_seed<T>(
+    console: &ConsoleSession,
     journal: &SeedJournal,
     dir: &Path,
     contents: &[u8],
@@ -303,34 +312,36 @@ pub(super) fn with_seed<T>(
         )
     })?;
     let (journal_file, before) = journal
-        .publish(dir, before)
+        .publish(console, dir, before)
         .map_err(|e| journal.error("publish", &e))?;
     // Replace the directory entry itself so an existing symlink never sends
     // the seed or Cargo's writes to the original referent.
-    let result = match crate::atomic_write::replace_no_follow(&path, contents, before.mode()) {
-        Err(e) => Err(e.into()),
-        Ok(()) => {
-            let result = run(&journal_file);
-            if !matches!(&result, Ok(Some(_)))
-                && let Err(e) = before.restore(&path)
-            {
-                super::fail(
-                    name,
-                    &format!(
-                        "could not restore {} after fixture lint failed: {e}",
-                        crate::output::path(&path)
-                    ),
-                );
-                result?;
-                return Err(e.into());
+    let result =
+        match crate::atomic_write::replace_no_follow(console, &path, contents, before.mode()) {
+            Err(e) => Err(e.into()),
+            Ok(()) => {
+                let result = run(&journal_file);
+                if !matches!(&result, Ok(Some(_)))
+                    && let Err(e) = before.restore(console, &path)
+                {
+                    super::fail(
+                        console,
+                        name,
+                        &format!(
+                            "could not restore {} after fixture lint failed: {e}",
+                            crate::output::path(&path)
+                        ),
+                    );
+                    result?;
+                    return Err(e.into());
+                }
+                result
             }
-            result
-        }
-    };
+        };
     if let Err(e) = journal.clear() {
         let error = journal.error("remove", &e);
         if result.is_err() {
-            super::fail(name, &error.to_string());
+            super::fail(console, name, &error.to_string());
         }
         result?;
         return Err(error.into());
@@ -553,6 +564,7 @@ mod tests {
 
     #[test]
     fn fixture_findings_restore_absence_or_original_file() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("fixture_lint", "seed_rollback");
         let journal = SeedJournal::for_checkout(&dir).unwrap();
         let path = dir.join("Cargo.lock");
@@ -565,9 +577,16 @@ mod tests {
             Ok::<Option<()>, DevError>(None)
         };
         assert!(
-            with_seed(&journal, &dir, b"seed", "fixture", failing_validation)
-                .unwrap()
-                .is_none()
+            with_seed(
+                console,
+                &journal,
+                &dir,
+                b"seed",
+                "fixture",
+                failing_validation
+            )
+            .unwrap()
+            .is_none()
         );
         assert_eq!(
             std::fs::symlink_metadata(&path).unwrap_err().kind(),
@@ -577,9 +596,16 @@ mod tests {
         std::fs::write(&path, "old lock").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
         assert!(
-            with_seed(&journal, &dir, b"seed", "fixture", failing_validation)
-                .unwrap()
-                .is_none()
+            with_seed(
+                console,
+                &journal,
+                &dir,
+                b"seed",
+                "fixture",
+                failing_validation
+            )
+            .unwrap()
+            .is_none()
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "old lock");
         let restored = std::fs::symlink_metadata(&path).unwrap();
@@ -600,7 +626,8 @@ mod tests {
         let target = Path::new(".././original.lock");
         std::os::unix::fs::symlink(target, &path).unwrap();
 
-        let result = with_seed::<()>(&journal, &fixture, b"seed", "fixture", |_| {
+        let console = &crate::output::ConsoleSession::new();
+        let result = with_seed::<()>(console, &journal, &fixture, b"seed", "fixture", |_| {
             assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), "seed");
             std::fs::write(&path, "resolved lock").unwrap();
@@ -617,6 +644,7 @@ mod tests {
 
     #[test]
     fn passing_fixture_keeps_the_local_resolved_lock() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("fixture_lint", "seed_commit");
         let journal = SeedJournal::for_checkout(&dir).unwrap();
         let path = dir.join("Cargo.lock");
@@ -624,7 +652,7 @@ mod tests {
         std::fs::write(&other, "original lock").unwrap();
         std::os::unix::fs::symlink("original.lock", &path).unwrap();
 
-        let result = with_seed(&journal, &dir, b"seed", "fixture", |_| {
+        let result = with_seed(console, &journal, &dir, b"seed", "fixture", |_| {
             std::fs::write(&path, "resolved lock")?;
             Ok(Some("passed"))
         });

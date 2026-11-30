@@ -8,6 +8,7 @@ use crate::bench::results::tests::run;
 use crate::bench::store::{
     Child, IterationOutcome, Record, RunDocument, RunOutcome, SinkEnd, StoredRun,
 };
+use crate::output::ConsoleSession;
 use crate::sidecar::SinkEndKind;
 use crate::sidecar_fmt::Process;
 
@@ -123,6 +124,7 @@ fn every_offending_iteration_is_named_before_anything_renders() {
 
 #[test]
 fn stored_evidence_reads_back_with_its_positions_and_iteration() {
+    let console = &ConsoleSession::new();
     let mut doc = three();
     doc.iterations[1].children[0] = child_with(vec![
         Record::Marker {
@@ -169,27 +171,28 @@ fn stored_evidence_reads_back_with_its_positions_and_iteration() {
         SinkEndKind::Terminal { drops: 17, .. }
     ));
     assert_eq!(
-        selected.process(1),
+        selected.process(console, 1),
         Process::Child {
             wall_us: 900,
             end: crate::sidecar::ChildEnd::Wall(900),
         }
     );
-    selected.check_call(None, "c").unwrap();
-    assert!(selected.check_call(None, "d").is_err());
+    selected.check_call(console, None, "c").unwrap();
+    assert!(selected.check_call(console, None, "d").is_err());
 }
 
 #[test]
 fn a_call_named_only_by_the_census_is_known() {
+    let console = &ConsoleSession::new();
     let mut doc = three();
     let child = &mut doc.iterations[1].children[0];
     child.evidence.calls_seen.insert("dropped".into());
     let selected = select(stored(doc.clone()), None, None).unwrap();
-    selected.check_call(None, "dropped").unwrap();
+    selected.check_call(console, None, "dropped").unwrap();
 
     // An overflowed census says absence is not proof.
     doc.iterations[1].children[0].evidence.calls_overflowed = true;
     let selected = select(stored(doc), None, None).unwrap();
-    let err = message(selected.check_call(None, "other"));
+    let err = message(selected.check_call(console, None, "other"));
     assert!(err.contains("census of call ids overflowed"), "{err}");
 }

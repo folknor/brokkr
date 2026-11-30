@@ -1,5 +1,6 @@
 //! Version information from the rustc selected for a project directory.
 
+use crate::output::ConsoleSession;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -26,6 +27,7 @@ static CACHE: OnceLock<ProbeCache<(ProbeContext, Vec<OsString>), RustcInfo>> = O
 /// another file without changing its own identity. Callers editing those
 /// inputs need a fresh [`query_chain`].
 pub(crate) fn load_chain(
+    console: &ConsoleSession,
     root: &Path,
     chain: &[OsString],
     env: &[(&str, &str)],
@@ -33,7 +35,7 @@ pub(crate) fn load_chain(
     let native_env: Vec<_> = env.iter().map(|&(k, v)| (k, OsStr::new(v))).collect();
     let query = || {
         query_chain(chain, |program, args| {
-            capture(root, program, args, &native_env, None)
+            capture(console, root, program, args, &native_env, None)
         })
         .map_err(|error| match error {
             DevError::Build(message) => {
@@ -83,18 +85,20 @@ pub(crate) fn query_chain(
 /// Apply the plain-child policy when inheriting, or reuse a complete launch
 /// environment as supplied by the caller.
 pub(crate) fn capture(
+    console: &ConsoleSession,
     root: &Path,
     program: &OsStr,
     args: &[&OsStr],
     env: &[(&str, &OsStr)],
     full: Option<&crate::process::spawn::FullEnv>,
 ) -> Result<output::CapturedOutput, DevError> {
-    capture_unsetting(root, program, args, env, full, &[])
+    capture_unsetting(console, root, program, args, env, full, &[])
 }
 
 /// [`capture`] with `unset` removed from the child after `env` is applied,
 /// as Cargo removes `RUSTC_LOG` from its target-info query after `[env]`.
 pub(crate) fn capture_unsetting(
+    console: &ConsoleSession,
     root: &Path,
     program: &OsStr,
     args: &[&OsStr],
@@ -108,7 +112,7 @@ pub(crate) fn capture_unsetting(
     let isolation = ChildIsolation::Inherit;
     let mut cmd = match full {
         Some(env) => ChildPolicy::full_env(program, &[], Some(root), env, isolation),
-        None => ChildPolicy::plain_capture(program, root, env),
+        None => ChildPolicy::plain_capture(console, program, root, env),
     };
     cmd.inner.args(args);
     for key in unset {
@@ -117,7 +121,13 @@ pub(crate) fn capture_unsetting(
     // A probe reads no input. The stdin `-` shape Cargo's cfg query uses
     // makes rustc read to EOF first, so an inherited terminal would stall it.
     cmd.inner.stdin(std::process::Stdio::null());
-    output::child::run_captured_full_env(cmd, None, isolation, output::child::ChildOptions::DEFAULT)
+    output::child::run_captured_full_env(
+        console,
+        cmd,
+        None,
+        isolation,
+        output::child::ChildOptions::DEFAULT,
+    )
 }
 
 /// The host Cargo itself was built for, from the `host:` line of `cargo
@@ -125,11 +135,19 @@ pub(crate) fn capture_unsetting(
 /// `RUST_HOST_TARGET`), which need not be the rustc chain's host. Spawned as
 /// the literal `cargo` brokkr launches, from `root`, under `env`.
 pub(crate) fn cargo_host(
+    console: &ConsoleSession,
     root: &Path,
     env: &[(&str, &OsStr)],
     full: Option<&crate::process::spawn::FullEnv>,
 ) -> Result<String, DevError> {
-    let captured = capture(root, OsStr::new("cargo"), &[OsStr::new("-vV")], env, full)?;
+    let captured = capture(
+        console,
+        root,
+        OsStr::new("cargo"),
+        &[OsStr::new("-vV")],
+        env,
+        full,
+    )?;
     Ok(parse_captured("cargo", &captured)?.host)
 }
 

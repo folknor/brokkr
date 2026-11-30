@@ -22,6 +22,7 @@ use std::collections::BTreeMap;
 /// Ok(false) when any failed.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn run_isolated_sweep(
+    console: &ConsoleSession,
     project_root: &Path,
     state_root: &Path,
     sweep: &PlannedSweep,
@@ -37,6 +38,7 @@ fn run_isolated_sweep(
     let env_refs = prepared.env.refs();
 
     announce_sweep(
+        console,
         &format!(
             "test {}: {}",
             sweep.label,
@@ -68,7 +70,7 @@ fn run_isolated_sweep(
         include_ignored: prepared.include_ignored,
     };
 
-    let Some((runnable, pkg_skipped)) = plan_runnable(&plan, &sweep.label) else {
+    let Some((runnable, pkg_skipped)) = plan_runnable(console, &plan, &sweep.label) else {
         return Ok(false);
     };
 
@@ -82,14 +84,18 @@ fn run_isolated_sweep(
         let name = &case.name;
         if case.ignored && !plan.include_ignored {
             ignored += 1;
-            output::detail(&format!(
+            console.detail(&format!(
                 "SKIP {name} (#[ignore], lane runs without --include-ignored)"
             ));
             continue;
         }
         // The harness too: the same name in two harnesses is two runs now.
-        output::status(&format!("test {}: {}/{} {name}", sweep.label, case.binary.package, case.binary.target));
+        console.status(&format!(
+            "test {}: {}/{} {name}",
+            sweep.label, case.binary.package, case.binary.target
+        ));
         let outcome = run_one_isolated_test(
+            console,
             project_root,
             state_root,
             case,
@@ -131,21 +137,21 @@ fn run_isolated_sweep(
     let ran = runnable_count - ignored;
 
     if failed > 0 {
-        output::error(&format!(
+        console.error(&format!(
             "{}: {failed} of {} process-isolated failed{ignored_note}",
             sweep.label,
             count_tests(ran)
         ));
         return Ok(false);
     }
-    output::detail(&format!(
+    console.detail(&format!(
         "{}: {} process-isolated passed{ignored_note}{}",
         sweep.label,
         count_tests(ran),
         skip_note(pkg_skipped)
     ));
-    note_tests(ran, ignored, 0);
-    note_pkg_skipped(pkg_skipped);
+    note_tests(console, ran, ignored, 0);
+    note_pkg_skipped(console, pkg_skipped);
     Ok(true)
 }
 
@@ -213,19 +219,23 @@ enum IsolatedOutcome {
 }
 
 /// The runnable binary/test pairs and the package-qualified-skipped count.
-fn plan_runnable(plan: &IsolatedPlan, label: &str) -> Option<(Vec<IsolatedCase>, usize)> {
+fn plan_runnable(
+    console: &ConsoleSession,
+    plan: &IsolatedPlan,
+    label: &str,
+) -> Option<(Vec<IsolatedCase>, usize)> {
     let runnable = plan.cases.clone();
     let pkg_skipped = plan.pkg_skipped;
 
     if runnable.is_empty() {
-        output::error(&format!(
+        console.error(&format!(
             "sweep '{label}' enumerated zero runnable tests under its filters \
              and skips - a process-isolated lane that runs nothing must not \
              read as green"
         ));
         return None;
     }
-    output::detail(&format!(
+    console.detail(&format!(
         "{label}: {}, one process each{}",
         count_tests(runnable.len()),
         skip_note(pkg_skipped)
@@ -275,7 +285,9 @@ fn isolated_args(name: &str, include_ignored: bool) -> Vec<&str> {
 /// One process for one test. Its stream is attributed to exactly that test,
 /// which is what lets a kill or a crash be charged to it.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines, reason = "Keep one isolated test launch and its verdict together.")]
 fn run_one_isolated_test(
+    console: &ConsoleSession,
     project_root: &Path,
     state_root: &Path,
     case: &IsolatedCase,
@@ -304,7 +316,7 @@ fn run_one_isolated_test(
         cwd: &cwd,
     }
     .with_environment(env_pairs.iter().map(|&(key, _)| key), &[]);
-    cargo_line(commands, &command);
+    cargo_line(console, commands, &command);
     let origin = StreamOrigin::Binary {
         resolution: case.resolution.clone(),
         unit: case.unit.clone(),
@@ -319,13 +331,14 @@ fn run_one_isolated_test(
         shim_host: None,
     };
     let run = test_runner::run_libtest(
+        console,
         launch,
         test_runner::LibtestInvocation {
             args: libtest,
             cwd: &cwd,
             state_root,
             env: test_runner::LibtestEnv::Direct(&env_pairs),
-            context: test_runner::RunContext::process(),
+            context: test_runner::RunContext::process(console),
             abort: None,
         },
         test_runner::Ceilings::one_test(test_runner::TEST_TIMEOUT, name.clone()),
@@ -353,23 +366,26 @@ fn run_one_isolated_test(
                 lines.push(test_runner::format_hung_test(hung, project_root));
             }
             lines.push(format!("failing command: {command}"));
-            return Ok(IsolatedOutcome::TimedOut(output::report_errors(lines)));
+            return Ok(IsolatedOutcome::TimedOut(console.report_errors(lines)));
         }
         test_runner::LaneVerdict::Stopped => return Err(DevError::Interrupted),
         test_runner::LaneVerdict::Fail => {
-            output::error(&format!("FAIL {name}"));
-            output::error(&format!("failing command: {command}"));
+            console.error(&format!("FAIL {name}"));
+            console.error(&format!("failing command: {command}"));
             let stderr = String::from_utf8_lossy(&run.captured.stderr);
-            output::error(&test_runner::filter_test(&stdout, &stderr).text);
-            run.outcome.structural_reasons().iter().for_each(|r| output::error(&format!("test record: {r}")));
+            console.error(&test_runner::filter_test(&stdout, &stderr).text);
+            run.outcome
+                .structural_reasons()
+                .iter()
+                .for_each(|r| console.error(&format!("test record: {r}")));
             return Ok(IsolatedOutcome::Failed);
         }
         test_runner::LaneVerdict::Incomplete => {
-            output::error(&format!(
+            console.error(&format!(
                 "FAIL {name}: the observation stream did not report a complete run. The test may \
                  have stopped talking before it reported a result."
             ));
-            output::error(&format!("failing command: {command}"));
+            console.error(&format!("failing command: {command}"));
             return Ok(IsolatedOutcome::Failed);
         }
         test_runner::LaneVerdict::Pass => {
@@ -377,10 +393,10 @@ fn run_one_isolated_test(
                 run.outcome.test_result(name),
                 Some(test_runner::TestResult::Ok | test_runner::TestResult::Ignored)
             ) {
-                output::error(&format!(
+                console.error(&format!(
                     "FAIL {name}: the invocation did not report this selected test's result"
                 ));
-                output::error(&format!("failing command: {command}"));
+                console.error(&format!("failing command: {command}"));
                 return Ok(IsolatedOutcome::Failed);
             }
         }
@@ -393,8 +409,8 @@ fn run_one_isolated_test(
     // test in flight on a terminal, which is what the roll-call was for.
     let elapsed = run.completed.first().map(|(_, e)| *e);
     match elapsed {
-        Some(e) => output::detail(&format!("PASS {name} ({})", output::format_duration(e))),
-        None => output::detail(&format!("PASS {name}")),
+        Some(e) => console.detail(&format!("PASS {name} ({})", output::format_duration(e))),
+        None => console.detail(&format!("PASS {name}")),
     }
     Ok(IsolatedOutcome::Passed(elapsed))
 }
@@ -429,12 +445,13 @@ mod isolate_tests {
 
     #[test]
     fn plan_keeps_same_named_tests_in_distinct_harnesses() {
+        let console = &crate::output::ConsoleSession::new();
         let plan = IsolatedPlan {
             cases: vec![case("a", "/a/suite", false), case("b", "/b/suite", true)],
             pkg_skipped: 1,
             include_ignored: false,
         };
-        let (runnable, skipped) = plan_runnable(&plan, "sweep").expect("runnable plan");
+        let (runnable, skipped) = plan_runnable(console, &plan, "sweep").expect("runnable plan");
         assert_eq!(runnable.len(), 2);
         assert_eq!(runnable[0].binary.executable, "/a/suite");
         assert_eq!(runnable[1].binary.executable, "/b/suite");

@@ -8,6 +8,7 @@
 //! open with a plain `//` comment, since an inner doc comment is not allowed
 //! there.
 
+use crate::output::ConsoleSession;
 mod activation;
 pub(crate) mod selection;
 use crate::output::format_duration as fmt_wall;

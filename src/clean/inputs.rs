@@ -17,6 +17,7 @@
 //! reclamation and serve reconciliation each carry their own ownership proof
 //! and are not checked here.
 
+use crate::output::ConsoleSession;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 
@@ -53,7 +54,11 @@ impl Inputs {
         }
     }
 
-    pub(super) fn of(paths: &config::ResolvedPaths, project_root: &Path) -> Self {
+    pub(super) fn of(
+        console: &ConsoleSession,
+        paths: &config::ResolvedPaths,
+        project_root: &Path,
+    ) -> Self {
         let mut spelled = Vec::new();
         for dataset in paths.datasets.values() {
             let files = dataset
@@ -83,7 +88,7 @@ impl Inputs {
             }
         }
         if let Some(why) = &out.blocked {
-            crate::output::warn(&format!(
+            console.warn(&format!(
                 "{why}; clean keeps every candidate it would check"
             ));
         }

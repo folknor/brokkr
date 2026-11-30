@@ -211,6 +211,7 @@ impl BuildRuntimeIndex {
 /// [`BuildRuntimeIndex`] used to launch them. The caller supplies the complete
 /// target selection because appending `--tests` here could broaden it.
 pub(crate) fn test_binaries_as_selected(
+    console: &ConsoleSession,
     project_root: &Path,
     selection: &[String],
     env_refs: &[(&str, &str)],
@@ -225,16 +226,16 @@ pub(crate) fn test_binaries_as_selected(
 
     let command = output::CommandLine::cargo(project_root, &args)
         .with_environment(env_refs.iter().map(|&(key, _)| key), &[]);
-    cargo_line(commands, &command);
+    cargo_line(console, commands, &command);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let captured = run_check_cargo(&arg_refs, project_root, env_refs)?;
+    let captured = run_check_cargo(console, &arg_refs, project_root, env_refs)?;
 
     if !captured.success() {
         // JSON mode puts the compiler's errors on stdout. Keep them with
         // the failing command and Cargo's own stderr.
         let stderr = String::from_utf8_lossy(&captured.stderr);
         let mut report = vec![format!("failing command: {command}")];
-        report.extend(crate::build::compiler_errors(&captured.stdout));
+        report.extend(crate::build::compiler_errors(console, &captured.stdout));
         report.push(stderr.to_string());
         // A deliberate hard stop, not a fallback: running the fan-out
         // without the unification pin recreates the mismatched-graph run it
@@ -242,9 +243,15 @@ pub(crate) fn test_binaries_as_selected(
         // rejections that name the flag so an ordinary compile error is not
         // decorated with an irrelevant remedy.
         if selection.iter().any(|a| a == "-Zfeature-unification")
-            && is_feature_unification_refusal(&stderr,
-                cargo_json::parse_cargo_diagnostics(&String::from_utf8_lossy(&captured.stdout))
-                    .iter().any(crate::diagnostic::Diagnostic::is_error))
+            && is_feature_unification_refusal(
+                &stderr,
+                cargo_json::parse_cargo_diagnostics(
+                    console,
+                    &String::from_utf8_lossy(&captured.stdout),
+                )
+                .iter()
+                .any(crate::diagnostic::Diagnostic::is_error),
+            )
         {
             report.push(
                 "this cargo does not support -Zfeature-unification, which the \
@@ -253,7 +260,7 @@ pub(crate) fn test_binaries_as_selected(
                  supporting the selected feature-unification mode.".into(),
             );
         }
-        return Err(DevError::ReportedDiagnostic(output::report_errors(report)));
+        return Err(DevError::ReportedDiagnostic(console.report_errors(report)));
     }
     let (binaries, index, recognised) =
         parse_test_binaries(&String::from_utf8_lossy(&captured.stdout));
@@ -474,11 +481,13 @@ pub(crate) fn prebuilt_harnesses(stdout: &str) -> Option<(Vec<TestBinary>, Build
 /// then `rustc` under rustup in the project root), under the lane's env and
 /// the config read the lane's launch config came from.
 fn toolchain_libdir(
+    console: &ConsoleSession,
     project_root: &Path,
     env_refs: &[(&str, &str)],
     files: &[(PathBuf, toml::Table)],
 ) -> Result<PathBuf, DevError> {
     crate::target_platform::host_libdir_for(
+        console,
         project_root,
         crate::rustflags::EffectiveEnv::new(env_refs),
         files,
@@ -532,6 +541,7 @@ pub(crate) fn is_feature_unification_refusal(stderr: &str, has_rustc_errors: boo
 /// from process launch. Failed listings return a report with that command
 /// and the evidence available from the run.
 fn binary_list(
+    console: &ConsoleSession,
     binary: &TestBinary,
     libtest_args: &[&str],
     env_refs: &[(&str, &str)],
@@ -555,20 +565,21 @@ fn binary_list(
     // Launched as a test run is (own process group, run token, hold
     // capability), with its output bounded after exit: see `run_listing`.
     let run = crate::test_runner::run_listing(
+        console,
         &binary.executable,
         &args,
         &cwd,
         &env,
         LISTING_WALL_TIMEOUT,
-        &crate::test_runner::RunContext::process(),
+        &crate::test_runner::RunContext::process(console),
     )
     .inspect_err(|error| {
         if !matches!(error, DevError::Interrupted) {
-            output::error(&format!("failing command: {}", command()));
+            console.error(&format!("failing command: {}", command()));
         }
     })?;
     let failed = |reason: String, stderr: &str| {
-        DevError::ReportedDiagnostic(output::report_errors([
+        DevError::ReportedDiagnostic(console.report_errors([
             format!("failing command: {}", command()),
             reason,
             stderr.to_owned(),

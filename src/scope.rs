@@ -14,6 +14,7 @@
 //!   the same bytes. `presence` observes whether a listed path still
 //!   exists, since git keeps listing an unstaged deletion.
 
+use crate::output::ConsoleSession;
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -25,9 +26,10 @@ use crate::error::DevError;
 
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::panic)]
-pub(crate) fn test_git_tree(module: &str, name: &str) -> PathBuf {
+pub(crate) fn test_git_tree(console: &ConsoleSession, module: &str, name: &str) -> PathBuf {
     let root = crate::test_scratch::scratch(module, name);
     let status = crate::output::child::command_status(
+        console,
         crate::process::spawn::ChildPolicy::plain_command("git")
             .args(["init", "--quiet", "--template="])
             .current_dir(&root),
@@ -48,11 +50,12 @@ pub(crate) fn test_git_tree(module: &str, name: &str) -> PathBuf {
 ///
 /// `None` when git cannot be asked (not a repository); callers then treat
 /// every error as a candidate.
-pub fn unstaged_files(project_root: &Path) -> Option<HashSet<PathBuf>> {
-    match crate::git::TreeState::read_unstaged(project_root) {
+pub fn unstaged_files(console: &ConsoleSession, project_root: &Path) -> Option<HashSet<PathBuf>> {
+    match crate::git::TreeState::read_unstaged(console, project_root) {
         Ok(paths) => Some(paths),
         Err(error) => {
             log_status_failure(
+                console,
                 "cannot prioritize working tree diagnostics for",
                 project_root,
                 &error,
@@ -62,9 +65,9 @@ pub fn unstaged_files(project_root: &Path) -> Option<HashSet<PathBuf>> {
     }
 }
 
-fn log_status_failure(action: &str, root: &Path, error: &DevError) {
+fn log_status_failure(console: &ConsoleSession, action: &str, root: &Path, error: &DevError) {
     if !matches!(error, DevError::Interrupted) {
-        crate::output::detail(&format!("{action} {}: {error}", crate::output::path(root)));
+        console.detail(&format!("{action} {}: {error}", crate::output::path(root)));
     }
 }
 
@@ -101,11 +104,16 @@ pub enum Dirt {
 /// Classify the working tree. Staged, unstaged and untracked-not-ignored paths
 /// all count: what matters is whether anything not yet committed could change
 /// how the code builds, and an untracked `.rs` file certainly can.
-pub fn dirt(project_root: &Path) -> Dirt {
-    match crate::git::TreeState::read_for_check(project_root) {
+pub fn dirt(console: &ConsoleSession, project_root: &Path) -> Dirt {
+    match crate::git::TreeState::read_for_check(console, project_root) {
         Ok(state) => state.for_check(),
         Err(error) => {
-            log_status_failure("cannot classify working tree for", project_root, &error);
+            log_status_failure(
+                console,
+                "cannot classify working tree for",
+                project_root,
+                &error,
+            );
             Dirt::Unknown
         }
     }
@@ -130,15 +138,19 @@ pub(crate) struct EditSource {
 }
 
 impl TreeSnapshot {
-    pub(crate) fn load(project_root: &Path) -> Result<Self, crate::error::DevError> {
-        let files = crate::gremlins::tracked_files(project_root)?;
-        let unstaged = match crate::git::TreeState::read_unstaged(project_root) {
+    pub(crate) fn load(
+        console: &ConsoleSession,
+        project_root: &Path,
+    ) -> Result<Self, crate::error::DevError> {
+        let files = crate::gremlins::tracked_files(console, project_root)?;
+        let unstaged = match crate::git::TreeState::read_unstaged(console, project_root) {
             Ok(paths) => Some(paths),
             Err(crate::error::DevError::Interrupted) => {
                 return Err(crate::error::DevError::Interrupted);
             }
             Err(error) => {
                 log_status_failure(
+                    console,
                     "cannot prioritize working tree diagnostics for",
                     project_root,
                     &error,
@@ -404,10 +416,12 @@ mod tests {
 
     #[test]
     fn inventory_and_priority_use_native_paths_relative_to_the_scan_root() {
+        let console = &crate::output::ConsoleSession::new();
         use std::os::unix::ffi::OsStrExt as _;
 
-        let root = test_git_tree("scope", "nested_native_inventory");
+        let root = test_git_tree(console, "scope", "nested_native_inventory");
         crate::git::run(
+            console,
             &root,
             "config",
             ["config", "core.excludesFile", "/dev/null"],
@@ -421,7 +435,7 @@ mod tests {
         std::fs::write(nested.join(raw), b"native name").unwrap();
         std::fs::write(nested.join("ordinary.md"), b"ordinary name").unwrap();
 
-        let tree = TreeSnapshot::load(&nested).unwrap();
+        let tree = TreeSnapshot::load(console, &nested).unwrap();
         let expected: HashSet<PathBuf> = [raw.to_owned(), p("ordinary.md")].into_iter().collect();
         assert_eq!(
             tree.files().iter().cloned().collect::<HashSet<_>>(),
@@ -432,17 +446,18 @@ mod tests {
             tree.read_file(raw).unwrap().unwrap().as_ref(),
             b"native name"
         );
-        assert_eq!(dirt(&nested), Dirt::Code);
+        assert_eq!(dirt(console, &nested), Dirt::Code);
         std::fs::remove_file(code).unwrap();
-        assert_eq!(dirt(&nested), Dirt::ProseOnly);
+        assert_eq!(dirt(console, &nested), Dirt::ProseOnly);
     }
 
     #[test]
     fn snapshot_reuses_file_bytes_and_updates_them_after_a_write() {
-        let root = test_git_tree("scope", "tree_snapshot");
+        let console = &crate::output::ConsoleSession::new();
+        let root = test_git_tree(console, "scope", "tree_snapshot");
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/lib.rs"), "before").unwrap();
-        let tree = TreeSnapshot::load(&root).unwrap();
+        let tree = TreeSnapshot::load(console, &root).unwrap();
 
         let first = tree.read_file(Path::new("src/lib.rs")).unwrap().unwrap();
         std::fs::write(root.join("src/lib.rs"), "external change").unwrap();
@@ -460,7 +475,8 @@ mod tests {
 
     #[test]
     fn repair_follows_a_stable_link_and_preserves_hard_links() {
-        let root = test_git_tree("scope", "stable_repair_link");
+        let console = &crate::output::ConsoleSession::new();
+        let root = test_git_tree(console, "scope", "stable_repair_link");
         let outside = crate::test_scratch::scratch("scope", "stable_repair_target");
         let target = outside.join("target");
         let alias = outside.join("alias");
@@ -469,7 +485,7 @@ mod tests {
         std::fs::hard_link(&target, &alias).unwrap();
         std::os::unix::fs::symlink(&target, root.join(selected)).unwrap();
 
-        let tree = TreeSnapshot::load(&root).unwrap();
+        let tree = TreeSnapshot::load(console, &root).unwrap();
         let source = tree.read_for_edit(selected).unwrap().unwrap();
         tree.write_edit(selected, source, b"fixed".to_vec())
             .unwrap();
@@ -480,12 +496,13 @@ mod tests {
 
     #[test]
     fn repair_refuses_to_write_through_a_retargeted_link() {
-        let root = test_git_tree("scope", "retargeted_repair_link");
+        let console = &crate::output::ConsoleSession::new();
+        let root = test_git_tree(console, "scope", "retargeted_repair_link");
         let selected = Path::new("selected.md");
         std::fs::write(root.join("original"), b"before").unwrap();
         std::fs::write(root.join("other"), b"other").unwrap();
         std::os::unix::fs::symlink("original", root.join(selected)).unwrap();
-        let tree = TreeSnapshot::load(&root).unwrap();
+        let tree = TreeSnapshot::load(console, &root).unwrap();
         let source = tree.read_for_edit(selected).unwrap().unwrap();
 
         std::fs::remove_file(root.join(selected)).unwrap();
@@ -500,10 +517,11 @@ mod tests {
 
     #[test]
     fn repair_refuses_a_replacement_at_the_same_canonical_path() {
-        let root = test_git_tree("scope", "replaced_repair_target");
+        let console = &crate::output::ConsoleSession::new();
+        let root = test_git_tree(console, "scope", "replaced_repair_target");
         let selected = Path::new("selected.md");
         std::fs::write(root.join(selected), b"before").unwrap();
-        let tree = TreeSnapshot::load(&root).unwrap();
+        let tree = TreeSnapshot::load(console, &root).unwrap();
         let source = tree.read_for_edit(selected).unwrap().unwrap();
 
         std::fs::rename(root.join(selected), root.join("original")).unwrap();

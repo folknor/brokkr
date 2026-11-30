@@ -4,6 +4,7 @@
 //! host trace on the child's clock, so the phase summary and `--compare` show
 //! each phase's host window. `compare.rs` is `--compare`.
 
+use crate::output::ConsoleSession;
 use std::num::NonZeroU32;
 
 use crate::db;
@@ -157,23 +158,23 @@ fn sample_span(samples: &[sidecar::Sample]) -> Option<std::time::Duration> {
     (last > first).then(|| std::time::Duration::from_micros(last.abs_diff(first)))
 }
 
-fn verify_recorded_binary(path: &str, hash: &str) {
+fn verify_recorded_binary(console: &ConsoleSession, path: &str, hash: &str) {
     use crate::preflight::digest::{FileDigest, historical_file_digest};
 
     let Ok(expected) = hash.parse::<FileDigest>() else {
-        crate::output::sidecar_info("current binary not verified: the recorded XXH128 is invalid");
+        console.sidecar_msg("current binary not verified: the recorded XXH128 is invalid");
         return;
     };
     match historical_file_digest(std::path::Path::new(path)) {
         Ok(current) if current == expected => {
-            crate::output::sidecar_info("current binary xxh128: match");
+            console.sidecar_msg("current binary xxh128: match");
         }
         Ok(current) => {
             let hash = current.to_string();
-            crate::output::sidecar_warn(&format!("current binary differs (xxh128: {hash:.12}...)"));
+            console.query_warn(&format!("current binary differs (xxh128: {hash:.12}...)"));
         }
         Err(reason) => {
-            crate::output::sidecar_info(&format!("current binary not verified: {reason}"));
+            console.sidecar_msg(&format!("current binary not verified: {reason}"));
         }
     }
 }
@@ -183,6 +184,7 @@ fn verify_recorded_binary(path: &str, hash: &str) {
 /// Writes to stderr so it never contaminates the raw JSONL stream on
 /// stdout (`--samples`, `--markers`, the default phase summary, etc.).
 pub(crate) fn print_run_info(
+    console: &ConsoleSession,
     store: &db::RunStore,
     id: &db::RunId,
     run: Option<usize>,
@@ -211,7 +213,7 @@ pub(crate) fn print_run_info(
         if let Some(ref dataset) = info.dataset {
             parts.push(format!("dataset: {dataset}"));
         }
-        crate::output::sidecar_info(&parts.join("  "));
+        console.sidecar_msg(&parts.join("  "));
     }
 
     let mut parts = Vec::new();
@@ -226,12 +228,12 @@ pub(crate) fn print_run_info(
         parts.push(format!("sample span: {span}"));
     }
     if !parts.is_empty() {
-        crate::output::sidecar_info(&parts.join("  "));
+        console.sidecar_msg(&parts.join("  "));
     }
 
     // Line 3: how the run ended (only if abnormal).
     if let Some(line) = info.ending.as_ref().and_then(ending_line) {
-        crate::output::sidecar_error(&line);
+        console.sidecar_error(&line);
     }
 
     // Every typed view with a provenance header shares this hook. Keep the
@@ -239,10 +241,10 @@ pub(crate) fn print_run_info(
     if let Some(path) = &info.binary_path {
         if let Some(hash) = &info.binary_xxh128 {
             let short: String = hash.chars().take(12).collect();
-            crate::output::sidecar_info(&format!("binary: {path} (xxh128: {short}...)"));
-            verify_recorded_binary(path, hash);
+            console.sidecar_msg(&format!("binary: {path} (xxh128: {short}...)"));
+            verify_recorded_binary(console, path, hash);
         } else {
-            crate::output::sidecar_info(&format!("binary: {path}"));
+            console.sidecar_msg(&format!("binary: {path}"));
         }
     }
     Ok(())
@@ -1339,6 +1341,7 @@ fn stall_totals_ns(counters: &[sidecar::Counter]) -> std::collections::BTreeMap<
 /// process wall would understate a short call. The observed maximum is a
 /// best-effort reading of the stream, not the call's authoritative total.
 pub(crate) fn print_stalls(
+    console: &ConsoleSession,
     counters: &[sidecar::Counter],
     wall_us: Option<i64>,
     calls: &[sidecar::CallSpan],
@@ -1359,7 +1362,7 @@ pub(crate) fn print_stalls(
         .collect();
 
     if streams.is_empty() {
-        crate::output::result_msg(
+        console.result_msg(
             "no *_wait_ns counters in this run - see the \"Sidecar conventions\" \
              section of brokkr's README for the stall-attribution convention",
         );

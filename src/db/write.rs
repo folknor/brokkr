@@ -416,6 +416,7 @@ mod tests {
 
     #[test]
     fn db_open_and_insert_roundtrip() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("db-write", "db_open_insert_roundtrip");
         let db_path = dir.join("test.db");
         // Clean up from previous runs.
@@ -446,17 +447,20 @@ mod tests {
         assert_eq!(short.len(), 8, "short uuid should be 8 chars");
 
         let rows = db
-            .query(&QueryFilter {
-                commit: Some(String::from("aabbccdd")),
-                command: None,
-                mode: None,
-                dataset: None,
-                meta: vec![],
-                grep: Vec::new(),
-                grep_v: Vec::new(),
-                env: Vec::new(),
-                limit: 10,
-            })
+            .query(
+                console,
+                &QueryFilter {
+                    commit: Some(String::from("aabbccdd")),
+                    command: None,
+                    mode: None,
+                    dataset: None,
+                    meta: vec![],
+                    grep: Vec::new(),
+                    grep_v: Vec::new(),
+                    env: Vec::new(),
+                    limit: 10,
+                },
+            )
             .expect("query");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].command, "read");
@@ -477,6 +481,7 @@ mod tests {
 
     #[test]
     fn a_row_qualifier_is_folded_into_the_stored_arm_key() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("db-write", "arm_qualifier_folded");
         let db_path = dir.join("test.db");
         drop(std::fs::remove_file(&db_path));
@@ -497,17 +502,20 @@ mod tests {
         db.insert(&row(None)).expect("insert plain");
         db.insert(&row(Some("ids=n1"))).expect("insert qualified");
         let rows = db
-            .query(&QueryFilter {
-                commit: Some(String::from("aabbccdd")),
-                command: None,
-                mode: None,
-                dataset: None,
-                meta: vec![],
-                grep: Vec::new(),
-                grep_v: Vec::new(),
-                env: Vec::new(),
-                limit: 10,
-            })
+            .query(
+                console,
+                &QueryFilter {
+                    commit: Some(String::from("aabbccdd")),
+                    command: None,
+                    mode: None,
+                    dataset: None,
+                    meta: vec![],
+                    grep: Vec::new(),
+                    grep_v: Vec::new(),
+                    env: Vec::new(),
+                    limit: 10,
+                },
+            )
             .expect("query");
         let mut keys: Vec<String> = rows.iter().filter_map(|r| r.arm_key.clone()).collect();
         keys.sort();
@@ -558,18 +566,27 @@ mod tests {
             .build()
     }
 
-    fn rows_for(db: &ResultsDb, uuid: &str) -> Vec<crate::db::StoredRow> {
+    fn rows_for(
+        console: &crate::output::ConsoleSession,
+        db: &ResultsDb,
+        uuid: &str,
+    ) -> Vec<crate::db::StoredRow> {
         let filter = crate::db::QueryFilter {
             limit: 100,
             ..Default::default()
         };
-        db.query_by_run_ids(&[crate::db::RunId::new(uuid.to_owned())], &filter)
+        db.query_by_run_ids(console, &[crate::db::RunId::new(uuid.to_owned())], &filter)
             .expect("query")
             .0
     }
 
-    fn kv_text(db: &ResultsDb, uuid: &str, key: &str) -> String {
-        let rows = rows_for(db, uuid);
+    fn kv_text(
+        console: &crate::output::ConsoleSession,
+        db: &ResultsDb,
+        uuid: &str,
+        key: &str,
+    ) -> String {
+        let rows = rows_for(console, db, uuid);
         let pair = rows[0]
             .kv
             .iter()
@@ -583,6 +600,7 @@ mod tests {
     // only holds if the later pair is the one stored.
     #[test]
     fn later_kv_pair_wins_a_key_collision() {
+        let console = &crate::output::ConsoleSession::new();
         let db_path = crate::test_scratch::scratch("db-write", "kv_last_wins").join("t.db");
         let db = ResultsDb::open(&db_path).expect("open");
         let row = kv_row(
@@ -593,11 +611,12 @@ mod tests {
             None,
         );
         let (full, _) = db.insert(&row).expect("insert");
-        assert_eq!(kv_text(&db, &full, "meta.cache"), "7");
+        assert_eq!(kv_text(console, &db, &full, "meta.cache"), "7");
     }
 
     #[test]
     fn thread_summary_yields_to_row_kv() {
+        let console = &crate::output::ConsoleSession::new();
         let db_path = crate::test_scratch::scratch("db-write", "kv_thread_summary").join("t.db");
         let db = ResultsDb::open(&db_path).expect("open");
         let hp = HotpathData {
@@ -607,19 +626,20 @@ mod tests {
         };
         let row = kv_row(vec![KvPair::text("threads.rss_bytes", "stderr")], Some(hp));
         let (full, _) = db.insert(&row).expect("insert");
-        assert_eq!(kv_text(&db, &full, "threads.rss_bytes"), "stderr");
+        assert_eq!(kv_text(console, &db, &full, "threads.rss_bytes"), "stderr");
     }
 
     // Precision is attached to each iteration, so a legacy sample and an
     // exact sample retain their own measured forms in execution order.
     #[test]
     fn mixed_precision_iteration_walls_round_trip() {
+        let console = &crate::output::ConsoleSession::new();
         let db_path = crate::test_scratch::scratch("db-write", "mixed_iter_walls").join("t.db");
         let db = ResultsDb::open(&db_path).expect("open");
         let mut row = kv_row(Vec::new(), None);
         row.iterations = vec![Wall::LegacyMillis(1), Wall::from_micros(1_200)];
         let (full, _) = db.insert(&row).expect("insert");
-        let stored = rows_for(&db, &full);
+        let stored = rows_for(console, &db, &full);
         assert_eq!(
             stored[0].iterations,
             vec![
@@ -631,6 +651,7 @@ mod tests {
 
     #[test]
     fn delete_by_uuid_removes_exactly_one_run() {
+        let console = &crate::output::ConsoleSession::new();
         let db_path = crate::test_scratch::scratch("db-write", "delete_exact").join("t.db");
         let db = ResultsDb::open(&db_path).expect("open");
         let (full, short) = db.insert(&kv_row(Vec::new(), None)).expect("insert");
@@ -641,14 +662,14 @@ mod tests {
             0,
             "a prefix is not an identity"
         );
-        assert_eq!(rows_for(&db, &full).len(), 1, "nothing deleted");
+        assert_eq!(rows_for(console, &db, &full).len(), 1, "nothing deleted");
         assert_eq!(
             db.delete_by_uuid(&crate::db::RunId::new(full.clone()))
                 .expect("delete"),
             1
         );
-        assert!(rows_for(&db, &full).is_empty());
-        assert_eq!(rows_for(&db, &other).len(), 1);
+        assert!(rows_for(console, &db, &full).is_empty());
+        assert_eq!(rows_for(console, &db, &other).len(), 1);
     }
 
     // A database from an older schema can keep a child table whose `run_id`

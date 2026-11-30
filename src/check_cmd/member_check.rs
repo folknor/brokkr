@@ -286,7 +286,13 @@ fn scan_artifacts(stdout: &str, package_id: &str) -> ArtifactScan {
 ///
 /// Best-effort in every direction: a `cargo tree` failure degrades to
 /// nothing rather than masking the compile error it was meant to explain.
-fn explain_lost_features(project_root: &Path, package: &str, env: &[(&str, &str)], commands: bool) {
+fn explain_lost_features(
+    console: &ConsoleSession,
+    project_root: &Path,
+    package: &str,
+    env: &[(&str, &str)],
+    commands: bool,
+) {
     let base = [
         "tree",
         "--locked",
@@ -308,8 +314,8 @@ fn explain_lost_features(project_root: &Path, package: &str, env: &[(&str, &str)
         let owned = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
         let command = output::CommandLine::cargo(project_root, &owned)
             .with_environment(env.iter().map(|&(key, _)| key), &[]);
-        cargo_line(commands, &command);
-        let captured = run_check_cargo(args, project_root, env).ok()?;
+        cargo_line(console, commands, &command);
+        let captured = run_check_cargo(console, args, project_root, env).ok()?;
         if !captured.success() {
             return None;
         }
@@ -347,15 +353,15 @@ fn explain_lost_features(project_root: &Path, package: &str, env: &[(&str, &str)
     if lost.is_empty() {
         return;
     }
-    output::error(&format!(
+    console.error(&format!(
         "candidate explanation: {package} resolved alone loses features a sibling \
          workspace member enables in the workspace resolve (normal+build graph, \
          default features - approximate) -",
     ));
     for l in lost {
-        output::error(&format!("  {l}"));
+        console.error(&format!("  {l}"));
     }
-    output::error(
+    console.error(
         "if one of these is what the failing code needs, declare it in the \
          member's own Cargo.toml.",
     );
@@ -428,7 +434,12 @@ enum BinVerdict {
 /// to that evidence, so the probe is too. Everything else fails closed: a
 /// false red is visible and arguable, a false green falsifies the phase's
 /// whole claim.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The probe reuses the check invocation arguments and environment."
+)]
 fn probe_missing_bin(
+    console: &ConsoleSession,
     project_root: &Path,
     member: &MemberPlan,
     bin: &str,
@@ -441,15 +452,15 @@ fn probe_missing_bin(
     let args = member_check_args(&member.name, &selector, profile, allow_args);
     let command = output::CommandLine::cargo(project_root, &args)
         .with_environment(env_refs.iter().map(|&(key, _)| key), &[]);
-    cargo_line(commands, &command);
+    cargo_line(console, commands, &command);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let captured = run_check_cargo(&arg_refs, project_root, env_refs)?;
+    let captured = run_check_cargo(console, &arg_refs, project_root, env_refs)?;
     let stdout = String::from_utf8_lossy(&captured.stdout);
     if captured.success() {
         if scan_artifacts(&stdout, &member.id).checked.contains(&(TargetClass::Bin, bin.to_owned())) {
             return Ok(BinVerdict::Checked);
         }
-        output::error(&format!(
+        console.error(&format!(
             "member-check {}: cargo accepted --bin {bin} but no artifact for it reached the stream",
             member.name
         ));
@@ -457,7 +468,7 @@ fn probe_missing_bin(
     }
 
     let stderr = String::from_utf8_lossy(&captured.stderr);
-    let events = cargo_json::parse_cargo_diagnostics(&stdout);
+    let events = cargo_json::parse_cargo_diagnostics(console, &stdout);
     let errors: Vec<_> = events.iter().filter(|d| d.is_error()).collect();
 
     // Cargo reports missing required features in stderr without a structured
@@ -470,17 +481,17 @@ fn probe_missing_bin(
         return Ok(BinVerdict::Ineligible);
     }
 
-    output::error(&format!("failing command: {command}"));
+    console.error(&format!("failing command: {command}"));
     if errors.is_empty() {
-        output::error(&stderr);
+        console.error(&stderr);
     } else {
-        report_errors(&member.name, &errors);
+        report_errors(console, &member.name, &errors);
     }
     Ok(BinVerdict::Failed)
 }
 
 /// Render one invocation's rustc errors, one line each.
-fn report_errors(package: &str, errors: &[&Diagnostic]) {
+fn report_errors(console: &ConsoleSession, package: &str, errors: &[&Diagnostic]) {
     let mut msg = format!(
         "member-check {package}: {}\n",
         output::count(errors.len(), "error")
@@ -490,14 +501,16 @@ fn report_errors(package: &str, errors: &[&Diagnostic]) {
         msg.push_str(&d.format_one());
         msg.push('\n');
     }
-    output::error(msg.trim_end());
+    console.error(msg.trim_end());
 }
 
 /// Check one member under its own package-mode resolve. Returns whether it
 /// passed; failures are already reported, attributed to this member. `Err`
 /// is reserved for the unsupported-toolchain refusal, which would repeat
 /// identically for every remaining member.
+#[allow(clippy::too_many_lines, reason = "Keep package outcomes and binary follow-up probes together.")]
 fn check_one_member(
+    console: &ConsoleSession,
     project_root: &Path,
     member: &MemberPlan,
     profile: MemberProfile,
@@ -507,11 +520,11 @@ fn check_one_member(
 ) -> Result<bool, DevError> {
     // The running status names the member in flight, so a watchdog report
     // attributes a timeout to it.
-    output::status(&format!("member-check {}", member.name));
+    console.status(&format!("member-check {}", member.name));
     if member.expected.is_empty() {
         // A member with no target of any selected class compiles nothing -
         // the gate-shaped no-op. Skipping it is a decision someone writes down.
-        output::error(&format!(
+        console.error(&format!(
             "member-check {}: no target of the selected classes - nothing would be \
              checked. Add it to [member_check] skip with a reason.",
             member.name
@@ -521,22 +534,22 @@ fn check_one_member(
     let args = member_check_args(&member.name, &member.selectors(), profile, allow_args);
     let command = output::CommandLine::cargo(project_root, &args)
         .with_environment(env_refs.iter().map(|&(key, _)| key), &[]);
-    cargo_line(commands, &command);
+    cargo_line(console, commands, &command);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let captured = run_check_cargo(&arg_refs, project_root, env_refs)?;
+    let captured = run_check_cargo(console, &arg_refs, project_root, env_refs)?;
     let stdout = String::from_utf8_lossy(&captured.stdout);
     let stderr = String::from_utf8_lossy(&captured.stderr);
 
     if !captured.success() {
-        let events = cargo_json::parse_cargo_diagnostics(&stdout);
+        let events = cargo_json::parse_cargo_diagnostics(console, &stdout);
         let errors: Vec<_> = events.iter().filter(|d| d.is_error()).collect();
         if is_feature_unification_refusal(&stderr, !errors.is_empty()) {
             // No silent fallback: running un-pinned would recreate the
             // workspace-unified graph this phase exists to leave. A hard
             // stop rather than a per-member failure - it would repeat
             // verbatim for every remaining member.
-            output::error(&format!("failing command: {command}"));
-            output::error(&stderr);
+            console.error(&format!("failing command: {command}"));
+            console.error(&stderr);
             return Err(DevError::Build(
                 "this cargo does not support -Zfeature-unification's \
                  \"package\" mode, which the member-check phase needs to \
@@ -547,24 +560,24 @@ fn check_one_member(
                     .into(),
             ));
         }
-        output::error(&format!("failing command: {command}"));
+        console.error(&format!("failing command: {command}"));
         if errors.is_empty() {
             // Nothing structured to show - a spawn-level or resolve failure.
             // stderr carries cargo's own words.
-            output::error(&stderr);
+            console.error(&stderr);
         } else {
-            report_errors(&member.name, &errors);
+            report_errors(console, &member.name, &errors);
         }
         let scan = scan_artifacts(&stdout, &member.id);
         if !scan.multi_variant.is_empty() {
-            output::error(&format!(
+            console.error(&format!(
                 "note: this resolve built more than one feature set of: {} - if rustc \
                  reports mismatched types between identical type names, this is a \
                  candidate cause",
                 scan.multi_variant.join(", "),
             ));
         }
-        explain_lost_features(project_root, &member.name, env_refs, commands);
+        explain_lost_features(console, project_root, &member.name, env_refs, commands);
         return Ok(false);
     }
 
@@ -578,7 +591,7 @@ fn check_one_member(
     for (class, name) in member.expected.iter().filter(|t| !checked.contains(*t)) {
         match class {
             TargetClass::Lib => {
-                output::error(&format!(
+                console.error(&format!(
                     "member-check {}: cargo succeeded but the lib target {name} never \
                      reached the artifact stream",
                     member.name
@@ -586,7 +599,14 @@ fn check_one_member(
                 ok = false;
             }
             TargetClass::Bin => match probe_missing_bin(
-                project_root, member, name, profile, allow_args, env_refs, commands,
+                console,
+                project_root,
+                member,
+                name,
+                profile,
+                allow_args,
+                env_refs,
+                commands,
             )? {
                 BinVerdict::Checked => {}
                 BinVerdict::Ineligible => waived.push(name.clone()),
@@ -601,7 +621,7 @@ fn check_one_member(
         // THE ZERO-TARGET REFUSAL, in its surviving form. Waiving bins one
         // by one on cargo's word is safe; waiving all of them leaves a
         // member that compiled nothing at all.
-        output::error(&format!(
+        console.error(&format!(
             "member-check {}: every selected target is ineligible under this member's \
              own resolve ({}) - nothing was checked, so nothing can be credited.",
             member.name,
@@ -612,7 +632,7 @@ fn check_one_member(
     if !waived.is_empty() {
         // Reported, not silent: a bin cargo declined to build is a bin this
         // phase did not check.
-        output::run_msg(&format!(
+        console.run_msg(&format!(
             "member-check {}: {} skipped by cargo for unsatisfied \
              `required-features` ({}) - `cargo install` skips them the same way",
             member.name,
@@ -630,6 +650,7 @@ fn check_one_member(
 /// equivalent (see the module header) - so every member is checked and
 /// reported even when an earlier one fails.
 fn run_member_check_phase(
+    console: &ConsoleSession,
     project_root: &Path,
     selection: &MemberSelection,
     allow_flags: &[String],
@@ -637,20 +658,16 @@ fn run_member_check_phase(
 ) -> Result<(), PhaseFailure> {
     let (cfg, cli): (&MemberCheckConfig, &[String]) = match selection {
         MemberSelection::NotApplicable(reason) => {
-            output::detail(&format!("member-check: not applicable ({reason})"));
+            console.detail(&format!("member-check: not applicable ({reason})"));
             return Ok(());
         }
         MemberSelection::Eligible { cfg, cli } => (cfg, cli),
     };
 
     let query = crate::cargo::metadata::Query::workspace();
-    cargo_line(commands, &query.command_line(project_root, &[]));
-    let metadata = crate::cargo::metadata::load(
-        project_root,
-        query,
-        &[],
-        Some(Phase::MemberCheck),
-    )?;
+    cargo_line(console, commands, &query.command_line(project_root, &[]));
+    let metadata =
+        crate::cargo::metadata::load(console, project_root, query, &[], Some(Phase::MemberCheck))?;
     let workspace: Vec<String> = metadata
         .packages
         .iter()
@@ -672,10 +689,10 @@ fn run_member_check_phase(
     let configured = members.len() - cfg.skip.len().min(members.len());
     let (admitted, notes) = admit_members(&members, &cfg.skip, cli)?;
     for note in &notes {
-        output::detail(&format!("member-check: {note}"));
+        console.detail(&format!("member-check: {note}"));
     }
     if admitted.is_empty() {
-        output::run_msg("member-check: skipped (-p rules every checked member out)");
+        console.run_msg("member-check: skipped (-p rules every checked member out)");
         return Ok(());
     }
     let plans = plan_members(&metadata, &admitted, &cfg.targets);
@@ -683,6 +700,7 @@ fn run_member_check_phase(
     // Lint allows reach this build the same way they reach the test phase -
     // env or `--config`, whichever layer is live (see `rustflags`).
     let (env_allows, allow_args) = rustflags::plumbing(
+        console,
         project_root,
         false,
         None,
@@ -690,8 +708,8 @@ fn run_member_check_phase(
         allow_flags,
         None,
     )?;
-    let target_dir = member_target_dir(&build::project_info(project_root)?.target_dir);
-    crate::isolated_target::claim(&target_dir)?;
+    let target_dir = member_target_dir(&build::project_info(console, project_root)?.target_dir);
+    crate::isolated_target::claim(console, &target_dir)?;
     let mut env_pairs = rustflags::RustflagsEnv::process()
         .compose(env_allows)?
         .into_iter()
@@ -712,7 +730,15 @@ fn run_member_check_phase(
 
     let mut ok = true;
     for plan in &plans {
-        ok &= check_one_member(project_root, plan, cfg.profile, &allow_args, &env_refs, commands)?;
+        ok &= check_one_member(
+            console,
+            project_root,
+            plan,
+            cfg.profile,
+            &allow_args,
+            &env_refs,
+            commands,
+        )?;
     }
     if !ok {
         // Each member reports its diagnostics as its build completes.
@@ -721,11 +747,11 @@ fn run_member_check_phase(
 
     // The explanation never changes, so it is log-only; the counts are the
     // run's own facts.
-    output::detail(
+    console.detail(
         "member-check: each member's production targets resolved on their own like \
          `cargo install`; shared lockfile, no codegen",
     );
-    output::run_msg(&format!(
+    console.run_msg(&format!(
         "member-check: ok ({}) in {}",
         member_counts(&plans, configured, cfg.profile),
         fmt_wall(phase_elapsed())

@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use super::*;
+use crate::output::ConsoleSession;
 
 /// A host that records what the script asked for and answers from fixtures.
 #[derive(Default)]
@@ -113,7 +114,7 @@ fn run(source: &str, host: Fake) -> (Sample, Fake) {
 
 fn run_with(source: &str, args: &Args, host: Fake) -> (Sample, Fake) {
     let script = load_script(source.as_bytes(), Some("test.lua"), None).unwrap();
-    run_sample(&script, args, host)
+    run_sample(&ConsoleSession::new(), &script, args, host)
 }
 
 fn completed(sample: &Sample) -> serde_json::Map<String, serde_json::Value> {
@@ -271,7 +272,7 @@ fn run_library(
     let script = load_script(source.as_bytes(), Some("test.lua"), None)
         .unwrap()
         .with_library(Arc::clone(library));
-    run_sample(&script, &Args::default(), host)
+    run_sample(&ConsoleSession::new(), &script, &Args::default(), host)
 }
 
 /// `require` loads a module once per State and hands back the same export
@@ -394,7 +395,12 @@ fn require_refuses_what_is_not_one_clean_export() {
     let script = load_script(source.as_bytes(), Some("brokkr.toml"), Some(lines))
         .unwrap()
         .with_library(Arc::clone(&lib));
-    let (sample, _) = run_sample(&script, &Args::default(), Fake::default());
+    let (sample, _) = run_sample(
+        &ConsoleSession::new(),
+        &script,
+        &Args::default(),
+        Fake::default(),
+    );
     let why = reason(&sample);
     assert!(
         why.contains("raises.lua:2:"),
@@ -444,14 +450,24 @@ fn errors_name_the_config_files_lines() {
 
     let source = "function bench()\n  local x = nil\n  x()\nend\n";
     let script = load_script(source.as_bytes(), Some("brokkr.toml"), Some(lines.clone())).unwrap();
-    let (sample, _) = run_sample(&script, &Args::default(), Fake::default());
+    let (sample, _) = run_sample(
+        &ConsoleSession::new(),
+        &script,
+        &Args::default(),
+        Fake::default(),
+    );
     let why = reason(&sample);
     assert!(why.starts_with("brokkr.toml:5:"), "{why}");
     assert!(why.contains("\n\tbrokkr.toml:5: in "), "{why}");
 
     let source = "function bench()\n  local x = 1\n  fail('no good')\nend\n";
     let script = load_script(source.as_bytes(), Some("brokkr.toml"), Some(lines)).unwrap();
-    let (sample, _) = run_sample(&script, &Args::default(), Fake::default());
+    let (sample, _) = run_sample(
+        &ConsoleSession::new(),
+        &script,
+        &Args::default(),
+        Fake::default(),
+    );
     assert_eq!(reason(&sample), "brokkr.toml:5: no good");
 }
 
@@ -538,7 +554,13 @@ fn validate_is_pure_and_passes_by_returning_nothing() {
     let hook = |source: &str| {
         let script = load_script(source.as_bytes(), Some("test.lua"), None).unwrap();
         assert!(script.has_validate());
-        run_hook(Hook::Validate, &script, &Args::default(), Fake::default())
+        run_hook(
+            &ConsoleSession::new(),
+            Hook::Validate,
+            &script,
+            &Args::default(),
+            Fake::default(),
+        )
     };
     for call in [
         "binary('x')",
@@ -714,8 +736,13 @@ fn a_fresh_state_each_sample_forgets_the_last_one() {
         None,
     )
     .unwrap();
-    let (first, host) = run_sample(&script, &Args::default(), Fake::default());
-    let (second, _) = run_sample(&script, &Args::default(), host);
+    let (first, host) = run_sample(
+        &ConsoleSession::new(),
+        &script,
+        &Args::default(),
+        Fake::default(),
+    );
+    let (second, _) = run_sample(&ConsoleSession::new(), &script, &Args::default(), host);
     assert_eq!(first.record, second.record);
     assert_eq!(second.record.unwrap()["n"], 1);
 }
@@ -988,7 +1015,13 @@ fn cache_options_are_handle_lists_and_page_cache_is_a_preflights() {
         None,
     )
     .unwrap();
-    let (ran, _) = run_hook(Hook::Preflight, &script, &Args::default(), Fake::default());
+    let (ran, _) = run_hook(
+        &ConsoleSession::new(),
+        Hook::Preflight,
+        &script,
+        &Args::default(),
+        Fake::default(),
+    );
     assert!(
         matches!(ran.outcome, HookOutcome::Refused(ref why) if why.contains("/no cannot be warm")),
         "{:?}",
@@ -1000,7 +1033,13 @@ fn cache_options_are_handle_lists_and_page_cache_is_a_preflights() {
         None,
     )
     .unwrap();
-    let (ran, _) = run_hook(Hook::Preflight, &script, &Args::default(), Fake::default());
+    let (ran, _) = run_hook(
+        &ConsoleSession::new(),
+        Hook::Preflight,
+        &script,
+        &Args::default(),
+        Fake::default(),
+    );
     assert!(
         matches!(ran.outcome, HookOutcome::Broken(ref why) if why.contains("\"cold\" or \"warm\"")),
         "{:?}",
@@ -1225,7 +1264,7 @@ fn a_stop_interrupts_a_script_spinning_in_pure_lua() {
         "local function f() return f() end function bench() return f() end",
     ] {
         let script = load_script(source.as_bytes(), Some("test.lua"), None).unwrap();
-        let (sample, _) = run_sample(&script, &Args::default(), Spinner);
+        let (sample, _) = run_sample(&ConsoleSession::new(), &script, &Args::default(), Spinner);
         assert_eq!(sample.outcome, SampleOutcome::Interrupted, "{source}");
     }
 }

@@ -31,6 +31,7 @@
 //! closed on a refusal: it exits rather than exec'ing a harness no one can
 //! account for.
 
+use crate::output::ConsoleSession;
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
@@ -63,7 +64,6 @@ use crate::child_env::{
 };
 use crate::error::DevError;
 use crate::maintenance::{Candidate, Location, Scan};
-use crate::output;
 use crate::process::pidfd::{self, PidfdWait};
 use crate::process::{Pid, PidfdRefusal, ProcIdentity, ProcStat, VerifiedProcess};
 
@@ -257,12 +257,13 @@ struct Admissions {
     drains: Vec<Drain<()>>,
 }
 
-fn accept_connections(listener: UnixListener, state: &Arc<SessionState>) {
+fn accept_connections(console: &ConsoleSession, listener: UnixListener, state: &Arc<SessionState>) {
     // Workers are joined even if the acceptor itself unwinds.
-    thread::scope(|scope| accept_scoped(listener, state, scope));
+    thread::scope(|scope| accept_scoped(console, listener, state, scope));
 }
 
 fn accept_scoped<'scope>(
+    console: &'scope ConsoleSession,
     listener: UnixListener,
     state: &Arc<SessionState>,
     scope: &'scope thread::Scope<'scope, '_>,
@@ -276,7 +277,7 @@ fn accept_scoped<'scope>(
             .iter()
             .position(thread::ScopedJoinHandle::is_finished)
         {
-            join_admission(state, workers.swap_remove(index));
+            join_admission(console, state, workers.swap_remove(index));
         }
         if workers.len() == MAX_ADMISSIONS {
             thread::sleep(ADMISSION_POLL);
@@ -295,7 +296,7 @@ fn accept_scoped<'scope>(
         let worker_state = Arc::clone(state);
         match thread::Builder::new().spawn_scoped(scope, move || {
             if let Err(rejection) = accept_before(&stream, &worker_state, deadline) {
-                answer(&stream, &rejection, &worker_state);
+                answer(console, &stream, &rejection, &worker_state);
             }
         }) {
             Ok(worker) => workers.push(worker),
@@ -307,23 +308,28 @@ fn accept_scoped<'scope>(
     drop(listener);
     if let Some((operation, error)) = failure {
         acceptor_failed(
+            console,
             state,
             format!("harness listener could not {operation}: {error}"),
         );
     }
     for worker in workers {
-        join_admission(state, worker);
+        join_admission(console, state, worker);
     }
 }
 
-fn join_admission(state: &SessionState, worker: thread::ScopedJoinHandle<'_, ()>) {
+fn join_admission(
+    console: &ConsoleSession,
+    state: &SessionState,
+    worker: thread::ScopedJoinHandle<'_, ()>,
+) {
     if worker.join().is_err() {
-        acceptor_failed(state, "harness admission worker panicked".into());
+        acceptor_failed(console, state, "harness admission worker panicked".into());
     }
 }
 
-fn acceptor_failed(state: &SessionState, detail: String) {
-    output::detail(&detail);
+fn acceptor_failed(console: &ConsoleSession, state: &SessionState, detail: String) {
+    console.detail(&detail);
     if state.strict.is_some()
         && let Some(sink) = &state.sink
     {
@@ -334,6 +340,7 @@ fn acceptor_failed(state: &SessionState, detail: String) {
 }
 
 pub(super) struct Session {
+    console: ConsoleSession,
     paths: SessionPaths,
     listener: Cell<Option<UnixListener>>,
     acceptor: Cell<Option<thread::JoinHandle<()>>>,
@@ -342,6 +349,7 @@ pub(super) struct Session {
 
 impl Session {
     pub(super) fn new(
+        console: &ConsoleSession,
         stdout: Arc<Mutex<Vec<u8>>>,
         sink: Option<ObservationSink>,
         strict: Option<StrictPlan>,
@@ -351,10 +359,11 @@ impl Session {
         let base = crate::user_dirs::harness_dir().ok_or_else(|| {
             DevError::Config("$HOME is not set or is empty; no place for the harness socket".into())
         })?;
-        Self::new_in(&base, stdout, sink, strict, gate, context)
+        Self::new_in(console, &base, stdout, sink, strict, gate, context)
     }
 
     fn new_in(
+        console: &ConsoleSession,
         base: &Path,
         stdout: Arc<Mutex<Vec<u8>>>,
         sink: Option<ObservationSink>,
@@ -377,6 +386,7 @@ impl Session {
         ));
         let (paths, listener) = bind_session(&dir)?;
         Ok(Self {
+            console: console.clone(),
             paths,
             listener: Cell::new(Some(listener)),
             acceptor: Cell::new(None),
@@ -415,7 +425,7 @@ impl Session {
     /// Stop accepting and cancel admission path waits before joining the
     /// listener, the admission workers and their registered drains.
     /// A leaked descriptor gets the shared drain grace interval to close.
-    pub(super) fn finish(&self) {
+    pub(super) fn finish(&self, console: &ConsoleSession) {
         self.state.accepting.store(false, Ordering::Release);
         self.stop_watchdog();
         if self
@@ -423,7 +433,11 @@ impl Session {
             .take()
             .is_some_and(|acceptor| acceptor.join().is_err())
         {
-            acceptor_failed(&self.state, "harness listener thread panicked".into());
+            acceptor_failed(
+                console,
+                &self.state,
+                "harness listener thread panicked".into(),
+            );
         }
         let drains = {
             let mut admissions = self
@@ -433,7 +447,7 @@ impl Session {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             std::mem::take(&mut admissions.drains)
         };
-        super::procgroup::join_drains(drains, &self.state.drain_cancel);
+        super::procgroup::join_drains(console, drains, &self.state.drain_cancel);
     }
 
     pub(super) fn stop_watchdog(&self) {
@@ -455,14 +469,15 @@ impl Session {
         }
     }
 
-    pub(super) fn run_acceptor(&self) -> Result<(), DevError> {
+    pub(super) fn run_acceptor(&self, console: &ConsoleSession) -> Result<(), DevError> {
         let listener = self
             .listener
             .take()
             .ok_or_else(|| io::Error::other("the harness acceptor already owns the listener"))?;
         let state = Arc::clone(&self.state);
+        let console = console.clone();
         let acceptor =
-            thread::Builder::new().spawn(move || accept_connections(listener, &state))?;
+            thread::Builder::new().spawn(move || accept_connections(&console, listener, &state))?;
         self.acceptor.set(Some(acceptor));
         Ok(())
     }
@@ -485,6 +500,7 @@ impl Session {
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(super) fn watchdog(
         &self,
+        console: &ConsoleSession,
         state_root: PathBuf,
         leader: Arc<super::LeaderHandle>,
         cargo_tracker: Arc<Mutex<TestTracker>>,
@@ -497,6 +513,7 @@ impl Session {
         let ceilings = ceilings.clone();
         let timeout = ceilings.per_test;
         super::evidence::ensure_dispatcher();
+        let console = console.clone();
         thread::spawn(move || {
             let mut idle_since = started;
             let mut presampler = super::evidence::Presampler::default();
@@ -522,7 +539,7 @@ impl Session {
                     if !h.admitted.load(Ordering::Acquire)
                         || !live_harness(h, |error| {
                             if !reported_pidfd_failure {
-                                output::detail(&format!(
+                                console.detail(&format!(
                                     "could not poll harness PID {} ({error}), checking its /proc identity",
                                     h.pid,
                                 ));
@@ -575,6 +592,7 @@ impl Session {
                         .or(primary.as_ref());
                     let candidates = super::candidates(&verdict, &readings);
                     super::enforce_deadline(
+                        &console,
                         verdict,
                         super::Enforcement {
                             verdict_at,
@@ -612,7 +630,8 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.finish();
+        let console = &self.console;
+        self.finish(console);
     }
 }
 
@@ -783,17 +802,23 @@ impl Refusal {
 /// A gated permissive session sends nothing to the shared stream ahead of its
 /// gate: an established direct child waits the gate out first, and a peer of
 /// unknown ancestry is refused, since it may be a direct child the gate holds.
-fn answer(stream: &UnixStream, rejection: &Rejection, s: &SessionState) {
-    refuse_as(stream, &rejection.refusal, rejection.direct, s);
+fn answer(console: &ConsoleSession, stream: &UnixStream, rejection: &Rejection, s: &SessionState) {
+    refuse_as(console, stream, &rejection.refusal, rejection.direct, s);
 }
 
 /// [`refuse_as`] for a peer established as cargo's direct child.
 #[cfg(test)]
-fn refuse(stream: &UnixStream, refusal: &Refusal, s: &SessionState) {
-    refuse_as(stream, refusal, true, s);
+fn refuse(console: &ConsoleSession, stream: &UnixStream, refusal: &Refusal, s: &SessionState) {
+    refuse_as(console, stream, refusal, true, s);
 }
 
-fn refuse_as(stream: &UnixStream, refusal: &Refusal, direct: bool, s: &SessionState) {
+fn refuse_as(
+    console: &ConsoleSession,
+    stream: &UnixStream,
+    refusal: &Refusal,
+    direct: bool,
+    s: &SessionState,
+) {
     let mut refusal = refusal;
     let closing = Refusal::SessionClosing;
     if matches!(refusal, Refusal::NotCargoChild) {
@@ -810,7 +835,7 @@ fn refuse_as(stream: &UnixStream, refusal: &Refusal, direct: bool, s: &SessionSt
             }
         } else {
             if let Err(e) = send_verdict(stream, REFUSE, None) {
-                output::detail(&format!("could not send harness refusal: {e}"));
+                console.detail(&format!("could not send harness refusal: {e}"));
             }
             s.context.warn(&format!(
                 "a test harness of unknown ancestry was refused on a gated session: {}",
@@ -840,7 +865,7 @@ fn refuse_as(stream: &UnixStream, refusal: &Refusal, direct: bool, s: &SessionSt
     }
     if s.strict.is_some() {
         if let Err(e) = send_verdict(stream, REFUSE, None) {
-            output::detail(&format!("could not send harness refusal: {e}"));
+            console.detail(&format!("could not send harness refusal: {e}"));
         }
     } else {
         let detail = refusal.detail();
@@ -1872,10 +1897,12 @@ mod tests {
 
     #[test]
     fn session_has_distinct_socket_and_rustdoc_entrypoint() {
+        let console = &crate::output::ConsoleSession::new();
         let stdout = Arc::new(Mutex::new(Vec::new()));
         let context = RunContext::new(super::super::StopSignal::new(|| false), |_| {});
         let root = crate::test_scratch::scratch("harness_shim", "session_paths");
         let first = Session::new_in(
+            console,
             &root,
             Arc::clone(&stdout),
             None,
@@ -1884,8 +1911,8 @@ mod tests {
             context.clone(),
         )
         .expect("first session");
-        let second =
-            Session::new_in(&root, stdout, None, None, None, context).expect("second session");
+        let second = Session::new_in(console, &root, stdout, None, None, None, context)
+            .expect("second session");
         assert_ne!(first.socket(), second.socket());
         assert_eq!(
             fs::read_link(first.rustdoc()).expect("rustdoc symlink"),
@@ -2027,6 +2054,7 @@ mod tests {
     /// (or none) is refused, never run and never declined.
     #[test]
     fn a_derived_carrier_admits_rustdoc_per_library() {
+        let console = &crate::output::ConsoleSession::new();
         let (sink, observed) = collecting_sink();
         let (state, root) = admission_state("admission-decline", sink);
         let (parent, shim) = UnixStream::pair().expect("socket pair");
@@ -2048,7 +2076,7 @@ mod tests {
                 package: "cli".into()
             }]
         );
-        release(&state);
+        release(console, &state);
 
         let (sink, observed) = collecting_sink();
         let (state, root) = admission_state("admission-run", sink);
@@ -2060,7 +2088,7 @@ mod tests {
             Verdict::Accept(_)
         ));
         assert!(observed.lock().expect("sink").is_empty());
-        release(&state);
+        release(console, &state);
 
         for (case, named) in [
             ("admission-unknown", "elsewhere"),
@@ -2082,7 +2110,7 @@ mod tests {
                 ),
                 "{case}"
             );
-            release(&state);
+            release(console, &state);
         }
     }
 
@@ -2104,10 +2132,10 @@ mod tests {
         assert!(!rustdoc_runs_doctests(&["--version".into()]));
     }
 
-    fn release(state: &SessionState) {
+    fn release(console: &crate::output::ConsoleSession, state: &SessionState) {
         state.accepting.store(false, Ordering::Release);
         let drains = std::mem::take(&mut state.admissions.lock().expect("admissions").drains);
-        super::super::procgroup::join_drains(drains, &state.drain_cancel);
+        super::super::procgroup::join_drains(console, drains, &state.drain_cancel);
     }
 
     /// Under a strict session a cargo child that fails the handshake is an
@@ -2115,6 +2143,7 @@ mod tests {
     /// than left to run on the shared stream.
     #[test]
     fn a_failed_handshake_on_a_strict_session_is_refused_and_recorded() {
+        let console = &crate::output::ConsoleSession::new();
         let (sink, observed) = collecting_sink();
         let state = strict_state(&[("/planned", "0")], false, Some(sink));
         // A peer that says nothing it should: an unknown role byte.
@@ -2124,7 +2153,7 @@ mod tests {
             panic!("a bad handshake is refused");
         };
         assert!(matches!(&refusal, Refusal::UnknownRole { role: b'?' }));
-        refuse(&parent, &refusal, &state);
+        refuse(console, &parent, &refusal, &state);
         assert!(matches!(
             recv_verdict(&shim).expect("verdict"),
             Verdict::Refuse
@@ -2140,6 +2169,7 @@ mod tests {
 
     #[test]
     fn a_missing_handshake_is_a_typed_io_refusal() {
+        let console = &crate::output::ConsoleSession::new();
         let (sink, observed) = collecting_sink();
         let state = strict_state(&[], false, Some(sink));
         let (peer, shim) = UnixStream::pair().expect("socket pair");
@@ -2148,7 +2178,7 @@ mod tests {
             panic!("a missing handshake is refused");
         };
         assert!(matches!(&refusal, Refusal::HandshakeIo(_)));
-        refuse(&peer, &refusal, &state);
+        refuse(console, &peer, &refusal, &state);
         assert!(
             observed
                 .lock()
@@ -2164,6 +2194,7 @@ mod tests {
     /// unknown one is refused, a planned one gets its pipe.
     #[test]
     fn a_strict_session_admits_only_planned_executables() {
+        let console = &crate::output::ConsoleSession::new();
         let (path, hash) = planned_file("admits_planned", b"harness");
         let (sink, observed) = collecting_sink();
         let state = strict_state(&[(path.as_str(), hash.as_str())], false, Some(sink));
@@ -2173,7 +2204,7 @@ mod tests {
             panic!("an unplanned executable is refused");
         };
         assert!(matches!(&refusal, Refusal::UnplannedExecutable { .. }));
-        refuse(&parent, &refusal, &state);
+        refuse(console, &parent, &refusal, &state);
         assert!(matches!(
             recv_verdict(&shim).expect("verdict"),
             Verdict::Refuse
@@ -2195,7 +2226,7 @@ mod tests {
             recv_verdict(&shim).expect("verdict"),
             Verdict::Accept(_)
         ));
-        release(&state);
+        release(console, &state);
     }
 
     /// The planned path is not enough: a harness whose file was rebuilt
@@ -2203,6 +2234,7 @@ mod tests {
     /// rebuild - is refused at its handshake, the last moment before it runs.
     #[test]
     fn a_strict_session_refuses_a_planned_path_with_other_content() {
+        let console = &crate::output::ConsoleSession::new();
         let (path, hash) = planned_file("rebuilt_in_place", b"the planned build");
         fs::write(&path, b"another shape's build").expect("rebuild");
         let (sink, observed) = collecting_sink();
@@ -2213,7 +2245,7 @@ mod tests {
             panic!("a rebuilt harness is refused");
         };
         assert!(matches!(&refusal, Refusal::RebuiltExecutable { .. }));
-        refuse(&parent, &refusal, &state);
+        refuse(console, &parent, &refusal, &state);
         assert!(matches!(
             recv_verdict(&shim).expect("verdict"),
             Verdict::Refuse
@@ -2232,6 +2264,7 @@ mod tests {
     /// what a drift means for the lane's inventory.
     #[test]
     fn a_gated_permissive_session_sends_nothing_to_the_shared_stream_ahead_of_its_gate() {
+        let console = &crate::output::ConsoleSession::new();
         let permissive_gated = |gate: &Arc<BuildGate>| {
             let mut state = Arc::into_inner(strict_state(&[], false, None)).expect("sole owner");
             state.strict = None;
@@ -2244,7 +2277,7 @@ mod tests {
         let gate = Arc::new(BuildGate::default());
         let state = permissive_gated(&gate);
         let (parent, shim) = UnixStream::pair().expect("socket pair");
-        refuse_as(&parent, &failure(), false, &state);
+        refuse_as(console, &parent, &failure(), false, &state);
         assert!(matches!(
             recv_verdict(&shim).expect("verdict"),
             Verdict::Refuse
@@ -2256,7 +2289,8 @@ mod tests {
         let (parent, shim) = UnixStream::pair().expect("socket pair");
         let answering = {
             let state = Arc::clone(&state);
-            thread::spawn(move || refuse_as(&parent, &failure(), true, &state))
+            let console = console.clone();
+            thread::spawn(move || refuse_as(&console, &parent, &failure(), true, &state))
         };
         thread::sleep(Duration::from_millis(50));
         shim.set_nonblocking(true).expect("nonblocking");
@@ -2278,7 +2312,7 @@ mod tests {
         state.accepting.store(false, Ordering::Release);
         for refusal in [failure(), Refusal::NotCargoChild] {
             let (parent, shim) = UnixStream::pair().expect("socket pair");
-            refuse_as(&parent, &refusal, true, &state);
+            refuse_as(console, &parent, &refusal, true, &state);
             assert!(matches!(
                 recv_verdict(&shim).expect("verdict"),
                 Verdict::Refuse
@@ -2312,6 +2346,7 @@ mod tests {
 
     #[test]
     fn a_gated_session_answers_only_once_the_build_is_settled() {
+        let console = &crate::output::ConsoleSession::new();
         let (path, hash) = planned_file("gated", b"harness");
         for (strict, verdict, admitted) in [
             (true, GateState::Clean, true),
@@ -2351,13 +2386,13 @@ mod tests {
                     recv_verdict(&shim).expect("verdict"),
                     Verdict::Accept(_)
                 ));
-                release(&state);
+                release(console, &state);
             } else {
                 let Err(refusal) = answer else {
                     panic!("strict={strict} {verdict:?} is refused");
                 };
                 assert!(matches!(&refusal, Refusal::UnverifiedBuild { .. }));
-                refuse(&parent, &refusal, &state);
+                refuse(console, &parent, &refusal, &state);
                 assert!(matches!(
                     recv_verdict(&shim).expect("verdict"),
                     Verdict::Refuse
@@ -2377,6 +2412,7 @@ mod tests {
     /// shared-stream verdict, possibly before the build gate's expiry record.
     #[test]
     fn a_closing_session_refuses_in_either_mode() {
+        let console = &crate::output::ConsoleSession::new();
         for (strict, accepting) in [(true, true), (true, false), (false, true), (false, false)] {
             let mut state = Arc::into_inner(strict_state(&[], false, None)).expect("sole owner");
             if !strict {
@@ -2384,7 +2420,7 @@ mod tests {
             }
             state.accepting.store(accepting, Ordering::Release);
             let (parent, shim) = UnixStream::pair().expect("socket pair");
-            refuse(&parent, &Refusal::SessionClosing, &state);
+            refuse(console, &parent, &Refusal::SessionClosing, &state);
             assert!(
                 matches!(recv_verdict(&shim).expect("verdict"), Verdict::Refuse),
                 "strict={strict} accepting={accepting}"
@@ -2396,6 +2432,7 @@ mod tests {
     /// carrier for; elsewhere it is refused and recorded, never attributed.
     #[test]
     fn a_strict_session_admits_rustdoc_only_on_a_planned_carrier() {
+        let console = &crate::output::ConsoleSession::new();
         for carrier in [false, true] {
             let (sink, observed) = collecting_sink();
             let state = strict_state(&[], carrier, Some(sink));
@@ -2411,13 +2448,13 @@ mod tests {
                     recv_verdict(&shim).expect("verdict"),
                     Verdict::Accept(_)
                 ));
-                release(&state);
+                release(console, &state);
             } else {
                 let Err(refusal) = accepted else {
                     panic!("a rustdoc with no planned carrier is refused");
                 };
                 assert!(matches!(&refusal, Refusal::RustdocWithoutCarrier));
-                refuse(&parent, &refusal, &state);
+                refuse(console, &parent, &refusal, &state);
                 assert!(matches!(
                     recv_verdict(&shim).expect("verdict"),
                     Verdict::Refuse

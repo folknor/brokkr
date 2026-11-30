@@ -1,5 +1,6 @@
 //! Command dispatch for sluggrs visual snapshot testing.
 
+use crate::output::ConsoleSession;
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io::{self, Cursor, Read, Write};
@@ -49,8 +50,8 @@ fn format_pct(v: Option<f64>, decimals: usize) -> String {
     engine::format_pct(v, decimals)
 }
 
-fn print_table_header() {
-    engine::print_result_header("Snapshot", false, output::sluggrs_msg);
+fn print_table_header(console: &ConsoleSession) {
+    engine::print_result_header("Snapshot", false, |message| console.sluggrs_msg(message));
 }
 
 fn snapshots_dir(project_root: &Path) -> PathBuf {
@@ -227,6 +228,7 @@ fn read_baseline(
 }
 
 fn read_baseline_for_run(
+    console: &ConsoleSession,
     db: &SnapshotDb,
     snapshot_id: &str,
     path: &Path,
@@ -236,7 +238,7 @@ fn read_baseline_for_run(
         && embedded_approval(image).is_some()
         && let Err(error) = db.remember_publication(snapshot_id)
     {
-        output::warn(&format!(
+        console.warn(&format!(
             "could not remember the published baseline for '{snapshot_id}': {error}"
         ));
     }
@@ -278,7 +280,7 @@ fn resolve_snapshots<'a>(
     }
 }
 
-fn build_snapshot_binary(build_root: &Path) -> Result<PathBuf, DevError> {
+fn build_snapshot_binary(console: &ConsoleSession, build_root: &Path) -> Result<PathBuf, DevError> {
     let config = build::BuildConfig {
         package: None,
         bin: None,
@@ -288,7 +290,7 @@ fn build_snapshot_binary(build_root: &Path) -> Result<PathBuf, DevError> {
         all_features: false,
         profile: crate::build::RustProfile::Release,
     };
-    build::cargo_build(&config, build_root).map(|artifact| artifact.path)
+    build::cargo_build(console, &config, build_root).map(|artifact| artifact.path)
 }
 
 /// The renderer's current protocol is a JSON record on stdout. Ordinary log
@@ -337,6 +339,7 @@ const SNAPSHOT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30
 
 #[allow(clippy::too_many_lines)]
 fn run_snapshot(
+    console: &ConsoleSession,
     binary: &Path,
     snapshot: &SluggrsSnapshot,
     config: &SluggrsConfig,
@@ -346,7 +349,7 @@ fn run_snapshot(
 ) -> Result<SnapshotOutcome, DevError> {
     let snap_dir = snapshot_dir(project_root, &snapshot.id);
     let record_error = |failure: &VisualFailure| -> Result<SnapshotOutcome, DevError> {
-        VisualConsole::Sluggrs.failure(&snapshot.id, failure);
+        VisualConsole::Sluggrs.failure(console, &snapshot.id, failure);
         db.insert_failure(run_id, &snapshot.id, failure)?;
         Ok(SnapshotOutcome {
             pixel_diff_pct: None,
@@ -414,12 +417,13 @@ fn run_snapshot(
         return record_error(&VisualFailure::from_error(Phase::Setup, &snap_dir, error)?);
     }
 
-    output::sluggrs_msg(&format!("  rendering {}", snapshot.id));
+    console.sluggrs_msg(&format!("  rendering {}", snapshot.id));
     // The samples share one budget apart from the renderer's limit, and
     // the time the render takes between them is not charged to it.
     let mut sampling = SamplingBudget::new(FONT_SAMPLING_BUDGET);
     let input_sample = fonts.fingerprint(config, &mut sampling);
     let captured = match output::child::run_captured_in_group(
+        console,
         binary,
         &args,
         project_root,
@@ -509,12 +513,18 @@ fn run_snapshot(
 
     let policy = config.comparison_policy();
     let comparison = output::with_absolute_paths(|| -> Result<_, DevError> {
-        let Some((baseline, approved)) = read_baseline_for_run(db, &snapshot.id, &approved_png)?
+        let Some((baseline, approved)) =
+            read_baseline_for_run(console, db, &snapshot.id, &approved_png)?
         else {
             return Ok(None);
         };
-        let pixels =
-            compare::compare_decoded(&image, &baseline, &diff_png, policy.pixel_fuzz_percent)?;
+        let pixels = compare::compare_decoded(
+            console,
+            &image,
+            &baseline,
+            &diff_png,
+            policy.pixel_fuzz_percent,
+        )?;
         Ok(Some((pixels.diff_pct, approved)))
     });
 
@@ -537,7 +547,7 @@ fn run_snapshot(
             (Some(diff), status, None)
         }
         Ok(None) => {
-            output::sluggrs_msg(&format!(
+            console.sluggrs_msg(&format!(
                 "    no approved baseline for {} - run `brokkr approve {}`",
                 snapshot.id, snapshot.id
             ));
@@ -545,7 +555,7 @@ fn run_snapshot(
         }
         Err(error) => {
             let failure = VisualFailure::from_error(Phase::PixelComparison, &approved_png, error)?;
-            VisualConsole::Sluggrs.failure(&snapshot.id, &failure);
+            VisualConsole::Sluggrs.failure(console, &snapshot.id, &failure);
             (None, status::Status::Error, Some(failure))
         }
     };
@@ -570,6 +580,7 @@ fn run_snapshot(
 }
 
 struct SnapshotRunner<'a> {
+    console: ConsoleSession,
     binary: &'a Path,
     config: &'a SluggrsConfig,
     project_root: &'a Path,
@@ -585,7 +596,9 @@ impl Subject for SnapshotRunner<'_> {
     type Outcome = SnapshotOutcome;
 
     fn run_item(&mut self, snapshot: &Self::Item) -> Result<Self::Outcome, DevError> {
+        let console = &self.console;
         run_snapshot(
+            console,
             self.binary,
             snapshot,
             self.config,
@@ -600,15 +613,18 @@ impl Subject for SnapshotRunner<'_> {
     }
 
     fn print_result(&mut self, snapshot: &Self::Item, outcome: &Self::Outcome) {
+        let console = &self.console;
         let pixels = engine::format_pct(outcome.pixel_diff_pct, 1);
-        output::sluggrs_msg(&format!(
+        console.sluggrs_msg(&format!(
             "  {:<25} {:<9} {}",
             snapshot.id, pixels, outcome.status,
         ));
     }
 
     fn finish(&mut self, tally: &status::StatusTally) -> Result<(), DevError> {
+        let console = &self.console;
         let changed = engine::visual_checkout_changed(
+            console,
             self.git_info,
             self.build_root,
             self.included_config_files,
@@ -622,7 +638,7 @@ impl Subject for SnapshotRunner<'_> {
                 show_unexpected_passes: false,
                 no_baseline_hint: Some("  approve new snapshots with `brokkr approve --all`"),
             },
-            output::sluggrs_msg,
+            |message| console.sluggrs_msg(message),
         )
     }
 }
@@ -635,6 +651,7 @@ impl Subject for SnapshotRunner<'_> {
 /// the code tree cargo and git run in - they differ only under the
 /// one-level-up layout.
 pub(crate) fn test(
+    console: &ConsoleSession,
     project_root: &Path,
     build_root: &Path,
     included_config_files: &[PathBuf],
@@ -642,11 +659,15 @@ pub(crate) fn test(
     args: &VisualArgs,
 ) -> Result<(), DevError> {
     let db = open_db(project_root)?;
-    let git_info =
-        git::collect_with_config_paths(build_root, included_config_files, Some(project_root))?;
+    let git_info = git::collect_with_config_paths(
+        console,
+        build_root,
+        included_config_files,
+        Some(project_root),
+    )?;
     let snapshots = resolve_snapshots(sluggrs_config, args.fixture.as_deref(), args.all)?;
 
-    let binary = build_snapshot_binary(build_root)?;
+    let binary = build_snapshot_binary(console, build_root)?;
 
     let run_id = crate::db::generate_uuid()?;
     let dirty = !git_info.is_clean;
@@ -655,14 +676,15 @@ pub(crate) fn test(
     let report_id = db.report_selector(&run_id);
 
     let dirty_label = if dirty { ", dirty" } else { "" };
-    output::sluggrs_msg(&format!(
+    console.sluggrs_msg(&format!(
         "SNAPSHOT TEST RESULTS  (run {report_id}, commit {}{dirty_label})",
         git_info.commit.short(),
     ));
-    output::sluggrs_msg("");
-    print_table_header();
+    console.sluggrs_msg("");
+    print_table_header(console);
 
     let mut runner = SnapshotRunner {
+        console: console.clone(),
         binary: &binary,
         config: sluggrs_config,
         project_root,
@@ -680,14 +702,18 @@ pub(crate) fn test(
 // List command
 // ---------------------------------------------------------------------------
 
-pub(crate) fn list(project_root: &Path, sluggrs_config: &SluggrsConfig) -> Result<(), DevError> {
+pub(crate) fn list(
+    console: &ConsoleSession,
+    project_root: &Path,
+    sluggrs_config: &SluggrsConfig,
+) -> Result<(), DevError> {
     let db = open_db_read_only(project_root)?;
 
-    output::sluggrs_msg(&format!(
+    console.sluggrs_msg(&format!(
         "  {:<25} {:<40} {}",
         "ID", "Description", "Approved",
     ));
-    output::sluggrs_msg(&format!("  {}", "\u{2500}".repeat(75)));
+    console.sluggrs_msg(&format!("  {}", "\u{2500}".repeat(75)));
 
     for snapshot in &sluggrs_config.snapshots {
         let path = approved_baseline_path(project_root, &snapshot.id);
@@ -696,7 +722,7 @@ pub(crate) fn list(project_root: &Path, sluggrs_config: &SluggrsConfig) -> Resul
             Ok(None) => "\u{2014}".into(),
             Err(_) => "ERROR".into(),
         };
-        output::sluggrs_msg(&format!(
+        console.sluggrs_msg(&format!(
             "  {:<25} {:<40} {}",
             snapshot.id, snapshot.description, approved,
         ));
@@ -712,6 +738,7 @@ pub(crate) fn list(project_root: &Path, sluggrs_config: &SluggrsConfig) -> Resul
 /// `build_root` is the code tree whose cleanliness and commit the approval
 /// is pinned to; `project_root` holds the snapshots and the visual store.
 pub(crate) fn approve(
+    console: &ConsoleSession,
     project_root: &Path,
     build_root: &Path,
     included_config_files: &[PathBuf],
@@ -722,6 +749,7 @@ pub(crate) fn approve(
         return Ok(());
     }
     let git_info = engine::collect_clean_approval(
+        console,
         "sluggrs",
         build_root,
         included_config_files,
@@ -732,6 +760,7 @@ pub(crate) fn approve(
     let mut prepared = Vec::with_capacity(snapshots.len());
     for snapshot in snapshots {
         prepared.push(prepare_approval(
+            console,
             project_root,
             &db,
             git_info.commit.as_str(),
@@ -743,7 +772,7 @@ pub(crate) fn approve(
 
     // A staged PNG can have a symlinked destination outside snapshots/.
     // Its temporary sibling participates in status, so recheck HEAD here.
-    if git::head(build_root, git::ReadDeadline::Standard)? != git_info.commit {
+    if git::head(console, build_root, git::ReadDeadline::Standard)? != git_info.commit {
         return Err(DevError::Verify(
             "the checkout moved while preparing sluggrs approvals; retry approval".into(),
         ));
@@ -765,18 +794,18 @@ pub(crate) fn approve(
             Ok(())
         };
         if let Err(error) = publish() {
-            engine::report_partial_approval("sluggrs", id, published, total);
+            engine::report_partial_approval(console, "sluggrs", id, published, total);
             return Err(error);
         }
         // The rename is authoritative. The same absent PNG is possible
         // after interruption before rename or deletion before confirmation.
         // Only a successful rename or a read of the PNG can confirm it.
         if let Err(error) = db.confirm_approval(id) {
-            output::warn(&format!(
+            console.warn(&format!(
                 "approved '{id}' but could not record publication confirmation: {error}"
             ));
         }
-        output::sluggrs_msg(&format!(
+        console.sluggrs_msg(&format!(
             "approved '{id}' (commit {})",
             git_info.commit.short(),
         ));
@@ -804,6 +833,7 @@ struct StagedApproval<'a> {
 }
 
 fn prepare_approval<'a>(
+    console: &ConsoleSession,
     project_root: &Path,
     db: &SnapshotDb,
     commit: &str,
@@ -875,6 +905,7 @@ fn prepare_approval<'a>(
     });
 
     let mut staged = crate::atomic_write::Staged::stable(
+        console,
         &approved_png,
         crate::atomic_write::Leaf::FollowExisting,
     )?;
@@ -890,18 +921,23 @@ fn prepare_approval<'a>(
 // Status command
 // ---------------------------------------------------------------------------
 
-pub(crate) fn status(project_root: &Path, sluggrs_config: &SluggrsConfig) -> Result<(), DevError> {
+pub(crate) fn status(
+    console: &ConsoleSession,
+    project_root: &Path,
+    sluggrs_config: &SluggrsConfig,
+) -> Result<(), DevError> {
     let db = open_db_read_only(project_root)?;
 
-    output::sluggrs_msg(&format!(
+    console.sluggrs_msg(&format!(
         "  {:<25} {:<11} {:<11} {:<9} {}",
         "Snapshot", "Approved", "Last Run", "Delta", "Status",
     ));
-    output::sluggrs_msg(&format!("  {}", "\u{2500}".repeat(70)));
+    console.sluggrs_msg(&format!("  {}", "\u{2500}".repeat(70)));
 
     let policy = sluggrs_config.comparison_policy();
     for snapshot in &sluggrs_config.snapshots {
         print_snapshot_status(
+            console,
             snapshot,
             policy.regression_tolerance,
             &approved_baseline_path(project_root, &snapshot.id),
@@ -913,6 +949,7 @@ pub(crate) fn status(project_root: &Path, sluggrs_config: &SluggrsConfig) -> Res
 }
 
 fn print_snapshot_status(
+    console: &ConsoleSession,
     snapshot: &SluggrsSnapshot,
     regression_tolerance: f64,
     approved_png: &Path,
@@ -942,7 +979,7 @@ fn print_snapshot_status(
         regression_tolerance,
     );
     let issue = baseline.err().map(|error| format!(" ({error})"));
-    output::sluggrs_msg(&engine::format_status_row(
+    console.sluggrs_msg(&engine::format_status_row(
         &snapshot.id,
         &approved_str,
         &columns.pixel,
@@ -958,14 +995,18 @@ fn print_snapshot_status(
 // Report command
 // ---------------------------------------------------------------------------
 
-pub(crate) fn report(project_root: &Path, run_id: &str) -> Result<(), DevError> {
+pub(crate) fn report(
+    console: &ConsoleSession,
+    project_root: &Path,
+    run_id: &str,
+) -> Result<(), DevError> {
     let db = open_db_read_only(project_root)?;
     let report = db.report(run_id)?;
-    if !engine::print_report_header(&report, output::sluggrs_msg) {
+    if !engine::print_report_header(&report, |message| console.sluggrs_msg(message)) {
         return Ok(());
     }
 
-    print_table_header();
+    print_table_header(console);
 
     for row in &report.results {
         let device = db
@@ -978,12 +1019,12 @@ pub(crate) fn report(project_root: &Path, run_id: &str) -> Result<(), DevError> 
             })
             .unwrap_or_default();
         let px = format_pct(row.pixel_diff_pct, 1);
-        output::sluggrs_msg(&format!(
+        console.sluggrs_msg(&format!(
             "  {:<25} {:<9} {}{device}",
             row.subject_id, px, row.status,
         ));
         if let Some(failure) = &row.failure {
-            VisualConsole::Sluggrs.failure(&row.subject_id, failure);
+            VisualConsole::Sluggrs.failure(console, &row.subject_id, failure);
         }
     }
 
@@ -1112,6 +1153,7 @@ mod tests {
 
     #[test]
     fn visual_run_remembers_valid_embedded_approvals() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("sluggrs_cmd", "observe_publication");
         let db = open_db(&dir).unwrap();
         db.stage_approval("pending", None).unwrap();
@@ -1125,12 +1167,16 @@ mod tests {
             // Reading through list or status does not record publication.
             assert!(read_baseline(&db, id, &path).unwrap().is_some());
             assert_eq!(db.baseline(id, None).unwrap(), SnapshotBaseline::Missing);
-            assert!(read_baseline_for_run(&db, "wrong-id", &path).is_err());
+            assert!(read_baseline_for_run(console, &db, "wrong-id", &path).is_err());
             assert_eq!(
                 db.baseline("wrong-id", None).unwrap(),
                 SnapshotBaseline::Missing
             );
-            assert!(read_baseline_for_run(&db, id, &path).unwrap().is_some());
+            assert!(
+                read_baseline_for_run(console, &db, id, &path)
+                    .unwrap()
+                    .is_some()
+            );
 
             std::fs::remove_file(&path).unwrap();
             assert!(read_baseline(&db, id, &path).is_err());
@@ -1139,6 +1185,7 @@ mod tests {
 
     #[test]
     fn a_visual_run_keeps_legacy_png_pairs_readable() {
+        let console = &crate::output::ConsoleSession::new();
         use crate::clean::layout::ProjectState;
         use crate::visual::db::{DbSubject, VisualDb};
 
@@ -1161,7 +1208,7 @@ mod tests {
             writer.finish().unwrap();
             std::fs::write(&path, bytes).unwrap();
 
-            let (image, score) = read_baseline_for_run(&db, "snapshot", &path)
+            let (image, score) = read_baseline_for_run(console, &db, "snapshot", &path)
                 .unwrap()
                 .unwrap();
             assert_eq!(image.rgba[0], gray);

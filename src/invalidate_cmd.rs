@@ -3,6 +3,7 @@
 //! `db::RunStore`. An empty prefix is refused; without `--force` both stores
 //! are opened read-only and the deletion is only previewed.
 
+use crate::output::ConsoleSession;
 use std::path::Path;
 
 use crate::db::paths::{results_db_path, sidecar_db_path};
@@ -11,6 +12,7 @@ use crate::error::DevError;
 use crate::output;
 
 pub(crate) fn cmd_invalidate(
+    console: &ConsoleSession,
     project_root: &Path,
     uuid_prefix: Option<&str>,
     commit_prefix: Option<&str>,
@@ -31,7 +33,7 @@ pub(crate) fn cmd_invalidate(
         (results_db_path(project_root), sidecar_db_path(project_root));
     let store = RunStore::open_read_only(&results_path, &sidecar_path)?;
     if !store.has_results_db() && !store.has_sidecar_db() {
-        output::result_msg("no results.db or sidecar.db found - nothing to invalidate");
+        console.result_msg("no results.db or sidecar.db found - nothing to invalidate");
         return Ok(());
     }
 
@@ -51,13 +53,13 @@ pub(crate) fn cmd_invalidate(
 
     let targets = store.select_runs(selector)?;
     if targets.is_empty() {
-        output::result_msg(&format!("no matching rows for {descriptor}"));
+        console.result_msg(&format!("no matching rows for {descriptor}"));
         return Ok(());
     }
 
-    preview(&targets, &store, &descriptor)?;
+    preview(console, &targets, &store, &descriptor)?;
     if !force {
-        output::result_msg("dry-run - re-run with -f / --force to delete");
+        console.result_msg("dry-run - re-run with -f / --force to delete");
         return Ok(());
     }
 
@@ -74,17 +76,22 @@ pub(crate) fn cmd_invalidate(
         results_removed += deleted.results_rows;
         sidecar_sessions_removed += deleted.sidecar_sessions;
     }
-    output::result_msg(&format!(
+    console.result_msg(&format!(
         "deleted {results_removed} results row(s), {sidecar_sessions_removed} sidecar session(s)",
     ));
     Ok(())
 }
 
-fn preview(ids: &[RunId], store: &RunStore, descriptor: &str) -> Result<(), DevError> {
-    output::result_msg(&format!("{} UUID(s) match {descriptor}:", ids.len()));
+fn preview(
+    console: &ConsoleSession,
+    ids: &[RunId],
+    store: &RunStore,
+    descriptor: &str,
+) -> Result<(), DevError> {
+    console.result_msg(&format!("{} UUID(s) match {descriptor}:", ids.len()));
     for id in ids {
         let uuid = id.as_str();
-        let results_row = store.result_preview(id)?;
+        let results_row = store.result_preview(console, id)?;
         let sidecar_present = store.has_sidecar_data(id)?;
         let detail = match results_row {
             Some(row) => {
@@ -103,7 +110,7 @@ fn preview(ids: &[RunId], store: &RunStore, descriptor: &str) -> Result<(), DevE
             None => String::from("(sidecar-only, no results row)"),
         };
         let sc_tag = if sidecar_present { " [+sidecar]" } else { "" };
-        output::result_msg(&format!("  {uuid}  {detail}{sc_tag}"));
+        console.result_msg(&format!("  {uuid}  {detail}{sc_tag}"));
     }
     Ok(())
 }

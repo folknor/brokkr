@@ -18,6 +18,7 @@
 //! different wrapper already configured (sccache, say) is reported, never
 //! overwritten - chaining wrappers is a decision for a human.
 
+use crate::output::ConsoleSession;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -39,7 +40,7 @@ crate::policy::declare! {
 // `lock_protocol.rs`. Bump the version there when admission behavior changes
 // in a way brokkr depends on.
 /// `brokkr guard [--install|--remove]`: bare shows status.
-pub fn cmd_guard(install: bool, remove: bool) -> Result<(), DevError> {
+pub fn cmd_guard(console: &ConsoleSession, install: bool, remove: bool) -> Result<(), DevError> {
     if install && remove {
         return Err(DevError::Config(
             "--install and --remove are mutually exclusive".into(),
@@ -50,12 +51,12 @@ pub fn cmd_guard(install: bool, remove: bool) -> Result<(), DevError> {
         writable_destination(&config_path)?;
     }
     if install {
-        return do_install(&config_path);
+        return do_install(console, &config_path);
     }
     if remove {
-        return do_remove(&config_path);
+        return do_remove(console, &config_path);
     }
-    status(&config_path)
+    status(console, &config_path)
 }
 
 /// The guard executable next to the running brokkr binary.
@@ -148,6 +149,7 @@ fn load_doc(path: &Path) -> Result<(toml_edit::DocumentMut, Option<String>), Dev
 }
 
 fn save_doc(
+    console: &ConsoleSession,
     path: &Path,
     doc: &toml_edit::DocumentMut,
     original: Option<&str>,
@@ -164,7 +166,7 @@ fn save_doc(
             crate::output::path(path)
         )));
     }
-    crate::atomic_write::replace(path, edited.as_bytes())?;
+    crate::atomic_write::replace(console, path, edited.as_bytes())?;
     Ok(())
 }
 
@@ -221,7 +223,7 @@ fn classify_wrapper(wrapper: Option<&str>, install_path: Option<&Path>) -> Wrapp
     }
 }
 
-fn do_install(config_path: &std::path::Path) -> Result<(), DevError> {
+fn do_install(console: &ConsoleSession, config_path: &std::path::Path) -> Result<(), DevError> {
     let guard = guard_bin_path()?;
     if !guard.exists() {
         return Err(DevError::Config(format!(
@@ -233,7 +235,7 @@ fn do_install(config_path: &std::path::Path) -> Result<(), DevError> {
     match classify_wrapper(configured_wrapper(&doc, config_path)?, Some(&guard)) {
         Wrapper::ThisInstall => {
             // `status` reports "guard installed: ..." - one line, not two.
-            status(config_path)?;
+            status(console, config_path)?;
             return Ok(());
         }
         Wrapper::OtherBrokkrGuard(other) => {
@@ -269,20 +271,20 @@ fn do_install(config_path: &std::path::Path) -> Result<(), DevError> {
     if let Some(dir) = config_path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    save_doc(config_path, &doc, original.as_deref())?;
-    output::guard_msg(&format!(
+    save_doc(console, config_path, &doc, original.as_deref())?;
+    console.guard_msg(&format!(
         "build.{WRAPPER_KEY} = \"{wrapper}\" written to {}",
         crate::output::path(config_path)
     ));
-    output::guard_msg("a wrapper change invalidates cargo's fingerprint once per target dir");
-    report_effective_wrappers();
+    console.guard_msg("a wrapper change invalidates cargo's fingerprint once per target dir");
+    report_effective_wrappers(console);
     Ok(())
 }
 
-fn do_remove(config_path: &std::path::Path) -> Result<(), DevError> {
+fn do_remove(console: &ConsoleSession, config_path: &std::path::Path) -> Result<(), DevError> {
     let (mut doc, original) = load_doc(config_path)?;
     let Some(existing) = configured_wrapper(&doc, config_path)? else {
-        output::guard_msg(&format!(
+        console.guard_msg(&format!(
             "no build.{WRAPPER_KEY} in {} - nothing to remove",
             crate::output::path(config_path)
         ));
@@ -319,8 +321,8 @@ fn do_remove(config_path: &std::path::Path) -> Result<(), DevError> {
     if standalone && build.is_empty() {
         doc.as_table_mut().remove("build");
     }
-    save_doc(config_path, &doc, original.as_deref())?;
-    output::guard_msg(&format!(
+    save_doc(console, config_path, &doc, original.as_deref())?;
+    console.guard_msg(&format!(
         "build.{WRAPPER_KEY} removed from {}",
         crate::output::path(config_path)
     ));
@@ -343,8 +345,14 @@ enum GuardProbe {
 /// warning rather than a hang. The enrolment check runs it from `/` with
 /// brokkr's environment; a routed guard runs from the root and under the
 /// environment its chain would.
-fn probe_guard(wrapper: &str, cwd: &Path, env: &[(&str, &str)]) -> GuardProbe {
+fn probe_guard(
+    console: &ConsoleSession,
+    wrapper: &str,
+    cwd: &Path,
+    env: &[(&str, &str)],
+) -> GuardProbe {
     let capture = output::run_captured_with_env_and_deadline(
+        console,
         wrapper,
         &[GUARD_INFO_ARG],
         cwd,
@@ -407,7 +415,7 @@ fn interpret_handshake(capture: &output::CapturedOutput) -> GuardProbe {
 /// unenrolled or foreign wrapper is `brokkr guard`'s business, not a
 /// per-command warning). A Cargo home config that cannot be read or decoded
 /// is a warning of its own, not a silent pass.
-fn stale_warning() -> Option<String> {
+fn stale_warning(console: &ConsoleSession) -> Option<String> {
     let enrolled = cargo_config_path().and_then(|config_path| {
         let (doc, _) = load_doc(&config_path)?;
         Ok(configured_wrapper(&doc, &config_path)?.map(str::to_owned))
@@ -437,7 +445,7 @@ fn stale_warning() -> Option<String> {
         "run `brokkr guard --remove` to clear the other install's path, then `brokkr guard --install` here"
             .to_owned()
     };
-    match probe_guard(wrapper, Path::new("/"), &[]) {
+    match probe_guard(console, wrapper, Path::new("/"), &[]) {
         GuardProbe::Current => None,
         GuardProbe::Mismatch(proto) => Some(format!(
             "the enrolled rustc guard speaks protocol {proto}, this brokkr expects {GUARD_PROTOCOL} - \
@@ -463,35 +471,38 @@ fn stale_warning() -> Option<String> {
 /// build) is not checked beyond these.
 ///
 /// [`CargoProbe`]: crate::target_platform::CargoProbe
-pub fn warn_if_guard_stale(build_root: &Path) {
+pub fn warn_if_guard_stale(console: &ConsoleSession, build_root: &Path) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        if let Some(warning) = stale_warning() {
-            output::warn(&warning);
+        if let Some(warning) = stale_warning(console) {
+            console.warn(&warning);
         }
     });
     let env = crate::rustflags::EffectiveEnv::new(&[]);
     let probe = crate::rustflags::read_config_files_under(build_root, env).and_then(|files| {
-        crate::target_platform::CargoProbe::for_files(build_root, env, &files).map(drop)
+        crate::target_platform::CargoProbe::for_files(console, build_root, env, &files).map(drop)
     });
     if let Err(error) = probe {
-        say_once(format!(
-            "cannot check the rustc wrappers Cargo selects in {}: {error}",
-            crate::output::path(build_root)
-        ));
+        say_once(
+            console,
+            format!(
+                "cannot check the rustc wrappers Cargo selects in {}: {error}",
+                crate::output::path(build_root)
+            ),
+        );
     }
 }
 
 /// Warn with `message` unless this process has already said it, so one
 /// stale guard reached by many probes is named once.
-fn say_once(message: String) {
+fn say_once(console: &ConsoleSession, message: String) {
     static SAID: std::sync::Mutex<std::collections::BTreeSet<String>> =
         std::sync::Mutex::new(std::collections::BTreeSet::new());
     let mut said = SAID
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !said.contains(&message) {
-        output::warn(&message);
+        console.warn(&message);
         said.insert(message);
     }
 }
@@ -530,6 +541,7 @@ fn is_brokkr_guard(spelling: &OsStr, resolved: Option<&Path>) -> bool {
 ///
 /// [`RoutedWrapper`]: crate::target_platform::RoutedWrapper
 pub(crate) fn check_routed(
+    console: &ConsoleSession,
     route: &crate::target_platform::RoutedWrapper,
     root: &Path,
     env: Option<Vec<(&str, &str)>>,
@@ -545,38 +557,49 @@ pub(crate) fn check_routed(
     let resolved = match &route.executable {
         Ok(resolved) => resolved,
         Err(why) => {
-            say_once(format!(
-                "the rustc guard {spelling} selected by {source} cannot be run: {why} - {advice}"
-            ));
+            say_once(
+                console,
+                format!(
+                    "the rustc guard {spelling} selected by {source} cannot be run: {why} - {advice}"
+                ),
+            );
             return;
         }
     };
     let (Some(env), Some(text)) = (env, resolved.to_str()) else {
-        say_once(format!(
-            "cannot check the rustc guard {spelling} selected by {source}: its environment or path is not plain text"
-        ));
+        say_once(
+            console,
+            format!(
+                "cannot check the rustc guard {spelling} selected by {source}: its environment or path is not plain text"
+            ),
+        );
         return;
     };
-    match probe_guard(text, root, &env) {
+    match probe_guard(console, text, root, &env) {
         GuardProbe::Current => {}
-        GuardProbe::Mismatch(proto) => say_once(format!(
-            "the rustc guard {spelling} selected by {source} speaks protocol {proto}, this brokkr expects {GUARD_PROTOCOL} - {advice}"
-        )),
-        GuardProbe::Stale(why) => say_once(format!(
-            "the rustc guard {spelling} selected by {source} {why} - {advice}"
-        )),
+        GuardProbe::Mismatch(proto) => say_once(
+            console,
+            format!(
+                "the rustc guard {spelling} selected by {source} speaks protocol {proto}, this brokkr expects {GUARD_PROTOCOL} - {advice}"
+            ),
+        ),
+        GuardProbe::Stale(why) => say_once(
+            console,
+            format!("the rustc guard {spelling} selected by {source} {why} - {advice}"),
+        ),
     }
 }
 
-fn status(config_path: &std::path::Path) -> Result<(), DevError> {
+fn status(console: &ConsoleSession, config_path: &std::path::Path) -> Result<(), DevError> {
     let (doc, _) = load_doc(config_path)?;
     let configured = configured_wrapper(&doc, config_path)?;
     let install_path = guard_bin_path().ok();
-    report_effective_wrappers();
+    report_effective_wrappers(console);
     match classify_wrapper(configured, install_path.as_deref()) {
         Wrapper::ThisInstall => {
             if let Some(wrapper) = configured {
                 report_configured_guard(
+                    console,
                     config_path,
                     wrapper,
                     "guard installed",
@@ -587,6 +610,7 @@ fn status(config_path: &std::path::Path) -> Result<(), DevError> {
         Wrapper::OtherBrokkrGuard(path) => {
             let wrapper = path.to_string_lossy();
             report_configured_guard(
+                console,
                 config_path,
                 wrapper.as_ref(),
                 "a brokkr guard from another install is configured",
@@ -594,13 +618,13 @@ fn status(config_path: &std::path::Path) -> Result<(), DevError> {
             );
         }
         Wrapper::Foreign(wrapper) => {
-            output::guard_msg(&format!(
+            console.guard_msg(&format!(
                 "a different wrapper is enrolled: build.{WRAPPER_KEY} = \"{wrapper}\" in {}",
                 crate::output::path(config_path)
             ));
         }
         Wrapper::None => {
-            output::guard_msg(&format!(
+            console.guard_msg(&format!(
                 "guard not enrolled (no build.{WRAPPER_KEY} in {}) - `brokkr guard --install` enrolls it",
                 crate::output::path(config_path)
             ));
@@ -611,7 +635,7 @@ fn status(config_path: &std::path::Path) -> Result<(), DevError> {
 
 /// Describe a Cargo launch from this directory with the current environment.
 /// An individual launch may add command-line config or change its environment.
-fn report_effective_wrappers() {
+fn report_effective_wrappers(console: &ConsoleSession) {
     let env = crate::rustflags::EffectiveEnv::new(&[]);
     let cwd = std::env::current_dir().map_err(DevError::from);
     let files = cwd
@@ -621,7 +645,7 @@ fn report_effective_wrappers() {
     let (cwd, files) = match (cwd, files) {
         (Ok(cwd), Ok(files)) => (cwd, files),
         (_, Err(error)) | (Err(error), _) => {
-            output::guard_msg(&format!("effective Cargo wrappers unavailable: {error}"));
+            console.guard_msg(&format!("effective Cargo wrappers unavailable: {error}"));
             return;
         }
     };
@@ -634,7 +658,7 @@ fn report_effective_wrappers() {
         match kind.select(env, &files) {
             Ok(Some(WrapperSelection::Disabled(source))) => {
                 let source = source.description(key);
-                output::guard_msg(&format!("effective {key}: disabled by {source}"));
+                console.guard_msg(&format!("effective {key}: disabled by {source}"));
             }
             Ok(Some(WrapperSelection::Enabled { value, source })) => {
                 let shown = format!("{value:?}");
@@ -650,16 +674,16 @@ fn report_effective_wrappers() {
                 } else {
                     ""
                 };
-                output::guard_msg(&format!(
+                console.guard_msg(&format!(
                     "effective {key}: {shown} from {}, {found}{caveat}",
                     route.source
                 ));
                 routes.push(route);
             }
-            Ok(None) => output::guard_msg(&format!("effective {key}: none selected")),
+            Ok(None) => console.guard_msg(&format!("effective {key}: none selected")),
             Err(error) => {
                 selected = false;
-                output::guard_msg(&format!("effective {key} unavailable: {error}"));
+                console.guard_msg(&format!("effective {key} unavailable: {error}"));
             }
         }
     }
@@ -668,36 +692,42 @@ fn report_effective_wrappers() {
     let chain = match (&config_env, selected) {
         (Err(error), _) => Err(format!("cargo config [env] is unreadable: {error}")),
         (Ok(_), false) => return,
-        (Ok(config_env), true) => {
-            crate::target_platform::CargoProbe::from_routes(&cwd, env, &files, config_env, &routes)
-                .map(drop)
-                .map_err(|e| e.to_string())
-        }
+        (Ok(config_env), true) => crate::target_platform::CargoProbe::from_routes(
+            console, &cwd, env, &files, config_env, &routes,
+        )
+        .map(drop)
+        .map_err(|e| e.to_string()),
     };
     if let Err(error) = chain {
-        output::guard_msg(&format!("effective compiler chain unavailable: {error}"));
+        console.guard_msg(&format!("effective compiler chain unavailable: {error}"));
     }
 }
 
-fn report_configured_guard(config_path: &Path, wrapper: &str, heading: &str, update: &str) {
-    output::guard_msg(&format!(
+fn report_configured_guard(
+    console: &ConsoleSession,
+    config_path: &Path,
+    wrapper: &str,
+    heading: &str,
+    update: &str,
+) {
+    console.guard_msg(&format!(
         "{heading}: build.{WRAPPER_KEY} = \"{wrapper}\" in {}",
         crate::output::path(config_path)
     ));
     if !PathBuf::from(wrapper).exists() {
-        output::warn(
+        console.warn(
             "cargo invocations that select the missing enrolled guard will fail until the owning install restores it or `brokkr guard --remove` unsets it",
         );
         return;
     }
-    match probe_guard(wrapper, Path::new("/"), &[]) {
+    match probe_guard(console, wrapper, Path::new("/"), &[]) {
         GuardProbe::Current => {
-            output::guard_msg(&format!("guard protocol {GUARD_PROTOCOL}: current"));
+            console.guard_msg(&format!("guard protocol {GUARD_PROTOCOL}: current"));
         }
-        GuardProbe::Mismatch(proto) => output::warn(&format!(
+        GuardProbe::Mismatch(proto) => console.warn(&format!(
             "guard speaks protocol {proto}, this brokkr expects {GUARD_PROTOCOL} - {update}"
         )),
-        GuardProbe::Stale(why) => output::warn(&format!("guard {why} - {update}")),
+        GuardProbe::Stale(why) => console.warn(&format!("guard {why} - {update}")),
     }
 }
 
@@ -726,6 +756,7 @@ mod tests {
 
     #[test]
     fn remove_unsets_inline_wrapper_and_preserves_other_settings() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("guard", "remove_inline");
         let path = dir.join("config.toml");
         std::fs::write(
@@ -734,7 +765,7 @@ mod tests {
         )
         .unwrap();
 
-        do_remove(&path).unwrap();
+        do_remove(console, &path).unwrap();
 
         let (doc, text) = load_doc(&path).unwrap();
         assert_eq!(configured_wrapper(&doc, &path).unwrap(), None);
@@ -744,6 +775,7 @@ mod tests {
 
     #[test]
     fn save_refuses_modified_or_newly_created_config() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("guard", "concurrent_edit");
         let path = dir.join("config.toml");
         let edited = "[build]\nrustc-wrapper = '/bin/brokkr-rustc-guard'\n"
@@ -764,7 +796,7 @@ mod tests {
             std::fs::write(&path, concurrent).unwrap();
 
             assert!(matches!(
-                save_doc(&path, &edited, snapshot.as_deref()),
+                save_doc(console, &path, &edited, snapshot.as_deref()),
                 Err(DevError::Refused(_))
             ));
             assert_eq!(std::fs::read_to_string(&path).unwrap(), concurrent);

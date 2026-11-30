@@ -1,5 +1,6 @@
 //! Pixel comparison and artifact identity shared by visual subjects.
 
+use crate::output::ConsoleSession;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -241,12 +242,14 @@ fn padded_row(image: &DecodedPng, y: usize) -> impl Iterator<Item = [u8; 4]> + '
 // Litehtml compares a layout-sized pipeline PNG and a full-page screenshot.
 // Their dimensions cannot attest to the viewport the producers used.
 pub(crate) fn compare_pixels(
+    console: &ConsoleSession,
     pipeline_png: &Path,
     reference_png: &Path,
     diff_output: &Path,
     fuzz_percent: u8,
 ) -> Result<PixelDiffResult, DevError> {
     compare_decoded(
+        console,
         &decode_png(pipeline_png)?,
         &decode_png(reference_png)?,
         diff_output,
@@ -255,6 +258,7 @@ pub(crate) fn compare_pixels(
 }
 
 pub(crate) fn compare_decoded(
+    console: &ConsoleSession,
     pipeline: &DecodedPng,
     reference: &DecodedPng,
     diff_output: &Path,
@@ -286,7 +290,7 @@ pub(crate) fn compare_decoded(
         && let Err(error) = std::fs::remove_file(diff_output)
         && error.kind() != io::ErrorKind::NotFound
     {
-        output::warn(&format!(
+        console.warn(&format!(
             "cannot remove incomplete diff image {}: {error}",
             output::path(diff_output)
         ));
@@ -457,6 +461,7 @@ mod tests {
 
     #[test]
     fn image_and_canvas_limits_cover_edges_and_crossed_aspects() {
+        let console = &crate::output::ConsoleSession::new();
         assert_eq!(rgba_size(4096, 4096).expect("at the limit"), MAX_RGBA_BYTES);
         assert!(rgba_size(4096, 4097).is_err());
         assert!(rgba_size(MAX_PNG_EDGE + 1, 1).is_err());
@@ -470,7 +475,7 @@ mod tests {
             text: Vec::new(),
         };
         let path = crate::test_scratch::scratch_path("visual_compare", "crossed_diff.png");
-        let result = compare_decoded(&image(8192, 1), &image(1, 8192), &path, 5);
+        let result = compare_decoded(console, &image(8192, 1), &image(1, 8192), &path, 5);
         let Err(error) = result else {
             panic!("crossed dimensions exceeded the canvas limit");
         };
@@ -480,6 +485,7 @@ mod tests {
 
     #[test]
     fn diff_stream_preserves_padding_fuzz_and_alpha_rules() {
+        let console = &crate::output::ConsoleSession::new();
         let pipeline = DecodedPng {
             width: 2,
             height: 1,
@@ -494,7 +500,8 @@ mod tests {
         };
         let dir = crate::test_scratch::scratch("visual_compare", "stream");
         let path = dir.join("diff.png");
-        let diff = compare_decoded(&pipeline, &reference, &path, 5).expect("compare pixels");
+        let diff =
+            compare_decoded(console, &pipeline, &reference, &path, 5).expect("compare pixels");
         assert!((diff.diff_pct - 25.0).abs() < f64::EPSILON);
         let decoded = decode_png(&path).expect("read finished diff PNG");
         assert_eq!((decoded.width, decoded.height), (2, 2));

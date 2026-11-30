@@ -58,6 +58,7 @@ fn clippy_args(sweep: &PlannedSweep, run: &ResolutionRun, lints: &LintsConfig) -
 /// graph that is none of the graphs the lane builds, so its lint surface would
 /// belong to no real compile.
 fn run_one_clippy(
+    console: &ConsoleSession,
     project_root: &Path,
     sweep: &PlannedSweep,
     run: &ResolutionRun,
@@ -66,11 +67,21 @@ fn run_one_clippy(
     reporter: Reporter,
 ) -> Result<SweepResult, DevError> {
     let args = clippy_args(sweep, run, lints);
-    let result = run_one_diagnostic_cargo(Phase::Clippy, project_root, sweep, &args, run, meta_target_dir, reporter);
+    let result = run_one_diagnostic_cargo(
+        console,
+        Phase::Clippy,
+        project_root,
+        sweep,
+        &args,
+        run,
+        meta_target_dir,
+        reporter,
+    );
     // No SweepResult reaches the normal reporter on a spawn error, interrupt
     // or captured-run deadline. Preserve the investigative command there too.
     if result.is_err() {
         reporter.failed_invocation(
+            console,
             Phase::Clippy,
             &sweep.label,
             &describe_sweep(sweep, false, &run.selection, run.feature_args()),
@@ -117,7 +128,12 @@ fn doc_args(sweep: &PlannedSweep, run: &ResolutionRun, cfg: &RustdocConfig) -> V
 /// the sweep's env, and its isolated target dir when it has one, so the run
 /// reuses the artifacts its test phase builds rather than rebuilding beside
 /// them. `phase` names the run in the log line.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "These are the selected Cargo request and its diagnostic context."
+)]
 fn run_one_diagnostic_cargo(
+    console: &ConsoleSession,
     phase: Phase,
     project_root: &Path,
     sweep: &PlannedSweep,
@@ -141,7 +157,7 @@ fn run_one_diagnostic_cargo(
     // rebuild for no change in what is suppressed.
     let brokkr_env = match meta_target_dir {
         Some(dir) => {
-            crate::build_purpose::environment::claim_sweep_target(sweep, dir)?;
+            crate::build_purpose::environment::claim_sweep_target(console, sweep, dir)?;
             sweep_cargo_env(sweep, dir, &[])?
         }
         None => Vec::new(),
@@ -165,14 +181,15 @@ fn run_one_diagnostic_cargo(
     // the installed-std check has anything to protect, and a lint lane, which
     // has no preflight, would otherwise get one here. rustc reports a missing
     // standard library itself wherever a crate needs one, as in clippy.
-    let doc_check =
-        phase == Phase::Rustdoc && crate::rustdoc_check::supported(project_root, &env_owned);
+    let doc_check = phase == Phase::Rustdoc
+        && crate::rustdoc_check::supported(console, project_root, &env_owned);
     if phase == Phase::Rustdoc {
         let extra: &[&str] = if doc_check { &crate::rustdoc_check::FLAGS } else { &[] };
         crate::build_purpose::environment::place_sweep_rustdocflags(
+            console,
             project_root,
             sweep,
-            || Ok(sweep_target_facts(project_root, sweep)?.map(std::borrow::Cow::Owned)),
+            || Ok(sweep_target_facts(console, project_root, sweep)?.map(std::borrow::Cow::Owned)),
             extra,
             &mut env_owned,
             &mut args,
@@ -183,7 +200,7 @@ fn run_one_diagnostic_cargo(
     let command = output::CommandLine::cargo(project_root, &args)
         .with_environment(env_owned.iter().map(|(key, _)| key.as_str()), &[]);
     let line_shape = format!("{}: {shape}", phase_sweep_tag(phase, &sweep.label));
-    reporter.diagnostic_invocation(&line_shape, &command);
+    reporter.diagnostic_invocation(console, &line_shape, &command);
 
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let env_refs: Vec<(&str, &str)> = env_owned
@@ -191,7 +208,7 @@ fn run_one_diagnostic_cargo(
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
     let started = std::time::SystemTime::now();
-    let captured = output::run_cargo(&arg_refs, project_root, &env_refs, Some(phase))?;
+    let captured = output::run_cargo(console, &arg_refs, project_root, &env_refs, Some(phase))?;
     let stdout = String::from_utf8_lossy(&captured.stdout).into_owned();
     if doc_check && captured.success() {
         // The sweep's isolated target dir when it has one (its env points
@@ -203,16 +220,20 @@ fn run_one_diagnostic_cargo(
                 crate::build_purpose::environment::isolated_target_dir(sweep, dir)
                     .unwrap_or_else(|| dir.to_path_buf()),
             ),
-            None => build::project_info(project_root).map(|i| i.target_dir),
+            None => build::project_info(console, project_root).map(|i| i.target_dir),
         };
         match target_dir {
-            Ok(dir) => crate::rustdoc_check::stamp_outputs(&stdout, &dir, sweep.target(), started),
+            Ok(dir) => {
+                crate::rustdoc_check::stamp_outputs(console, &stdout, &dir, sweep.target(), started);
+            }
             Err(error) => {
-                output::warn(&format!("could not locate the rustdoc freshness stamps ({error})"));
+                console.warn(&format!(
+                    "could not locate the rustdoc freshness stamps ({error})"
+                ));
             }
         }
     }
-    let diagnostics = cargo_json::parse_cargo_diagnostics(&stdout);
+    let diagnostics = cargo_json::parse_cargo_diagnostics(console, &stdout);
     let stderr = String::from_utf8_lossy(&captured.stderr).into_owned();
     let suppressed_manifest_blocks =
         cargo_json::manifest_lints_by_block(&cargo_json::stderr_blocks(&stderr))
@@ -235,6 +256,7 @@ fn run_one_diagnostic_cargo(
 
 #[allow(clippy::too_many_arguments)]
 fn run_clippy_phase(
+    console: &ConsoleSession,
     project_root: &Path,
     sweeps: &[PlannedSweep],
     selection: &PhaseSelection,
@@ -252,15 +274,24 @@ fn run_clippy_phase(
     // the phases it narrows; `brokkr clippy` (and `--commands`, which asks
     // for the long form) prints them here.
     let exact_summary = (!allow_exact.is_empty()).then(|| summarize_sited(allow_exact));
-    reporter.allow_notice(allow, exact_summary.as_deref());
+    reporter.allow_notice(console, allow, exact_summary.as_deref());
 
     // A phase that attempts nothing says so before asking cargo anything: a
     // metadata failure must not replace a refusal already decided.
     selection.check_refusal()?;
-    let info = build::project_info(project_root)?;
-    let mut ran = run_per_build_shape(Phase::Clippy, project_root, reporter, &info, sweeps, selection, reach, serial_builds, |sweep, run, dir| {
-        run_one_clippy(project_root, sweep, run, lints, dir, reporter)
-    })?;
+    let info = build::project_info(console, project_root)?;
+    let mut ran = run_per_build_shape(
+        console,
+        Phase::Clippy,
+        project_root,
+        reporter,
+        &info,
+        sweeps,
+        selection,
+        reach,
+        serial_builds,
+        |sweep, run, dir| run_one_clippy(console, project_root, sweep, run, lints, dir, reporter),
+    )?;
     let active_sweep_count = ran.active_sweep_count;
     let mut results = std::mem::take(&mut ran.results);
     let owners = OwnerIndex::from_metadata_at(
@@ -282,6 +313,7 @@ fn run_clippy_phase(
     }
 
     report_stale_sited_allows(
+        console,
         Phase::Clippy,
         &results,
         allow_exact,
@@ -296,20 +328,21 @@ fn run_clippy_phase(
     // reaches them here.
     let keep = |d: &Diagnostic| clippy_keeps(d, allow, allow_exact);
     let outcome = ran.verdict(|failed| {
-            report_diagnostic_phase(
-                Phase::Clippy,
-                reporter,
-                &results,
-                &info,
-                project_root,
-                &keep,
-                active_sweep_count,
-                failed,
-            )
-        });
+        report_diagnostic_phase(
+            console,
+            Phase::Clippy,
+            reporter,
+            &results,
+            &info,
+            project_root,
+            &keep,
+            active_sweep_count,
+            failed,
+        )
+    });
     if outcome.is_ok() {
         for r in &results {
-            reporter.command_after_success(&r.command);
+            reporter.command_after_success(console, &r.command);
         }
     }
     outcome
@@ -352,6 +385,7 @@ fn attribute_manifest_lints(
 /// removes a lint by code, `allow_exact` by site.
 #[allow(clippy::too_many_arguments)]
 fn run_rustdoc_phase(
+    console: &ConsoleSession,
     project_root: &Path,
     cfg: Option<&RustdocConfig>,
     sweeps: &[PlannedSweep],
@@ -362,26 +396,52 @@ fn run_rustdoc_phase(
     serial_builds: bool,
 ) -> Result<(), PhaseFailure> {
     let Some(cfg) = cfg else {
-        phase_inert(Phase::Rustdoc);
+        phase_inert(console, Phase::Rustdoc);
         return Ok(());
     };
     let (allow, allow_exact) = (lints.allow.as_slice(), lints.allow_exact.as_slice());
     // As in clippy: the decided refusal before any cargo query.
     selection.check_refusal()?;
-    let info = build::project_info(project_root)?;
+    let info = build::project_info(console, project_root)?;
     // A doc-only sweep is a doctest carrier: it names no compile shape of its
     // own, so documenting it re-reports another sweep's diagnostics under a
     // second label - and may not dedupe, when it inherits from config what the
     // sibling passes on argv. The selection marks it not applicable.
-    let mut ran = run_per_build_shape(Phase::Rustdoc, project_root, reporter, &info, sweeps, selection, reach, serial_builds, |sweep, run, dir| {
-        let args = doc_args(sweep, run, cfg);
-        run_one_diagnostic_cargo(Phase::Rustdoc, project_root, sweep, &args, run, dir, reporter)
-    })?;
+    let mut ran = run_per_build_shape(
+        console,
+        Phase::Rustdoc,
+        project_root,
+        reporter,
+        &info,
+        sweeps,
+        selection,
+        reach,
+        serial_builds,
+        |sweep, run, dir| {
+            let args = doc_args(sweep, run, cfg);
+            run_one_diagnostic_cargo(
+                console,
+                Phase::Rustdoc,
+                project_root,
+                sweep,
+                &args,
+                run,
+                dir,
+                reporter,
+            )
+        },
+    )?;
     let active_sweep_count = ran.active_sweep_count;
     let mut results = std::mem::take(&mut ran.results);
     // The `rustdoc::` half of the sited list is judged here, where those lints
     // can actually appear; clippy judges the rest.
-    report_stale_sited_allows(Phase::Rustdoc, &results, allow_exact, !selection.overrides().is_empty());
+    report_stale_sited_allows(
+        console,
+        Phase::Rustdoc,
+        &results,
+        allow_exact,
+        !selection.overrides().is_empty(),
+    );
     let owners = OwnerIndex::from_metadata_at(
         &info.workspace_root,
         project_root,
@@ -400,6 +460,7 @@ fn run_rustdoc_phase(
     };
     ran.verdict(|failed| {
         report_diagnostic_phase(
+            console,
             Phase::Rustdoc,
             reporter,
             &results,
@@ -464,6 +525,7 @@ fn phase_sweep_tag(phase: Phase, label: &str) -> String {
 /// no green line.
 #[allow(clippy::too_many_arguments)]
 fn report_diagnostic_phase(
+    console: &ConsoleSession,
     phase: Phase,
     reporter: Reporter,
     results: &[SweepResult],
@@ -478,12 +540,15 @@ fn report_diagnostic_phase(
         // The phase's one green line. Only inside `check`: `brokkr clippy`
         // closes with its own `clippy clean` verdict.
         if !already_failed {
-            reporter.green_line(&format!(
-                "{}: ok ({}) in {}",
-                phase.as_str(),
-                output::count(active_sweep_count, "sweep"),
-                fmt_wall(phase_elapsed())
-            ));
+            reporter.green_line(
+                console,
+                &format!(
+                    "{}: ok ({}) in {}",
+                    phase.as_str(),
+                    output::count(active_sweep_count, "sweep"),
+                    fmt_wall(phase_elapsed())
+                ),
+            );
         }
         return Ok(());
     }
@@ -492,11 +557,16 @@ fn report_diagnostic_phase(
     // is exactly where both earn their place - under `--commands` too, whose
     // streamed line is neither beside the failure nor attributable among runs.
     for r in results.iter().filter(|r| run_failed(r)) {
-        output::error(&format!("{}: {}", phase_sweep_tag(phase, &r.label), r.shape));
-        output::error(&format!("failing command: {}", r.command));
+        console.error(&format!(
+            "{}: {}",
+            phase_sweep_tag(phase, &r.label),
+            r.shape
+        ));
+        console.error(&format!("failing command: {}", r.command));
     }
 
-    output::error(&format_clippy_multi(
+    console.error(&format_clippy_multi(
+        console,
         &format!("cargo {}", phase.cargo_verb().unwrap_or(phase.as_str())),
         results,
         Some(info),
@@ -516,6 +586,7 @@ fn report_diagnostic_phase(
 /// project metadata or entering this per-shape iterator.
 #[allow(clippy::too_many_arguments)]
 fn run_per_build_shape(
+    console: &ConsoleSession,
     phase: Phase,
     project_root: &Path,
     reporter: Reporter,
@@ -546,7 +617,7 @@ fn run_per_build_shape(
     // them per phase was noise. `brokkr clippy` keeps no run log and announces
     // nothing, so there they print. Every disposition is config plus
     // invocation, the same every run, so none of it is stdout news in `check`.
-    let note = |line: &str| reporter.config_note(line);
+    let note = |line: &str| reporter.config_note(console, line);
     for (i, sweep) in sweeps.iter().enumerate() {
         let Some(entry) = selection.entry(LaneIdx::new(i)) else { continue };
         // A lane keeping some packages drops the rest with a note; a lane
@@ -593,12 +664,12 @@ fn run_per_build_shape(
             let key = if serial_builds {
                 target_dir_key(&sweeps[*i], &info.target_dir)
             } else {
-                target_dir_key_with_env(project_root, &sweeps[*i], &info.target_dir)
+                target_dir_key_with_env(console, project_root, &sweeps[*i], &info.target_dir)
             };
             (j, key)
         })
         .collect();
-    let outcomes = run_grouped(&keyed, serial_builds, &|j| {
+    let outcomes = run_grouped(console, &keyed, serial_builds, &|j| {
         let (i, run) = jobs[j];
         run_one(&sweeps[i], run, meta_target_dir.as_deref())
     });
@@ -629,11 +700,12 @@ fn run_per_build_shape(
             // returned beside the results, any further one printed here.
             Err(error) => {
                 let (sweep_index, run) = jobs[j];
-                let error = diagnostic_job_error(phase, &sweeps[sweep_index], run, error);
+                let error = diagnostic_job_error(console, phase, &sweeps[sweep_index], run, error);
                 if ran.error.is_none() {
                     ran.error = Some(error);
-                } else if error.rendering_policy() != crate::error::RenderingPolicy::AlreadyPrinted {
-                    output::error(&error.to_string());
+                } else if error.rendering_policy() != crate::error::RenderingPolicy::AlreadyPrinted
+                {
+                    console.error(&error.to_string());
                 }
             }
         }
@@ -645,6 +717,7 @@ fn run_per_build_shape(
 /// package resolutions share a sweep label. A silent exit keeps its code and
 /// an interrupt stays an interrupt.
 fn diagnostic_job_error(
+    console: &ConsoleSession,
     phase: Phase,
     sweep: &PlannedSweep,
     run: &ResolutionRun,
@@ -661,7 +734,7 @@ fn diagnostic_job_error(
     if error.rendering_policy() == crate::error::RenderingPolicy::AlreadyPrinted {
         // The cause was emitted by the failing operation. Add its job context
         // here and keep the original rendering policy at the phase boundary.
-        output::error(&format!("{label} ({resolution}): invocation failed"));
+        console.error(&format!("{label} ({resolution}): invocation failed"));
         error
     } else {
         DevError::Refused(format!("{label} ({resolution}): {error}"))
@@ -723,7 +796,12 @@ impl<'a> TestAllowNotes<'a> {
         Self { flags, widened, destinations: Vec::new(), warned: false }
     }
 
-    fn report(&mut self, sweep: &PlannedSweep, placement: Option<&TestAllowPlacement>) {
+    fn report(
+        &mut self,
+        console: &ConsoleSession,
+        sweep: &PlannedSweep,
+        placement: Option<&TestAllowPlacement>,
+    ) {
         let Some(placement) = placement else { return };
         if !self.destinations.contains(&placement.destination) {
             let lints = self.flags
@@ -734,13 +812,13 @@ impl<'a> TestAllowNotes<'a> {
                 .join(", ");
             let destination = Ok(Some(placement.destination.as_str()));
             if let Some(note) = test_allow_destination_note(&destination, &lints, self.widened) {
-                output::detail(&note);
+                console.detail(&note);
             }
             self.destinations.push(placement.destination.clone());
         }
         if placement.may_be_inert && !self.warned {
             self.warned = true;
-            output::warn(&format!(
+            console.warn(&format!(
                 "[lints] allows ride `{}` for sweep '{}', but Cargo may use a matching \
                  `target.*.rustflags` table instead. If it does, those allows have no effect.",
                 placement.destination,
@@ -825,6 +903,7 @@ fn summarize_sited(allow_exact: &[SitedAllow]) -> String {
 /// entry warned "suppressed nothing" on every run. A project with no
 /// `[rustdoc]` runs no rustdoc phase and so never judges those entries.
 fn report_stale_sited_allows(
+    console: &ConsoleSession,
     phase: Phase,
     results: &[SweepResult],
     allow_exact: &[SitedAllow],
@@ -852,7 +931,7 @@ fn report_stale_sited_allows(
     }
     for (s, hit) in judged.iter().zip(&matched) {
         if !hit {
-            output::warn(&format!(
+            console.warn(&format!(
                 "{}: allow_exact {s} suppressed nothing (stale entry?)",
                 phase.as_str()
             ));
@@ -877,10 +956,11 @@ fn sited_match(s: &SitedAllow, d: &Diagnostic) -> bool {
 /// these fixtures focus on exact path matching.
 #[cfg(test)]
 fn gated_diags(
+    console: &ConsoleSession,
     stdout: &str,
     allow_exact: &[SitedAllow],
 ) -> Vec<Diagnostic> {
-    let mut events = cargo_json::parse_cargo_diagnostics(stdout);
+    let mut events = cargo_json::parse_cargo_diagnostics(console, stdout);
     events.retain(|d| clippy_keeps(d, &[], allow_exact));
     events
 }
@@ -1039,6 +1119,7 @@ fn coverage_tag(
 /// captured streams after the list ([`failed_run_streams`]).
 #[allow(clippy::too_many_arguments)]
 fn format_clippy_multi(
+    console: &ConsoleSession,
     tool: &str,
     results: &[SweepResult],
     info: Option<&build::ProjectInfo>,
@@ -1083,7 +1164,7 @@ fn format_clippy_multi(
             }
             streams.push_str(&format!("[{}]\n", r.label));
         }
-        streams.push_str(&failed_run_streams(r, keep));
+        streams.push_str(&failed_run_streams(console, r, keep));
     }
 
     let merged = merge_clippy(&parses);
@@ -1102,7 +1183,7 @@ fn format_clippy_multi(
     // keeping this order within each group. Cached keys keep the location
     // parsing to one pass per diagnostic.
     refs.sort_by_cached_key(|m| clippy_sort_key(m.diag));
-    let displayed = scope_order(refs, project_root, |m| {
+    let displayed = scope_order(console, refs, project_root, |m| {
         m.diag.path().unwrap_or_else(|| Path::new(""))
     });
 
@@ -1220,7 +1301,11 @@ fn is_unexplained_tail(index: usize, block: &rustc_text::Block) -> bool {
 ///   `generated N warnings` tallies and its `build failed, waiting` status.
 ///   With no `error` block, stderr is the evidence and prints without manifest
 ///   lints already handled by the structured path.
-fn failed_run_streams(r: &SweepResult, keep: &dyn Fn(&Diagnostic) -> bool) -> String {
+fn failed_run_streams(
+    console: &ConsoleSession,
+    r: &SweepResult,
+    keep: &dyn Fn(&Diagnostic) -> bool,
+) -> String {
     let mut out = String::new();
     let blocks = cargo_json::stderr_blocks(&r.stderr);
     if blocks.iter().any(|b| b.level == Level::Error) {
@@ -1269,7 +1354,9 @@ fn failed_run_streams(r: &SweepResult, keep: &dyn Fn(&Diagnostic) -> bool) -> St
             out.push('\n');
         }
     }
-    for text in cargo_json::cargo_lines(&r.stdout).filter_map(|line| failed_stdout_line(line, keep)) {
+    for text in cargo_json::cargo_lines(&r.stdout)
+        .filter_map(|line| failed_stdout_line(console, line, keep))
+    {
         out.push_str(&text);
         out.push('\n');
     }
@@ -1340,6 +1427,7 @@ fn is_self_contained(text: &str, has_header: bool) -> bool {
 /// Parsed rather than prefix-matched, so a tool line that merely starts with
 /// `{` survives.
 fn failed_stdout_line(
+    console: &ConsoleSession,
     line: cargo_json::CargoLine<'_>,
     keep: &dyn Fn(&Diagnostic) -> bool,
 ) -> Option<String> {
@@ -1352,7 +1440,7 @@ fn failed_stdout_line(
     // The list's own reading of the record: an event it keeps is already
     // shown, and one it parses to nothing is summary noise (`aborting due
     // to ...`).
-    let diagnostic = line.into_diagnostic()?;
+    let diagnostic = line.into_diagnostic(console)?;
     if !is_error_level(&diagnostic) || keep(&diagnostic) {
         return None;
     }
@@ -1372,11 +1460,12 @@ fn is_error_level(d: &Diagnostic) -> bool {
 /// follows [`clippy_parse_from_events`]'s rule.
 #[cfg(test)]
 fn parse_clippy_from_json(
+    console: &ConsoleSession,
     stdout: &str,
     sweep_failed: bool,
     allow_exact: &[SitedAllow],
 ) -> cargo_filter::ClippyParse {
-    clippy_parse_from_events(&gated_diags(stdout, allow_exact), sweep_failed)
+    clippy_parse_from_events(&gated_diags(console, stdout, allow_exact), sweep_failed)
 }
 
 /// Collect already-filtered diagnostic events for the list, in discovery
@@ -1424,11 +1513,12 @@ fn clippy_sort_key(d: &crate::diagnostic::Diagnostic) -> (String, PathBuf, u64, 
 /// through the same owner index. Duplicate messages from the two channels are
 /// collapsed by their typed identity.
 fn owned_build_diagnostics(
+    console: &ConsoleSession,
     stdout: &str,
     stderr: &str,
     owners: &crate::diagnostic::OwnerIndex,
 ) -> Vec<crate::diagnostic::Diagnostic> {
-    let mut diagnostics = cargo_json::parse_cargo_diagnostics(stdout);
+    let mut diagnostics = cargo_json::parse_cargo_diagnostics(console, stdout);
     diagnostics.extend(
         cargo_json::manifest_lints_by_block(&cargo_json::stderr_blocks(stderr))
             .into_iter()

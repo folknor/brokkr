@@ -3,6 +3,7 @@
 //! `place_sweep_rustdocflags`, which puts a sweep's cfg rustflags into
 //! rustdocflags for the rustdoc phase and every test-lane invocation.
 
+use crate::output::ConsoleSession;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
@@ -34,8 +35,11 @@ pub(crate) fn isolated_dir_env<S: AsRef<OsStr> + ?Sized>(
 
 /// The worktree's pins for callers that discover artifacts with Cargo's
 /// JSON metadata, which also has to represent the worktree paths as text.
-pub(crate) fn worktree_env(build_root: &Path) -> Result<Vec<(String, String)>, DevError> {
-    match crate::worktree::isolated_target_dir(build_root)? {
+pub(crate) fn worktree_env(
+    console: &ConsoleSession,
+    build_root: &Path,
+) -> Result<Vec<(String, String)>, DevError> {
+    match crate::worktree::isolated_target_dir(console, build_root)? {
         Some(dir) => pins_for(&dir),
         None => Ok(Vec::new()),
     }
@@ -49,9 +53,12 @@ pub(crate) fn worktree_env(build_root: &Path) -> Result<Vec<(String, String)>, D
 /// [`worktree_env`] or [`crate::worktree::isolated_target_dir`], so this
 /// answer never places one. Unlocked read-only commands (listing, deps,
 /// `install --names`) keep working without HOME.
-pub(crate) fn metadata_worktree_env(build_root: &Path) -> Result<Vec<(String, String)>, DevError> {
+pub(crate) fn metadata_worktree_env(
+    console: &ConsoleSession,
+    build_root: &Path,
+) -> Result<Vec<(String, String)>, DevError> {
     let slot = crate::worktree::isolated_target_dir_with(build_root, |origin| {
-        Ok(crate::build::project_info(origin)?.target_dir)
+        Ok(crate::build::project_info(console, origin)?.target_dir)
     })?;
     match slot {
         crate::worktree::SlotTarget::Pinned(dir) => pins_for(&dir),
@@ -136,6 +143,7 @@ pub(crate) fn isolated_target_dir(
 /// target dir. The resolvers below stay pure, so planning and env-only
 /// callers create nothing.
 pub(crate) fn claim_sweep_target(
+    console: &ConsoleSession,
     sweep: &PlannedSweep,
     meta_target_dir: &Path,
 ) -> Result<(), DevError> {
@@ -143,7 +151,7 @@ pub(crate) fn claim_sweep_target(
         return Ok(());
     }
     match isolated_target_dir(sweep, meta_target_dir) {
-        Some(dir) => crate::isolated_target::claim(&dir),
+        Some(dir) => crate::isolated_target::claim(console, &dir),
         None => Ok(()),
     }
 }
@@ -155,6 +163,7 @@ pub(crate) fn claim_sweep_target(
 /// A brokkr worktree uses metadata's shared target policy. Hand-built Cargo
 /// commands there still need the same worktree pin as metadata.
 pub(crate) fn check_target_base(
+    console: &ConsoleSession,
     project_root: &Path,
     sweep: &PlannedSweep,
     workspace_target: &Path,
@@ -182,6 +191,7 @@ pub(crate) fn check_target_base(
         .map(|(name, value)| (name.as_str(), value.as_str()))
         .collect();
     let metadata = crate::cargo::metadata::load(
+        console,
         project_root,
         crate::cargo::metadata::Query::workspace(),
         &env,
@@ -273,7 +283,12 @@ pub(crate) fn sweep_runtime_env(
 /// and support builds and determines the runtime lookup directories here.
 /// The support build keeps its own manifest and config scope, so forwarding
 /// either of those on the test command can still give it a different root.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "These are the sweep inputs and the two possible target roots."
+)]
 pub(crate) fn check_runtime_env(
+    console: &ConsoleSession,
     project_root: &Path,
     sweep: &PlannedSweep,
     project: Option<&Project>,
@@ -286,7 +301,7 @@ pub(crate) fn check_runtime_env(
     let base = if target_override.is_some() {
         workspace_target.to_owned()
     } else {
-        match check_target_base(project_root, sweep, workspace_target) {
+        match check_target_base(console, project_root, sweep, workspace_target) {
             Ok(base) => base,
             Err(DevError::Interrupted) => return Err(DevError::Interrupted),
             // A probe is supplementary. Leave reporting to the build when a
@@ -297,7 +312,7 @@ pub(crate) fn check_runtime_env(
     // A `--target-dir` override is where Cargo builds; the isolated leaf is
     // then unused and left unclaimed.
     if target_override.is_none() {
-        claim_sweep_target(sweep, &base)?;
+        claim_sweep_target(console, sweep, &base)?;
     }
     resolve_sweep_env(
         true,
@@ -403,7 +418,12 @@ fn resolve_sweep_env(
 /// arrays (`["--cfg"]` then `["x"]`). Replacing `RUSTDOC` with an appending
 /// wrapper is invisible to Cargo's doc fingerprint, so a fresh doc unit skips
 /// it, and the end of rustdoc's argv can be past a `--`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The Cargo invocation supplies both mutable output channels and its config resolution."
+)]
 pub(crate) fn place_sweep_rustdocflags<'t>(
+    console: &ConsoleSession,
     project_root: &Path,
     sweep: &PlannedSweep,
     target: impl FnOnce() -> Result<
@@ -427,7 +447,7 @@ pub(crate) fn place_sweep_rustdocflags<'t>(
     };
     let reading = crate::rustflags::cfg_args(&inherited, &sweep.rustflags);
     if !reading.exact && crate::check_cmd::first_cfg_reading_notice(&sweep.label) {
-        crate::output::warn(&format!(
+        console.warn(&format!(
             "sweep '{}': its rustflags hold an @file, a token with the 0x1f separator, or a \
              `--cfg` / `--check-cfg` with no operand, so the cfg arguments brokkr selects to \
              forward to rustdoc may not be the set rustc reads. brokkr does not expand response \
@@ -448,6 +468,7 @@ pub(crate) fn place_sweep_rustdocflags<'t>(
     let placement = {
         let refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         crate::rustflags::place(
+            console,
             crate::rustflags::FlagKind::Rustdoc,
             project_root,
             target.as_deref(),
@@ -460,7 +481,7 @@ pub(crate) fn place_sweep_rustdocflags<'t>(
         && !cfg.is_empty()
         && crate::check_cmd::first_rustdoc_guess_notice(&sweep.label)
     {
-        crate::output::warn(&format!(
+        console.warn(&format!(
             "sweep '{}': a `target.*.rustdocflags` table in the cargo config could not be \
              judged, so its rustflags cfg rides `--config build.rustdocflags` and may not reach \
              rustdoc. If that table applies, the rustdoc phase and doctests run without it. A \

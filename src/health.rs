@@ -16,6 +16,7 @@
 //! a root. Nothing here removes anything; leftovers are
 //! `crate::maintenance`'s, retention is each store's.
 
+use crate::output::ConsoleSession;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::{self, Write};
@@ -395,20 +396,20 @@ pub(crate) fn write_env(out: &mut impl Write, state_root: &Path) -> io::Result<V
 
 /// `brokkr check`'s report: a warning per filesystem under pressure, and
 /// sizes left to `brokkr env`. Never fails the check.
-pub(crate) fn warn_pressure(state_root: &Path) {
+pub(crate) fn warn_pressure(console: &ConsoleSession, state_root: &Path) {
     let stores = state_stores(state_root);
     let probe = probe(&stores);
     for finding in pressure(&probe) {
         let mut lines = describe(finding);
         lines.push("  sizes: brokkr env".to_owned());
-        output::warn(&lines.join("\n"));
+        console.warn(&lines.join("\n"));
     }
     if !probe.unavailable.is_empty() {
         let mut lines = vec!["could not read free space for brokkr state at".to_owned()];
         lines.extend(probe.unavailable.iter().map(|(store, error)| {
             format!("  {} ({}): {error}", store.name, output::path(&store.path))
         }));
-        output::warn(&lines.join("\n"));
+        console.warn(&lines.join("\n"));
     }
 }
 

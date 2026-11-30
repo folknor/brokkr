@@ -8,6 +8,7 @@
 //!
 //! `docs/commands/clean.md` lists the swept stores and their boundaries.
 
+use crate::output::ConsoleSession;
 use std::ffi::OsStr;
 use std::fs::{self, FileType, OpenOptions};
 use std::io;
@@ -26,7 +27,12 @@ use crate::output;
 /// regardless. Explicit clean also reclaims obsolete helper copies. Return
 /// whether anything was reported: a removal, or for explicit clean an
 /// incomplete scan.
-pub(crate) fn run(_phase: MaintenancePhase<'_>, state_root: Option<&Path>, clean: bool) -> bool {
+pub(crate) fn run(
+    console: &ConsoleSession,
+    _phase: MaintenancePhase<'_>,
+    state_root: Option<&Path>,
+    clean: bool,
+) -> bool {
     let mut removed = 0;
     let mut obsolete_helpers = 0;
     let scan = scan_stores(state_root, clean, &mut |path, kind, candidate| {
@@ -44,7 +50,7 @@ pub(crate) fn run(_phase: MaintenancePhase<'_>, state_root: Option<&Path>, clean
                 Candidate::ObsoleteHelper => obsolete_helpers += 1,
             },
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => output::warn(&format!(
+            Err(e) => console.warn(&format!(
                 "could not remove {}: {e}",
                 output::path(&path.report),
             )),
@@ -53,19 +59,19 @@ pub(crate) fn run(_phase: MaintenancePhase<'_>, state_root: Option<&Path>, clean
     if clean {
         // Explicit clean says so, and the scan's gap stands in for its
         // "nothing to clean" claim.
-        scan.report("maintenance scan", output::warn);
+        scan.report("maintenance scan", |message| console.warn(message));
     } else {
         // Run log only: an unreadable directory would repeat on every hold.
-        scan.report("maintenance scan", output::detail);
+        scan.report("maintenance scan", |message| console.detail(message));
     }
     if removed > 0 {
-        output::run_msg(&format!(
+        console.run_msg(&format!(
             "removed {} a killed brokkr left",
             output::count(removed, "leftover"),
         ));
     }
     if obsolete_helpers > 0 {
-        output::run_msg(&format!(
+        console.run_msg(&format!(
             "removed {}",
             output::count(obsolete_helpers, "obsolete launch helper directory"),
         ));
@@ -75,7 +81,7 @@ pub(crate) fn run(_phase: MaintenancePhase<'_>, state_root: Option<&Path>, clean
 
 /// Count entries maintenance would inspect. A fresh hold is what proves the
 /// writers have stopped, so a lockless preview cannot call them leftovers.
-pub(crate) fn preview(state_root: &Path) {
+pub(crate) fn preview(console: &ConsoleSession, state_root: &Path) {
     let mut found = 0;
     let mut obsolete_helpers = 0;
     scan_stores(
@@ -86,15 +92,15 @@ pub(crate) fn preview(state_root: &Path) {
             Candidate::ObsoleteHelper => obsolete_helpers += 1,
         },
     )
-    .report("maintenance scan", output::dry_run_msg);
+    .report("maintenance scan", |message| console.dry_run_msg(message));
     if found > 0 {
-        output::dry_run_msg(&format!(
+        console.dry_run_msg(&format!(
             "found {} matching the maintenance sweep (a fresh hold establishes which are left over)",
             output::count(found, "entry"),
         ));
     }
     if obsolete_helpers > 0 {
-        output::dry_run_msg(&format!(
+        console.dry_run_msg(&format!(
             "found {}",
             output::count(obsolete_helpers, "obsolete launch helper directory"),
         ));
@@ -105,6 +111,7 @@ pub(crate) fn preview(state_root: &Path) {
 /// The launch helper calls this while holding the helper cache's publication
 /// flock, which serializes the helper writers even without a command hold.
 pub(crate) fn recover_files(
+    console: &ConsoleSession,
     publication: &launch::helper::Publication<'_>,
     identify: impl FnOnce(&mut Scan<'_>, &Location),
 ) -> ScanErrors {
@@ -113,7 +120,7 @@ pub(crate) fn recover_files(
             && let Err(e) = fs::remove_file(&path.lookup) // gate: writer's own staging file
             && e.kind() != io::ErrorKind::NotFound
         {
-            output::warn(&format!(
+            console.warn(&format!(
                 "could not remove {}: {e}",
                 output::path(&path.report)
             ));

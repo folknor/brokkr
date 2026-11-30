@@ -25,6 +25,7 @@
 //! borrow record. A borrow under the ordinary names, which a brokkr before
 //! the split wrote, is read and reclaimed as any ordinary lease is.
 
+use crate::output::ConsoleSession;
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
@@ -558,14 +559,23 @@ impl Store {
     /// Create a lease holding `resources`: the lock file, created under a
     /// pending name, flocked, then renamed to its final name, then the
     /// record, all durable on return.
-    pub(crate) fn create(&self, resources: Vec<Resource>) -> io::Result<Lease> {
-        self.create_tied(resources, Tie::None)
+    pub(crate) fn create(
+        &self,
+        console: &ConsoleSession,
+        resources: Vec<Resource>,
+    ) -> io::Result<Lease> {
+        self.create_tied(console, resources, Tie::None)
     }
 
     /// [`Store::create`] for a lease tied to others: an iteration owner, or a
     /// borrow of one. A borrow never holds a private resource: what it uses
     /// is its owner's to remove.
-    pub(crate) fn create_tied(&self, resources: Vec<Resource>, tie: Tie) -> io::Result<Lease> {
+    pub(crate) fn create_tied(
+        &self,
+        console: &ConsoleSession,
+        resources: Vec<Resource>,
+        tie: Tie,
+    ) -> io::Result<Lease> {
         if matches!(tie, Tie::Borrow(_))
             && resources
                 .iter()
@@ -597,7 +607,10 @@ impl Store {
         let pending = lease_path(&pinned, &id, PENDING_EXT);
         let lock_path = lease_path(&pinned, &id, kind.lock());
         Self::ensure_unused_id(&pinned, &id)?;
-        let file = pending_lock::publish(&pending, &lock_path, publish_lock).map_err(|e| {
+        let file = pending_lock::publish(&pending, &lock_path, |pending, lock| {
+            publish_lock(console, pending, lock)
+        })
+        .map_err(|e| {
             if e.kind() == io::ErrorKind::WouldBlock {
                 io::Error::other(format!(
                     "a freshly created lease {} is locked by someone else",
@@ -635,7 +648,7 @@ impl Store {
                         );
                     }
                 }
-                Kind::Borrow => self.remove_borrow_or_warn(&pinned, &lease.id),
+                Kind::Borrow => self.remove_borrow_or_warn(console, &pinned, &lease.id),
             }
             return Err(e);
         }
@@ -644,6 +657,7 @@ impl Store {
 
     pub(super) fn create_borrow(
         &self,
+        console: &ConsoleSession,
         resources: Vec<Resource>,
         owner: &Lease,
     ) -> io::Result<Lease> {
@@ -655,7 +669,7 @@ impl Store {
                 "a borrow needs a held owner in the same lease store",
             ));
         }
-        self.create_tied(resources, Tie::Borrow(owner.id.clone()))
+        self.create_tied(console, resources, Tie::Borrow(owner.id.clone()))
     }
 
     /// Reclaim free leases and report anything held or kept for inspection.
@@ -670,13 +684,13 @@ impl Store {
     /// exception to the order is a free borrow-named lease, removed as phase
     /// one meets it: it owns nothing and pins nothing, so nothing waits on
     /// deciding it.
-    pub(crate) fn scan(&self) -> Scan {
+    pub(crate) fn scan(&self, console: &ConsoleSession) -> Scan {
         let mut scan = Scan::default();
         let Some(root) = self.inventory_root(&mut scan) else {
             return scan;
         };
         let pinned = descriptor_path(root);
-        let inventory = self.classify(&pinned, &mut scan);
+        let inventory = self.classify(console, &pinned, &mut scan);
         for free in inventory.free {
             match owner_kept(&free.id, &free.recorded.tie, &inventory.pins, &scan) {
                 Some(retained) => scan.reservations.push(Reservation {
@@ -718,7 +732,7 @@ impl Store {
     /// returned undecided, each with its exclusive flock. Pending locks past
     /// their grace, unpublished free leases and orphaned temporary records,
     /// none of which anything can depend on, are removed on the way.
-    fn classify(&self, root: &Path, scan: &mut Scan) -> Inventory {
+    fn classify(&self, console: &ConsoleSession, root: &Path, scan: &mut Scan) -> Inventory {
         let mut inventory = Inventory::default();
         let entries = match std::fs::read_dir(root) {
             Ok(entries) => entries,
@@ -779,7 +793,7 @@ impl Store {
             Self::classify_one(root, id, scan, &mut inventory);
         }
         for id in &borrows {
-            self.classify_borrow(root, id, scan, &mut inventory);
+            self.classify_borrow(console, root, id, scan, &mut inventory);
         }
         // A borrow's record or temporary without its lock (nor the pending
         // name it is made under) is what a power loss can leave of a borrow
@@ -789,7 +803,7 @@ impl Store {
                 && absent(&lease_path(root, &id, BORROW_LOCK_EXT))
                 && absent(&lease_path(root, &id, PENDING_EXT))
             {
-                self.remove_borrow_or_warn(root, &id);
+                self.remove_borrow_or_warn(console, root, &id);
             }
         }
         // A record outlives its lock only outside this protocol. A process
@@ -883,7 +897,14 @@ impl Store {
     /// borrow owns nothing and a free one pins nothing; the lock goes last,
     /// so a removal that fails leaves it for the next scan. Held: it must
     /// hold a valid borrow record, else it is unknown.
-    fn classify_borrow(&self, root: &Path, id: &str, scan: &mut Scan, inventory: &mut Inventory) {
+    fn classify_borrow(
+        &self,
+        console: &ConsoleSession,
+        root: &Path,
+        id: &str,
+        scan: &mut Scan,
+        inventory: &mut Inventory,
+    ) {
         let lock_path = lease_path(root, id, BORROW_LOCK_EXT);
         let file = match open_lock(&lock_path, ReadWrite) {
             Ok(file) => file,
@@ -898,7 +919,7 @@ impl Store {
         };
         match try_exclusive(&file) {
             Ok(true) => {
-                self.remove_borrow_or_warn(root, id);
+                self.remove_borrow_or_warn(console, root, id);
                 drop(file);
             }
             Ok(false) => match read_record(root, id, Kind::Borrow) {
@@ -922,9 +943,9 @@ impl Store {
     /// failed creation): a failure blocks nothing, since a free borrow owns
     /// and pins nothing, and the next scan retries, so it is a warning that
     /// names what stays.
-    fn remove_borrow_or_warn(&self, root: &Path, id: &str) {
+    fn remove_borrow_or_warn(&self, console: &ConsoleSession, root: &Path, id: &str) {
         if let Err(e) = remove_borrow(root, id) {
-            crate::output::warn(&format!(
+            console.warn(&format!(
                 "free borrow lease {id} could not be removed from {} ({e}); a later scan retries",
                 crate::output::path(&self.root)
             ));
@@ -933,9 +954,14 @@ impl Store {
 
     /// Whether an iteration owner whose own lock is free must be kept, and
     /// why: phase one again, for this one owner, at its release.
-    fn owner_release_blocked(&self, root: &Path, id: &str) -> Option<String> {
+    fn owner_release_blocked(
+        &self,
+        console: &ConsoleSession,
+        root: &Path,
+        id: &str,
+    ) -> Option<String> {
         let mut scan = Scan::default();
-        let inventory = self.classify(root, &mut scan);
+        let inventory = self.classify(console, root, &mut scan);
         match owner_kept(id, &Tie::Owner, &inventory.pins, &scan) {
             Some(None) => Some(format!(
                 "a borrow of iteration lease {id} is still held: some process that \
@@ -1230,14 +1256,18 @@ impl Lease {
     /// error. So is an iteration owner that a held borrow pins, or that an
     /// unestablished lease may: its record stays for a later scan to reclaim
     /// once nothing can need it.
-    pub(crate) fn release(self) -> io::Result<()> {
-        self.release_with(&mut || {})
+    pub(crate) fn release(self, console: &ConsoleSession) -> io::Result<()> {
+        self.release_with(console, &mut || {})
     }
 
     /// [`release`](Self::release), calling `wait` before each pause of the
     /// release window, so a caller can keep serving what a lingering holder
     /// may be blocked on (a script-bench call drains its marker FIFO).
-    pub(crate) fn release_with(mut self, wait: &mut dyn FnMut()) -> io::Result<()> {
+    pub(crate) fn release_with(
+        mut self,
+        console: &ConsoleSession,
+        wait: &mut dyn FnMut(),
+    ) -> io::Result<()> {
         drop(self.file.take());
         let kind = Kind::of(&self.tie);
         let pinned = descriptor_path(self.store.pin_root()?);
@@ -1253,7 +1283,7 @@ impl Lease {
             };
             if try_exclusive(&file)? {
                 if self.tie == Tie::Owner
-                    && let Some(why) = self.store.owner_release_blocked(&pinned, &self.id)
+                    && let Some(why) = self.store.owner_release_blocked(console, &pinned, &self.id)
                 {
                     drop(file);
                     return Err(io::Error::other(why));
@@ -1308,7 +1338,7 @@ pub(super) fn identity_of(meta: &std::fs::Metadata) -> (u64, u64) {
 /// Use a second atomic publication method on filesystems that support hard
 /// links but lack no-clobber rename. A pending name left after linking is
 /// swept by the same age and flock checks as any other pending name.
-fn publish_lock(pending: &Path, final_path: &Path) -> io::Result<()> {
+fn publish_lock(console: &ConsoleSession, pending: &Path, final_path: &Path) -> io::Result<()> {
     match rename_noreplace(pending, final_path) {
         Err(e)
             if matches!(
@@ -1321,7 +1351,7 @@ fn publish_lock(pending: &Path, final_path: &Path) -> io::Result<()> {
             // unlink failure stays for the age-and-flock sweep, which
             // reports removal failures when reclaiming the store.
             if let Err(e) = remove_if_present(pending) {
-                crate::output::detail(&format!("could not remove the published pending lock: {e}"));
+                console.detail(&format!("could not remove the published pending lock: {e}"));
             }
             Ok(())
         }
@@ -1534,6 +1564,7 @@ mod tests {
 
     #[test]
     fn a_held_lease_is_a_reservation_and_a_released_one_is_reclaimed() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("reservations", "store-cycle");
         let store = Store::at(root.clone(), root.join("leases"));
         let dir = root.join("out").join(".brokkr-pbfhogg-x");
@@ -1544,16 +1575,16 @@ mod tests {
             Access::Write,
             Disposition::Reserve,
         );
-        let mut lease = store.create(vec![output, private(&dir)]).unwrap();
+        let mut lease = store.create(console, vec![output, private(&dir)]).unwrap();
         let meta = std::fs::metadata(&dir).unwrap();
         lease.set_identity(1, (meta.dev(), meta.ino())).unwrap();
 
-        let scan = store.scan();
+        let scan = store.scan(console);
         assert_eq!(scan.reservations.len(), 1, "{scan:?}");
         assert!(scan.reservations[0].retained.is_none());
         assert!(dir.exists());
 
-        lease.release().unwrap();
+        lease.release(console).unwrap();
         assert!(!dir.exists(), "the private directory goes with the lease");
         assert!(
             root.join("out").exists(),
@@ -1567,16 +1598,17 @@ mod tests {
     /// is refused and the lease kept.
     #[test]
     fn a_dead_lease_is_reclaimed_unless_its_directory_was_replaced() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("reservations", "store-dead");
         let store = Store::at(root.clone(), root.join("leases"));
         let dir = root.join(".brokkr-pbfhogg-y");
         std::fs::create_dir_all(&dir).unwrap();
-        let mut lease = store.create(vec![private(&dir)]).unwrap();
+        let mut lease = store.create(console, vec![private(&dir)]).unwrap();
         lease.set_identity(0, (0, 0)).unwrap();
         // The holder dies: its descriptor closes without a release.
         drop(lease.file.take());
         drop(lease);
-        let scan = store.scan();
+        let scan = store.scan(console);
         assert_eq!(scan.reservations.len(), 1);
         assert!(
             scan.reservations[0].retained.is_some(),
@@ -1589,13 +1621,13 @@ mod tests {
         let real = root.join(".brokkr-pbfhogg-z");
         std::fs::create_dir_all(&real).unwrap();
         std::fs::write(real.join("staging"), b"").unwrap();
-        let mut lease = store.create(vec![private(&real)]).unwrap();
+        let mut lease = store.create(console, vec![private(&real)]).unwrap();
         let meta = std::fs::metadata(&real).unwrap();
         lease.set_identity(0, (meta.dev(), meta.ino())).unwrap();
         let id = lease.id().to_owned();
         drop(lease.file.take());
         drop(lease);
-        let scan = store.scan();
+        let scan = store.scan(console);
         assert!(scan.reservations.iter().all(|r| r.id != id), "{scan:?}");
         assert!(!real.exists(), "a dead lease's own directory is reclaimed");
         assert!(absent(&store.path(&id, LOCK_EXT)) && absent(&store.path(&id, RECORD_EXT)));
@@ -1603,13 +1635,14 @@ mod tests {
 
     #[test]
     fn an_unreadable_record_is_unknown_and_a_missing_one_is_unpublished() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("reservations", "store-unknown");
         let store = Store::at(root.clone(), root.join("leases"));
-        let lease = store.create(Vec::new()).unwrap();
+        let lease = store.create(console, Vec::new()).unwrap();
         let id = lease.id().to_owned();
         drop(lease);
         std::fs::write(store.path(&id, RECORD_EXT), b"{garbage").unwrap();
-        let scan = store.scan();
+        let scan = store.scan(console);
         assert_eq!(scan.unknown.len(), 1, "{scan:?}");
         assert!(
             store.path(&id, LOCK_EXT).exists(),
@@ -1617,7 +1650,7 @@ mod tests {
         );
 
         std::fs::remove_file(store.path(&id, RECORD_EXT)).unwrap();
-        let scan = store.scan();
+        let scan = store.scan(console);
         assert!(
             scan.unknown.is_empty() && scan.reservations.is_empty(),
             "{scan:?}"
@@ -1631,15 +1664,22 @@ mod tests {
     /// An owner lease holding a fresh private directory, and one borrow of it
     /// whose description a "child" (a duplicate) keeps; both of this
     /// process's own descriptors are gone, as when brokkr dies mid-borrow.
-    fn abandoned_pair(store: &Store, root: &Path, n: usize) -> (PathBuf, File) {
+    fn abandoned_pair(
+        console: &crate::output::ConsoleSession,
+        store: &Store,
+        root: &Path,
+        n: usize,
+    ) -> (PathBuf, File) {
         let dir = root.join(format!("iteration-{n}"));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("out"), b"").unwrap();
-        let mut owner = store.create_tied(vec![private(&dir)], Tie::Owner).unwrap();
+        let mut owner = store
+            .create_tied(console, vec![private(&dir)], Tie::Owner)
+            .unwrap();
         let meta = std::fs::metadata(&dir).unwrap();
         owner.set_identity(0, (meta.dev(), meta.ino())).unwrap();
         let borrow = store
-            .create_tied(Vec::new(), Tie::Borrow(owner.id().to_owned()))
+            .create_tied(console, Vec::new(), Tie::Borrow(owner.id().to_owned()))
             .unwrap();
         let child = borrow.file.as_ref().unwrap().try_clone().unwrap();
         drop(owner.file.take());
@@ -1655,11 +1695,13 @@ mod tests {
     /// borrow's last holder is gone the next scan reclaims both.
     #[test]
     fn a_held_borrow_pins_its_free_owner_in_any_listing_order() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("reservations", "store-pin");
         let store = Store::at(root.clone(), root.join("leases"));
-        let pairs: Vec<(PathBuf, File)> =
-            (0..8).map(|n| abandoned_pair(&store, &root, n)).collect();
-        let scan = store.scan();
+        let pairs: Vec<(PathBuf, File)> = (0..8)
+            .map(|n| abandoned_pair(console, &store, &root, n))
+            .collect();
+        let scan = store.scan(console);
         assert!(scan.unknown.is_empty(), "{scan:?}");
         assert_eq!(scan.reservations.len(), 16, "{scan:?}");
         assert!(scan.reservations.iter().all(|r| r.retained.is_none()));
@@ -1673,7 +1715,7 @@ mod tests {
                 dir
             })
             .collect();
-        let scan = store.scan();
+        let scan = store.scan(console);
         assert!(
             scan.reservations.is_empty() && scan.unknown.is_empty(),
             "{scan:?}"
@@ -1688,11 +1730,12 @@ mod tests {
     /// held, and one scan reclaims both with the owner's directory.
     #[test]
     fn a_crash_after_the_child_exited_is_reclaimed_by_one_scan() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("reservations", "store-exited");
         let store = Store::at(root.clone(), root.join("leases"));
-        let (dir, child) = abandoned_pair(&store, &root, 0);
+        let (dir, child) = abandoned_pair(console, &store, &root, 0);
         drop(child);
-        let scan = store.scan();
+        let scan = store.scan(console);
         assert!(
             scan.reservations.is_empty() && scan.unknown.is_empty(),
             "{scan:?}"
@@ -1705,25 +1748,28 @@ mod tests {
     /// keeps the record; the scan after the borrow's holder is gone reclaims.
     #[test]
     fn an_owner_release_under_a_held_borrow_keeps_the_iteration() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("reservations", "store-owner-release");
         let store = Store::at(root.clone(), root.join("leases"));
         let dir = root.join("iteration");
         std::fs::create_dir_all(&dir).unwrap();
-        let mut owner = store.create_tied(vec![private(&dir)], Tie::Owner).unwrap();
+        let mut owner = store
+            .create_tied(console, vec![private(&dir)], Tie::Owner)
+            .unwrap();
         let meta = std::fs::metadata(&dir).unwrap();
         owner.set_identity(0, (meta.dev(), meta.ino())).unwrap();
         let borrow = store
-            .create_tied(Vec::new(), Tie::Borrow(owner.id().to_owned()))
+            .create_tied(console, Vec::new(), Tie::Borrow(owner.id().to_owned()))
             .unwrap();
         let child = borrow.file.as_ref().unwrap().try_clone().unwrap();
-        let err = borrow.release().unwrap_err();
+        let err = borrow.release(console).unwrap_err();
         assert!(err.to_string().contains("still held"), "{err}");
-        let err = owner.release().unwrap_err();
+        let err = owner.release(console).unwrap_err();
         assert!(err.to_string().contains("borrow"), "{err}");
         assert!(dir.exists(), "kept while the borrow is held");
-        assert_eq!(store.scan().reservations.len(), 2);
+        assert_eq!(store.scan(console).reservations.len(), 2);
         drop(child);
-        let scan = store.scan();
+        let scan = store.scan(console);
         assert!(
             scan.reservations.is_empty() && scan.unknown.is_empty(),
             "{scan:?}"
@@ -1736,6 +1782,7 @@ mod tests {
     /// reclaimed, as before ties existed.
     #[test]
     fn an_unknown_lease_keeps_free_owners_but_not_plain_leases() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("reservations", "store-unknown-owner");
         let store = Store::at(root.clone(), root.join("leases"));
         let owned = root.join("owned");
@@ -1743,16 +1790,16 @@ mod tests {
         std::fs::create_dir_all(&owned).unwrap();
         std::fs::create_dir_all(&plain).unwrap();
         let mut owner = store
-            .create_tied(vec![private(&owned)], Tie::Owner)
+            .create_tied(console, vec![private(&owned)], Tie::Owner)
             .unwrap();
         drop(owner.file.take());
         drop(owner);
-        let mut launch = store.create(vec![private(&plain)]).unwrap();
+        let mut launch = store.create(console, vec![private(&plain)]).unwrap();
         drop(launch.file.take());
         drop(launch);
-        let unknown = store.create(Vec::new()).unwrap();
+        let unknown = store.create(console, Vec::new()).unwrap();
         std::fs::write(store.path(unknown.id(), RECORD_EXT), b"{garbage").unwrap();
-        let scan = store.scan();
+        let scan = store.scan(console);
         assert_eq!(scan.unknown.len(), 1, "{scan:?}");
         assert_eq!(scan.reservations.len(), 1, "{scan:?}");
         assert!(scan.reservations[0].retained.is_some());
@@ -1761,7 +1808,7 @@ mod tests {
         let id = unknown.id().to_owned();
         std::fs::remove_file(store.path(&id, RECORD_EXT)).unwrap();
         drop(unknown);
-        let scan = store.scan();
+        let scan = store.scan(console);
         assert!(
             scan.reservations.is_empty() && scan.unknown.is_empty(),
             "{scan:?}"
@@ -1773,16 +1820,17 @@ mod tests {
     /// shape is unreadable.
     #[test]
     fn a_version_one_record_reads_untied_and_a_bad_tie_is_unknown() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("reservations", "store-versions");
         let store = Store::at(root.clone(), root.join("leases"));
         let dir = root.join("old");
         std::fs::create_dir_all(&dir).unwrap();
-        let mut old = store.create(Vec::new()).unwrap();
+        let mut old = store.create(console, Vec::new()).unwrap();
         let v1 = serde_json::json!({ "version": 1, "resources": [private(&dir)] });
         std::fs::write(store.path(old.id(), RECORD_EXT), v1.to_string()).unwrap();
         drop(old.file.take());
         drop(old);
-        let scan = store.scan();
+        let scan = store.scan(console);
         assert!(
             scan.reservations.is_empty() && scan.unknown.is_empty(),
             "{scan:?}"
@@ -1796,17 +1844,17 @@ mod tests {
             serde_json::json!({ "version": 1, "resources": [], "owner": true }),
             serde_json::json!({ "version": 3, "resources": [] }),
         ] {
-            let lease = store.create(Vec::new()).unwrap();
+            let lease = store.create(console, Vec::new()).unwrap();
             std::fs::write(store.path(lease.id(), RECORD_EXT), bad.to_string()).unwrap();
-            let scan = store.scan();
+            let scan = store.scan(console);
             assert_eq!(scan.unknown.len(), 1, "{bad}: {scan:?}");
             let id = lease.id().to_owned();
             std::fs::remove_file(store.path(&id, RECORD_EXT)).unwrap();
             drop(lease);
-            assert!(store.scan().unknown.is_empty());
+            assert!(store.scan(console).unknown.is_empty());
         }
         let borrow = store
-            .create_tied(vec![private(&dir)], Tie::Borrow("x".into()))
+            .create_tied(console, vec![private(&dir)], Tie::Borrow("x".into()))
             .unwrap_err();
         assert!(borrow.to_string().contains("private"), "{borrow}");
     }
@@ -1817,15 +1865,18 @@ mod tests {
     /// keeping its owner.
     #[test]
     fn a_free_borrows_residue_is_cleared_and_never_blocks() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("reservations", "store-borrow-residue");
         let store = Store::at(root.clone(), root.join("leases"));
         let dir = root.join("iteration");
         std::fs::create_dir_all(&dir).unwrap();
-        let mut owner = store.create_tied(vec![private(&dir)], Tie::Owner).unwrap();
+        let mut owner = store
+            .create_tied(console, vec![private(&dir)], Tie::Owner)
+            .unwrap();
         let meta = std::fs::metadata(&dir).unwrap();
         owner.set_identity(0, (meta.dev(), meta.ino())).unwrap();
         let mut borrow = store
-            .create_tied(Vec::new(), Tie::Borrow(owner.id().to_owned()))
+            .create_tied(console, Vec::new(), Tie::Borrow(owner.id().to_owned()))
             .unwrap();
         let id = borrow.id().to_owned();
         assert!(store.path(&id, BORROW_LOCK_EXT).exists());
@@ -1842,14 +1893,14 @@ mod tests {
             .to_owned();
         std::fs::write(store.path(&stray, BORROW_RECORD_EXT), b"{torn").unwrap();
         std::fs::write(store.path(&stray, BORROW_TMP_EXT), b"").unwrap();
-        let scan = store.scan();
+        let scan = store.scan(console);
         assert!(scan.unknown.is_empty(), "{scan:?}");
         assert_eq!(scan.reservations.len(), 1, "only the owner: {scan:?}");
         for ext in [BORROW_LOCK_EXT, BORROW_RECORD_EXT, BORROW_TMP_EXT] {
             assert!(absent(&store.path(&id, ext)), "{ext}");
             assert!(absent(&store.path(&stray, ext)), "{ext}");
         }
-        owner.release().unwrap();
+        owner.release(console).unwrap();
         assert!(!dir.exists());
         assert_eq!(std::fs::read_dir(store.root()).unwrap().count(), 0);
     }
@@ -1858,6 +1909,7 @@ mod tests {
     /// would be) stays for a later scan and blocks nothing.
     #[test]
     fn unremovable_borrow_residue_blocks_nothing() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("reservations", "store-borrow-stuck");
         let store = Store::at(root.clone(), root.join("leases"));
         std::fs::create_dir_all(store.root()).unwrap();
@@ -1866,7 +1918,7 @@ mod tests {
             .as_str()
             .to_owned();
         std::fs::create_dir(store.path(&stray, BORROW_RECORD_EXT)).unwrap();
-        let scan = store.scan();
+        let scan = store.scan(console);
         assert!(
             scan.unknown.is_empty() && scan.reservations.is_empty(),
             "{scan:?}"
@@ -1880,10 +1932,12 @@ mod tests {
     /// reclaimed when free.
     #[test]
     fn a_held_borrow_needs_a_borrow_record_and_a_legacy_one_still_pins() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("reservations", "store-borrow-kinds");
         let store = Store::at(root.clone(), root.join("leases"));
         let borrow = store
             .create_tied(
+                console,
                 Vec::new(),
                 Tie::Borrow(
                     crate::lockfile::RunToken::mint()
@@ -1899,18 +1953,20 @@ mod tests {
             plain.to_string(),
         )
         .unwrap();
-        let scan = store.scan();
+        let scan = store.scan(console);
         assert_eq!(scan.unknown.len(), 1, "{scan:?}");
-        borrow.release().unwrap();
-        assert!(store.scan().unknown.is_empty());
+        borrow.release(console).unwrap();
+        assert!(store.scan(console).unknown.is_empty());
 
         let dir = root.join("legacy-iteration");
         std::fs::create_dir_all(&dir).unwrap();
-        let mut owner = store.create_tied(vec![private(&dir)], Tie::Owner).unwrap();
+        let mut owner = store
+            .create_tied(console, vec![private(&dir)], Tie::Owner)
+            .unwrap();
         let meta = std::fs::metadata(&dir).unwrap();
         owner.set_identity(0, (meta.dev(), meta.ino())).unwrap();
         // A legacy borrow: an ordinary lease whose record names the owner.
-        let mut legacy = store.create(Vec::new()).unwrap();
+        let mut legacy = store.create(console, Vec::new()).unwrap();
         let record = serde_json::json!({
             "version": 2, "resources": [], "borrows_from": owner.id(),
         });
@@ -1921,11 +1977,11 @@ mod tests {
         drop(legacy);
         drop(owner.file.take());
         drop(owner);
-        let scan = store.scan();
+        let scan = store.scan(console);
         assert!(scan.unknown.is_empty(), "{scan:?}");
         assert!(dir.exists(), "the held legacy borrow pins its owner");
         drop(child);
-        let scan = store.scan();
+        let scan = store.scan(console);
         assert!(
             scan.reservations.is_empty() && scan.unknown.is_empty(),
             "{scan:?}"
@@ -1938,16 +1994,17 @@ mod tests {
     /// after the parent's own descriptor is gone.
     #[test]
     fn an_inherited_description_keeps_the_lease_held() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("reservations", "store-inherit");
         let store = Store::at(root.clone(), root.join("leases"));
-        let lease = store.create(Vec::new()).unwrap();
+        let lease = store.create(console, Vec::new()).unwrap();
         let dup = lease.file.as_ref().unwrap().try_clone().unwrap();
-        let err = lease.release().unwrap_err();
+        let err = lease.release(console).unwrap_err();
         assert!(err.to_string().contains("still held"), "{err}");
-        let scan = store.scan();
+        let scan = store.scan(console);
         assert_eq!(scan.reservations.len(), 1);
         drop(dup);
-        let scan = store.scan();
+        let scan = store.scan(console);
         assert!(scan.reservations.is_empty(), "{scan:?}");
     }
 }

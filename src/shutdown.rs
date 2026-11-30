@@ -46,6 +46,7 @@
 //! everything below it carries the run's token and is reaped at the next
 //! fresh hold (`crate::test_orphans`).
 
+use crate::output::ConsoleSession;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
@@ -522,18 +523,22 @@ extern "C" fn shutdown_handler(sig: libc::c_int) {
 /// directly to the reaper or the saved dispositions. An inner guard leaves
 /// the outer window and its pending requests in place.
 pub struct SigtermGuard {
-    _private: (),
+    console: ConsoleSession,
+    armed: bool,
 }
 
 impl SigtermGuard {
-    pub fn install() -> Self {
+    pub fn install(console: &ConsoleSession) -> Self {
         let mut signals = signal_controller();
         signals.guards += 1;
         if signals.guards == 1 {
             STATE.transition(ShutdownState::enter_guard);
-            signals.apply();
+            signals.apply(console);
         }
-        Self { _private: () }
+        Self {
+            console: console.clone(),
+            armed: true,
+        }
     }
 }
 
@@ -544,13 +549,12 @@ impl SigtermGuard {
     /// A later signal follows the reaper or saved disposition. An inner
     /// guard leaves the window to the outer one and answers what
     /// `should_unwind` does. Cleanup scopes suppress the unwind result.
-    pub fn leave(self) -> bool {
-        let stopped = Self::release();
-        std::mem::forget(self);
-        stopped
+    pub fn leave(mut self) -> bool {
+        self.armed = false;
+        Self::release(&self.console)
     }
 
-    fn release() -> bool {
+    fn release(console: &ConsoleSession) -> bool {
         let mut signals = signal_controller();
         signals.guards -= 1;
         if signals.guards > 0 {
@@ -561,7 +565,7 @@ impl SigtermGuard {
         // A registered group stays covered throughout the handoff. Switch
         // the handlers before clearing the scoped request: a handler that
         // has already started can still be counted as part of this window.
-        signals.apply();
+        signals.apply(console);
         let before = STATE.transition(ShutdownState::leave_guard);
         // `leave_guard` cleared a scoped request so a captured subprocess
         // invoked after this window does not spuriously receive SIGTERM.
@@ -571,7 +575,9 @@ impl SigtermGuard {
 
 impl Drop for SigtermGuard {
     fn drop(&mut self) {
-        Self::release();
+        if self.armed {
+            Self::release(&self.console);
+        }
     }
 }
 
@@ -673,7 +679,7 @@ fn signal_controller() -> std::sync::MutexGuard<'static, SignalController> {
 }
 
 impl SignalController {
-    fn apply(&mut self) {
+    fn apply(&mut self, console: &ConsoleSession) {
         // SAFETY: getpid takes no pointers. Publish the owner before
         // installing a handler the next fork will inherit.
         SIGNAL_OWNER.store(unsafe { libc::getpid() }, Ordering::SeqCst);
@@ -690,7 +696,7 @@ impl SignalController {
                             action
                         }
                         Err(error) => {
-                            warn_signal_action(signum, &error);
+                            warn_signal_action(console, signum, &error);
                             continue;
                         }
                     },
@@ -713,7 +719,7 @@ impl SignalController {
                 continue;
             };
             if let Err(error) = result {
-                warn_signal_action(signum, &error);
+                warn_signal_action(console, signum, &error);
             }
         }
     }
@@ -752,8 +758,8 @@ fn signal_action(
     }
 }
 
-fn warn_signal_action(signum: libc::c_int, error: &io::Error) {
-    crate::output::warn(&format!("cannot manage signal {signum}: {error}"));
+fn warn_signal_action(console: &ConsoleSession, signum: libc::c_int, error: &io::Error) {
+    console.warn(&format!("cannot manage signal {signum}: {error}"));
 }
 
 /// SIGKILL every registered group. Async-signal-safe.
@@ -810,6 +816,7 @@ extern "C" fn reap_and_die(sig: libc::c_int) {
 /// lives. Drop it as soon as the leader has been reaped to keep the numeric
 /// fallback window short on hosts that cannot signal the group by pidfd.
 pub struct GroupReaper {
+    console: ConsoleSession,
     entry: *mut RegisteredGroup,
 }
 
@@ -822,16 +829,21 @@ impl GroupReaper {
     /// Parent-death signalling and the orphan token cover parent loss before
     /// handoff. Publishing a guessed or unverified group could kill unrelated
     /// processes.
-    pub(crate) fn register(pgid: u32, pidfd: Option<Arc<OwnedFd>>) -> Self {
+    pub(crate) fn register(
+        console: &ConsoleSession,
+        pgid: u32,
+        pidfd: Option<Arc<OwnedFd>>,
+    ) -> Self {
         let Some(group) = ProcessGroup::new(pgid) else {
             return Self {
+                console: console.clone(),
                 entry: std::ptr::null_mut(),
             };
         };
         let mut signals = signal_controller();
         signals.groups += 1;
         if signals.groups == 1 && signals.guards == 0 {
-            signals.apply();
+            signals.apply(console);
         }
         let entry = Box::into_raw(Box::new(RegisteredGroup {
             group,
@@ -839,7 +851,10 @@ impl GroupReaper {
             next: AtomicPtr::new(REAP_GROUPS.load(Ordering::SeqCst)),
         }));
         REAP_GROUPS.store(entry, Ordering::SeqCst);
-        Self { entry }
+        Self {
+            console: console.clone(),
+            entry,
+        }
     }
 }
 
@@ -868,7 +883,7 @@ impl Drop for GroupReaper {
         }
         signals.groups -= 1;
         if signals.groups == 0 && signals.guards == 0 {
-            signals.apply();
+            signals.apply(&self.console);
         }
         drop(signals);
         // Any handler that could still have reached the removed node entered
@@ -1055,6 +1070,7 @@ mod tests {
 
     #[test]
     fn guard_and_reaper_handoff_preserves_prior_signal_actions() {
+        let console = &crate::output::ConsoleSession::new();
         const CHILD: &str = "BROKKR_TEST_SIGNAL_HANDOFF_CHILD";
         if std::env::var_os(CHILD).is_some() {
             extern "C" fn previous(_sig: libc::c_int) {}
@@ -1074,9 +1090,9 @@ mod tests {
             let coop = shutdown_handler as *const () as usize;
             let reap = reap_and_die as *const () as usize;
             // Use an out-of-kernel-range PGID so this test owns no real group.
-            let guard = SigtermGuard::install();
-            let group = GroupReaper::register(0x3fff_fff1, None);
-            let inner = SigtermGuard::install();
+            let guard = SigtermGuard::install(console);
+            let group = GroupReaper::register(console, 0x3fff_fff1, None);
+            let inner = SigtermGuard::install(console);
             assert_eq!(disposition(libc::SIGINT), coop);
             assert_eq!(disposition(libc::SIGTERM), coop);
             drop(inner);
@@ -1084,7 +1100,7 @@ mod tests {
             drop(guard);
             assert_eq!(disposition(libc::SIGINT), libc::SIG_IGN);
             assert_eq!(disposition(libc::SIGTERM), reap);
-            let guard = SigtermGuard::install();
+            let guard = SigtermGuard::install(console);
             assert_eq!(disposition(libc::SIGINT), coop);
             drop(group);
             assert_eq!(disposition(libc::SIGTERM), coop);
@@ -1163,6 +1179,7 @@ mod tests {
     /// inner guard leaves the request to the outer one.
     #[test]
     fn leaving_a_guard_reports_the_stop_it_clears() {
+        let console = &crate::output::ConsoleSession::new();
         const CHILD: &str = "BROKKR_TEST_SIGNAL_LEAVE_CHILD";
         if std::env::var_os(CHILD).is_none() {
             run_signal_case(
@@ -1171,16 +1188,16 @@ mod tests {
             );
             return;
         }
-        let guard = SigtermGuard::install();
+        let guard = SigtermGuard::install(console);
         assert!(!guard.leave(), "no stop, none reported");
 
-        let guard = SigtermGuard::install();
+        let guard = SigtermGuard::install(console);
         request_shutdown();
         assert!(guard.leave(), "the stop inside the window is reported");
         assert!(!should_unwind(), "and cleared as the window closes");
 
-        let outer = SigtermGuard::install();
-        let inner = SigtermGuard::install();
+        let outer = SigtermGuard::install(console);
+        let inner = SigtermGuard::install(console);
         request_shutdown();
         assert!(inner.leave(), "an inner guard answers what is pending");
         assert!(should_unwind(), "and leaves it to the outer window");
@@ -1192,6 +1209,7 @@ mod tests {
     /// the supervisor from unwinding, and ends with the scope.
     #[test]
     fn a_cleanup_scope_admits_launches_while_a_stop_is_pending() {
+        let console = &crate::output::ConsoleSession::new();
         const CHILD: &str = "BROKKR_TEST_CLEANUP_SCOPE_CHILD";
         if std::env::var_os(CHILD).is_none() {
             run_signal_case(
@@ -1200,7 +1218,7 @@ mod tests {
             );
             return;
         }
-        let guard = SigtermGuard::install();
+        let guard = SigtermGuard::install(console);
         request_shutdown();
         assert!(launch_permit().unwrap().is_none());
         assert!(should_unwind());
@@ -1220,6 +1238,7 @@ mod tests {
     /// refused outright.
     #[test]
     fn a_registration_lives_exactly_as_long_as_its_guard() {
+        let console = &crate::output::ConsoleSession::new();
         // Use a group number outside the kernel PID range so other tests'
         // live children cannot match it.
         let pgid = 0x3fff_fff0;
@@ -1238,12 +1257,16 @@ mod tests {
             false
         };
         {
-            let _registration = GroupReaper::register(pgid, None);
+            let _registration = GroupReaper::register(console, pgid, None);
             assert!(contains());
         }
         assert!(!contains());
-        assert!(GroupReaper::register(0, None).entry.is_null());
-        assert!(GroupReaper::register(1, None).entry.is_null());
-        assert!(GroupReaper::register(u32::MAX, None).entry.is_null());
+        assert!(GroupReaper::register(console, 0, None).entry.is_null());
+        assert!(GroupReaper::register(console, 1, None).entry.is_null());
+        assert!(
+            GroupReaper::register(console, u32::MAX, None)
+                .entry
+                .is_null()
+        );
     }
 }

@@ -3,9 +3,9 @@
 //! The two halves live in `console` (prefixed messages, the run log, the
 //! status line) and `child` (the one supervisor every captured,
 //! sidecar and passthrough child runs under, and its typed [`Ending`]). Both
-//! are re-exported here, so `output::run_msg` and `output::run_captured` stay
-//! the call paths. Operator messages use these printers, which preserve the
-//! run log and clear/redraw a terminal status line. Operator output defaults to
+//! are re-exported here. Startup passes a [`ConsoleSession`] to the child
+//! supervisor and other output producers. Its printers preserve the run log
+//! and clear/redraw a terminal status line. Operator output defaults to
 //! stdout; sidecar query provenance uses stderr to keep stdout data clean, as
 //! do late bookkeeping warnings after a possible JSON trailer. Forced shutdown
 //! messages attempt logging and rendering with bounded mutex waits.

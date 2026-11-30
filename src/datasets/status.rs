@@ -2,6 +2,7 @@
 //! The report may reuse eligible file digests, and leaves the cache untouched.
 
 use crate::config;
+use crate::output::ConsoleSession;
 use crate::preflight::{self, FileDigest, PathDigest, TreeDigestVersion};
 use std::collections::HashMap;
 use std::path::Path;
@@ -73,13 +74,18 @@ impl config::ResolvedPaths {
     /// Resolve and check every configured dataset entry for the environment
     /// report. Keeping this beside normal dataset resolution makes all callers
     /// share the same path and digest rules; `env` only formats the result.
-    pub fn dataset_status(&self, project_root: &Path) -> Vec<(String, DatasetStatus)> {
+    pub fn dataset_status(
+        &self,
+        console: &ConsoleSession,
+        project_root: &Path,
+    ) -> Vec<(String, DatasetStatus)> {
         let mut out = Vec::new();
 
         for (key, dataset) in &self.datasets {
             let name = inventory_key(key);
             let start = out.len();
             check_file_entries(
+                console,
                 &mut out,
                 &name,
                 &dataset.pbf,
@@ -88,6 +94,7 @@ impl config::ResolvedPaths {
                 project_root,
             );
             check_file_entries(
+                console,
                 &mut out,
                 &name,
                 &dataset.osc,
@@ -96,6 +103,7 @@ impl config::ResolvedPaths {
                 project_root,
             );
             check_file_entries(
+                console,
                 &mut out,
                 &name,
                 &dataset.pmtiles,
@@ -104,6 +112,7 @@ impl config::ResolvedPaths {
                 project_root,
             );
             check_file_entries(
+                console,
                 &mut out,
                 &name,
                 &dataset.polygon,
@@ -114,6 +123,7 @@ impl config::ResolvedPaths {
             for (key, snap) in &dataset.snapshot {
                 let key = inventory_key(key);
                 check_file_entries(
+                    console,
                     &mut out,
                     &name,
                     &snap.pbf,
@@ -122,6 +132,7 @@ impl config::ResolvedPaths {
                     project_root,
                 );
                 check_file_entries(
+                    console,
                     &mut out,
                     &name,
                     &snap.osc,
@@ -135,6 +146,7 @@ impl config::ResolvedPaths {
             // Reporting the computed digest lets the user register the pin.
             if let Some(path) = dataset.resolve_path(project_root) {
                 let status = check_hash_status(
+                    console,
                     &path,
                     dataset.xxh128,
                     project_root,
@@ -166,6 +178,7 @@ fn inventory_key(key: &str) -> String {
 }
 
 fn check_file_entries<E: FileEntry>(
+    console: &ConsoleSession,
     out: &mut Vec<(String, DatasetStatus)>,
     dataset_name: &str,
     entries: &HashMap<String, E>,
@@ -177,6 +190,7 @@ fn check_file_entries<E: FileEntry>(
         let label = format!("{dataset_name}/{prefix}.{}", inventory_key(key));
         let path = data_dir.join(entry.file());
         let status = check_hash_status(
+            console,
             &path,
             entry.xxhash().map(FileDigest::value),
             project_root,
@@ -187,6 +201,7 @@ fn check_file_entries<E: FileEntry>(
 }
 
 fn check_hash_status(
+    console: &ConsoleSession,
     path: &Path,
     expected: Option<crate::preflight::Xxh128>,
     project_root: &Path,
@@ -200,6 +215,7 @@ fn check_hash_status(
         Err(_) => return DatasetStatus::Missing,
     }
     let digest = match preflight::digest::read_only_path_digest(
+        console,
         path,
         project_root,
         tree.unwrap_or_default(),
@@ -240,6 +256,7 @@ mod tests {
 
     #[test]
     fn names_distinguish_entry_kinds_and_literal_separators() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("dataset_status", "inventory_labels");
         let paths = paths(
             &root,
@@ -253,7 +270,7 @@ mod tests {
             ["maps/osc.1".snapshot.empty]
             "#,
         );
-        let rows = paths.dataset_status(&root);
+        let rows = paths.dataset_status(console, &root);
         let labels: Vec<_> = rows.iter().map(|(label, _)| label.as_str()).collect();
         assert_eq!(
             labels,
@@ -274,6 +291,7 @@ mod tests {
 
     #[test]
     fn inventory_uses_the_selected_tree_codec_only_for_plain_paths() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("dataset_status", "file_and_tree");
         let delivery = root.join("data/delivery");
         std::fs::create_dir_all(&delivery).unwrap();
@@ -300,7 +318,7 @@ mod tests {
                 tree_digest = "v1"
                 "#,
         );
-        let rows = paths.dataset_status(&root);
+        let rows = paths.dataset_status(console, &root);
         assert!(matches!(
             rows.as_slice(),
             [

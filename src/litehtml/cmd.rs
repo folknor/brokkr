@@ -6,6 +6,7 @@
 //! viewport and the pipeline's `--width`, so a result is never scored at a
 //! width other than its reference's.
 
+use crate::output::ConsoleSession;
 use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 
@@ -83,10 +84,10 @@ struct CaptureScript {
 }
 
 impl CaptureScript {
-    fn write(project_root: &Path) -> Result<Self, DevError> {
-        ensure_pinned_chrome(project_root)?;
+    fn write(console: &ConsoleSession, project_root: &Path) -> Result<Self, DevError> {
+        ensure_pinned_chrome(console, project_root)?;
         Ok(Self {
-            path: write_capture_script()?,
+            path: write_capture_script(console)?,
         })
     }
 }
@@ -102,6 +103,7 @@ struct TestContext<'a> {
 }
 
 struct FixtureRunner<'a> {
+    console: ConsoleSession,
     ctx: TestContext<'a>,
     included_config_files: &'a [PathBuf],
     git_info: &'a git::GitInfo,
@@ -112,7 +114,8 @@ impl Subject for FixtureRunner<'_> {
     type Outcome = FixtureOutcome;
 
     fn run_item(&mut self, fixture: &Self::Item) -> Result<Self::Outcome, DevError> {
-        run_fixture(&self.ctx, fixture)
+        let console = &self.console;
+        run_fixture(console, &self.ctx, fixture)
     }
 
     fn status(outcome: &Self::Outcome) -> compare::Status {
@@ -124,6 +127,7 @@ impl Subject for FixtureRunner<'_> {
     }
 
     fn print_result(&mut self, fixture: &Self::Item, outcome: &Self::Outcome) {
+        let console = &self.console;
         let px = engine::format_pct(outcome.pixel_diff_pct, 1);
         let el = engine::format_pct(outcome.element_match_pct, 0);
         let note = if outcome.unexpected_pass {
@@ -131,7 +135,7 @@ impl Subject for FixtureRunner<'_> {
         } else {
             ""
         };
-        output::litehtml_msg(&format!(
+        console.litehtml_msg(&format!(
             "  {:<25} {:<9} {:<11} {}{note}",
             fixture.id, px, el, outcome.status,
         ));
@@ -141,6 +145,7 @@ impl Subject for FixtureRunner<'_> {
             compare::Status::FailThreshold | compare::Status::Regression
         ) {
             print_offenders(
+                console,
                 &fixture_dir(self.ctx.project_root, &fixture.id),
                 &outcome.offenders,
                 self.ctx.config.effective_offender_print_limit(),
@@ -149,16 +154,18 @@ impl Subject for FixtureRunner<'_> {
     }
 
     fn finish(&mut self, tally: &compare::StatusTally) -> Result<(), DevError> {
+        let console = &self.console;
         // Stamp before the summary: the summary errors when fixtures failed,
         // and a run whose every fixture ran is complete however it scored.
         let changed = engine::visual_checkout_changed(
+            console,
             self.git_info,
             self.ctx.build_root,
             self.included_config_files,
             None,
         )?;
         self.ctx.db.finish_run(self.ctx.run_id, changed)?;
-        print_run_summary(tally)
+        print_run_summary(console, tally)
     }
 }
 
@@ -205,6 +212,7 @@ fn pipeline_args(html: &str, output_dir: &str, width: u32, mode: PipelineMode) -
 }
 
 fn run_pipeline(
+    console: &ConsoleSession,
     ctx: &TestContext<'_>,
     fixture: &LitehtmlFixture,
     fixture_html: &Path,
@@ -222,11 +230,12 @@ fn run_pipeline(
     })?;
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
 
-    output::litehtml_msg(&format!("  rendering {} ({width}px)", fixture.id));
+    console.litehtml_msg(&format!("  rendering {} ({width}px)", fixture.id));
 
     // Output read limits apply after the render. The pipeline owns limits
     // on its DOM, layout dump and pixmap before it allocates them.
     let captured = output::child::run_captured_in_group(
+        console,
         binary_str,
         &args,
         ctx.project_root,
@@ -250,13 +259,14 @@ const OFFENDERS_FILE: &str = "offenders.txt";
 
 /// Clear stale offenders and record the fixture failure with its diagnostic.
 fn record_error(
+    console: &ConsoleSession,
     ctx: &TestContext,
     fixture: &LitehtmlFixture,
     fixture_dir: &Path,
     failure: &VisualFailure,
 ) -> Result<FixtureOutcome, DevError> {
-    clear_offenders_file(fixture_dir);
-    VisualConsole::Litehtml.failure(&fixture.id, failure);
+    clear_offenders_file(console, fixture_dir);
+    VisualConsole::Litehtml.failure(console, &fixture.id, failure);
     ctx.db.insert_failure(ctx.run_id, &fixture.id, failure)?;
     Ok(FixtureOutcome::error())
 }
@@ -276,9 +286,14 @@ fn remove_if_present(path: &Path) -> Result<(), DevError> {
     }
 }
 
-fn run_fixture(ctx: &TestContext, fixture: &LitehtmlFixture) -> Result<FixtureOutcome, DevError> {
+fn run_fixture(
+    console: &ConsoleSession,
+    ctx: &TestContext,
+    fixture: &LitehtmlFixture,
+) -> Result<FixtureOutcome, DevError> {
     let fixture_dir = fixture_dir(ctx.project_root, &fixture.id);
-    let record_error = |failure: &VisualFailure| record_error(ctx, fixture, &fixture_dir, failure);
+    let record_error =
+        |failure: &VisualFailure| record_error(console, ctx, fixture, &fixture_dir, failure);
     if let Err(e) = std::fs::create_dir_all(&fixture_dir) {
         return record_error(&VisualFailure::from_error(
             Phase::Setup,
@@ -310,7 +325,7 @@ fn run_fixture(ctx: &TestContext, fixture: &LitehtmlFixture) -> Result<FixtureOu
 
     let width = fixture.resolved_viewport_width(ctx.config);
     let input_digest = inputs::fingerprint(ctx.project_root, ctx.build_root, ctx.config, fixture);
-    let reference_id = match ensure_reference(ctx, fixture, &fixture_dir, width)? {
+    let reference_id = match ensure_reference(console, ctx, fixture, &fixture_dir, width)? {
         Ok(id) => id,
         Err(failure) => return record_error(&failure),
     };
@@ -329,7 +344,7 @@ fn run_fixture(ctx: &TestContext, fixture: &LitehtmlFixture) -> Result<FixtureOu
     }
 
     // Run the pipeline to produce pipeline.png + pipeline.json.
-    if let Err(e) = run_pipeline(ctx, fixture, &fixture_html, &fixture_dir) {
+    if let Err(e) = run_pipeline(console, ctx, fixture, &fixture_html, &fixture_dir) {
         return record_error(&VisualFailure::from_error(
             Phase::Pipeline,
             &fixture_dir,
@@ -359,7 +374,7 @@ fn run_fixture(ctx: &TestContext, fixture: &LitehtmlFixture) -> Result<FixtureOu
         reference_id: &reference_id,
         input_digest: input_digest.as_deref(),
     };
-    score_fixture(ctx, fixture, &fixture_dir, stamp)
+    score_fixture(console, ctx, fixture, &fixture_dir, stamp)
 }
 
 /// Make sure `fixture_dir` holds a usable Chrome reference at `width` and
@@ -374,13 +389,15 @@ fn run_fixture(ctx: &TestContext, fixture: &LitehtmlFixture) -> Result<FixtureOu
 /// the approval no longer ratchets this comparison, but it is the only record
 /// of the reference it was measured against.
 fn ensure_reference(
+    console: &ConsoleSession,
     ctx: &TestContext,
     fixture: &LitehtmlFixture,
     fixture_dir: &Path,
     width: u32,
 ) -> Result<Result<String, VisualFailure>, DevError> {
     let fixture_html = ctx.project_root.join(&fixture.path);
-    let capture = |script: &Path| capture_fixture(fixture, width, ctx.project_root, script);
+    let capture =
+        |script: &Path| capture_fixture(console, fixture, width, ctx.project_root, script);
     let (phase, result) = if let Some(script) = ctx.capture_script {
         (Phase::Capture, capture(script))
     } else {
@@ -389,7 +406,7 @@ fn ensure_reference(
             Ok(Inspection::Usable { reference_id }) => return Ok(Ok(reference_id)),
             Ok(Inspection::Unidentified) => (
                 Phase::Reference,
-                output::with_absolute_paths(|| reference::adopt(fixture_dir, width))
+                output::with_absolute_paths(|| reference::adopt(console, fixture_dir, width))
                     .map(|id| (id, String::new())),
             ),
             Ok(Inspection::Unusable(reason)) => {
@@ -406,7 +423,8 @@ fn ensure_reference(
                         ),
                     )));
                 }
-                let script = output::with_absolute_paths(|| CaptureScript::write(ctx.project_root));
+                let script =
+                    output::with_absolute_paths(|| CaptureScript::write(console, ctx.project_root));
                 let script = match script {
                     Ok(script) => script,
                     Err(error) => {
@@ -446,7 +464,12 @@ fn ensure_reference(
 /// Compare pipeline output against the Chrome reference, persist the
 /// result row and the offenders file. Split from [`run_fixture`] so the
 /// capture/render orchestration and the scoring stay readable.
+#[allow(
+    clippy::too_many_lines,
+    reason = "Keep reference scoring and result publication together."
+)]
 fn score_fixture(
+    console: &ConsoleSession,
     ctx: &TestContext,
     fixture: &LitehtmlFixture,
     fixture_dir: &Path,
@@ -471,11 +494,14 @@ fn score_fixture(
         let approved_width = recorded_width(approval.viewport_width);
         let applies = approved_width == stamp.viewport_width;
         if !applies {
-            VisualConsole::Litehtml.note(&format!(
-                "{} was approved at {approved_width}px; at {}px that approval does not \
+            VisualConsole::Litehtml.note(
+                console,
+                &format!(
+                    "{} was approved at {approved_width}px; at {}px that approval does not \
                  apply - approve a run at this width",
-                fixture.id, stamp.viewport_width,
-            ));
+                    fixture.id, stamp.viewport_width,
+                ),
+            );
         }
         applies
     });
@@ -489,12 +515,19 @@ fn score_fixture(
     // ratchet for good.
     let policy = ctx.config.comparison_policy();
     let pixels = output::with_absolute_paths(|| {
-        compare::compare_pixels(&pipeline_png, ref_png, &diff_png, policy.pixel_fuzz_percent)
+        compare::compare_pixels(
+            console,
+            &pipeline_png,
+            ref_png,
+            &diff_png,
+            policy.pixel_fuzz_percent,
+        )
     });
     let px = match pixels {
         Ok(px) => px,
         Err(error) => {
             return record_error(
+                console,
                 ctx,
                 fixture,
                 fixture_dir,
@@ -513,6 +546,7 @@ fn score_fixture(
         Ok(em) => em,
         Err(error) => {
             return record_error(
+                console,
                 ctx,
                 fixture,
                 fixture_dir,
@@ -521,8 +555,9 @@ fn score_fixture(
         }
     };
     let offenders = em.offenders;
-    if let Err(error) = write_offenders_file(fixture_dir, &offenders) {
+    if let Err(error) = write_offenders_file(console, fixture_dir, &offenders) {
         return record_error(
+            console,
             ctx,
             fixture,
             fixture_dir,
@@ -568,21 +603,22 @@ fn score_fixture(
 
 /// Clear the previous list when this fixture produces no offenders. A
 /// cleanup failure should preserve the comparison result and its diagnostic.
-fn clear_offenders_file(fixture_dir: &Path) {
+fn clear_offenders_file(console: &ConsoleSession, fixture_dir: &Path) {
     let path = fixture_dir.join(OFFENDERS_FILE);
     if let Err(e) = remove_if_present(&path) {
-        output::warn(&format!("cannot clear {}: {e}", output::path(&path)));
+        console.warn(&format!("cannot clear {}: {e}", output::path(&path)));
     }
 }
 
 /// Persist the full offender list next to diff.png so triage survives the
 /// run. Clear the previous list if the comparison finds no offenders.
 fn write_offenders_file(
+    console: &ConsoleSession,
     fixture_dir: &Path,
     offenders: &[compare::Offender],
 ) -> Result<(), DevError> {
     if offenders.is_empty() {
-        clear_offenders_file(fixture_dir);
+        clear_offenders_file(console, fixture_dir);
         return Ok(());
     }
 
@@ -613,9 +649,14 @@ fn format_offender(o: &compare::Offender) -> String {
 
 /// Print at most `limit` offenders under a failing row (`[litehtml]
 /// offender_print_limit`); the complete list is persisted separately.
-fn print_offenders(fixture_dir: &Path, offenders: &[compare::Offender], limit: usize) {
+fn print_offenders(
+    console: &ConsoleSession,
+    fixture_dir: &Path,
+    offenders: &[compare::Offender],
+    limit: usize,
+) {
     for line in offender_messages(fixture_dir, offenders, limit) {
-        output::litehtml_msg(&line);
+        console.litehtml_msg(&line);
     }
 }
 
@@ -648,8 +689,8 @@ fn format_pct(v: Option<f64>, decimals: usize) -> String {
     engine::format_pct(v, decimals)
 }
 
-fn print_table_header() {
-    engine::print_result_header("Fixture", true, output::litehtml_msg);
+fn print_table_header(console: &ConsoleSession) {
+    engine::print_result_header("Fixture", true, |message| console.litehtml_msg(message));
 }
 
 fn resolve_fixture<'a>(
@@ -780,9 +821,9 @@ fn resolve_fixtures<'a>(
     }
 }
 
-fn build_pipeline(build_root: &Path) -> Result<PathBuf, DevError> {
+fn build_pipeline(console: &ConsoleSession, build_root: &Path) -> Result<PathBuf, DevError> {
     let config = build::BuildConfig::release(None);
-    build::cargo_build(&config, build_root).map(|artifact| artifact.path)
+    build::cargo_build(console, &config, build_root).map(|artifact| artifact.path)
 }
 
 // ---------------------------------------------------------------------------
@@ -794,6 +835,7 @@ fn build_pipeline(build_root: &Path) -> Result<PathBuf, DevError> {
 /// the one-level-up layout, where using `project_root` for the build and the
 /// commit stamp built and described the wrong tree.
 pub(crate) fn test(
+    console: &ConsoleSession,
     project_root: &Path,
     build_root: &Path,
     included_config_files: &[PathBuf],
@@ -802,7 +844,8 @@ pub(crate) fn test(
     litehtml: &LitehtmlVisualArgs,
 ) -> Result<(), DevError> {
     let db = open_db(project_root)?;
-    let git_info = git::collect_with_config_paths(build_root, included_config_files, None)?;
+    let git_info =
+        git::collect_with_config_paths(console, build_root, included_config_files, None)?;
     let fixtures = resolve_fixtures(
         litehtml_config,
         args.fixture.as_deref(),
@@ -811,12 +854,12 @@ pub(crate) fn test(
     )?;
 
     // Build the pipeline binary once.
-    let binary = build_pipeline(build_root)?;
+    let binary = build_pipeline(console, build_root)?;
 
     // Materialize the capture script once if --recapture was requested; it
     // stays in the versioned per-user cache for later runs.
     let recapture_script = if litehtml.recapture {
-        Some(CaptureScript::write(project_root)?)
+        Some(CaptureScript::write(console, project_root)?)
     } else {
         None
     };
@@ -828,14 +871,15 @@ pub(crate) fn test(
     let report_id = db.report_selector(&run_id);
 
     let dirty_label = if dirty { ", dirty" } else { "" };
-    output::litehtml_msg(&format!(
+    console.litehtml_msg(&format!(
         "MECHANICAL TEST RESULTS  (run {report_id}, commit {}{dirty_label})",
         git_info.commit.short(),
     ));
-    output::litehtml_msg("");
-    print_table_header();
+    console.litehtml_msg("");
+    print_table_header(console);
 
     let mut runner = FixtureRunner {
+        console: console.clone(),
         ctx: TestContext {
             binary: &binary,
             config: litehtml_config,
@@ -856,7 +900,10 @@ pub(crate) fn test(
 
 /// An unexpected pass is reported but does not fail the run: the render got
 /// better, and the only thing wrong is the manifest's stale expectation.
-fn print_run_summary(counts: &compare::StatusTally) -> Result<(), DevError> {
+fn print_run_summary(
+    console: &ConsoleSession,
+    counts: &compare::StatusTally,
+) -> Result<(), DevError> {
     engine::print_run_summary(
         counts,
         &SummaryOptions {
@@ -864,7 +911,7 @@ fn print_run_summary(counts: &compare::StatusTally) -> Result<(), DevError> {
             show_unexpected_passes: true,
             no_baseline_hint: None,
         },
-        output::litehtml_msg,
+        |message| console.litehtml_msg(message),
     )
 }
 
@@ -872,14 +919,18 @@ fn print_run_summary(counts: &compare::StatusTally) -> Result<(), DevError> {
 // List command
 // ---------------------------------------------------------------------------
 
-pub(crate) fn list(project_root: &Path, litehtml_config: &LitehtmlConfig) -> Result<(), DevError> {
+pub(crate) fn list(
+    console: &ConsoleSession,
+    project_root: &Path,
+    litehtml_config: &LitehtmlConfig,
+) -> Result<(), DevError> {
     let db = open_db_read_only(project_root)?;
 
-    output::litehtml_msg(&format!(
+    console.litehtml_msg(&format!(
         "  {:<25} {:<30} {:<10} {}",
         "ID", "Tags", "Expected", "Approved",
     ));
-    output::litehtml_msg(&format!("  {}", "\u{2500}".repeat(75)));
+    console.litehtml_msg(&format!("  {}", "\u{2500}".repeat(75)));
 
     for fixture in &litehtml_config.fixtures {
         let tags = fixture.tags.join(", ");
@@ -887,12 +938,12 @@ pub(crate) fn list(project_root: &Path, litehtml_config: &LitehtmlConfig) -> Res
             Some(a) => format!("{:.1}%", a.pixel_diff_pct),
             None => "\u{2014}".into(),
         };
-        output::litehtml_msg(&format!(
+        console.litehtml_msg(&format!(
             "  {:<25} {:<30} {:<10} {}",
             fixture.id, tags, fixture.expected, approved,
         ));
         if let Some(notes) = fixture.notes.as_deref().filter(|notes| !notes.is_empty()) {
-            VisualConsole::Litehtml.note(notes);
+            VisualConsole::Litehtml.note(console, notes);
         }
     }
 
@@ -907,11 +958,11 @@ pub(crate) const CAPTURE_POLICY: &str = include_str!("capture-policy.json");
 const CAPTURE_JS: &str = include_str!("capture.js");
 const CAPTURE_PHASE_PREFIX: &str = "brokkr capture phase: ";
 
-fn write_capture_script() -> Result<PathBuf, DevError> {
-    let dir = runtime_scripts_dir()?;
+fn write_capture_script(console: &ConsoleSession) -> Result<PathBuf, DevError> {
+    let dir = runtime_scripts_dir(console)?;
     let script_key = xxhash_rust::xxh3::xxh3_128(CAPTURE_JS.as_bytes());
     let script_path = dir.join(format!("capture-{script_key:032x}.js"));
-    write_cached_file(&script_path, CAPTURE_JS)?;
+    write_cached_file(console, &script_path, CAPTURE_JS)?;
     Ok(script_path)
 }
 
@@ -922,6 +973,7 @@ fn write_capture_script() -> Result<PathBuf, DevError> {
 /// The command lock spans capture, rendering and scoring because a second
 /// writer could otherwise replace the fixed artifact paths mid-comparison.
 fn capture_fixture(
+    console: &ConsoleSession,
     fixture: &LitehtmlFixture,
     width: u32,
     project_root: &Path,
@@ -930,7 +982,7 @@ fn capture_fixture(
     let fixture_dir = fixture_dir(project_root, &fixture.id);
     std::fs::create_dir_all(&fixture_dir)?;
 
-    output::litehtml_msg(&format!("  capturing {} ({width}px)", fixture.id));
+    console.litehtml_msg(&format!("  capturing {} ({width}px)", fixture.id));
 
     let fixture_html = project_root.join(&fixture.path);
     if !fixture_html.exists() {
@@ -974,6 +1026,7 @@ fn capture_fixture(
     })?;
 
     let captured = output::child::run_captured_in_group_with_options(
+        console,
         "node",
         &args,
         project_root,
@@ -997,10 +1050,10 @@ fn capture_fixture(
         && !captured.ending.is_deadline()
         && stderr.contains("Could not find Chrome")
     {
-        output::litehtml_msg(
+        console.litehtml_msg(
             "  puppeteer's pinned Chrome is not installed (a puppeteer bump changes the pinned build)",
         );
-        output::litehtml_msg(&format!(
+        console.litehtml_msg(&format!(
             "  from {}, run `PUPPETEER_CACHE_DIR=puppeteer pnpm exec puppeteer browsers install chrome`",
             output::path(cache_dir)
         ));
@@ -1018,13 +1071,13 @@ fn capture_fixture(
     let tail = diagnostic_tail(diagnostics.as_bytes());
 
     let reference_id =
-        output::with_absolute_paths(|| reference::publish(&staging, &fixture_dir, width))
+        output::with_absolute_paths(|| reference::publish(console, &staging, &fixture_dir, width))
             .map_err(|e| DevError::Verify(format!("Chrome capture for {}: {e}", fixture.id)))?;
     // Publication copies the staged capture. The next capture clears any
     // leftover, so a cleanup failure cannot invalidate the published files.
     drop(std::fs::remove_dir_all(&staging));
 
-    output::litehtml_msg(&format!("    \u{2192} {}", output::path(&fixture_dir)));
+    console.litehtml_msg(&format!("    \u{2192} {}", output::path(&fixture_dir)));
     Ok((reference_id, tail))
 }
 
@@ -1035,6 +1088,7 @@ fn capture_fixture(
 /// `build_root` is the code tree whose cleanliness and commit the approval
 /// is pinned to; `project_root` holds the visual store. See [`test()`].
 pub(crate) fn approve(
+    console: &ConsoleSession,
     project_root: &Path,
     build_root: &Path,
     included_config_files: &[PathBuf],
@@ -1044,8 +1098,13 @@ pub(crate) fn approve(
     if fixtures.is_empty() {
         return Ok(());
     }
-    let git_info =
-        engine::collect_clean_approval("litehtml", build_root, included_config_files, None)?;
+    let git_info = engine::collect_clean_approval(
+        console,
+        "litehtml",
+        build_root,
+        included_config_files,
+        None,
+    )?;
     let db = open_db(project_root)?;
     let mut approvals = Vec::with_capacity(fixtures.len());
     for fixture in fixtures {
@@ -1059,7 +1118,7 @@ pub(crate) fn approve(
         )?);
     }
 
-    if git::head(build_root, git::ReadDeadline::Standard)? != git_info.commit {
+    if git::head(console, build_root, git::ReadDeadline::Standard)? != git_info.commit {
         return Err(DevError::Verify(
             "the checkout moved while preparing litehtml approvals; retry approval".into(),
         ));
@@ -1070,7 +1129,7 @@ pub(crate) fn approve(
         let pixel_pct = approval.pixel_diff_pct;
         let element_pct = format_pct(approval.element_match_pct, 0);
         let width = recorded_width(approval.viewport_width);
-        output::litehtml_msg(&format!(
+        console.litehtml_msg(&format!(
             "approved '{id}' at pixel={pixel_pct:.1}%, elements={element_pct}, {width}px (commit {})",
             git_info.commit.short(),
         ));
@@ -1140,31 +1199,35 @@ fn prepare_approval(
 // Report command
 // ---------------------------------------------------------------------------
 
-pub(crate) fn report(project_root: &Path, run_id: &str) -> Result<(), DevError> {
+pub(crate) fn report(
+    console: &ConsoleSession,
+    project_root: &Path,
+    run_id: &str,
+) -> Result<(), DevError> {
     let db = open_db_read_only(project_root)?;
     let report = db.report(run_id)?;
-    if !engine::print_report_header(&report, output::litehtml_msg) {
+    if !engine::print_report_header(&report, |message| console.litehtml_msg(message)) {
         return Ok(());
     }
-    print_table_header();
+    print_table_header(console);
 
     for row in &report.results {
         let px = format_pct(row.pixel_diff_pct, 1);
         let el = format_pct(row.element_match_pct, 0);
-        output::litehtml_msg(&format!(
+        console.litehtml_msg(&format!(
             "  {:<25} {:<9} {:<11} {}",
             row.subject_id, px, el, row.status,
         ));
         if row.pixel_diff_pct.is_some() {
             let width = recorded_width(row.viewport_width);
             let reference = row.reference_id.as_deref().unwrap_or("unrecorded");
-            output::litehtml_msg(&format!("    {width}px, reference {reference}"));
+            console.litehtml_msg(&format!("    {width}px, reference {reference}"));
         }
         if let Some(failure) = &row.failure {
-            VisualConsole::Litehtml.failure(&row.subject_id, failure);
+            VisualConsole::Litehtml.failure(console, &row.subject_id, failure);
         }
         if let Some(stderr) = &row.capture_stderr {
-            VisualConsole::Litehtml.note(&format!("Chrome capture stderr:\n{stderr}"));
+            VisualConsole::Litehtml.note(console, &format!("Chrome capture stderr:\n{stderr}"));
         }
     }
 
@@ -1176,6 +1239,7 @@ pub(crate) fn report(project_root: &Path, run_id: &str) -> Result<(), DevError> 
 // ---------------------------------------------------------------------------
 
 pub(crate) fn status(
+    console: &ConsoleSession,
     project_root: &Path,
     litehtml_config: &LitehtmlConfig,
 ) -> Result<(), DevError> {
@@ -1183,16 +1247,17 @@ pub(crate) fn status(
     let approvals = db.all_approvals()?;
     let fixtures_root = project_root.join("fixtures");
 
-    output::litehtml_msg(&format!(
+    console.litehtml_msg(&format!(
         "  {:<25} {:<11} {:<11} {:<9} {}",
         "Fixture", "Approved", "Last Run", "Delta", "Status",
     ));
-    output::litehtml_msg(&format!("  {}", "\u{2500}".repeat(70)));
+    console.litehtml_msg(&format!("  {}", "\u{2500}".repeat(70)));
 
     let policy = litehtml_config.comparison_policy();
     for fixture in &litehtml_config.fixtures {
         let width = fixture.resolved_viewport_width(litehtml_config);
         print_fixture_status(
+            console,
             fixture,
             width,
             policy.regression_tolerance,
@@ -1212,6 +1277,7 @@ pub(crate) fn status(
 /// unless it was scored against the Chrome reference published now, by the
 /// same rule `approve` refuses on.
 fn print_fixture_status(
+    console: &ConsoleSession,
     fixture: &LitehtmlFixture,
     width: u32,
     regression_tolerance: f64,
@@ -1282,7 +1348,7 @@ fn print_fixture_status(
             regression_tolerance,
         ),
     };
-    output::litehtml_msg(&engine::format_status_row(
+    console.litehtml_msg(&engine::format_status_row(
         &fixture.id,
         &approved_str,
         &columns.pixel,
@@ -1363,19 +1429,23 @@ pub(crate) fn stale_script_cache_dirs(scan: &mut crate::maintenance::ScanErrors)
 /// Private script/dependency cache keyed by the bundled package, lockfile,
 /// and script contents. An installed brokkr binary therefore carries its
 /// Node entry points instead of reaching back into its source checkout.
-fn runtime_scripts_dir() -> Result<PathBuf, DevError> {
+fn runtime_scripts_dir(console: &ConsoleSession) -> Result<PathBuf, DevError> {
     let dir = script_cache_root()?.join(script_cache_key());
     child_path(&dir)?;
     std::fs::create_dir_all(&dir)?;
-    write_cached_file(&dir.join("package.json"), PREPARE_PACKAGE_JSON)?;
-    write_cached_file(&dir.join("pnpm-lock.yaml"), PREPARE_PNPM_LOCK)?;
-    write_cached_file(&dir.join("prepare.js"), PREPARE_JS)?;
-    write_cached_file(&dir.join("prepare-policy.json"), PREPARE_POLICY)?;
-    write_cached_file(&dir.join("capture-policy.json"), CAPTURE_POLICY)?;
+    write_cached_file(console, &dir.join("package.json"), PREPARE_PACKAGE_JSON)?;
+    write_cached_file(console, &dir.join("pnpm-lock.yaml"), PREPARE_PNPM_LOCK)?;
+    write_cached_file(console, &dir.join("prepare.js"), PREPARE_JS)?;
+    write_cached_file(console, &dir.join("prepare-policy.json"), PREPARE_POLICY)?;
+    write_cached_file(console, &dir.join("capture-policy.json"), CAPTURE_POLICY)?;
     Ok(dir)
 }
 
-fn write_cached_file(path: &Path, contents: &str) -> Result<(), DevError> {
+fn write_cached_file(
+    console: &ConsoleSession,
+    path: &Path,
+    contents: &str,
+) -> Result<(), DevError> {
     // The cache owns its leaves: compare without following a link or waiting
     // on a FIFO, read no more than the expected bytes, and replace whatever
     // entry differs rather than its target. A directory there fails the rename.
@@ -1384,14 +1454,17 @@ fn write_cached_file(path: &Path, contents: &str) -> Result<(), DevError> {
     if current.is_ok_and(|old| old.as_deref() == Some(contents.as_bytes())) {
         return Ok(());
     }
-    crate::atomic_write::replace_no_follow(path, contents.as_bytes(), None)?;
+    crate::atomic_write::replace_no_follow(console, path, contents.as_bytes(), None)?;
     Ok(())
 }
 
 /// Ensure package dependencies for the bundled litehtml scripts are installed
 /// in the per-user cache, then return the prepare path.
-fn ensure_litehtml_scripts(project_root: &Path) -> Result<PathBuf, DevError> {
-    let dir = runtime_scripts_dir()?;
+fn ensure_litehtml_scripts(
+    console: &ConsoleSession,
+    project_root: &Path,
+) -> Result<PathBuf, DevError> {
+    let dir = runtime_scripts_dir(console)?;
     let script = dir.join("prepare.js");
     let node_modules = dir.join("node_modules");
     let ready = dir.join(".pnpm-deps-ready");
@@ -1414,9 +1487,10 @@ fn ensure_litehtml_scripts(project_root: &Path) -> Result<PathBuf, DevError> {
         return Ok(script);
     }
 
-    output::litehtml_msg("installing litehtml script dependencies...");
+    console.litehtml_msg("installing litehtml script dependencies...");
     let dir_str = child_path(&dir)?;
     let install = output::run_captured_with_env_and_deadline(
+        console,
         "pnpm",
         &["install", "--frozen-lockfile", "--dir", dir_str],
         project_root,
@@ -1438,7 +1512,7 @@ fn ensure_litehtml_scripts(project_root: &Path) -> Result<PathBuf, DevError> {
         return Err(error);
     }
 
-    crate::atomic_write::replace(&ready, b"ready\n")?;
+    crate::atomic_write::replace(console, &ready, b"ready\n")?;
     drop(install_lock);
 
     Ok(script)
@@ -1446,9 +1520,9 @@ fn ensure_litehtml_scripts(project_root: &Path) -> Result<PathBuf, DevError> {
 
 /// Install Puppeteer's pinned Chrome build into this version of the script
 /// cache. Preparation uses the same package cache without downloading Chrome.
-fn ensure_pinned_chrome(project_root: &Path) -> Result<(), DevError> {
-    let dir = runtime_scripts_dir()?;
-    ensure_litehtml_scripts(project_root)?;
+fn ensure_pinned_chrome(console: &ConsoleSession, project_root: &Path) -> Result<(), DevError> {
+    let dir = runtime_scripts_dir(console)?;
+    ensure_litehtml_scripts(console, project_root)?;
 
     let browser_cache = dir.join("puppeteer");
     let ready = dir.join(".puppeteer-browser-ready");
@@ -1467,10 +1541,11 @@ fn ensure_pinned_chrome(project_root: &Path) -> Result<(), DevError> {
         return Ok(());
     }
 
-    output::litehtml_msg("installing Puppeteer's pinned Chrome build...");
+    console.litehtml_msg("installing Puppeteer's pinned Chrome build...");
     let dir_str = child_path(&dir)?;
     let browser_cache_str = child_path(&browser_cache)?;
     let browser = output::run_captured_with_env_and_deadline(
+        console,
         "pnpm",
         &[
             "--dir",
@@ -1493,7 +1568,7 @@ fn ensure_pinned_chrome(project_root: &Path) -> Result<(), DevError> {
         &browser.captured.stderr,
         &browser.captured.stdout,
     )?;
-    crate::atomic_write::replace(&ready, b"ready\n")?;
+    crate::atomic_write::replace(console, &ready, b"ready\n")?;
     drop(install_lock);
 
     Ok(())
@@ -1521,6 +1596,7 @@ fn check_script_input(path: &Path, label: &str) -> Result<(), DevError> {
 }
 
 pub(crate) fn prepare(
+    console: &ConsoleSession,
     project_root: &Path,
     litehtml_config: &LitehtmlConfig,
     input: &str,
@@ -1543,7 +1619,7 @@ pub(crate) fn prepare(
     let state = crate::clean::layout::ProjectState::new(project_root);
     let cache_dir = state.litehtml().prepare_cache().to_path_buf();
     let cache_str = child_path(&cache_dir)?;
-    let script = ensure_litehtml_scripts(project_root)?;
+    let script = ensure_litehtml_scripts(console, project_root)?;
     state.store_dir(&cache_dir)?;
 
     let ratio_str = litehtml_config
@@ -1563,16 +1639,22 @@ pub(crate) fn prepare(
         &ratio_str,
     ];
 
-    output::litehtml_msg(&format!("preparing {input}"));
+    console.litehtml_msg(&format!("preparing {input}"));
 
-    let captured =
-        output::child::run_captured_in_group("node", &args, project_root, &[], PREPARE_DEADLINE)?;
+    let captured = output::child::run_captured_in_group(
+        console,
+        "node",
+        &args,
+        project_root,
+        &[],
+        PREPARE_DEADLINE,
+    )?;
 
     // Print warnings from stderr.
     let stderr = String::from_utf8_lossy(&captured.stderr);
     for line in stderr.lines() {
         if !line.is_empty() {
-            output::litehtml_msg(&format!("  {line}"));
+            console.litehtml_msg(&format!("  {line}"));
         }
     }
 
@@ -1583,7 +1665,7 @@ pub(crate) fn prepare(
         return Err(DevError::Verify(format!("prepare failed for {input}",)));
     }
 
-    output::litehtml_msg(&format!("wrote {output_path}"));
+    console.litehtml_msg(&format!("wrote {output_path}"));
     Ok(())
 }
 
@@ -1592,6 +1674,7 @@ pub(crate) fn prepare(
 // ---------------------------------------------------------------------------
 
 pub(crate) fn extract(
+    console: &ConsoleSession,
     project_root: &Path,
     input: &str,
     selector: Option<&str>,
@@ -1605,7 +1688,7 @@ pub(crate) fn extract(
 
     let output_resolved = project_root.join(output_path);
     let output_str = child_path(&output_resolved)?;
-    let script = ensure_litehtml_scripts(project_root)?;
+    let script = ensure_litehtml_scripts(console, project_root)?;
 
     let mut args = vec![child_path(&script)?, "extract", input_str, output_str];
 
@@ -1624,9 +1707,10 @@ pub(crate) fn extract(
         return Err(DevError::Config("specify --selector or --from/--to".into()));
     }
 
-    output::litehtml_msg(&label);
+    console.litehtml_msg(&label);
 
     let captured = output::child::run_captured_in_group(
+        console,
         "node",
         &args,
         project_root,
@@ -1637,7 +1721,7 @@ pub(crate) fn extract(
     let stderr = String::from_utf8_lossy(&captured.stderr);
     for line in stderr.lines() {
         if !line.is_empty() {
-            output::litehtml_msg(&format!("  {line}"));
+            console.litehtml_msg(&format!("  {line}"));
         }
     }
 
@@ -1648,7 +1732,7 @@ pub(crate) fn extract(
         return Err(DevError::Verify(format!("extract failed for {input}",)));
     }
 
-    output::litehtml_msg(&format!("wrote {output_path}"));
+    console.litehtml_msg(&format!("wrote {output_path}"));
     Ok(())
 }
 
@@ -1657,6 +1741,7 @@ pub(crate) fn extract(
 // ---------------------------------------------------------------------------
 
 pub(crate) fn outline(
+    console: &ConsoleSession,
     project_root: &Path,
     input: &str,
     depth: usize,
@@ -1667,7 +1752,7 @@ pub(crate) fn outline(
     check_script_input(&input_path, "input file")?;
     let input_str = child_path(&input_path)?;
 
-    let script = ensure_litehtml_scripts(project_root)?;
+    let script = ensure_litehtml_scripts(console, project_root)?;
     let depth_str = depth.to_string();
 
     let mut args = vec![
@@ -1685,6 +1770,7 @@ pub(crate) fn outline(
     }
 
     let captured = output::child::run_captured_in_group(
+        console,
         "node",
         &args,
         project_root,
@@ -1700,13 +1786,13 @@ pub(crate) fn outline(
     // a failed write, including a broken pipe.
     let stdout = String::from_utf8_lossy(&captured.stdout);
     if !stdout.is_empty() {
-        output::write_stdout(&stdout)?;
+        console.write_stdout(&stdout)?;
     }
 
     let stderr = String::from_utf8_lossy(&captured.stderr);
     for line in stderr.lines() {
         if !line.is_empty() {
-            output::litehtml_msg(&format!("  {line}"));
+            console.litehtml_msg(&format!("  {line}"));
         }
     }
 
@@ -1896,6 +1982,7 @@ mod tests {
 
     #[test]
     fn scoring_errors_clear_previous_offenders() {
+        let console = &crate::output::ConsoleSession::new();
         const VALID_LAYOUT: &str = r#"[{"path":"html","x":0,"y":0,"w":1,"h":1}]"#;
 
         let project_root = crate::test_scratch::scratch("litehtml_cmd", "scoring_errors");
@@ -1939,7 +2026,7 @@ mod tests {
                 reference_id: "reference",
                 input_digest: None,
             };
-            let outcome = score_fixture(&ctx, fixture, &fixture_dir, stamp).unwrap();
+            let outcome = score_fixture(console, &ctx, fixture, &fixture_dir, stamp).unwrap();
             assert_eq!(outcome.status, compare::Status::Error, "{run_id}");
             assert_eq!(
                 fixture_dir.join("diff.png").is_file(),

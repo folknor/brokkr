@@ -8,6 +8,7 @@
 //! `derive_doctest_carriers` derives a complete claim's carriers.
 //! `reference/check-internals.md` ("Invocation selection") states the rules.
 
+use crate::output::ConsoleSession;
 use std::fmt::{self, Display, Formatter};
 use std::path::Path;
 
@@ -113,6 +114,7 @@ pub(crate) struct ResolutionRun {
 
 impl ResolutionRun {
     fn new(
+        console: &ConsoleSession,
         sweep: &PlannedSweep,
         resolution: Option<String>,
         selection: Selection,
@@ -120,6 +122,7 @@ impl ResolutionRun {
         oracle: &FeatureOracle<'_>,
     ) -> Result<Self, DevError> {
         let request = crate::build_purpose::requests::ResolutionRun::new(
+            console,
             sweep,
             selection.build_selection(),
             &domain.build_selection(),
@@ -522,6 +525,7 @@ fn cargo_short_cluster_takes_operand(token: &str) -> bool {
 /// configured unification, and package-mode refusals are resolved before
 /// any phase can construct a cargo request.
 pub(crate) fn resolve_invocation_sweeps(
+    console: &ConsoleSession,
     sweeps: Vec<SweepDecl>,
     project_root: &Path,
     packages: &[String],
@@ -536,6 +540,7 @@ pub(crate) fn resolve_invocation_sweeps(
     });
     let whole_workspace = if any_candidate {
         crate::cargo::metadata::load(
+            console,
             project_root,
             crate::cargo::metadata::Query::workspace(),
             &[],
@@ -555,7 +560,7 @@ pub(crate) fn resolve_invocation_sweeps(
                 && packages.is_empty()
                 && whole_workspace
                 && !forwarded.narrows_package_selection();
-            let planned = plan_sweep(sweep, project_root, promotion_eligible)?;
+            let planned = plan_sweep(console, sweep, project_root, promotion_eligible)?;
             reject_forwarded_package_selectors(&planned, forwarded)?;
             Ok(planned)
         })
@@ -566,11 +571,12 @@ pub(crate) fn resolve_invocation_sweeps(
 /// Every production path from a declaration to a [`PlannedSweep`] comes
 /// through here, so a `{host_arch}` template never reaches a consumer.
 pub(crate) fn plan_sweep(
+    console: &ConsoleSession,
     declaration: SweepDecl,
     project_root: &Path,
     promotion_eligible: bool,
 ) -> Result<PlannedSweep, DevError> {
-    let target = resolve_target(project_root, &declaration)?;
+    let target = resolve_target(console, project_root, &declaration)?;
     Ok(resolve_planned_sweep(
         declaration,
         promotion_eligible,
@@ -591,6 +597,7 @@ pub(crate) fn plan_sweep(
 /// rests on this observation. Re-resolving the template at the lane would
 /// change which triple a planned lane builds for partway through the plan.
 fn resolve_target(
+    console: &ConsoleSession,
     project_root: &Path,
     declaration: &SweepDecl,
 ) -> Result<Option<String>, DevError> {
@@ -604,7 +611,7 @@ fn resolve_target(
     let env_refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let effective = crate::rustflags::EffectiveEnv::new(&env_refs);
     let files = crate::rustflags::read_config_files_under(project_root, effective)?;
-    spec.resolve(project_root, effective, &files)
+    spec.resolve(console, project_root, effective, &files)
         .map(Some)
         .map_err(|e| match e {
             DevError::Interrupted => DevError::Interrupted,
@@ -1220,6 +1227,7 @@ impl Attempt {
     /// configured selection for the phase (before any override or
     /// per-package split): what its feature tokens were written against.
     fn build(
+        console: &ConsoleSession,
         sweep: &PlannedSweep,
         selection: Selection,
         resolutions: Resolutions,
@@ -1236,11 +1244,14 @@ impl Attempt {
         };
         let mut runs = Vec::with_capacity(selections.len());
         for (resolution, sel) in selections {
-            runs.push(ResolutionRun::new(sweep, resolution, sel, domain, oracle)?);
+            runs.push(ResolutionRun::new(
+                console, sweep, resolution, sel, domain, oracle,
+            )?);
         }
         let mut support = Vec::with_capacity(sweep.build_packages.len());
         for pkg in &sweep.build_packages {
             support.push(SupportRequest::new(
+                console,
                 sweep,
                 pkg.clone(),
                 &domain.build_selection(),
@@ -1515,12 +1526,13 @@ const DERIVED_CARRIER: &str = "derived doctest carrier, linted with the lane it 
 /// own: the run's lint lanes, which are no part of the obligation and so are
 /// kept out of `sweeps`.
 pub(crate) fn derive_doctest_carriers(
+    console: &ConsoleSession,
     sweeps: &[PlannedSweep],
     reserved: &[&str],
     mut owes_doctests: impl FnMut(&PlannedSweep, &Attempt) -> Result<bool, DevError>,
     oracle: &FeatureOracle<'_>,
 ) -> Result<Vec<PlannedSweep>, DevError> {
-    let test = PhaseSelection::for_check(SelectionPhase::Test, sweeps, &[], oracle)?;
+    let test = PhaseSelection::for_check(console, SelectionPhase::Test, sweeps, &[], oracle)?;
     let key = |i: usize, sweep: &PlannedSweep| {
         test.attempt(LaneIdx::new(i))
             .map(|a| a.effective_build(sweep, sweep.profile(), SupportIdentity::Include))
@@ -1669,6 +1681,7 @@ impl PhaseSelection {
     /// phase. `cli` is the CLI `-p` set; empty leaves every sweep's own
     /// selection standing.
     pub(crate) fn for_check(
+        console: &ConsoleSession,
         phase: SelectionPhase,
         sweeps: &[PlannedSweep],
         cli: &[String],
@@ -1679,7 +1692,16 @@ impl PhaseSelection {
             SelectionPhase::Clippy | SelectionPhase::Rustdoc => Dedupe::BuildShape,
         };
         let provenance = (!cli.is_empty()).then_some(Provenance::Cli);
-        let mut selection = Self::construct(phase, sweeps, cli, provenance, &[], &dedupe, oracle)?;
+        let mut selection = Self::construct(
+            console,
+            phase,
+            sweeps,
+            cli,
+            provenance,
+            &[],
+            &dedupe,
+            oracle,
+        )?;
         selection.refusal = selection.nothing_reached(sweeps);
         Ok(selection)
     }
@@ -1695,6 +1717,7 @@ impl PhaseSelection {
     /// select every test target. A profile conflict excludes a sweep at the
     /// same point, after the package rules.
     pub(crate) fn for_brokkr_test(
+        console: &ConsoleSession,
         sweeps: &[PlannedSweep],
         package: &str,
         source: TestPackageSource,
@@ -1703,6 +1726,7 @@ impl PhaseSelection {
         oracle: &FeatureOracle<'_>,
     ) -> Result<Self, DevError> {
         Self::construct(
+            console,
             SelectionPhase::Test,
             sweeps,
             &[package.to_owned()],
@@ -1713,8 +1737,9 @@ impl PhaseSelection {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn construct(
+        console: &ConsoleSession,
         phase: SelectionPhase,
         sweeps: &[PlannedSweep],
         overrides: &[String],
@@ -1786,8 +1811,15 @@ impl PhaseSelection {
             // Validated for every lane that has a selection, deduped ones
             // included: an invalid pairing is never repaired, nor hidden.
             let resolutions = Resolutions::for_selection(sweep, &selection, phase)?;
-            let attempt =
-                Attempt::build(sweep, selection, resolutions, notes, &configured, oracle)?;
+            let attempt = Attempt::build(
+                console,
+                sweep,
+                selection,
+                resolutions,
+                notes,
+                &configured,
+                oracle,
+            )?;
             let onto = match dedupe {
                 Dedupe::Never => None,
                 Dedupe::BuildShape => {
@@ -2142,7 +2174,12 @@ impl CheckSelections {
     /// the prose-only shortcut); a skipped phase constructs nothing. Clippy
     /// and rustdoc select over every lane, the test phase over the tested
     /// ones ([`RunSweeps`]).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Lane selection receives separate profile, scope and feature policy inputs."
+    )]
     pub(crate) fn build(
+        console: &ConsoleSession,
         sweeps: &RunSweeps,
         cli: &[String],
         skip: &dyn Fn(crate::check_cmd::Phase) -> bool,
@@ -2158,7 +2195,7 @@ impl CheckSelections {
             };
             match off {
                 Some(reason) => Ok(PhaseSelection::disabled(p, lanes, reason)),
-                None => PhaseSelection::for_check(p, lanes, cli, oracle),
+                None => PhaseSelection::for_check(console, p, lanes, cli, oracle),
             }
         };
         let rustdoc_off = if skip(SelectionPhase::Rustdoc.phase()) {
@@ -2353,6 +2390,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_host_arch_target_plans_to_the_compiler_hosts_triple() {
+        let console = &crate::output::ConsoleSession::new();
         use std::os::unix::fs::PermissionsExt;
         let root = crate::test_scratch::scratch("selection", "host_arch_target");
         let rustc = root.join("fake-rustc");
@@ -2370,13 +2408,20 @@ mod tests {
                 .collect(),
             ..Default::default()
         };
-        let template = plan_sweep(decl("{host_arch}-unknown-linux-musl"), &root, false).unwrap();
+        let template = plan_sweep(
+            console,
+            decl("{host_arch}-unknown-linux-musl"),
+            &root,
+            false,
+        )
+        .unwrap();
         assert_eq!(template.target(), Some("aarch64-unknown-linux-musl"));
         assert_eq!(
             crate::build_purpose::triple_args(&template),
             s(&["--target", "aarch64-unknown-linux-musl"])
         );
-        let literal = plan_sweep(decl("aarch64-unknown-linux-musl"), &root, false).unwrap();
+        let literal =
+            plan_sweep(console, decl("aarch64-unknown-linux-musl"), &root, false).unwrap();
         assert_eq!(
             DeclaredShape::of(&template).id(),
             DeclaredShape::of(&literal).id()
@@ -2388,7 +2433,9 @@ mod tests {
             "RUSTC".into(),
             root.join("missing-rustc").display().to_string(),
         );
-        let err = plan_sweep(broken, &root, false).unwrap_err().to_string();
+        let err = plan_sweep(console, broken, &root, false)
+            .unwrap_err()
+            .to_string();
         assert!(
             err.contains("sweep 'musl'") && err.contains("{host_arch}"),
             "{err}"
@@ -2420,20 +2467,23 @@ mod tests {
 
     /// `for_check` over sweeps whose features never need metadata.
     fn for_check(
+        console: &crate::output::ConsoleSession,
         phase: SelectionPhase,
         sweeps: &[PlannedSweep],
         cli: &[String],
     ) -> Result<PhaseSelection, DevError> {
-        PhaseSelection::for_check(phase, sweeps, cli, &FeatureOracle::unavailable())
+        PhaseSelection::for_check(console, phase, sweeps, cli, &FeatureOracle::unavailable())
     }
 
     fn for_brokkr_test(
+        console: &crate::output::ConsoleSession,
         sweeps: &[PlannedSweep],
         package: &str,
         source: TestPackageSource,
         profile_of: &dyn Fn(&PlannedSweep) -> Result<SweepProfile, ProfileConflict>,
     ) -> Result<PhaseSelection, DevError> {
         PhaseSelection::for_brokkr_test(
+            console,
             sweeps,
             package,
             source,
@@ -2476,13 +2526,14 @@ mod tests {
 
     #[test]
     fn test_exclusions_narrow_the_test_phase_only() {
+        let console = &crate::output::ConsoleSession::new();
         let sweeps = vec![excluding("default", &["x"])];
-        let clippy = for_check(SelectionPhase::Clippy, &sweeps, &[]).unwrap();
+        let clippy = for_check(console, SelectionPhase::Clippy, &sweeps, &[]).unwrap();
         assert_eq!(
             clippy.attempt(LaneIdx::new(0)).unwrap().selection(),
             &Selection::Bare
         );
-        let test = for_check(SelectionPhase::Test, &sweeps, &[]).unwrap();
+        let test = for_check(console, SelectionPhase::Test, &sweeps, &[]).unwrap();
         assert_eq!(
             test.attempt(LaneIdx::new(0)).unwrap().selection(),
             &Selection::WorkspaceExcluding(s(&["x"]))
@@ -2495,12 +2546,12 @@ mod tests {
         // Under `-p x` the exclusion rules the lane out of the test phase
         // and nowhere else.
         let x = s(&["x"]);
-        let clippy = for_check(SelectionPhase::Clippy, &sweeps, &x).unwrap();
+        let clippy = for_check(console, SelectionPhase::Clippy, &sweeps, &x).unwrap();
         assert_eq!(
             clippy.attempt(LaneIdx::new(0)).unwrap().selection(),
             &cli(&["x"])
         );
-        let test = for_check(SelectionPhase::Test, &sweeps, &x).unwrap();
+        let test = for_check(console, SelectionPhase::Test, &sweeps, &x).unwrap();
         assert!(matches!(
             test.entry(LaneIdx::new(0)),
             Some(LaneEntry::Excluded(_))
@@ -2513,14 +2564,15 @@ mod tests {
 
     #[test]
     fn an_override_replaces_the_sweeps_own_selection_with_what_its_rules_kept() {
+        let console = &crate::output::ConsoleSession::new();
         let sweeps = vec![listed("ffi", &["a", "b"])];
-        let sel = for_check(SelectionPhase::Test, &sweeps, &s(&["a", "x"])).unwrap();
+        let sel = for_check(console, SelectionPhase::Test, &sweeps, &s(&["a", "x"])).unwrap();
         let attempt = sel.attempt(LaneIdx::new(0)).unwrap();
         assert_eq!(attempt.selection(), &cli(&["a"]));
         assert_eq!(attempt.notes().len(), 1);
         assert_eq!(package_args(attempt.selection()), s(&["-p", "a"]));
         // Without an override the sweep's own list stands.
-        let own = for_check(SelectionPhase::Test, &sweeps, &[]).unwrap();
+        let own = for_check(console, SelectionPhase::Test, &sweeps, &[]).unwrap();
         assert_eq!(
             own.attempt(LaneIdx::new(0)).unwrap().selection(),
             &Selection::Explicit(s(&["a", "b"]))
@@ -2552,19 +2604,21 @@ mod tests {
 
     #[test]
     fn package_mode_over_a_selection_naming_no_packages_is_an_error() {
+        let console = &crate::output::ConsoleSession::new();
         let bare = package_mode(sweep("pkg"));
-        let err = for_check(SelectionPhase::Clippy, &[bare], &[])
+        let err = for_check(console, SelectionPhase::Clippy, &[bare], &[])
             .unwrap_err()
             .to_string();
         assert!(err.contains("names no packages"), "{err}");
         let excl = package_mode(excluding("pkg", &["x"]));
-        assert!(for_check(SelectionPhase::Test, &[excl], &[]).is_err());
+        assert!(for_check(console, SelectionPhase::Test, &[excl], &[]).is_err());
     }
 
     #[test]
     fn per_package_resolutions_equal_the_selection() {
+        let console = &crate::output::ConsoleSession::new();
         let sweeps = vec![package_mode(listed("pkg", &["a", "b", "c"]))];
-        let own = for_check(SelectionPhase::Test, &sweeps, &[]).unwrap();
+        let own = for_check(console, SelectionPhase::Test, &sweeps, &[]).unwrap();
         let attempt = own.attempt(LaneIdx::new(0)).unwrap();
         assert_eq!(
             attempt.resolutions(),
@@ -2576,7 +2630,8 @@ mod tests {
         assert_eq!(runs[1].selection, Selection::Explicit(s(&["b"])));
 
         // Narrowed by `-p`, in invocation order, each once.
-        let narrowed = for_check(SelectionPhase::Test, &sweeps, &s(&["c", "a", "c"])).unwrap();
+        let narrowed =
+            for_check(console, SelectionPhase::Test, &sweeps, &s(&["c", "a", "c"])).unwrap();
         let attempt = narrowed.attempt(LaneIdx::new(0)).unwrap();
         assert_eq!(
             attempt.resolutions(),
@@ -2589,7 +2644,13 @@ mod tests {
         assert_eq!(attempt.runs()[0].selection, cli(&["c"]));
 
         // Any other mode is one combined resolution over the selection.
-        let combined = for_check(SelectionPhase::Test, &[listed("x", &["a", "b"])], &[]).unwrap();
+        let combined = for_check(
+            console,
+            SelectionPhase::Test,
+            &[listed("x", &["a", "b"])],
+            &[],
+        )
+        .unwrap();
         let runs = combined.attempt(LaneIdx::new(0)).unwrap().runs();
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].resolution, None);
@@ -2598,13 +2659,14 @@ mod tests {
 
     #[test]
     fn diagnostics_dedupe_only_onto_an_earlier_attempt() {
+        let console = &crate::output::ConsoleSession::new();
         // Two lanes of one entry: one build shape.
         let sweeps = vec![
             listed("tier1/x", &["a"]),
             listed("tier2/x", &["a"]),
             listed("other", &["b"]),
         ];
-        let sel = for_check(SelectionPhase::Clippy, &sweeps, &[]).unwrap();
+        let sel = for_check(console, SelectionPhase::Clippy, &sweeps, &[]).unwrap();
         assert!(sel.attempt(LaneIdx::new(0)).is_some());
         match sel.entry(LaneIdx::new(1)).unwrap() {
             LaneEntry::Deduped(d) => {
@@ -2618,7 +2680,7 @@ mod tests {
         // A lane the rules exclude is never a dedupe target: the first
         // lane of the shape that is ATTEMPTED is.
         let sweeps = vec![listed("a-only", &["a"]), listed("a-only-twin", &["a"])];
-        let sel = for_check(SelectionPhase::Clippy, &sweeps, &s(&["z"])).unwrap();
+        let sel = for_check(console, SelectionPhase::Clippy, &sweeps, &s(&["z"])).unwrap();
         assert!(
             sel.entries()
                 .iter()
@@ -2627,17 +2689,18 @@ mod tests {
 
         // The test phase never dedupes.
         let sweeps = vec![listed("tier1/x", &["a"]), listed("tier2/x", &["a"])];
-        let test = for_check(SelectionPhase::Test, &sweeps, &[]).unwrap();
+        let test = for_check(console, SelectionPhase::Test, &sweeps, &[]).unwrap();
         assert!(test.entries().iter().all(|e| e.attempt().is_some()));
     }
 
     #[test]
     fn rustdoc_does_not_apply_to_doctest_carriers() {
+        let console = &crate::output::ConsoleSession::new();
         let doc = with_sweep(excluding("docs", &["bin"]), |sweep| {
             sweep.lane_exec = crate::profile::LaneExec::doc_only();
         });
         let sweeps = vec![sweep("default"), doc];
-        let sel = for_check(SelectionPhase::Rustdoc, &sweeps, &s(&["lib"])).unwrap();
+        let sel = for_check(console, SelectionPhase::Rustdoc, &sweeps, &s(&["lib"])).unwrap();
         assert!(sel.attempt(LaneIdx::new(0)).is_some());
         match sel.entry(LaneIdx::new(1)).unwrap() {
             LaneEntry::NotApplicable(n) => assert_eq!(n.admission().kept, s(&["lib"])),
@@ -2647,7 +2710,7 @@ mod tests {
         let only_doc = vec![with_sweep(sweep("docs"), |sweep| {
             sweep.lane_exec = crate::profile::LaneExec::doc_only();
         })];
-        let sel = for_check(SelectionPhase::Rustdoc, &only_doc, &s(&["x"])).unwrap();
+        let sel = for_check(console, SelectionPhase::Rustdoc, &only_doc, &s(&["x"])).unwrap();
         assert!(sel.refusal().is_none());
     }
 
@@ -2655,8 +2718,13 @@ mod tests {
         with_sweep(sweep, |d| d.lane_exec = exec)
     }
 
-    fn derive(sweeps: &[PlannedSweep], facts: &crate::check_cmd::DocFacts) -> Vec<PlannedSweep> {
+    fn derive(
+        console: &crate::output::ConsoleSession,
+        sweeps: &[PlannedSweep],
+        facts: &crate::check_cmd::DocFacts,
+    ) -> Vec<PlannedSweep> {
         derive_doctest_carriers(
+            console,
             sweeps,
             &[],
             |_, attempt| Ok(!facts.obliged_resolutions(attempt).is_empty()),
@@ -2669,10 +2737,12 @@ mod tests {
     /// rather than reading as the lint lane in the run's sweep list.
     #[test]
     fn a_carrier_does_not_take_a_lint_lane_label() {
+        let console = &crate::output::ConsoleSession::new();
         let facts = crate::check_cmd::DocFacts::for_members(&[("a", true)]);
         let a = listed("a", &["a"]);
         let labels = |reserved: &[&str]| -> Vec<String> {
             derive_doctest_carriers(
+                console,
                 std::slice::from_ref(&a),
                 reserved,
                 |_, attempt| Ok(!facts.obliged_resolutions(attempt).is_empty()),
@@ -2695,6 +2765,7 @@ mod tests {
     /// member, and a curated one, owe nothing.
     #[test]
     fn a_complete_claim_derives_one_carrier_per_tested_build_without_one() {
+        let console = &crate::output::ConsoleSession::new();
         let facts =
             crate::check_cmd::DocFacts::for_members(&[("a", true), ("b", true), ("bin", false)]);
         let a = with_sweep(
@@ -2725,7 +2796,7 @@ mod tests {
             d.env.insert("SHAPE".into(), "curated".into());
         });
         let sweeps = vec![a.clone(), a_twin, b, b_doc, bin, curated];
-        let derived = derive(&sweeps, &facts);
+        let derived = derive(console, &sweeps, &facts);
         assert_eq!(
             derived.len(),
             1,
@@ -2757,27 +2828,28 @@ mod tests {
         all.extend(derived);
         let last = LaneIdx::new(all.len() - 1);
         for phase in [SelectionPhase::Clippy, SelectionPhase::Rustdoc] {
-            let sel = for_check(phase, &all, &[]).unwrap();
+            let sel = for_check(console, phase, &all, &[]).unwrap();
             assert!(
                 matches!(sel.entry(last), Some(LaneEntry::NotApplicable(_))),
                 "{phase:?}"
             );
         }
         assert!(
-            for_check(SelectionPhase::Test, &all, &[])
+            for_check(console, SelectionPhase::Test, &all, &[])
                 .unwrap()
                 .attempt(last)
                 .is_some()
         );
 
         // Once derived, a build is carried: a second derivation adds nothing.
-        assert!(derive(&all, &facts).is_empty());
+        assert!(derive(console, &all, &facts).is_empty());
     }
 
     /// The derived label never collides with a configured one - preparation
     /// hands builds over by label - and identity is the typed origin either way.
     #[test]
     fn a_derived_carrier_label_never_collides() {
+        let console = &crate::output::ConsoleSession::new();
         let facts = crate::check_cmd::DocFacts::for_members(&[("a", true)]);
         let sweeps = vec![
             with_exec(
@@ -2790,7 +2862,7 @@ mod tests {
                 d.env.insert("X".into(), "1".into());
             }),
         ];
-        let labels: Vec<String> = derive(&sweeps, &facts)
+        let labels: Vec<String> = derive(console, &sweeps, &facts)
             .iter()
             .map(|s| s.label.clone())
             .collect();
@@ -2803,6 +2875,7 @@ mod tests {
     /// required to present doctests.
     #[test]
     fn a_package_mode_carrier_owes_doctests_per_resolution() {
+        let console = &crate::output::ConsoleSession::new();
         let facts = crate::check_cmd::DocFacts::for_members(&[("a", true), ("bin", false)]);
         let lane = package_mode(with_exec(
             listed("pkg", &["a", "bin"]),
@@ -2810,9 +2883,9 @@ mod tests {
                 budget: crate::profile::LaneBudget::fixed(2),
             },
         ));
-        let derived = derive(std::slice::from_ref(&lane), &facts);
+        let derived = derive(console, std::slice::from_ref(&lane), &facts);
         assert_eq!(derived.len(), 1);
-        let sel = for_check(SelectionPhase::Test, &derived, &[]).unwrap();
+        let sel = for_check(console, SelectionPhase::Test, &derived, &[]).unwrap();
         let attempt = sel.attempt(LaneIdx::new(0)).unwrap();
         assert_eq!(
             attempt.runs().len(),
@@ -2825,11 +2898,12 @@ mod tests {
         );
         // A package-mode lane over bin-only packages owes nothing.
         let bins = package_mode(listed("bins", &["bin"]));
-        assert!(derive(&[bins], &facts).is_empty());
+        assert!(derive(console, &[bins], &facts).is_empty());
     }
 
     #[test]
     fn a_disabled_phase_constructs_and_validates_nothing() {
+        let console = &crate::output::ConsoleSession::new();
         // Package mode with no packages would be a construction error -
         // but not in a phase that does not run.
         let invalid = package_mode(sweep("pkg"));
@@ -2847,6 +2921,7 @@ mod tests {
         let skip = |p: Phase| matches!(p, Phase::Test | Phase::Clippy);
         let oracle = FeatureOracle::unavailable();
         let all = CheckSelections::build(
+            console,
             &RunSweeps::tested_only(vec![invalid.clone()]),
             &[],
             &skip,
@@ -2860,6 +2935,7 @@ mod tests {
         // The same sweep in an enabled phase is the construction error.
         assert!(
             CheckSelections::build(
+                console,
                 &RunSweeps::tested_only(vec![invalid]),
                 &[],
                 &|_| false,
@@ -2876,6 +2952,7 @@ mod tests {
     /// one compiling a tested lane's build folds onto it there.
     #[test]
     fn lint_lanes_are_selected_by_the_diagnostic_phases_alone() {
+        let console = &crate::output::ConsoleSession::new();
         let lanes = RunSweeps::new(
             vec![sweep("default")],
             vec![sweep("same-shape"), listed("arm", &["a"])],
@@ -2885,6 +2962,7 @@ mod tests {
         assert_eq!(lanes.lint().len(), 2);
         let oracle = FeatureOracle::unavailable();
         let all = CheckSelections::build(
+            console,
             &lanes,
             &[],
             &|_| false,
@@ -2916,23 +2994,24 @@ mod tests {
 
     #[test]
     fn a_refusal_is_stored_not_raised() {
+        let console = &crate::output::ConsoleSession::new();
         let sweeps = vec![listed("ffi", &["a"]), listed("vm", &["b"])];
-        let test = for_check(SelectionPhase::Test, &sweeps, &s(&["z"])).unwrap();
+        let test = for_check(console, SelectionPhase::Test, &sweeps, &s(&["z"])).unwrap();
         assert_eq!(
             test.refusal().unwrap().to_string(),
             "-p z: every sweep's config rules the selection out; zero tests ran"
         );
         assert!(test.check_refusal().is_err());
-        let clippy = for_check(SelectionPhase::Clippy, &sweeps, &s(&["z"])).unwrap();
+        let clippy = for_check(console, SelectionPhase::Clippy, &sweeps, &s(&["z"])).unwrap();
         assert_eq!(
             clippy.refusal().unwrap().to_string(),
             "-p z: every sweep's config rules the selection out (ffi, vm); nothing reached clippy"
         );
         // One admitting sweep is enough; no `-p` never refuses.
-        let ok = for_check(SelectionPhase::Test, &sweeps, &s(&["a"])).unwrap();
+        let ok = for_check(console, SelectionPhase::Test, &sweeps, &s(&["a"])).unwrap();
         assert!(ok.refusal().is_none());
         assert!(
-            for_check(SelectionPhase::Test, &sweeps, &[])
+            for_check(console, SelectionPhase::Test, &sweeps, &[])
                 .unwrap()
                 .refusal()
                 .is_none()
@@ -2975,10 +3054,12 @@ mod tests {
 
     #[test]
     fn exec_projection_collapses_profile_pins_under_one_override() {
+        let console = &crate::output::ConsoleSession::new();
         // `--debug` overrides both sweeps' pins: they execute identically.
         let dev = pinned("dev", ProfilePin::Pinned(SweepProfile::Dev));
         let rel = pinned("rel", ProfilePin::Pinned(SweepProfile::Release));
         let sel = for_brokkr_test(
+            console,
             &[dev.clone(), rel.clone()],
             "a",
             TestPackageSource::Cli,
@@ -2989,8 +3070,14 @@ mod tests {
             matches!(sel.entry(LaneIdx::new(1)), Some(LaneEntry::Deduped(d)) if d.onto() == LaneIdx::new(0))
         );
         // Without the override each pin decides its own profile.
-        let sel =
-            for_brokkr_test(&[dev, rel], "a", TestPackageSource::Cli, &under(None, None)).unwrap();
+        let sel = for_brokkr_test(
+            console,
+            &[dev, rel],
+            "a",
+            TestPackageSource::Cli,
+            &under(None, None),
+        )
+        .unwrap();
         assert!(sel.entries().iter().all(|e| e.attempt().is_some()));
     }
 
@@ -2999,6 +3086,7 @@ mod tests {
     /// neither absorbs the eligible one nor folds onto it.
     #[test]
     fn a_contrary_flag_excludes_a_required_sweep_ahead_of_the_dedupe() {
+        let console = &crate::output::ConsoleSession::new();
         let required = pinned("required", ProfilePin::Required(SweepProfile::Dev));
         let plain = sweep("plain");
         for sweeps in [
@@ -3006,6 +3094,7 @@ mod tests {
             vec![plain.clone(), required.clone()],
         ] {
             let sel = for_brokkr_test(
+                console,
                 &sweeps,
                 "a",
                 TestPackageSource::Cli,
@@ -3035,6 +3124,7 @@ mod tests {
         // executes what the unpinned sweep does and dedupes onto it.
         let sweeps = [plain.clone(), required.clone()];
         let sel = for_brokkr_test(
+            console,
             &sweeps,
             "a",
             TestPackageSource::Cli,
@@ -3046,6 +3136,7 @@ mod tests {
         );
         // No flag: the required pin beats an opposite `[test] debug` default.
         let sel = for_brokkr_test(
+            console,
             std::slice::from_ref(&required),
             "a",
             TestPackageSource::Cli,
@@ -3064,8 +3155,10 @@ mod tests {
 
     #[test]
     fn exec_projection_collapses_two_sweeps_narrowed_to_one_package() {
+        let console = &crate::output::ConsoleSession::new();
         let sweeps = vec![listed("ab", &["a", "b"]), listed("ac", &["a", "c"])];
         let sel = for_brokkr_test(
+            console,
             &sweeps,
             "a",
             TestPackageSource::DefaultPackage,
@@ -3087,10 +3180,12 @@ mod tests {
 
     #[test]
     fn exec_projection_keeps_a_doctest_twin_and_differing_support_builds_apart() {
+        let console = &crate::output::ConsoleSession::new();
         let twin = with_sweep(sweep("docs"), |sweep| {
             sweep.lane_exec = crate::profile::LaneExec::doc_only();
         });
         let sel = for_brokkr_test(
+            console,
             &[sweep("default"), twin],
             "a",
             TestPackageSource::Cli,
@@ -3106,6 +3201,7 @@ mod tests {
             sweep.build_packages = s(&["server"]);
         });
         let sel = for_brokkr_test(
+            console,
             &[sweep("plain"), server],
             "a",
             TestPackageSource::Cli,
@@ -3117,10 +3213,12 @@ mod tests {
 
     #[test]
     fn exec_projection_ignores_provenance() {
+        let console = &crate::output::ConsoleSession::new();
         let sw = sweep("x");
         let oracle = FeatureOracle::unavailable();
         let of = |selection: Selection| {
             let a = Attempt::build(
+                console,
                 &sw,
                 selection,
                 Resolutions::Combined,
@@ -3174,9 +3272,10 @@ mod tests {
 
     #[test]
     fn a_full_run_carries_every_token_without_reading_metadata() {
+        let console = &crate::output::ConsoleSession::new();
         // The configured selection is the domain: nothing can drop, and
         // the oracle (which would fail) is never consulted.
-        let sel = for_check(SelectionPhase::Clippy, &[piners_sweep()], &[]).unwrap();
+        let sel = for_check(console, SelectionPhase::Clippy, &[piners_sweep()], &[]).unwrap();
         let run = &sel.attempt(LaneIdx::new(0)).unwrap().runs()[0];
         assert_eq!(
             run.feature_args(),
@@ -3187,11 +3286,13 @@ mod tests {
 
     #[test]
     fn dash_p_keeps_only_the_tokens_the_narrowed_selection_routes() {
+        let console = &crate::output::ConsoleSession::new();
         let oracle = FeatureOracle::fixed(fixture::piners());
         let sweeps = [piners_sweep()];
         // piners-strategy defines `hotpath` and depends on piners-vm, so
         // `piners-vm/opcode-counts` routes too; runner and harness do not.
         let sel = PhaseSelection::for_check(
+            console,
             SelectionPhase::Test,
             &sweeps,
             &s(&["piners-strategy"]),
@@ -3220,6 +3321,7 @@ mod tests {
 
         // piners-harness depends on every other member: all kept.
         let sel = PhaseSelection::for_check(
+            console,
             SelectionPhase::Test,
             &sweeps,
             &s(&["piners-harness"]),
@@ -3236,8 +3338,10 @@ mod tests {
 
     #[test]
     fn brokkr_test_projects_onto_its_one_package() {
+        let console = &crate::output::ConsoleSession::new();
         let oracle = FeatureOracle::fixed(fixture::piners());
         let sel = PhaseSelection::for_brokkr_test(
+            console,
             &[piners_sweep()],
             "piners-vm",
             TestPackageSource::Cli,
@@ -3256,9 +3360,11 @@ mod tests {
 
     #[test]
     fn package_mode_projects_each_resolution_without_dash_p() {
+        let console = &crate::output::ConsoleSession::new();
         let oracle = FeatureOracle::fixed(fixture::piners());
         let sweeps = [package_mode(piners_sweep())];
-        let sel = PhaseSelection::for_check(SelectionPhase::Test, &sweeps, &[], &oracle).unwrap();
+        let sel = PhaseSelection::for_check(console, SelectionPhase::Test, &sweeps, &[], &oracle)
+            .unwrap();
         let attempt = sel.attempt(LaneIdx::new(0)).unwrap();
         let features: Vec<&[String]> = attempt
             .runs()
@@ -3287,6 +3393,7 @@ mod tests {
 
     #[test]
     fn a_token_no_domain_member_routes_is_left_for_cargo() {
+        let console = &crate::output::ConsoleSession::new();
         let oracle = FeatureOracle::fixed(fixture::piners());
         let sweeps = [featured(
             "typo",
@@ -3294,6 +3401,7 @@ mod tests {
             &["piners-vm/opcode-count", "nonsense", "a/b/c"],
         )];
         let sel = PhaseSelection::for_check(
+            console,
             SelectionPhase::Clippy,
             &sweeps,
             &s(&["piners-runner"]),
@@ -3312,6 +3420,7 @@ mod tests {
 
     #[test]
     fn support_builds_project_onto_the_support_package() {
+        let console = &crate::output::ConsoleSession::new();
         let oracle = FeatureOracle::fixed(fixture::piners());
         // The lane tests vm and strategy; the support build is the runner.
         let sweep = with_sweep(
@@ -3327,6 +3436,7 @@ mod tests {
             |sweep| sweep.build_packages = s(&["piners-runner"]),
         );
         let sel = PhaseSelection::for_check(
+            console,
             SelectionPhase::Test,
             std::slice::from_ref(&sweep),
             &[],
@@ -3363,11 +3473,12 @@ mod tests {
 
     #[test]
     fn invocation_explicit_features_are_never_projected() {
+        let console = &crate::output::ConsoleSession::new();
         let adhoc = with_sweep(piners_sweep(), |sweep| {
             sweep.features.invocation_explicit = true;
         });
         // No oracle consulted, every token kept, under `-p` too.
-        let sel = for_check(SelectionPhase::Test, &[adhoc], &s(&["piners-vm"])).unwrap();
+        let sel = for_check(console, SelectionPhase::Test, &[adhoc], &s(&["piners-vm"])).unwrap();
         let run = &sel.attempt(LaneIdx::new(0)).unwrap().runs()[0];
         assert_eq!(
             run.feature_args(),
@@ -3377,6 +3488,7 @@ mod tests {
 
     #[test]
     fn diagnostics_dedupe_on_the_effective_key() {
+        let console = &crate::output::ConsoleSession::new();
         let oracle = FeatureOracle::fixed(fixture::piners());
         // Two sweeps differing only in a token piners-vm does not route:
         // under `-p piners-vm` they compile the same thing.
@@ -3387,26 +3499,38 @@ mod tests {
             &["piners-vm/opcode-counts", "piners-runner/trace"],
         );
         let sweeps = [a.clone(), b.clone()];
-        let narrowed =
-            PhaseSelection::for_check(SelectionPhase::Clippy, &sweeps, &s(&["piners-vm"]), &oracle)
-                .unwrap();
+        let narrowed = PhaseSelection::for_check(
+            console,
+            SelectionPhase::Clippy,
+            &sweeps,
+            &s(&["piners-vm"]),
+            &oracle,
+        )
+        .unwrap();
         assert!(
             matches!(narrowed.entry(LaneIdx::new(1)), Some(LaneEntry::Deduped(d)) if d.onto() == LaneIdx::new(0))
         );
         // Without `-p` their requests differ: both attempted.
         let full =
-            PhaseSelection::for_check(SelectionPhase::Clippy, &sweeps, &[], &oracle).unwrap();
+            PhaseSelection::for_check(console, SelectionPhase::Clippy, &sweeps, &[], &oracle)
+                .unwrap();
         assert!(full.entries().iter().all(|e| e.attempt().is_some()));
         // A compile input outside the requests still keeps them apart.
         let c = with_sweep(a, |sweep| sweep.rustflags = s(&["--cfg", "x"]));
-        let apart =
-            PhaseSelection::for_check(SelectionPhase::Clippy, &[b, c], &s(&["piners-vm"]), &oracle)
-                .unwrap();
+        let apart = PhaseSelection::for_check(
+            console,
+            SelectionPhase::Clippy,
+            &[b, c],
+            &s(&["piners-vm"]),
+            &oracle,
+        )
+        .unwrap();
         assert!(apart.entries().iter().all(|e| e.attempt().is_some()));
     }
 
     #[test]
     fn brokkr_test_dedupes_on_projected_features() {
+        let console = &crate::output::ConsoleSession::new();
         let oracle = FeatureOracle::fixed(fixture::piners());
         let a = featured("a", &PINERS, &["piners-vm/opcode-counts"]);
         let b = featured(
@@ -3416,6 +3540,7 @@ mod tests {
         );
         let sweeps = [a, b];
         let sel = PhaseSelection::for_brokkr_test(
+            console,
             &sweeps,
             "piners-vm",
             TestPackageSource::Cli,
@@ -3439,8 +3564,16 @@ mod tests {
 
     #[test]
     fn brokkr_test_never_dedupes_an_excluded_lane() {
+        let console = &crate::output::ConsoleSession::new();
         let sweeps = vec![excluding("excl", &["a"]), sweep("plain")];
-        let sel = for_brokkr_test(&sweeps, "a", TestPackageSource::Cli, &debug_of(false)).unwrap();
+        let sel = for_brokkr_test(
+            console,
+            &sweeps,
+            "a",
+            TestPackageSource::Cli,
+            &debug_of(false),
+        )
+        .unwrap();
         assert!(matches!(
             sel.entry(LaneIdx::new(0)),
             Some(LaneEntry::Excluded(_))

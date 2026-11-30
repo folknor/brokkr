@@ -1,6 +1,7 @@
 //! `DevError`, one variant per failure kind, its rendering policy, and the
 //! process exit codes a handler result resolves to.
 
+use crate::output::ConsoleSession;
 use std::borrow::Cow;
 use std::error::Error as StdError;
 use std::fmt;
@@ -45,11 +46,11 @@ impl<'a> ProcessVerdict<'a> {
         }
     }
 
-    pub(crate) fn finish(self) {
+    pub(crate) fn finish(self, console: &ConsoleSession) {
         match &self {
             Self::Success => return,
             Self::SilentExit(_) => {}
-            Self::Failure(error) => crate::output::error(&error.to_string()),
+            Self::Failure(error) => console.error(&error.to_string()),
         }
         std::process::exit(self.code());
     }
@@ -797,8 +798,9 @@ mod tests {
 
     #[test]
     fn a_captured_report_keeps_its_evidence_for_the_final_diagnostic() {
-        let (report, held) = crate::output::capture_errors(|| {
-            crate::output::report_errors(["gate: summary\n".into(), "gate: evidence".into()])
+        let console = &crate::output::ConsoleSession::new();
+        let (report, held) = console.capture_errors(|| {
+            console.report_errors(["gate: summary\n".into(), "gate: evidence".into()])
         });
         assert_eq!(held, ["gate: summary\ngate: evidence"]);
         let result = Err(DevError::ReportedDiagnostic(report));
@@ -807,7 +809,7 @@ mod tests {
             ProcessVerdict::Failure(error) if error.to_string() == "gate: summary\ngate: evidence"
         ));
 
-        let replayed = crate::output::report_error(held.join("\n"));
+        let replayed = console.report_error(held.join("\n"));
         let result = Err(DevError::ReportedDiagnostic(replayed));
         assert!(matches!(
             ProcessVerdict::from_result(&result),

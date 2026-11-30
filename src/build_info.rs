@@ -14,6 +14,7 @@
 //! is told to hide (assume-unchanged, skip-worktree), ignored build inputs,
 //! path dependencies outside the checkout, or cargo's freshness judgment.
 
+use crate::output::ConsoleSession;
 use std::collections::{HashMap, HashSet};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -61,8 +62,12 @@ pub(crate) mod companions {
 
 /// Sample the checkout holding `package_dir`: its HEAD and whether it is
 /// clean. `None` outside a git checkout or when Git has no commit to name.
-pub(crate) fn sample(package_dir: &Path) -> Result<Option<Stamp>, DevError> {
+pub(crate) fn sample(
+    console: &ConsoleSession,
+    package_dir: &Path,
+) -> Result<Option<Stamp>, DevError> {
     let Some(toplevel) = git_line(
+        console,
         package_dir,
         &["rev-parse", "--show-toplevel"],
         |ending, stderr| {
@@ -74,14 +79,14 @@ pub(crate) fn sample(package_dir: &Path) -> Result<Option<Stamp>, DevError> {
         return Ok(None);
     };
     let toplevel = PathBuf::from(std::ffi::OsStr::from_bytes(&toplevel));
-    let Some(sha) = install_head(&toplevel)? else {
+    let Some(sha) = install_head(console, &toplevel)? else {
         return Ok(None);
     };
-    let state = TreeState::read_for_install(&toplevel)?;
-    let dirty = state.for_install();
+    let state = TreeState::read_for_install(console, &toplevel)?;
+    let dirty = state.for_install(console);
     // Install can take action on an inconsistent observation before it
     // publishes a bin. Guard both the status read and the checks of HEAD blobs.
-    if install_head(&toplevel)?.as_deref() != Some(sha.as_slice()) {
+    if install_head(console, &toplevel)?.as_deref() != Some(sha.as_slice()) {
         return Err(DevError::Build(format!(
             "checkout moved while sampling the build stamp in {}; retry install",
             crate::output::path(&toplevel)
@@ -99,8 +104,9 @@ pub(crate) fn sample(package_dir: &Path) -> Result<Option<Stamp>, DevError> {
     }))
 }
 
-fn install_head(toplevel: &Path) -> Result<Option<Vec<u8>>, DevError> {
+fn install_head(console: &ConsoleSession, toplevel: &Path) -> Result<Option<Vec<u8>>, DevError> {
     git_line(
+        console,
         toplevel,
         &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
         // Git's quiet exit 1 covers both unborn and other unresolvable HEADs.
@@ -111,6 +117,7 @@ fn install_head(toplevel: &Path) -> Result<Option<Vec<u8>>, DevError> {
 
 /// Read Git's line as bytes so checkout paths retain their original names.
 fn git_line(
+    console: &ConsoleSession,
     dir: &Path,
     args: &[&str],
     absent: impl Fn(ProcessEnding, &str) -> bool,
@@ -119,6 +126,7 @@ fn git_line(
     // The outside-checkout case matches Git's C-locale diagnostic. These
     // required install reads previously waited for Git however long it took.
     let mut line = match crate::git::run_read(
+        console,
         dir,
         &operation,
         args,
@@ -332,24 +340,31 @@ mod tests {
 
     #[test]
     fn an_unborn_checkout_has_no_stamp_but_a_failed_probe_is_an_error() {
-        let checkout = crate::scope::test_git_tree("build-info", "unborn");
-        assert_eq!(sample(&checkout).unwrap(), None);
-        let err = sample(&checkout.join("missing-directory")).unwrap_err();
+        let console = &crate::output::ConsoleSession::new();
+        let checkout = crate::scope::test_git_tree(console, "build-info", "unborn");
+        assert_eq!(sample(console, &checkout).unwrap(), None);
+        let err = sample(console, &checkout.join("missing-directory")).unwrap_err();
         assert!(err.to_string().contains("cannot run git"));
     }
 
     #[test]
     fn git_top_level_preserves_non_utf8_and_trailing_space() {
+        let console = &crate::output::ConsoleSession::new();
         use std::os::unix::ffi::OsStrExt;
 
-        let original = crate::scope::test_git_tree("build-info", "native-path");
+        let original = crate::scope::test_git_tree(console, "build-info", "native-path");
         let moved = original.join(std::ffi::OsStr::from_bytes(b"checkout-\xff "));
         std::fs::create_dir(&moved).unwrap();
         std::fs::rename(original.join(".git"), moved.join(".git")).unwrap();
         let expected = moved.canonicalize().unwrap();
-        let top = git_line(&moved, &["rev-parse", "--show-toplevel"], |_, _| false)
-            .unwrap()
-            .unwrap();
+        let top = git_line(
+            console,
+            &moved,
+            &["rev-parse", "--show-toplevel"],
+            |_, _| false,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(top.as_slice(), expected.as_os_str().as_bytes());
     }
 

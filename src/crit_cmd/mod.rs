@@ -37,6 +37,7 @@
 //! once, `[cargo_env]` included, and the stamp is read from that same frozen
 //! environment before cargo starts.
 
+use crate::output::ConsoleSession;
 mod discover;
 mod stamp;
 mod store;
@@ -98,6 +99,7 @@ pub struct CritArgs {
 /// tree with no `brokkr.toml`; when present, it supplies the already-loaded
 /// config and source provenance used by tree-state policy.
 pub(crate) fn run(
+    console: &ConsoleSession,
     args: &CritArgs,
     detection: Option<&crate::project::Detection>,
     run_log: Option<&crate::run_log::RunLog<'_>>,
@@ -149,7 +151,7 @@ pub(crate) fn run(
 
     // Listing what we recorded needs neither cargo nor the lock.
     if args.baselines {
-        list_baselines(&store);
+        list_baselines(console, &store);
         return Ok(());
     }
 
@@ -171,13 +173,14 @@ pub(crate) fn run(
     let pinned_commit = args
         .commit
         .as_deref()
-        .map(|rev| crate::git::resolve_commit(build_root.as_path(), rev))
+        .map(|rev| crate::git::resolve_commit(console, build_root.as_path(), rev))
         .transpose()?;
     let baseline = match (&compare, args.target.as_deref()) {
         // Comparison samples nothing, and the bare index measures nothing;
         // neither needs a name, and neither should be blocked by a dirty tree.
         (Some(_), _) | (_, None) => None,
         (None, Some(_)) => Some(resolve_baseline_name(
+            console,
             build_root.as_path(),
             &included_config_files,
             detection.and_then(crate::git::sluggrs_baseline_root),
@@ -201,6 +204,7 @@ pub(crate) fn run(
     // checked out is the code tree rather than the config directory above it.
     // Worktree, toolchain and target-dir narration is run-log only.
     with_worktree(
+        console,
         project.as_ref(),
         project_root,
         build_root,
@@ -214,12 +218,12 @@ pub(crate) fn run(
             // The lock context's state root is the *project* root, what
             // `brokkr lock` displays. The Cargo launch checks its prepared
             // target and build directories in the tree selected here.
-            let _lock = acquire_cmd_lock(project.as_ref(), project_root, wt, run_log)?;
+            let _lock = acquire_cmd_lock(console, project.as_ref(), project_root, wt, run_log)?;
             let build_root = wt.as_path();
 
-            let (targets, workspace_root) = discover::discover_some(build_root)?;
+            let (targets, workspace_root) = discover::discover_some(console, build_root)?;
             let Some(wanted) = args.target.as_deref() else {
-                output::run_msg(discover::index(&targets).trim_end());
+                console.run_msg(discover::index(&targets).trim_end());
                 return Ok(());
             };
             let target = discover::resolve(&targets, wanted)?;
@@ -231,7 +235,7 @@ pub(crate) fn run(
                         b,
                         git_root: &git_root,
                     };
-                    compare_baselines(&store, build_root, target, &sides, args, &_lock)
+                    compare_baselines(console, &store, build_root, target, &sides, args, &_lock)
                 }
                 (None, Some(name)) => {
                     let run = Measurement {
@@ -241,7 +245,7 @@ pub(crate) fn run(
                         baseline: name,
                         live_check: live_check.as_ref(),
                     };
-                    measure(&store, &run, args, &_lock)
+                    measure(console, &store, &run, args, &_lock)
                 }
                 // Unreachable: a named target with no `--compare` always
                 // resolved a baseline above.
@@ -316,17 +320,18 @@ impl Measurement<'_> {
     /// the commit the label names, `when` saying which point of the run.
     /// The checks are endpoints: the hold coordinates brokkr runs, and an
     /// edit made and undone between two of them goes unseen.
-    fn check_live_label(&self, when: &str) -> Result<(), DevError> {
+    fn check_live_label(&self, console: &ConsoleSession, when: &str) -> Result<(), DevError> {
         let Some(check) = self.live_check else {
             return Ok(());
         };
-        check_baseline_head(self.build_root, self.baseline)?;
+        check_baseline_head(console, self.build_root, self.baseline)?;
         let dirty = is_dirty(
+            console,
             self.build_root,
             check.included_config_files,
             check.approved_baseline_root,
         )?;
-        check_baseline_head(self.build_root, self.baseline)?;
+        check_baseline_head(console, self.build_root, self.baseline)?;
         if dirty {
             return Err(DevError::Preflight(vec![
                 format!(
@@ -343,23 +348,24 @@ impl Measurement<'_> {
 
 /// Sample the current tree (or the `--commit` worktree) into a named baseline.
 fn measure(
+    console: &ConsoleSession,
     store: &Store,
     run: &Measurement<'_>,
     args: &CritArgs,
     lock: &crate::lockfile::LockGuard,
 ) -> Result<(), DevError> {
     // Under the hold `lock` is a guard of, before anything is sampled.
-    crate::serve::refuse_measurement("a criterion sampling run")?;
+    crate::serve::refuse_measurement(console, "a criterion sampling run")?;
 
     let (target, baseline) = (run.target, run.baseline);
     let extend = plan_extension(store, baseline, args.replace)?;
-    store.fresh_stage()?;
-    let result = measure_staged(store, run, args, &extend, lock);
+    store.fresh_stage(console)?;
+    let result = measure_staged(console, store, run, args, &extend, lock);
     if result.is_err() {
-        store.discard_stage();
+        store.discard_stage(console);
     }
     let saved = result?;
-    output::bench_msg(&format!(
+    console.bench_msg(&format!(
         "saved {saved} benchmark{} into baseline '{baseline}' - compare with \
          `brokkr crit {} --compare {baseline} <other>`",
         if saved == 1 { "" } else { "s" },
@@ -371,6 +377,7 @@ fn measure(
 /// The run inside the fresh stage `measure` made, up to and including the
 /// publishing rename.
 fn measure_staged(
+    console: &ConsoleSession,
     store: &Store,
     run: &Measurement<'_>,
     args: &CritArgs,
@@ -382,8 +389,9 @@ fn measure_staged(
     let criterion_dir = Store::criterion_of(stage);
     let mut criterion_args = vec!["--save-baseline".to_owned(), baseline.to_owned()];
     criterion_args.extend(args.args.iter().cloned());
-    let launch = prepare_bench(&criterion_dir, build_root, target, &criterion_args)?;
+    let launch = prepare_bench(console, &criterion_dir, build_root, target, &criterion_args)?;
     let mut new = stamp::Stamp::capture(
+        console,
         build_root,
         crate::rustflags::EffectiveEnv::full(launch.inputs.env()),
     )?;
@@ -418,17 +426,18 @@ fn measure_staged(
     };
     // As close to the spawn as the run allows: the lock wait, discovery and
     // launch preparation can all outlast the status read before the lock.
-    run.check_live_label("while waiting to measure")?;
-    output::bench_msg(&format!(
+    run.check_live_label(console, "while waiting to measure")?;
+    console.bench_msg(&format!(
         "measuring {} into baseline '{baseline}'",
         target.name
     ));
-    run_bench(&launch, build_root, lock)?;
-    run.check_live_label("during the measurement")?;
+    run_bench(console, &launch, build_root, lock)?;
+    run.check_live_label(console, "during the measurement")?;
 
     // Read after cargo returns, since Cargo may amend the lockfile while it
     // resolves; at the workspace root Cargo reported, whatever seeded it.
     let lockfile = crate::worktree_lock::lockfile_digest(
+        console,
         &run.workspace_root.join(crate::worktree_lock::ROOT_LOCKFILE),
     );
     let stamp = match extend {
@@ -469,8 +478,8 @@ fn measure_staged(
     }
     // Written after the child and its checks, so nothing it did reaches the
     // stamp; the writer replaces whatever stands at the path.
-    stamp::write_file(&Store::stamp_of(stage), stamp)?;
-    store.publish(baseline, exchange)?;
+    stamp::write_file(console, &Store::stamp_of(stage), stamp)?;
+    store.publish(console, baseline, exchange)?;
     Ok(saved)
 }
 
@@ -483,6 +492,7 @@ struct Sides<'a> {
 
 /// Diff two stored baselines without sampling.
 fn compare_baselines(
+    console: &ConsoleSession,
     store: &Store,
     build_root: &Path,
     target: &BenchTarget,
@@ -502,11 +512,11 @@ fn compare_baselines(
         )));
     }
     // Resolved under the lock, so no measuring run publishes in between.
-    let (a, source_a) = resolve_stored_baseline(store, sides.git_root, sides.a)?;
-    let (b, source_b) = resolve_stored_baseline(store, sides.git_root, sides.b)?;
-    check_environments((&a, &source_a), (&b, &source_b), args.lenient)?;
+    let (a, source_a) = resolve_stored_baseline(console, store, sides.git_root, sides.a)?;
+    let (b, source_b) = resolve_stored_baseline(console, store, sides.git_root, sides.b)?;
+    check_environments(console, (&a, &source_a), (&b, &source_b), args.lenient)?;
 
-    let stage = store.fresh_stage()?;
+    let stage = store.fresh_stage(console)?;
     let result = (|| {
         let results_a = store::project(&source_a.criterion_root(), &a)?;
         let results_b = store::project(&source_b.criterion_root(), &b)?;
@@ -540,6 +550,7 @@ fn compare_baselines(
         ];
         criterion_args.extend(args.args.iter().cloned());
         let launch = prepare_bench(
+            console,
             &Store::criterion_of(&stage),
             build_root,
             target,
@@ -549,12 +560,12 @@ fn compare_baselines(
             build_root,
             crate::rustflags::EffectiveEnv::full(launch.inputs.env()),
         )?;
-        output::bench_msg(&format!(
+        console.bench_msg(&format!(
             "comparing '{b}' ({SIDE_B}) against '{a}' ({SIDE_A}) (no sampling)"
         ));
-        run_bench(&launch, build_root, lock)
+        run_bench(console, &launch, build_root, lock)
     })();
-    store.discard_stage();
+    store.discard_stage(console);
     result
 }
 
@@ -564,6 +575,7 @@ fn compare_baselines(
 /// checkout, looks up the full object id first, then historical labels that
 /// uniquely abbreviate that object in this repo.
 fn resolve_stored_baseline(
+    console: &ConsoleSession,
     store: &Store,
     git_root: &Path,
     name: &str,
@@ -580,14 +592,14 @@ fn resolve_stored_baseline(
             "no baseline '{name}' recorded; `brokkr crit --baselines` lists what exists"
         ))
     };
-    let Ok(commit) = crate::git::resolve_commit(git_root, name) else {
+    let Ok(commit) = crate::git::resolve_commit(console, git_root, name) else {
         return Err(missing());
     };
     if let Some(source) = store.lookup(commit.as_str())? {
         return Ok((commit.as_str().to_owned(), source));
     }
     let short = commit.short();
-    if crate::git::uniquely_abbreviates(git_root, short.as_str(), &commit)
+    if crate::git::uniquely_abbreviates(console, git_root, short.as_str(), &commit)
         && let Some(source) = store.lookup(short.as_str())?
     {
         return Ok((short.as_str().to_owned(), source));
@@ -600,7 +612,7 @@ fn resolve_stored_baseline(
                 && n.bytes().all(|b| b.is_ascii_hexdigit())
                 && n.as_str() != short.as_str()
                 && commit.as_str().starts_with(n.as_str())
-                && crate::git::uniquely_abbreviates(git_root, n, &commit)
+                && crate::git::uniquely_abbreviates(console, git_root, n, &commit)
         })
         .collect();
     match legacy.as_slice() {
@@ -623,6 +635,7 @@ fn resolve_stored_baseline(
 /// unanswered, not a pass. `--lenient` downgrades that to a warning exactly
 /// as it does a mismatch.
 fn check_environments(
+    console: &ConsoleSession,
     (a, source_a): (&str, &Source),
     (b, source_b): (&str, &Source),
     lenient: bool,
@@ -639,7 +652,7 @@ fn check_environments(
         (Ok(sa), Ok(sb)) => (sa, sb),
         (Err(e), _) | (_, Err(e)) => {
             if lenient {
-                output::warn(&format!(
+                console.warn(&format!(
                     "{e}\ncomparing anyway (--lenient); build environments were not checked"
                 ));
                 return Ok(());
@@ -660,7 +673,7 @@ fn check_environments(
         .into_iter()
         .partition(|(field, _, _)| field == stamp::CARGO_LOCK);
     if !lockfile.is_empty() {
-        output::warn(&format!(
+        console.warn(&format!(
             "'{a}' and '{b}' read different Cargo.lock bytes after their runs; dependency \
              resolution may account for part of the delta"
         ));
@@ -677,7 +690,7 @@ fn check_environments(
     }
     if lenient {
         lines.push("comparing anyway (--lenient); the delta may be an artefact".into());
-        output::warn(&lines.join("\n"));
+        console.warn(&lines.join("\n"));
         return Ok(());
     }
     lines.push(
@@ -701,6 +714,7 @@ fn check_environments(
 /// commit names the baseline, and whose cleanliness decides whether a name can
 /// be derived at all. The config directory above it may not even be a git repo.
 fn resolve_baseline_name(
+    console: &ConsoleSession,
     build_root: &Path,
     included_config_files: &[PathBuf],
     approved_baseline_root: Option<&Path>,
@@ -715,11 +729,16 @@ fn resolve_baseline_name(
     if let Some(commit) = pinned_commit {
         return Ok(commit.as_str().to_owned());
     }
-    let commit = crate::git::resolve_commit(build_root, "HEAD")?;
-    let dirty = is_dirty(build_root, included_config_files, approved_baseline_root)?;
+    let commit = crate::git::resolve_commit(console, build_root, "HEAD")?;
+    let dirty = is_dirty(
+        console,
+        build_root,
+        included_config_files,
+        approved_baseline_root,
+    )?;
     // Status can read additional HEAD blobs to account for policy edits.
     // Compare full IDs after all of those reads, before trusting the sample.
-    check_baseline_head(build_root, commit.as_str())?;
+    check_baseline_head(console, build_root, commit.as_str())?;
     if dirty {
         return Err(DevError::Preflight(vec![
             format!(
@@ -734,8 +753,12 @@ fn resolve_baseline_name(
     Ok(commit.as_str().to_owned())
 }
 
-fn check_baseline_head(build_root: &Path, expected: &str) -> Result<(), DevError> {
-    let head = crate::git::resolve_commit(build_root, "HEAD")?;
+fn check_baseline_head(
+    console: &ConsoleSession,
+    build_root: &Path,
+    expected: &str,
+) -> Result<(), DevError> {
+    let head = crate::git::resolve_commit(console, build_root, "HEAD")?;
     if head.as_str() != expected {
         return Err(DevError::Preflight(vec![format!(
             "HEAD changed from {expected} to {head} while preparing the baseline. Retry the run."
@@ -749,16 +772,18 @@ fn check_baseline_head(build_root: &Path, expected: &str) -> Result<(), DevError
 /// outputs, sluggrs approvals, and an unchanged toolchain pin moved aside
 /// by brokkr.
 fn is_dirty(
+    console: &ConsoleSession,
     build_root: &Path,
     included_config_files: &[PathBuf],
     approved_baseline_root: Option<&Path>,
 ) -> Result<bool, DevError> {
     crate::git::TreeState::read_for_measurement(
+        console,
         build_root,
         included_config_files,
         approved_baseline_root,
     )
-    .map(|state| state.for_measurement())
+    .map(|state| state.for_measurement(console))
     .ok_or_else(|| {
         DevError::Preflight(vec![format!(
             "could not determine git status for {}",
@@ -769,10 +794,10 @@ fn is_dirty(
 
 /// Print the recorded baselines and the environment each was taken under.
 /// Unlocked and best effort: a run publishing meanwhile can be missed.
-fn list_baselines(store: &Store) {
+fn list_baselines(console: &ConsoleSession, store: &Store) {
     let names = store.names();
     if names.is_empty() {
-        output::run_msg("no baselines recorded; `brokkr crit <target>` measures one");
+        console.run_msg("no baselines recorded; `brokkr crit <target>` measures one");
         return;
     }
 
@@ -788,7 +813,7 @@ fn list_baselines(store: &Store) {
         };
         msg.push_str(&format!("  {name}  {summary}\n"));
     }
-    output::run_msg(msg.trim_end());
+    console.run_msg(msg.trim_end());
 }
 
 /// One `cargo bench`, prepared once: its arguments and the frozen
@@ -802,6 +827,7 @@ struct BenchLaunch {
 }
 
 fn prepare_bench(
+    console: &ConsoleSession,
     criterion_home: &Path,
     build_root: &Path,
     target: &BenchTarget,
@@ -811,7 +837,9 @@ fn prepare_bench(
         stamp::CRITERION_HOME.into(),
         criterion_home.display().to_string(), // display-contract: Criterion environment value
     )];
-    env.extend(crate::build_purpose::environment::worktree_env(build_root)?);
+    env.extend(crate::build_purpose::environment::worktree_env(
+        console, build_root,
+    )?);
     let shape = crate::build_purpose::resolve(crate::build_purpose::Request {
         purpose: crate::build_purpose::Purpose::Crit,
         profile: crate::build_purpose::Profile::Bench,
@@ -829,10 +857,10 @@ fn prepare_bench(
         cargo_args.extend(criterion_args.iter().cloned());
     }
     if let Some((_, dir)) = shape.env.iter().find(|(key, _)| key == "CARGO_TARGET_DIR") {
-        output::detail(&format!("isolating worktree build target dir -> {dir}"));
+        console.detail(&format!("isolating worktree build target dir -> {dir}"));
     }
-    let interrupts = crate::shutdown::SigtermGuard::install();
-    let inputs = CargoInputs::prepare(&cargo_args, build_root, &shape.env)?;
+    let interrupts = crate::shutdown::SigtermGuard::install(console);
+    let inputs = CargoInputs::prepare(console, &cargo_args, build_root, &shape.env)?;
     // `[cargo_env]` may name the variable too; criterion must get the home
     // brokkr staged and checked, or it writes or reads somewhere else.
     let frozen = crate::rustflags::EffectiveEnv::full(inputs.env()).get_os(stamp::CRITERION_HOME);
@@ -858,13 +886,15 @@ fn prepare_bench(
 /// `brokkr lock` can't show it and `kill --hard` can't target it, and a SIGTERM
 /// to brokkr orphans a benchmark that then runs on unattended.
 fn run_bench(
+    console: &ConsoleSession,
     launch: &BenchLaunch,
     build_root: &Path,
     lock: &crate::lockfile::LockGuard,
 ) -> Result<(), DevError> {
-    output::build_msg(&format!("cargo {}", launch.args.join(" ")));
+    console.build_msg(&format!("cargo {}", launch.args.join(" ")));
     let arg_refs: Vec<&str> = launch.args.iter().map(String::as_str).collect();
     let out = output::child::run_passthrough_full_env(
+        console,
         Path::new("cargo"),
         &arg_refs,
         build_root,
@@ -899,6 +929,7 @@ mod tests {
 
     #[test]
     fn colliding_short_ids_get_distinct_automatic_baseline_names() {
+        let console = &crate::output::ConsoleSession::new();
         let first: crate::git::Commit = format!("012345678{}", "a".repeat(31))
             .parse()
             .expect("first id");
@@ -908,8 +939,15 @@ mod tests {
         assert_eq!(first.short(), second.short());
 
         for commit in [&first, &second] {
-            let name = resolve_baseline_name(Path::new("."), &[], None, &args(None), Some(commit))
-                .expect("automatic baseline name");
+            let name = resolve_baseline_name(
+                console,
+                Path::new("."),
+                &[],
+                None,
+                &args(None),
+                Some(commit),
+            )
+            .expect("automatic baseline name");
             assert_eq!(name, commit.as_str());
         }
     }
@@ -918,14 +956,23 @@ mod tests {
     /// in the store still resolves for a comparison.
     #[test]
     fn the_label_cap_binds_new_recordings_only() {
+        let console = &crate::output::ConsoleSession::new();
         let long = "a".repeat(201);
         let at_limit = "a".repeat(200);
         assert_eq!(
-            resolve_baseline_name(Path::new("."), &[], None, &args(Some(&at_limit)), None).unwrap(),
+            resolve_baseline_name(
+                console,
+                Path::new("."),
+                &[],
+                None,
+                &args(Some(&at_limit)),
+                None
+            )
+            .unwrap(),
             at_limit
         );
         assert!(matches!(
-            resolve_baseline_name(Path::new("."), &[], None, &args(Some(&long)), None),
+            resolve_baseline_name(console, Path::new("."), &[], None, &args(Some(&long)), None),
             Err(DevError::Refused(_))
         ));
 
@@ -933,12 +980,13 @@ mod tests {
         let home = state.join("bench").join("labels").join(&long);
         std::fs::create_dir_all(&home).unwrap();
         stamp::write_file(
+            console,
             &Store::stamp_of(&home),
             &stamp::Stamp::parse("rustc=1\n").unwrap(),
         )
         .unwrap();
         let store = Store::new(state.join("bench"));
-        let (found, _) = resolve_stored_baseline(&store, Path::new("."), &long).unwrap();
+        let (found, _) = resolve_stored_baseline(console, &store, Path::new("."), &long).unwrap();
         assert_eq!(found, long);
     }
 
@@ -946,9 +994,10 @@ mod tests {
     /// criterion writes itself.
     #[test]
     fn an_operator_label_cannot_claim_an_automatic_name() {
+        let console = &crate::output::ConsoleSession::new();
         for bad in ["a".repeat(40), "new".to_owned(), "change".to_owned()] {
             assert!(matches!(
-                resolve_baseline_name(Path::new("."), &[], None, &args(Some(&bad)), None),
+                resolve_baseline_name(console, Path::new("."), &[], None, &args(Some(&bad)), None),
                 Err(DevError::Refused(_))
             ));
         }

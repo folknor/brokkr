@@ -9,6 +9,7 @@
 //! the parsed variant, so handlers match on it instead of re-checking
 //! presence.
 
+use crate::output::ConsoleSession;
 pub mod litehtml;
 pub mod sluggrs;
 
@@ -25,7 +26,11 @@ pub enum ProjectConfig {
 impl ProjectConfig {
     /// Parse only the section owned by this project and reject any known
     /// project section attached to a different project identity.
-    pub(crate) fn parse(project: &Project, table: &toml::Table) -> Result<Self, DevError> {
+    pub(crate) fn parse(
+        console: &ConsoleSession,
+        project: &Project,
+        table: &toml::Table,
+    ) -> Result<Self, DevError> {
         for section in PROJECT_SECTIONS {
             if table.contains_key(section.key) && project != &section.owner {
                 return Err(DevError::Config(format!(
@@ -44,12 +49,12 @@ impl ProjectConfig {
         };
         let value = table.get(section.key);
         match section.handler {
-            SectionHandler::Active(parse) => parse(value),
+            SectionHandler::Active(parse) => parse(console, value),
             SectionHandler::Retired(warning) => {
                 // Raw values, even non-tables, stay visible through config()
                 // and from paths. The warning is the only action on this key.
                 if value.is_some() {
-                    crate::output::warn(warning);
+                    console.warn(warning);
                 }
                 Ok(Self::Generic)
             }
@@ -65,7 +70,7 @@ pub(crate) struct ProjectSection {
 
 #[derive(Clone, Copy)]
 enum SectionHandler {
-    Active(fn(Option<&toml::Value>) -> Result<ProjectConfig, DevError>),
+    Active(fn(&ConsoleSession, Option<&toml::Value>) -> Result<ProjectConfig, DevError>),
     Retired(&'static str),
 }
 
@@ -75,14 +80,16 @@ pub(crate) const PROJECT_SECTIONS: &[ProjectSection] = &[
     ProjectSection {
         key: "litehtml",
         owner: Project::Litehtml,
-        handler: SectionHandler::Active(|value| {
-            litehtml::parse(value).map(ProjectConfig::Litehtml)
+        handler: SectionHandler::Active(|console, value| {
+            litehtml::parse(console, value).map(ProjectConfig::Litehtml)
         }),
     },
     ProjectSection {
         key: "sluggrs",
         owner: Project::Sluggrs,
-        handler: SectionHandler::Active(|value| sluggrs::parse(value).map(ProjectConfig::Sluggrs)),
+        handler: SectionHandler::Active(|console, value| {
+            sluggrs::parse(console, value).map(ProjectConfig::Sluggrs)
+        }),
     },
     ProjectSection {
         key: "ratatoskr",

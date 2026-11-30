@@ -18,6 +18,7 @@
 //!
 //! `docs/commands/run.md` ("How a program is launched") is the contract.
 
+use crate::output::ConsoleSession;
 use std::ffi::{OsStr, OsString};
 use std::io::{Read as _, Write as _};
 use std::os::fd::AsRawFd as _;
@@ -81,6 +82,7 @@ pub(crate) struct PeerPlan {
 /// the failure channel and removes both files.
 #[derive(Debug)]
 pub(crate) struct Prepared {
+    console: ConsoleSession,
     plan: PathBuf,
     receipt: PathBuf,
     config_arg: String,
@@ -126,8 +128,13 @@ impl Prepared {
     /// Write `plan` for a cargo invocation whose runner key is
     /// `target.TRIPLE.runner`; `string` writes the override as a string, to
     /// replace a user's string-valued runner without cargo's merge error.
-    pub(crate) fn new(plan: &CargoPlan, triple: &str, string: bool) -> Result<Self, DevError> {
-        let helper = helper::path()?;
+    pub(crate) fn new(
+        console: &ConsoleSession,
+        plan: &CargoPlan,
+        triple: &str,
+        string: bool,
+    ) -> Result<Self, DevError> {
+        let helper = helper::path(console)?;
         let launch = crate::user_dirs::launch_dir().ok_or_else(|| {
             DevError::Config("cannot write a launch plan: $HOME is not set".into())
         })?;
@@ -138,8 +145,14 @@ impl Prepared {
         let plan_path = base.join(format!("{stem}.plan"));
         let receipt = with_suffix(&plan_path, protocol::RECEIPT_SUFFIX);
         let config_arg = runner_config(triple, &helper, protocol::PLAN_MODE, &plan_path, string)?;
-        write_plan(&plan_path, &receipt, &encode_wire(WirePlan::Cargo(plan))?)?;
+        write_plan(
+            console,
+            &plan_path,
+            &receipt,
+            &encode_wire(WirePlan::Cargo(plan))?,
+        )?;
         Ok(Self {
+            console: console.clone(),
             failures: FailureChannel::bind(&plan_path),
             plan: plan_path,
             receipt,
@@ -252,18 +265,19 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 impl Drop for Prepared {
     fn drop(&mut self) {
+        let console = &self.console;
         // Keep the plan's claim until the receipt is gone.
         for path in [&self.receipt, &self.plan] {
-            remove_launch_file(path);
+            remove_launch_file(console, path);
         }
     }
 }
 
-fn remove_launch_file(path: &Path) {
+fn remove_launch_file(console: &ConsoleSession, path: &Path) {
     match std::fs::remove_file(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => crate::output::warn(&format!(
+        Err(e) => console.warn(&format!(
             "could not remove launch file {}: {e}",
             crate::output::path(path)
         )),
@@ -273,7 +287,12 @@ fn remove_launch_file(path: &Path) {
 /// Claim the pair by creating the plan exclusively. The helper creates the
 /// receipt exclusively when it starts. Refuse a name with an existing receipt
 /// so it can never be mistaken for evidence of this launch.
-fn write_plan(plan: &Path, receipt: &Path, body: &[u8]) -> std::io::Result<()> {
+fn write_plan(
+    console: &ConsoleSession,
+    plan: &Path,
+    receipt: &Path,
+    body: &[u8],
+) -> std::io::Result<()> {
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -292,7 +311,7 @@ fn write_plan(plan: &Path, receipt: &Path, body: &[u8]) -> std::io::Result<()> {
     };
     if wrote.is_err() {
         drop(file);
-        remove_launch_file(plan);
+        remove_launch_file(console, plan);
     }
     wrote
 }
@@ -450,17 +469,18 @@ mod tests {
 
     #[test]
     fn a_launch_plan_never_reuses_an_existing_plan_or_receipt() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("launch", "exclusive_plan");
         let plan = root.join("id.plan");
         let receipt = root.join("id.plan.receipt");
-        write_plan(&plan, &receipt, b"existing plan").unwrap();
-        let err = write_plan(&plan, &receipt, b"new plan").unwrap_err();
+        write_plan(console, &plan, &receipt, b"existing plan").unwrap();
+        let err = write_plan(console, &plan, &receipt, b"new plan").unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(&plan).unwrap(), b"existing plan");
         std::fs::remove_file(&plan).unwrap();
 
         std::os::unix::fs::symlink("missing", &receipt).unwrap();
-        let err = write_plan(&plan, &receipt, b"new plan").unwrap_err();
+        let err = write_plan(console, &plan, &receipt, b"new plan").unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         assert!(!plan.exists());
         assert_eq!(std::fs::read_link(&receipt).unwrap(), Path::new("missing"));
@@ -468,8 +488,10 @@ mod tests {
 
     #[test]
     fn a_receipt_distinguishes_arrival_exec_failure_and_partial_records() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("launch", "receipt-record");
         let prepared = Prepared {
+            console: console.clone(),
             plan: root.join("id.plan"),
             receipt: root.join("id.plan.receipt"),
             config_arg: String::new(),
@@ -521,6 +543,7 @@ mod tests {
     #[cfg(launch_helper)]
     #[test]
     fn the_helper_distinguishes_setup_failure_exec_failure_and_program_exit() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("launch", "plan-round-trip");
         let cwd = root.join("live directory");
         std::fs::create_dir(&cwd).unwrap();
@@ -556,7 +579,7 @@ mod tests {
         ] {
             let plan = root.join(format!("{name}.plan"));
             let receipt = root.join(format!("{name}.plan.receipt"));
-            write_plan(&plan, &receipt, &body).unwrap();
+            write_plan(console, &plan, &receipt, &body).unwrap();
             let output = std::process::Command::new(&helper)
                 .current_dir(&root)
                 .env_clear()
@@ -579,6 +602,7 @@ mod tests {
     #[cfg(launch_helper)]
     #[test]
     fn the_helper_searches_a_bare_runner_as_execvp_does() {
+        let console = &crate::output::ConsoleSession::new();
         use std::os::unix::fs::PermissionsExt as _;
         let root = crate::test_scratch::scratch("launch", "runner-search");
         // The helper and the shell report directories as getcwd does.
@@ -613,7 +637,7 @@ mod tests {
             .unwrap();
             let plan = root.join(format!("{name}.plan"));
             let receipt = root.join(format!("{name}.plan.receipt"));
-            write_plan(&plan, &receipt, &body).unwrap();
+            write_plan(console, &plan, &receipt, &body).unwrap();
             let output = std::process::Command::new(&helper)
                 .current_dir(&root)
                 .env_clear()

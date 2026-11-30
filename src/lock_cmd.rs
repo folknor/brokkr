@@ -5,6 +5,7 @@
 //! kill` cancels its [`KillScope`]'s queued commands, then stops the holder
 //! when it is in scope, and lists the scope's serves as left running.
 
+use crate::output::ConsoleSession;
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -14,13 +15,13 @@ use crate::lockfile;
 use crate::output;
 use crate::process::pidfd::{GroupDelivery, ProcessGroup};
 
-pub(crate) fn cmd_lock() -> Result<(), DevError> {
-    let holder = holder_status();
-    queue_status();
+pub(crate) fn cmd_lock(console: &ConsoleSession) -> Result<(), DevError> {
+    let holder = holder_status(console);
+    queue_status(console);
     // The serves hold no lock but are the other thing a measurement waits
     // on: they make it refuse (`crate::serve`).
-    for line in crate::serve::lock_report() {
-        output::lock_msg(&format!("serve: {line}"));
+    for line in crate::serve::lock_report(console) {
+        console.lock_msg(&format!("serve: {line}"));
     }
     holder
 }
@@ -77,9 +78,9 @@ fn unreadable_waiter(token: &lockfile::RunToken, why: &str) -> String {
 
 /// `brokkr lock`'s queue lines, oldest first. Reads only: a dead waiter's
 /// leftover is not listed. The next waiter sweeps it.
-fn queue_status() {
+fn queue_status(console: &ConsoleSession) {
     let Some(dir) = lockfile::queue_dir() else {
-        output::warn("cannot locate the lock queue because $HOME is not set or is empty");
+        console.warn("cannot locate the lock queue because $HOME is not set or is empty");
         return;
     };
     match lockfile::queue::list(&dir) {
@@ -90,28 +91,28 @@ fn queue_status() {
                     lockfile::queue::Standing::Cancelling => "queued, cancelled",
                 };
                 match &entry.record {
-                    Ok(record) => output::lock_msg(&format!("{state}: {}", waiter_label(record))),
-                    Err(why) => output::warn(&format!(
+                    Ok(record) => console.lock_msg(&format!("{state}: {}", waiter_label(record))),
+                    Err(why) => console.warn(&format!(
                         "{state}: {}",
                         unreadable_waiter(&entry.token, why)
                     )),
                 }
             }
         }
-        Err(e) => output::warn(&format!(
+        Err(e) => console.warn(&format!(
             "cannot read the lock queue {}: {e}",
             output::path(&dir)
         )),
     }
 }
 
-fn holder_status() -> Result<(), DevError> {
+fn holder_status(console: &ConsoleSession) -> Result<(), DevError> {
     let Some(info) = lockfile::status()? else {
-        output::lock_msg("no active lock");
+        console.lock_msg("no active lock");
         return Ok(());
     };
     if info.pid == 0 {
-        output::lock_msg("the lock is held, but its holder's record cannot be read");
+        console.lock_msg("the lock is held, but its holder's record cannot be read");
         return Ok(());
     }
 
@@ -125,17 +126,17 @@ fn holder_status() -> Result<(), DevError> {
         match crate::lock_service::request_status(&info) {
             crate::lock_service::Reply::Status(s) => {
                 let s = fresher_status(&info, s);
-                print_holder_status(&info, &s);
+                print_holder_status(console, &info, &s);
                 return Ok(());
             }
             crate::lock_service::Reply::Busy => {
-                output::lock_msg(&invocation);
-                output::lock_msg("the holder was mid-update; run `brokkr lock` again for details");
-                output::lock_msg(&format!("root: {}", info.project_root));
+                console.lock_msg(&invocation);
+                console.lock_msg("the holder was mid-update; run `brokkr lock` again for details");
+                console.lock_msg(&format!("root: {}", info.project_root));
                 return Ok(());
             }
             crate::lock_service::Reply::InvalidStatus(reason) => {
-                output::lock_msg(&format!(
+                console.lock_msg(&format!(
                     "the holder's status reply could not be decoded ({reason}); showing lock-file details"
                 ));
                 unanswered = format!("its status reply could not be decoded ({reason})");
@@ -153,7 +154,7 @@ fn holder_status() -> Result<(), DevError> {
         }
     }
     if let Some(hint) = lockfile::same_agent_hint(&info) {
-        output::lock_msg(&hint);
+        console.lock_msg(&hint);
     }
 
     // The holder did not answer (no socket, or it is stopped).
@@ -163,8 +164,8 @@ fn holder_status() -> Result<(), DevError> {
     // verify against this namespace's /proc - an unverified PID's stats
     // belong to some other process and are suppressed wholesale.
     if !crate::process::shares_namespace_tokens(&info.pid_ns, &info.time_ns) {
-        output::lock_msg(&invocation);
-        output::lock_msg(&format!(
+        console.lock_msg(&invocation);
+        console.lock_msg(&format!(
             "the holder did not answer its control socket, and it runs in {} - its process cannot \
              be inspected from here",
             if crate::process::foreign_pid_namespace(&info.pid_ns).is_some() {
@@ -173,7 +174,7 @@ fn holder_status() -> Result<(), DevError> {
                 "a PID or time namespace this process cannot verify"
             }
         ));
-        output::lock_msg(&format!("root: {}", info.project_root));
+        console.lock_msg(&format!("root: {}", info.project_root));
         return Ok(());
     }
     let holder_identity = info.process_identity();
@@ -187,7 +188,7 @@ fn holder_status() -> Result<(), DevError> {
         .map(|u| format!(" running {u}"))
         .unwrap_or_default();
     if holder_verified {
-        output::lock_msg(&format!(
+        console.lock_msg(&format!(
             "brokkr PID {}{}: {}",
             info.pid, uptime_suffix, invocation,
         ));
@@ -195,24 +196,24 @@ fn holder_status() -> Result<(), DevError> {
             .and_then(|(identity, _)| crate::process::ProcStat::read(identity.pid()).ok())
             .filter(|stat| is_stopped_state(stat.state()))
             .map_or("", |_| " - it is stopped (SIGSTOP or a debugger)");
-        output::lock_msg(&format!(
+        console.lock_msg(&format!(
             "no status from the holder's control socket ({unanswered}){stopped}; what follows is \
              observed from here, without its activities or last marker"
         ));
     } else {
-        output::lock_msg(&invocation);
-        output::lock_msg(
+        console.lock_msg(&invocation);
+        console.lock_msg(
             "process details unavailable - holder identity could not be verified from this namespace",
         );
     }
-    output::lock_msg(&format!("root: {}", info.project_root));
+    console.lock_msg(&format!("root: {}", info.project_root));
 
     if let Some((r, t)) = info.progress {
-        output::lock_msg(&format!("run {r}/{t}"));
+        console.lock_msg(&format!("run {r}/{t}"));
     }
 
     if let Some((identity, _)) = verified_holder {
-        print_observed_processes(&info, identity);
+        print_observed_processes(console, &info, identity);
     }
     Ok(())
 }
@@ -222,7 +223,11 @@ fn holder_status() -> Result<(), DevError> {
 /// acquisition's launch token. Only for a verified holder, whose PID means the
 /// same thing here. Activities and the sidecar marker live in the holder's
 /// memory, so they are not available on this path.
-fn print_observed_processes(info: &lockfile::LockInfo, holder: crate::process::ProcIdentity) {
+fn print_observed_processes(
+    console: &ConsoleSession,
+    info: &lockfile::LockInfo,
+    holder: crate::process::ProcIdentity,
+) {
     let acq = (!info.acq_id.is_empty()).then_some(info.acq_id.as_str());
     // The holder's start: nothing carrying its token is older, so an
     // uninspectable process from before it is not counted as possibly its.
@@ -237,7 +242,7 @@ fn print_observed_processes(info: &lockfile::LockInfo, holder: crate::process::P
     // the one that holds the lock, or the rows are another's.
     let same_hold = matches!(lockfile::status(), Ok(Some(now)) if now.acq_id == info.acq_id && now.pid == info.pid);
     if !same_hold {
-        output::lock_msg("could not confirm the same hold after sampling its processes");
+        console.lock_msg("could not confirm the same hold after sampling its processes");
         return;
     }
     let ext = lockfile::report::Extension {
@@ -246,7 +251,7 @@ fn print_observed_processes(info: &lockfile::LockInfo, holder: crate::process::P
         ..Default::default()
     };
     for line in lockfile::report::render(&ext, true) {
-        output::lock_msg(&line);
+        console.lock_msg(&line);
     }
 }
 
@@ -279,7 +284,11 @@ fn fresher_status(
 /// Render the holder's own answer. Everything here is the holder speaking
 /// about itself; process PIDs are printed only when they mean the same thing
 /// here as they did to the holder.
-fn print_holder_status(info: &lockfile::LockInfo, s: &crate::lock_service::HolderStatus) {
+fn print_holder_status(
+    console: &ConsoleSession,
+    info: &lockfile::LockInfo,
+    s: &crate::lock_service::HolderStatus,
+) {
     let invocation = invocation_label(
         s.identity.configured,
         &s.identity.project,
@@ -307,8 +316,8 @@ fn print_holder_status(info: &lockfile::LockInfo, s: &crate::lock_service::Holde
     } else {
         format!(" ({})", facts.join(", "))
     };
-    output::lock_msg(&format!("brokkr{facts}: {invocation}"));
-    output::lock_msg(&format!("root: {}", s.identity.root));
+    console.lock_msg(&format!("brokkr{facts}: {invocation}"));
+    console.lock_msg(&format!("root: {}", s.identity.root));
 
     let mut work = Vec::new();
     if let Some((run, total)) = s.snapshot.progress {
@@ -322,24 +331,24 @@ fn print_holder_status(info: &lockfile::LockInfo, s: &crate::lock_service::Holde
         work.push(output::count(s.snapshot.mocks, "mock server"));
     }
     if !work.is_empty() {
-        output::lock_msg(&work.join(", "));
+        console.lock_msg(&work.join(", "));
     }
     if let Some(ext) = &s.ext {
         let same_ns = crate::process::shares_namespace_tokens(&info.pid_ns, &info.time_ns);
         for line in lockfile::report::render(ext, same_ns) {
-            output::lock_msg(&line);
+            console.lock_msg(&line);
         }
     }
 
     if crate::process::foreign_pid_namespace(&info.pid_ns).is_some() {
-        output::lock_msg(
+        console.lock_msg(
             "the holder runs in another PID namespace than this command (one of them is \
              sandboxed), so its PIDs are not shown; `brokkr kill` in its scope asks \
              it to stop over its control socket, `brokkr kill --hard` cannot reach it from here",
         );
     }
     if let Some(hint) = lockfile::same_agent_hint(info) {
-        output::lock_msg(&hint);
+        console.lock_msg(&hint);
     }
 }
 
@@ -455,12 +464,16 @@ crate::policy::declare! {
 /// Anything in the scope that fails, and anything live that cannot be placed
 /// in or out of it (an unreadable record), fails the command after every
 /// other action was taken.
-pub(crate) fn cmd_kill(scope: &KillScope, hard: bool) -> Result<(), DevError> {
+pub(crate) fn cmd_kill(
+    console: &ConsoleSession,
+    scope: &KillScope,
+    hard: bool,
+) -> Result<(), DevError> {
     let mut report = KillReport::default();
-    if let Err(e) = cancel_queued(scope, &mut report) {
+    if let Err(e) = cancel_queued(console, scope, &mut report) {
         report.record_failure(e, None);
     }
-    if let Err(e) = stop_scoped_holder(scope, hard, &mut report) {
+    if let Err(e) = stop_scoped_holder(console, scope, hard, &mut report) {
         report.record_failure(e, None);
     }
     let KillReport {
@@ -470,21 +483,21 @@ pub(crate) fn cmd_kill(scope: &KillScope, hard: bool) -> Result<(), DevError> {
     } = report;
 
     if !elsewhere.is_empty() {
-        output::lock_msg(&format!(
+        console.lock_msg(&format!(
             "left {} outside the scope waiting:",
             output::count(elsewhere.len(), "queued command")
         ));
         for label in &elsewhere {
-            output::lock_msg(&format!("  {label}"));
+            console.lock_msg(&format!("  {label}"));
         }
     }
-    for line in crate::serve::kill_report(&|configured, project, root| {
+    for line in crate::serve::kill_report(console, &|configured, project, root| {
         scope.covers(configured, project, &root.display().to_string()) // display-contract: lock scope key
     }) {
-        output::lock_msg(&format!("serve: {line}"));
+        console.lock_msg(&format!("serve: {line}"));
     }
     if !acted && failures.is_empty() {
-        output::lock_msg(&format!(
+        console.lock_msg(&format!(
             "nothing of {} to stop: no queued command and not the lock holder",
             scope.describe()
         ));
@@ -528,7 +541,11 @@ impl KillReport {
 
 /// Cancel every in-scope queued command, then confirm them together under
 /// one deadline.
-fn cancel_queued(scope: &KillScope, report: &mut KillReport) -> Result<(), DevError> {
+fn cancel_queued(
+    console: &ConsoleSession,
+    scope: &KillScope,
+    report: &mut KillReport,
+) -> Result<(), DevError> {
     let dir = lockfile::queue_dir().ok_or_else(|| {
         DevError::Lock(LockError::from(
             "$HOME is not set or is empty - cannot locate the lock queue",
@@ -567,15 +584,15 @@ fn cancel_queued(scope: &KillScope, report: &mut KillReport) -> Result<(), DevEr
         }
         report.acted = true;
         if entry.standing == lockfile::queue::Standing::Cancelling {
-            output::lock_msg(&format!("already cancelled, still letting go: {label}"));
+            console.lock_msg(&format!("already cancelled, still letting go: {label}"));
             continue;
         }
         match lockfile::queue::cancel(&dir, &entry.token) {
             Ok(lockfile::queue::Cancel::Committed(handle)) => committed.push((label, handle)),
             Ok(lockfile::queue::Cancel::AlreadyCancelled) => {
-                output::lock_msg(&format!("already cancelled by another kill: {label}"));
+                console.lock_msg(&format!("already cancelled by another kill: {label}"));
             }
-            Ok(lockfile::queue::Cancel::Left) => output::lock_msg(&format!(
+            Ok(lockfile::queue::Cancel::Left) => console.lock_msg(&format!(
                 "left the queue before the cancel landed (it took the lock or exited): {label}"
             )),
             Err(e) => report
@@ -589,11 +606,11 @@ fn cancel_queued(scope: &KillScope, report: &mut KillReport) -> Result<(), DevEr
     // the waiter has let go yet.
     for ((label, _), done) in committed.iter().zip(released) {
         match done {
-            Ok(true) => output::lock_msg(&format!("cancelled, will not run: {label}")),
-            Ok(false) => output::lock_msg(&format!(
+            Ok(true) => console.lock_msg(&format!("cancelled, will not run: {label}")),
+            Ok(false) => console.lock_msg(&format!(
                 "cancelled, will not run, but it has not let go yet (it may be stopped): {label}"
             )),
-            Err(e) => output::warn(&format!(
+            Err(e) => console.warn(&format!(
                 "cancelled, will not run; whether it has let go could not be checked ({e}): \
                  {label}"
             )),
@@ -604,6 +621,7 @@ fn cancel_queued(scope: &KillScope, report: &mut KillReport) -> Result<(), DevEr
 
 /// Stop the lock holder when it is in the scope; name it when it is not.
 fn stop_scoped_holder(
+    console: &ConsoleSession,
     scope: &KillScope,
     hard: bool,
     report: &mut KillReport,
@@ -623,11 +641,11 @@ fn stop_scoped_holder(
         }
         Some(info) if scope.covers(info.configured, &info.project, &info.project_root) => {
             report.acted = true;
-            if let Err(e) = stop_holder(&info, hard) {
+            if let Err(e) = stop_holder(console, &info, hard) {
                 report.record_failure(e, Some(&info));
             }
         }
-        Some(info) => output::lock_msg(&format!(
+        Some(info) => console.lock_msg(&format!(
             "left the lock holder alone: {} is not {}; {} stops it",
             invocation_label(info.configured, &info.project, &info.command, &info.args),
             scope.describe(),
@@ -677,9 +695,13 @@ fn read_holder() -> Result<Option<lockfile::LockInfo>, DevError> {
 /// evidence that its generation is gone is skipped rather than refused (see
 /// `provably_gone`); a merely unverifiable one still refuses. Delivery itself is not transactional - a
 /// target can exit naturally after preflight.
-fn stop_holder(info: &lockfile::LockInfo, hard: bool) -> Result<(), DevError> {
+fn stop_holder(
+    console: &ConsoleSession,
+    info: &lockfile::LockInfo,
+    hard: bool,
+) -> Result<(), DevError> {
     if !hard {
-        return kill_graceful(info);
+        return kill_graceful(console, info);
     }
 
     // Hard kill signals by number, so every recorded PID must mean the same
@@ -691,13 +713,13 @@ fn stop_holder(info: &lockfile::LockInfo, hard: bool) -> Result<(), DevError> {
              it",
         ));
     }
-    hard_kill(info)
+    hard_kill(console, info)
 }
 
 /// The cooperative stop. The control socket first: the holder validates the
 /// request against its live acquisition and stops itself, so this works
 /// across PID namespaces and cannot reach a later holder.
-fn kill_graceful(info: &lockfile::LockInfo) -> Result<(), DevError> {
+fn kill_graceful(console: &ConsoleSession, info: &lockfile::LockInfo) -> Result<(), DevError> {
     use crate::lock_service::Reply;
     let label = holder_stop_label(info);
     let unanswered = if info.acq_id.is_empty() {
@@ -705,22 +727,22 @@ fn kill_graceful(info: &lockfile::LockInfo) -> Result<(), DevError> {
     } else {
         match crate::lock_service::request_stop(&info.acq_id) {
             Reply::Accepted { signal_error: None } => {
-                output::lock_msg(&format!("stop accepted, cleanup in progress: {label}"));
+                console.lock_msg(&format!("stop accepted, cleanup in progress: {label}"));
                 return Ok(());
             }
             Reply::Accepted {
                 signal_error: Some(e),
             } => {
-                output::warn(&format!(
+                console.warn(&format!(
                     "stop committed, but the holder's SIGTERM to itself failed ({e}): {label}"
                 ));
                 return Ok(());
             }
             Reply::Gone => {
-                output::lock_msg(&format!("the holder already released the lock: {label}"));
+                console.lock_msg(&format!("the holder already released the lock: {label}"));
                 return Ok(());
             }
-            Reply::Unconfirmed(why) => return stop_unconfirmed(info, &label, &why),
+            Reply::Unconfirmed(why) => return stop_unconfirmed(console, info, &label, &why),
             Reply::Busy | Reply::Status(_) => "the holder gave an unexpected answer".to_owned(),
             Reply::InvalidStatus(why) => why,
             Reply::NoAnswer(why) => why,
@@ -736,11 +758,11 @@ fn kill_graceful(info: &lockfile::LockInfo) -> Result<(), DevError> {
     }
     let holder = preflight_holder(info).map_err(|why| refuse_kill(&why))?;
     match signal_target(&holder, libc::SIGTERM) {
-        Ok(true) => output::lock_msg(&format!(
+        Ok(true) => console.lock_msg(&format!(
             "SIGTERM sent to brokkr PID {}, cleanup in progress: {label}",
             info.pid,
         )),
-        Ok(false) => output::lock_msg(&format!(
+        Ok(false) => console.lock_msg(&format!(
             "brokkr PID {} exited before the signal arrived: {label}",
             info.pid,
         )),
@@ -759,14 +781,19 @@ fn kill_graceful(info: &lockfile::LockInfo) -> Result<(), DevError> {
 /// answer looks exactly like this. No numeric `SIGTERM` follows: against a
 /// holder already handling the first one, a second escalates to the default
 /// action. Watch the lock instead and report what it shows.
-fn stop_unconfirmed(info: &lockfile::LockInfo, label: &str, why: &str) -> Result<(), DevError> {
+fn stop_unconfirmed(
+    console: &ConsoleSession,
+    info: &lockfile::LockInfo,
+    label: &str,
+    why: &str,
+) -> Result<(), DevError> {
     let previous = lockfile::AcqId::parse(&info.acq_id);
     let deadline = std::time::Instant::now() + RELEASE_WAIT;
     loop {
         let released = lockfile::status()
             .is_ok_and(|now| lockfile::confirms_release(now.as_ref(), previous.as_ref()));
         if released {
-            output::lock_msg(&format!(
+            console.lock_msg(&format!(
                 "stop delivered, and the holder released the lock without confirming ({why}): {label}"
             ));
             return Ok(());
@@ -784,7 +811,7 @@ fn stop_unconfirmed(info: &lockfile::LockInfo, label: &str, why: &str) -> Result
 
 /// SIGSTOP the holder, SIGKILL its recorded children, everything beneath it,
 /// then the holder. Callers have checked `shares_namespace_tokens`.
-fn hard_kill(info: &lockfile::LockInfo) -> Result<(), DevError> {
+fn hard_kill(console: &ConsoleSession, info: &lockfile::LockInfo) -> Result<(), DevError> {
     // Preflight every advertised target: verify identity, open and retain a
     // pidfd (pinning the process generation for the whole operation, PG
     // leaders included), re-verify. Any failure refuses the whole hard kill
@@ -793,8 +820,8 @@ fn hard_kill(info: &lockfile::LockInfo) -> Result<(), DevError> {
     // slot whose process has exited, and refusing on it would leave exactly
     // the holder `--hard` exists for unkillable.
     let holder = preflight_holder(info).map_err(|why| refuse_kill(&why))?;
-    let (targets, leaderless) = preflight_recorded(info)?;
-    hard_kill_signal(info, &holder, &targets, leaderless)
+    let (targets, leaderless) = preflight_recorded(console, info)?;
+    hard_kill_signal(console, info, &holder, &targets, leaderless)
 }
 
 /// A recorded process (role, pid, start) whose group may outlive it.
@@ -803,6 +830,7 @@ type Leaderless = (&'static str, u32, crate::process::StartTicks);
 /// Preflights every recorded child and mock, returning the live targets and
 /// the recorded processes whose group may still have members.
 fn preflight_recorded(
+    console: &ConsoleSession,
     info: &lockfile::LockInfo,
 ) -> Result<(Vec<KillTarget>, Vec<Leaderless>), DevError> {
     let recorded = info
@@ -830,7 +858,7 @@ fn preflight_recorded(
         );
     }
     for (role, pid) in skipped {
-        output::lock_msg(&format!(
+        console.lock_msg(&format!(
             "{role} PID {pid}: recorded process is gone (exited or PID reused); skipped"
         ));
     }
@@ -838,12 +866,13 @@ fn preflight_recorded(
 }
 
 fn hard_kill_signal(
+    console: &ConsoleSession,
     info: &lockfile::LockInfo,
     holder: &KillTarget,
     targets: &[KillTarget],
     mut leaderless: Vec<Leaderless>,
 ) -> Result<(), DevError> {
-    output::lock_msg(&format!("hard stop target: {}", holder_stop_label(info)));
+    console.lock_msg(&format!("hard stop target: {}", holder_stop_label(info)));
     // Freeze brokkr first, so it cannot start anything new (the next sweep,
     // a respawned mock) while its tree is being taken down.
     // Keep failures for the final report after every target has been tried.
@@ -892,6 +921,7 @@ fn hard_kill_signal(
             leaderless.push((target.role, target.pid, target.process.identity().start()));
         }
         report_kill_delivery(
+            console,
             &format!("SIGKILL {} {kind} {}", target.role, target.pid),
             &delivery,
             &mut failed,
@@ -915,7 +945,7 @@ fn hard_kill_signal(
         &mut failed,
     );
     if swept > 0 {
-        output::lock_msg(&format!(
+        console.lock_msg(&format!(
             "SIGKILL sent to {} beneath brokkr",
             output::count(swept, "process")
         ));
@@ -923,13 +953,14 @@ fn hard_kill_signal(
     leaderless.extend(unrecorded_leaders);
     // Give all known leaders both descendant passes to stop them before
     // looking for reparented members. Both member scans cover every group.
-    kill_leaderless_groups(info, leaderless, &mut failed);
+    kill_leaderless_groups(console, info, leaderless, &mut failed);
     report_kill_delivery(
+        console,
         &format!("SIGKILL brokkr PID {}", info.pid),
         &signal_target(holder, libc::SIGKILL),
         &mut failed,
     );
-    output::lock_msg("follow up with `brokkr clean` to wipe scratch");
+    console.lock_msg("follow up with `brokkr clean` to wipe scratch");
     if failed.is_empty() {
         Ok(())
     } else {
@@ -1111,6 +1142,7 @@ fn provably_gone(info: &lockfile::LockInfo, pid: u32, starttime: &str) -> bool {
 /// re-read before the signal, so PID reuse during the walk cannot redirect
 /// it. Two sweeps can catch a member forked during the first walk.
 fn kill_leaderless_groups(
+    console: &ConsoleSession,
     info: &lockfile::LockInfo,
     candidates: Vec<Leaderless>,
     failed: &mut Vec<String>,
@@ -1144,7 +1176,7 @@ fn kill_leaderless_groups(
         if let Some(reason) = table.incomplete() {
             // An unreadable unrelated row is common with filtered procfs.
             // Positive member evidence remains usable for this pass.
-            output::detail(&format!("scan leaderless groups (pass {pass}): {reason}"));
+            console.detail(&format!("scan leaderless groups (pass {pass}): {reason}"));
         }
         for (pid, row) in table.iter() {
             let Some(pgid) = row.group().map(crate::process::Pid::get) else {
@@ -1168,7 +1200,7 @@ fn kill_leaderless_groups(
     }
     for (pgid, (role, _, killed)) in groups {
         if killed > 0 {
-            output::lock_msg(&format!(
+            console.lock_msg(&format!(
                 "SIGKILL sent to {} left in {role} PG {pgid} after its leader exited",
                 output::count(killed, "process")
             ));
@@ -1300,10 +1332,15 @@ fn signal_target(target: &KillTarget, signal: libc::c_int) -> std::io::Result<bo
     target.process.send_signal(signal)
 }
 
-fn report_kill_delivery(label: &str, result: &std::io::Result<bool>, failed: &mut Vec<String>) {
+fn report_kill_delivery(
+    console: &ConsoleSession,
+    label: &str,
+    result: &std::io::Result<bool>,
+    failed: &mut Vec<String>,
+) {
     match result {
-        Ok(true) => output::lock_msg(&format!("{label}: sent")),
-        Ok(false) => output::lock_msg(&format!("{label}: not running")),
+        Ok(true) => console.lock_msg(&format!("{label}: sent")),
+        Ok(false) => console.lock_msg(&format!("{label}: not running")),
         Err(e) => failed.push(format!("{label}: {e}")),
     }
 }

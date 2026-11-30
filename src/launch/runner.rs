@@ -30,6 +30,7 @@
 //! When a `cfg()` runner needs evaluation, `TargetFacts::host` queries the
 //! host cfg through that chain with the build's effective rustflags.
 
+use crate::output::ConsoleSession;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -54,11 +55,16 @@ pub(crate) enum Preflight {
 
 /// Decide for a cargo invocation run in `build_root` with the environment
 /// `env` adds to brokkr's own.
-pub(crate) fn preflight(build_root: &Path, env: EffectiveEnv<'_>) -> Result<Preflight, DevError> {
-    preflight_with_rustflags_config(build_root, env, false)
+pub(crate) fn preflight(
+    console: &ConsoleSession,
+    build_root: &Path,
+    env: EffectiveEnv<'_>,
+) -> Result<Preflight, DevError> {
+    preflight_with_rustflags_config(console, build_root, env, false)
 }
 
 pub(super) fn preflight_with_rustflags_config(
+    console: &ConsoleSession,
     build_root: &Path,
     env: EffectiveEnv<'_>,
     inline_rustflags: bool,
@@ -67,8 +73,9 @@ pub(super) fn preflight_with_rustflags_config(
     // All parts of this decision use the same config read. Cargo loads the
     // files again when it launches, so later edits are outside this preflight.
     let config_env = rustflags::merged_config_env(&files)?;
-    let probe = crate::target_platform::CargoProbe::new(build_root, env, &files, &config_env)?;
-    let triple = probe.host_triple()?;
+    let probe =
+        crate::target_platform::CargoProbe::new(console, build_root, env, &files, &config_env)?;
+    let triple = probe.host_triple(console)?;
     // The cfg probe runs only when a cfg() runner needs it: it costs a
     // compiler spawn, and its flags must be readable.
     let mut facts = || -> Result<TargetFacts, String> {
@@ -101,7 +108,7 @@ pub(super) fn preflight_with_rustflags_config(
                 "the build's rustflags, which decide whether it matches, cannot be read".into(),
             );
         };
-        TargetFacts::host(&probe, &triple, &flags).map_err(|e| e.to_string())
+        TargetFacts::host(console, &probe, &triple, &flags).map_err(|e| e.to_string())
     };
     Ok(decide(&triple, &files, env, &mut facts))
 }

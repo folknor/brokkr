@@ -28,6 +28,7 @@
 /// lane's env never reschedules a test build - and passed to every
 /// [`run_grouped`] call of those phases. `phases` names them in the log line.
 fn resolve_serial_builds(
+    console: &ConsoleSession,
     project_root: &Path,
     configured: bool,
     sweeps: &[PlannedSweep],
@@ -37,21 +38,28 @@ fn resolve_serial_builds(
     // Use the configured environment here. Shared lanes and explicit
     // overrides can still share intermediates, and a lane can fall back to
     // Cargo's choice if the automatic directory pin is unrepresentable.
-    let sweep_probes: Vec<(bool, bool)> = sweeps.iter().map(|sweep| {
-        let env: Vec<(&str, &str)> = sweep
-            .env
-            .iter()
-            .map(|(key, value)| (key.as_str(), value.as_str()))
-            .collect();
+    let sweep_probes: Vec<(bool, bool)> = sweeps
+        .iter()
+        .map(|sweep| {
+            let env: Vec<(&str, &str)> = sweep
+                .env
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect();
+            build_dir_configured(
+                console,
+                project_root,
+                crate::rustflags::EffectiveEnv::new(&env),
+            )
+        })
+        .collect();
+    let default_probe = sweeps.is_empty().then(|| {
         build_dir_configured(
-            project_root,
-            crate::rustflags::EffectiveEnv::new(&env),
-        )
-    }).collect();
-    let default_probe = sweeps.is_empty().then(|| build_dir_configured(
+            console,
             project_root,
             crate::rustflags::EffectiveEnv::new(&[]),
-        ));
+        )
+    });
     let sweep_build_dir = sweep_probes.iter().any(|(configured, _)| *configured);
     let config_unreadable = sweep_probes.iter().any(|(_, unreadable)| *unreadable)
         || default_probe.is_some_and(|(_, unreadable)| unreadable);
@@ -63,16 +71,17 @@ fn resolve_serial_builds(
         } else {
             "a cargo build dir is configured"
         };
-        narrate.detail(&format!("{phases}: one cargo chain ({reason})"));
+        narrate.detail(console, &format!("{phases}: one cargo chain ({reason})"));
     }
     serial
 }
 
 fn build_dir_configured(
+    console: &ConsoleSession,
     project_root: &Path,
     env: crate::rustflags::EffectiveEnv<'_>,
 ) -> (bool, bool) {
-    match crate::rustflags::CargoLaunchConfig::discover(project_root, env) {
+    match crate::rustflags::CargoLaunchConfig::discover(console, project_root, env) {
         Ok(config) => (config.build_dir, false),
         // This probe only chooses whether build groups may overlap. An
         // incomplete config view must choose the serial path; the Cargo
@@ -90,9 +99,19 @@ fn target_dir_key(sweep: &PlannedSweep, meta_target_dir: &Path) -> PathBuf {
 /// Resolve the lane's Cargo environment before assigning a concurrent chain.
 /// An unavailable metadata answer leaves an empty key, making the phase one
 /// chain while the original Cargo command retains its own diagnostics.
-fn target_dir_key_with_env(project_root: &Path, sweep: &PlannedSweep, workspace_target: &Path) -> PathBuf {
-    crate::build_purpose::environment::check_target_base(project_root, sweep, workspace_target)
-        .map_or_else(|_| PathBuf::new(), |base| target_dir_key(sweep, &base))
+fn target_dir_key_with_env(
+    console: &ConsoleSession,
+    project_root: &Path,
+    sweep: &PlannedSweep,
+    workspace_target: &Path,
+) -> PathBuf {
+    crate::build_purpose::environment::check_target_base(
+        console,
+        project_root,
+        sweep,
+        workspace_target,
+    )
+    .map_or_else(|_| PathBuf::new(), |base| target_dir_key(sweep, &base))
 }
 
 /// Resolve through symlinked ancestors even when Cargo has not created the
@@ -130,6 +149,7 @@ fn canonical_build_key(dir: &Path) -> Option<PathBuf> {
 /// The run's `serial` policy or an unknown directory identity makes every
 /// item one chain.
 fn run_grouped<T: Send>(
+    console: &ConsoleSession,
     items: &[(usize, PathBuf)],
     serial: bool,
     work: &(dyn Fn(usize) -> Result<T, DevError> + Sync),
@@ -189,7 +209,7 @@ fn run_grouped<T: Send>(
                 match std::thread::Builder::new().spawn_scoped(scope, move || run_chain(chain)) {
                     Ok(handle) => handles.push(handle),
                     Err(error) => {
-                        output::warn(&format!(
+                        console.warn(&format!(
                             "build worker for {} could not start: {error}. Running its chain inline",
                             output::path(&items[chain[0]].1)
                         ));
@@ -231,8 +251,16 @@ enum BackgroundState {
 impl BackgroundScripts {
     /// Start every `stage = "background"` entry, each on its own thread, each
     /// with the script_check phase ceiling measured from its own start.
-    fn start(project_root: &Path, checks: &[ScriptCheck], skipped: bool) -> Self {
-        let entries: Vec<&ScriptCheck> = checks.iter().filter(|c| c.stage == Stage::Background).collect();
+    fn start(
+        console: &ConsoleSession,
+        project_root: &Path,
+        checks: &[ScriptCheck],
+        skipped: bool,
+    ) -> Self {
+        let entries: Vec<&ScriptCheck> = checks
+            .iter()
+            .filter(|c| c.stage == Stage::Background)
+            .collect();
         if skipped || entries.is_empty() {
             return Self { state: std::cell::RefCell::new(BackgroundState::Inert) };
         }
@@ -242,8 +270,9 @@ impl BackgroundScripts {
             .into_iter()
             .map(|check| {
                 let (owned, root) = (check.clone(), project_root.to_path_buf());
+                let console = console.clone();
                 let handle = std::thread::Builder::new()
-                    .spawn(move || conventions::run_script_entry(&owned, &root));
+                    .spawn(move || conventions::run_script_entry(&console, &owned, &root));
                 (check.clone(), handle)
             })
             .collect();
@@ -251,7 +280,7 @@ impl BackgroundScripts {
         let background = Self {
             state: std::cell::RefCell::new(BackgroundState::Running(running)),
         };
-        output::detail(&format!(
+        console.detail(&format!(
             "script-check: {} started in the background",
             output::count(started, "check")
         ));
@@ -261,11 +290,13 @@ impl BackgroundScripts {
     /// Wait for every entry and report the stage once: its green line, or its
     /// failure block. Later calls return the same verdict without printing.
     /// The caller uses this result for both failure selection and attribution.
-    fn join(&self) -> Result<(), DevError> {
+    fn join(&self, console: &ConsoleSession) -> Result<(), DevError> {
         let verdict = match self.state.replace(BackgroundState::Inert) {
             BackgroundState::Inert => return Ok(()),
             BackgroundState::Joined(verdict) => verdict,
-            BackgroundState::Running(running) => join_background(running).map_err(std::sync::Arc::new),
+            BackgroundState::Running(running) => {
+                join_background(console, running).map_err(std::sync::Arc::new)
+            }
         };
         let result = verdict.as_ref().copied().map_err(DevError::from_shared);
         self.state.replace(BackgroundState::Joined(verdict));
@@ -273,7 +304,10 @@ impl BackgroundScripts {
     }
 }
 
-fn join_background(running: Vec<(ScriptCheck, std::io::Result<BackgroundWorker>)>) -> Result<(), DevError> {
+fn join_background(
+    console: &ConsoleSession,
+    running: Vec<(ScriptCheck, std::io::Result<BackgroundWorker>)>,
+) -> Result<(), DevError> {
     let total = running.len();
     let mut checks: Vec<ScriptCheck> = Vec::new();
     let mut outcomes: Vec<crate::script_check::Outcome> = Vec::new();
@@ -305,16 +339,24 @@ fn join_background(running: Vec<(ScriptCheck, std::io::Result<BackgroundWorker>)
         // Notes from every completed pass first, whatever the stage's
         // verdict turns out to be.
         for (check, outcome) in checks.iter().zip(&outcomes) {
-            print_script_notes(check, outcome);
+            print_script_notes(console, check, outcome);
         }
         // Every entry that ran is reported, failures with their output,
         // whatever happened to the others.
-        let failures: Vec<(&ScriptCheck, crate::script_check::Outcome)> =
-            checks.iter().zip(outcomes).filter(|(_, o)| !o.passed).collect();
-        let (_, mut diagnostics) = output::capture_errors(|| {
+        let failures: Vec<(&ScriptCheck, crate::script_check::Outcome)> = checks
+            .iter()
+            .zip(outcomes)
+            .filter(|(_, o)| !o.passed)
+            .collect();
+        let (_, mut diagnostics) = console.capture_errors(|| {
             if unrun.is_empty() || !failures.is_empty() {
                 // This capture retains the same report that the stage returns.
-                drop(report_script_stage(total - unrun.len(), &failures, "background check"));
+                drop(report_script_stage(
+                    console,
+                    total - unrun.len(),
+                    &failures,
+                    "background check",
+                ));
             }
         });
         if !unrun.is_empty() {
@@ -323,7 +365,9 @@ fn join_background(running: Vec<(ScriptCheck, std::io::Result<BackgroundWorker>)
         if diagnostics.is_empty() {
             Ok(())
         } else {
-            Err(DevError::ReportedDiagnostic(output::report_errors(diagnostics)))
+            Err(DevError::ReportedDiagnostic(
+                console.report_errors(diagnostics),
+            ))
         }
     }
 }
@@ -352,6 +396,7 @@ mod concurrency_tests {
     /// item order.
     #[test]
     fn grouped_chains_keep_order_and_only_a_stop_ends_one() {
+        let console = &crate::output::ConsoleSession::new();
         let items: Vec<(usize, PathBuf)> = vec![
             (0, "a".into()),
             (1, "b".into()),
@@ -361,7 +406,7 @@ mod concurrency_tests {
             (5, "b".into()),
         ];
         let order = std::sync::Mutex::new(Vec::new());
-        let out = run_grouped(&items, false, &|i| {
+        let out = run_grouped(console, &items, false, &|i| {
             order.lock().unwrap().push(i);
             match i {
                 2 => Err(DevError::Build("two".into())),
@@ -382,9 +427,14 @@ mod concurrency_tests {
     /// A serial run is one chain: a stop anywhere ends every later item.
     #[test]
     fn serial_builds_make_one_chain() {
+        let console = &crate::output::ConsoleSession::new();
         let items: Vec<(usize, PathBuf)> = vec![(0, "a".into()), (1, "b".into()), (2, "a".into())];
-        let out = run_grouped(&items, true, &|i| {
-            if i == 0 { Err(DevError::Interrupted) } else { Ok(i) }
+        let out = run_grouped(console, &items, true, &|i| {
+            if i == 0 {
+                Err(DevError::Interrupted)
+            } else {
+                Ok(i)
+            }
         });
         let got: Vec<(usize, bool)> = out.iter().map(|(i, r)| (*i, r.is_some())).collect();
         assert_eq!(got, vec![(0, true), (1, false), (2, false)]);
@@ -392,6 +442,7 @@ mod concurrency_tests {
 
     #[test]
     fn background_start_failure_keeps_its_entry_and_error_on_every_join() {
+        let console = &crate::output::ConsoleSession::new();
         let check = toml::from_str("name = 'gate'\ncommand = 'false'\nexpect = 'ok'").unwrap();
         let background = BackgroundScripts {
             state: std::cell::RefCell::new(BackgroundState::Running(vec![(
@@ -399,26 +450,33 @@ mod concurrency_tests {
                 Err(std::io::Error::other("injected start failure")),
             )])),
         };
-        let first = background.join().unwrap_err();
-        let second = background.join().unwrap_err();
-        assert!(matches!(first.original(), DevError::ReportedDiagnostic(report)
-            if report.message().trim_end() == "script-check: gate: could not start its runner: injected start failure"));
+        let first = background.join(console).unwrap_err();
+        let second = background.join(console).unwrap_err();
+        assert!(
+            matches!(first.original(), DevError::ReportedDiagnostic(report)
+            if report.message().trim_end() == "script-check: gate: could not start its runner: injected start failure")
+        );
         assert!(std::ptr::eq(first.original(), second.original()));
     }
 
     /// A snapshot names exactly the files whose content moved.
     #[test]
     fn snapshot_drift_names_changed_and_missing_files() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("concurrency", "snapshot_drift");
         let (same, changed, gone) = (dir.join("same"), dir.join("changed"), dir.join("gone"));
         for p in [&same, &changed, &gone] {
             std::fs::write(p, b"before").unwrap();
         }
-        let snap = take_snapshot([&same, &changed, &gone].map(|p| p.display().to_string())).unwrap();
-        assert!(snapshot_drift(&snap).unwrap().is_empty());
+        let snap = take_snapshot(
+            console,
+            [&same, &changed, &gone].map(|p| p.display().to_string()),
+        )
+        .unwrap();
+        assert!(snapshot_drift(console, &snap).unwrap().is_empty());
         std::fs::write(&changed, b"after").unwrap();
         std::fs::remove_file(&gone).unwrap();
-        let drift = snapshot_drift(&snap).unwrap();
+        let drift = snapshot_drift(console, &snap).unwrap();
         assert_eq!(drift.len(), 2, "{drift:?}");
         // In path order whatever order the parallel reads finished in.
         assert!(drift[0].contains("changed") && drift[1].contains("gone"), "{drift:?}");

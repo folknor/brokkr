@@ -33,6 +33,7 @@
 //! its own - a missing reading is not evidence of a difference, and a stamp
 //! written before a field existed must stay comparable.
 
+use crate::output::ConsoleSession;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -57,7 +58,11 @@ impl Stamp {
     /// invocation that builds the measured code. Refuses a value a stamp line
     /// cannot carry exactly, and a Cargo config that forces `CRITERION_HOME`
     /// away from the home brokkr checked.
-    pub fn capture(build_root: &Path, env: EffectiveEnv<'_>) -> Result<Self, DevError> {
+    pub fn capture(
+        console: &ConsoleSession,
+        build_root: &Path,
+        env: EffectiveEnv<'_>,
+    ) -> Result<Self, DevError> {
         let mut fields = BTreeMap::new();
 
         // The compiler identity is the `-vV` of the chain Cargo runs: the
@@ -78,7 +83,8 @@ impl Stamp {
         }
         let info = files.and_then(|files| {
             let config_env = rustflags::merged_config_env(&files)?;
-            crate::target_platform::CargoProbe::new(build_root, env, &files, &config_env)?.version()
+            crate::target_platform::CargoProbe::new(console, build_root, env, &files, &config_env)?
+                .version(console)
         });
         match info {
             Ok(info) => {
@@ -88,7 +94,7 @@ impl Stamp {
                     fields.insert("chain_rustc_commit".into(), commit_hash.clone());
                 }
             }
-            Err(error) => crate::output::warn(&format!(
+            Err(error) => console.warn(&format!(
                 "crit: could not record compiler identity from the rustc probe: {error}"
             )),
         }
@@ -106,7 +112,7 @@ impl Stamp {
             };
             fields.insert(var.to_lowercase(), val);
         }
-        record_cargo_configs(&mut fields, &observed);
+        record_cargo_configs(console, &mut fields, &observed);
 
         Ok(Self { fields })
     }
@@ -267,6 +273,7 @@ fn recordable(var: &str, value: std::ffi::OsString) -> Result<String, DevError> 
 
 /// Record the config locations for cargo's working directory and env.
 fn record_cargo_configs(
+    console: &ConsoleSession,
     fields: &mut BTreeMap<String, String>,
     observed: &rustflags::ConfigObservation,
 ) {
@@ -279,7 +286,7 @@ fn record_cargo_configs(
         if no_config_candidate(home.dir()) {
             fields.insert("cargo_config".into(), ABSENT.into());
         } else {
-            record_config(fields, home, "cargo_config");
+            record_config(console, fields, home, "cargo_config");
         }
     }
     // Depth pairs corresponding locations across baselines even when one
@@ -288,7 +295,12 @@ fn record_cargo_configs(
     // so an ancestor's absence is no reading, and pairing by path instead
     // would compare nothing across the two.
     for (depth, location) in observed.ancestors().iter().enumerate() {
-        record_config(fields, location, &format!("repo_cargo_config_d{depth}"));
+        record_config(
+            console,
+            fields,
+            location,
+            &format!("repo_cargo_config_d{depth}"),
+        );
     }
     if !fields.contains_key("repo_cargo_config_d0") && no_config_candidate(&cwd.join(".cargo")) {
         fields.insert("repo_cargo_config_d0".into(), ABSENT.into());
@@ -313,6 +325,7 @@ fn no_config_candidate(dir: &Path) -> bool {
 /// Keep the root digest in its historical format. Record the include tree
 /// separately so older stamps still compare on the root config they recorded.
 fn record_config(
+    console: &ConsoleSession,
     fields: &mut BTreeMap<String, String>,
     location: &rustflags::ConfigLocation,
     key: &str,
@@ -341,7 +354,7 @@ fn record_config(
             if let Ok(digest) = preflight::compute_file_digest(path) {
                 fields.insert(key.to_owned(), digest.to_string());
             }
-            crate::output::warn(&format!(
+            console.warn(&format!(
                 "crit: could not record the include tree for {}: {error}",
                 crate::output::path(path)
             ));
@@ -459,7 +472,7 @@ pub fn validate_record_label(label: &str, automatic: bool) -> Result<(), DevErro
 
 /// Write a stamp file atomically. The caller has made its directory real
 /// from the state root down.
-pub fn write_file(path: &Path, stamp: &Stamp) -> Result<(), DevError> {
+pub fn write_file(console: &ConsoleSession, path: &Path, stamp: &Stamp) -> Result<(), DevError> {
     let text = stamp.render();
     // Never write a stamp the next `read` would refuse for its size.
     if text.len() as u64 > STAMP_LIMIT {
@@ -471,7 +484,7 @@ pub fn write_file(path: &Path, stamp: &Stamp) -> Result<(), DevError> {
     // Atomic, so a kill never leaves a torn stamp `read` would parse, and
     // without following a final symlink: the stamp store is brokkr's own, so
     // a link a checked-out tree put there is replaced, its target untouched.
-    crate::atomic_write::replace_no_follow_logged(path, text.as_bytes())?;
+    crate::atomic_write::replace_no_follow_logged(console, path, text.as_bytes())?;
     Ok(())
 }
 
@@ -577,15 +590,21 @@ mod tests {
     /// The flag variables come from the launch environment, not brokkr's.
     #[test]
     fn a_capture_reads_the_launch_environment() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("crit_stamp", "launch_env");
-        let stamp = Stamp::capture(&root, EffectiveEnv::new(&[("RUSTFLAGS", "-Cfrom-launch")]))
-            .expect("capture");
+        let stamp = Stamp::capture(
+            console,
+            &root,
+            EffectiveEnv::new(&[("RUSTFLAGS", "-Cfrom-launch")]),
+        )
+        .expect("capture");
         assert_eq!(stamp.fields["rustflags"], "-Cfrom-launch");
     }
 
     /// A Cargo config that forces criterion's home refuses.
     #[test]
     fn a_forced_criterion_home_refuses() -> std::io::Result<()> {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("crit_stamp", "forced_home");
         std::fs::create_dir_all(root.join(".cargo"))?;
         std::fs::write(
@@ -594,7 +613,7 @@ mod tests {
         )?;
         let env = EffectiveEnv::new(&[]);
         assert!(super::check_criterion_home(&root, env).is_err());
-        assert!(Stamp::capture(&root, env).is_err());
+        assert!(Stamp::capture(console, &root, env).is_err());
         std::fs::write(
             root.join(".cargo/config.toml"),
             "[env]\nCRITERION_HOME = 'fills-a-hole'\n",
@@ -639,8 +658,10 @@ mod tests {
     /// build-root config explicitly, so two new stamps always share them.
     #[test]
     fn a_capture_records_absence_explicitly() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("crit_stamp", "absence");
         let stamp = Stamp::capture(
+            console,
             &root,
             EffectiveEnv::unsetting(&[], &["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"]),
         )
@@ -661,6 +682,7 @@ mod tests {
 
     #[test]
     fn cargo_config_stamp_uses_the_childs_physical_cwd() -> Result<(), crate::error::DevError> {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("crit_stamp", "physical_config_cwd");
         let cwd = root.join("physical/build");
         let spelled = root.join("spelled");
@@ -683,7 +705,7 @@ mod tests {
         let mut stamp = empty();
         let env = EffectiveEnv::new(&[("CARGO_HOME", ""), ("HOME", "user")]);
         let observed = crate::rustflags::ConfigObservation::read(&build_root, env);
-        record_cargo_configs(&mut stamp.fields, &observed);
+        record_cargo_configs(console, &mut stamp.fields, &observed);
 
         for (key, dir) in [
             ("cargo_config", user_config),
@@ -698,6 +720,7 @@ mod tests {
 
     #[test]
     fn included_edits_and_optional_appearance_change_the_stamp() -> std::io::Result<()> {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("crit_stamp", "include_tree");
         let dir = root.join(".cargo");
         let shared = dir.join("shared");
@@ -711,7 +734,12 @@ mod tests {
         let capture = || {
             let mut stamp = empty();
             let location = crate::rustflags::ConfigLocation::read(dir.clone());
-            super::record_config(&mut stamp.fields, &location, "repo_cargo_config_d0");
+            super::record_config(
+                console,
+                &mut stamp.fields,
+                &location,
+                "repo_cargo_config_d0",
+            );
             stamp
         };
         let before = capture();
@@ -764,10 +792,11 @@ mod tests {
 
     #[test]
     fn a_written_stamp_reads_back() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("crit_stamp", "round_trip");
         let path = dir.join("stamp.txt");
         let stamp = parse("cpu=Ryzen\nrustc=1.90.0\n");
-        super::write_file(&path, &stamp).expect("write");
+        super::write_file(console, &path, &stamp).expect("write");
         assert_eq!(
             std::fs::read_to_string(&path).expect("read"),
             stamp.render()
@@ -778,6 +807,7 @@ mod tests {
 
     #[test]
     fn a_link_at_the_stamp_path_is_replaced_and_its_target_kept() {
+        let console = &crate::output::ConsoleSession::new();
         let state = crate::test_scratch::scratch("crit_stamp", "leaf_link");
         let target = state.join("target.txt");
         std::fs::write(&target, "outside\n").expect("target");
@@ -785,7 +815,7 @@ mod tests {
         std::os::unix::fs::symlink(&target, &path).expect("link");
 
         let stamp = parse("rustc=1.90.0\n");
-        super::write_file(&path, &stamp).expect("write");
+        super::write_file(console, &path, &stamp).expect("write");
         assert!(path.symlink_metadata().expect("stat").is_file());
         assert_eq!(
             std::fs::read_to_string(&path).expect("stamp"),
@@ -799,13 +829,14 @@ mod tests {
 
     #[test]
     fn a_stamp_at_the_size_limit_round_trips_and_one_byte_over_refuses() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("crit_stamp", "size_limit");
         let path = dir.join("edge.txt");
         let limit = usize::try_from(super::STAMP_LIMIT).expect("limit");
         // `k=` plus the value plus a newline renders to exactly the limit.
         let at_limit = parse(&format!("k={}\n", "x".repeat(limit - 3)));
         assert_eq!(at_limit.render().len(), limit);
-        super::write_file(&path, &at_limit).expect("write at limit");
+        super::write_file(console, &path, &at_limit).expect("write at limit");
         assert_eq!(
             super::read_file(&path)
                 .expect("read")
@@ -816,7 +847,7 @@ mod tests {
 
         let over = parse(&format!("k={}\n", "x".repeat(limit - 2)));
         assert!(matches!(
-            super::write_file(&path, &over),
+            super::write_file(console, &path, &over),
             Err(crate::error::DevError::Config(_))
         ));
         let kept = std::fs::read_to_string(&path).expect("kept");

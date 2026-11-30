@@ -135,6 +135,7 @@ pub(crate) fn universe_selectors(sweeps: &[PlannedSweep]) -> UniverseSelectors {
 }
 
 pub(crate) fn lane_env(
+    console: &ConsoleSession,
     inputs: &LaneInputs<'_>,
     sweep: &PlannedSweep,
     forwarded: &ForwardedArgs,
@@ -154,9 +155,12 @@ pub(crate) fn lane_env(
         inputs.project_root,
         rustflags::EffectiveEnv::new(&sweep_env_refs),
     );
-    let target = resolve_sweep_target(inputs.project_root, sweep, &chain)?;
-    let facts = target.as_ref().map(crate::target_platform::SweepTarget::facts);
+    let target = resolve_sweep_target(console, inputs.project_root, sweep, &chain)?;
+    let facts = target
+        .as_ref()
+        .map(crate::target_platform::SweepTarget::facts);
     let allows = rustflags::lint_allow_plumbing(
+        console,
         inputs.project_root,
         !sweep.rustflags.is_empty(),
         facts,
@@ -170,6 +174,7 @@ pub(crate) fn lane_env(
     // The target root Cargo resolves under this lane's env, or a serial
     // lane's forwarded `--target-dir`, decides the runtime lookup directories.
     let project_env = crate::build_purpose::environment::check_runtime_env(
+        console,
         inputs.project_root,
         sweep,
         inputs.project.as_ref(),
@@ -197,6 +202,7 @@ pub(crate) fn lane_env(
     // of the lane alike: rustdocflags enter no rustc unit's fingerprint, so a
     // pre-build or a lane running no doctests compiles exactly as before.
     crate::build_purpose::environment::place_sweep_rustdocflags(
+        console,
         inputs.project_root,
         sweep,
         || Ok(facts.map(std::borrow::Cow::Borrowed)),
@@ -208,6 +214,7 @@ pub(crate) fn lane_env(
     // Cargo sees the merged environment; a sweep CARGO_HOME changes the chain.
     let env_refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let launch_config = rustflags::CargoLaunchConfig::from_files(
+        console,
         inputs.project_root,
         rustflags::EffectiveEnv::new(&env_refs),
         facts,
@@ -230,6 +237,7 @@ pub(crate) fn lane_env(
 /// rustdoc phase reads [`sweep_target_facts`]. A host sweep never consults
 /// the chain, so a failed read refuses only a sweep with a target.
 pub(crate) fn resolve_sweep_target(
+    console: &ConsoleSession,
     project_root: &Path,
     sweep: &PlannedSweep,
     chain: &rustflags::ConfigChain,
@@ -240,9 +248,15 @@ pub(crate) fn resolve_sweep_target(
     let env = merged_env(&sweep.env, &[]);
     let env_refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let effective = rustflags::EffectiveEnv::new(&env_refs);
-    crate::target_platform::SweepTarget::resolve(project_root, triple, effective, chain.files()?)
-        .map(Some)
-        .map_err(|e| sweep_error(&sweep.label, e))
+    crate::target_platform::SweepTarget::resolve(
+        console,
+        project_root,
+        triple,
+        effective,
+        chain.files()?,
+    )
+    .map(Some)
+    .map_err(|e| sweep_error(&sweep.label, e))
 }
 
 /// A sweep probe's failure as a config error naming the sweep; an
@@ -259,10 +273,13 @@ fn sweep_error(label: &str, error: DevError) -> DevError {
 /// toolchain, so a `[[lint_sweep]]` keeps having no target preflight: a
 /// missing standard library is rustc's to report in the lane's own build.
 pub(crate) fn sweep_target_facts(
+    console: &ConsoleSession,
     project_root: &Path,
     sweep: &PlannedSweep,
 ) -> Result<Option<crate::target_platform::TargetFacts>, DevError> {
-    with_sweep_toolchain(project_root, sweep, crate::target_platform::TargetFacts::query)
+    with_sweep_toolchain(project_root, sweep, |root, target, env, files| {
+        crate::target_platform::TargetFacts::query(console, root, target, env, files)
+    })
 }
 
 /// Run a triple query against the toolchain the sweep's env selects, its
@@ -302,13 +319,18 @@ fn with_sweep_toolchain<T>(
 /// lane's binaries is what decides, and a failure there names the file and
 /// the OS error. Advisory, so it keeps its own read of the config chain at
 /// planning rather than the lane's, which is taken later.
-fn target_host_note(project_root: &Path, sweep: &PlannedSweep) -> Option<String> {
+fn target_host_note(
+    console: &ConsoleSession,
+    project_root: &Path,
+    sweep: &PlannedSweep,
+) -> Option<String> {
     let triple = sweep.target()?;
     let env = merged_env(&sweep.env, &[]);
     let env_refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let effective = rustflags::EffectiveEnv::new(&env_refs);
     let files = rustflags::read_config_files_under(project_root, effective).ok()?;
-    let host = crate::target_platform::differing_host(project_root, triple, effective, &files)?;
+    let host =
+        crate::target_platform::differing_host(console, project_root, triple, effective, &files)?;
     Some(format!(
         "sweep '{}': target `{triple}` differs from compiler host `{host}`; its tests run only if \
          this machine executes the binaries built for it, which brokkr does not check before \
@@ -321,6 +343,7 @@ fn target_host_note(project_root: &Path, sweep: &PlannedSweep) -> Option<String>
 /// excluded lane, a disabled test phase or a lint lane owes no execution.
 /// `check` says it at planning, `brokkr test` once its selection is settled.
 pub(crate) fn announce_target_hosts<'a>(
+    console: &ConsoleSession,
     project_root: &Path,
     sweeps: &[PlannedSweep],
     entries: impl Iterator<Item = &'a LaneEntry>,
@@ -328,7 +351,7 @@ pub(crate) fn announce_target_hosts<'a>(
 ) {
     for (sweep, entry) in sweeps.iter().zip(entries) {
         if matches!(entry, LaneEntry::Attempt(_))
-            && let Some(note) = target_host_note(project_root, sweep)
+            && let Some(note) = target_host_note(console, project_root, sweep)
         {
             say(&note);
         }
@@ -536,15 +559,14 @@ pub(crate) struct PrepareFailure {
 }
 
 impl PrepareFailure {
-    fn report(&self) -> DevError {
-        if !self.held.is_empty()
-            && matches!(self.error.original(), DevError::ReportedDiagnostic(_))
+    fn report(&self, console: &ConsoleSession) -> DevError {
+        if !self.held.is_empty() && matches!(self.error.original(), DevError::ReportedDiagnostic(_))
         {
             // Capture contains the report itself and any earlier diagnostics.
-            return DevError::ReportedDiagnostic(output::report_errors(self.held.iter().cloned()));
+            return DevError::ReportedDiagnostic(console.report_errors(self.held.iter().cloned()));
         }
         for line in &self.held {
-            output::error(line);
+            console.error(line);
         }
         DevError::from_shared(&self.error)
     }
@@ -746,13 +768,14 @@ fn wants_existence(certifying: bool, sweep: &PlannedSweep, libtest_extra: &[Stri
 /// a failure is held back as evidence for the lane's unknown liveness. The
 /// execution inventory stays usable. An interrupt still propagates.
 fn existence_listing(
+    console: &ConsoleSession,
     binary: &TestBinary,
     env_refs: &[(&str, &str)],
     runtime: &DirectRuntime,
 ) -> Result<Result<Existence, ExistenceFailure>, DevError> {
     let list = |flag: &'static str| {
         let (listed, mut held) =
-            output::capture_errors(|| binary_list(binary, &[flag], env_refs, runtime));
+            console.capture_errors(|| binary_list(console, binary, &[flag], env_refs, runtime));
         match listed {
             Ok(listing) => return Ok(Ok(listing)),
             Err(DevError::Interrupted) => return Err(DevError::Interrupted),
@@ -779,6 +802,7 @@ fn existence_listing(
 /// out) and its ignored ones, plus its unfiltered listing when `existence`.
 #[allow(clippy::too_many_arguments)]
 fn list_binary(
+    console: &ConsoleSession,
     sweep: &PlannedSweep,
     binary: &TestBinary,
     filter_args: &[String],
@@ -789,9 +813,9 @@ fn list_binary(
     digests: Digests<'_>,
 ) -> Result<PreparedBinary, DevError> {
     let args: Vec<&str> = filter_args.iter().map(String::as_str).collect();
-    let listed = binary_list(binary, &args, env_refs, runtime)?;
+    let listed = binary_list(console, binary, &args, env_refs, runtime)?;
     let ignored_args = ignored_listing_args(&args);
-    let ignored = binary_list(binary, &ignored_args, env_refs, runtime)?;
+    let ignored = binary_list(console, binary, &ignored_args, env_refs, runtime)?;
     let mut selected = Vec::new();
     let filters = sweep.lane_filters();
     for t in listed.tests {
@@ -806,7 +830,11 @@ fn list_binary(
         selected.push(t);
     }
     let hash = digests.of(&binary.executable, HashSite::Listing)?;
-    let existence = if existence { Some(existence_listing(binary, env_refs, runtime)?) } else { None };
+    let existence = if existence {
+        Some(existence_listing(console, binary, env_refs, runtime)?)
+    } else {
+        None
+    };
     Ok(PreparedBinary {
         unit: BinaryUnit::of(binary),
         binary: binary.clone(),
@@ -825,6 +853,7 @@ fn list_binary(
 /// becomes the reason; the lane itself runs the binary through cargo as ever.
 #[allow(clippy::too_many_arguments)]
 fn list_binary_or_unlisted(
+    console: &ConsoleSession,
     inputs: &LaneInputs<'_>,
     sweep: &PlannedSweep,
     binary: &TestBinary,
@@ -839,7 +868,17 @@ fn list_binary_or_unlisted(
         // A certifying lane cannot keep an unenumerable binary (its tests
         // would be outside the claim): it lists every binary, a custom harness
         // included, and a listing that is not a libtest one fails the lane.
-        return list_binary(sweep, binary, filter_args, env_refs, runtime, pkg_skipped, false, digests);
+        return list_binary(
+            console,
+            sweep,
+            binary,
+            filter_args,
+            env_refs,
+            runtime,
+            pkg_skipped,
+            false,
+            digests,
+        );
     }
     // The one place preparation executes binaries where nothing listed them
     // before: a serial lane under a partial profile ran them through cargo
@@ -850,8 +889,18 @@ fn list_binary_or_unlisted(
     if let Some(why) = custom_harness_reason(binary) {
         return unlisted_binary(binary, why, digests);
     }
-    let (listed, held) = output::capture_errors(|| {
-        list_binary(sweep, binary, filter_args, env_refs, runtime, pkg_skipped, existence, digests)
+    let (listed, held) = console.capture_errors(|| {
+        list_binary(
+            console,
+            sweep,
+            binary,
+            filter_args,
+            env_refs,
+            runtime,
+            pkg_skipped,
+            existence,
+            digests,
+        )
     });
     match listed {
         Err(DevError::ReportedDiagnostic(report)) => {
@@ -859,7 +908,7 @@ fn list_binary_or_unlisted(
         }
         Err(error) => {
             for line in &held {
-                output::error(line);
+                console.error(line);
             }
             Err(error)
         }
@@ -904,18 +953,33 @@ fn unlisted_binary(binary: &TestBinary, why: String, digests: Digests<'_>) -> Re
 /// applied), `extra_args` the forwarded `-- ...` (empty under a complete
 /// profile, which refuses it).
 pub(crate) fn prepare_lane(
+    console: &ConsoleSession,
     inputs: &LaneInputs<'_>,
     sweep: &PlannedSweep,
     attempt: &Attempt,
     extra_args: &[String],
 ) -> Result<PreparedLane, DevError> {
-    prepare_lane_from(inputs, sweep, attempt, extra_args, None, None, Digests::READ)
+    prepare_lane_from(
+        console,
+        inputs,
+        sweep,
+        attempt,
+        extra_args,
+        None,
+        None,
+        Digests::READ,
+    )
 }
 
 /// [`prepare_lane`], listing `prebuilt` when the lane's shape was already
 /// built (its authoritative build, [`CargoPreparer`]) instead of building it here, its
 /// digests taken from `digests`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Prebuilt artifacts and digests come from distinct preparation steps."
+)]
 fn prepare_lane_from(
+    console: &ConsoleSession,
     inputs: &LaneInputs<'_>,
     sweep: &PlannedSweep,
     attempt: &Attempt,
@@ -933,9 +997,9 @@ fn prepare_lane_from(
             // A Cargo build can run scripts and wrappers that write config.
             // Keep the post-build read in that case, and when preparing anew
             // after the caller may have rebuilt support binaries.
-            refreshed = lane_env(inputs, sweep, &forwarded)?;
+            refreshed = lane_env(console, inputs, sweep, &forwarded)?;
             if prior.is_some_and(|env| !env.same_resolved_inputs(&refreshed)) {
-                output::detail(&format!(
+                console.detail(&format!(
                     "prepare: sweep '{}': resolved Cargo inputs changed after the build. Using refreshed launch inputs.",
                     sweep.label
                 ));
@@ -949,11 +1013,19 @@ fn prepare_lane_from(
         lane_kind(sweep)
     };
     let mut prepared = match (kind, prebuilt) {
-        (LaneKind::Nextest, Some(ShapeBuild::Nextest(built))) => {
-            assemble_nextest_lane(inputs, sweep, built.selection.clone(), env, &built.as_build(), digests)
-                .inspect_err(|e| report_certifying_failure(inputs, sweep, attempt, e))?
+        (LaneKind::Nextest, Some(ShapeBuild::Nextest(built))) => assemble_nextest_lane(
+            console,
+            inputs,
+            sweep,
+            built.selection.clone(),
+            env,
+            &built.as_build(),
+            digests,
+        )
+        .inspect_err(|e| report_certifying_failure(console, inputs, sweep, attempt, e))?,
+        (LaneKind::Nextest, _) => {
+            prepare_nextest(console, inputs, sweep, attempt, extra_args, env)?
         }
-        (LaneKind::Nextest, _) => prepare_nextest(inputs, sweep, attempt, extra_args, env)?,
         (LaneKind::DocOnly, _) => {
             if inputs.certifying {
                 refuse_unattributable_serial(sweep, env, extra_args)?;
@@ -962,7 +1034,7 @@ fn prepare_lane_from(
             if sweep.origin.is_derived_carrier() {
                 // Derived only where some resolution owes doctests; it owes
                 // them exactly there, and declines what a manifest opts out.
-                let facts = sweep_doc_facts(inputs.project_root, sweep)?;
+                let facts = sweep_doc_facts(console, inputs.project_root, sweep)?;
                 prepared.doc_required = facts.obliged_resolutions(attempt);
                 prepared.rustdoc_admission = Some(facts.rustdoc_dispositions());
             } else {
@@ -977,18 +1049,18 @@ fn prepare_lane_from(
             }
             prepared
         }
-        (LaneKind::Parallel | LaneKind::Isolated, prebuilt) => {
-            prepare_direct(
-                inputs,
-                sweep,
-                attempt,
-                extra_args,
-                env,
-                prebuilt.and_then(ShapeBuild::cargo),
-                digests,
-            )?
-        }
+        (LaneKind::Parallel | LaneKind::Isolated, prebuilt) => prepare_direct(
+            console,
+            inputs,
+            sweep,
+            attempt,
+            extra_args,
+            env,
+            prebuilt.and_then(ShapeBuild::cargo),
+            digests,
+        )?,
         (LaneKind::Serial, prebuilt) => prepare_serial(
+            console,
             inputs,
             sweep,
             attempt,
@@ -1060,6 +1132,7 @@ impl CargoBuilt {
 /// build runs exactly it, so the saved selection is the argv every rebuild
 /// uses.
 fn build_resolutions(
+    console: &ConsoleSession,
     inputs: &LaneInputs<'_>,
     attempt: &Attempt,
     env_refs: &[(&str, &str)],
@@ -1073,8 +1146,13 @@ fn build_resolutions(
     // mode exists for, so it would enumerate binaries no run uses.
     for run in attempt.runs() {
         let selection = selection_of(run);
-        let (binaries, idx) =
-            test_binaries_as_selected(inputs.project_root, &selection, env_refs, inputs.commands)?;
+        let (binaries, idx) = test_binaries_as_selected(
+            console,
+            inputs.project_root,
+            &selection,
+            env_refs,
+            inputs.commands,
+        )?;
         by_resolution.push((run.resolution.clone(), idx.clone()));
         index.merge(idx);
         built.push((run.resolution.clone(), selection, binaries));
@@ -1290,18 +1368,24 @@ impl DocFacts {
     }
 }
 
-pub(crate) fn workspace_doc_facts(project_root: &Path, env_refs: &[(&str, &str)]) -> Result<DocFacts, DevError> {
-    let metadata = workspace_doc_metadata(project_root, env_refs)?;
+pub(crate) fn workspace_doc_facts(
+    console: &ConsoleSession,
+    project_root: &Path,
+    env_refs: &[(&str, &str)],
+) -> Result<DocFacts, DevError> {
+    let metadata = workspace_doc_metadata(console, project_root, env_refs)?;
     Ok(DocFacts::from_metadata(&metadata))
 }
 
 fn workspace_doc_metadata(
+    console: &ConsoleSession,
     project_root: &Path,
     env_refs: &[(&str, &str)],
 ) -> Result<std::sync::Arc<crate::cargo::metadata::CargoMetadata>, DevError> {
     // The shared workspace snapshot, keyed on the lane's env, so preparing
     // several serial lanes under one env runs `cargo metadata` once.
     crate::cargo::metadata::load(
+        console,
         project_root,
         crate::cargo::metadata::Query::workspace(),
         env_refs,
@@ -1311,9 +1395,17 @@ fn workspace_doc_metadata(
 
 /// The source and its derived carrier share the declared environment. For
 /// workspace metadata, the lane adds only artifact paths and compiler flags.
-pub(crate) fn sweep_doc_facts(project_root: &Path, sweep: &PlannedSweep) -> Result<DocFacts, DevError> {
-    let env_refs: Vec<_> = sweep.env.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect();
-    workspace_doc_facts(project_root, &env_refs)
+pub(crate) fn sweep_doc_facts(
+    console: &ConsoleSession,
+    project_root: &Path,
+    sweep: &PlannedSweep,
+) -> Result<DocFacts, DevError> {
+    let env_refs: Vec<_> = sweep
+        .env
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    workspace_doc_facts(console, project_root, &env_refs)
 }
 
 /// The serial lane's preparation: the same build `cargo test` will do, listed.
@@ -1321,6 +1413,7 @@ pub(crate) fn sweep_doc_facts(project_root: &Path, sweep: &PlannedSweep) -> Resu
 /// claim and has no inventory otherwise - it still runs, through cargo.
 #[allow(clippy::too_many_arguments)]
 fn prepare_serial(
+    console: &ConsoleSession,
     inputs: &LaneInputs<'_>,
     sweep: &PlannedSweep,
     attempt: &Attempt,
@@ -1345,7 +1438,7 @@ fn prepare_serial(
     // Partial-run continuation uses only binary executions, and Cargo's
     // status supplies the doctest verdict.
     let doc_required = if runs_doctests {
-        workspace_doc_facts(inputs.project_root, &env_refs)?.obliged_resolutions(attempt)
+        workspace_doc_facts(console, inputs.project_root, &env_refs)?.obliged_resolutions(attempt)
     } else {
         Vec::new()
     };
@@ -1353,7 +1446,7 @@ fn prepare_serial(
         Some(b) => (b, digests),
         // A build made here is no snapshot's: its files are read.
         None => (
-            build_serial(inputs, sweep, attempt, extra_args, env)?,
+            build_serial(console, inputs, sweep, attempt, extra_args, env)?,
             Digests::READ,
         ),
     };
@@ -1375,15 +1468,15 @@ fn prepare_serial(
     for (resolution, index) in &by_resolution {
         resolution_fingerprints.insert(resolution.clone(), index.fingerprint_with(&mut digest)?);
     }
-    let runtime =
-        DirectRuntime::load_with_config(
-            inputs.project_root,
-            &env_refs,
-            index,
-            env.launch_config.clone(),
-            env.target.clone(),
-            env.chain.files()?,
-        )?;
+    let runtime = DirectRuntime::load_with_config(
+        console,
+        inputs.project_root,
+        &env_refs,
+        index,
+        env.launch_config.clone(),
+        env.target.clone(),
+        env.chain.files()?,
+    )?;
     let filter_args = lane_filter_args(sweep, libtest_extra);
     let mut prepared = PreparedLane::bare(env.clone());
     prepared.runtime_fingerprint = fingerprint;
@@ -1405,6 +1498,7 @@ fn prepare_serial(
         let mut out = Vec::new();
         for b in filter_binaries(&binaries, &prepared.target_filters) {
             out.push(list_binary_or_unlisted(
+                console,
                 inputs,
                 sweep,
                 b,
@@ -1427,6 +1521,7 @@ fn prepare_serial(
 /// prebuild names the same units, its artifact stream is the one the run's
 /// build will carry, and the run is a no-op rebuild.
 fn build_serial(
+    console: &ConsoleSession,
     inputs: &LaneInputs<'_>,
     sweep: &PlannedSweep,
     attempt: &Attempt,
@@ -1436,7 +1531,7 @@ fn build_serial(
     let forwarded = ForwardedArgs::parse(extra_args);
     let cargo_extra = forwarded.cargo();
     let target_args = serial_target_args(sweep, inputs.doctests, &forwarded);
-    build_resolutions(inputs, attempt, &env.refs(), &|run| {
+    build_resolutions(console, inputs, attempt, &env.refs(), &|run| {
         let mut selection = env.config_args.clone();
         selection.extend(cargo_selection_args(
             sweep,
@@ -1465,6 +1560,7 @@ fn direct_preflight(
 
 /// The direct lanes' build, after [`direct_preflight`].
 fn build_direct(
+    console: &ConsoleSession,
     inputs: &LaneInputs<'_>,
     sweep: &PlannedSweep,
     attempt: &Attempt,
@@ -1476,6 +1572,7 @@ fn build_direct(
     let per_package = attempt.runs().iter().any(|run| run.resolution.is_some());
     let metadata = if per_package && !sweep.lane_filters().targets.is_empty() {
         Some(crate::cargo::metadata::load(
+            console,
             inputs.project_root,
             crate::cargo::metadata::Query::workspace(),
             &[],
@@ -1484,7 +1581,7 @@ fn build_direct(
     } else {
         None
     };
-    build_resolutions(inputs, attempt, &env.refs(), &|run| {
+    build_resolutions(console, inputs, attempt, &env.refs(), &|run| {
         let mut selection = env.config_args.clone();
         let (resolved, selects) = resolution_selection(sweep, run, metadata.as_deref());
         selection.extend(resolved);
@@ -1504,6 +1601,7 @@ fn build_direct(
 /// launch contract, list every binary.
 #[allow(clippy::too_many_arguments)]
 fn prepare_direct(
+    console: &ConsoleSession,
     inputs: &LaneInputs<'_>,
     sweep: &PlannedSweep,
     attempt: &Attempt,
@@ -1520,21 +1618,22 @@ fn prepare_direct(
         Some(b) => (b, digests),
         // A build made here is no snapshot's: its files are read.
         None => (
-            build_direct(inputs, sweep, attempt, extra_args, env)?,
+            build_direct(console, inputs, sweep, attempt, extra_args, env)?,
             Digests::READ,
         ),
     };
     let CargoBuilt { built, index, .. } = built;
-    let fingerprint = Some(index.fingerprint_with(&mut |exe| digests.of(exe, HashSite::RuntimeIndex))?);
-    let runtime =
-        DirectRuntime::load_with_config(
-            inputs.project_root,
-            &env_refs,
-            index,
-            env.launch_config.clone(),
-            env.target.clone(),
-            env.chain.files()?,
-        )?;
+    let fingerprint =
+        Some(index.fingerprint_with(&mut |exe| digests.of(exe, HashSite::RuntimeIndex))?);
+    let runtime = DirectRuntime::load_with_config(
+        console,
+        inputs.project_root,
+        &env_refs,
+        index,
+        env.launch_config.clone(),
+        env.target.clone(),
+        env.chain.files()?,
+    )?;
     let mut prepared = PreparedLane::bare(env.clone());
     prepared.runtime_fingerprint = fingerprint;
     prepared.include_ignored = lane_runs_ignored(sweep, &libtest_extra);
@@ -1548,7 +1647,17 @@ fn prepare_direct(
     prepared.cargo_extra = forwarded.partition_targets().1;
     prepared.libtest_extra = libtest_extra.clone();
     let existence = wants_existence(inputs.certifying, sweep, &libtest_extra);
-    list_direct_binaries(sweep, built, &mut prepared, &libtest_extra, &env_refs, &runtime, existence, digests)?;
+    list_direct_binaries(
+        console,
+        sweep,
+        built,
+        &mut prepared,
+        &libtest_extra,
+        &env_refs,
+        &runtime,
+        existence,
+        digests,
+    )?;
     prepared.runtime = Some(runtime);
     Ok(prepared)
 }
@@ -1565,6 +1674,7 @@ fn prepare_direct(
 /// target silently.
 #[allow(clippy::too_many_arguments)]
 fn list_direct_binaries(
+    console: &ConsoleSession,
     sweep: &PlannedSweep,
     built: BuiltResolutions,
     prepared: &mut PreparedLane,
@@ -1586,9 +1696,17 @@ fn list_direct_binaries(
         let mut out = Vec::new();
         let selected = filter_binaries(&binaries, &prepared.target_filters);
         for b in drop_excluded(selected, sweep.lane_filters()) {
-            out.push(
-                list_binary(sweep, b, &filter_args, env_refs, runtime, &mut prepared.pkg_skipped, existence, digests)?
-            );
+            out.push(list_binary(
+                console,
+                sweep,
+                b,
+                &filter_args,
+                env_refs,
+                runtime,
+                &mut prepared.pkg_skipped,
+                existence,
+                digests,
+            )?);
         }
         prepared.resolutions.push(PreparedResolution { resolution, selection, binaries: out });
     }
@@ -1624,6 +1742,7 @@ fn list_direct_binaries(
 /// refused for a plan that went stale (see `run_test_lane`). Operational
 /// failures (a build that does not build) are errors.
 pub(crate) fn lane_drift_of(
+    console: &ConsoleSession,
     inputs: &LaneInputs<'_>,
     prepared: &PreparedLane,
     support: &[SupportArtifact],
@@ -1632,7 +1751,15 @@ pub(crate) fn lane_drift_of(
     // Every lane's recorded selection is the complete argv its build used.
     lane_drift_with(
         prepared,
-        |r| test_binaries_as_selected(inputs.project_root, &r.selection, &env_refs, inputs.commands),
+        |r| {
+            test_binaries_as_selected(
+                console,
+                inputs.project_root,
+                &r.selection,
+                &env_refs,
+                inputs.commands,
+            )
+        },
         support,
     )
 }
@@ -1795,6 +1922,7 @@ impl UniverseBuilt {
 
 /// The build half of a universe: the bare shape selection.
 fn build_universe(
+    console: &ConsoleSession,
     inputs: &LaneInputs<'_>,
     sweep: &PlannedSweep,
     run: &ResolutionRun,
@@ -1815,6 +1943,7 @@ fn build_universe(
             // has, as its lanes' own prebuilds do.
             Some(package) => {
                 let metadata = crate::cargo::metadata::load(
+                    console,
                     inputs.project_root,
                     crate::cargo::metadata::Query::workspace(),
                     &[],
@@ -1831,19 +1960,26 @@ fn build_universe(
             }
         }
     }
-    let (binaries, index) =
-        test_binaries_as_selected(inputs.project_root, &bare, &env.refs(), inputs.commands)?;
+    let (binaries, index) = test_binaries_as_selected(
+        console,
+        inputs.project_root,
+        &bare,
+        &env.refs(),
+        inputs.commands,
+    )?;
     Ok(UniverseBuilt { binaries, index })
 }
 
 /// The listing half of a universe.
 fn list_universe(
+    console: &ConsoleSession,
     inputs: &LaneInputs<'_>,
     env: &LaneEnv,
     built: UniverseBuilt,
 ) -> Result<Universe, DevError> {
     let env_refs = env.refs();
     let runtime = DirectRuntime::load_with_config(
+        console,
         inputs.project_root,
         &env_refs,
         built.index,
@@ -1851,7 +1987,7 @@ fn list_universe(
         env.target.clone(),
         env.chain.files()?,
     )?;
-    universe_from_binaries(&built.binaries, &env_refs, &runtime)
+    universe_from_binaries(console, &built.binaries, &env_refs, &runtime)
 }
 
 /// The listing half of [`list_universe`], behind a seam so it can be
@@ -1861,15 +1997,20 @@ fn list_universe(
 /// anything else fails the enumeration cleanly ([`binary_list`]) rather than
 /// contribute an empty set.
 fn universe_from_binaries(
+    console: &ConsoleSession,
     binaries: &[TestBinary],
     env_refs: &[(&str, &str)],
     runtime: &DirectRuntime,
 ) -> Result<Universe, DevError> {
     let mut out = Universe::default();
     for b in binaries {
-        let all = binary_list(b, &["--include-ignored"], env_refs, runtime)?;
-        let ignored = binary_list(b, &["--ignored"], env_refs, runtime)?;
-        out.binaries.push((BinaryUnit::of(b), all.tests, ignored.tests.into_iter().collect()));
+        let all = binary_list(console, b, &["--include-ignored"], env_refs, runtime)?;
+        let ignored = binary_list(console, b, &["--ignored"], env_refs, runtime)?;
+        out.binaries.push((
+            BinaryUnit::of(b),
+            all.tests,
+            ignored.tests.into_iter().collect(),
+        ));
     }
     Ok(out)
 }
@@ -1893,11 +2034,22 @@ pub(crate) trait Preparer {
 
     /// Build support before listing so the harness observes the executables
     /// this lane will use. Keep the support artifacts for its fingerprint.
-    fn prepare(&mut self, sweep: &PlannedSweep, attempt: &Attempt) -> Result<PreparedLane, DevError>;
+    fn prepare(
+        &mut self,
+        console: &ConsoleSession,
+        sweep: &PlannedSweep,
+        attempt: &Attempt,
+    ) -> Result<PreparedLane, DevError>;
 
     /// Enumerate one shape resolution's universe from the lane's own planned
     /// request for it - its selection and projected features.
-    fn universe(&mut self, sweep: &PlannedSweep, run: &ResolutionRun, env: &LaneEnv) -> Result<Universe, DevError>;
+    fn universe(
+        &mut self,
+        console: &ConsoleSession,
+        sweep: &PlannedSweep,
+        run: &ResolutionRun,
+        env: &LaneEnv,
+    ) -> Result<Universe, DevError>;
 }
 
 /// File identities taken at one moment: `(path, xxh3 of its content)`,
@@ -1905,9 +2057,16 @@ pub(crate) trait Preparer {
 pub(crate) type Snapshot = Vec<(String, String)>;
 
 /// Hash every path once.
-fn take_snapshot(paths: impl IntoIterator<Item = String>) -> Result<Snapshot, DevError> {
-    let set: Vec<String> = paths.into_iter().collect::<BTreeSet<String>>().into_iter().collect();
-    let hashes = hash_all(&set, HashSite::Snapshot)?;
+fn take_snapshot(
+    console: &ConsoleSession,
+    paths: impl IntoIterator<Item = String>,
+) -> Result<Snapshot, DevError> {
+    let set: Vec<String> = paths
+        .into_iter()
+        .collect::<BTreeSet<String>>()
+        .into_iter()
+        .collect();
+    let hashes = hash_all(console, &set, HashSite::Snapshot)?;
     set.into_iter()
         .zip(hashes)
         .map(|(p, h)| match h {
@@ -1921,9 +2080,12 @@ fn take_snapshot(paths: impl IntoIterator<Item = String>) -> Result<Snapshot, De
 /// when every file still has the content it was snapshotted with. A stop
 /// during the reads is `Interrupted`, never drift: an empty answer would let
 /// a lane run unverified and a non-empty one would send it into a rebuild.
-pub(crate) fn snapshot_drift(snapshot: &Snapshot) -> Result<Vec<String>, DevError> {
+pub(crate) fn snapshot_drift(
+    console: &ConsoleSession,
+    snapshot: &Snapshot,
+) -> Result<Vec<String>, DevError> {
     let paths: Vec<String> = snapshot.iter().map(|(p, _)| p.clone()).collect();
-    let hashes = hash_all(&paths, HashSite::Recheck)?;
+    let hashes = hash_all(console, &paths, HashSite::Recheck)?;
     Ok(snapshot
         .iter()
         .zip(hashes)
@@ -1939,7 +2101,11 @@ pub(crate) fn snapshot_drift(snapshot: &Snapshot) -> Result<Vec<String>, DevErro
 /// each result at its path's index. Returns once every read has finished, so
 /// a caller's next build still starts after its snapshot. A stop is checked
 /// before each file is taken; once one is seen the batch is `Interrupted`.
-fn hash_all(paths: &[String], site: HashSite) -> Result<Vec<std::io::Result<String>>, DevError> {
+fn hash_all(
+    console: &ConsoleSession,
+    paths: &[String],
+    site: HashSite,
+) -> Result<Vec<std::io::Result<String>>, DevError> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use crate::test_runner::{hash_file_until, hash_reader_count};
 
@@ -1961,7 +2127,7 @@ fn hash_all(paths: &[String], site: HashSite) -> Result<Vec<std::io::Result<Stri
     std::thread::scope(|scope| {
         for _ in 1..workers.min(paths.len()) {
             if let Err(error) = std::thread::Builder::new().spawn_scoped(scope, work) {
-                output::warn(&format!("snapshot hash worker could not start: {error}"));
+                console.warn(&format!("snapshot hash worker could not start: {error}"));
                 break;
             }
         }
@@ -2052,6 +2218,7 @@ pub(crate) struct ProfileBuilds {
 /// where it reports every other preparation failure, and does not build that
 /// lane again. Only a stop ends a chain early.
 pub(crate) fn build_profile(
+    console: &ConsoleSession,
     inputs: &LaneInputs<'_>,
     sweeps: &[PlannedSweep],
     selection: &PhaseSelection,
@@ -2067,19 +2234,26 @@ pub(crate) fn build_profile(
             let key = if serial_builds {
                 target_dir_key(s, inputs.target_dir)
             } else {
-                target_dir_key_with_env(inputs.project_root, s, inputs.target_dir)
+                target_dir_key_with_env(console, inputs.project_root, s, inputs.target_dir)
             };
             (i, key)
         })
         .collect();
     let universes: std::sync::Mutex<UniverseWarmed> = std::sync::Mutex::new(UniverseWarmed::new());
-    let outcomes = run_grouped(&keyed, serial_builds, &|i| {
+    let outcomes = run_grouped(console, &keyed, serial_builds, &|i| {
         let sweep = &sweeps[i];
         let Some(attempt) = selection.attempt(LaneIdx::new(i)) else {
             return Err(DevError::Build(format!("sweep '{}' is not attempted", sweep.label)));
         };
-        let (built, held) = output::capture_errors(|| {
-            build_lane(inputs, sweep, attempt, extra_args, Some(&universes))
+        let (built, held) = console.capture_errors(|| {
+            build_lane(
+                console,
+                inputs,
+                sweep,
+                attempt,
+                extra_args,
+                Some(&universes),
+            )
         });
         if matches!(built, Err(DevError::Interrupted)) || crate::shutdown::should_unwind() {
             return Err(DevError::Interrupted);
@@ -2101,6 +2275,7 @@ pub(crate) fn build_profile(
 /// listing step's authoritative build, and its snapshot is read straight
 /// after it.
 fn build_lane(
+    console: &ConsoleSession,
     inputs: &LaneInputs<'_>,
     sweep: &PlannedSweep,
     attempt: &Attempt,
@@ -2110,7 +2285,7 @@ fn build_lane(
     let universes = warm_universes;
     let forwarded = ForwardedArgs::parse(extra_args);
     refuse_target_sweep_args(sweep, &forwarded)?;
-    let env = lane_env(inputs, sweep, &forwarded)?;
+    let env = lane_env(console, inputs, sweep, &forwarded)?;
     let kind = if lane_selects_only_doctests(sweep, &forwarded) {
         LaneKind::DocOnly
     } else {
@@ -2128,13 +2303,14 @@ fn build_lane(
             }
             // Warm-up only: the listing step builds the universe again right
             // before it lists it, and reports a failure there.
-            drop(build_universe(inputs, sweep, run, &env));
+            drop(build_universe(console, inputs, sweep, run, &env));
         }
     }
     let support_args = forwarded.support_config_args(sweep, &env.config_args);
     let mut support = Vec::new();
     for req in attempt.support() {
         support.extend(run_sweep_pre_build(
+            console,
             inputs.project_root,
             sweep,
             req,
@@ -2149,16 +2325,16 @@ fn build_lane(
     // describes the files the harness will read after that build.
     let shape = match kind {
         LaneKind::DocOnly => None,
-        LaneKind::Nextest => {
-            Some(ShapeBuild::Nextest(Box::new(build_nextest(inputs, sweep, attempt, extra_args, &env)?)))
-        }
-        LaneKind::Parallel | LaneKind::Isolated => Some(ShapeBuild::Cargo(
-            build_direct(inputs, sweep, attempt, extra_args, &env)?,
-        )),
+        LaneKind::Nextest => Some(ShapeBuild::Nextest(Box::new(build_nextest(
+            console, inputs, sweep, attempt, extra_args, &env,
+        )?))),
+        LaneKind::Parallel | LaneKind::Isolated => Some(ShapeBuild::Cargo(build_direct(
+            console, inputs, sweep, attempt, extra_args, &env,
+        )?)),
         LaneKind::Serial if serial_unattributable(sweep, &env, extra_args).is_some() => None,
-        LaneKind::Serial => Some(ShapeBuild::Cargo(
-            build_serial(inputs, sweep, attempt, extra_args, &env)?,
-        )),
+        LaneKind::Serial => Some(ShapeBuild::Cargo(build_serial(
+            console, inputs, sweep, attempt, extra_args, &env,
+        )?)),
     };
     let snapshot = if warm_universes.is_some() {
         Snapshot::new()
@@ -2167,7 +2343,7 @@ fn build_lane(
         if let Some(s) = &shape {
             paths.extend(s.tracked_paths());
         }
-        take_snapshot(paths)?
+        take_snapshot(console, paths)?
     };
     Ok(LaneBuild { env, support, shape, snapshot })
 }
@@ -2203,12 +2379,17 @@ impl Preparer for CargoPreparer<'_> {
 
     /// Build and snapshot the lane immediately before listing. A failed
     /// warm-up is reported here without rebuilding the lane.
-    fn prepare(&mut self, sweep: &PlannedSweep, attempt: &Attempt) -> Result<PreparedLane, DevError> {
+    fn prepare(
+        &mut self,
+        console: &ConsoleSession,
+        sweep: &PlannedSweep,
+        attempt: &Attempt,
+    ) -> Result<PreparedLane, DevError> {
         if let Some((warmed, held)) = self.builds.lanes.remove(&sweep.label) {
             // What the build step's attempt would have printed, printed
             // now - where this lane's preparation is reported.
             for line in &held {
-                output::error(line);
+                console.error(line);
             }
             warmed?;
         }
@@ -2216,11 +2397,12 @@ impl Preparer for CargoPreparer<'_> {
         // overlap background scripts that write Cargo inputs. Moving this
         // observation before those scripts could reject a working lane or
         // carry a superseded environment into its authoritative build.
-        let built = build_lane(&self.inputs, sweep, attempt, self.extra_args, None)?;
+        let built = build_lane(console, &self.inputs, sweep, attempt, self.extra_args, None)?;
         // The inventory's digests are the snapshot's: it was read just
         // before listing and is checked again below before the inventory is
         // accepted, so reading the files in between would observe them twice.
         let mut prepared = prepare_lane_from(
+            console,
             &self.inputs,
             sweep,
             attempt,
@@ -2231,7 +2413,7 @@ impl Preparer for CargoPreparer<'_> {
         )?;
         // The listings ran the lane's own binaries: the inventory belongs to
         // the snapshot only if they left every file as it was.
-        let changed = snapshot_drift(&built.snapshot)?;
+        let changed = snapshot_drift(console, &built.snapshot)?;
         if !changed.is_empty() {
             return Err(DevError::Build(format!(
                 "sweep '{}': files changed while the lane was listed - {}. Its inventory would describe \
@@ -2245,14 +2427,20 @@ impl Preparer for CargoPreparer<'_> {
         Ok(prepared)
     }
 
-    fn universe(&mut self, sweep: &PlannedSweep, run: &ResolutionRun, env: &LaneEnv) -> Result<Universe, DevError> {
+    fn universe(
+        &mut self,
+        console: &ConsoleSession,
+        sweep: &PlannedSweep,
+        run: &ResolutionRun,
+        env: &LaneEnv,
+    ) -> Result<Universe, DevError> {
         // Built now, alone, and hashed straight after: the snapshot is the
         // universe's own-build record and its pre-listing observation, as a
         // lane's is (`support`). The build step only warmed it.
-        let built = build_universe(&self.inputs, sweep, run, env)?;
-        let snapshot = take_snapshot(built.tracked_paths())?;
-        let universe = list_universe(&self.inputs, env, built)?;
-        let changed = snapshot_drift(&snapshot)?;
+        let built = build_universe(console, &self.inputs, sweep, run, env)?;
+        let snapshot = take_snapshot(console, built.tracked_paths())?;
+        let universe = list_universe(console, &self.inputs, env, built)?;
+        let changed = snapshot_drift(console, &snapshot)?;
         if !changed.is_empty() {
             return Err(DevError::Build(format!(
                 "the universe of sweep '{}' changed while it was listed - {}",
@@ -2331,13 +2519,18 @@ pub(crate) struct ProfilePrep {
 /// support fingerprint.
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 pub(crate) fn prepare_profile(
+    console: &ConsoleSession,
     sweeps: &[PlannedSweep],
     selection: &PhaseSelection,
     doctests: bool,
     certifying: bool,
     preparer: &mut dyn Preparer,
 ) -> ProfilePrep {
-    let mut plan = AccountingPlan { run_id: new_run_id(), certifying, ..AccountingPlan::default() };
+    let mut plan = AccountingPlan {
+        run_id: new_run_id(console),
+        certifying,
+        ..AccountingPlan::default()
+    };
     let mut lanes = Lanes::from_sweeps(sweeps, |_, _| None);
     let mut error: Option<DevError> = None;
     let mut stopped = false;
@@ -2384,8 +2577,11 @@ pub(crate) fn prepare_profile(
         // snapshot where it has one, which was read after that build and
         // accepted after the listings, so the plan never records a later read.
         let attempt = |preparer: &mut dyn Preparer| {
-            let mut prepared = preparer.prepare(sweep, lane_attempt)?;
-            let digests = prepared.snapshot.as_ref().map_or(Digests::READ, Digests::from_snapshot);
+            let mut prepared = preparer.prepare(console, sweep, lane_attempt)?;
+            let digests = prepared
+                .snapshot
+                .as_ref()
+                .map_or(Digests::READ, Digests::from_snapshot);
             prepared.support_fingerprint =
                 support_fingerprint_with(&prepared.support, &mut |exe| digests.of(exe, HashSite::Support))?;
             Ok::<_, DevError>(prepared)
@@ -2395,15 +2591,19 @@ pub(crate) fn prepare_profile(
         let (attempted, held) = if certifying {
             (attempt(preparer), Vec::new())
         } else {
-            output::capture_errors(|| attempt(preparer))
+            console.capture_errors(|| attempt(preparer))
         };
         let prepared = match attempted {
             Ok(prepared) => {
                 if !held.is_empty() {
-                    output::detail(&format!("prepare: sweep '{}': {}", sweep.label, held.join("\n")));
+                    console.detail(&format!(
+                        "prepare: sweep '{}': {}",
+                        sweep.label,
+                        held.join("\n")
+                    ));
                 }
                 for line in empty_harness_notes(sweep, &prepared) {
-                    output::detail(&line);
+                    console.detail(&line);
                 }
                 prepared
             }
@@ -2431,7 +2631,11 @@ pub(crate) fn prepare_profile(
                     UnavailableReason::PrepareFailed(why)
                 });
                 if !held.is_empty() {
-                    output::detail(&format!("prepare: sweep '{}': {}", sweep.label, held.join("\n")));
+                    console.detail(&format!(
+                        "prepare: sweep '{}': {}",
+                        sweep.label,
+                        held.join("\n")
+                    ));
                 }
                 plan.lanes.push(record);
                 if !certifying
@@ -2524,9 +2728,11 @@ pub(crate) fn prepare_profile(
     // phase once it ends, so a rename is caught where it happens.
     let mut dead_filters = Vec::new();
     if certifying {
-        prepare_policy_universes(sweeps, selection, &mut plan, &lanes, preparer, &mut error);
+        prepare_policy_universes(
+            console, sweeps, selection, &mut plan, &lanes, preparer, &mut error,
+        );
     } else {
-        dead_filters = advisory_dead_filters(sweeps, selection, &lanes, runs_doctests);
+        dead_filters = advisory_dead_filters(console, sweeps, selection, &lanes, runs_doctests);
     }
     plan.complete = plan.incomplete.is_empty() && plan.lanes.iter().all(|lane| lane.inventory.is_known());
     ProfilePrep { plan, lanes, error, dead_filters }
@@ -2578,27 +2784,47 @@ mod prepare_tests {
     }
 
     /// The test selection of a run with CLI `-p` set `cli`.
-    fn selected(sweeps: &[PlannedSweep], cli: &[&str]) -> PhaseSelection {
+    fn selected(
+        console: &crate::output::ConsoleSession,
+        sweeps: &[PlannedSweep],
+        cli: &[&str],
+    ) -> PhaseSelection {
         let cli: Vec<String> = cli.iter().map(|p| (*p).to_owned()).collect();
-        PhaseSelection::for_check(SelectionPhase::Test, sweeps, &cli, &FeatureOracle::unavailable()).unwrap()
+        PhaseSelection::for_check(
+            console,
+            SelectionPhase::Test,
+            sweeps,
+            &cli,
+            &FeatureOracle::unavailable(),
+        )
+        .unwrap()
     }
 
     /// `prepare_profile` over the selection of a run with no `-p`.
     fn prepare_all(
+        console: &crate::output::ConsoleSession,
         sweeps: &[PlannedSweep],
         certifying: bool,
         preparer: &mut dyn Preparer,
     ) -> ProfilePrep {
-        prepare_profile(sweeps, &selected(sweeps, &[]), false, certifying, preparer)
+        prepare_profile(
+            console,
+            sweeps,
+            &selected(console, sweeps, &[]),
+            false,
+            certifying,
+            preparer,
+        )
     }
 
     #[test]
     fn profile_plan_records_forwarded_doctests_without_binary_inventory() {
+        let console = &crate::output::ConsoleSession::new();
         let sweep = planned(crate::profile::SweepDecl::default());
         let mut fake = Fake::new(None);
         fake.extra_args.push("--doc".into());
 
-        let prep = prepare_all(&[sweep], false, &mut fake);
+        let prep = prepare_all(console, &[sweep], false, &mut fake);
         let lane = &prep.plan.lanes[0];
         assert!(lane.doc_carrier);
         assert!(matches!(&lane.inventory, Inventory::DocTests));
@@ -2609,7 +2835,12 @@ mod prepare_tests {
             ForwardedArgs::parse(&self.extra_args)
         }
 
-        fn prepare(&mut self, sweep: &PlannedSweep, _: &Attempt) -> Result<PreparedLane, DevError> {
+        fn prepare(
+            &mut self,
+            _console: &crate::output::ConsoleSession,
+            sweep: &PlannedSweep,
+            _: &Attempt,
+        ) -> Result<PreparedLane, DevError> {
             if !sweep.build_packages.is_empty() {
                 self.lanes_prepared.push(format!("support:{}", sweep.label));
             }
@@ -2640,7 +2871,13 @@ mod prepare_tests {
             Ok(p)
         }
 
-        fn universe(&mut self, _: &PlannedSweep, _: &ResolutionRun, _: &LaneEnv) -> Result<Universe, DevError> {
+        fn universe(
+            &mut self,
+            _console: &crate::output::ConsoleSession,
+            _: &PlannedSweep,
+            _: &ResolutionRun,
+            _: &LaneEnv,
+        ) -> Result<Universe, DevError> {
             let b = binary("suite");
             Ok(Universe {
                 binaries: vec![(
@@ -2698,8 +2935,9 @@ mod prepare_tests {
 
     #[test]
     fn a_prepared_profile_plans_executions_and_its_universe() {
+        let console = &crate::output::ConsoleSession::new();
         let mut fake = Fake::new(None);
-        let prep = prepare_all(&[sweep("one")], true, &mut fake);
+        let prep = prepare_all(console, &[sweep("one")], true, &mut fake);
         assert!(prep.plan.complete, "{:?}", prep.plan.incomplete);
         let lane = &prep.plan.lanes[0];
         let tests: Vec<&str> = lane.inventory.executions().iter().map(|p| p.test.as_str()).collect();
@@ -2715,8 +2953,14 @@ mod prepare_tests {
     /// it, and nothing after the stop is prepared.
     #[test]
     fn a_stop_during_preparation_yields_an_incomplete_plan() {
+        let console = &crate::output::ConsoleSession::new();
         let mut fake = Fake::new(Some("two"));
-        let prep = prepare_all(&[sweep("one"), sweep("two"), sweep("three")], true, &mut fake);
+        let prep = prepare_all(
+            console,
+            &[sweep("one"), sweep("two"), sweep("three")],
+            true,
+            &mut fake,
+        );
         assert!(!prep.plan.complete);
         assert!(prep.plan.incomplete.iter().any(|m| m.as_str().contains("stopped")), "{:?}", prep.plan.incomplete);
         assert_eq!(fake.lanes_prepared, vec!["one"], "nothing is prepared after the stop");
@@ -2730,16 +2974,28 @@ mod prepare_tests {
     /// contradicts itself, and is marked rather than trusted.
     #[test]
     fn a_lane_binary_outside_the_universe_is_a_marker() {
+        let console = &crate::output::ConsoleSession::new();
         struct Elsewhere;
         impl Preparer for Elsewhere {
-            fn prepare(&mut self, s: &PlannedSweep, a: &Attempt) -> Result<PreparedLane, DevError> {
-                Fake::new(None).prepare(s, a)
+            fn prepare(
+                &mut self,
+                console: &crate::output::ConsoleSession,
+                s: &PlannedSweep,
+                a: &Attempt,
+            ) -> Result<PreparedLane, DevError> {
+                Fake::new(None).prepare(console, s, a)
             }
-            fn universe(&mut self, _: &PlannedSweep, _: &ResolutionRun, _: &LaneEnv) -> Result<Universe, DevError> {
+            fn universe(
+                &mut self,
+                _console: &crate::output::ConsoleSession,
+                _: &PlannedSweep,
+                _: &ResolutionRun,
+                _: &LaneEnv,
+            ) -> Result<Universe, DevError> {
                 Ok(Universe::default())
             }
         }
-        let prep = prepare_all(&[sweep("one")], true, &mut Elsewhere);
+        let prep = prepare_all(console, &[sweep("one")], true, &mut Elsewhere);
         assert!(!prep.plan.complete);
         assert!(matches!(&prep.plan.lanes[0].inventory, Inventory::Prepared { .. }));
     }
@@ -2750,14 +3006,25 @@ mod prepare_tests {
     /// with nothing listed after it.
     #[test]
     fn support_builds_run_before_the_lanes_listings() {
-        let with_support = revise(sweep("one"), |decl| decl.build_packages = vec!["server".into()]);
+        let console = &crate::output::ConsoleSession::new();
+        let with_support = revise(sweep("one"), |decl| {
+            decl.build_packages = vec!["server".into()];
+        });
         let mut fake = Fake::new(None);
-        let prep = prepare_all(std::slice::from_ref(&with_support), true, &mut fake);
+        let prep = prepare_all(
+            console,
+            std::slice::from_ref(&with_support),
+            true,
+            &mut fake,
+        );
         assert!(prep.plan.complete, "{:?}", prep.plan.incomplete);
         assert_eq!(fake.lanes_prepared, vec!["support:one", "one"]);
 
-        let mut failing = Fake { support_fails: true, ..Fake::new(None) };
-        let prep = prepare_all(&[with_support], true, &mut failing);
+        let mut failing = Fake {
+            support_fails: true,
+            ..Fake::new(None)
+        };
+        let prep = prepare_all(console, &[with_support], true, &mut failing);
         assert!(!prep.plan.complete);
         assert!(prep.plan.incomplete.iter().any(|m| m.as_str().contains("support build failed")), "{:?}", prep.plan.incomplete);
         assert_eq!(failing.lanes_prepared, vec!["support:one"], "nothing is listed past a failed support build");
@@ -2769,6 +3036,7 @@ mod prepare_tests {
     /// excluding `x` still built that sweep's `build_packages`.
     #[test]
     fn an_excluded_lane_builds_no_support_binaries() {
+        let console = &crate::output::ConsoleSession::new();
         let excluded = revise(sweep("excluding"), |decl| {
             decl.build_packages = vec!["server".into()];
             decl.test_exclude_packages = vec!["x".into()];
@@ -2776,7 +3044,14 @@ mod prepare_tests {
         let admitting = revise(sweep("admitting"), |decl| decl.build_packages = vec!["server".into()]);
         let sweeps = [excluded, admitting];
         let mut fake = Fake::new(None);
-        let prep = prepare_profile(&sweeps, &selected(&sweeps, &["x"]), false, false, &mut fake);
+        let prep = prepare_profile(
+            console,
+            &sweeps,
+            &selected(console, &sweeps, &["x"]),
+            false,
+            false,
+            &mut fake,
+        );
         assert_eq!(
             fake.lanes_prepared,
             vec!["support:admitting", "admitting"],
@@ -2841,6 +3116,7 @@ mod prepare_tests {
     /// executable here would leave a marker if it were run.
     #[test]
     fn a_harness_false_target_is_never_executed_to_list_it() {
+        let console = &crate::output::ConsoleSession::new();
         use std::os::unix::fs::PermissionsExt as _;
         let dir = crate::test_scratch::scratch("prepare", "no_harness_listing");
         std::fs::write(
@@ -2881,6 +3157,7 @@ mod prepare_tests {
         };
         let mut skipped = 0;
         let p = list_binary_or_unlisted(
+            console,
             &inputs,
             &planned(crate::profile::SweepDecl::default()),
             &target,
@@ -3013,11 +3290,16 @@ mod prepare_tests {
     /// not depend on whether the lane certifies.
     #[test]
     fn direct_preparation_lists_a_harness_false_target_with_a_valid_listing() {
+        let console = &crate::output::ConsoleSession::new();
         let (_dir, _calls, target, runtime) = listing_harness("direct_valid_harness_listing");
         let mut prepared = PreparedLane::bare(LaneEnv::default());
         let built = vec![(None, vec!["-p".to_owned(), "core".to_owned()], vec![target])];
         list_direct_binaries(
-            &planned(crate::profile::SweepDecl { label: "par".into(), ..Default::default() }),
+            console,
+            &planned(crate::profile::SweepDecl {
+                label: "par".into(),
+                ..Default::default()
+            }),
             built,
             &mut prepared,
             &[],
@@ -3037,20 +3319,44 @@ mod prepare_tests {
     /// its digest would be one no check covers.
     #[test]
     fn a_checked_listing_records_the_snapshots_digest_and_refuses_an_uncovered_binary() {
+        let console = &crate::output::ConsoleSession::new();
         let (_dir, _calls, target, runtime) = listing_harness("checked_listing_digest");
         let sweep = planned(crate::profile::SweepDecl { label: "par".into(), ..Default::default() });
         let built = || vec![(None, vec!["-p".to_owned(), "core".to_owned()], vec![target.clone()])];
         let snapshot: Snapshot = vec![(target.executable.clone(), "from-the-snapshot".to_owned())];
         let mut prepared = PreparedLane::bare(LaneEnv::default());
-        list_direct_binaries(&sweep, built(), &mut prepared, &[], &[], &runtime, false, Digests::from_snapshot(&snapshot))
-            .unwrap();
-        assert_eq!(prepared.resolutions[0].binaries[0].hash, "from-the-snapshot");
+        list_direct_binaries(
+            console,
+            &sweep,
+            built(),
+            &mut prepared,
+            &[],
+            &[],
+            &runtime,
+            false,
+            Digests::from_snapshot(&snapshot),
+        )
+        .unwrap();
+        assert_eq!(
+            prepared.resolutions[0].binaries[0].hash,
+            "from-the-snapshot"
+        );
 
         let elsewhere: Snapshot = vec![("/elsewhere".to_owned(), "h".to_owned())];
         let mut prepared = PreparedLane::bare(LaneEnv::default());
-        let err = list_direct_binaries(&sweep, built(), &mut prepared, &[], &[], &runtime, false, Digests::from_snapshot(&elsewhere))
-            .unwrap_err()
-            .to_string();
+        let err = list_direct_binaries(
+            console,
+            &sweep,
+            built(),
+            &mut prepared,
+            &[],
+            &[],
+            &runtime,
+            false,
+            Digests::from_snapshot(&elsewhere),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("not in the lane's snapshot"), "{err}");
     }
 
@@ -3058,11 +3364,16 @@ mod prepare_tests {
     /// fails the direct lane's preparation cleanly, as enumeration always has.
     #[test]
     fn direct_preparation_fails_cleanly_on_a_harness_false_target_without_a_listing() {
+        let console = &crate::output::ConsoleSession::new();
         let (_dir, marker, target, runtime) = marker_harness("direct_invalid_harness_listing");
         let mut prepared = PreparedLane::bare(LaneEnv::default());
         let built = vec![(None, vec!["-p".to_owned(), "core".to_owned()], vec![target])];
         let err = list_direct_binaries(
-            &planned(crate::profile::SweepDecl { label: "par".into(), ..Default::default() }),
+            console,
+            &planned(crate::profile::SweepDecl {
+                label: "par".into(),
+                ..Default::default()
+            }),
             built,
             &mut prepared,
             &[],
@@ -3082,9 +3393,11 @@ mod prepare_tests {
     /// A certifying serial lane lists a custom harness like any binary.
     #[test]
     fn a_certifying_serial_lane_lists_a_harness_false_target() {
+        let console = &crate::output::ConsoleSession::new();
         let (dir, _calls, target, runtime) = listing_harness("serial_certifying_harness_listing");
         let mut skipped = 0;
         let p = list_binary_or_unlisted(
+            console,
             &inputs_in(&dir, true),
             &planned(crate::profile::SweepDecl { label: "ser".into(), ..Default::default() }),
             &target,
@@ -3104,13 +3417,10 @@ mod prepare_tests {
     /// harness included.
     #[test]
     fn the_universe_lists_a_harness_false_target() {
+        let console = &crate::output::ConsoleSession::new();
         let (_dir, _calls, target, runtime) = listing_harness("universe_harness_listing");
-        let u = universe_from_binaries(
-            std::slice::from_ref(&target),
-            &[],
-            &runtime,
-        )
-        .unwrap();
+        let u =
+            universe_from_binaries(console, std::slice::from_ref(&target), &[], &runtime).unwrap();
         assert_eq!(u.binaries[0].1, vec!["alpha".to_owned()]);
     }
 
@@ -3120,22 +3430,41 @@ mod prepare_tests {
     /// preparer is not consulted.
     #[test]
     fn a_failed_preparation_is_not_retried_when_the_lane_runs() {
+        let console = &crate::output::ConsoleSession::new();
         struct Failing(usize);
         impl Preparer for Failing {
-            fn prepare(&mut self, _: &PlannedSweep, _: &Attempt) -> Result<PreparedLane, DevError> {
+            fn prepare(
+                &mut self,
+                console: &crate::output::ConsoleSession,
+                _: &PlannedSweep,
+                _: &Attempt,
+            ) -> Result<PreparedLane, DevError> {
                 self.0 += 1;
-                Err(DevError::ReportedDiagnostic(output::report_error(
-                    "failing command: ./custom --list".into(),
-                )))
+                Err(DevError::ReportedDiagnostic(
+                    console.report_error("failing command: ./custom --list".into()),
+                ))
             }
-            fn universe(&mut self, _: &PlannedSweep, _: &ResolutionRun, _: &LaneEnv) -> Result<Universe, DevError> {
+            fn universe(
+                &mut self,
+                _console: &crate::output::ConsoleSession,
+                _: &PlannedSweep,
+                _: &ResolutionRun,
+                _: &LaneEnv,
+            ) -> Result<Universe, DevError> {
                 Ok(Universe::default())
             }
         }
         let mut failing = Failing(0);
         let sweep = sweep("one");
-        let selection = selected(std::slice::from_ref(&sweep), &[]);
-        let prep = prepare_profile(std::slice::from_ref(&sweep), &selection, false, false, &mut failing);
+        let selection = selected(console, std::slice::from_ref(&sweep), &[]);
+        let prep = prepare_profile(
+            console,
+            std::slice::from_ref(&sweep),
+            &selection,
+            false,
+            false,
+            &mut failing,
+        );
         assert_eq!(failing.0, 1);
         let record = prep.lanes.get(LaneIdx::new(0)).unwrap().as_ref().expect("the failure is recorded on the lane");
         assert!(record.prepare_failed.as_ref().unwrap().held.iter().any(|l| l.contains("./custom --list")));
@@ -3143,6 +3472,7 @@ mod prepare_tests {
         let dir = crate::test_scratch::scratch("prepare", "no_retry_after_failed_preparation");
         let tap = LaneTap::new(0);
         let err = run_test_lane(
+            console,
             &LaneArgs {
                 project: None,
                 project_root: &dir,
@@ -3172,6 +3502,7 @@ mod prepare_tests {
 
     #[test]
     fn deferred_preparation_keeps_the_original_error_without_captured_output() {
+        let console = &crate::output::ConsoleSession::new();
         let error = std::sync::Arc::new(DevError::io_at(
             "read test artifact",
             Path::new("artifact"),
@@ -3181,7 +3512,7 @@ mod prepare_tests {
             held: Vec::new(),
             error: std::sync::Arc::clone(&error),
         };
-        let report = failure.report();
+        let report = failure.report(console);
         assert!(report.has_pending_diagnostic());
         assert!(std::ptr::eq(report.original(), error.as_ref()));
     }
@@ -3252,6 +3583,7 @@ mod prepare_tests {
     /// and a lane whose support binary was rebuilt since does not run.
     #[test]
     fn support_executables_are_planned_and_verified() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("prepare", "support_verified");
         let server = dir.join("server");
         std::fs::write(&server, b"planned server").unwrap();
@@ -3260,9 +3592,19 @@ mod prepare_tests {
             target: "server".into(),
             executable: server.to_string_lossy().into_owned(),
         }];
-        let with_support = revise(sweep("one"), |decl| decl.build_packages = vec!["server".into()]);
-        let mut fake = Fake { support_artifacts: support.clone(), ..Fake::new(None) };
-        let prep = prepare_all(std::slice::from_ref(&with_support), true, &mut fake);
+        let with_support = revise(sweep("one"), |decl| {
+            decl.build_packages = vec!["server".into()];
+        });
+        let mut fake = Fake {
+            support_artifacts: support.clone(),
+            ..Fake::new(None)
+        };
+        let prep = prepare_all(
+            console,
+            std::slice::from_ref(&with_support),
+            true,
+            &mut fake,
+        );
         let lane = prep.lanes.get(LaneIdx::new(0)).unwrap().as_ref().unwrap();
         assert_eq!(lane.support_fingerprint.len(), 1, "{:?}", lane.support_fingerprint);
 
@@ -3311,6 +3653,7 @@ mod prepare_tests {
     /// a carrier presenting no rustdoc stream there counted as completed.
     #[test]
     fn the_doctest_obligation_follows_cargo_metadata_not_harnesses() {
+        let console = &crate::output::ConsoleSession::new();
         let lib = |name: &str, test: bool, doctest: bool| {
             serde_json::json!({
                 "id": format!("path+file:///x/{name}#{name}@0.1.0"),
@@ -3347,7 +3690,11 @@ mod prepare_tests {
         // the whole workspace less it; an override replaces both.
         assert!(!facts.obliges(&Selection::Bare));
         assert!(facts.obliges(&Selection::WorkspaceExcluding(vec!["cdy".into()])));
-        let narrowed = selected(&[planned(crate::profile::SweepDecl::default())], &["doc_only"]);
+        let narrowed = selected(
+            console,
+            &[planned(crate::profile::SweepDecl::default())],
+            &["doc_only"],
+        );
         assert!(facts.obliges(narrowed.attempt(LaneIdx::new(0)).unwrap().selection()));
     }
 
@@ -3381,10 +3728,16 @@ mod prepare_tests {
     /// policy - the plan's dead filters stay empty.
     #[test]
     fn a_partial_run_keeps_a_dead_skip_outside_the_plan() {
+        let console = &crate::output::ConsoleSession::new();
         struct Listed(Fake);
         impl Preparer for Listed {
-            fn prepare(&mut self, s: &PlannedSweep, a: &Attempt) -> Result<PreparedLane, DevError> {
-                let mut p = self.0.prepare(s, a)?;
+            fn prepare(
+                &mut self,
+                console: &crate::output::ConsoleSession,
+                s: &PlannedSweep,
+                a: &Attempt,
+            ) -> Result<PreparedLane, DevError> {
+                let mut p = self.0.prepare(console, s, a)?;
                 for b in p.resolutions.iter_mut().flat_map(|r| r.binaries.iter_mut()) {
                     b.existence = Some(Ok(Existence {
                         all: vec!["a".into(), "slow".into()],
@@ -3393,7 +3746,13 @@ mod prepare_tests {
                 }
                 Ok(p)
             }
-            fn universe(&mut self, _: &PlannedSweep, _: &ResolutionRun, _: &LaneEnv) -> Result<Universe, DevError> {
+            fn universe(
+                &mut self,
+                _console: &crate::output::ConsoleSession,
+                _: &PlannedSweep,
+                _: &ResolutionRun,
+                _: &LaneEnv,
+            ) -> Result<Universe, DevError> {
                 Err(DevError::Build("asked for a universe".into()))
             }
         }
@@ -3409,7 +3768,7 @@ mod prepare_tests {
             ..Default::default()
         });
         let sweeps = [serial];
-        let prep = prepare_all(&sweeps, false, &mut Listed(Fake::new(None)));
+        let prep = prepare_all(console, &sweeps, false, &mut Listed(Fake::new(None)));
         assert!(prep.error.is_none(), "{:?}", prep.error);
         assert!(prep.plan.dead_filters.is_empty(), "not policy");
         assert_eq!(prep.dead_filters.len(), 1, "{:?}", prep.dead_filters);
@@ -3419,14 +3778,27 @@ mod prepare_tests {
     /// A lane that cannot be attributed to binaries: inventory unavailable.
     struct Blind;
     impl Preparer for Blind {
-        fn prepare(&mut self, _: &PlannedSweep, _: &Attempt) -> Result<PreparedLane, DevError> {
+        fn prepare(
+            &mut self,
+            _console: &crate::output::ConsoleSession,
+            _: &PlannedSweep,
+            _: &Attempt,
+        ) -> Result<PreparedLane, DevError> {
             Ok(PreparedLane::without_inventory(
                 LaneEnv::default(),
                 UnavailableReason::CargoThreaded,
             ))
         }
-        fn universe(&mut self, _: &PlannedSweep, _: &ResolutionRun, _: &LaneEnv) -> Result<Universe, DevError> {
-            Err(DevError::Build("a non-certifying run enumerates no universe".into()))
+        fn universe(
+            &mut self,
+            _console: &crate::output::ConsoleSession,
+            _: &PlannedSweep,
+            _: &ResolutionRun,
+            _: &LaneEnv,
+        ) -> Result<Universe, DevError> {
+            Err(DevError::Build(
+                "a non-certifying run enumerates no universe".into(),
+            ))
         }
     }
 
@@ -3436,17 +3808,32 @@ mod prepare_tests {
     /// universe would fail the test if it were asked for).
     #[test]
     fn a_partial_run_prepares_an_inventory_without_a_policy_universe() {
+        let console = &crate::output::ConsoleSession::new();
         struct NoUniverse(Fake);
         impl Preparer for NoUniverse {
-            fn prepare(&mut self, s: &PlannedSweep, a: &Attempt) -> Result<PreparedLane, DevError> {
-                self.0.prepare(s, a)
+            fn prepare(
+                &mut self,
+                console: &crate::output::ConsoleSession,
+                s: &PlannedSweep,
+                a: &Attempt,
+            ) -> Result<PreparedLane, DevError> {
+                self.0.prepare(console, s, a)
             }
-            fn universe(&mut self, _: &PlannedSweep, _: &ResolutionRun, _: &LaneEnv) -> Result<Universe, DevError> {
+            fn universe(
+                &mut self,
+                _console: &crate::output::ConsoleSession,
+                _: &PlannedSweep,
+                _: &ResolutionRun,
+                _: &LaneEnv,
+            ) -> Result<Universe, DevError> {
                 Err(DevError::Build("asked for a universe".into()))
             }
         }
-        let serial = planned(crate::profile::SweepDecl { label: "serial".into(), ..Default::default() });
-        let prep = prepare_all(&[serial], false, &mut NoUniverse(Fake::new(None)));
+        let serial = planned(crate::profile::SweepDecl {
+            label: "serial".into(),
+            ..Default::default()
+        });
+        let prep = prepare_all(console, &[serial], false, &mut NoUniverse(Fake::new(None)));
         assert!(prep.error.is_none(), "{:?}", prep.error);
         assert!(prep.plan.complete, "{:?}", prep.plan.incomplete);
         assert!(!prep.plan.certifying);
@@ -3463,13 +3850,18 @@ mod prepare_tests {
     /// inventing names, and the run is not refused for it.
     #[test]
     fn an_unattributable_lane_has_no_inventory_and_is_not_refused() {
+        let console = &crate::output::ConsoleSession::new();
         let threaded = planned(crate::profile::SweepDecl {
             label: "threaded".into(),
             lane_exec: crate::profile::LaneExec::Serial { threads: crate::profile::Threads::CargoDefault },
             ..Default::default()
         });
-        let prep = prepare_all(&[threaded], false, &mut Blind);
-        assert!(prep.error.is_none(), "unavailable by design is not a failure: {:?}", prep.error);
+        let prep = prepare_all(console, &[threaded], false, &mut Blind);
+        assert!(
+            prep.error.is_none(),
+            "unavailable by design is not a failure: {:?}",
+            prep.error
+        );
         let lane = &prep.plan.lanes[0];
         assert!(matches!(&lane.inventory, Inventory::Unavailable(_)));
         assert!(lane.inventory.unavailable_reason().unwrap().to_string().contains("one output stream"));
@@ -3483,18 +3875,30 @@ mod prepare_tests {
     /// a claim it is the failure it always was.
     #[test]
     fn a_preparation_failure_degrades_outside_a_claim_and_fails_inside_one() {
+        let console = &crate::output::ConsoleSession::new();
         struct Failing;
         impl Preparer for Failing {
-            fn prepare(&mut self, _: &PlannedSweep, _: &Attempt) -> Result<PreparedLane, DevError> {
-                Err(DevError::ReportedDiagnostic(output::report_error(
+            fn prepare(
+                &mut self,
+                console: &crate::output::ConsoleSession,
+                _: &PlannedSweep,
+                _: &Attempt,
+            ) -> Result<PreparedLane, DevError> {
+                Err(DevError::ReportedDiagnostic(console.report_error(
                     "failing command: cargo test --no-run".into(),
                 )))
             }
-            fn universe(&mut self, _: &PlannedSweep, _: &ResolutionRun, _: &LaneEnv) -> Result<Universe, DevError> {
+            fn universe(
+                &mut self,
+                _console: &crate::output::ConsoleSession,
+                _: &PlannedSweep,
+                _: &ResolutionRun,
+                _: &LaneEnv,
+            ) -> Result<Universe, DevError> {
                 Ok(Universe::default())
             }
         }
-        let partial = prepare_all(&[sweep("one")], false, &mut Failing);
+        let partial = prepare_all(console, &[sweep("one")], false, &mut Failing);
         let lane = &partial.plan.lanes[0];
         assert!(lane
             .inventory
@@ -3507,7 +3911,7 @@ mod prepare_tests {
             "the failure is recorded for the lane to report, not prepared again"
         );
         assert!(!partial.plan.complete);
-        let certifying = prepare_all(&[sweep("one")], true, &mut Failing);
+        let certifying = prepare_all(console, &[sweep("one")], true, &mut Failing);
         assert!(certifying.error.is_some());
     }
 
@@ -3515,10 +3919,16 @@ mod prepare_tests {
     /// at the cost of the lane's whole inventory.
     #[test]
     fn an_unlisted_binary_is_recorded_on_the_lane() {
+        let console = &crate::output::ConsoleSession::new();
         struct Custom;
         impl Preparer for Custom {
-            fn prepare(&mut self, s: &PlannedSweep, a: &Attempt) -> Result<PreparedLane, DevError> {
-                let mut p = Fake::new(None).prepare(s, a)?;
+            fn prepare(
+                &mut self,
+                console: &crate::output::ConsoleSession,
+                s: &PlannedSweep,
+                a: &Attempt,
+            ) -> Result<PreparedLane, DevError> {
+                let mut p = Fake::new(None).prepare(console, s, a)?;
                 let b = test_binary_for_tests("core", "test", "custom");
                 p.resolutions[0].binaries.push(PreparedBinary {
                     unit: BinaryUnit::of(&b),
@@ -3532,11 +3942,17 @@ mod prepare_tests {
                 });
                 Ok(p)
             }
-            fn universe(&mut self, _: &PlannedSweep, _: &ResolutionRun, _: &LaneEnv) -> Result<Universe, DevError> {
+            fn universe(
+                &mut self,
+                _console: &crate::output::ConsoleSession,
+                _: &PlannedSweep,
+                _: &ResolutionRun,
+                _: &LaneEnv,
+            ) -> Result<Universe, DevError> {
                 Ok(Universe::default())
             }
         }
-        let prep = prepare_all(&[sweep("one")], false, &mut Custom);
+        let prep = prepare_all(console, &[sweep("one")], false, &mut Custom);
         let lane = &prep.plan.lanes[0];
         assert_eq!(lane.inventory.unlisted().len(), 1);
         assert_eq!(lane.inventory.unlisted()[0].0.as_str(), "core::custom");

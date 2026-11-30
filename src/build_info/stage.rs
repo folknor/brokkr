@@ -53,6 +53,7 @@
 //! file's ACL with Cargo's is not done; the stable-default assumption above
 //! is the contract.
 
+use crate::output::ConsoleSession;
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Seek, Write};
@@ -143,11 +144,12 @@ impl BinDir {
     /// Stamp the bound destination with `content` through a fresh stage.
     pub(crate) fn stamp(
         &self,
+        console: &ConsoleSession,
         objcopy: &Path,
         bound: &mut Bound,
         content: &[u8],
     ) -> Result<(), DevError> {
-        let stage = Stage::allocate(self)?;
+        let stage = Stage::allocate(console, self)?;
         let shown = crate::output::path(&bound.path);
         let fail =
             |what: &str, e: &dyn std::fmt::Display| DevError::Build(format!("{what} {shown}: {e}"));
@@ -175,6 +177,7 @@ impl BinDir {
         let mut section = OsString::from(format!("{SECTION}="));
         section.push(stage.path.join(INFO).as_os_str());
         let out = crate::output::child::command_output(
+            console,
             crate::process::spawn::ChildPolicy::plain_command(objcopy)
                 .arg("--add-section")
                 .arg(&section)
@@ -239,7 +242,7 @@ impl BinDir {
         if let Err(e) = self.fd.sync_all()
             && !matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP))
         {
-            crate::output::warn(&format!(
+            console.warn(&format!(
                 "{shown} was stamped, but syncing {} failed: {e}; whether the stamp survives \
                  a crash is unconfirmed",
                 crate::output::path(&self.path)
@@ -251,6 +254,7 @@ impl BinDir {
 
 /// One stage, removed however the stamp ends.
 struct Stage<'a> {
+    console: ConsoleSession,
     bin: &'a BinDir,
     name: OsString,
     path: PathBuf,
@@ -261,7 +265,7 @@ struct Stage<'a> {
 }
 
 impl<'a> Stage<'a> {
-    fn allocate(bin: &'a BinDir) -> Result<Self, DevError> {
+    fn allocate(console: &ConsoleSession, bin: &'a BinDir) -> Result<Self, DevError> {
         loop {
             let name = OsString::from(format!("{PREFIX}{}", unique().map_err(DevError::Io)?));
             match mkdir_at(&bin.fd, &name) {
@@ -272,6 +276,7 @@ impl<'a> Stage<'a> {
             let path = bin.path.join(&name);
             let fd = open_dir_at(&bin.fd, &name).map_err(|e| io_err("cannot open", &path, &e))?;
             let mut stage = Self {
+                console: console.clone(),
                 bin,
                 name,
                 path,
@@ -288,13 +293,14 @@ impl<'a> Stage<'a> {
 
 impl Drop for Stage<'_> {
     fn drop(&mut self) {
+        let console = &self.console;
         let removed = if self.marked {
             remove(&self.bin.fd, &self.name, &self.fd)
         } else {
             unlink_at(&self.bin.fd, &self.name, true)
         };
         if let Err(e) = removed {
-            crate::output::warn(&format!(
+            console.warn(&format!(
                 "could not remove stamp stage {}: {e}; the next install into this root \
                  tries again",
                 crate::output::path(&self.path)
@@ -326,19 +332,19 @@ fn remove(bin: &File, name: &OsStr, stage: &File) -> io::Result<()> {
 
 /// Remove killed stamps' stages from `bin`, under the lock. Failures and
 /// kept entries are warned about; none stops the install.
-pub(crate) fn sweep(bin: &Path) {
+pub(crate) fn sweep(console: &ConsoleSession, bin: &Path) {
     let dir = match BinDir::open(bin) {
         Ok(Some(dir)) => dir,
         Ok(None) => return,
         Err(e) => {
-            crate::output::warn(&format!("cannot sweep stamp stages: {e}"));
+            console.warn(&format!("cannot sweep stamp stages: {e}"));
             return;
         }
     };
     let names = match list(&dir.fd) {
         Ok(names) => names,
         Err(e) => {
-            crate::output::warn(&format!(
+            console.warn(&format!(
                 "cannot list {} to sweep stamp stages: {e}",
                 crate::output::path(bin)
             ));
@@ -356,7 +362,7 @@ pub(crate) fn sweep(bin: &Path) {
             Err(io::Error::other("not a name brokkr allocates"))
         };
         if let Err(e) = outcome {
-            crate::output::warn(&format!(
+            console.warn(&format!(
                 "kept {} in Cargo's bin: {e}",
                 crate::output::path(&shown)
             ));
@@ -609,13 +615,19 @@ mod tests {
 
     #[test]
     fn a_failed_stamp_leaves_nothing_in_bin() {
+        let console = &crate::output::ConsoleSession::new();
         let bin = bin("failed");
         std::fs::write(bin.join("tool"), b"not an elf").unwrap();
         let dir = BinDir::open(&bin).unwrap().unwrap();
         let mut bound = dir.bind(OsStr::new("tool")).unwrap();
         assert!(
-            dir.stamp(Path::new("/nonexistent/objcopy"), &mut bound, b"sha x\n")
-                .is_err()
+            dir.stamp(
+                console,
+                Path::new("/nonexistent/objcopy"),
+                &mut bound,
+                b"sha x\n"
+            )
+            .is_err()
         );
         assert_eq!(names(&bin), ["tool"]);
         assert_eq!(std::fs::read(bin.join("tool")).unwrap(), b"not an elf");
@@ -623,6 +635,7 @@ mod tests {
 
     #[test]
     fn a_sweep_removes_marked_and_empty_stages_and_keeps_the_rest() {
+        let console = &crate::output::ConsoleSession::new();
         let bin = bin("sweep");
         let token = || unique().unwrap();
         let marked = bin.join(format!("{PREFIX}{}", token()));
@@ -643,7 +656,7 @@ mod tests {
         std::fs::write(foreign.join("other"), b"x").unwrap();
         std::fs::write(bin.join(".brokkr-stamp-5-tool"), b"legacy").unwrap();
         std::fs::write(bin.join("tool"), b"x").unwrap();
-        sweep(&bin);
+        sweep(console, &bin);
         let left = names(&bin);
         assert_eq!(left.len(), 4, "{left:?}");
         assert!(left.contains(&unmarked_name));

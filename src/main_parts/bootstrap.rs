@@ -4,6 +4,7 @@ use super::dispatch::run;
 use crate::cli::{Cli, Command};
 use crate::command_args::parse_env_overrides;
 use crate::error::{DevError, EXIT_SUCCESS, ProcessVerdict};
+use crate::output::ConsoleSession;
 use crate::output::duration_ms;
 use crate::project::Project;
 use crate::{
@@ -149,6 +150,7 @@ fn shed_inherited_run_env() {
 }
 
 pub(crate) fn main() {
+    let console = ConsoleSession::new();
     let mode = InvocationMode::from_argv(startup::argv());
     if matches!(mode, InvocationMode::Cli | InvocationMode::Version) {
         shed_inherited_run_env();
@@ -159,19 +161,19 @@ pub(crate) fn main() {
             std::process::exit(test_runner::run_harness_shim(invocation));
         }
         InvocationMode::ServeSupervisor(args) => {
-            std::process::exit(crate::serve::run_supervisor(args));
+            std::process::exit(crate::serve::run_supervisor(&console, args));
         }
         // The banner skips project detection and history. It warns on a
         // stdout failure without changing its documented exit status.
         InvocationMode::Version => {
-            crate::version_cmd::print_version();
+            crate::version_cmd::print_version(&console);
             std::process::exit(EXIT_SUCCESS);
         }
-        InvocationMode::Cli => run_cli(),
+        InvocationMode::Cli => run_cli(&console),
     }
 }
 
-fn run_cli() {
+fn run_cli(console: &ConsoleSession) {
     // The CLI and its history use UTF-8. Validate before any downstream
     // consumer uses the shared text arguments.
     let Some(raw_argv) = startup::cli_argv() else {
@@ -192,7 +194,7 @@ fn run_cli() {
     let home = crate::user_dirs::checked_home();
     let mut skipped_configs = Vec::new();
     let detection = if home.is_ok() {
-        project::detect_optional(|path, error| skipped_configs.push((path, error)))
+        project::detect_optional(console, |path, error| skipped_configs.push((path, error)))
     } else {
         Ok(None)
     };
@@ -208,16 +210,16 @@ fn run_cli() {
     let invocation = crate::db::RunInvocation::from_argv(raw_argv.to_vec());
     cli::set_invocation(command_id);
     if command_id.spec().reserves_stdout(&cli.command) {
-        output::reserve_stdout();
+        console.reserve_stdout();
     }
     for (path, error) in skipped_configs {
-        output::startup_warn(&format!(
+        console.startup_warn(&format!(
             "could not inspect {}, skipping it ({error})",
             output::path(&path)
         ));
     }
     if let Err(error) = home {
-        ProcessVerdict::from_error(&error).finish();
+        ProcessVerdict::from_error(&error).finish(console);
         return;
     }
     let audit = match &cli.command {
@@ -261,8 +263,8 @@ fn run_cli() {
         (Some(error), _) if !detection_error_is_ignored(command_id) => Err(error),
         // Dispatch's write setup precedes the check handler. Route the
         // audit before that setup so it never creates state or applies policy.
-        (_, Some(check)) => run_audit_command(check, detection.as_ref()),
-        (_, None) => run(cli, detection.as_ref(), &invocation),
+        (_, Some(check)) => run_audit_command(console, check, detection.as_ref()),
+        (_, None) => run(console, cli, detection.as_ref(), &invocation),
     });
     let ended_at = record_history.then(SystemTime::now);
     let elapsed_ms = duration_ms(start.elapsed());
@@ -271,6 +273,7 @@ fn run_cli() {
 
     if let Some(ended_at) = ended_at {
         history_cmd::record_history(
+            console,
             raw_args,
             ended_at,
             elapsed_ms,
@@ -282,10 +285,11 @@ fn run_cli() {
     // A measured attempt discards its scratch on interrupt under its hold.
     // A sweep here would run after the lock dropped and remove retained
     // hung-test snapshots, failure artefacts and caches.
-    verdict.finish();
+    verdict.finish(console);
 }
 
 fn run_audit_command(
+    console: &ConsoleSession,
     check: &cli::CheckCmd,
     detection: Option<&project::Detection>,
 ) -> Result<(), DevError> {
@@ -294,6 +298,7 @@ fn run_audit_command(
         spec.require(&detection.project)?;
     }
     run_check(
+        console,
         &check.features,
         &check.no_default_features,
         &check.package,
@@ -341,19 +346,21 @@ pub(super) fn require_detection(
 /// missing or malformed config gets the project-agnostic topics. No lock:
 /// this reads compiled-in strings and touches nothing on disk.
 pub(super) fn run_man(
+    console: &ConsoleSession,
     topic: Option<&str>,
     sections: &[String],
     full: bool,
     detection: Option<&project::Detection>,
 ) -> Result<(), DevError> {
     let project = detection.map(|d| d.project.clone());
-    man::run(topic, sections, full, project)
+    man::run(console, topic, sections, full, project)
 }
 
 /// Like `run`, `install` builds the code tree (cwd), riding the same lock +
 /// toolchain-disable window. The session-workflow closer: install the
 /// workspace's bins without reaching for raw cargo.
 pub(super) fn run_install(
+    console: &ConsoleSession,
     choice: Option<crate::build::RustProfile>,
     unlocked: bool,
     detection: Option<&project::Detection>,
@@ -367,12 +374,13 @@ pub(super) fn run_install(
         project: d.project.name(),
         project_root: d.project_root.as_path(),
     });
-    let lock = context::reenter_command_lock()?;
+    let lock = context::reenter_command_lock(console)?;
     // The plan was read before the lock wait, and the build stamp samples
     // the checkout after it: a checkout moved in between would pair a new
     // commit's stamp with the old commit's plan. Recompose and compare.
     if let Some(d) = detection {
-        let (now, _) = crate::config::compose(&d.project_root.as_path().join("brokkr.toml"))?;
+        let (now, _) =
+            crate::config::compose(console, &d.project_root.as_path().join("brokkr.toml"))?;
         if &now != d.config_sources.composed() {
             return Err(DevError::Refused(
                 "brokkr.toml or a file it includes changed while install waited for the \
@@ -381,36 +389,57 @@ pub(super) fn run_install(
             ));
         }
     }
-    runnables::cmd_install(&build_root, bin_cfg, steps, choice, unlocked, Some(&lock))
+    runnables::cmd_install(
+        console,
+        &build_root,
+        bin_cfg,
+        steps,
+        choice,
+        unlocked,
+        Some(&lock),
+    )
 }
 
 /// `wc` lists source files in the code tree (cwd).
 pub(super) fn run_wc(
+    console: &ConsoleSession,
     threshold: usize,
     detection: Option<&project::Detection>,
 ) -> Result<(), DevError> {
     match detection {
-        Some(d) => wc::run(d.build_root.as_path(), threshold),
-        None => {
-            wc::run(startup::cwd()?, threshold)
-        }
+        Some(d) => wc::run(console, d.build_root.as_path(), threshold),
+        None => wc::run(console, startup::cwd()?, threshold),
     }
+}
+
+/// Inputs resolved from the `run` arguments before entering the handler.
+pub(super) struct ProgramRequest<'a> {
+    pub(super) name: Option<&'a str>,
+    pub(super) choice: Option<&'a crate::build::RustProfile>,
+    pub(super) feat: &'a runnables::FeatureArgs<'a>,
+    pub(super) commit: Option<&'a str>,
+    pub(super) with: Option<&'a WithTarget<'a>>,
+    pub(super) args: &'a [String],
 }
 
 /// `run` builds and runs the code, so it anchors on the build root (cwd).
 /// Detection also supplies the `[bin]` section - target resolution itself
 /// comes from cargo metadata, so `run` still works with no brokkr.toml at all.
 pub(super) fn run_program(
-    name: Option<&str>,
-    choice: Option<&crate::build::RustProfile>,
-    feat: &runnables::FeatureArgs<'_>,
-    commit: Option<&str>,
-    with: Option<&WithTarget<'_>>,
-    args: &[String],
+    console: &ConsoleSession,
+    request: &ProgramRequest<'_>,
     detection: Option<&project::Detection>,
 ) -> Result<(), DevError> {
+    let ProgramRequest {
+        name,
+        choice,
+        feat,
+        commit,
+        with,
+        args,
+    } = *request;
     if let Some(with) = with {
-        return run_with(with, name, choice, feat, commit, args, detection);
+        return run_with(console, with, request, detection);
     }
     // Plain and commit-only runs let Cargo hand off the executable directly.
     // Their launching cargo run can rebuild or recreate the uplifted file.
@@ -418,8 +447,9 @@ pub(super) fn run_program(
                   run_dir: &std::path::Path,
                   bin_cfg: Option<&crate::config::BinConfig>|
      -> Result<(), DevError> {
-        let lock = context::reenter_command_lock()?;
+        let lock = context::reenter_command_lock(console)?;
         runnables::cmd_run(
+            console,
             build_root,
             run_dir,
             bin_cfg,
@@ -464,6 +494,7 @@ pub(super) fn run_program(
         ),
     };
     context::with_worktree(
+        console,
         project,
         project_root,
         build_root,
@@ -477,31 +508,40 @@ pub(super) fn run_program(
 }
 
 fn run_with(
+    console: &ConsoleSession,
     with: &WithTarget<'_>,
-    name: Option<&str>,
-    choice: Option<&crate::build::RustProfile>,
-    feat: &runnables::FeatureArgs<'_>,
-    commit: Option<&str>,
-    args: &[String],
+    request: &ProgramRequest<'_>,
     detection: Option<&project::Detection>,
 ) -> Result<(), DevError> {
+    let ProgramRequest {
+        name,
+        choice,
+        feat,
+        commit,
+        args,
+        ..
+    } = *request;
     let fallback = project::detect_roots()?;
     let trees = ProgramTrees::resolve(detection, &fallback)?;
-    let _interrupts = crate::shutdown::SigtermGuard::install();
-    trees.with_build_roots(commit, Some(with), |outer_root, peer_root| {
-        let lock = context::reenter_command_lock()?;
+    let _interrupts = crate::shutdown::SigtermGuard::install(console);
+    trees.with_build_roots(console, commit, Some(with), |outer_root, peer_root| {
+        let lock = context::reenter_command_lock(console)?;
         // Keep the configured output layout and build order. Cargo can reuse
         // one uplift path for different recipes, so the later probe can refuse
         // after a collision. Isolating the pair needs the resolved output
         // layout for each recipe, including runtime library search paths.
         let peer = trees.build_peer(
+            console,
             peer_root.map(project::BuildRoot::as_path),
             with,
             choice.cloned(),
         )?;
-        let outer = trees.build_probed(outer_root.as_path(), name, choice.cloned(), feat)?;
+        let outer =
+            trees.build_probed(console, outer_root.as_path(), name, choice.cloned(), feat)?;
         match outer {
-            Some(outer) => runnables::cmd_run_built(peer, outer, trees.live.as_path(), args, &lock),
+            Some(outer) => {
+                runnables::cmd_run_built(console, peer, outer, trees.live.as_path(), args, &lock)
+            }
             None => Ok(()),
         }
     })
@@ -524,16 +564,17 @@ pub(super) struct ServeRequest<'a> {
 
 /// Build and probe the server and any peer under the dispatch hold, then
 /// hand their snapshots and recorded environments to the serve supervisor.
-pub(super) fn run_serve(req: &ServeRequest<'_>) -> Result<(), DevError> {
+pub(super) fn run_serve(console: &ConsoleSession, req: &ServeRequest<'_>) -> Result<(), DevError> {
     crate::serve::preflight_start(req.name)?;
     let fallback = project::detect_roots()?;
     let trees = ProgramTrees::resolve(req.detection, &fallback)?;
-    let _interrupts = crate::shutdown::SigtermGuard::install();
-    trees.with_build_roots(req.commit, req.with, |outer_root, peer_root| {
+    let _interrupts = crate::shutdown::SigtermGuard::install(console);
+    trees.with_build_roots(console, req.commit, req.with, |outer_root, peer_root| {
         let with = req
             .with
             .map(|with| {
                 trees.build_peer(
+                    console,
                     peer_root.map(project::BuildRoot::as_path),
                     with,
                     req.choice.clone(),
@@ -542,14 +583,15 @@ pub(super) fn run_serve(req: &ServeRequest<'_>) -> Result<(), DevError> {
             .transpose()?;
         let program = trees
             .build_probed(
+                console,
                 outer_root.as_path(),
                 Some(req.target),
                 req.choice.clone(),
                 req.feat,
             )?
             .ok_or_else(|| DevError::Internal("serve did not resolve its target".into()))?;
-        let with = with.map(runnables::PendingLaunch::probe).transpose()?;
-        let program = program.probe()?;
+        let with = with.map(|pending| pending.probe(console)).transpose()?;
+        let program = program.probe(console)?;
         let project = trees.project.map_or("brokkr", Project::name);
         // The slots admission chose, held off removal for the generation's
         // life, not only while these roots are active.
@@ -562,20 +604,23 @@ pub(super) fn run_serve(req: &ServeRequest<'_>) -> Result<(), DevError> {
                 worktrees.push(slot.to_owned());
             }
         }
-        crate::serve::start(crate::serve::StartRequest {
-            project,
-            configured: req.detection.is_some(),
-            root: trees.state.as_path(),
-            cwd: trees.live.as_path(),
-            name: req.name,
-            program,
-            with,
-            worktrees,
-            args: req.args,
-            grace: req.grace,
-            ready: req.ready,
-            ready_timeout: req.ready_timeout,
-        })
+        crate::serve::start(
+            console,
+            crate::serve::StartRequest {
+                project,
+                configured: req.detection.is_some(),
+                root: trees.state.as_path(),
+                cwd: trees.live.as_path(),
+                name: req.name,
+                program,
+                with,
+                worktrees,
+                args: req.args,
+                grace: req.grace,
+                ready: req.ready,
+                ready_timeout: req.ready_timeout,
+            },
+        )
     })
 }
 
@@ -618,10 +663,12 @@ impl<'a> ProgramTrees<'a> {
 
     fn with_root<T>(
         &self,
+        console: &ConsoleSession,
         commit: Option<&str>,
         f: impl FnOnce(&project::BuildRoot) -> Result<T, DevError>,
     ) -> Result<T, DevError> {
         context::with_worktree(
+            console,
             self.project,
             self.state,
             self.live,
@@ -636,26 +683,29 @@ impl<'a> ProgramTrees<'a> {
 
     fn with_build_roots(
         &self,
+        console: &ConsoleSession,
         outer: Option<&str>,
         peer: Option<&WithTarget<'_>>,
         f: impl FnOnce(&project::BuildRoot, Option<&project::BuildRoot>) -> Result<(), DevError>,
     ) -> Result<(), DevError> {
         let Some(peer) = peer else {
-            return self.with_root(outer, |root| f(root, None));
+            return self.with_root(console, outer, |root| f(root, None));
         };
         let resolve = |commit: Option<&str>| {
             commit
-                .map(|r| crate::git::resolve_commit(self.live.as_path(), r))
+                .map(|r| crate::git::resolve_commit(console, self.live.as_path(), r))
                 .transpose()
         };
         let (peer_commit, outer_commit) = (resolve(peer.commit)?, resolve(outer)?);
         self.with_root(
+            console,
             peer_commit.as_ref().map(crate::git::Commit::as_str),
             |peer_root| {
                 if peer_commit == outer_commit {
                     return f(peer_root, Some(peer_root));
                 }
                 self.with_root(
+                    console,
                     outer_commit.as_ref().map(crate::git::Commit::as_str),
                     |outer_root| f(outer_root, Some(peer_root)),
                 )
@@ -665,12 +715,14 @@ impl<'a> ProgramTrees<'a> {
 
     fn build_probed(
         &self,
+        console: &ConsoleSession,
         root: &std::path::Path,
         name: Option<&str>,
         choice: Option<crate::build::RustProfile>,
         feat: &runnables::FeatureArgs<'_>,
     ) -> Result<Option<runnables::PendingLaunch>, DevError> {
         runnables::cmd_build_probed(
+            console,
             root,
             &self.state.state().artifacts_dir(),
             self.bin,
@@ -682,13 +734,14 @@ impl<'a> ProgramTrees<'a> {
 
     fn build_peer(
         &self,
+        console: &ConsoleSession,
         root: Option<&std::path::Path>,
         with: &WithTarget<'_>,
         choice: Option<crate::build::RustProfile>,
     ) -> Result<runnables::PendingLaunch, DevError> {
         let root =
             root.ok_or_else(|| DevError::Internal("a peer must have a build root".into()))?;
-        self.build_probed(root, Some(with.name), choice, &with.feat)?
+        self.build_probed(console, root, Some(with.name), choice, &with.feat)?
             .ok_or_else(|| DevError::Internal("the launch did not resolve its peer target".into()))
     }
 }
@@ -706,20 +759,22 @@ pub(super) struct WithTarget<'a> {
 /// for it). The snapshot store is the project's own `.brokkr/artifacts`
 /// whichever tree was built, so `brokkr clean` finds every snapshot.
 pub(super) fn run_build(
+    console: &ConsoleSession,
     name: Option<&str>,
     choice: Option<crate::build::RustProfile>,
     feat: &runnables::FeatureArgs<'_>,
     commit: Option<&str>,
     detection: Option<&project::Detection>,
 ) -> Result<(), DevError> {
-    let path = build_snapshot(name, choice, feat, commit, detection)?;
-    output::try_path_stdout(&path)?;
+    let path = build_snapshot(console, name, choice, feat, commit, detection)?;
+    console.try_path_stdout(&path)?;
     Ok(())
 }
 
 /// `build`'s work without the stdout record: build the live tree or a
 /// `--commit` worktree and return the snapshot's path.
 fn build_snapshot(
+    console: &ConsoleSession,
     name: Option<&str>,
     choice: Option<crate::build::RustProfile>,
     feat: &runnables::FeatureArgs<'_>,
@@ -748,10 +803,19 @@ fn build_snapshot(
     let store = crate::clean::layout::ProjectState::new(project_root.as_path()).artifacts_dir();
     match commit {
         None => {
-            let _lock = context::reenter_command_lock()?;
-            runnables::cmd_build(build_root.as_path(), &store, bin_cfg, name, choice, feat)
+            let _lock = context::reenter_command_lock(console)?;
+            runnables::cmd_build(
+                console,
+                build_root.as_path(),
+                &store,
+                bin_cfg,
+                name,
+                choice,
+                feat,
+            )
         }
         Some(commit) => context::with_worktree(
+            console,
             project,
             project_root,
             build_root,
@@ -761,8 +825,8 @@ fn build_snapshot(
             keep,
             None,
             |wt| {
-                let _lock = context::reenter_command_lock()?;
-                runnables::cmd_build(wt.as_path(), &store, bin_cfg, name, choice, feat)
+                let _lock = context::reenter_command_lock(console)?;
+                runnables::cmd_build(console, wt.as_path(), &store, bin_cfg, name, choice, feat)
             },
         ),
     }
@@ -775,6 +839,7 @@ fn build_snapshot(
 /// own.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(super) fn run_check(
+    console: &ConsoleSession,
     features: &[String],
     no_default_features: &bool,
     package: &[String],
@@ -793,7 +858,7 @@ pub(super) fn run_check(
 ) -> Result<(), DevError> {
     let no_config_roots = project::detect_roots()?;
     let user_config = if detection.is_none() {
-        Some(config::load_user_only()?)
+        Some(config::load_user_only(console)?)
     } else {
         None
     };
@@ -887,6 +952,7 @@ pub(super) fn run_check(
             crate::tree_policy::TreePolicy::of(&d.config)
         });
         return check_cmd::cmd_check_audit(
+            console,
             &check_cmd::PlanInputs {
                 project_root,
                 check_entries,
@@ -916,12 +982,13 @@ pub(super) fn run_check(
             },
         );
     }
-    let _lock = context::reenter_command_lock()?;
+    let _lock = context::reenter_command_lock(console)?;
     // Charge the whole-run ceiling after the lock wait. Disarm it before
     // releasing the hold that owns the tree policy.
-    let _ceiling = check_cmd::CheckWatchdog::arm(check_cmd::CHECK_CEILING)?;
+    let _ceiling = check_cmd::CheckWatchdog::arm(console, check_cmd::CHECK_CEILING)?;
     if !textlint_names.is_empty() || !script_names.is_empty() {
         return check_cmd::cmd_check_selected(
+            console,
             project_root,
             textlint_rules,
             script_checks,
@@ -930,6 +997,7 @@ pub(super) fn run_check(
         );
     }
     check_cmd::cmd_check(
+        console,
         project,
         project_root,
         state_root,
@@ -968,6 +1036,7 @@ pub(super) fn run_check(
 /// runs in any Rust+git repo with no config.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_clippy(
+    console: &ConsoleSession,
     package: &[String],
     all_features: &bool,
     features: &[String],
@@ -988,9 +1057,10 @@ pub(super) fn run_clippy(
         None => (&[][..], &[][..], None, no_config_roots.1.as_path()),
     };
     let env_overrides = parse_env_overrides(env)?;
-    let _lock = context::reenter_command_lock()?;
+    let _lock = context::reenter_command_lock(console)?;
     let no_lints = config::LintsConfig::default();
     check_cmd::cmd_clippy(
+        console,
         project_root,
         check_entries,
         lint_sweeps,
@@ -1011,6 +1081,7 @@ pub(super) fn run_clippy(
 /// toolchain-disable, moving a foreign checkout's uninstalled pin aside for the
 /// window these tools run in.
 pub(super) fn run_deps(
+    console: &ConsoleSession,
     json: bool,
     no_fail: bool,
     focus: Option<String>,
@@ -1027,8 +1098,9 @@ pub(super) fn run_deps(
         ),
         None => (startup::cwd()?.to_path_buf(), Vec::new()),
     };
-    let _lock = context::reenter_command_lock()?;
+    let _lock = context::reenter_command_lock(console)?;
     deps::run(
+        console,
         &project_root,
         &deps::DepsArgs {
             json,

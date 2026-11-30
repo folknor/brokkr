@@ -20,6 +20,7 @@
 //! - [`configured_profile`]: the one `profile`-over-`debug` merge every
 //!   config table uses
 
+use crate::output::ConsoleSession;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -142,6 +143,7 @@ impl<'de> serde::Deserialize<'de> for RustProfile {
 /// Warn once per config conflict in the invocation, even when a CLI flag
 /// overrides the result or two program recipes use the same config.
 pub fn configured_profile(
+    console: &ConsoleSession,
     table: &str,
     profile: Option<&RustProfile>,
     debug: Option<bool>,
@@ -161,7 +163,7 @@ pub fn configured_profile(
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(message.clone());
             if first {
-                output::warn(&message);
+                console.warn(&message);
             }
             Some(profile.clone())
         }
@@ -352,8 +354,11 @@ pub struct ProjectInfo {
 /// Resolve project facts from the shared typed `cargo metadata` snapshot.
 ///
 /// Runs `cargo metadata` in `project_root`.
-pub fn project_info(project_root: &Path) -> Result<ProjectInfo, DevError> {
-    let metadata = metadata::load(project_root, Query::workspace(), &[], None)?;
+pub fn project_info(
+    console: &ConsoleSession,
+    project_root: &Path,
+) -> Result<ProjectInfo, DevError> {
+    let metadata = metadata::load(console, project_root, Query::workspace(), &[], None)?;
 
     Ok(ProjectInfo {
         target_dir: PathBuf::from(&metadata.target_directory),
@@ -372,27 +377,32 @@ pub fn project_info(project_root: &Path) -> Result<ProjectInfo, DevError> {
 /// Build a crate and return the compiled executable and its build identity.
 ///
 /// Requires the brokkr lock and picks the executable from Cargo's JSON output.
-pub fn cargo_build(config: &BuildConfig, project_root: &Path) -> Result<BuiltArtifact, DevError> {
-    cargo_build_on(&cargo_hold()?, config, project_root)
+pub fn cargo_build(
+    console: &ConsoleSession,
+    config: &BuildConfig,
+    project_root: &Path,
+) -> Result<BuiltArtifact, DevError> {
+    cargo_build_on(console, &cargo_hold(console)?, config, project_root)
 }
 
 pub(crate) fn cargo_build_on(
+    console: &ConsoleSession,
     hold: &LockGuard,
     config: &BuildConfig,
     project_root: &Path,
 ) -> Result<BuiltArtifact, DevError> {
-    with_cargo_hold(hold, |hold| {
+    with_cargo_hold(console, hold, |hold| {
         let target = config.target()?;
-        let recipe = BuildRecipe::new(config, project_root, None, target)?;
-        let selector = recipe.executable_selector(config.package.as_ref(), target)?;
-        let (captured, elapsed) = recipe.capture(&recipe.args("build"), None, hold)?;
-        finish_build(&captured, elapsed, &selector, None)
+        let recipe = BuildRecipe::new(console, config, project_root, None, target)?;
+        let selector = recipe.executable_selector(console, config.package.as_ref(), target)?;
+        let (captured, elapsed) = recipe.capture(console, &recipe.args("build"), None, hold)?;
+        finish_build(console, &captured, elapsed, &selector, None)
     })
 }
 
 /// Bridge callers that already hold the lock but have no guard parameter yet.
-fn cargo_hold() -> Result<LockGuard, DevError> {
-    crate::lockfile::require_hold(|| {
+fn cargo_hold(console: &ConsoleSession) -> Result<LockGuard, DevError> {
+    crate::lockfile::require_hold(console, || {
         DevError::Lock(
             "refusing to run cargo outside the brokkr lock - this is a brokkr bug: \
              the command that reached this Cargo spawn must take the lock first"
@@ -402,15 +412,16 @@ fn cargo_hold() -> Result<LockGuard, DevError> {
 }
 
 fn with_cargo_hold<T>(
+    console: &ConsoleSession,
     hold: &LockGuard,
     run: impl FnOnce(&LockGuard) -> Result<T, DevError>,
 ) -> Result<T, DevError> {
-    hold.admit_new_work()?;
+    hold.admit_new_work(console)?;
     // A build is minutes of captured cargo whose supervisor polls the shutdown
     // flag. Without a guard in scope a `brokkr kill` takes the default action,
     // killing brokkr and orphaning cargo in its process group. Guards nest, so
     // callers that already hold one are unaffected.
-    let _interrupts = crate::shutdown::SigtermGuard::install();
+    let _interrupts = crate::shutdown::SigtermGuard::install(console);
     let _activity = crate::lockfile::activity::Activity::begin_on(hold, "cargo build");
     run(hold)
 }
@@ -442,11 +453,16 @@ impl RustflagsInjection {
     /// the live layer cannot be proven: the fallback could leave the flags
     /// inert, and a run labelled with flags that never reached rustc is
     /// worse than no run.
-    pub fn place(build_root: &Path, additions: &[String]) -> Result<Self, DevError> {
+    pub fn place(
+        console: &ConsoleSession,
+        build_root: &Path,
+        additions: &[String],
+    ) -> Result<Self, DevError> {
         let placement = if additions.is_empty() {
             Injected::None
         } else {
             let placed = crate::rustflags::place(
+                console,
                 crate::rustflags::FlagKind::Rustc,
                 build_root,
                 None,
@@ -468,9 +484,9 @@ impl RustflagsInjection {
                 None => Injected::Config { args: placed.args },
             }
         };
-        let base = match crate::worktree::isolated_target_dir(build_root)? {
+        let base = match crate::worktree::isolated_target_dir(console, build_root)? {
             Some(dir) => dir,
-            None => project_info(build_root)?.target_dir,
+            None => project_info(console, build_root)?.target_dir,
         };
         // Isolate the recipe's resolved additions, including an empty recipe.
         // Cargo fingerprints the compiler and effective flags for each unit
@@ -485,9 +501,9 @@ impl RustflagsInjection {
         // Claim stages the cache in its parent before Cargo's own gate runs.
         let cache_parent = base.join(crate::isolated_target::CONTAINER);
         output::with_absolute_paths(|| {
-            crate::disk_gate::check_paths(&[("bench build cache staging", &cache_parent)])
+            crate::disk_gate::check_paths(console, &[("bench build cache staging", &cache_parent)])
         })?;
-        crate::isolated_target::claim(&target_dir)?;
+        crate::isolated_target::claim(console, &target_dir)?;
         Ok(Self {
             placement,
             target_dir,
@@ -497,40 +513,52 @@ impl RustflagsInjection {
 
 /// Build a target that will be snapshotted and launched with a cargo probe.
 pub(crate) fn cargo_build_probed(
+    console: &ConsoleSession,
     config: &BuildConfig,
     project_root: &Path,
     injection: Option<&RustflagsInjection>,
 ) -> Result<BuiltArtifact, DevError> {
-    cargo_build_probed_on(&cargo_hold()?, config, project_root, injection)
+    cargo_build_probed_on(
+        console,
+        &cargo_hold(console)?,
+        config,
+        project_root,
+        injection,
+    )
 }
 
 pub(crate) fn cargo_build_probed_on(
+    console: &ConsoleSession,
     hold: &LockGuard,
     config: &BuildConfig,
     project_root: &Path,
     injection: Option<&RustflagsInjection>,
 ) -> Result<BuiltArtifact, DevError> {
-    with_cargo_hold(hold, |hold| {
+    with_cargo_hold(console, hold, |hold| {
         let target = config.target()?;
-        let build = BuildRecipe::new(config, project_root, injection, target)?;
-        let selector = build.executable_selector(config.package.as_ref(), target)?;
-        let recipe = build.prepare_probe(hold)?;
+        let build = BuildRecipe::new(console, config, project_root, injection, target)?;
+        let selector = build.executable_selector(console, config.package.as_ref(), target)?;
+        let recipe = build.prepare_probe(console, hold)?;
         let args = recipe.build.args("build");
-        let (captured, elapsed) = recipe.build.capture(&args, Some(&recipe.env), hold)?;
-        finish_build(&captured, elapsed, &selector, Some(recipe))
+        let (captured, elapsed) = recipe
+            .build
+            .capture(console, &args, Some(&recipe.env), hold)?;
+        finish_build(console, &captured, elapsed, &selector, Some(recipe))
     })
 }
 
 impl BuiltArtifact {
     pub(crate) fn probe(
         &self,
+        console: &ConsoleSession,
         snapshot: &Path,
     ) -> Result<crate::launch::probed::FrozenEnv, DevError> {
-        self.probe_on(&cargo_hold()?, snapshot)
+        self.probe_on(console, &cargo_hold(console)?, snapshot)
     }
 
     pub(crate) fn probe_on(
         &self,
+        console: &ConsoleSession,
         hold: &LockGuard,
         snapshot: &Path,
     ) -> Result<crate::launch::probed::FrozenEnv, DevError> {
@@ -539,12 +567,18 @@ impl BuiltArtifact {
         })?;
         // Callers keep their worktree and stop guard across the build and
         // probe, including the other build when launching a pair.
-        with_cargo_hold(hold, |hold| {
+        with_cargo_hold(console, hold, |hold| {
             let mut args = recipe.build.args("run");
             args.extend(recipe.probe.config_args());
-            let (captured, _) = recipe.build.capture(&args, Some(&recipe.env), hold)?;
+            let (captured, _) = recipe
+                .build
+                .capture(console, &args, Some(&recipe.env), hold)?;
             if !captured.success() {
-                return Err(build_failure("cargo launch probe failed", &captured));
+                return Err(build_failure(
+                    console,
+                    "cargo launch probe failed",
+                    &captured,
+                ));
             }
             let result = recipe.probe.finish(
                 &captured.stdout,
@@ -554,7 +588,7 @@ impl BuiltArtifact {
             if result.is_err() {
                 let warnings = prebuild_warnings(&captured.stderr);
                 if !warnings.is_empty() {
-                    output::warn(&warnings);
+                    console.warn(&warnings);
                 }
             }
             result
@@ -582,6 +616,7 @@ struct ProbedRecipe {
 
 impl BuildRecipe {
     fn new(
+        console: &ConsoleSession,
         config: &BuildConfig,
         root: &Path,
         injection: Option<&RustflagsInjection>,
@@ -591,7 +626,7 @@ impl BuildRecipe {
         let mut overrides = crate::process::spawn::FullEnv::new();
         let mut inline_rustflags = false;
         let worktree_target = if injection.is_none() {
-            crate::worktree::isolated_target_dir(root)?
+            crate::worktree::isolated_target_dir(console, root)?
         } else {
             None
         };
@@ -608,7 +643,7 @@ impl BuildRecipe {
             );
         }
         if let Some(injection) = injection {
-            output::detail_or_console(&format!(
+            console.detail_or_console(&format!(
                 "bench rustflags build target dir -> {}",
                 output::path(&injection.target_dir)
             ));
@@ -623,7 +658,7 @@ impl BuildRecipe {
                 Injected::None => {}
             }
         } else if let Some(dir) = worktree_target {
-            output::detail_or_console(&format!(
+            console.detail_or_console(&format!(
                 "isolating worktree build target dir -> {}",
                 output::path(&dir)
             ));
@@ -660,6 +695,7 @@ impl BuildRecipe {
 
     fn executable_selector<'a>(
         &self,
+        console: &ConsoleSession,
         package: Option<&'a BuildPackage>,
         target: Target<'a>,
     ) -> Result<Selector<'a>, DevError> {
@@ -671,8 +707,13 @@ impl BuildRecipe {
                 id: Some(id.clone()),
             }
         } else {
-            let metadata =
-                metadata::load(&self.root, Query::workspace(), &self.env_pairs()?, None)?;
+            let metadata = metadata::load(
+                console,
+                &self.root,
+                Query::workspace(),
+                &self.env_pairs()?,
+                None,
+            )?;
             match package {
                 Some(package) => Packages::Named {
                     name: &package.name,
@@ -690,7 +731,11 @@ impl BuildRecipe {
 
     // A fresh hold sweeps probe records, so preparation belongs inside the
     // build's hold just like the Cargo invocation that will write the record.
-    fn prepare_probe(self, hold: &LockGuard) -> Result<ProbedRecipe, DevError> {
+    fn prepare_probe(
+        self,
+        console: &ConsoleSession,
+        hold: &LockGuard,
+    ) -> Result<ProbedRecipe, DevError> {
         use crate::output::SpawnProfile;
         use crate::process::spawn::{self, ChildPolicy};
 
@@ -701,6 +746,7 @@ impl BuildRecipe {
             .current_dir(&self.root)
             .envs(&self.overrides);
         let admission = crate::cargo_env::apply(
+            console,
             &mut cmd,
             SpawnProfile::Cargo { phase: None },
             &refs,
@@ -708,8 +754,13 @@ impl BuildRecipe {
             &self.env_pairs()?,
         )?;
         let env = spawn::freeze_env(cmd, admission);
-        let probe =
-            crate::launch::probed::Probe::prepare(hold, &self.root, &env, self.inline_rustflags)?;
+        let probe = crate::launch::probed::Probe::prepare(
+            console,
+            hold,
+            &self.root,
+            &env,
+            self.inline_rustflags,
+        )?;
         Ok(ProbedRecipe {
             build: self,
             env,
@@ -719,15 +770,16 @@ impl BuildRecipe {
 
     fn capture(
         &self,
+        console: &ConsoleSession,
         args: &[String],
         full_env: Option<&crate::process::spawn::FullEnv>,
         hold: &LockGuard,
     ) -> Result<(output::CapturedOutput, std::time::Duration), DevError> {
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        output::build_msg(&format!("cargo {}", refs.join(" ")));
+        console.build_msg(&format!("cargo {}", refs.join(" ")));
         let start = Instant::now();
         let captured = if let Some(env) = full_env {
-            crate::disk_gate::check_cargo(&self.root, &refs, env)?;
+            crate::disk_gate::check_cargo(console, &self.root, &refs, env)?;
             let isolation = crate::shutdown::ChildIsolation::Inherit;
             let cmd = crate::process::spawn::ChildPolicy::full_env(
                 "cargo",
@@ -737,26 +789,28 @@ impl BuildRecipe {
                 isolation,
             );
             output::child::run_captured_full_env(
+                console,
                 cmd,
                 Some(hold),
                 isolation,
                 output::child::ChildOptions::CARGO,
             )?
         } else {
-            output::child::run_cargo_locked(&refs, &self.root, &self.env_pairs()?, hold)?
+            output::child::run_cargo_locked(console, &refs, &self.root, &self.env_pairs()?, hold)?
         };
         Ok((captured, start.elapsed()))
     }
 }
 
 fn finish_build(
+    console: &ConsoleSession,
     captured: &output::CapturedOutput,
     elapsed: std::time::Duration,
     selector: &Selector<'_>,
     probe_recipe: Option<ProbedRecipe>,
 ) -> Result<BuiltArtifact, DevError> {
     if !captured.success() {
-        return Err(build_failure("cargo build failed", captured));
+        return Err(build_failure(console, "cargo build failed", captured));
     }
     // Keep the generic success path quiet. Explicit warning replay for
     // install and the run prebuild belongs to cargo_captured's caller policy.
@@ -767,7 +821,7 @@ fn finish_build(
         unit_features: executable.features,
         probe_recipe,
     };
-    output::build_msg(&format!(
+    console.build_msg(&format!(
         "done in {} -> {}",
         output::format_duration(elapsed),
         crate::output::path(&built.path),
@@ -800,16 +854,26 @@ pub(crate) enum CargoCaptureEnv<'a> {
 /// says. Returns cargo's captured JSON stdout, which `install` reads for the
 /// bins Cargo built.
 pub(crate) fn cargo_captured(
+    console: &ConsoleSession,
     args: &[String],
     env: CargoCaptureEnv<'_>,
     project_root: &Path,
     failure: &str,
     compiler: CompilerWarnings,
 ) -> Result<Vec<u8>, DevError> {
-    cargo_captured_on(&cargo_hold()?, args, env, project_root, failure, compiler)
+    cargo_captured_on(
+        console,
+        &cargo_hold(console)?,
+        args,
+        env,
+        project_root,
+        failure,
+        compiler,
+    )
 }
 
 pub(crate) fn cargo_captured_on(
+    console: &ConsoleSession,
     hold: &LockGuard,
     args: &[String],
     env: CargoCaptureEnv<'_>,
@@ -821,18 +885,18 @@ pub(crate) fn cargo_captured_on(
     use crate::shutdown::ChildIsolation;
 
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    output::build_msg(&format!("cargo {}", arg_refs.join(" ")));
-    with_cargo_hold(hold, |hold| {
+    console.build_msg(&format!("cargo {}", arg_refs.join(" ")));
+    with_cargo_hold(console, hold, |hold| {
         let start = Instant::now();
         let isolation = ChildIsolation::Inherit;
         let captured = match env {
             CargoCaptureEnv::Evaluate(env) => {
                 let env_refs: Vec<(&str, &str)> =
                     env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-                output::child::run_cargo_locked(&arg_refs, project_root, &env_refs, hold)?
+                output::child::run_cargo_locked(console, &arg_refs, project_root, &env_refs, hold)?
             }
             CargoCaptureEnv::Prepared(inputs) => {
-                crate::disk_gate::check_cargo(project_root, &arg_refs, inputs.env())?;
+                crate::disk_gate::check_cargo(console, project_root, &arg_refs, inputs.env())?;
                 let cmd = ChildPolicy::full_env(
                     "cargo",
                     &arg_refs,
@@ -841,6 +905,7 @@ pub(crate) fn cargo_captured_on(
                     isolation,
                 );
                 output::child::run_captured_full_env(
+                    console,
                     cmd,
                     Some(hold),
                     isolation,
@@ -849,16 +914,16 @@ pub(crate) fn cargo_captured_on(
             }
         };
         if !captured.success() {
-            return Err(build_failure(failure, &captured));
+            return Err(build_failure(console, failure, &captured));
         }
         if compiler == CompilerWarnings::Print {
-            dump_compiler_messages(&captured.stdout);
+            dump_compiler_messages(console, &captured.stdout);
         }
         let warnings = prebuild_warnings(&captured.stderr);
         if !warnings.is_empty() {
-            output::warn(&warnings);
+            console.warn(&warnings);
         }
-        output::build_msg(&format!(
+        console.build_msg(&format!(
             "done in {}",
             output::format_duration(start.elapsed())
         ));
@@ -990,27 +1055,30 @@ fn build_selection(config: &BuildConfig, target: Target<'_>) -> Vec<String> {
 /// error details (file, line, message) as JSON to stdout - stderr only contains
 /// the "Compiling…" progress lines and the final summary.
 ///
-/// Warnings go through [`output::warn`]. Keep rustc's original rendered text
+/// Warnings go through [`crate::output::ConsoleSession::warn`]. Keep rustc's original rendered text
 /// for every other level on the error channel, which participates in held
 /// failure replay. This includes top-level notes that explain an error.
-fn dump_compiler_messages(stdout: &[u8]) {
+fn dump_compiler_messages(console: &ConsoleSession, stdout: &[u8]) {
     for (is_warning, rendered) in rendered_diagnostics(stdout) {
         if is_warning {
-            output::warn(&rendered);
+            console.warn(&rendered);
         } else {
-            output::error(&rendered);
+            console.error(&rendered);
         }
     }
 }
 
 /// The non-warning rendered diagnostics in Cargo's JSON stdout, followed by
 /// hints about stale incremental state. Callers add these to their reports.
-pub(crate) fn compiler_errors(stdout: &[u8]) -> impl Iterator<Item = String> + use<> {
+pub(crate) fn compiler_errors(
+    console: &ConsoleSession,
+    stdout: &[u8],
+) -> impl Iterator<Item = String> + use<> {
     rendered_diagnostics(stdout)
         .into_iter()
         .filter_map(|(warning, rendered)| (!warning).then_some(rendered))
         .chain(
-            stale_cache_hints(stdout)
+            stale_cache_hints(console, stdout)
                 .into_iter()
                 .map(|hint| hint.trim_start().to_owned()),
         )
@@ -1018,9 +1086,11 @@ pub(crate) fn compiler_errors(stdout: &[u8]) -> impl Iterator<Item = String> + u
 
 /// The stale-incremental hints of the link failures in cargo's JSON stdout,
 /// in order and once each.
-pub(crate) fn stale_cache_hints(stdout: &[u8]) -> Vec<String> {
+pub(crate) fn stale_cache_hints(console: &ConsoleSession, stdout: &[u8]) -> Vec<String> {
     let mut hints: Vec<String> = Vec::new();
-    for diagnostic in crate::cargo_json::parse_cargo_diagnostics(&String::from_utf8_lossy(stdout)) {
+    for diagnostic in
+        crate::cargo_json::parse_cargo_diagnostics(console, &String::from_utf8_lossy(stdout))
+    {
         if let Some(hint) = diagnostic.stale_hint
             && !hints.contains(&hint)
         {
@@ -1072,11 +1142,15 @@ fn rendered_diagnostics(stdout: &[u8]) -> Vec<(bool, String)> {
 /// Submit the build report and keep the evidence with the returned error.
 /// Cargo can refuse before it emits compiler records, so its filtered stderr
 /// belongs in the report too.
-fn build_failure(headline: &str, captured: &output::CapturedOutput) -> DevError {
+fn build_failure(
+    console: &ConsoleSession,
+    headline: &str,
+    captured: &output::CapturedOutput,
+) -> DevError {
     let mut lines = vec![headline.to_owned()];
     for (warning, rendered) in rendered_diagnostics(&captured.stdout) {
         if warning {
-            output::warn(&rendered);
+            console.warn(&rendered);
         } else {
             lines.push(rendered);
         }
@@ -1085,7 +1159,7 @@ fn build_failure(headline: &str, captured: &output::CapturedOutput) -> DevError 
     if !stderr.is_empty() {
         lines.push(stderr);
     }
-    DevError::ReportedDiagnostic(output::report_errors(lines))
+    DevError::ReportedDiagnostic(console.report_errors(lines))
 }
 
 /// `stderr` without aligned `Compiling`, `Fresh` and `Finished` lines.
@@ -1134,6 +1208,7 @@ mod profile_tests {
 
     #[test]
     fn profile_conflicts_warn_once_per_distinct_pair() {
+        let console = &crate::output::ConsoleSession::new();
         const CHILD: &str = "BROKKR_PROFILE_CONFLICTS_TEST_CHILD";
         if std::env::var_os(CHILD).is_some() {
             use crate::build_purpose::profile;
@@ -1144,7 +1219,7 @@ mod profile_tests {
             for debug in [true, false, true, false] {
                 cfg.debug = Some(debug);
                 assert_eq!(
-                    profile(Some(&cfg), Some(RustProfile::Dev)),
+                    profile(console, Some(&cfg), Some(RustProfile::Dev)),
                     RustProfile::Dev
                 );
             }
@@ -1153,6 +1228,7 @@ mod profile_tests {
 
         use crate::process::spawn::ChildPolicy;
         let output = crate::output::child::command_output(
+            console,
             ChildPolicy::plain_command(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -1217,6 +1293,7 @@ mod probe_recipe_tests {
 
     #[test]
     fn a_resolved_profile_reaches_both_legs_of_the_recipe() {
+        let console = &crate::output::ConsoleSession::new();
         let root = Path::new("/build");
         for (profile, flags) in [
             (RustProfile::Dev, &[][..]),
@@ -1230,7 +1307,8 @@ mod probe_recipe_tests {
                 profile,
                 ..BuildConfig::release(Some("app"))
             };
-            let recipe = BuildRecipe::new(&config, root, None, config.target().unwrap()).unwrap();
+            let recipe =
+                BuildRecipe::new(console, &config, root, None, config.target().unwrap()).unwrap();
             let selection: Vec<&str> = flags.iter().copied().chain(["-p", "app"]).collect();
             assert_eq!(&recipe.args("build")[2..], selection.as_slice());
             assert_eq!(&recipe.args("run")[3..], selection.as_slice());
@@ -1266,6 +1344,7 @@ mod probe_recipe_tests {
 
     #[test]
     fn build_and_probe_share_selection_and_rustflags_inputs() {
+        let console = &crate::output::ConsoleSession::new();
         let root = Path::new("/build");
         let config = BuildConfig {
             package: Some(BuildPackage::discovered(
@@ -1289,7 +1368,7 @@ mod probe_recipe_tests {
             target_dir: "/target/rustflags-recipe".into(),
         };
         let target = config.target().unwrap();
-        let recipe = BuildRecipe::new(&config, root, Some(&injected), target).unwrap();
+        let recipe = BuildRecipe::new(console, &config, root, Some(&injected), target).unwrap();
         let build = recipe.args("build");
         let run = recipe.args("run");
         assert_eq!(&build[..2], &["build", "--message-format=json"]);
@@ -1321,7 +1400,7 @@ mod probe_recipe_tests {
             },
             ..injected
         };
-        let recipe = BuildRecipe::new(&config, root, Some(&injected), target).unwrap();
+        let recipe = BuildRecipe::new(console, &config, root, Some(&injected), target).unwrap();
         assert!(!recipe.inline_rustflags);
         assert!(
             recipe

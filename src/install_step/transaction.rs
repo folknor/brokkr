@@ -37,6 +37,7 @@
 //! on the displaced object can escape the check that preserves it), and
 //! nobody else creates or replaces a `.brokkr-install-*` name.
 
+use crate::output::ConsoleSession;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -44,7 +45,6 @@ use super::fs::{self, Dir};
 use super::registry::{CONTAINER_PREFIX, DirId, Owner, Pending, Record, Registry};
 use super::tree::{self, Observed};
 use crate::error::DevError;
-use crate::output;
 
 const PAYLOAD: &str = "payload";
 
@@ -163,7 +163,12 @@ fn reachable(step: &str, target: &Target<'_>) -> Result<(), DevError> {
 /// before this transaction and `displaced` the admitted fingerprint of the
 /// live destination (`None` when absent); admission has already established
 /// that replacing it is allowed.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The caller supplies the install source and ownership decisions."
+)]
 pub(super) fn install(
+    console: &ConsoleSession,
     registry: &Registry,
     step: &str,
     target: &Target<'_>,
@@ -176,7 +181,7 @@ pub(super) fn install(
     let mut record = Record::new(target.key, prior.cloned());
     let store = |record: &Record| {
         registry
-            .store(record)
+            .store(console, record)
             .map_err(|e| failed(step, &e.to_string()))
     };
     let (container, id) = allocate(&store, &mut record, step, target, prior)?;
@@ -191,15 +196,16 @@ pub(super) fn install(
 
     // Prepare.
     let staged = stage_payload(step, source, parent, &txn.container, id, owner_of)
-        .map_err(|err| txn.abort(&mut record, err))?;
+        .map_err(|err| txn.abort(console, &mut record, err))?;
     let expected = Observed::expected(displaced);
     if displaced == Some(staged.fingerprint.as_str()) {
         // The source changed back to what is installed after admission: the
         // live copy already is the new one, so it is kept and the stage
         // discarded, and no prepared record is ever ambiguous about whether
         // the exchange ran.
-        recheck_destination(step, target, &expected).map_err(|err| txn.abort(&mut record, err))?;
-        txn.cleanup(&mut record, prior.cloned(), false)
+        recheck_destination(step, target, &expected)
+            .map_err(|err| txn.abort(console, &mut record, err))?;
+        txn.cleanup(console, &mut record, prior.cloned(), false)
             .map_err(|e| failed(step, &format!("cleanup failed: {e}")))?;
         return Ok(Installed::UpToDate);
     }
@@ -211,7 +217,7 @@ pub(super) fn install(
         displaced: displaced.map(str::to_owned),
     });
     store(&record)?;
-    publish(&txn, &mut record, staged, &expected)
+    publish(console, &txn, &mut record, staged, &expected)
 }
 
 /// One transaction's fixed context, for its abort and cleanup.
@@ -227,11 +233,13 @@ struct Txn<'a> {
 impl Txn<'_> {
     fn cleanup(
         &self,
+        console: &ConsoleSession,
         record: &mut Record,
         owner: Option<Owner>,
         retiring: bool,
     ) -> Result<(), DevError> {
         finish_cleanup(
+            console,
             self.registry,
             record,
             self.target.parent_dir,
@@ -246,14 +254,14 @@ impl Txn<'_> {
     /// names the directory the container was made in, when the operator
     /// could not find what is left; the journal is then left for recovery,
     /// which refuses what it cannot prove.
-    fn abort(&self, record: &mut Record, err: DevError) -> DevError {
+    fn abort(&self, console: &ConsoleSession, record: &mut Record, err: DevError) -> DevError {
         if let Err(lost) = reachable(self.step, self.target) {
             return failed(
                 self.step,
                 &format!("{err}; {lost}, so the staging directory is left for recovery"),
             );
         }
-        match self.cleanup(record, self.prior.cloned(), false) {
+        match self.cleanup(console, record, self.prior.cloned(), false) {
             Ok(()) => err,
             Err(cleanup) => failed(
                 self.step,
@@ -268,6 +276,7 @@ impl Txn<'_> {
 /// cannot be made conditional on it, which is why the displaced object is
 /// verified before anything deletes it.
 fn publish(
+    console: &ConsoleSession,
     txn: &Txn<'_>,
     record: &mut Record,
     staged: Owner,
@@ -276,7 +285,7 @@ fn publish(
     let (step, target, parent, id) = (txn.step, txn.target, txn.target.parent_dir, txn.id);
     let container = &txn.container;
     let container_path = parent.join(OsStr::new(container));
-    recheck_destination(step, target, expected).map_err(|err| txn.abort(record, err))?;
+    recheck_destination(step, target, expected).map_err(|err| txn.abort(console, record, err))?;
     let container_dir = match inspect(parent, container, id) {
         Ok(Container::Ours(dir)) => dir,
         Ok(_) => {
@@ -289,19 +298,27 @@ fn publish(
             ));
         }
         Err(e) => {
-            return Err(txn.abort(record, io(step, "cannot open", &container_path, &e)));
+            return Err(txn.abort(
+                console,
+                record,
+                io(step, "cannot open", &container_path, &e),
+            ));
         }
     };
     // Last check before the commit point; it cannot be atomic with the
     // rename, so the check after it keeps the journal if the path moved.
-    reachable(step, target).map_err(|err| txn.abort(record, err))?;
+    reachable(step, target).map_err(|err| txn.abort(console, record, err))?;
     let flags = if *expected == Observed::Absent {
         libc::RENAME_NOREPLACE
     } else {
         libc::RENAME_EXCHANGE
     };
     if let Err(e) = fs::rename(&container_dir, payload(), parent, target.name, flags) {
-        return Err(txn.abort(record, io(step, "cannot publish at", target.path, &e)));
+        return Err(txn.abort(
+            console,
+            record,
+            io(step, "cannot publish at", target.path, &e),
+        ));
     }
     // From here on the destination may hold the new payload; a failure leaves
     // the prepared record for recovery rather than guessing.
@@ -327,6 +344,7 @@ fn publish(
         expected,
     )?;
     finish_cleanup(
+        console,
         txn.registry,
         record,
         parent,
@@ -517,7 +535,12 @@ fn allocate(
 /// that a crash cut short, and a container already gone counts as removed.
 /// The removal never crosses a mount, so one that appeared inside the
 /// container since stops it and keeps the journal.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Cleanup checks the directory identity and ownership before publishing its verdict."
+)]
 fn finish_cleanup(
+    console: &ConsoleSession,
     registry: &Registry,
     record: &mut Record,
     parent: &Dir,
@@ -555,7 +578,7 @@ fn finish_cleanup(
     }
     if record.pending.as_ref() != Some(&phase) {
         record.pending = Some(phase);
-        registry.store(record)?;
+        registry.store(console, record)?;
     }
     if let Container::Ours(dir) = &state {
         // Emptied through the verified descriptor; the name is unlinked only
@@ -594,7 +617,7 @@ fn finish_cleanup(
         ))
     })?;
     record.settle(owner);
-    registry.store(record)
+    registry.store(console, record)
 }
 
 /// How recovery settled one interrupted install.
@@ -627,10 +650,10 @@ enum Outcome {
 /// step's to replace; absence observed by some install cannot tell that from
 /// abandonment, and the record costs a few hundred bytes per destination ever
 /// used. Records are removed only by `Registry::store` when nothing is owned.
-pub(super) fn recover_all(registry: &Registry) -> Result<(), DevError> {
+pub(super) fn recover_all(console: &ConsoleSession, registry: &Registry) -> Result<(), DevError> {
     let scan = registry.all()?;
     for broken in &scan.broken {
-        output::warn(&format!(
+        console.warn(&format!(
             "{broken}; copy steps refuse until it is repaired or removed"
         ));
     }
@@ -639,8 +662,8 @@ pub(super) fn recover_all(registry: &Registry) -> Result<(), DevError> {
             continue;
         }
         let dest = crate::output::path(Path::new(&record.destination)).to_string();
-        match recover(registry, &mut record) {
-            Ok(outcome) => output::install_msg(&match outcome {
+        match recover(console, registry, &mut record) {
+            Ok(outcome) => console.install_msg(&match outcome {
                 Outcome::Published => {
                     format!(
                         "finished the interrupted install of {dest}: cleaned up and recorded the new copy's owner"
@@ -659,7 +682,7 @@ pub(super) fn recover_all(registry: &Registry) -> Result<(), DevError> {
                     crate::output::path(&left)
                 ),
             }),
-            Err(why) => output::warn(&format!(
+            Err(why) => console.warn(&format!(
                 "interrupted install of {dest} left unresolved: {why} (record {})",
                 crate::output::path(&file)
             )),
@@ -727,7 +750,11 @@ fn recorded_parent(
     Ok(parent_dir)
 }
 
-fn recover(registry: &Registry, record: &mut Record) -> Result<Outcome, String> {
+fn recover(
+    console: &ConsoleSession,
+    registry: &Registry,
+    record: &mut Record,
+) -> Result<Outcome, String> {
     let Some(pending) = record.pending.clone() else {
         return Err("nothing is journaled".into());
     };
@@ -740,6 +767,7 @@ fn recover(registry: &Registry, record: &mut Record) -> Result<Outcome, String> 
     let container_path = parent_dir.join(OsStr::new(&container));
     let finish = |record: &mut Record, id, owner, retiring| {
         finish_cleanup(
+            console,
             registry,
             record,
             &parent_dir,
@@ -775,7 +803,7 @@ fn recover(registry: &Registry, record: &mut Record) -> Result<Outcome, String> 
             };
             sync_parent()?;
             record.settle(prior);
-            registry.store(record).map_err(|e| e.to_string())?;
+            registry.store(console, record).map_err(|e| e.to_string())?;
             Ok(outcome)
         }
         // Nothing is published before the prepared phase, so the destination
@@ -905,6 +933,7 @@ mod tests {
     }
 
     fn run(
+        console: &crate::output::ConsoleSession,
         f: &Fixture,
         prior: Option<&Owner>,
         displaced: Option<&str>,
@@ -920,7 +949,16 @@ mod tests {
             dir: &f.root,
             name: OsStr::new("src"),
         };
-        install(&f.registry, "s", &target, &source, owner, prior, displaced)
+        install(
+            console,
+            &f.registry,
+            "s",
+            &target,
+            &source,
+            owner,
+            prior,
+            displaced,
+        )
     }
 
     fn fingerprint(dir: &Dir, name: &str) -> String {
@@ -939,8 +977,9 @@ mod tests {
 
     #[test]
     fn a_fresh_install_then_a_replacement_leave_only_the_destination() {
+        let console = &crate::output::ConsoleSession::new();
         let f = fixture("fresh_then_replace");
-        assert_eq!(run(&f, None, None).unwrap(), Installed::Published);
+        assert_eq!(run(console, &f, None, None).unwrap(), Installed::Published);
         assert_eq!(
             std::fs::read_to_string(f.dest.join("SKILL.md")).unwrap(),
             "v1"
@@ -952,7 +991,7 @@ mod tests {
 
         std::fs::remove_file(f.source.join("SKILL.md")).unwrap();
         std::fs::write(f.source.join("NEW.md"), "v2").unwrap();
-        run(&f, Some(&p), Some(&p.fingerprint)).unwrap();
+        run(console, &f, Some(&p), Some(&p.fingerprint)).unwrap();
         assert!(
             !f.dest.join("SKILL.md").exists(),
             "a file removed from the source is gone"
@@ -971,11 +1010,12 @@ mod tests {
 
     #[test]
     fn a_stage_equal_to_the_live_copy_swaps_nothing() {
+        let console = &crate::output::ConsoleSession::new();
         let f = fixture("equal_stage");
-        run(&f, None, None).unwrap();
+        run(console, &f, None, None).unwrap();
         let p = f.registry.load(&f.key).unwrap().unwrap().owner.unwrap();
         assert_eq!(
-            run(&f, Some(&p), Some(&p.fingerprint)).unwrap(),
+            run(console, &f, Some(&p), Some(&p.fingerprint)).unwrap(),
             Installed::UpToDate
         );
         assert_eq!(siblings(&f), vec!["mod".to_owned()]);
@@ -986,12 +1026,13 @@ mod tests {
 
     #[test]
     fn a_destination_changed_after_admission_is_not_replaced() {
+        let console = &crate::output::ConsoleSession::new();
         let f = fixture("changed_after_admission");
-        run(&f, None, None).unwrap();
+        run(console, &f, None, None).unwrap();
         let p = f.registry.load(&f.key).unwrap().unwrap().owner.unwrap();
         std::fs::write(f.dest.join("mine.txt"), "user edit").unwrap();
         std::fs::write(f.source.join("SKILL.md"), "v2").unwrap();
-        assert!(run(&f, Some(&p), Some(&p.fingerprint)).is_err());
+        assert!(run(console, &f, Some(&p), Some(&p.fingerprint)).is_err());
         assert_eq!(
             std::fs::read_to_string(f.dest.join("mine.txt")).unwrap(),
             "user edit"
@@ -1008,8 +1049,9 @@ mod tests {
 
     #[test]
     fn recovery_completes_a_published_install_whose_cleanup_was_cut_short() {
+        let console = &crate::output::ConsoleSession::new();
         let f = fixture("recover_retiring");
-        run(&f, None, None).unwrap();
+        run(console, &f, None, None).unwrap();
         let p = f.registry.load(&f.key).unwrap().unwrap().owner.unwrap();
         // Simulate a crash after the exchange: the old tree sits in a
         // container and the record still says prepared.
@@ -1031,6 +1073,7 @@ mod tests {
         std::fs::rename(f.parent.join("v2"), &f.dest).unwrap();
         let id = dir_id(container.stat().unwrap().object());
         journal(
+            console,
             &f,
             Some(p.clone()),
             Pending::Prepared {
@@ -1042,7 +1085,7 @@ mod tests {
             },
         );
 
-        recover_all(&f.registry).unwrap();
+        recover_all(console, &f.registry).unwrap();
         let done = f.registry.load(&f.key).unwrap().unwrap();
         assert_eq!(done.pending, None);
         assert_eq!(done.owner.unwrap().fingerprint, s);
@@ -1051,12 +1094,14 @@ mod tests {
 
     #[test]
     fn recovery_preserves_a_container_that_is_not_ours() {
+        let console = &crate::output::ConsoleSession::new();
         let f = fixture("recover_foreign");
         let name = container_name('b');
         let container = f.parent.join(&name);
         std::fs::create_dir(&container).unwrap();
         std::fs::write(container.join("notes.txt"), "keep").unwrap();
         journal(
+            console,
             &f,
             None,
             Pending::Retiring {
@@ -1065,19 +1110,21 @@ mod tests {
                 owner: owner("0".repeat(64)),
             },
         );
-        recover_all(&f.registry).unwrap();
+        recover_all(console, &f.registry).unwrap();
         assert!(container.join("notes.txt").exists());
         assert!(f.registry.load(&f.key).unwrap().unwrap().pending.is_some());
     }
 
     #[test]
     fn an_allocated_container_is_removed_only_when_empty() {
+        let console = &crate::output::ConsoleSession::new();
         let f = fixture("recover_allocated");
         let name = container_name('c');
         let container = f.parent.join(&name);
         std::fs::create_dir(&container).unwrap();
         std::fs::write(container.join("x"), "").unwrap();
         journal(
+            console,
             &f,
             None,
             Pending::Allocated {
@@ -1085,7 +1132,7 @@ mod tests {
                 prior: None,
             },
         );
-        recover_all(&f.registry).unwrap();
+        recover_all(console, &f.registry).unwrap();
         assert!(
             container.join("x").exists(),
             "a non-empty directory is left alone"
@@ -1095,6 +1142,7 @@ mod tests {
 
     #[test]
     fn a_replaced_parent_keeps_the_journal() {
+        let console = &crate::output::ConsoleSession::new();
         let f = fixture("recover_moved_parent");
         let name = container_name('d');
         let container = f.parent.join(&name);
@@ -1107,6 +1155,7 @@ mod tests {
                 .object(),
         );
         journal(
+            console,
             &f,
             None,
             Pending::Preparing {
@@ -1120,21 +1169,22 @@ mod tests {
         let moved = f.parent.with_file_name("skills.old");
         std::fs::rename(&f.parent, &moved).unwrap();
         std::fs::create_dir(&f.parent).unwrap();
-        recover_all(&f.registry).unwrap();
+        recover_all(console, &f.registry).unwrap();
         assert!(f.registry.load(&f.key).unwrap().unwrap().pending.is_some());
         assert!(moved.join(&name).is_dir());
     }
 
     #[test]
     fn a_rejected_exchange_aborts_and_keeps_the_prior_install() {
+        let console = &crate::output::ConsoleSession::new();
         let f = fixture("rejected_exchange");
-        run(&f, None, None).unwrap();
+        run(console, &f, None, None).unwrap();
         let p = f.registry.load(&f.key).unwrap().unwrap().owner.unwrap();
         std::fs::write(f.source.join("SKILL.md"), "v2").unwrap();
         // A filesystem without RENAME_EXCHANGE answers EINVAL every time.
         let msg = {
             let _armed = fs::fault::arm(fs::Op::Rename, 0, usize::MAX, libc::EINVAL);
-            run(&f, Some(&p), Some(&p.fingerprint))
+            run(console, &f, Some(&p), Some(&p.fingerprint))
                 .unwrap_err()
                 .to_string()
         };
@@ -1154,14 +1204,14 @@ mod tests {
     /// left, whole, with its owner recorded and nothing beside it. One fault
     /// per install, so the error handling a fault starts never meets a
     /// second; `openat2` is admission's, before `install`, and never fires.
-    fn sweep(replace: bool) {
+    fn sweep(console: &crate::output::ConsoleSession, replace: bool) {
         let kind = if replace { "replace" } else { "fresh" };
         for op in fs::Op::ALL {
             for skip in 0.. {
                 assert!(skip < 10_000, "{op:?}: the sweep does not end");
                 let f = fixture(&format!("sweep_{kind}_{op:?}_{skip}"));
                 let prior = replace.then(|| {
-                    run(&f, None, None).unwrap();
+                    run(console, &f, None, None).unwrap();
                     f.registry.load(&f.key).unwrap().unwrap().owner.unwrap()
                 });
                 std::fs::write(f.source.join("SKILL.md"), "v2").unwrap();
@@ -1171,6 +1221,7 @@ mod tests {
                 let (result, fired, renamed) = {
                     let armed = fs::fault::arm(op, skip, 1, libc::EIO);
                     let result = run(
+                        console,
                         &f,
                         prior.as_ref(),
                         prior.as_ref().map(|p| p.fingerprint.as_str()),
@@ -1183,7 +1234,7 @@ mod tests {
                     break;
                 }
                 assert!(result.is_err(), "{at}: the failure was not reported");
-                recover_all(&f.registry).unwrap();
+                recover_all(console, &f.registry).unwrap();
                 let record = f.registry.load(&f.key).unwrap();
                 let side = if renamed > 0 {
                     Some(&new)
@@ -1206,16 +1257,19 @@ mod tests {
 
     #[test]
     fn a_fresh_install_failing_at_any_call_recovers_to_one_side() {
-        sweep(false);
+        let console = &crate::output::ConsoleSession::new();
+        sweep(console, false);
     }
 
     #[test]
     fn a_replacement_failing_at_any_call_recovers_to_one_side() {
-        sweep(true);
+        let console = &crate::output::ConsoleSession::new();
+        sweep(console, true);
     }
 
     #[test]
     fn recovery_never_removes_through_a_mount_in_the_container() {
+        let console = &crate::output::ConsoleSession::new();
         use crate::install_step::userns;
         if !userns::inside(
             module_path!(),
@@ -1240,6 +1294,7 @@ mod tests {
                 .object(),
         );
         journal(
+            console,
             &f,
             None,
             Pending::Aborting {
@@ -1248,14 +1303,14 @@ mod tests {
                 prior: None,
             },
         );
-        recover_all(&f.registry).unwrap();
+        recover_all(console, &f.registry).unwrap();
         assert!(elsewhere.join("keep").exists());
         assert!(
             f.registry.load(&f.key).unwrap().unwrap().pending.is_some(),
             "the journal stays while the mount is there"
         );
         userns::unmount(&container.join("payload/sub")).unwrap();
-        recover_all(&f.registry).unwrap();
+        recover_all(console, &f.registry).unwrap();
         assert_eq!(f.registry.load(&f.key).unwrap(), None);
         assert!(!container.exists());
         assert!(elsewhere.join("keep").exists());
@@ -1263,10 +1318,15 @@ mod tests {
 
     /// Store a journaled record for `f`'s destination, its parent identity
     /// taken as the transaction would have.
-    fn journal(f: &Fixture, owner: Option<Owner>, pending: Pending) {
+    fn journal(
+        console: &crate::output::ConsoleSession,
+        f: &Fixture,
+        owner: Option<Owner>,
+        pending: Pending,
+    ) {
         let mut record = Record::new(&f.key, owner);
         record.pending = Some(pending);
         record.parent = Some(dir_id(f.parent_dir.stat().unwrap().object()));
-        f.registry.store(&record).unwrap();
+        f.registry.store(console, &record).unwrap();
     }
 }

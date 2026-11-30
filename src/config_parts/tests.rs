@@ -507,6 +507,7 @@ when = "off"
     /// project's own: refused without a complete profile, loaded with one.
     #[test]
     fn loading_refuses_an_included_gate_script_without_a_complete_profile() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("config", "included_gate_script");
         std::fs::write(
             dir.join("shared.toml"),
@@ -515,7 +516,7 @@ when = "off"
         .unwrap();
         let root = "project = \"gatecheck\"\ninclude = [\"shared.toml\"]\n";
         std::fs::write(dir.join("brokkr.toml"), root).unwrap();
-        let err = load(&dir).unwrap_err().to_string();
+        let err = load(console, &dir).unwrap_err().to_string();
         assert!(err.contains("\"miri\""), "got: {err}");
         std::fs::write(
             dir.join("brokkr.toml"),
@@ -525,7 +526,7 @@ when = "off"
             ),
         )
         .unwrap();
-        let (_, config, _) = load(&dir).unwrap();
+        let (_, config, _) = load(console, &dir).unwrap();
         assert_eq!(config.script_checks[0].when, Cadence::Gate);
     }
 
@@ -3020,6 +3021,7 @@ sweeps = ["all"]
     /// gate blocks included.
     #[test]
     fn a_retired_ratatoskr_table_loads_whatever_it_holds_or_is_absent() {
+        let console = &crate::output::ConsoleSession::new();
         for raw in [
             "project = \"ratatoskr\"\n",
             "project = \"ratatoskr\"\n[ratatoskr]\n",
@@ -3028,6 +3030,7 @@ sweeps = ["all"]
         ] {
             let root: toml::Value = toml::from_str(raw).unwrap();
             let parsed = project_config::ProjectConfig::parse(
+                console,
                 &crate::project::Project::Ratatoskr,
                 root.as_table().unwrap(),
             );
@@ -3040,15 +3043,19 @@ sweeps = ["all"]
 
     #[test]
     fn bin_profile_and_absent_debug_are_distinguishable() {
+        let console = &crate::output::ConsoleSession::new();
         let bin = |raw: &str| -> crate::config::BinConfig { toml::from_str(raw).unwrap() };
         assert_eq!(bin("").debug, None);
         assert_eq!(bin("debug = false").debug, Some(false));
         assert_eq!(
-            bin("profile = \"corpus\"\ndebug = true").configured_profile(),
+            bin("profile = \"corpus\"\ndebug = true").configured_profile(console),
             Some(crate::build::RustProfile::parse("corpus").unwrap())
         );
-        assert_eq!(bin("debug = true").configured_profile(), Some(crate::build::RustProfile::Dev));
-        assert_eq!(bin("").configured_profile(), None);
+        assert_eq!(
+            bin("debug = true").configured_profile(console),
+            Some(crate::build::RustProfile::Dev)
+        );
+        assert_eq!(bin("").configured_profile(console), None);
     }
 
     #[test]
@@ -3140,6 +3147,7 @@ force_sorted = true
     /// without it; it is still another project's section elsewhere.
     #[test]
     fn a_retired_dellingr_table_loads_whatever_it_holds() {
+        let console = &crate::output::ConsoleSession::new();
         let project = crate::project::Project::Dellingr;
         for body in [
             "",
@@ -3148,12 +3156,13 @@ force_sorted = true
         ] {
             let table = root_table(&format!("project = \"dellingr\"\n{body}"));
             assert!(
-                project_config::ProjectConfig::parse(&project, &table).is_ok(),
+                project_config::ProjectConfig::parse(console, &project, &table).is_ok(),
                 "{body}"
             );
         }
         let foreign = root_table("project = \"p\"\n[dellingr]\nx = 1\n");
         let err = project_config::ProjectConfig::parse(
+            console,
             &crate::project::Project::Other("p".into()),
             &foreign,
         )
@@ -3165,6 +3174,7 @@ force_sorted = true
     /// paths and harness block, keys the old schema refused, or nothing.
     #[test]
     fn a_retired_piners_table_loads_whatever_it_holds() {
+        let console = &crate::output::ConsoleSession::new();
         let project = crate::project::Project::Piners;
         for body in [
             "",
@@ -3173,7 +3183,7 @@ force_sorted = true
         ] {
             let table = root_table(&format!("project = \"piners\"\n{body}"));
             assert!(
-                project_config::ProjectConfig::parse(&project, &table).is_ok(),
+                project_config::ProjectConfig::parse(console, &project, &table).is_ok(),
                 "{body}"
             );
         }
@@ -3424,13 +3434,14 @@ force_sorted = true
 
     #[test]
     fn a_pbfhogg_table_is_the_hostname_section() {
+        let console = &crate::output::ConsoleSession::new();
         let table = root_table("project = \"pbfhogg\"\n[pbfhogg]\ndata = \"d\"\n");
         let cfg = parse_dev_config(&table).unwrap();
         assert_eq!(cfg.hosts["pbfhogg"].data.as_deref(), Some("d"));
-        assert!(project_config::ProjectConfig::parse(&Project::Pbfhogg, &table).is_ok());
+        assert!(project_config::ProjectConfig::parse(console, &Project::Pbfhogg, &table).is_ok());
         // Under another project too: a host named pbfhogg is not a section.
         let other = root_table("project = \"elivagar\"\n[pbfhogg]\ndata = \"d\"\n");
         let elivagar = Project::Other("elivagar".into());
-        assert!(project_config::ProjectConfig::parse(&elivagar, &other).is_ok());
+        assert!(project_config::ProjectConfig::parse(console, &elivagar, &other).is_ok());
     }
 }

@@ -3,7 +3,7 @@
 //! `reference/output.md`.
 
 use std::io;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use crate::run_log::LiveRunLog;
@@ -30,6 +30,7 @@ use crate::run_log::LiveRunLog;
 // append when a console write is blocked. File and stream writes can block,
 // so watchdog timers run separately from output.
 
+#[derive(Default)]
 struct Renderer {
     status: Option<String>,
     drawn: bool,
@@ -37,20 +38,24 @@ struct Renderer {
     stdout_reserved: bool,
 }
 
-struct ConsoleSession {
+/// One invocation's console and run log. Workers and cleanup guards can
+/// retain a handle to the same session.
+#[derive(Clone)]
+pub(crate) struct ConsoleSession {
+    state: Arc<ConsoleState>,
+}
+
+#[derive(Default)]
+struct ConsoleState {
     renderer: Mutex<Renderer>,
     log: Mutex<Option<LiveRunLog>>,
 }
 
-static CONSOLE: ConsoleSession = ConsoleSession {
-    renderer: Mutex::new(Renderer {
-        status: None,
-        drawn: false,
-        status_enabled: false,
-        stdout_reserved: false,
-    }),
-    log: Mutex::new(None),
-};
+impl std::fmt::Debug for ConsoleSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConsoleSession").finish_non_exhaustive()
+    }
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -58,44 +63,95 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Reserve stdout for a command's data. Send console lines to stderr and
-/// disable the status line. Set once at startup so a caller capturing stdout
-/// (`bin=$(brokkr build NAME)`) sees only the command data.
-pub fn reserve_stdout() {
-    let mut renderer = lock(&CONSOLE.renderer);
-    clear_status_line(&mut renderer);
-    renderer.stdout_reserved = true;
-}
-
-/// A data line for callers that retain their exit status on stdout failure
-/// (`--version` and `install --names`). Data callers that require delivery
-/// use `try_data_stdout`.
-pub fn data_stdout(line: &str) {
-    if let Err(error) = try_data_stdout(line) {
-        warn_forced(&format!("could not write stdout: {error}"));
+impl ConsoleSession {
+    /// Reserve stdout for a command's data. Send console lines to stderr and
+    /// disable the status line. Set once at startup so a caller capturing stdout
+    /// (`bin=$(brokkr build NAME)`) sees only the command data.
+    pub fn reserve_stdout(&self) {
+        let mut renderer = lock(&self.state.renderer);
+        clear_status_line(&mut renderer);
+        renderer.stdout_reserved = true;
     }
-}
 
-/// One line of a command's data on stdout, teed to the run log.
-pub fn try_data_stdout(line: &str) -> std::io::Result<()> {
-    CONSOLE.write_data_record(line.as_bytes())
-}
+    /// A data line for callers that retain their exit status on stdout failure
+    /// (`--version` and `install --names`). Data callers that require delivery
+    /// use `try_data_stdout`.
+    pub fn data_stdout(&self, line: &str) {
+        if let Err(error) = self.try_data_stdout(line) {
+            self.warn_forced(&format!("could not write stdout: {error}"));
+        }
+    }
 
-/// A single path record on stdout, ending with an LF. The reader consumes
-/// through EOF and removes the final byte, since a path can contain LF.
-pub(crate) fn try_path_stdout(path: &std::path::Path) -> std::io::Result<()> {
-    use std::os::unix::ffi::OsStrExt as _;
-    CONSOLE.write_data_record(path.as_os_str().as_bytes())
-}
+    /// One line of a command's data on stdout, teed to the run log.
+    pub fn try_data_stdout(&self, line: &str) -> std::io::Result<()> {
+        self.write_data_record(line.as_bytes())
+    }
 
-/// Write data verbatim and report errors from either the write or flush.
-pub fn write_stdout(text: &str) -> std::io::Result<()> {
-    write_stdout_bytes(text.as_bytes())
-}
+    /// A single path record on stdout, ending with an LF. The reader consumes
+    /// through EOF and removes the final byte, since a path can contain LF.
+    pub(crate) fn try_path_stdout(&self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::os::unix::ffi::OsStrExt as _;
+        self.write_data_record(path.as_os_str().as_bytes())
+    }
 
-pub(crate) fn write_stdout_bytes(bytes: &[u8]) -> std::io::Result<()> {
-    let _renderer = lock(&CONSOLE.renderer);
-    write_data(bytes)
+    /// Write data verbatim and report errors from either the write or flush.
+    pub fn write_stdout(&self, text: &str) -> std::io::Result<()> {
+        self.write_stdout_bytes(text.as_bytes())
+    }
+
+    pub(crate) fn write_stdout_bytes(&self, bytes: &[u8]) -> std::io::Result<()> {
+        let _renderer = lock(&self.state.renderer);
+        write_data(bytes)
+    }
+
+    /// Start teeing output into a newly created read/write log file. Writes go
+    /// straight to the file, with retention applied by the live writer.
+    pub fn open_run_log(&self, file: std::fs::File) {
+        *lock(&self.state.log) = Some(LiveRunLog::new(file));
+    }
+
+    pub fn close_run_log(&self) {
+        lock(&self.state.log).take();
+    }
+
+    /// Turn the status line on when stdout is a terminal. Off otherwise: a pipe or
+    /// a file (the LLM case) gets persistent lines only.
+    pub fn enable_status_line(&self) {
+        let mut renderer = lock(&self.state.renderer);
+        renderer.status_enabled = !renderer.stdout_reserved && stdout_is_terminal();
+    }
+
+    /// Clear any drawn status line and stop drawing one.
+    pub fn disable_status_line(&self) {
+        clear_status_line(&mut lock(&self.state.renderer));
+    }
+
+    /// Show `msg` as the transient status line (a no-op off a terminal). Replaced
+    /// by the next status, and cleared from under every persistent line.
+    ///
+    /// On or off a terminal, the text is also narration on the calling thread's
+    /// innermost activity on the live hold (`lockfile::activity::narrate`), which
+    /// is how `brokkr lock` from another shell sees the same line.
+    pub fn status(&self, msg: &str) {
+        self.emit(ConsoleEvent::Status(msg));
+    }
+
+    /// Narration for the run log only: what a passing run no longer prints but a
+    /// reader investigating one (a slow build, a cross-host comparison) needs.
+    /// Dropped when no log is open - so call it only from code that runs under a
+    /// command that opens one (such as `check`, `test`, `bench` or `crit`); code
+    /// shared with commands that do not must use [`Self::detail_or_console`].
+    pub fn detail(&self, msg: &str) {
+        self.emit(ConsoleEvent::LogOnly(msg));
+    }
+
+    /// Use [`Self::detail`] with an open run log or a `[run]` console line otherwise.
+    /// For narration from shared code (the lock's toolchain move, `--commit`
+    /// worktrees) that also runs under commands with no run log, where a
+    /// log-only line would vanish.
+    pub fn detail_or_console(&self, msg: &str) {
+        self.emit(ConsoleEvent::LogOrConsole(msg));
+    }
 }
 
 fn write_data(bytes: &[u8]) -> io::Result<()> {
@@ -115,31 +171,9 @@ crate::policy::declare! {
     }
 }
 
-/// Start teeing output into a newly created read/write log file. Writes go
-/// straight to the file, with retention applied by the live writer.
-pub fn open_run_log(file: std::fs::File) {
-    *lock(&CONSOLE.log) = Some(LiveRunLog::new(file));
-}
-
-pub fn close_run_log() {
-    lock(&CONSOLE.log).take();
-}
-
-/// Turn the status line on when stdout is a terminal. Off otherwise: a pipe or
-/// a file (the LLM case) gets persistent lines only.
-pub fn enable_status_line() {
-    let mut renderer = lock(&CONSOLE.renderer);
-    renderer.status_enabled = !renderer.stdout_reserved && stdout_is_terminal();
-}
-
 pub(crate) fn stdout_is_terminal() -> bool {
     use std::io::IsTerminal;
     std::io::stdout().is_terminal()
-}
-
-/// Clear any drawn status line and stop drawing one.
-pub fn disable_status_line() {
-    clear_status_line(&mut lock(&CONSOLE.renderer));
 }
 
 fn clear_status_line(renderer: &mut Renderer) {
@@ -148,33 +182,6 @@ fn clear_status_line(renderer: &mut Renderer) {
     if renderer.drawn {
         render(renderer, Stream::Out, b"");
     }
-}
-
-/// Show `msg` as the transient status line (a no-op off a terminal). Replaced
-/// by the next status, and cleared from under every persistent line.
-///
-/// On or off a terminal, the text is also narration on the calling thread's
-/// innermost activity on the live hold (`lockfile::activity::narrate`), which
-/// is how `brokkr lock` from another shell sees the same line.
-pub fn status(msg: &str) {
-    CONSOLE.emit(ConsoleEvent::Status(msg));
-}
-
-/// Narration for the run log only: what a passing run no longer prints but a
-/// reader investigating one (a slow build, a cross-host comparison) needs.
-/// Dropped when no log is open - so call it only from code that runs under a
-/// command that opens one (such as `check`, `test`, `bench` or `crit`); code
-/// shared with commands that do not must use [`detail_or_console`].
-pub fn detail(msg: &str) {
-    CONSOLE.emit(ConsoleEvent::LogOnly(msg));
-}
-
-/// Use [`detail`] with an open run log or a `[run]` console line otherwise.
-/// For narration from shared code (the lock's toolchain move, `--commit`
-/// worktrees) that also runs under commands with no run log, where a
-/// log-only line would vanish.
-pub fn detail_or_console(msg: &str) {
-    CONSOLE.emit(ConsoleEvent::LogOrConsole(msg));
 }
 
 /// `prefix` on every line of `msg`, newline-terminated.
@@ -307,11 +314,17 @@ enum ConsoleEvent<'a> {
 }
 
 impl ConsoleSession {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Arc::default(),
+        }
+    }
+
     fn write_data_record(&self, bytes: &[u8]) -> io::Result<()> {
         let mut record = Vec::with_capacity(bytes.len() + 1);
         record.extend_from_slice(bytes);
         record.push(b'\n');
-        let mut renderer = lock(&self.renderer);
+        let mut renderer = lock(&self.state.renderer);
         let logged = self.append_log(&record, LogPriority::Normal, MutexWait::Block);
         self.report_log_failure(Some(&mut renderer), logged);
         write_data(&record)
@@ -325,7 +338,7 @@ impl ConsoleSession {
                 priority,
             } => {
                 let text = message.frame();
-                let mut renderer = lock(&self.renderer);
+                let mut renderer = lock(&self.state.renderer);
                 let logged = self.append_log(text.as_bytes(), priority, MutexWait::Block);
                 self.report_log_failure(Some(&mut renderer), logged);
                 render(&mut renderer, stream, text.as_bytes());
@@ -338,7 +351,7 @@ impl ConsoleSession {
             }
             ConsoleEvent::LogOrConsole(msg) => {
                 let text = Message::Tagged(Tag::Run, msg).frame();
-                let mut renderer = lock(&self.renderer);
+                let mut renderer = lock(&self.state.renderer);
                 let logged =
                     self.append_log(text.as_bytes(), LogPriority::Normal, MutexWait::Block);
                 if !matches!(logged, Ok(true)) {
@@ -358,7 +371,7 @@ impl ConsoleSession {
 
     fn show_status(&self, msg: &str) {
         crate::lockfile::activity::narrate(msg);
-        let mut renderer = lock(&self.renderer);
+        let mut renderer = lock(&self.state.renderer);
         if !renderer.status_enabled {
             return;
         }
@@ -373,9 +386,9 @@ impl ConsoleSession {
     /// Append under one log guard. A missing or busy log returns `Ok(false)`.
     fn append_log(&self, text: &[u8], priority: LogPriority, wait: MutexWait) -> io::Result<bool> {
         let mut guard = match wait {
-            MutexWait::Block => lock(&self.log),
+            MutexWait::Block => lock(&self.state.log),
             MutexWait::Bounded => {
-                let Some(guard) = lock_patiently(&self.log) else {
+                let Some(guard) = lock_patiently(&self.state.log) else {
                     return Ok(false);
                 };
                 guard
@@ -406,7 +419,7 @@ impl ConsoleSession {
 
     fn emit_shutdown(&self, message: Message<'_>, priority: LogPriority) {
         let text = message.frame();
-        let mut renderer = lock_patiently(&self.renderer);
+        let mut renderer = lock_patiently(&self.state.renderer);
         let logged = self.append_log(text.as_bytes(), priority, MutexWait::Bounded);
         self.report_log_failure(renderer.as_deref_mut(), logged);
         match renderer {
@@ -417,20 +430,12 @@ impl ConsoleSession {
     }
 
     fn render_shutdown_warning(&self, text: &[u8]) {
-        if let Some(mut renderer) = lock_patiently(&self.renderer) {
+        if let Some(mut renderer) = lock_patiently(&self.state.renderer) {
             render(&mut renderer, Stream::Err, text);
         } else {
             render_stderr(text);
         }
     }
-}
-
-fn tee(stream: Stream, message: Message<'_>, priority: LogPriority) {
-    CONSOLE.emit(ConsoleEvent::Tee {
-        message,
-        stream,
-        priority,
-    });
 }
 
 #[derive(Clone, Copy)]
@@ -488,115 +493,130 @@ fn tag_prefix(tag: &str) -> String {
     format!("{tag:<9} ")
 }
 
-fn emit_tag(tag: Tag, msg: &str) {
-    tee(Stream::Out, Message::Tagged(tag, msg), LogPriority::Normal);
-}
+impl ConsoleSession {
+    fn tee(&self, stream: Stream, message: Message<'_>, priority: LogPriority) {
+        self.emit(ConsoleEvent::Tee {
+            message,
+            stream,
+            priority,
+        });
+    }
 
-/// A shutdown error on stderr, so a late message leaves the JSON trailer
-/// intact. The waits for the log and renderer mutexes are bounded, but the
-/// writes can still block. Skip a busy renderer.
-pub fn error_forced(msg: &str) {
-    CONSOLE.emit(ConsoleEvent::ShutdownError(msg));
-}
+    fn emit_tag(&self, tag: Tag, msg: &str) {
+        self.tee(Stream::Out, Message::Tagged(tag, msg), LogPriority::Normal);
+    }
 
-/// Print `msg` with no tag, through the renderer and into the run log - for
-/// machine-readable lines such as `check --json`'s trailer.
-pub fn plain(msg: &str) {
-    tee(Stream::Out, Message::Plain(msg), LogPriority::Normal);
-}
+    /// A shutdown error on stderr, so a late message leaves the JSON trailer
+    /// intact. The waits for the log and renderer mutexes are bounded, but the
+    /// writes can still block. Skip a busy renderer.
+    pub fn error_forced(&self, msg: &str) {
+        self.emit(ConsoleEvent::ShutdownError(msg));
+    }
 
-/// Narration for the test command, including its verdicts.
-pub fn test_msg(msg: &str) {
-    emit_tag(Tag::Test, msg);
-}
+    /// Print `msg` with no tag, through the renderer and into the run log - for
+    /// machine-readable lines such as `check --json`'s trailer.
+    pub fn plain(&self, msg: &str) {
+        self.tee(Stream::Out, Message::Plain(msg), LogPriority::Normal);
+    }
 
-/// Forward one displayed child line with its stream and without a prefix.
-pub(crate) fn child_line(stream: Stream, line: &str) {
-    tee(stream, Message::ChildLine(line), LogPriority::Normal);
-}
+    /// Narration for the test command, including its verdicts.
+    pub fn test_msg(&self, msg: &str) {
+        self.emit_tag(Tag::Test, msg);
+    }
 
-pub fn build_msg(msg: &str) {
-    emit_tag(Tag::Build, msg);
-}
+    /// Forward one displayed child line with its stream and without a prefix.
+    pub(crate) fn child_line(&self, stream: Stream, line: &str) {
+        self.tee(stream, Message::ChildLine(line), LogPriority::Normal);
+    }
 
-pub fn run_msg(msg: &str) {
-    emit_tag(Tag::Run, msg);
-}
+    pub fn build_msg(&self, msg: &str) {
+        self.emit_tag(Tag::Build, msg);
+    }
 
-pub fn result_msg(msg: &str) {
-    emit_tag(Tag::Result, msg);
-}
+    pub fn run_msg(&self, msg: &str) {
+        self.emit_tag(Tag::Run, msg);
+    }
 
-/// Result narration for callers reporting a result that cannot be retrieved.
-pub use result_msg as result_forced;
+    pub fn result_msg(&self, msg: &str) {
+        self.emit_tag(Tag::Result, msg);
+    }
 
-pub fn bench_msg(msg: &str) {
-    emit_tag(Tag::Bench, msg);
-}
+    pub fn bench_msg(&self, msg: &str) {
+        self.emit_tag(Tag::Bench, msg);
+    }
 
-/// A planned action under `--dry-run`, tagged `[dry-run]`.
-pub fn dry_run_msg(msg: &str) {
-    emit_tag(Tag::DryRun, msg);
-}
+    /// A planned action under `--dry-run`, tagged `[dry-run]`.
+    pub fn dry_run_msg(&self, msg: &str) {
+        self.emit_tag(Tag::DryRun, msg);
+    }
 
-/// Lock events: acquisition, the wait, `brokkr lock`, `brokkr kill`.
-pub fn lock_msg(msg: &str) {
-    emit_tag(Tag::Lock, msg);
-}
+    /// Lock events: acquisition, the wait, `brokkr lock`, `brokkr kill`.
+    pub fn lock_msg(&self, msg: &str) {
+        self.emit_tag(Tag::Lock, msg);
+    }
 
-/// `brokkr serve`: starting, listing and stopping served programs.
-pub fn serve_msg(msg: &str) {
-    emit_tag(Tag::Serve, msg);
-}
+    /// `brokkr serve`: starting, listing and stopping served programs.
+    pub fn serve_msg(&self, msg: &str) {
+        self.emit_tag(Tag::Serve, msg);
+    }
 
-/// The stray-process reaps and `brokkr strays`.
-pub fn strays_msg(msg: &str) {
-    emit_tag(Tag::Strays, msg);
-}
+    /// The stray-process reaps and `brokkr strays`.
+    pub fn strays_msg(&self, msg: &str) {
+        self.emit_tag(Tag::Strays, msg);
+    }
 
-/// `brokkr guard`: the rustc-wrapper fence.
-pub fn guard_msg(msg: &str) {
-    emit_tag(Tag::Guard, msg);
-}
+    /// `brokkr guard`: the rustc-wrapper fence.
+    pub fn guard_msg(&self, msg: &str) {
+        self.emit_tag(Tag::Guard, msg);
+    }
 
-/// Sidecar narration stays off its query data stream on stdout.
-pub fn sidecar_msg(msg: &str) {
-    tee(
-        Stream::Err,
-        Message::Tagged(Tag::Sidecar, msg),
-        LogPriority::Normal,
-    );
-}
+    /// Sidecar narration stays off its query data stream on stdout.
+    pub fn sidecar_msg(&self, msg: &str) {
+        self.tee(
+            Stream::Err,
+            Message::Tagged(Tag::Sidecar, msg),
+            LogPriority::Normal,
+        );
+    }
 
-/// Sidecar narration for requested provenance.
-pub use sidecar_msg as sidecar_info;
+    /// A warning about a query's data, kept off the query's stdout stream.
+    pub fn query_warn(&self, msg: &str) {
+        self.tee(
+            Stream::Err,
+            Message::Tagged(Tag::Warn, msg),
+            LogPriority::Normal,
+        );
+    }
 
-/// A warning about a query's data, kept off the query's stdout stream.
-pub fn query_warn(msg: &str) {
-    tee(
-        Stream::Err,
-        Message::Tagged(Tag::Warn, msg),
-        LogPriority::Normal,
-    );
-}
+    /// An error in sidecar provenance, kept off the query data stream.
+    pub fn sidecar_error(&self, msg: &str) {
+        self.tee(
+            Stream::Err,
+            Message::Tagged(Tag::Error, msg),
+            LogPriority::Error,
+        );
+    }
 
-pub use query_warn as sidecar_warn;
+    pub fn litehtml_msg(&self, msg: &str) {
+        VisualConsole::Litehtml.message(self, msg);
+    }
 
-/// An error in sidecar provenance, kept off the query data stream.
-pub fn sidecar_error(msg: &str) {
-    tee(
-        Stream::Err,
-        Message::Tagged(Tag::Error, msg),
-        LogPriority::Error,
-    );
-}
+    pub fn sluggrs_msg(&self, msg: &str) {
+        VisualConsole::Sluggrs.message(self, msg);
+    }
 
-pub fn litehtml_msg(msg: &str) {
-    VisualConsole::Litehtml.message(msg);
-}
+    /// `brokkr install`'s `[[install]]` steps, announced like its cargo runs.
+    pub fn install_msg(&self, msg: &str) {
+        self.emit_tag(Tag::Install, msg);
+    }
 
-pub fn sluggrs_msg(msg: &str) {
-    VisualConsole::Sluggrs.message(msg);
+    pub fn deps_msg(&self, msg: &str) {
+        self.emit_tag(Tag::Deps, msg);
+    }
+
+    pub fn wc_msg(&self, msg: &str) {
+        self.emit_tag(Tag::Wc, msg);
+    }
 }
 
 /// Both visual backends keep their tagged progress visible. Display a
@@ -614,22 +634,27 @@ impl VisualConsole {
         }
     }
 
-    fn message(&self, msg: &str) {
-        emit_tag(self.tag(), msg);
+    fn message(&self, console: &ConsoleSession, msg: &str) {
+        console.emit_tag(self.tag(), msg);
     }
 
-    pub(crate) fn note(&self, msg: &str) {
-        self.message(&format!("  note: {msg}"));
+    pub(crate) fn note(&self, console: &ConsoleSession, msg: &str) {
+        self.message(console, &format!("  note: {msg}"));
     }
 
-    pub(crate) fn failure(&self, item: &str, failure: &crate::visual::failure::VisualFailure) {
+    pub(crate) fn failure(
+        &self,
+        console: &ConsoleSession,
+        item: &str,
+        failure: &crate::visual::failure::VisualFailure,
+    ) {
         let path = super::path(std::path::Path::new(&failure.path));
         let reason = &failure.reason;
         let line = format!(
             "  ERROR {item} ({} at {path}): {reason}",
             failure.phase.label()
         );
-        tee(
+        console.tee(
             Stream::Out,
             Message::Tagged(self.tag(), &line),
             LogPriority::Error,
@@ -637,48 +662,126 @@ impl VisualConsole {
     }
 }
 
-/// `brokkr install`'s `[[install]]` steps, announced like its cargo runs.
-pub fn install_msg(msg: &str) {
-    emit_tag(Tag::Install, msg);
-}
-
-pub fn deps_msg(msg: &str) {
-    emit_tag(Tag::Deps, msg);
-}
-
-pub fn wc_msg(msg: &str) {
-    emit_tag(Tag::Wc, msg);
+struct CapturedErrors {
+    session: *const ConsoleState,
+    messages: Vec<String>,
 }
 
 thread_local! {
-    /// The errors this thread is holding back instead of printing, while a
-    /// [`capture_errors`] call is in progress.
-    static HELD_ERRORS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+    static HELD_ERRORS: std::cell::RefCell<Vec<CapturedErrors>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Run `f`, holding back every [`error`] it prints on this thread, and return
-/// them beside its result. For work whose failure is not yet a failure of the
-/// command: a preparation that may degrade to "no inventory" and then be
-/// retried by the step that actually needs it, which prints its own error once.
-/// Calls nest: an inner call's errors are returned to it and the outer call's
-/// holding resumes where it was.
-///
-/// Only errors are held. A [`warn`] prints at once: the held vector replays as
-/// errors, so holding a warning would either turn it into one or need a typed
-/// replay at every caller, and a warning is true whether or not the held work
-/// later fails.
-pub fn capture_errors<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
-    let outer = HELD_ERRORS.with(|h| h.borrow_mut().replace(Vec::new()));
-    let out = f();
-    let held = HELD_ERRORS
-        .with(|h| std::mem::replace(&mut *h.borrow_mut(), outer))
-        .unwrap_or_default();
-    (out, held)
+struct CaptureGuard;
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        HELD_ERRORS.with(|held| drop(held.borrow_mut().pop()));
+    }
 }
 
-/// Print an error message. Multi-line messages get each line prefixed.
-pub fn error(msg: &str) {
-    submit_error(msg);
+impl ConsoleSession {
+    /// Run `f` and return its value and any [`Self::error`] messages this
+    /// session receives on the calling thread. The innermost capture for
+    /// this session receives each error, including errors sent by clones.
+    /// Use this for preparation that may be retried by the step that needs
+    /// its result. Warnings print immediately.
+    pub fn capture_errors<T>(&self, f: impl FnOnce() -> T) -> (T, Vec<String>) {
+        HELD_ERRORS.with(|held| {
+            held.borrow_mut().push(CapturedErrors {
+                session: Arc::as_ptr(&self.state),
+                messages: Vec::new(),
+            });
+        });
+        let _capture = CaptureGuard;
+        let out = f();
+        let held = HELD_ERRORS.with(|held| {
+            held.borrow_mut()
+                .last_mut()
+                .map(|scope| std::mem::take(&mut scope.messages))
+                .unwrap_or_default()
+        });
+        (out, held)
+    }
+
+    /// Print an error message. Multi-line messages get each line prefixed.
+    pub fn error(&self, msg: &str) {
+        self.submit_error(msg);
+    }
+
+    /// Submit a failure report and record whether it reached the renderer.
+    pub(crate) fn report_error(&self, message: String) -> ErrorReport {
+        let rendered = self.submit_error(&message);
+        ErrorReport { message, rendered }
+    }
+
+    /// Submit the lines of one report in order and keep the full diagnostic.
+    pub(crate) fn report_errors(&self, messages: impl IntoIterator<Item = String>) -> ErrorReport {
+        let mut report = String::new();
+        for message in messages {
+            if message.is_empty() {
+                continue;
+            }
+            if !report.is_empty() && !report.ends_with('\n') {
+                report.push('\n');
+            }
+            report.push_str(&message);
+        }
+        self.report_error(report)
+    }
+
+    fn submit_error(&self, msg: &str) -> bool {
+        if msg.is_empty() {
+            return false;
+        }
+        let held = HELD_ERRORS.with(|h| {
+            h.borrow_mut()
+                .iter_mut()
+                .rev()
+                .find(|scope| scope.session == Arc::as_ptr(&self.state))
+                .map(|scope| scope.messages.push(msg.to_owned()))
+                .is_some()
+        });
+        if !held {
+            self.error_now(msg);
+        }
+        !held
+    }
+
+    /// Render an invocation-wide error even during a lane-local capture.
+    pub(crate) fn error_now(&self, msg: &str) {
+        self.tee(
+            Stream::Out,
+            Message::Tagged(Tag::Error, msg),
+            LogPriority::Error,
+        );
+    }
+
+    /// Print a warning message. Multi-line messages get each line prefixed.
+    /// `check --json` keeps ordinary warnings on stdout before its JSON summary.
+    pub fn warn(&self, msg: &str) {
+        if !msg.is_empty() {
+            self.emit_tag(Tag::Warn, msg);
+        }
+    }
+
+    /// Startup diagnostics use stderr even for invocations with no stream policy.
+    pub(crate) fn startup_warn(&self, msg: &str) {
+        self.tee(
+            Stream::Err,
+            Message::Tagged(Tag::Warn, msg),
+            LogPriority::Normal,
+        );
+    }
+
+    /// A late bookkeeping warning on stderr, with bounded log and renderer waits.
+    /// For lock metadata and late history writes, when stdout may already end in
+    /// JSON. A busy renderer can be bypassed through stderr.
+    /// This is ordinary thread code, never an async signal handler.
+    pub fn warn_forced(&self, msg: &str) {
+        if !msg.is_empty() {
+            self.emit(ConsoleEvent::ShutdownWarning(msg));
+        }
+    }
 }
 
 /// A report retains the diagnostic even if lane-local capture held it back.
@@ -695,79 +798,6 @@ impl ErrorReport {
 
     pub(crate) fn rendered(&self) -> bool {
         self.rendered
-    }
-}
-
-/// Submit a failure report and record whether it reached the renderer.
-pub(crate) fn report_error(message: String) -> ErrorReport {
-    let rendered = submit_error(&message);
-    ErrorReport { message, rendered }
-}
-
-/// Submit the lines of one report in order and keep the full diagnostic.
-pub(crate) fn report_errors(messages: impl IntoIterator<Item = String>) -> ErrorReport {
-    let mut report = String::new();
-    for message in messages {
-        if message.is_empty() {
-            continue;
-        }
-        if !report.is_empty() && !report.ends_with('\n') {
-            report.push('\n');
-        }
-        report.push_str(&message);
-    }
-    report_error(report)
-}
-
-fn submit_error(msg: &str) -> bool {
-    if msg.is_empty() {
-        return false;
-    }
-    let held = HELD_ERRORS.with(|h| {
-        h.borrow_mut()
-            .as_mut()
-            .map(|v| v.push(msg.to_owned()))
-            .is_some()
-    });
-    if !held {
-        error_now(msg);
-    }
-    !held
-}
-
-/// Render an invocation-wide error even during a lane-local capture.
-pub(crate) fn error_now(msg: &str) {
-    tee(
-        Stream::Out,
-        Message::Tagged(Tag::Error, msg),
-        LogPriority::Error,
-    );
-}
-
-/// Print a warning message. Multi-line messages get each line prefixed.
-/// `check --json` keeps ordinary warnings on stdout before its JSON summary.
-pub fn warn(msg: &str) {
-    if !msg.is_empty() {
-        emit_tag(Tag::Warn, msg);
-    }
-}
-
-/// Startup diagnostics use stderr even for invocations with no stream policy.
-pub(crate) fn startup_warn(msg: &str) {
-    tee(
-        Stream::Err,
-        Message::Tagged(Tag::Warn, msg),
-        LogPriority::Normal,
-    );
-}
-
-/// A late bookkeeping warning on stderr, with bounded log and renderer waits.
-/// For lock metadata and late history writes, when stdout may already end in
-/// JSON. A busy renderer can be bypassed through stderr.
-/// This is ordinary thread code, never an async signal handler.
-pub fn warn_forced(msg: &str) {
-    if !msg.is_empty() {
-        CONSOLE.emit(ConsoleEvent::ShutdownWarning(msg));
     }
 }
 
@@ -928,22 +958,38 @@ mod capture_tests {
     /// held after it ends.
     #[test]
     fn capture_errors_holds_back_and_nests() {
-        let (value, held) = capture_errors(|| {
-            error("outer one");
-            let (inner, inner_held) = capture_errors(|| {
-                error("inner");
+        let console = ConsoleSession::new();
+        let (value, held) = console.capture_errors(|| {
+            console.error("outer one");
+            let (inner, inner_held) = console.capture_errors(|| {
+                console.error("inner");
                 7
             });
             assert_eq!((inner, inner_held), (7, vec!["inner".to_owned()]));
-            error("outer two");
+            console.error("outer two");
             "done"
         });
         assert_eq!(value, "done");
         assert_eq!(held, vec!["outer one".to_owned(), "outer two".to_owned()]);
         // Outside any capture the thread holds nothing back.
-        assert!(HELD_ERRORS.with(|h| h.borrow().is_none()));
-        let (_, nothing) = capture_errors(|| ());
+        assert!(HELD_ERRORS.with(|h| h.borrow().is_empty()));
+        let (_, nothing) = console.capture_errors(|| ());
         assert!(nothing.is_empty());
+    }
+
+    #[test]
+    fn interleaved_captures_follow_the_receiving_session() {
+        let first = ConsoleSession::new();
+        let worker = first.clone();
+        let second = ConsoleSession::new();
+        let (((), inner), outer) = first.capture_errors(|| {
+            second.capture_errors(|| {
+                worker.error("first session");
+                second.error("second session");
+            })
+        });
+        assert_eq!(outer, ["first session"]);
+        assert_eq!(inner, ["second session"]);
     }
 }
 
@@ -953,25 +999,43 @@ mod channel_tests {
     use super::*;
 
     #[test]
+    fn sessions_have_independent_logs_and_stream_reservations() {
+        let first = ConsoleSession::new();
+        let second = ConsoleSession::new();
+        let path = crate::test_scratch::scratch_path("output", "session-log");
+        first.reserve_stdout();
+        first.open_run_log(std::fs::File::create(&path).unwrap());
+        second.detail("belongs to the second session");
+        first.clone().detail("shared with the first session");
+        first.close_run_log();
+
+        assert!(lock(&first.state.renderer).stdout_reserved);
+        assert!(!lock(&second.state.renderer).stdout_reserved);
+        let log = std::fs::read_to_string(path).unwrap();
+        assert_eq!(log, "[run]     shared with the first session\n");
+    }
+
+    #[test]
     fn reserving_stdout_keeps_operator_messages_out_of_jsonl() {
+        let console = ConsoleSession::new();
         const CHILD: &str = "BROKKR_OUTPUT_RESERVED_TEST_CHILD";
         const RECORD: &str = r#"{"type":"summary"}"#;
-        type Emit = fn(&str);
+        type Emit = fn(&ConsoleSession, &str);
         let messages: [(Emit, &str); 6] = [
-            (startup_warn, "startup warning"),
-            (lock_msg, "waiting for the lock"),
-            (warn, "ordinary warning"),
-            (sidecar_warn, "sidecar capture warning"),
-            (result_msg, "empty query notice"),
-            (error, "command error"),
+            (ConsoleSession::startup_warn, "startup warning"),
+            (ConsoleSession::lock_msg, "waiting for the lock"),
+            (ConsoleSession::warn, "ordinary warning"),
+            (ConsoleSession::query_warn, "sidecar capture warning"),
+            (ConsoleSession::result_msg, "empty query notice"),
+            (ConsoleSession::error, "command error"),
         ];
         if std::env::var_os(CHILD).is_some() {
-            startup_warn(messages[0].1);
-            reserve_stdout();
+            console.startup_warn(messages[0].1);
+            console.reserve_stdout();
             for (emit, message) in &messages[1..] {
-                emit(message);
+                emit(&console, message);
             }
-            try_data_stdout(RECORD).unwrap();
+            console.try_data_stdout(RECORD).unwrap();
             return;
         }
         let captured = std::process::Command::new(std::env::current_exe().unwrap())
@@ -995,11 +1059,12 @@ mod channel_tests {
 
     #[test]
     fn forced_errors_use_stderr_while_stdout_is_locked() {
+        let console = ConsoleSession::new();
         const CHILD: &str = "BROKKR_OUTPUT_FORCED_ERROR_TEST_CHILD";
         const RECORD: &str = r#"{"type":"summary"}"#;
         const DEADLINE: &str = "late watchdog error";
         if std::env::var_os(CHILD).is_some() {
-            try_data_stdout(RECORD).unwrap();
+            console.try_data_stdout(RECORD).unwrap();
             let (locked, ready) = std::sync::mpsc::channel();
             let (release, finished) = std::sync::mpsc::channel();
             let holder = std::thread::spawn(move || {
@@ -1008,7 +1073,7 @@ mod channel_tests {
                 finished.recv_timeout(Duration::from_secs(5)).is_ok()
             });
             ready.recv().unwrap();
-            error_forced(DEADLINE);
+            console.error_forced(DEADLINE);
             release.send(()).ok();
             assert!(holder.join().unwrap(), "stderr waited for the stdout lock");
             return;
@@ -1033,18 +1098,19 @@ mod channel_tests {
 
     #[test]
     fn full_run_log_warns_once_and_data_still_reaches_stdout() {
+        let console = ConsoleSession::new();
         const CHILD: &str = "BROKKR_OUTPUT_FULL_TEST_CHILD";
         if std::env::var_os(CHILD).is_some() {
-            open_run_log(
+            console.open_run_log(
                 std::fs::OpenOptions::new()
                     .write(true)
                     .open("/dev/full")
                     .unwrap(),
             );
             for line in ["first", "second"] {
-                try_data_stdout(line).unwrap();
+                console.try_data_stdout(line).unwrap();
             }
-            assert!(lock(&CONSOLE.log).is_none());
+            assert!(lock(&console.state.log).is_none());
             return;
         }
         let captured = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1068,44 +1134,45 @@ mod channel_tests {
     /// process, so parallel unit tests cannot mutate the renderer.
     #[test]
     fn messages_reach_console_and_run_log() {
+        let console = ConsoleSession::new();
         const CHILD_LOG: &str = "BROKKR_OUTPUT_CHANNEL_TEST_LOG";
         if let Some(path) = std::env::var_os(CHILD_LOG) {
-            open_run_log(std::fs::File::create(path).unwrap());
-            result_forced("unretrievable result");
-            detail_or_console("available only in the log");
-            warn("visible warning");
+            console.open_run_log(std::fs::File::create(path).unwrap());
+            console.result_msg("unretrievable result");
+            console.detail_or_console("available only in the log");
+            console.warn("visible warning");
             for printer in [
-                build_msg,
-                bench_msg,
-                lock_msg,
-                strays_msg,
-                guard_msg,
-                litehtml_msg,
-                sluggrs_msg,
-                deps_msg,
-                install_msg,
-                wc_msg,
-                run_msg,
-                dry_run_msg,
+                ConsoleSession::build_msg,
+                ConsoleSession::bench_msg,
+                ConsoleSession::lock_msg,
+                ConsoleSession::strays_msg,
+                ConsoleSession::guard_msg,
+                ConsoleSession::litehtml_msg,
+                ConsoleSession::sluggrs_msg,
+                ConsoleSession::deps_msg,
+                ConsoleSession::install_msg,
+                ConsoleSession::wc_msg,
+                ConsoleSession::run_msg,
+                ConsoleSession::dry_run_msg,
             ] {
-                printer("logged action");
+                printer(&console, "logged action");
             }
             // Simulate a drawn terminal status line even though stdout is a pipe.
-            lock(&CONSOLE.renderer).drawn = true;
-            child_line(Stream::Out, "child stdout");
-            child_line(Stream::Err, "child stderr");
-            test_msg("test footer");
-            run_msg("tagged one\r\ntagged two");
-            plain("plain one\r\nplain two");
-            child_line(Stream::Out, "child with CR\r");
-            sidecar_info("query provenance");
-            warn_forced("late bookkeeping");
+            lock(&console.state.renderer).drawn = true;
+            console.child_line(Stream::Out, "child stdout");
+            console.child_line(Stream::Err, "child stderr");
+            console.test_msg("test footer");
+            console.run_msg("tagged one\r\ntagged two");
+            console.plain("plain one\r\nplain two");
+            console.child_line(Stream::Out, "child with CR\r");
+            console.sidecar_msg("query provenance");
+            console.warn_forced("late bookkeeping");
             {
-                let _busy = lock(&CONSOLE.renderer);
-                warn_forced("renderer busy during shutdown");
+                let _busy = lock(&console.state.renderer);
+                console.warn_forced("renderer busy during shutdown");
             }
-            close_run_log();
-            detail_or_console("visible after closing the log");
+            console.close_run_log();
+            console.detail_or_console("visible after closing the log");
             return;
         }
         let path = crate::test_scratch::scratch_path("output", "channel-log");
@@ -1149,23 +1216,27 @@ mod channel_tests {
 
     #[test]
     fn concurrent_console_and_data_records_keep_the_same_order_in_the_log() {
+        let console = ConsoleSession::new();
         const CHILD_LOG: &str = "BROKKR_OUTPUT_TEE_ORDER_TEST_LOG";
         if let Some(path) = std::env::var_os(CHILD_LOG) {
-            open_run_log(std::fs::File::create(path).unwrap());
+            console.open_run_log(std::fs::File::create(path).unwrap());
             let start = std::sync::Barrier::new(8);
             std::thread::scope(|scope| {
                 for thread in 0..8 {
                     let start = &start;
+                    let console = &console;
                     scope.spawn(move || {
                         start.wait();
                         for index in 0..32 {
-                            run_msg(&format!("tee console {thread}-{index}"));
-                            try_data_stdout(&format!("tee data {thread}-{index}")).unwrap();
+                            console.run_msg(&format!("tee console {thread}-{index}"));
+                            console
+                                .try_data_stdout(&format!("tee data {thread}-{index}"))
+                                .unwrap();
                         }
                     });
                 }
             });
-            close_run_log();
+            console.close_run_log();
             return;
         }
         let path = crate::test_scratch::scratch_path("output", "tee-order");

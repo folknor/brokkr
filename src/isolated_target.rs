@@ -29,6 +29,7 @@
 //! per-writer sweep, and a writer cannot tell a removed entry from one
 //! another checkout sharing the target root still uses.
 
+use crate::output::ConsoleSession;
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
@@ -66,7 +67,7 @@ pub(crate) fn path(base: &Path, leaf: &str) -> PathBuf {
 /// Make `dir` (built by [`path`]) a brokkr-owned cache Cargo may build in:
 /// an existing marked leaf is accepted, an absent one is published with its
 /// marker, and anything else at that name is refused.
-pub(crate) fn claim(dir: &Path) -> Result<(), DevError> {
+pub(crate) fn claim(console: &ConsoleSession, dir: &Path) -> Result<(), DevError> {
     let (base, leaf) = split(dir)?;
     std::fs::create_dir_all(base).map_err(|e| io_err("cannot create", base, &e))?;
     let base_fd = open_followed(base).map_err(|e| io_err("cannot open", base, &e))?;
@@ -98,7 +99,7 @@ pub(crate) fn claim(dir: &Path) -> Result<(), DevError> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(not_ownable(dir, &e)),
         }
-        if publish(&container, leaf).map_err(|e| io_err("cannot publish", dir, &e))? {
+        if publish(console, &container, leaf).map_err(|e| io_err("cannot publish", dir, &e))? {
             return Ok(());
         }
     }
@@ -110,7 +111,7 @@ pub(crate) fn claim(dir: &Path) -> Result<(), DevError> {
 
 /// Stage a marked, tagged leaf and rename it in without replacing anything.
 /// `Ok(false)` when something took the name first.
-fn publish(container: &File, leaf: &OsStr) -> io::Result<bool> {
+fn publish(console: &ConsoleSession, container: &File, leaf: &OsStr) -> io::Result<bool> {
     let token = crate::lockfile::RunToken::try_mint()?;
     let staging = OsString::from(format!("{STAGING}{}", token.as_str()));
     mkdirat(container, &staging)?;
@@ -127,7 +128,7 @@ fn publish(container: &File, leaf: &OsStr) -> io::Result<bool> {
             let lost = matches!(e.raw_os_error(), Some(libc::EEXIST | libc::ENOTEMPTY));
             // A staging dir left behind is swept by the next clean.
             if let Err(cleanup) = std::fs::remove_dir_all(fd_path(container).join(&staging)) {
-                crate::output::warn(&format!(
+                console.warn(&format!(
                     "could not remove isolated-target staging {}: {cleanup}",
                     crate::output::path(Path::new(&staging))
                 ));
@@ -473,10 +474,11 @@ mod tests {
 
     #[test]
     fn a_claimed_leaf_is_marked_tagged_and_reclaimable() {
+        let console = &crate::output::ConsoleSession::new();
         let base = crate::test_scratch::scratch("isolated_target", "claim");
         let dir = leaf(&base, ".unify-package");
-        claim(&dir).unwrap();
-        claim(&dir).unwrap();
+        claim(console, &dir).unwrap();
+        claim(console, &dir).unwrap();
         assert_eq!(std::fs::read(dir.join(MARKER)).unwrap(), MARKER_LINE);
         assert!(dir.join("CACHEDIR.TAG").is_file());
         std::fs::create_dir_all(dir.join("debug/deps")).unwrap();
@@ -489,14 +491,15 @@ mod tests {
 
     #[test]
     fn an_unmarked_leaf_is_refused_and_kept() {
+        let console = &crate::output::ConsoleSession::new();
         let base = crate::test_scratch::scratch("isolated_target", "unmarked");
         let dir = leaf(&base, ".fixture-a");
         std::fs::create_dir_all(dir.join("debug")).unwrap();
-        assert!(matches!(claim(&dir), Err(DevError::Refused(_))));
+        assert!(matches!(claim(console, &dir), Err(DevError::Refused(_))));
         // An empty unmarked leaf is not adopted either.
         let empty = leaf(&base, ".rustflags-v1-sweep-0");
         std::fs::create_dir_all(&empty).unwrap();
-        assert!(matches!(claim(&empty), Err(DevError::Refused(_))));
+        assert!(matches!(claim(console, &empty), Err(DevError::Refused(_))));
         let swept = sweep(&base);
         assert_eq!(swept.removed, 0);
         assert_eq!(swept.kept.len(), 2);
@@ -505,9 +508,10 @@ mod tests {
 
     #[test]
     fn links_and_foreign_names_are_kept() {
+        let console = &crate::output::ConsoleSession::new();
         let base = crate::test_scratch::scratch("isolated_target", "links");
         let elsewhere = base.join("elsewhere");
-        claim(&leaf(&elsewhere, ".unify-package")).unwrap();
+        claim(console, &leaf(&elsewhere, ".unify-package")).unwrap();
         let container = base.join(CONTAINER);
         std::fs::create_dir_all(container.join("debug")).unwrap();
         std::os::unix::fs::symlink(
@@ -516,7 +520,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            claim(&container.join(".unify-workspace")),
+            claim(console, &container.join(".unify-workspace")),
             Err(DevError::Refused(_))
         ));
         let swept = sweep(&base);
@@ -550,13 +554,14 @@ mod tests {
 
     #[test]
     fn a_path_outside_the_container_is_not_claimed() {
+        let console = &crate::output::ConsoleSession::new();
         let base = crate::test_scratch::scratch("isolated_target", "outside");
         assert!(matches!(
-            claim(&base.join("unify-package")),
+            claim(console, &base.join("unify-package")),
             Err(DevError::Internal(_))
         ));
         assert!(matches!(
-            claim(&base.join(CONTAINER).join("debug")),
+            claim(console, &base.join(CONTAINER).join("debug")),
             Err(DevError::Internal(_))
         ));
     }

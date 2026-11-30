@@ -149,7 +149,7 @@ fn refuse_project_results_server(layers: &[(PathBuf, toml::Table)]) -> Result<()
 /// project config. Keeping it raw lets presets and named entries resolve with
 /// the project layers that sit above it.
 #[cfg(not(test))]
-fn load_user_table() -> Result<UserConfigRead, DevError> {
+fn load_user_table(console: &ConsoleSession) -> Result<UserConfigRead, DevError> {
     // The version banner also reads this layer outside command startup.
     crate::user_dirs::checked_home()?;
     let override_path = crate::startup::var_os(USER_CONFIG_ENV);
@@ -162,7 +162,9 @@ fn load_user_table() -> Result<UserConfigRead, DevError> {
         };
         return Ok(UserConfigRead::Absent(absence));
     };
-    match read_user_table(Some(path.clone()), explicit, crate::output::startup_warn)? {
+    match read_user_table(Some(path.clone()), explicit, |message| {
+        console.startup_warn(message);
+    })? {
         Some(layer) => Ok(UserConfigRead::Loaded(layer)),
         None if explicit => Ok(UserConfigRead::Absent(UserConfigAbsence::MissingOverride(path))),
         None => Ok(UserConfigRead::Absent(UserConfigAbsence::MissingDefault(path))),

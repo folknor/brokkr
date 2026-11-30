@@ -19,6 +19,7 @@
 //! before exec ([`LaunchGuard`]). A stop invalidates permits issued before it,
 //! including when a guard later clears a scoped request.
 
+use crate::output::ConsoleSession;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::ops::{Deref, DerefMut};
@@ -315,7 +316,7 @@ impl ChildPolicy {
     /// The engine starts every process from this one rendering, so they all
     /// share one launch cohort (`BROKKR_EXEC`), labelled `label`: `brokkr
     /// lock` attributes them to the lane, not to each process.
-    pub(crate) fn render_env(self, label: &str) -> Vec<(String, String)> {
+    pub(crate) fn render_env(self, console: &ConsoleSession, label: &str) -> Vec<(String, String)> {
         let launch = crate::lockfile::activity::launch_context(label);
         let mut env = crate::hold::child_env();
         if let Some(launch) = launch {
@@ -327,7 +328,7 @@ impl ChildPolicy {
             env.push((EXEC_ENV.to_owned(), launch.exec));
         }
         if self.carries_orphan_token()
-            && let Some((name, value)) = crate::test_orphans::child_env()
+            && let Some((name, value)) = crate::test_orphans::child_env(console)
         {
             env.push((name.to_owned(), value.to_owned()));
         }
@@ -339,20 +340,26 @@ impl ChildPolicy {
     /// be displaced by a caller pair.
     pub(crate) fn command(
         self,
+        console: &ConsoleSession,
         program: impl AsRef<std::ffi::OsStr>,
         args: &[&str],
         cwd: Option<&Path>,
         env: &[(&str, &str)],
         isolation: ChildIsolation<'_>,
     ) -> Result<PreparedCommand, DevError> {
-        self.command_unsetting(program, args, cwd, env, &[], isolation)
+        self.command_unsetting(console, program, args, cwd, env, &[], isolation)
     }
 
     /// Let Cargo's config scan and evaluators see the same caller removals
     /// as the final child. Removals take precedence over caller pairs and
     /// computed Cargo values.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The caller supplies complete launch inputs including environment removals."
+    )]
     pub(crate) fn command_unsetting(
         self,
+        console: &ConsoleSession,
         program: impl AsRef<std::ffi::OsStr>,
         args: &[&str],
         cwd: Option<&Path>,
@@ -360,11 +367,24 @@ impl ChildPolicy {
         unset: &[&str],
         isolation: ChildIsolation<'_>,
     ) -> Result<PreparedCommand, DevError> {
-        self.configure(Self::plain_command(program), args, cwd, env, unset, isolation)
+        self.configure(
+            console,
+            Self::plain_command(program),
+            args,
+            cwd,
+            env,
+            unset,
+            isolation,
+        )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Apply the same full launch inputs to every command constructor."
+    )]
     fn configure(
         self,
+        console: &ConsoleSession,
         mut cmd: Command,
         args: &[&str],
         cwd: Option<&Path>,
@@ -380,8 +400,9 @@ impl ChildPolicy {
             cmd.env(name, value);
         }
 
-        let admission = cargo_env::apply_unsetting(&mut cmd, self.cargo, args, cwd, env, unset)?;
-        self.apply_runtime_policy(&mut cmd);
+        let admission =
+            cargo_env::apply_unsetting(console, &mut cmd, self.cargo, args, cwd, env, unset)?;
+        self.apply_runtime_policy(console, &mut cmd);
         for name in unset {
             cmd.env_remove(name);
         }
@@ -399,8 +420,13 @@ impl ChildPolicy {
     /// [`ChildPolicy::command`] for [`spawn_exact`], with the inherited
     /// environment captured by the caller at executable lookup. The caller
     /// can still set streams and add variables.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Exact lookup supplies executable identity together with a frozen base environment."
+    )]
     pub(crate) fn exact(
         self,
+        console: &ConsoleSession,
         program: &AbsoluteExecutable,
         args: &[&str],
         cwd: Option<&Path>,
@@ -410,8 +436,15 @@ impl ChildPolicy {
     ) -> Result<ExactCommand, DevError> {
         // spawn_exact applies these command overrides to the caller's base
         // before execve. Keep the shared base out of that overlay.
-        let command =
-            self.configure(Command::new(program.as_path()), args, cwd, env, &[], isolation)?;
+        let command = self.configure(
+            console,
+            Command::new(program.as_path()),
+            args,
+            cwd,
+            env,
+            &[],
+            isolation,
+        )?;
         Ok(ExactCommand { command, inherited })
     }
 
@@ -443,6 +476,7 @@ impl ChildPolicy {
     /// Prepare a plain captured child whose program and appended arguments
     /// can be OS strings. Keep inheritance and stamp the launch at spawn.
     pub(crate) fn plain_capture(
+        console: &ConsoleSession,
         program: &OsStr,
         cwd: &Path,
         env: &[(&str, &OsStr)],
@@ -455,19 +489,19 @@ impl ChildPolicy {
             ChildIsolation::Inherit,
         );
         cmd.inner.envs(env.iter().copied());
-        Self::plain().apply_runtime_policy(&mut cmd.inner);
+        Self::plain().apply_runtime_policy(console, &mut cmd.inner);
         cmd.stamp_launch = true;
         cmd
     }
 
     /// Apply capability and lifecycle policy after the caller finishes its
     /// command environment. Cargo evaluation remains in `command`.
-    pub(crate) fn apply_runtime_policy(self, cmd: &mut Command) {
+    pub(crate) fn apply_runtime_policy(self, console: &ConsoleSession, cmd: &mut Command) {
         if self.needs_parent_death() {
             crate::shutdown::die_with_parent(cmd);
         }
         if self.carries_orphan_token() {
-            crate::test_orphans::stamp(cmd);
+            crate::test_orphans::stamp(console, cmd);
         }
         crate::hold::stamp(cmd);
     }
@@ -505,6 +539,7 @@ impl ChildPolicy {
 /// ([`LaunchGuard`]): refused before the fork, and again by the child as the
 /// last step before its exec, as [`DevError::Interrupted`].
 pub(crate) fn spawn(
+    console: &ConsoleSession,
     command: impl Into<PreparedCommand>,
     on_spawn: Option<&dyn Fn(u32)>,
 ) -> Result<std::process::Child, DevError> {
@@ -513,20 +548,22 @@ pub(crate) fn spawn(
         admission,
     } = command.into();
     stamp_launch_context(&mut inner);
-    spawn_command(inner, &admission, on_spawn)
+    spawn_command(console, inner, &admission, on_spawn)
 }
 
 pub(crate) fn spawn_full_env(
+    console: &ConsoleSession,
     mut command: FullEnvCommand,
     on_spawn: Option<&dyn Fn(u32)>,
 ) -> Result<std::process::Child, DevError> {
     if command.stamp_launch {
         stamp_launch_context(&mut command.inner);
     }
-    spawn_command(command.inner, &command.admission, on_spawn)
+    spawn_command(console, command.inner, &command.admission, on_spawn)
 }
 
 fn spawn_command(
+    console: &ConsoleSession,
     mut command: Command,
     admission: &Admission,
     on_spawn: Option<&dyn Fn(u32)>,
@@ -535,14 +572,14 @@ fn spawn_command(
     let gate = LaunchGuard::arm(&mut command, &program, true)?;
     let child = match admission.at_spawn(|| command.spawn())? {
         Ok(child) => child,
-        Err(error) => return Err(gate.classify(DevError::Spawn { program, error })),
+        Err(error) => return Err(gate.classify(console, DevError::Spawn { program, error })),
     };
     if let Some(on_spawn) = on_spawn {
         on_spawn(child.id());
     }
     // A successful spawn cannot have a gate refusal. Read its optional OOM
     // outcome after publishing the child to its supervisor.
-    drop(read_launch_marker(&gate.reader, &program));
+    drop(read_launch_marker(console, &gate.reader, &program));
     Ok(child)
 }
 
@@ -590,14 +627,14 @@ impl LaunchGuard {
 
     /// A failed spawn's error: [`DevError::Interrupted`] when the child's
     /// gate refused it, else `error` as it is.
-    fn classify(&self, error: DevError) -> DevError {
+    fn classify(&self, console: &ConsoleSession, error: DevError) -> DevError {
         let DevError::Spawn { program, .. } = &error else {
             return error;
         };
-        match read_launch_marker(&self.reader, program) {
+        match read_launch_marker(console, &self.reader, program) {
             Ok(Some(GATE_REFUSED)) => return DevError::Interrupted,
             Err(read_error) => {
-                crate::output::warn(&format!("cannot read the launch marker: {read_error}"));
+                console.warn(&format!("cannot read the launch marker: {read_error}"));
             }
             Ok(_) => {}
         }
@@ -661,7 +698,11 @@ fn adjust_child_oom(writer: RawFd) {
     }
 }
 
-fn read_launch_marker(reader: &std::os::fd::OwnedFd, program: &str) -> std::io::Result<Option<u8>> {
+fn read_launch_marker(
+    console: &ConsoleSession,
+    reader: &std::os::fd::OwnedFd,
+    program: &str,
+) -> std::io::Result<Option<u8>> {
     let marker = read_marker(reader)?;
     if marker != Some(OOM_FAILED) {
         return Ok(marker);
@@ -675,7 +716,7 @@ fn read_launch_marker(reader: &std::os::fd::OwnedFd, program: &str) -> std::io::
             )
         })?;
     }
-    crate::oom::report_failure(program, libc::c_int::from_ne_bytes(bytes));
+    crate::oom::report_failure(console, program, libc::c_int::from_ne_bytes(bytes));
     read_marker(reader)
 }
 
@@ -740,6 +781,7 @@ fn read_marker(reader: &std::os::fd::OwnedFd) -> std::io::Result<Option<u8>> {
 /// `keep` is the one descriptor the child inherits beyond its streams; every
 /// other descriptor brokkr opens is close-on-exec.
 pub(crate) fn spawn_detached(
+    console: &ConsoleSession,
     mut command: Command,
     keep: std::os::fd::RawFd,
 ) -> Result<std::process::Child, DevError> {
@@ -790,7 +832,7 @@ pub(crate) fn spawn_detached(
     let gate = LaunchGuard::arm(&mut command, &program, false)?;
     let child = command
         .spawn()
-        .map_err(|error| gate.classify(DevError::Spawn { program, error }))?;
+        .map_err(|error| gate.classify(console, DevError::Spawn { program, error }))?;
     drop(cgroup);
     Ok(child)
 }
@@ -842,7 +884,7 @@ fn spawn_with_lease<L: SpawnLease, E>(
     }
 }
 
-fn inherit_reservation(command: &mut Command, fd: RawFd) {
+fn inherit_reservation(console: &ConsoleSession, command: &mut Command, fd: RawFd) {
     use std::os::unix::process::CommandExt as _;
 
     // SAFETY: fcntl is async-signal-safe and touches only the child's copy
@@ -852,17 +894,18 @@ fn inherit_reservation(command: &mut Command, fd: RawFd) {
         command.pre_exec(move || super::exec_fd::clear_close_on_exec(fd));
     }
     crate::shutdown::die_with_parent(command);
-    crate::test_orphans::stamp(command);
+    crate::test_orphans::stamp(console, command);
 }
 
 #[cfg(test)]
 pub(crate) fn spawn_reserved_for_test<L: SpawnLease>(
+    console: &ConsoleSession,
     mut command: Command,
     lease: L,
 ) -> Result<ReservedChild<L>, (DevError, L)> {
     spawn_with_lease(lease, std::convert::identity, |fd| {
-        inherit_reservation(&mut command, fd);
-        spawn(command, None)
+        inherit_reservation(console, &mut command, fd);
+        spawn(console, command, None)
     })
 }
 
@@ -903,6 +946,7 @@ pub(crate) struct CargoInputs(FullEnv);
 
 impl CargoInputs {
     pub(crate) fn prepare(
+        console: &ConsoleSession,
         args: &[String],
         cwd: &Path,
         env: &[(String, String)],
@@ -910,6 +954,7 @@ impl CargoInputs {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let cmd = ChildPolicy::cargo(None).command(
+            console,
             "cargo",
             &args,
             Some(cwd),
@@ -952,7 +997,10 @@ pub(crate) enum ExactSpawnError {
 /// as it reaches the exec: an `x` means the exec itself refused. The launch
 /// gate ([`LaunchGuard`]) runs just before that write and marks its refusal
 /// with a byte of its own, which is [`DevError::Interrupted`].
-pub(crate) fn spawn_exact(command: ExactCommand) -> Result<std::process::Child, ExactSpawnError> {
+pub(crate) fn spawn_exact(
+    console: &ConsoleSession,
+    command: ExactCommand,
+) -> Result<std::process::Child, ExactSpawnError> {
     use std::os::unix::process::CommandExt as _;
 
     let ExactCommand {
@@ -994,7 +1042,7 @@ pub(crate) fn spawn_exact(command: ExactCommand) -> Result<std::process::Child, 
         .at_spawn(|| command.spawn())
         .map_err(ExactSpawnError::Setup)?;
     drop(writer);
-    let marker = read_launch_marker(&reader, &program);
+    let marker = read_launch_marker(console, &reader, &program);
     spawned.map_err(|error| classify_exact_failure(marker, error, setup))
 }
 
@@ -1031,11 +1079,12 @@ pub(crate) struct ExactCommand {
 impl ExactCommand {
     pub(crate) fn spawn_reserved<L: SpawnLease>(
         mut self,
+        console: &ConsoleSession,
         lease: L,
     ) -> Result<ReservedChild<L>, (ExactSpawnError, L)> {
         spawn_with_lease(lease, ExactSpawnError::Setup, |fd| {
-            inherit_reservation(&mut self.command, fd);
-            spawn_exact(self)
+            inherit_reservation(console, &mut self.command, fd);
+            spawn_exact(console, self)
         })
     }
 
@@ -1063,11 +1112,12 @@ impl ExactCommand {
 impl FullEnvCommand {
     pub(crate) fn spawn_reserved<L: SpawnLease>(
         mut self,
+        console: &ConsoleSession,
         lease: L,
     ) -> Result<ReservedChild<L>, (DevError, L)> {
         spawn_with_lease(lease, std::convert::identity, |fd| {
-            inherit_reservation(&mut self.inner, fd);
-            spawn_full_env(self, None)
+            inherit_reservation(console, &mut self.inner, fd);
+            spawn_full_env(console, self, None)
         })
     }
 }
@@ -1215,10 +1265,16 @@ mod exact_tests {
         }
     }
 
-    fn exact(program: &str, args: &[&str], cwd: &Path) -> ExactCommand {
+    fn exact(
+        console: &crate::output::ConsoleSession,
+        program: &str,
+        args: &[&str],
+        cwd: &Path,
+    ) -> ExactCommand {
         let program = AbsoluteExecutable::new(program.into()).unwrap();
         let mut command = ChildPolicy::plain()
             .exact(
+                console,
                 &program,
                 args,
                 Some(cwd),
@@ -1238,8 +1294,10 @@ mod exact_tests {
     /// runs in its directory, its argv as given.
     #[test]
     fn the_exec_carries_the_commands_environment_and_argv() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("spawn_exact", "env");
         let mut command = exact(
+            console,
             "/bin/sh",
             &[
                 "-c",
@@ -1249,8 +1307,13 @@ mod exact_tests {
             ],
             &dir,
         );
-        command.inherited.insert("PATH".into(), "/caller-bin".into());
-        let output = spawn_exact(command).unwrap().wait_with_output().unwrap();
+        command
+            .inherited
+            .insert("PATH".into(), "/caller-bin".into());
+        let output = spawn_exact(console, command)
+            .unwrap()
+            .wait_with_output()
+            .unwrap();
         let text = String::from_utf8(output.stdout).unwrap();
         // $PWD is the directory as the kernel resolved it, through any link.
         let canonical = std::fs::canonicalize(&dir).unwrap();
@@ -1268,6 +1331,7 @@ mod exact_tests {
 
     #[test]
     fn detached_spawn_drops_hold_and_harness_values() {
+        let console = &crate::output::ConsoleSession::new();
         use crate::child_env::{HARNESS_ARTEFACT_DIR_ENV, RUSTC_INFO_CACHE_ENV};
 
         let mut cmd = ChildPolicy::plain_command("/usr/bin/env");
@@ -1276,7 +1340,7 @@ mod exact_tests {
             .env(HARNESS_ARTEFACT_DIR_ENV, "")
             .env(RUSTC_INFO_CACHE_ENV, "0")
             .stdout(Stdio::piped());
-        let output = spawn_detached(cmd, libc::STDERR_FILENO)
+        let output = spawn_detached(console, cmd, libc::STDERR_FILENO)
             .unwrap()
             .wait_with_output()
             .unwrap();
@@ -1289,7 +1353,11 @@ mod exact_tests {
 
     /// Park a forked child until a scoped stop has arrived and cleared.
     /// Socket timeouts bound a test failure on either side of the handshake.
-    fn park_before_stop(command: &mut Command, stop: fn()) -> std::thread::JoinHandle<()> {
+    fn park_before_stop(
+        console: &crate::output::ConsoleSession,
+        command: &mut Command,
+        stop: fn(),
+    ) -> std::thread::JoinHandle<()> {
         use std::io::{Read as _, Write as _};
         use std::os::fd::OwnedFd;
         use std::os::unix::net::UnixStream;
@@ -1314,7 +1382,7 @@ mod exact_tests {
                 }
             });
         }
-        let guard = crate::shutdown::SigtermGuard::install();
+        let guard = crate::shutdown::SigtermGuard::install(console);
         std::thread::spawn(move || {
             let mut byte = [0];
             parent.read_exact(&mut byte).unwrap();
@@ -1332,6 +1400,7 @@ mod exact_tests {
 
     #[test]
     fn a_closed_launch_gate_refuses_the_child_before_its_exec() {
+        let console = &crate::output::ConsoleSession::new();
         if std::env::var_os(GATE_CHILD).is_some() {
             let dir = crate::test_scratch::scratch("spawn_gate", "child");
             let ran = dir.join("ran");
@@ -1339,7 +1408,7 @@ mod exact_tests {
 
             let mut open = ChildPolicy::plain_command("/bin/sh");
             open.args(["-c", "true"]);
-            let guard = crate::shutdown::SigtermGuard::install();
+            let guard = crate::shutdown::SigtermGuard::install(console);
             // A signal to the forked child alone must not close the parent's
             // shared state through the handler inherited at fork.
             // SAFETY: raise is async-signal-safe.
@@ -1350,31 +1419,41 @@ mod exact_tests {
                     Ok(())
                 });
             }
-            assert!(spawn(open, None).unwrap().wait().unwrap().success());
+            assert!(
+                spawn(console, open, None)
+                    .unwrap()
+                    .wait()
+                    .unwrap()
+                    .success()
+            );
             assert!(!guard.leave());
 
             let mut plain = ChildPolicy::plain_command("/bin/sh");
             plain.args(args);
-            let stopper = park_before_stop(&mut plain, crate::shutdown::request_shutdown);
-            assert!(matches!(spawn(plain, None), Err(DevError::Interrupted)));
+            let stopper = park_before_stop(console, &mut plain, crate::shutdown::request_shutdown);
+            assert!(matches!(
+                spawn(console, plain, None),
+                Err(DevError::Interrupted)
+            ));
             stopper.join().unwrap();
 
-            let mut exact = exact("/bin/sh", &args, &dir);
-            let stopper = park_before_stop(&mut exact.command.inner, || {
+            let mut exact = exact(console, "/bin/sh", &args, &dir);
+            let stopper = park_before_stop(console, &mut exact.command.inner, || {
                 // SAFETY: a guarded SIGINT to this test subprocess.
                 assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
             });
             assert!(matches!(
-                spawn_exact(exact),
+                spawn_exact(console, exact),
                 Err(ExactSpawnError::Setup(DevError::Interrupted))
             ));
             stopper.join().unwrap();
 
             let mut detached = ChildPolicy::plain_command("/bin/sh");
             detached.args(args);
-            let stopper = park_before_stop(&mut detached, crate::shutdown::request_shutdown);
+            let stopper =
+                park_before_stop(console, &mut detached, crate::shutdown::request_shutdown);
             assert!(matches!(
-                spawn_detached(detached, libc::STDERR_FILENO),
+                spawn_detached(console, detached, libc::STDERR_FILENO),
                 Err(DevError::Interrupted)
             ));
             stopper.join().unwrap();
@@ -1382,7 +1461,10 @@ mod exact_tests {
             crate::shutdown::commit_stop();
             let mut late = ChildPolicy::plain_command("/bin/sh");
             late.args(args);
-            assert!(matches!(spawn(late, None), Err(DevError::Interrupted)));
+            assert!(matches!(
+                spawn(console, late, None),
+                Err(DevError::Interrupted)
+            ));
             assert!(!ran.exists(), "a refused child never runs its program");
             return;
         }
@@ -1407,18 +1489,25 @@ mod exact_tests {
     /// a working directory that is gone fails the setup before it.
     #[test]
     fn the_exec_stage_is_told_from_the_setup_before_it() {
+        let console = &crate::output::ConsoleSession::new();
         use std::os::unix::fs::PermissionsExt as _;
         let dir = crate::test_scratch::scratch("spawn_exact", "stages");
         let junk = dir.join("junk");
         std::fs::write(&junk, b"echo through a shell\n").unwrap();
         std::fs::set_permissions(&junk, std::fs::Permissions::from_mode(0o755)).unwrap();
-        match spawn_exact(exact(&junk.display().to_string(), &[], &dir)) {
+        match spawn_exact(
+            console,
+            exact(console, &junk.display().to_string(), &[], &dir),
+        ) {
             Err(ExactSpawnError::Exec(error)) => {
                 assert_eq!(error.raw_os_error(), Some(libc::ENOEXEC));
             }
             other => panic!("expected the exec's refusal: {other:?}"),
         }
-        match spawn_exact(exact("/bin/sh", &["-c", "true"], &dir.join("gone"))) {
+        match spawn_exact(
+            console,
+            exact(console, "/bin/sh", &["-c", "true"], &dir.join("gone")),
+        ) {
             Err(ExactSpawnError::Setup(_)) => {}
             other => panic!("expected a setup failure: {other:?}"),
         }

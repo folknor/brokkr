@@ -3,6 +3,7 @@
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_clippy(
+    console: &ConsoleSession,
     project_root: &Path,
     check_entries: &[CheckEntry],
     lint_sweeps: &[LintSweep],
@@ -20,9 +21,9 @@ pub(crate) fn cmd_clippy(
     // an observed 1h15m clippy hang, and this runner drives the same pipeline.
     // The caller already holds the lock, so a wait behind another command is
     // not charged. Declared before the guard, so the guard drops first.
-    let _ceiling = CheckWatchdog::arm_for("brokkr clippy", None)?;
+    let _ceiling = CheckWatchdog::arm_for(console, "brokkr clippy", None)?;
     enter_phase(Phase::Clippy);
-    let _interrupts = crate::shutdown::SigtermGuard::install();
+    let _interrupts = crate::shutdown::SigtermGuard::install(console);
     let mut declaration = build_clippy_sweep(
         check_entries,
         lint_sweeps,
@@ -47,12 +48,25 @@ pub(crate) fn cmd_clippy(
     // build compiles. An ad-hoc sweep is never parallel, so it resolves to
     // exactly what it was. The CLI scope is empty on purpose: ad-hoc `-p`
     // lives in `sweep.packages`, where it already disqualifies promotion.
-    let sweep = resolve_invocation_sweeps(vec![declaration], project_root, &[], &ForwardedArgs::parse(&[]))?
-        .pop()
-        .ok_or_else(|| DevError::Internal("one declaration plans one sweep".to_owned()))?;
+    let sweep = resolve_invocation_sweeps(
+        console,
+        vec![declaration],
+        project_root,
+        &[],
+        &ForwardedArgs::parse(&[]),
+    )?
+    .pop()
+    .ok_or_else(|| DevError::Internal("one declaration plans one sweep".to_owned()))?;
     // The same serial-builds rule `check` resolves: a configured cargo build
     // dir makes one chain of the probe's runs too.
-    let serial_builds = resolve_serial_builds(project_root, false, std::slice::from_ref(&sweep), "clippy", &Narrator::live());
+    let serial_builds = resolve_serial_builds(
+        console,
+        project_root,
+        false,
+        std::slice::from_ref(&sweep),
+        "clippy",
+        &Narrator::live(),
+    );
 
     // One sweep -> run_clippy_phase runs `multi = false`, so output carries no
     // sweep-label tags. The selection has no CLI override: ad-hoc `-p` is
@@ -70,8 +84,10 @@ pub(crate) fn cmd_clippy(
     // `probe_is_narrowed`.
     let sweeps = std::slice::from_ref(&sweep);
     let oracle = FeatureOracle::at(project_root);
-    let selection = PhaseSelection::for_check(SelectionPhase::Clippy, sweeps, &[], &oracle)?;
+    let selection =
+        PhaseSelection::for_check(console, SelectionPhase::Clippy, sweeps, &[], &oracle)?;
     let outcome = run_clippy_phase(
+        console,
         project_root,
         sweeps,
         &selection,
@@ -90,7 +106,7 @@ pub(crate) fn cmd_clippy(
     }
     match outcome {
         Ok(()) => {
-            output::result_msg(&format!("clippy clean in {}", fmt_wall(started.elapsed())));
+            console.result_msg(&format!("clippy clean in {}", fmt_wall(started.elapsed())));
             Ok(())
         }
         // A *rendered* clippy failure: the phase already printed the diagnostics,
@@ -103,7 +119,7 @@ pub(crate) fn cmd_clippy(
         // with no cause in a non-Rust directory. The findings verdict means
         // the phase already rendered the lint diagnostics.
         Err(PhaseFailure::Findings(Phase::Clippy)) => {
-            output::error(&format!("clippy failed in {}", fmt_wall(started.elapsed())));
+            console.error(&format!("clippy failed in {}", fmt_wall(started.elapsed())));
             Err(DevError::ExitCode(1))
         }
         // Anything else (no Cargo.toml, cargo metadata failure, cargo missing,

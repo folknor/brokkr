@@ -1,5 +1,6 @@
 //! Sweep selection, cargo build shapes, and harness discovery.
 
+use crate::output::ConsoleSession;
 use std::path::{Path, PathBuf};
 
 use crate::cargo_filter;
@@ -154,6 +155,7 @@ pub(super) struct ReadySweep<'s> {
 /// discover the harnesses holding a match. Only an attempt reaches here: a
 /// sweep the selection excludes or dedupes builds nothing.
 pub(super) fn prepare_sweep<'s>(
+    console: &ConsoleSession,
     sweep: &'s PlannedSweep,
     ordinal: usize,
     attempt: &check_cmd::Attempt,
@@ -170,6 +172,7 @@ pub(super) fn prepare_sweep<'s>(
     let profile_dir = profile.target_subdir();
 
     let (env_owned, config_args) = sweep_env(
+        console,
         sweep,
         &cx.project,
         project_root,
@@ -188,7 +191,15 @@ pub(super) fn prepare_sweep<'s>(
     // aggregator marks it as failed.
     let mut support: Vec<check_cmd::SupportArtifact> = Vec::new();
     for req in attempt.support() {
-        match run_pre_build(project_root, sweep, req, &env_refs, &config_args, profile)? {
+        match run_pre_build(
+            console,
+            project_root,
+            sweep,
+            req,
+            &env_refs,
+            &config_args,
+            profile,
+        )? {
             Some(artifacts) => support.extend(artifacts),
             None => return Ok(SweepOutcome::Done(RunReport::bare(Outcome::BuildFailed))),
         }
@@ -214,13 +225,14 @@ pub(super) fn prepare_sweep<'s>(
         // Lines that belong to one sweep say which, when several run.
         let label = cx.multi.then_some(sweep.label.as_str());
         let Some((binaries, index)) =
-            prebuild_targets(&shape, &env_refs, project_root, false, label)?
+            prebuild_targets(console, &shape, &env_refs, project_root, false, label)?
         else {
             return Ok(SweepOutcome::Done(RunReport::bare(Outcome::BuildFailed)));
         };
         let fingerprint = index.fingerprint()?;
         let support_fingerprint = check_cmd::support_fingerprint(&support)?;
         let plan = plan_focused(
+            console,
             &shape,
             name,
             timeout.is_some(),
@@ -247,6 +259,7 @@ pub(super) fn prepare_sweep<'s>(
 
 /// The run-wide inputs a sweep is prepared and run from.
 pub(super) struct SweepContext<'a> {
+    pub(super) console: &'a ConsoleSession,
     pub(super) project: Project,
     pub(super) project_root: &'a Path,
     pub(super) state_root: &'a Path,
@@ -391,6 +404,7 @@ pub(super) struct HarnessRun {
 /// (harness, test) becomes its own `--exact` run.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) fn plan_focused(
+    console: &ConsoleSession,
     shape: &BuildShape<'_>,
     name: &str,
     timeout: bool,
@@ -403,7 +417,7 @@ pub(super) fn plan_focused(
     // Direct execution would bypass a configured runner or misread a cross
     // build; refuse before running anything. Reuse that validated snapshot for
     // the launch envelope instead of reading config again.
-    let runtime = focused_runtime(shape.sweep, project_root, env, index)?;
+    let runtime = focused_runtime(console, shape.sweep, project_root, env, index)?;
     let mut artifacts = Vec::with_capacity(binaries.len());
     for b in binaries {
         let hash = test_runner::hash_file(Path::new(&b.executable))
@@ -425,7 +439,7 @@ pub(super) fn plan_focused(
     let split = focused::eligibility(&searched_binaries)?;
     if !split.excluded.is_empty() {
         let labels: Vec<String> = split.excluded.iter().map(|b| b.label()).collect();
-        output::test_msg(&format!(
+        console.test_msg(&format!(
             "{}not searched: {} - `harness = false` targets are excluded from a focused \
              run, which selects libtest test names",
             sweep_prefix(label),
@@ -434,7 +448,7 @@ pub(super) fn plan_focused(
     }
     let mut listed = Vec::new();
     for b in &split.eligible {
-        let discovery = focused::discover(b, &runtime, env)
+        let discovery = focused::discover(console, b, &runtime, env)
             // The detailed error names the harness and command; prefix the
             // sweep so it is one line, not a second generic console line.
             .map_err(|error| match error {
@@ -505,7 +519,7 @@ pub(super) fn plan_focused(
         } else {
             String::new()
         };
-        output::test_msg(&format!(
+        console.test_msg(&format!(
             "{}{} of {} {} a match: {}{one_each}",
             sweep_prefix(label),
             labels.len(),
@@ -581,6 +595,7 @@ pub(super) fn doc_only_timeout_refusal(sweep: &PlannedSweep) -> DevError {
 /// run's inventory hashes) on build success, `Ok(None)` on build failure
 /// (already reported), `Err` on spawn failure.
 pub(super) fn run_pre_build(
+    console: &ConsoleSession,
     project_root: &Path,
     sweep: &PlannedSweep,
     req: &check_cmd::SupportRequest,
@@ -591,13 +606,13 @@ pub(super) fn run_pre_build(
     let package = req.package();
     let args = pre_build_argv(sweep, req, config_args, profile);
     let line = CapturedBuild::Support.command_line(&args, &sweep.label);
-    output::detail(&line);
+    console.detail(&line);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     // The command goes to the run log on success; a build that fails or errors
     // out names what it ran on the console, beside its diagnostics.
-    let captured = cargo_with_deadline(&arg_refs, project_root, env, "sweep pre-build")
+    let captured = cargo_with_deadline(console, &arg_refs, project_root, env, "sweep pre-build")
         .inspect_err(|_| {
-            output::run_msg(&line);
+            console.run_msg(&line);
         })?;
 
     if captured.success() {
@@ -606,7 +621,7 @@ pub(super) fn run_pre_build(
             package,
         )
         .map(Some)
-        .inspect_err(|_| output::run_msg(&line));
+        .inspect_err(|_| console.run_msg(&line));
     }
     build_failed_report(
         CapturedBuild::Support,
@@ -616,7 +631,7 @@ pub(super) fn run_pre_build(
         &captured.stdout,
         &captured.stderr,
     )
-    .print();
+    .print(console);
     Ok(None)
 }
 
@@ -685,13 +700,13 @@ fn build_failed_report(
 }
 
 impl BuildFailedReport {
-    fn print(&self) {
-        output::run_msg(&self.command);
-        output::error(&self.stderr_report);
+    fn print(&self, console: &ConsoleSession) {
+        console.run_msg(&self.command);
+        console.error(&self.stderr_report);
         if let Some(text) = &self.tool_stdout {
-            output::error(text);
+            console.error(text);
         }
-        output::test_msg(&self.verdict);
+        console.test_msg(&self.verdict);
     }
 }
 
@@ -702,14 +717,16 @@ impl BuildFailedReport {
 /// bounds wall time. Cargo runs in its own process group so the deadline or
 /// an interrupt can reach rustc too.
 pub(super) fn cargo_with_deadline(
+    console: &ConsoleSession,
     args: &[&str],
     project_root: &Path,
     env: &[(&str, &str)],
     what: &str,
 ) -> Result<output::CapturedOutput, DevError> {
     // Guards nest; this one is the borrow the process-group isolation needs.
-    let signal_guard = crate::shutdown::SigtermGuard::install();
+    let signal_guard = crate::shutdown::SigtermGuard::install(console);
     let run = output::run_captured_with_idle_deadline(
+        console,
         "cargo",
         args,
         project_root,
@@ -901,6 +918,7 @@ pub(super) fn test_argv(shape: &BuildShape<'_>, name: &str) -> Vec<String> {
 /// length that keeps printing runs to completion, a cargo parked on a lock
 /// does not.
 pub(super) fn prebuild_targets(
+    console: &ConsoleSession,
     shape: &BuildShape<'_>,
     env: &[(&str, &str)],
     project_root: &Path,
@@ -909,15 +927,15 @@ pub(super) fn prebuild_targets(
 ) -> Result<Option<(Vec<check_cmd::TestBinary>, check_cmd::BuildRuntimeIndex)>, DevError> {
     let args = prebuild_argv(shape);
     let line = CapturedBuild::Harness.command_line(&args, &shape.sweep.label);
-    output::detail(&line);
+    console.detail(&line);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let started = std::time::Instant::now();
     // The command is routine on success and goes to the run log; a build that
     // fails or errors out names what it ran on the console, beside its
     // diagnostics - the rule `brokkr check` follows.
-    let captured =
-        cargo_with_deadline(&arg_refs, project_root, env, "test build").inspect_err(|_| {
-            output::run_msg(&line);
+    let captured = cargo_with_deadline(console, &arg_refs, project_root, env, "test build")
+        .inspect_err(|_| {
+            console.run_msg(&line);
         })?;
     if !captured.success() {
         build_failed_report(
@@ -928,7 +946,7 @@ pub(super) fn prebuild_targets(
             &captured.stdout,
             &captured.stderr,
         )
-        .print();
+        .print(console);
         return Ok(None);
     }
     // An unrecognised stream is not an empty one: treating it as "no harnesses"
@@ -943,7 +961,7 @@ pub(super) fn prebuild_targets(
         )));
     };
     if !quiet {
-        output::test_msg(&format!(
+        console.test_msg(&format!(
             "{}{} built in {}",
             sweep_prefix(label),
             output::count(built.0.len(), "harness"),
@@ -979,6 +997,7 @@ pub(super) fn matches_whole_suite(listed: &[String], name: &str) -> bool {
 }
 
 pub(super) fn focused_runtime(
+    console: &ConsoleSession,
     sweep: &PlannedSweep,
     project_root: &Path,
     env: &[(&str, &str)],
@@ -999,8 +1018,9 @@ pub(super) fn focused_runtime(
         .collect();
     let chain =
         rustflags::ConfigChain::read(project_root, rustflags::EffectiveEnv::new(&sweep_refs));
-    let target = check_cmd::resolve_sweep_target(project_root, sweep, &chain)?;
+    let target = check_cmd::resolve_sweep_target(console, project_root, sweep, &chain)?;
     let launch_config = crate::rustflags::CargoLaunchConfig::from_files(
+        console,
         project_root,
         crate::rustflags::EffectiveEnv::new(env),
         target
@@ -1011,6 +1031,7 @@ pub(super) fn focused_runtime(
     check_cmd::refuse_configured_runner_with_config(&launch_config)?;
     check_cmd::refuse_target_runner(sweep, &launch_config)?;
     check_cmd::DirectRuntime::load_with_config(
+        console,
         project_root,
         env,
         index,
@@ -1042,6 +1063,7 @@ pub(super) type SweepEnv = (Vec<(String, String)>, Vec<String>);
 /// wins on collision so a profile can shadow defaults when it really needs to
 /// (`brokkr test` once dropped this, so a `default_profile` env didn't apply).
 pub(super) fn sweep_env(
+    console: &ConsoleSession,
     sweep: &PlannedSweep,
     project: &Project,
     project_root: &Path,
@@ -1061,11 +1083,12 @@ pub(super) fn sweep_env(
     // (`focused_runtime`).
     let chain =
         rustflags::ConfigChain::read(project_root, rustflags::EffectiveEnv::new(&sweep_refs));
-    let target = check_cmd::resolve_sweep_target(project_root, sweep, &chain)?;
+    let target = check_cmd::resolve_sweep_target(console, project_root, sweep, &chain)?;
     let facts = target
         .as_ref()
         .map(crate::target_platform::SweepTarget::facts);
     let (env_allows, mut config_args) = rustflags::plumbing(
+        console,
         project_root,
         !sweep.rustflags.is_empty(),
         facts,
@@ -1073,13 +1096,14 @@ pub(super) fn sweep_env(
         allow_flags,
         Some(&chain),
     )?;
-    crate::build_purpose::environment::claim_sweep_target(sweep, target_dir)?;
+    crate::build_purpose::environment::claim_sweep_target(console, sweep, target_dir)?;
     let project_env =
         check_cmd::sweep_runtime_env(sweep, Some(project), target_dir, profile_dir, env_allows)?;
     let mut env = check_cmd::merged_env(&sweep.env, project_env.as_slice());
     // The sweep's cfg rustflags reach rustdoc, so a doc-only sweep's doctests
     // are collected and compiled under the cfg, as `check`'s lanes do.
     crate::build_purpose::environment::place_sweep_rustdocflags(
+        console,
         project_root,
         sweep,
         || Ok(facts.map(std::borrow::Cow::Borrowed)),
@@ -1220,12 +1244,13 @@ pub(super) fn resolve_package_spec(
 /// collapse would have discarded, and the dedupe compares what the sweeps
 /// would actually execute for that package.
 pub(super) fn resolve_sweeps(
+    console: &ConsoleSession,
     test_cfg: Option<&crate::config::TestConfig>,
     check_entries: &[crate::config::CheckEntry],
     sweep_filter: Option<&str>,
     project_root: &Path,
 ) -> Result<Vec<PlannedSweep>, DevError> {
-    let sweeps = decide_sweeps(test_cfg, check_entries, project_root)?;
+    let sweeps = decide_sweeps(console, test_cfg, check_entries, project_root)?;
     select_sweep(sweeps, sweep_filter)
 }
 
@@ -1238,6 +1263,7 @@ pub(super) fn resolve_sweeps(
 /// fight with the user's `<name>` argument. `env` is preserved, so a
 /// profile's env reaches `brokkr test` exactly as it reaches `check`.
 pub(super) fn decide_sweeps(
+    console: &ConsoleSession,
     test_cfg: Option<&crate::config::TestConfig>,
     check_entries: &[crate::config::CheckEntry],
     project_root: &Path,
@@ -1266,7 +1292,7 @@ pub(super) fn decide_sweeps(
             // while `check` honours it - the two must agree on what a lane
             // means, or a green `brokkr test` would be evidence about a build
             // `check` never runs. The same goes for a `{host_arch}` target.
-            check_cmd::plan_sweep(s, project_root, false)
+            check_cmd::plan_sweep(console, s, project_root, false)
         })
         .collect()
 }
@@ -1282,6 +1308,7 @@ pub(super) fn decide_sweeps(
 /// marks the sweeps left with no selector at all: their lane has nothing to
 /// search in this package and is excluded, never widened to every harness.
 pub(super) fn project_targets(
+    console: &ConsoleSession,
     sweeps: Vec<PlannedSweep>,
     pkg: &str,
     project_root: &Path,
@@ -1294,6 +1321,7 @@ pub(super) fn project_targets(
         return Ok((sweeps, vec![false; n]));
     }
     let metadata = crate::cargo::metadata::load(
+        console,
         project_root,
         crate::cargo::metadata::Query::workspace(),
         &[],

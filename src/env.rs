@@ -4,6 +4,7 @@
 //! built-in policy index. `--effective` adds the values resolved from the
 //! project config and host topology without collecting the full host report.
 
+use crate::output::ConsoleSession;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -51,6 +52,7 @@ pub struct UserConfigStatus {
 
 /// Collect all environment information.
 pub fn collect(
+    console: &ConsoleSession,
     paths: &ResolvedPaths,
     target_dir: Option<&Path>,
     project: &Project,
@@ -78,14 +80,17 @@ pub fn collect(
         memory: crate::host::memory::collect(),
         drives: collect_drives(paths),
         storage,
-        tools: collect_tools(project, project_root, invocation_dir),
-        datasets: paths.dataset_status(project_root),
+        tools: collect_tools(console, project, project_root, invocation_dir),
+        datasets: paths.dataset_status(console, project_root),
         user_config: collect_user_config(sources),
     }
 }
 
 /// Print the built-in policy index and, when requested, its resolved companions.
-pub(crate) fn cmd_policies(effective: Option<&crate::project::Detection>) -> Result<(), DevError> {
+pub(crate) fn cmd_policies(
+    console: &ConsoleSession,
+    effective: Option<&crate::project::Detection>,
+) -> Result<(), DevError> {
     let mut report = Vec::new();
     crate::policy::write_index(&mut report)?;
     if let Some(detection) = effective {
@@ -97,7 +102,7 @@ pub(crate) fn cmd_policies(effective: Option<&crate::project::Detection>) -> Res
             &detection.project_config,
         )?;
     }
-    output::write_stdout_bytes(&report)?;
+    console.write_stdout_bytes(&report)?;
     Ok(())
 }
 
@@ -150,13 +155,14 @@ fn write_effective_policies(
 
 /// Collect and print the environment report for `brokkr env`.
 pub(crate) fn cmd_env(
+    console: &ConsoleSession,
     dev_config: &crate::config::DevConfig,
     project: &Project,
     project_root: &crate::project::ProjectRoot,
     build_root: &crate::project::BuildRoot,
     sources: &crate::config::ConfigSources,
 ) -> Result<(), DevError> {
-    let interrupts = crate::shutdown::SigtermGuard::install();
+    let interrupts = crate::shutdown::SigtermGuard::install(console);
     let hostname = crate::config::hostname()?;
     let host = crate::config::select_host(dev_config, &hostname);
     let paths = host.resolve_paths(&hostname, project_root.as_path());
@@ -164,11 +170,11 @@ pub(crate) fn cmd_env(
     // host target, which a build in the slot never uses either.
     // The origin's target root comes from the same bounded probe.
     let slot = crate::worktree::isolated_target_dir_with(build_root.as_path(), |origin| {
-        cargo_target_dir(origin).map_err(DevError::Config)
+        cargo_target_dir(console, origin).map_err(DevError::Config)
     });
     let ordinary = || {
         resolve_target_dir(dev_config, &hostname, project_root.as_path(), || {
-            cargo_target_dir(build_root.as_path())
+            cargo_target_dir(console, build_root.as_path())
         })
     };
     // Without a worktree container the tree may be a slot; the row then
@@ -188,6 +194,7 @@ pub(crate) fn cmd_env(
     }
 
     let info = collect(
+        console,
         &paths,
         target_dir.as_deref().ok(),
         project,
@@ -200,22 +207,27 @@ pub(crate) fn cmd_env(
     }
     let mut report = Vec::new();
     write_report(&mut report, &info)?;
-    writeln!(report, "{:<12} {}", "fstrim:", crate::fstrim::env_status())?;
+    writeln!(
+        report,
+        "{:<12} {}",
+        "fstrim:",
+        crate::fstrim::env_status(console)
+    )?;
     let pressure = crate::health::write_env(&mut report, project_root.as_path())?;
-    output::write_stdout_bytes(&report)?;
+    console.write_stdout_bytes(&report)?;
     if let Err(reason) = target_dir {
-        output::warn(&format!("target storage is unavailable ({reason})"));
+        console.warn(&format!("target storage is unavailable ({reason})"));
     }
     if let Some(reason) = slot_unknown {
-        output::warn(&format!(
+        console.warn(&format!(
             "worktree slot check unavailable ({reason}); the target row assumes this is not a brokkr worktree"
         ));
     }
     for warning in pressure {
-        output::warn(&warning);
+        console.warn(&warning);
     }
     if let Some(note) = host.unmatched_note(&hostname) {
-        output::warn(&format!(
+        console.warn(&format!(
             "{note}. Host-specific settings are ignored and defaults apply."
         ));
     }
@@ -241,7 +253,7 @@ fn resolve_target_dir(
     }
 }
 
-fn cargo_target_dir(build_root: &Path) -> Result<PathBuf, String> {
+fn cargo_target_dir(console: &ConsoleSession, build_root: &Path) -> Result<PathBuf, String> {
     use crate::cargo::metadata::Query;
 
     if !build_root
@@ -258,6 +270,7 @@ fn cargo_target_dir(build_root: &Path) -> Result<PathBuf, String> {
     // Keep the shared query, Cargo policy and decoder. The workspace loader
     // has no wall limit, and this diagnostic only needs the target directory.
     let result = run_probe(
+        console,
         "cargo",
         &args,
         build_root,
@@ -568,6 +581,7 @@ const TOOL_PROBE_LIMIT: Duration = Duration::from_secs(3);
 /// command specs name them, `crate::cli::tools_in`), then the project's own
 /// git revision.
 fn collect_tools(
+    console: &ConsoleSession,
     project: &Project,
     project_root: &Path,
     invocation_dir: &Path,
@@ -575,16 +589,24 @@ fn collect_tools(
     let mut tools: Vec<(String, String)> = crate::cli::tools_in(project)
         .into_iter()
         .map(|name| {
-            let probe = run_version_probe(name, invocation_dir);
+            let probe = run_version_probe(console, name, invocation_dir);
             (name.to_owned(), format_tool_version(probe))
         })
         .collect();
-    tools.push((project.name().to_owned(), read_git_rev(project_root)));
+    tools.push((
+        project.name().to_owned(),
+        read_git_rev(console, project_root),
+    ));
     tools
 }
 
-fn run_version_probe(name: &str, cwd: &Path) -> Result<output::CapturedOutput, ProbeFailure> {
+fn run_version_probe(
+    console: &ConsoleSession,
+    name: &str,
+    cwd: &Path,
+) -> Result<output::CapturedOutput, ProbeFailure> {
     run_probe(
+        console,
         name,
         &["--version"],
         cwd,
@@ -632,8 +654,8 @@ fn extract_version(bytes: &[u8]) -> Option<String> {
 }
 
 /// Get the current fixed-width git short rev for the project.
-fn read_git_rev(project_root: &Path) -> String {
-    match git::head(project_root, ReadDeadline::after(TOOL_PROBE_LIMIT)) {
+fn read_git_rev(console: &ConsoleSession, project_root: &Path) -> String {
+    match git::head(console, project_root, ReadDeadline::after(TOOL_PROBE_LIMIT)) {
         Ok(commit) => commit.short().to_string(),
         Err(DevError::Config(_)) => "no commit".to_owned(),
         Err(DevError::ContractViolation(_)) => "unrecognised revision output".to_owned(),
@@ -684,7 +706,9 @@ mod tests {
     use crate::host::kernel::extract_kernel_version;
 
     #[test]
-    fn effective_policies_use_the_named_hosts_and_composed_project_values() -> Result<(), Box<dyn std::error::Error>> {
+    fn effective_policies_use_the_named_hosts_and_composed_project_values()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("env", "effective_policies");
         std::fs::write(root.join("brokkr.toml"), r#"
 project = "litehtml-rs"
@@ -709,9 +733,13 @@ id = "narrow"
 path = "narrow.html"
 viewport_width = 640
 expected = "pass"
-"#)?;
-        std::fs::write(root.join("local.toml"), "[bench.parse]\nscript = 'x = 1'\niterations = 7\n")?;
-        let (_, config, project, _) = crate::config::load_with_sources(&root)?;
+"#,
+        )?;
+        std::fs::write(
+            root.join("local.toml"),
+            "[bench.parse]\nscript = 'x = 1'\niterations = 7\n",
+        )?;
+        let (_, config, project, _) = crate::config::load_with_sources(console, &root)?;
         let mut report = Vec::new();
         write_effective_policies(&mut report, "policy-test", &config, &project)?;
         let report = String::from_utf8(report)?;
@@ -880,13 +908,14 @@ expected = "pass"
 
     #[test]
     fn a_host_target_skips_cargo_and_an_unset_target_uses_it() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("env", "host-target-dir");
         std::fs::write(
             root.join("brokkr.toml"),
             "project = \"brokkr\"\n[buildhost]\ntarget = \"fast/target\"\n",
         )
         .unwrap();
-        let (_, config, _, _) = crate::config::load_with_sources(&root).unwrap();
+        let (_, config, _, _) = crate::config::load_with_sources(console, &root).unwrap();
         let target = resolve_target_dir(&config, "buildhost", &root, || {
             panic!("host target should have skipped Cargo")
         });

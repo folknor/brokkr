@@ -69,7 +69,7 @@ Single crate: the `brokkr` binary, plus the `brokkr-rustc-guard` and `brokkr-res
 
 ## Conventions
 
-- Operator messages go through `src/output.rs` (prefixes, run-log teeing, quiet behavior); see `reference/output.md`. Use `output::warn` for non-fatal bookkeeping failures and `output::format_duration` for human-facing durations.
+- Operator messages go through the invocation's `ConsoleSession` (prefixes, run-log teeing, quiet behavior). See `reference/output.md`. Use `ConsoleSession::warn` for non-fatal bookkeeping failures and `output::format_duration` for human-facing durations.
 - `DevError` variants for structured error handling (no `.unwrap()`).
 - `cargo_build` refuses to run unless this process holds the brokkr lock.
 

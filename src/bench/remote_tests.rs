@@ -5,6 +5,7 @@
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+use crate::output::ConsoleSession;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -176,18 +177,19 @@ fn backed_by(name: &str) -> impl FnMut(&Seen) -> Reply + Send + 'static {
 
 #[test]
 fn a_run_publishes_and_reads_back_through_the_wire_with_the_protocol_on_every_request() {
+    let console = &ConsoleSession::new();
     let (server, seen) = serve(backed_by("round_trip"));
     let client = client(&server);
-    client.probe().unwrap();
+    client.probe(console).unwrap();
     let documents = [
         run(1, "cat", 'a', 1_000, 500),
         run(2, "cat", 'b', 2_000, 400),
     ];
     for document in &documents {
-        client.publish(document).unwrap();
+        client.publish(console, document).unwrap();
     }
     // A replay is answered, not applied twice.
-    client.publish(&documents[0]).unwrap();
+    client.publish(console, &documents[0]).unwrap();
 
     let reader = BenchReader::remote(Client::with_proxy(&server, QUICK, QUICK, None), "pbfhogg");
     assert!(reader.has_runs().unwrap());
@@ -221,24 +223,30 @@ fn a_run_publishes_and_reads_back_through_the_wire_with_the_protocol_on_every_re
         uncertain_hint: "look",
     };
     assert_eq!(
-        client.mark(&retire, &subject).unwrap(),
+        client.mark(console, &retire, &subject).unwrap(),
         Some(crate::bench::store::Marked::Applied)
     );
     assert_eq!(
-        client.mark(&retire, &subject).unwrap(),
+        client.mark(console, &retire, &subject).unwrap(),
         Some(crate::bench::store::Marked::AlreadyApplied)
     );
     let again = crate::bench::store::MarkRequest {
         uuid: "c".repeat(32),
         ..retire.clone()
     };
-    let error = client.mark(&again, &subject).unwrap_err().to_string();
+    let error = client
+        .mark(console, &again, &subject)
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("already retired"), "{error}");
     let conflict = crate::bench::store::MarkRequest {
         at_unix_ms: 2,
         ..retire
     };
-    let error = client.mark(&conflict, &subject).unwrap_err().to_string();
+    let error = client
+        .mark(console, &conflict, &subject)
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("conflict"), "{error}");
     assert!(reader.table(&filter()).unwrap().runs.is_empty());
 
@@ -258,10 +266,11 @@ fn a_run_publishes_and_reads_back_through_the_wire_with_the_protocol_on_every_re
 
 #[test]
 fn an_uncertain_publication_stays_uncertain_across_a_later_refusal() {
+    let console = &ConsoleSession::new();
     let mut replies = vec![Reply::Hang, envelope(409, wire::Kind::Conflict)].into_iter();
     let (server, _) = serve(move |_| replies.next().unwrap());
     let error = client(&server)
-        .publish(&run(3, "cat", 'a', 1_000, 500))
+        .publish(console, &run(3, "cat", 'a', 1_000, 500))
         .unwrap_err()
         .to_string();
     assert!(error.contains("may or may not have been stored"), "{error}");
@@ -275,6 +284,7 @@ fn an_uncertain_publication_stays_uncertain_across_a_later_refusal() {
 
 #[test]
 fn a_200_acknowledges_a_publication_whatever_its_body() {
+    let console = &ConsoleSession::new();
     let mut replies = vec![
         Reply::Answer(502, b"<html>bad gateway</html>".to_vec()),
         Reply::Answer(200, b"not json".to_vec()),
@@ -282,7 +292,7 @@ fn a_200_acknowledges_a_publication_whatever_its_body() {
     .into_iter();
     let (server, seen) = serve(move |_| replies.next().unwrap());
     client(&server)
-        .publish(&run(4, "cat", 'a', 1_000, 500))
+        .publish(console, &run(4, "cat", 'a', 1_000, 500))
         .unwrap();
     // The same bytes went out both times.
     let seen = seen.lock().unwrap();
@@ -294,16 +304,17 @@ fn a_200_acknowledges_a_publication_whatever_its_body() {
     // acknowledges: no second request is made.
     let (server, seen) = serve(|_| Reply::Short(200, b"{\"published\"".to_vec(), 4096));
     client(&server)
-        .publish(&run(8, "cat", 'a', 1_000, 500))
+        .publish(console, &run(8, "cat", 'a', 1_000, 500))
         .unwrap();
     assert_eq!(seen.lock().unwrap().len(), 1);
 }
 
 #[test]
 fn a_refusal_before_any_uncertainty_is_final_and_not_stored() {
+    let console = &ConsoleSession::new();
     let (server, seen) = serve(|_| envelope(400, wire::Kind::Refused));
     let error = client(&server)
-        .publish(&run(5, "cat", 'a', 1_000, 500))
+        .publish(console, &run(5, "cat", 'a', 1_000, 500))
         .unwrap_err()
         .to_string();
     assert!(
@@ -315,9 +326,10 @@ fn a_refusal_before_any_uncertainty_is_final_and_not_stored() {
 
 #[test]
 fn writes_use_the_direct_connect_and_bypassed_routes() {
+    let console = &ConsoleSession::new();
     let (direct, direct_seen) = serve(backed_by("direct_and_bypassed"));
     client(&direct)
-        .publish(&run(9, "cat", 'a', 1_000, 500))
+        .publish(console, &run(9, "cat", 'a', 1_000, 500))
         .unwrap();
 
     let mut origin = backed_by("connect");
@@ -334,7 +346,7 @@ fn writes_use_the_direct_connect_and_bypassed_routes() {
         .unwrap();
     let tunneled = ResultsServer::parse("http://results.invalid:8650").unwrap();
     let error = Client::with_proxy(&tunneled, QUICK, QUICK, Some(proxy.clone()))
-        .publish(&run(10, "cat", 'a', 1_000, 500))
+        .publish(console, &run(10, "cat", 'a', 1_000, 500))
         .unwrap_err()
         .to_string();
     assert!(
@@ -347,7 +359,7 @@ fn writes_use_the_direct_connect_and_bypassed_routes() {
     );
 
     Client::with_proxy(&direct, QUICK, QUICK, Some(proxy))
-        .publish(&run(11, "cat", 'a', 1_000, 500))
+        .publish(console, &run(11, "cat", 'a', 1_000, 500))
         .unwrap();
     let direct_seen = direct_seen.lock().unwrap();
     assert_eq!(direct_seen.len(), 2);
@@ -362,10 +374,11 @@ fn writes_use_the_direct_connect_and_bypassed_routes() {
 
 #[test]
 fn a_bare_408_or_429_can_retry_but_cannot_extend_the_attempt_cap() {
+    let console = &ConsoleSession::new();
     for status in [408, 429] {
         let (server, seen) = serve(move |_| Reply::Answer(status, Vec::new()));
         let error = client(&server)
-            .publish(&run(12, "cat", 'a', 1_000, 500))
+            .publish(console, &run(12, "cat", 'a', 1_000, 500))
             .unwrap_err()
             .to_string();
         assert!(
@@ -380,19 +393,20 @@ fn a_bare_408_or_429_can_retry_but_cannot_extend_the_attempt_cap() {
 
 #[test]
 fn an_unreachable_server_fails_reads_probes_and_publications_without_uncertainty() {
+    let console = &ConsoleSession::new();
     let address = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap();
     let server = ResultsServer::parse(&format!("http://{address}")).unwrap();
     let client = client(&server);
-    let error = client.probe().unwrap_err().to_string();
+    let error = client.probe(console).unwrap_err().to_string();
     assert!(
         error.contains(&server.shown) && error.contains("cannot reach it"),
         "{error}"
     );
     let error = client
-        .publish(&run(6, "cat", 'a', 1_000, 500))
+        .publish(console, &run(6, "cat", 'a', 1_000, 500))
         .unwrap_err()
         .to_string();
     assert!(
@@ -408,8 +422,9 @@ fn an_unreachable_server_fails_reads_probes_and_publications_without_uncertainty
 
 #[test]
 fn the_probe_refuses_another_protocol_and_a_run_answer_must_load_what_was_asked() {
+    let console = &ConsoleSession::new();
     let (server, _) = serve(|_| identity(wire::PROTOCOL_VERSION + 1));
-    let error = client(&server).probe().unwrap_err().to_string();
+    let error = client(&server).probe(console).unwrap_err().to_string();
     assert!(error.contains("upgrade them together"), "{error}");
 
     // A server answering a summary where the whole run was asked for.

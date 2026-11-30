@@ -14,6 +14,7 @@
 //! not the contents of submodules, not the integrity of hydrated payloads, and
 //! not what the build reads later.
 
+use crate::output::ConsoleSession;
 use std::ffi::OsStr;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
@@ -61,8 +62,9 @@ pub struct Pointer {
 
 /// Files containing pointer text among the tracked candidates, sorted by path.
 /// A missing candidate still refuses admission.
-pub fn inspect(checkout: &Path) -> Result<Vec<Pointer>, DevError> {
+pub fn inspect(console: &ConsoleSession, checkout: &Path) -> Result<Vec<Pointer>, DevError> {
     let candidates = crate::git::fold_nul_records(
+        console,
         checkout,
         "ls-tree HEAD",
         ["ls-tree", "-r", "-l", "-z", "--full-tree", "HEAD"],
@@ -296,8 +298,9 @@ mod tests {
     use super::{Pointer, candidate, inspect, parse};
     use std::path::Path;
 
-    fn git(dir: &Path, args: &[&str]) {
+    fn git(console: &crate::output::ConsoleSession, dir: &Path, args: &[&str]) {
         let out = crate::output::child::command_output(
+            console,
             crate::process::spawn::ChildPolicy::plain_command("git")
                 .args(["-c", "user.email=t@example.invalid", "-c", "user.name=t"])
                 .args(args)
@@ -315,18 +318,19 @@ mod tests {
     /// attributes say; ordinary files, large files and symlinks are not.
     #[test]
     fn inspect_finds_pointer_content_in_tracked_files() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("worktree_lfs", "inspect");
-        git(&root, &["init", "-q"]);
+        git(console, &root, &["init", "-q"]);
         let pointer = format!("version https://git-lfs.github.com/spec/v1\noid {OID}\nsize 9\n");
         std::fs::create_dir_all(root.join("data")).expect("mkdir");
         std::fs::write(root.join("data/feed.csv"), &pointer).expect("write");
         std::fs::write(root.join("plain.txt"), "hello\n").expect("write");
         std::fs::write(root.join("big.bin"), vec![b'x'; 4096]).expect("write");
         std::os::unix::fs::symlink("data/feed.csv", root.join("link")).expect("symlink");
-        git(&root, &["add", "-A"]);
-        git(&root, &["commit", "-q", "-m", "fixture"]);
+        git(console, &root, &["add", "-A"]);
+        git(console, &root, &["commit", "-q", "-m", "fixture"]);
         assert_eq!(
-            inspect(&root).expect("inspect"),
+            inspect(console, &root).expect("inspect"),
             vec![Pointer {
                 raw_path: "data/feed.csv".into(),
                 path: "data/feed.csv".into(),
@@ -334,7 +338,7 @@ mod tests {
             }]
         );
         std::fs::remove_file(root.join("plain.txt")).expect("rm");
-        let missing = inspect(&root).expect_err("missing tracked file");
+        let missing = inspect(console, &root).expect_err("missing tracked file");
         assert!(format!("{missing}").contains("full checkout"), "{missing}");
     }
 

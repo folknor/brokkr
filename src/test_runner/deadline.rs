@@ -2,6 +2,7 @@
 //! the typed `Expiry`, the timeout cause and its attribution, and the one
 //! collect, stop, collect, kill sequence every watchdog enforces a verdict by.
 
+use crate::output::ConsoleSession;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -301,7 +302,11 @@ pub(super) struct Enforcement<'a> {
 /// collector's; the observation event and the snapshot come after the kill.
 /// The runner joins this watchdog before it reports the exit, so the kill
 /// event still precedes it.
-pub(super) fn enforce_deadline(verdict: DeadlineVerdict, e: Enforcement<'_>) {
+pub(super) fn enforce_deadline(
+    console: &ConsoleSession,
+    verdict: DeadlineVerdict,
+    e: Enforcement<'_>,
+) {
     let verdict_at = e.verdict_at;
     let unreaped_leaders = super::leader::unreaped_leaders();
     let dir = e.leader.dir();
@@ -332,6 +337,7 @@ pub(super) fn enforce_deadline(verdict: DeadlineVerdict, e: Enforcement<'_>) {
         candidates: e.candidates,
     };
     let report = record_hung_test(
+        console,
         e.state_root,
         Filed {
             leader: e.kind,
@@ -603,6 +609,7 @@ impl Doorbell {
 #[allow(clippy::needless_pass_by_value)] // The Arcs are moved into a spawned thread.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn watchdog_loop(
+    console: &ConsoleSession,
     state_root: PathBuf,
     leader: Arc<LeaderHandle>,
     kind: Leader,
@@ -614,6 +621,7 @@ pub(super) fn watchdog_loop(
     tap: Option<StreamTap>,
 ) {
     watchdog_loop_with_timing(
+        console,
         state_root,
         leader,
         kind,
@@ -630,6 +638,7 @@ pub(super) fn watchdog_loop(
 #[allow(clippy::needless_pass_by_value)] // The Arcs are moved into a spawned thread.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn watchdog_loop_with_timing(
+    console: &ConsoleSession,
     state_root: PathBuf,
     leader: Arc<LeaderHandle>,
     kind: Leader,
@@ -690,6 +699,7 @@ pub(super) fn watchdog_loop_with_timing(
         }
         let candidates = candidates(&verdict, &readings);
         enforce_deadline(
+            console,
             verdict,
             Enforcement {
                 verdict_at,

@@ -1,5 +1,6 @@
 // Journal schema, durable journal I/O, and the live lane observation sink.
 
+use crate::output::ConsoleSession;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read as _, Seek as _, Write as _};
@@ -257,7 +258,7 @@ impl RunJournal {
     /// A completed marker survives a backstop exit even if the main writer
     /// wedges. The worker takes the file out before attempting the write.
     /// If expiry precedes marker setup, the foreground mirrors it at close.
-    pub(crate) fn write_watchdog_marker(&self) {
+    pub(crate) fn write_watchdog_marker(&self, console: &ConsoleSession) {
         let file = {
             let mut slot = self.marker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             match std::mem::replace(&mut *slot, MarkerSlot::Claimed) {
@@ -276,7 +277,7 @@ impl RunJournal {
             }
         }
         if let Err(e) = result {
-            output::error_forced(&format!("the accounting watchdog marker could not be written: {e}"));
+            console.error_forced(&format!("the accounting watchdog marker could not be written: {e}"));
         }
     }
 
@@ -380,7 +381,7 @@ pub(crate) struct AccountingPaths {
 // finished run's record is kept only for that, and the newest few are enough.
 
 /// A new run id, with a wall-clock millisecond prefix when available.
-pub(crate) fn new_run_id() -> String {
+pub(crate) fn new_run_id(console: &ConsoleSession) -> String {
     let ms = crate::wall_clock::since_unix_epoch(std::time::SystemTime::now())
         .ok()
         .map(|elapsed| elapsed.as_millis());
@@ -389,7 +390,7 @@ pub(crate) fn new_run_id() -> String {
     let token = match RunToken::try_mint() {
         Ok(token) => Some(token),
         Err(e) => {
-            output::warn(&format!(
+            console.warn(&format!(
                 "could not draw an accounting run token ({e}); using time and pid"
             ));
             None
@@ -428,18 +429,18 @@ pub(crate) fn is_run_id(name: &str) -> bool {
 }
 
 /// Bind the focused test entry point to its active run's journal.
-pub(crate) fn accounting_open(
+pub(crate) fn accounting_open(console: &ConsoleSession,
     state_root: &Path,
     plan: &AccountingPlan,
 ) -> Result<AccountingPaths, DevError> {
     let run = active_check_run()
         .ok_or_else(|| DevError::Internal("accounting started without a run watchdog".into()))?;
-    run.journal.open(state_root, plan)
+    run.journal.open(console, state_root, plan)
 }
 
 impl RunJournal {
     /// Persist the plan and open the journal, before the first test runs.
-    pub(crate) fn open(&self, state_root: &Path, plan: &AccountingPlan) -> Result<AccountingPaths, DevError> {
+    pub(crate) fn open(&self, console: &ConsoleSession, state_root: &Path, plan: &AccountingPlan) -> Result<AccountingPaths, DevError> {
         if !is_run_id(&plan.run_id) {
             return Err(DevError::Build(format!(
                 "invalid accounting run id {:?}",
@@ -469,7 +470,7 @@ impl RunJournal {
             .map_err(|e| DevError::io_at("cannot create accounting run", &dir, e))?;
         let journal_path = dir.join("journal.jsonl");
         let prepared = (|| -> Result<_, DevError> {
-            crate::atomic_write::replace_no_follow_logged(&plan_path, &body.bytes)
+            crate::atomic_write::replace_no_follow_logged(console, &plan_path, &body.bytes)
                 .map_err(|e| DevError::io_at("cannot write accounting plan", &plan_path, e))?;
             let mut journal = JournalFile {
                 file: File::create_new(&journal_path)
@@ -490,7 +491,7 @@ impl RunJournal {
             Ok(files) => files,
             Err(e) => {
                 if let Err(cleanup) = std::fs::remove_dir_all(&dir) {
-                    output::detail(&format!(
+                    console.detail(&format!(
                         "could not remove incomplete accounting run {}: {cleanup}",
                         output::path(&dir)
                     ));
@@ -502,7 +503,7 @@ impl RunJournal {
         *self.marker.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = MarkerSlot::Armed(marker);
         drop(writer);
         for failure in prune_accounting_runs(&base, &plan.run_id, ACCOUNTING_RUNS_KEPT) {
-            output::warn(&format!("accounting retention: {failure}"));
+            console.warn(&format!("accounting retention: {failure}"));
         }
         Ok(AccountingPaths {
             plan: plan_path,
@@ -515,6 +516,7 @@ impl RunJournal {
 #[test]
 #[allow(clippy::unwrap_used)]
 fn accounting_keeps_legacy_ids_and_refuses_to_overwrite_a_run() {
+    let console = &ConsoleSession::new();
     let journal = RunJournal::default();
     let root = crate::test_scratch::scratch("accounting", "exclusive_run");
     let token = RunToken::parse("0123456789abcdef0123456789abcdef").unwrap();
@@ -538,7 +540,7 @@ fn accounting_keeps_legacy_ids_and_refuses_to_overwrite_a_run() {
             ..AccountingPlan::default()
         };
         assert!(matches!(
-            journal.open(&root, &plan),
+            journal.open(console, &root, &plan),
             Err(DevError::IoContext { path: Some(path), source, .. })
                 if path == dir && source.raw_os_error() == Some(libc::EEXIST)
         ));
@@ -676,7 +678,7 @@ impl RunJournal {
     }
 
     /// Close the journal and report whether a marker claim was unconfirmed.
-    pub(crate) fn close(&self, watchdog_fired: impl FnOnce() -> bool) -> bool {
+    pub(crate) fn close(&self, console: &ConsoleSession, watchdog_fired: impl FnOnce() -> bool) -> bool {
         let mut writer = self.writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(mut journal) = writer.take() else {
             return false;
@@ -695,7 +697,7 @@ impl RunJournal {
         journal.record(&JournalRecord::Closed);
         drop(writer);
         if let Some(e) = journal.failed {
-            output::warn(&format!("could not finish accounting journal {}: {e}", output::path(&journal.path)));
+            console.warn(&format!("could not finish accounting journal {}: {e}", output::path(&journal.path)));
         }
         unconfirmed
     }
@@ -1178,12 +1180,13 @@ mod journal_tests {
 
     #[test]
     fn watchdog_uses_its_own_file_and_replays_once_even_after_close() {
+        let console = &crate::output::ConsoleSession::new();
         let journal = RunJournal::default();
         let dir = crate::test_scratch::scratch("accounting", "separate_watchdog");
         let plan = plan("100-2");
-        let paths = journal.open(&dir, &plan).unwrap();
+        let paths = journal.open(console, &dir, &plan).unwrap();
         let before = std::fs::read(&paths.journal).unwrap();
-        journal.write_watchdog_marker();
+        journal.write_watchdog_marker(console);
         assert_eq!(std::fs::read(&paths.journal).unwrap(), before);
         assert_eq!(std::fs::read(paths.journal.with_file_name(WATCHDOG_FILE)).unwrap(), b"1");
 
@@ -1191,8 +1194,8 @@ mod journal_tests {
         assert!(!closed && errors.is_empty(), "{errors:?}");
         assert_eq!(records.last(), Some(&watchdog_record()));
 
-        let unconfirmed = journal.close(|| false);
-        journal.write_watchdog_marker();
+        let unconfirmed = journal.close(console, || false);
+        journal.write_watchdog_marker(console);
         let (records, closed, errors) = read_journal(&paths.journal);
         assert!(closed && errors.is_empty(), "{errors:?}");
         assert_eq!(records.iter().filter(|r| is_watchdog_record(r)).count(), 1);
@@ -1202,23 +1205,24 @@ mod journal_tests {
 
     #[test]
     fn a_tap_and_watchdog_keep_their_own_run() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("accounting", "stale_tap");
         let first = Arc::new(CheckRun::new(None));
-        let first_paths = first.journal.open(&dir, &plan("100-1")).unwrap();
+        let first_paths = first.journal.open(console, &dir, &plan("100-1")).unwrap();
         let old = LaneTap::for_run(0, Some(&first));
         let second = Arc::new(CheckRun::new(None));
-        let second_paths = second.journal.open(&dir, &plan("100-2")).unwrap();
+        let second_paths = second.journal.open(console, &dir, &plan("100-2")).unwrap();
         let live = LaneTap::for_run(0, Some(&second));
 
         old.record(JournalRecord::LaneStarted { lane: 0 });
         live.record(JournalRecord::LaneStarted { lane: 0 });
-        first.journal.write_watchdog_marker();
+        first.journal.write_watchdog_marker(console);
         old.finish(false);
-        first.close_journal();
+        first.close_journal(console);
         assert!(!old.record_acknowledged(JournalRecord::LaneStarted { lane: 0 }));
-        first.journal.write_watchdog_marker();
+        first.journal.write_watchdog_marker(console);
         live.finish(true);
-        second.close_journal();
+        second.close_journal(console);
 
         for (paths, passed) in [(first_paths, false), (second_paths, true)] {
             let (records, closed, errors) = read_journal(&paths.journal);

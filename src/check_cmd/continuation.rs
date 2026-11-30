@@ -34,8 +34,8 @@ fn candidates_of(recon: &Reconciliation) -> impl Iterator<Item = &Accounted> {
 }
 
 /// Close the focused test's journal and pass its marker result to reconciliation.
-pub(crate) fn close_run_journal() -> bool {
-    active_check_run().is_some_and(|run| run.close_journal())
+pub(crate) fn close_run_journal(console: &ConsoleSession) -> bool {
+    active_check_run().is_some_and(|run| run.close_journal(console))
 }
 
 /// Read the persisted journal and reconcile it against the plan. The

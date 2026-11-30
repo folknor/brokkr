@@ -1,3 +1,4 @@
+use crate::output::ConsoleSession;
 use std::collections::HashSet;
 
 use serde::Deserialize;
@@ -66,7 +67,10 @@ impl SluggrsConfig {
 }
 
 /// Parse and validate the required `[sluggrs]` section.
-pub(crate) fn parse(value: Option<&toml::Value>) -> Result<SluggrsConfig, DevError> {
+pub(crate) fn parse(
+    console: &ConsoleSession,
+    value: Option<&toml::Value>,
+) -> Result<SluggrsConfig, DevError> {
     let value = value.ok_or_else(|| {
         DevError::Config("missing required [sluggrs] section in brokkr.toml".into())
     })?;
@@ -76,6 +80,7 @@ pub(crate) fn parse(value: Option<&toml::Value>) -> Result<SluggrsConfig, DevErr
         .map_err(|e: toml::de::Error| DevError::Config(format!("sluggrs: {e}")))?;
     config.validate()?;
     policy::warn_nonfinite_threshold(
+        console,
         "[sluggrs].pixel_diff_threshold",
         config.pixel_diff_threshold,
     );
@@ -87,9 +92,12 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::unwrap_in_result)]
     use super::*;
 
-    fn parse_str(body: &str) -> Result<SluggrsConfig, DevError> {
+    fn parse_str(
+        console: &crate::output::ConsoleSession,
+        body: &str,
+    ) -> Result<SluggrsConfig, DevError> {
         let table: toml::Table = toml::from_str(body).unwrap();
-        parse(table.get("sluggrs"))
+        parse(console, table.get("sluggrs"))
     }
 
     const BASE: &str = "[sluggrs]\nwidth = 64\nheight = 64\npixel_diff_threshold = 0.5\n\
@@ -97,7 +105,9 @@ mod tests {
 
     #[test]
     fn historical_dimensions_and_thresholds_still_load() {
+        let console = &crate::output::ConsoleSession::new();
         let cfg = parse_str(
+            console,
             "[sluggrs]\nwidth = 0\nheight = 4294967295\npixel_diff_threshold = nan\n\
              snapshot = []\n",
         )
@@ -108,13 +118,15 @@ mod tests {
 
     #[test]
     fn comparison_policy_defaults_and_validation() {
-        let cfg = parse_str(BASE).unwrap();
+        let console = &crate::output::ConsoleSession::new();
+        let cfg = parse_str(console, BASE).unwrap();
         assert_eq!(cfg.comparison_policy().regression_tolerance, 0.5);
         assert_eq!(cfg.comparison_policy().pixel_fuzz_percent, 5);
 
-        let cfg = parse_str(&format!(
-            "{BASE}regression_tolerance = 0.0\npixel_fuzz_percent = 10\n"
-        ))
+        let cfg = parse_str(
+            console,
+            &format!("{BASE}regression_tolerance = 0.0\npixel_fuzz_percent = 10\n"),
+        )
         .unwrap();
         assert_eq!(cfg.comparison_policy().regression_tolerance, 0.0);
         assert_eq!(cfg.comparison_policy().pixel_fuzz_percent, 10);
@@ -125,7 +137,7 @@ mod tests {
             ("pixel_fuzz_percent", "101"),
             ("pixel_fuzz_percent", "-1"),
         ] {
-            let err = parse_str(&format!("{BASE}{key} = {bad}\n"))
+            let err = parse_str(console, &format!("{BASE}{key} = {bad}\n"))
                 .expect_err(&format!("{key} = {bad} accepted"));
             assert!(err.to_string().contains(key), "{key}: {err}");
         }

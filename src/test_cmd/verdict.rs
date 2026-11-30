@@ -1,5 +1,6 @@
 //! Test outcome classification and user-facing verdicts.
 
+use crate::output::ConsoleSession;
 use std::cell::RefCell;
 use std::path::Path;
 use std::time::Duration;
@@ -299,6 +300,7 @@ pub(super) fn aggregate_exit(
 /// just the footer.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) fn run_one(
+    console: &ConsoleSession,
     launch: test_runner::Launch<'_>,
     args: test_runner::LibtestArgs,
     cwd: &Path,
@@ -315,27 +317,31 @@ pub(super) fn run_one(
     let sink: Option<LineSink> = buffered.then(LineSink::default);
     let built_tag = tag.to_owned();
     let run = test_runner::run_libtest(
+        console,
         launch,
         test_runner::LibtestInvocation {
             args,
             cwd,
             state_root,
             env,
-            context: test_runner::RunContext::process(),
+            context: test_runner::RunContext::process(console),
             abort: None,
         },
         shape.ceilings.clone(),
         &shape.observe,
-        test_stdout_forwarder(sink.clone(), direct),
+        test_stdout_forwarder(console, sink.clone(), direct),
         // A direct run has no cargo compile phase: everything on its stderr
         // is the test talking.
-        make_stderr_forwarder(sink.clone(), direct),
-        move |elapsed| {
-            if announce {
-                output::test_msg(&format!(
-                    "{built_tag}: built in {}; running tests",
-                    output::format_duration(elapsed)
-                ));
+        make_stderr_forwarder(console, sink.clone(), direct),
+        {
+            let console = console.clone();
+            move |elapsed| {
+                if announce {
+                    console.test_msg(&format!(
+                        "{built_tag}: built in {}; running tests",
+                        output::format_duration(elapsed)
+                    ));
+                }
             }
         },
     )?;
@@ -372,20 +378,28 @@ pub(super) fn run_one(
             && !diagnostics.is_empty()
         {
             if show {
-                output::error(diagnostics);
+                console.error(diagnostics);
             } else {
-                output::detail(diagnostics);
+                console.detail(diagnostics);
             }
         }
     };
     if verdict == LaneVerdict::BudgetBlown {
         replay_stderr(true);
         if let Some(hung) = &run.hung {
-            return Ok(report_hung(shape, hung, &wall, cwd, repeat_state, sink));
+            return Ok(report_hung(
+                console,
+                shape,
+                hung,
+                &wall,
+                cwd,
+                repeat_state,
+                sink,
+            ));
         }
-        flush_sink(sink, false);
+        flush_sink(console, sink, false);
         let reason = "the runner observed a test budget expiry";
-        output::test_msg(&format!("FAIL {tag} ({wall}) - {reason}"));
+        console.test_msg(&format!("FAIL {tag} ({wall}) - {reason}"));
         return Ok(RunReport::timed_out(target, reason.into()));
     }
     if verdict == LaneVerdict::Stopped {
@@ -401,8 +415,8 @@ pub(super) fn run_one(
         // twice would answer `true` then `false` and suppress the block it
         // just decided to show.
         let first = repeat_state.first_build_failure(&report.diagnostics);
-        flush_sink(sink, !first);
-        report.print(first);
+        flush_sink(console, sink, !first);
+        report.print(console, first);
         return Ok(RunReport::bare(Outcome::BuildFailed));
     }
 
@@ -472,9 +486,9 @@ pub(super) fn run_one(
         // printed in full on an earlier iteration of this sweep - the footer
         // carries the list. The state is per sweep, so the key needs no sweep.
         let first = repeat_state.first_sighting(&failure_set_key(&failures));
-        flush_sink(sink, !first);
+        flush_sink(console, sink, !first);
         replay_stderr(first);
-        print_fail_footer(tag, shape.test_tag, &wall, &failures);
+        print_fail_footer(console, tag, shape.test_tag, &wall, &failures);
         return Ok(RunReport {
             outcome: Outcome::Fail,
             timed_out: false,
@@ -502,7 +516,7 @@ pub(super) fn run_one(
     //   this command always passes `--include-ignored`, but the check should
     //   say what it means rather than rely on a flag elsewhere staying put.
     if verdict == LaneVerdict::Pass && run.outcome.terminal_count() == 0 {
-        flush_sink(sink, false);
+        flush_sink(console, sink, false);
         replay_stderr(false);
         return Ok(RunReport::bare(Outcome::NoMatch));
     }
@@ -518,14 +532,21 @@ pub(super) fn run_one(
     // message - a partial report is useful, it just is not a pass.
     if verdict == LaneVerdict::Incomplete {
         let reason = run.outcome.incomplete_reason();
-        flush_sink(sink, false);
+        flush_sink(console, sink, false);
         replay_stderr(true);
-        return Ok(report_incomplete(tag, target, &wall, &reason, &run.outcome));
+        return Ok(report_incomplete(
+            console,
+            tag,
+            target,
+            &wall,
+            &reason,
+            &run.outcome,
+        ));
     }
 
-    flush_sink(sink, false);
+    flush_sink(console, sink, false);
     replay_stderr(false);
-    output::test_msg(&format!("PASS {tag} ({wall})"));
+    console.test_msg(&format!("PASS {tag} ({wall})"));
     Ok(RunReport::bare(Outcome::Pass))
 }
 
@@ -535,10 +556,11 @@ pub(super) fn run_one(
 /// A proc macro's lookalike terminator, which nothing tells from cargo's,
 /// only shows the rest of the build's records live; it decides nothing.
 fn test_stdout_forwarder(
+    console: &ConsoleSession,
     sink: Option<LineSink>,
     direct: bool,
 ) -> impl FnMut(&str) + Send + 'static {
-    let mut forward = make_stdout_forwarder(sink);
+    let mut forward = make_stdout_forwarder(console, sink);
     let mut reading_build = !direct;
     move |line| {
         if reading_build && let Some(record) = check_cmd::CargoRecord::parse(line) {
@@ -614,6 +636,7 @@ pub(super) fn failure_kind(name: &str, listed: Option<&[String]>) -> FailureKind
 /// diagnosis prints in full: a hang stops the run, so no later iteration or
 /// sweep reaches this with the signature already recorded.
 pub(super) fn report_hung(
+    console: &ConsoleSession,
     shape: &OneRun<'_>,
     hung: &test_runner::HungTest,
     wall: &str,
@@ -623,20 +646,20 @@ pub(super) fn report_hung(
 ) -> RunReport {
     let named = hung.attribution.test_name().unwrap_or("");
     let first = repeat_state.first_sighting(&format!("{}|hung {named}", shape.target));
-    flush_sink(sink, !first);
+    flush_sink(console, sink, !first);
     if first {
-        output::error(&test_runner::format_hung_test(hung, cwd));
+        console.error(&test_runner::format_hung_test(hung, cwd));
     }
     let secs = hung.ceiling.as_secs();
     if let Some(test_tag) = hung_test_tag(shape, hung)
         && let Some(name) = hung.attribution.test_name()
     {
-        output::test_msg(&format!(
+        console.test_msg(&format!(
             "FAIL {} - hung test exceeded {secs}s",
             test_tag(name, wall)
         ));
     } else {
-        output::test_msg(&format!(
+        console.test_msg(&format!(
             "FAIL {} ({wall}) - hung test exceeded {secs}s",
             shape.tag
         ));
@@ -708,10 +731,14 @@ fn discovery_mismatch(
 /// a lock nobody will release, a runaway child - is still there for the next
 /// iteration and the next sweep to inherit. The repeat summary still prints, so
 /// the iterations that did run are not lost.
-pub(super) fn stop_for_budget(reports: &[SweepReport<'_>], repeat: u32) -> DevError {
+pub(super) fn stop_for_budget(
+    console: &ConsoleSession,
+    reports: &[SweepReport<'_>],
+    repeat: u32,
+) -> DevError {
     if repeat > 1 {
         for line in format_repeat_summary(reports) {
-            output::test_msg(&line);
+            console.test_msg(&line);
         }
     }
     // The hung test's FAIL line and diagnosis already printed. Its budget
@@ -756,11 +783,11 @@ pub(super) fn doc_build_failure(tag: &str, wall: &str, stderr_text: &str) -> Doc
 impl DocBuildFailure {
     /// Print the report after the held display was flushed. `first` is the
     /// sweep's first sighting of these diagnostics.
-    fn print(&self, first: bool) {
+    fn print(&self, console: &ConsoleSession, first: bool) {
         if first {
-            output::error(&self.diagnostics);
+            console.error(&self.diagnostics);
         }
-        output::test_msg(&self.verdict);
+        console.test_msg(&self.verdict);
     }
 }
 
@@ -774,6 +801,7 @@ impl DocBuildFailure {
 /// trying. The observed counts still go in the message, because a partial report
 /// is useful - it just is not a pass.
 pub(super) fn report_incomplete(
+    console: &ConsoleSession,
     tag: &str,
     target: &str,
     wall: &str,
@@ -781,7 +809,7 @@ pub(super) fn report_incomplete(
     outcome: &test_runner::ExecutionOutcome,
 ) -> RunReport {
     let (passed, failed, ignored) = outcome.counts();
-    output::test_msg(&format!(
+    console.test_msg(&format!(
         "FAIL {tag} ({wall}) - the test stream did not finish reporting: {reason}. \
          Observed {passed} passed, {failed} failed, {ignored} ignored. The observation stream \
          stopped before it could establish a complete run."
@@ -894,6 +922,7 @@ pub(super) fn describe_harness_status(status: &crate::output::Ending) -> String 
 /// sole failure - a test failure beside a harness failure keeps the
 /// filter-led form, since the harness failure has no test name to lead with.
 pub(super) fn print_fail_footer(
+    console: &ConsoleSession,
     tag: &str,
     test_tag: Option<&TestTag<'_>>,
     wall: &str,
@@ -909,16 +938,16 @@ pub(super) fn print_fail_footer(
             (None, Some(l)) => format!(" - @ {l}"),
             (None, None) => String::new(),
         };
-        output::test_msg(&format!("FAIL {}{detail}", test_tag(&only.what, wall)));
+        console.test_msg(&format!("FAIL {}{detail}", test_tag(&only.what, wall)));
     } else if let [only] = failures {
-        output::test_msg(&format!("FAIL {tag} ({wall}) - {}", only.describe()));
+        console.test_msg(&format!("FAIL {tag} ({wall}) - {}", only.describe()));
     } else {
-        output::test_msg(&format!(
+        console.test_msg(&format!(
             "FAIL {tag} ({wall}) - {} failures:",
             failures.len()
         ));
         for f in failures {
-            output::test_msg(&format!("  {}", f.describe()));
+            console.test_msg(&format!("  {}", f.describe()));
         }
     }
 }
@@ -962,7 +991,8 @@ mod tests {
 
     #[test]
     fn an_expired_test_budget_exits_as_a_test_failure() {
-        let result = Err(stop_for_budget(&[], 1));
+        let console = &crate::output::ConsoleSession::new();
+        let result = Err(stop_for_budget(console, &[], 1));
         let verdict = ProcessVerdict::from_result(&result);
         assert!(matches!(verdict, ProcessVerdict::SilentExit(1)));
     }
@@ -1009,6 +1039,7 @@ mod tests {
 
     #[test]
     fn cargo_machine_records_are_hidden_only_during_the_build() {
+        let console = &crate::output::ConsoleSession::new();
         let artifact = r#"{"reason":"compiler-artifact","package_id":"example"}"#;
         let finished = r#"{"reason":"build-finished","success":true}"#;
         for (direct, expected) in [
@@ -1016,7 +1047,7 @@ mod tests {
             (true, vec![artifact, "build note", finished, artifact]),
         ] {
             let sink = LineSink::default();
-            let mut forward = test_stdout_forwarder(Some(LineSink::clone(&sink)), direct);
+            let mut forward = test_stdout_forwarder(console, Some(LineSink::clone(&sink)), direct);
             for line in [artifact, "build note", finished, artifact] {
                 forward(line);
             }

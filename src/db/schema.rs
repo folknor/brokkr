@@ -321,6 +321,7 @@ mod tests {
 
     #[test]
     fn preview_preserves_embedded_sidecar_rows_and_force_refuses_to_drop_them() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("db-results", "embedded_sidecar");
         let results_path = dir.join("results.db");
         let sidecar_path = dir.join("sidecar.db");
@@ -344,7 +345,7 @@ mod tests {
             .select_runs(crate::db::RunSelector::Uuid("old"))
             .unwrap();
         assert_eq!(targets.len(), 1);
-        let row = store.result_preview(&targets[0]).unwrap().unwrap();
+        let row = store.result_preview(console, &targets[0]).unwrap().unwrap();
         assert_eq!(row.command, "inspect");
         drop(store);
 

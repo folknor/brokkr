@@ -43,6 +43,7 @@
 //! `cgroup.kill` or `cgroup.freeze` to stop a run - it would stop the holder
 //! before its cleanup.
 
+use crate::output::ConsoleSession;
 use std::borrow::Cow;
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::File;
@@ -75,6 +76,7 @@ static STRANDED: AtomicBool = AtomicBool::new(false);
 
 /// The hold's ownership of its group: restores the holder on drop.
 pub(crate) struct HoldCgroup {
+    console: ConsoleSession,
     parent: OwnedFd,
     name: CString,
     /// The holder's cgroup path inside the group, as `/proc/self/cgroup`
@@ -97,15 +99,15 @@ pub(crate) struct CgroupMembers {
 }
 
 /// Create the group and move the holder into it, reporting an omitted layer.
-pub(crate) fn enter(acq: &AcqId) -> Option<(HoldCgroup, CgroupView)> {
-    match setup(acq) {
+pub(crate) fn enter(console: &ConsoleSession, acq: &AcqId) -> Option<(HoldCgroup, CgroupView)> {
+    match setup(console, acq) {
         Ok(accounting) => Some(accounting),
         Err(SetupError::Unavailable(reason)) => {
-            crate::output::detail_or_console(&format!("accounting cgroup skipped: {reason}"));
+            console.detail_or_console(&format!("accounting cgroup skipped: {reason}"));
             None
         }
         Err(SetupError::Failed(reason) | SetupError::TryNextMount(reason)) => {
-            crate::output::warn(&format!("accounting cgroup setup failed: {reason}"));
+            console.warn(&format!("accounting cgroup setup failed: {reason}"));
             None
         }
     }
@@ -148,7 +150,7 @@ impl SetupError {
 
 type ParentId = (libc::dev_t, libc::ino_t);
 
-fn setup(acq: &AcqId) -> Result<(HoldCgroup, CgroupView), SetupError> {
+fn setup(console: &ConsoleSession, acq: &AcqId) -> Result<(HoldCgroup, CgroupView), SetupError> {
     use SetupError::Unavailable;
 
     if STRANDED.load(Ordering::Relaxed) {
@@ -196,7 +198,7 @@ fn setup(acq: &AcqId) -> Result<(HoldCgroup, CgroupView), SetupError> {
         }
         // Finish setup on success or a terminal error. Only an error another
         // mount might avoid goes back through the selection loop.
-        match enter_at(parent, &group, acq) {
+        match enter_at(console, parent, &group, acq) {
             Err(error @ SetupError::TryNextMount(_)) => Err(error),
             result => Ok(result),
         }
@@ -295,6 +297,7 @@ fn check_parent(
 }
 
 fn enter_at(
+    console: &ConsoleSession,
     parent: OwnedFd,
     group: &Path,
     acq: &AcqId,
@@ -318,6 +321,7 @@ fn enter_at(
         }
     };
     let hold = HoldCgroup {
+        console: console.clone(),
         parent,
         name,
         inside: group.join(&name_str),
@@ -377,6 +381,7 @@ fn open_and_enter_child(parent: RawFd, name: &OsStr, acq: &AcqId) -> Result<Owne
 
 impl Drop for HoldCgroup {
     fn drop(&mut self) {
+        let console = &self.console;
         // A verified move elsewhere by someone else is not ours to undo. An
         // unreadable location is not a verified move: restore then too, and
         // report a failure like any other.
@@ -386,7 +391,7 @@ impl Drop for HoldCgroup {
         {
             STRANDED.store(true, Ordering::Relaxed);
             let inside = crate::output::path(&self.inside).to_string();
-            crate::output::warn(&format!(
+            console.warn(&format!(
                 "could not move brokkr back out of its accounting cgroup {inside:?}: {err}; \
                  later holds by this process skip the cgroup layer"
             ));

@@ -14,6 +14,7 @@
 //! preflight writes its own fix-it text; a failure of brokkr's own
 //! machinery still ends the preflight.
 
+use crate::output::ConsoleSession;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -28,6 +29,7 @@ use crate::process::spawn::{ChildPolicy, ExactSpawnError};
 
 /// The builtins' side for one arm's preflight.
 pub(super) struct PreflightHost {
+    pub(super) console: ConsoleSession,
     pub(super) config: Arc<lua::Value>,
     /// The live project root, every child's working directory.
     pub(super) cwd: PathBuf,
@@ -46,6 +48,7 @@ impl PreflightHost {
     /// Launch one external program and wait for it and its lease.
     fn launch(
         &self,
+        console: &ConsoleSession,
         name: &str,
         argv: &[String],
         env: &[(String, String)],
@@ -66,12 +69,13 @@ impl PreflightHost {
         })?;
         // The hold before the lease, which it would otherwise have to release.
         let hold = super::host::launch_hold()?;
-        let lease = crate::reservations::LaunchSpec::admit_child()
+        let lease = crate::reservations::LaunchSpec::admit_child(console)
             .map_err(|e| Abort::Machinery(format!("cannot admit {name}: {e}")))?;
         let env: Vec<(&str, &str)> = env.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
         let arg_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-        let guard = crate::shutdown::SigtermGuard::install();
+        let guard = crate::shutdown::SigtermGuard::install(console);
         let command = ChildPolicy::plain().exact(
+            console,
             &resolved.path,
             &arg_refs,
             Some(&self.cwd),
@@ -86,7 +90,7 @@ impl PreflightHost {
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped());
-                command.spawn_reserved(lease)
+                command.spawn_reserved(console, lease)
             }
             Err(error) => Err((ExactSpawnError::Setup(error), lease)),
         };
@@ -95,7 +99,7 @@ impl PreflightHost {
             Err((error, lease)) => {
                 drop(guard);
                 // Never spawned: the lease has no holder to wait for.
-                drop(lease.finish());
+                drop(lease.finish(console));
                 return start_failed(name, program_str, &error);
             }
         };
@@ -103,8 +107,9 @@ impl PreflightHost {
             |child| {
                 let registration = hold
                     .as_ref()
-                    .and_then(|hold| hold.register_child(child.id()));
+                    .and_then(|hold| hold.register_child(console, child.id()));
                 let run = crate::output::child::supervise_child(
+                    console,
                     child,
                     name,
                     start,
@@ -126,7 +131,7 @@ impl PreflightHost {
                 drop(guard);
                 run
             },
-            |lease, _| lease.finish(),
+            |lease, _| lease.finish(console),
         );
         finished(name, program, run, released)
     }
@@ -272,14 +277,16 @@ impl lua::Host for PreflightHost {
     fn begin_block(&mut self, _at: Instant) {}
 
     fn binary(&mut self, words: Vec<Word>, options: CallOptions) -> Result<CallOutcome, Abort> {
+        let console = &self.console;
         stopping()?;
         let call = crate::bench::policy::declare_preflight(words, options)?;
-        self.launch(&call.program, &call.argv, &call.env, call.deadline)
+        self.launch(console, &call.program, &call.argv, &call.env, call.deadline)
     }
 
     fn since(&mut self, sha: &str) -> Result<bool, Abort> {
+        let console = &self.console;
         stopping()?;
-        self.since.ask(sha)
+        self.since.ask(console, sha)
     }
 
     fn output(&mut self, _: &str) -> Result<HandleRef, Abort> {

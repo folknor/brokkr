@@ -1,6 +1,7 @@
 //! Streaming output cleanup, repeat suppression, and reproduction labels.
 
-use crate::output::{self, Stream};
+use crate::output::ConsoleSession;
+use crate::output::Stream;
 use crate::test_runner;
 
 use super::run::SweepPlan;
@@ -59,15 +60,24 @@ pub(super) type LineSink = std::sync::Arc<std::sync::Mutex<Vec<(Stream, String)>
 /// passing run's goes to the run log only. Once per distinct line per sweep,
 /// so a test failing on every `-N` iteration names its invocation once, and
 /// another sweep's failure names it again beside its own block.
-pub(super) fn show_reproduction(repeat_state: &RepeatState, failed: bool, invocation: &str) {
+pub(super) fn show_reproduction(
+    console: &ConsoleSession,
+    repeat_state: &RepeatState,
+    failed: bool,
+    invocation: &str,
+) {
     if failed {
-        show_failed_invocation(repeat_state, invocation);
+        show_failed_invocation(console, repeat_state, invocation);
     }
 }
 
-pub(super) fn show_failed_invocation(repeat_state: &RepeatState, invocation: &str) {
+pub(super) fn show_failed_invocation(
+    console: &ConsoleSession,
+    repeat_state: &RepeatState,
+    invocation: &str,
+) {
     if repeat_state.first_hint(invocation) {
-        output::run_msg(invocation);
+        console.run_msg(invocation);
     }
 }
 
@@ -105,7 +115,7 @@ pub(super) fn lone_test_tag(
 
 /// Replay a repeat's display buffer with each line's original stream.
 /// Drop the buffer if an earlier run already showed the same failure.
-pub(super) fn flush_sink(sink: Option<LineSink>, suppress: bool) {
+pub(super) fn flush_sink(console: &ConsoleSession, sink: Option<LineSink>, suppress: bool) {
     let Some(s) = sink else { return };
     if suppress {
         return;
@@ -115,12 +125,16 @@ pub(super) fn flush_sink(sink: Option<LineSink>, suppress: bool) {
         .map(|mut v| std::mem::take(&mut *v))
         .unwrap_or_default();
     for (stream, line) in lines {
-        output::child_line(stream, &line);
+        console.child_line(stream, &line);
     }
 }
 
-pub(super) fn make_stdout_forwarder(sink: Option<LineSink>) -> impl FnMut(&str) + Send + 'static {
+pub(super) fn make_stdout_forwarder(
+    console: &ConsoleSession,
+    sink: Option<LineSink>,
+) -> impl FnMut(&str) + Send + 'static {
     let mut cond = StdoutCondenser::new();
+    let console = console.clone();
     move |line| {
         let lines = cond.next(line);
         if lines.is_empty() {
@@ -133,7 +147,7 @@ pub(super) fn make_stdout_forwarder(sink: Option<LineSink>) -> impl FnMut(&str) 
             return;
         }
         for line in lines {
-            output::child_line(Stream::Out, &line);
+            console.child_line(Stream::Out, &line);
         }
     }
 }
@@ -196,6 +210,7 @@ impl StdoutCondenser {
 /// `Running ...` line will ever arrive to switch it over - without this its
 /// whole stderr was filtered as compile output.
 pub(super) fn make_stderr_forwarder(
+    console: &ConsoleSession,
     sink: Option<LineSink>,
     direct: bool,
 ) -> impl FnMut(&str) + Send + 'static {
@@ -206,6 +221,7 @@ pub(super) fn make_stderr_forwarder(
     let mut in_test_phase = direct;
     let mut in_compile_block = false;
     let mut prev_blank = true;
+    let console = console.clone();
     move |line| {
         let want = if is_cargo_running_line(line) {
             in_test_phase = true;
@@ -228,7 +244,7 @@ pub(super) fn make_stderr_forwarder(
                     }
                     return;
                 }
-                output::child_line(Stream::Err, line);
+                console.child_line(Stream::Err, line);
             }
         }
     }
@@ -381,8 +397,9 @@ mod tests {
     #[test]
     #[allow(clippy::expect_used)]
     fn cargo_doctest_banner_ends_compile_stderr_filtering() {
+        let console = &crate::output::ConsoleSession::new();
         let sink = LineSink::default();
-        let mut forward = make_stderr_forwarder(Some(std::sync::Arc::clone(&sink)), false);
+        let mut forward = make_stderr_forwarder(console, Some(std::sync::Arc::clone(&sink)), false);
         for line in [
             "   Compiling example v0.1.0",
             "warning: compile diagnostic",

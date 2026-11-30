@@ -15,6 +15,7 @@
 //! to reserved names are outside the transaction's pathname replacement
 //! guarantee.
 
+use crate::output::ConsoleSession;
 use std::fs::{File, Metadata, Permissions};
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
@@ -371,13 +372,14 @@ fn remove_verified(dir: &Directory, path: &Path, meta: &Metadata) -> Result<bool
     Ok(true)
 }
 
-fn discard_scratch(dir: &Directory, path: &Path, meta: &Metadata) {
+fn discard_scratch(console: &ConsoleSession, dir: &Directory, path: &Path, meta: &Metadata) {
     if let Err(error) = remove_verified(dir, path, meta) {
-        output::warn(&error.to_string());
+        console.warn(&error.to_string());
     }
 }
 
 fn write_scratch(
+    console: &ConsoleSession,
     dir: &Directory,
     path: &Path,
     original: &Regular,
@@ -405,7 +407,7 @@ fn write_scratch(
         file.sync_all()
     })();
     if let Err(error) = written {
-        discard_scratch(dir, path, &meta);
+        discard_scratch(console, dir, path, &meta);
         return Err(io_error(
             &format!("cargo config strip: cannot write {shown}"),
             &error,
@@ -469,17 +471,19 @@ pub(crate) fn recover(dir: &Path) -> Result<(), DevError> {
 /// A filtered config in place. Drop restores through the same directory.
 #[derive(Debug)]
 pub struct Installed {
+    console: ConsoleSession,
     dir: Arc<Directory>,
     names: Names,
 }
 
 impl Drop for Installed {
     fn drop(&mut self) {
+        let console = &self.console;
         let Some(_guard) = txn() else {
             return;
         };
         if let Err(error) = recover_name(&self.dir, &self.names) {
-            output::warn(&error.to_string());
+            console.warn(&error.to_string());
         }
     }
 }
@@ -487,6 +491,7 @@ impl Drop for Installed {
 /// Apply filter to the actual file moved aside, and install the returned body.
 /// Returning None restores the original without installing anything.
 pub(super) fn install_selected(
+    console: &ConsoleSession,
     dir: Arc<Directory>,
     n: Names,
     filter: impl FnOnce(&str) -> Result<Option<String>, DevError>,
@@ -530,7 +535,7 @@ pub(super) fn install_selected(
         }
     };
     let (_scratch, meta) =
-        write_scratch(&dir, &n.installing, &original, &body).map_err(put_back)?;
+        write_scratch(console, &dir, &n.installing, &original, &body).map_err(put_back)?;
     let publish = || -> Result<(), DevError> {
         if !current(&dir, &n.installing, &meta)? || !current(&dir, &n.original, &original.meta)? {
             return Err(conflict(&dir, &n));
@@ -538,7 +543,7 @@ pub(super) fn install_selected(
         mv(&dir, &n.installing, &n.live)
     };
     if let Err(error) = publish() {
-        discard_scratch(&dir, &n.installing, &meta);
+        discard_scratch(console, &dir, &n.installing, &meta);
         return Err(put_back(error));
     }
     match current(&dir, &n.live, &meta) {
@@ -555,16 +560,21 @@ pub(super) fn install_selected(
     }
     // Durability beyond process death is best effort.
     if let Err(error) = dir.sync() {
-        output::warn(&format!(
+        console.warn(&format!(
             "cargo config strip: cannot sync {}: {error}",
             output::path(&dir.path)
         ));
     }
-    Ok(Some(Installed { dir, names: n }))
+    Ok(Some(Installed {
+        console: console.clone(),
+        dir,
+        names: n,
+    }))
 }
 
 #[cfg(test)]
 fn install(
+    console: &ConsoleSession,
     live: &Path,
     filter: impl FnOnce(&str) -> Result<Option<String>, DevError>,
 ) -> Result<Option<Installed>, DevError> {
@@ -574,6 +584,7 @@ fn install(
         .and_then(|name| name.to_str())
         .ok_or_else(|| changed(live))?;
     install_selected(
+        console,
         Arc::new(Directory::open(cargo_dir)?),
         Names::new(cargo_dir, base),
         filter,
@@ -603,11 +614,12 @@ mod tests {
 
     #[test]
     fn install_then_drop_restores_bytes_and_mode() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = cargo_dir("roundtrip");
         let live = dir.join("config.toml");
         std::fs::write(&live, "a = 1\n").unwrap();
         std::fs::set_permissions(&live, std::fs::Permissions::from_mode(0o640)).unwrap();
-        let guard = install(&live, upper).unwrap().unwrap();
+        let guard = install(console, &live, upper).unwrap().unwrap();
         let installed = std::fs::read_to_string(&live).unwrap();
         assert!(installed.starts_with(MARKER), "{installed}");
         assert!(installed.ends_with("A = 1\n"));
@@ -623,20 +635,22 @@ mod tests {
 
     #[test]
     fn no_match_puts_the_original_back() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = cargo_dir("no_match");
         let live = dir.join("config.toml");
         std::fs::write(&live, "a = 1\n").unwrap();
-        assert!(install(&live, |_| Ok(None)).unwrap().is_none());
+        assert!(install(console, &live, |_| Ok(None)).unwrap().is_none());
         assert_eq!(std::fs::read_to_string(&live).unwrap(), "a = 1\n");
         assert!(!dir.join("config.toml.brokkr-original").exists());
     }
 
     #[test]
     fn an_edited_install_is_a_conflict_that_keeps_everything() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = cargo_dir("edited");
         let live = dir.join("config.toml");
         std::fs::write(&live, "a = 1\n").unwrap();
-        let guard = install(&live, upper).unwrap().unwrap();
+        let guard = install(console, &live, upper).unwrap().unwrap();
         // An editor saving by rename over the live path.
         let staged = dir.join("editor-tmp");
         std::fs::write(&staged, "edited = true\n").unwrap();
@@ -654,6 +668,7 @@ mod tests {
 
     #[test]
     fn recovery_handles_every_interrupted_state() {
+        let console = &crate::output::ConsoleSession::new();
         // Moved aside, never installed.
         let dir = cargo_dir("state_p1");
         std::fs::write(dir.join("config.toml.brokkr-original"), "o\n").unwrap();
@@ -669,7 +684,7 @@ mod tests {
         let dir = cargo_dir("state_p2");
         let live = dir.join("config.toml");
         std::fs::write(&live, "o\n").unwrap();
-        std::mem::forget(install(&live, upper).unwrap().unwrap());
+        std::mem::forget(install(console, &live, upper).unwrap().unwrap());
         recover(dir.parent().unwrap()).unwrap();
         assert_eq!(std::fs::read_to_string(&live).unwrap(), "o\n");
 
@@ -677,7 +692,7 @@ mod tests {
         let dir = cargo_dir("state_displaced");
         let live = dir.join("config.toml");
         std::fs::write(&live, "o\n").unwrap();
-        std::mem::forget(install(&live, upper).unwrap().unwrap());
+        std::mem::forget(install(console, &live, upper).unwrap().unwrap());
         std::fs::rename(&live, dir.join("config.toml.brokkr-displaced")).unwrap();
         recover(dir.parent().unwrap()).unwrap();
         assert_eq!(std::fs::read_to_string(&live).unwrap(), "o\n");
@@ -687,7 +702,7 @@ mod tests {
         let dir = cargo_dir("state_cleanup");
         let live = dir.join("config.toml");
         std::fs::write(&live, "o\n").unwrap();
-        std::mem::forget(install(&live, upper).unwrap().unwrap());
+        std::mem::forget(install(console, &live, upper).unwrap().unwrap());
         std::fs::rename(&live, dir.join("config.toml.brokkr-displaced")).unwrap();
         std::fs::rename(dir.join("config.toml.brokkr-original"), &live).unwrap();
         recover(dir.parent().unwrap()).unwrap();
@@ -697,10 +712,11 @@ mod tests {
 
     #[test]
     fn a_filtered_file_without_its_original_refuses() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = cargo_dir("orphan");
         let live = dir.join("config.toml");
         std::fs::write(&live, "o\n").unwrap();
-        std::mem::forget(install(&live, upper).unwrap().unwrap());
+        std::mem::forget(install(console, &live, upper).unwrap().unwrap());
         std::fs::remove_file(dir.join("config.toml.brokkr-original")).unwrap();
         assert!(recover(dir.parent().unwrap()).is_err());
         assert!(live.exists());

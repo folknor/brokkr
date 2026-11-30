@@ -408,6 +408,7 @@ enum SerialSweepEnd {
 /// what cargo printed.
 #[allow(clippy::too_many_arguments)]
 fn serial_sweep_end(
+    console: &ConsoleSession,
     success: bool,
     outcome: &test_runner::ExecutionOutcome,
     stdout: &str,
@@ -419,7 +420,7 @@ fn serial_sweep_end(
 ) -> SerialSweepEnd {
     let verdict = test_runner::lane_verdict(outcome);
     let streams = SerialStdout::split(stdout);
-    let diagnostics = owned_build_diagnostics(streams.build, stderr, owners);
+    let diagnostics = owned_build_diagnostics(console, streams.build, stderr, owners);
     if success && verdict == test_runner::LaneVerdict::Pass && gate.is_ok() {
         return SerialSweepEnd::Green(diagnostics);
     }
@@ -498,7 +499,12 @@ pub(crate) fn support_fingerprint_with(
 /// Build one binary package with the sweep's feature flags, returning the
 /// executables it produced. Compiler messages and manifest lints use the same
 /// structured diagnostic path as clippy and rustdoc.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The build uses both the support request and its enclosing sweep."
+)]
 fn run_sweep_pre_build(
+    console: &ConsoleSession,
     project_root: &Path,
     sweep: &PlannedSweep,
     req: &SupportRequest,
@@ -513,37 +519,48 @@ fn run_sweep_pre_build(
     // A pre-build is part of its sweep's shape: logged, shown as the status,
     // printed only under `--commands`.
     let shape = format!("build {package} (sweep: {})", sweep.label);
-    output::status(&shape);
-    output::detail(&shape);
+    console.status(&shape);
+    console.detail(&shape);
     let command = output::CommandLine {
         program: "cargo".as_ref(),
         args: &args,
         cwd: project_root,
     };
-    cargo_line(commands, &format!("{command} # sweep build {:?}", sweep.label));
+    cargo_line(
+        console,
+        commands,
+        &format!("{command} # sweep build {:?}", sweep.label),
+    );
 
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let env_refs: Vec<(&str, &str)> = env
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    let captured = run_check_cargo(&arg_refs, project_root, &env_refs)?;
+    let env_refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let captured = run_check_cargo(console, &arg_refs, project_root, &env_refs)?;
 
     let stdout = String::from_utf8_lossy(&captured.stdout);
     let stderr = String::from_utf8_lossy(&captured.stderr);
     if captured.success() {
-        let diagnostics = owned_build_diagnostics(&stdout, &stderr, owners);
+        let diagnostics = owned_build_diagnostics(console, &stdout, &stderr, owners);
         if let Some(warnings) = render_build_diagnostics("cargo build", &diagnostics, true) {
-            note_warning(&warnings, &sweep.label);
+            note_warning(console, &warnings, &sweep.label);
         }
         return checked_support_artifacts(&stdout, package);
     }
 
     // Printed even under `--commands`: the streamed line is neither adjacent
     // to this failure nor attributable among several runs.
-    let report = pre_build_failure_report(package, &sweep.label, &command, &stdout, &stderr, owners);
+    let report = pre_build_failure_report(
+        console,
+        package,
+        &sweep.label,
+        &command,
+        &stdout,
+        &stderr,
+        owners,
+    );
     let messages = std::iter::once(report.headline).chain(report.body);
-    Err(DevError::ReportedDiagnostic(output::report_errors(messages)))
+    Err(DevError::ReportedDiagnostic(
+        console.report_errors(messages),
+    ))
 }
 
 /// What a support pre-build cargo exited nonzero on reports, in print order.
@@ -558,6 +575,7 @@ struct PreBuildFailure {
 }
 
 fn pre_build_failure_report(
+    console: &ConsoleSession,
     package: &str,
     sweep_label: &str,
     command: &output::CommandLine<'_>,
@@ -567,7 +585,7 @@ fn pre_build_failure_report(
 ) -> PreBuildFailure {
     let headline = format!("build failed for package '{package}' in sweep '{sweep_label}'");
     let mut body = vec![format!("failing command: {command}")];
-    let diagnostics = owned_build_diagnostics(stdout, stderr, owners);
+    let diagnostics = owned_build_diagnostics(console, stdout, stderr, owners);
     if let Some(rendered) = render_build_diagnostics("cargo build", &diagnostics, false) {
         body.push(rendered);
     }
@@ -641,6 +659,7 @@ pub(crate) fn lane_selects_only_doctests(sweep: &PlannedSweep, forwarded: &Forwa
 /// this rediscovering form serves the fixtures.
 #[cfg(test)]
 fn serial_shim_fallback(
+    console: &ConsoleSession,
     root: &Path,
     forwarded: &ForwardedArgs,
     project_env: &[(String, String)],
@@ -655,6 +674,7 @@ fn serial_shim_fallback(
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
     let mut launch = match crate::rustflags::CargoLaunchConfig::discover(
+        console,
         root,
         crate::rustflags::EffectiveEnv::new(&cargo_env_refs),
     ) {
@@ -1011,6 +1031,7 @@ fn build_verifier_cancellation_discards_a_verdict_arriving_after_the_poll() {
 /// [`serial_sweep_end`] reports after the failing command and what cargo
 /// printed.
 fn gate_outcome(
+    console: &ConsoleSession,
     state: &crate::test_runner::GateState,
     strict: bool,
     cargo_succeeded: bool,
@@ -1034,17 +1055,28 @@ fn gate_outcome(
                 other.describe()
             ))),
         G::Drift(drift) => {
-            output::detail(&format!("test {unit}: {}; its inventory is unavailable", superseded_reason(drift)));
+            console.detail(&format!(
+                "test {unit}: {}; its inventory is unavailable",
+                superseded_reason(drift)
+            ));
             Ok(())
         }
         G::Expired => {
-            output::detail(&format!("test {unit}: {}; its inventory is unavailable", G::Expired.describe()));
+            console.detail(&format!(
+                "test {unit}: {}; its inventory is unavailable",
+                G::Expired.describe()
+            ));
             Ok(())
         }
         other => {
             let reason = other.describe();
-            tap.record(JournalRecord::LaneSuperseded { lane: tap.lane(), reason: reason.clone() });
-            output::detail(&format!("test {unit}: {reason}; its inventory is unavailable"));
+            tap.record(JournalRecord::LaneSuperseded {
+                lane: tap.lane(),
+                reason: reason.clone(),
+            });
+            console.detail(&format!(
+                "test {unit}: {reason}; its inventory is unavailable"
+            ));
             Ok(())
         }
     }
@@ -1143,6 +1175,7 @@ fn first_isolation_notice(label: &str) -> bool {
 /// entry) the label noise is unhelpful.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments, clippy::cognitive_complexity)]
 fn run_one_test_sweep(
+    console: &ConsoleSession,
     project_root: &Path,
     state_root: &Path,
     sweep: &PlannedSweep,
@@ -1304,7 +1337,12 @@ fn run_one_test_sweep(
         command.to_string()
     };
     announce_sweep(
-        &format!("test {}: {}", sweep.label, describe_sweep(sweep, true, &run.selection, run.feature_args())),
+        console,
+        &format!(
+            "test {}: {}",
+            sweep.label,
+            describe_sweep(sweep, true, &run.selection, run.feature_args())
+        ),
         Some(&announced_command),
         commands,
     );
@@ -1313,7 +1351,7 @@ fn run_one_test_sweep(
     if let Some(reason) = &shim_reason
         && first_isolation_notice(&sweep.label)
     {
-        output::warn(&format!(
+        console.warn(&format!(
             "test {}: harness isolation unavailable ({reason}); this run stops at the first \
              failing test harness",
             sweep.label
@@ -1344,13 +1382,14 @@ fn run_one_test_sweep(
     // are no siblings to cancel.
     let built_suffix = if parallel { " (parallel)" } else { "" };
     let libtest_run = test_runner::run_libtest_with_stdout_cancel(
+        console,
         launch,
         test_runner::LibtestInvocation {
             args: libtest,
             cwd: project_root,
             state_root,
             env: test_runner::LibtestEnv::Cargo(&env_refs),
-            context: test_runner::RunContext::process(),
+            context: test_runner::RunContext::process(console),
             abort: None,
         },
         test_runner::Ceilings::shared_harness(),
@@ -1368,7 +1407,8 @@ fn run_one_test_sweep(
         |_| {},
         {
             let unit = unit.clone();
-            move |elapsed| built_line(&unit, elapsed, built_suffix)
+            let console = console.clone();
+            move |elapsed| built_line(&console, &unit, elapsed, built_suffix)
         },
     )?;
     // A typed pass is required even when cargo exits successfully.
@@ -1386,8 +1426,11 @@ fn run_one_test_sweep(
         && !gate.arrived()
         && gate.state() == crate::test_runner::GateState::Pending
     {
-        let stop = test_runner::RunContext::process().stop;
-        let taken = verifier.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        let stop = test_runner::RunContext::process(console).stop;
+        let taken = verifier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         if let Some(mut v) = taken {
             v.at_eof(&|| stop.is_requested());
         }
@@ -1426,7 +1469,7 @@ fn run_one_test_sweep(
     // the next sweep to inherit. `Err` propagates out of the sweep loop and ends
     // the run.
     if let Some(hung) = hung {
-        let report = output::report_errors([
+        let report = console.report_errors([
             format!(
                 "a test execution exceeded its {}s deadline in sweep '{}' - stopping",
                 hung.ceiling.as_secs(),
@@ -1441,7 +1484,14 @@ fn run_one_test_sweep(
     // Judged here, before the missing-stream journal and the lane's close,
     // but held: a gate error still ends the sweep after its report.
     let gate_result = match &gate {
-        Some(gate) => gate_outcome(&gate.state(), strict, captured.success(), &unit, observe.tap),
+        Some(gate) => gate_outcome(
+            console,
+            &gate.state(),
+            strict,
+            captured.success(),
+            &unit,
+            observe.tap,
+        ),
         None => Ok(()),
     };
 
@@ -1452,6 +1502,7 @@ fn run_one_test_sweep(
         observe.missing_streams();
     }
     let diagnostics = match serial_sweep_end(
+        console,
         captured.success(),
         &outcome,
         &stdout,
@@ -1463,11 +1514,11 @@ fn run_one_test_sweep(
     ) {
         SerialSweepEnd::Green(diagnostics) => diagnostics,
         SerialSweepEnd::BudgetBlown(errors) => {
-            return Err(DevError::ReportedDiagnostic(output::report_errors(errors)));
+            return Err(DevError::ReportedDiagnostic(console.report_errors(errors)));
         }
         SerialSweepEnd::Failed { errors, result } => {
             for error in &errors {
-                output::error(error);
+                console.error(error);
             }
             return result;
         }
@@ -1480,7 +1531,7 @@ fn run_one_test_sweep(
     // Held until the phase ends and merged with the identical block every other
     // sweep produced: one cargo warning seen by four sweeps is one warning.
     if let Some(warnings) = render_build_diagnostics("cargo test", &diagnostics, true) {
-        note_warning(&warnings, &sweep.label);
+        note_warning(console, &warnings, &sweep.label);
     }
 
     // Successful exit, but a profile/filter combo could still have
@@ -1497,13 +1548,13 @@ fn run_one_test_sweep(
         } else {
             String::new()
         };
-        output::error(&format!(
+        console.error(&format!(
             "cargo test: zero tests ran{label} ({}, {} filtered out) - \
              a profile/filter combo collected no work; treat as a wrong-run.",
             output::count(parsed.suites, "suite"),
             parsed.filtered_out,
         ));
-        output::error(&full_command);
+        console.error(&full_command);
         return Ok(false);
     }
 
@@ -1515,13 +1566,13 @@ fn run_one_test_sweep(
         } else {
             String::new()
         };
-        output::error(&format!(
+        console.error(&format!(
             "cargo test: the test stream did not finish reporting{label}: {reason}. Observed \
              {} passed, {} failed, {} ignored. The process exited successfully, so this is a \
              harness that stopped talking rather than a failing test - treat as a wrong-run.",
             parsed.passed, parsed.failed, parsed.ignored
         ));
-        output::error(&full_command);
+        console.error(&full_command);
         return Ok(false);
     }
 
@@ -1538,8 +1589,8 @@ fn run_one_test_sweep(
         .map_err(|_| DevError::Build("observed pass count exceeds usize".into()))?;
     let ignored = usize::try_from(ignored)
         .map_err(|_| DevError::Build("observed ignored count exceeds usize".into()))?;
-    note_tests(passed, ignored, parsed.filtered_out);
-    output::detail(&format!(
+    note_tests(console, passed, ignored, parsed.filtered_out);
+    console.detail(&format!(
         "test {unit}: {passed} passed, {ignored} ignored, {} filtered out",
         parsed.filtered_out
     ));
@@ -1549,13 +1600,18 @@ fn run_one_test_sweep(
         } else {
             unit.clone()
         };
-        note_empty_unit(why);
+        note_empty_unit(console, why);
     }
     let spot_check = run.resolution.is_some() || matches!(run.selection, Selection::Override { .. });
     if passed == 0 && ignored == 0 && spot_check {
-        let flags: Vec<String> =
-            run.selection.packages().unwrap_or_default().iter().map(|p| format!("-p {p}")).collect();
-        output::warn(&format!(
+        let flags: Vec<String> = run
+            .selection
+            .packages()
+            .unwrap_or_default()
+            .iter()
+            .map(|p| format!("-p {p}"))
+            .collect();
+        console.warn(&format!(
             "`{}` ran no tests - clippy passed, but nothing was validated \
              (doctests are excluded; the tests may be doctests or live in another crate)",
             flags.join(" "),
@@ -1566,13 +1622,13 @@ fn run_one_test_sweep(
 
 /// The build-finished callback of a test run: the split between compile time
 /// and test time, for the log and the status line.
-fn built_line(unit: &str, elapsed: std::time::Duration, lane: &str) {
+fn built_line(console: &ConsoleSession, unit: &str, elapsed: std::time::Duration, lane: &str) {
     let msg = format!(
         "test {unit}: test binaries built in {}; running tests{lane}",
         output::format_duration(elapsed)
     );
-    output::detail(&msg);
-    output::status(&msg);
+    console.detail(&msg);
+    console.status(&msg);
 }
 
 /// True when a successful `cargo test` run actually validated nothing.

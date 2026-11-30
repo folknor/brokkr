@@ -14,6 +14,7 @@
 //! are normal for other users' processes. The serve contract requires its
 //! own processes' environments to remain readable.
 
+use crate::output::ConsoleSession;
 use std::io;
 use std::path::Path;
 
@@ -155,10 +156,10 @@ pub(super) fn describe_sample(carriers: &[Carrier]) -> String {
 /// SIGKILL every non-exempt carrier of `token`, each through a pidfd opened
 /// between two verifications of its starttime, rescanning between passes so
 /// a child forked meanwhile is caught next round; return the final scan.
-pub(crate) fn sweep(token: &str, exempt: Exempt) -> Scan {
+pub(crate) fn sweep(console: &ConsoleSession, token: &str, exempt: Exempt) -> Scan {
     let (scan, failures) = sweep_until(token, exempt, None);
     if failures.count() > 0 {
-        crate::output::detail(&format!("serve carrier cleanup: {failures}"));
+        console.detail(&format!("serve carrier cleanup: {failures}"));
     }
     scan
 }
@@ -261,6 +262,7 @@ mod tests {
     /// token's carrier alone.
     #[test]
     fn a_sweep_kills_the_carriers_of_its_token_only() {
+        let console = &crate::output::ConsoleSession::new();
         let token = crate::lockfile::RunToken::mint().unwrap();
         let other = crate::lockfile::RunToken::mint().unwrap();
         let spawn = |t: &str| {
@@ -270,8 +272,9 @@ mod tests {
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
-            crate::process::spawn::ChildPolicy::test_process().apply_runtime_policy(&mut cmd);
-            crate::process::spawn::spawn(cmd, None).unwrap()
+            crate::process::spawn::ChildPolicy::test_process()
+                .apply_runtime_policy(console, &mut cmd);
+            crate::process::spawn::spawn(console, cmd, None).unwrap()
         };
         let mut mine = spawn(token.as_str());
         let mut theirs = spawn(other.as_str());
@@ -285,14 +288,14 @@ mod tests {
         assert!(found[0].exempt);
         // The exemption keeps it counted and unsignalled.
         assert_eq!(
-            sweep(token.as_str(), Exempt::Family),
+            sweep(console, token.as_str(), Exempt::Family),
             scan(token.as_str(), Exempt::Family)
         );
         assert!(mine.try_wait().unwrap().is_none());
         // The owner's sweep spares nothing. Its child is a zombie until
         // reaped, which a scan does not count.
         assert_eq!(
-            sweep(token.as_str(), Exempt::Nothing),
+            sweep(console, token.as_str(), Exempt::Nothing),
             Scan::Known(Vec::new())
         );
         assert!(mine.wait().unwrap().code().is_none(), "killed by a signal");

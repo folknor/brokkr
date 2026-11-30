@@ -293,7 +293,7 @@ pattern = '\[warn\]|WARNING:'
 paths = ["src/**/*.rs"]
 exclude = ["src/output/console.rs"]
 region = "string"
-message = "use output::warn rather than embedding a warning tag in another level"
+message = "use the console session's warn method for a warning"
 
 [[textlint]]
 name = "preserve-io-error-causes"

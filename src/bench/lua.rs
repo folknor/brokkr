@@ -42,6 +42,7 @@
 //! every traceback frame of the script's own chunk (never a module's) and
 //! the locations of builtin failures and console prints.
 
+use crate::output::ConsoleSession;
 use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -700,9 +701,16 @@ pub(crate) struct Hooked {
 /// Run a declared hook in a fresh State: the chunk's top level, then
 /// `hook(params, keys)`, which passes by returning nothing. Returns the host
 /// back.
-pub(crate) fn run_hook<H: Host>(hook: Hook, script: &Script, args: &Args, host: H) -> (Hooked, H) {
+pub(crate) fn run_hook<H: Host>(
+    console: &ConsoleSession,
+    hook: Hook,
+    script: &Script,
+    args: &Args,
+    host: H,
+) -> (Hooked, H) {
     let interrupt = ::dellingr::Interrupt::new();
-    let (mut state, ok, marks) = match fresh_state::<H>(Some((script, interrupt.clone()))) {
+    let (mut state, ok, marks) = match fresh_state::<H>(Some((script, interrupt.clone(), console)))
+    {
         Ok(fresh) => fresh,
         Err(error) => {
             return (
@@ -837,9 +845,15 @@ struct Marks {
 /// Run one sample of `script` in a fresh State: the chunk's top level, then
 /// `bench(params, keys)` timed from its call to its return, then `record`
 /// extracted. Returns the host for the next sample.
-pub(crate) fn run_sample<H: Host>(script: &Script, args: &Args, host: H) -> (Sample, H) {
+pub(crate) fn run_sample<H: Host>(
+    console: &ConsoleSession,
+    script: &Script,
+    args: &Args,
+    host: H,
+) -> (Sample, H) {
     let interrupt = ::dellingr::Interrupt::new();
-    let (mut state, ok, marks) = match fresh_state::<H>(Some((script, interrupt.clone()))) {
+    let (mut state, ok, marks) = match fresh_state::<H>(Some((script, interrupt.clone(), console)))
+    {
         Ok(fresh) => fresh,
         Err(error) => {
             return (
@@ -873,11 +887,12 @@ pub(crate) fn run_sample<H: Host>(script: &Script, args: &Args, host: H) -> (Sam
 /// A State as every sample starts in, its builtins installed: the one setup
 /// a sample and a name check share, so they resolve the same names.
 fn fresh_state<H: Host>(
-    execution: Option<(&Script, ::dellingr::Interrupt)>,
+    execution: Option<(&Script, ::dellingr::Interrupt, &ConsoleSession)>,
 ) -> Result<(State, RustFnHandle, Marks), Error> {
     let mut builder = State::builder();
-    if let Some((script, interrupt)) = execution {
+    if let Some((script, interrupt, console)) = execution {
         builder = builder.interrupt(interrupt).callbacks(Box::new(Console {
+            console: console.clone(),
             program: script.program.clone(),
             lines: script.lines.clone(),
         }));
@@ -2676,6 +2691,7 @@ const NOT_IN_SUITE: [&str; 13] = [
 /// `pcall`; a stop ends the file. Every case shares the file's State, so a
 /// failed case's writes to shared tables survive it.
 pub(crate) fn run_suite<D: Driver>(
+    console: &ConsoleSession,
     script: &Script,
     globals: &[(&str, String)],
     driver: D,
@@ -2685,10 +2701,11 @@ pub(crate) fn run_suite<D: Driver>(
         cases: Vec::new(),
         ended: SuiteEnd::Failed(why),
     };
-    let (mut state, ok, marks) = match fresh_state::<Suite<D>>(Some((script, interrupt.clone()))) {
-        Ok(fresh) => fresh,
-        Err(error) => return failed(format!("cannot set up the Lua state: {error}")),
-    };
+    let (mut state, ok, marks) =
+        match fresh_state::<Suite<D>>(Some((script, interrupt.clone(), console))) {
+            Ok(fresh) => fresh,
+            Err(error) => return failed(format!("cannot set up the Lua state: {error}")),
+        };
     let setup = (|| -> Result<(), Error> {
         for name in NOT_IN_SUITE {
             state.push_nil()?;
@@ -2857,12 +2874,14 @@ fn lua_suite_test<D: Driver>(state: &mut State) -> Result<u8, Error> {
 /// brokkr's stdout as dellingr's default callbacks would - or, inside
 /// [`capture_prints`], into that capture.
 struct Console {
+    console: ConsoleSession,
     program: ::dellingr::Program,
     lines: Option<Arc<LineMap>>,
 }
 
 impl ::dellingr::HostCallbacks for Console {
     fn on_print(&mut self, source: Option<&[u8]>, line: u32, message: &[u8]) {
+        let console = &self.console;
         let message = String::from_utf8_lossy(message);
         let captured = CAPTURED.with_borrow_mut(|captured| match captured {
             Some(lines) => {
@@ -2876,7 +2895,7 @@ impl ::dellingr::HostCallbacks for Console {
                 map: self.lines.as_deref(),
                 chunk: self.program.source_name(),
             };
-            crate::output::bench_msg(&lines.with_location(source, line, &message));
+            console.bench_msg(&lines.with_location(source, line, &message));
         }
     }
 }

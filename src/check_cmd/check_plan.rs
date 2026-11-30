@@ -40,18 +40,18 @@ impl Narrator {
     }
 
     /// A console line (`output::run_msg` on a live run).
-    pub(crate) fn run_msg(&self, line: &str) {
+    pub(crate) fn run_msg(&self, console: &ConsoleSession, line: &str) {
         match &self.collected {
             Some(lines) => lines.borrow_mut().push(line.to_owned()),
-            None => output::run_msg(line),
+            None => console.run_msg(line),
         }
     }
 
     /// A run-log line (`output::detail` on a live run).
-    pub(crate) fn detail(&self, line: &str) {
+    pub(crate) fn detail(&self, console: &ConsoleSession, line: &str) {
         match &self.collected {
             Some(lines) => lines.borrow_mut().push(line.to_owned()),
-            None => output::detail(line),
+            None => console.detail(line),
         }
     }
 
@@ -167,11 +167,16 @@ impl PhaseSchedule {
 /// Plan one check run. Announcements are made through `narrate` in the order
 /// they are decided; an error returns after whatever was already said.
 #[allow(clippy::too_many_lines)]
-pub(crate) fn plan_check<'a>(i: &PlanInputs<'a>, narrate: &Narrator) -> Result<CheckPlan<'a>, DevError> {
+pub(crate) fn plan_check<'a>(
+    console: &ConsoleSession,
+    i: &PlanInputs<'a>,
+    narrate: &Narrator,
+) -> Result<CheckPlan<'a>, DevError> {
     let gate_name = resolve_gate_profile(i.gate, i.test_cfg)?;
     let profile_name = gate_name.as_deref().or(i.profile_name);
     let invocation = (i.project_root, i.packages, i.extra_args);
     let mut active_sweeps = active_sweeps_resolved(
+        console,
         i.check_entries,
         i.test_cfg,
         profile_name,
@@ -190,11 +195,15 @@ pub(crate) fn plan_check<'a>(i: &PlanInputs<'a>, narrate: &Narrator) -> Result<C
     // Each script check's `when` against the claim, decided once: the
     // background start, every stage and the post-test skipped count see only
     // the entries this run owes.
-    let owed_scripts = scripts_for_claim(i.script_checks, claim, narrate);
+    let owed_scripts = scripts_for_claim(console, i.script_checks, claim, narrate);
     // The `[[lint_sweep]]` lanes this run owes, planned like the tested ones
     // but never handed to the test machinery. An ad-hoc features run replaces
     // sweep selection wholesale, so it takes none.
-    let lint_lanes = if adhoc { Vec::new() } else { lint_lanes_for_claim(i.lint_sweeps, claim, invocation, narrate)? };
+    let lint_lanes = if adhoc {
+        Vec::new()
+    } else {
+        lint_lanes_for_claim(console, i.lint_sweeps, claim, invocation, narrate)?
+    };
 
     // Each planned cargo request carries the sweep's features projected onto
     // its packages; the metadata snapshot that takes is read at most once,
@@ -205,15 +214,20 @@ pub(crate) fn plan_check<'a>(i: &PlanInputs<'a>, narrate: &Narrator) -> Result<C
     // the carriers its configured lanes leave missing are derived here,
     // before anything is selected, so every phase, the plan and the journal
     // see them as lanes like any other.
-    let doctests_quarantined = i.quarantine.iter().any(|q| q.category.as_deref() == Some("doctests"));
-    let ambient_doc_metadata = claim.enumerates_universe()
-        .then(|| workspace_doc_metadata(i.project_root, &[]))
+    let doctests_quarantined = i
+        .quarantine
+        .iter()
+        .any(|q| q.category.as_deref() == Some("doctests"));
+    let ambient_doc_metadata = claim
+        .enumerates_universe()
+        .then(|| workspace_doc_metadata(console, i.project_root, &[]))
         .transpose()?;
     let mut doc_facts = ambient_doc_metadata.as_deref().map(DocFacts::from_metadata);
     if let Some(ambient_facts) = &doc_facts {
         let mut lane_workspace_facts = None;
         let reserved: Vec<&str> = lint_lanes.iter().map(|l| l.label.as_str()).collect();
         let derived = derive_doctest_carriers(
+            console,
             &active_sweeps,
             &reserved,
             |sweep, attempt| {
@@ -223,7 +237,7 @@ pub(crate) fn plan_check<'a>(i: &PlanInputs<'a>, narrate: &Narrator) -> Result<C
                 if sweep.env.is_empty() {
                     return Ok(owes(ambient_facts));
                 }
-                let facts = sweep_doc_facts(i.project_root, sweep)?;
+                let facts = sweep_doc_facts(console, i.project_root, sweep)?;
                 let required = owes(&facts);
                 if !ambient_facts.any_doctestable()
                     && lane_workspace_facts.is_none()
@@ -240,9 +254,9 @@ pub(crate) fn plan_check<'a>(i: &PlanInputs<'a>, narrate: &Narrator) -> Result<C
         }
         if doctests_quarantined {
             // Said, not run: the quarantine's reach is part of what the run is.
-            announce_quarantined_carriers(&derived, narrate);
+            announce_quarantined_carriers(console, &derived, narrate);
         } else {
-            announce_derived_carriers(&derived, narrate);
+            announce_derived_carriers(console, &derived, narrate);
             active_sweeps.extend(derived);
         }
     }
@@ -250,10 +264,17 @@ pub(crate) fn plan_check<'a>(i: &PlanInputs<'a>, narrate: &Narrator) -> Result<C
         .filter(|_| !doctests_quarantined && doc_facts.as_ref().is_some_and(DocFacts::any_doctestable));
     let sweeps = RunSweeps::new(active_sweeps, lint_lanes)?;
 
-    announce_profile_header(sweeps.tested(), &profile_label, narrate);
-    announce_lint_lanes(sweeps.lint(), narrate);
-    announce_invocation_shaping(i.project_root, i.packages, i.extra_args, narrate);
-    announce_adhoc_shaping(i.features, i.no_default_features, i.test_cfg, profile_name, narrate)?;
+    announce_profile_header(console, sweeps.tested(), &profile_label, narrate);
+    announce_lint_lanes(console, sweeps.lint(), narrate);
+    announce_invocation_shaping(console, i.project_root, i.packages, i.extra_args, narrate);
+    announce_adhoc_shaping(
+        console,
+        i.features,
+        i.no_default_features,
+        i.test_cfg,
+        profile_name,
+        narrate,
+    )?;
 
     // Whether a serial lane runs doctests inline: off unless `[test] doctests
     // = true` (their separate rustdoc pass is kept out of the edit loop for
@@ -265,14 +286,27 @@ pub(crate) fn plan_check<'a>(i: &PlanInputs<'a>, narrate: &Narrator) -> Result<C
     // Two answers: a lint lane's env can configure a build dir for the
     // diagnostic phases that run it, and must not reschedule preparation.
     let serial_configured = i.test_cfg.is_some_and(|c| c.serial_builds);
-    let diagnostic_serial_builds =
-        resolve_serial_builds(i.project_root, serial_configured, sweeps.linted(), "clippy and rustdoc", narrate);
-    let serial_builds = resolve_serial_builds(i.project_root, serial_configured, sweeps.tested(), "prepare", narrate);
+    let diagnostic_serial_builds = resolve_serial_builds(
+        console,
+        i.project_root,
+        serial_configured,
+        sweeps.linted(),
+        "clippy and rustdoc",
+        narrate,
+    );
+    let serial_builds = resolve_serial_builds(
+        console,
+        i.project_root,
+        serial_configured,
+        sweeps.tested(),
+        "prepare",
+        narrate,
+    );
 
     // A partial profile may skip phases (validated against Phase::ALL at
     // load time). Announce the omission up front - a narrowed run must
     // never look like a full one in the log.
-    announce_skipped_phases(skip_phases, narrate);
+    announce_skipped_phases(console, skip_phases, narrate);
 
     // On top of that, a tree whose only uncommitted change is markdown gets
     // the prose-only shortcut: the conventions still apply to prose, but
@@ -281,7 +315,7 @@ pub(crate) fn plan_check<'a>(i: &PlanInputs<'a>, narrate: &Narrator) -> Result<C
     // covers `--gate` and `certifies` too: both imply one is in effect.
     let shaped = adhoc || !i.packages.is_empty() || !i.extra_args.is_empty();
     let waived = i.force_rust || shaped || profile_label.is_some();
-    let prose_skips = prose_only_skips(i.project_root, waived, narrate);
+    let prose_skips = prose_only_skips(console, i.project_root, waived, narrate);
     let mut schedule = PhaseSchedule::new(skip_phases, &prose_skips, claim);
 
     // Which lanes each phase is eligible to attempt, with which packages:
@@ -290,21 +324,36 @@ pub(crate) fn plan_check<'a>(i: &PlanInputs<'a>, narrate: &Narrator) -> Result<C
     // with no trailer; a "nothing reached" refusal is stored and reported at
     // its phase's boundary.
     let selections = CheckSelections::build(
-        &sweeps, i.packages, &|phase| schedule.skips(phase), i.rustdoc_configured, i.gated, certifies, &oracle,
+        console,
+        &sweeps,
+        i.packages,
+        &|phase| schedule.skips(phase),
+        i.rustdoc_configured,
+        i.gated,
+        certifies,
+        &oracle,
     )?;
     if selections.test.refusal().is_some() {
         schedule.skips[Phase::Prepare as usize] = Some(PhaseSkip::TestRefused);
     }
     // Keep the refusal for the existing boundary after the convention phases.
-    let doc_only_rules = verify_doc_only_rules(sweeps.tested(), &selections.test, i.extra_args, claim);
-    announce_package_rules(sweeps.linted(), &selections, narrate);
+    let doc_only_rules =
+        verify_doc_only_rules(sweeps.tested(), &selections.test, i.extra_args, claim);
+    announce_package_rules(console, sweeps.linted(), &selections, narrate);
     // The host note is advisory. Lane preflight observes Cargo inputs after
     // script stages that can write them. Support and harness evidence comes
     // from the lane's own build, so probing it here would add a compile.
-    announce_target_hosts(i.project_root, sweeps.tested(), selections.test.entries().iter(), |line| {
-        narrate.run_msg(line);
-    });
+    announce_target_hosts(
+        console,
+        i.project_root,
+        sweeps.tested(),
+        selections.test.entries().iter(),
+        |line| {
+            narrate.run_msg(console, line);
+        },
+    );
     narrate_feature_drops(
+        console,
         &[
             (sweeps.linted(), &selections.clippy),
             (sweeps.linted(), &selections.rustdoc),
@@ -352,8 +401,12 @@ pub(crate) struct AuditInputs<'a> {
 /// paths most trees lack, so saying so on every run is noise.
 ///
 /// Findings are reported with exit status 0. An interrupt stops the audit.
-pub(crate) fn cmd_check_audit(plan_inputs: &PlanInputs<'_>, a: &AuditInputs<'_>) -> Result<(), DevError> {
-    let _interrupts = crate::shutdown::SigtermGuard::install();
+pub(crate) fn cmd_check_audit(
+    console: &ConsoleSession,
+    plan_inputs: &PlanInputs<'_>,
+    a: &AuditInputs<'_>,
+) -> Result<(), DevError> {
+    let _interrupts = crate::shutdown::SigtermGuard::install(console);
     let root = plan_inputs.project_root;
     let mut findings: Vec<String> = Vec::new();
     let policy_block = a.tree_policy.audit_probe_block(root).map_err(|error| error.to_string());
@@ -364,15 +417,17 @@ pub(crate) fn cmd_check_audit(plan_inputs: &PlanInputs<'_>, a: &AuditInputs<'_>)
 
     let narrate = Narrator::collecting();
     let planned = match policy_block {
-        Some(reason) => Err(DevError::Refused(format!("tree policy could not be applied by audit: {reason}"))),
-        None => plan_check(plan_inputs, &narrate),
+        Some(reason) => Err(DevError::Refused(format!(
+            "tree policy could not be applied by audit: {reason}"
+        ))),
+        None => plan_check(console, plan_inputs, &narrate),
     };
     let narration = narrate.into_lines();
     match planned {
         Ok(plan) => {
-            output::run_msg(&format!("check plan: {}", plan_header(&plan, plan_inputs)));
+            console.run_msg(&format!("check plan: {}", plan_header(&plan, plan_inputs)));
             for line in narration.iter().chain(&plan_lines(&plan, plan_inputs, a)) {
-                output::run_msg(&format!("  {line}"));
+                console.run_msg(&format!("  {line}"));
             }
             let doctests = match (&plan.doc_only_rules, &plan.workspace_doctests) {
                 (Err(error), _) => Some(error.to_string()),
@@ -393,23 +448,29 @@ pub(crate) fn cmd_check_audit(plan_inputs: &PlanInputs<'_>, a: &AuditInputs<'_>)
         }
         Err(e) if is_stop(&e) => return Err(e),
         Err(e) => {
-            output::run_msg("check plan (incomplete - planning refused):");
+            console.run_msg("check plan (incomplete - planning refused):");
             for line in &narration {
-                output::run_msg(&format!("  {line}"));
+                console.run_msg(&format!("  {line}"));
             }
             findings.push(format!("check plan refused: {e}"));
         }
     }
 
     let mut paths = AuditPaths::new(root);
-    let textlint = audit_path_selectors(&mut paths, a, &mut findings)?;
+    let textlint = audit_path_selectors(console, &mut paths, a, &mut findings)?;
     for line in textlint_count_lines(&textlint) {
-        output::run_msg(&line);
+        console.run_msg(&line);
     }
     findings.extend(unreferenced_check_entries(plan_inputs.check_entries, plan_inputs.test_cfg));
     report_unreachable_gate_entries(plan_inputs, &mut findings);
     let packages = audit_branch(&mut findings, "package selectors", || {
-        workspace_selector_findings(root, a.dependency_rules, plan_inputs.quarantine, policy_block)
+        workspace_selector_findings(
+            console,
+            root,
+            a.dependency_rules,
+            plan_inputs.quarantine,
+            policy_block,
+        )
     })?;
     findings.extend(packages.into_iter().flatten());
     findings.extend(absent_allow_exact_paths(root, a.lints));
@@ -418,9 +479,12 @@ pub(crate) fn cmd_check_audit(plan_inputs: &PlanInputs<'_>, a: &AuditInputs<'_>)
     }
 
     for finding in &findings {
-        output::warn(finding);
+        console.warn(finding);
     }
-    output::run_msg(&format!("audit: {}", output::count(findings.len(), "finding")));
+    console.run_msg(&format!(
+        "audit: {}",
+        output::count(findings.len(), "finding")
+    ));
     Ok(())
 }
 
@@ -458,9 +522,13 @@ impl<'a> AuditPaths<'a> {
         Self { root, inventory: std::cell::OnceCell::new(), presence: std::collections::HashMap::new() }
     }
 
-    fn present(&mut self, interested: impl Fn(&Path) -> bool) -> Result<Vec<PathBuf>, DevError> {
+    fn present(
+        &mut self,
+        console: &ConsoleSession,
+        interested: impl Fn(&Path) -> bool,
+    ) -> Result<Vec<PathBuf>, DevError> {
         let files = self.inventory.get_or_init(|| {
-            crate::gremlins::tracked_files(self.root).map_err(std::sync::Arc::new)
+            crate::gremlins::tracked_files(console, self.root).map_err(std::sync::Arc::new)
         });
         let files = files.as_ref().map_err(DevError::from_shared)?;
         let mut present = Vec::new();
@@ -483,11 +551,15 @@ impl<'a> AuditPaths<'a> {
         Ok(present)
     }
 
-    fn matching(&mut self, matcher: &globset::GlobSet) -> Result<Vec<PathBuf>, DevError> {
+    fn matching(
+        &mut self,
+        console: &ConsoleSession,
+        matcher: &globset::GlobSet,
+    ) -> Result<Vec<PathBuf>, DevError> {
         if matcher.is_empty() {
             return Ok(Vec::new());
         }
-        self.present(|rel| crate::globs::matches(matcher, rel))
+        self.present(console, |rel| crate::globs::matches(matcher, rel))
     }
 }
 
@@ -500,6 +572,7 @@ fn audit_path_presence(path: &Path) -> std::io::Result<bool> {
 }
 
 fn audit_path_selectors(
+    console: &ConsoleSession,
     paths: &mut AuditPaths<'_>,
     a: &AuditInputs<'_>,
     findings: &mut Vec<String>,
@@ -507,9 +580,11 @@ fn audit_path_selectors(
     if let Some(config) = a.gremlins_cfg.filter(|c| !c.disable && (!c.include.is_empty() || !c.exclude.is_empty())) {
         let branch = audit_branch(findings, "[gremlins] selectors", || {
             let present = if config.exclude.is_empty() {
-                paths.matching(&config.include_set)?
+                paths.matching(console, &config.include_set)?
             } else {
-                paths.present(|rel| crate::gremlins::is_candidate(rel, Some(config)))?
+                paths.present(console, |rel| {
+                    crate::gremlins::is_candidate(rel, Some(config))
+                })?
             };
             Ok(conventions::gremlins_scope(&present, config))
         })?;
@@ -518,7 +593,7 @@ fn audit_path_selectors(
     if let Some(config) = a.header_cfg {
         let branch = audit_branch(findings, "[header] selectors", || {
             let selection = crate::header::selection(config)?;
-            let present = paths.present(|rel| selection.paths.matches(rel))?;
+            let present = paths.present(console, |rel| selection.paths.matches(rel))?;
             Ok(conventions::header_scope(&present, &selection))
         })?;
         findings.extend(branch.into_iter().flatten());
@@ -528,7 +603,7 @@ fn audit_path_selectors(
     for rule in a.textlint_rules {
         let label = format!("[[textlint]] {:?}", rule.name);
         let selection = audit_branch(findings, &label, || {
-            crate::textlint::audit_selection(rule, |matcher| paths.matching(matcher))
+            crate::textlint::audit_selection(rule, |matcher| paths.matching(console, matcher))
         })?;
         if let Some(selection) = selection {
             conventions::textlint_scope(&selection, findings);
@@ -539,7 +614,7 @@ fn audit_path_selectors(
     if let Some(config) = a.manifest_cfg {
         let branch = audit_branch(findings, "[manifest] selectors", || {
             let selectors = crate::manifest::selectors(config)?;
-            let present = paths.present(|rel| selectors.selection.paths.matches(rel))?;
+            let present = paths.present(console, |rel| selectors.selection.paths.matches(rel))?;
             Ok(conventions::manifest_scope(&present, &selectors))
         })?;
         findings.extend(branch.into_iter().flatten());
@@ -757,6 +832,7 @@ fn report_unreachable_gate_entries(i: &PlanInputs<'_>, findings: &mut Vec<String
 /// can justify no pair. Reads one `cargo metadata --no-deps`, only when some
 /// selector needs it.
 fn workspace_selector_findings(
+    console: &ConsoleSession,
     root: &Path,
     rules: &[DependencyRule],
     quarantine: &[QuarantineEntry],
@@ -768,7 +844,13 @@ fn workspace_selector_findings(
     if let Some(reason) = policy_block {
         return Err(DevError::Refused(reason.to_owned()));
     }
-    let metadata = crate::cargo::metadata::load(root, crate::cargo::metadata::Query::workspace(), &[], None)?;
+    let metadata = crate::cargo::metadata::load(
+        console,
+        root,
+        crate::cargo::metadata::Query::workspace(),
+        &[],
+        None,
+    )?;
     let mut out = crate::dependency_rules::selector_findings(&metadata, rules);
     let members: std::collections::BTreeSet<&str> = metadata
         .packages
@@ -863,6 +945,7 @@ sweeps = ["b"]
 
     #[test]
     fn audit_presence_only_probes_candidates_and_keeps_an_unknown_local() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("check_plan", "audit_presence");
         std::fs::write(root.join("present.rs"), b"").unwrap();
         std::os::unix::fs::symlink("loop.txt", root.join("loop.txt")).unwrap();
@@ -872,22 +955,24 @@ sweeps = ["b"]
         let mut findings = Vec::new();
         let rust_globs = crate::globs::build_set(&["*.rs".into()], "paths").unwrap();
         let rust = audit_branch(&mut findings, "Rust paths", || {
-            paths.matching(&rust_globs)
-        }).unwrap();
+            paths.matching(console, &rust_globs)
+        })
+        .unwrap();
         assert_eq!(rust, Some(vec![PathBuf::from("present.rs")]));
         assert_eq!(paths.presence.len(), 2);
         assert!(findings.is_empty());
 
         let text_globs = crate::globs::build_set(&["*.txt".into()], "paths").unwrap();
         let text = audit_branch(&mut findings, "text paths", || {
-            paths.matching(&text_globs)
-        }).unwrap();
+            paths.matching(console, &text_globs)
+        })
+        .unwrap();
         assert!(text.is_none());
         assert_eq!(findings.len(), 1);
         assert!(findings[0].contains("text paths") && findings[0].contains("loop.txt"));
         assert_eq!(paths.presence.len(), 3);
-        let first = paths.matching(&text_globs).unwrap_err();
-        let second = paths.matching(&text_globs).unwrap_err();
+        let first = paths.matching(console, &text_globs).unwrap_err();
+        let second = paths.matching(console, &text_globs).unwrap_err();
         assert!(std::ptr::eq(first.original(), second.original()));
         assert_eq!(
             std::error::Error::source(&first)
@@ -899,17 +984,22 @@ sweeps = ["b"]
 
     #[test]
     fn audit_inventory_failure_leaves_independent_findings_available() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("check_plan", "audit_walk_failure");
         let mut paths = AuditPaths::new(&root);
         let mut findings = Vec::new();
         let empty = crate::globs::build_set(&[], "paths").unwrap();
-        assert!(paths.matching(&empty).unwrap().is_empty());
+        assert!(paths.matching(console, &empty).unwrap().is_empty());
         assert!(paths.inventory.get().is_none());
         paths.inventory.set(Err(std::sync::Arc::new(DevError::Build("injected inventory failure".into())))).unwrap();
         let rust_globs = crate::globs::build_set(&["*.rs".into()], "paths").unwrap();
-        assert!(audit_branch(&mut findings, "path selectors", || {
-            paths.matching(&rust_globs)
-        }).unwrap().is_none());
+        assert!(
+            audit_branch(&mut findings, "path selectors", || {
+                paths.matching(console, &rust_globs)
+            })
+            .unwrap()
+            .is_none()
+        );
 
         let lints = LintsConfig {
             allow: Vec::new(),

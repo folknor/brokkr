@@ -21,10 +21,3 @@ Sites: `src/check_cmd/nextest_lane.rs`, `src/executable_artifact.rs`, `src/cargo
 The embedded nextest engine uses replacement text for the host and target libdirs because `nextest-runner` stores UTF-8 paths. Cargo JSON artifact and metadata paths carry only the text Cargo reports. The reasons sit at each conversion site.
 Enforcement: native libdirs upstream in nextest and a lossless path field in Cargo's artifact and metadata formats.
 Reported by: cargo-integration, launch-and-install, bench.
-
-## HOST-025 - Console producers use a process-wide session
-
-Sites: `src/output/console.rs`.
-The shared printers submit typed events to a process-wide session.
-Enforcement: pass the session explicitly to output producers.
-Reported by: host-fs-output, config-cli-startup.

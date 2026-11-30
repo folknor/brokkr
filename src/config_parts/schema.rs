@@ -217,8 +217,11 @@ pub struct BinConfig {
 
 impl BinConfig {
     /// The profile `run` and `install` default to: `profile`, else `debug`.
-    pub fn configured_profile(&self) -> Option<crate::build::RustProfile> {
-        crate::build::configured_profile("[bin]", self.profile.as_ref(), self.debug)
+    pub fn configured_profile(
+        &self,
+        console: &ConsoleSession,
+    ) -> Option<crate::build::RustProfile> {
+        crate::build::configured_profile(console, "[bin]", self.profile.as_ref(), self.debug)
     }
 }
 

@@ -19,6 +19,7 @@
 //! Whatever the attempt reached is published, a failed build or an
 //! interrupted iteration included; the command then fails if any arm did.
 
+use crate::output::ConsoleSession;
 pub(crate) mod contract;
 mod host;
 pub(crate) use host::BENCH_HOST_POLICIES;
@@ -172,7 +173,7 @@ struct Target<'a> {
 
 /// `brokkr bench --test`: every contract-test file under `bench_tests`,
 /// run as `brokkr check`'s `bench` phase runs them, each failure printed.
-fn run_tests(detection: &Detection) -> Result<(), DevError> {
+fn run_tests(console: &ConsoleSession, detection: &Detection) -> Result<(), DevError> {
     let Some(dir) = detection.config.bench_tests.as_deref() else {
         return Err(DevError::Config(
             "brokkr bench --test: this project's brokkr.toml sets no bench_tests, the \
@@ -181,6 +182,7 @@ fn run_tests(detection: &Detection) -> Result<(), DevError> {
         ));
     };
     let suite = contract::run_files(
+        console,
         contract::Context {
             benches: detection.config.benches.clone(),
             composed: detection.config_sources.composed().clone(),
@@ -192,16 +194,20 @@ fn run_tests(detection: &Detection) -> Result<(), DevError> {
     let mut findings = suite.discovery;
     findings.extend(suite.execution);
     if findings.is_empty() {
-        output::bench_msg(&format!(
+        console.bench_msg(&format!(
             "{} passed",
             output::count(suite.paths.len(), "contract-test file")
         ));
         return Ok(());
     }
-    let lines = findings.iter().map(ToString::to_string).chain(std::iter::once(
-        format!("{} failed", output::count(findings.len(), "contract test")),
-    ));
-    Err(DevError::ReportedDiagnostic(output::report_errors(lines)))
+    let lines = findings
+        .iter()
+        .map(ToString::to_string)
+        .chain(std::iter::once(format!(
+            "{} failed",
+            output::count(findings.len(), "contract test")
+        )));
+    Err(DevError::ReportedDiagnostic(console.report_errors(lines)))
 }
 
 crate::policy::declare! {
@@ -219,15 +225,16 @@ impl Request<'_> {
 
     pub(crate) fn run(
         self,
+        console: &ConsoleSession,
         detection: &Detection,
         invocation: &crate::db::RunInvocation,
     ) -> Result<(), DevError> {
         match self.intent {
             Intent::List => {
-                list(&detection.config.benches);
+                list(console, &detection.config.benches);
                 Ok(())
             }
-            Intent::Test => run_tests(detection),
+            Intent::Test => run_tests(console, detection),
             Intent::Describe(Target { bench, given }) => {
                 let hostname = crate::config::hostname()?;
                 let view = view::build(
@@ -235,19 +242,27 @@ impl Request<'_> {
                     &hostname,
                     detection.project_root.as_path(),
                 );
-                describe(bench, detection, &given, &view);
+                describe(console, bench, detection, &given, &view);
                 Ok(())
             }
-            Intent::Arms(target, measurement) => {
-                run_arms(self.args, target, measurement, detection, invocation)
+            Intent::Arms(target, measurement) => run_arms(
+                console,
+                self.args,
+                target,
+                measurement,
+                detection,
+                invocation,
+            ),
+            Intent::Rounds(intent) => {
+                rounds::run(console, self.args, intent, detection, invocation)
             }
-            Intent::Rounds(intent) => rounds::run(self.args, intent, detection, invocation),
         }
     }
 }
 
 /// `brokkr bench NAME` without `--rounds`: each arm its own run, in order.
 fn run_arms(
+    console: &ConsoleSession,
     args: &BenchArgs,
     Target { bench, given }: Target<'_>,
     measurement: store::Measurement,
@@ -266,11 +281,12 @@ fn run_arms(
     // Every refusal from here to the first attempt is before anything is
     // stored, and covers every arm: an invocation is refused whole.
     let mut arms = params::bind(bench, &given, &view)?;
-    let frozen = freeze(bench)?;
-    let (config, labels, validated, trims) = validate(name, bench, &view, &frozen, &arms)?;
-    let container = iteration_container(detection, &hostname)?;
+    let frozen = freeze(console, bench)?;
+    let (config, labels, validated, trims) = validate(console, name, bench, &view, &frozen, &arms)?;
+    let container = iteration_container(console, detection, &hostname)?;
     if args.dry_run {
         return dry_run(
+            console,
             name,
             args,
             measurement,
@@ -282,27 +298,27 @@ fn run_arms(
             &trims,
         );
     }
-    let helper = trim_helper(&trims)?;
+    let helper = trim_helper(console, &trims)?;
     // Opened, or for a results server probed, before anything is built or
     // run and before a stop is caught: a run with nowhere to go is never
     // measured.
-    let mut destination = Destination::open(&detection.config)?;
-    let _inputs_held = hold_inputs(&arms)?;
+    let mut destination = Destination::open(console, &detection.config)?;
+    let _inputs_held = hold_inputs(console, &arms)?;
     let keep = crate::context::worktree_keep(&detection.config)?;
     let tree = crate::tree_policy::TreePolicy::of(&detection.config);
     let Prepared { commit, modules } = preflight_and_digest(
-        name, args, detection, &frozen, &mut arms, &labels, &config, validated,
+        console, name, args, detection, &frozen, &mut arms, &labels, &config, validated,
     )?;
     // The whole invocation from here, worktree setup and publication
     // included: a stop that lands between two children, during the build or
     // while publishing is recorded rather than taking the default action, so
     // the attempt is still published (interrupted, unless something it
     // observed decided it).
-    let _interrupts = crate::shutdown::SigtermGuard::install();
+    let _interrupts = crate::shutdown::SigtermGuard::install(console);
     // A preflight may have run anything: the first arm is admitted as every
     // later one is.
     if frozen.script.has_preflight() {
-        admit_next(name, args, detection, &commit)?;
+        admit_next(console, name, args, detection, &commit)?;
     }
     let argv = crate::history::redact_secret_argv(&invocation.argv);
     let total = arms.len();
@@ -310,13 +326,13 @@ fn run_arms(
     for (index, bound) in arms.iter().enumerate() {
         let label = labels[index].as_str();
         if index > 0
-            && let Err(error) = admit_next(name, args, detection, &commit)
+            && let Err(error) = admit_next(console, name, args, detection, &commit)
         {
-            not_run(name, &labels[index..]);
+            not_run(console, name, &labels[index..]);
             return Err(error);
         }
         if total > 1 {
-            output::bench_msg(&format!("arm {}/{total}: {label}", index + 1));
+            console.bench_msg(&format!("arm {}/{total}: {label}", index + 1));
         }
         let shown = if label.is_empty() {
             name.to_owned()
@@ -341,26 +357,26 @@ fn run_arms(
             fstrim: helper.as_ref().filter(|_| trims[index]),
         };
         let started = Instant::now();
-        let document = match attempt.run(&commit, &tree, keep) {
+        let document = match attempt.run(console, &commit, &tree, keep) {
             Ok(document) => document,
             Err(error) => {
-                not_run(name, &labels[index..]);
+                not_run(console, name, &labels[index..]);
                 return Err(error);
             }
         };
-        if let Err(error) = publish_arm(&mut destination, &document, &shown, started) {
-            not_run(name, &labels[index + 1..]);
+        if let Err(error) = publish_arm(console, &mut destination, &document, &shown, started) {
+            not_run(console, name, &labels[index + 1..]);
             return Err(error);
         }
         if let Err(error) = reap_confirmed(&document) {
-            not_run(name, &labels[index + 1..]);
+            not_run(console, name, &labels[index + 1..]);
             return Err(error);
         }
         if matches!(document.outcome, store::RunOutcome::Failed { .. }) {
             failed.push(label);
         }
     }
-    summary(name, total, &failed)
+    summary(console, name, total, &failed)
 }
 
 /// Why an invocation without `--rounds` is refused for using what only
@@ -386,6 +402,7 @@ fn rounds_only(args: &BenchArgs, name: &str) -> Option<String> {
 /// publish that failed, or an interrupted arm. An arm that failed, its build
 /// or worktree included, is reported and does not stop the rest.
 fn publish_arm(
+    console: &ConsoleSession,
     destination: &mut Destination,
     document: &store::RunDocument,
     shown: &str,
@@ -393,13 +410,13 @@ fn publish_arm(
 ) -> Result<(), DevError> {
     // Report the cause once, even if publishing later fails or has to wait.
     if let store::RunOutcome::Failed { reason } = &document.outcome {
-        output::error(&format!(
+        console.error(&format!(
             "bench {shown} failed: {reason} (run {})",
             document.uuid
         ));
     }
-    destination.publish(document)?;
-    report(document, shown, &destination.shown(), started);
+    destination.publish(console, document)?;
+    report(console, document, shown, &destination.shown(), started);
     if matches!(document.outcome, store::RunOutcome::Interrupted) {
         return Err(DevError::Interrupted);
     }
@@ -412,7 +429,11 @@ fn publish_arm(
 /// before refusing it. The returned container keeps the configured spelling.
 /// The preflight or build can still prepare the directory, so obstacles
 /// that prevent resolving its location are left to the normal warning.
-fn iteration_container(detection: &Detection, hostname: &str) -> Result<PathBuf, DevError> {
+fn iteration_container(
+    console: &ConsoleSession,
+    detection: &Detection,
+    hostname: &str,
+) -> Result<PathBuf, DevError> {
     let root = detection.project_root.as_path();
     let scratch = crate::config::resolve_paths(&detection.config, hostname, root).scratch_dir;
     let container = crate::clean::layout::bench_iterations_container(&scratch);
@@ -472,7 +493,7 @@ fn iteration_container(detection: &Detection, hostname: &str) -> Result<PathBuf,
         }
     }
     if let Some(obstacle) = host::container_obstacle(&container) {
-        output::warn(&obstacle);
+        console.warn(&obstacle);
     }
     Ok(container)
 }
@@ -602,12 +623,17 @@ fn build_features(
 
 /// How the invocation ends once every arm ran: each failed arm's cause was
 /// printed as it failed, so this names them only.
-fn summary(name: &str, total: usize, failed: &[&str]) -> Result<(), DevError> {
+fn summary(
+    console: &ConsoleSession,
+    name: &str,
+    total: usize,
+    failed: &[&str],
+) -> Result<(), DevError> {
     match failed.len() {
         0 => return Ok(()),
         // publish_arm already reported this arm by name with its cause.
         _ if total == 1 => {}
-        n => output::error(&format!(
+        n => console.error(&format!(
             "{n} of {total} arms of bench {name} failed: {}",
             failed.join("; ")
         )),
@@ -619,13 +645,16 @@ fn summary(name: &str, total: usize, failed: &[&str]) -> Result<(), DevError> {
 /// look at them and before any is hashed, held until the last arm ends (the
 /// returned hold), so no lease writes one between its digest and the last
 /// iteration.
-fn hold_inputs(arms: &[params::Bound]) -> Result<Option<crate::reservations::ReadHold>, DevError> {
+fn hold_inputs(
+    console: &ConsoleSession,
+    arms: &[params::Bound],
+) -> Result<Option<crate::reservations::ReadHold>, DevError> {
     let union = params::union_inputs(arms);
     if union.is_empty() {
         return Ok(None);
     }
     let paths: Vec<&Path> = union.iter().map(PathBuf::as_path).collect();
-    Ok(Some(crate::reservations::hold_reads(&paths)?))
+    Ok(Some(crate::reservations::hold_reads(console, &paths)?))
 }
 
 /// What every arm shares once its preflight passed and its inputs are
@@ -642,6 +671,7 @@ struct Prepared {
 /// refused before any project code runs.
 #[allow(clippy::too_many_arguments)]
 fn preflight_and_digest(
+    console: &ConsoleSession,
     name: &str,
     args: &BenchArgs,
     detection: &Detection,
@@ -653,17 +683,20 @@ fn preflight_and_digest(
 ) -> Result<Prepared, DevError> {
     // Under dispatch's hold, before the preflight launches anything: a run
     // beside a `brokkr serve` generation would measure the server too.
-    crate::serve::refuse_measurement("a script bench")?;
+    crate::serve::refuse_measurement(console, "a script bench")?;
     let commit = crate::git::resolve_commit(
+        console,
         detection.build_root.as_path(),
         args.commit().unwrap_or("HEAD"),
     )?;
     // A stop during a preflight is recorded, so its child is stopped with its
     // process group and the Lua it runs sees it; one that lands as the
     // window closes is read in the same step that closes it.
-    let guard = crate::shutdown::SigtermGuard::install();
+    let guard = crate::shutdown::SigtermGuard::install(console);
     let mut since = host::Since::new(detection.build_root.as_path(), commit.clone());
-    let preflighted = preflight_arms(name, frozen, arms, labels, config, detection, &mut since);
+    let preflighted = preflight_arms(
+        console, name, frozen, arms, labels, config, detection, &mut since,
+    );
     if guard.leave() {
         return Err(DevError::Interrupted);
     }
@@ -678,6 +711,7 @@ fn preflight_and_digest(
     // Hashed under the default action, as ever: a stop during it ends the
     // invocation at once, nothing stored.
     params::digest_arms(
+        console,
         arms,
         params::Depth::Every,
         detection.project_root.as_path(),
@@ -697,6 +731,7 @@ type Validated = (
 );
 
 fn validate(
+    console: &ConsoleSession,
     name: &str,
     bench: &Bench,
     view: &view::View,
@@ -724,8 +759,8 @@ fn validate(
         1 => return Err(DevError::Config(refusals.concat())),
         _ => return Err(DevError::Preflight(refusals)),
     }
-    let mut modules = validate_arms(name, frozen, arms, &labels, &config)?;
-    let (trims, asked) = fstrim_arms(name, frozen, arms, &labels, &config)?;
+    let mut modules = validate_arms(console, name, frozen, arms, &labels, &config)?;
+    let (trims, asked) = fstrim_arms(console, name, frozen, arms, &labels, &config)?;
     for (validated, fstrim) in modules.iter_mut().zip(asked) {
         validated.extend(fstrim);
     }
@@ -739,6 +774,7 @@ fn validate(
 /// refuses the invocation whole. Returns each arm's answer and the library
 /// modules it asked for.
 fn fstrim_arms(
+    console: &ConsoleSession,
     name: &str,
     frozen: &Frozen,
     arms: &[params::Bound],
@@ -748,7 +784,7 @@ fn fstrim_arms(
     if !frozen.script.has_fstrim() {
         return Ok((vec![false; arms.len()], vec![BTreeSet::new(); arms.len()]));
     }
-    let guard = crate::shutdown::SigtermGuard::install();
+    let guard = crate::shutdown::SigtermGuard::install(console);
     let ran = (|| {
         let mut refusals = Vec::new();
         let mut answers = Vec::with_capacity(arms.len());
@@ -761,6 +797,7 @@ fn fstrim_arms(
                 config: std::sync::Arc::clone(config),
             };
             let (ran, _) = lua::run_hook(
+                console,
                 lua::Hook::Fstrim,
                 &frozen.script,
                 &bound.preflight_args(),
@@ -807,11 +844,14 @@ fn reap_confirmed(document: &store::RunDocument) -> Result<(), DevError> {
 /// before anything is built. The scratch path and retained-iteration scan
 /// belong to reset admission. Preflight or the build can prepare the path
 /// or release a directory that it still contains now.
-fn trim_helper(trims: &[bool]) -> Result<Option<crate::fstrim::Helper>, DevError> {
+fn trim_helper(
+    console: &ConsoleSession,
+    trims: &[bool],
+) -> Result<Option<crate::fstrim::Helper>, DevError> {
     if !trims.contains(&true) {
         return Ok(None);
     }
-    crate::fstrim::require_ready()
+    crate::fstrim::require_ready(console)
         .map(Some)
         .map_err(|why| DevError::Refused(format!("fstrim() asks for a trimmed scratch: {why}")))
 }
@@ -829,6 +869,7 @@ fn arm_rustflags(bench: &Bench, bound: &params::Bound) -> Result<Option<Vec<Stri
 /// and any refuses the invocation whole, before anything is opened, held,
 /// built or stored. Returns each arm's library modules it asked for.
 fn validate_arms(
+    console: &ConsoleSession,
     name: &str,
     frozen: &Frozen,
     arms: &[params::Bound],
@@ -839,7 +880,7 @@ fn validate_arms(
         return Ok(vec![BTreeSet::new(); arms.len()]);
     }
     // Pure Lua can spin: a stop is recorded, so the watcher interrupts it.
-    let guard = crate::shutdown::SigtermGuard::install();
+    let guard = crate::shutdown::SigtermGuard::install(console);
     let ran = (|| {
         let mut refusals = Vec::new();
         let mut modules = Vec::with_capacity(arms.len());
@@ -851,6 +892,7 @@ fn validate_arms(
                 config: std::sync::Arc::clone(config),
             };
             let (ran, _) = lua::run_hook(
+                console,
                 lua::Hook::Validate,
                 &frozen.script,
                 &bound.preflight_args(),
@@ -930,6 +972,7 @@ fn settle(
 /// writing a lease. It skips preflight because preflight may launch programs.
 #[allow(clippy::too_many_arguments)] // the bound invocation, each part its own
 fn dry_run(
+    console: &ConsoleSession,
     name: &str,
     args: &BenchArgs,
     measurement: store::Measurement,
@@ -941,21 +984,22 @@ fn dry_run(
     trims: &[bool],
 ) -> Result<(), DevError> {
     let commit = crate::git::resolve_commit(
+        console,
         detection.build_root.as_path(),
         args.commit().unwrap_or("HEAD"),
     )?;
     params::digest_arms(
+        console,
         arms,
         params::Depth::PinsOnly,
         detection.project_root.as_path(),
         &detection.config_sources,
     )?;
-    let profile = bench
-        .profile
-        .clone()
-        .unwrap_or_else(|| crate::runnables::build_profile(detection.config.bin.as_ref(), None));
+    let profile = bench.profile.clone().unwrap_or_else(|| {
+        crate::runnables::build_profile(console, detection.config.bin.as_ref(), None)
+    });
     let features = build_features(&detection.config, bench, measurement);
-    output::dry_run_msg(&format!(
+    console.dry_run_msg(&format!(
         "bench {name}: would build {} ({profile}, features [{}]) at {}{}, {} of {}",
         bench.target.as_deref().unwrap_or("[bin] default"),
         features.join(", "),
@@ -972,7 +1016,7 @@ fn dry_run(
         output::count(arms.len(), "arm"),
     ));
     if frozen.script.has_preflight() {
-        output::dry_run_msg("preflight not run: it may launch programs, so the run makes it");
+        console.dry_run_msg("preflight not run: it may launch programs, so the run makes it");
     }
     for (index, arm) in arms.iter().enumerate() {
         let shown: Vec<String> = arm
@@ -1002,7 +1046,7 @@ fn dry_run(
         if trims.get(index).copied().unwrap_or(false) {
             flags.push_str(", trims scratch before each iteration");
         }
-        output::dry_run_msg(&format!(
+        console.dry_run_msg(&format!(
             "arm {}/{}{label}: {}{flags}",
             index + 1,
             arms.len(),
@@ -1013,7 +1057,7 @@ fn dry_run(
             }
         ));
     }
-    output::dry_run_msg("ok");
+    console.dry_run_msg("ok");
     Ok(())
 }
 
@@ -1023,7 +1067,12 @@ fn dry_run(
 /// arm passed before the build began, not that what it checked still holds
 /// when the arm runs. Returns each arm's library modules its preflight asked
 /// for, which that arm's document records.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Preflight reads the frozen script, resolved config and labelled arm inputs."
+)]
 fn preflight_arms(
+    console: &ConsoleSession,
     name: &str,
     frozen: &Frozen,
     arms: &[params::Bound],
@@ -1042,12 +1091,14 @@ fn preflight_arms(
             return Err(DevError::Interrupted);
         }
         let host = preflight::PreflightHost {
+            console: console.clone(),
             config: std::sync::Arc::clone(config),
             cwd: detection.project_root.as_path().to_path_buf(),
             since: std::mem::replace(since, since.blank()),
             inputs: bound.inputs(),
         };
         let (ran, host) = lua::run_hook(
+            console,
             lua::Hook::Preflight,
             &frozen.script,
             &bound.preflight_args(),
@@ -1071,6 +1122,7 @@ fn preflight_arms(
 /// records that sha. A move during an arm's own build fails that arm
 /// (`Attempt::built_as_recorded`); this refuses the arms after it.
 fn admit_next(
+    console: &ConsoleSession,
     name: &str,
     args: &BenchArgs,
     detection: &Detection,
@@ -1082,7 +1134,7 @@ fn admit_next(
     if args.commit().is_some() {
         return Ok(());
     }
-    let head = crate::git::resolve_commit(detection.build_root.as_path(), "HEAD")?;
+    let head = crate::git::resolve_commit(console, detection.build_root.as_path(), "HEAD")?;
     if head != *commit {
         return Err(DevError::Refused(format!(
             "bench {name}: HEAD moved from {} to {} during the run, so the arms left would be \
@@ -1095,9 +1147,9 @@ fn admit_next(
 }
 
 /// Name the arms a stop or a refusal left unattempted.
-fn not_run(name: &str, labels: &[String]) {
+fn not_run(console: &ConsoleSession, name: &str, labels: &[String]) {
     if !labels.is_empty() {
-        output::warn(&format!(
+        console.warn(&format!(
             "bench {name}: not run, so not stored: {}",
             labels.join("; ")
         ));
@@ -1108,9 +1160,9 @@ fn not_run(name: &str, labels: &[String]) {
 ///
 /// Bare is the listing's one spelling: a `--list` option was weighed and
 /// declined, being this index under a second name with nothing new to show.
-fn list(benches: &BTreeMap<String, Bench>) {
+fn list(console: &ConsoleSession, benches: &BTreeMap<String, Bench>) {
     if benches.is_empty() {
-        output::bench_msg("this project's brokkr.toml declares no [bench.*] tables");
+        console.bench_msg("this project's brokkr.toml declares no [bench.*] tables");
         return;
     }
     let mut lines = vec![format!(
@@ -1136,20 +1188,27 @@ fn list(benches: &BTreeMap<String, Bench>) {
     lines.push(
         "run one with `brokkr bench <name>`; `brokkr bench <name> --help` describes it".into(),
     );
-    output::bench_msg(&lines.join("\n"));
+    console.bench_msg(&lines.join("\n"));
 }
 
 /// `brokkr bench NAME --help`: the bench's build settings and its params,
 /// each `from` param with the keys it takes on this host, its parents chosen
 /// from the command line, else their defaults.
-fn describe(bench: &Bench, detection: &Detection, given: &params::Given, view: &view::View) {
+fn describe(
+    console: &ConsoleSession,
+    bench: &Bench,
+    detection: &Detection,
+    given: &params::Given,
+    view: &view::View,
+) {
     let mut lines = vec![
         format!("bench {}: {}", bench.name, script_origin(bench)),
         format!(
             "  target {}, profile {}, features [{}]{}",
             bench.target.as_deref().unwrap_or("[bin] default"),
             bench.profile.as_ref().map_or_else(
-                || crate::runnables::build_profile(detection.config.bin.as_ref(), None).to_string(),
+                || crate::runnables::build_profile(console, detection.config.bin.as_ref(), None)
+                    .to_string(),
                 ToString::to_string
             ),
             crate::command_args::resolve_features(&detection.config, &bench.features).join(", "),
@@ -1239,7 +1298,7 @@ fn describe(bench: &Bench, detection: &Detection, given: &params::Given, view: &
             Some(Err(why)) => lines.push(format!("      keys unknown: {why}")),
         }
     }
-    output::bench_msg(&lines.join("\n"));
+    console.bench_msg(&lines.join("\n"));
 }
 
 fn script_origin(bench: &Bench) -> String {
@@ -1273,8 +1332,8 @@ fn read_script_file(name: &str, path: &Path, declared_in: &Path) -> Result<Vec<u
     })
 }
 
-fn freeze(bench: &Bench) -> Result<Frozen, DevError> {
-    freeze_with_library(bench, |dir| {
+fn freeze(console: &ConsoleSession, bench: &Bench) -> Result<Frozen, DevError> {
+    freeze_with_library(console, bench, |dir| {
         super::library::Library::read(dir).map(std::sync::Arc::new)
     })
 }
@@ -1282,6 +1341,7 @@ fn freeze(bench: &Bench) -> Result<Frozen, DevError> {
 /// Compile the bench before asking for its library. Real runs read the
 /// library here, and contract suites can reuse the library's first result.
 fn freeze_with_library<E>(
+    console: &ConsoleSession,
     bench: &Bench,
     read_library: impl FnOnce(&Path) -> Result<std::sync::Arc<super::library::Library>, E>,
 ) -> Result<Frozen, E>
@@ -1328,7 +1388,7 @@ where
         ))
     })?;
     if let Some(why) = lines.as_ref().and_then(super::InlineLines::why_not) {
-        output::warn(&format!(
+        console.warn(&format!(
             "[bench.{}] script errors count lines from the script string, since {why}",
             bench.name
         ));
@@ -1354,20 +1414,23 @@ fn unix_ms() -> i64 {
 }
 
 /// The profile `bench` builds with: its own, else the project's default.
-fn profile_of(detection: &Detection, bench: &Bench) -> crate::build::RustProfile {
-    bench
-        .profile
-        .clone()
-        .unwrap_or_else(|| crate::runnables::build_profile(detection.config.bin.as_ref(), None))
+fn profile_of(
+    console: &ConsoleSession,
+    detection: &Detection,
+    bench: &Bench,
+) -> crate::build::RustProfile {
+    bench.profile.clone().unwrap_or_else(|| {
+        crate::runnables::build_profile(console, detection.config.bin.as_ref(), None)
+    })
 }
 
 /// An iteration's timing and verdict, or its interruption. The run reports
 /// any failure with its iteration label when it reaches publication.
-fn report_iteration(label: &str, iteration: &store::Iteration) {
+fn report_iteration(console: &ConsoleSession, label: &str, iteration: &store::Iteration) {
     match (&iteration.outcome, iteration.wall_us) {
         (store::IterationOutcome::Completed { verdict }, Some(wall)) => {
             let wall = std::time::Duration::from_micros(u64::try_from(wall).unwrap_or(0));
-            output::bench_msg(&format!(
+            console.bench_msg(&format!(
                 "{label}: {} (bench block){}",
                 output::format_duration(wall),
                 verdict
@@ -1376,7 +1439,7 @@ fn report_iteration(label: &str, iteration: &store::Iteration) {
                     .unwrap_or_default()
             ));
         }
-        (store::IterationOutcome::Interrupted, _) => output::warn(&format!("{label} interrupted")),
+        (store::IterationOutcome::Interrupted, _) => console.warn(&format!("{label} interrupted")),
         _ => {}
     }
 }
@@ -1410,18 +1473,19 @@ impl Attempt<'_> {
     /// Fails only before the document exists.
     fn run(
         &self,
+        console: &ConsoleSession,
         commit: &crate::git::Commit,
         tree: &crate::tree_policy::TreePolicy,
         keep: usize,
     ) -> Result<store::RunDocument, DevError> {
         let uuid = crate::db::generate_uuid()?;
-        let mut document = self.document(commit, &uuid);
+        let mut document = self.document(console, commit, &uuid);
         // Every module the preflight or an iteration asked for, loaded or
         // not, is stored with its source once the attempt is decided.
         let mut modules = self.preflight_modules.clone();
-        if let Some(program) = self.build_into(commit, tree, keep, &mut document) {
+        if let Some(program) = self.build_into(console, commit, tree, keep, &mut document) {
             let since = host::Since::new(self.detection.build_root.as_path(), commit.clone());
-            self.iterate(&program, &mut document, &mut modules, since);
+            self.iterate(console, &program, &mut document, &mut modules, since);
         }
         self.settle_config(&mut document, &modules);
         Ok(document)
@@ -1434,6 +1498,7 @@ impl Attempt<'_> {
     /// environment recorded before the worktree stage ends.
     fn build_into(
         &self,
+        console: &ConsoleSession,
         commit: &crate::git::Commit,
         tree: &crate::tree_policy::TreePolicy,
         keep: usize,
@@ -1441,6 +1506,7 @@ impl Attempt<'_> {
     ) -> Option<crate::launch::probed::Program> {
         let mut program = None;
         let worktree = crate::context::with_worktree(
+            console,
             Some(&self.detection.project),
             &self.detection.project_root,
             &self.detection.build_root,
@@ -1466,7 +1532,7 @@ impl Attempt<'_> {
                     source: lock_source(source),
                     digest: None,
                 });
-                program = self.execute(build_root.as_path(), source, commit, document);
+                program = self.execute(console, build_root.as_path(), source, commit, document);
                 Ok(())
             },
         );
@@ -1497,17 +1563,22 @@ impl Attempt<'_> {
 
     /// The document as the attempt starts it: identity, conditions and the
     /// build asked for, its outcome interrupted until something decides it.
-    fn document(&self, commit: &crate::git::Commit, uuid: &str) -> store::RunDocument {
+    fn document(
+        &self,
+        console: &ConsoleSession,
+        commit: &crate::git::Commit,
+        uuid: &str,
+    ) -> store::RunDocument {
         let (started_unix_ms, previous_command) =
             crate::history::HistoryDb::at_bench_start(unix_ms);
         let live = self.detection.build_root.as_path();
-        let subject = crate::git::commit_subject(live, commit).ok();
+        let subject = crate::git::commit_subject(console, live, commit).ok();
         // Clean until read: the live tree is read just before the build
         // (`execute`) and again once it is done (`built_as_recorded`); a
         // `--commit` worktree counts as clean.
         let dirty = false;
         let config = &self.detection.config;
-        let profile = self.profile();
+        let profile = self.profile(console);
         let features = build_features(config, self.bench, self.measurement);
         let captured_env = config_env(config);
         store::RunDocument {
@@ -1573,6 +1644,7 @@ impl Attempt<'_> {
     /// the snapshot, or `None` with the document's outcome decided.
     fn execute(
         &self,
+        console: &ConsoleSession,
         build_root: &Path,
         source: crate::worktree_lock::Source,
         commit: &crate::git::Commit,
@@ -1586,18 +1658,18 @@ impl Attempt<'_> {
         if !self.committed {
             let during = "the dirt check before the build";
             let so = "that dirt reading cannot be attributed to the recorded commit";
-            if !Self::head_still_at(build_root, commit, during, so, document) {
+            if !Self::head_still_at(console, build_root, commit, during, so, document) {
                 return None;
             }
-            let dirty = self.live_dirty();
-            if !Self::head_still_at(build_root, commit, during, so, document) {
+            let dirty = self.live_dirty(console);
+            if !Self::head_still_at(console, build_root, commit, during, so, document) {
                 return None;
             }
             document.dirty = dirty;
         }
-        let profile = self.profile();
+        let profile = self.profile(console);
         let features = document.build.features.clone();
-        let program = match self.build(build_root, source, &profile, &features, document) {
+        let program = match self.build(console, build_root, source, &profile, &features, document) {
             Ok(program) => program,
             Err(error) => {
                 document.outcome =
@@ -1619,7 +1691,7 @@ impl Attempt<'_> {
                 return None;
             }
         };
-        self.built_as_recorded(build_root, commit, document)
+        self.built_as_recorded(console, build_root, commit, document)
             .then_some(program)
     }
 
@@ -1631,6 +1703,7 @@ impl Attempt<'_> {
     /// change present at neither is not seen.
     fn built_as_recorded(
         &self,
+        console: &ConsoleSession,
         build_root: &Path,
         commit: &crate::git::Commit,
         document: &mut store::RunDocument,
@@ -1641,6 +1714,7 @@ impl Attempt<'_> {
             return false;
         }
         if !Self::head_still_at(
+            console,
             build_root,
             commit,
             "the build",
@@ -1655,8 +1729,9 @@ impl Attempt<'_> {
             // build may have read what was there, and the second HEAD read
             // keeps another commit's dirt out of this commit's record. A
             // `--commit` worktree reads no dirt, so its one HEAD read stands.
-            let dirty_after = self.live_dirty();
+            let dirty_after = self.live_dirty(console);
             if !Self::head_still_at(
+                console,
                 build_root,
                 commit,
                 "the dirt check after the build",
@@ -1674,13 +1749,14 @@ impl Attempt<'_> {
     /// document's outcome when it is not or cannot be read. `during` names
     /// what the move would have happened across, `so` what it costs.
     fn head_still_at(
+        console: &ConsoleSession,
         build_root: &Path,
         commit: &crate::git::Commit,
         during: &str,
         so: &str,
         document: &mut store::RunDocument,
     ) -> bool {
-        let head = match crate::git::resolve_commit(build_root, "HEAD") {
+        let head = match crate::git::resolve_commit(console, build_root, "HEAD") {
             Ok(head) => head,
             Err(error) => {
                 document.outcome = if crate::shutdown::should_unwind() {
@@ -1713,23 +1789,25 @@ impl Attempt<'_> {
 
     /// The live tree under the measurement policy, its config files exempt;
     /// a tree git cannot read counts as dirty.
-    fn live_dirty(&self) -> bool {
+    fn live_dirty(&self, console: &ConsoleSession) -> bool {
         !crate::git::TreeState::read_for_measurement(
+            console,
             self.detection.build_root.as_path(),
             &self.detection.config.included_config_files,
             crate::git::sluggrs_baseline_root(self.detection),
         )
-        .is_some_and(|state| !state.for_measurement())
+        .is_some_and(|state| !state.for_measurement(console))
     }
 
-    fn profile(&self) -> crate::build::RustProfile {
-        profile_of(self.detection, self.bench)
+    fn profile(&self, console: &ConsoleSession) -> crate::build::RustProfile {
+        profile_of(console, self.detection, self.bench)
     }
 
     /// Resolve and build the target, snapshot it, and fill in the document's
     /// build as far as it got. Returns the snapshot every child runs.
     fn build(
         &self,
+        console: &ConsoleSession,
         build_root: &Path,
         source: crate::worktree_lock::Source,
         profile: &crate::build::RustProfile,
@@ -1738,6 +1816,7 @@ impl Attempt<'_> {
     ) -> Result<crate::launch::probed::Program, DevError> {
         let config = &self.detection.config;
         let (package, target, example) = crate::runnables::resolve_build_target(
+            console,
             build_root,
             config.bin.as_ref(),
             self.bench.target.as_deref(),
@@ -1752,10 +1831,13 @@ impl Attempt<'_> {
             profile: profile.clone(),
         };
         let built = match document.build.rustflags.as_mut() {
-            None => crate::build::cargo_build_probed(&build, build_root, None)?,
+            None => crate::build::cargo_build_probed(console, &build, build_root, None)?,
             Some(recipe) => {
-                let injection =
-                    crate::build::RustflagsInjection::place(build_root, &recipe.additions)?;
+                let injection = crate::build::RustflagsInjection::place(
+                    console,
+                    build_root,
+                    &recipe.additions,
+                )?;
                 recipe.placement = Some(match &injection.placement {
                     crate::build::Injected::None => store::Placement::None,
                     crate::build::Injected::Env { key, value } => store::Placement::Env {
@@ -1766,13 +1848,13 @@ impl Attempt<'_> {
                         store::Placement::Config { args: args.clone() }
                     }
                 });
-                crate::build::cargo_build_probed(&build, build_root, Some(&injection))?
+                crate::build::cargo_build_probed(console, &build, build_root, Some(&injection))?
             }
         };
         // The bytes cargo built against, read once it succeeded: a seed may
         // have been amended to fit the manifests.
         if let Some(lock) = &mut document.build.lockfile {
-            lock.digest = crate::worktree_lock::digest(build_root, source);
+            lock.digest = crate::worktree_lock::digest(console, build_root, source);
         }
         document.build.resolved = Some(store::ResolvedBuild {
             bin: built.target.clone(),
@@ -1810,10 +1892,13 @@ impl Attempt<'_> {
         let artifacts =
             crate::clean::layout::ProjectState::new(self.detection.project_root.as_path())
                 .artifacts_dir();
-        let (program, digest) =
-            crate::runnables::snapshot_executable(&build_root.join(&built.path), &artifacts)?;
+        let (program, digest) = crate::runnables::snapshot_executable(
+            console,
+            &build_root.join(&built.path),
+            &artifacts,
+        )?;
         document.build.artifact = Some(digest);
-        let env = built.probe(&program)?;
+        let env = built.probe(console, &program)?;
         Ok(crate::launch::probed::Program { path: program, env })
     }
 
@@ -1837,6 +1922,7 @@ impl Attempt<'_> {
     /// invocation share one set of answers.
     fn iterate(
         &self,
+        console: &ConsoleSession,
         program: &crate::launch::probed::Program,
         document: &mut store::RunDocument,
         modules: &mut BTreeSet<String>,
@@ -1850,8 +1936,9 @@ impl Attempt<'_> {
                 document.outcome = store::RunOutcome::Interrupted;
                 return since;
             }
-            let (iteration, returned, budget_left, required) =
-                host::run_iteration(host::IterationSetup {
+            let (iteration, returned, budget_left, required) = host::run_iteration(
+                console,
+                host::IterationSetup {
                     script: &self.frozen.script,
                     args: &self.args,
                     inputs: &self.inputs,
@@ -1866,13 +1953,14 @@ impl Attempt<'_> {
                     budget,
                     run: document,
                     fstrim: self.fstrim,
-                });
+                },
+            );
             since = returned;
             budget = budget_left;
             modules.extend(required);
             let label = format!("iteration {}/{total}", index + 1);
             let outcome = iteration.outcome.clone();
-            report_iteration(&label, &iteration);
+            report_iteration(console, &label, &iteration);
             document.iterations.push(iteration);
             match outcome {
                 store::IterationOutcome::Completed { .. } => {}
@@ -1972,10 +2060,10 @@ enum Destination {
 impl Destination {
     // Dry runs skip this: SQLite can create or migrate the store, and a
     // server identity response can't establish that it will accept a write.
-    fn open(config: &crate::config::DevConfig) -> Result<Self, DevError> {
+    fn open(console: &ConsoleSession, config: &crate::config::DevConfig) -> Result<Self, DevError> {
         if let Some(server) = &config.results_server {
             let client = super::remote::Client::new(server);
-            client.probe()?;
+            client.probe(console)?;
             return Ok(Self::Remote(client));
         }
         let path = super::evidence::store_path()?;
@@ -1994,7 +2082,11 @@ impl Destination {
 
     /// Publish `document`, latching uncertainty: once an attempt's outcome
     /// is unknown, only a success settles it (`super::publication`).
-    fn publish(&mut self, document: &store::RunDocument) -> Result<(), DevError> {
+    fn publish(
+        &mut self,
+        console: &ConsoleSession,
+        document: &store::RunDocument,
+    ) -> Result<(), DevError> {
         document.validate_sidecar_budget().map_err(|error| {
             DevError::Internal(format!(
                 "bench run {} was not stored: {error}",
@@ -2005,6 +2097,7 @@ impl Destination {
             Self::Local { store, path } => {
                 let place = output::path(path).to_string();
                 super::publication::publish(
+                    console,
                     &document.uuid,
                     &place,
                     super::publication::Policy::LOCAL,
@@ -2014,14 +2107,20 @@ impl Destination {
                     },
                 )
             }
-            Self::Remote(client) => client.publish(document),
+            Self::Remote(client) => client.publish(console, document),
         }
     }
 }
 
 /// The run's one result line, never quiet-suppressed: its uuid is the only
 /// handle `brokkr results` finds it by.
-fn report(document: &store::RunDocument, shown: &str, place: &str, started: Instant) {
+fn report(
+    console: &ConsoleSession,
+    document: &store::RunDocument,
+    shown: &str,
+    place: &str,
+    started: Instant,
+) {
     let outcome = match &document.outcome {
         store::RunOutcome::Completed => {
             let best = document.result_wall_us().map_or_else(String::new, |us| {
@@ -2043,7 +2142,7 @@ fn report(document: &store::RunDocument, shown: &str, place: &str, started: Inst
         store::RunOutcome::Failed { .. } => "failed".to_owned(),
         store::RunOutcome::Interrupted => "interrupted".to_owned(),
     };
-    output::result_forced(&format!(
+    console.result_msg(&format!(
         "bench {shown}: run {} {outcome}{} in {} ({}); `brokkr results {}` shows it",
         document.uuid,
         if document.dirty { ", dirty tree" } else { "" },
@@ -2062,6 +2161,7 @@ mod intent_tests {
     #[test]
     #[allow(clippy::too_many_lines)] // One table of CLI inputs, outcomes and side effects.
     fn bench_intent_controls_the_lock_and_log() -> Result<(), Box<dyn std::error::Error>> {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("bench_intent", "cli");
         std::fs::write(
             root.join("brokkr.toml"),
@@ -2075,7 +2175,7 @@ params.items = { free = true, many = true }
 script = "function bench() end"
 "#,
         )?;
-        let (_, config, _, _) = crate::config::load_with_sources(&root)?;
+        let (_, config, _, _) = crate::config::load_with_sources(console, &root)?;
         let spec = CommandId::Bench.spec();
         let cases: &[(&[&str], &str, bool)] = &[
             (&[], "list", false),
@@ -2189,6 +2289,7 @@ script = "function bench() end"
     #[test]
     fn scratch_placement_refuses_a_state_subdirectory_without_creating_it() -> Result<(), DevError>
     {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("bench_intent", "placement");
         let state = crate::clean::layout::PROJECT_STATE_DIR;
         std::fs::write(
@@ -2197,11 +2298,11 @@ script = "function bench() end"
                 "project = \"p\"\n[host.allowed]\nscratch = \"{state}\"\n[host.blocked]\nscratch = \"{state}/cache\"\n"
             ),
         )?;
-        let detection = Detection::load(root.clone(), root.clone())?;
-        let allowed = iteration_container(&detection, "allowed")?;
+        let detection = Detection::load(console, root.clone(), root.clone())?;
+        let allowed = iteration_container(console, &detection, "allowed")?;
         assert_eq!(allowed, root.join(state).join("bench-iterations"));
         assert!(matches!(
-            iteration_container(&detection, "blocked"),
+            iteration_container(console, &detection, "blocked"),
             Err(error) if error.to_string().contains("inside brokkr's state root")
         ));
         assert!(!root.join(state).exists());

@@ -17,6 +17,7 @@
 //! matched nothing is warned about, naming any include and response file it
 //! saw as places the flag might live instead.
 
+use crate::output::ConsoleSession;
 pub(crate) mod directory;
 pub mod matching;
 pub mod transaction;
@@ -46,6 +47,7 @@ pub(crate) fn selected_config_file(cargo_dir: &Path) -> Option<PathBuf> {
 /// directory means the checkout had no `.cargo` when it was reserved. The
 /// caller has run [`recover_at`] on the same directory first.
 pub(crate) fn activate(
+    console: &ConsoleSession,
     checkout: &Path,
     cargo_dir: Option<&Arc<Directory>>,
     specs: &[StripSpec],
@@ -56,7 +58,7 @@ pub(crate) fn activate(
     let selected =
         cargo_dir.and_then(|dir| dir.selected_config().map(|base| (Arc::clone(dir), base)));
     let Some((cargo_dir, base)) = selected else {
-        output::warn(&format!(
+        console.warn(&format!(
             "strip_rustflags: {} has no cargo config, so nothing was stripped",
             crate::output::path(&checkout.join(".cargo"))
         ));
@@ -67,7 +69,7 @@ pub(crate) fn activate(
     let text = transaction::read_config(&cargo_dir, &names.live)?;
     let mut scan = matching::filter_document(&text, specs, &file)?;
     if scan.text.is_none() {
-        warn_unmatched(specs, &scan, &file);
+        warn_unmatched(console, specs, &scan, &file);
         return Ok(None);
     }
 
@@ -76,13 +78,13 @@ pub(crate) fn activate(
     // acquisition holds the exclusive compile lease, where a configured
     // compiler or wrapper that enters the rustc guard as a compile would
     // wait on this process.
-    let installed = transaction::install_selected(cargo_dir, names, |moved| {
+    let installed = transaction::install_selected(console, cargo_dir, names, |moved| {
         if moved != text.as_str() {
             scan = matching::filter_document(moved, specs, &file)?;
         }
         Ok(scan.text.take())
     })?;
-    warn_unmatched(specs, &scan, &file);
+    warn_unmatched(console, specs, &scan, &file);
     if installed.is_some() {
         let removed: usize = scan.counts.iter().sum();
         let noun = if removed == 1 { "match" } else { "matches" };
@@ -92,14 +94,19 @@ pub(crate) fn activate(
         // whatever else Cargo reads: when `RUSTFLAGS` shadows config rustflags
         // the file's flags are not passed at all, and whether the environment
         // carries the same flag again is outside a file edit.
-        output::detail_or_console(&format!(
+        console.detail_or_console(&format!(
             "cargo config: strip_rustflags removed {removed} {noun} from {file}"
         ));
     }
     Ok(installed)
 }
 
-fn warn_unmatched(specs: &[StripSpec], scan: &matching::DocumentEdit, file: &str) {
+fn warn_unmatched(
+    console: &ConsoleSession,
+    specs: &[StripSpec],
+    scan: &matching::DocumentEdit,
+    file: &str,
+) {
     for (spec, count) in specs.iter().zip(&scan.counts) {
         if *count == 0 {
             let mut hint = Vec::new();
@@ -114,7 +121,7 @@ fn warn_unmatched(specs: &[StripSpec], scan: &matching::DocumentEdit, file: &str
             } else {
                 format!(" ({})", hint.join("; "))
             };
-            output::warn(&format!(
+            console.warn(&format!(
                 "strip_rustflags {:?} matched nothing in {file}{hint}",
                 spec.raw()
             ));

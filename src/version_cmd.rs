@@ -7,29 +7,29 @@ use crate::bench::store::wire;
 use crate::build_info::companions;
 use crate::elf_section::provenance::{Cleanliness, short_commit};
 use crate::elf_section::{self, BuildStamp};
-use crate::output;
+use crate::output::ConsoleSession;
 
-pub(crate) fn print_version() {
-    output::data_stdout(&format!("brokkr {}", crate::cli::LONG_VERSION));
+pub(crate) fn print_version(console: &ConsoleSession) {
+    console.data_stdout(&format!("brokkr {}", crate::cli::LONG_VERSION));
     let local = elf_section::own_stamp();
     let shown = match &local {
         Ok(Some(stamp)) => stamp.to_string(),
         Ok(None) => "unstamped (not installed by brokkr install)".to_owned(),
         Err(e) => format!("stamp unreadable: {e}"),
     };
-    output::data_stdout(&format!(
+    console.data_stdout(&format!(
         "local:   {shown}, protocol {}",
         wire::PROTOCOL_VERSION
     ));
     let local = local.as_ref().ok().and_then(Option::as_ref);
-    helper_lines(local);
-    server_line(local);
+    helper_lines(console, local);
+    server_line(console, local);
 }
 
 /// Read shipped sibling files and the privileged trim helper. Cargo can
 /// select a different guard per invocation. The server identity comes
 /// from the configured endpoint.
-fn helper_lines(local: Option<&BuildStamp>) {
+fn helper_lines(console: &ConsoleSession, local: Option<&BuildStamp>) {
     let dir = companions::sibling_bin_dir().ok();
     let helpers = [
         (
@@ -50,14 +50,14 @@ fn helper_lines(local: Option<&BuildStamp>) {
     ];
     for (name, path, label) in helpers {
         let Some(path) = path else {
-            output::data_stdout(&format!(
+            console.data_stdout(&format!(
                 "{label} {name}: this brokkr's directory is unknown"
             ));
             continue;
         };
         let shown = path.display(); // display-contract: version banner data
         if !path.exists() {
-            output::data_stdout(&format!("{label} {name}: not installed at {shown}"));
+            console.data_stdout(&format!("{label} {name}: not installed at {shown}"));
             continue;
         }
         let mut line = match elf_section::file_stamp(&path) {
@@ -74,33 +74,33 @@ fn helper_lines(local: Option<&BuildStamp>) {
         if name == companions::FSTRIM {
             line.push_str(&format!(" ({shown})"));
         }
-        output::data_stdout(&line);
+        console.data_stdout(&line);
     }
 }
 
-fn server_line(local: Option<&BuildStamp>) {
-    let server = match crate::config::compose_user_only() {
+fn server_line(console: &ConsoleSession, local: Option<&BuildStamp>) {
+    let server = match crate::config::compose_user_only(console) {
         Ok((_, sources)) => sources.user_layer().and_then(|u| u.results_server.clone()),
         Err(e) => {
-            output::data_stdout(&format!("server:  user-wide config unreadable: {e}"));
+            console.data_stdout(&format!("server:  user-wide config unreadable: {e}"));
             return;
         }
     };
     let Some(server) = server else {
-        output::data_stdout("server:  none configured (results_server in the user-wide config)");
+        console.data_stdout("server:  none configured (results_server in the user-wide config)");
         return;
     };
     let body = match crate::bench::remote::Client::identity_once(&server) {
         Ok(body) => body,
         Err(e) => {
-            output::data_stdout(&format!("server:  {} unreachable: {e}", server.shown));
+            console.data_stdout(&format!("server:  {} unreachable: {e}", server.shown));
             return;
         }
     };
     let identity = match wire::Identity::decode(&body) {
         Ok(identity) => identity,
         Err(e) => {
-            output::data_stdout(&format!("server:  {} invalid identity: {e}", server.shown));
+            console.data_stdout(&format!("server:  {} invalid identity: {e}", server.shown));
             return;
         }
     };
@@ -124,7 +124,7 @@ fn server_line(local: Option<&BuildStamp>) {
     {
         line.push_str(" - built from a different commit than this brokkr");
     }
-    output::data_stdout(&line);
+    console.data_stdout(&line);
 }
 
 /// Show the standard commit abbreviation with `-dirty` for an unclean stamp.

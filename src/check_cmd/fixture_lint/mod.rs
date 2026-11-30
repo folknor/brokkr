@@ -29,6 +29,7 @@
 //! under the variant's `CLIPPY_CONF_DIR`, or their own config discovery -
 //! and could fail the run before the fixture is reached.
 
+use crate::output::ConsoleSession;
 mod lock;
 mod manifest;
 mod walk;
@@ -46,6 +47,7 @@ use super::{Phase, PhaseFailure, TargetClass, cargo_line, fmt_wall, phase_elapse
 /// Run every selected `[[fixture_lint]]` entry; each failure is reported as
 /// it is found and the phase fails once at the end.
 pub(super) fn run_fixture_lint_phase(
+    console: &ConsoleSession,
     project_root: &Path,
     fixtures: &[FixtureLint],
     commands: bool,
@@ -53,9 +55,9 @@ pub(super) fn run_fixture_lint_phase(
     let seed_journal = lock::SeedJournal::for_checkout(project_root).map_err(|error| {
         DevError::io_at("cannot locate the fixture seed journal for", project_root, error)
     })?;
-    seed_journal.recover().map_err(DevError::from)?;
+    seed_journal.recover(console).map_err(DevError::from)?;
     if fixtures.is_empty() {
-        output::detail(
+        console.detail(
             "fixture-lint: not applicable (no [[fixture_lint]] entry runs under this claim)",
         );
         return Ok(());
@@ -63,7 +65,7 @@ pub(super) fn run_fixture_lint_phase(
     let mut ok = true;
     let mut summaries = Vec::new();
     for f in fixtures {
-        match lint_fixture(project_root, f, &seed_journal, commands)? {
+        match lint_fixture(console, project_root, f, &seed_journal, commands)? {
             Some(summary) => summaries.push(summary),
             None => ok = false,
         }
@@ -71,7 +73,7 @@ pub(super) fn run_fixture_lint_phase(
     if !ok {
         return Err(PhaseFailure::Findings(Phase::FixtureLint));
     }
-    output::run_msg(&format!(
+    console.run_msg(&format!(
         "fixture-lint: ok ({}) in {}",
         summaries.join("; "),
         fmt_wall(phase_elapsed())
@@ -91,14 +93,22 @@ struct Fixture {
     class: TargetClass,
 }
 
-fn fail(name: &str, msg: &str) {
-    super::conventions::print_gate_error(Phase::FixtureLint, Some(name), msg, |_| {});
+fn fail(console: &ConsoleSession, name: &str, msg: &str) {
+    super::conventions::print_gate_error(console, Phase::FixtureLint, Some(name), msg, |_| {});
 }
 
 /// Label the working directory because the main and fixture resolves use
 /// identical arguments. A cached workspace query can reuse an earlier probe.
-fn metadata_line(commands: bool, query: &Query, dir: &Path, name: &str, env: &[(&str, &str)]) {
+fn metadata_line(
+    console: &ConsoleSession,
+    commands: bool,
+    query: &Query,
+    dir: &Path,
+    name: &str,
+    env: &[(&str, &str)],
+) {
     cargo_line(
+        console,
         commands,
         &format!("{} # fixture-lint {name:?}", query.command_line(dir, env)),
     );
@@ -107,6 +117,7 @@ fn metadata_line(commands: bool, query: &Query, dir: &Path, name: &str, env: &[(
 /// Let cargo resolve a seeded lock once, unlocked, to add fixture entries
 /// and prune unused packages. `Ok(false)` when a failure was reported.
 fn resolve_seed(
+    console: &ConsoleSession,
     f: &FixtureLint,
     dir: &Path,
     env: &[(&str, &str)],
@@ -116,7 +127,7 @@ fn resolve_seed(
     use crate::process::spawn::{self, ChildPolicy};
 
     let query = Query::resolving();
-    metadata_line(commands, &query, dir, &f.name, env);
+    metadata_line(console, commands, &query, dir, &f.name, env);
     let args = query.cargo_args();
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let mut cmd = ChildPolicy::plain_command("cargo");
@@ -126,12 +137,13 @@ fn resolve_seed(
     let profile = output::SpawnProfile::Cargo {
         phase: Some(Phase::FixtureLint),
     };
-    let admission = crate::cargo_env::apply(&mut cmd, profile, &arg_refs, Some(dir), env)?;
+    let admission = crate::cargo_env::apply(console, &mut cmd, profile, &arg_refs, Some(dir), env)?;
     let env = spawn::freeze_env(cmd, admission);
     let isolation = crate::shutdown::ChildIsolation::Inherit;
     let mut cmd = ChildPolicy::full_env("cargo", &arg_refs, Some(dir), &env, isolation);
     let _inherited_journal = lock::inherit_journal_lock(&mut cmd.inner, journal)?;
     let prep = output::child::run_captured_full_env(
+        console,
         cmd,
         None,
         isolation,
@@ -141,6 +153,7 @@ fn resolve_seed(
         return Ok(true);
     }
     fail(
+        console,
         &f.name,
         &format!(
             "resolving the seeded lock failed:\n{}",
@@ -153,32 +166,40 @@ fn resolve_seed(
 /// Lint one fixture under every variant. `Ok(Some(summary))` on a pass,
 /// `Ok(None)` on reported findings, `Err` on an operational failure.
 fn lint_fixture(
+    console: &ConsoleSession,
     project_root: &Path,
     f: &FixtureLint,
     seed_journal: &lock::SeedJournal,
     commands: bool,
 ) -> Result<Option<String>, DevError> {
-    output::status(&format!("fixture-lint {}", f.name));
-    let preflight = match preflight(project_root, f) {
+    console.status(&format!("fixture-lint {}", f.name));
+    let preflight = match preflight(console, project_root, f) {
         Ok(preflight) => preflight,
         Err(findings) => {
             for finding in findings {
-                fail(&f.name, &finding);
+                fail(console, &f.name, &finding);
             }
             return Ok(None);
         }
     };
     let dir = &preflight.dir;
     let workspace_query = Query::workspace();
-    metadata_line(commands, &workspace_query, project_root, &f.name, &[]);
-    let workspace = metadata::load(project_root, workspace_query, &[], None)?;
+    metadata_line(
+        console,
+        commands,
+        &workspace_query,
+        project_root,
+        &f.name,
+        &[],
+    );
+    let workspace = metadata::load(console, project_root, workspace_query, &[], None)?;
     let target_dir = crate::isolated_target::path(
         Path::new(&workspace.target_directory),
         &crate::target_namespace::fixture_leaf(&f.name),
     );
     // Every variant builds here: the loader refuses a variant's own
     // `CARGO_TARGET_DIR`.
-    crate::isolated_target::claim(&target_dir)?;
+    crate::isolated_target::claim(console, &target_dir)?;
     let target_env = target_dir.to_string_lossy().into_owned();
     let env = crate::build_purpose::environment::isolated_dir_env(
         target_env.as_str(),
@@ -190,8 +211,14 @@ fn lint_fixture(
         locked: true,
         ..Query::resolving()
     };
-    metadata_line(commands, &main_query, project_root, &f.name, &[]);
-    let main_meta = metadata::load(project_root, main_query, &[], Some(Phase::FixtureLint))?;
+    metadata_line(console, commands, &main_query, project_root, &f.name, &[]);
+    let main_meta = metadata::load(
+        console,
+        project_root,
+        main_query,
+        &[],
+        Some(Phase::FixtureLint),
+    )?;
     let inputs = FixtureInputs {
         project_root,
         preflight: &preflight,
@@ -202,7 +229,7 @@ fn lint_fixture(
         commands,
     };
     if !f.seed_lock {
-        return validate_fixture(f, &inputs, None);
+        return validate_fixture(console, f, &inputs, None);
     }
     let main_lock_path = Path::new(&main_meta.workspace_root).join("Cargo.lock");
     let main_lock = match lock::read_lock(&main_lock_path) {
@@ -214,7 +241,7 @@ fn lint_fixture(
             } else {
                 format!("seed_lock: cannot read main lock at {path}: {error}")
             };
-            fail(&f.name, &message);
+            fail(console, &f.name, &message);
             return Ok(None);
         }
     };
@@ -222,6 +249,7 @@ fn lint_fixture(
         Ok(packages) => packages,
         Err(error) => {
             fail(
+                console,
                 &f.name,
                 &format!(
                     "seed_lock: main lock at {}: {error}",
@@ -234,15 +262,16 @@ fn lint_fixture(
     // A detached fixture copy would change Cargo and Clippy config discovery
     // and break manifest-relative dependencies on sibling project crates.
     lock::with_seed(
+        console,
         seed_journal,
         dir,
         main_lock.as_bytes(),
         &f.name,
         |journal| {
-            if !resolve_seed(f, dir, &env, journal, commands)? {
+            if !resolve_seed(console, f, dir, &env, journal, commands)? {
                 return Ok(None);
             }
-            validate_fixture(f, &inputs, Some(&main_packages))
+            validate_fixture(console, f, &inputs, Some(&main_packages))
         },
     )
 }
@@ -259,6 +288,7 @@ struct FixtureInputs<'a> {
 
 /// Validate the resolve and inventory, then lint every variant with `--locked`.
 fn validate_fixture(
+    console: &ConsoleSession,
     f: &FixtureLint,
     inputs: &FixtureInputs<'_>,
     seed_packages: Option<&lock::SourcedPackages>,
@@ -282,12 +312,13 @@ fn validate_fixture(
         locked: true,
         ..Query::resolving()
     };
-    metadata_line(commands, &fixture_query, dir, &f.name, env);
-    let fixture_meta = metadata::load_fresh(dir, &fixture_query, env, Some(Phase::FixtureLint))?;
+    metadata_line(console, commands, &fixture_query, dir, &f.name, env);
+    let fixture_meta =
+        metadata::load_fresh(console, dir, &fixture_query, env, Some(Phase::FixtureLint))?;
     let fixture = match shape(dir, &fixture_meta) {
         Ok(fx) => fx,
         Err(msg) => {
-            fail(&f.name, &msg);
+            fail(console, &f.name, &msg);
             return Ok(None);
         }
     };
@@ -312,11 +343,19 @@ fn validate_fixture(
     findings.extend(module_findings(&fixture, manifest));
     if !findings.is_empty() {
         for finding in &findings {
-            fail(&f.name, finding);
+            fail(console, &f.name, finding);
         }
         return Ok(None);
     }
-    if !lint_variants(project_root, f, &fixture, manifest, target_env, commands)? {
+    if !lint_variants(
+        console,
+        project_root,
+        f,
+        &fixture,
+        manifest,
+        target_env,
+        commands,
+    )? {
         return Ok(None);
     }
     let expectations: usize = manifest.files.values().map(Vec::len).sum();
@@ -334,6 +373,7 @@ fn validate_fixture(
 
 /// Run the variants with the fixture lock held to its pre-lint entry and bytes.
 fn lint_variants(
+    console: &ConsoleSession,
     project_root: &Path,
     f: &FixtureLint,
     fixture: &Fixture,
@@ -350,12 +390,12 @@ fn lint_variants(
         let label = format!("{}/{}", f.name, variant.name);
         let invocation =
             FixtureInvocation::new(project_root, fixture, variant, target_env, commands);
-        let outcome = lint_variant(&label, f, fixture, manifest, &invocation);
+        let outcome = lint_variant(console, &label, f, fixture, manifest, &invocation);
         // Check even on an operational error. Stop on drift so the next
         // variant cannot run against a different graph or undo the change.
         let unchanged = lock_before.verify_unchanged(&fixture_lock_path);
         if let Err(e) = &unchanged {
-            fail(&label, e);
+            fail(console, &label, e);
         }
         ok &= outcome?;
         if unchanged.is_err() {
@@ -371,8 +411,12 @@ struct FixturePreflight {
     manifest: manifest::Manifest,
 }
 
-fn preflight(project_root: &Path, f: &FixtureLint) -> Result<FixturePreflight, Vec<String>> {
-    let (dir, manifest_path) = preflight_paths(project_root, f).map_err(|e| vec![e])?;
+fn preflight(
+    console: &ConsoleSession,
+    project_root: &Path,
+    f: &FixtureLint,
+) -> Result<FixturePreflight, Vec<String>> {
+    let (dir, manifest_path) = preflight_paths(console, project_root, f).map_err(|e| vec![e])?;
     let manifest = std::fs::read_to_string(&manifest_path)
         .map_err(|e| e.to_string())
         .and_then(|text| manifest::Manifest::parse(&text))
@@ -394,7 +438,11 @@ fn preflight(project_root: &Path, f: &FixtureLint) -> Result<FixturePreflight, V
     Ok(FixturePreflight { dir, manifest })
 }
 
-fn preflight_paths(project_root: &Path, f: &FixtureLint) -> Result<(PathBuf, PathBuf), String> {
+fn preflight_paths(
+    console: &ConsoleSession,
+    project_root: &Path,
+    f: &FixtureLint,
+) -> Result<(PathBuf, PathBuf), String> {
     let root = project_root
         .canonicalize()
         .map_err(|e| format!("{}: {e}", output::path(project_root)))?;
@@ -435,9 +483,13 @@ fn preflight_paths(project_root: &Path, f: &FixtureLint) -> Result<(PathBuf, Pat
         // The seeded lock is a build product; committed, it would dirty the
         // tree on every run.
         let lock = f.path.join("Cargo.lock");
-        let ignored =
-            crate::git::is_ignored(project_root, &lock, crate::git::ReadDeadline::Unbounded)
-                .map_err(|e| e.to_string())?;
+        let ignored = crate::git::is_ignored(
+            console,
+            project_root,
+            &lock,
+            crate::git::ReadDeadline::Unbounded,
+        )
+        .map_err(|e| e.to_string())?;
         if !ignored {
             return Err(format!(
                 "seed_lock rewrites {} on every run, so it must be gitignored - add it to .gitignore",
@@ -631,7 +683,11 @@ impl<'a> FixtureInvocation<'a> {
         }
     }
 
-    fn run(&self, args: &[String]) -> Result<output::CapturedOutput, DevError> {
+    fn run(
+        &self,
+        console: &ConsoleSession,
+        args: &[String],
+    ) -> Result<output::CapturedOutput, DevError> {
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let mut values: Vec<(&str, &str)> = Vec::with_capacity(self.values.len());
         for (name, value) in &self.values {
@@ -648,26 +704,38 @@ impl<'a> FixtureInvocation<'a> {
         env.extend(values.iter().copied());
         let command = output::CommandLine::cargo(self.cwd, args)
             .with_environment(env.iter().map(|&(key, _)| key), &self.unset);
-        cargo_line(self.commands, &command);
+        cargo_line(console, self.commands, &command);
         // Keep the shared Cargo hook on clippy for dependency build scripts.
         // Its computed values can override additions, and removals apply last.
-        output::run_cargo_unsetting(&refs, self.cwd, &env, &self.unset, Some(Phase::FixtureLint))
+        output::run_cargo_unsetting(
+            console,
+            &refs,
+            self.cwd,
+            &env,
+            &self.unset,
+            Some(Phase::FixtureLint),
+        )
     }
 }
 
 /// Lint one variant. `Ok(true)` on a pass; findings are reported here.
 fn lint_variant(
+    console: &ConsoleSession,
     label: &str,
     f: &FixtureLint,
     fixture: &Fixture,
     manifest: &manifest::Manifest,
     invocation: &FixtureInvocation<'_>,
 ) -> Result<bool, DevError> {
-    output::status(&format!("fixture-lint {label}"));
+    console.status(&format!("fixture-lint {label}"));
 
-    let clean = invocation.run(&["clean".into(), "-p".into(), fixture.root_name.clone()])?;
+    let clean = invocation.run(
+        console,
+        &["clean".into(), "-p".into(), fixture.root_name.clone()],
+    )?;
     if !clean.success() {
         fail(
+            console,
             label,
             &format!(
                 "cargo clean -p {} failed, so freshness cannot be guaranteed:\n{}",
@@ -683,9 +751,9 @@ fn lint_variant(
     args.push("--message-format=json".into());
     args.push("--".into());
     args.extend(f.lint_args.iter().cloned());
-    let captured = invocation.run(&args)?;
+    let captured = invocation.run(console, &args)?;
     let stdout = String::from_utf8_lossy(&captured.stdout);
-    let diagnostics = crate::cargo_json::parse_cargo_diagnostics(&stdout);
+    let diagnostics = crate::cargo_json::parse_cargo_diagnostics(console, &stdout);
 
     let mut failures: Vec<String> = Vec::new();
     for d in diagnostics.iter().filter(|d| d.is_error()) {
@@ -708,7 +776,7 @@ fn lint_variant(
     let observed = fixture_warnings(diagnostics, fixture, manifest, &mut failures);
     failures.extend(manifest::verdict(manifest, &observed));
     for failure in &failures {
-        fail(label, failure);
+        fail(console, label, failure);
     }
     Ok(failures.is_empty())
 }
@@ -881,11 +949,15 @@ mod tests {
 
     #[test]
     fn warnings_without_package_evidence_fail_and_dependency_warnings_are_ignored() {
-        let diagnostics = crate::cargo_json::parse_cargo_diagnostics(concat!(
-            r#"{"reason":"compiler-message","message":{"level":"warning","message":"missing owner"}}"#,
-            "\n",
-            r#"{"reason":"compiler-message","package_id":"dep","message":{"level":"warning","message":"known dependency"}}"#,
-        ));
+        let console = &crate::output::ConsoleSession::new();
+        let diagnostics = crate::cargo_json::parse_cargo_diagnostics(
+            console,
+            concat!(
+                r#"{"reason":"compiler-message","message":{"level":"warning","message":"missing owner"}}"#,
+                "\n",
+                r#"{"reason":"compiler-message","package_id":"dep","message":{"level":"warning","message":"known dependency"}}"#,
+            ),
+        );
         let fixture = fixture(TargetClass::Lib);
         let manifest = manifest::Manifest {
             files: Default::default(),

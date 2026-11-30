@@ -4,20 +4,34 @@ mod serial_shim_tests {
 
     #[test]
     fn forwarded_target_and_config_force_first_failure_mode() {
+        let console = &crate::output::ConsoleSession::new();
         // Discovery resolves the physical cwd, so the root must exist.
         let root = crate::test_scratch::scratch("serial_shim", "forwarded");
-        for arg in ["--target", "--target=other", "--config", "--config=target.x.runner=tool"] {
-            let reason =
-                serial_shim_fallback(&root, &ForwardedArgs::parse(&[arg.into()]), &[], &Default::default(), false)
-                    .expect("forwarded override must disable shim");
+        for arg in [
+            "--target",
+            "--target=other",
+            "--config",
+            "--config=target.x.runner=tool",
+        ] {
+            let reason = serial_shim_fallback(
+                console,
+                &root,
+                &ForwardedArgs::parse(&[arg.into()]),
+                &[],
+                &Default::default(),
+                false,
+            )
+            .expect("forwarded override must disable shim");
             assert!(reason.contains("forwarded"));
         }
     }
 
     #[test]
     fn explicit_target_env_forces_first_failure_mode() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("serial_shim", "target_env");
         let reason = serial_shim_fallback(
+            console,
             &root,
             &ForwardedArgs::parse(&[]),
             &[("CARGO_BUILD_TARGET".into(), "other".into())],
@@ -30,9 +44,11 @@ mod serial_shim_tests {
 
     #[test]
     fn a_target_sweeps_own_triple_overrides_an_ambient_build_target() {
+        let console = &crate::output::ConsoleSession::new();
         // The sweep's `--target` wins over CARGO_BUILD_TARGET, so the ambient
         // value is no reason to give up the shim.
         let reason = serial_shim_fallback(
+            console,
             std::path::Path::new("/nonexistent"),
             &ForwardedArgs::parse(&[]),
             &[("CARGO_BUILD_TARGET".into(), "other".into())],
@@ -133,13 +149,23 @@ help: consider removing the dependency on `anyhow`
 
     #[test]
     fn a_failed_build_reports_owned_diagnostics_then_the_record() {
+        let console = &crate::output::ConsoleSession::new();
         // Cargo never reached a test: an empty record, a failed terminator.
         let stdout = format!("{ERROR}\n{ERROR}\n{MEMBER_WARNING}\n{DEP_WARNING}\ntool print\n{FAILED_BUILD}\n");
         let stderr = format!("{MANIFEST_LINT}error: could not compile `core`\n");
         let empty = ExecutionOutcome::default();
         assert_eq!(lane_verdict(&empty), LaneVerdict::Incomplete);
-        let (errors, result) =
-            failed(serial_sweep_end(false, &empty, &stdout, &stderr, &owners(), CMD, "default", Ok(())));
+        let (errors, result) = failed(serial_sweep_end(
+            console,
+            false,
+            &empty,
+            &stdout,
+            &stderr,
+            &owners(),
+            CMD,
+            "default",
+            Ok(()),
+        ));
         assert!(matches!(result, Ok(false)));
         assert_eq!(errors[0], CMD);
         let typed = &errors[1];
@@ -162,6 +188,7 @@ help: consider removing the dependency on `anyhow`
 
     #[test]
     fn a_serial_link_failure_keeps_each_targets_linker_output_and_its_hint() {
+        let console = &crate::output::ConsoleSession::new();
         let link = |target: &str, note: &str| {
             format!(
                 r#"{{"reason":"compiler-message","package_id":"path+file:///x/core#core@0.1.0","target":{{"name":"{target}","kind":["test"]}},"message":{{"level":"error","code":null,"message":"linking with `cc` failed: exit status: 1","spans":[],"children":[{{"level":"note","message":"{note}","spans":[]}}],"rendered":"rendered"}}}}"#
@@ -172,7 +199,15 @@ help: consider removing the dependency on `anyhow`
         let stdout = format!("{native}\n{stale}\n{FAILED_BUILD}\n");
         let empty = ExecutionOutcome::default();
         let (errors, _) = failed(serial_sweep_end(
-            false, &empty, &stdout, "error: could not compile `core`\n", &owners(), CMD, "default", Ok(()),
+            console,
+            false,
+            &empty,
+            &stdout,
+            "error: could not compile `core`\n",
+            &owners(),
+            CMD,
+            "default",
+            Ok(()),
         ));
         let typed = &errors[1];
         assert!(typed.contains("sqlite3_open"), "{typed}");
@@ -182,10 +217,22 @@ help: consider removing the dependency on `anyhow`
 
     #[test]
     fn a_failed_exit_fails_a_typed_pass() {
+        let console = &crate::output::ConsoleSession::new();
         let record = outcome(TestResult::Ok, true);
         assert_eq!(lane_verdict(&record), LaneVerdict::Pass);
-        let stdout = format!("{FINISHED}\nrunning 1 test\ntest t ... ok\ntest result: ok. 1 passed\n");
-        let (errors, result) = failed(serial_sweep_end(false, &record, &stdout, "", &owners(), CMD, "u", Ok(())));
+        let stdout =
+            format!("{FINISHED}\nrunning 1 test\ntest t ... ok\ntest result: ok. 1 passed\n");
+        let (errors, result) = failed(serial_sweep_end(
+            console,
+            false,
+            &record,
+            &stdout,
+            "",
+            &owners(),
+            CMD,
+            "u",
+            Ok(()),
+        ));
         assert!(matches!(result, Ok(false)));
         assert_eq!(errors[0], CMD);
         assert!(errors.len() >= 2, "{errors:?}");
@@ -194,10 +241,21 @@ help: consider removing the dependency on `anyhow`
 
     #[test]
     fn a_clean_exit_with_an_incomplete_record_fails_after_its_structural_reasons() {
+        let console = &crate::output::ConsoleSession::new();
         let record = outcome(TestResult::Ok, false);
         assert_eq!(lane_verdict(&record), LaneVerdict::Incomplete);
         let stdout = format!("{FINISHED}\ntest result: ok. 1 passed\n");
-        let (errors, result) = failed(serial_sweep_end(true, &record, &stdout, "", &owners(), CMD, "u", Ok(())));
+        let (errors, result) = failed(serial_sweep_end(
+            console,
+            true,
+            &record,
+            &stdout,
+            "",
+            &owners(),
+            CMD,
+            "u",
+            Ok(()),
+        ));
         assert!(matches!(result, Ok(false)));
         assert_eq!(
             errors.last().map(String::as_str),
@@ -207,12 +265,22 @@ help: consider removing the dependency on `anyhow`
 
     #[test]
     fn a_blown_budget_ends_the_run_after_the_report() {
+        let console = &crate::output::ConsoleSession::new();
         let record = outcome(TestResult::TimedOut, true);
         assert_eq!(lane_verdict(&record), LaneVerdict::BudgetBlown);
-        let stdout = format!("{FINISHED}\ntest t ... FAILED\ntest result: FAILED. 0 passed; 1 failed\n");
-        let SerialSweepEnd::BudgetBlown(errors) =
-            serial_sweep_end(false, &record, &stdout, "", &owners(), CMD, "u", Ok(()))
-        else {
+        let stdout =
+            format!("{FINISHED}\ntest t ... FAILED\ntest result: FAILED. 0 passed; 1 failed\n");
+        let SerialSweepEnd::BudgetBlown(errors) = serial_sweep_end(
+            console,
+            false,
+            &record,
+            &stdout,
+            "",
+            &owners(),
+            CMD,
+            "u",
+            Ok(()),
+        ) else {
             panic!("expected a deadline report");
         };
         let message = "a test execution exceeded its deadline in sweep 'u'";
@@ -222,11 +290,21 @@ help: consider removing the dependency on `anyhow`
 
     #[test]
     fn a_green_sweep_keeps_its_owned_warnings() {
+        let console = &crate::output::ConsoleSession::new();
         let record = outcome(TestResult::Ok, true);
-        let stdout = format!("{MEMBER_WARNING}\n{DEP_WARNING}\n{FINISHED}\ntest result: ok. 1 passed\n");
-        let SerialSweepEnd::Green(diagnostics) =
-            serial_sweep_end(true, &record, &stdout, MANIFEST_LINT, &owners(), CMD, "u", Ok(()))
-        else {
+        let stdout =
+            format!("{MEMBER_WARNING}\n{DEP_WARNING}\n{FINISHED}\ntest result: ok. 1 passed\n");
+        let SerialSweepEnd::Green(diagnostics) = serial_sweep_end(
+            console,
+            true,
+            &record,
+            &stdout,
+            MANIFEST_LINT,
+            &owners(),
+            CMD,
+            "u",
+            Ok(()),
+        ) else {
             panic!("a passing sweep must be green");
         };
         // The member's compiler warning and manifest lint; the dependency's
@@ -240,6 +318,7 @@ help: consider removing the dependency on `anyhow`
     /// copy must go before the dedupe or the member's never prints.
     #[test]
     fn a_dependency_copy_seen_first_does_not_hide_a_members_warning() {
+        let console = &crate::output::ConsoleSession::new();
         let siteless = |package: &str| {
             format!(
                 r#"{{"reason":"compiler-message","package_id":"{package}","message":{{"level":"warning","code":null,"message":"shared site-less warning","spans":[],"children":[],"rendered":"r"}}}}"#
@@ -249,9 +328,17 @@ help: consider removing the dependency on `anyhow`
         let member = siteless("id-core");
         let record = outcome(TestResult::Ok, true);
         let stdout = format!("{dep}\n{member}\n{FINISHED}\ntest result: ok. 1 passed\n");
-        let SerialSweepEnd::Green(diagnostics) =
-            serial_sweep_end(true, &record, &stdout, "", &owners(), CMD, "u", Ok(()))
-        else {
+        let SerialSweepEnd::Green(diagnostics) = serial_sweep_end(
+            console,
+            true,
+            &record,
+            &stdout,
+            "",
+            &owners(),
+            CMD,
+            "u",
+            Ok(()),
+        ) else {
             panic!("a passing sweep must be green");
         };
         assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
@@ -263,14 +350,24 @@ help: consider removing the dependency on `anyhow`
 
     #[test]
     fn a_failed_gate_ends_the_run_after_the_report() {
+        let console = &crate::output::ConsoleSession::new();
         // A typed pass and a clean exit, but the build could not be verified:
         // the command and what cargo printed lead, then the gate's error ends
         // the run.
         let record = outcome(TestResult::Ok, true);
         let stdout = format!("{ERROR}\ntool print\n{FINISHED}\ntest result: ok. 1 passed\n");
         let gate = Err(DevError::Build("unverified".into()));
-        let (errors, result) =
-            failed(serial_sweep_end(true, &record, &stdout, "", &owners(), CMD, "u", gate));
+        let (errors, result) = failed(serial_sweep_end(
+            console,
+            true,
+            &record,
+            &stdout,
+            "",
+            &owners(),
+            CMD,
+            "u",
+            gate,
+        ));
         assert!(matches!(result, Err(DevError::Build(ref m)) if m == "unverified"));
         assert_eq!(errors[0], CMD);
         assert!(errors.iter().any(|e| e.contains("cannot find value")), "{errors:?}");
@@ -282,10 +379,11 @@ help: consider removing the dependency on `anyhow`
 
     #[test]
     fn a_blown_budget_outranks_a_failed_gate() {
+        let console = &crate::output::ConsoleSession::new();
         let record = outcome(TestResult::TimedOut, true);
         let gate = Err(DevError::Build("unverified".into()));
         assert!(matches!(
-            serial_sweep_end(false, &record, "", "", &owners(), CMD, "u", gate),
+            serial_sweep_end(console, false, &record, "", "", &owners(), CMD, "u", gate),
             SerialSweepEnd::BudgetBlown(_)
         ));
     }
@@ -336,12 +434,24 @@ help: consider removing the dependency on `anyhow`
 
     #[test]
     fn the_report_leads_with_its_identity_then_command_diagnostics_stderr_and_stdout() {
+        let console = &crate::output::ConsoleSession::new();
         let stdout = format!(
             "{ERROR}\n{ERROR}\n{DEP_ERROR}\n{DEP_WARNING}\n{BROKEN_RECORD}\n{{not a record\ntool print\n{FAILED_BUILD}\n"
         );
         let stderr = format!("{MANIFEST_LINT}error: could not compile `core`\n");
-        let report = pre_build_failure_report("tool", "default", &command(&args()), &stdout, &stderr, &owners());
-        assert_eq!(report.headline, "build failed for package 'tool' in sweep 'default'");
+        let report = pre_build_failure_report(
+            console,
+            "tool",
+            "default",
+            &command(&args()),
+            &stdout,
+            &stderr,
+            &owners(),
+        );
+        assert_eq!(
+            report.headline,
+            "build failed for package 'tool' in sweep 'default'"
+        );
         let body = &report.body;
         assert_eq!(body[0], "failing command: (cd -- /ws && cargo build '--message-format=json' -p tool)");
         let typed = &body[1];
@@ -366,11 +476,20 @@ help: consider removing the dependency on `anyhow`
     /// replayed stderr, progress and all; only the lint's own lines go.
     #[test]
     fn text_after_a_manifest_lint_stays_in_the_replayed_stderr() {
+        let console = &crate::output::ConsoleSession::new();
         let stdout = format!("{ERROR}\n{FAILED_BUILD}\n");
         let stderr = format!(
             "{MANIFEST_LINT}   Compiling core v0.1.0\nbuild script says hi\nerror: could not compile `core`\n"
         );
-        let report = pre_build_failure_report("tool", "default", &command(&args()), &stdout, &stderr, &owners());
+        let report = pre_build_failure_report(
+            console,
+            "tool",
+            "default",
+            &command(&args()),
+            &stdout,
+            &stderr,
+            &owners(),
+        );
         let body = &report.body;
         // The report trims each part, so the status line loses its indent.
         assert_eq!(
@@ -382,16 +501,43 @@ help: consider removing the dependency on `anyhow`
 
     #[test]
     fn blank_streams_report_only_the_identity_and_command() {
-        let report = pre_build_failure_report("tool", "u", &command(&args()), &format!("{FAILED_BUILD}\n"), " \n", &owners());
-        assert_eq!(report.headline, "build failed for package 'tool' in sweep 'u'");
-        assert_eq!(report.body, ["failing command: (cd -- /ws && cargo build '--message-format=json' -p tool)"]);
+        let console = &crate::output::ConsoleSession::new();
+        let report = pre_build_failure_report(
+            console,
+            "tool",
+            "u",
+            &command(&args()),
+            &format!("{FAILED_BUILD}\n"),
+            " \n",
+            &owners(),
+        );
+        assert_eq!(
+            report.headline,
+            "build failed for package 'tool' in sweep 'u'"
+        );
+        assert_eq!(
+            report.body,
+            ["failing command: (cd -- /ws && cargo build '--message-format=json' -p tool)"]
+        );
     }
 
     #[test]
     fn only_hidden_diagnostics_print_no_summary() {
+        let console = &crate::output::ConsoleSession::new();
         let stdout = format!("{DEP_WARNING}\n{FAILED_BUILD}\n");
-        let report = pre_build_failure_report("tool", "u", &command(&args()), &stdout, "\n", &owners());
-        assert_eq!(report.body, ["failing command: (cd -- /ws && cargo build '--message-format=json' -p tool)"]);
+        let report = pre_build_failure_report(
+            console,
+            "tool",
+            "u",
+            &command(&args()),
+            &stdout,
+            "\n",
+            &owners(),
+        );
+        assert_eq!(
+            report.body,
+            ["failing command: (cd -- /ws && cargo build '--message-format=json' -p tool)"]
+        );
     }
 }
 
@@ -404,11 +550,16 @@ mod serial_stdout_tests {
     const FINISHED: &str = r#"{"reason":"build-finished","success":true}"#;
     const FAILED_BUILD: &str = r#"{"reason":"build-finished","success":false}"#;
 
-    fn report(stdout: &str, stderr: &str) -> String {
-        report_gated(stdout, stderr, true)
+    fn report(console: &crate::output::ConsoleSession, stdout: &str, stderr: &str) -> String {
+        report_gated(console, stdout, stderr, true)
     }
 
-    fn report_gated(stdout: &str, stderr: &str, gate_accepted: bool) -> String {
+    fn report_gated(
+        console: &crate::output::ConsoleSession,
+        stdout: &str,
+        stderr: &str,
+        gate_accepted: bool,
+    ) -> String {
         let streams = SerialStdout::split(stdout);
         let owners = crate::diagnostic::OwnerIndex::from_metadata_at(
             std::path::Path::new("/ws"),
@@ -416,18 +567,19 @@ mod serial_stdout_tests {
             &Default::default(),
             &Default::default(),
         );
-        let diagnostics = super::owned_build_diagnostics(streams.build, stderr, &owners);
+        let diagnostics = super::owned_build_diagnostics(console, streams.build, stderr, &owners);
         serial_failure_report(&streams, &diagnostics, stderr, gate_accepted).join("\n")
     }
 
     #[test]
     fn a_refused_build_replays_its_output_without_a_test_headline() {
+        let console = &crate::output::ConsoleSession::new();
         // A confirmed terminator and a summary-shaped tail, but the gate
         // refused the build: nothing proves a harness ran, so the tail and
         // stderr replay raw and the build tool's stdout is kept.
         let stdout = format!("tool print\n{FINISHED}\ntest result: ok. 1 passed\n");
         let stderr = "error: test failed, to rerun pass `--lib`\n";
-        let text = report_gated(&stdout, stderr, false);
+        let text = report_gated(console, &stdout, stderr, false);
         assert!(text.contains("tool print"), "{text}");
         assert!(text.contains("error: test failed"), "{text}");
         assert!(text.contains("test result: ok. 1 passed"), "{text}");
@@ -437,12 +589,13 @@ mod serial_stdout_tests {
 
     #[test]
     fn cargo_records_never_reach_the_test_renderer() {
+        let console = &crate::output::ConsoleSession::new();
         let stdout = format!("{ARTIFACT}\n{BROKEN}\ntool print\n{FINISHED}\nrunning 1 test\n");
         let streams = SerialStdout::split(&stdout);
         assert!(streams.build.ends_with(&format!("{FINISHED}\n")));
         assert_eq!(streams.tests, "running 1 test\n");
         assert!(streams.build_confirmed());
-        let rendered = report(&stdout, "");
+        let rendered = report(console, &stdout, "");
         assert!(!rendered.contains("secret"), "{rendered}");
         assert!(!rendered.contains("compiler-artifact"), "{rendered}");
         // The undecodable record is a build error, so the tool's line is
@@ -470,20 +623,22 @@ mod serial_stdout_tests {
 
     #[test]
     fn an_undecodable_success_is_flagged() {
+        let console = &crate::output::ConsoleSession::new();
         let stdout = "{\"reason\":\"build-finished\",\"success\":\"true\"}\nrunning 1 test\n";
         let streams = SerialStdout::split(stdout);
         assert_eq!(streams.status, Some(Err(())));
         assert!(!streams.build_confirmed());
         assert_eq!(streams.tests, "running 1 test\n");
-        assert!(report(stdout, "").contains("malformed build-finished"));
+        assert!(report(console, stdout, "").contains("malformed build-finished"));
         let tail = format!("{stdout}fixture FAILED\n");
-        assert!(report(&tail, "").contains("fixture FAILED"));
+        assert!(report(console, &tail, "").contains("fixture FAILED"));
     }
 
     #[test]
     fn a_build_error_without_a_summary_keeps_the_tools_stdout() {
+        let console = &crate::output::ConsoleSession::new();
         let stdout = format!("{BROKEN}\nproc macro says why\n{FAILED_BUILD}\n");
-        let rendered = report(&stdout, "error: could not compile `x`\n");
+        let rendered = report(console, &stdout, "error: could not compile `x`\n");
         assert!(rendered.contains("proc macro says why"), "{rendered}");
         assert!(rendered.contains("could not compile"), "{rendered}");
         assert!(!rendered.contains("secret"), "{rendered}");
@@ -491,31 +646,39 @@ mod serial_stdout_tests {
 
     #[test]
     fn a_stderr_only_build_failure_keeps_the_tools_stdout() {
+        let console = &crate::output::ConsoleSession::new();
         let stdout = format!("wrapper note\n{FAILED_BUILD}\n");
-        let rendered = report(&stdout, "error: failed to run custom build command\n");
+        let rendered = report(
+            console,
+            &stdout,
+            "error: failed to run custom build command\n",
+        );
         assert_eq!(rendered.matches("wrapper note").count(), 1, "{rendered}");
         assert!(rendered.contains("failed to run custom build command"), "{rendered}");
     }
 
     #[test]
     fn a_failed_build_never_headlines_zero_failures() {
-        let rendered = report(&format!("wrapper note\n{FAILED_BUILD}\n"), "");
+        let console = &crate::output::ConsoleSession::new();
+        let rendered = report(console, &format!("wrapper note\n{FAILED_BUILD}\n"), "");
         assert!(!rendered.contains("0 failures"), "{rendered}");
         assert!(rendered.contains("wrapper note"), "{rendered}");
     }
 
     #[test]
     fn a_confirmed_build_keeps_tool_text_out_of_a_test_failure() {
+        let console = &crate::output::ConsoleSession::new();
         let stdout = format!("tool FAILED print\n{FINISHED}\nrunning 1 test\ntest t ... FAILED\n");
-        let rendered = report(&stdout, "");
+        let rendered = report(console, &stdout, "");
         assert!(!rendered.contains("tool FAILED print"), "{rendered}");
     }
 
     #[test]
     fn a_stderr_error_block_after_a_confirmed_build_keeps_the_test_part() {
+        let console = &crate::output::ConsoleSession::new();
         let stdout = format!("{FINISHED}\nrunning 1 test\ntest src/lib.rs - a (line 1) ... ok\n");
         let stderr = "error[E0425]: cannot find value `x` in this scope\n --> src/lib.rs:3:13\n\nerror: doctest failed, to rerun pass `--doc`\n";
-        let rendered = report(&stdout, stderr);
+        let rendered = report(console, &stdout, stderr);
         assert!(rendered.contains("no test summary"), "{rendered}");
         assert!(rendered.contains("test src/lib.rs - a (line 1) ... ok"), "{rendered}");
         assert!(rendered.contains("error[E0425]"), "{rendered}");
@@ -533,6 +696,7 @@ mod serial_record_tests {
 
     #[test]
     fn green_summary_before_cancelled_drain_is_incomplete() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("serial_record", "cancelled_drain");
         std::fs::write(
             root.join("harness.sh"),
@@ -548,6 +712,7 @@ exit 0
         .expect("write harness fixture");
         let launch = Launch::Direct { program: "/bin/sh" };
         let run = run_libtest(
+            console,
             launch,
             LibtestInvocation {
                 args: LibtestArgs::from_argv(launch, &["harness.sh"]).expect("fixture argv"),
@@ -1040,6 +1205,7 @@ skip = ["edit_only::"]
     /// record, and counts only the warnings it really withheld.
     #[test]
     fn failed_build_script_run_reports_manifest_lints_and_the_error() {
+        let console = &crate::output::ConsoleSession::new();
         let info = two_member_info();
         let mut r = run("default", None);
         r.success = false;
@@ -1079,7 +1245,15 @@ warning: desktop: Exported component 'B' doesn't inherit Window
         let r = attributed(r, &info);
 
         let root = crate::test_scratch::scratch("check-output", "failed_build_script_run");
-        let out = format_clippy_multi("cargo clippy", &[r], Some(&info), &root, 1, &|_| true);
+        let out = format_clippy_multi(
+            console,
+            "cargo clippy",
+            &[r],
+            Some(&info),
+            &root,
+            1,
+            &|_| true,
+        );
 
         assert!(out.starts_with("cargo clippy: 1 error\n"), "{out}");
         assert!(
@@ -1108,6 +1282,7 @@ warning: desktop: Exported component 'B' doesn't inherit Window
     /// `Compiling` line alone would not.
     #[test]
     fn text_after_a_listed_manifest_lint_is_not_dropped_with_it() {
+        let console = &crate::output::ConsoleSession::new();
         let info = two_member_info();
         let mut r = run("default", None);
         r.success = false;
@@ -1126,8 +1301,17 @@ error: could not compile `core`
 "
         .to_owned();
         let r = attributed(r, &info);
-        let root = crate::test_scratch::scratch("check-output", "text_after_a_listed_manifest_lint");
-        let out = format_clippy_multi("cargo clippy", &[r], Some(&info), &root, 1, &|_| true);
+        let root =
+            crate::test_scratch::scratch("check-output", "text_after_a_listed_manifest_lint");
+        let out = format_clippy_multi(
+            console,
+            "cargo clippy",
+            &[r],
+            Some(&info),
+            &root,
+            1,
+            &|_| true,
+        );
         assert!(out.contains("probe: libfoo not found"), "{out}");
         assert!(!out.contains("consider removing"), "{out}");
 
@@ -1151,13 +1335,14 @@ warning: unused dependency `anyhow`
     /// `could not compile` summary prints nothing beyond the list.
     #[test]
     fn a_build_script_panic_beside_a_listed_error_is_shown() {
+        let console = &crate::output::ConsoleSession::new();
         let error = r#"{"reason":"compiler-message","package_id":"id-core","message":{"level":"error","code":{"code":"E0425"},"message":"cannot find value `x`","spans":[{"file_name":"core/src/a.rs","line_start":1,"column_start":1,"line_end":1,"column_end":2,"is_primary":true}],"children":[],"rendered":"RENDERED-E0425"}}"#;
         let root = crate::test_scratch::scratch("check-output", "a_build_script_panic_beside");
 
         let mut r = run("default", None);
         r.success = false;
         r.stdout = error.to_owned();
-        r.diagnostics = cargo_json::parse_cargo_diagnostics(&r.stdout);
+        r.diagnostics = cargo_json::parse_cargo_diagnostics(console, &r.stdout);
         r.stderr = "\
 error: failed to run custom build command for `x-sys v1.0.0`
 
@@ -1166,22 +1351,29 @@ Caused by:
 error: could not compile `core` (lib) due to 1 previous error
 "
         .to_owned();
-        let out = format_clippy_multi("cargo clippy", &[r], None, &root, 1, &|_| true);
-        assert!(out.contains("error[E0425] core/src/a.rs:1:1 cannot find value `x`"), "{out}");
-        assert!(out.contains("failed to run custom build command for `x-sys"), "{out}");
+        let out = format_clippy_multi(console, "cargo clippy", &[r], None, &root, 1, &|_| true);
+        assert!(
+            out.contains("error[E0425] core/src/a.rs:1:1 cannot find value `x`"),
+            "{out}"
+        );
+        assert!(
+            out.contains("failed to run custom build command for `x-sys"),
+            "{out}"
+        );
         assert!(!out.contains("RENDERED-E0425"), "{out}");
 
         let mut r = run("default", None);
         r.success = false;
         r.stdout = error.to_owned();
-        r.diagnostics = cargo_json::parse_cargo_diagnostics(&r.stdout);
+        r.diagnostics = cargo_json::parse_cargo_diagnostics(console, &r.stdout);
         r.stderr = "error: could not compile `core` (lib) due to 1 previous error\n".to_owned();
-        let out = format_clippy_multi("cargo clippy", &[r], None, &root, 1, &|_| true);
+        let out = format_clippy_multi(console, "cargo clippy", &[r], None, &root, 1, &|_| true);
         assert!(!out.contains("could not compile"), "{out}");
     }
 
     #[test]
     fn a_deep_macro_diagnostic_survives_the_cargo_json_limit() {
+        let console = &crate::output::ConsoleSession::new();
         let backtrace = format!("{}null{}", r#"{"expansion": "#.repeat(160), "}".repeat(160));
         let deep = format!(
             r#"{{"reason":"compiler-message","message":{{"level":"error","message":"recursion limit reached while expanding json_internal","spans":[{backtrace}]}}}}"#
@@ -1190,11 +1382,11 @@ error: could not compile `core` (lib) due to 1 previous error
         let mut r = run("default", None);
         r.success = false;
         r.stdout = format!("{deep}\n{next}\n");
-        r.diagnostics = cargo_json::parse_cargo_diagnostics(&r.stdout);
+        r.diagnostics = cargo_json::parse_cargo_diagnostics(console, &r.stdout);
         r.stderr = "error: failed to run custom build command for `x-sys v1.0.0`\n".to_owned();
 
         let root = crate::test_scratch::scratch("check-output", "deep_macro_diagnostic");
-        let out = format_clippy_multi("cargo clippy", &[r], None, &root, 1, &|_| true);
+        let out = format_clippy_multi(console, "cargo clippy", &[r], None, &root, 1, &|_| true);
         assert!(out.contains("malformed cargo JSON on stdout line 1: recursion limit exceeded"));
         assert!(!out.contains(&deep));
         assert!(out.contains("error another compiler error"));
@@ -1229,6 +1421,7 @@ error: could not compile `core` (lib) due to 1 previous error
     /// report renders its typed fields rather than cargo's rendered duplicate.
     #[test]
     fn a_filtered_error_still_explains_the_failure() {
+        let console = &crate::output::ConsoleSession::new();
         let mut r = run("default", None);
         r.success = false;
         r.stdout = [
@@ -1236,9 +1429,9 @@ error: could not compile `core` (lib) due to 1 previous error
             r#"{"reason":"compiler-artifact","package_id":"q","filenames":["a"]}"#,
         ]
         .join("\n");
-        r.diagnostics = cargo_json::parse_cargo_diagnostics(&r.stdout);
+        r.diagnostics = cargo_json::parse_cargo_diagnostics(console, &r.stdout);
         let root = crate::test_scratch::scratch("check-output", "a_filtered_error");
-        let out = format_clippy_multi("cargo clippy", &[r], None, &root, 1, &|_| false);
+        let out = format_clippy_multi(console, "cargo clippy", &[r], None, &root, 1, &|_| false);
         assert!(out.contains("error[E0425] cannot find value `x`"), "{out}");
         assert!(!out.contains("compiler-artifact"), "{out}");
     }
@@ -1247,6 +1440,7 @@ error: could not compile `core` (lib) due to 1 previous error
     /// printed, not withheld with the warning.
     #[test]
     fn a_warning_block_with_foreign_text_is_printed() {
+        let console = &crate::output::ConsoleSession::new();
         let mut r = run("default", None);
         r.success = false;
         r.stderr = "\
@@ -1256,8 +1450,9 @@ error: could not compile `a`
 warning: plain one-liner
 "
         .to_owned();
-        let root = crate::test_scratch::scratch("check-output", "a_warning_block_with_foreign_text");
-        let out = format_clippy_multi("cargo clippy", &[r], None, &root, 1, &|_| true);
+        let root =
+            crate::test_scratch::scratch("check-output", "a_warning_block_with_foreign_text");
+        let out = format_clippy_multi(console, "cargo clippy", &[r], None, &root, 1, &|_| true);
         assert!(out.contains("TOOL CRASHED: out of disk"), "{out}");
         assert!(out.contains("error: could not compile"), "{out}");
         assert!(!out.contains("plain one-liner"), "{out}");
@@ -1269,6 +1464,7 @@ warning: plain one-liner
     /// whole, like any other warning block.
     #[test]
     fn a_filtered_manifest_error_and_a_swallowing_tally_both_print() {
+        let console = &crate::output::ConsoleSession::new();
         let mut r = run("default", None);
         r.success = false;
         r.stderr = "\
@@ -1282,7 +1478,7 @@ warning: `b` (manifest) generated 1 warning
         .to_owned();
         let r = attributed(r, &two_member_info());
         let root = crate::test_scratch::scratch("check-output", "a_filtered_manifest_error");
-        let out = format_clippy_multi("cargo clippy", &[r], None, &root, 1, &|_| false);
+        let out = format_clippy_multi(console, "cargo clippy", &[r], None, &root, 1, &|_| false);
         assert!(out.contains("error: unused dependency `anyhow`"), "{out}");
         assert!(out.contains("TOOL CRASHED: out of disk"), "{out}");
         // The self-contained tally is dropped, and never counted.
@@ -1440,6 +1636,7 @@ warning: `b` (manifest) generated 1 warning
 
     #[test]
     fn merge_clippy_dedups_and_combines_sweeps() {
+        let console = &crate::output::ConsoleSession::new();
         let json_a = [
             json_compiler_message(
                 "warning",
@@ -1479,8 +1676,14 @@ warning: `b` (manifest) generated 1 warning
         ]
         .join("\n");
         let parses = vec![
-            ("all-features".to_owned(), parse_clippy_from_json(&json_a, false, &[])),
-            ("consumer".to_owned(), parse_clippy_from_json(&json_b, false, &[])),
+            (
+                "all-features".to_owned(),
+                parse_clippy_from_json(console, &json_a, false, &[]),
+            ),
+            (
+                "consumer".to_owned(),
+                parse_clippy_from_json(console, &json_b, false, &[]),
+            ),
         ];
         let merged = merge_clippy(&parses);
         // 3 unique diagnostics: foo (both), bar (a), baz (b).
@@ -1521,6 +1724,7 @@ warning: `b` (manifest) generated 1 warning
 
     #[test]
     fn json_to_clippy_uses_code_for_every_occurrence() {
+        let console = &crate::output::ConsoleSession::new();
         // Regression: in cargo's pretty-printed text, only the first
         // occurrence of each lint per crate carries a `= note: #[warn(rule)]`
         // line, so the old text scraper left subsequent warnings as bare
@@ -1544,7 +1748,7 @@ warning: `b` (manifest) generated 1 warning
             9,
         ));
 
-        let parsed = parse_clippy_from_json(&input, false, &[]);
+        let parsed = parse_clippy_from_json(console, &input, false, &[]);
         assert!(!parsed.parse_failed);
         assert_eq!(parsed.diagnostics.len(), 2);
         for d in &parsed.diagnostics {
@@ -1556,8 +1760,9 @@ warning: `b` (manifest) generated 1 warning
 
     #[test]
     fn json_to_clippy_uses_primary_label_for_detail() {
+        let console = &crate::output::ConsoleSession::new();
         let input = r#"{"reason":"compiler-message","message":{"level":"error","code":{"code":"E0308"},"message":"mismatched types","spans":[{"file_name":"src/foo.rs","line_start":20,"column_start":5,"line_end":20,"column_end":10,"is_primary":true,"label":"expected `i32`, found `&str`"}],"children":[],"rendered":"rendered"}}"#;
-        let parsed = parse_clippy_from_json(input, false, &[]);
+        let parsed = parse_clippy_from_json(console, input, false, &[]);
         assert_eq!(parsed.diagnostics.len(), 1);
         let d = &parsed.diagnostics[0];
         assert_eq!(
@@ -1574,8 +1779,9 @@ warning: `b` (manifest) generated 1 warning
 
     #[test]
     fn json_to_clippy_falls_back_to_child_note_for_detail() {
+        let console = &crate::output::ConsoleSession::new();
         let input = r#"{"reason":"compiler-message","message":{"level":"error","code":{"code":"E0308"},"message":"mismatched types","spans":[{"file_name":"src/lib.rs","line_start":42,"column_start":12,"line_end":42,"column_end":15,"is_primary":true,"label":"arguments to this function are incorrect"}],"children":[{"level":"note","message":"expected reference `&Vec<u8>`\n   found reference `&Vec<i32>`","spans":[]}],"rendered":"rendered"}}"#;
-        let parsed = parse_clippy_from_json(input, false, &[]);
+        let parsed = parse_clippy_from_json(console, input, false, &[]);
         assert_eq!(parsed.diagnostics.len(), 1);
         let d = &parsed.diagnostics[0];
         assert!(
@@ -1588,17 +1794,12 @@ warning: `b` (manifest) generated 1 warning
 
     #[test]
     fn json_to_clippy_no_code_falls_back_to_bare_level() {
+        let console = &crate::output::ConsoleSession::new();
         // Some diagnostics lack a code (e.g. cargo-emitted notes). The
         // header degrades gracefully to a bare `error`.
-        let input = json_compiler_message(
-            "warning",
-            None,
-            "something happened",
-            "src/foo.rs",
-            10,
-            5,
-        );
-        let parsed = parse_clippy_from_json(&input, false, &[]);
+        let input =
+            json_compiler_message("warning", None, "something happened", "src/foo.rs", 10, 5);
+        let parsed = parse_clippy_from_json(console, &input, false, &[]);
         assert_eq!(parsed.diagnostics.len(), 1);
         assert_eq!(
             parsed.diagnostics[0]
@@ -1614,12 +1815,13 @@ warning: `b` (manifest) generated 1 warning
     /// count - and with no member list nothing is a dependency.
     #[test]
     fn only_a_dependency_warning_is_not_an_error() {
+        let console = &crate::output::ConsoleSession::new();
         let event = |level: &str, package: Option<&str>| {
             let mut json = json_compiler_message(level, Some("unused_imports"), "unused", "src/a.rs", 1, 1);
             if let Some(id) = package {
                 json = json.replacen("{\"reason\"", &format!("{{\"package_id\":\"{id}\",\"reason\""), 1);
             }
-            cargo_json::parse_cargo_diagnostics(&json).remove(0)
+            cargo_json::parse_cargo_diagnostics(console, &json).remove(0)
         };
         let members: HashMap<String, String> = [("member#a@1.0.0".to_owned(), "a".to_owned())].into();
         let dep = "path+file:///elsewhere#b@1.0.0";
@@ -1646,6 +1848,7 @@ warning: `b` (manifest) generated 1 warning
 
     #[test]
     fn a_capped_lint_is_reported_as_an_error() {
+        let console = &crate::output::ConsoleSession::new();
         // Under `--cap-lints=warn` a deny lint arrives at `warning` level; it is
         // an error all the same, in the flag and the header.
         let input = json_compiler_message(
@@ -1656,7 +1859,7 @@ warning: `b` (manifest) generated 1 warning
             3,
             5,
         );
-        let parsed = parse_clippy_from_json(&input, false, &[]);
+        let parsed = parse_clippy_from_json(console, &input, false, &[]);
         assert_eq!(parsed.diagnostics.len(), 1);
         assert_eq!(parsed.diagnostics[0].level, crate::rustc_text::Level::Warning);
         assert_eq!(
@@ -1667,6 +1870,7 @@ warning: `b` (manifest) generated 1 warning
 
     #[test]
     fn allow_exact_drops_matching_diagnostic_at_ingestion() {
+        let console = &crate::output::ConsoleSession::new();
         // The sited allow acts after clippy has spoken: even an error-level
         // diagnostic (the `#[expect]`-sibling shape that defeats `-A`) is
         // filtered when lint and file both match. A bare lint name in config
@@ -1681,13 +1885,14 @@ warning: `b` (manifest) generated 1 warning
         );
         let sited =
             [SitedAllow::parse("unused_async_trait_impl@crates/system/src/kernel.rs").unwrap()];
-        let parsed = parse_clippy_from_json(&input, false, &sited);
+        let parsed = parse_clippy_from_json(console, &input, false, &sited);
         assert!(parsed.diagnostics.is_empty());
         assert!(!parsed.parse_failed);
     }
 
     #[test]
     fn allow_exact_is_file_scoped_not_workspace_wide() {
+        let console = &crate::output::ConsoleSession::new();
         // Same lint in a different file must survive - the whole point of the
         // sited form over `allow`.
         let mut input = json_compiler_message(
@@ -1708,7 +1913,7 @@ warning: `b` (manifest) generated 1 warning
             2,
         ));
         let sited = [SitedAllow::parse("clippy::unused_async@src/a.rs").unwrap()];
-        let parsed = parse_clippy_from_json(&input, false, &sited);
+        let parsed = parse_clippy_from_json(console, &input, false, &sited);
         assert_eq!(parsed.diagnostics.len(), 1);
         assert_eq!(
             parsed.diagnostics[0].location().as_deref(),
@@ -1718,6 +1923,7 @@ warning: `b` (manifest) generated 1 warning
 
     #[test]
     fn allow_exact_does_not_touch_other_lints_in_the_file() {
+        let console = &crate::output::ConsoleSession::new();
         let input = json_compiler_message(
             "warning",
             Some("clippy::needless_return"),
@@ -1727,23 +1933,25 @@ warning: `b` (manifest) generated 1 warning
             5,
         );
         let sited = [SitedAllow::parse("clippy::unused_async@src/a.rs").unwrap()];
-        let parsed = parse_clippy_from_json(&input, false, &sited);
+        let parsed = parse_clippy_from_json(console, &input, false, &sited);
         assert_eq!(parsed.diagnostics.len(), 1);
     }
 
     #[test]
     fn json_to_clippy_sets_parse_failed_when_sweep_failed_with_no_events() {
+        let console = &crate::output::ConsoleSession::new();
         // cargo crashed before producing any compiler-message events.
-        let parsed = parse_clippy_from_json("", true, &[]);
+        let parsed = parse_clippy_from_json(console, "", true, &[]);
         assert!(parsed.parse_failed);
         assert!(parsed.diagnostics.is_empty());
     }
 
     #[test]
     fn json_to_clippy_no_parse_failed_when_sweep_succeeded() {
+        let console = &crate::output::ConsoleSession::new();
         // Empty stdout but successful exit (clean compile). Not a parse
         // failure - just nothing to report.
-        let parsed = parse_clippy_from_json("", false, &[]);
+        let parsed = parse_clippy_from_json(console, "", false, &[]);
         assert!(!parsed.parse_failed);
         assert!(parsed.diagnostics.is_empty());
     }
@@ -2064,6 +2272,7 @@ warning: `b` (manifest) generated 1 warning
 
     #[test]
     fn a_sweeps_cfg_rustflags_reach_its_own_rustdocflags() {
+        let console = &crate::output::ConsoleSession::new();
         // brokkr#172: the sweep's own RUSTDOCFLAGS is the live source, so the
         // cfg is appended to it and the composed pair replaces the key - the
         // rustdoc phase and every test-lane cargo run take this env as is.
@@ -2078,6 +2287,7 @@ warning: `b` (manifest) generated 1 warning
         ];
         let mut args = vec!["--config".to_owned(), "build.rustflags=[\"-Ax\"]".to_owned()];
         let placed = crate::build_purpose::environment::place_sweep_rustdocflags(
+            console,
             Path::new("."),
             &sweep,
             || Ok(None),
@@ -2099,6 +2309,7 @@ warning: `b` (manifest) generated 1 warning
         let before = env.clone();
         assert_eq!(
             crate::build_purpose::environment::place_sweep_rustdocflags(
+                console,
                 Path::new("."),
                 &plain,
                 || Err(DevError::Internal("target facts asked for with nothing to place".into())),
@@ -2114,16 +2325,34 @@ warning: `b` (manifest) generated 1 warning
     }
 
     /// The one request a sweep's own selection runs as in `phase`.
-    fn only_run(sweep: &PlannedSweep, phase: SelectionPhase) -> ResolutionRun {
-        let sel = PhaseSelection::for_check(phase, std::slice::from_ref(sweep), &[], &FeatureOracle::unavailable())
-            .unwrap();
+    fn only_run(
+        console: &crate::output::ConsoleSession,
+        sweep: &PlannedSweep,
+        phase: SelectionPhase,
+    ) -> ResolutionRun {
+        let sel = PhaseSelection::for_check(
+            console,
+            phase,
+            std::slice::from_ref(sweep),
+            &[],
+            &FeatureOracle::unavailable(),
+        )
+        .unwrap();
         sel.attempt(LaneIdx::new(0)).unwrap().runs()[0].clone()
     }
 
     /// The support request for `package`, built as the selection builds it.
-    fn support_req(sweep: &PlannedSweep, package: &str) -> SupportRequest {
-        let with = crate::profile::PlannedSweep::from(crate::profile::SweepDecl { build_packages: vec![package.to_owned()], ..sweep.declaration().clone() });
+    fn support_req(
+        console: &crate::output::ConsoleSession,
+        sweep: &PlannedSweep,
+        package: &str,
+    ) -> SupportRequest {
+        let with = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
+            build_packages: vec![package.to_owned()],
+            ..sweep.declaration().clone()
+        });
         let sel = PhaseSelection::for_check(
+            console,
             SelectionPhase::Test,
             std::slice::from_ref(&with),
             &[],
@@ -2143,6 +2372,7 @@ warning: `b` (manifest) generated 1 warning
 
     #[test]
     fn a_pinned_profile_reaches_every_compiling_path() {
+        let console = &crate::output::ConsoleSession::new();
         // The invariant the key stands on: clippy, the test invocation, the
         // process-isolated selection and the coverage enumeration all compile
         // the same sweep, and a profile that reached only some of them would
@@ -2150,7 +2380,7 @@ warning: `b` (manifest) generated 1 warning
         let sweep = release_sweep();
         assert_eq!(sweep.cargo_profile().cargo_args(), ["--release"]);
 
-        let run = only_run(&sweep, SelectionPhase::Test);
+        let run = only_run(console, &sweep, SelectionPhase::Test);
         let test_args = cargo_selection_args(
             &sweep,
             &run,
@@ -2161,7 +2391,7 @@ warning: `b` (manifest) generated 1 warning
 
         let clippy = clippy_args(
             &sweep,
-            &only_run(&sweep, SelectionPhase::Clippy),
+            &only_run(console, &sweep, SelectionPhase::Clippy),
             &crate::config::LintsConfig::default(),
         );
         assert!(clippy.iter().any(|a| a == "--release"), "got: {clippy:?}");
@@ -2181,6 +2411,7 @@ warning: `b` (manifest) generated 1 warning
 
     #[test]
     fn a_pinned_unification_reaches_every_compiling_path() {
+        let console = &crate::output::ConsoleSession::new();
         // The twin of the profile invariant above, and the one that shipped
         // broken: the ordinary test path never emitted the pin, so a lane was
         // labelled `unification package`, isolated into its own target dir,
@@ -2194,8 +2425,11 @@ warning: `b` (manifest) generated 1 warning
         });
         let pin = "resolver.feature-unification=\"package\"";
 
-        let daemon = only_run(&pkg, SelectionPhase::Test);
-        assert_eq!(daemon.selection, Selection::Explicit(vec!["daemon".to_owned()]));
+        let daemon = only_run(console, &pkg, SelectionPhase::Test);
+        assert_eq!(
+            daemon.selection,
+            Selection::Explicit(vec!["daemon".to_owned()])
+        );
         let test_args = cargo_selection_args(
             &pkg,
             &daemon,
@@ -2218,8 +2452,11 @@ warning: `b` (manifest) generated 1 warning
 
         // The `build_packages` pre-build and the rustdoc phase compile the
         // sweep too; both once went out without the pin.
-        let pre_build = pre_build_args(&pkg, &support_req(&pkg, "daemon"), &[]);
-        assert!(pre_build.iter().any(|a| a == pin), "pre-build: {pre_build:?}");
+        let pre_build = pre_build_args(&pkg, &support_req(console, &pkg, "daemon"), &[]);
+        assert!(
+            pre_build.iter().any(|a| a == pin),
+            "pre-build: {pre_build:?}"
+        );
         // And it reports what it built, so a complete plan can hash it.
         assert!(pre_build.iter().any(|a| a == "--message-format=json"), "{pre_build:?}");
 
@@ -2313,10 +2550,11 @@ warning: `b` (manifest) generated 1 warning
 
     #[test]
     fn an_unpinned_sweep_is_untouched() {
+        let console = &crate::output::ConsoleSession::new();
         // Every repo that never sets the key must produce byte-identical argv
         // to what it produced before the key existed.
         let plain = crate::profile::PlannedSweep::from(crate::profile::SweepDecl::default());
-        let run = only_run(&plain, SelectionPhase::Test);
+        let run = only_run(console, &plain, SelectionPhase::Test);
         assert!(plain.cargo_profile().cargo_args().is_empty());
         assert!(
             !cargo_selection_args(
@@ -2354,7 +2592,7 @@ warning: `b` (manifest) generated 1 warning
                 plain.cargo_profile(),
                 CargoSelectionPurpose::Shape,
             ),
-            pre_build_args(&plain, &support_req(&plain, "bin"), &[]),
+            pre_build_args(&plain, &support_req(console, &plain, "bin"), &[]),
         ] {
             assert!(!args.iter().any(|a| a == "-Zfeature-unification"), "got: {args:?}");
         }
@@ -2364,6 +2602,7 @@ warning: `b` (manifest) generated 1 warning
     /// ingestion, never passed to clippy as `-A`.
     #[test]
     fn clippy_args_leave_cargo_lints_out_of_the_allow_flags() {
+        let console = &crate::output::ConsoleSession::new();
         let allow = crate::config::LintsConfig {
             allow: ["clippy::unused_async", "cargo::unused_dependencies"]
                 .map(crate::config::check::LintName::parse)
@@ -2371,7 +2610,11 @@ warning: `b` (manifest) generated 1 warning
             allow_exact: Vec::new(),
         };
         let plain = crate::profile::PlannedSweep::from(crate::profile::SweepDecl::default());
-        let args = clippy_args(&plain, &only_run(&plain, SelectionPhase::Clippy), &allow);
+        let args = clippy_args(
+            &plain,
+            &only_run(console, &plain, SelectionPhase::Clippy),
+            &allow,
+        );
         assert!(args.iter().any(|a| a == "clippy::unused_async"), "{args:?}");
         assert!(!args.iter().any(|a| a.starts_with("cargo::")), "{args:?}");
     }
@@ -2658,10 +2901,20 @@ warning: `b` (manifest) generated 1 warning
     }
 
     /// One sweep's entry in one `check` phase under a CLI `-p` set.
-    fn entry(sweep: &PlannedSweep, phase: SelectionPhase, cli: &[&str]) -> LaneEntry {
-        let sel =
-            PhaseSelection::for_check(phase, std::slice::from_ref(sweep), &s(cli), &FeatureOracle::unavailable())
-                .unwrap();
+    fn entry(
+        console: &crate::output::ConsoleSession,
+        sweep: &PlannedSweep,
+        phase: SelectionPhase,
+        cli: &[&str],
+    ) -> LaneEntry {
+        let sel = PhaseSelection::for_check(
+            console,
+            phase,
+            std::slice::from_ref(sweep),
+            &s(cli),
+            &FeatureOracle::unavailable(),
+        )
+        .unwrap();
         sel.entry(LaneIdx::new(0)).unwrap().clone()
     }
 
@@ -2671,10 +2924,23 @@ warning: `b` (manifest) generated 1 warning
 
     #[test]
     fn cli_package_replaces_sweep_selection_or_skips() {
+        let console = &crate::output::ConsoleSession::new();
         // Default-selection sweep: `-p` applies; without `-p` the sweep stands.
         let plain = sweep("default");
-        assert_eq!(entry(&plain, SelectionPhase::Test, &["x"]).attempt().unwrap().selection(), &override_of(&["x"]));
-        assert_eq!(entry(&plain, SelectionPhase::Test, &[]).attempt().unwrap().selection(), &Selection::Bare);
+        assert_eq!(
+            entry(console, &plain, SelectionPhase::Test, &["x"])
+                .attempt()
+                .unwrap()
+                .selection(),
+            &override_of(&["x"])
+        );
+        assert_eq!(
+            entry(console, &plain, SelectionPhase::Test, &[])
+                .attempt()
+                .unwrap()
+                .selection(),
+            &Selection::Bare
+        );
 
         // The exclusion list rules the package out - but only for the test
         // phase; clippy ignores test_exclude_packages by design.
@@ -2682,9 +2948,15 @@ warning: `b` (manifest) generated 1 warning
             test_exclude_packages: s(&["x"]),
             ..sweep("default").declaration().clone()
         });
-        assert!(matches!(entry(&excluded, SelectionPhase::Test, &["x"]), LaneEntry::Excluded(_)));
+        assert!(matches!(
+            entry(console, &excluded, SelectionPhase::Test, &["x"]),
+            LaneEntry::Excluded(_)
+        ));
         assert_eq!(
-            entry(&excluded, SelectionPhase::Clippy, &["x"]).attempt().unwrap().selection(),
+            entry(console, &excluded, SelectionPhase::Clippy, &["x"])
+                .attempt()
+                .unwrap()
+                .selection(),
             &override_of(&["x"])
         );
 
@@ -2693,36 +2965,50 @@ warning: `b` (manifest) generated 1 warning
             packages: s(&["a", "b"]),
             ..sweep("ffi").declaration().clone()
         });
-        assert_eq!(entry(&scoped, SelectionPhase::Test, &["a"]).attempt().unwrap().selection(), &override_of(&["a"]));
-        assert!(matches!(entry(&scoped, SelectionPhase::Clippy, &["x"]), LaneEntry::Excluded(_)));
+        assert_eq!(
+            entry(console, &scoped, SelectionPhase::Test, &["a"])
+                .attempt()
+                .unwrap()
+                .selection(),
+            &override_of(&["a"])
+        );
+        assert!(matches!(
+            entry(console, &scoped, SelectionPhase::Clippy, &["x"]),
+            LaneEntry::Excluded(_)
+        ));
     }
 
     #[test]
     fn cli_package_set_intersects_per_sweep() {
+        let console = &crate::output::ConsoleSession::new();
         // A multi `-p` set runs the in-scope subset with a note per dropped
         // package; the sweep is excluded only when nothing survives.
         let scoped = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
             packages: s(&["a", "b"]),
             ..sweep("ffi").declaration().clone()
         });
-        let mixed = entry(&scoped, SelectionPhase::Test, &["a", "x"]);
+        let mixed = entry(console, &scoped, SelectionPhase::Test, &["a", "x"]);
         assert_eq!(mixed.attempt().unwrap().selection(), &override_of(&["a"]));
         assert_eq!(mixed.notes().len(), 1);
         assert!(mixed.notes()[0].to_string().contains("-p x"));
-        assert!(matches!(entry(&scoped, SelectionPhase::Test, &["x", "y"]), LaneEntry::Excluded(_)));
+        assert!(matches!(
+            entry(console, &scoped, SelectionPhase::Test, &["x", "y"]),
+            LaneEntry::Excluded(_)
+        ));
 
         // Test-phase exclusion drops per package too.
         let excluded = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
             test_exclude_packages: s(&["x"]),
             ..sweep("default").declaration().clone()
         });
-        let mixed = entry(&excluded, SelectionPhase::Test, &["a", "x"]);
+        let mixed = entry(console, &excluded, SelectionPhase::Test, &["a", "x"]);
         assert_eq!(mixed.attempt().unwrap().selection(), &override_of(&["a"]));
         assert_eq!(mixed.notes().len(), 1);
     }
 
     #[test]
     fn cli_package_excluded_from_doc_only_sweep_skips_the_lane() {
+        let console = &crate::output::ConsoleSession::new();
         // A documented contract, not an accident: downstream configs close a
         // bin-only crate's doctest failure with `test_exclude_packages` on a
         // `doc_only` sweep, and `check -p <that crate>` must then skip the
@@ -2732,8 +3018,16 @@ warning: `b` (manifest) generated 1 warning
             test_exclude_packages: s(&["bin-only"]),
             ..sweep("doctests").declaration().clone()
         });
-        assert!(matches!(entry(&doctests, SelectionPhase::Test, &["bin-only"]), LaneEntry::Excluded(_)));
-        let mixed = entry(&doctests, SelectionPhase::Test, &["bin-only", "lib"]);
+        assert!(matches!(
+            entry(console, &doctests, SelectionPhase::Test, &["bin-only"]),
+            LaneEntry::Excluded(_)
+        ));
+        let mixed = entry(
+            console,
+            &doctests,
+            SelectionPhase::Test,
+            &["bin-only", "lib"],
+        );
         assert_eq!(mixed.attempt().unwrap().selection(), &override_of(&["lib"]));
         assert_eq!(mixed.notes().len(), 1);
     }
@@ -2967,18 +3261,32 @@ mod build_gate_tests {
     /// superseded - except where the comparison itself could not be made.
     #[test]
     fn the_gate_outcome_follows_the_claim() {
+        let console = &crate::output::ConsoleSession::new();
         let tap = LaneTap::new(42_002);
         let drift = GateState::Drift(vec!["x was rebuilt".into()]);
-        assert!(gate_outcome(&GateState::Clean, true, true, "u", &tap).is_ok());
-        assert!(gate_outcome(&GateState::BuildFailed, true, false, "u", &tap).is_ok());
-        assert!(gate_outcome(&GateState::BuildFailed, false, true, "u", &tap).is_err());
-        assert!(gate_outcome(&GateState::Pending, true, false, "u", &tap).is_ok(), "cargo's own failure");
-        assert!(gate_outcome(&drift, true, true, "u", &tap).is_err());
-        assert!(gate_outcome(&GateState::Expired, true, true, "u", &tap).is_err());
-        assert!(gate_outcome(&GateState::Pending, true, true, "u", &tap).is_err());
-        assert!(gate_outcome(&drift, false, true, "u", &tap).is_ok());
-        assert!(gate_outcome(&GateState::Expired, false, true, "u", &tap).is_ok());
-        assert!(gate_outcome(&GateState::Failed("gone".into()), false, true, "u", &tap).is_err());
+        assert!(gate_outcome(console, &GateState::Clean, true, true, "u", &tap).is_ok());
+        assert!(gate_outcome(console, &GateState::BuildFailed, true, false, "u", &tap).is_ok());
+        assert!(gate_outcome(console, &GateState::BuildFailed, false, true, "u", &tap).is_err());
+        assert!(
+            gate_outcome(console, &GateState::Pending, true, false, "u", &tap).is_ok(),
+            "cargo's own failure"
+        );
+        assert!(gate_outcome(console, &drift, true, true, "u", &tap).is_err());
+        assert!(gate_outcome(console, &GateState::Expired, true, true, "u", &tap).is_err());
+        assert!(gate_outcome(console, &GateState::Pending, true, true, "u", &tap).is_err());
+        assert!(gate_outcome(console, &drift, false, true, "u", &tap).is_ok());
+        assert!(gate_outcome(console, &GateState::Expired, false, true, "u", &tap).is_ok());
+        assert!(
+            gate_outcome(
+                console,
+                &GateState::Failed("gone".into()),
+                false,
+                true,
+                "u",
+                &tap
+            )
+            .is_err()
+        );
     }
 
     /// The serial lane's target args are the one spelling its preparation
@@ -3021,14 +3329,20 @@ mod build_gate_tests {
 
     #[test]
     fn carrier_derivation_checks_each_sweeps_doctest_facts() {
-        let sweep = |label: &str| PlannedSweep::from(crate::profile::SweepDecl {
-            label: label.into(),
-            packages: vec!["lib".into()],
-            env: [("RUSTUP_TOOLCHAIN".into(), label.into())].into_iter().collect(),
-            ..crate::profile::SweepDecl::default()
-        });
+        let console = &crate::output::ConsoleSession::new();
+        let sweep = |label: &str| {
+            PlannedSweep::from(crate::profile::SweepDecl {
+                label: label.into(),
+                packages: vec!["lib".into()],
+                env: [("RUSTUP_TOOLCHAIN".into(), label.into())]
+                    .into_iter()
+                    .collect(),
+                ..crate::profile::SweepDecl::default()
+            })
+        };
         let sweeps = [sweep("without-docs"), sweep("with-docs")];
         let carriers = derive_doctest_carriers(
+            console,
             &sweeps,
             &[],
             |source, attempt| {

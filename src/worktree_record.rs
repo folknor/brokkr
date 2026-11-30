@@ -47,12 +47,12 @@
 //! Records written when a `size_bytes` key existed still load - serde skips
 //! the unknown key.
 
+use crate::output::ConsoleSession;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::error::DevError;
-use crate::output;
 
 crate::policy::declare! {
     WORKTREE_RECORD_POLICIES in "src/worktree_record.rs" {
@@ -157,7 +157,7 @@ impl Store {
         Ok(format!("{STORE_HEADER}{body}"))
     }
 
-    fn save(&self, project_root: &Path) -> Result<(), DevError> {
+    fn save(&self, console: &ConsoleSession, project_root: &Path) -> Result<(), DevError> {
         let path = store_path(project_root);
         let state = crate::clean::layout::ProjectState::new(project_root);
         state.store_dir(state.root())?;
@@ -172,17 +172,21 @@ impl Store {
         // Atomic: a torn file now makes `load` refuse, rather than read empty.
         // A final symlink a checked-out tree put here is replaced, never
         // written through; `load` follows one, so its contents seed the file.
-        crate::atomic_write::replace_no_follow_logged(&path, text.as_bytes())?;
+        crate::atomic_write::replace_no_follow_logged(console, &path, text.as_bytes())?;
         Ok(())
     }
 
     /// Load once per worktree use under the command hold. A failed read
     /// skips both retention and the last-use update.
-    pub fn load_for_use(_lock: &crate::lockfile::LockGuard, project_root: &Path) -> Option<Self> {
+    pub fn load_for_use(
+        console: &ConsoleSession,
+        _lock: &crate::lockfile::LockGuard,
+        project_root: &Path,
+    ) -> Option<Self> {
         match Self::load(project_root) {
             Ok(store) => Some(store),
             Err(e) => {
-                output::warn(&format!("worktree bookkeeping: {e}"));
+                console.warn(&format!("worktree bookkeeping: {e}"));
                 None
             }
         }
@@ -192,18 +196,19 @@ impl Store {
     /// what makes the read-modify-write safe against another brokkr.
     pub fn touch(
         &mut self,
+        console: &ConsoleSession,
         _lock: &crate::lockfile::LockGuard,
         project_root: &Path,
         name: &str,
     ) -> Result<(), DevError> {
-        self.mark_used(name, SystemTime::now());
-        self.save(project_root)
+        self.mark_used(console, name, SystemTime::now());
+        self.save(console, project_root)
     }
 
     /// Give `name` the next use sequence. The wall time is recorded beside
     /// it for a reader; before the Unix epoch the earlier time is left as it
     /// was. The order comes from the sequence alone, so it advances either way.
-    fn mark_used(&mut self, name: &str, now: SystemTime) {
+    fn mark_used(&mut self, console: &ConsoleSession, name: &str, now: SystemTime) {
         let mut next = self.entries.values().map(|r| r.seq).max().unwrap_or(0) + 1;
         if next > SEQ_LIMIT {
             self.compact_seq();
@@ -213,7 +218,7 @@ impl Store {
         entry.seq = next;
         match crate::wall_clock::since_unix_epoch(now) {
             Ok(now) => entry.last_used = now.as_secs(),
-            Err(_) => output::detail(&format!(
+            Err(_) => console.detail(&format!(
                 "worktree bookkeeping for {name}: the system clock is before the Unix epoch; \
                  its last-use time is left as it was"
             )),
@@ -311,6 +316,7 @@ impl Store {
 /// quietly stopped working is the original problem, and you should not learn
 /// about it from the volume filling up.
 pub fn enforce(
+    console: &ConsoleSession,
     store: &mut Store,
     lock: &crate::lockfile::LockGuard,
     project_root: &Path,
@@ -318,7 +324,7 @@ pub fn enforce(
     keep: usize,
     cutting: &Path,
 ) -> Result<(), DevError> {
-    let slots = crate::worktree::list(git_root)?;
+    let slots = crate::worktree::list(console, git_root)?;
     let listed: Vec<String> = slots
         .iter()
         .filter_map(|p| crate::worktree::record_name(p))
@@ -342,7 +348,7 @@ pub fn enforce(
     // every other one" rather than wrapping.
     let allowed = keep.saturating_sub(1);
     if existing.len() <= allowed {
-        return store.save(project_root);
+        return store.save(console, project_root);
     }
 
     let mut over = existing.len() - allowed;
@@ -365,7 +371,7 @@ pub fn enforce(
             skipped.push(format!("{name} (in use)"));
             continue;
         }
-        match crate::worktree::is_dirty(&checkout) {
+        match crate::worktree::is_dirty(console, &checkout) {
             Ok(false) => {}
             Ok(true) => {
                 skipped.push(format!("{name} (uncommitted work)"));
@@ -376,9 +382,9 @@ pub fn enforce(
                 continue;
             }
         }
-        match crate::worktree::remove_one(lock, git_root, slot) {
+        match crate::worktree::remove_one(console, lock, git_root, slot) {
             Ok(crate::worktree::Removal::Removed) => {
-                output::run_msg(&format!("evicted least-recently-used worktree {name}"));
+                console.run_msg(&format!("evicted least-recently-used worktree {name}"));
                 store.entries.remove(&name);
                 over -= 1;
             }
@@ -388,12 +394,12 @@ pub fn enforce(
     }
 
     if over > 0 {
-        output::warn(&format!(
+        console.warn(&format!(
             "worktree retention exceeded by {over} (keep = {keep}); skipped: {}",
             skipped.join(", ")
         ));
     }
-    store.save(project_root)
+    store.save(console, project_root)
 }
 
 #[cfg(test)]
@@ -417,12 +423,13 @@ mod tests {
 
     #[test]
     fn use_order_follows_the_sequence_not_the_clock() {
+        let console = &crate::output::ConsoleSession::new();
         let mut store = store_with(&[("legacy-new", 900), ("legacy-old", 100)]);
         let later = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000);
         let earlier = std::time::UNIX_EPOCH + std::time::Duration::from_secs(10);
-        store.mark_used("first", later);
+        store.mark_used(console, "first", later);
         // The clock stepped back: the second use is still the most recent.
-        store.mark_used("second", earlier);
+        store.mark_used(console, "second", earlier);
         let existing: Vec<String> = ["second", "first", "legacy-new", "legacy-old", "none"]
             .map(str::to_owned)
             .to_vec();
@@ -441,12 +448,13 @@ mod tests {
 
     #[test]
     fn an_exhausted_sequence_is_compacted_in_order() {
+        let console = &crate::output::ConsoleSession::new();
         let mut store = store_with(&[("legacy", 1)]);
-        store.mark_used("low", std::time::UNIX_EPOCH);
+        store.mark_used(console, "low", std::time::UNIX_EPOCH);
         store.entries.get_mut("low").expect("low").seq = super::SEQ_LIMIT - 1;
-        store.mark_used("high", std::time::UNIX_EPOCH);
+        store.mark_used(console, "high", std::time::UNIX_EPOCH);
         assert_eq!(store.entries["high"].seq, super::SEQ_LIMIT);
-        store.mark_used("next", std::time::UNIX_EPOCH);
+        store.mark_used(console, "next", std::time::UNIX_EPOCH);
         assert_eq!(store.entries["legacy"].seq, 0);
         assert_eq!(store.entries["low"].seq, 1);
         assert_eq!(store.entries["high"].seq, 2);
@@ -456,9 +464,10 @@ mod tests {
 
     #[test]
     fn a_pre_epoch_use_still_advances_the_sequence() {
+        let console = &crate::output::ConsoleSession::new();
         let mut store = store_with(&[("a", 42)]);
         let before = std::time::UNIX_EPOCH - std::time::Duration::from_secs(1);
-        store.mark_used("a", before);
+        store.mark_used(console, "a", before);
         assert_eq!(store.entries["a"].last_used, 42);
         assert_eq!(store.entries["a"].seq, 1);
     }
@@ -541,6 +550,7 @@ mod tests {
     /// itself is left as it was.
     #[test]
     fn a_link_at_the_store_is_replaced_and_its_target_kept() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("worktree_record", "leaf_link");
         let state = crate::clean::layout::ProjectState::new(&dir);
         std::fs::create_dir_all(state.root()).expect("mkdir");
@@ -550,8 +560,8 @@ mod tests {
         std::os::unix::fs::symlink(&target, state.worktrees_file()).expect("link");
 
         let mut store = Store::load(&dir).expect("load through the link");
-        store.mark_used("touched", std::time::SystemTime::now());
-        store.save(&dir).expect("save");
+        store.mark_used(console, "touched", std::time::SystemTime::now());
+        store.save(console, &dir).expect("save");
         let path = state.worktrees_file();
         assert!(path.symlink_metadata().expect("stat").is_file());
         let back = Store::load(&dir).expect("load");
@@ -562,13 +572,14 @@ mod tests {
 
     #[test]
     fn a_linked_state_root_refuses_the_save() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("worktree_record", "linked_root");
         let state = crate::clean::layout::ProjectState::new(&dir);
         let elsewhere = dir.join("elsewhere");
         std::fs::create_dir(&elsewhere).expect("elsewhere");
         std::os::unix::fs::symlink(&elsewhere, state.root()).expect("link");
         assert!(matches!(
-            store_with(&[("a", 1)]).save(&dir),
+            store_with(&[("a", 1)]).save(console, &dir),
             Err(crate::error::DevError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput
         ));
         assert_eq!(std::fs::read_dir(&elsewhere).expect("list").count(), 0);

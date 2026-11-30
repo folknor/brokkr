@@ -13,6 +13,7 @@
 //! readings each draw on a run-wide [`Budget`]. The host trace
 //! (`crate::bench::host_trace`) is read around each sample.
 
+use crate::output::ConsoleSession;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::os::fd::{AsRawFd as _, OwnedFd};
@@ -62,7 +63,7 @@ impl Since {
 
     /// Whether the commit under test descends from `sha` (or is it). The sha
     /// is resolved first, so one git cannot name is an error, never a no.
-    pub(super) fn ask(&mut self, sha: &str) -> Result<bool, Abort> {
+    pub(super) fn ask(&mut self, console: &ConsoleSession, sha: &str) -> Result<bool, Abort> {
         if let Some(answer) = self.answers.get(sha) {
             return Ok(*answer);
         }
@@ -75,10 +76,10 @@ impl Since {
             DevError::Interrupted => Abort::Interrupted,
             e => Abort::Failed(format!("since({sha:?}): {e}")),
         };
-        let ancestor = crate::git::resolve_commit(&self.repo, sha).map_err(failed)?;
+        let ancestor = crate::git::resolve_commit(console, &self.repo, sha).map_err(failed)?;
         stopping()?;
-        let answer =
-            crate::git::is_ancestor(&self.repo, &ancestor, &self.under_test).map_err(failed)?;
+        let answer = crate::git::is_ancestor(console, &self.repo, &ancestor, &self.under_test)
+            .map_err(failed)?;
         self.answers.insert(sha.to_owned(), answer);
         Ok(answer)
     }
@@ -160,11 +161,15 @@ fn retained_iterations(
 /// record with `refused` set and no stage run. The flag says whether the
 /// reset was interrupted, read from the helper's ending rather than from
 /// the stored text.
-fn reset_iteration(helper: &crate::fstrim::Helper, at: &ResetTarget<'_>) -> (store::Reset, bool) {
+fn reset_iteration(
+    console: &ConsoleSession,
+    helper: &crate::fstrim::Helper,
+    at: &ResetTarget<'_>,
+) -> (store::Reset, bool) {
     let boot = |boundary: &str| match crate::boot_clock::BootInstant::now() {
         Ok(now) => Some(now.as_us()),
         Err(error) => {
-            crate::output::detail(&format!(
+            console.detail(&format!(
                 "reset {boundary} not stamped: the boot clock could not be read: {error}"
             ));
             None
@@ -250,7 +255,7 @@ fn reset_iteration(helper: &crate::fstrim::Helper, at: &ResetTarget<'_>) -> (sto
         Some(hold) => hold,
         None => return refuse("no brokkr lock is held to trim under".to_owned()),
     };
-    match crate::fstrim::trim(helper, &target.dir, &hold) {
+    match crate::fstrim::trim(console, helper, &target.dir, &hold) {
         Ok(trim) => (
             trim.to_reset(at.dir, started, boot("end")),
             trim.interrupted(),
@@ -286,8 +291,8 @@ fn unadmitted(container: &Path, error: &DevError) -> store::Iteration {
 }
 
 /// The console line for a completed reset.
-fn announce_reset(index: usize, container: &Path, reset: &store::Reset) {
-    crate::output::bench_msg(&format!(
+fn announce_reset(console: &ConsoleSession, index: usize, container: &Path, reset: &store::Reset) {
+    console.bench_msg(&format!(
         "iteration {}: trimmed {}{}",
         index + 1,
         crate::output::path(container),
@@ -308,7 +313,8 @@ fn sample_unless_reset_failed(
     reset_failed: bool,
 ) -> (lua::Sample, IterationHost) {
     if !reset_failed {
-        return lua::run_sample(script, args, host);
+        let console = host.console.clone();
+        return lua::run_sample(&console, script, args, host);
     }
     (
         lua::Sample {
@@ -451,14 +457,18 @@ fn a_container_check_observes_obstacles_without_preparing_scratch() -> Result<()
 }
 
 /// Create the iteration's directory and admit its owner lease.
-fn open_resources(container: &Path, inputs: &[PathBuf]) -> Result<Resources, DevError> {
+fn open_resources(
+    console: &ConsoleSession,
+    container: &Path,
+    inputs: &[PathBuf],
+) -> Result<Resources, DevError> {
     // The iteration owns the outputs, scratch and spools on this filesystem.
     // Its children can choose other paths at runtime.
     crate::output::with_absolute_paths(|| {
-        crate::disk_gate::check_paths(&[("bench iteration storage", container)])
+        crate::disk_gate::check_paths(console, &[("bench iteration storage", container)])
     })?;
     std::fs::create_dir_all(container)?;
-    Resources::open(container, inputs)
+    Resources::open(console, container, inputs)
 }
 
 /// The iteration's result when its directory could not be admitted.
@@ -476,19 +486,21 @@ fn unadmitted_result(
 /// budget left and the library modules the sample asked for.
 #[allow(clippy::too_many_lines)] // One iteration in its order: admit, reset, sample, release.
 pub(super) fn run_iteration(
+    console: &ConsoleSession,
     setup: IterationSetup<'_>,
 ) -> (store::Iteration, Since, Budget, BTreeSet<String>) {
     let since = setup.since;
     let budget = setup.budget;
     // Builds can prepare scratch, and its lease conflicts can change.
     // The real creation and admission therefore use the path at iteration time.
-    let resources = match open_resources(setup.container, setup.inputs) {
+    let resources = match open_resources(console, setup.container, setup.inputs) {
         Ok(resources) => resources,
         Err(error) => return unadmitted_result(setup.container, &error, since, budget),
     };
     let dir = resources.dir().to_path_buf();
     let identity = resources.dir_identity();
     let (trace, reset) = TraceStart::begin(
+        console,
         setup.container,
         host_trace::cell(
             &setup.run.uuid,
@@ -500,6 +512,7 @@ pub(super) fn run_iteration(
         |cursor_error| match setup.fstrim {
             // A reset's refusal carries the cursor error into its record.
             Some(helper) => Some(reset_iteration(
+                console,
                 helper,
                 &ResetTarget {
                     container: setup.container,
@@ -510,7 +523,7 @@ pub(super) fn run_iteration(
             )),
             None => {
                 if let Some(error) = cursor_error {
-                    crate::output::warn(&format!(
+                    console.warn(&format!(
                         "{}/{} run {} iteration {}: {error}",
                         setup.run.project,
                         setup.run.bench,
@@ -527,12 +540,13 @@ pub(super) fn run_iteration(
         .as_ref()
         .and_then(|reset| reset_outcome(reset, reset_interrupted));
     if let Some(reset) = reset.as_ref().filter(|r| r.completed) {
-        announce_reset(setup.index, setup.container, reset);
+        announce_reset(console, setup.index, setup.container, reset);
     }
     // The inputs are the first handles, in order, as the args' handles
     // index them.
     let calls = Calls::new(resources.inputs().to_vec());
     let host = IterationHost {
+        console: console.clone(),
         resources: Some(resources),
         calls,
         config: setup.config,
@@ -548,7 +562,7 @@ pub(super) fn run_iteration(
     };
     let (sample, mut host) =
         sample_unless_reset_failed(setup.script, setup.args, host, reset_failed.is_some());
-    let (observed, release_completed) = trace.finish(&mut host, setup.index);
+    let (observed, release_completed) = trace.finish(console, &mut host, setup.index);
     // A stop pending at the end of the iteration interrupts it whatever the
     // sample said: a completed block ran under it, and a failure may be the
     // stop's own doing (a git call or a child it cut short).
@@ -621,8 +635,13 @@ impl TraceStart {
     /// After `bench()`: stop sampling, read the end, release the
     /// iteration's directory, read again and record this cell's end. Returns
     /// the trace, when it validates, and whether the release completed.
-    fn finish(self, host: &mut IterationHost, index: usize) -> (Option<store::HostTrace>, bool) {
-        let (readings, capped) = self.sampler.finish();
+    fn finish(
+        self,
+        console: &ConsoleSession,
+        host: &mut IterationHost,
+        index: usize,
+    ) -> (Option<store::HostTrace>, bool) {
+        let (readings, capped) = self.sampler.finish(console);
         // The boot-clock end records the observation after Lua record
         // extraction and sampler shutdown. An exact Lua return timestamp
         // would need its own field in the versioned run document.
@@ -635,11 +654,11 @@ impl TraceStart {
             .map(crate::boot_clock::BootInstant::as_us);
         let mut release_completed = true;
         if let Some(resources) = host.resources.take()
-            && let Err(error) = resources.release()
+            && let Err(error) = resources.release(console)
         {
             release_completed = false;
             // Left to a later scan, which reclaims it once nothing holds it.
-            crate::output::warn(&format!(
+            console.warn(&format!(
                 "iteration {} kept for a later scan: {error}",
                 index + 1
             ));
@@ -654,7 +673,7 @@ impl TraceStart {
         // No stamp to end on: the in-progress entry stays, so the next cell
         // reads this one's end as unknown, which it is.
         if let Some(cursor) = &self.cursor {
-            cursor.end(&self.cell, ended);
+            cursor.end(console, &self.cell, ended);
         }
         let mut trace = store::HostTrace {
             boot_id: self.cell.boot_id,
@@ -673,14 +692,12 @@ impl TraceStart {
         // damaged) is dropped rather than costing the run; a trace still
         // refused after that is not stored.
         if trace.validate().is_err() && trace.previous.take().is_some() {
-            crate::output::warn(
-                "bench cell cursor was not usable; its predecessor is not recorded",
-            );
+            console.warn("bench cell cursor was not usable; its predecessor is not recorded");
         }
         let trace = match trace.validate() {
             Ok(()) => Some(trace),
             Err(error) => {
-                crate::output::warn(&format!("host trace not stored: {error}"));
+                console.warn(&format!("host trace not stored: {error}"));
                 None
             }
         };
@@ -692,6 +709,7 @@ impl TraceStart {
     /// reading and start sampling: a reset is named by the cursor, so a
     /// killed one is never an unnamed gap, and its I/O is outside the trace.
     fn begin<R>(
+        console: &ConsoleSession,
         container: &Path,
         cell: store::Cell,
         budget: usize,
@@ -700,11 +718,11 @@ impl TraceStart {
         let device = host_trace::resolve_device(container);
         // A failed write clears the older entry, which must not outlive this
         // cell unseen: a later one would take it as its predecessor.
-        let (cursor, previous, started) = host_trace::CellCursor::begin(&cell);
+        let (cursor, previous, started) = host_trace::CellCursor::begin(console, &cell);
         let cursor_written = started.is_ok();
         let ran = between(started.as_ref().err());
         let start = host_trace::read(device.as_ref());
-        let sampler = host_trace::Sampler::start(device.clone(), budget);
+        let sampler = host_trace::Sampler::start(console, device.clone(), budget);
         (
             Self {
                 device,
@@ -758,6 +776,7 @@ fn profile_failure(measurement: store::Measurement, children: &[store::Child]) -
 
 /// The builtins' side for one iteration.
 struct IterationHost {
+    console: ConsoleSession,
     resources: Option<Resources>,
     /// Every handle given out, and the call policy's state.
     calls: Calls,
@@ -783,10 +802,14 @@ impl IterationHost {
     /// What became of a finished marked call's report at `path`, read once
     /// nothing holds the call's borrow, and its projection for the script.
     /// Never an error: a failure is the capture's outcome.
-    fn capture(&mut self, path: &Path) -> (store::CaptureOutcome, lua::Capture) {
+    fn capture(
+        &mut self,
+        console: &ConsoleSession,
+        path: &Path,
+    ) -> (store::CaptureOutcome, lua::Capture) {
         let limit = REPORT_BYTES.min(self.budget.reports);
         let read = match self.resources() {
-            Ok(resources) => resources.read_report(path, limit),
+            Ok(resources) => resources.read_report(console, path, limit),
             Err(Abort::Interrupted) => Err(DevError::Interrupted),
             Err(other) => Err(DevError::Internal(other.to_string())),
         };
@@ -848,12 +871,13 @@ impl IterationHost {
     }
 
     /// A fresh marker FIFO for one child.
-    fn marker_fifo(&self) -> Result<crate::sidecar::SidecarFifo, Abort> {
+    fn marker_fifo(&self, console: &ConsoleSession) -> Result<crate::sidecar::SidecarFifo, Abort> {
         // The FIFO and its namespace lock go in the state root, which must be
         // a real directory like every brokkr store's.
         crate::clean::layout::store_dir_under(&self.state_root, &self.state_root)
             .map_err(|e| Abort::Failed(format!("cannot make the marker FIFO: {e}")))?;
         crate::sidecar::SidecarFifo::create(
+            console,
             &self.state_root,
             crate::sidecar::DEFAULT_MEASUREMENT_TUNABLES,
             self.budget.sidecar,
@@ -867,7 +891,7 @@ impl IterationHost {
     /// Launch one child and wait for it and its borrow; its evidence is kept
     /// whatever happens after the spawn.
     #[allow(clippy::too_many_lines)] // One launch in its order: admit, prepare, spawn, keep.
-    fn launch(&mut self, call: &Declared) -> Result<CallOutcome, Abort> {
+    fn launch(&mut self, console: &ConsoleSession, call: &Declared) -> Result<CallOutcome, Abort> {
         let argv = call.words.as_slice();
         let failed = |what: &str, e: &dyn std::fmt::Display| Abort::Failed(format!("{what}: {e}"));
         // The hold first, before any lease, spool or cache is made for a
@@ -889,10 +913,15 @@ impl IterationHost {
         let short = program
             .file_name()
             .map_or_else(|| program_str.clone(), |n| n.to_string_lossy().into_owned());
-        let fifo = self.marker_fifo()?;
+        let fifo = self.marker_fifo(console)?;
         let mut admitted = self
             .resources()?
-            .call(&call.access, call.stdin.as_ref(), call.hotpath.is_some())
+            .call(
+                console,
+                &call.access,
+                call.stdin.as_ref(),
+                call.hotpath.is_some(),
+            )
             .map_err(|e| failed("the call was refused", &e))?;
         let stdin = admitted.take_stdin();
         let (call_stdout, call_stderr, stderr_spool) = child_streams(&mut admitted)?;
@@ -903,13 +932,13 @@ impl IterationHost {
         // Prepared after admission and before the launch instant, so its
         // cost is inside the block but outside the child's wall.
         let prepared = self
-            .prepare_cache(call, stdin.as_ref())
+            .prepare_cache(console, call, stdin.as_ref())
             .and_then(|prepared| stopping().map(|()| prepared));
         let cache = match prepared {
             Ok(cache) => cache,
             Err(abort) => {
                 // Never spawned: the borrow has no holder to wait for.
-                finish_unspawned(admitted);
+                finish_unspawned(console, admitted);
                 return Err(abort);
             }
         };
@@ -926,12 +955,13 @@ impl IterationHost {
         let start = match crate::boot_clock::RunStart::now() {
             Ok(start) => start,
             Err(error) => {
-                finish_unspawned(admitted);
+                finish_unspawned(console, admitted);
                 return Err(failed("the boot clock could not be read", &error));
             }
         };
-        let guard = crate::shutdown::SigtermGuard::install();
+        let guard = crate::shutdown::SigtermGuard::install(console);
         let child = spawn_child(
+            console,
             Launch {
                 target,
                 args: &arg_refs,
@@ -950,7 +980,7 @@ impl IterationHost {
                 let (error, admitted) = *refused;
                 drop(guard);
                 // Never spawned: the borrow has no holder to wait for.
-                finish_unspawned(admitted);
+                finish_unspawned(console, admitted);
                 // The launch gate refused it under a committed stop.
                 if matches!(error, DevError::Interrupted) {
                     return Err(Abort::Interrupted);
@@ -961,9 +991,12 @@ impl IterationHost {
         let ((pid, open), finished) = child.supervise(
             |child| {
                 let pid = child.id();
-                let registration = hold.as_ref().and_then(|hold| hold.register_child(pid));
+                let registration = hold
+                    .as_ref()
+                    .and_then(|hold| hold.register_child(console, pid));
                 let sampler = crate::sidecar::ProcSidecarSampler::for_child(&child);
                 let open = crate::sidecar::supervise_sidecar(
+                    console,
                     child,
                     fifo,
                     self.children.len(),
@@ -990,9 +1023,9 @@ impl IterationHost {
             },
             // Drain while descendants may still write, up to the borrow's
             // release window. A failed release marks possible unread records.
-            |admitted, (_, open)| admitted.finish_observed(&mut || open.pump()),
+            |admitted, (_, open)| admitted.finish_observed(console, &mut || open.pump(console)),
         );
-        let run = open.finish(finished.is_ok());
+        let run = open.finish(console, finished.is_ok());
         let recorded_env = env.recorded();
         let mut child = self.child_evidence(
             program_str,
@@ -1010,7 +1043,7 @@ impl IterationHost {
         // stored on the child before anything below can end the call.
         let projection = match (&call.hotpath, &report) {
             (Some(stage), Some(path)) => {
-                Some(self.keep_capture(&mut child, stage, path, finished.is_ok()))
+                Some(self.keep_capture(console, &mut child, stage, path, finished.is_ok()))
             }
             _ => None,
         };
@@ -1040,6 +1073,7 @@ impl IterationHost {
     /// write it. Returns what the script sees.
     fn keep_capture(
         &mut self,
+        console: &ConsoleSession,
         child: &mut store::Child,
         stage: &str,
         path: &Path,
@@ -1049,7 +1083,7 @@ impl IterationHost {
         *seen += 1;
         let occurrence = *seen;
         let (outcome, shown) = if released {
-            self.capture(path)
+            self.capture(console, path)
         } else {
             let reason = "something the child started still held its borrow".to_owned();
             (
@@ -1175,6 +1209,7 @@ impl IterationHost {
     /// stdin that is not the inode prepared for it.
     fn prepare_cache(
         &mut self,
+        console: &ConsoleSession,
         call: &Declared,
         stdin: Option<&std::fs::File>,
     ) -> Result<Option<store::CachePreparation>, Abort> {
@@ -1198,7 +1233,7 @@ impl IterationHost {
             let what = format!("binary_with(): {} {shown}", mode.name());
             let file = self
                 .resources()?
-                .open_input(handle)
+                .open_input(console, handle)
                 .map_err(|e| Abort::Failed(format!("{what}: {e}")))?;
             let inode = crate::bench::cache::inode(&file)
                 .map_err(|e| Abort::Failed(format!("{what}: cannot inspect it: {e}")))?;
@@ -1296,9 +1331,9 @@ fn no_written_alias(
 
 /// Finish a call that never spawned: the borrow has no holder to wait for.
 /// A failed finish is warned about; the caller's abort stays the result.
-fn finish_unspawned(call: crate::reservations::Call) {
-    if let Err(error) = call.finish() {
-        crate::output::warn(&error.to_string());
+fn finish_unspawned(console: &ConsoleSession, call: crate::reservations::Call) {
+    if let Err(error) = call.finish(console) {
+        console.warn(&error.to_string());
     }
 }
 
@@ -1384,6 +1419,7 @@ struct Launch<'a> {
 /// never through libc's `/bin/sh` fallback
 /// (`crate::process::spawn::spawn_exact`).
 fn spawn_child(
+    console: &ConsoleSession,
     launch: Launch<'_>,
     stdin: std::process::Stdio,
     stdout: std::process::Stdio,
@@ -1398,12 +1434,13 @@ fn spawn_child(
             let mut command =
                 ChildPolicy::full_env(&program.path, launch.args, cwd, &env, isolation);
             command.inner.stdin(stdin).stdout(stdout).stderr(stderr);
-            command.spawn_reserved(admitted).map_err(Box::new)
+            command.spawn_reserved(console, admitted).map_err(Box::new)
         }
         LaunchTarget::External(program) => {
             // Policy runs after the textual additions. In particular, its
             // CARGO_CACHE_RUSTC_INFO stamp takes precedence over a script value.
             let command = ChildPolicy::plain().exact(
+                console,
                 &program.path,
                 launch.args,
                 cwd,
@@ -1419,7 +1456,7 @@ fn spawn_child(
             command.env(name, value);
             command.stdin(stdin).stdout(stdout).stderr(stderr);
             command
-                .spawn_reserved(admitted)
+                .spawn_reserved(console, admitted)
                 .map_err(|(error, admitted)| {
                     let error = match error {
                         ExactSpawnError::Setup(error) => error,
@@ -1622,37 +1659,42 @@ impl lua::Host for IterationHost {
     }
 
     fn binary(&mut self, words: Vec<Word>, options: CallOptions) -> Result<CallOutcome, Abort> {
+        let console = &self.console.clone();
         stopping()?;
         let declared = self.calls.declare(words, options)?;
-        self.launch(&declared)
+        self.launch(console, &declared)
     }
 
     fn since(&mut self, sha: &str) -> Result<bool, Abort> {
+        let console = &self.console;
         stopping()?;
-        self.since.ask(sha)
+        self.since.ask(console, sha)
     }
 
     fn read(&mut self, index: usize) -> Result<Vec<u8>, Abort> {
+        let console = &self.console.clone();
         stopping()?;
         let handle = self.handle(index, "read()")?;
         self.resources()?
-            .read(&handle, lua::MAX_STRING_BYTES)
+            .read(console, &handle, lua::MAX_STRING_BYTES)
             .map_err(|e| Abort::Failed(format!("read(): {e}")))
     }
 
     fn write(&mut self, index: usize, contents: &[u8]) -> Result<(), Abort> {
+        let console = &self.console.clone();
         stopping()?;
         let handle = self.handle(index, "write()")?;
         self.resources()?
-            .write(&handle, contents)
+            .write(console, &handle, contents)
             .map_err(|e| Abort::Failed(format!("write(): {e}")))
     }
 
     fn filesize(&mut self, index: usize) -> Result<u64, Abort> {
+        let console = &self.console.clone();
         stopping()?;
         let handle = self.handle(index, "filesize()")?;
         self.resources()?
-            .filesize(&handle)
+            .filesize(console, &handle)
             .map_err(|e| Abort::Failed(format!("filesize(): {e}")))
     }
 
@@ -1673,10 +1715,11 @@ impl lua::Host for IterationHost {
     }
 
     fn scratch(&mut self, name: &str) -> Result<HandleRef, Abort> {
+        let console = &self.console.clone();
         stopping()?;
         let handle = self
             .resources()?
-            .scratch(name)
+            .scratch(console, name)
             .map_err(|e| Abort::Failed(format!("scratch({name:?}): {e}")))?;
         self.give(handle)
     }

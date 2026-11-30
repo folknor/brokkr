@@ -245,8 +245,8 @@ impl CheckRun {
         self.watchdog_deadline(self.clock.load(Ordering::Acquire))
     }
 
-    fn close_journal(&self) -> bool {
-        self.journal.close(|| self.fired().is_some())
+    fn close_journal(&self, console: &ConsoleSession) -> bool {
+        self.journal.close(console, || self.fired().is_some())
     }
 
     fn seal_verdict(&self, now: Instant) -> Option<WatchdogDeadline> {
@@ -342,16 +342,21 @@ pub(crate) struct CheckWatchdog {
 }
 
 impl CheckWatchdog {
-    pub(crate) fn arm(limit: Duration) -> Result<Self, DevError> {
-        Self::arm_for("check", Some(limit))
+    pub(crate) fn arm(console: &ConsoleSession, limit: Duration) -> Result<Self, DevError> {
+        Self::arm_for(console, "check", Some(limit))
     }
 
     /// An optional whole-run limit plus the ceiling on each entered phase.
-    pub(crate) fn arm_for(command: &'static str, limit: Option<Duration>) -> Result<Self, DevError> {
+    pub(crate) fn arm_for(
+        console: &ConsoleSession,
+        command: &'static str,
+        limit: Option<Duration>,
+    ) -> Result<Self, DevError> {
         let timing = SystemWatchdogTiming;
         let run = Arc::new(CheckRun::new_at(limit, timing.now()));
-        let interrupts = crate::shutdown::SigtermGuard::install();
+        let interrupts = crate::shutdown::SigtermGuard::install(console);
         let worker = Arc::clone(&run);
+        let console = console.clone();
         let thread = std::thread::Builder::new()
             .name("check-watchdog".into())
             .spawn(move || {
@@ -367,7 +372,7 @@ impl CheckWatchdog {
                             output::format_duration(phase.ceiling()),
                         ),
                     };
-                    fire(why, &worker, &timing);
+                    fire(&console, why, &worker, &timing);
                 }
             })
             .map_err(|error| DevError::Spawn {
@@ -427,7 +432,7 @@ fn wait_for_check_deadline(run: &CheckRun, timing: &impl WatchdogTiming) -> Opti
 }
 
 /// Start best-effort diagnostics and stop the run after publishing expiry.
-fn fire(why: String, run: &Arc<CheckRun>, timing: &impl WatchdogTiming) {
+fn fire(console: &ConsoleSession, why: String, run: &Arc<CheckRun>, timing: &impl WatchdogTiming) {
     let (unwind, finished) = std::sync::mpsc::channel();
     let started = timing.now();
     let backstop_timing = timing.clone();
@@ -435,20 +440,23 @@ fn fire(why: String, run: &Arc<CheckRun>, timing: &impl WatchdogTiming) {
     // A slow or stuck procfs read must not prevent the parent from exiting.
     // The hold's optional cgroup includes the parent and cannot replace the
     // sweep without also killing brokkr during cleanup.
+    let exit_console = console.clone();
     let backstop = spawn_watchdog_worker("check-watchdog-backstop", move || {
         if !matches!(
             backstop_timing.receive(&finished, backstop_timing.remaining(started, UNWIND_GRACE)),
             Ok(UnwindResult::Complete)
         ) {
-            backstop_exit(&backstop_timing);
+            backstop_exit(&exit_console, &backstop_timing);
         }
     });
     let journal_run = Arc::clone(run);
+    let journal_console = console.clone();
+    let output_console = console.clone();
     let diagnostics = WatchdogDiagnostics::start(
         why,
-        move || journal_run.journal.write_watchdog_marker(),
+        move || journal_run.journal.write_watchdog_marker(&journal_console),
         collect_in_flight,
-        output::error_forced,
+        move |message| output_console.error_forced(message),
         timing.clone(),
     );
     let effects = FireEffects {
@@ -456,7 +464,7 @@ fn fire(why: String, run: &Arc<CheckRun>, timing: &impl WatchdogTiming) {
         wait: &|wait| timing.park(wait),
         shutdown: &crate::shutdown::request_shutdown,
         kill: &|| crate::shutdown::kill_descendants(std::process::id()),
-        backstop: &|| backstop_exit(timing),
+        backstop: &|| backstop_exit(console, timing),
     };
     if let Some(backstop) = backstop {
         if fire_with(&run.disarm, UNWIND_GRACE, &diagnostics, &FireEffects {
@@ -635,21 +643,24 @@ fn render_wait(wait: &crate::process::inflight::LockWait) -> String {
 
 /// Exit directly after a best-effort cleanup. The kernel releases the flock,
 /// and lockfile readers fail closed on the stale record.
-fn backstop_exit(timing: &impl WatchdogTiming) -> ! {
+fn backstop_exit(console: &ConsoleSession, timing: &impl WatchdogTiming) -> ! {
     let ended_at = std::time::SystemTime::now();
     let ending = timing.now();
     let cleanup_timing = timing.clone();
+    let notice_console = console.clone();
+    let cleanup_console = console.clone();
     run_backstop_cleanup(
+        console,
         BACKSTOP_CLEANUP_BUDGET,
         timing,
-        || {
-            output::error_forced(&format!(
+        move || {
+            notice_console.error_forced(&format!(
                 "watchdog shutdown did not finish within {}s; exiting {WATCHDOG_EXIT_CODE} directly",
                 UNWIND_GRACE.as_secs(),
             ));
         },
         move || {
-            crate::tree_policy::restore_active_hold();
+            crate::tree_policy::restore_active_hold(&cleanup_console);
             // History timing can block in procfs. Restore the hold first and
             // leave these reads inside the bounded cleanup worker.
             let delay = cleanup_timing.now().saturating_duration_since(ending);
@@ -660,6 +671,7 @@ fn backstop_exit(timing: &impl WatchdogTiming) -> ! {
                 .and_then(|argv| argv.get(1..))
                 .unwrap_or_default();
             crate::history_cmd::record_history(
+                &cleanup_console,
                 raw_args,
                 ended_at,
                 elapsed_ms,
@@ -674,6 +686,7 @@ fn backstop_exit(timing: &impl WatchdogTiming) -> ! {
 }
 
 fn run_backstop_cleanup(
+    console: &ConsoleSession,
     budget: Duration,
     timing: &impl WatchdogTiming,
     notice: impl FnOnce() + Send + 'static,
@@ -694,9 +707,12 @@ fn run_backstop_cleanup(
         .receive(&finished, timing.remaining(started, budget))
         .is_err()
     {
-        drop(spawn_watchdog_worker("check-watchdog-cleanup-notice", || {
-            output::error_forced(
-                "watchdog cleanup did not finish; the next locked command in the tree \
+        let console = console.clone();
+        drop(spawn_watchdog_worker(
+            "check-watchdog-cleanup-notice",
+            move || {
+                console.error_forced(
+                    "watchdog cleanup did not finish; the next locked command in the tree \
                  recovers any tree edit left in place",
             );
         }));
@@ -765,12 +781,13 @@ mod watchdog_tests {
     /// writer holds the journal mutex.
     #[test]
     fn watchdog_records_its_deadline_without_the_journal_lock() {
+        let console = &crate::output::ConsoleSession::new();
         let run = Arc::new(CheckRun::new(None));
         let root = crate::test_scratch::scratch("watchdog", "firing_journal");
         let unit = BinaryUnit::of(&test_binary_for_tests("core", "lib", "core"));
         let pair = PairId { shape: "s".into(), resolution: Resolution::Combined, unit, test: "queued".into() };
         let plan = AccountingPlan {
-            run_id: new_run_id(),
+            run_id: new_run_id(console),
             complete: true,
             lanes: vec![LaneRecord {
                 inventory: Inventory::Prepared {
@@ -784,7 +801,10 @@ mod watchdog_tests {
             }],
             ..AccountingPlan::default()
         };
-        let paths = run.journal.open(&root, &plan).expect("open the journal");
+        let paths = run
+            .journal
+            .open(console, &root, &plan)
+            .expect("open the journal");
 
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -798,8 +818,9 @@ mod watchdog_tests {
         locked_rx.recv().expect("the wedged thread holds the lock");
         let (written, completed) = std::sync::mpsc::channel();
         let journal_run = Arc::clone(&run);
+        let journal_console = console.clone();
         let append = spawn_watchdog_worker("check-watchdog-journal", move || {
-            journal_run.journal.write_watchdog_marker();
+            journal_run.journal.write_watchdog_marker(&journal_console);
             written.send(()).ok();
         });
         let result = completed.recv_timeout(TEST_WAIT);
@@ -810,7 +831,7 @@ mod watchdog_tests {
             .join()
             .expect("append worker");
         let (records, closed, errors) = read_journal(&paths.journal);
-        run.close_journal();
+        run.close_journal(console);
         result.expect("append completed while the journal mutex was held");
         assert!(!closed);
         let r = reconcile(&plan, &records, closed, errors);
@@ -966,19 +987,21 @@ mod watchdog_tests {
 
     #[test]
     fn blocked_backstop_notice_and_cleanup_leave_exit_runnable() {
+        let console = &crate::output::ConsoleSession::new();
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (release_notice, notice) = blocked_watchdog_task(started_tx.clone(), "notice");
         let (release_cleanup, cleanup) = blocked_watchdog_task(started_tx, "cleanup");
         let (waited, waits) = std::sync::mpsc::channel();
         let setup = BACKSTOP_CLEANUP_BUDGET / 2;
         let (exiting, exit) = std::sync::mpsc::channel();
+        let console = console.clone();
         let timer = std::thread::spawn(move || {
             let timing = ManualTiming {
                 now: std::cell::Cell::new(Instant::now()),
                 read_step: setup,
                 waited,
             };
-            run_backstop_cleanup(BACKSTOP_CLEANUP_BUDGET, &timing, notice, cleanup);
+            run_backstop_cleanup(&console, BACKSTOP_CLEANUP_BUDGET, &timing, notice, cleanup);
             exiting.send(()).expect("exiting");
         });
         let mut started = [(); 2].map(|()| started_rx.recv_timeout(TEST_WAIT).expect("sink started"));

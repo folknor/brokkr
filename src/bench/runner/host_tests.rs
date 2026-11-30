@@ -4,6 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use super::*;
+use crate::output::ConsoleSession;
 
 static PROGRAM: std::sync::LazyLock<Program> = std::sync::LazyLock::new(|| Program {
     path: "/bin/sh".into(),
@@ -114,6 +115,7 @@ fn record(iteration: &store::Iteration) -> serde_json::Map<String, serde_json::V
 /// inputs are read-only for the run.
 #[test]
 fn an_input_in_writes_is_refused_at_the_call() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     let root = crate::test_scratch::scratch("bench_runner", "input-writes");
     let container = root.join("iterations");
@@ -129,7 +131,7 @@ fn an_input_in_writes_is_refused_at_the_call() {
     let mut with_input = setup(&script, &root, &container);
     with_input.args = &args;
     with_input.inputs = &inputs;
-    let (iteration, _, _, _) = run_iteration(with_input);
+    let (iteration, _, _, _) = run_iteration(console, with_input);
     let reason = failure(&iteration);
     assert!(reason.contains("read-only for the run"), "{reason}");
     assert!(reason.starts_with("test:2: "), "{reason}");
@@ -141,6 +143,7 @@ fn an_input_in_writes_is_refused_at_the_call() {
 /// hard link cut.
 #[test]
 fn a_substituted_output_never_lets_write_reach_an_input() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     let root = crate::test_scratch::scratch("bench_runner", "substituted");
     let container = root.join("iterations");
@@ -160,7 +163,7 @@ fn a_substituted_output_never_lets_write_reach_an_input() {
         let mut with_input = setup(&linking, &root, &container);
         with_input.args = &args;
         with_input.inputs = &inputs;
-        let (iteration, _, _, _) = run_iteration(with_input);
+        let (iteration, _, _, _) = run_iteration(console, with_input);
         if expect_refusal {
             let reason = failure(&iteration);
             assert!(reason.contains("read-only for the run"), "{reason}");
@@ -176,6 +179,7 @@ fn a_substituted_output_never_lets_write_reach_an_input() {
 /// the start each time.
 #[test]
 fn spools_feed_onward_and_a_replaced_one_is_refused() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     let root = crate::test_scratch::scratch("bench_runner", "spools");
     let container = root.join("iterations");
@@ -194,7 +198,7 @@ fn spools_feed_onward_and_a_replaced_one_is_refused() {
            return 'ok'\n\
          end",
     );
-    let (iteration, _, _, _) = run_iteration(setup(&feeding, &root, &container));
+    let (iteration, _, _, _) = run_iteration(console, setup(&feeding, &root, &container));
     let found = record(&iteration);
     assert_eq!(found["size"], 5);
     assert_eq!(found["read"], "hello");
@@ -212,7 +216,7 @@ fn spools_feed_onward_and_a_replaced_one_is_refused() {
            read(r.stdout_file)\n\
          end",
     );
-    let (iteration, _, _, _) = run_iteration(setup(&replacing, &root, &container));
+    let (iteration, _, _, _) = run_iteration(console, setup(&replacing, &root, &container));
     let reason = failure(&iteration);
     assert!(reason.contains("no longer the spool"), "{reason}");
 
@@ -232,7 +236,7 @@ fn spools_feed_onward_and_a_replaced_one_is_refused() {
     let mut with_input = setup(&linking, &root, &container);
     with_input.args = &args;
     with_input.inputs = &inputs;
-    let (iteration, _, _, _) = run_iteration(with_input);
+    let (iteration, _, _, _) = run_iteration(console, with_input);
     let reason = failure(&iteration);
     assert!(
         reason.contains("is a link, which brokkr does not follow"),
@@ -242,6 +246,7 @@ fn spools_feed_onward_and_a_replaced_one_is_refused() {
 
 #[test]
 fn a_child_runs_on_its_borrow_and_reaches_the_script() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     let root = crate::test_scratch::scratch("bench_runner", "child");
     let container = root.join("iterations");
@@ -256,7 +261,7 @@ fn a_child_runs_on_its_borrow_and_reaches_the_script() {
            return 'done'\n\
          end",
     );
-    let (iteration, _, _, _) = run_iteration(setup(&script, &root, &container));
+    let (iteration, _, _, _) = run_iteration(console, setup(&script, &root, &container));
     assert_eq!(
         iteration.outcome,
         store::IterationOutcome::Completed {
@@ -282,6 +287,7 @@ fn a_child_runs_on_its_borrow_and_reaches_the_script() {
 /// its size and a tail.
 #[test]
 fn a_long_stderr_is_spooled_and_its_end_kept() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     let root = crate::test_scratch::scratch("bench_runner", "long-stderr");
     let container = root.join("iterations");
@@ -289,7 +295,7 @@ fn a_long_stderr_is_spooled_and_its_end_kept() {
     let child = "binary('-c', 'head -c 1572864 /dev/zero | tr \"\\\\0\" x | fold -w 63 >&2; \
                  echo >&2; echo \"error: the real cause\" >&2; exit 1')";
     let failing = script(&format!("function bench()\n {child}:ok()\n end"));
-    let (failed, _, _, _) = run_iteration(setup(&failing, &root, &container));
+    let (failed, _, _, _) = run_iteration(console, setup(&failing, &root, &container));
     let reason = failure(&failed);
     assert!(
         reason.contains("exited 1: error: the real cause"),
@@ -304,7 +310,7 @@ fn a_long_stderr_is_spooled_and_its_end_kept() {
            record.size = filesize(r.stderr_file)\n\
          end"
     ));
-    let (iteration, _, left, _) = run_iteration(setup(&script, &root, &container));
+    let (iteration, _, left, _) = run_iteration(console, setup(&script, &root, &container));
     let record = record(&iteration);
     assert_eq!(record["truncated"], true);
     assert_eq!(record["head"], PREVIEW_BYTES);
@@ -333,6 +339,7 @@ fn a_long_stderr_is_spooled_and_its_end_kept() {
 /// is, and an empty stderr is kept whatever is left.
 #[test]
 fn a_stderr_tail_past_the_runs_budget_is_not_kept() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     let root = crate::test_scratch::scratch("bench_runner", "stderr-budget");
     let container = root.join("iterations");
@@ -344,7 +351,7 @@ fn a_stderr_tail_past_the_runs_budget_is_not_kept() {
     );
     let mut tight = setup(&script, &root, &container);
     tight.budget.stderr = 4;
-    let (iteration, _, left, _) = run_iteration(tight);
+    let (iteration, _, left, _) = run_iteration(console, tight);
     let first = iteration.children[0].stderr.clone().unwrap();
     assert_eq!(first.bytes, Some(9));
     assert_eq!(first.tail, store::StderrTail::OverBudget);
@@ -366,6 +373,7 @@ fn a_stderr_tail_past_the_runs_budget_is_not_kept() {
 /// fails the iteration, naming it, with nothing launched for it.
 #[test]
 fn a_program_call_runs_the_external_program_and_stores_its_identity() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     let root = crate::test_scratch::scratch("bench_runner", "program");
     let container = root.join("iterations");
@@ -387,7 +395,7 @@ fn a_program_call_runs_the_external_program_and_stores_its_identity() {
         bin.display()
     );
     let running = script(&source);
-    let (iteration, _, _, _) = run_iteration(setup(&running, &root, &container));
+    let (iteration, _, _, _) = run_iteration(console, setup(&running, &root, &container));
     let found = record(&iteration);
     assert_eq!(found["out"], "tool x");
     assert_eq!(found["program"], "tool");
@@ -410,7 +418,7 @@ fn a_program_call_runs_the_external_program_and_stores_its_identity() {
            binary_with({program = 'brokkr-no-such-program'}, 'x')\n\
          end",
     );
-    let (iteration, _, _, _) = run_iteration(setup(&missing, &root, &container));
+    let (iteration, _, _, _) = run_iteration(console, setup(&missing, &root, &container));
     let reason = failure(&iteration);
     assert!(
         reason.contains("cannot start brokkr-no-such-program") && reason.contains("not on PATH"),
@@ -426,6 +434,7 @@ const REPORT: &str = r#"{"functions_timing":{"data":[{"name":"decode","calls":12
 /// with no exit, and the stored ending is that marker.
 #[test]
 fn a_stop_marker_ends_the_child_and_is_its_ending() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     let root = crate::test_scratch::scratch("bench_runner", "stop-at");
     let container = root.join("iterations");
@@ -443,7 +452,7 @@ fn a_stop_marker_ends_the_child_and_is_its_ending() {
          end",
     );
     let started = std::time::Instant::now();
-    let (iteration, _, _, _) = run_iteration(setup(&script, &root, &container));
+    let (iteration, _, _, _) = run_iteration(console, setup(&script, &root, &container));
     assert!(started.elapsed() < std::time::Duration::from_secs(20));
     let shown = record(&iteration);
     assert_eq!(shown["at"], "SETUP_END");
@@ -462,6 +471,7 @@ fn a_stop_marker_ends_the_child_and_is_its_ending() {
 /// child is still stored as it came.
 #[test]
 fn a_stop_that_never_fires_fails_the_iteration() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     let root = crate::test_scratch::scratch("bench_runner", "stop-unreached");
     let container = root.join("iterations");
@@ -472,7 +482,7 @@ fn a_stop_that_never_fires_fails_the_iteration() {
            record.after = true\n\
          end",
     );
-    let (iteration, _, _, _) = run_iteration(setup(&script, &root, &container));
+    let (iteration, _, _, _) = run_iteration(console, setup(&script, &root, &container));
     let reason = failure(&iteration);
     assert!(reason.contains("exited 0"), "{reason}");
     assert!(reason.contains("stop_at marker SETUP_END"), "{reason}");
@@ -488,6 +498,7 @@ fn a_stop_that_never_fires_fails_the_iteration() {
 /// deadline ending, and a child inside its bound runs as any other.
 #[test]
 fn a_child_past_its_deadline_fails_the_iteration() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     let root = crate::test_scratch::scratch("bench_runner", "deadline");
     let container = root.join("iterations");
@@ -499,7 +510,7 @@ fn a_child_past_its_deadline_fails_the_iteration() {
          end",
     );
     let started = std::time::Instant::now();
-    let (iteration, _, _, _) = run_iteration(setup(&script, &root, &container));
+    let (iteration, _, _, _) = run_iteration(console, setup(&script, &root, &container));
     assert!(started.elapsed() < std::time::Duration::from_secs(20));
     let reason = failure(&iteration);
     assert!(reason.contains("passed its deadline of 300ms"), "{reason}");
@@ -522,6 +533,7 @@ fn a_child_past_its_deadline_fails_the_iteration() {
 /// ends as overdue, not at the marker.
 #[test]
 fn a_deadline_cuts_a_stops_grace_short() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     let root = crate::test_scratch::scratch("bench_runner", "deadline-grace");
     let container = root.join("iterations");
@@ -536,7 +548,7 @@ fn a_deadline_cuts_a_stops_grace_short() {
     let mut with = setup(&script, &root, &container);
     with.measurement = store::Measurement::Hotpath;
     let started = std::time::Instant::now();
-    let (iteration, _, _, _) = run_iteration(with);
+    let (iteration, _, _, _) = run_iteration(console, with);
     assert!(started.elapsed() < std::time::Duration::from_secs(20));
     let reason = failure(&iteration);
     assert!(reason.contains("passed its deadline"), "{reason}");
@@ -554,6 +566,7 @@ fn a_deadline_cuts_a_stops_grace_short() {
 /// the iteration before it launches.
 #[test]
 fn a_measured_call_marks_its_child_and_a_second_fails() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     let root = crate::test_scratch::scratch("bench_runner", "measured");
     let container = root.join("iterations");
@@ -563,7 +576,7 @@ fn a_measured_call_marks_its_child_and_a_second_fails() {
            binary_with({measured = true}, '-c', 'true'):ok()\n\
          end",
     );
-    let (iteration, _, _, _) = run_iteration(setup(&once, &root, &container));
+    let (iteration, _, _, _) = run_iteration(console, setup(&once, &root, &container));
     let marks: Vec<bool> = iteration.children.iter().map(|c| c.measured).collect();
     assert_eq!(marks, [false, true]);
     assert_eq!(
@@ -577,7 +590,7 @@ fn a_measured_call_marks_its_child_and_a_second_fails() {
            binary_with({measured = true}, '-c', 'true')\n\
          end",
     );
-    let (iteration, _, _, _) = run_iteration(setup(&twice, &root, &container));
+    let (iteration, _, _, _) = run_iteration(console, setup(&twice, &root, &container));
     let reason = failure(&iteration);
     assert!(reason.contains("a second call marked measured"), "{reason}");
     assert_eq!(iteration.children.len(), 1, "the second never launched");
@@ -587,7 +600,7 @@ fn a_measured_call_marks_its_child_and_a_second_fails() {
            binary_with({measured = 'yes'}, '-c', 'true')\n\
          end",
     );
-    let (iteration, _, _, _) = run_iteration(setup(&typo, &root, &container));
+    let (iteration, _, _, _) = run_iteration(console, setup(&typo, &root, &container));
     assert!(
         failure(&iteration).contains("measured is a string: expected a boolean"),
         "{}",
@@ -604,6 +617,7 @@ fn capture(child: &store::Child) -> &store::HotpathCapture {
 /// and nothing fills `record.hotpath`. An unmarked call has no capture.
 #[test]
 fn a_marked_call_stores_its_report_on_the_child() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     let root = crate::test_scratch::scratch("bench_runner", "hotpath");
     let container = root.join("iterations");
@@ -619,7 +633,7 @@ fn a_marked_call_stores_its_report_on_the_child() {
     ));
     let mut with = setup(&script, &root, &container);
     with.measurement = store::Measurement::Hotpath;
-    let (iteration, _, left, _) = run_iteration(with);
+    let (iteration, _, left, _) = run_iteration(console, with);
     let shown = record(&iteration);
     assert_eq!(shown["calls"], 12);
     assert_eq!(shown["status"], "captured");
@@ -642,6 +656,7 @@ fn a_marked_call_stores_its_report_on_the_child() {
 /// marker stays its ending.
 #[test]
 fn a_marked_call_stopped_at_a_marker_writes_its_report() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     let root = crate::test_scratch::scratch("bench_runner", "hotpath-stop-at");
     let container = root.join("iterations");
@@ -658,7 +673,7 @@ fn a_marked_call_stopped_at_a_marker_writes_its_report() {
     let mut with = setup(&script, &root, &container);
     with.measurement = store::Measurement::Hotpath;
     let started = std::time::Instant::now();
-    let (iteration, _, _, _) = run_iteration(with);
+    let (iteration, _, _, _) = run_iteration(console, with);
     assert!(started.elapsed() < std::time::Duration::from_secs(20));
     let shown = record(&iteration);
     assert_eq!(shown["at"], "SETUP_END");
@@ -677,6 +692,7 @@ fn a_marked_call_stopped_at_a_marker_writes_its_report() {
 /// count every marked call of a stage.
 #[test]
 fn capture_failures_are_latched_for_hotpath_and_evidence_for_timing() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     let root = crate::test_scratch::scratch("bench_runner", "hotpath-latched");
     let container = root.join("iterations");
@@ -693,7 +709,7 @@ fn capture_failures_are_latched_for_hotpath_and_evidence_for_timing() {
          end"
     );
     let script = script(&source);
-    let (timing, _, _, _) = run_iteration(setup(&script, &root, &container));
+    let (timing, _, _, _) = run_iteration(console, setup(&script, &root, &container));
     let shown = record(&timing);
     assert_eq!(shown["bare"], "missing 4");
     assert_eq!(shown["bad"], "invalid");
@@ -708,7 +724,7 @@ fn capture_failures_are_latched_for_hotpath_and_evidence_for_timing() {
 
     let mut profiled = setup(&script, &root, &container);
     profiled.measurement = store::Measurement::Hotpath;
-    let (iteration, _, _, _) = run_iteration(profiled);
+    let (iteration, _, _, _) = run_iteration(console, profiled);
     let why = failure(&iteration);
     assert!(
         why.contains("stage stage occurrence 1: no report was written")
@@ -725,7 +741,7 @@ fn capture_failures_are_latched_for_hotpath_and_evidence_for_timing() {
     let unmarked = self::script("function bench() binary('-c', 'true') end");
     let mut profiled = setup(&unmarked, &root, &container);
     profiled.measurement = store::Measurement::Hotpath;
-    let (iteration, _, _, _) = run_iteration(profiled);
+    let (iteration, _, _, _) = run_iteration(console, profiled);
     assert!(failure(&iteration).contains("no call of the iteration was marked"));
 }
 
@@ -733,6 +749,7 @@ fn capture_failures_are_latched_for_hotpath_and_evidence_for_timing() {
 /// spends nothing.
 #[test]
 fn a_report_past_the_budget_is_over_budget() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     let root = crate::test_scratch::scratch("bench_runner", "hotpath-budget");
     let container = root.join("iterations");
@@ -744,7 +761,7 @@ fn a_report_past_the_budget_is_over_budget() {
     ));
     let mut tight = setup(&script, &root, &container);
     tight.budget.reports = 8;
-    let (iteration, _, left, _) = run_iteration(tight);
+    let (iteration, _, left, _) = run_iteration(console, tight);
     let left = left.reports;
     assert_eq!(record(&iteration)["status"], "over_budget");
     assert_eq!(
@@ -756,6 +773,7 @@ fn a_report_past_the_budget_is_over_budget() {
 
 #[test]
 fn a_descendants_late_markers_land_in_its_childs_evidence() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     let root = crate::test_scratch::scratch("bench_runner", "late-marker");
     let container = root.join("iterations");
@@ -766,7 +784,7 @@ fn a_descendants_late_markers_land_in_its_childs_evidence() {
            binary('-c', 'true'):ok()\n\
          end",
     );
-    let (iteration, _, _, _) = run_iteration(setup(&script, &root, &container));
+    let (iteration, _, _, _) = run_iteration(console, setup(&script, &root, &container));
     assert!(
         matches!(iteration.outcome, store::IterationOutcome::Completed { .. }),
         "{iteration:?}"
@@ -794,6 +812,7 @@ fn a_descendants_late_markers_land_in_its_childs_evidence() {
 /// handle the iteration holds.
 #[test]
 fn an_input_handle_reaches_the_child() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     let root = crate::test_scratch::scratch("bench_runner", "input");
     let container = root.join("iterations");
@@ -823,7 +842,7 @@ fn an_input_handle_reaches_the_child() {
     let mut with_input = setup(&script, &root, &container);
     with_input.args = &args;
     with_input.inputs = &inputs;
-    let (iteration, _, _, _) = run_iteration(with_input);
+    let (iteration, _, _, _) = run_iteration(console, with_input);
     assert!(
         matches!(iteration.outcome, store::IterationOutcome::Completed { .. }),
         "{iteration:?}"
@@ -839,6 +858,7 @@ fn an_input_handle_reaches_the_child() {
 /// inode in both modes, fails the iteration before anything launches.
 #[test]
 fn a_call_prepares_its_inputs_and_stores_the_account() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     let root = crate::test_scratch::scratch("bench_runner", "cache");
     let container = root.join("iterations");
@@ -867,7 +887,7 @@ fn a_call_prepares_its_inputs_and_stores_the_account() {
         let mut with = setup(&script, &root, &container);
         with.args = &args;
         with.inputs = &inputs;
-        run_iteration(with).0
+        run_iteration(console, with).0
     };
     let iteration = run("function bench(params)\n\
            binary_with({warm = {params.a.file, params.a.file}}, '-c', 'true', 'sh', params.a.file):ok()\n\
@@ -918,11 +938,12 @@ fn a_call_prepares_its_inputs_and_stores_the_account() {
 
 #[test]
 fn a_failed_iteration_keeps_its_children_and_never_extracts_record() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     let root = crate::test_scratch::scratch("bench_runner", "failed");
     let container = root.join("iterations");
     let script = script("function bench() record.x = 1; binary('-c', 'exit 1'):ok() end");
-    let (iteration, _, _, _) = run_iteration(setup(&script, &root, &container));
+    let (iteration, _, _, _) = run_iteration(console, setup(&script, &root, &container));
     let store::IterationOutcome::Failed { reason } = &iteration.outcome else {
         panic!("{iteration:?}");
     };

@@ -22,6 +22,7 @@
 //! version, and `include_str!` means a renamed or deleted doc breaks the build
 //! rather than rotting silently.
 
+use crate::output::ConsoleSession;
 mod render;
 mod sections;
 
@@ -247,13 +248,14 @@ crate::policy::declare! {
 /// exists but belongs to another project says so, using the same command
 /// specification that filters help and dispatch.
 pub fn run(
+    console: &ConsoleSession,
     topic: Option<&str>,
     queries: &[String],
     full: bool,
     project: Option<Project>,
 ) -> Result<(), crate::error::DevError> {
     let Some(name) = topic else {
-        write_stdout(&list_topics(project))?;
+        write_stdout(console, &list_topics(project))?;
         return Ok(());
     };
 
@@ -292,10 +294,10 @@ pub fn run(
             })?);
         }
         for hit in sections::merge(hits) {
-            if !write_stdout(&render::render(
-                &found.content[hit.start..hit.end],
-                no_color(),
-            ))? {
+            if !write_stdout(
+                console,
+                &render::render(&found.content[hit.start..hit.end], no_color()),
+            )? {
                 break;
             }
         }
@@ -304,9 +306,9 @@ pub fn run(
 
     let tops = secs.iter().filter(|s| s.level == 2).count();
     if full || tops < INDEX_MIN_SECTIONS {
-        write_stdout(&render::render(found.content, no_color()))?;
+        write_stdout(console, &render::render(found.content, no_color()))?;
     } else {
-        write_stdout(&list_sections(found, &secs))?;
+        write_stdout(console, &list_sections(found, &secs))?;
     }
     Ok(())
 }
@@ -329,8 +331,8 @@ fn list_sections(topic: &Topic, secs: &[sections::Section]) -> String {
 
 /// A pager may quit as soon as the reader has seen enough of the manual.
 /// False means it closed the pipe and there is no reason to render more.
-fn write_stdout(text: &str) -> Result<bool, crate::error::DevError> {
-    match crate::output::write_stdout(text) {
+fn write_stdout(console: &ConsoleSession, text: &str) -> Result<bool, crate::error::DevError> {
+    match console.write_stdout(text) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
         Err(error) => Err(error.into()),

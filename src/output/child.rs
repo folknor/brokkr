@@ -13,6 +13,7 @@
 //!
 //! Cargo build runners check disk capacity after preparing the environment.
 
+use crate::output::ConsoleSession;
 use std::ffi::OsStr;
 use std::path::Path;
 use std::process::ExitStatus;
@@ -231,20 +232,27 @@ impl CapturedOutput {
 ///
 /// A plain child: `[cargo_env]` is never evaluated for it. A cargo launch goes
 /// through [`run_cargo`], which says so explicitly.
-pub fn run_captured(program: &str, args: &[&str], cwd: &Path) -> Result<CapturedOutput, DevError> {
-    run_captured_with_env(program, args, cwd, &[])
+pub fn run_captured(
+    console: &ConsoleSession,
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+) -> Result<CapturedOutput, DevError> {
+    run_captured_with_env(console, program, args, cwd, &[])
 }
 
 /// Run `cargo` with captured stdio. The spawn carries the cargo profile, so
 /// `[cargo_env]` is evaluated for it; `phase` is the `check` phase a recorded
 /// evaluation failure is attributed to, when there is one.
 pub fn run_cargo(
+    console: &ConsoleSession,
     args: &[&str],
     cwd: &Path,
     env: &[(&str, &str)],
     phase: Option<crate::cargo_env::Phase>,
 ) -> Result<CapturedOutput, DevError> {
     let dc = run_captured_limited(
+        console,
         "cargo",
         args,
         cwd,
@@ -261,6 +269,7 @@ pub fn run_cargo(
 
 /// Capture a Cargo build and publish its child for the duration of supervision.
 pub(crate) fn run_cargo_locked(
+    console: &ConsoleSession,
     args: &[&str],
     cwd: &Path,
     env: &[(&str, &str)],
@@ -269,12 +278,16 @@ pub(crate) fn run_cargo_locked(
     use crate::process::spawn::{self, ChildPolicy};
 
     let isolation = ChildIsolation::Inherit;
-    let mut command = ChildPolicy::cargo(None).command("cargo", args, Some(cwd), env, isolation)?;
-    crate::disk_gate::check_prepared_cargo(cwd, args, &command)?;
+    let mut command =
+        ChildPolicy::cargo(None).command(console, "cargo", args, Some(cwd), env, isolation)?;
+    crate::disk_gate::check_prepared_cargo(console, cwd, args, &command)?;
     let start = Instant::now();
     spawn::capture_stdio(&mut command);
-    let (child, registration) = spawn_tracked(Some(hold), |notify| spawn::spawn(command, notify))?;
+    let (child, registration) = spawn_tracked(console, Some(hold), |notify| {
+        spawn::spawn(console, command, notify)
+    })?;
     let dc = collect_captured(
+        console,
         child,
         "cargo",
         start,
@@ -289,6 +302,7 @@ pub(crate) fn run_cargo_locked(
 
 /// Capture a command with an already prepared, complete environment.
 pub(crate) fn run_captured_full_env(
+    console: &ConsoleSession,
     mut command: crate::process::spawn::FullEnvCommand,
     hold: Option<&LockGuard>,
     isolation: ChildIsolation<'_>,
@@ -297,10 +311,11 @@ pub(crate) fn run_captured_full_env(
     let program = command.inner.get_program().to_string_lossy().into_owned();
     let start = Instant::now();
     crate::process::spawn::capture_stdio(&mut command.inner);
-    let (child, registration) = spawn_tracked(hold, |notify| {
-        crate::process::spawn::spawn_full_env(command, notify)
+    let (child, registration) = spawn_tracked(console, hold, |notify| {
+        crate::process::spawn::spawn_full_env(console, command, notify)
     })?;
     let dc = collect_captured(
+        console,
         child,
         &program,
         start,
@@ -318,6 +333,7 @@ pub(crate) fn run_captured_full_env(
 /// Variables are added on top of the inherited environment. A plain child;
 /// see [`run_cargo`] for cargo.
 pub fn run_captured_with_env(
+    console: &ConsoleSession,
     program: &str,
     args: &[&str],
     cwd: &Path,
@@ -328,6 +344,7 @@ pub fn run_captured_with_env(
     // disables the deadline branch in practice (kernel pid lifetime is
     // measured in hours, this in eons).
     let dc = run_captured_with_env_and_deadline(
+        console,
         program,
         args,
         cwd,
@@ -344,17 +361,27 @@ pub fn run_captured_with_env(
 /// the supervisor stops the leader and any descendants that share its group.
 /// The wall runner rejects incomplete drains before returning either stream.
 pub(crate) fn run_captured_in_group(
+    console: &ConsoleSession,
     program: impl AsRef<OsStr>,
     args: &[impl AsRef<OsStr>],
     cwd: &Path,
     env: &[(&str, &str)],
     deadline: Duration,
 ) -> Result<CapturedOutput, DevError> {
-    run_captured_in_group_with_options(program, args, cwd, env, deadline, ChildOptions::DEFAULT)
+    run_captured_in_group_with_options(
+        console,
+        program,
+        args,
+        cwd,
+        env,
+        deadline,
+        ChildOptions::DEFAULT,
+    )
 }
 
 /// Capture a plain child with native argv and an explicit group policy.
 pub(crate) fn run_captured_in_group_with_options(
+    console: &ConsoleSession,
     program: impl AsRef<OsStr>,
     args: &[impl AsRef<OsStr>],
     cwd: &Path,
@@ -366,16 +393,18 @@ pub(crate) fn run_captured_in_group_with_options(
 
     let program = program.as_ref();
     let label = program.to_string_lossy();
-    let guard = crate::shutdown::SigtermGuard::install();
+    let guard = crate::shutdown::SigtermGuard::install(console);
     let isolation = ChildIsolation::ProcessGroup(&guard);
     let run = (|| {
         let start = Instant::now();
         // Only the Cargo policy needs to interpret argv before spawn.
-        let mut command = ChildPolicy::plain().command(program, &[], Some(cwd), env, isolation)?;
+        let mut command =
+            ChildPolicy::plain().command(console, program, &[], Some(cwd), env, isolation)?;
         command.args(args);
         spawn::capture_stdio(&mut command);
-        let child = spawn::spawn(command, None)?;
+        let child = spawn::spawn(console, command, None)?;
         collect_captured(
+            console,
             child,
             &label,
             start,
@@ -396,6 +425,7 @@ pub(crate) fn run_captured_in_group_with_options(
 /// A runaway child costs that much memory and no more. Plain profile.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_captured_bounded(
+    console: &ConsoleSession,
     program: &str,
     args: &[&str],
     cwd: &Path,
@@ -406,6 +436,7 @@ pub(crate) fn run_captured_bounded(
     cap: CaptureCap,
 ) -> Result<DeadlineCapture, DevError> {
     run_captured_limited(
+        console,
         program,
         args,
         cwd,
@@ -424,7 +455,12 @@ pub(crate) fn run_captured_bounded(
 
 /// Capture a cargo-env evaluator with its configured names removed and kill
 /// any surviving members of its group before reaping the evaluator itself.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The evaluator supplies explicit capture limits and a group-isolation guard."
+)]
 pub(crate) fn capture_cargo_env(
+    console: &ConsoleSession,
     args: &[&str],
     cwd: &Path,
     env: &[(&str, &str)],
@@ -439,6 +475,7 @@ pub(crate) fn capture_cargo_env(
         ..ChildOptions::DEFAULT
     };
     run_captured_limited_unsetting(
+        console,
         "sh",
         args,
         cwd,
@@ -523,7 +560,12 @@ pub(crate) struct SupervisedChild {
 /// The shared supervisor owns polling, signal forwarding, deadline kills,
 /// bounded stdout/stderr drains, and their settle period. An over-limit
 /// stream or a pipe that stays open past the grace returns `ChildFailure`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep the child launch and deadline policy explicit at the call sites."
+)]
 pub fn run_captured_with_env_and_deadline(
+    console: &ConsoleSession,
     program: &str,
     args: &[&str],
     cwd: &Path,
@@ -533,6 +575,7 @@ pub fn run_captured_with_env_and_deadline(
     isolation: ChildIsolation<'_>,
 ) -> Result<DeadlineCapture, DevError> {
     run_captured_with_env_and_deadline_with_options(
+        console,
         program,
         args,
         cwd,
@@ -549,6 +592,7 @@ pub fn run_captured_with_env_and_deadline(
 /// shutdown contract.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_captured_with_env_and_deadline_with_options(
+    console: &ConsoleSession,
     program: &str,
     args: &[&str],
     cwd: &Path,
@@ -559,6 +603,7 @@ pub(crate) fn run_captured_with_env_and_deadline_with_options(
     options: ChildOptions,
 ) -> Result<DeadlineCapture, DevError> {
     let capture = run_captured_limited(
+        console,
         program,
         args,
         cwd,
@@ -575,7 +620,12 @@ pub(crate) fn run_captured_with_env_and_deadline_with_options(
 
 /// As run_captured_with_env_and_deadline, but the limit is on inactivity, and
 /// the caller names the spawn profile (a cargo launch passes the cargo one).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Keep the child launch and idle timeout policy explicit at the call sites."
+)]
 pub fn run_captured_with_idle_deadline(
+    console: &ConsoleSession,
     program: &str,
     args: &[&str],
     cwd: &Path,
@@ -585,6 +635,7 @@ pub fn run_captured_with_idle_deadline(
     profile: SpawnProfile,
 ) -> Result<DeadlineCapture, DevError> {
     run_captured_limited(
+        console,
         program,
         args,
         cwd,
@@ -676,6 +727,7 @@ struct DrainOutput {
 }
 
 fn settle_drains(
+    console: &ConsoleSession,
     drains: Vec<Option<Drain>>,
     label: &str,
     drain_grace: Duration,
@@ -718,7 +770,7 @@ fn settle_drains(
         .iter()
         .any(|out| out.issue == Some(DrainIssue::GraceExpired))
     {
-        super::console::warn(&format!(
+        console.warn(&format!(
             "{label} exited but its output did not close within {} - something it started \
              still holds the pipe; capture stopped there",
             super::console::format_duration(drain_grace)
@@ -730,7 +782,12 @@ fn settle_drains(
 /// Supervise a spawned child. The observer runs once before each child poll and
 /// may request an intentional stop-marker ending. All other endings, kills,
 /// waiting, and pipe draining stay here.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The caller supplies the launch time, child policy and optional marker observer."
+)]
 pub(crate) fn supervise_child(
+    console: &ConsoleSession,
     child: std::process::Child,
     label: &str,
     start: Instant,
@@ -740,7 +797,7 @@ pub(crate) fn supervise_child(
     observe: impl FnMut(Wake) -> Option<String>,
 ) -> SupervisedChild {
     supervise_child_with_stdout(
-        child, label, start, limit, isolation, options, observe, None,
+        console, child, label, start, limit, isolation, options, observe, None,
     )
 }
 
@@ -855,6 +912,7 @@ pub(crate) enum Wake {
 /// from waiting, and the rest of the wait, and every later one, is a plain
 /// sleep. The caller keeps the descriptor itself for group signals.
 fn wait_for_tick(
+    console: &ConsoleSession,
     pidfd: &mut Option<&std::os::fd::OwnedFd>,
     who: (&str, u32),
     next_tick: Instant,
@@ -868,7 +926,7 @@ fn wait_for_tick(
             PidfdWait::Interrupted => {}
             PidfdWait::Failed(error) => {
                 let (label, pid) = who;
-                super::console::warn(&format!(
+                console.warn(&format!(
                     "pidfd wait failed for {label} (PID {pid}): {error}; checking exit on the \
                      next tick"
                 ));
@@ -883,6 +941,7 @@ fn wait_for_tick(
 #[allow(clippy::too_many_arguments)] // the supervisor's whole contract, one call
 #[allow(clippy::too_many_lines)] // one tick loop; its endings share the loop's locals
 pub(crate) fn supervise_child_with_stdout(
+    console: &ConsoleSession,
     mut child: std::process::Child,
     label: &str,
     start: Instant,
@@ -925,7 +984,7 @@ pub(crate) fn supervise_child_with_stdout(
     let child_pid = child.id();
     let group_fd = crate::process::pidfd::open_own(child_pid)
         .inspect_err(|error| {
-            super::console::detail(&format!(
+            console.detail(&format!(
                 "could not open a pidfd for {label} (PID {child_pid}): {error}"
             ));
         })
@@ -992,7 +1051,7 @@ pub(crate) fn supervise_child_with_stdout(
                     // Some syscall filters allow a normal wait but reject
                     // WNOWAIT. Keep evaluating and only use a pidfd to
                     // reach the group after the normal reap.
-                    super::console::detail(&format!(
+                    console.detail(&format!(
                         "waitid failed for {label} (PID {child_pid}): {error}"
                     ));
                     keep_group_leader = false;
@@ -1041,11 +1100,17 @@ pub(crate) fn supervise_child_with_stdout(
             pidfd = None;
         }
         next_tick += options.poll_interval;
-        exit_at = wait_for_tick(&mut pidfd, (label, child_pid), next_tick, start);
+        exit_at = wait_for_tick(console, &mut pidfd, (label, child_pid), next_tick, start);
     };
 
     let drains = vec![stdout_thread, stderr_thread];
-    let bufs = settle_drains(drains, label, options.drain_grace, options.poll_interval);
+    let bufs = settle_drains(
+        console,
+        drains,
+        label,
+        options.drain_grace,
+        options.poll_interval,
+    );
     let ending = ending.unwrap_or_else(|| {
         // Preserve the evaluator's drain grace and incomplete-output verdict.
         // Killing pipe holders first could make an incomplete value look valid.
@@ -1081,6 +1146,7 @@ pub(crate) fn supervise_child_with_stdout(
 /// caller whose question is what cargo does when a variable is ABSENT, which
 /// an empty value does not answer. `[cargo_env]` still applies.
 pub(crate) fn run_cargo_unsetting(
+    console: &ConsoleSession,
     args: &[&str],
     cwd: &Path,
     env: &[(&str, &str)],
@@ -1088,6 +1154,7 @@ pub(crate) fn run_cargo_unsetting(
     phase: Option<crate::cargo_env::Phase>,
 ) -> Result<CapturedOutput, DevError> {
     let dc = run_captured_limited_unsetting(
+        console,
         "cargo",
         args,
         cwd,
@@ -1106,6 +1173,7 @@ pub(crate) fn run_cargo_unsetting(
 /// Shared body of the captured runners.
 #[allow(clippy::too_many_arguments)]
 fn run_captured_limited(
+    console: &ConsoleSession,
     program: &str,
     args: &[&str],
     cwd: &Path,
@@ -1118,6 +1186,7 @@ fn run_captured_limited(
     allow_capture_truncation: bool,
 ) -> Result<DeadlineCapture, DevError> {
     run_captured_limited_unsetting(
+        console,
         program,
         args,
         cwd,
@@ -1134,6 +1203,7 @@ fn run_captured_limited(
 
 #[allow(clippy::too_many_arguments)]
 fn run_captured_limited_unsetting(
+    console: &ConsoleSession,
     program: &str,
     args: &[&str],
     cwd: &Path,
@@ -1147,14 +1217,16 @@ fn run_captured_limited_unsetting(
     allow_capture_truncation: bool,
 ) -> Result<DeadlineCapture, DevError> {
     let policy = crate::process::spawn::ChildPolicy::from_cargo_profile(profile);
-    let mut cmd = policy.command_unsetting(program, args, Some(cwd), env, unset, isolation)?;
+    let mut cmd =
+        policy.command_unsetting(console, program, args, Some(cwd), env, unset, isolation)?;
     if program == "cargo" && matches!(profile, SpawnProfile::Cargo { .. }) {
-        crate::disk_gate::check_prepared_cargo(cwd, args, &cmd)?;
+        crate::disk_gate::check_prepared_cargo(console, cwd, args, &cmd)?;
     }
     let start = Instant::now();
     crate::process::spawn::capture_stdio(&mut cmd);
-    let child = crate::process::spawn::spawn(cmd, on_spawn)?;
+    let child = crate::process::spawn::spawn(console, cmd, on_spawn)?;
     collect_captured(
+        console,
         child,
         program,
         start,
@@ -1165,7 +1237,12 @@ fn run_captured_limited_unsetting(
     )
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The launch, stop and capture policies are supplied by the caller."
+)]
 fn collect_captured(
+    console: &ConsoleSession,
     child: std::process::Child,
     program: &str,
     start: Instant,
@@ -1174,7 +1251,16 @@ fn collect_captured(
     options: ChildOptions,
     allow_capture_truncation: bool,
 ) -> Result<DeadlineCapture, DevError> {
-    let run = supervise_child(child, program, start, limit, isolation, options, |_| None);
+    let run = supervise_child(
+        console,
+        child,
+        program,
+        start,
+        limit,
+        isolation,
+        options,
+        |_| None,
+    );
     let classification = verdict(&run.ending, program, &run.stderr, Exits::SUCCESS);
     match (&run.ending, classification) {
         (_, IterationVerdict::Interrupted) => return Err(DevError::Interrupted),
@@ -1484,6 +1570,7 @@ type Signalling<'a> = (ChildIsolation<'a>, Option<&'a std::os::fd::OwnedFd>);
 /// this child. A killed member may outlive the leader's reap for a moment.
 /// Members that left the group remain for the serve carrier sweep.
 pub(crate) fn supervise_group_leader(
+    console: &ConsoleSession,
     mut child: std::process::Child,
     isolation: ChildIsolation<'_>,
     grace: Duration,
@@ -1492,7 +1579,7 @@ pub(crate) fn supervise_group_leader(
     let pid = child.id();
     let group_fd = crate::process::pidfd::open_own(pid)
         .inspect_err(|error| {
-            super::console::detail(&format!(
+            console.detail(&format!(
                 "could not open a pidfd for {LABEL} (PID {pid}): {error}"
             ));
         })
@@ -1548,7 +1635,7 @@ pub(crate) fn supervise_group_leader(
             }
         }
         let next = Instant::now() + DEADLINE_POLL_INTERVAL;
-        if wait_for_tick(&mut pidfd, (LABEL, pid), next, Instant::now()).is_some() {
+        if wait_for_tick(console, &mut pidfd, (LABEL, pid), next, Instant::now()).is_some() {
             // The exit is read on the next round, through `leader_exited`.
             pidfd = None;
         }
@@ -1604,6 +1691,7 @@ fn leader_exited(pid: u32) -> std::io::Result<bool> {
 /// Used by the sidecar to run sampling alongside the child process.
 #[cfg(test)]
 pub fn spawn_captured(
+    console: &ConsoleSession,
     program: &str,
     args: &[&str],
     cwd: &Path,
@@ -1611,13 +1699,15 @@ pub fn spawn_captured(
     isolation: ChildIsolation<'_>,
     profile: SpawnProfile,
 ) -> Result<std::process::Child, DevError> {
-    spawn_captured_unsetting(program, args, cwd, env, &[], isolation, profile)
+    spawn_captured_unsetting(console, program, args, cwd, env, &[], isolation, profile)
 }
 
 /// [`spawn_captured`] with `unset` removed from the inherited environment
 /// (applied before `env`, so a name in both is set).
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_captured_unsetting(
+    console: &ConsoleSession,
     program: &str,
     args: &[&str],
     cwd: &Path,
@@ -1632,9 +1722,10 @@ pub fn spawn_captured_unsetting(
         .copied()
         .filter(|name| !env.iter().any(|(set, _)| set == name))
         .collect();
-    let mut cmd = policy.command_unsetting(program, args, Some(cwd), env, &unset, isolation)?;
+    let mut cmd =
+        policy.command_unsetting(console, program, args, Some(cwd), env, &unset, isolation)?;
     crate::process::spawn::capture_stdio(&mut cmd);
-    crate::process::spawn::spawn(cmd, None)
+    crate::process::spawn::spawn(console, cmd, None)
 }
 
 /// Run a subprocess with inherited stdio and report its elapsed time.
@@ -1649,6 +1740,7 @@ pub fn spawn_captured_unsetting(
 /// marking and the lockfile PID publication. The criterion runner (`brokkr
 /// crit`) did exactly that.
 pub fn run_passthrough_in(
+    console: &ConsoleSession,
     program: impl AsRef<std::ffi::OsStr>,
     args: &[&str],
     dir: Option<&std::path::Path>,
@@ -1662,24 +1754,25 @@ pub fn run_passthrough_in(
     let label = program.to_string_lossy();
     let label: &str = &label;
     // Install before the `[cargo_env]` evaluation, which polls the flag too.
-    let _guard = crate::shutdown::SigtermGuard::install();
+    let _guard = crate::shutdown::SigtermGuard::install(console);
     let policy = crate::process::spawn::ChildPolicy::from_cargo_profile(profile);
-    let cmd = policy.command(program, args, dir, env, ChildIsolation::Inherit)?;
-    passthrough(label, lock, |notify| {
-        crate::process::spawn::spawn(cmd, notify)
+    let cmd = policy.command(console, program, args, dir, env, ChildIsolation::Inherit)?;
+    passthrough(console, label, lock, |notify| {
+        crate::process::spawn::spawn(console, cmd, notify)
     })
 }
 
 pub(crate) fn run_passthrough_full_env(
+    console: &ConsoleSession,
     program: &Path,
     args: &[&str],
     dir: &Path,
     env: &crate::process::spawn::FullEnv,
     lock: &crate::lockfile::LockGuard,
 ) -> Result<PassthroughOutput, DevError> {
-    let _guard = crate::shutdown::SigtermGuard::install();
+    let _guard = crate::shutdown::SigtermGuard::install(console);
     if program == Path::new("cargo") {
-        crate::disk_gate::check_cargo(dir, args, env)?;
+        crate::disk_gate::check_cargo(console, dir, args, env)?;
     }
     let cmd = crate::process::spawn::ChildPolicy::full_env(
         program,
@@ -1688,12 +1781,13 @@ pub(crate) fn run_passthrough_full_env(
         env,
         ChildIsolation::Inherit,
     );
-    passthrough(&program.to_string_lossy(), Some(lock), |notify| {
-        crate::process::spawn::spawn_full_env(cmd, notify)
+    passthrough(console, &program.to_string_lossy(), Some(lock), |notify| {
+        crate::process::spawn::spawn_full_env(console, cmd, notify)
     })
 }
 
 fn passthrough(
+    console: &ConsoleSession,
     label: &str,
     lock: Option<&LockGuard>,
     spawn: impl FnOnce(Option<&dyn Fn(u32)>) -> Result<std::process::Child, DevError>,
@@ -1716,8 +1810,9 @@ fn passthrough(
     // ctrl-C) reaches the child. The child stays in brokkr's process group -
     // not isolated - so a terminal SIGINT still hits it directly, and the guard
     // covers the `brokkr kill` case where only brokkr's PID is signalled.
-    let (child, registration) = spawn_tracked(lock, spawn)?;
+    let (child, registration) = spawn_tracked(console, lock, spawn)?;
     let run = supervise_child(
+        console,
         child,
         label,
         start,
@@ -1747,6 +1842,7 @@ fn passthrough(
 /// Register at the successful spawn notification, before launch diagnostics,
 /// and hand the registration to the code supervising that child.
 fn spawn_tracked<'a>(
+    console: &ConsoleSession,
     hold: Option<&'a LockGuard>,
     spawn: impl FnOnce(Option<&dyn Fn(u32)>) -> Result<std::process::Child, DevError>,
 ) -> Result<(std::process::Child, Option<ChildRegistration<'a>>), DevError> {
@@ -1754,7 +1850,9 @@ fn spawn_tracked<'a>(
         return Ok((spawn(None)?, None));
     };
     let registration = std::cell::Cell::new(None);
-    let child = spawn(Some(&|pid| registration.set(hold.register_child(pid))))?;
+    let child = spawn(Some(&|pid| {
+        registration.set(hold.register_child(console, pid));
+    }))?;
     Ok((child, registration.into_inner()))
 }
 
@@ -1762,6 +1860,7 @@ fn spawn_tracked<'a>(
 /// Keep the std::process return shape for byte-oriented probes and git readers.
 /// Diagnostic callers that need a wall deadline use [`run_probe`].
 pub(crate) fn command_output(
+    console: &ConsoleSession,
     command: &mut std::process::Command,
 ) -> std::io::Result<std::process::Output> {
     command.stdin(std::process::Stdio::null());
@@ -1769,6 +1868,7 @@ pub(crate) fn command_output(
     // These include per-request HTTP probes. The workload runner's 50ms
     // cadence would add that delay to every short request in a tiles sample.
     run_prepared_plain(
+        console,
         command,
         ChildOptions {
             poll_interval: COMMAND_OUTPUT_POLL,
@@ -1821,7 +1921,12 @@ impl std::fmt::Display for ProbeFailure {
 /// Run a diagnostic in its own process group so a timeout can stop the
 /// wrapper and its children. Reuse the shared supervisor with a short drain
 /// grace for a pipe that stays open after the leader exits.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Probes supply both a deadline and a capture budget."
+)]
 pub(crate) fn run_probe(
+    console: &ConsoleSession,
     program: &str,
     args: &[&str],
     cwd: &Path,
@@ -1830,20 +1935,30 @@ pub(crate) fn run_probe(
     deadline: Duration,
     capture_cap: CaptureCap,
 ) -> Result<CapturedOutput, ProbeFailure> {
-    let guard = crate::shutdown::SigtermGuard::install();
+    let guard = crate::shutdown::SigtermGuard::install(console);
     let isolation = ChildIsolation::ProcessGroup(&guard);
     let start = Instant::now();
     let mut command = crate::process::spawn::ChildPolicy::from_cargo_profile(profile)
-        .command(program, args, Some(cwd), env, isolation)
+        .command(console, program, args, Some(cwd), env, isolation)
         .map_err(ProbeFailure::from_launch)?;
     command.stdin(std::process::Stdio::null());
     crate::process::spawn::capture_stdio(&mut command);
-    let child = crate::process::spawn::spawn(command, None).map_err(ProbeFailure::from_launch)?;
-    finish_probe(child, program, start, deadline, isolation, capture_cap)
+    let child =
+        crate::process::spawn::spawn(console, command, None).map_err(ProbeFailure::from_launch)?;
+    finish_probe(
+        console,
+        child,
+        program,
+        start,
+        deadline,
+        isolation,
+        capture_cap,
+    )
 }
 
 /// Run a diagnostic with the same environment as a prepared Cargo command.
 pub(crate) fn run_probe_full_env(
+    console: &ConsoleSession,
     args: &[&str],
     cwd: &Path,
     env: &crate::process::spawn::FullEnv,
@@ -1852,17 +1967,26 @@ pub(crate) fn run_probe_full_env(
 ) -> Result<CapturedOutput, ProbeFailure> {
     use crate::process::spawn::{self, ChildPolicy};
 
-    let guard = crate::shutdown::SigtermGuard::install();
+    let guard = crate::shutdown::SigtermGuard::install(console);
     let isolation = ChildIsolation::ProcessGroup(&guard);
     let start = Instant::now();
     let mut command = ChildPolicy::full_env("cargo", args, Some(cwd), env, isolation);
     command.inner.stdin(std::process::Stdio::null());
     spawn::capture_stdio(&mut command.inner);
-    let child = spawn::spawn_full_env(command, None).map_err(ProbeFailure::from_launch)?;
-    finish_probe(child, "cargo", start, deadline, isolation, capture_cap)
+    let child = spawn::spawn_full_env(console, command, None).map_err(ProbeFailure::from_launch)?;
+    finish_probe(
+        console,
+        child,
+        "cargo",
+        start,
+        deadline,
+        isolation,
+        capture_cap,
+    )
 }
 
 fn finish_probe(
+    console: &ConsoleSession,
     child: std::process::Child,
     program: &str,
     start: Instant,
@@ -1871,6 +1995,7 @@ fn finish_probe(
     capture_cap: CaptureCap,
 ) -> Result<CapturedOutput, ProbeFailure> {
     let run = supervise_child(
+        console,
         child,
         program,
         start,
@@ -1909,34 +2034,40 @@ fn check_probe_capture(ending: &Ending, incomplete: bool) -> Result<(), ProbeFai
 
 /// Run the scope fixture's `git init` with its inherited streams.
 #[cfg(test)]
-pub(crate) fn command_status(command: &mut std::process::Command) -> std::io::Result<ExitStatus> {
-    run_prepared_plain(command, ChildOptions::DEFAULT).map(|output| output.status)
+pub(crate) fn command_status(
+    console: &ConsoleSession,
+    command: &mut std::process::Command,
+) -> std::io::Result<ExitStatus> {
+    run_prepared_plain(console, command, ChildOptions::DEFAULT).map(|output| output.status)
 }
 
 fn run_prepared_plain(
+    console: &ConsoleSession,
     command: &mut std::process::Command,
     options: ChildOptions,
 ) -> std::io::Result<std::process::Output> {
     use std::os::unix::process::ExitStatusExt;
-    let _guard = crate::shutdown::SigtermGuard::install();
+    let _guard = crate::shutdown::SigtermGuard::install(console);
     let start = Instant::now();
     let label = command.get_program().to_string_lossy().into_owned();
-    crate::process::spawn::ChildPolicy::plain().apply_runtime_policy(command);
+    crate::process::spawn::ChildPolicy::plain().apply_runtime_policy(console, command);
     // Move the configured command out: the spawn choke point owns it.
     let command = std::mem::replace(
         command,
         crate::process::spawn::ChildPolicy::plain_command(&label),
     );
-    let child = crate::process::spawn::spawn(command, None).map_err(|error| match error {
-        DevError::Spawn { error, .. } => error,
-        // The launch gate refused it under a committed stop: the same kind
-        // the supervisor reports for a child it ended on the stop.
-        DevError::Interrupted => {
-            std::io::Error::new(std::io::ErrorKind::Interrupted, "child interrupted")
-        }
-        error => std::io::Error::other(error.to_string()),
-    })?;
+    let child =
+        crate::process::spawn::spawn(console, command, None).map_err(|error| match error {
+            DevError::Spawn { error, .. } => error,
+            // The launch gate refused it under a committed stop: the same kind
+            // the supervisor reports for a child it ended on the stop.
+            DevError::Interrupted => {
+                std::io::Error::new(std::io::ErrorKind::Interrupted, "child interrupted")
+            }
+            error => std::io::Error::other(error.to_string()),
+        })?;
     let run = supervise_child(
+        console,
         child,
         &label,
         start,
@@ -2048,7 +2179,9 @@ mod tests {
 
     #[test]
     fn probe_rejects_truncated_stdout_from_a_successful_child() {
+        let console = &crate::output::ConsoleSession::new();
         let probe = run_probe(
+            console,
             "/bin/echo",
             &["too long"],
             cwd(),
@@ -2065,6 +2198,7 @@ mod tests {
 
     #[test]
     fn a_full_environment_clears_inheritance_and_preserves_os_bytes() {
+        let console = &crate::output::ConsoleSession::new();
         use std::os::unix::ffi::OsStrExt as _;
 
         let _serial = crate::test_scratch::process_global_lock();
@@ -2081,7 +2215,8 @@ mod tests {
             isolation,
         );
         let captured =
-            run_captured_full_env(command, None, isolation, ChildOptions::DEFAULT).unwrap();
+            run_captured_full_env(console, command, None, isolation, ChildOptions::DEFAULT)
+                .unwrap();
         assert!(captured.success());
         assert_eq!(captured.stdout, b"RECORDED=value\xff\0");
     }
@@ -2093,10 +2228,12 @@ mod tests {
     /// was given: a shell would make up a `PATH` of its own.
     #[test]
     fn spawn_captured_unsetting_removes_inherited_names_but_not_set_ones() {
+        let console = &crate::output::ConsoleSession::new();
         assert!(std::env::var_os("PATH").is_some());
-        let signal_guard = crate::shutdown::SigtermGuard::install();
+        let signal_guard = crate::shutdown::SigtermGuard::install(console);
         let run = |env: &[(&str, &str)]| -> Vec<String> {
             let child = spawn_captured_unsetting(
+                console,
                 "/usr/bin/env",
                 &[],
                 cwd(),
@@ -2126,9 +2263,11 @@ mod tests {
     /// reaped, rather than left running.
     #[test]
     fn a_leader_exiting_in_the_grace_takes_its_group_with_it() {
-        let signal_guard = crate::shutdown::SigtermGuard::install();
+        let console = &crate::output::ConsoleSession::new();
+        let signal_guard = crate::shutdown::SigtermGuard::install(console);
         let isolation = ChildIsolation::ProcessGroup(&signal_guard);
         let mut child = spawn_captured_unsetting(
+            console,
             "sh",
             &["-c", "(trap '' TERM; exec sleep 30) & wait"],
             cwd(),
@@ -2170,9 +2309,11 @@ mod tests {
     /// long; one that goes quiet is killed one window after its last output.
     #[test]
     fn idle_deadline_resets_on_output_and_fires_on_silence() {
+        let console = &crate::output::ConsoleSession::new();
         let idle = Duration::from_millis(600);
-        let signal_guard = crate::shutdown::SigtermGuard::install();
+        let signal_guard = crate::shutdown::SigtermGuard::install(console);
         let chatty = run_captured_with_idle_deadline(
+            console,
             "sh",
             &[
                 "-c",
@@ -2193,6 +2334,7 @@ mod tests {
         assert!(chatty.captured.elapsed > idle);
 
         let quiet = run_captured_with_idle_deadline(
+            console,
             "sh",
             &["-c", "echo start; sleep 30"],
             cwd(),
@@ -2212,7 +2354,9 @@ mod tests {
 
     #[test]
     fn deadline_lets_short_runs_finish_normally() {
+        let console = &crate::output::ConsoleSession::new();
         let result = run_captured_with_env_and_deadline(
+            console,
             "/bin/true",
             &[],
             cwd(),
@@ -2228,15 +2372,17 @@ mod tests {
 
     #[test]
     fn the_wall_is_the_exit_not_the_tick_that_reaps_it() {
+        let console = &crate::output::ConsoleSession::new();
         // A 60 s tick: on the old grid the wall would be 60 s; the pidfd
         // wakes the supervisor at the exit. The exit wake observes once,
         // marked as such, and nothing is observed after it.
         let mut command = crate::process::spawn::ChildPolicy::plain_command("/bin/sleep");
         command.arg("0.05");
-        let child = crate::process::spawn::spawn(command, None).expect("spawn sleep");
+        let child = crate::process::spawn::spawn(console, command, None).expect("spawn sleep");
         let start = Instant::now();
         let mut wakes = Vec::new();
         let run = supervise_child(
+            console,
             child,
             "sleep",
             start,
@@ -2264,10 +2410,12 @@ mod tests {
 
     #[test]
     fn deadline_kills_runaway_child() {
+        let console = &crate::output::ConsoleSession::new();
         // /bin/sleep 30 will outlive a 250 ms deadline by orders of
         // magnitude; brokkr should reap it quickly.
         let start = std::time::Instant::now();
         let result = run_captured_with_env_and_deadline(
+            console,
             "/bin/sleep",
             &["30"],
             cwd(),
@@ -2295,8 +2443,10 @@ mod tests {
     /// still running, does not discharge the limit: the child is overdue.
     #[test]
     fn a_marker_recognised_past_the_limit_leaves_a_live_child_overdue() {
+        let console = &crate::output::ConsoleSession::new();
         let start = Instant::now();
         let child = spawn_captured(
+            console,
             "/bin/sleep",
             &["30"],
             cwd(),
@@ -2307,6 +2457,7 @@ mod tests {
         .unwrap();
         let limit = Duration::from_millis(200);
         let run = supervise_child(
+            console,
             child,
             "sleep",
             start,
@@ -2326,6 +2477,7 @@ mod tests {
 
     #[test]
     fn a_read_error_keeps_the_prefix_and_marks_only_its_stream() {
+        let console = &crate::output::ConsoleSession::new();
         use std::os::fd::{AsRawFd, RawFd};
         use std::os::unix::net::UnixStream;
 
@@ -2361,6 +2513,7 @@ mod tests {
             None,
         );
         let drains = settle_drains(
+            console,
             vec![None, Some(drain)],
             "reader test",
             Duration::from_secs(2),
@@ -2377,7 +2530,9 @@ mod tests {
 
     #[test]
     fn deadline_captures_stdout_from_short_run() {
+        let console = &crate::output::ConsoleSession::new();
         let result = run_captured_with_env_and_deadline(
+            console,
             "/bin/echo",
             &["hello", "world"],
             cwd(),

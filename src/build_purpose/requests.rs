@@ -1,6 +1,7 @@
 //! Package and projected feature requests for one Cargo build shape, built
 //! without any dependency on the check command.
 
+use crate::output::ConsoleSession;
 use std::collections::BTreeSet;
 
 use super::features::{DroppedToken, FeatureOracle, Projected, WorkspaceFeatures, project};
@@ -69,12 +70,14 @@ pub(crate) struct ResolutionRun {
 
 impl ResolutionRun {
     pub(crate) fn new(
+        console: &ConsoleSession,
         sweep: &PlannedSweep,
         selection: PackageSelection,
         domain: &PackageSelection,
         oracle: &FeatureOracle<'_>,
     ) -> Result<Self, DevError> {
-        let (features, dropped) = projected_features(sweep, &selection, domain, &[], oracle)?;
+        let (features, dropped) =
+            projected_features(console, sweep, &selection, domain, &[], oracle)?;
         Ok(Self {
             selection,
             features,
@@ -117,6 +120,7 @@ pub(crate) struct SupportRequest {
 
 impl SupportRequest {
     pub(crate) fn new(
+        console: &ConsoleSession,
         sweep: &PlannedSweep,
         package: String,
         domain: &PackageSelection,
@@ -124,7 +128,7 @@ impl SupportRequest {
     ) -> Result<Self, DevError> {
         let own = PackageSelection::Packages(vec![package.clone()]);
         let (features, dropped) =
-            projected_features(sweep, &own, domain, &sweep.build_packages, oracle)?;
+            projected_features(console, sweep, &own, domain, &sweep.build_packages, oracle)?;
         Ok(Self {
             package,
             features,
@@ -160,6 +164,7 @@ impl SupportRequest {
 /// the domain itself. Otherwise both sides are resolved to concrete
 /// members through the invocation's one metadata snapshot.
 fn projected_features(
+    console: &ConsoleSession,
     sweep: &PlannedSweep,
     selected: &PackageSelection,
     domain: &PackageSelection,
@@ -188,7 +193,7 @@ fn projected_features(
             return Ok(identity);
         }
     }
-    let ws = oracle.get()?;
+    let ws = oracle.get(console)?;
     let p = selected.concrete(ws);
     let mut s = domain.concrete(ws);
     for x in extra_domain {

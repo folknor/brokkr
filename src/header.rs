@@ -193,7 +193,8 @@ mod tests {
 
     #[test]
     fn scan_observes_globs_exemptions_and_file_contents() {
-        let root = crate::scope::test_git_tree("header", "scan_globs");
+        let console = &crate::output::ConsoleSession::new();
+        let root = crate::scope::test_git_tree(console, "header", "scan_globs");
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::create_dir_all(root.join("tests")).unwrap();
         std::fs::write(root.join("src/lib.rs"), "missing header\n").unwrap();
@@ -204,7 +205,7 @@ mod tests {
             exempt: vec!["tests/**".into()],
         };
 
-        let tree = crate::scope::TreeSnapshot::load(&root).unwrap();
+        let tree = crate::scope::TreeSnapshot::load(console, &root).unwrap();
         let violations = scan(&tree, &cfg, 2025).unwrap();
         assert_eq!(
             violations,

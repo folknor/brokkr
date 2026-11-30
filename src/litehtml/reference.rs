@@ -12,6 +12,7 @@
 //! artifact digests. Approvals compare ids and check that the current files
 //! still match their digests. Legacy markers can lack digests or an id.
 
+use crate::output::ConsoleSession;
 use std::fs::{File, Metadata};
 use std::io::{self, Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -82,7 +83,7 @@ pub(crate) fn inspect(dir: &Path, width: u32) -> Result<Inspection, DevError> {
 /// Give an unidentified published reference an id, rewriting its sidecar
 /// atomically, and return the id. Only for a reference [`inspect`] found
 /// [`Inspection::Unidentified`] at `width`.
-pub(crate) fn adopt(dir: &Path, width: u32) -> Result<String, DevError> {
+pub(crate) fn adopt(console: &ConsoleSession, dir: &Path, width: u32) -> Result<String, DevError> {
     let files = ReferenceFiles::in_dir(dir);
     let mut meta = match read_meta(&files.meta)? {
         Ok(meta) => meta,
@@ -97,7 +98,7 @@ pub(crate) fn adopt(dir: &Path, width: u32) -> Result<String, DevError> {
     let id = crate::db::generate_uuid()?;
     stamp_artifacts(&mut meta, &files.png, &files.json)?;
     stamp_id(&mut meta, &id);
-    write_meta(&files.meta, &meta)?;
+    write_meta(console, &files.meta, &meta)?;
     Ok(id)
 }
 
@@ -108,7 +109,12 @@ pub(crate) fn adopt(dir: &Path, width: u32) -> Result<String, DevError> {
 /// given its id. Then the published sidecar goes first, and a failure to
 /// remove it stops before either artifact is replaced; the artifacts follow,
 /// and the sidecar last.
-pub(crate) fn publish(staging: &Path, dir: &Path, width: u32) -> Result<String, DevError> {
+pub(crate) fn publish(
+    console: &ConsoleSession,
+    staging: &Path,
+    dir: &Path,
+    width: u32,
+) -> Result<String, DevError> {
     let staged = ReferenceFiles::in_dir(staging);
     let mut meta = read_meta(&staged.meta)?.map_err(DevError::Verify)?;
     match judge_meta(&meta, width) {
@@ -138,7 +144,7 @@ pub(crate) fn publish(staging: &Path, dir: &Path, width: u32) -> Result<String, 
 
     // Copy before retiring the marker. Each partial file is beside its
     // destination, so the capture cache can live on another filesystem.
-    let mut png = Staged::stable(&published.png, Leaf::Replace)?;
+    let mut png = Staged::stable(console, &published.png, Leaf::Replace)?;
     let mut json = png.stable_sibling(JSON.as_ref())?;
     let mut marker = png.stable_sibling(META.as_ref())?;
     copy_artifact(&staged.png, png.file(), MAX_ENCODED_PNG_BYTES)?;
@@ -348,10 +354,11 @@ fn stamp_id(meta: &mut serde_json::Map<String, serde_json::Value>, id: &str) {
 }
 
 fn write_meta(
+    console: &ConsoleSession,
     path: &Path,
     meta: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), DevError> {
-    crate::atomic_write::replace(path, &meta_bytes(meta)?)?;
+    crate::atomic_write::replace(console, path, &meta_bytes(meta)?)?;
     Ok(())
 }
 
@@ -433,9 +440,10 @@ mod tests {
 
     #[test]
     fn adopting_assigns_an_id_and_keeps_the_capture_fields() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("litehtml_reference", "adopt");
         write_reference(&dir, META_800);
-        let id = adopt(&dir, 800).unwrap();
+        let id = adopt(console, &dir, 800).unwrap();
         assert_eq!(
             inspect(&dir, 800).unwrap(),
             Inspection::Usable {
@@ -445,21 +453,22 @@ mod tests {
         let text = std::fs::read_to_string(dir.join(META)).unwrap();
         assert!(text.contains("\"browser\": \"Chrome\""));
         assert!(
-            adopt(&dir, 800).is_err(),
+            adopt(console, &dir, 800).is_err(),
             "an identified reference is not re-adopted"
         );
     }
 
     #[test]
     fn publishing_replaces_the_reference_with_a_new_identity() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("litehtml_reference", "publish");
         let dir = root.join("fixture");
         let staging = root.join("staging");
         write_reference(&dir, META_800);
-        let old = adopt(&dir, 800).unwrap();
+        let old = adopt(console, &dir, 800).unwrap();
 
         write_reference(&staging, r#"{"viewport":{"width":720,"height":600}}"#);
-        let new = publish(&staging, &dir, 720).unwrap();
+        let new = publish(console, &staging, &dir, 720).unwrap();
         assert_ne!(old, new);
         assert_eq!(
             inspect(&dir, 720).unwrap(),
@@ -473,16 +482,17 @@ mod tests {
 
     #[test]
     fn an_incomplete_or_wrong_width_capture_leaves_the_published_reference_alone() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("litehtml_reference", "refuse");
         let dir = root.join("fixture");
         let staging = root.join("staging");
         write_reference(&dir, META_800);
-        let old = adopt(&dir, 800).unwrap();
+        let old = adopt(console, &dir, 800).unwrap();
 
         write_reference(&staging, r#"{"viewport":{"width":720}}"#);
-        assert!(publish(&staging, &dir, 800).is_err());
+        assert!(publish(console, &staging, &dir, 800).is_err());
         std::fs::remove_file(staging.join(JSON)).unwrap();
-        assert!(publish(&staging, &dir, 720).is_err());
+        assert!(publish(console, &staging, &dir, 720).is_err());
         assert_eq!(
             inspect(&dir, 800).unwrap(),
             Inspection::Usable { reference_id: old }
@@ -491,15 +501,16 @@ mod tests {
 
     #[test]
     fn corrupt_staged_artifacts_leave_the_published_reference_usable() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("litehtml_reference", "corrupt");
         let dir = root.join("fixture");
         let staging = root.join("staging");
         write_reference(&dir, META_800);
-        let id = adopt(&dir, 800).unwrap();
+        let id = adopt(console, &dir, 800).unwrap();
         for (name, bytes) in [(PNG, b"invalid PNG".as_slice()), (JSON, b"[]".as_slice())] {
             write_reference(&staging, META_800);
             std::fs::write(staging.join(name), bytes).unwrap();
-            assert!(publish(&staging, &dir, 800).is_err());
+            assert!(publish(console, &staging, &dir, 800).is_err());
             assert_eq!(
                 inspect(&dir, 800).unwrap(),
                 Inspection::Usable {
@@ -511,9 +522,10 @@ mod tests {
 
     #[test]
     fn an_artifact_edit_invalidates_the_same_reference_id() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("litehtml_reference", "edit");
         write_reference(&dir, META_800);
-        adopt(&dir, 800).unwrap();
+        adopt(console, &dir, 800).unwrap();
         std::fs::write(
             dir.join(JSON),
             br#"[{"path":"html","x":0,"y":0,"w":2,"h":1}]"#,
@@ -527,9 +539,10 @@ mod tests {
 
     #[test]
     fn an_interrupted_publish_leaves_no_usable_reference() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("litehtml_reference", "interrupted");
         write_reference(&dir, META_800);
-        adopt(&dir, 800).unwrap();
+        adopt(console, &dir, 800).unwrap();
         // The state publish leaves between retiring the sidecar and moving the
         // new one in: artifacts of either generation, no marker.
         std::fs::remove_file(dir.join(META)).unwrap();

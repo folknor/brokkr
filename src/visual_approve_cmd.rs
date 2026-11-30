@@ -1,4 +1,5 @@
 //! Visual baseline approval: `brokkr approve` for litehtml and sluggrs.
+use crate::output::ConsoleSession;
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -25,6 +26,7 @@ fn approval_items<'a, T: SubjectItem>(
 }
 
 pub(crate) fn cmd_approve(
+    console: &ConsoleSession,
     project_config: &ProjectConfig,
     project_root: &Path,
     build_root: &Path,
@@ -38,6 +40,7 @@ pub(crate) fn cmd_approve(
         ProjectConfig::Litehtml(cfg) => {
             let fixtures = approval_items(&cfg.fixtures, fixture, all)?;
             litehtml::cmd::approve(
+                console,
                 project_root,
                 build_root,
                 included_config_files,
@@ -48,6 +51,7 @@ pub(crate) fn cmd_approve(
         ProjectConfig::Sluggrs(cfg) => {
             let snapshots = approval_items(&cfg.snapshots, fixture, all)?;
             sluggrs::cmd::approve(
+                console,
                 project_root,
                 build_root,
                 included_config_files,

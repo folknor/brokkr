@@ -55,11 +55,12 @@ impl Claim {
 /// identity, shared settings, and the project-owned section in that order.
 #[cfg(test)]
 pub fn load(
+    console: &ConsoleSession,
     project_root: &Path,
 ) -> Result<(Project, DevConfig, project_config::ProjectConfig), DevError> {
-    let (root, sources) = compose(&project_root.join("brokkr.toml"))?;
+    let (root, sources) = compose(console, &project_root.join("brokkr.toml"))?;
     let project = parse_project(&root)?;
-    let project_config = project_config::ProjectConfig::parse(&project, &root)?;
+    let project_config = project_config::ProjectConfig::parse(console, &project, &root)?;
     let config = parse_dev_config(&root, &sources)?;
     refuse_gate_scripts_without_gate(&config, sources.user_layer().map(|u| &u.script_check_names))?;
     Ok((project, config, project_config))
@@ -67,8 +68,8 @@ pub fn load(
 
 /// Parse a normal config from the user-wide layer alone, for a check run in a
 /// tree without `brokkr.toml`.
-pub fn load_user_only() -> Result<DevConfig, DevError> {
-    let (root, sources) = compose_user_only()?;
+pub fn load_user_only(console: &ConsoleSession) -> Result<DevConfig, DevError> {
+    let (root, sources) = compose_user_only(console)?;
     parse_dev_config(&root, &sources)
 }
 

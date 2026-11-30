@@ -9,6 +9,7 @@ use crate::config::{
     TextlintRule,
 };
 use crate::error::DevError;
+use crate::output::ConsoleSession;
 use crate::rustc_text::{self, Block, BlockKind, Level};
 use crate::{dependency_rules, globs, gremlins, output, scope};
 use std::fmt::Display;
@@ -33,16 +34,17 @@ impl<'a> LazyTree<'a> {
         }
     }
 
-    pub(super) fn get(&self) -> Result<&scope::TreeSnapshot, DevError> {
+    pub(super) fn get(&self, console: &ConsoleSession) -> Result<&scope::TreeSnapshot, DevError> {
         if let Some(tree) = self.cell.get() {
             return Ok(tree);
         }
-        let loaded = scope::TreeSnapshot::load(self.root)?;
+        let loaded = scope::TreeSnapshot::load(console, self.root)?;
         Ok(self.cell.get_or_init(|| loaded))
     }
 }
 
 pub(super) fn run_gremlins(
+    console: &ConsoleSession,
     tree: &LazyTree<'_>,
     config: Option<&GremlinsConfig>,
     fix: bool,
@@ -50,26 +52,30 @@ pub(super) fn run_gremlins(
     // `[gremlins] disable = true` skips the whole phase - both the scan and
     // `--fix-gremlins`.
     if config.is_some_and(|c| c.disable) {
-        phase_ok(Phase::Gremlins.label(), Some("disabled by config".into()));
+        phase_ok(
+            console,
+            Phase::Gremlins.label(),
+            Some("disabled by config".into()),
+        );
         return Ok(());
     }
 
-    let tree = tree.get()?;
+    let tree = tree.get(console)?;
     if fix {
         let mut fixed = Vec::new();
         let result = gremlins::fix(tree, config, &mut fixed);
         let total: usize = fixed.iter().map(|f| f.count).sum();
         if total != 0 {
-            output::run_msg(&format!(
+            console.run_msg(&format!(
                 "fix-gremlins: rewrote {} across {}",
                 output::count(total, "char"),
                 output::count(fixed.len(), "file")
             ));
             for f in &fixed {
-                output::run_msg(&format!("  {} ({})", output::path(&f.path), f.count));
+                console.run_msg(&format!("  {} ({})", output::path(&f.path), f.count));
             }
         } else if result.is_ok() {
-            output::run_msg("fix-gremlins: nothing to fix");
+            console.run_msg("fix-gremlins: nothing to fix");
         }
         result?;
     }
@@ -79,6 +85,7 @@ pub(super) fn run_gremlins(
 
     if found.is_empty() {
         phase_ok(
+            console,
             Phase::Gremlins.label(),
             Some(output::count(scan.files, "file")),
         );
@@ -89,6 +96,7 @@ pub(super) fn run_gremlins(
     let displayed = tree_order(found, tree, |g| g.path.as_ref());
 
     let report = print_gate_error(
+        console,
         Phase::Gremlins,
         None,
         format_args!("{total} found"),
@@ -118,11 +126,12 @@ pub(super) fn run_gremlins(
 /// call is paid only when a phase actually has errors to display. Phases fail
 /// fast, so at most one of them reaches this per invocation.
 pub(super) fn scope_order<T>(
+    console: &ConsoleSession,
     violations: Vec<T>,
     project_root: &Path,
     get_path: impl Fn(&T) -> &Path,
 ) -> Vec<T> {
-    let unstaged = scope::unstaged_files(project_root);
+    let unstaged = scope::unstaged_files(console, project_root);
     scope::prioritize(violations, get_path, unstaged.as_ref())
 }
 
@@ -139,21 +148,23 @@ fn tree_order<T>(
 /// The `[header]` phase: required text anywhere in a selected file, with a current-year check.
 /// Inert unless the project has a `[header]` section.
 pub(super) fn run_header(
+    console: &ConsoleSession,
     tree: &LazyTree<'_>,
     header_cfg: Option<&HeaderConfig>,
 ) -> Result<(), DevError> {
     let Some(cfg) = header_cfg else {
-        phase_inert(Phase::Header);
+        phase_inert(console, Phase::Header);
         return Ok(());
     };
     let expected = crate::header::expected_text(&cfg.pattern)?;
 
-    let tree = tree.get()?;
+    let tree = tree.get(console)?;
     let scan = crate::header::scan_report(tree, cfg, &expected)?;
     let violations = scan.violations;
 
     if violations.is_empty() {
         phase_ok(
+            console,
             Phase::Header.label(),
             Some(output::count(scan.files, "file")),
         );
@@ -161,6 +172,7 @@ pub(super) fn run_header(
     }
 
     report_findings(
+        console,
         Phase::Header,
         &tree_order(violations, tree, |v| v.file.as_path()),
         |v| crate::header::format_one(v, &expected),
@@ -169,14 +181,18 @@ pub(super) fn run_header(
 
 /// The `[[textlint]]` phase: declarative forbid-a-pattern line rules. Inert
 /// unless the project defines `[[textlint]]` entries.
-pub(super) fn run_textlint(tree: &LazyTree<'_>, rules: &[TextlintRule]) -> Result<(), DevError> {
+pub(super) fn run_textlint(
+    console: &ConsoleSession,
+    tree: &LazyTree<'_>,
+    rules: &[TextlintRule],
+) -> Result<(), DevError> {
     if rules.is_empty() {
-        phase_inert(Phase::Textlint);
+        phase_inert(console, Phase::Textlint);
         return Ok(());
     }
 
-    let tree = tree.get()?;
-    let scan = crate::textlint::scan(tree, rules)?;
+    let tree = tree.get(console)?;
+    let scan = crate::textlint::scan(console, tree, rules)?;
     let violations = scan.violations;
     let classifier_error = scan.classifier_error;
 
@@ -188,6 +204,7 @@ pub(super) fn run_textlint(tree: &LazyTree<'_>, rules: &[TextlintRule]) -> Resul
         // cannot distinguish a clean tree from a rule whose `paths` glob has
         // stopped matching anything (unless it sets `require_live_paths`).
         phase_ok(
+            console,
             Phase::Textlint.label(),
             Some(format!(
                 "{}, {}",
@@ -209,7 +226,7 @@ pub(super) fn run_textlint(tree: &LazyTree<'_>, rules: &[TextlintRule]) -> Resul
                 .map(crate::textlint::format_one),
         )
         .collect();
-    let reported = report_findings(Phase::Textlint, &lines, Clone::clone);
+    let reported = report_findings(console, Phase::Textlint, &lines, Clone::clone);
     // The findings are printed; the classifier's error, not the synthetic
     // report, is the failure, so its kind and its own message survive.
     match classifier_error {
@@ -221,20 +238,22 @@ pub(super) fn run_textlint(tree: &LazyTree<'_>, rules: &[TextlintRule]) -> Resul
 /// The `[manifest]` phase: native structural `Cargo.toml` conventions. Inert
 /// unless the project has a `[manifest]` section with at least one check on.
 pub(super) fn run_manifest(
+    console: &ConsoleSession,
     tree: &LazyTree<'_>,
     manifest_cfg: Option<&ManifestConfig>,
 ) -> Result<(), DevError> {
     let Some(cfg) = manifest_cfg else {
-        phase_inert(Phase::Manifest);
+        phase_inert(console, Phase::Manifest);
         return Ok(());
     };
 
-    let tree = tree.get()?;
+    let tree = tree.get(console)?;
     let scan = crate::manifest::scan_report(tree, cfg)?;
     let violations = scan.violations;
 
     if violations.is_empty() {
         phase_ok(
+            console,
             Phase::Manifest.label(),
             Some(output::count(scan.files, "manifest")),
         );
@@ -242,6 +261,7 @@ pub(super) fn run_manifest(
     }
 
     report_findings(
+        console,
         Phase::Manifest,
         &tree_order(violations, tree, |v| v.file.as_path()),
         crate::manifest::format_one,
@@ -254,9 +274,9 @@ pub(super) fn run_manifest(
 /// contract test that passes discovery and overlap checks. Inert without a
 /// bench, registry or test suite. Every bench is checked, so one run names
 /// every broken script.
-pub(super) fn run_bench(set: super::Benches<'_>) -> Result<(), DevError> {
+pub(super) fn run_bench(console: &ConsoleSession, set: super::Benches<'_>) -> Result<(), DevError> {
     if !set.active() {
-        phase_inert(Phase::Bench);
+        phase_inert(console, Phase::Bench);
         return Ok(());
     }
     let benches = set.benches;
@@ -264,7 +284,7 @@ pub(super) fn run_bench(set: super::Benches<'_>) -> Result<(), DevError> {
     for bench in benches.values() {
         let checked = crate::bench::check_script(bench);
         if let Some(why) = checked.unchecked {
-            output::warn(&why);
+            console.warn(&why);
         }
         findings.extend(checked.findings);
     }
@@ -301,7 +321,7 @@ pub(super) fn run_bench(set: super::Benches<'_>) -> Result<(), DevError> {
                 project_root: set.project_root.to_path_buf(),
                 library: set.library.map(std::path::Path::to_path_buf),
             };
-            let mut suite = crate::bench::runner::contract::run_files(context, dir)?;
+            let mut suite = crate::bench::runner::contract::run_files(console, context, dir)?;
             findings.append(&mut suite.discovery);
             Some(suite)
         }
@@ -332,10 +352,10 @@ pub(super) fn run_bench(set: super::Benches<'_>) -> Result<(), DevError> {
                 output::count(suite.paths.len(), "contract-test file")
             ));
         }
-        phase_ok(Phase::Bench.label(), Some(checked));
+        phase_ok(console, Phase::Bench.label(), Some(checked));
         return Ok(());
     }
-    report_findings(Phase::Bench, &findings, ToString::to_string)
+    report_findings(console, Phase::Bench, &findings, ToString::to_string)
 }
 
 /// `[gremlins]` selector hygiene. Each `include` glob is judged against the
@@ -428,6 +448,7 @@ pub(super) fn manifest_scope(
 /// file locations where available and already bounded subprocess captures.
 /// There is no second line cap here: finding lines form the failure report.
 pub(super) fn print_gate_error(
+    console: &ConsoleSession,
     phase: Phase,
     entry: Option<&str>,
     summary: impl Display,
@@ -440,7 +461,7 @@ pub(super) fn print_gate_error(
     };
     append(&mut msg);
     msg.truncate(msg.trim_end().len());
-    output::report_error(msg)
+    console.report_error(msg)
 }
 
 fn push_finding_line(msg: &mut String, line: impl Display) {
@@ -451,12 +472,13 @@ fn push_finding_line(msg: &mut String, line: impl Display) {
 
 /// The common counted failure for convention scans.
 fn report_findings<T>(
+    console: &ConsoleSession,
     phase: Phase,
     findings: &[T],
     render: impl Fn(&T) -> String,
 ) -> Result<(), DevError> {
     let count = output::count(findings.len(), "violation");
-    let report = print_gate_error(phase, None, count, |msg| {
+    let report = print_gate_error(console, phase, None, count, |msg| {
         for finding in findings {
             push_finding_line(msg, render(finding));
         }
@@ -478,6 +500,7 @@ crate::policy::declare! {
 
 /// Launch one entry under the policy for its stage and invocation.
 pub(super) fn run_script_entry(
+    console: &ConsoleSession,
     check: &ScriptCheck,
     project_root: &Path,
 ) -> Result<crate::script_check::Outcome, DevError> {
@@ -498,7 +521,7 @@ pub(super) fn run_script_entry(
             None => ceiling.saturating_sub(SCRIPT_CHECK_MARGIN),
         }
     };
-    crate::script_check::run_one(check, project_root, budget)
+    crate::script_check::run_one(console, check, project_root, budget)
 }
 
 /// The `[[script_check]]` phase for one [`Stage`]: run the configured commands
@@ -508,36 +531,41 @@ pub(super) fn run_script_entry(
 /// once. The shell must exit normally and its selected output must match.
 /// A spawn failure is a hard error. See [`crate::script_check`].
 pub(super) fn run_script_checks(
+    console: &ConsoleSession,
     project_root: &Path,
     checks: &[ScriptCheck],
     stage: Stage,
 ) -> Result<(), DevError> {
     let checks: Vec<&ScriptCheck> = checks.iter().filter(|c| c.stage == stage).collect();
     if checks.is_empty() {
-        phase_inert(Phase::ScriptCheck);
+        phase_inert(console, Phase::ScriptCheck);
         return Ok(());
     }
 
     let total = checks.len();
     let mut failures: Vec<(&ScriptCheck, crate::script_check::Outcome)> = Vec::new();
     for check in checks {
-        let outcome = run_script_entry(check, project_root)?;
+        let outcome = run_script_entry(console, check, project_root)?;
         // Printed as each entry finishes, so a later entry's spawn error or
         // the phase watchdog cannot swallow a disclosure already earned.
-        print_script_notes(check, &outcome);
+        print_script_notes(console, check, &outcome);
         if !outcome.passed {
             failures.push((check, outcome));
         }
     }
-    report_script_stage(total, &failures, "check")
+    report_script_stage(console, total, &failures, "check")
 }
 
 /// Print a passing entry's `note` lines, one `script-check: NAME: LINE` each.
 /// A no-op for an entry without notes. Notes are the script's own disclosure;
 /// they never change the verdict, and their absence certifies nothing.
-pub(super) fn print_script_notes(check: &ScriptCheck, outcome: &crate::script_check::Outcome) {
+pub(super) fn print_script_notes(
+    console: &ConsoleSession,
+    check: &ScriptCheck,
+    outcome: &crate::script_check::Outcome,
+) {
     for line in &outcome.notes {
-        output::run_msg(&format!("script-check: {}: {line}", check.name));
+        console.run_msg(&format!("script-check: {}: {line}", check.name));
     }
 }
 
@@ -545,6 +573,7 @@ pub(super) fn print_script_notes(check: &ScriptCheck, outcome: &crate::script_ch
 /// line, or the failure block. `noun` names what was counted (`check`,
 /// `background check`).
 pub(super) fn report_script_stage(
+    console: &ConsoleSession,
     total: usize,
     failures: &[(&ScriptCheck, crate::script_check::Outcome)],
     noun: &str,
@@ -556,17 +585,22 @@ pub(super) fn report_script_stage(
     // silently stopped running its checks is visible as a shrinking number.
     // Failures are unaffected; each one still prints its captured output below.
     if failures.is_empty() {
-        phase_ok(Phase::ScriptCheck.label(), Some(output::count(total, noun)));
+        phase_ok(
+            console,
+            Phase::ScriptCheck.label(),
+            Some(output::count(total, noun)),
+        );
         return Ok(());
     }
     if failures.len() < total {
-        output::run_msg(&format!(
+        console.run_msg(&format!(
             "script-check: {} of {total} ok",
             total - failures.len()
         ));
     }
 
     let report = print_gate_error(
+        console,
         Phase::ScriptCheck,
         None,
         format_args!("{} failed", failures.len()),
@@ -751,12 +785,13 @@ fn append_captured_stream(msg: &mut String, label: &str, bytes: &[u8]) {
 }
 
 pub(super) fn run_dependency_rules(
+    console: &ConsoleSession,
     project_root: &Path,
     rules: &[DependencyRule],
     commands: bool,
 ) -> Result<(), DevError> {
     if rules.is_empty() {
-        phase_inert(Phase::DependencyRules);
+        phase_inert(console, Phase::DependencyRules);
         return Ok(());
     }
 
@@ -764,16 +799,18 @@ pub(super) fn run_dependency_rules(
     // from the loader. The loader memoizes per invocation, so the line names
     // the query the phase reads, which another phase may already have run.
     cargo_line(
+        console,
         commands,
         &format!(
             "{} # dependency rules",
             crate::cargo::metadata::Query::workspace().command_line(project_root, &[])
         ),
     );
-    let report = dependency_rules::check(project_root, rules)?;
+    let report = dependency_rules::check(console, project_root, rules)?;
 
     if report.violations.is_empty() && report.refusal.is_none() {
         phase_ok(
+            console,
             Phase::DependencyRules.label(),
             Some(format!(
                 "{}, {}",
@@ -790,6 +827,7 @@ pub(super) fn run_dependency_rules(
         Ok(())
     } else {
         report_findings(
+            console,
             Phase::DependencyRules,
             &report.violations,
             dependency_rules::format_violation,
@@ -819,24 +857,29 @@ pub(super) fn run_dependency_rules(
 ///
 /// The analysis is `deps`' - literally the same `publish_cycle::run` - so
 /// `brokkr check` and `brokkr deps` can never disagree about a tree.
-pub(super) fn run_publish_cycle(project_root: &Path, commands: bool) -> Result<(), DevError> {
+pub(super) fn run_publish_cycle(
+    console: &ConsoleSession,
+    project_root: &Path,
+    commands: bool,
+) -> Result<(), DevError> {
     // See `run_dependency_rules`: the argv comes from the query itself.
     cargo_line(
+        console,
         commands,
         &format!(
             "{} # publish cycle",
             crate::cargo::metadata::Query::workspace().command_line(project_root, &[])
         ),
     );
-    let cycles = crate::deps::publication_cycles(project_root)?;
+    let cycles = crate::deps::publication_cycles(console, project_root)?;
 
     if cycles.is_empty() {
-        phase_ok(Phase::PublishCycle.label(), None);
+        phase_ok(console, Phase::PublishCycle.label(), None);
         return Ok(());
     }
 
     let count = output::count(cycles.len(), "cargo publication cycle");
-    let report = print_gate_error(Phase::PublishCycle, None, count, |msg| {
+    let report = print_gate_error(console, Phase::PublishCycle, None, count, |msg| {
         for cycle in &cycles {
             for line in crate::deps::publish_cycle_lines(cycle) {
                 push_finding_line(msg, line);
@@ -1128,11 +1171,12 @@ mod scope_order_tests {
     /// nothing can be moved to the front.
     #[test]
     fn everything_is_displayed_without_git() {
+        let console = &crate::output::ConsoleSession::new();
         let violations = vec![PathBuf::from("a.rs"), PathBuf::from("b.rs")];
         // A test-owned directory: whatever git can or cannot say about it,
         // ordering never drops an error.
         let root = crate::test_scratch::scratch("check_cmd_conventions", "not_a_repo");
-        let displayed = scope_order(violations, &root, PathBuf::as_path);
+        let displayed = scope_order(console, violations, &root, PathBuf::as_path);
         assert_eq!(displayed.len(), 2);
     }
 }

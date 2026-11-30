@@ -3,7 +3,7 @@
 
 use super::source::Source;
 use crate::error::DevError;
-use crate::output;
+use crate::output::ConsoleSession;
 use crate::request::SidecarQuery;
 use crate::sidecar::Sample;
 use crate::sidecar_fmt::{
@@ -22,14 +22,18 @@ fn one_run(run_filter: Option<usize>, what: &str) -> Result<usize, DevError> {
     })
 }
 
-pub(super) fn phase_summary(src: &Source<'_>, q: &SidecarQuery) -> Result<(), DevError> {
-    let run_filter = src.run_filter(q.run.as_deref())?;
+pub(super) fn phase_summary(
+    console: &ConsoleSession,
+    src: &Source<'_>,
+    q: &SidecarQuery,
+) -> Result<(), DevError> {
+    let run_filter = src.run_filter(console, q.run.as_deref())?;
     let run = one_run(run_filter, "the per-phase summary")?;
-    src.check_call(run_filter, q.call.as_deref())?;
+    src.check_call(console, run_filter, q.call.as_deref())?;
     let markers = src.markers(run_filter)?;
     let calls = src.calls(run_filter)?;
     let sink_ends = src.sink_ends(run_filter)?;
-    let process = src.process(run);
+    let process = src.process(console, run);
     if let Some(call) = q.call.as_deref() {
         let streams = CallStreams {
             markers: &stream_markers(&markers, Some(call)),
@@ -52,7 +56,7 @@ pub(super) fn phase_summary(src: &Source<'_>, q: &SidecarQuery) -> Result<(), De
     // known, so its phases stand without samples too.
     let (samples, _) = src.samples(run_filter)?;
     if samples.is_empty() && process.wall_us().is_none() {
-        output::result_msg("no sidecar samples for this result");
+        console.result_msg("no sidecar samples for this result");
     } else {
         print_phase_summary(
             &samples,
@@ -79,6 +83,7 @@ pub(super) fn phase_summary(src: &Source<'_>, q: &SidecarQuery) -> Result<(), De
 /// run. `--call` without `--phase` cannot select samples: no call window is
 /// known.
 fn phase_window(
+    console: &ConsoleSession,
     src: &Source<'_>,
     run_filter: Option<usize>,
     q: &SidecarQuery,
@@ -100,7 +105,7 @@ fn phase_window(
         samples,
         q.call.as_deref(),
         span,
-        src.process(run),
+        src.process(console, run),
     )
     .map(Some)
 }
@@ -125,14 +130,15 @@ struct FilteredSamples {
 /// The selected runs' samples and filter indices. Resolve the phase before
 /// returning `None` for a selection with no samples.
 fn filtered_samples(
+    console: &ConsoleSession,
     src: &Source<'_>,
     q: &SidecarQuery,
 ) -> Result<Option<FilteredSamples>, DevError> {
     sample_call_needs_phase(q)?;
-    let run_filter = src.run_filter(q.run.as_deref())?;
-    src.check_call(run_filter, q.call.as_deref())?;
+    let run_filter = src.run_filter(console, q.run.as_deref())?;
+    src.check_call(console, run_filter, q.call.as_deref())?;
     let (samples, runs) = src.samples(run_filter)?;
-    let window = phase_window(src, run_filter, q, &samples)?;
+    let window = phase_window(console, src, run_filter, q, &samples)?;
     if samples.is_empty() {
         return Ok(None);
     }
@@ -145,14 +151,18 @@ fn filtered_samples(
 }
 
 #[allow(clippy::print_stdout)] // Data output; preserve its bytes and stdout stream.
-pub(super) fn samples(src: &Source<'_>, q: &SidecarQuery) -> Result<(), DevError> {
+pub(super) fn samples(
+    console: &ConsoleSession,
+    src: &Source<'_>,
+    q: &SidecarQuery,
+) -> Result<(), DevError> {
     let Some(FilteredSamples {
         samples,
         runs,
         indices,
-    }) = filtered_samples(src, q)?
+    }) = filtered_samples(console, src, q)?
     else {
-        output::result_msg("no sidecar data for this result");
+        console.result_msg("no sidecar data for this result");
         return Ok(());
     };
     let fields = if q.fields.is_empty() {
@@ -183,12 +193,16 @@ fn call_markers(
 }
 
 #[allow(clippy::print_stdout)] // Data output; preserve its bytes and stdout stream.
-pub(super) fn markers(src: &Source<'_>, q: &SidecarQuery) -> Result<(), DevError> {
-    let run_filter = src.run_filter(q.run.as_deref())?;
-    src.check_call(run_filter, q.call.as_deref())?;
+pub(super) fn markers(
+    console: &ConsoleSession,
+    src: &Source<'_>,
+    q: &SidecarQuery,
+) -> Result<(), DevError> {
+    let run_filter = src.run_filter(console, q.run.as_deref())?;
+    src.check_call(console, run_filter, q.call.as_deref())?;
     let markers = call_markers(src, run_filter, q.call.as_deref())?;
     if markers.is_empty() {
-        output::result_msg("no sidecar markers for this result");
+        console.result_msg("no sidecar markers for this result");
         return Ok(());
     }
     for m in &markers {
@@ -201,12 +215,16 @@ pub(super) fn markers(src: &Source<'_>, q: &SidecarQuery) -> Result<(), DevError
 /// read here, deliberately: a span names its own two ends, so it needs no
 /// return to close it, and one that crosses the return is what the harness
 /// marked (`docs/commands/measure.md`, Marker and counter rules).
-pub(super) fn durations(src: &Source<'_>, q: &SidecarQuery) -> Result<(), DevError> {
-    let run_filter = src.run_filter(q.run.as_deref())?;
-    src.check_call(run_filter, q.call.as_deref())?;
+pub(super) fn durations(
+    console: &ConsoleSession,
+    src: &Source<'_>,
+    q: &SidecarQuery,
+) -> Result<(), DevError> {
+    let run_filter = src.run_filter(console, q.run.as_deref())?;
+    src.check_call(console, run_filter, q.call.as_deref())?;
     let markers = call_markers(src, run_filter, q.call.as_deref())?;
     if markers.is_empty() {
-        output::result_msg("no sidecar markers for this result");
+        console.result_msg("no sidecar markers for this result");
         return Ok(());
     }
     // Pairing and collapsing run per (run, call) stream.
@@ -214,10 +232,14 @@ pub(super) fn durations(src: &Source<'_>, q: &SidecarQuery) -> Result<(), DevErr
     Ok(())
 }
 
-pub(super) fn stalls(src: &Source<'_>, q: &SidecarQuery) -> Result<(), DevError> {
-    let run_filter = src.run_filter(q.run.as_deref())?;
+pub(super) fn stalls(
+    console: &ConsoleSession,
+    src: &Source<'_>,
+    q: &SidecarQuery,
+) -> Result<(), DevError> {
+    let run_filter = src.run_filter(console, q.run.as_deref())?;
     let run = one_run(run_filter, "--stalls")?;
-    src.check_call(run_filter, q.call.as_deref())?;
+    src.check_call(console, run_filter, q.call.as_deref())?;
     // Stalls roll up cumulative `*_wait_ns` counters (not markers - markers are
     // reserved for phase boundaries). print_stalls handles the empty case.
     let mut counters = src.counters(run_filter)?;
@@ -228,22 +250,26 @@ pub(super) fn stalls(src: &Source<'_>, q: &SidecarQuery) -> Result<(), DevError>
         .iter()
         .any(|c| c.call.is_none() && c.name.ends_with("_wait_ns"))
     {
-        src.stall_wall_us(run)?
+        src.stall_wall_us(console, run)?
     } else {
         None
     };
     let calls = src.calls(run_filter)?;
-    crate::sidecar_fmt::print_stalls(&counters, wall_us, &calls, q.human);
+    crate::sidecar_fmt::print_stalls(console, &counters, wall_us, &calls, q.human);
     Ok(())
 }
 
-pub(super) fn counters(src: &Source<'_>, q: &SidecarQuery) -> Result<(), DevError> {
-    let run_filter = src.run_filter(q.run.as_deref())?;
-    src.check_call(run_filter, q.call.as_deref())?;
+pub(super) fn counters(
+    console: &ConsoleSession,
+    src: &Source<'_>,
+    q: &SidecarQuery,
+) -> Result<(), DevError> {
+    let run_filter = src.run_filter(console, q.run.as_deref())?;
+    src.check_call(console, run_filter, q.call.as_deref())?;
     // The phase is validated before any empty result can return.
     let window = if q.phase.is_some() {
         let (samples, _) = src.samples(run_filter)?;
-        phase_window(src, run_filter, q, &samples)?
+        phase_window(console, src, run_filter, q, &samples)?
     } else {
         None
     };
@@ -251,18 +277,18 @@ pub(super) fn counters(src: &Source<'_>, q: &SidecarQuery) -> Result<(), DevErro
     if let Some(call) = q.call.as_deref() {
         counters.retain(|c| c.call.as_deref() == Some(call));
         if counters.is_empty() {
-            output::result_msg(&format!("call '{call}' emitted no counters"));
+            console.result_msg(&format!("call '{call}' emitted no counters"));
             return Ok(());
         }
     }
     if counters.is_empty() {
-        output::result_msg("no counters for this result");
+        console.result_msg("no counters for this result");
         return Ok(());
     }
     if let Some(ref needle) = q.grep {
         counters.retain(|c| c.name.contains(needle.as_str()));
         if counters.is_empty() {
-            output::result_msg(&format!("no counters matching '{needle}'"));
+            console.result_msg(&format!("no counters matching '{needle}'"));
             return Ok(());
         }
     }
@@ -278,12 +304,17 @@ pub(super) fn counters(src: &Source<'_>, q: &SidecarQuery) -> Result<(), DevErro
     Ok(())
 }
 
-pub(super) fn stat(src: &Source<'_>, field: &str, q: &SidecarQuery) -> Result<(), DevError> {
+pub(super) fn stat(
+    console: &ConsoleSession,
+    src: &Source<'_>,
+    field: &str,
+    q: &SidecarQuery,
+) -> Result<(), DevError> {
     let Some(FilteredSamples {
         samples, indices, ..
-    }) = filtered_samples(src, q)?
+    }) = filtered_samples(console, src, q)?
     else {
-        output::result_msg("no sidecar data for this result");
+        console.result_msg("no sidecar data for this result");
         return Ok(());
     };
     let filtered: Vec<&Sample> = indices.into_iter().map(|i| &samples[i]).collect();

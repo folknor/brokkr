@@ -24,6 +24,7 @@
 //! failure formatting live in `check_cmd::conventions::run_script_checks`, mirroring
 //! how `textlint`/`manifest` split scan-logic from phase-plumbing.
 
+use crate::output::ConsoleSession;
 use std::path::Path;
 use std::time::Duration;
 
@@ -118,11 +119,17 @@ fn selected_stream_has(stream: Stream, stdout: bool, stderr: bool) -> bool {
 /// escape hatch that bypasses the lease protocol entirely, and handing it to
 /// brokkr's own children would let a script descendant keep compiling into
 /// later holds it was never authorized for.
-pub fn run_one(check: &ScriptCheck, cwd: &Path, deadline: Duration) -> Result<Outcome, DevError> {
-    let signal_guard = crate::shutdown::SigtermGuard::install();
+pub fn run_one(
+    console: &ConsoleSession,
+    check: &ScriptCheck,
+    cwd: &Path,
+    deadline: Duration,
+) -> Result<Outcome, DevError> {
+    let signal_guard = crate::shutdown::SigtermGuard::install(console);
     // Gates deliberately use the host shell and inherit its ordinary environment.
     // Confining shell effects would require a new OS isolation boundary.
     let run = crate::output::child::run_captured_bounded(
+        console,
         "sh",
         &["-c", &check.command],
         cwd,
@@ -307,6 +314,7 @@ mod tests {
     /// phase until the watchdog ends the whole run.
     #[test]
     fn a_hung_script_fails_at_its_deadline() {
+        let console = &crate::output::ConsoleSession::new();
         let check = ScriptCheck {
             name: "hangs".into(),
             // The sentinel is printed before the hang: a killed run must not
@@ -322,7 +330,8 @@ mod tests {
         };
         let started = std::time::Instant::now();
         let deadline = std::time::Duration::from_millis(300);
-        let outcome = run_one(&check, std::path::Path::new("."), deadline).expect("spawned");
+        let outcome =
+            run_one(console, &check, std::path::Path::new("."), deadline).expect("spawned");
         assert_eq!(outcome.timed_out, Some(deadline));
         assert!(!outcome.passed);
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
@@ -330,6 +339,7 @@ mod tests {
 
     #[test]
     fn matching_output_requires_a_normal_shell_exit() {
+        let console = &crate::output::ConsoleSession::new();
         let mut check = ScriptCheck {
             name: "shell-exit".into(),
             command: "echo DONE; kill -TERM $$".into(),
@@ -343,17 +353,22 @@ mod tests {
         };
         let here = std::path::Path::new(".");
         let deadline = std::time::Duration::from_secs(10);
-        let outcome = run_one(&check, here, deadline).expect("spawned");
+        let outcome = run_one(console, &check, here, deadline).expect("spawned");
         assert_eq!(outcome.stdout, b"DONE\n");
         assert_eq!(outcome.signal, Some(libc::SIGTERM));
         assert!(!outcome.passed);
 
         check.command = "echo DONE; exit 7".into();
-        assert!(run_one(&check, here, deadline).expect("spawned").passed);
+        assert!(
+            run_one(console, &check, here, deadline)
+                .expect("spawned")
+                .passed
+        );
     }
 
     #[test]
     fn an_open_unselected_pipe_does_not_fail_the_entry() {
+        let console = &crate::output::ConsoleSession::new();
         let mut check = ScriptCheck {
             name: "open-stderr".into(),
             command: "sleep 4 >/dev/null & echo DONE".into(),
@@ -367,7 +382,7 @@ mod tests {
         };
         let here = std::path::Path::new(".");
         let deadline = std::time::Duration::from_secs(10);
-        let outcome = run_one(&check, here, deadline).expect("spawned");
+        let outcome = run_one(console, &check, here, deadline).expect("spawned");
         assert_eq!(outcome.stdout_drain_issue, None);
         assert_eq!(
             outcome.stderr_drain_issue,
@@ -380,7 +395,11 @@ mod tests {
         );
 
         check.stream = Stream::Both;
-        assert!(!run_one(&check, here, deadline).expect("spawned").passed);
+        assert!(
+            !run_one(console, &check, here, deadline)
+                .expect("spawned")
+                .passed
+        );
     }
 
     #[test]
@@ -582,6 +601,7 @@ errors are bad prose
 
     #[test]
     fn a_failing_or_unopted_entry_has_no_notes() {
+        let console = &crate::output::ConsoleSession::new();
         let mut check = crate::config::ScriptCheck {
             name: "n".into(),
             command: "echo 'n: hi'; echo DONE".into(),
@@ -596,19 +616,21 @@ errors are bad prose
         let deadline = std::time::Duration::from_secs(10);
         let here = std::path::Path::new(".");
         assert!(
-            run_one(&check, here, deadline)
+            run_one(console, &check, here, deadline)
                 .expect("spawned")
                 .notes
                 .is_empty()
         );
         check.note = Some("n:".into());
         assert_eq!(
-            run_one(&check, here, deadline).expect("spawned").notes,
+            run_one(console, &check, here, deadline)
+                .expect("spawned")
+                .notes,
             vec!["n: hi"]
         );
         check.expect = "NOPE".into();
         assert!(
-            run_one(&check, here, deadline)
+            run_one(console, &check, here, deadline)
                 .expect("spawned")
                 .notes
                 .is_empty()

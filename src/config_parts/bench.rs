@@ -1204,23 +1204,30 @@ mod tests {
         dir
     }
 
-    fn benches_of(dir: &Path) -> Result<BTreeMap<String, Bench>, String> {
-        super::super::load(dir)
+    fn benches_of(
+        console: &crate::output::ConsoleSession,
+        dir: &Path,
+    ) -> Result<BTreeMap<String, Bench>, String> {
+        super::super::load(console, dir)
             .map(|(_, cfg, _)| cfg.benches)
             .map_err(|e| e.to_string())
     }
 
     /// A one-file project config with `body` after the project line.
-    fn single(test_name: &str, body: &str) -> Result<BTreeMap<String, Bench>, String> {
+    fn single(
+        console: &crate::output::ConsoleSession,
+        test_name: &str,
+        body: &str,
+    ) -> Result<BTreeMap<String, Bench>, String> {
         let dir = tree(
             test_name,
             &[("brokkr.toml", &format!("project = \"p\"\n{body}"))],
         );
-        benches_of(&dir)
+        benches_of(console, &dir)
     }
 
-    fn err_of(test_name: &str, body: &str) -> String {
-        match single(test_name, body) {
+    fn err_of(console: &crate::output::ConsoleSession, test_name: &str, body: &str) -> String {
+        match single(console, test_name, body) {
             Ok(_) => panic!("{test_name}: the config should be refused"),
             Err(e) => e,
         }
@@ -1228,12 +1235,14 @@ mod tests {
 
     #[test]
     fn iteration_defaults_and_invalid_counts() {
+        let console = &crate::output::ConsoleSession::new();
         for (value, expected) in [
             ("", 3),
             ("iterations = 1", 1),
             ("iterations = 4294967295", u32::MAX),
         ] {
             let benches = single(
+                console,
                 &format!("iterations_{expected}"),
                 &format!("[bench.c]\nscript = \"x = 1\"\n{value}\n"),
             )
@@ -1245,6 +1254,7 @@ mod tests {
             .enumerate()
         {
             let error = err_of(
+                console,
                 &format!("iterations_bad_{index}"),
                 &format!("[bench.c]\nscript = \"x = 1\"\niterations = {value}\n"),
             );
@@ -1252,6 +1262,7 @@ mod tests {
         }
         assert!(
             single(
+                console,
                 "iterations_not_a_set_setting",
                 "[bench_params.s]\niterations = 1\n"
             )
@@ -1261,7 +1272,9 @@ mod tests {
 
     #[test]
     fn an_inline_script_and_its_build_settings_load() {
+        let console = &crate::output::ConsoleSession::new();
         let benches = single(
+            console,
             "inline",
             "[bench.cat]\nscript = \"function bench() end\"\ntarget = \"pbfhogg\"\n\
              profile = \"release\"\nfeatures = [\"zlib-ng\"]\n",
@@ -1284,14 +1297,21 @@ mod tests {
 
     #[test]
     fn hotpath_features_are_the_packages_own_and_apart_from_features() {
+        let console = &crate::output::ConsoleSession::new();
         let benches = single(
+            console,
             "hotpath_features",
             "[bench.cat]\nscript = \"x = 1\"\nhotpath_features = [\"hotpath\"]\n",
         )
         .unwrap();
         assert_eq!(benches["cat"].hotpath_features, ["hotpath"]);
         assert!(
-            single("hotpath_absent", "[bench.cat]\nscript = \"x = 1\"\n").unwrap()["cat"]
+            single(
+                console,
+                "hotpath_absent",
+                "[bench.cat]\nscript = \"x = 1\"\n"
+            )
+            .unwrap()["cat"]
                 .hotpath_features
                 .is_empty()
         );
@@ -1301,12 +1321,14 @@ mod tests {
             ("hotpath_blank", "[\" \"]"),
         ] {
             let err = err_of(
+                console,
                 name,
                 &format!("[bench.cat]\nscript = \"x = 1\"\nhotpath_features = {list}\n"),
             );
             assert!(err.contains("own feature names"), "{name}: {err}");
         }
         let err = err_of(
+            console,
             "hotpath_both",
             "[bench.cat]\nscript = \"x = 1\"\nfeatures = [\"hotpath\"]\n\
              hotpath_features = [\"hotpath\"]\n",
@@ -1316,7 +1338,9 @@ mod tests {
 
     #[test]
     fn rustflags_take_literal_tokens_and_scalar_from_splices() {
+        let console = &crate::output::ConsoleSession::new();
         let benches = single(
+            console,
             "rustflags",
             "[bench.cat]\nscript = \"x = 1\"\n\
              params.layout = { from = \"data.layouts\" }\n\
@@ -1331,9 +1355,10 @@ mod tests {
                 FlagPart::Splice("layout".into()),
             ])
         );
-        let plain = single("no_rustflags", "[bench.cat]\nscript = \"x = 1\"\n").unwrap();
+        let plain = single(console, "no_rustflags", "[bench.cat]\nscript = \"x = 1\"\n").unwrap();
         assert_eq!(plain["cat"].rustflags, None);
         let empty = single(
+            console,
             "empty_rustflags",
             "[bench.cat]\nscript = \"x = 1\"\nrustflags = []\n",
         )
@@ -1364,14 +1389,20 @@ mod tests {
                 "scalar `from`",
             ),
         ] {
-            let err = err_of(name, &format!("[bench.cat]\nscript = \"x = 1\"\n{extra}\n"));
+            let err = err_of(
+                console,
+                name,
+                &format!("[bench.cat]\nscript = \"x = 1\"\n{extra}\n"),
+            );
             assert!(err.contains(want), "{name}: {err}");
         }
     }
 
     #[test]
     fn alloc_features_are_held_to_the_same_rules() {
+        let console = &crate::output::ConsoleSession::new();
         let benches = single(
+            console,
             "alloc_features",
             "[bench.cat]\nscript = \"x = 1\"\nalloc_features = [\"hotpath-alloc\"]\n",
         )
@@ -1379,11 +1410,13 @@ mod tests {
         assert_eq!(benches["cat"].alloc_features, ["hotpath-alloc"]);
         assert!(benches["cat"].hotpath_features.is_empty());
         let err = err_of(
+            console,
             "alloc_dep",
             "[bench.cat]\nscript = \"x = 1\"\nalloc_features = [\"dep/hotpath-alloc\"]\n",
         );
         assert!(err.contains("alloc_features entry"), "{err}");
         let err = err_of(
+            console,
             "alloc_both",
             "[bench.cat]\nscript = \"x = 1\"\nfeatures = [\"a\"]\nalloc_features = [\"a\"]\n",
         );
@@ -1392,6 +1425,7 @@ mod tests {
 
     #[test]
     fn a_script_file_resolves_beside_the_file_that_set_it() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = tree(
             "script_file_base",
             &[
@@ -1406,7 +1440,7 @@ mod tests {
                 ("benches/cat.lua", "function bench() end\n"),
             ],
         );
-        let benches = benches_of(&dir).unwrap();
+        let benches = benches_of(console, &dir).unwrap();
         let BenchScript::File { path, declared_in } = &benches["cat"].script else {
             panic!("expected a script file");
         };
@@ -1417,6 +1451,7 @@ mod tests {
 
     #[test]
     fn a_script_file_through_dot_dot_records_as_the_file_it_names() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = tree(
             "script_file_dotdot",
             &[
@@ -1431,7 +1466,7 @@ mod tests {
                 ("benches/cat.lua", "function bench() end\n"),
             ],
         );
-        let benches = benches_of(&dir).unwrap();
+        let benches = benches_of(console, &dir).unwrap();
         let BenchScript::File { path, .. } = &benches["cat"].script else {
             panic!("expected a script file");
         };
@@ -1444,6 +1479,7 @@ mod tests {
     /// the hostname section it always was.
     #[test]
     fn bench_lib_resolves_beside_its_file_and_a_table_stays_a_host() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = tree(
             "bench_lib_base",
             &[
@@ -1458,7 +1494,7 @@ mod tests {
                 ),
             ],
         );
-        let benches = benches_of(&dir).unwrap();
+        let benches = benches_of(console, &dir).unwrap();
         let base = std::fs::canonicalize(dir.join("benches")).unwrap();
         for bench in benches.values() {
             assert_eq!(bench.library.as_deref(), Some(base.join("lib").as_path()));
@@ -1471,7 +1507,7 @@ mod tests {
                  [bench.cat]\nscript = \"function bench() end\"\n",
             )],
         );
-        assert_eq!(benches_of(&host).unwrap()["cat"].library, None);
+        assert_eq!(benches_of(console, &host).unwrap()["cat"].library, None);
         for (name, value, needle) in [
             ("bench_lib_number", "1", "must be a string"),
             ("bench_lib_blank", "\" \"", "blank"),
@@ -1486,15 +1522,16 @@ mod tests {
                     ),
                 )],
             );
-            let err = benches_of(&bad).unwrap_err();
+            let err = benches_of(console, &bad).unwrap_err();
             assert!(err.contains(needle), "{name}: {err}");
         }
     }
 
     #[test]
     fn bench_scripts_and_its_exemptions_resolve_beside_their_files() {
+        let console = &crate::output::ConsoleSession::new();
         let registry_of = |dir: &Path| {
-            super::super::load(dir)
+            super::super::load(console, dir)
                 .map(|(_, cfg, _)| cfg.bench_registry)
                 .map_err(|e| e.to_string())
         };
@@ -1559,6 +1596,7 @@ mod tests {
 
     #[test]
     fn script_and_script_file_are_one_setting_across_layers() {
+        let console = &crate::output::ConsoleSession::new();
         // The including file swaps the included inline script for a file;
         // the included target still applies.
         let dir = tree(
@@ -1574,7 +1612,7 @@ mod tests {
                 ),
             ],
         );
-        let cat = &benches_of(&dir).unwrap()["cat"];
+        let cat = &benches_of(console, &dir).unwrap()["cat"];
         assert!(matches!(cat.script, BenchScript::File { .. }));
         assert_eq!(cat.target.as_deref(), Some("t"));
 
@@ -1589,16 +1627,22 @@ mod tests {
                 ("a.toml", "[bench.cat]\nscript = \"function bench() end\"\n"),
             ],
         );
-        let err = benches_of(&both).unwrap_err();
+        let err = benches_of(console, &both).unwrap_err();
         assert!(err.contains("both script and script_file"), "{err}");
     }
 
     #[test]
     fn a_bench_needs_exactly_one_nonblank_script_and_known_fields() {
-        assert!(err_of("no_script", "[bench.cat]\ntarget = \"t\"\n").contains("needs script"));
-        assert!(err_of("blank_script", "[bench.cat]\nscript = \"  \"\n").contains("blank"));
+        let console = &crate::output::ConsoleSession::new();
+        assert!(
+            err_of(console, "no_script", "[bench.cat]\ntarget = \"t\"\n").contains("needs script")
+        );
+        assert!(
+            err_of(console, "blank_script", "[bench.cat]\nscript = \"  \"\n").contains("blank")
+        );
         assert!(
             err_of(
+                console,
                 "unknown_field",
                 "[bench.cat]\nscript = \"x = 1\"\nexpect = 1\n"
             )
@@ -1606,6 +1650,7 @@ mod tests {
         );
         assert!(
             err_of(
+                console,
                 "blank_target",
                 "[bench.cat]\nscript = \"x = 1\"\ntarget = \"\"\n"
             )
@@ -1613,18 +1658,24 @@ mod tests {
         );
         assert!(
             err_of(
+                console,
                 "bad_profile",
                 "[bench.cat]\nscript = \"x = 1\"\nprofile = \"debug\"\n"
             )
             .contains("debug")
         );
-        assert!(err_of("bad_name", "[bench.\"a b\"]\nscript = \"x = 1\"\n").contains("bench name"));
-        assert!(err_of("not_table", "bench = 1\n").contains("table"));
+        assert!(
+            err_of(console, "bad_name", "[bench.\"a b\"]\nscript = \"x = 1\"\n")
+                .contains("bench name")
+        );
+        assert!(err_of(console, "not_table", "bench = 1\n").contains("table"));
     }
 
     #[test]
     fn sets_compose_into_a_bench_and_the_bench_overrides_whole() {
+        let console = &crate::output::ConsoleSession::new();
         let benches = single(
+            console,
             "uses",
             "[bench_params.data]\ndataset = { from = \"datasets\", default = \"denmark\" }\n\
              variant = { from = \"datasets.{dataset}.pbf\", help = \"set\" }\n\
@@ -1649,8 +1700,10 @@ mod tests {
 
     #[test]
     fn uses_must_name_distinct_sets_that_do_not_overlap() {
+        let console = &crate::output::ConsoleSession::new();
         let sets = "[bench_params.a]\nx = { free = true }\n[bench_params.b]\nx = { free = true }\n";
         let err = err_of(
+            console,
             "uses_unknown",
             &format!("{sets}[bench.c]\nscript = \"x = 1\"\nuses = [\"z\"]\n"),
         );
@@ -1659,17 +1712,19 @@ mod tests {
             "{err}"
         );
         let err = err_of(
+            console,
             "uses_twice",
             &format!("{sets}[bench.c]\nscript = \"x = 1\"\nuses = [\"a\", \"a\"]\n"),
         );
         assert!(err.contains("twice"), "{err}");
         let err = err_of(
+            console,
             "uses_overlap",
             &format!("{sets}[bench.c]\nscript = \"x = 1\"\nuses = [\"a\", \"b\"]\n"),
         );
         assert!(err.contains("both used sets"), "{err}");
         // The bench declaring the param itself settles the overlap.
-        single(
+        single(console,
             "uses_overlap_settled",
             &format!(
                 "{sets}[bench.c]\nscript = \"x = 1\"\nuses = [\"a\", \"b\"]\nparams.x = {{ free = true }}\n"
@@ -1678,25 +1733,28 @@ mod tests {
         .unwrap();
         // A set no bench uses is not an error: a shared include may carry
         // sets for several projects.
-        single("unused_set", sets).unwrap();
+        single(console, "unused_set", sets).unwrap();
     }
 
     #[test]
     fn from_references_are_judged_on_the_effective_params() {
+        let console = &crate::output::ConsoleSession::new();
         // A set referencing a param it does not declare is fine once the
         // bench supplies it.
-        single(
+        single(console,
             "ref_supplied",
             "[bench_params.v]\nvariant = { from = \"datasets.{dataset}.pbf\" }\n\
              [bench.c]\nscript = \"x = 1\"\nuses = [\"v\"]\nparams.dataset = { from = \"datasets\" }\n",
         )
         .unwrap();
         let err = err_of(
+            console,
             "ref_unknown",
             "[bench.c]\nscript = \"x = 1\"\nparams.variant = { from = \"datasets.{dataset}.pbf\" }\n",
         );
         assert!(err.contains("not a param of this bench"), "{err}");
         let err = err_of(
+            console,
             "ref_cycle",
             "[bench.c]\nscript = \"x = 1\"\nparams.a = { from = \"x.{b}\" }\nparams.b = { from = \"y.{a}\" }\n",
         );
@@ -1705,17 +1763,20 @@ mod tests {
             "{err}"
         );
         let err = err_of(
+            console,
             "ref_many",
             "[bench.c]\nscript = \"x = 1\"\nparams.osc = { from = \"o\", many = true }\n\
              params.v = { from = \"x.{osc}\" }\n",
         );
         assert!(err.contains("collection"), "{err}");
         let err = err_of(
+            console,
             "ref_mixed",
             "[bench.c]\nscript = \"x = 1\"\nparams.v = { from = \"x.a{b}\" }\n",
         );
         assert!(err.contains("whole segment"), "{err}");
         let err = err_of(
+            console,
             "ref_empty",
             "[bench.c]\nscript = \"x = 1\"\nparams.v = { from = \"x..y\" }\n",
         );
@@ -1724,33 +1785,40 @@ mod tests {
 
     #[test]
     fn param_names_are_flags_and_help_is_brokkrs() {
+        let console = &crate::output::ConsoleSession::new();
         let err = err_of(
+            console,
             "param_help",
             "[bench.c]\nscript = \"x = 1\"\nparams.help = {}\n",
         );
         assert!(err.contains("reserved"), "{err}");
         let err = err_of(
+            console,
             "param_upper",
             "[bench.c]\nscript = \"x = 1\"\nparams.Jobs = {}\n",
         );
         assert!(err.contains("--flag"), "{err}");
         let err = err_of(
+            console,
             "param_field",
             "[bench.c]\nscript = \"x = 1\"\nparams.j = { flag = \"x\" }\n",
         );
         assert!(err.contains("flag"), "{err}");
         let err = err_of(
+            console,
             "param_required_default",
             "[bench.c]\nscript = \"x = 1\"\nparams.j = { free = true, required = true, default = \"1\" }\n",
         );
         assert!(err.contains("required and default"), "{err}");
         // Judged on the declaration, so in a set no bench uses too.
         let err = err_of(
+            console,
             "set_required_default",
             "[bench_params.s]\nj = { free = true, required = true, default = \"1\" }\n",
         );
         assert!(err.contains("required and default"), "{err}");
         let benches = single(
+            console,
             "param_required",
             "[bench.c]\nscript = \"x = 1\"\nparams.j = { free = true, required = true }\n\
              params.k = { free = true }\n",
@@ -1759,6 +1827,7 @@ mod tests {
         assert!(benches["c"].params["j"].required);
         assert!(!benches["c"].params["k"].required, "absent means optional");
         single(
+            console,
             "param_kebab",
             "[bench.c]\nscript = \"x = 1\"\nparams.osc-range = { free = true, many = true }\n",
         )
@@ -1769,7 +1838,9 @@ mod tests {
     /// command line can give, and a default is one of them.
     #[test]
     fn every_param_declares_one_domain() {
+        let console = &crate::output::ConsoleSession::new();
         let benches = single(
+            console,
             "domains",
             "[bench.c]\nscript = \"x = 1\"\nparams.cache = { choices = [\"cold\", \"warm\"] }\n\
              params.row = { validated = true }\nparams.label = { free = true }\n\
@@ -1827,6 +1898,7 @@ mod tests {
             ),
         ] {
             let err = err_of(
+                console,
                 name,
                 &format!("[bench.c]\nscript = \"x = 1\"\nparams.p = {decl}\n"),
             );
@@ -1834,6 +1906,7 @@ mod tests {
         }
         // Under `split = false` a choice may hold a `,`.
         let benches = single(
+            console,
             "choices_unsplit",
             "[bench.c]\nscript = \"x = 1\"\nparams.p = { choices = [\"a,b\"], split = false, \
              default = \"a,b\" }\n",
@@ -1842,6 +1915,7 @@ mod tests {
         assert!(!benches["c"].params["p"].split);
         // `false` is no declaration.
         let err = err_of(
+            console,
             "domain_false",
             "[bench.c]\nscript = \"x = 1\"\nparams.p = { free = false }\n",
         );
@@ -1850,7 +1924,9 @@ mod tests {
 
     #[test]
     fn typed_domains_parse_their_bounds_and_judge_their_defaults() {
+        let console = &crate::output::ConsoleSession::new();
         let benches = single(
+            console,
             "typed",
             "[bench.c]\nscript = \"x = 1\"\n\
              params.jobs = { integer = \"u32\", min = 1, default = \"1,2,4\" }\n\
@@ -1899,6 +1975,7 @@ mod tests {
 
     #[test]
     fn typed_declarations_are_refused_at_load() {
+        let console = &crate::output::ConsoleSession::new();
         for (name, decl, needle) in [
             ("int_width", "{ integer = \"u128\" }", "is not a width"),
             (
@@ -1955,6 +2032,7 @@ mod tests {
             ),
         ] {
             let err = err_of(
+                console,
                 name,
                 &format!("[bench.c]\nscript = \"x = 1\"\nparams.p = {decl}\n"),
             );
@@ -1964,7 +2042,8 @@ mod tests {
 
     #[test]
     fn annotations_load_and_an_invalid_one_refuses() {
-        let benches = single(
+        let console = &crate::output::ConsoleSession::new();
+        let benches = single(console,
             "annotations",
             "[bench.cat]\nscript = \"x = 1\"\ndescription = \"d\"\nversion = 2\n\
              date = 2026-11-08\nchangelog = [{ note = \"n\" }]\nparams.changelog = { free = true }\n",
@@ -1975,6 +2054,7 @@ mod tests {
         assert_eq!(notes.changelog.value().map(Vec::len), Some(1));
         assert!(benches["cat"].params.contains_key("changelog"));
         let err = err_of(
+            console,
             "annotations_quoted_date",
             "[bench.cat]\nscript = \"x = 1\"\ndate = \"2026-11-08\"\n",
         );
@@ -1989,6 +2069,7 @@ mod tests {
     /// style join is left to every other array of tables.
     #[test]
     fn a_changelog_is_replaced_whole_across_layers() {
+        let console = &crate::output::ConsoleSession::new();
         let log = |body: &str| -> (Vec<String>, Option<PathBuf>) {
             let dir = tree(
                 &format!("changelog_layers_{}", body.len()),
@@ -2008,7 +2089,7 @@ mod tests {
                     ),
                 ],
             );
-            let (_, cfg, _, sources) = super::super::load_with_sources(&dir).unwrap();
+            let (_, cfg, _, sources) = super::super::load_with_sources(console, &dir).unwrap();
             let notes: Vec<String> = cfg.benches["cat"]
                 .annotations
                 .changelog
@@ -2032,18 +2113,21 @@ mod tests {
 
     #[test]
     fn data_is_an_uninterpreted_table() {
+        let console = &crate::output::ConsoleSession::new();
         // Including a `datasets` table holding `sha256`, which in a host
         // section is the retired digest key.
         single(
+            console,
             "data_opaque",
             "[data.datasets.x]\nsha256 = \"project data\"\n[data.workloads.w]\nanything = [1, 2]\n",
         )
         .unwrap();
-        assert!(err_of("data_scalar", "data = 1\n").contains("data must be a table"));
+        assert!(err_of(console, "data_scalar", "data = 1\n").contains("data must be a table"));
     }
 
     #[test]
     fn hosts_named_like_the_bench_sections_use_the_host_namespace() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = tree(
             "host_namespace",
             &[(
@@ -2051,7 +2135,7 @@ mod tests {
                 "project = \"p\"\n[host.data]\nport = 1\n[host.bench]\nport = 2\n",
             )],
         );
-        let (_, cfg, _) = super::super::load(&dir).unwrap();
+        let (_, cfg, _) = super::super::load(console, &dir).unwrap();
         let hosts: HashMap<&str, Option<u16>> = cfg
             .hosts
             .iter()

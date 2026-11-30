@@ -6,6 +6,7 @@
 use super::bench::BenchRun;
 use crate::db;
 use crate::error::DevError;
+use crate::output::ConsoleSession;
 use crate::sidecar::{CallSpan, Counter, Marker, Sample, StoredSinkEnd};
 use crate::sidecar_fmt::Process;
 
@@ -19,12 +20,16 @@ pub(super) enum Source<'a> {
 
 impl Source<'_> {
     /// Resolve the selection, print its provenance and warn about capture loss.
-    pub(super) fn run_filter(&self, run_arg: Option<&str>) -> Result<Option<usize>, DevError> {
+    pub(super) fn run_filter(
+        &self,
+        console: &ConsoleSession,
+        run_arg: Option<&str>,
+    ) -> Result<Option<usize>, DevError> {
         match self {
-            Self::Typed { store, id } => super::resolve_run_filter(store, id, run_arg),
+            Self::Typed { store, id } => super::resolve_run_filter(console, store, id, run_arg),
             Self::Bench(run) => {
-                run.print_header();
-                run.warn_and_show();
+                run.print_header(console);
+                run.warn_and_show(console);
                 Ok(run.filter())
             }
         }
@@ -79,10 +84,10 @@ impl Source<'_> {
     }
 
     /// What is known of run `run`'s process.
-    pub(super) fn process(&self, run: usize) -> Process {
+    pub(super) fn process(&self, console: &ConsoleSession, run: usize) -> Process {
         match self {
             Self::Typed { .. } => Process::Sampled,
-            Self::Bench(bench) => bench.process(run),
+            Self::Bench(bench) => bench.process(console, run),
         }
     }
 
@@ -104,11 +109,15 @@ impl Source<'_> {
     }
 
     /// The selected process wall, when a measurement recorded one.
-    pub(super) fn stall_wall_us(&self, run: usize) -> Result<Option<i64>, DevError> {
+    pub(super) fn stall_wall_us(
+        &self,
+        console: &ConsoleSession,
+        run: usize,
+    ) -> Result<Option<i64>, DevError> {
         let Self::Typed { store, id } = self else {
-            return Ok(self.process(run).wall_us());
+            return Ok(self.process(console, run).wall_us());
         };
-        let Some(row) = store.result_preview(id)? else {
+        let Some(row) = store.result_preview(console, id)? else {
             return Ok(None);
         };
         let (best, total) = store.query_sidecar_meta(id)?;
@@ -125,6 +134,7 @@ impl Source<'_> {
     /// at every kind of record, before any view filter narrows them.
     pub(super) fn check_call(
         &self,
+        console: &ConsoleSession,
         run: Option<usize>,
         call: Option<&str>,
     ) -> Result<(), DevError> {
@@ -138,7 +148,7 @@ impl Source<'_> {
             )));
         }
         if let Self::Bench(bench) = self {
-            return bench.check_call(run, call);
+            return bench.check_call(console, run, call);
         }
         // A call is known by its boundaries, its markers, its counters or its
         // sink records: a sealed call with an empty snapshot may emit nothing

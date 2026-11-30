@@ -25,6 +25,7 @@
 //! share the file inventory from `tracked_files`. `CodepointSet` holds the
 //! allow and ban singletons and ranges.
 
+use crate::output::ConsoleSession;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -474,8 +475,11 @@ fn has_scanned_extension(rel: &Path) -> bool {
 }
 
 /// Tracked plus untracked-not-ignored files, via `git ls-files`.
-pub(crate) fn tracked_files(project_root: &Path) -> Result<Vec<PathBuf>, DevError> {
-    crate::git::visible_paths(project_root)
+pub(crate) fn tracked_files(
+    console: &ConsoleSession,
+    project_root: &Path,
+) -> Result<Vec<PathBuf>, DevError> {
+    crate::git::visible_paths(console, project_root)
 }
 
 #[cfg(test)]
@@ -523,11 +527,12 @@ mod tests {
 
     #[test]
     fn scan_walks_git_files_and_reads_their_contents() {
-        let root = crate::scope::test_git_tree("gremlins", "scan_tree");
+        let console = &crate::output::ConsoleSession::new();
+        let root = crate::scope::test_git_tree(console, "gremlins", "scan_tree");
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/lib.rs"), "// source \u{2014} note\n").unwrap();
 
-        let tree = crate::scope::TreeSnapshot::load(&root).unwrap();
+        let tree = crate::scope::TreeSnapshot::load(console, &root).unwrap();
         let found = scan(&tree, None).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].path.as_ref(), Path::new("src/lib.rs"));
@@ -626,8 +631,9 @@ mod tests {
 
     #[test]
     fn unreadable_in_scope_file_is_an_error_but_a_deleted_one_is_not() {
-        let dir = crate::scope::test_git_tree("gremlins", "unreadable");
-        let tree = crate::scope::TreeSnapshot::load(&dir).unwrap();
+        let console = &crate::output::ConsoleSession::new();
+        let dir = crate::scope::test_git_tree(console, "gremlins", "unreadable");
+        let tree = crate::scope::TreeSnapshot::load(console, &dir).unwrap();
         // A directory with a scannable name cannot be read as a file.
         let as_dir = dir.join("odd.md");
         std::fs::create_dir_all(&as_dir).unwrap();
@@ -774,14 +780,15 @@ mod tests {
 
     #[test]
     fn scan_and_fix_follow_include() {
-        let root = crate::scope::test_git_tree("gremlins", "include_tree");
+        let console = &crate::output::ConsoleSession::new();
+        let root = crate::scope::test_git_tree(console, "gremlins", "include_tree");
         std::fs::write(root.join("LICENSE"), "MIT \u{2014} see below\n").unwrap();
         std::fs::write(root.join("NOTICE"), "untouched \u{2014}\n").unwrap();
         std::fs::create_dir_all(root.join("vendor")).unwrap();
         std::fs::write(root.join("vendor/LICENSE"), "vendored \u{2014}\n").unwrap();
         let cfg = include_config(&["LICENSE", "vendor/LICENSE"], &["vendor"]);
 
-        let tree = crate::scope::TreeSnapshot::load(&root).unwrap();
+        let tree = crate::scope::TreeSnapshot::load(console, &root).unwrap();
         let found = scan(&tree, Some(&cfg)).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].path.as_ref(), Path::new("LICENSE"));
@@ -807,17 +814,19 @@ mod tests {
 
     #[test]
     fn fix_keeps_summaries_when_a_later_read_fails() {
-        let root = crate::scope::test_git_tree("gremlins", "partial_fix");
+        let console = &crate::output::ConsoleSession::new();
+        let root = crate::scope::test_git_tree(console, "gremlins", "partial_fix");
         for rel in ["first.md", "second.md"] {
             std::fs::write(root.join(rel), "\u{2014}\n").unwrap();
         }
         crate::git::run(
+            console,
             &root,
             "add",
             ["add", "--force", "--", "first.md", "second.md"],
         )
         .unwrap();
-        let tree = crate::scope::TreeSnapshot::load(&root).unwrap();
+        let tree = crate::scope::TreeSnapshot::load(console, &root).unwrap();
         let [first, second] = tree.files() else {
             panic!("expected two files");
         };

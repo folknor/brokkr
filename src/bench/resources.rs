@@ -19,6 +19,7 @@
 //! output or a spool), `write()` an output's alone; a scratch handle names a
 //! directory, which none of them takes.
 
+use crate::output::ConsoleSession;
 use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -156,9 +157,13 @@ pub(crate) struct Resources {
 
 impl Resources {
     /// Admit an iteration reading `inputs`, its directory in `location`.
-    pub(crate) fn open(location: &Path, inputs: &[PathBuf]) -> Result<Self, DevError> {
+    pub(crate) fn open(
+        console: &ConsoleSession,
+        location: &Path,
+        inputs: &[PathBuf],
+    ) -> Result<Self, DevError> {
         Ok(Self {
-            iteration: Iteration::admit(location, inputs)?,
+            iteration: Iteration::admit(console, location, inputs)?,
             inputs: inputs
                 .iter()
                 .map(|path| Handle {
@@ -191,9 +196,13 @@ impl Resources {
         })
     }
 
-    pub(crate) fn scratch(&mut self, name: &str) -> Result<Handle, DevError> {
+    pub(crate) fn scratch(
+        &mut self,
+        console: &ConsoleSession,
+        name: &str,
+    ) -> Result<Handle, DevError> {
         Ok(Handle {
-            path: self.iteration.scratch(name)?,
+            path: self.iteration.scratch(console, name)?,
             origin: Origin::Scratch,
         })
     }
@@ -203,21 +212,24 @@ impl Resources {
     /// hotpath report made for it (`Call::report`).
     pub(crate) fn call(
         &mut self,
+        console: &ConsoleSession,
         access: &[(PathBuf, Access)],
         stdin: Option<&Handle>,
         report: bool,
     ) -> Result<Call, DevError> {
-        self.iteration.call(access, stdin.map(Handle::path), report)
+        self.iteration
+            .call(console, access, stdin.map(Handle::path), report)
     }
 
     /// A finished call's hotpath report, `None` when it holds more than
     /// `limit` bytes (counted as read).
     pub(crate) fn read_report(
         &mut self,
+        console: &ConsoleSession,
         path: &Path,
         limit: usize,
     ) -> Result<Option<Vec<u8>>, DevError> {
-        let file = self.iteration.open_file(path)?;
+        let file = self.iteration.open_file(console, path)?;
         let mut bytes = Vec::new();
         let cap = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
         file.take(cap).read_to_end(&mut bytes).map_err(|e| {
@@ -228,8 +240,13 @@ impl Resources {
 
     /// The whole file `handle` names, refused past `limit` bytes (counted
     /// as read, not as the file says).
-    pub(crate) fn read(&mut self, handle: &Handle, limit: usize) -> Result<Vec<u8>, DevError> {
-        let file = self.open_file(handle)?;
+    pub(crate) fn read(
+        &mut self,
+        console: &ConsoleSession,
+        handle: &Handle,
+        limit: usize,
+    ) -> Result<Vec<u8>, DevError> {
+        let file = self.open_file(console, handle)?;
         let mut bytes = Vec::new();
         let cap = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
         file.take(cap).read_to_end(&mut bytes).map_err(|e| {
@@ -248,31 +265,48 @@ impl Resources {
     }
 
     /// The size of the file `handle` names, from its open descriptor.
-    pub(crate) fn filesize(&mut self, handle: &Handle) -> Result<u64, DevError> {
-        let file = self.open_file(handle)?;
+    pub(crate) fn filesize(
+        &mut self,
+        console: &ConsoleSession,
+        handle: &Handle,
+    ) -> Result<u64, DevError> {
+        let file = self.open_file(console, handle)?;
         Ok(file.metadata()?.len())
     }
 
     /// An input opened for page-cache preparation, admitted as `read()`
     /// admits it: every later step acts on this descriptor.
-    pub(crate) fn open_input(&mut self, handle: &Handle) -> Result<std::fs::File, DevError> {
+    pub(crate) fn open_input(
+        &mut self,
+        console: &ConsoleSession,
+        handle: &Handle,
+    ) -> Result<std::fs::File, DevError> {
         handle.preparable()?;
-        self.open_file(handle)
+        self.open_file(console, handle)
     }
 
-    fn open_file(&mut self, handle: &Handle) -> Result<std::fs::File, DevError> {
+    fn open_file(
+        &mut self,
+        console: &ConsoleSession,
+        handle: &Handle,
+    ) -> Result<std::fs::File, DevError> {
         handle.openable()?;
-        self.iteration.open_file(&handle.path)
+        self.iteration.open_file(console, &handle.path)
     }
 
     /// Replace the file an output handle names with `contents`.
-    pub(crate) fn write(&mut self, handle: &Handle, contents: &[u8]) -> Result<(), DevError> {
+    pub(crate) fn write(
+        &mut self,
+        console: &ConsoleSession,
+        handle: &Handle,
+        contents: &[u8],
+    ) -> Result<(), DevError> {
         handle.rewritable()?;
-        self.iteration.write_file(&handle.path, contents)
+        self.iteration.write_file(console, &handle.path, contents)
     }
 
-    pub(crate) fn release(self) -> Result<(), DevError> {
-        self.iteration.release()
+    pub(crate) fn release(self, console: &ConsoleSession) -> Result<(), DevError> {
+        self.iteration.release(console)
     }
 }
 
@@ -401,50 +435,54 @@ mod tests {
     /// reads and writes.
     #[test]
     fn handles_drive_an_iteration() {
+        let console = &crate::output::ConsoleSession::new();
         let _lock = crate::test_scratch::process_global_lock();
         let root = crate::test_scratch::scratch("bench_resources", "drive");
         let input = root.join("in.txt");
         std::fs::write(&input, b"x").unwrap();
-        let mut resources = Resources::open(&root, std::slice::from_ref(&input)).unwrap();
+        let mut resources = Resources::open(console, &root, std::slice::from_ref(&input)).unwrap();
         let input = resources.inputs()[0].clone();
         assert_eq!(input.origin, Origin::Input);
         let out = resources.output("o").unwrap();
-        let scratch = resources.scratch("s").unwrap();
+        let scratch = resources.scratch(console, "s").unwrap();
         assert!(scratch.path().is_dir() && !out.path().exists());
         assert_eq!(scratch.default_access(), Access::Write);
         let access = call_access(&[&input, &out], &[], &[], None).unwrap();
         let spool = resources
-            .call(&access, None, false)
+            .call(console, &access, None, false)
             .unwrap()
-            .finish()
+            .finish(console)
             .unwrap();
         let spool = spool_handle(&spool);
         assert!(call_access(&[], &[], &[&spool], None).is_err());
         let access = call_access(&[&spool], &[&out], &[], None).unwrap();
         resources
-            .call(&access, None, false)
+            .call(console, &access, None, false)
             .unwrap()
-            .finish()
+            .finish(console)
             .unwrap();
 
-        assert_eq!(resources.read(&input, 16).unwrap(), b"x");
+        assert_eq!(resources.read(console, &input, 16).unwrap(), b"x");
         assert!(
             resources
-                .read(&input, 0)
+                .read(console, &input, 0)
                 .unwrap_err()
                 .to_string()
                 .contains("more than 0")
         );
-        resources.write(&out, b"written").unwrap();
-        resources.write(&out, b"again").unwrap();
-        assert_eq!(resources.read(&out, 16).unwrap(), b"again");
-        assert_eq!(resources.filesize(&out).unwrap(), 5);
-        assert_eq!(resources.filesize(&spool).unwrap(), 0);
+        resources.write(console, &out, b"written").unwrap();
+        resources.write(console, &out, b"again").unwrap();
+        assert_eq!(resources.read(console, &out, 16).unwrap(), b"again");
+        assert_eq!(resources.filesize(console, &out).unwrap(), 5);
+        assert_eq!(resources.filesize(console, &spool).unwrap(), 0);
         for refused in [&input, &spool, &scratch] {
-            assert!(resources.write(refused, b"no").is_err(), "{refused:?}");
+            assert!(
+                resources.write(console, refused, b"no").is_err(),
+                "{refused:?}"
+            );
         }
-        assert!(resources.read(&scratch, 16).is_err());
+        assert!(resources.read(console, &scratch, 16).is_err());
         assert_eq!(std::fs::read(input.path()).unwrap(), b"x");
-        resources.release().unwrap();
+        resources.release(console).unwrap();
     }
 }

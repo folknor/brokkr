@@ -8,6 +8,7 @@ use super::query::{
 };
 use super::schema::SELECT_COLS;
 use crate::error::DevError;
+use crate::output::ConsoleSession;
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -22,6 +23,7 @@ impl ResultsDb {
     ///
     pub fn query_compare(
         &self,
+        console: &ConsoleSession,
         a: &str,
         b: &str,
         filter: &QueryFilter,
@@ -45,8 +47,8 @@ impl ResultsDb {
             "SELECT {SELECT_COLS} FROM runs WHERE {} ORDER BY command, mode, id DESC",
             clauses.join(" AND ")
         );
-        let mut rows_a = query_commit_filtered(&self.conn, &sql, a, &params)?;
-        let mut rows_b = query_commit_filtered(&self.conn, &sql, b, &params)?;
+        let mut rows_a = query_commit_filtered(console, &self.conn, &sql, a, &params)?;
+        let mut rows_b = query_commit_filtered(console, &self.conn, &sql, b, &params)?;
         for row in rows_a.iter_mut().chain(rows_b.iter_mut()) {
             load_children(&self.conn, row)?;
         }

@@ -44,6 +44,7 @@
 //! selection. Results stay keyed by criterion's benchmark path, which two
 //! targets can share, as under plain criterion.
 
+use crate::output::ConsoleSession;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -190,7 +191,7 @@ impl Store {
     /// A fresh, empty staged home with its criterion tree, every directory
     /// from the state root down real. Whatever an interrupted run left there
     /// is removed first; the lock makes the stage this process's alone.
-    pub fn fresh_stage(&self) -> Result<PathBuf, DevError> {
+    pub fn fresh_stage(&self, console: &ConsoleSession) -> Result<PathBuf, DevError> {
         let labels = self.labels();
         let stage = self.stage();
         // Remove the stale stage before measuring the headroom available for
@@ -198,16 +199,16 @@ impl Store {
         if crate::clean::layout::ProjectState::existing_store_dir_under(self.state_root(), &labels)? {
             remove_owned(&stage)?;
         }
-        crate::disk_gate::check_paths(&[("Criterion staging", &labels)])?;
+        crate::disk_gate::check_paths(console, &[("Criterion staging", &labels)])?;
         crate::clean::layout::store_dir_under(self.state_root(), &Self::criterion_of(&stage))?;
         Ok(stage)
     }
 
     /// Remove the stage after the commit point or an abandoned run. A failure
     /// is a warning: the next run removes it again.
-    pub fn discard_stage(&self) {
+    pub fn discard_stage(&self, console: &ConsoleSession) {
         if let Err(error) = remove_owned(&self.stage()) {
-            crate::output::warn(&format!(
+            console.warn(&format!(
                 "crit: could not remove the staged baseline home: {error}"
             ));
         }
@@ -217,7 +218,12 @@ impl Store {
     /// `replacing` says a current-layout home is there to exchange with;
     /// otherwise the rename refuses to replace anything. Whatever the
     /// exchange displaced is removed afterwards, a failure there only warned.
-    pub fn publish(&self, label: &str, replacing: bool) -> Result<(), DevError> {
+    pub fn publish(
+        &self,
+        console: &ConsoleSession,
+        label: &str,
+        replacing: bool,
+    ) -> Result<(), DevError> {
         let stage = self.stage();
         let home = self.label_home(label);
         let flags = if replacing {
@@ -228,7 +234,7 @@ impl Store {
         rename2(&stage, &home, flags).map_err(|error| {
             DevError::io_at(format!("could not publish baseline '{label}' at"), &home, error)
         })?;
-        self.discard_stage();
+        self.discard_stage(console);
         Ok(())
     }
 }
@@ -724,25 +730,26 @@ mod tests {
     /// existing one by exchange, and the displaced home is removed.
     #[test]
     fn publishing_swaps_the_whole_home() {
+        let console = &crate::output::ConsoleSession::new();
         let state = crate::test_scratch::scratch("crit_store", "publish");
         let store = Store::new(state.join("bench"));
-        let stage = store.fresh_stage().unwrap();
+        let stage = store.fresh_stage(console).unwrap();
         std::fs::write(Store::stamp_of(&stage), "k=1\n").unwrap();
-        store.publish("x", false).unwrap();
+        store.publish(console, "x", false).unwrap();
         let home = store.label_home("x");
         assert_eq!(
             std::fs::read_to_string(home.join(STAMP_FILE)).unwrap(),
             "k=1\n"
         );
 
-        let stage = store.fresh_stage().unwrap();
+        let stage = store.fresh_stage(console).unwrap();
         std::fs::write(Store::stamp_of(&stage), "k=2\n").unwrap();
-        assert!(store.publish("x", false).is_err());
+        assert!(store.publish(console, "x", false).is_err());
         assert_eq!(
             std::fs::read_to_string(home.join(STAMP_FILE)).unwrap(),
             "k=1\n"
         );
-        store.publish("x", true).unwrap();
+        store.publish(console, "x", true).unwrap();
         assert_eq!(
             std::fs::read_to_string(home.join(STAMP_FILE)).unwrap(),
             "k=2\n"
@@ -755,6 +762,7 @@ mod tests {
     /// the link's target.
     #[test]
     fn a_linked_directory_on_the_chain_refuses_the_stage() {
+        let console = &crate::output::ConsoleSession::new();
         for (case, linked) in [("bench", "bench"), ("labels", "bench/labels")] {
             let base = crate::test_scratch::scratch("crit_store", &format!("linked_{case}"));
             let state = base.join("state");
@@ -764,7 +772,7 @@ mod tests {
             std::fs::create_dir_all(link.parent().unwrap()).unwrap();
             std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
             let store = Store::new(state.join("bench"));
-            assert!(store.fresh_stage().is_err(), "{case}");
+            assert!(store.fresh_stage(console).is_err(), "{case}");
             assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0, "{case}");
         }
     }

@@ -11,6 +11,7 @@
 //! enumerates `mime`, `mime_guess`, ... instead of erroring out -
 //! matches what people kept hand-rolling against `cargo metadata`.
 
+use crate::output::ConsoleSession;
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -20,17 +21,19 @@ use crate::error::DevError;
 use crate::output;
 
 pub(super) fn run_focus(
+    console: &ConsoleSession,
     project_root: &Path,
     spec: &str,
     target: Option<&str>,
     json: bool,
 ) -> Result<(), DevError> {
     let (name, version) = parse_spec(spec)?;
-    let unfiltered = load_metadata(project_root)?;
-    let (projected, projection) = project_metadata(project_root, &unfiltered, target)?;
+    let unfiltered = load_metadata(console, project_root)?;
+    let (projected, projection) = project_metadata(console, project_root, &unfiltered, target)?;
 
     if has_exact_match(&projected, name, version) {
         return emit_traces(
+            console,
             &projected,
             &exact_predicate(name, version),
             None,
@@ -43,6 +46,7 @@ pub(super) fn run_focus(
         let view = if target.is_some() { "target" } else { "host" };
         let note = format!("{spec}: not in {view}-filtered graph; showing all-target chains");
         return emit_traces(
+            console,
             &unfiltered,
             &exact_predicate(name, version),
             Some(&note),
@@ -67,10 +71,11 @@ pub(super) fn run_focus(
         "no exact match for {spec:?}; showing {match_count} substring match{}",
         if match_count == 1 { "" } else { "es" }
     );
-    emit_traces(&unfiltered, &predicate, Some(&note), None, json)
+    emit_traces(console, &unfiltered, &predicate, Some(&note), None, json)
 }
 
 fn emit_traces(
+    console: &ConsoleSession,
     md: &CargoMetadata,
     predicate: &dyn Fn(&CargoPackage) -> bool,
     prefix_note: Option<&str>,
@@ -88,10 +93,10 @@ fn emit_traces(
     let reachable = md.normal_reachable_from_members();
     if !json {
         if let Some(note) = prefix_note {
-            output::deps_msg(note);
+            console.deps_msg(note);
         }
         if let Some(projection) = projection {
-            render::render_projection(projection);
+            render::render_projection(console, projection);
         }
     }
     for p in targets {
@@ -121,13 +126,13 @@ fn emit_traces(
                     "could not serialize dependency focus result: {error}"
                 ))
             })?;
-            output::try_data_stdout(&line)?;
+            console.try_data_stdout(&line)?;
             continue;
         }
         // Keep the source and manifest complete. Long URLs and paths remain
         // distinguishable in redirected reports without a terminal width.
         let chain_label = output::count(chains.len(), "chain");
-        output::deps_msg(&format!(
+        console.deps_msg(&format!(
             "{} {}  source={}  manifest={}  ({chain_label})",
             p.name,
             p.version,
@@ -135,9 +140,9 @@ fn emit_traces(
             output::path(manifest_path),
         ));
         if chains.is_empty() {
-            output::deps_msg("  (no Normal-kind path from a workspace member)");
+            console.deps_msg("  (no Normal-kind path from a workspace member)");
         }
-        render_chains(&chains);
+        render_chains(console, &chains);
     }
     Ok(())
 }
@@ -213,11 +218,11 @@ fn chains_to_workspace<'a>(
     chains
 }
 
-fn render_chains(chains: &[Chain<'_>]) {
+fn render_chains(console: &ConsoleSession, chains: &[Chain<'_>]) {
     for group in chains.chunk_by(|a, b| a.labels == b.labels) {
         let [first, rest @ ..] = group else { continue };
         if rest.is_empty() {
-            output::deps_msg(&format!("  {}", first.labels.join(" -> ")));
+            console.deps_msg(&format!("  {}", first.labels.join(" -> ")));
             continue;
         }
 
@@ -243,7 +248,7 @@ fn render_chains(chains: &[Chain<'_>]) {
                     }
                 })
                 .collect();
-            output::deps_msg(&format!("  {}", labels.join(" -> ")));
+            console.deps_msg(&format!("  {}", labels.join(" -> ")));
         }
     }
 }

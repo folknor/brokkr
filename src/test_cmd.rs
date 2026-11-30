@@ -85,8 +85,12 @@ mod tests {
 
     /// `sweep`'s one request under `brokkr test -p pkg`: the package flags
     /// as the run's override spells them, with the sweep's features.
-    fn one_package(sweep: &PlannedSweep, pkg: &str) -> check_cmd::ResolutionRun {
-        let sel = selection_for(std::slice::from_ref(sweep), pkg);
+    fn one_package(
+        console: &crate::output::ConsoleSession,
+        sweep: &PlannedSweep,
+        pkg: &str,
+    ) -> check_cmd::ResolutionRun {
+        let sel = selection_for(console, std::slice::from_ref(sweep), pkg);
         single_run(
             sweep,
             sel.attempt(crate::check_cmd::LaneIdx::new(0)).unwrap(),
@@ -96,18 +100,24 @@ mod tests {
     }
 
     /// `brokkr test`'s selection for `pkg`, every sweep resolving to release.
-    fn selection_for(sweeps: &[PlannedSweep], pkg: &str) -> check_cmd::PhaseSelection {
-        selection_under(sweeps, pkg, None)
+    fn selection_for(
+        console: &crate::output::ConsoleSession,
+        sweeps: &[PlannedSweep],
+        pkg: &str,
+    ) -> check_cmd::PhaseSelection {
+        selection_under(console, sweeps, pkg, None)
     }
 
     /// The selection under `--debug` (`Some(true)`), `--release`
     /// (`Some(false)`) or neither, with no `[test]` section.
     fn selection_under(
+        console: &crate::output::ConsoleSession,
         sweeps: &[PlannedSweep],
         pkg: &str,
         profile_override: Option<bool>,
     ) -> check_cmd::PhaseSelection {
         check_cmd::PhaseSelection::for_brokkr_test(
+            console,
             sweeps,
             pkg,
             check_cmd::TestPackageSource::Cli,
@@ -122,8 +132,12 @@ mod tests {
     }
 
     /// The sweeps a `brokkr test -p pkg` run would build, in order.
-    fn attempted<'a>(sweeps: &'a [PlannedSweep], pkg: &str) -> Vec<&'a str> {
-        let sel = selection_for(sweeps, pkg);
+    fn attempted<'a>(
+        console: &crate::output::ConsoleSession,
+        sweeps: &'a [PlannedSweep],
+        pkg: &str,
+    ) -> Vec<&'a str> {
+        let sel = selection_for(console, sweeps, pkg);
         sweeps
             .iter()
             .zip(sel.entries().iter())
@@ -422,8 +436,9 @@ mod tests {
     /// every example.
     #[test]
     fn the_prebuild_selects_the_test_targets() {
+        let console = &crate::output::ConsoleSession::new();
         let sweep = crate::profile::PlannedSweep::from(crate::profile::SweepDecl::default());
-        let run = one_package(&sweep, "pkg");
+        let run = one_package(console, &sweep, "pkg");
         let shape = BuildShape {
             sweep: &sweep,
             config_args: &[],
@@ -453,6 +468,7 @@ mod tests {
     /// that exists to run one harness does not compile every other one.
     #[test]
     fn a_selecting_sweep_prebuilds_only_its_targets() {
+        let console = &crate::output::ConsoleSession::new();
         let sweep = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
             filters: crate::profile::LaneFilters {
                 targets: vec![
@@ -463,7 +479,7 @@ mod tests {
             },
             ..crate::profile::SweepDecl::default()
         });
-        let run = one_package(&sweep, "pkg");
+        let run = one_package(console, &sweep, "pkg");
         let shape = BuildShape {
             sweep: &sweep,
             config_args: &[],
@@ -586,12 +602,14 @@ mod tests {
     /// so it neither runs with no selector (every harness) nor absorbs a twin.
     #[test]
     fn an_untargeted_sweep_is_excluded_and_selections_do_not_dedupe() {
+        let console = &crate::output::ConsoleSession::new();
         let sweeps = vec![
             selecting("one", &[], vec![test_target("alpha")]),
             selecting("two", &[], vec![test_target("beta")]),
             selecting("none", &[], Vec::new()),
         ];
         let sel = check_cmd::PhaseSelection::for_brokkr_test(
+            console,
             &sweeps,
             "pkg",
             check_cmd::TestPackageSource::Cli,
@@ -632,11 +650,12 @@ mod tests {
     /// The doc-only run is `cargo test --doc NAME` with the same libtest half.
     #[test]
     fn the_doc_only_run_shares_the_libtest_half() {
+        let console = &crate::output::ConsoleSession::new();
         let sweep = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
             lane_exec: crate::profile::LaneExec::doc_only(),
             ..crate::profile::SweepDecl::default()
         });
-        let one = one_package(&sweep, "pkg");
+        let one = one_package(console, &sweep, "pkg");
         let shape = BuildShape {
             sweep: &sweep,
             config_args: &[],
@@ -875,9 +894,10 @@ mod tests {
 
     #[test]
     fn decide_sweeps_no_config_returns_legacy_default() {
+        let console = &crate::output::ConsoleSession::new();
         // No `[test]`, no `[[check]]` - the project hasn't migrated.
         // Single `--all-features` sweep, matching pre-redesign behaviour.
-        let sweeps = decide_sweeps(None, &[], std::path::Path::new(".")).unwrap();
+        let sweeps = decide_sweeps(console, None, &[], std::path::Path::new(".")).unwrap();
         assert_eq!(sweeps.len(), 1);
         assert_eq!(sweeps[0].label, "all-features");
         assert_eq!(sweeps[0].features.configured_key(), vec!["--all-features"]);
@@ -886,6 +906,7 @@ mod tests {
 
     #[test]
     fn decide_sweeps_iterates_check_entries_when_no_default_profile() {
+        let console = &crate::output::ConsoleSession::new();
         // `[[check]]` configured, but no default_profile - every entry
         // runs in declaration order.
         let entries = vec![
@@ -904,7 +925,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let sweeps = decide_sweeps(None, &entries, std::path::Path::new(".")).unwrap();
+        let sweeps = decide_sweeps(console, None, &entries, std::path::Path::new(".")).unwrap();
         assert_eq!(sweeps.len(), 2);
         assert_eq!(sweeps[0].label, "all");
         assert_eq!(
@@ -921,6 +942,7 @@ mod tests {
 
     #[test]
     fn decide_sweeps_uses_default_profile_when_set() {
+        let console = &crate::output::ConsoleSession::new();
         let toml_text = r#"
 default_profile = "tier1"
 
@@ -944,7 +966,13 @@ sweeps = ["all", "consumer"]
                 ..Default::default()
             },
         ];
-        let sweeps = decide_sweeps(Some(&test_cfg), &entries, std::path::Path::new(".")).unwrap();
+        let sweeps = decide_sweeps(
+            console,
+            Some(&test_cfg),
+            &entries,
+            std::path::Path::new("."),
+        )
+        .unwrap();
         assert_eq!(sweeps.len(), 2);
         assert_eq!(sweeps[0].label, "all");
         assert_eq!(sweeps[0].build_packages, vec!["pbfhogg-cli"]);
@@ -985,31 +1013,51 @@ lanes = ["tier1", "serial"]
 
     #[test]
     fn decide_sweeps_keeps_every_lane_undeduped() {
+        let console = &crate::output::ConsoleSession::new();
         // decide_sweeps does not dedupe: it hands `run` the full lane list so
         // `--sweep` can see both lane-qualified labels. The collapse is the
         // run's selection's job, after `--sweep`.
         let (test_cfg, entries) = lanes_cfg();
-        let sweeps = decide_sweeps(Some(&test_cfg), &entries, std::path::Path::new(".")).unwrap();
+        let sweeps = decide_sweeps(
+            console,
+            Some(&test_cfg),
+            &entries,
+            std::path::Path::new("."),
+        )
+        .unwrap();
         assert_eq!(sweeps.len(), 2);
         assert_eq!(sweeps[0].label, "tier1/all");
         assert_eq!(sweeps[1].label, "serial/all");
         assert_eq!(
-            resolve_sweeps(Some(&test_cfg), &entries, None, std::path::Path::new("."))
-                .unwrap()
-                .len(),
+            resolve_sweeps(
+                console,
+                Some(&test_cfg),
+                &entries,
+                None,
+                std::path::Path::new(".")
+            )
+            .unwrap()
+            .len(),
             2
         );
     }
 
     #[test]
     fn the_selection_collapses_lanes_that_execute_identically() {
+        let console = &crate::output::ConsoleSession::new();
         // With the user's <name> as the only filter, the two lanes' runs are
         // identical, so the selection attempts the first and dedupes the
         // second onto it.
         let (test_cfg, entries) = lanes_cfg();
-        let sweeps = decide_sweeps(Some(&test_cfg), &entries, std::path::Path::new(".")).unwrap();
-        assert_eq!(attempted(&sweeps, "pkg"), vec!["tier1/all"]);
-        let sel = selection_for(&sweeps, "pkg");
+        let sweeps = decide_sweeps(
+            console,
+            Some(&test_cfg),
+            &entries,
+            std::path::Path::new("."),
+        )
+        .unwrap();
+        assert_eq!(attempted(console, &sweeps, "pkg"), vec!["tier1/all"]);
+        let sel = selection_for(console, &sweeps, "pkg");
         assert!(
             matches!(sel.entry(crate::check_cmd::LaneIdx::new(1)), Some(LaneEntry::Deduped(d)) if d.onto() == crate::check_cmd::LaneIdx::new(0))
         );
@@ -1021,23 +1069,26 @@ lanes = ["tier1", "serial"]
 
     #[test]
     fn select_then_dedupe_resolves_lane_qualified_label() {
+        let console = &crate::output::ConsoleSession::new();
         // `--sweep serial/all` must resolve even though serial/all
         // executes what tier1/all does and would be deduped away. Selecting
         // before deduping is what makes the documented lane-qualified label
         // reachable.
         let (test_cfg, entries) = lanes_cfg();
         let sweeps = resolve_sweeps(
+            console,
             Some(&test_cfg),
             &entries,
             Some("serial/all"),
             std::path::Path::new("."),
         )
         .unwrap();
-        assert_eq!(attempted(&sweeps, "pkg"), vec!["serial/all"]);
+        assert_eq!(attempted(console, &sweeps, "pkg"), vec!["serial/all"]);
     }
 
     #[test]
     fn the_selection_spares_sweeps_differing_only_in_test_exclusions() {
+        let console = &crate::output::ConsoleSession::new();
         // Two lanes with the same build shape but different
         // `test_exclude_packages` are NOT identical `brokkr test` runs - one
         // skips the `-p` target, the other runs it. The selection keeps the
@@ -1062,8 +1113,8 @@ lanes = ["tier1", "serial"]
             ..Default::default()
         });
         let sweeps = vec![excludes, permits];
-        assert_eq!(attempted(&sweeps, "pkg-x"), vec!["serial/all"]);
-        let sel = selection_for(&sweeps, "pkg-x");
+        assert_eq!(attempted(console, &sweeps, "pkg-x"), vec!["serial/all"]);
+        let sel = selection_for(console, &sweeps, "pkg-x");
         assert!(matches!(
             sel.entry(crate::check_cmd::LaneIdx::new(0)),
             Some(LaneEntry::Excluded(_))
@@ -1076,6 +1127,7 @@ lanes = ["tier1", "serial"]
     /// doctests.
     #[test]
     fn a_doctest_twin_is_not_collapsed_onto_its_sibling() {
+        let console = &crate::output::ConsoleSession::new();
         let lib = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
             label: "default".into(),
             ..crate::profile::SweepDecl::default()
@@ -1086,11 +1138,15 @@ lanes = ["tier1", "serial"]
             ..crate::profile::SweepDecl::default()
         });
         let sweeps = vec![lib, twin];
-        assert_eq!(attempted(&sweeps, "pkg"), vec!["default", "doctests"]);
+        assert_eq!(
+            attempted(console, &sweeps, "pkg"),
+            vec!["default", "doctests"]
+        );
     }
 
     #[test]
     fn decide_sweeps_carries_profile_env_through() {
+        let console = &crate::output::ConsoleSession::new();
         // Regression: a profile that exports `env = { FOO = "1" }`
         // used to round-trip through `brokkr check` but get silently
         // dropped on `brokkr test`. After consolidation, both paths
@@ -1111,7 +1167,13 @@ env = { BROKKR_TEST_PLATFORM = "1", FOO = "bar" }
             build_packages: Vec::new(),
             ..Default::default()
         }];
-        let sweeps = decide_sweeps(Some(&test_cfg), &entries, std::path::Path::new(".")).unwrap();
+        let sweeps = decide_sweeps(
+            console,
+            Some(&test_cfg),
+            &entries,
+            std::path::Path::new("."),
+        )
+        .unwrap();
         assert_eq!(sweeps.len(), 1);
         assert_eq!(
             sweeps[0]
@@ -1127,6 +1189,7 @@ env = { BROKKR_TEST_PLATFORM = "1", FOO = "bar" }
 
     #[test]
     fn decide_sweeps_default_profile_filters_dropped() {
+        let console = &crate::output::ConsoleSession::new();
         // `brokkr test <name>` uses the user's name as the filter; any
         // `only` / `skip` / `include_ignored` / `test_threads` declared by
         // the profile is intentionally dropped (mixing them with `<name>`
@@ -1151,7 +1214,13 @@ include_ignored = false
             build_packages: Vec::new(),
             ..Default::default()
         }];
-        let sweeps = decide_sweeps(Some(&test_cfg), &entries, std::path::Path::new(".")).unwrap();
+        let sweeps = decide_sweeps(
+            console,
+            Some(&test_cfg),
+            &entries,
+            std::path::Path::new("."),
+        )
+        .unwrap();
         assert_eq!(sweeps.len(), 1);
         assert_eq!(sweeps[0].label, "all");
         let filters = sweeps[0].lane_filters();
@@ -1214,6 +1283,7 @@ include_ignored = false
     /// fails the pre-build before `cargo test` is reached.
     #[test]
     fn pre_build_carries_the_unification_pin_and_the_allow_config() {
+        let console = &crate::output::ConsoleSession::new();
         let sweep = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
             packages: vec!["daemon".to_owned()],
             feature_unification: crate::config::FeatureUnification::Package,
@@ -1225,7 +1295,7 @@ include_ignored = false
         ];
         let args = pre_build_argv(
             &sweep,
-            &support_for(&sweep, "daemon", "daemon"),
+            &support_for(console, &sweep, "daemon", "daemon"),
             &allow,
             crate::config::SweepProfile::Release,
         );
@@ -1244,7 +1314,7 @@ include_ignored = false
         let plain_sweep = crate::profile::PlannedSweep::from(crate::profile::SweepDecl::default());
         let plain = pre_build_argv(
             &plain_sweep,
-            &support_for(&plain_sweep, "core", "bin"),
+            &support_for(console, &plain_sweep, "core", "bin"),
             &[],
             crate::config::SweepProfile::Dev,
         );
@@ -1261,12 +1331,17 @@ include_ignored = false
 
     /// The support request the run's selection plans for `support` when
     /// `brokkr test -p pkg` runs `sweep` with `support` as a build package.
-    fn support_for(sweep: &PlannedSweep, pkg: &str, support: &str) -> check_cmd::SupportRequest {
+    fn support_for(
+        console: &crate::output::ConsoleSession,
+        sweep: &PlannedSweep,
+        pkg: &str,
+        support: &str,
+    ) -> check_cmd::SupportRequest {
         let with = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
             build_packages: vec![support.to_owned()],
             ..sweep.declaration().clone()
         });
-        let sel = selection_for(std::slice::from_ref(&with), pkg);
+        let sel = selection_for(console, std::slice::from_ref(&with), pkg);
         sel.attempt(crate::check_cmd::LaneIdx::new(0))
             .unwrap()
             .support()[0]
@@ -1278,6 +1353,7 @@ include_ignored = false
     /// where cargo rejected every token the narrowed package did not define.
     #[test]
     fn the_run_and_its_support_build_carry_projected_features() {
+        let console = &crate::output::ConsoleSession::new();
         let ws = check_cmd::feature_fixture::piners();
         let sweep = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
             label: "piners".into(),
@@ -1298,6 +1374,7 @@ include_ignored = false
             ..crate::profile::SweepDecl::default()
         });
         let sel = check_cmd::PhaseSelection::for_brokkr_test(
+            console,
             std::slice::from_ref(&sweep),
             "piners-strategy",
             check_cmd::TestPackageSource::Cli,
@@ -1343,12 +1420,13 @@ include_ignored = false
     }
 
     fn ready_sweep<'s>(
+        console: &crate::output::ConsoleSession,
         sweep: &'s PlannedSweep,
         harness: &check_cmd::TestBinary,
         support: &[check_cmd::SupportArtifact],
     ) -> ReadySweep<'s> {
         let hash = test_runner::hash_file(Path::new(&harness.executable)).unwrap();
-        let attempt = selection_for(std::slice::from_ref(sweep), "core")
+        let attempt = selection_for(console, std::slice::from_ref(sweep), "core")
             .attempt(crate::check_cmd::LaneIdx::new(0))
             .unwrap()
             .clone();
@@ -1385,6 +1463,7 @@ include_ignored = false
     /// sweep replaced is drift, and so is a harness rebuilt with other content.
     #[test]
     fn a_sweep_is_held_to_its_prepared_record_before_it_runs() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("test_cmd", "sweep_drift");
         let server = dir.join("server");
         std::fs::write(&server, b"first sweep's server").unwrap();
@@ -1398,7 +1477,7 @@ include_ignored = false
             executable: server.to_string_lossy().into_owned(),
         }];
         let sweep = crate::profile::PlannedSweep::from(crate::profile::SweepDecl::default());
-        let prepared = ready_sweep(&sweep, &harness, &support);
+        let prepared = ready_sweep(console, &sweep, &harness, &support);
         let rebuild = |_: usize| {
             Ok((
                 vec![harness.clone()],
@@ -1446,7 +1525,7 @@ include_ignored = false
 
         // A doc-only sweep has no harness to rebuild but still has its support.
         std::fs::write(&harness_path, b"suite").unwrap();
-        let mut doc = ready_sweep(&sweep, &harness, &support);
+        let mut doc = ready_sweep(console, &sweep, &harness, &support);
         doc.focused = None;
         assert!(
             sweep_drift(&doc, |_| panic!("doc-only sweep has no rebuild"), &support)
@@ -1470,6 +1549,7 @@ include_ignored = false
     /// the refusal is no longer a cargo-free end of a re-preparation.)
     #[test]
     fn a_drifted_sweep_is_rebuilt_before_it_runs() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("test_cmd", "run_ready_recheck");
         let server = dir.join("server");
         std::fs::write(&server, b"the planned server").unwrap();
@@ -1485,10 +1565,11 @@ include_ignored = false
         });
         let mut harness = check_cmd::test_binary_for_tests("core", "test", "suite");
         harness.executable = server.to_string_lossy().into_owned();
-        let mut prepared = ready_sweep(&sweep, &harness, &support);
+        let mut prepared = ready_sweep(console, &sweep, &harness, &support);
         prepared.focused = None;
         let target_dir = dir.join("target");
         let cx = SweepContext {
+            console,
             project: Project::Brokkr,
             project_root: &dir,
             state_root: &dir,
@@ -1502,7 +1583,7 @@ include_ignored = false
             timeout: Some(30),
             timings: None,
         };
-        let settled = settle_sweep(&prepared, &cx, None, 0, 1).unwrap();
+        let settled = settle_sweep(console, &prepared, &cx, None, 0, 1).unwrap();
         assert!(
             matches!(settled, Settled::Rebuilt(_)),
             "the drifted sweep was re-prepared before it ran"
@@ -1651,22 +1732,23 @@ include_ignored = false
 
     #[test]
     fn only_a_failing_run_shows_its_invocation() {
+        let console = &crate::output::ConsoleSession::new();
         let state = RepeatState::default();
         // The dedupe set is what decides a console print: a pass never enters
         // it, a failure enters it once.
-        show_reproduction(&state, false, "bin args (cwd .)");
+        show_reproduction(console, &state, false, "bin args (cwd .)");
         assert!(state.first_hint("bin args (cwd .)"), "a pass left no mark");
-        show_reproduction(&state, true, "other args (cwd .)");
+        show_reproduction(console, &state, true, "other args (cwd .)");
         assert!(
             !state.first_hint("other args (cwd .)"),
             "a failure printed (and was recorded)"
         );
-        show_reproduction(&state, true, "cargo test --doc");
+        show_reproduction(console, &state, true, "cargo test --doc");
         assert!(
             !state.first_hint("cargo test --doc"),
             "a doc-only build failure printed its command"
         );
-        show_failed_invocation(&state, "missing-bin args (cwd .)");
+        show_failed_invocation(console, &state, "missing-bin args (cwd .)");
         assert!(
             !state.first_hint("missing-bin args (cwd .)"),
             "a runner error printed its command"
@@ -1763,8 +1845,12 @@ include_ignored = false
 
     /// The one exclusion note of `sweep` for `pkg`, or `None` when the
     /// selection attempts it.
-    fn exclusion_of(sweep: &PlannedSweep, pkg: &str) -> Option<check_cmd::AdmissionRule> {
-        match selection_for(std::slice::from_ref(sweep), pkg)
+    fn exclusion_of(
+        console: &crate::output::ConsoleSession,
+        sweep: &PlannedSweep,
+        pkg: &str,
+    ) -> Option<check_cmd::AdmissionRule> {
+        match selection_for(console, std::slice::from_ref(sweep), pkg)
             .entry(crate::check_cmd::LaneIdx::new(0))
         {
             Some(LaneEntry::Excluded(e)) => exclusion_rule(e.package_notes()),
@@ -1774,11 +1860,16 @@ include_ignored = false
 
     #[test]
     fn a_sweep_with_no_packages_list_admits_any_target() {
+        let console = &crate::output::ConsoleSession::new();
         // A sweep with no `packages` list covers every target.
         let sweep = crate::profile::PlannedSweep::from(crate::profile::SweepDecl::default());
-        assert!(exclusion_of(&sweep, "nautilus-hyperliquid").is_none());
+        assert!(exclusion_of(console, &sweep, "nautilus-hyperliquid").is_none());
         // And the target replaces the sweep's own selection.
-        let sel = selection_for(std::slice::from_ref(&sweep), "nautilus-hyperliquid");
+        let sel = selection_for(
+            console,
+            std::slice::from_ref(&sweep),
+            "nautilus-hyperliquid",
+        );
         assert_eq!(
             check_cmd::package_args(
                 sel.attempt(crate::check_cmd::LaneIdx::new(0))
@@ -1791,6 +1882,7 @@ include_ignored = false
 
     #[test]
     fn a_target_outside_the_packages_list_is_excluded() {
+        let console = &crate::output::ConsoleSession::new();
         // The reported case: an ffi/live sweep lists only its member packages;
         // `-p nautilus-hyperliquid` isn't one, so it must SKIP rather than
         // force a build of a feature the package doesn't declare.
@@ -1799,25 +1891,32 @@ include_ignored = false
             ..crate::profile::SweepDecl::default()
         });
         assert_eq!(
-            exclusion_of(&sweep, "nautilus-hyperliquid"),
+            exclusion_of(console, &sweep, "nautilus-hyperliquid"),
             Some(check_cmd::AdmissionRule::NotListed)
         );
     }
 
     #[test]
     fn a_target_inside_the_packages_list_is_attempted() {
+        let console = &crate::output::ConsoleSession::new();
         let sweep = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
             packages: vec!["nautilus-core".into(), "nautilus-hyperliquid".into()],
             ..crate::profile::SweepDecl::default()
         });
         assert_eq!(
-            attempted(std::slice::from_ref(&sweep), "nautilus-hyperliquid").len(),
+            attempted(
+                console,
+                std::slice::from_ref(&sweep),
+                "nautilus-hyperliquid"
+            )
+            .len(),
             1
         );
     }
 
     #[test]
     fn the_plan_line_keeps_the_two_scope_reasons_apart() {
+        let console = &crate::output::ConsoleSession::new();
         let sweeps = vec![
             crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
                 label: "default".into(),
@@ -1835,7 +1934,7 @@ include_ignored = false
             }),
         ];
         assert_eq!(
-            sweep_plan_line(&sweeps, &selection_for(&sweeps, "pkg"), "pkg"),
+            sweep_plan_line(&sweeps, &selection_for(console, &sweeps, "pkg"), "pkg"),
             "1 sweep for pkg: default (not this package: vm; excluded by \
              test_exclude_packages: ffi)"
         );
@@ -1843,16 +1942,17 @@ include_ignored = false
 
     #[test]
     fn an_excluded_target_is_excluded_by_test_exclude_packages() {
+        let console = &crate::output::ConsoleSession::new();
         // An otherwise-workspace-wide sweep carving the target out.
         let sweep = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
             test_exclude_packages: vec!["nautilus-pyo3".into()],
             ..crate::profile::SweepDecl::default()
         });
         assert_eq!(
-            exclusion_of(&sweep, "nautilus-pyo3"),
+            exclusion_of(console, &sweep, "nautilus-pyo3"),
             Some(check_cmd::AdmissionRule::TestExcluded)
         );
-        let sel = selection_for(std::slice::from_ref(&sweep), "nautilus-pyo3");
+        let sel = selection_for(console, std::slice::from_ref(&sweep), "nautilus-pyo3");
         let Some(LaneEntry::Excluded(e)) = sel.entry(crate::check_cmd::LaneIdx::new(0)) else {
             panic!("not excluded");
         };
@@ -1867,6 +1967,7 @@ include_ignored = false
     /// left out before anything builds and said so; the others run.
     #[test]
     fn a_flag_contradicting_a_required_profile_skips_the_sweep() {
+        let console = &crate::output::ConsoleSession::new();
         let decl = |label: &str, pin| {
             crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
                 label: label.into(),
@@ -1880,17 +1981,17 @@ include_ignored = false
             decl("faults", ProfilePin::Required(SweepProfile::Dev)),
             decl("stack", ProfilePin::Pinned(SweepProfile::Release)),
         ];
-        let sel = selection_under(&sweeps, "pkg", Some(false));
+        let sel = selection_under(console, &sweeps, "pkg", Some(false));
         assert_eq!(
             sweep_plan_line(&sweeps, &sel, "pkg"),
             "1 sweep for pkg: default (requires dev: faults; deduped: stack (as default))"
         );
         // No flag, or the agreeing one: it runs (with no `[test]` section the
         // unpinned sweep is release, so the release pin folds onto it).
-        assert_eq!(attempted(&sweeps, "pkg"), ["default", "faults"]);
+        assert_eq!(attempted(console, &sweeps, "pkg"), ["default", "faults"]);
         // Under `--debug` everything is dev, so the required sweep is in the
         // run and executes what the unpinned one does.
-        let sel = selection_under(&sweeps, "pkg", Some(true));
+        let sel = selection_under(console, &sweeps, "pkg", Some(true));
         assert!(matches!(
             sel.entry(crate::check_cmd::LaneIdx::new(1)),
             Some(LaneEntry::Deduped(_))
@@ -1898,7 +1999,7 @@ include_ignored = false
         // `--sweep faults --release`: a lone sweep, so the SKIP line carries
         // the reason (and the run then closes on its no-match error).
         let lone = &sweeps[1..2];
-        let sel = selection_under(lone, "pkg", Some(false));
+        let sel = selection_under(console, lone, "pkg", Some(false));
         let Some(LaneEntry::Excluded(e)) = sel.entry(crate::check_cmd::LaneIdx::new(0)) else {
             panic!("not excluded");
         };

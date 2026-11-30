@@ -59,6 +59,7 @@
 //! `build-dir` and `[env]`) and [`effective_host_rustflags`] (the flags a
 //! host build gets and the source that won, for launch preflight).
 
+use crate::output::ConsoleSession;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -261,17 +262,22 @@ impl RustflagsEnv {
     /// from, while each lane reads its chain under its own sweep env when its
     /// plan is decided. There is no one planned invocation for the two to
     /// share, and a failed inspection is a note here, not a refusal.
-    pub(crate) fn invocation_notes_for(&self, build_root: &Path) -> Vec<String> {
+    pub(crate) fn invocation_notes_for(
+        &self,
+        console: &ConsoleSession,
+        build_root: &Path,
+    ) -> Vec<String> {
         let mut notes = self.invocation_notes();
         let env = EffectiveEnv::new(&[]);
         match read_config_files_under(build_root, env) {
             Ok(files) => {
-                let cargo_host = || crate::target_platform::cargo_host(build_root, env).ok();
+                let cargo_host =
+                    || crate::target_platform::cargo_host(console, build_root, env).ok();
                 match target_triples_for_sink(&cargo_host, &files, env) {
                     Some(mut triples) => {
                         if triples.is_empty() {
                             triples.extend(crate::target_platform::CompilerHost::observe_triple(
-                                build_root, env, &files,
+                                console, build_root, env, &files,
                             ));
                         }
                         for triple in triples {
@@ -486,30 +492,33 @@ pub(crate) struct CargoLaunchConfig {
 
 impl CargoLaunchConfig {
     pub(crate) fn discover(
+        console: &ConsoleSession,
         root: &Path,
         env: EffectiveEnv<'_>,
     ) -> Result<Self, crate::error::DevError> {
-        Self::discover_for(root, env, None)
+        Self::discover_for(console, root, env, None)
     }
 
     /// The launch facts for a sweep that may carry a `target`.
     pub(crate) fn discover_for(
+        console: &ConsoleSession,
         root: &Path,
         env: EffectiveEnv<'_>,
         target: Option<&crate::target_platform::TargetFacts>,
     ) -> Result<Self, crate::error::DevError> {
         let files = read_config_files_under(root, env)?;
-        Self::from_files(root, env, target, &files)
+        Self::from_files(console, root, env, target, &files)
     }
 
     /// [`Self::discover_for`] over a chain the caller already read.
     pub(crate) fn from_files(
+        console: &ConsoleSession,
         root: &Path,
         env: EffectiveEnv<'_>,
         target: Option<&crate::target_platform::TargetFacts>,
         files: &[(PathBuf, toml::Table)],
     ) -> Result<Self, crate::error::DevError> {
-        let observed = crate::target_platform::CompilerHost::observe(root, env, files);
+        let observed = crate::target_platform::CompilerHost::observe(console, root, env, files);
         let host = observed.triple().map(str::to_owned);
         let runner_var = host.as_deref().map(runner_env_var);
         let runner = runner_var
@@ -1428,6 +1437,7 @@ impl SinkDecision {
 /// `cargo_env` also selects the config chain (`CARGO_HOME`) and carries the
 /// target-table env spellings.
 fn decide(
+    console: &ConsoleSession,
     env: &RustflagsEnv,
     build_root: &Path,
     sweep_sets_env: bool,
@@ -1466,7 +1476,7 @@ fn decide(
             };
         }
     };
-    let decided = decide_config_layer(env.kind, build_root, target, cargo_env, files);
+    let decided = decide_config_layer(console, env.kind, build_root, target, cargo_env, files);
     SinkDecision {
         string_destination: string_destination(env.kind, decided.sink, files),
         ..decided
@@ -1497,6 +1507,7 @@ fn string_destination(
 
 /// [`decide`]'s config-layer half, over an already read chain.
 fn decide_config_layer(
+    console: &ConsoleSession,
     kind: FlagKind,
     build_root: &Path,
     target: Option<&crate::target_platform::TargetFacts>,
@@ -1508,7 +1519,7 @@ fn decide_config_layer(
     if let Some(t) = target {
         return decide_config_platforms(kind, files, &[Platform::Target(t)], cargo_env);
     }
-    let cargo_host = || crate::target_platform::cargo_host(build_root, cargo_env).ok();
+    let cargo_host = || crate::target_platform::cargo_host(console, build_root, cargo_env).ok();
     let Some(triples) = target_triples_for_sink(&cargo_host, files, cargo_env) else {
         return SinkDecision {
             sink: Sink::BuildConfig,
@@ -1518,13 +1529,17 @@ fn decide_config_layer(
         };
     };
     if triples.is_empty() {
-        let observed = crate::target_platform::CompilerHost::observe(build_root, cargo_env, files);
+        let observed =
+            crate::target_platform::CompilerHost::observe(console, build_root, cargo_env, files);
         return decide_config_platforms(kind, files, &[observed.platform()], cargo_env);
     }
     let facts: Vec<_> = triples
         .iter()
         .map(|triple| {
-            crate::target_platform::TargetFacts::query(build_root, triple, cargo_env, files).ok()
+            crate::target_platform::TargetFacts::query(
+                console, build_root, triple, cargo_env, files,
+            )
+            .ok()
         })
         .collect();
     let platforms = configured_target_platforms(&triples, &facts);
@@ -1711,7 +1726,12 @@ struct PlacementPlan<'a> {
 }
 
 impl<'a> PlacementPlan<'a> {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The placement uses the caller config and effective Cargo inputs."
+    )]
     fn resolve(
+        console: &ConsoleSession,
         kind: FlagKind,
         build_root: &Path,
         target: Option<&crate::target_platform::TargetFacts>,
@@ -1727,7 +1747,15 @@ impl<'a> PlacementPlan<'a> {
                 sweep_sets_rustflags: true
             }
         );
-        let decision = decide(&env, build_root, sweep_sets_env, target, cargo_env, chain);
+        let decision = decide(
+            console,
+            &env,
+            build_root,
+            sweep_sets_env,
+            target,
+            cargo_env,
+            chain,
+        );
         let destination = if decision.sink.is_env() {
             FlagDestination::Env(env)
         } else if let (PlacementPolicy::LintAllows { .. }, Some(selector)) =
@@ -1775,6 +1803,7 @@ pub(crate) struct Placement {
 /// construction cannot disagree about which source is live. `chain` is the
 /// caller's read of the config chain, or `None` to read it here.
 pub(crate) fn place(
+    console: &ConsoleSession,
     kind: FlagKind,
     build_root: &Path,
     target: Option<&crate::target_platform::TargetFacts>,
@@ -1783,6 +1812,7 @@ pub(crate) fn place(
     chain: Option<&ConfigChain>,
 ) -> Result<Placement, crate::error::DevError> {
     let plan = PlacementPlan::resolve(
+        console,
         kind,
         build_root,
         target,
@@ -1966,6 +1996,7 @@ fn merged_config_flags(
 /// both `check`'s test phase and `brokkr test` need the pair, so the split
 /// lives here rather than being re-derived at each call site.
 pub(crate) fn plumbing<'a>(
+    console: &ConsoleSession,
     build_root: &Path,
     sweep_sets_rustflags: bool,
     target: Option<&crate::target_platform::TargetFacts>,
@@ -1974,6 +2005,7 @@ pub(crate) fn plumbing<'a>(
     chain: Option<&ConfigChain>,
 ) -> Result<(&'a [String], Vec<String>), crate::error::DevError> {
     let placement = lint_allow_plumbing(
+        console,
         build_root,
         sweep_sets_rustflags,
         target,
@@ -1995,6 +2027,7 @@ pub(crate) struct LintAllowPlumbing<'a> {
 }
 
 pub(crate) fn lint_allow_plumbing<'a>(
+    console: &ConsoleSession,
     build_root: &Path,
     sweep_sets_rustflags: bool,
     target: Option<&crate::target_platform::TargetFacts>,
@@ -2003,6 +2036,7 @@ pub(crate) fn lint_allow_plumbing<'a>(
     chain: Option<&ConfigChain>,
 ) -> Result<LintAllowPlumbing<'a>, crate::error::DevError> {
     let plan = PlacementPlan::resolve(
+        console,
         FlagKind::Rustc,
         build_root,
         target,

@@ -1,8 +1,8 @@
 //! Top-level and project command dispatch.
 
 use super::bootstrap::{
-    ServeRequest, WithTarget, require_detection, run_build, run_check, run_clippy, run_deps,
-    run_install, run_man, run_program, run_serve, run_wc,
+    ProgramRequest, ServeRequest, WithTarget, require_detection, run_build, run_check, run_clippy,
+    run_deps, run_install, run_man, run_program, run_serve, run_wc,
 };
 use crate::bench::runner::{BenchArgs, Request as BenchRequest};
 use crate::clean::CleanOpts;
@@ -14,6 +14,7 @@ use crate::env::cmd_env;
 use crate::error::DevError;
 use crate::fmt_cmd::cmd_fmt;
 use crate::lock_cmd::{cmd_kill, cmd_lock};
+use crate::output::ConsoleSession;
 use crate::project::Project;
 use crate::request::{ResultsQuery, SidecarQuery};
 use crate::visual_approve_cmd::cmd_approve;
@@ -24,6 +25,7 @@ use crate::{
 
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 pub(super) fn run(
+    console: &ConsoleSession,
     cli: Cli,
     detection: Option<&project::Detection>,
     invocation: &crate::db::RunInvocation,
@@ -58,7 +60,7 @@ pub(super) fn run(
         .or_else(|| fallback_roots.as_ref().map(|roots| &roots.0));
     let project = detection.map(|d| d.project.clone());
     if spec.initializes_project_state(&cli.command, reads_only) {
-        init_project_state(state_root.map(project::ProjectRoot::as_path));
+        init_project_state(console, state_root.map(project::ProjectRoot::as_path));
     }
     let lock_policy = spec.lock_for(reads_only);
     // Dispatch owns the log through handler and lock cleanup. The first
@@ -70,7 +72,11 @@ pub(super) fn run(
                     "logging commands resolve a state root".to_owned(),
                 ));
             };
-            Some(crate::run_log::RunLog::reserve(root.as_path(), kind))
+            Some(crate::run_log::RunLog::reserve(
+                console,
+                root.as_path(),
+                kind,
+            ))
         }
         None => None,
     };
@@ -100,7 +106,7 @@ pub(super) fn run(
                 tree: None,
                 run_log: run_log.as_ref(),
             };
-            Some(lockfile::acquire_for_command(&ctx)?)
+            Some(lockfile::acquire_for_command(console, &ctx)?)
         }
     };
     // A fresh hold's maintenance phase, before the command does anything:
@@ -111,6 +117,7 @@ pub(super) fn run(
         .and_then(lockfile::LockGuard::take_maintenance)
         .is_some_and(|phase| {
             crate::maintenance::run(
+                console,
                 phase,
                 state_root.map(project::ProjectRoot::as_path),
                 matches!(&cli.command, Command::Clean(_)),
@@ -135,6 +142,7 @@ pub(super) fn run(
     // The edit borrows the hold, so it is undone before the hold can go.
     let _tree = match (&_lock, detection) {
         (Some(lock), Some(d)) if !historical => Some(lock.edit_tree(
+            console,
             d.build_root.as_path(),
             &crate::tree_policy::TreePolicy::of(&d.config),
         )?),
@@ -145,6 +153,7 @@ pub(super) fn run(
         .filter(|_| needs_tree_lock)
         .map(|d| {
             context::acquire_cmd_lock(
+                console,
                 Some(&d.project),
                 &d.project_root,
                 &d.build_root,
@@ -153,24 +162,25 @@ pub(super) fn run(
         })
         .transpose()?;
     match &cli.command {
-        Command::Fmt(cli::FmtCmd { args }) => cmd_fmt(args, cargo_tree_lock.as_ref()),
+        Command::Fmt(cli::FmtCmd { args }) => cmd_fmt(console, args, cargo_tree_lock.as_ref()),
         Command::Man(cli::ManCmd {
             topic,
             sections,
             full,
-        }) => run_man(topic.as_deref(), sections, *full, detection),
-        Command::Lock => cmd_lock(),
+        }) => run_man(console, topic.as_deref(), sections, *full, detection),
+        Command::Lock => cmd_lock(console),
         Command::Kill(cli::KillCmd {
             hard,
             project: named,
             all,
         }) => cmd_kill(
+            console,
             &crate::lock_cmd::KillScope::resolve(named.as_deref(), *all, detection)?,
             *hard,
         ),
-        Command::Strays(cli::StraysCmd { kill }) => crate::stray::cmd_strays(*kill),
+        Command::Strays(cli::StraysCmd { kill }) => crate::stray::cmd_strays(console, *kill),
         Command::Guard(cli::GuardCmd { install, remove }) => {
-            crate::guard::cmd_guard(*install, *remove)
+            crate::guard::cmd_guard(console, *install, *remove)
         }
         Command::Fstrim(cli::FstrimCmd { paths }) => {
             let default = match (paths.is_empty(), detection) {
@@ -179,7 +189,7 @@ pub(super) fn run(
                 }
                 _ => None,
             };
-            crate::fstrim::cmd_fstrim(paths, default)
+            crate::fstrim::cmd_fstrim(console, paths, default)
         }
         Command::History(cli::HistoryCmd {
             id,
@@ -192,30 +202,37 @@ pub(super) fn run(
             slow,
             limit,
             all,
-        }) => history_cmd::cmd_history(history_cmd::HistoryQuery {
-            id: *id,
-            command: command.clone(),
-            project: project.clone(),
-            failed: *failed,
-            status: *status,
-            since: since.clone(),
-            until: until.clone(),
-            slow: *slow,
-            limit: *limit,
-            all: *all,
-        }),
+        }) => history_cmd::cmd_history(
+            console,
+            history_cmd::HistoryQuery {
+                id: *id,
+                command: command.clone(),
+                project: project.clone(),
+                failed: *failed,
+                status: *status,
+                since: since.clone(),
+                until: until.clone(),
+                slow: *slow,
+                limit: *limit,
+                all: *all,
+            },
+        ),
 
         Command::Run(cli::RunCmd {
             name,
             program,
             args,
         }) => run_program(
-            name.as_deref(),
-            profile_choice(program.debug, program.release, program.profile.as_ref()).as_ref(),
-            &program_features(program),
-            program.commit.as_deref(),
-            with_target(program).as_ref(),
-            args,
+            console,
+            &ProgramRequest {
+                name: name.as_deref(),
+                choice: profile_choice(program.debug, program.release, program.profile.as_ref())
+                    .as_ref(),
+                feat: &program_features(program),
+                commit: program.commit.as_deref(),
+                with: with_target(program).as_ref(),
+                args,
+            },
             detection,
         ),
         Command::Serve(cli::ServeCmd {
@@ -236,6 +253,7 @@ pub(super) fn run(
                 }
                 let root = state_root.map(project::ProjectRoot::as_path);
                 return crate::serve::cmd_stop(
+                    console,
                     Some(which.as_str()).filter(|w| !w.is_empty()),
                     root,
                 );
@@ -247,24 +265,32 @@ pub(super) fn run(
                             .into(),
                     ));
                 }
-                return crate::serve::cmd_list();
+                return crate::serve::cmd_list(console);
             };
-            run_serve(&ServeRequest {
-                target,
-                choice: profile_choice(program.debug, program.release, program.profile.as_ref()),
-                feat: &program_features(program),
-                commit: program.commit.as_deref(),
-                with: with_target(program).as_ref(),
-                name: name.as_deref(),
-                ready: ready.as_deref(),
-                ready_timeout: ready_timeout.map_or(
-                    crate::serve::DEFAULT_READY_TIMEOUT,
-                    std::time::Duration::from_secs,
-                ),
-                grace: grace.map_or(crate::serve::DEFAULT_GRACE, std::time::Duration::from_secs),
-                args,
-                detection,
-            })
+            run_serve(
+                console,
+                &ServeRequest {
+                    target,
+                    choice: profile_choice(
+                        program.debug,
+                        program.release,
+                        program.profile.as_ref(),
+                    ),
+                    feat: &program_features(program),
+                    commit: program.commit.as_deref(),
+                    with: with_target(program).as_ref(),
+                    name: name.as_deref(),
+                    ready: ready.as_deref(),
+                    ready_timeout: ready_timeout.map_or(
+                        crate::serve::DEFAULT_READY_TIMEOUT,
+                        std::time::Duration::from_secs,
+                    ),
+                    grace: grace
+                        .map_or(crate::serve::DEFAULT_GRACE, std::time::Duration::from_secs),
+                    args,
+                    detection,
+                },
+            )
         }
         Command::Build(cli::BuildCmd {
             name,
@@ -282,6 +308,7 @@ pub(super) fn run(
                 no_default: *no_default_features,
             };
             run_build(
+                console,
                 name.as_deref(),
                 profile_choice(*debug, *release, profile.as_ref()),
                 &feat,
@@ -294,7 +321,7 @@ pub(super) fn run(
                 Some(d) => (d.config.bin.as_ref(), d.build_root.as_path().to_path_buf()),
                 None => (None, crate::startup::cwd()?.to_path_buf()),
             };
-            runnables::cmd_install_names(&build_root, bin_cfg)
+            runnables::cmd_install_names(console, &build_root, bin_cfg)
         }
         Command::Install(cli::InstallCmd {
             debug,
@@ -303,11 +330,12 @@ pub(super) fn run(
             unlocked,
             names: false,
         }) => run_install(
+            console,
             profile_choice(*debug, *release, profile.as_ref()),
             *unlocked,
             detection,
         ),
-        Command::Wc(cli::WcCmd { threshold }) => run_wc(*threshold, detection),
+        Command::Wc(cli::WcCmd { threshold }) => run_wc(console, *threshold, detection),
         Command::Crit(cli::CritCmd {
             target,
             commit,
@@ -318,6 +346,7 @@ pub(super) fn run(
             replace,
             args,
         }) => crit_cmd::run(
+            console,
             &crit_cmd::CritArgs {
                 target: target.clone(),
                 commit: commit.clone(),
@@ -338,12 +367,12 @@ pub(super) fn run(
             .ok_or_else(|| {
                 DevError::Internal("bench request was not parsed before dispatch".into())
             })?
-            .run(require_detection(detection)?, invocation),
+            .run(console, require_detection(detection)?, invocation),
         Command::Deps(cli::DepsCmd {
             json,
             no_fail,
             focus,
-        }) => run_deps(*json, *no_fail, focus.clone(), detection),
+        }) => run_deps(console, *json, *no_fail, focus.clone(), detection),
         Command::Check(cli::CheckCmd {
             features,
             no_default_features,
@@ -360,6 +389,7 @@ pub(super) fn run(
             audit,
             args,
         }) => run_check(
+            console,
             features,
             no_default_features,
             package,
@@ -385,6 +415,7 @@ pub(super) fn run(
             env,
             lib,
         }) => run_clippy(
+            console,
             package,
             all_features,
             features,
@@ -395,6 +426,7 @@ pub(super) fn run(
             detection,
         ),
         _ => run_project(
+            console,
             cli.command,
             require_detection(detection)?,
             maintenance_reported,
@@ -402,7 +434,7 @@ pub(super) fn run(
     }
 }
 
-fn init_project_state(root: Option<&std::path::Path>) {
+fn init_project_state(console: &ConsoleSession, root: Option<&std::path::Path>) {
     // Attempt publication before the first writer, including run-log setup.
     // Writers own their I/O and failures. Requiring an initialized state
     // handle here would make an ignore-marker failure fatal even if the
@@ -411,7 +443,7 @@ fn init_project_state(root: Option<&std::path::Path>) {
         let state = crate::clean::layout::ProjectState::new(root);
         if let Err(e) = state.ensure_self_ignored() {
             output::with_absolute_paths(|| {
-                output::warn(&format!(
+                console.warn(&format!(
                     "could not initialize {}: {e}",
                     output::path(&state.self_ignore_file())
                 ));
@@ -474,6 +506,7 @@ fn with_target(program: &cli::ProgramArgs) -> Option<WithTarget<'_>> {
 // The project command table: one arm per subcommand, so its size tracks the CLI's.
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn run_project(
+    console: &ConsoleSession,
     command: Command,
     detection: &project::Detection,
     maintenance_reported: bool,
@@ -513,10 +546,14 @@ fn run_project(
         | Command::Deps(_) => {
             unreachable!("top-level command dispatch must not re-enter through run_project")
         }
-        Command::Env(cli::EnvCmd { policies: true, effective }) => {
-            crate::env::cmd_policies(effective.then_some(detection))
-        }
-        Command::Env(cli::EnvCmd { policies: false, .. }) => cmd_env(
+        Command::Env(cli::EnvCmd {
+            policies: true,
+            effective,
+        }) => crate::env::cmd_policies(console, effective.then_some(detection)),
+        Command::Env(cli::EnvCmd {
+            policies: false, ..
+        }) => cmd_env(
+            console,
             dev_config,
             project,
             &detection.project_root,
@@ -569,6 +606,7 @@ fn run_project(
             };
             if let Some(action) = action {
                 return crate::bench::marking::apply(
+                    console,
                     &action,
                     project.name(),
                     dev_config.results_server.as_ref(),
@@ -576,7 +614,7 @@ fn run_project(
             }
             if json && let Some(prefix) = &query {
                 // clap rejects an explicit --top or --limit beside --json.
-                return results_cmd::cmd_results_json(dev_config, project.name(), prefix);
+                return results_cmd::cmd_results_json(console, dev_config, project.name(), prefix);
             }
             let params = param
                 .iter()
@@ -627,19 +665,23 @@ fn run_project(
                 hidden,
                 project: project.name().to_owned(),
             };
-            results_cmd::cmd_results(dev_config, project_root, &rq)
+            results_cmd::cmd_results(console, dev_config, project_root, &rq)
         }
         Command::Sidecar(args) => {
             let query = SidecarQuery::try_from(args)?;
-            sidecar_cmd::cmd_sidecar(dev_config, project_root, project.name(), &query)
+            sidecar_cmd::cmd_sidecar(console, dev_config, project_root, project.name(), &query)
         }
         Command::Invalidate(cli::InvalidateCmd {
             uuid,
             commit,
             force,
-        }) => {
-            invalidate_cmd::cmd_invalidate(project_root, uuid.as_deref(), commit.as_deref(), force)
-        }
+        }) => invalidate_cmd::cmd_invalidate(
+            console,
+            project_root,
+            uuid.as_deref(),
+            commit.as_deref(),
+            force,
+        ),
         Command::Clean(cli::CleanCmd {
             worktrees,
             cargo,
@@ -650,7 +692,7 @@ fn run_project(
             let lock = if dry_run {
                 None
             } else {
-                Some(context::reenter_command_lock()?)
+                Some(context::reenter_command_lock(console)?)
             };
             // `--all` folds in the worktrees and cargo sweeps.
             let cargo = if all {
@@ -666,15 +708,16 @@ fn run_project(
             if let Some(pkg) = cargo {
                 let pkg = pkg.unwrap_or_else(|| project.name().to_owned());
                 if dry_run {
-                    output::run_msg(&format!("would run cargo clean -p {pkg}"));
+                    console.run_msg(&format!("would run cargo clean -p {pkg}"));
                 } else {
-                    cargo_result = cargo_clean_package(build_root, &pkg);
+                    cargo_result = cargo_clean_package(console, build_root, &pkg);
                 }
             }
             if let Err(DevError::Interrupted) = cargo_result {
                 return cargo_result;
             }
             let clean = cmd_clean(
+                console,
                 dev_config,
                 project,
                 &detection.project_root,
@@ -691,7 +734,7 @@ fn run_project(
                 (Err(DevError::Interrupted), _) => Err(DevError::Interrupted),
                 (clean, Err(error)) => {
                     if let Err(clean) = clean {
-                        output::warn(&clean.to_string());
+                        console.warn(&clean.to_string());
                     }
                     Err(error)
                 }
@@ -706,12 +749,13 @@ fn run_project(
             // otherwise contaminate) and what activates the armed tree
             // policy. It was the one cargo-driving command reaching
             // its handler unlocked.
-            let _lock = context::reenter_command_lock()?;
+            let _lock = context::reenter_command_lock(console)?;
             // The whole run: build, Chrome capture, renderer children and the
             // scoring between them all poll the flag or finish quickly.
-            let _interrupts = crate::shutdown::SigtermGuard::install();
+            let _interrupts = crate::shutdown::SigtermGuard::install(console);
             match project_config {
                 ProjectConfig::Litehtml(litehtml_config) => litehtml::cmd::test(
+                    console,
                     project_root,
                     build_root,
                     detection.config_sources.included(),
@@ -720,6 +764,7 @@ fn run_project(
                     &litehtml,
                 ),
                 ProjectConfig::Sluggrs(sluggrs_config) => sluggrs::cmd::test(
+                    console,
                     project_root,
                     build_root,
                     detection.config_sources.included(),
@@ -741,12 +786,13 @@ fn run_project(
             sweep,
             timings,
         }) => {
-            let _lock = context::reenter_command_lock()?;
+            let _lock = context::reenter_command_lock(console)?;
             // cargo runs in the code tree (build_root); brokkr's own
             // `.brokkr` state (hung-test snapshots) belongs under the
             // config dir (project_root), which differs under the
             // one-level-up foreign-checkout layout.
             test_cmd::run(
+                console,
                 dev_config,
                 project.clone(),
                 build_root,
@@ -762,11 +808,12 @@ fn run_project(
             )
         }
         Command::List => match project_config {
-            ProjectConfig::Litehtml(cfg) => litehtml::cmd::list(project_root, cfg),
-            ProjectConfig::Sluggrs(cfg) => sluggrs::cmd::list(project_root, cfg),
+            ProjectConfig::Litehtml(cfg) => litehtml::cmd::list(console, project_root, cfg),
+            ProjectConfig::Sluggrs(cfg) => sluggrs::cmd::list(console, project_root, cfg),
             _ => unreachable!("command specification admits list only for litehtml/sluggrs"),
         },
         Command::Approve(cli::ApproveCmd { fixture, all }) => cmd_approve(
+            console,
             project_config,
             project_root,
             build_root,
@@ -775,13 +822,13 @@ fn run_project(
             all,
         ),
         Command::Report(cli::ReportCmd { run_id }) => match project {
-            Project::Litehtml => litehtml::cmd::report(project_root, &run_id),
-            Project::Sluggrs => sluggrs::cmd::report(project_root, &run_id),
+            Project::Litehtml => litehtml::cmd::report(console, project_root, &run_id),
+            Project::Sluggrs => sluggrs::cmd::report(console, project_root, &run_id),
             _ => unreachable!("command specification admits report only for litehtml/sluggrs"),
         },
         Command::VisualStatus => match project_config {
-            ProjectConfig::Litehtml(cfg) => litehtml::cmd::status(project_root, cfg),
-            ProjectConfig::Sluggrs(cfg) => sluggrs::cmd::status(project_root, cfg),
+            ProjectConfig::Litehtml(cfg) => litehtml::cmd::status(console, project_root, cfg),
+            ProjectConfig::Sluggrs(cfg) => sluggrs::cmd::status(console, project_root, cfg),
             _ => {
                 unreachable!("command specification admits visual-status only for litehtml/sluggrs")
             }
@@ -791,8 +838,8 @@ fn run_project(
             let ProjectConfig::Litehtml(cfg) = project_config else {
                 unreachable!("command specification admits prepare only for litehtml")
             };
-            let _interrupts = crate::shutdown::SigtermGuard::install();
-            litehtml::cmd::prepare(project_root, cfg, &input, &output)
+            let _interrupts = crate::shutdown::SigtermGuard::install(console);
+            litehtml::cmd::prepare(console, project_root, cfg, &input, &output)
         }
         Command::HtmlExtract(cli::HtmlExtractCmd {
             input,
@@ -801,6 +848,7 @@ fn run_project(
             to,
             output,
         }) => litehtml::cmd::extract(
+            console,
             project_root,
             &input,
             selector.as_deref(),
@@ -813,7 +861,7 @@ fn run_project(
             depth,
             full,
             selectors,
-        }) => litehtml::cmd::outline(project_root, &input, depth, full, selectors),
+        }) => litehtml::cmd::outline(console, project_root, &input, depth, full, selectors),
     }
 }
 
@@ -824,6 +872,7 @@ mod tests {
 
     #[test]
     fn queries_and_previews_skip_project_state_setup() -> Result<(), clap::Error> {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("dispatch", "project_state_setup");
         let state = crate::clean::layout::ProjectState::new(&root);
         for (id, args) in [
@@ -851,7 +900,7 @@ mod tests {
                 _ => cli::CommandSpec::reads_only(&command),
             };
             if id.spec().initializes_project_state(&command, reads_only) {
-                init_project_state(Some(&root));
+                init_project_state(console, Some(&root));
             }
             assert!(
                 matches!(
@@ -868,7 +917,7 @@ mod tests {
             .spec()
             .initializes_project_state(&command, reads_only)
         {
-            init_project_state(Some(&root));
+            init_project_state(console, Some(&root));
         }
         assert!(state.self_ignore_file().is_file());
         Ok(())

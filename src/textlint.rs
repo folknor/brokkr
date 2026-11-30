@@ -47,6 +47,7 @@
 //! every other pair, and the phase prints those findings, then fails with
 //! that error.
 
+use crate::output::ConsoleSession;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -565,11 +566,12 @@ fn compiled_of(rules: &[TextlintRule]) -> Result<Vec<Compiled>, DevError> {
 }
 
 /// The test-code classification step, a parameter so tests can make it fail.
-type Classify = dyn Fn(
-    &crate::scope::TreeSnapshot,
-    &[Compiled],
-    &[PathBuf],
-) -> Result<Option<crate::test_code::Classification>, DevError>;
+type Classify<'a> = dyn Fn(
+        &crate::scope::TreeSnapshot,
+        &[Compiled],
+        &[PathBuf],
+    ) -> Result<Option<crate::test_code::Classification>, DevError>
+    + 'a;
 
 /// Scan one tree snapshot against every rule, one pass per file.
 ///
@@ -580,16 +582,20 @@ type Classify = dyn Fn(
 /// file the scan itself cannot read stay hard errors and drop what was found
 /// so far; a read failure inside the classifier is the classifier's.
 pub fn scan(
+    console: &ConsoleSession,
     tree: &crate::scope::TreeSnapshot,
     rules: &[TextlintRule],
 ) -> Result<TextlintScan, DevError> {
-    scan_with(tree, rules, &classify_tests)
+    scan_with(console, tree, rules, &|tree, rules, files| {
+        classify_tests(console, tree, rules, files)
+    })
 }
 
 fn scan_with(
+    console: &ConsoleSession,
     tree: &crate::scope::TreeSnapshot,
     rules: &[TextlintRule],
-    classify: &Classify,
+    classify: &Classify<'_>,
 ) -> Result<TextlintScan, DevError> {
     if rules.is_empty() {
         return Ok(TextlintScan {
@@ -625,7 +631,7 @@ fn scan_with(
         Ok(None) => (None, Withheld::Nothing, None),
         Ok(Some(c)) => {
             for note in &c.notes {
-                crate::output::warn(&format!("[[textlint]] test_code: {note}"));
+                console.warn(&format!("[[textlint]] test_code: {note}"));
             }
             let (pairs, refusal) = refuse_unresolved(&c, &compiled, files);
             (Some(c), Withheld::Pairs(pairs), refusal)
@@ -690,6 +696,7 @@ struct FileClass<'a> {
 /// not make a tree it has nothing to scan in fail for lacking a Cargo
 /// workspace.
 fn classify_tests(
+    console: &ConsoleSession,
     tree: &crate::scope::TreeSnapshot,
     compiled: &[Compiled],
     files: &[PathBuf],
@@ -704,7 +711,7 @@ fn classify_tests(
         return Ok(None);
     }
     let select_tests = wants(|t| t == TestCode::Only);
-    let roots = crate::test_code::workspace_roots(tree.root())?;
+    let roots = crate::test_code::workspace_roots(console, tree.root())?;
     // Masks must describe the bytes the scan matches against, so the
     // classifier reads through the same snapshot. The snapshot caches by
     // file identity, so `src/a/../b.rs`, a symlinked spelling and a file
@@ -1515,23 +1522,25 @@ mod tests {
 
     #[test]
     fn no_rules_scans_nothing_and_says_so() {
+        let console = &crate::output::ConsoleSession::new();
         // The early return must not report a file count it never earned - the
         // green line's whole value is that the number is falsifiable.
-        let root = crate::scope::test_git_tree("textlint", "no_rules");
-        let tree = crate::scope::TreeSnapshot::load(&root).unwrap();
-        let scan = scan(&tree, &[]).unwrap();
+        let root = crate::scope::test_git_tree(console, "textlint", "no_rules");
+        let tree = crate::scope::TreeSnapshot::load(console, &root).unwrap();
+        let scan = scan(console, &tree, &[]).unwrap();
         assert!(scan.violations.is_empty());
         assert_eq!(scan.files, 0);
     }
 
     #[test]
     fn scan_walks_git_files_and_applies_rule_globs() {
-        let root = crate::scope::test_git_tree("textlint", "scan_tree");
+        let console = &crate::output::ConsoleSession::new();
+        let root = crate::scope::test_git_tree(console, "textlint", "scan_tree");
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/lib.rs"), "unsafe { work(); }\n").unwrap();
 
-        let tree = crate::scope::TreeSnapshot::load(&root).unwrap();
-        let result = scan(&tree, &[rule("unsafe")]).unwrap();
+        let tree = crate::scope::TreeSnapshot::load(console, &root).unwrap();
+        let result = scan(console, &tree, &[rule("unsafe")]).unwrap();
         assert_eq!(result.files, 1);
         assert_eq!(result.violations.len(), 1);
         assert_eq!(result.violations[0].file, PathBuf::from("src/lib.rs"));
@@ -1801,17 +1810,18 @@ mod tests {
 
     #[test]
     fn scan_reports_dead_scope_only_for_rules_that_opt_in() {
-        let root = crate::scope::test_git_tree("textlint", "dead_scope");
+        let console = &crate::output::ConsoleSession::new();
+        let root = crate::scope::test_git_tree(console, "textlint", "dead_scope");
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/lib.rs"), "fn f() {}\n").unwrap();
-        let tree = crate::scope::TreeSnapshot::load(&root).unwrap();
+        let tree = crate::scope::TreeSnapshot::load(console, &root).unwrap();
         let mut quiet = rule("never");
         quiet.name = "quiet".into();
         quiet.paths = vec!["benches/**".into()];
         let mut strict = quiet.clone();
         strict.name = "strict".into();
         strict.require_live_paths = true;
-        let result = scan(&tree, &[quiet, strict]).unwrap();
+        let result = scan(console, &tree, &[quiet, strict]).unwrap();
         assert!(result.violations.is_empty());
         assert_eq!(
             result.dead_scope,
@@ -1834,13 +1844,16 @@ mod tests {
     /// `notes.md`, each holding `forbidden`, is judged by: one per `test_code`
     /// scope, each naming `src/lib.rs` in `must_scan`, plus a
     /// `require_live_paths` rule over an absent directory.
-    fn classifier_fixture(name: &str) -> (crate::scope::TreeSnapshot, Vec<TextlintRule>) {
-        let root = crate::scope::test_git_tree("textlint", name);
+    fn classifier_fixture(
+        console: &crate::output::ConsoleSession,
+        name: &str,
+    ) -> (crate::scope::TreeSnapshot, Vec<TextlintRule>) {
+        let root = crate::scope::test_git_tree(console, "textlint", name);
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/lib.rs"), "fn f() { forbidden(); }\n").unwrap();
         std::fs::write(root.join("src/b.rs"), MIXED).unwrap();
         std::fs::write(root.join("notes.md"), "forbidden\n").unwrap();
-        let tree = crate::scope::TreeSnapshot::load(&root).unwrap();
+        let tree = crate::scope::TreeSnapshot::load(console, &root).unwrap();
         let mut rules = Vec::new();
         for (name, test_code) in [
             ("plain", TestCode::Include),
@@ -1884,9 +1897,10 @@ mod tests {
     /// (a metadata failure is not turned into a refusal).
     #[test]
     fn a_failed_classification_withholds_only_what_needs_it() {
-        let (tree, rules) = classifier_fixture("classifier_failed");
+        let console = &crate::output::ConsoleSession::new();
+        let (tree, rules) = classifier_fixture(console, "classifier_failed");
         let failing: &Classify = &|_, _, _| Err(DevError::Config("metadata failed".into()));
-        let scan = scan_with(&tree, &rules, failing).unwrap();
+        let scan = scan_with(console, &tree, &rules, failing).unwrap();
         assert!(matches!(
             scan.classifier_error,
             Some(DevError::Config(ref m)) if m == "metadata failed"
@@ -1910,7 +1924,7 @@ mod tests {
         // An interruption is not deferred behind the rest of the scan.
         let interrupted: &Classify = &|_, _, _| Err(DevError::Interrupted);
         assert!(matches!(
-            scan_with(&tree, &rules, interrupted),
+            scan_with(console, &tree, &rules, interrupted),
             Err(DevError::Interrupted)
         ));
     }
@@ -1921,7 +1935,8 @@ mod tests {
     /// `must_scan` path is not reported as unscanned.
     #[test]
     fn an_unresolved_refusal_withholds_only_its_pairs() {
-        let (tree, rules) = classifier_fixture("classifier_unresolved");
+        let console = &crate::output::ConsoleSession::new();
+        let (tree, rules) = classifier_fixture(console, "classifier_unresolved");
         let unresolved: &Classify = &|_, _, _| {
             let start = MIXED.find("#[cfg(test)]").unwrap();
             let span = start..MIXED.len();
@@ -1935,7 +1950,7 @@ mod tests {
                 &["src/lib.rs: use x as test"],
             )))
         };
-        let scan = scan_with(&tree, &rules, unresolved).unwrap();
+        let scan = scan_with(console, &tree, &rules, unresolved).unwrap();
         let Some(DevError::Refused(message)) = &scan.classifier_error else {
             panic!(
                 "expected a refusal, got {:?}",

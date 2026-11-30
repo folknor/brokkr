@@ -66,6 +66,7 @@
 //! A lock file's queue is the directory beside it, so a scratch test lock
 //! gets a queue of its own.
 
+use crate::output::ConsoleSession;
 use std::fs::File;
 use std::io::{self, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
@@ -278,7 +279,11 @@ impl Ticket {
     /// `Ok(true)` means it succeeded; `Ok(false)` that this waiter is not next,
     /// the mutex was busy, or the lock is held. Joins the index on the first
     /// round that gets the mutex, and rejoins at the tail after a forfeit.
-    pub(super) fn admit(&self, try_lock: &mut dyn FnMut() -> io::Result<bool>) -> io::Result<bool> {
+    pub(super) fn admit(
+        &self,
+        console: &ConsoleSession,
+        try_lock: &mut dyn FnMut() -> io::Result<bool>,
+    ) -> io::Result<bool> {
         // The lockless look: only a waiter that may be next takes the mutex.
         let lookahead = index(&self.dir)?;
         if let Some(mine) = lookahead
@@ -323,7 +328,7 @@ impl Ticket {
         if !try_lock()? {
             return Ok(false);
         }
-        retire_tickets(gone.iter().chain(&index[..=mine]), admit);
+        retire_tickets(console, gone.iter().chain(&index[..=mine]), admit);
         Ok(true)
     }
 }
@@ -336,6 +341,7 @@ impl Ticket {
 /// since a waiter may be creating it at the same moment.
 #[cfg(test)]
 pub(super) fn admit_nonblocking(
+    console: &ConsoleSession,
     dir: &Path,
     try_lock: &mut dyn FnMut() -> io::Result<bool>,
 ) -> io::Result<Option<bool>> {
@@ -356,7 +362,7 @@ pub(super) fn admit_nonblocking(
     if !try_lock()? {
         return Ok(Some(false));
     }
-    retire_tickets(gone.iter().chain(&index), admit);
+    retire_tickets(console, gone.iter().chain(&index), admit);
     Ok(Some(true))
 }
 
@@ -401,7 +407,11 @@ fn create_ticket(dir: &Path, seq: u64, token: &RunToken) -> io::Result<IndexedTi
 
 /// The exclusive try already succeeded. Keep it even if only some of the
 /// ticket deletions succeed, and release the admission mutex before printing.
-fn retire_tickets<'a>(tickets: impl IntoIterator<Item = &'a IndexedTicket>, admit: Admit) {
+fn retire_tickets<'a>(
+    console: &ConsoleSession,
+    tickets: impl IntoIterator<Item = &'a IndexedTicket>,
+    admit: Admit,
+) {
     let mut failures = Vec::new();
     for ticket in tickets {
         if let Err(error) = std::fs::remove_file(&ticket.path)
@@ -412,7 +422,7 @@ fn retire_tickets<'a>(tickets: impl IntoIterator<Item = &'a IndexedTicket>, admi
     }
     drop(admit);
     for (path, error) in failures {
-        crate::output::warn(&format!(
+        console.warn(&format!(
             "cannot remove lock queue ticket {}: {error}",
             crate::output::path(path)
         ));
@@ -833,12 +843,15 @@ mod tests {
 
     #[test]
     fn an_exhausted_sequence_refuses_a_new_ticket_without_trying_the_lock() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = scratch("sequence_exhausted");
         let older = Ticket::join(&dir, &record("p")).unwrap();
         let younger = Ticket::join(&dir, &record("p")).unwrap();
         create_ticket(&dir, u64::MAX, &older.token).unwrap();
         let calls = std::cell::Cell::new(0);
-        let error = younger.admit(&mut try_lock(&calls, true)).unwrap_err();
+        let error = younger
+            .admit(console, &mut try_lock(&calls, true))
+            .unwrap_err();
         assert!(error.to_string().contains("sequence is exhausted"));
         assert_eq!(calls.get(), 0);
         assert_eq!(tokens(&dir), std::slice::from_ref(&older.token));
@@ -859,6 +872,7 @@ mod tests {
 
     #[test]
     fn a_gone_ticket_that_cannot_be_unlinked_does_not_use_a_sequence() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = scratch("gone_cleanup_failure");
         let dead = Ticket::join(&dir, &record("gone")).unwrap();
         let stuck = ticket_path(&dir, u64::MAX, &dead.token);
@@ -867,13 +881,13 @@ mod tests {
 
         let calls = std::cell::Cell::new(0);
         let waiter = Ticket::join(&dir, &record("waiting")).unwrap();
-        assert!(!waiter.admit(&mut try_lock(&calls, false)).unwrap());
+        assert!(!waiter.admit(console, &mut try_lock(&calls, false)).unwrap());
         assert_eq!(calls.get(), 1);
         assert!(ticket_path(&dir, 0, &waiter.token).is_file());
-        assert!(waiter.admit(&mut try_lock(&calls, true)).unwrap());
+        assert!(waiter.admit(console, &mut try_lock(&calls, true)).unwrap());
         assert!(waiter.claim().unwrap());
         assert_eq!(
-            admit_nonblocking(&dir, &mut try_lock(&calls, true)).unwrap(),
+            admit_nonblocking(console, &dir, &mut try_lock(&calls, true)).unwrap(),
             Some(true)
         );
         assert_eq!(calls.get(), 3);
@@ -883,6 +897,7 @@ mod tests {
 
     #[test]
     fn a_taken_lock_survives_partial_ticket_cleanup() {
+        let console = &crate::output::ConsoleSession::new();
         for blocking in [true, false] {
             let name = if blocking {
                 "cleanup_wait"
@@ -901,10 +916,10 @@ mod tests {
             let calls = std::cell::Cell::new(0);
             if blocking {
                 let winner = Ticket::join(&dir, &record("p")).unwrap();
-                assert!(winner.admit(&mut try_lock(&calls, true)).unwrap());
+                assert!(winner.admit(console, &mut try_lock(&calls, true)).unwrap());
             } else {
                 assert_eq!(
-                    admit_nonblocking(&dir, &mut try_lock(&calls, true)).unwrap(),
+                    admit_nonblocking(console, &dir, &mut try_lock(&calls, true)).unwrap(),
                     Some(true)
                 );
             }
@@ -918,44 +933,50 @@ mod tests {
     /// one is live, however the lock stands; the older one then takes it.
     #[test]
     fn waiters_are_admitted_in_arrival_order() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = scratch("fifo");
         let calls = std::cell::Cell::new(0);
         let older = Ticket::join(&dir, &record("p")).unwrap();
-        assert!(!older.admit(&mut try_lock(&calls, false)).unwrap());
+        assert!(!older.admit(console, &mut try_lock(&calls, false)).unwrap());
         let younger = Ticket::join(&dir, &record("p")).unwrap();
-        assert!(!younger.admit(&mut try_lock(&calls, false)).unwrap());
+        assert!(
+            !younger
+                .admit(console, &mut try_lock(&calls, false))
+                .unwrap()
+        );
         assert_eq!(calls.get(), 1, "the younger waiter was not next");
         assert_eq!(tokens(&dir), [older.token.clone(), younger.token.clone()]);
         // The lock is free now; still only the older waiter may try.
-        assert!(!younger.admit(&mut try_lock(&calls, true)).unwrap());
+        assert!(!younger.admit(console, &mut try_lock(&calls, true)).unwrap());
         assert_eq!(calls.get(), 1);
-        assert!(older.admit(&mut try_lock(&calls, true)).unwrap());
+        assert!(older.admit(console, &mut try_lock(&calls, true)).unwrap());
         assert_eq!(tokens(&dir), std::slice::from_ref(&younger.token));
-        assert!(younger.admit(&mut try_lock(&calls, true)).unwrap());
+        assert!(younger.admit(console, &mut try_lock(&calls, true)).unwrap());
     }
 
     /// A stale head keeps its place through a failed try, loses it only to a
     /// successful one, and rejoins behind every waiter placed meanwhile.
     #[test]
     fn a_stale_head_is_passed_only_by_a_taken_lock_and_rejoins_at_the_tail() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = scratch("stale-head");
         let calls = std::cell::Cell::new(0);
         let head = Ticket::join(&dir, &record("p")).unwrap();
-        assert!(!head.admit(&mut try_lock(&calls, false)).unwrap());
+        assert!(!head.admit(console, &mut try_lock(&calls, false)).unwrap());
         let passer = Ticket::join(&dir, &record("p")).unwrap();
-        assert!(!passer.admit(&mut try_lock(&calls, false)).unwrap());
+        assert!(!passer.admit(console, &mut try_lock(&calls, false)).unwrap());
         age(&head);
         // The lock is held: the passer tries and fails, and nobody forfeits.
-        assert!(!passer.admit(&mut try_lock(&calls, false)).unwrap());
+        assert!(!passer.admit(console, &mut try_lock(&calls, false)).unwrap());
         assert_eq!(tokens(&dir), [head.token.clone(), passer.token.clone()]);
-        assert!(passer.admit(&mut try_lock(&calls, true)).unwrap());
+        assert!(passer.admit(console, &mut try_lock(&calls, true)).unwrap());
         assert!(tokens(&dir).is_empty(), "the stale place was forfeited");
         let third = Ticket::join(&dir, &record("p")).unwrap();
-        assert!(!third.admit(&mut try_lock(&calls, false)).unwrap());
+        assert!(!third.admit(console, &mut try_lock(&calls, false)).unwrap());
         // The head resumes: its place is gone, so it takes the tail.
         head.heartbeat().unwrap();
         let before = calls.get();
-        assert!(!head.admit(&mut try_lock(&calls, true)).unwrap());
+        assert!(!head.admit(console, &mut try_lock(&calls, true)).unwrap());
         assert_eq!(calls.get(), before, "the rejoined head is not next");
         assert_eq!(tokens(&dir), [third.token.clone(), head.token.clone()]);
     }
@@ -964,31 +985,32 @@ mod tests {
     /// free, and on an absent queue decides under the mutex and tries.
     #[test]
     fn a_nonblocking_try_does_not_pass_a_waiter() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = scratch("nonblocking");
         let calls = std::cell::Cell::new(0);
         let absent = dir.join("absent");
         assert_eq!(
-            admit_nonblocking(&absent, &mut try_lock(&calls, true)).unwrap(),
+            admit_nonblocking(console, &absent, &mut try_lock(&calls, true)).unwrap(),
             Some(true)
         );
         assert!(absent.join(ADMIT_LOCK).exists());
         let waiter = Ticket::join(&dir, &record("p")).unwrap();
-        assert!(!waiter.admit(&mut try_lock(&calls, false)).unwrap());
+        assert!(!waiter.admit(console, &mut try_lock(&calls, false)).unwrap());
         let before = calls.get();
         assert_eq!(
-            admit_nonblocking(&dir, &mut try_lock(&calls, true)).unwrap(),
+            admit_nonblocking(console, &dir, &mut try_lock(&calls, true)).unwrap(),
             None
         );
         assert_eq!(calls.get(), before, "it never tried the lock");
         // A stale waiter is passed, and only by a taken lock.
         age(&waiter);
         assert_eq!(
-            admit_nonblocking(&dir, &mut try_lock(&calls, false)).unwrap(),
+            admit_nonblocking(console, &dir, &mut try_lock(&calls, false)).unwrap(),
             Some(false)
         );
         assert_eq!(tokens(&dir), std::slice::from_ref(&waiter.token));
         assert_eq!(
-            admit_nonblocking(&dir, &mut try_lock(&calls, true)).unwrap(),
+            admit_nonblocking(console, &dir, &mut try_lock(&calls, true)).unwrap(),
             Some(true)
         );
         assert!(tokens(&dir).is_empty());
@@ -997,19 +1019,24 @@ mod tests {
     /// A dead or cancelled waiter's place is swept, not waited behind.
     #[test]
     fn a_gone_waiters_place_does_not_block() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = scratch("gone");
         let calls = std::cell::Cell::new(0);
         let dead = Ticket::join(&dir, &record("p")).unwrap();
-        assert!(!dead.admit(&mut try_lock(&calls, false)).unwrap());
+        assert!(!dead.admit(console, &mut try_lock(&calls, false)).unwrap());
         let cancelled = Ticket::join(&dir, &record("p")).unwrap();
-        assert!(!cancelled.admit(&mut try_lock(&calls, false)).unwrap());
+        assert!(
+            !cancelled
+                .admit(console, &mut try_lock(&calls, false))
+                .unwrap()
+        );
         let me = Ticket::join(&dir, &record("p")).unwrap();
         drop(dead);
         assert!(matches!(
             cancel(&dir, &cancelled.token).unwrap(),
             Cancel::Committed(_)
         ));
-        assert!(me.admit(&mut try_lock(&calls, true)).unwrap());
+        assert!(me.admit(console, &mut try_lock(&calls, true)).unwrap());
     }
 
     fn scratch(name: &str) -> PathBuf {

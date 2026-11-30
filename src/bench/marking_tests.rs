@@ -6,6 +6,7 @@ use super::super::results::tests::run;
 use super::super::store::{Mark, Marked, Store};
 use super::{MarkAction, Subject, local, mint};
 use crate::bench::results::BenchReader;
+use crate::output::ConsoleSession;
 
 fn subject() -> Subject<'static> {
     Subject {
@@ -34,15 +35,17 @@ fn a_minted_request_is_valid_and_carries_the_action() {
 
 #[test]
 fn a_missing_store_is_an_error_and_is_not_created() {
+    let console = &ConsoleSession::new();
     let path = crate::test_scratch::scratch("bench_marking", "missing").join("bench.db");
     let request = mint(&MarkAction::Unretire { name: "cat".into() }, "pbfhogg").unwrap();
-    let error = local(&path, &request, &subject()).unwrap_err();
+    let error = local(console, &path, &request, &subject()).unwrap_err();
     assert!(error.to_string().contains("no bench store"), "{error}");
     assert!(!path.exists());
 }
 
 #[test]
 fn retire_lands_once_replays_as_already_applied_and_refusals_are_final() {
+    let console = &ConsoleSession::new();
     let path = crate::test_scratch::scratch("bench_marking", "retire").join("bench.db");
     Store::open(&path)
         .unwrap()
@@ -53,27 +56,33 @@ fn retire_lands_once_replays_as_already_applied_and_refusals_are_final() {
         reason: "superseded".into(),
     };
     let request = mint(&retire, "pbfhogg").unwrap();
-    assert_eq!(local(&path, &request, &subject()).unwrap(), Marked::Applied);
     assert_eq!(
-        local(&path, &request, &subject()).unwrap(),
+        local(console, &path, &request, &subject()).unwrap(),
+        Marked::Applied
+    );
+    assert_eq!(
+        local(console, &path, &request, &subject()).unwrap(),
         Marked::AlreadyApplied
     );
     // A second command is a new request, refused by admission.
     let again = mint(&retire, "pbfhogg").unwrap();
-    let error = local(&path, &again, &subject()).unwrap_err().to_string();
+    let error = local(console, &path, &again, &subject())
+        .unwrap_err()
+        .to_string();
     assert!(
         error.contains("was not stored") && error.contains("already retired"),
         "{error}"
     );
     let unretire = mint(&MarkAction::Unretire { name: "cat".into() }, "pbfhogg").unwrap();
     assert_eq!(
-        local(&path, &unretire, &subject()).unwrap(),
+        local(console, &path, &unretire, &subject()).unwrap(),
         Marked::Applied
     );
 }
 
 #[test]
 fn a_run_prefix_resolves_to_one_full_uuid_or_is_refused() {
+    let console = &ConsoleSession::new();
     let path = crate::test_scratch::scratch("bench_marking", "resolve").join("bench.db");
     let mut store = Store::open(&path).unwrap();
     let one = run(1, "cat", 'a', 1_000, 500);
@@ -123,13 +132,21 @@ fn a_run_prefix_resolves_to_one_full_uuid_or_is_refused() {
             reason: "noisy".into()
         }
     );
-    assert_eq!(local(&path, &request, &subject()).unwrap(), Marked::Applied);
+    assert_eq!(
+        local(console, &path, &request, &subject()).unwrap(),
+        Marked::Applied
+    );
     let again = mint(&invalidate, "pbfhogg").unwrap();
-    let error = local(&path, &again, &subject()).unwrap_err().to_string();
+    let error = local(console, &path, &again, &subject())
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("already invalidated"), "{error}");
 
     let mut revalidate = MarkAction::Revalidate { run: prefix.into() };
     revalidate.resolved_by("pbfhogg", reader.as_ref()).unwrap();
     let request = mint(&revalidate, "pbfhogg").unwrap();
-    assert_eq!(local(&path, &request, &subject()).unwrap(), Marked::Applied);
+    assert_eq!(
+        local(console, &path, &request, &subject()).unwrap(),
+        Marked::Applied
+    );
 }

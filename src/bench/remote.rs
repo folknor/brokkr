@@ -12,6 +12,7 @@
 //! short of the server's own connection deadline, so a server that is not
 //! stuck always answers or closes first.
 
+use crate::output::ConsoleSession;
 use std::sync::LazyLock;
 
 use super::publication::{self, Admission, Application, Attempt, Policy};
@@ -169,7 +170,7 @@ impl Client {
     /// The destination check before a run is measured: the server answers
     /// and speaks this brokkr's protocol. It proves reachability, not that a
     /// publication will be stored.
-    pub(crate) fn probe(&self) -> Result<(), DevError> {
+    pub(crate) fn probe(&self, console: &ConsoleSession) -> Result<(), DevError> {
         let route = match self.agent.config().proxy() {
             None => "direct (no proxy configured)",
             Some(proxy) if proxy.is_no_proxy(&self.server.endpoint) => {
@@ -181,7 +182,7 @@ impl Client {
                 _ => "configured proxy protocol unsupported by this build",
             },
         };
-        crate::output::detail(&format!("results server {} route: {route}", self.shown()));
+        console.detail(&format!("results server {} route: {route}", self.shown()));
         let body = self.retried(|| get_identity(&self.agent, &self.server, true))?;
         let identity = wire::Identity::decode(&body).map_err(|error| self.named(error))?;
         if !identity.matches_protocol() {
@@ -228,7 +229,11 @@ impl Client {
 
     /// Publish `document`, retried and latched ([`publication::publish`]).
     /// A 200 acknowledges the publication whatever its body says.
-    pub(crate) fn publish(&self, document: &super::store::RunDocument) -> Result<(), DevError> {
+    pub(crate) fn publish(
+        &self,
+        console: &ConsoleSession,
+        document: &super::store::RunDocument,
+    ) -> Result<(), DevError> {
         let request = wire::Request::Publish {
             document: Box::new(document.clone()),
         };
@@ -237,6 +242,7 @@ impl Client {
             DevError::Database(format!("run {} cannot be encoded: {e}", document.uuid))
         })?;
         publication::publish(
+            console,
             &document.uuid,
             &self.server.shown,
             self.publish,
@@ -246,7 +252,7 @@ impl Client {
                         serde_json::from_slice::<wire::Answer>(&answer),
                         Ok(wire::Answer::Published(_))
                     ) {
-                        crate::output::warn(&format!(
+                        console.warn(&format!(
                             "results server {} acknowledged run {} with an answer that does not read as a publication's",
                             self.server.shown, document.uuid
                         ));
@@ -254,7 +260,7 @@ impl Client {
                     Attempt::Settled
                 }
                 Exchange::Unreadable(why) => {
-                    crate::output::warn(&format!(
+                    console.warn(&format!(
                         "results server {} acknowledged run {}, but its answer could not be read: {why}",
                         self.server.shown, document.uuid
                     ));
@@ -274,6 +280,7 @@ impl Client {
     /// when the body does not read as a mark's, which is warned.
     pub(crate) fn mark(
         &self,
+        console: &ConsoleSession,
         request: &super::store::MarkRequest,
         subject: &publication::Subject<'_>,
     ) -> Result<Option<super::store::Marked>, DevError> {
@@ -282,12 +289,16 @@ impl Client {
         })
         .map_err(|e| DevError::Database(format!("{} cannot be encoded: {e}", subject.named)))?;
         let mut marked = None;
-        publication::write(subject, &self.server.shown, self.publish, || {
-            match self.post(&body) {
+        publication::write(
+            console,
+            subject,
+            &self.server.shown,
+            self.publish,
+            || match self.post(&body) {
                 Exchange::Answered(answer) => {
                     match serde_json::from_slice::<wire::Answer>(&answer) {
                         Ok(wire::Answer::Marked(m)) => marked = Some(m),
-                        _ => crate::output::warn(&format!(
+                        _ => console.warn(&format!(
                             "results server {} acknowledged {} with an answer that does not read as a mark's",
                             self.server.shown, subject.named
                         )),
@@ -295,7 +306,7 @@ impl Client {
                     Attempt::Settled
                 }
                 Exchange::Unreadable(why) => {
-                    crate::output::warn(&format!(
+                    console.warn(&format!(
                         "results server {} acknowledged {}, but its answer could not be read: {why}",
                         self.server.shown, subject.named
                     ));
@@ -306,8 +317,8 @@ impl Client {
                     retry: failure.retry,
                     message: failure.message,
                 },
-            }
-        })?;
+            },
+        )?;
         Ok(marked)
     }
 }

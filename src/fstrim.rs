@@ -18,6 +18,7 @@
 //! accepts only the complete lines of an in-order transcript, so a stopped
 //! run keeps exactly the stages it finished.
 
+use crate::output::ConsoleSession;
 use std::ffi::OsStr;
 use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
@@ -193,9 +194,10 @@ fn parse_probe<'a>(text: &'a str, ending: &Ending, cut: bool) -> Result<Probe<'a
     }
 }
 
-fn probe_status(helper: &Helper) -> Result<(), String> {
+fn probe_status(console: &ConsoleSession, helper: &Helper) -> Result<(), String> {
     let hold = crate::lockfile::live_hold();
     let out = run_helper(
+        console,
         helper,
         &[PROBE],
         &[],
@@ -223,15 +225,15 @@ fn probe_status(helper: &Helper) -> Result<(), String> {
 /// protocol this brokkr's, and CAP_SYS_ADMIN effective. The returned
 /// [`Helper`] is the inode every trim of this use runs. `Err` is the
 /// refusal text.
-pub(crate) fn require_ready() -> Result<Helper, String> {
+pub(crate) fn require_ready(console: &ConsoleSession) -> Result<Helper, String> {
     let helper = open_helper().map_err(install_error)?;
-    probe_status(&helper).map_err(install_error)?;
+    probe_status(console, &helper).map_err(install_error)?;
     Ok(helper)
 }
 
 /// The `brokkr env` row: whether a trim could run, and if not, why.
-pub(crate) fn env_status() -> String {
-    match open_helper().and_then(|h| probe_status(&h)) {
+pub(crate) fn env_status(console: &ConsoleSession) -> String {
+    match open_helper().and_then(|h| probe_status(console, &h)) {
         Err(why) => format!("unavailable: {why}"),
         Ok(_) => format!("{HELPER_PATH} (protocol {PROTOCOL}, cap_sys_admin, ext4 only)"),
     }
@@ -240,6 +242,7 @@ pub(crate) fn env_status() -> String {
 /// Spawn the helper through its validated descriptor with `inherit` made
 /// inheritable in the child, and supervise it to its reap.
 fn run_helper(
+    console: &ConsoleSession,
     helper: &Helper,
     args: &[&str],
     inherit: &[i32],
@@ -265,18 +268,20 @@ fn run_helper(
             Ok(())
         });
     }
-    crate::process::spawn::ChildPolicy::plain().apply_runtime_policy(&mut command);
-    let _interrupts = crate::shutdown::SigtermGuard::install();
+    crate::process::spawn::ChildPolicy::plain().apply_runtime_policy(console, &mut command);
+    let _interrupts = crate::shutdown::SigtermGuard::install(console);
     let start = std::time::Instant::now();
-    let child = crate::process::spawn::spawn(command, None).map_err(|error| match error {
-        DevError::Spawn { error, .. } => error,
-        DevError::Interrupted => {
-            std::io::Error::new(std::io::ErrorKind::Interrupted, "interrupted")
-        }
-        other => std::io::Error::other(other.to_string()),
-    })?;
-    let registration = hold.and_then(|hold| hold.register_child(child.id()));
+    let child =
+        crate::process::spawn::spawn(console, command, None).map_err(|error| match error {
+            DevError::Spawn { error, .. } => error,
+            DevError::Interrupted => {
+                std::io::Error::new(std::io::ErrorKind::Interrupted, "interrupted")
+            }
+            other => std::io::Error::other(other.to_string()),
+        })?;
+    let registration = hold.and_then(|hold| hold.register_child(console, child.id()));
     let run = crate::output::child::supervise_child(
+        console,
         child,
         FSTRIM,
         start,
@@ -635,6 +640,7 @@ fn check_target(dir: OwnedFd, path: &Path) -> Result<Target, String> {
 /// `Err` only when the helper could not be started; everything it did is
 /// in the returned [`Trim`].
 pub(crate) fn trim(
+    console: &ConsoleSession,
     helper: &Helper,
     dir: &OwnedFd,
     hold: &crate::lockfile::LockGuard,
@@ -647,6 +653,7 @@ pub(crate) fn trim(
     let dir_fd = dir.as_raw_fd().to_string();
     let lock_fd = lock.as_raw_fd().to_string();
     let run = run_helper(
+        console,
         helper,
         &[TRIM, &protocol, &ppid, &dir_fd, &lock_fd],
         &[dir.as_raw_fd(), lock.as_raw_fd()],
@@ -675,7 +682,11 @@ pub(crate) fn trim(
 
 /// `brokkr fstrim [PATH...]`: every target validated before the first trim,
 /// one trim per distinct filesystem, each reported.
-pub(crate) fn cmd_fstrim(paths: &[PathBuf], default: Option<PathBuf>) -> Result<(), DevError> {
+pub(crate) fn cmd_fstrim(
+    console: &ConsoleSession,
+    paths: &[PathBuf],
+    default: Option<PathBuf>,
+) -> Result<(), DevError> {
     let paths: Vec<PathBuf> = if paths.is_empty() {
         vec![match default {
             Some(p) => p,
@@ -691,25 +702,25 @@ pub(crate) fn cmd_fstrim(paths: &[PathBuf], default: Option<PathBuf>) -> Result<
             targets.push(target);
         }
     }
-    let helper = require_ready().map_err(DevError::Refused)?;
-    let hold = crate::lockfile::require_hold(|| {
+    let helper = require_ready(console).map_err(DevError::Refused)?;
+    let hold = crate::lockfile::require_hold(console, || {
         DevError::Internal("brokkr fstrim runs under the lock".to_owned())
     })?;
     let mut failed = 0_usize;
     for target in &targets {
         // A start error leaves no transcript. A reaped helper's failure
         // is a per-filesystem result, so the next target can still run.
-        let result = trim(&helper, &target.dir, &hold)?;
+        let result = trim(console, &helper, &target.dir, &hold)?;
         let line = format!(
             "{}: {}",
             crate::output::path(&target.path),
             result.describe()
         );
         if result.completed() {
-            crate::output::run_msg(&line);
+            console.run_msg(&line);
         } else {
             failed += 1;
-            crate::output::error(&line);
+            console.error(&line);
         }
         if result.interrupted() {
             return Err(DevError::Interrupted);
@@ -725,7 +736,7 @@ pub(crate) fn cmd_fstrim(paths: &[PathBuf], default: Option<PathBuf>) -> Result<
     // Report each helper outcome before starting another trim. This final
     // count covers the whole command, whose status needs no extra diagnostic.
     if failed > 0 {
-        crate::output::error(&format!("{failed} trim(s) did not complete"));
+        console.error(&format!("{failed} trim(s) did not complete"));
         return Err(DevError::ExitCode(crate::error::EXIT_FAILURE));
     }
     Ok(())

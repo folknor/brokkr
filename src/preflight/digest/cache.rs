@@ -6,6 +6,7 @@
 //! because writers merge bounded records under a try-lock and publish by
 //! atomic replacement.
 
+use crate::output::ConsoleSession;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -179,19 +180,19 @@ impl HashCache {
         self.updates.push_back(Entry { file, digest });
     }
 
-    pub(super) fn save(self) {
+    pub(super) fn save(self, console: &ConsoleSession) {
         if let Some(boot) = &self.boot
             && !self.updates.is_empty()
-            && let Err(error) = self.try_save(boot)
+            && let Err(error) = self.try_save(console, boot)
         {
-            crate::output::warn(&format!(
+            console.warn(&format!(
                 "hash cache not saved under {}: {error}",
                 crate::output::path(self.state.root())
             ));
         }
     }
 
-    fn try_save(&self, boot: &BootId) -> io::Result<()> {
+    fn try_save(&self, console: &ConsoleSession, boot: &BootId) -> io::Result<()> {
         self.state.store_dir(self.state.root())?;
         let lock = OpenOptions::new()
             .create(true)
@@ -234,7 +235,7 @@ impl HashCache {
                 break;
             }
         }
-        crate::atomic_write::replace_no_follow_logged(&cache_path, text.as_bytes())
+        crate::atomic_write::replace_no_follow_logged(console, &cache_path, text.as_bytes())
     }
 }
 
@@ -270,13 +271,14 @@ mod tests {
 
     #[test]
     fn a_hit_requires_the_same_boot_mount_device_and_stamp() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("preflight-cache", "identity");
         let boot = BootId::new("test-boot");
         let file = file(10);
         let digest = super::super::bytes_digest(b"data").value();
         let mut cache = HashCache::load_for_boot(&root, boot.clone());
         cache.record(file, digest);
-        cache.save();
+        cache.save(console);
 
         let cache = HashCache::load_for_boot(&root, boot);
         assert_eq!(cache.lookup(file), Some(digest));
@@ -322,6 +324,7 @@ mod tests {
 
     #[test]
     fn saves_merge_new_records_evict_oldest_and_skip_contention() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("preflight-cache", "merge");
         let boot = BootId::new("test-boot");
         let mut first = HashCache::load_for_boot(&root, boot.clone());
@@ -332,9 +335,9 @@ mod tests {
             first.record(file(ino), digest);
         }
         assert_eq!(first.updates.len(), MAX_ENTRIES);
-        first.save();
+        first.save(console);
         second.record(file(limit + 1), digest);
-        second.save();
+        second.save(console);
         let mut merged = HashCache::load_for_boot(&root, boot);
         assert_eq!(merged.entries.len(), MAX_ENTRIES);
         assert_eq!(merged.lookup(file(0)), None);
@@ -355,7 +358,7 @@ mod tests {
             0
         );
         merged.record(file(limit + 2), digest);
-        merged.save();
+        merged.save(console);
         assert_eq!(std::fs::read(path).unwrap(), saved);
     }
 }

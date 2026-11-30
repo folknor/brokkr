@@ -14,20 +14,25 @@ operator messages use the console printers. The channel owns:
 - run-log teeing
 - clearing and redrawing the terminal status line
 
-`output::result_msg` and `output::result_forced` share one result renderer.
-Use `output::detail` for details that belong only in an open run log.
-The printers submit typed events to `ConsoleSession`. Events identify the
-framing and delivery policy, including the console stream and log retention
-priority for teed messages. The session frames each message once for its
-destinations. Status events also update the calling thread's lock activity.
-Focused test lines keep their bytes and gain a final LF.
+Startup creates one `ConsoleSession` for the CLI or detached serve
+supervisor. Synchronous producers borrow the session.
+Workers and cleanup guards can clone the handle to retain the same renderer
+and run log. Independently constructed sessions own separate state.
 
-`output::capture_errors` defers lane-local errors. The first `[cargo_env]`
-failure applies to the whole invocation, so it goes straight to the console
-and run log through `output::error_now`.
+Use `ConsoleSession::result_msg` for result narration and `detail` for lines
+that belong only in an open run log. The printers submit typed events with
+the console stream and log retention priority. The session frames each
+message once for its destinations. Status events also update the calling
+thread's lock activity. Focused test lines keep their bytes and gain a
+final LF.
 
-`output::report_error` keeps the diagnostic text and records whether it
-reached the renderer. `output::report_errors` retains the lines of a
+`ConsoleSession::capture_errors` defers errors for that session on the
+calling thread. Nested captures route each error to the innermost capture
+for its session. The first `[cargo_env]` failure applies to the whole
+invocation, so `error_now` sends it straight to the console and run log.
+
+`ConsoleSession::report_error` keeps the diagnostic text and records whether
+it reached the renderer. `report_errors` retains the lines of a
 multi-part report in order. A `DevError::ReportedDiagnostic` uses the
 retained evidence when capture deferred the report. Command and check
 verdicts skip a second print once the renderer accepts the report.
@@ -50,7 +55,7 @@ Dispatch closes the log after command cleanup, including any watchdog join.
 The console session keeps stream reservation and status state under the
 renderer mutex. Output sent to both sinks holds the renderer while it
 appends to the log, then writes to the stream. Log-only detail takes the
-log mutex alone. `output::detail_or_console` attempts the append once and
+log mutex alone. `detail_or_console` attempts the append once and
 renders a console line if the log is absent or the write fails.
 
 `VisualConsole` renders litehtml and sluggrs progress under their project
@@ -77,8 +82,8 @@ A child with inherited streams controls where it writes.
 
 ## Shutdown warnings
 
-Late bookkeeping warnings use `output::warn_forced` on stderr, so a final
-JSON trailer on stdout stays intact. Shutdown warnings and errors try the log
+Late bookkeeping warnings use `ConsoleSession::warn_forced` on stderr, so
+a final JSON trailer on stdout stays intact. Shutdown warnings and errors try the log
 and the renderer with bounded mutex waits rather than waiting indefinitely.
 File and stream I/O can still block after the mutex is taken. The check
 watchdog runs its output on workers, so a blocked write can be lost when the
@@ -212,5 +217,5 @@ sweep config and build scripts can pass credentials under arbitrary names.
 
 brokkr treats an unknown cargo diagnostic level as a schema extension. It
 skips such a diagnostic as a finding and records the level, stdout line
-number and package ID when Cargo reports one through `output::detail` in an open run log. Cargo's exit status still
-decides failure.
+number and package ID when Cargo reports one through `ConsoleSession::detail`
+in an open run log. Cargo's exit status still decides failure.

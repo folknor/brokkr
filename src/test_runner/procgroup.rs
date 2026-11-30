@@ -1,5 +1,6 @@
 //! Process-group setup, output drains, and low-level pipe/process mechanics.
 
+use crate::output::ConsoleSession;
 use std::ffi::OsStr;
 #[cfg(test)]
 use std::fs;
@@ -43,6 +44,7 @@ where
 }
 
 pub(super) fn spawn_cargo_process_group(
+    console: &ConsoleSession,
     args: &[&str],
     cwd: &Path,
     env: &[(&str, &str)],
@@ -53,18 +55,20 @@ pub(super) fn spawn_cargo_process_group(
     ensure_group_can_start(context)?;
     let policy = crate::process::spawn::ChildPolicy::cargo_test(crate::cargo_env::current_phase());
     let cmd = policy.command(
+        console,
         "cargo",
         args,
         Some(cwd),
         env,
         crate::shutdown::ChildIsolation::Inherit,
     )?;
-    crate::disk_gate::check_prepared_cargo(cwd, args, &cmd)?;
-    spawn_group(cmd)
+    crate::disk_gate::check_prepared_cargo(console, cwd, args, &cmd)?;
+    spawn_group(console, cmd)
 }
 
 /// Spawn a prebuilt harness with native environment values.
 pub(super) fn spawn_direct_process_group(
+    console: &ConsoleSession,
     program: &str,
     args: &[&str],
     cwd: &Path,
@@ -74,8 +78,8 @@ pub(super) fn spawn_direct_process_group(
     ensure_group_can_start(context)?;
     let mut cmd = crate::process::spawn::ChildPolicy::plain_command(program);
     cmd.args(args).current_dir(cwd).envs(env.iter().copied());
-    crate::process::spawn::ChildPolicy::test_process().apply_runtime_policy(&mut cmd);
-    spawn_group(cmd.into())
+    crate::process::spawn::ChildPolicy::test_process().apply_runtime_policy(console, &mut cmd);
+    spawn_group(console, cmd.into())
 }
 
 fn ensure_group_can_start(context: &RunContext) -> Result<(), DevError> {
@@ -87,6 +91,7 @@ fn ensure_group_can_start(context: &RunContext) -> Result<(), DevError> {
 }
 
 fn spawn_group(
+    console: &ConsoleSession,
     mut cmd: crate::process::spawn::PreparedCommand,
 ) -> Result<std::process::Child, DevError> {
     use std::os::unix::process::CommandExt as _;
@@ -94,7 +99,7 @@ fn spawn_group(
     // Both runners register and reap this group from the spawning thread.
     crate::process::spawn::capture_stdio(&mut cmd);
     cmd.process_group(0);
-    crate::process::spawn::spawn(cmd, None)
+    crate::process::spawn::spawn(console, cmd, None)
 }
 
 pub(super) fn clone_buffer(buf: &Arc<Mutex<Vec<u8>>>, label: &str) -> Result<Vec<u8>, DevError> {
@@ -277,6 +282,7 @@ pub(super) struct Drain<T> {
 /// writing gets `EPIPE`; one carrying the run token is reaped at the next hold
 /// (`crate::test_orphans`).
 pub(super) fn join_drains<T>(
+    console: &ConsoleSession,
     drains: Vec<Drain<T>>,
     cancel: &AtomicBool,
 ) -> Vec<(String, thread::Result<T>)> {
@@ -291,7 +297,7 @@ pub(super) fn join_drains<T>(
     if !open.is_empty() {
         cancel.store(true, Ordering::Release);
         for drain in open {
-            crate::output::detail(&format!(
+            console.detail(&format!(
                 "{}: output drain did not finish within {}s; capture cancelled",
                 drain.label,
                 DRAIN_GRACE.as_secs()
@@ -303,7 +309,7 @@ pub(super) fn join_drains<T>(
         .map(|drain| {
             let joined = drain.thread.join();
             if joined.is_err() {
-                crate::output::detail(&format!("{}: output drain panicked", drain.label));
+                console.detail(&format!("{}: output drain panicked", drain.label));
             }
             (drain.label, joined)
         })

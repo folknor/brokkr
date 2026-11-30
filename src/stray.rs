@@ -7,6 +7,7 @@
 //! All three paths spare Cargo metadata readers and formatters and send
 //! SIGKILL through pidfds.
 
+use crate::output::ConsoleSession;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read};
@@ -733,31 +734,31 @@ fn reap_line(report: &ReapReport<'_>) -> String {
     line
 }
 
-fn reap_automatically(scope: ReapScope<'_>) -> bool {
+fn reap_automatically(console: &ConsoleSession, scope: ReapScope<'_>) -> bool {
     let log_incomplete = |reason: &str| {
-        output::detail(&format!("stray process scan incomplete: {reason}"));
+        console.detail(&format!("stray process scan incomplete: {reason}"));
     };
     let strays = match find(scope, log_incomplete) {
         Ok(strays) if strays.is_empty() => return false,
         Ok(strays) => strays,
         Err(error) => {
-            output::detail(&DevError::from(error).to_string());
+            console.detail(&DevError::from(error).to_string());
             return false;
         }
     };
     match kill(&strays, scope, log_incomplete) {
         Ok(report) if report.sent() > 0 => {
-            output::strays_msg(&reap_line(&report));
+            console.strays_msg(&reap_line(&report));
             true
         }
         Ok(report) => {
             if report.failures.count() > 0 {
-                output::detail(&reap_line(&report));
+                console.detail(&reap_line(&report));
             }
             false
         }
         Err(error) => {
-            output::detail(&DevError::from(error).to_string());
+            console.detail(&DevError::from(error).to_string());
             false
         }
     }
@@ -766,7 +767,7 @@ fn reap_automatically(scope: ReapScope<'_>) -> bool {
 /// Only visible Cargo directory locks and build-script artifacts in the
 /// hold's own build directories qualify. Starting Cargo to discover config
 /// here could itself wait on the lock we are trying to clear.
-pub fn reap_after_lock(build_root: &crate::project::BuildRoot) {
+pub fn reap_after_lock(console: &ConsoleSession, build_root: &crate::project::BuildRoot) {
     let root = build_root.as_path();
     // A worktree slot's destination is verified against its origin
     // checkout's Cargo placement, which needs Cargo; here nothing is verified
@@ -790,40 +791,40 @@ pub fn reap_after_lock(build_root: &crate::project::BuildRoot) {
         .filter(|dir| dir.is_dir())
         .collect();
     if !dirs.is_empty() {
-        reap_automatically(ReapScope::TargetDirs(&dirs));
+        reap_automatically(console, ReapScope::TargetDirs(&dirs));
     }
 }
 
 /// Try to clear earlier compilers with a visible share of the lease flock.
 /// The exclusive flock in acquisition is still the proof that it drained.
-pub fn reap_for_drain() {
+pub fn reap_for_drain(console: &ConsoleSession) {
     let signalled = crate::lockfile::compile_lock_path()
         .ok()
         .as_deref()
         .and_then(FileId::from_path)
-        .is_some_and(|lease| reap_automatically(ReapScope::CompileLease(lease)));
+        .is_some_and(|lease| reap_automatically(console, ReapScope::CompileLease(lease)));
     if !signalled {
-        output::lock_msg("stray reap sent no signals to visible compile lease holders");
+        console.lock_msg("stray reap sent no signals to visible compile lease holders");
     }
 }
 
 /// Bare `brokkr strays` lists the same candidates `--kill` can explicitly reap.
-pub fn cmd_strays(kill_them: bool) -> Result<(), DevError> {
+pub fn cmd_strays(console: &ConsoleSession, kill_them: bool) -> Result<(), DevError> {
     let mut incomplete = false;
     let mut warn_incomplete = |reason: &str| {
         if !std::mem::replace(&mut incomplete, true) {
-            output::warn(&format!("stray process scan incomplete: {reason}"));
+            console.warn(&format!("stray process scan incomplete: {reason}"));
         }
     };
     let strays = find(ReapScope::Host, &mut warn_incomplete)?;
     if strays.is_empty() {
         if !incomplete {
-            output::strays_msg("no stray cargo processes");
+            console.strays_msg("no stray cargo processes");
         }
         return Ok(());
     }
     for s in &strays {
-        output::strays_msg(&format!(
+        console.strays_msg(&format!(
             "{} (pid {}) started by {}",
             crate::lockfile::observe::sanitize(&s.comm),
             s.pid,
@@ -832,12 +833,12 @@ pub fn cmd_strays(kill_them: bool) -> Result<(), DevError> {
     }
     if kill_them {
         let report = kill(&strays, ReapScope::Host, &mut warn_incomplete)?;
-        output::strays_msg(&reap_line(&report));
+        console.strays_msg(&reap_line(&report));
         if report.failures.count() > 0 {
             return Err(DevError::ExitCode(EXIT_FAILURE));
         }
     } else {
-        output::strays_msg(
+        console.strays_msg(
             "`brokkr strays --kill` sends SIGKILL to eligible strays across the host (`brokkr man hygiene strays`)",
         );
     }

@@ -6,6 +6,7 @@
 //! `already_applied`. Admission (`store::marks`) decides whether the store
 //! takes it; nothing here judges the state.
 
+use crate::output::ConsoleSession;
 use std::time::SystemTime;
 
 use super::publication::{self, Subject};
@@ -185,6 +186,7 @@ fn mark_time(now: SystemTime) -> Result<i64, DevError> {
 /// Append `action` to `project`'s marks, and report it. A store that does
 /// not exist yet holds nothing to mark, and is not created.
 pub(crate) fn apply(
+    console: &ConsoleSession,
     action: &MarkAction,
     project: &str,
     server: Option<&crate::config::ResultsServer>,
@@ -204,12 +206,17 @@ pub(crate) fn apply(
         uncertain_hint: hint,
     };
     let marked = match server {
-        Some(server) => super::remote::Client::new(server).mark(&request, &subject)?,
-        None => Some(local(&super::evidence::store_path()?, &request, &subject)?),
+        Some(server) => super::remote::Client::new(server).mark(console, &request, &subject)?,
+        None => Some(local(
+            console,
+            &super::evidence::store_path()?,
+            &request,
+            &subject,
+        )?),
     };
-    crate::output::result_msg(&action.done());
+    console.result_msg(&action.done());
     if marked == Some(Marked::AlreadyApplied) {
-        crate::output::result_msg(&format!(
+        console.result_msg(&format!(
             "{named} had already landed on an earlier attempt; a later mark may have changed its effect since"
         ));
     }
@@ -218,6 +225,7 @@ pub(crate) fn apply(
 
 /// Append `request` to the local store at `path`.
 fn local(
+    console: &ConsoleSession,
     path: &std::path::Path,
     request: &MarkRequest,
     subject: &Subject<'_>,
@@ -230,7 +238,7 @@ fn local(
         )));
     };
     let mut marked = None;
-    publication::write(subject, &place, publication::Policy::LOCAL, || {
+    publication::write(console, subject, &place, publication::Policy::LOCAL, || {
         let result = store.mark(request);
         if let Ok(m) = &result {
             marked = Some(*m);

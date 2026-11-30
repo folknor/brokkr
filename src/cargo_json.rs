@@ -9,6 +9,7 @@
 //! support-build paths classify them through `OwnerIndex`.
 
 use crate::diagnostic::Diagnostic;
+use crate::output::ConsoleSession;
 use crate::rustc_text::Level;
 
 // --- Parsing ---
@@ -151,16 +152,18 @@ impl<'a> CompilerMessage<'a> {
 /// Parse cargo `--message-format=json` stdout into structured diagnostics.
 /// Other output and record kinds are ignored. Malformed compiler messages
 /// and undecodable cargo-shaped records report their location and reason.
-pub fn parse_cargo_diagnostics(stdout: &str) -> Vec<Diagnostic> {
+pub fn parse_cargo_diagnostics(console: &ConsoleSession, stdout: &str) -> Vec<Diagnostic> {
     cargo_lines(stdout)
-        .filter_map(CargoLine::into_diagnostic)
+        .filter_map(|line| line.into_diagnostic(console))
         .collect()
 }
 
 impl CargoLine<'_> {
-    pub(crate) fn into_diagnostic(self) -> Option<Diagnostic> {
+    pub(crate) fn into_diagnostic(self, console: &ConsoleSession) -> Option<Diagnostic> {
         match self.event {
-            CargoEvent::CompilerMessage(record) => project_diagnostic(&record, self.number),
+            CargoEvent::CompilerMessage(record) => {
+                project_diagnostic(console, &record, self.number)
+            }
             CargoEvent::Malformed(error) => Some(Diagnostic::new(Level::Error, None, error)),
             _ => None,
         }
@@ -168,7 +171,11 @@ impl CargoLine<'_> {
 }
 
 #[allow(clippy::too_many_lines)] // Keep the compiler-message projection together.
-fn project_diagnostic(record: &serde_json::Value, line_number: usize) -> Option<Diagnostic> {
+fn project_diagnostic(
+    console: &ConsoleSession,
+    record: &serde_json::Value,
+    line_number: usize,
+) -> Option<Diagnostic> {
     let message_record = match CompilerMessage::parse(record) {
         Ok(message) if !message.text.is_empty() => message,
         Ok(_) => {
@@ -190,7 +197,7 @@ fn project_diagnostic(record: &serde_json::Value, line_number: usize) -> Option<
             let package = message_record
                 .package_id
                 .map_or_else(String::new, |id| format!(" ({id:?})"));
-            crate::output::detail(&format!(
+            console.detail(&format!(
                 "cargo stdout line {line_number}{package}: skipped diagnostic level {level_name:?}"
             ));
             return None;
@@ -767,8 +774,9 @@ mod tests {
 
     #[test]
     fn parse_captures_primary_span_detail() {
+        let console = &crate::output::ConsoleSession::new();
         let input = r#"{"reason":"compiler-message","message":{"level":"error","code":{"code":"E0308"},"message":"mismatched types","spans":[{"file_name":"src/foo.rs","line_start":20,"column_start":5,"line_end":20,"column_end":10,"is_primary":true,"label":"expected `i32`, found `&str`"}],"children":[],"rendered":"rendered"}}"#;
-        let events = parse_cargo_diagnostics(input);
+        let events = parse_cargo_diagnostics(console, input);
         assert_eq!(events.len(), 1);
         assert_eq!(
             events[0].detail.as_deref(),
@@ -779,8 +787,9 @@ mod tests {
     /// The ticket's case: the cause sat in a note nobody saw.
     #[test]
     fn a_link_failure_carries_the_linker_output() {
+        let console = &crate::output::ConsoleSession::new();
         let input = r#"{"reason":"compiler-message","message":{"level":"error","code":null,"message":"linking with `clang` failed: exit status: 1","spans":[],"children":[{"level":"note","message":"\"clang\" \"-m64\" \"-fuse-ld=wild\" \"-fuse-ld=lld\"","spans":[]},{"level":"note","message":"some arguments are omitted. use `--verbose` to show all linker arguments","spans":[]},{"level":"note","message":"clang: error: invalid linker name in argument '-fuse-ld=lld'\n","spans":[]}],"rendered":"rendered"}}"#;
-        let events = parse_cargo_diagnostics(input);
+        let events = parse_cargo_diagnostics(console, input);
         assert_eq!(events.len(), 1);
         assert_eq!(
             events[0].detail.as_deref(),
@@ -791,10 +800,11 @@ mod tests {
 
     #[test]
     fn a_typed_link_failure_names_its_package_from_the_targets_crate() {
+        let console = &crate::output::ConsoleSession::new();
         // Package `my-pkg` whose lib is renamed `engine`: the symbol is
         // rooted at the target's crate, the clean takes the package.
         let input = r#"{"reason":"compiler-message","package_id":"path+file:///x/my-pkg#0.1.0","target":{"name":"engine","kind":["lib"]},"message":{"level":"error","code":null,"message":"linking with `cc` failed: exit status: 1","spans":[],"children":[{"level":"note","message":"wild: error: Undefined symbol engine::tests::x, referenced by\n    /t/deps/engine-1.abc.rcgu.o","spans":[]}],"rendered":"rendered"}}"#;
-        let events = parse_cargo_diagnostics(input);
+        let events = parse_cargo_diagnostics(console, input);
         assert!(
             events[0]
                 .stale_hint
@@ -803,7 +813,11 @@ mod tests {
             "{events:?}"
         );
         let foreign = input.replace("engine::tests", "other::engine::tests");
-        assert!(parse_cargo_diagnostics(&foreign)[0].stale_hint.is_none());
+        assert!(
+            parse_cargo_diagnostics(console, &foreign)[0]
+                .stale_hint
+                .is_none()
+        );
     }
 
     #[test]
@@ -871,8 +885,9 @@ mod tests {
 
     #[test]
     fn parse_omits_empty_primary_label() {
+        let console = &crate::output::ConsoleSession::new();
         let input = r#"{"reason":"compiler-message","message":{"level":"warning","code":{"code":"unused_variables"},"message":"unused","spans":[{"file_name":"src/a.rs","line_start":1,"column_start":1,"line_end":1,"column_end":2,"is_primary":true,"label":""}],"children":[],"rendered":"rendered"}}"#;
-        let events = parse_cargo_diagnostics(input);
+        let events = parse_cargo_diagnostics(console, input);
         assert!(events[0].detail.is_none());
     }
 
@@ -880,15 +895,17 @@ mod tests {
     /// as its own compiler-message and was reported as an error.
     #[test]
     fn a_failure_note_is_not_a_diagnostic() {
+        let console = &crate::output::ConsoleSession::new();
         let input = r#"{"reason":"compiler-message","message":{"level":"failure-note","code":null,"message":"For more information about this error, try `rustc --explain E0027`.","spans":[],"children":[],"rendered":"For more information about this error, try `rustc --explain E0027`.\n"}}"#;
-        assert!(parse_cargo_diagnostics(input).is_empty());
+        assert!(parse_cargo_diagnostics(console, input).is_empty());
     }
 
     #[test]
     fn parse_single_error() {
+        let console = &crate::output::ConsoleSession::new();
         let input =
             sample_compiler_message("error", "E0425", "cannot find value", "src/main.rs", 10);
-        let events = parse_cargo_diagnostics(&input);
+        let events = parse_cargo_diagnostics(console, &input);
         assert_eq!(events.len(), 1);
         let d = &events[0];
         assert_eq!(d.level, Level::Error);
@@ -903,20 +920,23 @@ mod tests {
 
     #[test]
     fn skips_non_compiler_messages() {
+        let console = &crate::output::ConsoleSession::new();
         let input = r#"{"reason":"compiler-artifact","target":{"name":"foo"}}"#;
-        let events = parse_cargo_diagnostics(input);
+        let events = parse_cargo_diagnostics(console, input);
         assert!(events.is_empty());
     }
 
     #[test]
     fn skips_aborting_errors() {
+        let console = &crate::output::ConsoleSession::new();
         let input = r#"{"reason":"compiler-message","message":{"level":"error","code":null,"message":"aborting due to 3 previous errors","spans":[],"children":[],"rendered":"error: aborting"}}"#;
-        let events = parse_cargo_diagnostics(input);
+        let events = parse_cargo_diagnostics(console, input);
         assert!(events.is_empty());
     }
 
     #[test]
     fn real_clippy_warning_produces_one_diagnostic() {
+        let console = &crate::output::ConsoleSession::new();
         // A genuine lint: has both spans and a code -> must survive.
         let input = sample_compiler_message(
             "warning",
@@ -925,7 +945,7 @@ mod tests {
             "src/a.rs",
             7,
         );
-        let events = parse_cargo_diagnostics(&input);
+        let events = parse_cargo_diagnostics(console, &input);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].code.as_deref(), Some("clippy::needless_return"));
         assert_eq!(
@@ -936,9 +956,10 @@ mod tests {
 
     #[test]
     fn skips_warnings_emitted_summary() {
+        let console = &crate::output::ConsoleSession::new();
         // rustc's "N warnings emitted": empty spans, null code -> zero diagnostics.
         let input = r#"{"reason":"compiler-message","message":{"level":"warning","code":null,"message":"2 warnings emitted","spans":[],"children":[],"rendered":"warning: 2 warnings emitted"}}"#;
-        let events = parse_cargo_diagnostics(input);
+        let events = parse_cargo_diagnostics(console, input);
         assert!(
             events.is_empty(),
             "expected the summary line to be filtered, got {} event(s)",
@@ -948,9 +969,10 @@ mod tests {
 
     #[test]
     fn skips_generated_warnings_summary() {
+        let console = &crate::output::ConsoleSession::new();
         // cargo's per-crate roll-up: "`crate` (lib) generated N warnings".
         let input = r#"{"reason":"compiler-message","message":{"level":"warning","code":null,"message":"`brokkr` (lib) generated 3 warnings","spans":[],"children":[],"rendered":"warning: `brokkr` (lib) generated 3 warnings"}}"#;
-        let events = parse_cargo_diagnostics(input);
+        let events = parse_cargo_diagnostics(console, input);
         assert!(
             events.is_empty(),
             "expected the generated-warnings roll-up to be filtered, got {} event(s)",
@@ -960,6 +982,7 @@ mod tests {
 
     #[test]
     fn multiple_diagnostics() {
+        let console = &crate::output::ConsoleSession::new();
         let mut input =
             sample_compiler_message("error", "E0308", "mismatched types", "src/a.rs", 1);
         input.push('\n');
@@ -970,7 +993,7 @@ mod tests {
             "src/b.rs",
             2,
         ));
-        let events = parse_cargo_diagnostics(&input);
+        let events = parse_cargo_diagnostics(console, &input);
         assert_eq!(events.len(), 2);
     }
 

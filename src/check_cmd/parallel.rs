@@ -233,6 +233,7 @@ struct DirectExtras<'a> {
 /// is journaled through `tap` as it arrives, attributed to this binary.
 #[allow(clippy::too_many_arguments)]
 fn run_one_binary(
+    console: &ConsoleSession,
     state_root: &Path,
     sweep: &PlannedSweep,
     run: &PlannedRun<'_>,
@@ -266,13 +267,14 @@ fn run_one_binary(
         shim_host: None,
     };
     let run_result = test_runner::run_libtest(
+        console,
         launch,
         test_runner::LibtestInvocation {
             args: libtest,
             cwd: &cwd,
             state_root,
             env: test_runner::LibtestEnv::Direct(&env_pairs),
-            context: test_runner::RunContext::process(),
+            context: test_runner::RunContext::process(console),
             // Shared with every concurrent binary: the first to blow its
             // budget cancels the rest mid-flight.
             abort: Some(abort),
@@ -331,6 +333,7 @@ fn run_one_binary(
 /// run forever for a decision that only needs making once.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn run_parallel_sweep(
+    console: &ConsoleSession,
     project_root: &Path,
     state_root: &Path,
     sweep: &PlannedSweep,
@@ -346,6 +349,7 @@ fn run_parallel_sweep(
     let (budget, budget_provenance) = lane_budget.resolve();
     let sweep_started = Instant::now();
     announce_sweep(
+        console,
         &format!(
             "test {}: {}",
             sweep.label,
@@ -404,7 +408,7 @@ fn run_parallel_sweep(
         .collect();
     // The store is keyed by entry name, not the lane-qualified label, so
     // `default` and `tier1/default` share the same measurements.
-    let history = timings_load(state_root, &sweep.label);
+    let history = timings_load(console, state_root, &sweep.label);
     let recorded = history.get(&sweep.entry_name);
     let allocation_inputs: Vec<AllocInput<'_>> = counted
         .iter()
@@ -444,10 +448,13 @@ fn run_parallel_sweep(
         planned.iter().map(|(_, c)| *c).min().unwrap_or(0),
         planned.iter().map(|(_, c)| *c).max().unwrap_or(0),
     );
-    output::detail(&plan_line);
-    output::status(&plan_line);
-    let claims: Vec<(&TestBinary, u32)> = planned.iter().map(|(b, c)| (&b.planned.binary, *c)).collect();
-    warn_serialized_claims(sweep, budget, &claims);
+    console.detail(&plan_line);
+    console.status(&plan_line);
+    let claims: Vec<(&TestBinary, u32)> = planned
+        .iter()
+        .map(|(b, c)| (&b.planned.binary, *c))
+        .collect();
+    warn_serialized_claims(console, sweep, budget, &claims);
     let fanout_started = Instant::now();
 
     let pool = Budget::new(budget);
@@ -503,7 +510,10 @@ fn run_parallel_sweep(
                     &lane_handle,
                     format!("{}/{}", run.planned.binary.package, run.planned.binary.target),
                 );
-                run_one_binary(state_root, sweep, run, &extras, runtime, &env_refs, *slots, tap, &aborted)
+                run_one_binary(
+                    console, state_root, sweep, run, &extras, runtime, &env_refs, *slots, tap,
+                    &aborted,
+                )
             };
             if out.as_ref().is_ok_and(|r| r.hung.is_some()) {
                 aborted.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -514,8 +524,10 @@ fn run_parallel_sweep(
             drop(permit);
         }
     };
-    let workers = planned.len().min(usize::try_from(budget).unwrap_or(usize::MAX));
-    let worker_errors = run_parallel_workers(workers, &work);
+    let workers = planned
+        .len()
+        .min(usize::try_from(budget).unwrap_or(usize::MAX));
+    let worker_errors = run_parallel_workers(console, workers, &work);
     let runs: Vec<_> = runs
         .into_iter()
         .flatten()
@@ -533,7 +545,7 @@ fn run_parallel_sweep(
         .filter(|r| !r.skipped)
         .map(|r| Observed { key: r.timing_key.clone(), completed: r.completed.clone() })
         .collect();
-    timings_record_now(state_root, &sweep.entry_name, &observed);
+    timings_record_now(console, state_root, &sweep.entry_name, &observed);
 
     // An interrupt (or the watchdog) killed the in-flight groups and refused
     // the queued ones: the runs are not a verdict, so they are not reported.
@@ -549,7 +561,15 @@ fn run_parallel_sweep(
         tap.terminate(TerminationScope::Lane, TerminationCause::SiblingTimeout, None);
     }
 
-    report_runs(project_root, sweep, runs, fanout_started, build_elapsed, timings)
+    report_runs(
+        console,
+        project_root,
+        sweep,
+        runs,
+        fanout_started,
+        build_elapsed,
+        timings,
+    )
 }
 
 /// Every worker drains the same queue, so a failed start leaves its work
@@ -561,6 +581,7 @@ fn run_parallel_sweep(
 /// a specific peer to start, so they start one worker per entry in
 /// `concurrency.rs`, where grouped builds also start one worker per chain.
 fn run_parallel_workers(
+    console: &ConsoleSession,
     workers: usize,
     work: &(impl Fn() + Sync),
 ) -> Vec<DevError> {
@@ -571,7 +592,7 @@ fn run_parallel_workers(
             match std::thread::Builder::new().spawn_scoped(scope, work) {
                 Ok(handle) => handles.push(handle),
                 Err(error) => {
-                    output::warn(&format!("parallel test worker could not start: {error}"));
+                    console.warn(&format!("parallel test worker could not start: {error}"));
                     break;
                 }
             }
@@ -599,7 +620,12 @@ fn run_parallel_workers(
 /// Worded as what the claims prove and no more: smaller binaries may still
 /// overlap around the full-budget ones, so this does not say the lane ran
 /// serially.
-fn warn_serialized_claims(sweep: &PlannedSweep, budget: u32, planned: &[(&TestBinary, u32)]) {
+fn warn_serialized_claims(
+    console: &ConsoleSession,
+    sweep: &PlannedSweep,
+    budget: u32,
+    planned: &[(&TestBinary, u32)],
+) {
     if budget <= 1 {
         return;
     }
@@ -609,7 +635,7 @@ fn warn_serialized_claims(sweep: &PlannedSweep, budget: u32, planned: &[(&TestBi
         .map(|(b, _)| format!("{}/{}", b.package, b.target))
         .collect();
     if full.len() >= 2 {
-        output::warn(&format!(
+        console.warn(&format!(
             "test {}: {} binaries each claimed the full budget ({budget}) and could not overlap: {}",
             sweep.label,
             full.len(),
@@ -648,6 +674,7 @@ crate::policy::declare! {
 /// identical red runs look different.
 #[allow(clippy::too_many_lines)]
 fn report_runs(
+    console: &ConsoleSession,
     project_root: &Path,
     sweep: &PlannedSweep,
     runs: Vec<Result<BinaryRun, DevError>>,
@@ -710,7 +737,7 @@ fn report_runs(
                     || "the test runner observed a timed-out execution".to_owned(),
                     |hung| test_runner::format_hung_test(hung, project_root),
                 );
-                let report = output::report_errors([
+                let report = console.report_errors([
                     format!("sweep '{}' binary {}:", sweep.label, run.label),
                     detail,
                     run.command,
@@ -721,15 +748,15 @@ fn report_runs(
             }
             LaneVerdict::Stopped => return Err(DevError::Interrupted),
             LaneVerdict::Fail => {
-                output::error(&format!(
+                console.error(&format!(
                     "sweep '{}' binary {} failed:",
                     sweep.label, run.label
                 ));
-                output::error(&run.command);
+                console.error(&run.command);
                 let report = test_runner::filter_test(&stdout, &stderr);
-                output::error(&report.text);
+                console.error(&report.text);
                 for reason in run.outcome.structural_reasons() {
-                    output::error(&format!("test record: {reason}"));
+                    console.error(&format!("test record: {reason}"));
                 }
                 // A direct launch has no cargo to print a crash line, so the
                 // filter above drops stderr beside a named roster; a binary
@@ -740,19 +767,19 @@ fn report_runs(
                     && !report.replays_stderr
                     && let Some(tail) = test_runner::signal_stderr_tail(&stderr, SIGNAL_STDERR_LINES)
                 {
-                    output::error(&tail);
+                    console.error(&tail);
                 }
                 ok = false;
                 continue;
             }
             LaneVerdict::Incomplete => {
-                output::error(&format!(
+                console.error(&format!(
                     "sweep '{}' binary {} exited without a complete test observation stream; \
                      observed {completed_count} completed test(s). A binary that stops talking \
                      has not shown its tests passed - treat as a wrong-run.",
                     sweep.label, run.label
                 ));
-                output::error(&run.command);
+                console.error(&run.command);
                 ok = false;
                 continue;
             }
@@ -773,17 +800,21 @@ fn report_runs(
     let mut errors = errors.into_iter();
     let first_error = errors.next();
     for extra in errors {
-        output::error(&format!("sweep '{}': {}", sweep.label, error_detail(&extra)));
+        console.error(&format!(
+            "sweep '{}': {}",
+            sweep.label,
+            error_detail(&extra)
+        ));
     }
 
     // A blown budget ends the run rather than failing a sweep. Reported after the
     // loop so every binary that did run has already spoken.
     if let Some((label, report)) = budget_blown {
         if let Some(e) = &first_error {
-            output::error(&format!("sweep '{}': {}", sweep.label, error_detail(e)));
+            console.error(&format!("sweep '{}': {}", sweep.label, error_detail(e)));
         }
         if skipped > 0 {
-            output::error(&format!(
+            console.error(&format!(
                 "{skipped} binary/binaries in sweep '{}' were not started, because the lane \
                  stopped when {label} exceeded its budget",
                 sweep.label
@@ -810,7 +841,7 @@ fn report_runs(
         } else {
             String::new()
         };
-        output::detail(&format!(
+        console.detail(&format!(
             "test {}: {} passed in {} ({} {}, built in {}{})",
             sweep.label,
             passed,
@@ -820,9 +851,9 @@ fn report_runs(
             output::format_duration(build_elapsed),
             critical,
         ));
-        note_tests(passed, ignored, 0);
+        note_tests(console, passed, ignored, 0);
         if binaries > 1 {
-            note_parallel_slowest(&sweep.label, &slowest.0, slowest.1);
+            note_parallel_slowest(console, &sweep.label, &slowest.0, slowest.1);
         }
         // The execution unit here is the sweep, as a cargo resolution is in
         // the serial lane: a binary listing nothing never enters the plan, and
@@ -830,7 +861,7 @@ fn report_runs(
         // whose binaries completed nothing between them - every listed test
         // `#[ignore]`d - which passes green and must be named, not summed.
         if passed == 0 {
-            note_empty_unit(sweep.label.clone());
+            note_empty_unit(console, sweep.label.clone());
         }
     }
 
@@ -1046,9 +1077,11 @@ mod parallel_lane_tests {
     // prebuild did.
     #[test]
     fn the_repro_line_is_cargo_shaped_and_carries_the_pin() {
+        let console = &crate::output::ConsoleSession::new();
         let b = binary("pkg", "test", "t");
         let request_for = |sweep: &crate::profile::PlannedSweep| {
             let selection = PhaseSelection::for_check(
+                console,
                 SelectionPhase::Test,
                 std::slice::from_ref(sweep),
                 &[],
@@ -1080,11 +1113,13 @@ mod parallel_lane_tests {
     // graph.
     #[test]
     fn the_repro_line_keeps_the_planned_requests_selection() {
+        let console = &crate::output::ConsoleSession::new();
         let sweep = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
             packages: vec!["a".into(), "b".into()],
             ..bare_sweep().declaration().clone()
         });
         let selection = PhaseSelection::for_check(
+            console,
             SelectionPhase::Test,
             std::slice::from_ref(&sweep),
             &[],

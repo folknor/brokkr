@@ -4,6 +4,7 @@
 //! files (via `git ls-files`, so `target/` and other gitignored output is
 //! excluded) and prints those over the threshold, largest first.
 
+use crate::output::ConsoleSession;
 use std::ffi::OsStr;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
@@ -26,11 +27,15 @@ struct Entry {
 }
 
 #[allow(clippy::print_stdout)] // Data output; preserve its bytes and stdout stream.
-pub fn run(project_root: &Path, threshold: usize) -> Result<(), DevError> {
+pub fn run(
+    console: &ConsoleSession,
+    project_root: &Path,
+    threshold: usize,
+) -> Result<(), DevError> {
     let mut entries: Vec<Entry> = Vec::new();
     let mut unreadable = 0;
     let mut first_error = None;
-    let paths = crate::git::visible_paths(project_root)?;
+    let paths = crate::git::visible_paths(console, project_root)?;
     for rel in paths
         .into_iter()
         .filter(|path| path.extension() == Some(OsStr::new("rs")))
@@ -63,14 +68,14 @@ pub fn run(project_root: &Path, threshold: usize) -> Result<(), DevError> {
     }
 
     if let Some((path, error)) = first_error {
-        output::query_warn(&format!(
+        console.query_warn(&format!(
             "wc: skipped {} it could not read (first: {}: {error})",
             output::count(unreadable, "file"),
             output::path(&path),
         ));
     }
     if entries.is_empty() {
-        output::wc_msg(&format!("no rust files over {threshold} lines"));
+        console.wc_msg(&format!("no rust files over {threshold} lines"));
         return Ok(());
     }
 
@@ -93,7 +98,7 @@ pub fn run(project_root: &Path, threshold: usize) -> Result<(), DevError> {
             println!("{:>width$}  {:?}", e.lines, e.path);
         }
     }
-    output::wc_msg(&format!(
+    console.wc_msg(&format!(
         "{} over {threshold} lines",
         output::count(entries.len(), "file")
     ));

@@ -9,6 +9,7 @@
 //! lifecycle mutex that every reap also takes: a numeric signal is sent only
 //! while the leader is unreaped, and is skipped after.
 
+use crate::output::ConsoleSession;
 crate::policy::declare! {
     LEADER_POLICIES in "src/test_runner/leader.rs" {
         const LEADER_EXIT_POLL: Milliseconds = 50;
@@ -111,8 +112,12 @@ impl LeaderHandle {
         self.pgid
     }
 
-    pub(crate) fn register_reaper(&self) -> crate::shutdown::GroupReaper {
-        crate::shutdown::GroupReaper::register(self.pgid, self.pidfd.as_ref().map(Arc::clone))
+    pub(crate) fn register_reaper(&self, console: &ConsoleSession) -> crate::shutdown::GroupReaper {
+        crate::shutdown::GroupReaper::register(
+            console,
+            self.pgid,
+            self.pidfd.as_ref().map(Arc::clone),
+        )
     }
 
     pub(crate) fn signal_group(&self, signal: libc::c_int) -> SignalOutcome {
@@ -176,17 +181,21 @@ impl LeaderHandle {
     }
 
     /// Reap, waiting for the exit outside the lock.
-    pub(crate) fn reap(&self, child: &mut Child) -> io::Result<ExitStatus> {
+    pub(crate) fn reap(
+        &self,
+        console: &ConsoleSession,
+        child: &mut Child,
+    ) -> io::Result<ExitStatus> {
         loop {
             if let Some(status) = self.try_reap(child)? {
                 return Ok(status);
             }
-            self.wait_exit(LEADER_EXIT_POLL);
+            self.wait_exit(console, LEADER_EXIT_POLL);
         }
     }
 
     /// Wait up to `wait` for the leader to exit, without reaping it.
-    pub(crate) fn wait_exit(&self, wait: Duration) {
+    pub(crate) fn wait_exit(&self, console: &ConsoleSession, wait: Duration) {
         if let Some(fd) = &self.pidfd
             && !self.poll_failed.load(Ordering::Relaxed)
         {
@@ -195,7 +204,7 @@ impl LeaderHandle {
                 PidfdWait::Exited | PidfdWait::TimedOut | PidfdWait::Interrupted => return,
                 PidfdWait::Failed(error) => {
                     if !self.poll_failed.swap(true, Ordering::Relaxed) {
-                        crate::output::detail(&format!(
+                        console.detail(&format!(
                             "cannot poll test leader PID {}: {error}. Using timed waits.",
                             self.pgid
                         ));
@@ -226,6 +235,7 @@ mod tests {
 
     #[test]
     fn failed_pidfd_poll_switches_to_timed_waits() -> io::Result<()> {
+        let console = &crate::output::ConsoleSession::new();
         let (reader, writer) = io::pipe()?;
         drop(reader);
         // Linux reports POLLERR on the writer once all readers are closed.
@@ -240,11 +250,11 @@ mod tests {
         while !leader.poll_failed.load(Ordering::Relaxed) {
             // A concurrent fork can briefly inherit the reader before exec.
             assert!(Instant::now() < deadline, "pipe never reported POLLERR");
-            leader.wait_exit(Duration::from_millis(1));
+            leader.wait_exit(console, Duration::from_millis(1));
         }
         let started = Instant::now();
         let interval = Duration::from_millis(5);
-        leader.wait_exit(interval);
+        leader.wait_exit(console, interval);
         assert!(started.elapsed() >= interval);
         Ok(())
     }

@@ -159,19 +159,27 @@ pub struct ValueOrigin<'a> {
 /// include that is missing, unreadable, malformed, part of a cycle, or reached
 /// twice is an error - skipping it would silently drop whatever it configured,
 /// and a file folded in twice would duplicate its array entries.
-pub fn compose(root: &Path) -> Result<(toml::Table, ConfigSources), DevError> {
-    compose_layers(Some(root))
+pub fn compose(
+    console: &ConsoleSession,
+    root: &Path,
+) -> Result<(toml::Table, ConfigSources), DevError> {
+    compose_layers(console, Some(root))
 }
 
 /// Compose only the user-wide config. Used when a caller needs a normal
 /// `DevConfig` in a tree with no project config.
-pub fn compose_user_only() -> Result<(toml::Table, ConfigSources), DevError> {
-    compose_layers(None)
+pub fn compose_user_only(
+    console: &ConsoleSession,
+) -> Result<(toml::Table, ConfigSources), DevError> {
+    compose_layers(console, None)
 }
 
 #[cfg(not(test))]
-fn compose_layers(root: Option<&Path>) -> Result<(toml::Table, ConfigSources), DevError> {
-    match load_user_table()? {
+fn compose_layers(
+    console: &ConsoleSession,
+    root: Option<&Path>,
+) -> Result<(toml::Table, ConfigSources), DevError> {
+    match load_user_table(console)? {
         UserConfigRead::Loaded(layer) => compose_layers_with(Some(layer), root),
         UserConfigRead::Absent(absence) => {
             let (table, mut sources) = compose_layers_with(None, root)?;
@@ -184,7 +192,10 @@ fn compose_layers(root: Option<&Path>) -> Result<(toml::Table, ConfigSources), D
 /// Fixtures omit the ambient user config so the developer's file cannot
 /// affect their results. Tests that need a user layer inject it directly.
 #[cfg(test)]
-fn compose_layers(root: Option<&Path>) -> Result<(toml::Table, ConfigSources), DevError> {
+fn compose_layers(
+    _console: &ConsoleSession,
+    root: Option<&Path>,
+) -> Result<(toml::Table, ConfigSources), DevError> {
     compose_layers_with(None, root)
 }
 
@@ -631,7 +642,10 @@ mod compose_tests {
     }
 
     fn err_of(dir: &Path) -> String {
-        match compose(&dir.join("brokkr.toml")) {
+        match compose(
+            &crate::output::ConsoleSession::new(),
+            &dir.join("brokkr.toml"),
+        ) {
             Ok(_) => panic!("composition should fail"),
             Err(e) => e.to_string(),
         }
@@ -639,11 +653,24 @@ mod compose_tests {
 
     #[test]
     fn tables_merge_and_the_including_file_wins() {
-        let dir = tree("tables_merge", &[
-            ("brokkr.toml", "project = \"p\"\ninclude = [\"a.toml\"]\n[h]\nport = 2\n"),
-            ("a.toml", "[h]\nport = 1\ndata = \"d\"\n[h.datasets.x]\norigin = \"o\"\n"),
-        ]);
-        let (t, _) = compose(&dir.join("brokkr.toml")).unwrap();
+        let dir = tree(
+            "tables_merge",
+            &[
+                (
+                    "brokkr.toml",
+                    "project = \"p\"\ninclude = [\"a.toml\"]\n[h]\nport = 2\n",
+                ),
+                (
+                    "a.toml",
+                    "[h]\nport = 1\ndata = \"d\"\n[h.datasets.x]\norigin = \"o\"\n",
+                ),
+            ],
+        );
+        let (t, _) = compose(
+            &crate::output::ConsoleSession::new(),
+            &dir.join("brokkr.toml"),
+        )
+        .unwrap();
         assert_eq!(t["h"]["port"].as_integer(), Some(2));
         assert_eq!(t["h"]["data"].as_str(), Some("d"));
         assert_eq!(t["h"]["datasets"]["x"]["origin"].as_str(), Some("o"));
@@ -652,17 +679,24 @@ mod compose_tests {
 
     #[test]
     fn a_cargo_env_entry_is_replaced_whole_not_merged() {
-        let dir = tree("cargo_env_atomic", &[
-            (
-                "brokkr.toml",
-                "project = \"p\"\ninclude = [\"a.toml\"]\n[cargo_env]\nID = { command = \"new\" }\n",
-            ),
-            (
-                "a.toml",
-                "[cargo_env]\nID = { command = \"old\", if_exists = \"old.py\" }\nOTHER = \"o\"\n",
-            ),
-        ]);
-        let (t, _) = compose(&dir.join("brokkr.toml")).unwrap();
+        let dir = tree(
+            "cargo_env_atomic",
+            &[
+                (
+                    "brokkr.toml",
+                    "project = \"p\"\ninclude = [\"a.toml\"]\n[cargo_env]\nID = { command = \"new\" }\n",
+                ),
+                (
+                    "a.toml",
+                    "[cargo_env]\nID = { command = \"old\", if_exists = \"old.py\" }\nOTHER = \"o\"\n",
+                ),
+            ],
+        );
+        let (t, _) = compose(
+            &crate::output::ConsoleSession::new(),
+            &dir.join("brokkr.toml"),
+        )
+        .unwrap();
         assert_eq!(t["cargo_env"]["ID"]["command"].as_str(), Some("new"));
         assert!(t["cargo_env"]["ID"].get("if_exists").is_none());
         // The table itself still merges: an entry only one layer names stays.
@@ -677,10 +711,18 @@ mod compose_tests {
                 "project = \"p\"\ninclude = [\"a.toml\"]\n\
                  [[check]]\nname = \"b\"\nfeatures = [\"local\"]\n\
                  [[check]]\nname = \"c\"\n",
-            ),
-            ("a.toml", "[[check]]\nname = \"a\"\n[[check]]\nname = \"b\"\nfeatures = [\"shared\"]\n"),
-        ]);
-        let (t, _) = compose(&dir.join("brokkr.toml")).unwrap();
+                ),
+                (
+                    "a.toml",
+                    "[[check]]\nname = \"a\"\n[[check]]\nname = \"b\"\nfeatures = [\"shared\"]\n",
+                ),
+            ],
+        );
+        let (t, _) = compose(
+            &crate::output::ConsoleSession::new(),
+            &dir.join("brokkr.toml"),
+        )
+        .unwrap();
         let checks = t["check"].as_array().unwrap();
         let names: Vec<&str> = checks.iter().map(|c| c["name"].as_str().unwrap()).collect();
         assert_eq!(names, ["a", "b", "c"]);
@@ -696,7 +738,7 @@ mod compose_tests {
             ("shared/deep/c.toml", "[h]\nport = 0\ndata = \"c\"\n"),
         ]);
         let root = dir.join("proj/brokkr.toml");
-        let (t, sources) = compose(&root).unwrap();
+        let (t, sources) = compose(&crate::output::ConsoleSession::new(), &root).unwrap();
         assert_eq!(t["h"]["port"].as_integer(), Some(2));
         assert_eq!(t["h"]["data"].as_str(), Some("c"));
         let names: Vec<String> = sources
@@ -715,7 +757,7 @@ mod compose_tests {
         ]);
         let root = dir.join("brokkr.toml");
         let sub = std::fs::canonicalize(dir.join("sub")).unwrap();
-        let (_, s) = compose(&root).unwrap();
+        let (_, s) = compose(&crate::output::ConsoleSession::new(), &root).unwrap();
         let port = s.value_origin(&["h", "port"]).unwrap();
         assert_eq!(port.file, root);
         assert_eq!(port.base, std::fs::canonicalize(&dir).unwrap());
@@ -725,20 +767,40 @@ mod compose_tests {
         // A table is not a value, and neither is an array of tables, whose
         // entries may come from several files.
         assert!(s.value_origin(&["h"]).is_none());
-        let arrays = tree("values_arrays", &[
-            ("brokkr.toml", "project = \"p\"\ninclude = [\"a.toml\"]\n[[check]]\nname = \"b\"\n"),
-            ("a.toml", "[[check]]\nname = \"a\"\n"),
-        ]);
-        let (_, s) = compose(&arrays.join("brokkr.toml")).unwrap();
+        let arrays = tree(
+            "values_arrays",
+            &[
+                (
+                    "brokkr.toml",
+                    "project = \"p\"\ninclude = [\"a.toml\"]\n[[check]]\nname = \"b\"\n",
+                ),
+                ("a.toml", "[[check]]\nname = \"a\"\n"),
+            ],
+        );
+        let (_, s) = compose(
+            &crate::output::ConsoleSession::new(),
+            &arrays.join("brokkr.toml"),
+        )
+        .unwrap();
         assert!(s.value_origin(&["check"]).is_none());
 
         // A higher layer replacing a table with a value takes the values
         // beneath it along.
-        let replaced = tree("values_replaced", &[
-            ("brokkr.toml", "project = \"p\"\ninclude = [\"a.toml\"]\nt = 3\n"),
-            ("a.toml", "[t]\nx = 1\n"),
-        ]);
-        let (_, s) = compose(&replaced.join("brokkr.toml")).unwrap();
+        let replaced = tree(
+            "values_replaced",
+            &[
+                (
+                    "brokkr.toml",
+                    "project = \"p\"\ninclude = [\"a.toml\"]\nt = 3\n",
+                ),
+                ("a.toml", "[t]\nx = 1\n"),
+            ],
+        );
+        let (_, s) = compose(
+            &crate::output::ConsoleSession::new(),
+            &replaced.join("brokkr.toml"),
+        )
+        .unwrap();
         assert!(s.value_origin(&["t", "x"]).is_none());
         assert!(s.value_origin(&["t"]).is_some());
     }
@@ -752,9 +814,14 @@ mod compose_tests {
                 "brokkr.toml",
                 "include = [\"empty.toml\", \"tables.toml\"]\n\
                  [[empty]]\nname = \"upper\"\n[[plain]]\nname = \"upper\"\n",
-            ),
-        ]);
-        let (merged, sources) = compose(&dir.join("brokkr.toml")).unwrap();
+                ),
+            ],
+        );
+        let (merged, sources) = compose(
+            &crate::output::ConsoleSession::new(),
+            &dir.join("brokkr.toml"),
+        )
+        .unwrap();
         for key in ["empty", "plain"] {
             assert_eq!(merged[key].as_array().unwrap().len(), 2);
             assert!(sources.value_origin(&[key]).is_none());
@@ -767,7 +834,7 @@ mod compose_tests {
         std::fs::create_dir_all(dir.join("proj")).unwrap();
         std::os::unix::fs::symlink(dir.join("shared/config.toml"), dir.join("proj/brokkr.toml")).unwrap();
         let root = dir.join("proj/brokkr.toml");
-        let (_, s) = compose(&root).unwrap();
+        let (_, s) = compose(&crate::output::ConsoleSession::new(), &root).unwrap();
         let origin = s.value_origin(&["x"]).unwrap();
         // Shown as spelled, resolved where the file really is.
         assert_eq!(origin.file, root);
@@ -809,7 +876,11 @@ mod compose_tests {
             };
             std::fs::write(dir.join(format!("{n}.toml")), text).unwrap();
         }
-        let (t, _) = compose(&dir.join("brokkr.toml")).unwrap();
+        let (t, _) = compose(
+            &crate::output::ConsoleSession::new(),
+            &dir.join("brokkr.toml"),
+        )
+        .unwrap();
         assert_eq!(t["h"]["port"].as_integer(), Some(7));
     }
 
@@ -820,7 +891,13 @@ mod compose_tests {
             "project = \"p\"\ninclude = [\"null.toml\"]\n",
         )]);
         std::os::unix::fs::symlink("/dev/null", dir.join("null.toml")).unwrap();
-        assert!(compose(&dir.join("brokkr.toml")).is_ok());
+        assert!(
+            compose(
+                &crate::output::ConsoleSession::new(),
+                &dir.join("brokkr.toml")
+            )
+            .is_ok()
+        );
 
         let zero = tree("device_zero", &[(
             "brokkr.toml",
@@ -919,11 +996,18 @@ preset = ["used"]
 
     #[test]
     fn load_sees_datasets_from_an_include() {
-        let dir = tree("load", &[
-            ("brokkr.toml", "project = \"pbfhogg\"\ninclude = [\"hosts.toml\"]\n"),
-            ("hosts.toml", "[h]\nport = 4000\n"),
-        ]);
-        let (_, cfg, _) = load(&dir).unwrap();
+        let console = &crate::output::ConsoleSession::new();
+        let dir = tree(
+            "load",
+            &[
+                (
+                    "brokkr.toml",
+                    "project = \"pbfhogg\"\ninclude = [\"hosts.toml\"]\n",
+                ),
+                ("hosts.toml", "[h]\nport = 4000\n"),
+            ],
+        );
+        let (_, cfg, _) = load(console, &dir).unwrap();
         assert_eq!(cfg.hosts["h"].port, Some(4000));
     }
 }

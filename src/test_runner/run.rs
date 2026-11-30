@@ -1,5 +1,6 @@
 //! The shared cargo/direct libtest runner and the test-listing runner.
 
+use crate::output::ConsoleSession;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -129,6 +130,7 @@ fn cargo_target<'a>(args: &[&'a str]) -> Option<&'a str> {
 /// outcome reduction. Reconstructed human text is captured for display only.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_libtest<Out, Err, Fin>(
+    console: &ConsoleSession,
     launch: Launch<'_>,
     invocation: LibtestInvocation<'_>,
     ceilings: Ceilings,
@@ -143,6 +145,7 @@ where
     Fin: FnOnce(Duration) + Send + 'static,
 {
     run_libtest_with_stdout_cancel(
+        console,
         launch,
         invocation,
         ceilings,
@@ -161,6 +164,7 @@ where
 /// stdout callback that waits for work on another thread.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn run_libtest_with_stdout_cancel<Out, Err, Fin>(
+    console: &ConsoleSession,
     launch: Launch<'_>,
     invocation: LibtestInvocation<'_>,
     ceilings: Ceilings,
@@ -223,6 +227,7 @@ where
     let session = shim
         .then(|| {
             harness_shim::Session::new(
+                console,
                 Arc::clone(&stdout_buf),
                 Some(Arc::clone(&sink)),
                 strict.clone(),
@@ -276,15 +281,15 @@ where
 
     // Command::spawn returns the PID only after exec. Catch a stop before
     // starting the fork, then check it as soon as the group is registered.
-    let _signals = crate::shutdown::SigtermGuard::install();
+    let _signals = crate::shutdown::SigtermGuard::install(console);
     let (mut child, leader, program) = match (launch, env) {
         (Launch::Cargo, LibtestEnv::Cargo(_)) => (
-            spawn_cargo_process_group(args, cwd, &cargo_env, &context)?,
+            spawn_cargo_process_group(console, args, cwd, &cargo_env, &context)?,
             Leader::Cargo,
             "cargo",
         ),
         (Launch::Direct { program }, LibtestEnv::Direct(pairs)) => (
-            spawn_direct_process_group(program, args, cwd, pairs, &context)?,
+            spawn_direct_process_group(console, program, args, cwd, pairs, &context)?,
             Leader::TestBinary,
             program,
         ),
@@ -297,12 +302,12 @@ where
     let leader_pid = child.id();
     // Before any reap, so its pidfd names this leader.
     let handle = Arc::new(LeaderHandle::new(&child));
-    let reaper = handle.register_reaper();
+    let reaper = handle.register_reaper(console);
     // A setup failure from here on kills and reaps the spawned group
     // through its handle before returning, so nothing is left running.
     let abandon = |child: &mut std::process::Child| {
         handle.signal_group(libc::SIGKILL);
-        handle.reap(child).ok();
+        handle.reap(console, child).ok();
     };
     if crate::shutdown::should_unwind() || context.stop.is_requested() {
         abandon(&mut child);
@@ -316,7 +321,7 @@ where
         return Err(DevError::Build(format!("{program} output was not piped")));
     };
     if let Some(session) = &session
-        && let Err(error) = session.run_acceptor()
+        && let Err(error) = session.run_acceptor(console)
     {
         abandon(&mut child);
         return Err(error);
@@ -351,6 +356,7 @@ where
     let cancel_t = Arc::clone(&cancel);
     let stderr_tap = primary.clone();
     let program_t = program.to_owned();
+    let stderr_console = console.clone();
     let stderr_thread = thread::spawn(move || {
         let capture = drain_stderr(
             stderr_pipe,
@@ -366,13 +372,14 @@ where
             },
         );
         if let Err(reason) = capture {
-            crate::output::detail(&format!("{program_t} stderr {reason}"));
+            stderr_console.detail(&format!("{program_t} stderr {reason}"));
             stderr_tap.emit(ObsEvent::StderrCaptureLost { reason });
         }
     });
 
     let watchdog_thread = if let Some(session) = &session {
         session.watchdog(
+            console,
             state_root.to_path_buf(),
             Arc::clone(&handle),
             Arc::clone(&tracker),
@@ -388,16 +395,25 @@ where
         let done = Arc::clone(&done);
         let hung = Arc::clone(&hung);
         let handle = Arc::clone(&handle);
+        let console = console.clone();
         thread::spawn(move || {
             watchdog_loop(
-                state_root, handle, leader, tracker, done, hung, ceilings, start, tap,
+                &console, state_root, handle, leader, tracker, done, hung, ceilings, start, tap,
             );
         })
     };
 
-    let waited = wait_child(&mut child, &handle, program, abort, &context, |wait| {
-        handle.wait_exit(wait);
-    });
+    let waited = wait_child(
+        console,
+        &mut child,
+        &handle,
+        program,
+        abort,
+        &context,
+        |wait| {
+            handle.wait_exit(console, wait);
+        },
+    );
     drop(reaper);
     if waited.is_err() {
         cancel.store(true, Ordering::Release);
@@ -410,10 +426,11 @@ where
     }
     done.ring();
     if let Some(session) = &session {
-        session.finish();
+        session.finish(console);
     }
     let stderr_label = format!("{program} stderr");
     let drains = join_drains(
+        console,
         vec![
             Drain {
                 label: format!("{program} stdout"),
@@ -509,6 +526,7 @@ where
 /// `handle`, so a watchdog on the numeric fallback never signals a reaped
 /// leader's number.
 fn wait_child(
+    console: &ConsoleSession,
     child: &mut std::process::Child,
     handle: &LeaderHandle,
     program: &str,
@@ -530,16 +548,24 @@ fn wait_child(
                 if stopped || cancelled {
                     handle.signal_group(libc::SIGKILL);
                     return handle
-                        .reap(child)
+                        .reap(console, child)
                         .map(|status| (status, stopped, cancelled && !stopped))
                         .map_err(|error| {
-                            cleanup_failed_wait(child, handle, program, observed_child, error)
+                            cleanup_failed_wait(
+                                console,
+                                child,
+                                handle,
+                                program,
+                                observed_child,
+                                error,
+                            )
                         });
                 }
                 wait_exit(WATCHDOG_POLL);
             }
             Err(error) => {
                 return Err(cleanup_failed_wait(
+                    console,
                     child,
                     handle,
                     program,
@@ -552,6 +578,7 @@ fn wait_child(
 }
 
 fn cleanup_failed_wait(
+    console: &ConsoleSession,
     child: &mut std::process::Child,
     handle: &LeaderHandle,
     program: &str,
@@ -565,7 +592,7 @@ fn cleanup_failed_wait(
         Some(Ok(None)) => {
             handle.signal_group(libc::SIGKILL);
             if child.kill().is_ok() {
-                handle.reap(child).ok();
+                handle.reap(console, child).ok();
             }
         }
         Some(Ok(Some(_))) => handle.signal_group_after_wait_error(libc::SIGKILL),
@@ -655,6 +682,7 @@ fn listing_polls_until_its_wall_and_prefers_a_ready_exit() -> std::io::Result<()
 /// Run a prebuilt test binary to list its tests, under a wall deadline.
 #[allow(clippy::too_many_lines)] // One listing run: spawn, drain, deadline, ending.
 pub(crate) fn run_listing(
+    console: &ConsoleSession,
     program: &str,
     args: &[&str],
     cwd: &Path,
@@ -664,11 +692,12 @@ pub(crate) fn run_listing(
 ) -> Result<ListingRun, DevError> {
     let start = Instant::now();
     // As in run_libtest, keep a request that lands before registration.
-    let _signals = crate::shutdown::SigtermGuard::install();
-    let mut child = spawn_direct_process_group(program, args, cwd, env, context)?;
+    let _signals = crate::shutdown::SigtermGuard::install(console);
+    let mut child = spawn_direct_process_group(console, program, args, cwd, env, context)?;
     let pgid = child.id();
     let pidfd = crate::process::pidfd::open_own(pgid).ok().map(Arc::new);
-    let reaper = crate::shutdown::GroupReaper::register(pgid, pidfd.as_ref().map(Arc::clone));
+    let reaper =
+        crate::shutdown::GroupReaper::register(console, pgid, pidfd.as_ref().map(Arc::clone));
     let kill_group = || {
         crate::process::pidfd::signal_owned_group(pgid, pidfd.as_deref(), libc::SIGKILL).ok();
     };
@@ -723,6 +752,7 @@ pub(crate) fn run_listing(
         cancel.store(true, Ordering::Release);
     }
     let drains = join_drains(
+        console,
         vec![
             Drain {
                 label: format!("{program} listing stdout"),

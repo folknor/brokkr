@@ -58,6 +58,7 @@
 //! whose wall is taken after the kill and wait. Pipe drains settle after the
 //! wall is taken.
 
+use crate::output::{ConsoleSession, format_duration};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::os::unix::ffi::OsStrExt as _;
@@ -73,7 +74,6 @@ use crate::boot_clock::{BootElapsed, BootInstant, ChildUs, RunStart};
 use crate::error::DevError;
 use crate::lockfile::activity::MarkerActivity;
 use crate::output::child::{self, ChildLimit, Ending};
-use crate::output::console;
 #[cfg(test)]
 use crate::process::ProcStat;
 use crate::process::{Pid, ProcDirectory};
@@ -1236,6 +1236,7 @@ impl SidecarSampler for ProcSidecarSampler {
 ///
 /// Implements `Drop` to clean up the FIFO file on panic or early error return.
 pub(crate) struct SidecarFifo {
+    console: ConsoleSession,
     path: PathBuf,
     reader: BufReader<File>,
     activity: MarkerActivity,
@@ -1276,6 +1277,7 @@ impl SidecarFifo {
     /// Must be called BEFORE spawning the child so the reader exists when
     /// the child tries to open the write end with `O_NONBLOCK`.
     pub(crate) fn create(
+        console: &ConsoleSession,
         dir: &Path,
         tunables: MeasurementTunables,
         remaining: SidecarCounts,
@@ -1303,13 +1305,14 @@ impl SidecarFifo {
         let file = match Self::open_read_end(&path) {
             Ok(file) => file,
             Err(e) => {
-                unlink_fifo(&path);
+                unlink_fifo(console, &path);
                 return Err(e);
             }
         };
         drop(namespace);
 
         Ok(Self {
+            console: console.clone(),
             path,
             reader: BufReader::new(file),
             activity: MarkerActivity::new(token),
@@ -1376,6 +1379,7 @@ impl SidecarFifo {
     ///   tag - a call sink's sealing emission and terminal record
     fn drain(
         &mut self,
+        console: &ConsoleSession,
         capture: &mut FifoCapture,
         stop_spec: Option<&StopSpec>,
         budget: usize,
@@ -1441,7 +1445,7 @@ impl SidecarFifo {
                 Err(e) => {
                     // Records may be lost with the read: damage, not data.
                     capture.loss.fifo_unread = true;
-                    console::warn(&format!("sidecar FIFO read failed: {e}"));
+                    console.warn(&format!("sidecar FIFO read failed: {e}"));
                     break DrainStop::Failed;
                 }
             }
@@ -1450,7 +1454,7 @@ impl SidecarFifo {
             // Stored, so a later query still says the trajectory is damaged.
             capture.loss.rejected_lines =
                 capture.loss.rejected_lines.saturating_add(rejected_lines);
-            console::warn(&format!(
+            console.warn(&format!(
                 "sidecar FIFO rejected {rejected_lines} malformed lines"
             ));
         }
@@ -1464,13 +1468,13 @@ impl SidecarFifo {
     /// exhausted budget may leave records unread (possible, not proven
     /// drops: nothing is read past it to find out), which marks the capture
     /// incomplete.
-    fn drain_after_exit(&mut self, capture: &mut FifoCapture) {
-        self.drain_final(capture, FINAL_DRAIN_BUDGET);
+    fn drain_after_exit(&mut self, console: &ConsoleSession, capture: &mut FifoCapture) {
+        self.drain_final(console, capture, FINAL_DRAIN_BUDGET);
     }
 
     /// [`drain_after_exit`](Self::drain_after_exit) under `budget`.
-    fn drain_final(&mut self, capture: &mut FifoCapture, budget: usize) {
-        let (_, stop) = self.drain(capture, None, budget);
+    fn drain_final(&mut self, console: &ConsoleSession, capture: &mut FifoCapture, budget: usize) {
+        let (_, stop) = self.drain(console, capture, None, budget);
         // A line still pending (a writer holds the FIFO open mid-line) is
         // never read: the reader is dropped or reopened next.
         let pending = !self.pending_line.is_empty() || self.pending_line_too_long;
@@ -1611,17 +1615,18 @@ enum DrainStop {
 
 impl Drop for SidecarFifo {
     fn drop(&mut self) {
+        let console = &self.console;
         // Unlink while the read end is live. If removal fails, the clean
         // sweep can reclaim the FIFO after the descriptor closes.
-        unlink_fifo(&self.path);
+        unlink_fifo(console, &self.path);
     }
 }
 
-fn unlink_fifo(path: &Path) {
+fn unlink_fifo(console: &ConsoleSession, path: &Path) {
     if let Err(error) = fs::remove_file(path)
         && error.kind() != std::io::ErrorKind::NotFound
     {
-        console::detail(&format!(
+        console.detail(&format!(
             "cannot unlink sidecar FIFO {}: {error}",
             crate::output::path(path)
         ));
@@ -1677,14 +1682,14 @@ impl StopSpec {
 }
 
 /// Say why the supervisor ended the child early, when it did.
-fn announce_ending(ending: &Ending) {
+fn announce_ending(console: &ConsoleSession, ending: &Ending) {
     if let Ending::Deadline(limit) = ending {
-        console::sidecar_msg(&format!(
+        console.sidecar_msg(&format!(
             "child exceeded its {} deadline, killing it",
-            console::format_duration(*limit)
+            format_duration(*limit)
         ));
     } else if matches!(ending, Ending::Interrupted) {
-        console::sidecar_msg("shutdown requested, killing child");
+        console.sidecar_msg("shutdown requested, killing child");
     }
 }
 
@@ -1707,11 +1712,11 @@ fn run_summary_line(
     format!(
         "sidecar run {}: {samples} samples, {markers} markers, {counters} counters, {}",
         run_idx + 1,
-        console::format_duration(wall),
+        format_duration(wall),
     )
 }
 
-fn warn_if_truncated(capture: &FifoCapture) {
+fn warn_if_truncated(console: &ConsoleSession, capture: &FifoCapture) {
     if capture.loss.any() || capture.calls_seen.overflowed {
         let mut causes = capture.loss.causes();
         if capture.calls_seen.overflowed {
@@ -1725,7 +1730,7 @@ fn warn_if_truncated(capture: &FifoCapture) {
         } else {
             ""
         };
-        console::warn(&format!(
+        console.warn(&format!(
             "sidecar capture is incomplete: {}{budget}",
             causes.join("; ")
         ));
@@ -1738,10 +1743,10 @@ fn warn_if_truncated(capture: &FifoCapture) {
 /// after the other, so brokkr descheduled between the reads also widens the
 /// gap. The child may have exited before the suspend and been observed
 /// after it.
-fn warn_if_suspended(label: &str, wall: Duration, interval: BootElapsed) {
+fn warn_if_suspended(console: &ConsoleSession, label: &str, wall: Duration, interval: BootElapsed) {
     let gap = interval.as_duration().saturating_sub(wall);
     if gap > SUSPEND_NOTICE {
-        console::warn(&format!(
+        console.warn(&format!(
             "{label}: the boot clock ran {} ahead of its wall of {} over the capture interval, \
              most likely a system suspend, which the wall excludes",
             crate::output::format_duration(gap),
@@ -1771,18 +1776,19 @@ pub(crate) struct OpenCapture {
 impl OpenCapture {
     /// Drain what the FIFO holds now, under the per-tick budget. Records
     /// only: no sample is taken and the wall does not move.
-    pub(crate) fn pump(&mut self) {
-        self.fifo.drain(&mut self.capture, None, TICK_DRAIN_BUDGET);
+    pub(crate) fn pump(&mut self, console: &ConsoleSession) {
+        self.fifo
+            .drain(console, &mut self.capture, None, TICK_DRAIN_BUDGET);
     }
 
     /// Close the capture. With `complete`, the last drain reads what is left;
     /// without it (a descendant may still hold the FIFO), nothing more is
     /// read and the capture is marked as possibly missing records.
-    pub(crate) fn finish(mut self, complete: bool) -> SidecarRunResult {
+    pub(crate) fn finish(mut self, console: &ConsoleSession, complete: bool) -> SidecarRunResult {
         let run_idx = self.run_idx;
         let run = self.run;
         if complete {
-            self.fifo.drain_after_exit(&mut self.capture);
+            self.fifo.drain_after_exit(console, &mut self.capture);
         } else {
             self.capture.loss.fifo_unread = true;
         }
@@ -1791,11 +1797,11 @@ impl OpenCapture {
         let samples = self.samples;
         capture.loss.output_truncated =
             run.stdout_truncated || run.stderr_truncated || run.output_cut;
-        warn_if_truncated(&capture);
+        warn_if_truncated(console, &capture);
         let (marker_total, counter_total) = capture.kept_counts();
         let label = format!("sidecar run {}", run_idx + 1);
         if self.skipped_samples > 0 {
-            console::detail(&format!(
+            console.detail(&format!(
                 "{label}: skipped {} because the clock or process metrics could not be read",
                 crate::output::count(self.skipped_samples, "sample")
             ));
@@ -1804,13 +1810,13 @@ impl OpenCapture {
         let interval = run.ended_boot.map(|end| end.since(boot_origin));
         let clock = match &interval {
             Ok(span) => {
-                warn_if_suspended(&label, run.elapsed, *span);
+                warn_if_suspended(console, &label, run.elapsed, *span);
                 clock_outliers(&capture.records, *span)
             }
             Err(error) => {
                 // No bound on the stamps' clock: judging them against the
                 // wall would invent one.
-                console::warn(&format!(
+                console.warn(&format!(
                     "{label}: the boot clock could not be read at the child's end ({error}); \
                      its clock check was skipped"
                 ));
@@ -1822,11 +1828,11 @@ impl OpenCapture {
             interval: interval.ok(),
         };
         if let Some(message) = clock.message(&label) {
-            console::warn(&message);
+            console.warn(&message);
         }
-        announce_ending(&run.ending);
+        announce_ending(console, &run.ending);
 
-        console::detail(&run_summary_line(
+        console.detail(&run_summary_line(
             run_idx,
             [samples.len(), marker_total, counter_total],
             run.elapsed,
@@ -1855,6 +1861,7 @@ impl OpenCapture {
 /// how the stop marker ends the child (`child::ChildOptions::stop_grace`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn supervise_sidecar(
+    console: &ConsoleSession,
     child_process: Child,
     mut fifo: SidecarFifo,
     run_idx: usize,
@@ -1868,7 +1875,7 @@ pub(crate) fn supervise_sidecar(
     // The shared child supervisor owns process polling and process-group
     // signals. This guard only makes the sidecar's own shutdown path observe
     // the process-wide termination request.
-    let shutdown_guard = crate::shutdown::SigtermGuard::install();
+    let shutdown_guard = crate::shutdown::SigtermGuard::install(console);
     let pid = child_process.id();
     let cpu_tick_hz = crate::process::clock_ticks_per_second();
 
@@ -1881,7 +1888,7 @@ pub(crate) fn supervise_sidecar(
         None => (String::new(), None),
     };
 
-    console::detail(&format!(
+    console.detail(&format!(
         "sidecar attached to pid {pid}, run {}",
         run_idx + 1
     ));
@@ -1895,6 +1902,7 @@ pub(crate) fn supervise_sidecar(
         ..child::ChildOptions::MEASUREMENT
     };
     let run = child::supervise_child(
+        console,
         child_process,
         &label,
         start.at,
@@ -1919,9 +1927,10 @@ pub(crate) fn supervise_sidecar(
                 }
             }
 
-            let (matched, _) = fifo.drain(&mut capture, stop_spec.as_ref(), TICK_DRAIN_BUDGET);
+            let (matched, _) =
+                fifo.drain(console, &mut capture, stop_spec.as_ref(), TICK_DRAIN_BUDGET);
             let matched = matched?;
-            console::sidecar_msg(&stop_marker_message(&requested_stop, &matched));
+            console.sidecar_msg(&stop_marker_message(&requested_stop, &matched));
             Some(matched)
         },
     );
@@ -2025,10 +2034,16 @@ mod tests {
     /// format change on either side fails a test here or there.
     #[test]
     fn fifo_parses_pbfhogg_golden_lines() {
+        let console = &crate::output::ConsoleSession::new();
         use std::io::Write;
         let dir = crate::test_scratch::scratch("sidecar", "pbfhogg_goldens");
-        let mut fifo =
-            SidecarFifo::create(&dir, DEFAULT_MEASUREMENT_TUNABLES, SidecarCounts::RUN).unwrap();
+        let mut fifo = SidecarFifo::create(
+            console,
+            &dir,
+            DEFAULT_MEASUREMENT_TUNABLES,
+            SidecarCounts::RUN,
+        )
+        .unwrap();
         let mut writer = fs::OpenOptions::new().write(true).open(&fifo.path).unwrap();
         writer
             .write_all(b"42 PASS1_END\n42 @nodes=-7\nPASS1_END\n43 @nodes\n")
@@ -2036,7 +2051,7 @@ mod tests {
         drop(writer);
 
         let mut capture = FifoCapture::default();
-        fifo.drain(&mut capture, None, TICK_DRAIN_BUDGET);
+        fifo.drain(console, &mut capture, None, TICK_DRAIN_BUDGET);
 
         let [Record::Marker(marker), Record::Counter(counter)] = capture.records.as_slice() else {
             panic!("{:?}", capture.records);
@@ -2129,10 +2144,16 @@ mod tests {
 
     #[test]
     fn a_capture_keeps_one_arrival_order_and_counts_every_call_it_saw() {
+        let console = &crate::output::ConsoleSession::new();
         use std::io::Write;
         let dir = crate::test_scratch::scratch("sidecar", "fifo_arrival");
-        let mut fifo =
-            SidecarFifo::create(&dir, DEFAULT_MEASUREMENT_TUNABLES, SidecarCounts::RUN).unwrap();
+        let mut fifo = SidecarFifo::create(
+            console,
+            &dir,
+            DEFAULT_MEASUREMENT_TUNABLES,
+            SidecarCounts::RUN,
+        )
+        .unwrap();
         fifo.counters_remaining = 1;
         let mut writer = fs::OpenOptions::new().write(true).open(&fifo.path).unwrap();
         writer
@@ -2140,7 +2161,7 @@ mod tests {
             .unwrap();
         drop(writer);
         let mut capture = FifoCapture::default();
-        fifo.drain(&mut capture, None, TICK_DRAIN_BUDGET);
+        fifo.drain(console, &mut capture, None, TICK_DRAIN_BUDGET);
         let kept: Vec<(&str, i64)> = capture
             .records
             .iter()
@@ -2185,13 +2206,19 @@ mod tests {
     /// A read error ends the drain and marks records possibly unread.
     #[test]
     fn a_fifo_read_error_marks_the_capture_incomplete() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("sidecar", "fifo_read_error");
-        let mut fifo =
-            SidecarFifo::create(&dir, DEFAULT_MEASUREMENT_TUNABLES, SidecarCounts::RUN).unwrap();
+        let mut fifo = SidecarFifo::create(
+            console,
+            &dir,
+            DEFAULT_MEASUREMENT_TUNABLES,
+            SidecarCounts::RUN,
+        )
+        .unwrap();
         // Reading a directory fails with EISDIR.
         fifo.reader = BufReader::new(File::open(&dir).unwrap());
         let mut capture = FifoCapture::default();
-        let (_, stop) = fifo.drain(&mut capture, None, TICK_DRAIN_BUDGET);
+        let (_, stop) = fifo.drain(console, &mut capture, None, TICK_DRAIN_BUDGET);
         assert_eq!(stop, DrainStop::Failed);
         assert!(capture.loss.fifo_unread && capture.loss.stream_lost());
     }
@@ -2242,16 +2269,22 @@ mod tests {
 
     #[test]
     fn fifo_discards_a_fragment_left_at_writer_close() {
+        let console = &crate::output::ConsoleSession::new();
         use std::io::Write;
         let dir = crate::test_scratch::scratch("sidecar", "fifo_fragment");
-        let mut fifo =
-            SidecarFifo::create(&dir, DEFAULT_MEASUREMENT_TUNABLES, SidecarCounts::RUN).unwrap();
+        let mut fifo = SidecarFifo::create(
+            console,
+            &dir,
+            DEFAULT_MEASUREMENT_TUNABLES,
+            SidecarCounts::RUN,
+        )
+        .unwrap();
         let mut writer = fs::OpenOptions::new().write(true).open(&fifo.path).unwrap();
         writer.write_all(b"1 %a START\n2 %a ST").unwrap();
         drop(writer);
 
         let mut capture = FifoCapture::default();
-        fifo.drain(&mut capture, None, TICK_DRAIN_BUDGET);
+        fifo.drain(console, &mut capture, None, TICK_DRAIN_BUDGET);
         assert_eq!(capture.records.len(), 1);
         assert!(matches!(
             &capture.records[0],
@@ -2274,13 +2307,14 @@ mod tests {
     /// One budgeted drain: the marker names it parsed, why it stopped, and
     /// whether it marked a loss.
     fn drain_names(
+        console: &crate::output::ConsoleSession,
         fifo: &mut SidecarFifo,
         budget: usize,
         max_line: usize,
     ) -> (Vec<String>, DrainStop, bool) {
         let mut capture = FifoCapture::default();
         fifo.tunables.max_fifo_line_bytes = max_line;
-        let (_, stop) = fifo.drain(&mut capture, None, budget);
+        let (_, stop) = fifo.drain(console, &mut capture, None, budget);
         let lost = capture.loss.stream_lost();
         (marker_names(capture), stop, lost)
     }
@@ -2290,14 +2324,20 @@ mod tests {
     /// incomplete; one that empties the FIFO does not.
     #[test]
     fn the_last_drain_is_bounded_and_marks_what_it_left_unread() {
+        let console = &crate::output::ConsoleSession::new();
         use std::io::Write;
         let dir = crate::test_scratch::scratch("sidecar", "fifo_final_budget");
-        let mut fifo =
-            SidecarFifo::create(&dir, DEFAULT_MEASUREMENT_TUNABLES, SidecarCounts::RUN).unwrap();
+        let mut fifo = SidecarFifo::create(
+            console,
+            &dir,
+            DEFAULT_MEASUREMENT_TUNABLES,
+            SidecarCounts::RUN,
+        )
+        .unwrap();
         let mut writer = fs::OpenOptions::new().write(true).open(&fifo.path).unwrap();
         writer.write_all(b"1 A\n2 B\n").unwrap();
         let mut capture = FifoCapture::default();
-        fifo.drain_final(&mut capture, 4);
+        fifo.drain_final(console, &mut capture, 4);
         assert_eq!(capture.records.len(), 1);
         assert!(
             capture.loss.fifo_unread,
@@ -2308,7 +2348,7 @@ mod tests {
         // never read either.
         writer.write_all(b"3 C").unwrap();
         let mut capture = FifoCapture::default();
-        fifo.drain_after_exit(&mut capture);
+        fifo.drain_after_exit(console, &mut capture);
         assert_eq!(capture.records.len(), 1, "B is read");
         assert!(capture.loss.fifo_unread, "the pending 3 C is lost");
 
@@ -2318,7 +2358,7 @@ mod tests {
         writer.write_all(b"4 D\n").unwrap();
         drop(writer);
         let mut capture = FifoCapture::default();
-        fifo.drain_after_exit(&mut capture);
+        fifo.drain_after_exit(console, &mut capture);
         assert_eq!(capture.records.len(), 1);
         assert!(!capture.loss.any(), "an emptied FIFO is complete");
     }
@@ -2328,10 +2368,16 @@ mod tests {
     /// the next drain, and a newline past the budget does not complete it.
     #[test]
     fn a_drain_stops_at_its_byte_budget_and_resumes_the_cut_line() {
+        let console = &crate::output::ConsoleSession::new();
         use std::io::Write;
         let dir = crate::test_scratch::scratch("sidecar", "fifo_budget");
-        let mut fifo =
-            SidecarFifo::create(&dir, DEFAULT_MEASUREMENT_TUNABLES, SidecarCounts::RUN).unwrap();
+        let mut fifo = SidecarFifo::create(
+            console,
+            &dir,
+            DEFAULT_MEASUREMENT_TUNABLES,
+            SidecarCounts::RUN,
+        )
+        .unwrap();
         let mut writer = fs::OpenOptions::new().write(true).open(&fifo.path).unwrap();
         // "1 A\n" is 4 bytes, "2 BB\n" 5, "3 CCC\n" 6.
         writer.write_all(b"1 A\n2 BB\n3 CCC\n").unwrap();
@@ -2339,34 +2385,34 @@ mod tests {
 
         // Budget ending on the first newline: one line, then stop.
         assert_eq!(
-            drain_names(&mut fifo, 4, line),
+            drain_names(console, &mut fifo, 4, line),
             (vec!["A".to_owned()], DrainStop::Budget, false)
         );
         // Budget ending just before the next newline: nothing completes.
         assert_eq!(
-            drain_names(&mut fifo, 4, line),
+            drain_names(console, &mut fifo, 4, line),
             (vec![], DrainStop::Budget, false)
         );
         // The cut line resumes; a budget past its newline completes it and
         // the next, and stops inside the third.
         assert_eq!(
-            drain_names(&mut fifo, 3, line),
+            drain_names(console, &mut fifo, 3, line),
             (vec!["BB".to_owned()], DrainStop::Budget, false)
         );
         assert_eq!(
-            drain_names(&mut fifo, 100, line),
+            drain_names(console, &mut fifo, 100, line),
             (vec!["CCC".to_owned()], DrainStop::Drained, false)
         );
 
         // A partial line pending at WouldBlock is kept, not a fragment.
         writer.write_all(b"4 DD").unwrap();
         assert_eq!(
-            drain_names(&mut fifo, 100, line),
+            drain_names(console, &mut fifo, 100, line),
             (vec![], DrainStop::Drained, false)
         );
         writer.write_all(b"DD\n").unwrap();
         assert_eq!(
-            drain_names(&mut fifo, 100, line),
+            drain_names(console, &mut fifo, 100, line),
             (vec!["DDDD".to_owned()], DrainStop::Drained, false)
         );
 
@@ -2375,31 +2421,42 @@ mod tests {
             .write_all(format!("5 {}\n6 E\n", "x".repeat(40)).as_bytes())
             .unwrap();
         assert_eq!(
-            drain_names(&mut fifo, 10, 16),
+            drain_names(console, &mut fifo, 10, 16),
             (vec![], DrainStop::Budget, false)
         );
         assert_eq!(
-            drain_names(&mut fifo, 10, 16),
+            drain_names(console, &mut fifo, 10, 16),
             (vec![], DrainStop::Budget, false)
         );
-        let (names, stop, truncated) = drain_names(&mut fifo, 100, 16);
+        let (names, stop, truncated) = drain_names(console, &mut fifo, 100, 16);
         assert_eq!((names, stop), (vec!["E".to_owned()], DrainStop::Drained));
         assert!(truncated, "the overlong line marks the capture damaged");
 
         drop(writer);
         assert_eq!(
-            drain_names(&mut fifo, 100, line),
+            drain_names(console, &mut fifo, 100, line),
             (vec![], DrainStop::Closed, false)
         );
     }
 
     #[test]
     fn each_fifo_gets_a_fresh_name_the_sweep_leaves_while_it_lives() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("sidecar", "fresh_names");
-        let a =
-            SidecarFifo::create(&dir, DEFAULT_MEASUREMENT_TUNABLES, SidecarCounts::RUN).unwrap();
-        let b =
-            SidecarFifo::create(&dir, DEFAULT_MEASUREMENT_TUNABLES, SidecarCounts::RUN).unwrap();
+        let a = SidecarFifo::create(
+            console,
+            &dir,
+            DEFAULT_MEASUREMENT_TUNABLES,
+            SidecarCounts::RUN,
+        )
+        .unwrap();
+        let b = SidecarFifo::create(
+            console,
+            &dir,
+            DEFAULT_MEASUREMENT_TUNABLES,
+            SidecarCounts::RUN,
+        )
+        .unwrap();
         assert_ne!(a.path, b.path, "one process, two FIFOs, two names");
         let name = a.path.file_name().unwrap().to_str().unwrap();
         let token = name

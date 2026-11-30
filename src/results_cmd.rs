@@ -5,6 +5,7 @@
 //! Report values go to stdout. Notices such as empty matches and sidecar
 //! hints go through the console and use stderr in this command.
 
+use crate::output::ConsoleSession;
 use std::path::Path;
 
 use crate::bench::results::{BenchFilter, BenchReader, Lookup};
@@ -24,6 +25,7 @@ use crate::request::{ResultsQuery, ResultsView};
 /// When the result set has multiple rows (a UUID prefix that matched
 /// many), fall back to `format_table` + per-row `format_details`.
 fn render_single_or_multi(
+    console: &ConsoleSession,
     rows: &[db::StoredRow],
     sidecar_ids: &std::collections::BTreeSet<String>,
     top: usize,
@@ -35,11 +37,11 @@ fn render_single_or_multi(
     if rows.len() == 1 && !force_table {
         let row = &rows[0];
         let block = db::format_single_result(row, has_sidecar(&row.uuid));
-        output::try_data_stdout(&block)?;
+        console.try_data_stdout(&block)?;
         if let Some(ref hotpath) = row.hotpath
             && let Some(report) = hotpath_fmt::format_hotpath_report(hotpath, top)
         {
-            output::try_data_stdout(&format!("\n{report}"))?;
+            console.try_data_stdout(&format!("\n{report}"))?;
         }
         return Ok(());
     }
@@ -50,28 +52,28 @@ fn render_single_or_multi(
     if !force_table && rows.len() > 1 && rows.iter().all(|r| r.uuid == rows[0].uuid) {
         for (i, row) in rows.iter().enumerate() {
             if i > 0 {
-                output::try_data_stdout("")?;
+                console.try_data_stdout("")?;
             }
-            output::try_data_stdout(&db::format_single_result(row, has_sidecar(&row.uuid)))?;
+            console.try_data_stdout(&db::format_single_result(row, has_sidecar(&row.uuid)))?;
         }
         if let Some(comparison) = format_library_cli_comparison(rows) {
-            output::try_data_stdout(&format!("\n{comparison}"))?;
+            console.try_data_stdout(&format!("\n{comparison}"))?;
         }
         return Ok(());
     }
 
     // Multi-row result set - keep the compact table + per-row details.
     let table = db::format_table(rows, matcher);
-    output::try_data_stdout(&table)?;
+    console.try_data_stdout(&table)?;
     for row in rows {
         let details = db::format_details(row);
         if !details.is_empty() {
-            output::try_data_stdout(&format!("\n{details}"))?;
+            console.try_data_stdout(&format!("\n{details}"))?;
         }
         if let Some(ref hotpath) = row.hotpath
             && let Some(report) = hotpath_fmt::format_hotpath_report(hotpath, top)
         {
-            output::try_data_stdout(&format!("\n{report}"))?;
+            console.try_data_stdout(&format!("\n{report}"))?;
         }
     }
     // One hint for the whole set, naming the rows it applies to.
@@ -81,7 +83,7 @@ fn render_single_or_multi(
         .map(|r| r.uuid.as_str())
         .collect();
     if !with_sidecar.is_empty() {
-        output::sidecar_msg(&format!(
+        console.sidecar_msg(&format!(
             "sidecar data for {}: use `brokkr sidecar <id>` ({})",
             with_sidecar.join(", "),
             crate::sidecar_cmd::view_selector_hint(),
@@ -200,7 +202,12 @@ fn library_paired_ratio(library: &[i64], cli: &[i64]) -> Result<f64, String> {
     median(&mut ratios.collect::<Result<Vec<_>, _>>()?).ok_or_else(|| "no pairs".to_owned())
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "Keep UUID and ordinary query routing together."
+)]
 pub(crate) fn cmd_results(
+    console: &ConsoleSession,
     dev_config: &DevConfig,
     project_root: &Path,
     q: &ResultsQuery,
@@ -225,7 +232,7 @@ pub(crate) fn cmd_results(
     };
     // Only the bench store holds invocations: results.db is never opened.
     if let ResultsView::Invocation { prefix } = &q.view {
-        return show_invocation(bench.as_ref(), prefix);
+        return show_invocation(console, bench.as_ref(), prefix);
     }
     // litehtml's `.brokkr/results.db` is its mechanical database, another
     // schema: it has no typed results, only script-bench runs.
@@ -244,7 +251,7 @@ pub(crate) fn cmd_results(
             .transpose()?
             .unwrap_or(false)
     {
-        output::result_msg("no results yet (run a benchmark first)");
+        console.result_msg("no results yet (run a benchmark first)");
         return Ok(());
     }
     // `--param` names script-bench params, which no typed row has.
@@ -262,6 +269,7 @@ pub(crate) fn cmd_results(
             });
             let typed_candidates = if typed_uuid {
                 show_uuid(
+                    console,
                     &store,
                     prefix,
                     &q.filter,
@@ -278,9 +286,9 @@ pub(crate) fn cmd_results(
                 0
             };
             if let Some(lookup) = lookup {
-                show_bench_uuid(&lookup, typed_uuid, typed_candidates, q.top)?;
+                show_bench_uuid(console, &lookup, typed_uuid, typed_candidates, q.top)?;
             } else if !typed_uuid {
-                output::result_msg("no matching results");
+                console.result_msg("no matching results");
             }
         }
         ResultsView::Compare {
@@ -291,13 +299,21 @@ pub(crate) fn cmd_results(
                 None => crate::bench::results::Comparison::default(),
             };
             let bench_empty = comparison.a.is_empty() && comparison.b.is_empty();
-            let typed_shown =
-                typed && show_typed_compare(&store, commit_a, commit_b, q, &matcher, bench_empty)?;
+            let typed_shown = typed
+                && show_typed_compare(
+                    console,
+                    &store,
+                    commit_a,
+                    commit_b,
+                    q,
+                    &matcher,
+                    bench_empty,
+                )?;
             if !bench_empty {
                 if typed_shown {
-                    output::try_data_stdout("")?;
+                    console.try_data_stdout("")?;
                 }
-                output::try_data_stdout(&crate::bench::results::format_compare(
+                console.try_data_stdout(&crate::bench::results::format_compare(
                     commit_a,
                     commit_b,
                     &comparison,
@@ -305,7 +321,7 @@ pub(crate) fn cmd_results(
                     q.filter.limit,
                 ))?;
             } else if !typed {
-                output::try_data_stdout("(no results)")?;
+                console.try_data_stdout("(no results)")?;
             }
         }
         ResultsView::Invocation { .. } => {}
@@ -314,7 +330,7 @@ pub(crate) fn cmd_results(
                 Some(bench) => bench.table(&bench_filter)?,
                 None => crate::bench::results::Listing::default(),
             };
-            show_table(&store, typed, &q.filter, &matcher, &bench_rows)?;
+            show_table(console, &store, typed, &q.filter, &matcher, &bench_rows)?;
         }
     }
 
@@ -324,6 +340,7 @@ pub(crate) fn cmd_results(
 /// `results UUID --json`: one script-bench run as JSON on stdout. Only the
 /// bench store is read; typed rows have no JSON form.
 pub(crate) fn cmd_results_json(
+    console: &ConsoleSession,
     dev_config: &DevConfig,
     project: &str,
     prefix: &str,
@@ -333,19 +350,23 @@ pub(crate) fn cmd_results_json(
             "no script-bench run of this project starts with {prefix}: there is no bench store"
         )));
     };
-    output::try_data_stdout(&crate::bench::results::run_json(&bench, prefix)?)?;
+    console.try_data_stdout(&crate::bench::results::run_json(&bench, prefix)?)?;
     Ok(())
 }
 
 /// `--invocation ID`: one `--rounds` invocation's summary. Typed rows have
 /// no invocations, so only the bench store is read.
-fn show_invocation(bench: Option<&BenchReader>, prefix: &str) -> Result<(), DevError> {
+fn show_invocation(
+    console: &ConsoleSession,
+    bench: Option<&BenchReader>,
+    prefix: &str,
+) -> Result<(), DevError> {
     match bench {
-        Some(bench) => output::try_data_stdout(&crate::bench::results::format_rounds(
+        Some(bench) => console.try_data_stdout(&crate::bench::results::format_rounds(
             prefix,
             &bench.invocation(prefix)?,
         ))?,
-        None => output::try_data_stdout(&format!(
+        None => console.try_data_stdout(&format!(
             "no --rounds invocation of this project starts with {prefix}"
         ))?,
     }
@@ -355,6 +376,7 @@ fn show_invocation(bench: Option<&BenchReader>, prefix: &str) -> Result<(), DevE
 /// The table view: the typed table, then the script-bench table, each only
 /// when it has rows.
 fn show_table(
+    console: &ConsoleSession,
     store: &db::RunStore,
     typed: bool,
     filter: &db::QueryFilter,
@@ -370,24 +392,24 @@ fn show_table(
             .ok_or_else(|| DevError::Config("results database is not available".into()))?;
         // The listing query joins each listed row's captured env by row id,
         // so rows without a UUID keep theirs and no other child data loads.
-        results_db.query(filter)?
+        results_db.query(console, filter)?
     } else {
         Vec::new()
     };
     if !typed_rows.is_empty() {
-        output::try_data_stdout(&db::format_table(&typed_rows, matcher))?;
+        console.try_data_stdout(&db::format_table(&typed_rows, matcher))?;
     }
     if !bench_rows.is_empty() {
         if !typed_rows.is_empty() {
-            output::try_data_stdout("")?;
+            console.try_data_stdout("")?;
         }
-        output::try_data_stdout(&crate::bench::results::format_table(
+        console.try_data_stdout(&crate::bench::results::format_table(
             bench_rows,
             &bench.marks,
         ))?;
     }
     if typed_rows.is_empty() && bench_rows.is_empty() {
-        output::result_msg("no matching results");
+        console.result_msg("no matching results");
     }
     Ok(())
 }
@@ -413,6 +435,7 @@ fn bench_filter(q: &ResultsQuery) -> BenchFilter {
 /// The script-bench half of a uuid lookup: one run's block when the prefix
 /// named exactly one run in either store, the table otherwise.
 fn show_bench_uuid(
+    console: &ConsoleSession,
     lookup: &Lookup,
     typed: bool,
     typed_candidates: usize,
@@ -420,16 +443,16 @@ fn show_bench_uuid(
 ) -> Result<(), DevError> {
     if !lookup.runs.is_empty() {
         if typed_candidates > 0 {
-            output::try_data_stdout("")?;
+            console.try_data_stdout("")?;
         }
         if lookup.runs.len() == 1 && lookup.candidates + typed_candidates == 1 {
-            output::try_data_stdout(&crate::bench::results::format_single(
+            console.try_data_stdout(&crate::bench::results::format_single(
                 &lookup.runs[0],
                 &lookup.marks,
                 top,
             ))?;
         } else {
-            output::try_data_stdout(&crate::bench::results::format_table(
+            console.try_data_stdout(&crate::bench::results::format_table(
                 &lookup.runs,
                 &lookup.marks,
             ))?;
@@ -437,17 +460,17 @@ fn show_bench_uuid(
     }
     if lookup.omitted > 0 {
         let more = if lookup.runs.is_empty() { "" } else { " more" };
-        output::result_msg(&format!(
+        console.result_msg(&format!(
             "{}{more} matching script-bench run(s) not shown - raise --limit",
             lookup.omitted
         ));
     }
     let found = !lookup.runs.is_empty() || lookup.omitted > 0;
     if !found && !typed && lookup.elsewhere.is_empty() {
-        output::result_msg("no matching results");
+        console.result_msg("no matching results");
     }
     for (uuid, project) in &lookup.elsewhere {
-        output::result_msg(&format!(
+        console.result_msg(&format!(
             "script-bench run {} belongs to project {project}; `brokkr results` shows the current project's runs",
             db::short_uuid(uuid)
         ));
@@ -459,6 +482,7 @@ fn show_bench_uuid(
 /// except that its empty answer is left out when the bench comparison has
 /// pairs to show. Returns whether it printed anything.
 fn show_typed_compare(
+    console: &ConsoleSession,
     store: &db::RunStore,
     commit_a: &str,
     commit_b: &str,
@@ -469,7 +493,7 @@ fn show_typed_compare(
     let results_db = store
         .results_db()
         .ok_or_else(|| DevError::Config("results database is not available".into()))?;
-    let (rows_a, rows_b) = results_db.query_compare(commit_a, commit_b, &q.filter)?;
+    let (rows_a, rows_b) = results_db.query_compare(console, commit_a, commit_b, &q.filter)?;
     if rows_a.is_empty() && rows_b.is_empty() && !bench_empty {
         return Ok(false);
     }
@@ -484,7 +508,7 @@ fn show_typed_compare(
         q.filter.limit,
         matcher,
     );
-    output::try_data_stdout(&table)?;
+    console.try_data_stdout(&table)?;
     Ok(true)
 }
 
@@ -502,6 +526,7 @@ struct TypedUuid {
 /// itself is shared with sidecar and invalidate. Returns how many typed runs
 /// the prefix named.
 fn show_uuid(
+    console: &ConsoleSession,
     store: &db::RunStore,
     prefix: &str,
     filter: &db::QueryFilter,
@@ -515,7 +540,7 @@ fn show_uuid(
         db::Resolved::Missing => Vec::new(),
     };
     let unique = ids.len() + bench.other_candidates == 1;
-    let (rows, omitted) = store.query_results(&ids, filter)?;
+    let (rows, omitted) = store.query_results(console, &ids, filter)?;
     let mut has_result_candidate = false;
     let mut sidecar_ids = std::collections::BTreeSet::new();
     let mut sidecar_only_ids = Vec::new();
@@ -531,49 +556,54 @@ fn show_uuid(
     }
     if rows.is_empty() {
         if omitted > 0 {
-            output::result_msg(&format!(
+            console.result_msg(&format!(
                 "{omitted} matching result row(s) not shown - raise --limit",
             ));
             if !sidecar_only_ids.is_empty() {
-                report_sidecar_only(prefix, &sidecar_only_ids, unique);
+                report_sidecar_only(console, prefix, &sidecar_only_ids, unique);
             }
         } else if !sidecar_only_ids.is_empty() {
             if has_result_candidate {
-                output::result_msg("no matching results; sidecar-only run(s) also matched");
+                console.result_msg("no matching results; sidecar-only run(s) also matched");
             } else {
-                output::result_msg("sidecar-only run (no results DB entry - dirty tree or failed)");
+                console.result_msg("sidecar-only run (no results DB entry - dirty tree or failed)");
             }
-            report_sidecar_only(prefix, &sidecar_only_ids, unique);
+            report_sidecar_only(console, prefix, &sidecar_only_ids, unique);
         } else if !bench.quiet_empty {
-            output::result_msg("no matching results");
+            console.result_msg("no matching results");
         }
     } else {
-        render_single_or_multi(&rows, &sidecar_ids, top, matcher, !unique)?;
+        render_single_or_multi(console, &rows, &sidecar_ids, top, matcher, !unique)?;
         if omitted > 0 {
-            output::result_msg(&format!(
+            console.result_msg(&format!(
                 "{omitted} more matching result row(s) not shown - raise --limit",
             ));
         }
         if !sidecar_only_ids.is_empty() {
-            output::sidecar_msg(&format!(
+            console.sidecar_msg(&format!(
                 "sidecar-only run(s) also matched: {}",
                 sidecar_only_ids.join(", "),
             ));
-            output::sidecar_msg("query one by its full UUID with `brokkr sidecar <uuid>`");
+            console.sidecar_msg("query one by its full UUID with `brokkr sidecar <uuid>`");
         }
     }
     Ok(ids.len())
 }
 
-fn report_sidecar_only(prefix: &str, ids: &[String], prefix_is_unique: bool) {
+fn report_sidecar_only(
+    console: &ConsoleSession,
+    prefix: &str,
+    ids: &[String],
+    prefix_is_unique: bool,
+) {
     if ids.len() == 1 && prefix_is_unique {
-        output::result_msg(&format!(
+        console.result_msg(&format!(
             "use `brokkr sidecar {prefix}` (default phase summary; {})",
             crate::sidecar_cmd::view_selector_hint(),
         ));
     } else {
-        output::sidecar_msg(&format!("sidecar-only UUIDs: {}", ids.join(", ")));
-        output::sidecar_msg("query one by its full UUID with `brokkr sidecar <uuid>`");
+        console.sidecar_msg(&format!("sidecar-only UUIDs: {}", ids.join(", ")));
+        console.sidecar_msg("query one by its full UUID with `brokkr sidecar <uuid>`");
     }
 }
 
@@ -585,10 +615,11 @@ mod tests {
 
     #[test]
     fn sidecar_only_uuid_is_reported_without_a_results_database() {
+        let console = &crate::output::ConsoleSession::new();
         const CHILD_ROOT: &str = "BROKKR_RESULTS_SIDECAR_TEST_ROOT";
         if let Some(root) = std::env::var_os(CHILD_ROOT) {
             let root = Path::new(&root);
-            let config = config::load_user_only().unwrap();
+            let config = config::load_user_only(console).unwrap();
             let q = ResultsQuery {
                 view: ResultsView::Uuid {
                     prefix: "dirty".into(),
@@ -603,7 +634,7 @@ mod tests {
                 hidden: false,
                 project: "brokkr".into(),
             };
-            cmd_results(&config, root, &q).unwrap();
+            cmd_results(console, &config, root, &q).unwrap();
             return;
         }
 
@@ -645,6 +676,7 @@ mod tests {
 
     #[test]
     fn archived_library_and_cli_rows_use_the_median_of_paired_ratios() {
+        let console = &crate::output::ConsoleSession::new();
         let path = crate::test_scratch::scratch_path("results-cmd", "library.db");
         let results = db::ResultsDb::open(&path).unwrap();
         let store = |command: &str, us: [i64; 3], kv: Vec<db::KvPair>| {
@@ -668,6 +700,7 @@ mod tests {
         );
         let (mut rows, _) = results
             .query_by_run_ids(
+                console,
                 &[call, cli],
                 &db::QueryFilter {
                     limit: 2,

@@ -25,6 +25,7 @@
 //!
 //! The probe runs under the rustdoc phase's deadline.
 
+use crate::output::ConsoleSession;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -68,7 +69,7 @@ impl Capability {
 
 /// Whether the first probe listed `--check`. `env` supplies that probe's
 /// explicit `RUSTDOC`, ahead of the process's own.
-pub fn supported(project_root: &Path, env: &[(String, String)]) -> bool {
+pub fn supported(console: &ConsoleSession, project_root: &Path, env: &[(String, String)]) -> bool {
     // Cargo also resolves CARGO_BUILD_RUSTDOC and build.rustdoc. Keep the
     // first answer from this lookup for compatibility: probing Cargo's tool
     // can enable --check where it was previously off, invoking flag placement
@@ -85,19 +86,20 @@ pub fn supported(project_root: &Path, env: &[(String, String)]) -> bool {
         // Preserve the probe's two-argument spelling for rustdoc wrappers.
         let (option, value) = UNSTABLE_OPTIONS.split_at(2);
         let capability =
-            match output::run_captured(&program, &[option, value, "--help"], project_root) {
+            match output::run_captured(console, &program, &[option, value, "--help"], project_root)
+            {
                 Ok(out) => Capability::from_output(&out),
                 Err(error) => Capability::Failed(error.to_string()),
             };
         match &capability {
             Capability::Supported => {}
             Capability::AbsentFromHelp => {
-                output::detail(
+                console.detail(
                     "rustdoc probe help did not list --check. Using regular documentation.",
                 );
             }
             Capability::Failed(reason) => {
-                output::detail(&format!(
+                console.detail(&format!(
                     "rustdoc probe failed ({reason}). Using regular documentation."
                 ));
             }
@@ -145,7 +147,13 @@ fn help_lists_check(help: &str) -> bool {
 /// Host units and ambient `build.target` can put the real output elsewhere.
 /// Such a guess can leave a stray placeholder or touch another page of the
 /// same name, and does not make the intended unit fresh.
-pub fn stamp_outputs(stdout: &str, target_dir: &Path, triple: Option<&str>, started: SystemTime) {
+pub fn stamp_outputs(
+    console: &ConsoleSession,
+    stdout: &str,
+    target_dir: &Path,
+    triple: Option<&str>,
+    started: SystemTime,
+) {
     let mut outputs = documented_outputs(stdout).peekable();
     if outputs.peek().is_none() {
         return;
@@ -161,7 +169,7 @@ pub fn stamp_outputs(stdout: &str, target_dir: &Path, triple: Option<&str>, star
         Ok(root) => root,
         Err(error) => {
             if outputs.any(|output| matches!(output, DocOutput::Inferred(_))) {
-                warn_stamp(&shown, &error);
+                warn_stamp(console, &shown, &error);
             }
             return;
         }
@@ -181,7 +189,7 @@ pub fn stamp_outputs(stdout: &str, target_dir: &Path, triple: Option<&str>, star
                     match result {
                         Ok(dir) => Some(dir),
                         Err(error) => {
-                            warn_stamp(&shown, &error);
+                            warn_stamp(console, &shown, &error);
                             None
                         }
                     }
@@ -193,7 +201,7 @@ pub fn stamp_outputs(stdout: &str, target_dir: &Path, triple: Option<&str>, star
                 let result =
                     open_child_dir(dir, &crate_dir).and_then(|dir| stamp_index(&dir, started));
                 if let Err(error) = result {
-                    warn_stamp(&shown.join(crate_dir).join("index.html"), &error);
+                    warn_stamp(console, &shown.join(crate_dir).join("index.html"), &error);
                 }
             }
             DocOutput::Reported(path) => {
@@ -202,15 +210,15 @@ pub fn stamp_outputs(stdout: &str, target_dir: &Path, triple: Option<&str>, star
                     .ok()
                     .or_else(|| path.strip_prefix(resolved_root.as_deref()?).ok());
                 if let Some(relative) = relative {
-                    refresh_placeholder(&root, relative, started);
+                    refresh_placeholder(console, &root, relative, started);
                 }
             }
         }
     }
 }
 
-fn warn_stamp(path: &Path, error: &io::Error) {
-    output::warn(&format!(
+fn warn_stamp(console: &ConsoleSession, path: &Path, error: &io::Error) {
+    console.warn(&format!(
         "could not stamp rustdoc output at {} ({error})",
         output::path(path)
     ));
@@ -246,7 +254,12 @@ fn descriptor_path(dir: &File) -> PathBuf {
     format!("/proc/self/fd/{}", dir.as_raw_fd()).into()
 }
 
-fn refresh_placeholder(root: &File, relative: &Path, started: SystemTime) {
+fn refresh_placeholder(
+    console: &ConsoleSession,
+    root: &File,
+    relative: &Path,
+    started: SystemTime,
+) {
     // A reported index may be a rendered page. Only regular, single-link
     // files with the complete marker are eligible, and inspection must not
     // create paths or follow symlinks. The descriptor pins the inspected
@@ -291,7 +304,7 @@ fn refresh_placeholder(root: &File, relative: &Path, started: SystemTime) {
         && let Err(error) = file.set_modified(started)
     {
         // Keep diagnostics for existing-output inspection out of the console.
-        output::detail(&format!("could not refresh rustdoc placeholder ({error})"));
+        console.detail(&format!("could not refresh rustdoc placeholder ({error})"));
     }
 }
 
@@ -455,6 +468,7 @@ mod tests {
 
     #[test]
     fn a_stamp_creates_a_missing_page_and_preserves_an_existing_page() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("rustdoc_check", "stamp_page");
         let target = root.join("target");
         std::os::unix::fs::symlink(&root, &target).expect("link to configured target root");
@@ -462,7 +476,7 @@ mod tests {
         let page = root.join(triple).join("doc/sample_doc/index.html");
         let started = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
 
-        stamp_outputs(DOC_ARTIFACT, &target, Some(triple), started);
+        stamp_outputs(console, DOC_ARTIFACT, &target, Some(triple), started);
         assert_eq!(fs::read_to_string(&page).expect("placeholder"), PLACEHOLDER);
         assert_eq!(
             fs::metadata(&page)
@@ -473,7 +487,7 @@ mod tests {
 
         fs::write(&page, "rendered page").expect("replace placeholder with a rendered page");
         let later = started + Duration::from_secs(10);
-        stamp_outputs(DOC_ARTIFACT, &target, Some(triple), later);
+        stamp_outputs(console, DOC_ARTIFACT, &target, Some(triple), later);
         assert_eq!(fs::read_to_string(&page).expect("page"), "rendered page");
         assert_eq!(
             fs::metadata(&page)
@@ -485,13 +499,14 @@ mod tests {
 
     #[test]
     fn a_stamp_keeps_writes_below_the_pinned_doc_directory() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("rustdoc_check", "stamp_directory");
         let foreign = root.join("foreign");
         fs::create_dir(&foreign).expect("foreign directory");
         std::os::unix::fs::symlink(&foreign, root.join("doc")).expect("link at doc directory");
         let started = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
 
-        stamp_outputs(DOC_ARTIFACT, &root, None, started);
+        stamp_outputs(console, DOC_ARTIFACT, &root, None, started);
         assert!(!foreign.join("sample_doc").exists());
 
         let parent = File::open(&root).expect("target directory");
@@ -516,6 +531,7 @@ mod tests {
 
     #[test]
     fn a_stamp_preserves_link_targets_and_their_mtimes() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("rustdoc_check", "stamp_link");
         let dir = root.join("doc/sample_doc");
         fs::create_dir_all(&dir).expect("crate doc directory");
@@ -532,7 +548,7 @@ mod tests {
             .expect("set link target mtime");
 
         std::os::unix::fs::symlink(&outside, &page).expect("page symlink");
-        stamp_outputs(DOC_ARTIFACT, &root, None, started);
+        stamp_outputs(console, DOC_ARTIFACT, &root, None, started);
         assert!(
             fs::symlink_metadata(&page)
                 .expect("page symlink")
@@ -548,7 +564,7 @@ mod tests {
 
         fs::remove_file(&page).expect("remove only the symlink");
         fs::hard_link(&outside, &page).expect("page hard link");
-        stamp_outputs(DOC_ARTIFACT, &root, None, started);
+        stamp_outputs(console, DOC_ARTIFACT, &root, None, started);
         assert_eq!(
             outside_file
                 .metadata()

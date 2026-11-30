@@ -52,6 +52,7 @@
 //! [`restore_active_hold`] is the watchdog backstop's restore of every
 //! reserved directory.
 
+use crate::output::ConsoleSession;
 crate::policy::declare! {
     TREE_POLICY_POLICIES in "src/tree_policy.rs" {
         const TAKEOVER_POLL: Milliseconds = 20;
@@ -325,6 +326,7 @@ impl HeldTree {
     /// Reserve `dir`, recover leftovers and apply `policy`. An error part-way
     /// drops what was already applied.
     pub(crate) fn activate(
+        console: &ConsoleSession,
         _: HoldAuthority,
         dir: &Path,
         policy: &TreePolicy,
@@ -339,11 +341,15 @@ impl HeldTree {
             reservation,
         };
         if policy.disable_toolchain {
-            held.toolchain = Some(DisabledToolchain::activate(&held.reservation.checkout)?);
+            held.toolchain = Some(DisabledToolchain::activate(
+                console,
+                &held.reservation.checkout,
+            )?);
         } else {
-            toolchain::recover(&held.reservation.checkout)?;
+            toolchain::recover(console, &held.reservation.checkout)?;
         }
         held.cargo = cargo_config_strip::activate(
+            console,
             dir,
             held.reservation.cargo.as_ref(),
             &policy.strip_rustflags,
@@ -364,11 +370,12 @@ impl Drop for HeldTree {
 /// re-entering acquisition never finds a half-edited hold; the reservation
 /// makes the edit visible to the watchdog before the first mutation.
 pub(crate) fn activate_for_lock(
+    console: &ConsoleSession,
     authority: HoldAuthority,
     target: Option<TreeTarget<'_>>,
 ) -> Result<Option<HeldTree>, DevError> {
     target
-        .map(|target| HeldTree::activate(authority, target.dir, target.policy))
+        .map(|target| HeldTree::activate(console, authority, target.dir, target.policy))
         .transpose()
 }
 
@@ -385,14 +392,14 @@ pub(crate) fn activate_for_lock(
 /// that is left alone, and nothing is restored. The cargo config goes first,
 /// matching `HeldTree`'s drop order. Diagnostics print after both are
 /// released.
-pub fn restore_active_hold() {
+pub fn restore_active_hold(console: &ConsoleSession) {
     let table = table();
     if table.is_empty() {
         return;
     }
     let Some(fence) = take_over(WATCHDOG_TAKEOVER_WAIT) else {
         drop(table);
-        crate::output::error_forced(
+        console.error_forced(
             "tree policy: an edit was still in progress, so the watchdog restored nothing; \
              the next locked command in the tree recovers it",
         );
@@ -405,12 +412,12 @@ pub fn restore_active_hold() {
         }
     }
     for entry in table.iter() {
-        errors.extend(toolchain::recover_fenced(&entry.checkout, &fence));
+        errors.extend(toolchain::recover_fenced(console, &entry.checkout, &fence));
     }
     drop(fence);
     drop(table);
     for error in errors {
-        crate::output::error_forced(&error.to_string());
+        console.error_forced(&error.to_string());
     }
 }
 
@@ -419,9 +426,9 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
-    fn hold() -> crate::lockfile::LockGuard {
+    fn hold(console: &crate::output::ConsoleSession) -> crate::lockfile::LockGuard {
         let (project, build) = crate::project::detect_roots().unwrap();
-        crate::lockfile::test_hold(&project, &build)
+        crate::lockfile::test_hold(console, &project, &build)
     }
 
     fn pin_policy() -> TreePolicy {
@@ -433,11 +440,12 @@ mod tests {
 
     #[test]
     fn an_edit_applies_under_the_hold_and_restores_on_drop() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("tree_policy", "edit_roundtrip");
         let pin = dir.join("rust-toolchain.toml");
         std::fs::write(&pin, "pinned").unwrap();
-        let lock = hold();
-        let edit = lock.edit_tree(&dir, &pin_policy()).unwrap();
+        let lock = hold(console);
+        let edit = lock.edit_tree(console, &dir, &pin_policy()).unwrap();
         assert!(!pin.exists());
         assert!(is_reserved(&dir));
         drop(edit);
@@ -447,18 +455,22 @@ mod tests {
 
     #[test]
     fn inactive_policy_restores_an_abandoned_pin() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("tree_policy", "inactive_recovery");
         let orig = dir.join("rust-toolchain.toml");
         let aside = dir.join(format!("rust-toolchain.toml{}", toolchain::SUFFIX));
         std::fs::write(&aside, "saved").unwrap();
-        let lock = hold();
-        let _edit = lock.edit_tree(&dir, &TreePolicy::default()).unwrap();
+        let lock = hold(console);
+        let _edit = lock
+            .edit_tree(console, &dir, &TreePolicy::default())
+            .unwrap();
         assert_eq!(std::fs::read_to_string(orig).unwrap(), "saved");
         assert!(!aside.exists());
     }
 
     #[test]
     fn a_second_edit_of_a_held_directory_is_refused_and_undoes_nothing() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("tree_policy", "overlap");
         let first = root.join("first");
         let second = root.join("second");
@@ -468,10 +480,13 @@ mod tests {
         std::os::unix::fs::symlink(first.join(".cargo"), second.join(".cargo")).unwrap();
         let pin = first.join("rust-toolchain.toml");
         std::fs::write(&pin, "pinned").unwrap();
-        let lock = hold();
-        let _edit = lock.edit_tree(&first, &pin_policy()).unwrap();
+        let lock = hold(console);
+        let _edit = lock.edit_tree(console, &first, &pin_policy()).unwrap();
         for dir in [&first, &second] {
-            let error = lock.edit_tree(dir, &TreePolicy::default()).err().unwrap();
+            let error = lock
+                .edit_tree(console, dir, &TreePolicy::default())
+                .err()
+                .unwrap();
             assert!(error.to_string().contains("already editing"), "{error}");
             let error = lock.recover_tree(dir).unwrap_err();
             assert!(error.to_string().contains("already editing"), "{error}");

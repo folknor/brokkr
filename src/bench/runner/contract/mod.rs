@@ -21,6 +21,7 @@
 //! (inode identity, other leases), or anything about a real child's
 //! markers: those are the real hosts', tested against real children.
 
+use crate::output::ConsoleSession;
 mod host;
 mod spec;
 
@@ -49,6 +50,7 @@ pub(crate) struct Context {
 }
 
 struct Session {
+    console: ConsoleSession,
     context: Context,
     sources: Mutex<Sources>,
 }
@@ -62,12 +64,16 @@ struct Sources {
 }
 
 impl Sources {
-    fn script(&mut self, bench: &Bench) -> Result<Arc<lua::Script>, Abort> {
+    fn script(
+        &mut self,
+        console: &ConsoleSession,
+        bench: &Bench,
+    ) -> Result<Arc<lua::Script>, Abort> {
         let libraries = &mut self.libraries;
         self.scripts
             .entry(bench.name.clone())
             .or_insert_with(|| {
-                freeze_with_library(bench, |dir| {
+                freeze_with_library(console, bench, |dir| {
                     libraries
                         .entry(dir.to_path_buf())
                         .or_insert_with(|| Library::read(dir).map(Arc::new).map_err(Arc::new))
@@ -126,8 +132,13 @@ pub(crate) struct SuiteRun {
 }
 
 /// Check each held descriptor for overlap before running it. A stop ends the run.
-pub(crate) fn run_files(context: Context, dir: &Path) -> Result<SuiteRun, DevError> {
+pub(crate) fn run_files(
+    console: &ConsoleSession,
+    context: Context,
+    dir: &Path,
+) -> Result<SuiteRun, DevError> {
     let session = Arc::new(Session {
+        console: console.clone(),
         context,
         sources: Mutex::default(),
     });
@@ -188,6 +199,7 @@ fn run_file(
     };
     let root = session.context.project_root.display().to_string(); // display-contract: Lua host root
     let ran = lua::run_suite(
+        &session.console,
         &script,
         &[("project_root", root)],
         Driver {
@@ -329,6 +341,7 @@ impl Session {
         preflight_calls: &mut Vec<Value>,
         bench_calls: &mut Vec<Value>,
     ) -> Result<Ended, Abort> {
+        let console = &self.console;
         let refused = |stage, error: DevError| Ended::at(stage, "refused", Some(error.to_string()));
         let given = match params::parse(bench, &spec.params) {
             Ok(given) if given.help => {
@@ -398,7 +411,7 @@ impl Session {
             .sources
             .lock()
             .map_err(|_| fixture_fault("run(): the suite's source cache is poisoned"))?
-            .script(bench)?;
+            .script(console, bench)?;
         let config = Arc::new(view.lua());
         if let Some(why) = crate::bench::unvalidated(bench, script.has_validate()) {
             unconsumed(spec, 0, 0)?;
@@ -412,8 +425,13 @@ impl Session {
             let host = super::validate::ValidateHost {
                 config: Arc::clone(&config),
             };
-            let (ran, _) =
-                lua::run_hook(lua::Hook::Validate, &script, &bound.preflight_args(), host);
+            let (ran, _) = lua::run_hook(
+                console,
+                lua::Hook::Validate,
+                &script,
+                &bound.preflight_args(),
+                host,
+            );
             modules.extend(ran.modules);
             if let Some(ended) = hook_ended("validate", ran.outcome, None)? {
                 unconsumed(spec, 0, 0)?;
@@ -426,7 +444,13 @@ impl Session {
             let host = super::validate::ValidateHost {
                 config: Arc::clone(&config),
             };
-            let (ran, _) = lua::run_hook(lua::Hook::Fstrim, &script, &bound.preflight_args(), host);
+            let (ran, _) = lua::run_hook(
+                console,
+                lua::Hook::Fstrim,
+                &script,
+                &bound.preflight_args(),
+                host,
+            );
             modules.extend(ran.modules);
             if let Some(ended) = hook_ended("fstrim", ran.outcome, None)? {
                 unconsumed(spec, 0, 0)?;
@@ -447,8 +471,13 @@ impl Session {
                 shared,
                 observed: Vec::new(),
             };
-            let (ran, host) =
-                lua::run_hook(lua::Hook::Preflight, &script, &bound.preflight_args(), host);
+            let (ran, host) = lua::run_hook(
+                console,
+                lua::Hook::Preflight,
+                &script,
+                &bound.preflight_args(),
+                host,
+            );
             modules.extend(ran.modules);
             preflight_calls.extend(host.observed);
             preflight_used = spec.preflight_calls.len() - host.responses.len();
@@ -466,7 +495,7 @@ impl Session {
             spec.files.clone(),
             shared,
         );
-        let (sample, iteration) = lua::run_sample(&script, &bound.args(), iteration);
+        let (sample, iteration) = lua::run_sample(console, &script, &bound.args(), iteration);
         modules.extend(sample.modules);
         bench_calls.extend(iteration.observed);
         if let Some(fault) = iteration.shared.fault {

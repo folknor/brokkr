@@ -5,6 +5,7 @@
 //! assignments. Reject an entry that the map could only store by dropping
 //! it or choosing among duplicates. Each file has its own framing.
 
+use crate::output::ConsoleSession;
 use std::ffi::{OsStr, OsString};
 use std::io::{Read as _, Write as _};
 use std::os::unix::ffi::OsStrExt as _;
@@ -122,6 +123,7 @@ pub(crate) struct Program {
 
 #[derive(Debug)]
 pub(crate) struct Probe {
+    console: ConsoleSession,
     record: PathBuf,
     config_arg: String,
 }
@@ -131,17 +133,19 @@ const PROBES_DIR: &str = "probes";
 
 impl Probe {
     pub(crate) fn prepare(
+        console: &ConsoleSession,
         _hold: &crate::lockfile::LockGuard,
         root: &Path,
         env: &FullEnv,
         inline_rustflags: bool,
     ) -> Result<Self, DevError> {
         let (triple, string) = direct_runner(super::runner::preflight_with_rustflags_config(
+            console,
             root,
             crate::rustflags::EffectiveEnv::full(env),
             inline_rustflags,
         )?)?;
-        let helper = std::path::absolute(super::helper::path()?)?;
+        let helper = std::path::absolute(super::helper::path(console)?)?;
         let launch = crate::user_dirs::launch_dir().ok_or_else(|| {
             DevError::Config("cannot write a launch probe: $HOME is not set".into())
         })?;
@@ -156,7 +160,11 @@ impl Probe {
         // and probe paths at that boundary. The receipt itself carries bytes.
         let config_arg =
             super::runner_config(&triple, &helper, protocol::PROBE_MODE, &record, string)?;
-        Ok(Self { record, config_arg })
+        Ok(Self {
+            console: console.clone(),
+            record,
+            config_arg,
+        })
     }
 
     pub(crate) fn config_args(&self) -> [String; 2] {
@@ -186,7 +194,8 @@ impl Probe {
 
 impl Drop for Probe {
     fn drop(&mut self) {
-        super::remove_launch_file(&self.record);
+        let console = &self.console;
+        super::remove_launch_file(console, &self.record);
     }
 }
 
@@ -471,8 +480,13 @@ pub(crate) fn peer_launcher_path(dir: &Path) -> PathBuf {
 /// Install a peer launcher in `dir`, a private directory belonging to this
 /// launch, at [`peer_launcher_path`]. `base` is the outer program's starting
 /// environment.
-pub(crate) fn place_peer(program: &Program, dir: &Path, base: &FullEnv) -> Result<(), DevError> {
-    let helper = super::helper::path()?;
+pub(crate) fn place_peer(
+    console: &ConsoleSession,
+    program: &Program,
+    dir: &Path,
+    base: &FullEnv,
+) -> Result<(), DevError> {
+    let helper = super::helper::path(console)?;
     let plan = peer_plan(&program.path, &program.env, base)?;
     std::fs::create_dir_all(dir)
         .map_err(|e| DevError::io_at("cannot create peer launch directory", dir, e))?;
@@ -523,13 +537,14 @@ pub(crate) fn scan_snapshot_peers(scan: &mut Scan<'_>, snapshot: &Location) {
 
 /// A foreground run's peer plan belongs to that run and is removed on exit.
 pub(crate) struct PeerLauncher {
+    console: ConsoleSession,
     dir: PathBuf,
     pub(crate) path: PathBuf,
 }
 
 impl PeerLauncher {
     /// Reserve the launcher's private directory; [`Self::install`] writes it.
-    pub(crate) fn new() -> Result<Self, DevError> {
+    pub(crate) fn new(console: &ConsoleSession) -> Result<Self, DevError> {
         let launch = crate::user_dirs::launch_dir().ok_or_else(|| {
             DevError::Config("cannot write a peer launcher: $HOME is not set".into())
         })?;
@@ -540,22 +555,32 @@ impl PeerLauncher {
         std::fs::create_dir(&dir)
             .map_err(|e| DevError::io_at("cannot create peer launch directory", &dir, e))?;
         let path = peer_launcher_path(&dir);
-        Ok(Self { dir, path })
+        Ok(Self {
+            console: console.clone(),
+            dir,
+            path,
+        })
     }
 
     /// Write the plan and the launcher, `base` being the outer program's
     /// exact starting environment.
-    pub(crate) fn install(&self, program: &Program, base: &FullEnv) -> Result<(), DevError> {
-        place_peer(program, &self.dir, base)
+    pub(crate) fn install(
+        &self,
+        console: &ConsoleSession,
+        program: &Program,
+        base: &FullEnv,
+    ) -> Result<(), DevError> {
+        place_peer(console, program, &self.dir, base)
     }
 }
 
 impl Drop for PeerLauncher {
     fn drop(&mut self) {
+        let console = &self.console;
         if let Err(error) = std::fs::remove_dir_all(&self.dir)
             && error.kind() != std::io::ErrorKind::NotFound
         {
-            crate::output::warn(&format!("could not remove peer launch plan: {error}"));
+            console.warn(&format!("could not remove peer launch plan: {error}"));
         }
     }
 }
@@ -718,8 +743,10 @@ mod tests {
 
     #[test]
     fn a_missing_or_malformed_probe_names_the_record_even_when_cargo_reports_fresh() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("launch", "missing-probe");
         let probe = Probe {
+            console: console.clone(),
             record: dir.join("unwritten"),
             config_arg: String::new(),
         };
@@ -845,6 +872,7 @@ mod tests {
     #[cfg(launch_helper)]
     #[test]
     fn the_peer_launcher_applies_the_callers_changes_over_the_record() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("launch", "peer-merge");
         let pairs = |list: &[(&str, &str)]| -> FullEnv {
             list.iter()
@@ -870,7 +898,7 @@ mod tests {
             ("MAKEFLAGS", "outer jobs"),
             ("BROKKR_WITH_EXE", "/launcher"),
         ]);
-        place_peer(&program, &dir, &base).unwrap();
+        place_peer(console, &program, &dir, &base).unwrap();
         let live = pairs(&[
             ("UNTOUCHED", "outer"),
             ("CHANGED", "caller"),

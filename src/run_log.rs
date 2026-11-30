@@ -1,5 +1,6 @@
 //! Per-invocation run-log reservation and retention.
 
+use crate::output::ConsoleSession;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
@@ -161,14 +162,16 @@ impl RunLogKind {
 /// Dispatch owns the reservation. The fresh hold that borrows it can
 /// open and prune files, and dispatch drops it after command cleanup.
 pub(crate) struct RunLog<'a> {
+    console: &'a ConsoleSession,
     root: &'a Path,
     kind: RunLogKind,
     attempted: AtomicBool,
 }
 
 impl<'a> RunLog<'a> {
-    pub(crate) fn reserve(root: &'a Path, kind: RunLogKind) -> Self {
+    pub(crate) fn reserve(console: &'a ConsoleSession, root: &'a Path, kind: RunLogKind) -> Self {
         Self {
+            console,
             root,
             kind,
             attempted: AtomicBool::new(false),
@@ -180,6 +183,7 @@ impl<'a> RunLog<'a> {
     pub(crate) fn activate(&self, _hold: crate::lockfile::HoldAuthority) {
         if !self.attempted.swap(true, Ordering::Relaxed) {
             open_run_log_with(
+                self.console,
                 self.root,
                 self.kind,
                 &DEFAULT_RUN_LOG_TUNABLES,
@@ -192,7 +196,7 @@ impl<'a> RunLog<'a> {
 impl Drop for RunLog<'_> {
     fn drop(&mut self) {
         if *self.attempted.get_mut() {
-            crate::output::close_run_log();
+            self.console.close_run_log();
         }
     }
 }
@@ -202,6 +206,7 @@ impl Drop for RunLog<'_> {
 /// [`RUN_LOGS_KEPT`] remain. Best-effort: a log that cannot be opened costs the
 /// record, never the run.
 fn open_run_log_with(
+    console: &ConsoleSession,
     state_root: &Path,
     kind: RunLogKind,
     tunables: &RunLogTunables,
@@ -210,7 +215,7 @@ fn open_run_log_with(
     let state = crate::clean::layout::ProjectState::new(state_root);
     let dir = state.check_logs_dir();
     if let Err(error) = state.store_dir(&dir) {
-        crate::output::warn(&format!(
+        console.warn(&format!(
             "could not create run-log directory {}: {error}; continuing without a run log",
             crate::output::path(&dir)
         ));
@@ -218,7 +223,7 @@ fn open_run_log_with(
     }
     let (before, list_error) = list_log_paths(&dir);
     if let Some(error) = list_error {
-        crate::output::warn(&format!(
+        console.warn(&format!(
             "could not list all existing run logs in {}: {error}. \
              Using the visible logs for naming and retention",
             crate::output::path(&dir)
@@ -228,7 +233,7 @@ fn open_run_log_with(
     let (current, file) = match create_unique_log(&dir, kind, first_stamp, tunables.name_attempts) {
         Ok(opened) => opened,
         Err(error) => {
-            crate::output::warn(&format!(
+            console.warn(&format!(
                 "could not open a unique {} run log in {}: {error}; continuing without a run log",
                 kind.prefix(),
                 crate::output::path(&dir)
@@ -252,16 +257,16 @@ fn open_run_log_with(
         }
     });
     failures.extend(remove_logs(prune));
-    crate::output::open_run_log(file);
+    console.open_run_log(file);
     for failure in failures {
-        crate::output::warn(&format!("{} run log retention: {failure}", kind.prefix()));
+        console.warn(&format!("{} run log retention: {failure}", kind.prefix()));
     }
     if let Some(argv) = crate::startup::cli_argv() {
-        crate::output::detail(&format!("argv: {}", argv.join(" ")));
+        console.detail(&format!("argv: {}", argv.join(" ")));
     }
     if let Ok(cwd) = crate::startup::cwd() {
         let cwd = crate::output::with_absolute_paths(|| crate::output::path(cwd).to_string());
-        crate::output::detail(&format!("cwd: {cwd}"));
+        console.detail(&format!("cwd: {cwd}"));
     }
 }
 

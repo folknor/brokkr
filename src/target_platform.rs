@@ -38,6 +38,7 @@
 //! (`place_sweep_rustdocflags` in `build_purpose::environment` has the
 //! reasoning).
 
+use crate::output::ConsoleSession;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt as _;
@@ -167,13 +168,17 @@ pub(crate) const HOST_TUPLE: &str = "host-tuple";
 /// The host Cargo expands [`HOST_TUPLE`] to: `cargo -vV`'s host, from the
 /// `cargo` brokkr launches in `root` under `env`. Cargo `[env]` is not
 /// applied: it reaches the processes Cargo spawns, never Cargo itself.
-pub(crate) fn cargo_host(root: &Path, env: EffectiveEnv<'_>) -> Result<String, DevError> {
+pub(crate) fn cargo_host(
+    console: &ConsoleSession,
+    root: &Path,
+    env: EffectiveEnv<'_>,
+) -> Result<String, DevError> {
     let refs: Vec<(&str, &OsStr)> = env
         .pairs()
         .iter()
         .map(|&(k, v)| (k, OsStr::new(v)))
         .collect();
-    crate::cargo::rustc::cargo_host(root, &refs, env.full_env())
+    crate::cargo::rustc::cargo_host(console, root, &refs, env.full_env())
 }
 
 /// A sweep's `target` as configured: a literal triple, or one opening with
@@ -222,17 +227,18 @@ impl TargetSpec {
     /// to the host it was built for, so it resolves to `cargo -vV`'s host.
     pub(crate) fn resolve(
         &self,
+        console: &ConsoleSession,
         root: &Path,
         env: EffectiveEnv<'_>,
         files: &[(PathBuf, toml::Table)],
     ) -> Result<String, DevError> {
         if self.0 == HOST_TUPLE {
-            return cargo_host(root, env);
+            return cargo_host(console, root, env);
         }
         let Some(rest) = self.0.strip_prefix(HOST_ARCH) else {
             return Ok(self.0.clone());
         };
-        let host = CargoProbe::for_files(root, env, files)?.host_triple()?;
+        let host = CargoProbe::for_files(console, root, env, files)?.host_triple(console)?;
         let arch = host.split('-').next().unwrap_or_default();
         Ok(format!("{arch}{rest}"))
     }
@@ -287,6 +293,7 @@ pub(crate) struct CargoProbe {
 
 impl CargoProbe {
     pub(crate) fn new(
+        console: &ConsoleSession,
         root: &Path,
         env: EffectiveEnv<'_>,
         files: &[(PathBuf, toml::Table)],
@@ -305,12 +312,13 @@ impl CargoProbe {
                 ));
             }
         }
-        Self::from_routes(root, env, files, config_env, &routes)
+        Self::from_routes(console, root, env, files, config_env, &routes)
     }
 
     /// [`CargoProbe::new`] over wrappers the caller already routed from the
     /// same `files` and `config_env`, so a reported lookup is the one checked.
     pub(crate) fn from_routes(
+        console: &ConsoleSession,
         root: &Path,
         env: EffectiveEnv<'_>,
         files: &[(PathBuf, toml::Table)],
@@ -329,13 +337,13 @@ impl CargoProbe {
             chain,
             env: pairs,
             full_env,
-            cargo: cargo_program(root, env),
+            cargo: cargo_program(console, root, env),
         };
         // A brokkr guard this chain reaches is checked before the chain runs:
         // one selected by a lane's environment or a project config is not
         // the Cargo-home enrolment `brokkr guard` edits.
         for route in routes {
-            crate::guard::check_routed(route, root, probe.text_env());
+            crate::guard::check_routed(console, route, root, probe.text_env());
         }
         Ok(probe)
     }
@@ -344,7 +352,7 @@ impl CargoProbe {
     /// command. Every caller sends a subset of Cargo's target-info query, so
     /// the child loses `RUSTC_LOG` after `[env]`, as Cargo's does: a wrapper
     /// that reads it sees what it sees under Cargo.
-    fn run(&self, args: &[&str]) -> Result<String, DevError> {
+    fn run(&self, console: &ConsoleSession, args: &[&str]) -> Result<String, DevError> {
         let Some((program, prefix)) = self.chain.split_first() else {
             return Err(DevError::Internal("empty compiler chain".into()));
         };
@@ -356,6 +364,7 @@ impl CargoProbe {
             .map(|(k, v)| (k.as_str(), v.as_os_str()))
             .collect();
         let captured = crate::cargo::rustc::capture_unsetting(
+            console,
             &self.root,
             program,
             &all,
@@ -369,33 +378,41 @@ impl CargoProbe {
 
     /// Baseline cfg facts for the implicit host: Cargo's stdin shape with no
     /// `--target` and no rustflags.
-    fn host_cfg(&self) -> Result<TargetCfg, DevError> {
-        TargetCfg::parse_report(&self.run(&["-", "--crate-name", "___", "--print=cfg"])?)
+    fn host_cfg(&self, console: &ConsoleSession) -> Result<TargetCfg, DevError> {
+        TargetCfg::parse_report(&self.run(console, &["-", "--crate-name", "___", "--print=cfg"])?)
     }
 
     /// Baseline cfg facts for an explicit `--target`, as Cargo asks for a
     /// requested target: the same stdin shape with `--target`. A triple
     /// equal to the host's is still asked as a target, since a wrapper may
     /// answer differently once it sees `--target`.
-    fn target_cfg(&self, triple: &str) -> Result<TargetCfg, DevError> {
-        TargetCfg::parse_report(&self.run(&[
-            "-",
-            "--crate-name",
-            "___",
-            "--print=cfg",
-            "--target",
-            triple,
-        ])?)
+    fn target_cfg(&self, console: &ConsoleSession, triple: &str) -> Result<TargetCfg, DevError> {
+        TargetCfg::parse_report(&self.run(
+            console,
+            &[
+                "-",
+                "--crate-name",
+                "___",
+                "--print=cfg",
+                "--target",
+                triple,
+            ],
+        )?)
     }
 
     /// Baseline facts for `triple`: the implicit host's when `explicit` is
     /// false (no `--target`, as Cargo builds without one), else the
     /// requested target's.
-    pub(crate) fn facts(&self, triple: &str, explicit: bool) -> Result<TargetFacts, DevError> {
+    pub(crate) fn facts(
+        &self,
+        console: &ConsoleSession,
+        triple: &str,
+        explicit: bool,
+    ) -> Result<TargetFacts, DevError> {
         let cfg = if explicit {
-            self.target_cfg(triple)?
+            self.target_cfg(console, triple)?
         } else {
-            self.host_cfg()?
+            self.host_cfg(console)?
         };
         Ok(TargetFacts {
             triple: triple.to_owned(),
@@ -405,12 +422,13 @@ impl CargoProbe {
 
     /// [`CargoProbe::new`] with the `[env]` of `files` themselves.
     pub(crate) fn for_files(
+        console: &ConsoleSession,
         root: &Path,
         env: EffectiveEnv<'_>,
         files: &[(PathBuf, toml::Table)],
     ) -> Result<Self, DevError> {
         let config_env = crate::rustflags::merged_config_env(files)?;
-        Self::new(root, env, files, &config_env)
+        Self::new(console, root, env, files, &config_env)
     }
 
     /// The UTF-8 child environment pairs, for a caller spawning a sibling
@@ -430,13 +448,16 @@ impl CargoProbe {
     /// `CARGO` after cargo config `[env]`, and only that query does: its
     /// target-info query leaves a forced `[env] CARGO` in place. So the
     /// override is added here, not in [`CargoProbe::new`].
-    pub(crate) fn host_triple(&self) -> Result<String, DevError> {
-        Ok(self.version()?.host)
+    pub(crate) fn host_triple(&self, console: &ConsoleSession) -> Result<String, DevError> {
+        Ok(self.version(console)?.host)
     }
 
     /// The chain's whole `-vV` report, under the environment described at
     /// [`CargoProbe::host_triple`].
-    pub(crate) fn version(&self) -> Result<crate::cargo::rustc::RustcInfo, DevError> {
+    pub(crate) fn version(
+        &self,
+        console: &ConsoleSession,
+    ) -> Result<crate::cargo::rustc::RustcInfo, DevError> {
         let cargo = &self.cargo;
         let mut pairs: Vec<(&str, &OsStr)> = self
             .env
@@ -451,14 +472,27 @@ impl CargoProbe {
                 .map(|&(k, v)| v.to_str().map(|v| (k, v)))
                 .collect::<Option<Vec<_>>>()
         {
-            return Ok((*crate::cargo::rustc::load_chain(&self.root, &self.chain, &refs)?).clone());
+            return Ok((*crate::cargo::rustc::load_chain(
+                console,
+                &self.root,
+                &self.chain,
+                &refs,
+            )?)
+            .clone());
         }
         let full_env = self.full_env.clone().map(|mut full| {
             full.extend([("CARGO".into(), cargo.clone())]);
             full
         });
         crate::cargo::rustc::query_chain(&self.chain, |program, args| {
-            crate::cargo::rustc::capture(&self.root, program, args, &pairs, full_env.as_ref())
+            crate::cargo::rustc::capture(
+                console,
+                &self.root,
+                program,
+                args,
+                &pairs,
+                full_env.as_ref(),
+            )
         })
     }
 }
@@ -483,15 +517,16 @@ impl CompilerHost {
     /// Observe the host for a Cargo launch in `root`. Any failure, the chain
     /// selection included, leaves the part it blocks unknown.
     pub(crate) fn observe(
+        console: &ConsoleSession,
         root: &Path,
         env: EffectiveEnv<'_>,
         files: &[(PathBuf, toml::Table)],
     ) -> Self {
-        let Some((probe, triple)) = Self::probe_triple(root, env, files) else {
+        let Some((probe, triple)) = Self::probe_triple(console, root, env, files) else {
             return Self::default();
         };
         // Cargo's own query shape, so a wrapper sees arguments Cargo sends.
-        let facts = probe.host_cfg().ok().map(|cfg| TargetFacts {
+        let facts = probe.host_cfg(console).ok().map(|cfg| TargetFacts {
             triple: triple.clone(),
             cfg,
         });
@@ -503,20 +538,22 @@ impl CompilerHost {
 
     /// The triple alone, for a caller that matches no cfg selector.
     pub(crate) fn observe_triple(
+        console: &ConsoleSession,
         root: &Path,
         env: EffectiveEnv<'_>,
         files: &[(PathBuf, toml::Table)],
     ) -> Option<String> {
-        Self::probe_triple(root, env, files).map(|(_, triple)| triple)
+        Self::probe_triple(console, root, env, files).map(|(_, triple)| triple)
     }
 
     fn probe_triple(
+        console: &ConsoleSession,
         root: &Path,
         env: EffectiveEnv<'_>,
         files: &[(PathBuf, toml::Table)],
     ) -> Option<(CargoProbe, String)> {
-        let probe = CargoProbe::for_files(root, env, files).ok()?;
-        let triple = probe.host_triple().ok()?;
+        let probe = CargoProbe::for_files(console, root, env, files).ok()?;
+        let triple = probe.host_triple(console).ok()?;
         Some((probe, triple))
     }
 
@@ -553,6 +590,7 @@ const EXECUTION_KEYS: [&str; 4] = [
 /// triple. Only executing the lane's own binaries decides, so brokkr refuses
 /// nothing on this answer and does not probe before building.
 pub(crate) fn differing_host(
+    console: &ConsoleSession,
     root: &Path,
     triple: &str,
     env: EffectiveEnv<'_>,
@@ -560,16 +598,16 @@ pub(crate) fn differing_host(
 ) -> Option<String> {
     // One chain, as Cargo sees it: the implicit host and the requested
     // target asked the way Cargo asks for each kind.
-    let probe = CargoProbe::for_files(root, env, files).ok()?;
-    let host = probe.host_cfg().ok()?;
-    let target = probe.target_cfg(triple).ok()?;
+    let probe = CargoProbe::for_files(console, root, env, files).ok()?;
+    let host = probe.host_cfg(console).ok()?;
+    let target = probe.target_cfg(console, triple).ok()?;
     let differs = EXECUTION_KEYS
         .iter()
         .any(|key| host.values.get(*key) != target.values.get(*key));
     if !differs {
         return None;
     }
-    probe.host_triple().ok()
+    probe.host_triple(console).ok()
 }
 
 /// A triple with the cfg facts the compiler cargo would use reports for it:
@@ -597,12 +635,13 @@ impl TargetFacts {
     /// target-info battery (`--print=file-names` and the rest) answers this
     /// subset from another compiler; the host probe takes the same risk.
     pub(crate) fn query(
+        console: &ConsoleSession,
         root: &Path,
         triple: &str,
         env: EffectiveEnv<'_>,
         files: &[(PathBuf, toml::Table)],
     ) -> Result<Self, DevError> {
-        let cfg = CargoProbe::for_files(root, env, files)?.target_cfg(triple)?;
+        let cfg = CargoProbe::for_files(console, root, env, files)?.target_cfg(console, triple)?;
         Ok(Self {
             triple: triple.to_owned(),
             cfg,
@@ -623,13 +662,14 @@ impl TargetFacts {
     /// effective `rustflags`, since flags such as `-C target-cpu` change
     /// `target_feature`. Cargo then drops `proc_macro`.
     pub(crate) fn host(
+        console: &ConsoleSession,
         probe: &CargoProbe,
         triple: &str,
         rustflags: &[String],
     ) -> Result<Self, DevError> {
         let mut args = vec!["-", "--crate-name", "___", "--print=cfg"];
         args.extend(rustflags.iter().map(String::as_str));
-        let mut cfg = TargetCfg::parse_report(&probe.run(&args)?)?;
+        let mut cfg = TargetCfg::parse_report(&probe.run(console, &args)?)?;
         cfg.flags.remove("proc_macro");
         cfg.complete = true;
         Ok(Self {
@@ -677,12 +717,13 @@ impl SweepTarget {
     /// Resolve `triple` against the toolchain cargo would use for a build in
     /// `root` under `env`, refusing a toolchain that cannot build or test it.
     pub(crate) fn resolve(
+        console: &ConsoleSession,
         root: &Path,
         triple: &str,
         env: EffectiveEnv<'_>,
         files: &[(PathBuf, toml::Table)],
     ) -> Result<Self, DevError> {
-        require_cargo_version(root, env)?;
+        require_cargo_version(console, root, env)?;
         let rustc = compiler(root, env, files)?;
         // The directory rustc itself names for the triple's libraries, not
         // one derived from the sysroot: a toolchain can lay them out under
@@ -699,6 +740,7 @@ impl SweepTarget {
         // toolchains can make this directory, and this install check, describe
         // another toolchain than the one Cargo builds with.
         let libdir = probe_path(
+            console,
             root,
             env,
             &rustc,
@@ -725,7 +767,7 @@ impl SweepTarget {
                 )));
             }
         }
-        let facts = TargetFacts::query(root, triple, env, files)?;
+        let facts = TargetFacts::query(console, root, triple, env, files)?;
         Ok(Self { facts, libdir })
     }
 
@@ -753,21 +795,26 @@ impl SweepTarget {
 /// can run scripts that edit Cargo config, and stay paired with the graph
 /// and harnesses of that shape build. Handing such a caller an earlier read
 /// would pair its harnesses with a compiler selected before they were built.
-pub(crate) fn host_libdir(root: &Path, env: EffectiveEnv<'_>) -> Result<PathBuf, DevError> {
+pub(crate) fn host_libdir(
+    console: &ConsoleSession,
+    root: &Path,
+    env: EffectiveEnv<'_>,
+) -> Result<PathBuf, DevError> {
     let files = crate::rustflags::read_config_files_under(root, env)?;
-    host_libdir_for(root, env, &files)
+    host_libdir_for(console, root, env, &files)
 }
 
 /// [`host_libdir`] over a chain the caller already read, so a launch that
 /// takes its `[env]` and runner from that read gets the loader path of the
 /// compiler the same read selects.
 pub(crate) fn host_libdir_for(
+    console: &ConsoleSession,
     root: &Path,
     env: EffectiveEnv<'_>,
     files: &[(PathBuf, toml::Table)],
 ) -> Result<PathBuf, DevError> {
     let rustc = compiler(root, env, files)?;
-    probe_path(root, env, &rustc, &["--print", "target-libdir"])
+    probe_path(console, root, env, &rustc, &["--print", "target-libdir"])
 }
 
 /// Cargo's general and workspace wrapper settings, in invocation order.
@@ -948,7 +995,11 @@ impl ToolSource<'_> {
 /// caller whose cargo launch applies more environment than `env` (such as
 /// `[cargo_env]`) can name a different file. Wrappers may also select a
 /// different executable internally.
-pub(crate) fn cargo_program(project_root: &Path, env: EffectiveEnv<'_>) -> OsString {
+pub(crate) fn cargo_program(
+    console: &ConsoleSession,
+    project_root: &Path,
+    env: EffectiveEnv<'_>,
+) -> OsString {
     let path_var = env.get_os("PATH");
     // A candidate probe: the first executable `cargo`, a relative entry
     // taken against where cargo is launched (`project_root`), and the result
@@ -963,7 +1014,13 @@ pub(crate) fn cargo_program(project_root: &Path, env: EffectiveEnv<'_>) -> OsStr
     // `rustup` PATH happens to reach first.
     let rustup = hit.with_file_name("rustup");
     if is_rustup_proxy(&hit)
-        && let Ok(resolved) = probe_path(project_root, env, rustup.as_os_str(), &["which", "cargo"])
+        && let Ok(resolved) = probe_path(
+            console,
+            project_root,
+            env,
+            rustup.as_os_str(),
+            &["which", "cargo"],
+        )
     {
         return resolved.into_os_string();
     }
@@ -1116,22 +1173,24 @@ fn absolute_if_path(root: &Path, value: OsString) -> OsString {
 }
 
 fn probe(
+    console: &ConsoleSession,
     root: &Path,
     env: EffectiveEnv<'_>,
     program: &OsStr,
     args: &[&str],
 ) -> Result<String, DevError> {
-    Ok(String::from_utf8_lossy(&probe_bytes(root, env, program, args)?).into_owned())
+    Ok(String::from_utf8_lossy(&probe_bytes(console, root, env, program, args)?).into_owned())
 }
 
 /// Read a Unix path report, preserving the spelling supplied by the tool.
 pub(crate) fn probe_path(
+    console: &ConsoleSession,
     root: &Path,
     env: EffectiveEnv<'_>,
     program: &OsStr,
     args: &[&str],
 ) -> Result<PathBuf, DevError> {
-    let stdout = probe_bytes(root, env, program, args)?;
+    let stdout = probe_bytes(console, root, env, program, args)?;
     // Unix tools terminate the report with LF. Retain whitespace in paths
     // with a nonblank spelling, including when the path contains native bytes.
     let path = stdout.strip_suffix(b"\n").unwrap_or(&stdout);
@@ -1146,6 +1205,7 @@ pub(crate) fn probe_path(
 }
 
 fn probe_bytes(
+    console: &ConsoleSession,
     root: &Path,
     env: EffectiveEnv<'_>,
     program: &OsStr,
@@ -1157,7 +1217,8 @@ fn probe_bytes(
         .iter()
         .map(|&(k, v)| (k, OsStr::new(v)))
         .collect();
-    let captured = crate::cargo::rustc::capture(root, program, &args, &pairs, env.full_env())?;
+    let captured =
+        crate::cargo::rustc::capture(console, root, program, &args, &pairs, env.full_env())?;
     check_probe_status(program, &args, &captured)?;
     Ok(captured.stdout)
 }
@@ -1186,8 +1247,12 @@ fn check_probe_status(
 
 /// Refuse a cargo older than [`MIN_CARGO_MINOR`]: it would build a target
 /// sweep's doctests and then not run them.
-fn require_cargo_version(root: &Path, env: EffectiveEnv<'_>) -> Result<(), DevError> {
-    let text = probe(root, env, OsStr::new("cargo"), &["--version"])?;
+fn require_cargo_version(
+    console: &ConsoleSession,
+    root: &Path,
+    env: EffectiveEnv<'_>,
+) -> Result<(), DevError> {
+    let text = probe(console, root, env, OsStr::new("cargo"), &["--version"])?;
     match cargo_version(&text) {
         Some((major, minor)) if major > 1 || minor >= MIN_CARGO_MINOR => Ok(()),
         Some(_) => Err(DevError::Config(format!(
@@ -1272,11 +1337,13 @@ mod tests {
 
     #[test]
     fn a_literal_target_resolves_to_itself_without_asking_the_host() {
+        let console = &crate::output::ConsoleSession::new();
         // No compiler exists at this root; a literal never runs one.
         let spec = TargetSpec::parse("x86_64-unknown-linux-musl").unwrap();
         let env = EffectiveEnv::new(&[("RUSTC", "/nonexistent/rustc")]);
         assert_eq!(
-            spec.resolve(Path::new("/nonexistent"), env, &[]).unwrap(),
+            spec.resolve(console, Path::new("/nonexistent"), env, &[])
+                .unwrap(),
             "x86_64-unknown-linux-musl"
         );
     }
@@ -1286,6 +1353,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn differing_host_compares_the_execution_keys_only() {
+        let console = &crate::output::ConsoleSession::new();
         use std::os::unix::fs::PermissionsExt;
         let root = crate::test_scratch::scratch("target_platform", "differing_host");
         let rustc = root.join("fake-rustc");
@@ -1306,17 +1374,18 @@ mod tests {
         let env = EffectiveEnv::new(&env);
         // Only target_env differs: no line.
         assert_eq!(
-            differing_host(&root, "x86_64-unknown-linux-musl", env, &[]),
+            differing_host(console, &root, "x86_64-unknown-linux-musl", env, &[]),
             None
         );
         assert_eq!(
-            differing_host(&root, "aarch64-unknown-linux-musl", env, &[]).as_deref(),
+            differing_host(console, &root, "aarch64-unknown-linux-musl", env, &[]).as_deref(),
             Some("x86_64-unknown-linux-gnu")
         );
         let missing = root.join("missing-rustc").display().to_string();
         let missing = [("RUSTC", missing.as_str())];
         assert_eq!(
             differing_host(
+                console,
                 &root,
                 "aarch64-unknown-linux-musl",
                 EffectiveEnv::new(&missing),
@@ -1332,6 +1401,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn target_facts_refuse_nothing_the_preflight_refuses() {
+        let console = &crate::output::ConsoleSession::new();
         use std::os::unix::fs::PermissionsExt;
         let root = crate::test_scratch::scratch("target_platform", "facts_without_std");
         let sysroot = root.join("sysroot");
@@ -1354,14 +1424,14 @@ mod tests {
         let env = [("RUSTC", rustc.as_str())];
         let env = EffectiveEnv::new(&env);
         let triple = "riscv64gc-unknown-linux-gnu";
-        let facts = TargetFacts::query(&root, triple, env, &[]).unwrap();
+        let facts = TargetFacts::query(console, &root, triple, env, &[]).unwrap();
         assert_eq!(facts.triple(), triple);
         assert_eq!(
             facts.cfg().key_matches("target_arch", "riscv64"),
             Some(true)
         );
         assert_eq!(facts.cfg().flag("unix"), Some(true));
-        let refused = SweepTarget::resolve(&root, triple, env, &[]).unwrap_err();
+        let refused = SweepTarget::resolve(console, &root, triple, env, &[]).unwrap_err();
         assert!(
             refused.to_string().contains("is not installed"),
             "{refused}"
@@ -1374,6 +1444,7 @@ mod tests {
     /// selected rustc.
     #[test]
     fn a_wrapper_that_changes_the_answer_changes_every_cfg_and_host_answer() {
+        let console = &crate::output::ConsoleSession::new();
         use std::os::unix::fs::PermissionsExt;
         let root = crate::test_scratch::scratch("target_platform", "wrapper_answers");
         let script = |name: &str, body: &str| {
@@ -1407,19 +1478,20 @@ mod tests {
         let env = EffectiveEnv::new(&pairs);
         let spec = TargetSpec::parse("{host_arch}-unknown-linux-musl").unwrap();
         assert_eq!(
-            spec.resolve(&root, env, &[]).unwrap(),
+            spec.resolve(console, &root, env, &[]).unwrap(),
             "aarch64-unknown-linux-musl"
         );
-        let facts = TargetFacts::query(&root, "riscv64gc-unknown-linux-gnu", env, &[]).unwrap();
+        let facts =
+            TargetFacts::query(console, &root, "riscv64gc-unknown-linux-gnu", env, &[]).unwrap();
         assert_eq!(
             facts.cfg().key_matches("target_arch", "riscv64"),
             Some(true)
         );
         assert_eq!(
-            differing_host(&root, "riscv64gc-unknown-linux-gnu", env, &[]).as_deref(),
+            differing_host(console, &root, "riscv64gc-unknown-linux-gnu", env, &[]).as_deref(),
             Some("aarch64-unknown-linux-gnu")
         );
-        let host = CompilerHost::observe(&root, env, &[]);
+        let host = CompilerHost::observe(console, &root, env, &[]);
         assert_eq!(host.triple(), Some("aarch64-unknown-linux-gnu"));
     }
 

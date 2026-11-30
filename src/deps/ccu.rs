@@ -16,6 +16,7 @@
 //! Unusable responses skip the phases. Partial responses keep usable rows
 //! and report gaps in the relevant phase.
 
+use crate::output::ConsoleSession;
 use std::collections::{BTreeSet, HashSet};
 use std::io::ErrorKind;
 use std::path::Path;
@@ -202,8 +203,11 @@ struct CcuDependency {
     line_number: u64,
 }
 
-pub(super) fn run(project_root: &Path) -> Result<Vec<PhaseOutcome>, DevError> {
-    match try_run(project_root) {
+pub(super) fn run(
+    console: &ConsoleSession,
+    project_root: &Path,
+) -> Result<Vec<PhaseOutcome>, DevError> {
+    match try_run(console, project_root) {
         Ok(parsed) => Ok(outcomes_from_output(parsed, SystemTime::now())),
         Err(_) if crate::shutdown::should_unwind() => Err(DevError::Interrupted),
         Err(failure) => {
@@ -239,8 +243,9 @@ fn tool_skip(phases: &[Phase], reason: &str) -> ToolSkipEvent {
     }
 }
 
-fn try_run(project_root: &Path) -> Result<CcuOutput, CcuFailure> {
+fn try_run(console: &ConsoleSession, project_root: &Path) -> Result<CcuOutput, CcuFailure> {
     let run = match output::run_captured_with_env_and_deadline(
+        console,
         TOOL,
         &["--json"],
         project_root,

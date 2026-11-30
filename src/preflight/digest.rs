@@ -7,6 +7,7 @@
 //! socket is refused, whether it is the path digested or inside a tree.
 //! Directory pins select either the legacy fold or the byte-path v1 codec.
 
+use crate::output::ConsoleSession;
 mod cache;
 mod tree_v1;
 
@@ -273,23 +274,26 @@ impl fmt::Display for PathDigest {
 /// delivered as a directory (a Databento delivery is two `.csv.zst` archives
 /// beside three JSON descriptors). One tree pin can cover the whole delivery.
 pub fn cached_path_digest(
+    console: &ConsoleSession,
     path: &Path,
     project_root: &Path,
     version: TreeDigestVersion,
 ) -> Result<PathDigest, DevError> {
-    path_digest(path, project_root, version, true)
+    path_digest(console, path, project_root, version, true)
 }
 
 /// Look up existing cache entries and hash misses without publishing them.
 pub(crate) fn read_only_path_digest(
+    console: &ConsoleSession,
     path: &Path,
     project_root: &Path,
     version: TreeDigestVersion,
 ) -> Result<PathDigest, DevError> {
-    path_digest(path, project_root, version, false)
+    path_digest(console, path, project_root, version, false)
 }
 
 fn path_digest(
+    console: &ConsoleSession,
     path: &Path,
     project_root: &Path,
     version: TreeDigestVersion,
@@ -310,7 +314,7 @@ fn path_digest(
         };
         // Keep stable file digests even if a later entry refused the tree.
         if save_cache {
-            cache.save();
+            cache.save(console);
         }
         return digest.map(PathDigest::Tree);
     }
@@ -325,7 +329,7 @@ fn path_digest(
     let mut cache = HashCache::load(project_root);
     let digest = hash_file_cached(path, LeafSymlinks::Follow, &mut cache)?;
     if save_cache {
-        cache.save();
+        cache.save(console);
     }
     Ok(PathDigest::File(FileDigest::new(digest)))
 }
@@ -894,14 +898,15 @@ mod hash_cache_tests {
 
     #[test]
     fn read_only_digest_matches_file_and_tree_without_creating_cache_state() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("preflight", "read_only");
         let tree = root.join("tree");
         std::fs::create_dir(&tree).unwrap();
         let file = tree.join("input");
         std::fs::write(&file, b"input").unwrap();
 
-        let file_digest = read_only_path_digest(&file, &root, Legacy).unwrap();
-        let tree_digest = read_only_path_digest(&tree, &root, Legacy).unwrap();
+        let file_digest = read_only_path_digest(console, &file, &root, Legacy).unwrap();
+        let tree_digest = read_only_path_digest(console, &tree, &root, Legacy).unwrap();
         assert!(
             !crate::clean::layout::ProjectState::new(&root)
                 .root()
@@ -909,23 +914,24 @@ mod hash_cache_tests {
         );
         assert_eq!(
             file_digest,
-            cached_path_digest(&file, &root, Legacy).unwrap()
+            cached_path_digest(console, &file, &root, Legacy).unwrap()
         );
         assert_eq!(
             tree_digest,
-            cached_path_digest(&tree, &root, Legacy).unwrap()
+            cached_path_digest(console, &tree, &root, Legacy).unwrap()
         );
     }
 
     #[test]
     fn a_just_written_file_is_not_cached() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("preflight", "fresh_not_cached");
         let file = root.join("f.bin");
         std::fs::write(&file, b"fresh").unwrap();
         backdate(&file);
         // mtime is an hour old but ctime is now: a same-tick rewrite could
         // still leave the stamp unchanged, so nothing may be recorded yet.
-        let cached = cached_path_digest(&file, &root, Legacy).unwrap();
+        let cached = cached_path_digest(console, &file, &root, Legacy).unwrap();
         let PathDigest::File(cached) = cached else {
             panic!("a regular file produced a tree digest");
         };
@@ -960,6 +966,7 @@ mod tree_hash_tests {
 
     #[test]
     fn identical_trees_digest_identically() {
+        let console = &crate::output::ConsoleSession::new();
         let base = tmpdir("identical");
         let a = base.join("a");
         let b = base.join("b");
@@ -969,13 +976,14 @@ mod tree_hash_tests {
         // different paths and being read in whatever order readdir gives -
         // which is a filesystem detail, and is why the fold sorts.
         assert_eq!(
-            cached_path_digest(&a, &base, Legacy).unwrap(),
-            cached_path_digest(&b, &base, Legacy).unwrap()
+            cached_path_digest(console, &a, &base, Legacy).unwrap(),
+            cached_path_digest(console, &b, &base, Legacy).unwrap()
         );
     }
 
     #[test]
     fn legacy_tree_pin_covers_lossy_names_and_link_text() {
+        let console = &crate::output::ConsoleSession::new();
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt as _;
 
@@ -988,50 +996,65 @@ mod tree_hash_tests {
 
         let pin = "0e39edb14a5361e2ae85418ef219d417".parse().unwrap();
         assert_eq!(
-            read_only_path_digest(&root, &base, Legacy).unwrap().value(),
+            read_only_path_digest(console, &root, &base, Legacy)
+                .unwrap()
+                .value(),
             pin
         );
     }
 
     #[test]
     fn a_changed_file_changes_the_tree_digest() {
+        let console = &crate::output::ConsoleSession::new();
         let base = tmpdir("changed");
         let root = base.join("d");
         delivery(&root);
-        let before = cached_path_digest(&root, &base, Legacy).unwrap();
+        let before = cached_path_digest(console, &root, &base, Legacy).unwrap();
         std::fs::write(root.join("mnq-0.csv.zst"), b"different archive").unwrap();
-        assert_ne!(before, cached_path_digest(&root, &base, Legacy).unwrap());
+        assert_ne!(
+            before,
+            cached_path_digest(console, &root, &base, Legacy).unwrap()
+        );
     }
 
     #[test]
     fn a_renamed_file_changes_the_tree_digest() {
+        let console = &crate::output::ConsoleSession::new();
         let base = tmpdir("renamed");
         let root = base.join("d");
         delivery(&root);
-        let before = cached_path_digest(&root, &base, Legacy).unwrap();
+        let before = cached_path_digest(console, &root, &base, Legacy).unwrap();
         std::fs::rename(root.join("mnq-0.csv.zst"), root.join("mnq-2.csv.zst")).unwrap();
         // Same bytes, different layout. A delivery is its layout too - the
         // consuming CLI resolves files inside it by name.
-        assert_ne!(before, cached_path_digest(&root, &base, Legacy).unwrap());
+        assert_ne!(
+            before,
+            cached_path_digest(console, &root, &base, Legacy).unwrap()
+        );
     }
 
     #[test]
     fn nested_directories_are_included() {
+        let console = &crate::output::ConsoleSession::new();
         let base = tmpdir("nested");
         let root = base.join("d");
         delivery(&root);
-        let before = cached_path_digest(&root, &base, Legacy).unwrap();
+        let before = cached_path_digest(console, &root, &base, Legacy).unwrap();
         std::fs::create_dir_all(root.join("sub")).unwrap();
         std::fs::write(root.join("sub/extra.json"), b"{}").unwrap();
-        assert_ne!(before, cached_path_digest(&root, &base, Legacy).unwrap());
+        assert_ne!(
+            before,
+            cached_path_digest(console, &root, &base, Legacy).unwrap()
+        );
     }
 
     #[test]
     fn an_empty_tree_is_refused() {
+        let console = &crate::output::ConsoleSession::new();
         let base = tmpdir("empty");
         let root = base.join("d");
         std::fs::create_dir_all(&root).unwrap();
-        let err = cached_path_digest(&root, &base, Legacy).unwrap_err();
+        let err = cached_path_digest(console, &root, &base, Legacy).unwrap_err();
         let DevError::Preflight(msgs) = err else {
             panic!("expected a preflight refusal, got {err:?}");
         };
@@ -1040,16 +1063,18 @@ mod tree_hash_tests {
 
     #[test]
     fn cached_path_digest_dispatches_on_file_versus_directory() {
+        let console = &crate::output::ConsoleSession::new();
         let base = tmpdir("dispatch");
         let root = base.join("d");
         delivery(&root);
         // The writable entry point used by bench preflight.
-        let tree = cached_path_digest(&root, &base, Legacy).unwrap();
+        let tree = cached_path_digest(console, &root, &base, Legacy).unwrap();
         assert!(matches!(tree, PathDigest::Tree(_)));
         // A directory's digest is not any one file's digest - which is exactly
         // the failure mode of pinning `manifest.json` and calling the delivery
         // pinned.
-        let manifest = cached_path_digest(&root.join("manifest.json"), &base, Legacy).unwrap();
+        let manifest =
+            cached_path_digest(console, &root.join("manifest.json"), &base, Legacy).unwrap();
         assert!(matches!(manifest, PathDigest::File(_)));
         assert_ne!(tree.value(), manifest.value());
     }

@@ -153,6 +153,7 @@ mod tests {
     /// command's lock.
     #[test]
     fn a_bench_dry_run_takes_no_lock() {
+        let console = &crate::output::ConsoleSession::new();
         use crate::bench::runner::{BenchArgs, Request};
         use crate::cli::{CommandId, LockPolicy};
         let dir = crate::test_scratch::scratch("cli_validation", "bench_reads_only");
@@ -162,7 +163,7 @@ mod tests {
              params.n = { free = true }\n",
         )
         .unwrap();
-        let (_, config, _, _) = crate::config::load_with_sources(&dir).unwrap();
+        let (_, config, _, _) = crate::config::load_with_sources(console, &dir).unwrap();
         let bench = CommandId::Bench.spec();
         let reads = |cli: &Cli| {
             let Command::Bench(command) = &cli.command else {

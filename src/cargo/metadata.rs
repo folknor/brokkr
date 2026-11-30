@@ -1,5 +1,6 @@
 //! Shared Cargo metadata model and its indexed dependency graph.
 
+use crate::output::ConsoleSession;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -250,24 +251,25 @@ static CACHE: OnceLock<ProbeCache<MetadataKey, CargoMetadata>> = OnceLock::new()
 /// after changing member or path manifests, auto-discovered targets or
 /// rustup's selected toolchain.
 pub(crate) fn load(
+    console: &ConsoleSession,
     root: &Path,
     query: Query,
     env: &[(&str, &str)],
     phase: Option<crate::cargo_env::Phase>,
 ) -> Result<Arc<CargoMetadata>, DevError> {
     let probe_query = query.clone();
-    with_workspace_target(root, &probe_query, env, |env| {
+    with_workspace_target(console, root, &probe_query, env, |env| {
         let context = ProbeContext::new(root, env, ["cargo"]);
         let Ok(key) = MetadataKey::new(context, query) else {
             // When discovery cannot model the inputs, let Cargo decide
             // whether the query succeeds and keep that result uncached.
-            return load_uncached(root, &probe_query, env, phase).map(Arc::new);
+            return load_uncached(console, root, &probe_query, env, phase).map(Arc::new);
         };
         // Metadata skips [cargo_env] evaluation. Phase is attribution for
         // the actual launch, and its failure is returned to that caller.
-        CACHE
-            .get_or_init(ProbeCache::new)
-            .get_or_probe(key, || load_uncached(root, &probe_query, env, phase))
+        CACHE.get_or_init(ProbeCache::new).get_or_probe(key, || {
+            load_uncached(console, root, &probe_query, env, phase)
+        })
     })
 }
 
@@ -275,17 +277,19 @@ pub(crate) fn load(
 /// that asks the same question repeatedly within one invocation and needs
 /// each answer to reflect the tree at that moment.
 pub(crate) fn load_fresh(
+    console: &ConsoleSession,
     root: &Path,
     query: &Query,
     env: &[(&str, &str)],
     phase: Option<crate::cargo_env::Phase>,
 ) -> Result<CargoMetadata, DevError> {
-    with_workspace_target(root, query, env, |env| {
-        load_uncached(root, query, env, phase)
+    with_workspace_target(console, root, query, env, |env| {
+        load_uncached(console, root, query, env, phase)
     })
 }
 
 fn with_workspace_target<T>(
+    console: &ConsoleSession,
     root: &Path,
     query: &Query,
     env: &[(&str, &str)],
@@ -297,7 +301,7 @@ fn with_workspace_target<T>(
     if !query.no_deps || env.iter().any(|&(key, _)| key == "CARGO_TARGET_DIR") {
         return run(env);
     }
-    let pins = crate::build_purpose::environment::metadata_worktree_env(root)?;
+    let pins = crate::build_purpose::environment::metadata_worktree_env(console, root)?;
     if pins.is_empty() {
         return run(env);
     }
@@ -311,6 +315,7 @@ fn with_workspace_target<T>(
 }
 
 fn load_uncached(
+    console: &ConsoleSession,
     root: &Path,
     query: &Query,
     env: &[(&str, &str)],
@@ -334,7 +339,7 @@ fn load_uncached(
     let args = query.cargo_args();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let invocation = format!("cargo {} in {}", args.join(" "), output::path(root));
-    let captured = output::run_cargo(&args, root, env, phase)
+    let captured = output::run_cargo(console, &args, root, env, phase)
         .and_then(|captured| {
             captured.check_success("cargo")?;
             Ok(captured)
@@ -1433,9 +1438,10 @@ mod tests {
 
     #[test]
     fn workspace_probes_preserve_explicit_target_dirs() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::cargo_fixture("metadata-workspace-target");
         let expected = root.join("target");
-        with_workspace_target(&root, &Query::workspace(), &[], |env| {
+        with_workspace_target(console, &root, &Query::workspace(), &[], |env| {
             let dir = expected.to_str().unwrap();
             assert_eq!(
                 env,
@@ -1445,12 +1451,12 @@ mod tests {
         })
         .unwrap();
         let explicit = [("CARGO_TARGET_DIR", "/explicit-target")];
-        with_workspace_target(&root, &Query::workspace(), &explicit, |env| {
+        with_workspace_target(console, &root, &Query::workspace(), &explicit, |env| {
             assert_eq!(env, explicit.as_slice());
             Ok(())
         })
         .unwrap();
-        with_workspace_target(&root, &Query::resolving(), &[], |env| {
+        with_workspace_target(console, &root, &Query::resolving(), &[], |env| {
             assert!(env.is_empty());
             Ok(())
         })
@@ -1460,6 +1466,7 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)] // one projection checked against every platform filter
     fn projection_matches_cargo_filter_platform() {
+        let console = &crate::output::ConsoleSession::new();
         use crate::rustflags::EffectiveEnv;
         use crate::target_platform::TargetFacts;
 
@@ -1513,7 +1520,7 @@ windows_dep = { path = "../windows_dep" }
             ("CARGO_TARGET_DIR", "target"),
             ("CARGO_BUILD_BUILD_DIR", "target"),
         ];
-        let all = load_fresh(&app, &Query::resolving(), &env, None).unwrap();
+        let all = load_fresh(console, &app, &Query::resolving(), &env, None).unwrap();
         assert_eq!(all.packages.len(), 5);
 
         let package_ids = |metadata: &CargoMetadata| {
@@ -1543,8 +1550,8 @@ windows_dep = { path = "../windows_dep" }
                 locked: true,
                 ..Query::resolving()
             };
-            let cargo = load_fresh(&app, &query, &env, None).unwrap();
-            let facts = TargetFacts::query(&app, triple, effective_env, &files).unwrap();
+            let cargo = load_fresh(console, &app, &query, &env, None).unwrap();
+            let facts = TargetFacts::query(console, &app, triple, effective_env, &files).unwrap();
             let (projected, report) =
                 all.filtered_for_platform(Some(triple), Platform::Target(&facts));
             assert!(report.undecided_selectors.is_empty(), "{triple}");

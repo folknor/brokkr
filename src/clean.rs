@@ -1,5 +1,6 @@
 //! Presentation and cleanup policy for `brokkr clean`.
 
+use crate::output::ConsoleSession;
 use std::path::Path;
 
 mod inputs;
@@ -66,12 +67,16 @@ impl Cleaner {
     }
 
     /// Record a step's failure and carry on; an interrupt is returned.
-    fn absorb<T>(&self, result: Result<T, DevError>) -> Result<Option<T>, DevError> {
+    fn absorb<T>(
+        &self,
+        console: &ConsoleSession,
+        result: Result<T, DevError>,
+    ) -> Result<Option<T>, DevError> {
         match result {
             Ok(value) => Ok(Some(value)),
             Err(DevError::Interrupted) => Err(DevError::Interrupted),
             Err(error) => {
-                self.fail(&error);
+                self.fail(console, &error);
                 Ok(None)
             }
         }
@@ -87,47 +92,52 @@ impl Cleaner {
     }
 
     /// Print a failure where it happened and count it.
-    fn fail(&self, error: &dyn std::fmt::Display) {
-        output::warn(&format!("clean failed: {error}"));
+    fn fail(&self, console: &ConsoleSession, error: &dyn std::fmt::Display) {
+        console.warn(&format!("clean failed: {error}"));
         self.failures.set(self.failures.get() + 1);
     }
 
     /// Whether `path`, present, may go: an interrupt stops the clean, and a
     /// configured input keeps it, named.
-    fn admitted(&self, path: &Path) -> Result<bool, DevError> {
+    fn admitted(&self, console: &ConsoleSession, path: &Path) -> Result<bool, DevError> {
         self.stop()?;
         if self.inputs.blocked() {
             return Ok(false);
         }
         if let Some(why) = self.inputs.sparing(path) {
-            output::warn(&format!("kept {}: {why}", output::path(path)));
+            console.warn(&format!("kept {}: {why}", output::path(path)));
             return Ok(false);
         }
         Ok(true)
     }
 
-    fn dir(&self, path: &Path) -> Result<bool, DevError> {
-        self.dir_by(path, |p| std::fs::remove_dir_all(p))
+    fn dir(&self, console: &ConsoleSession, path: &Path) -> Result<bool, DevError> {
+        self.dir_by(console, path, |p| std::fs::remove_dir_all(p))
     }
 
     /// [`dir`](Self::dir) for a pbfhogg target, through the reservation gate
     /// (`crate::reservations`): a tree a reserved launch uses, or one
     /// holding a pbfhogg backup, is named and skipped, not removed, and the
     /// rest of the clean goes on.
-    fn guarded_dir(&self, path: &Path) -> Result<bool, DevError> {
-        self.dir_by(path, crate::reservations::remove_dir_all)
+    fn guarded_dir(&self, console: &ConsoleSession, path: &Path) -> Result<bool, DevError> {
+        self.dir_by(console, path, |path| {
+            crate::reservations::remove_dir_all(console, path)
+        })
     }
 
     /// [`dir`](Self::dir) for a directory whose path comes from
     /// configuration, through the gate without its pbfhogg backup walk: a
     /// configured path can name a directory a script-bench iteration sits
     /// under, which a held borrow keeps.
-    fn reserved_dir(&self, path: &Path) -> Result<bool, DevError> {
-        self.dir_by(path, crate::reservations::remove_reserved_tree)
+    fn reserved_dir(&self, console: &ConsoleSession, path: &Path) -> Result<bool, DevError> {
+        self.dir_by(console, path, |path| {
+            crate::reservations::remove_reserved_tree(console, path)
+        })
     }
 
     fn dir_by(
         &self,
+        console: &ConsoleSession,
         path: &Path,
         remove: impl Fn(&Path) -> std::io::Result<()>,
     ) -> Result<bool, DevError> {
@@ -135,31 +145,35 @@ impl Cleaner {
             Ok(metadata) => metadata.file_type().is_dir() || metadata.file_type().is_symlink(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => {
-                self.absorb::<()>(Err(clean_io_error("cannot inspect", path, &error)))?;
+                self.absorb::<()>(console, Err(clean_io_error("cannot inspect", path, &error)))?;
                 false
             }
         };
         let removed = present
-            && self.admitted(path)?
-            && (self.dry_run || self.removed(path, remove(path), "cannot remove directory"));
+            && self.admitted(console, path)?
+            && (self.dry_run
+                || self.removed(console, path, remove(path), "cannot remove directory"));
         if removed {
             self.hits.set(self.hits.get() + 1);
         }
         Ok(removed)
     }
 
-    fn file(&self, path: &Path) -> Result<bool, DevError> {
-        self.file_by(path, |p| std::fs::remove_file(p))
+    fn file(&self, console: &ConsoleSession, path: &Path) -> Result<bool, DevError> {
+        self.file_by(console, path, |p| std::fs::remove_file(p))
     }
 
     /// [`file`](Self::file) for a pbfhogg target, through the reservation
     /// gate, skipping a refused one as [`guarded_dir`](Self::guarded_dir) does.
-    fn guarded_file(&self, path: &Path) -> Result<bool, DevError> {
-        self.file_by(path, crate::reservations::remove_file)
+    fn guarded_file(&self, console: &ConsoleSession, path: &Path) -> Result<bool, DevError> {
+        self.file_by(console, path, |path| {
+            crate::reservations::remove_file(console, path)
+        })
     }
 
     fn file_by(
         &self,
+        console: &ConsoleSession,
         path: &Path,
         remove: impl Fn(&Path) -> std::io::Result<()>,
     ) -> Result<bool, DevError> {
@@ -167,13 +181,13 @@ impl Cleaner {
             Ok(metadata) => !metadata.file_type().is_dir() || metadata.file_type().is_symlink(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => {
-                self.absorb::<()>(Err(clean_io_error("cannot inspect", path, &error)))?;
+                self.absorb::<()>(console, Err(clean_io_error("cannot inspect", path, &error)))?;
                 false
             }
         };
         let removed = present
-            && self.admitted(path)?
-            && (self.dry_run || self.removed(path, remove(path), "cannot remove file"));
+            && self.admitted(console, path)?
+            && (self.dry_run || self.removed(console, path, remove(path), "cannot remove file"));
         if removed {
             self.hits.set(self.hits.get() + 1);
         }
@@ -183,16 +197,22 @@ impl Cleaner {
     /// Whether a removal of a present `path` happened: gone meanwhile is
     /// false, a reservation refusal is named and false, any other error is
     /// recorded as a failure and false.
-    fn removed(&self, path: &Path, result: std::io::Result<()>, action: &str) -> bool {
+    fn removed(
+        &self,
+        console: &ConsoleSession,
+        path: &Path,
+        result: std::io::Result<()>,
+        action: &str,
+    ) -> bool {
         match result {
             Ok(()) => true,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) if crate::reservations::is_refusal(&error) => {
-                output::warn(&format!("kept {}: {error}", output::path(path)));
+                console.warn(&format!("kept {}: {error}", output::path(path)));
                 false
             }
             Err(error) => {
-                self.fail(&clean_io_error(action, path, &error));
+                self.fail(console, &clean_io_error(action, path, &error));
                 false
             }
         }
@@ -219,10 +239,10 @@ impl Cleaner {
 
 /// Reclaim every free lease in the launch lease store (`crate::reservations`),
 /// with its private directories, and say what is kept and why.
-fn reclaim_launch_leases() {
-    let report = crate::reservations::reclaim();
+fn reclaim_launch_leases(console: &ConsoleSession) {
+    let report = crate::reservations::reclaim(console);
     for line in report {
-        output::warn(&line);
+        console.warn(&line);
     }
 }
 
@@ -239,20 +259,24 @@ fn clean_io_error(action: &str, path: &Path, source: &std::io::Error) -> DevErro
 /// script version, including the hashed capture script, each with its own
 /// node_modules. There is no project-local `.brokkr/capture.js`; every stale
 /// version goes and the current one stays so the next run does not reinstall.
-fn clean_litehtml(state: Option<&layout::ProjectState>, c: &Cleaner) -> Result<(), DevError> {
+fn clean_litehtml(
+    console: &ConsoleSession,
+    state: Option<&layout::ProjectState>,
+    c: &Cleaner,
+) -> Result<(), DevError> {
     if let Some(state) = state {
         let litehtml = state.litehtml();
         let prepare = litehtml.prepare_cache();
-        if c.dir(prepare)? {
-            output::run_msg(&format!(
+        if c.dir(console, prepare)? {
+            console.run_msg(&format!(
                 "{} litehtml prepare cache {}",
                 c.verb(),
                 output::path(prepare)
             ));
         }
         let staging = litehtml.capture_staging();
-        if c.dir(staging)? {
-            output::run_msg(&format!(
+        if c.dir(console, staging)? {
+            console.run_msg(&format!(
                 "{} litehtml capture staging {}",
                 c.verb(),
                 output::path(staging)
@@ -262,10 +286,10 @@ fn clean_litehtml(state: Option<&layout::ProjectState>, c: &Cleaner) -> Result<(
     let stale = litehtml::cmd::stale_script_cache_dirs(&mut c.scans.borrow_mut());
     let mut removed = 0usize;
     for dir in &stale {
-        removed += usize::from(c.dir(dir)?);
+        removed += usize::from(c.dir(console, dir)?);
     }
     if let (true, Some(root)) = (removed > 0, stale.first().and_then(|d| d.parent())) {
-        output::run_msg(&format!(
+        console.run_msg(&format!(
             "{} {} in {}",
             c.verb(),
             output::count(removed, "stale litehtml script cache"),
@@ -284,6 +308,7 @@ fn clean_litehtml(state: Option<&layout::ProjectState>, c: &Cleaner) -> Result<(
 /// colliding with it, which the placement contract states is outside its
 /// guarantee, and gating them would let one unreadable lease stop them all.
 fn clean_project_state(
+    console: &ConsoleSession,
     project: &Project,
     state: &layout::ProjectState,
     c: &Cleaner,
@@ -292,29 +317,33 @@ fn clean_project_state(
         // Absent: every removal below is a no-op, and serve still reconciles.
         Ok(_) => true,
         Err(e) => {
-            output::warn(&format!("leaving project state alone: {e}"));
+            console.warn(&format!("leaving project state alone: {e}"));
             false
         }
     };
     if state_is_real {
-        c.absorb(clean_sidecar_fifos(state, c))?;
+        c.absorb(console, clean_sidecar_fifos(console, state, c))?;
         let hung = state.test_hung_dir();
-        if c.dir(&hung)? {
-            output::run_msg(&format!(
+        if c.dir(console, &hung)? {
+            console.run_msg(&format!(
                 "{} test-hung snapshots {}",
                 c.verb(),
                 output::path(&hung)
             ));
         }
-        c.absorb(clean_snapshots(project, state, c))?;
+        c.absorb(console, clean_snapshots(console, project, state, c))?;
     }
     if *project == Project::Litehtml {
-        c.absorb(clean_litehtml(state_is_real.then_some(state), c))?;
+        c.absorb(
+            console,
+            clean_litehtml(console, state_is_real.then_some(state), c),
+        )?;
     }
     Ok(())
 }
 
 pub(crate) fn cmd_clean(
+    console: &ConsoleSession,
     dev_config: &config::DevConfig,
     project: &Project,
     project_root: &crate::project::ProjectRoot,
@@ -349,11 +378,12 @@ pub(crate) fn cmd_clean(
     // target root; the rest of the clean is independent of it.
     let paths = bootstrap_config(dev_config, project_root)?;
     let project_root = project_root.as_path();
-    let c = Cleaner::new(dry_run, inputs::Inputs::of(&paths, project_root));
-    let target_dir = if dry_run {
-        None
-    } else {
-        c.absorb(bootstrap(build_root).map_err(|e| match e {
+    let c = Cleaner::new(dry_run, inputs::Inputs::of(console, &paths, project_root));
+    let target_dir =
+        if dry_run {
+            None
+        } else {
+            c.absorb(console, bootstrap(console, build_root).map_err(|e| match e {
             DevError::Interrupted => e,
             e => DevError::Config(format!(
                 "cannot resolve Cargo's target directory, so the verify output and isolated \
@@ -361,7 +391,7 @@ pub(crate) fn cmd_clean(
             )),
         }))?
         .map(|ctx| ctx.target_dir)
-    };
+        };
     let state = layout::ProjectState::new(project_root);
 
     // Every project's: a script-bench iteration of any project holds an
@@ -371,16 +401,15 @@ pub(crate) fn cmd_clean(
         // Even a no-op through the reservation gate reclaims free leases.
         // Its overlap and backup checks share the mutation path, so the
         // preview can only give unguarded filesystem observations here.
-        output::dry_run_msg(
+        console.dry_run_msg(
             "listing cleanup candidates (launch leases and removal guards are checked during removal)",
         );
-        output::dry_run_msg(
-            "Cargo target directories and sidecar FIFOs are checked during removal",
-        );
-        crate::maintenance::preview(project_root);
+        console
+            .dry_run_msg("Cargo target directories and sidecar FIFOs are checked during removal");
+        crate::maintenance::preview(console, project_root);
     } else {
         c.stop()?;
-        reclaim_launch_leases();
+        reclaim_launch_leases(console);
     }
     if let Some(target_dir) = target_dir.as_deref() {
         c.stop()?;
@@ -389,8 +418,8 @@ pub(crate) fn cmd_clean(
         // no evidence of that location.
         if *project == Project::Pbfhogg {
             let verify_dir = layout::PbfhoggLayout::verify_output(target_dir);
-            if c.guarded_dir(&verify_dir)? {
-                output::run_msg(&format!(
+            if c.guarded_dir(console, &verify_dir)? {
+                console.run_msg(&format!(
                     "{} verify output {}",
                     c.verb(),
                     output::path(&verify_dir)
@@ -398,25 +427,25 @@ pub(crate) fn cmd_clean(
             }
         }
         c.stop()?;
-        clean_isolated_targets(target_dir, &c);
+        clean_isolated_targets(console, target_dir, &c);
     }
 
     c.stop()?;
-    c.absorb(clean_scratch(project, &paths, &c))?;
-    c.absorb(clean_project_state(project, &state, &c))?;
+    c.absorb(console, clean_scratch(console, project, &paths, &c))?;
+    c.absorb(console, clean_project_state(console, project, &state, &c))?;
 
     let worktree_inventory = if worktrees || !dry_run {
-        worktree::list_for_clean(worktree_root, &mut c.scans.borrow_mut())
+        worktree::list_for_clean(console, worktree_root, &mut c.scans.borrow_mut())
     } else {
         Ok((Vec::new(), Vec::new()))
     };
     let scans = c.scans.borrow();
     if dry_run {
-        scans.report("cleanup scan", output::dry_run_msg);
+        scans.report("cleanup scan", |message| console.dry_run_msg(message));
     } else {
-        scans.report("cleanup scan", output::warn);
+        scans.report("cleanup scan", |message| console.warn(message));
     }
-    let (slots, legacy) = c.absorb(worktree_inventory)?.unwrap_or_default();
+    let (slots, legacy) = c.absorb(console, worktree_inventory)?.unwrap_or_default();
     let found = slots.len() + legacy.len();
     if !cargo_swept
         && !maintenance_reported
@@ -427,14 +456,14 @@ pub(crate) fn cmd_clean(
         && c.failures.get() == 0
         && !c.partial.get()
     {
-        output::run_msg("nothing to clean");
+        console.run_msg("nothing to clean");
     }
     drop(scans);
 
     if worktrees {
-        purge_worktrees(&c, hold, worktree_root, &slots, &legacy)?;
+        purge_worktrees(console, &c, hold, worktree_root, &slots, &legacy)?;
     } else if found > 0 {
-        output::run_msg(&format!(
+        console.run_msg(&format!(
             "{} persistent; run `brokkr clean --worktrees` to remove",
             output::count(found, "worktree"),
         ));
@@ -455,6 +484,7 @@ pub(crate) fn cmd_clean(
 /// Legacy sibling worktrees (from before the `~/.brokkr/worktrees`
 /// container) count and go too, or the move would orphan them.
 fn purge_worktrees(
+    console: &ConsoleSession,
     c: &Cleaner,
     hold: Option<&crate::lockfile::LockGuard>,
     worktree_root: &Path,
@@ -463,7 +493,7 @@ fn purge_worktrees(
 ) -> Result<(), DevError> {
     let found = slots.len() + legacy.len();
     if c.dry_run {
-        output::run_msg(&format!(
+        console.run_msg(&format!(
             "would remove {} of {}",
             output::count(found, "worktree"),
             output::path(worktree_root)
@@ -474,13 +504,10 @@ fn purge_worktrees(
         DevError::Internal("clean --worktrees reached removal without the hold".into())
     })?;
     let mut removed = 0usize;
-    c.absorb(worktree::purge_all(
-        hold,
-        worktree_root,
-        slots,
-        legacy,
-        &mut removed,
-    ))?;
+    c.absorb(
+        console,
+        worktree::purge_all(console, hold, worktree_root, slots, legacy, &mut removed),
+    )?;
     // Report found as well as removed. A bare "removed 0" reads as "nothing
     // to do", which is indistinguishable from "looked in the wrong place" -
     // and these worktrees carry an isolated target dir each, so a cleanup
@@ -488,12 +515,12 @@ fn purge_worktrees(
     // worktree's target dir goes with it.
     let of = output::path(worktree_root);
     if removed == found {
-        output::run_msg(&format!(
+        console.run_msg(&format!(
             "removed {} of {of}",
             output::count(removed, "worktree")
         ));
     } else {
-        output::run_msg(&format!(
+        console.run_msg(&format!(
             "removed {removed} of {} found for {of}",
             output::count(found, "worktree")
         ));
@@ -505,9 +532,14 @@ fn purge_worktrees(
 /// (all profiles) while keeping dependency artifacts cached - the fix for
 /// stale incremental-build state (e.g. phantom undefined-symbol linker
 /// errors).
-pub(crate) fn cargo_clean_package(build_root: &Path, pkg: &str) -> Result<(), DevError> {
-    output::run_msg(&format!("cargo clean -p {pkg}"));
+pub(crate) fn cargo_clean_package(
+    console: &ConsoleSession,
+    build_root: &Path,
+    pkg: &str,
+) -> Result<(), DevError> {
+    console.run_msg(&format!("cargo clean -p {pkg}"));
     let captured = output::run_cargo(
+        console,
         &["clean", "--color", "never", "-p", pkg],
         build_root,
         &[],
@@ -516,7 +548,7 @@ pub(crate) fn cargo_clean_package(build_root: &Path, pkg: &str) -> Result<(), De
     captured.check_success("cargo clean")?;
     let stderr = String::from_utf8_lossy(&captured.stderr);
     if let Some(summary) = cargo_clean_summary(&stderr) {
-        output::run_msg(summary);
+        console.run_msg(summary);
     }
     Ok(())
 }
@@ -540,6 +572,7 @@ fn cargo_clean_summary(stderr: &str) -> Option<&str> {
 
 /// Clean the exact scratch paths named by each project's typed layout.
 fn clean_scratch(
+    console: &ConsoleSession,
     project: &Project,
     paths: &config::ResolvedPaths,
     c: &Cleaner,
@@ -549,8 +582,8 @@ fn clean_scratch(
         // three constructed names. Keep the overlap gate for this cleanup.
         // The similarly named project-root tmp directories belong to nidhogg.
         for ingest_output in layout::NidhoggLayout::new(paths).ingest_outputs() {
-            if c.reserved_dir(&ingest_output)? {
-                output::run_msg(&format!(
+            if c.reserved_dir(console, &ingest_output)? {
+                console.run_msg(&format!(
                     "{} nidhogg {}",
                     c.past(),
                     output::path(&ingest_output)
@@ -563,10 +596,10 @@ fn clean_scratch(
         let pbfhogg = layout::PbfhoggLayout::new(paths);
         let mut removed = 0usize;
         for file in pbfhogg.scratch_files() {
-            removed += usize::from(c.guarded_file(&file)?);
+            removed += usize::from(c.guarded_file(console, &file)?);
         }
         if removed > 0 {
-            output::run_msg(&format!(
+            console.run_msg(&format!(
                 "{} {} in {}",
                 c.verb(),
                 output::count(removed, "pbfhogg scratch output"),
@@ -575,12 +608,12 @@ fn clean_scratch(
         }
         // Few, and not all under scratch: each is named.
         for dir in pbfhogg.scratch_dirs() {
-            if c.guarded_dir(&dir)? {
-                output::run_msg(&format!("{} {}", c.past(), output::path(&dir)));
+            if c.guarded_dir(console, &dir)? {
+                console.run_msg(&format!("{} {}", c.past(), output::path(&dir)));
             }
         }
         // Run directories the retired `brokkr library` left.
-        clean_library_runs(paths, c)?;
+        clean_library_runs(console, paths, c)?;
     }
     Ok(())
 }
@@ -589,11 +622,11 @@ fn clean_scratch(
 /// under Cargo's resolved target root: only the leaves brokkr's ownership
 /// marker proves it allocated (`crate::isolated_target`). A real clean only;
 /// the preview never resolves the target root.
-fn clean_isolated_targets(target_dir: &Path, c: &Cleaner) {
+fn clean_isolated_targets(console: &ConsoleSession, target_dir: &Path, c: &Cleaner) {
     let swept = crate::isolated_target::sweep(target_dir);
     if swept.removed > 0 {
         c.hits.set(c.hits.get() + swept.removed);
-        output::run_msg(&format!(
+        console.run_msg(&format!(
             "{} {} in {}",
             c.verb(),
             output::count(swept.removed, "isolated target dir"),
@@ -601,7 +634,7 @@ fn clean_isolated_targets(target_dir: &Path, c: &Cleaner) {
         ));
     }
     if let Some((first, why)) = swept.kept.first() {
-        output::warn(&format!(
+        console.warn(&format!(
             "kept {} in {} that brokkr cannot prove it allocated; first: {} ({why})",
             output::count(swept.kept.len(), "entry"),
             crate::isolated_target::CONTAINER,
@@ -611,15 +644,19 @@ fn clean_isolated_targets(target_dir: &Path, c: &Cleaner) {
     // A sweep failure is a listing or a removal that went wrong: either way
     // reclamation the clean was asked for did not happen.
     for failure in swept.failures {
-        c.fail(&failure);
+        c.fail(console, &failure);
     }
-    report_legacy_isolated_targets(target_dir, &mut c.scans.borrow_mut());
+    report_legacy_isolated_targets(console, target_dir, &mut c.scans.borrow_mut());
 }
 
 /// Name the flat caches an older brokkr left at the target root. A name
 /// there proves no ownership (a custom profile or target can produce any of
 /// them), so they are reported, never removed.
-fn report_legacy_isolated_targets(target_dir: &Path, scan: &mut ScanErrors) {
+fn report_legacy_isolated_targets(
+    console: &ConsoleSession,
+    target_dir: &Path,
+    scan: &mut ScanErrors,
+) {
     let Some(entries) = scan.read_dir(target_dir, target_dir) else {
         return;
     };
@@ -637,7 +674,7 @@ fn report_legacy_isolated_targets(target_dir: &Path, scan: &mut ScanErrors) {
         })
         .collect();
     if let Some(first) = legacy.first() {
-        output::warn(&format!(
+        console.warn(&format!(
             "{} at the target root may be isolated caches an older brokkr left; brokkr no \
              longer removes them, since a name proves nothing there. Delete them by hand if \
              they are brokkr's; first: {}",
@@ -649,14 +686,15 @@ fn report_legacy_isolated_targets(target_dir: &Path, scan: &mut ScanErrors) {
 
 /// Build snapshots, ended serve generations and the retired verify cache.
 fn clean_snapshots(
+    console: &ConsoleSession,
     project: &Project,
     state: &layout::ProjectState,
     c: &Cleaner,
 ) -> Result<(), DevError> {
     // A script may still be running a snapshot `brokkr build` handed it.
     let artifacts = state.artifacts_dir();
-    if c.dir(&artifacts)? {
-        output::run_msg(&format!(
+    if c.dir(console, &artifacts)? {
+        console.run_msg(&format!(
             "{} build artifact snapshots {}",
             c.verb(),
             output::path(&artifacts)
@@ -669,11 +707,11 @@ fn clean_snapshots(
     let serve = state.serve_dir();
     // Listing the ended generations retires their registry entries.
     c.stop()?;
-    for dir in crate::serve::ended_generations(&serve, c.dry_run) {
-        ended += usize::from(c.dir(&dir)?);
+    for dir in crate::serve::ended_generations(console, &serve, c.dry_run) {
+        ended += usize::from(c.dir(console, &dir)?);
     }
     if ended > 0 {
-        output::run_msg(&format!(
+        console.run_msg(&format!(
             "{} {} in {}",
             c.verb(),
             output::count(ended, "ended serve generation"),
@@ -682,8 +720,8 @@ fn clean_snapshots(
     }
     // The exact state path lets clean reclaim the retired verify cache.
     let reference = state.verify_reference_dir();
-    if *project == Project::Pbfhogg && c.guarded_dir(&reference)? {
-        output::run_msg(&format!(
+    if *project == Project::Pbfhogg && c.guarded_dir(console, &reference)? {
+        console.run_msg(&format!(
             "{} verify reference cache {}",
             c.verb(),
             output::path(&reference)
@@ -695,7 +733,11 @@ fn clean_snapshots(
 /// Remove the marker FIFOs no process reads (`crate::sidecar::namespace`)
 /// from the state root, where they are made. Under the namespace lock, waited
 /// for, so no creation is mid-way.
-fn clean_sidecar_fifos(state: &layout::ProjectState, c: &Cleaner) -> Result<(), DevError> {
+fn clean_sidecar_fifos(
+    console: &ConsoleSession,
+    state: &layout::ProjectState,
+    c: &Cleaner,
+) -> Result<(), DevError> {
     use crate::sidecar::namespace;
     // Acquiring the namespace lock may create it and may wait for a live
     // creator. Without it, a FIFO could be between creation and reader open.
@@ -708,7 +750,7 @@ fn clean_sidecar_fifos(state: &layout::ProjectState, c: &Cleaner) -> Result<(), 
         Ok(_) => return Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
-            output::warn(&format!(
+            console.warn(&format!(
                 "sidecar FIFO scan incomplete: cannot inspect {}: {error}",
                 output::path(root)
             ));
@@ -719,7 +761,7 @@ fn clean_sidecar_fifos(state: &layout::ProjectState, c: &Cleaner) -> Result<(), 
     let sweep = namespace::Sweep::acquire(root)?;
     let scan = sweep.abandoned();
     if let Some(error) = scan.first_error {
-        output::warn(&format!(
+        console.warn(&format!(
             "sidecar FIFO scan incomplete ({}): {error}",
             output::count(scan.failures, "error")
         ));
@@ -727,10 +769,10 @@ fn clean_sidecar_fifos(state: &layout::ProjectState, c: &Cleaner) -> Result<(), 
     }
     let mut removed = 0usize;
     for fifo in scan.paths {
-        removed += usize::from(c.file(&fifo)?);
+        removed += usize::from(c.file(console, &fifo)?);
     }
     if removed > 0 {
-        output::run_msg(&format!(
+        console.run_msg(&format!(
             "{} {} in {}",
             c.verb(),
             output::count(removed, "sidecar FIFO"),
@@ -746,14 +788,18 @@ fn clean_sidecar_fifos(state: &layout::ProjectState, c: &Cleaner) -> Result<(), 
 /// `library` directory, never one a link redirects. A scenario directory goes
 /// only once this pass emptied it: an empty directory of the right name that
 /// held no run here is not evidence the library made it.
-fn clean_library_runs(paths: &config::ResolvedPaths, c: &Cleaner) -> Result<(), DevError> {
+fn clean_library_runs(
+    console: &ConsoleSession,
+    paths: &config::ResolvedPaths,
+    c: &Cleaner,
+) -> Result<(), DevError> {
     let layout = layout::PbfhoggLayout::new(paths);
     let root = layout::PbfhoggLayout::library_runs(layout.scratch());
     match std::fs::symlink_metadata(&root) {
         Ok(meta) if meta.is_dir() => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Ok(_) => {
-            output::warn(&format!(
+            console.warn(&format!(
                 "left {} alone: the retired library root is not a real directory",
                 output::path(&root)
             ));
@@ -766,7 +812,7 @@ fn clean_library_runs(paths: &config::ResolvedPaths, c: &Cleaner) -> Result<(), 
     for scenario in layout.library_scenarios(&mut scan) {
         let mut emptied = false;
         for run in layout::PbfhoggLayout::library_dirs(&scenario, &mut scan) {
-            let gone = c.guarded_dir(&run)?;
+            let gone = c.guarded_dir(console, &run)?;
             emptied |= gone;
             removed += usize::from(gone);
         }
@@ -777,8 +823,8 @@ fn clean_library_runs(paths: &config::ResolvedPaths, c: &Cleaner) -> Result<(), 
             match entries.next() {
                 // Not recursive: an entry that appeared since keeps it.
                 None => {
-                    c.dir_by(&scenario, |p| {
-                        crate::reservations::mutate(&[p], &[], || std::fs::remove_dir(p))
+                    c.dir_by(console, &scenario, |p| {
+                        crate::reservations::mutate(console, &[p], &[], || std::fs::remove_dir(p))
                     })?;
                 }
                 Some(Err(e)) => scan.entry(&scenario, e),
@@ -787,7 +833,7 @@ fn clean_library_runs(paths: &config::ResolvedPaths, c: &Cleaner) -> Result<(), 
         }
     }
     if removed > 0 {
-        output::run_msg(&format!(
+        console.run_msg(&format!(
             "{} {} in {}",
             c.verb(),
             output::count(removed, "library run directory"),
@@ -804,16 +850,19 @@ mod tests {
 
     #[test]
     fn preview_works_without_cargo_and_leaves_project_state_alone() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("clean", "lockless_preview");
         std::fs::write(root.join("brokkr.toml"), "project = \"preview\"\n").unwrap();
         std::fs::write(root.join("Cargo.toml"), "[invalid toml\n").unwrap();
-        let detected = crate::project::Detection::load(root.clone(), root.clone()).unwrap();
+        let detected =
+            crate::project::Detection::load(console, root.clone(), root.clone()).unwrap();
         let state = layout::ProjectState::new(&root);
         let candidate = state.test_hung_dir().join("snapshot");
         std::fs::create_dir_all(state.test_hung_dir()).unwrap();
         std::fs::write(&candidate, b"snapshot").unwrap();
 
         cmd_clean(
+            console,
             &detected.config,
             &detected.project,
             &detected.project_root,

@@ -23,6 +23,7 @@
 //! children staying visible and keeping the token if they leave the group.
 //! Strict containment would require a delegated cgroup for each generation.
 
+use crate::output::ConsoleSession;
 crate::policy::declare! {
     REGISTRY_POLICIES in "src/serve/registry.rs" {
         const TOKEN_PREFIX_BYTES: Bytes(usize) = 8;
@@ -444,9 +445,19 @@ pub(super) fn publish_before(
 }
 
 /// Publish the supervisor's state, replacing the previous version whole.
-pub(super) fn write_state(dir: &Path, token: &RunToken, state: &State) -> std::io::Result<()> {
+pub(super) fn write_state(
+    console: &ConsoleSession,
+    dir: &Path,
+    token: &RunToken,
+    state: &State,
+) -> std::io::Result<()> {
     // State is used within this boot. Replace the registry entry itself.
-    crate::atomic_write::replace_no_follow(&state_path(dir, token), state.render().as_bytes(), None)
+    crate::atomic_write::replace_no_follow(
+        console,
+        &state_path(dir, token),
+        state.render().as_bytes(),
+        None,
+    )
 }
 
 /// One entry as a reader finds it.
@@ -539,14 +550,16 @@ pub(crate) fn read_entry(dir: &Path, token: &RunToken) -> std::io::Result<Option
 /// log and try to remove any stages from interrupted writes. Refuses
 /// (`Ok(false)`) an entry whose flock is held.
 pub(super) fn retire(
+    console: &ConsoleSession,
     dir: &Path,
     token: &RunToken,
     intent: Option<&Intent>,
 ) -> std::io::Result<bool> {
-    retire_before(dir, token, intent, None)
+    retire_before(console, dir, token, intent, None)
 }
 
 pub(super) fn retire_before(
+    console: &ConsoleSession,
     dir: &Path,
     token: &RunToken,
     intent: Option<&Intent>,
@@ -575,7 +588,7 @@ pub(super) fn retire_before(
             Ok(true) => Some(intent),
             Ok(false) => None,
             Err(e) => {
-                crate::output::warn(&format!(
+                console.warn(&format!(
                     "leaving the retired serve generation's files alone: {e}"
                 ));
                 None
@@ -603,7 +616,7 @@ pub(super) fn retire_before(
     // after stage cleanup so a killed retirement can retry.
     for target in std::iter::once(&state).chain(exit.as_ref()) {
         if let Err(e) = crate::atomic_write::clear_per_process_stages(target) {
-            crate::output::warn(&format!(
+            console.warn(&format!(
                 "cannot remove retired serve stages for {}: {e}",
                 crate::output::path(target)
             ));
@@ -613,7 +626,7 @@ pub(super) fn retire_before(
     if let Err(e) = std::fs::remove_file(&legacy_stage)
         && e.kind() != std::io::ErrorKind::NotFound
     {
-        crate::output::warn(&format!(
+        console.warn(&format!(
             "cannot remove retired serve stage {}: {e}",
             crate::output::path(&legacy_stage)
         ));
@@ -730,6 +743,7 @@ mod tests {
 
     #[test]
     fn state_replaces_the_entry_without_following_either_link() {
+        let console = &crate::output::ConsoleSession::new();
         use std::os::unix::fs::symlink;
 
         let dir = crate::test_scratch::scratch("serve", "state_publication");
@@ -751,7 +765,7 @@ mod tests {
             phase: Phase::Serving,
             ..state
         };
-        write_state(&dir, &i.token, &serving).unwrap();
+        write_state(console, &dir, &i.token, &serving).unwrap();
 
         assert!(path.symlink_metadata().unwrap().is_file());
         assert_eq!(std::fs::read_link(&legacy_stage).unwrap(), old_state);
@@ -784,6 +798,7 @@ mod tests {
 
     #[test]
     fn retiring_a_generation_removes_its_environment_and_peer_plan() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("serve", "retire-launch-files");
         let generation = dir.join("generation");
         let launch = generation
@@ -802,7 +817,7 @@ mod tests {
             ..intent("srv")
         };
         drop(publish(&dir, &i).unwrap());
-        assert!(retire(&dir, &i.token, Some(&i)).unwrap());
+        assert!(retire(console, &dir, &i.token, Some(&i)).unwrap());
         assert!(!env.exists());
         assert!(!plan.exists());
         assert!(log.exists());
@@ -828,6 +843,7 @@ mod tests {
     /// it is dropped, and retiring refuses a held one.
     #[test]
     fn an_entry_is_held_exactly_while_its_flock_lives() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("serve", "entries");
         let i = intent("srv");
         let held = publish(&dir, &i).unwrap();
@@ -836,11 +852,11 @@ mod tests {
         assert!(found[0].held);
         assert_eq!(found[0].intent.as_ref(), Some(&i));
         assert!(found[0].state.is_none());
-        assert!(!retire(&dir, &i.token, Some(&i)).unwrap());
+        assert!(!retire(console, &dir, &i.token, Some(&i)).unwrap());
         drop(held);
         let found = entries(&dir).unwrap();
         assert!(!found[0].held);
-        assert!(retire(&dir, &i.token, Some(&i)).unwrap());
+        assert!(retire(console, &dir, &i.token, Some(&i)).unwrap());
         assert!(entries(&dir).unwrap().is_empty());
     }
 }

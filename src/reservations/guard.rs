@@ -21,6 +21,7 @@
 //! mutation - several removals, a `git worktree remove` - under the same
 //! refusals with the mutex held through it.
 
+use crate::output::ConsoleSession;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -29,20 +30,22 @@ use super::paths::Spelled;
 /// The name prefix of the backup pbfhogg keeps beside a replaced output.
 pub(crate) const BACKUP_PREFIX: &str = ".pbfhogg-backup-";
 
-pub(crate) fn remove_file(path: &Path) -> io::Result<()> {
-    gated(&[path], None, || std::fs::remove_file(path))
+pub(crate) fn remove_file(console: &ConsoleSession, path: &Path) -> io::Result<()> {
+    gated(console, &[path], None, || std::fs::remove_file(path))
 }
 
-pub(crate) fn remove_dir_all(path: &Path) -> io::Result<()> {
-    gated(&[path], Some(path), || std::fs::remove_dir_all(path))
+pub(crate) fn remove_dir_all(console: &ConsoleSession, path: &Path) -> io::Result<()> {
+    gated(console, &[path], Some(path), || {
+        std::fs::remove_dir_all(path)
+    })
 }
 
 /// [`remove_dir_all`] without the backup walk: for a tree whose path comes
 /// from a project's configuration (the ingest outputs the retired nidhogg
 /// commands left), which a script-bench iteration can sit under but no
 /// pbfhogg backup can, and which may be too large to walk for one.
-pub(crate) fn remove_reserved_tree(path: &Path) -> io::Result<()> {
-    gated(&[path], None, || std::fs::remove_dir_all(path))
+pub(crate) fn remove_reserved_tree(console: &ConsoleSession, path: &Path) -> io::Result<()> {
+    gated(console, &[path], None, || std::fs::remove_dir_all(path))
 }
 
 /// Run `op`, a mutation made some other way (several removals, a `git
@@ -50,12 +53,13 @@ pub(crate) fn remove_reserved_tree(path: &Path) -> io::Result<()> {
 /// `targets`, and for each of `trees` removed recursively, with the
 /// reservation mutex held through all of `op`.
 pub(crate) fn mutate<T, E: From<io::Error>>(
+    console: &ConsoleSession,
     targets: &[&Path],
     trees: &[&Path],
     op: impl FnOnce() -> Result<T, E>,
 ) -> Result<T, E> {
     let _serial = super::serialize()?;
-    refuse(targets, trees)?;
+    refuse(console, targets, trees)?;
     op()
 }
 
@@ -84,22 +88,27 @@ pub(crate) fn is_refusal(error: &io::Error) -> bool {
 }
 
 fn gated<T>(
+    console: &ConsoleSession,
     targets: &[&Path],
     tree: Option<&Path>,
     op: impl FnOnce() -> io::Result<T>,
 ) -> io::Result<T> {
     let _serial = super::serialize()?;
-    refuse(targets, tree.as_slice())?;
+    refuse(console, targets, tree.as_slice())?;
     op()
 }
 
 /// The refusals of every gated operation, under the caller's mutex.
-pub(super) fn refuse(targets: &[&Path], trees: &[&Path]) -> io::Result<()> {
+pub(super) fn refuse(
+    console: &ConsoleSession,
+    targets: &[&Path],
+    trees: &[&Path],
+) -> io::Result<()> {
     // A broken realm fails serialization or inventory. A missing home
     // keeps the mutex-only gate and the backup check, since this invocation
     // has no lease realm to scan.
     if let Some(store) = super::store() {
-        refuse_overlaps(&store.scan(), targets)?;
+        refuse_overlaps(&store.scan(console), targets)?;
     }
     for tree in trees {
         let backup = find_backup(tree).map_err(|e| {
@@ -249,6 +258,7 @@ mod tests {
 
     #[test]
     fn a_tree_holding_a_backup_is_never_removed() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("reservations", "guard-backup");
         let tree = root.join("multi-extract");
         std::fs::create_dir_all(tree.join("a")).unwrap();
@@ -257,17 +267,18 @@ mod tests {
             b"",
         )
         .unwrap();
-        let err = remove_dir_all(&tree).unwrap_err();
+        let err = remove_dir_all(console, &tree).unwrap_err();
         assert!(is_refusal(&err), "{err}");
         assert!(err.to_string().contains(BACKUP_PREFIX), "{err}");
         assert!(tree.exists());
         std::fs::remove_dir_all(tree.join("a")).unwrap();
-        remove_dir_all(&tree).unwrap();
+        remove_dir_all(console, &tree).unwrap();
         assert!(!tree.exists());
     }
 
     #[test]
     fn a_backup_with_a_non_utf8_name_is_still_a_backup() {
+        let console = &crate::output::ConsoleSession::new();
         use std::os::unix::ffi::OsStrExt as _;
         let root = crate::test_scratch::scratch("reservations", "guard-backup-bytes");
         let mut name = BACKUP_PREFIX.as_bytes().to_vec();
@@ -275,7 +286,7 @@ mod tests {
         let tree = root.join("t");
         std::fs::create_dir_all(&tree).unwrap();
         std::fs::write(tree.join(std::ffi::OsStr::from_bytes(&name)), b"").unwrap();
-        assert!(remove_dir_all(&tree).is_err());
+        assert!(remove_dir_all(console, &tree).is_err());
         assert!(tree.exists());
     }
 }

@@ -1419,6 +1419,7 @@ mod tests {
 
     #[test]
     fn migrate_v0_to_v3() {
+        let console = &crate::output::ConsoleSession::new();
         let (dir, db_path) = test_db("migrate_v0");
 
         // Create v0 database with one row.
@@ -1434,17 +1435,20 @@ mod tests {
 
         // Row is preserved and queryable.
         let rows = db
-            .query(&QueryFilter {
-                commit: Some(String::from("aabb")),
-                command: None,
-                mode: None,
-                dataset: None,
-                meta: vec![],
-                grep: Vec::new(),
-                grep_v: Vec::new(),
-                env: Vec::new(),
-                limit: 10,
-            })
+            .query(
+                console,
+                &QueryFilter {
+                    commit: Some(String::from("aabb")),
+                    command: None,
+                    mode: None,
+                    dataset: None,
+                    meta: vec![],
+                    grep: Vec::new(),
+                    grep_v: Vec::new(),
+                    env: Vec::new(),
+                    limit: 10,
+                },
+            )
             .expect("query");
         assert_eq!(rows.len(), 1);
         // v12→v13 strips the `bench ` prefix; the original row was
@@ -1530,6 +1534,7 @@ mod tests {
 
     #[test]
     fn migrate_v2_distribution_json() {
+        let console = &crate::output::ConsoleSession::new();
         let (dir, db_path) = test_db("migrate_v2_dist");
 
         let extra = r#"{"samples":10,"min_ms":100,"p50_ms":150,"p95_ms":200,"max_ms":250,"output_bytes":999}"#;
@@ -1546,17 +1551,20 @@ mod tests {
 
         // project column added with default.
         let rows = db
-            .query(&QueryFilter {
-                commit: Some(String::from("aabb")),
-                command: None,
-                mode: None,
-                dataset: None,
-                meta: vec![],
-                grep: Vec::new(),
-                grep_v: Vec::new(),
-                env: Vec::new(),
-                limit: 10,
-            })
+            .query(
+                console,
+                &QueryFilter {
+                    commit: Some(String::from("aabb")),
+                    command: None,
+                    mode: None,
+                    dataset: None,
+                    meta: vec![],
+                    grep: Vec::new(),
+                    grep_v: Vec::new(),
+                    env: Vec::new(),
+                    limit: 10,
+                },
+            )
             .expect("query");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].project, "pbfhogg");
@@ -2457,6 +2465,7 @@ mod tests {
     /// it claims no microsecond precision it never had.
     #[test]
     fn migrate_v18_to_v19_keeps_old_distributions_readable() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("db-migrate", "v18_to_v19");
         let db_path = dir.join("results.db");
         {
@@ -2500,6 +2509,7 @@ mod tests {
 
         let (rows, _) = db
             .query_by_run_ids(
+                console,
                 &[crate::db::RunId::new("oldrow01".to_owned())],
                 &crate::db::QueryFilter {
                     limit: 100,

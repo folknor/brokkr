@@ -11,6 +11,7 @@
 //! selectors before checking edges and keeps findings from valid rules
 //! alongside the first refusal.
 
+use crate::output::ConsoleSession;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -94,8 +95,13 @@ pub struct DependencyReport {
     pub refusal: Option<DevError>,
 }
 
-pub fn check(project_root: &Path, rules: &[DependencyRule]) -> Result<DependencyReport, DevError> {
+pub fn check(
+    console: &ConsoleSession,
+    project_root: &Path,
+    rules: &[DependencyRule],
+) -> Result<DependencyReport, DevError> {
     let metadata = crate::cargo::metadata::load(
+        console,
         project_root,
         crate::cargo::metadata::Query::workspace(),
         &[],

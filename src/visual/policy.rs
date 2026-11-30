@@ -1,6 +1,7 @@
 //! Shared configuration for pixel fuzz and the approval ratchet.
 
-use crate::{error::DevError, output};
+use crate::error::DevError;
+use crate::output::ConsoleSession;
 
 pub(crate) const DEFAULT_PIXEL_FUZZ_PERCENT: u8 = 5;
 pub(crate) const DEFAULT_REGRESSION_TOLERANCE: f64 = 0.5;
@@ -47,9 +48,13 @@ pub(crate) fn validate_tolerance(section: &str, key: &str, value: f64) -> Result
 }
 
 /// Keep the configured comparison, including out-of-range sentinels.
-pub(crate) fn warn_nonfinite_threshold(field: impl std::fmt::Display, value: f64) {
+pub(crate) fn warn_nonfinite_threshold(
+    console: &ConsoleSession,
+    field: impl std::fmt::Display,
+    value: f64,
+) {
     if !value.is_finite() {
-        output::startup_warn(&format!(
+        console.startup_warn(&format!(
             "{field} is nonfinite ({value}). Visual scores are finite percentages."
         ));
     }

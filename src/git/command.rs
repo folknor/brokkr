@@ -1,6 +1,7 @@
 //! Native Git arguments and paths, with capture and shutdown owned by the
 //! shared child supervisor.
 
+use crate::output::ConsoleSession;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
@@ -44,14 +45,16 @@ impl ReadDeadline {
 }
 
 pub(crate) fn run(
+    console: &ConsoleSession,
     cwd: &Path,
     operation: &str,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
 ) -> Result<Vec<u8>, DevError> {
-    run_read(cwd, operation, args, &[], ReadDeadline::Standard)
+    run_read(console, cwd, operation, args, &[], ReadDeadline::Standard)
 }
 
 pub(crate) fn run_read(
+    console: &ConsoleSession,
     cwd: &Path,
     operation: &str,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
@@ -63,14 +66,19 @@ pub(crate) fn run_read(
         .current_dir(cwd)
         .args(args)
         .envs(env.iter().copied());
-    capture(command, cwd, operation, deadline, None)
+    capture(console, command, cwd, operation, deadline, None)
 }
 
 /// Reduce NUL-terminated stdout records in order. Publish the accumulator
 /// only after Git exits successfully and both pipes have drained. The reducer
 /// runs on the stdout reader, so it must stay in-memory: time it spends is
 /// taken from the drain, not from Git.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Git launch inputs and the caller reducer are independent."
+)]
 pub(crate) fn fold_nul_records<T: Send + 'static>(
+    console: &ConsoleSession,
     cwd: &Path,
     operation: &str,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
@@ -126,7 +134,7 @@ pub(crate) fn fold_nul_records<T: Send + 'static>(
             chunk = &chunk[end + 1..];
         }
     });
-    capture(command, cwd, operation, deadline, Some(sink))?;
+    capture(console, command, cwd, operation, deadline, Some(sink))?;
     let (result, pending) = Arc::into_inner(state)
         .ok_or_else(|| DevError::Internal(format!("{label}: stdout reader still owns its result")))?
         .into_inner()
@@ -141,6 +149,7 @@ pub(crate) fn fold_nul_records<T: Send + 'static>(
 }
 
 pub(crate) fn run_mutation(
+    console: &ConsoleSession,
     cwd: &Path,
     operation: &str,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
@@ -159,10 +168,18 @@ pub(crate) fn run_mutation(
     // deadline here would leave that fallback unbounded. Keep mutations
     // interruptible through the existing shutdown path. A stall deadline
     // needs to be enforced by the operation that can identify the stall.
-    capture(command, cwd, operation, ReadDeadline::Unbounded, None)
+    capture(
+        console,
+        command,
+        cwd,
+        operation,
+        ReadDeadline::Unbounded,
+        None,
+    )
 }
 
 fn capture(
+    console: &ConsoleSession,
     mut command: Command,
     cwd: &Path,
     operation: &str,
@@ -183,7 +200,7 @@ fn capture(
         }
         ReadDeadline::Unbounded => (Instant::now(), ChildLimit::None),
     };
-    let guard = SigtermGuard::install();
+    let guard = SigtermGuard::install(console);
     let isolation = if matches!(limit, ChildLimit::None) {
         ChildIsolation::Inherit
     } else {
@@ -191,9 +208,9 @@ fn capture(
         ChildIsolation::ProcessGroup(&guard)
     };
     command.stdin(Stdio::null());
-    ChildPolicy::plain().apply_runtime_policy(&mut command);
+    ChildPolicy::plain().apply_runtime_policy(console, &mut command);
     spawn::capture_stdio(&mut command);
-    let child = spawn::spawn(command, None).map_err(|error| match error {
+    let child = spawn::spawn(console, command, None).map_err(|error| match error {
         DevError::Spawn { error, .. } => DevError::Spawn {
             program: label.clone(),
             error,
@@ -210,6 +227,7 @@ fn capture(
         ..ChildOptions::DEFAULT
     };
     let child = crate::output::child::supervise_child_with_stdout(
+        console,
         child,
         &label,
         start,
@@ -269,15 +287,17 @@ fn capture(
 }
 
 /// Anchor porcelain and committed-blob lookups at Git's actual top level.
-pub(crate) fn checkout_root(cwd: &Path) -> Result<PathBuf, DevError> {
-    checkout_root_with_deadline(cwd, ReadDeadline::Standard)
+pub(crate) fn checkout_root(console: &ConsoleSession, cwd: &Path) -> Result<PathBuf, DevError> {
+    checkout_root_with_deadline(console, cwd, ReadDeadline::Standard)
 }
 
 pub(super) fn checkout_root_with_deadline(
+    console: &ConsoleSession,
     cwd: &Path,
     deadline: ReadDeadline,
 ) -> Result<PathBuf, DevError> {
     let bytes = run_read(
+        console,
         cwd,
         "rev-parse --show-toplevel",
         ["rev-parse", "--path-format=absolute", "--show-toplevel"],
@@ -299,11 +319,13 @@ pub(super) fn checkout_root_with_deadline(
 
 /// Exit 1 is an ordinary negative answer from `git check-ignore -q`.
 pub(crate) fn is_ignored(
+    console: &ConsoleSession,
     cwd: &Path,
     path: &Path,
     deadline: ReadDeadline,
 ) -> Result<bool, DevError> {
     match run_read(
+        console,
         cwd,
         "check-ignore",
         ["check-ignore", "-q", "--"]
@@ -324,17 +346,25 @@ pub(crate) fn is_ignored(
 
 /// Inventory paths relative to the caller's directory. With no pathspec,
 /// `ls-files` keeps entries below that directory and omits sibling paths.
-pub(crate) fn visible_paths(cwd: &Path) -> Result<Vec<PathBuf>, DevError> {
-    listed_paths(cwd, &["--others", "--exclude-standard"])
+pub(crate) fn visible_paths(
+    console: &ConsoleSession,
+    cwd: &Path,
+) -> Result<Vec<PathBuf>, DevError> {
+    listed_paths(console, cwd, &["--others", "--exclude-standard"])
 }
 
 #[cfg(test)]
-pub(crate) fn index_paths(cwd: &Path) -> Result<Vec<PathBuf>, DevError> {
-    listed_paths(cwd, &[])
+pub(crate) fn index_paths(console: &ConsoleSession, cwd: &Path) -> Result<Vec<PathBuf>, DevError> {
+    listed_paths(console, cwd, &[])
 }
 
-fn listed_paths(cwd: &Path, extra: &[&str]) -> Result<Vec<PathBuf>, DevError> {
+fn listed_paths(
+    console: &ConsoleSession,
+    cwd: &Path,
+    extra: &[&str],
+) -> Result<Vec<PathBuf>, DevError> {
     let bytes = run(
+        console,
         cwd,
         "ls-files",
         ["ls-files", "-z", "--cached", "--deduplicate"]
@@ -376,10 +406,18 @@ mod tests {
 
     #[test]
     fn missing_git_is_a_spawn_failure_with_the_operation() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("git_command", "missing_git");
         let mut command = ChildPolicy::plain_command(root.join("missing-git"));
         command.current_dir(&root).args(["status", "-z"]);
-        let result = capture(command, &root, "status", ReadDeadline::Standard, None);
+        let result = capture(
+            console,
+            command,
+            &root,
+            "status",
+            ReadDeadline::Standard,
+            None,
+        );
         assert!(matches!(
             result,
             Err(DevError::Spawn { program, error })
@@ -390,16 +428,18 @@ mod tests {
 
     #[test]
     fn inventory_lists_a_conflicted_path_once() {
-        let root = crate::scope::test_git_tree("git_command", "unmerged_inventory");
+        let console = &crate::output::ConsoleSession::new();
+        let root = crate::scope::test_git_tree(console, "git_command", "unmerged_inventory");
         let mut trees = Vec::new();
         for content in ["base\n", "ours\n", "theirs\n"] {
             std::fs::write(root.join("file.rs"), content).expect("conflict fixture");
-            run(&root, "add", ["add", "--force", "--", "file.rs"]).expect("stage fixture");
-            let tree = run(&root, "write-tree", ["write-tree"]).expect("write tree");
+            run(console, &root, "add", ["add", "--force", "--", "file.rs"]).expect("stage fixture");
+            let tree = run(console, &root, "write-tree", ["write-tree"]).expect("write tree");
             trees.push(String::from_utf8(tree).expect("tree id").trim().to_owned());
         }
-        run(&root, "read-tree", ["read-tree", "--empty"]).expect("clear stage zero");
+        run(console, &root, "read-tree", ["read-tree", "--empty"]).expect("clear stage zero");
         run(
+            console,
             &root,
             "read-tree",
             ["read-tree", "-m"]
@@ -408,10 +448,17 @@ mod tests {
         )
         .expect("install three unmerged stages");
 
-        let stages = run(&root, "ls-files", ["ls-files", "-u", "-z"]).expect("list stages");
+        let stages =
+            run(console, &root, "ls-files", ["ls-files", "-u", "-z"]).expect("list stages");
         assert_eq!(stages.iter().filter(|byte| **byte == 0).count(), 3);
         let expected = vec![PathBuf::from("file.rs")];
-        assert_eq!(index_paths(&root).expect("index inventory"), expected);
-        assert_eq!(visible_paths(&root).expect("scan inventory"), expected);
+        assert_eq!(
+            index_paths(console, &root).expect("index inventory"),
+            expected
+        );
+        assert_eq!(
+            visible_paths(console, &root).expect("scan inventory"),
+            expected
+        );
     }
 }

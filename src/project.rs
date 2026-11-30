@@ -8,6 +8,7 @@
 //! measurement, lock and worktree setup, so a stray path can't stand in for
 //! either root.
 
+use crate::output::ConsoleSession;
 use std::path::{Path, PathBuf};
 
 use crate::config::{self, ConfigSources, DevConfig, project_config::ProjectConfig};
@@ -176,15 +177,16 @@ impl BuildRoot {
     }
     pub(crate) fn at_commit(
         &self,
+        console: &ConsoleSession,
         lock: &crate::lockfile::LockGuard,
         commit: &str,
         on_cut: impl FnOnce(&crate::lockfile::LockGuard, &Path),
     ) -> Result<Self, DevError> {
-        crate::worktree::Worktree::create(lock, self.as_path(), commit, on_cut).map(|worktree| {
-            Self {
+        crate::worktree::Worktree::create(console, lock, self.as_path(), commit, on_cut).map(
+            |worktree| Self {
                 checkout: Checkout::Worktree(worktree),
-            }
-        })
+            },
+        )
     }
 }
 
@@ -265,6 +267,7 @@ fn find_config_dir_with(
 /// (`check`). A malformed `brokkr.toml` still errors. Metadata failures on
 /// candidates skipped during discovery are passed to `skipped`.
 pub(crate) fn detect_optional(
+    console: &ConsoleSession,
     skipped: impl FnMut(PathBuf, std::io::Error),
 ) -> Result<Option<Detection>, DevError> {
     let cwd = crate::startup::cwd()
@@ -272,7 +275,7 @@ pub(crate) fn detect_optional(
     let Some(config_dir) = find_config_dir_with(cwd, skipped) else {
         return Ok(None);
     };
-    let mut detection = Detection::load(config_dir, cwd.to_path_buf())?;
+    let mut detection = Detection::load(console, config_dir, cwd.to_path_buf())?;
     detection._cargo_env = Some(crate::cargo_env::Invocation::activate(
         &detection.config.cargo_env,
     ));
@@ -283,9 +286,13 @@ impl Detection {
     /// The project whose `brokkr.toml` is in `config_dir`, built from `cwd`:
     /// what [`detect_optional`] finds, without reading the working directory
     /// or activating `[cargo_env]`, so callers can load a fixture project.
-    pub(crate) fn load(config_dir: PathBuf, cwd: PathBuf) -> Result<Self, DevError> {
+    pub(crate) fn load(
+        console: &ConsoleSession,
+        config_dir: PathBuf,
+        cwd: PathBuf,
+    ) -> Result<Self, DevError> {
         let (project, config, project_config, config_sources) =
-            config::load_with_sources(&config_dir)?;
+            config::load_with_sources(console, &config_dir)?;
         Ok(Self {
             project,
             config,

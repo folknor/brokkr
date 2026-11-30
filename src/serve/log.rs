@@ -1,5 +1,6 @@
 //! Drain the server's merged output, retain a bounded log and report readiness.
 
+use crate::output::ConsoleSession;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, PipeReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::fd::{AsRawFd as _, RawFd};
@@ -177,6 +178,7 @@ pub(super) struct Pump {
 
 impl Pump {
     pub(super) fn start(
+        console: &ConsoleSession,
         generation: &Path,
         mut reader: PipeReader,
         ready: &[u8],
@@ -189,6 +191,7 @@ impl Pump {
         let mut matcher = Matcher::new(ready);
         let finish = Arc::new(AtomicBool::new(false));
         let finishing = Arc::clone(&finish);
+        let console = console.clone();
         let worker = thread::Builder::new()
             .name("serve-log".into())
             .spawn(move || {
@@ -226,7 +229,7 @@ impl Pump {
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                         Err(e) => {
                             if matcher.is_some() {
-                                drop(crate::output::write_stdout(READ_FAILED));
+                                drop(console.write_stdout(READ_FAILED));
                             }
                             return Err(e);
                         }
@@ -238,14 +241,14 @@ impl Pump {
                     if matcher.as_mut().is_some_and(|m| m.feed(chunk)) {
                         matcher = None;
                         // A launcher that left the wait closes its read end.
-                        drop(crate::output::write_stdout(READY));
+                        drop(console.write_stdout(READY));
                     }
                     if let Some(writer) = &mut log
                         && let Err(e) = writer.append(chunk)
                     {
                         // Keep draining after a storage error so the server can
                         // continue and readiness can still observe its output.
-                        crate::output::warn(&format!("cannot retain serve output: {e}"));
+                        console.warn(&format!("cannot retain serve output: {e}"));
                         log = None;
                     }
                 }

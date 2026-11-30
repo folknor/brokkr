@@ -18,6 +18,7 @@
 //! for each name whose exemption needs a filesystem or Git verdict after the
 //! read. Only the priority read retains paths, under its own byte budget.
 
+use crate::output::ConsoleSession;
 use std::collections::HashSet;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -272,9 +273,10 @@ impl Parser {
 impl TreeState {
     /// Read check's status using Git's configured submodule policy. Dirt is
     /// checkout-wide; diagnostic priority is [`Self::read_unstaged`].
-    pub(crate) fn read_for_check(cwd: &Path) -> Result<Self, DevError> {
+    pub(crate) fn read_for_check(console: &ConsoleSession, cwd: &Path) -> Result<Self, DevError> {
         Self::read_at_root(
-            &checkout_root(cwd)?,
+            console,
+            &checkout_root(console, cwd)?,
             Submodules::Configured,
             &HashSet::new(),
             None,
@@ -289,8 +291,11 @@ impl TreeState {
     /// check's submodule policy: diagnostic priority. Staged-only entries do
     /// not get edit priority. A set past the retained-bytes budget is a
     /// capture-limit error, which callers treat as no priority.
-    pub(crate) fn read_unstaged(scope: &Path) -> Result<HashSet<PathBuf>, DevError> {
-        let root = checkout_root(scope)?;
+    pub(crate) fn read_unstaged(
+        console: &ConsoleSession,
+        scope: &Path,
+    ) -> Result<HashSet<PathBuf>, DevError> {
+        let root = checkout_root(console, scope)?;
         let scope = scope.canonicalize()?;
         let prefix = scope.strip_prefix(&root).map_err(|_| {
             DevError::ContractViolation(format!(
@@ -300,6 +305,7 @@ impl TreeState {
             ))
         })?;
         let (_, unstaged) = Self::read_at_root(
+            console,
             &root,
             Submodules::Configured,
             &HashSet::new(),
@@ -314,12 +320,14 @@ impl TreeState {
     /// Read the status snapshot with the composed config paths needed by the
     /// measurement policy.
     pub(crate) fn read_for_measurement(
+        console: &ConsoleSession,
         root: &Path,
         included_config_files: &[PathBuf],
         approved_baseline_root: Option<&Path>,
     ) -> Option<Self> {
         // Bench and Criterion still use absence as their conservative answer.
         Self::read_measurement_with_deadline(
+            console,
             root,
             included_config_files,
             approved_baseline_root,
@@ -329,12 +337,13 @@ impl TreeState {
     }
 
     pub(crate) fn read_measurement_with_deadline(
+        console: &ConsoleSession,
         cwd: &Path,
         included_config_files: &[PathBuf],
         approved_baseline_root: Option<&Path>,
         deadline: ReadDeadline,
     ) -> Result<Self, DevError> {
-        let root = checkout_root_with_deadline(cwd, deadline)?;
+        let root = checkout_root_with_deadline(console, cwd, deadline)?;
         let included_configs: HashSet<PathBuf> = included_config_files
             .iter()
             .filter_map(|path| path.strip_prefix(&root).ok().map(Path::to_owned))
@@ -358,6 +367,7 @@ impl TreeState {
             .and_then(|cwd| cwd.strip_prefix(&root).ok().map(Path::to_owned))
             .unwrap_or_default();
         Self::read_at_root(
+            console,
             &root,
             Submodules::AllChanges,
             &included_configs,
@@ -372,8 +382,12 @@ impl TreeState {
     /// Read the status snapshot an install's build stamp judges: submodule
     /// changes always shown, whatever git config says about them. `root` must
     /// be the checkout's top level, where porcelain paths are anchored.
-    pub(crate) fn read_for_install(root: &Path) -> Result<Self, DevError> {
+    pub(crate) fn read_for_install(
+        console: &ConsoleSession,
+        root: &Path,
+    ) -> Result<Self, DevError> {
         Self::read_at_root(
+            console,
             root,
             Submodules::AllChanges,
             &HashSet::new(),
@@ -387,8 +401,8 @@ impl TreeState {
 
     /// A worktree decision requires status for that checkout itself. A stale
     /// directory inside some other checkout cannot borrow its parent's status.
-    pub(crate) fn read_worktree(path: &Path) -> Result<Self, DevError> {
-        let root = checkout_root(path)?;
+    pub(crate) fn read_worktree(console: &ConsoleSession, path: &Path) -> Result<Self, DevError> {
+        let root = checkout_root(console, path)?;
         if root != path.canonicalize()? {
             return Err(DevError::Refused(format!(
                 "{} is not a Git checkout root",
@@ -396,6 +410,7 @@ impl TreeState {
             )));
         }
         Self::read_at_root(
+            console,
             &root,
             Submodules::AllChanges,
             &HashSet::new(),
@@ -407,7 +422,12 @@ impl TreeState {
         .map(|(state, _)| state)
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "All filters are supplied by the callers that own their scope."
+    )]
     fn read_at_root(
+        console: &ConsoleSession,
         root: &Path,
         submodules: Submodules,
         included_configs: &HashSet<PathBuf>,
@@ -422,6 +442,7 @@ impl TreeState {
         );
         let reducer_message = message.clone();
         let parser = fold_nul_records(
+            console,
             root,
             "status",
             [
@@ -522,12 +543,16 @@ impl TreeState {
     /// project config, approved visual baselines, and brokkr's own
     /// locked-window tree edits over unchanged committed files (a moved
     /// toolchain pin, a filtered cargo config) are exempt.
-    pub(crate) fn for_measurement(&self) -> bool {
-        self.for_measurement_with_deadline(ReadDeadline::Standard)
+    pub(crate) fn for_measurement(&self, console: &ConsoleSession) -> bool {
+        self.for_measurement_with_deadline(console, ReadDeadline::Standard)
     }
 
-    pub(crate) fn for_measurement_with_deadline(&self, deadline: ReadDeadline) -> bool {
-        let tree_edits = brokkr_tree_edits(self, deadline);
+    pub(crate) fn for_measurement_with_deadline(
+        &self,
+        console: &ConsoleSession,
+        deadline: ReadDeadline,
+    ) -> bool {
+        let tree_edits = brokkr_tree_edits(console, self, deadline);
         self.dirty(Policy::Measurement, &tree_edits)
     }
 
@@ -536,8 +561,8 @@ impl TreeState {
     /// untracked, since a tracked file under `.brokkr` can be a build input. The
     /// verified locked-window edits stay exempt, since they are the
     /// project's configured install policy at this commit.
-    pub(crate) fn for_install(&self) -> bool {
-        let tree_edits = brokkr_tree_edits(self, ReadDeadline::Standard);
+    pub(crate) fn for_install(&self, console: &ConsoleSession) -> bool {
+        let tree_edits = brokkr_tree_edits(console, self, ReadDeadline::Standard);
         self.dirty(Policy::Install, &tree_edits)
     }
 
@@ -547,8 +572,8 @@ impl TreeState {
     /// Existing slots have no ownership marker for Cargo.lock. Reuse can
     /// accept a generated file here, then let the seeder check its type.
     /// That acceptance grants no authority to discard the file.
-    pub(crate) fn for_reuse(&self) -> bool {
-        let toolchain_moves = unchanged_toolchain_moves(self, ReadDeadline::Standard);
+    pub(crate) fn for_reuse(&self, console: &ConsoleSession) -> bool {
+        let toolchain_moves = unchanged_toolchain_moves(console, self, ReadDeadline::Standard);
         self.dirty(Policy::Reuse, &toolchain_moves)
     }
 
@@ -653,9 +678,13 @@ fn is_toolchain_sidecar(path: &Path) -> bool {
 }
 
 /// Every path brokkr's locked-window tree edits account for.
-fn brokkr_tree_edits(state: &TreeState, deadline: ReadDeadline) -> HashSet<PathBuf> {
-    let mut paths = unchanged_toolchain_moves(state, deadline);
-    paths.extend(unchanged_cargo_config_strips(state, deadline));
+fn brokkr_tree_edits(
+    console: &ConsoleSession,
+    state: &TreeState,
+    deadline: ReadDeadline,
+) -> HashSet<PathBuf> {
+    let mut paths = unchanged_toolchain_moves(console, state, deadline);
+    paths.extend(unchanged_cargo_config_strips(console, state, deadline));
     paths
 }
 
@@ -668,7 +697,13 @@ fn moved_paths_in(dir: &Path) -> impl Iterator<Item = (PathBuf, PathBuf)> + '_ {
 /// Compare a moved file with the original's committed bytes and Git mode.
 /// Read the blob by object id so a concurrent HEAD change cannot pair one
 /// commit's mode with another commit's contents.
-fn matches_head_blob(root: &Path, original: &Path, moved: &Path, deadline: ReadDeadline) -> bool {
+fn matches_head_blob(
+    console: &ConsoleSession,
+    root: &Path,
+    original: &Path,
+    moved: &Path,
+    deadline: ReadDeadline,
+) -> bool {
     let moved = root.join(moved);
     let Ok(meta) = moved.symlink_metadata() else {
         return false;
@@ -690,10 +725,11 @@ fn matches_head_blob(root: &Path, original: &Path, moved: &Path, deadline: ReadD
     let Ok(actual) = actual else {
         return false;
     };
-    matches_head_bytes(root, original, mode, &actual, deadline)
+    matches_head_bytes(console, root, original, mode, &actual, deadline)
 }
 
 fn matches_head_bytes(
+    console: &ConsoleSession,
     root: &Path,
     original: &Path,
     mode: &str,
@@ -701,6 +737,7 @@ fn matches_head_bytes(
     deadline: ReadDeadline,
 ) -> bool {
     let Ok(tree) = run_read(
+        console,
         root,
         "ls-tree HEAD",
         ["--literal-pathspecs", "ls-tree", "-z", "HEAD", "--"]
@@ -729,6 +766,7 @@ fn matches_head_bytes(
         return false;
     };
     run_read(
+        console,
         root,
         "cat-file blob",
         ["cat-file", "blob", oid],
@@ -748,6 +786,7 @@ fn entry_status(deferred: &[Deferred], path: &Path) -> Option<(u8, u8)> {
 }
 
 fn untracked_sidecar(
+    console: &ConsoleSession,
     root: &Path,
     deferred: &[Deferred],
     path: &Path,
@@ -759,7 +798,7 @@ fn untracked_sidecar(
         // excludes tracked paths even if they match an ignore rule.
         None => {
             root.join(path).symlink_metadata().is_ok()
-                && is_ignored(root, path, deadline).unwrap_or(false)
+                && is_ignored(console, root, path, deadline).unwrap_or(false)
         }
     }
 }
@@ -771,7 +810,11 @@ fn untracked_sidecar(
 /// them, the original's bytes and executable bit equal to HEAD's, and the
 /// live file verifying as brokkr's untouched install over that original (its
 /// bytes and its mode). Any edit to either file stays dirty.
-fn unchanged_cargo_config_strips(state: &TreeState, deadline: ReadDeadline) -> HashSet<PathBuf> {
+fn unchanged_cargo_config_strips(
+    console: &ConsoleSession,
+    state: &TreeState,
+    deadline: ReadDeadline,
+) -> HashSet<PathBuf> {
     use crate::cargo_config_strip::transaction::{BASES, Names, verified_original};
     let (root, deferred) = (state.root.as_path(), state.deferred.as_slice());
     let mut unchanged = HashSet::new();
@@ -783,7 +826,7 @@ fn unchanged_cargo_config_strips(state: &TreeState, deadline: ReadDeadline) -> H
         let relative = Names::new(&dir.join(".cargo"), base);
         let cargo_dir = root.join(dir).join(".cargo");
         if entry_status(deferred, &relative.live) != Some((b' ', b'M'))
-            || !untracked_sidecar(root, deferred, &relative.original, deadline)
+            || !untracked_sidecar(console, root, deferred, &relative.original, deadline)
         {
             continue;
         }
@@ -795,7 +838,7 @@ fn unchanged_cargo_config_strips(state: &TreeState, deadline: ReadDeadline) -> H
         } else {
             "100644"
         };
-        if matches_head_bytes(root, &relative.live, git_mode, &bytes, deadline) {
+        if matches_head_bytes(console, root, &relative.live, git_mode, &bytes, deadline) {
             unchanged.insert(relative.live);
             unchanged.insert(relative.original);
         }
@@ -806,13 +849,17 @@ fn unchanged_cargo_config_strips(state: &TreeState, deadline: ReadDeadline) -> H
 /// Paths from a toolchain pin and its sidecar are exempt only when the sidecar
 /// still contains the committed bytes. A hand edit made during the locked
 /// window must remain visible as dirty.
-fn unchanged_toolchain_moves(state: &TreeState, deadline: ReadDeadline) -> HashSet<PathBuf> {
+fn unchanged_toolchain_moves(
+    console: &ConsoleSession,
+    state: &TreeState,
+    deadline: ReadDeadline,
+) -> HashSet<PathBuf> {
     let (root, deferred) = (state.root.as_path(), state.deferred.as_slice());
     let mut unchanged = HashSet::new();
     for (original, sidecar) in state.edit_dirs.iter().flat_map(|dir| moved_paths_in(dir)) {
         if entry_status(deferred, &original) == Some((b' ', b'D'))
-            && untracked_sidecar(root, deferred, &sidecar, deadline)
-            && matches_head_blob(root, &original, &sidecar, deadline)
+            && untracked_sidecar(console, root, deferred, &sidecar, deadline)
+            && matches_head_blob(console, root, &original, &sidecar, deadline)
         {
             unchanged.insert(original);
             unchanged.insert(sidecar);
@@ -847,6 +894,7 @@ mod tests {
 
     #[test]
     fn cleanliness_policies_apply_their_own_exemptions() {
+        let console = &crate::output::ConsoleSession::new();
         let includes = [
             PathBuf::from("custom.toml"),
             Path::new(crate::clean::layout::PROJECT_STATE_DIR).join("host.toml"),
@@ -914,9 +962,9 @@ mod tests {
                 .expect("valid porcelain fixture");
             let actual = (
                 state.for_check(),
-                state.for_measurement(),
-                state.for_install(),
-                state.for_reuse(),
+                state.for_measurement(console),
+                state.for_install(console),
+                state.for_reuse(console),
                 state.for_deletion(),
             );
             assert_eq!(
@@ -929,6 +977,7 @@ mod tests {
 
     #[test]
     fn a_deferred_name_listed_twice_keeps_its_first_status() {
+        let console = &crate::output::ConsoleSession::new();
         // The toolchain exemption shape checks the first status, so a later
         // untracked listing of the same original cannot mask the deletion.
         let state = TreeState::from_porcelain(
@@ -942,7 +991,7 @@ mod tests {
             entry_status(&state.deferred, Path::new("rust-toolchain.toml")),
             Some((b'?', b'?'))
         );
-        assert!(state.for_reuse());
+        assert!(state.for_reuse(console));
     }
 
     #[test]
@@ -972,9 +1021,10 @@ mod tests {
         ));
     }
 
-    fn commit(root: &Path) {
-        run(root, "add", ["add", "--force", "--all"]).expect("stage fixture");
+    fn commit(console: &crate::output::ConsoleSession, root: &Path) {
+        run(console, root, "add", ["add", "--force", "--all"]).expect("stage fixture");
         run(
+            console,
             root,
             "commit",
             [
@@ -996,9 +1046,10 @@ mod tests {
 
     #[test]
     fn a_dirty_listing_past_the_capture_limit_reaches_its_verdict() {
-        let root = test_git_tree("git_tree_state", "large_listing");
+        let console = &crate::output::ConsoleSession::new();
+        let root = test_git_tree(console, "git_tree_state", "large_listing");
         std::fs::write(root.join("kept.rs"), b"fn main() {}\n").expect("tracked file");
-        commit(&root);
+        commit(console, &root);
         let dir = root.join("untracked");
         std::fs::create_dir(&dir).expect("untracked directory");
         // Long names keep the file count low while the listing passes the
@@ -1011,40 +1062,41 @@ mod tests {
         for at in 0..count {
             std::fs::write(dir.join(format!("{stem}{at}")), b"").expect("untracked file");
         }
-        let state = TreeState::read_worktree(&root).expect("worktree status");
-        assert!(state.for_reuse());
+        let state = TreeState::read_worktree(console, &root).expect("worktree status");
+        assert!(state.for_reuse(console));
         assert!(state.for_deletion());
     }
 
     #[test]
     fn reuse_verifies_a_moved_toolchain_pin_even_if_ignored() {
-        let root = test_git_tree("git_tree_state", "moved_pin");
+        let console = &crate::output::ConsoleSession::new();
+        let root = test_git_tree(console, "git_tree_state", "moved_pin");
         let original = root.join("rust-toolchain.toml");
         let sidecar = root.join("rust-toolchain.toml.brokkr-disabled");
         std::fs::write(&original, b"[toolchain]\nchannel = 'stable'\n").expect("pin");
         std::fs::set_permissions(&original, std::fs::Permissions::from_mode(0o644))
             .expect("non-executable pin");
         std::fs::write(root.join(".gitignore"), b"*.brokkr-disabled\n").expect("ignore sidecar");
-        commit(&root);
+        commit(console, &root);
 
-        let state = || TreeState::read_worktree(&root).expect("worktree status");
+        let state = || TreeState::read_worktree(console, &root).expect("worktree status");
         std::fs::rename(&original, &sidecar).expect("move pin");
-        assert!(!state().for_reuse());
-        assert!(!state().for_measurement());
-        assert!(!state().for_install());
+        assert!(!state().for_reuse(console));
+        assert!(!state().for_measurement(console));
+        assert!(!state().for_install(console));
         assert!(state().for_deletion());
 
         std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o755))
             .expect("change mode");
-        assert!(state().for_reuse());
+        assert!(state().for_reuse(console));
         std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o644))
             .expect("restore mode");
         std::fs::write(&sidecar, b"changed pin").expect("edit sidecar");
-        assert!(state().for_reuse());
-        assert!(state().for_measurement());
-        assert!(state().for_install());
+        assert!(state().for_reuse(console));
+        assert!(state().for_measurement(console));
+        assert!(state().for_install(console));
         std::fs::remove_file(&sidecar).expect("remove sidecar");
-        assert!(state().for_reuse());
+        assert!(state().for_reuse(console));
     }
 
     /// Tree policy edits the build directory, which can be a member below
@@ -1053,14 +1105,15 @@ mod tests {
     /// read asked about the root does not.
     #[test]
     fn a_measurement_read_recognizes_edits_in_the_member_it_was_asked_about() {
-        let root = test_git_tree("git_tree_state", "member_pin");
+        let console = &crate::output::ConsoleSession::new();
+        let root = test_git_tree(console, "git_tree_state", "member_pin");
         let member = root.join("crates/m");
         std::fs::create_dir_all(&member).expect("member");
         let original = member.join("rust-toolchain.toml");
         std::fs::write(&original, b"[toolchain]\nchannel = 'stable'\n").expect("pin");
         std::fs::set_permissions(&original, std::fs::Permissions::from_mode(0o644))
             .expect("non-executable pin");
-        commit(&root);
+        commit(console, &root);
 
         std::fs::rename(
             &original,
@@ -1073,35 +1126,41 @@ mod tests {
         std::fs::create_dir_all(&state).expect("state");
         std::fs::write(state.join("x"), b"").expect("state file");
         let read = |cwd: &Path| {
-            TreeState::read_for_measurement(cwd, &[], None).expect("measurement status")
+            TreeState::read_for_measurement(console, cwd, &[], None).expect("measurement status")
         };
-        assert!(!read(&member).for_measurement());
-        assert!(read(&root).for_measurement());
-        assert!(TreeState::read_worktree(&root).expect("status").for_reuse());
+        assert!(!read(&member).for_measurement(console));
+        assert!(read(&root).for_measurement(console));
+        assert!(
+            TreeState::read_worktree(console, &root)
+                .expect("status")
+                .for_reuse(console)
+        );
 
         std::fs::write(
             member.join("rust-toolchain.toml.brokkr-disabled"),
             b"edited",
         )
         .expect("edit sidecar");
-        assert!(read(&member).for_measurement());
+        assert!(read(&member).for_measurement(console));
     }
 
     #[test]
     fn commit_state_policies_see_dirt_in_an_ignored_submodule() {
-        let root = test_git_tree("git_tree_state", "ignored_submodule");
+        let console = &crate::output::ConsoleSession::new();
+        let root = test_git_tree(console, "git_tree_state", "ignored_submodule");
         let vendor = root.join("vendor");
         std::fs::create_dir(&vendor).expect("submodule directory");
-        run(&vendor, "init", ["init", "--quiet", "--template="]).expect("init submodule");
+        run(console, &vendor, "init", ["init", "--quiet", "--template="]).expect("init submodule");
         std::fs::write(vendor.join("file"), b"committed").expect("submodule file");
-        commit(&vendor);
+        commit(console, &vendor);
         std::fs::write(
             root.join(".gitmodules"),
             b"[submodule \"vendor\"]\npath = vendor\nurl = ./vendor\n",
         )
         .expect("register submodule");
-        commit(&root);
+        commit(console, &root);
         run(
+            console,
             &root,
             "config",
             ["config", "submodule.vendor.ignore", "all"],
@@ -1109,15 +1168,15 @@ mod tests {
         .expect("configure Git status to ignore the submodule");
         std::fs::write(vendor.join("file"), b"working copy edit").expect("edit submodule");
 
-        let check = TreeState::read_for_check(&root).expect("check status");
+        let check = TreeState::read_for_check(console, &root).expect("check status");
         let measurement =
-            TreeState::read_for_measurement(&root, &[], None).expect("measurement status");
-        let install = TreeState::read_for_install(&root).expect("install status");
-        let worktree = TreeState::read_worktree(&root).expect("worktree status");
+            TreeState::read_for_measurement(console, &root, &[], None).expect("measurement status");
+        let install = TreeState::read_for_install(console, &root).expect("install status");
+        let worktree = TreeState::read_worktree(console, &root).expect("worktree status");
         assert_eq!(check.for_check(), Dirt::Clean);
-        assert!(measurement.for_measurement());
-        assert!(install.for_install());
-        assert!(worktree.for_reuse());
+        assert!(measurement.for_measurement(console));
+        assert!(install.for_install(console));
+        assert!(worktree.for_reuse(console));
         assert!(worktree.for_deletion());
     }
 }

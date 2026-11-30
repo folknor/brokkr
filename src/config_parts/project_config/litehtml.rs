@@ -1,3 +1,4 @@
+use crate::output::ConsoleSession;
 use std::collections::HashSet;
 
 crate::policy::declare! {
@@ -210,7 +211,10 @@ impl LitehtmlConfig {
 }
 
 /// Parse and validate the required `[litehtml]` section.
-pub(crate) fn parse(value: Option<&toml::Value>) -> Result<LitehtmlConfig, DevError> {
+pub(crate) fn parse(
+    console: &ConsoleSession,
+    value: Option<&toml::Value>,
+) -> Result<LitehtmlConfig, DevError> {
     let value = value.ok_or_else(|| {
         DevError::Config("missing required [litehtml] section in brokkr.toml".into())
     })?;
@@ -220,10 +224,12 @@ pub(crate) fn parse(value: Option<&toml::Value>) -> Result<LitehtmlConfig, DevEr
         .map_err(|e: toml::de::Error| DevError::Config(format!("litehtml: {e}")))?;
     config.validate()?;
     policy::warn_nonfinite_threshold(
+        console,
         "[litehtml].pixel_diff_threshold",
         config.pixel_diff_threshold,
     );
     policy::warn_nonfinite_threshold(
+        console,
         "[litehtml].element_match_threshold",
         config.element_match_threshold,
     );
@@ -234,6 +240,7 @@ pub(crate) fn parse(value: Option<&toml::Value>) -> Result<LitehtmlConfig, DevEr
         ] {
             if let Some(value) = value {
                 policy::warn_nonfinite_threshold(
+                    console,
                     format_args!("[litehtml] fixture {:?}.{key}", fixture.id),
                     value,
                 );
@@ -248,9 +255,12 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::unwrap_in_result)]
     use super::*;
 
-    fn parse_str(body: &str) -> Result<LitehtmlConfig, DevError> {
+    fn parse_str(
+        console: &crate::output::ConsoleSession,
+        body: &str,
+    ) -> Result<LitehtmlConfig, DevError> {
         let table: toml::Table = toml::from_str(body).unwrap();
-        parse(table.get("litehtml"))
+        parse(console, table.get("litehtml"))
     }
 
     const BASE: &str = "[litehtml]\nmode = \"default\"\npixel_diff_threshold = 1.0\n\
@@ -258,7 +268,8 @@ mod tests {
 
     #[test]
     fn aspect_ratio_uses_one_positive_finite_default() {
-        let cfg = parse_str(&format!("{BASE}viewport_width = 800\n")).unwrap();
+        let console = &crate::output::ConsoleSession::new();
+        let cfg = parse_str(console, &format!("{BASE}viewport_width = 800\n")).unwrap();
         assert_eq!(
             cfg.effective_fallback_aspect_ratio(),
             DEFAULT_FALLBACK_ASPECT_RATIO
@@ -266,23 +277,27 @@ mod tests {
 
         for invalid in ["0.0", "nan", "inf", "-1.0"] {
             let body = format!("{BASE}viewport_width = 800\nfallback_aspect_ratio = {invalid}\n");
-            assert!(parse_str(&body).is_err(), "{invalid} accepted");
+            assert!(parse_str(console, &body).is_err(), "{invalid} accepted");
         }
     }
 
     #[test]
     fn comparison_policy_defaults_and_validation() {
-        let cfg = parse_str(&format!("{BASE}viewport_width = 800\n")).unwrap();
+        let console = &crate::output::ConsoleSession::new();
+        let cfg = parse_str(console, &format!("{BASE}viewport_width = 800\n")).unwrap();
         assert_eq!(cfg.comparison_policy().regression_tolerance, 0.5);
         assert_eq!(cfg.comparison_policy().pixel_fuzz_percent, 5);
         assert_eq!(cfg.effective_position_tolerance(), 2.0);
         assert_eq!(cfg.effective_size_tolerance(), 5.0);
         assert_eq!(cfg.effective_offender_print_limit(), 10);
 
-        let cfg = parse_str(&format!(
-            "{BASE}viewport_width = 800\nregression_tolerance = 1.0\npixel_fuzz_percent = 0\n\
+        let cfg = parse_str(
+            console,
+            &format!(
+                "{BASE}viewport_width = 800\nregression_tolerance = 1.0\npixel_fuzz_percent = 0\n\
              position_tolerance = 0.0\nsize_tolerance = 3.5\noffender_print_limit = 0\n"
-        ))
+            ),
+        )
         .unwrap();
         assert_eq!(cfg.comparison_policy().regression_tolerance, 1.0);
         assert_eq!(cfg.comparison_policy().pixel_fuzz_percent, 0);
@@ -298,39 +313,46 @@ mod tests {
             ("pixel_fuzz_percent", "-1"),
             ("offender_print_limit", "-1"),
         ] {
-            let err = parse_str(&format!("{BASE}viewport_width = 800\n{key} = {bad}\n"))
-                .expect_err(&format!("{key} = {bad} accepted"));
+            let err = parse_str(
+                console,
+                &format!("{BASE}viewport_width = 800\n{key} = {bad}\n"),
+            )
+            .expect_err(&format!("{key} = {bad} accepted"));
             assert!(err.to_string().contains(key), "{key}: {err}");
         }
     }
 
     #[test]
     fn capture_dimensions_must_be_positive() {
-        assert!(parse_str(&format!("{BASE}viewport_width = 0\n")).is_err());
+        let console = &crate::output::ConsoleSession::new();
+        assert!(parse_str(console, &format!("{BASE}viewport_width = 0\n")).is_err());
 
         let body = "[litehtml]\nviewport_width = 800\nmode = \"default\"\n\
                     pixel_diff_threshold = 1.0\nelement_match_threshold = 90.0\n\
                     [[litehtml.fixture]]\nid = \"small\"\npath = \"small.html\"\n\
                     expected = \"pass\"\nviewport_width = 0\n";
-        assert!(parse_str(body).is_err());
+        assert!(parse_str(console, body).is_err());
     }
 
     #[test]
     fn viewport_width_resolves_fixture_override_over_global() {
+        let console = &crate::output::ConsoleSession::new();
         let body = "[litehtml]\nviewport_width = 800\nmode = \"default\"\n\
                     pixel_diff_threshold = 1.0\nelement_match_threshold = 90.0\n\
                     [[litehtml.fixture]]\nid = \"narrow\"\npath = \"narrow.html\"\n\
                     expected = \"pass\"\nviewport_width = 720\n\
                     [[litehtml.fixture]]\nid = \"wide\"\npath = \"wide.html\"\n\
                     expected = \"pass\"\n";
-        let cfg = parse_str(body).unwrap();
+        let cfg = parse_str(console, body).unwrap();
         assert_eq!(cfg.fixtures[0].resolved_viewport_width(&cfg), 720);
         assert_eq!(cfg.fixtures[1].resolved_viewport_width(&cfg), 800);
     }
 
     #[test]
     fn historical_widths_thresholds_and_case_sensitive_ids_still_load() {
+        let console = &crate::output::ConsoleSession::new();
         let cfg = parse_str(
+            console,
             r#"[litehtml]
 viewport_width = 4294967295
 mode = "default"

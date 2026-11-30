@@ -14,6 +14,7 @@
 //! such as history and logs stays advisory so it can record failures and
 //! commands can reclaim space while the state filesystem is under pressure.
 
+use crate::output::ConsoleSession;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -48,6 +49,7 @@ pub(crate) fn percent(space: Space) -> f64 {
 /// Inspect the final environment after Cargo setup has evaluated
 /// configured variables and applied explicit removals.
 pub(crate) fn check_prepared_cargo(
+    console: &ConsoleSession,
     cwd: &Path,
     args: &[&str],
     command: &std::process::Command,
@@ -56,12 +58,17 @@ pub(crate) fn check_prepared_cargo(
         return Ok(());
     }
     let env = FullEnv::from_snapshot_command(command);
-    check_cargo(cwd, args, &env)
+    check_cargo(console, cwd, args, &env)
 }
 
 /// Query Cargo in the build's own directory, with the same config inputs
 /// and environment. Workspace metadata runs no build scripts.
-pub(crate) fn check_cargo(cwd: &Path, args: &[&str], env: &FullEnv) -> Result<(), DevError> {
+pub(crate) fn check_cargo(
+    console: &ConsoleSession,
+    cwd: &Path,
+    args: &[&str],
+    env: &FullEnv,
+) -> Result<(), DevError> {
     if !is_cargo_build(args) {
         return Ok(());
     }
@@ -79,14 +86,14 @@ pub(crate) fn check_cargo(cwd: &Path, args: &[&str], env: &FullEnv) -> Result<()
             // cwd and Cargo home. A metadata probe has one cwd for both. Cargo
             // needs a read-only query for the install layout before we can gate
             // its config-selected paths here.
-            output::warn(&format!(
+            console.warn(&format!(
                 "could not resolve all Cargo build destinations for install --path {} from {}",
                 output::path(&cwd.join(package)),
                 output::path(cwd),
             ));
             let target = explicit_target.or_else(|| env_target_dir(cwd, env));
             return match target {
-                Some(path) => check_paths(&[("Cargo target directory", &path)]),
+                Some(path) => check_paths(console, &[("Cargo target directory", &path)]),
                 None => Ok(()),
             };
         }
@@ -98,6 +105,7 @@ pub(crate) fn check_cargo(cwd: &Path, args: &[&str], env: &FullEnv) -> Result<()
         probe_env = Some(env);
     }
     let result = output::child::run_probe_full_env(
+        console,
         &metadata_args,
         cwd,
         probe_env.as_ref().unwrap_or(env),
@@ -122,12 +130,12 @@ pub(crate) fn check_cargo(cwd: &Path, args: &[&str], env: &FullEnv) -> Result<()
     let metadata = match metadata {
         Ok(metadata) => metadata,
         Err(reason) => {
-            output::warn(&format!(
+            console.warn(&format!(
                 "could not resolve Cargo write destinations in {} ({reason})",
                 output::path(cwd)
             ));
             return match explicit_target {
-                Some(path) => check_paths(&[("Cargo target directory", &path)]),
+                Some(path) => check_paths(console, &[("Cargo target directory", &path)]),
                 None => Ok(()),
             };
         }
@@ -137,14 +145,14 @@ pub(crate) fn check_cargo(cwd: &Path, args: &[&str], env: &FullEnv) -> Result<()
     let target = explicit_target.as_deref().unwrap_or(reported_target);
     let mut paths = vec![("Cargo target directory", target)];
     if explicit_target.is_some() && target != reported_target {
-        output::warn(&format!(
+        console.warn(&format!(
             "could not resolve the Cargo build directory in {} with target directory {}",
             output::path(cwd),
             output::path(target)
         ));
     } else if let Some(build) = metadata.build_directory.as_deref().map(Path::new) {
         if !build.is_absolute() {
-            output::warn(&format!(
+            console.warn(&format!(
                 "cargo metadata did not report an absolute build directory for {}",
                 output::path(cwd)
             ));
@@ -152,7 +160,7 @@ pub(crate) fn check_cargo(cwd: &Path, args: &[&str], env: &FullEnv) -> Result<()
             paths.push(("Cargo build directory", build));
         }
     }
-    check_paths(&paths)
+    check_paths(console, &paths)
 }
 
 fn is_cargo_build(args: &[&str]) -> bool {
@@ -215,7 +223,10 @@ fn forward_placement_args<'a>(args: &[&'a str], metadata: &mut Vec<&'a str>) -> 
 
 /// Refuse known low byte space or exhausted inodes on named destinations.
 /// Use one mount snapshot and report each issue once per mount.
-pub(crate) fn check_paths(paths: &[(&str, &Path)]) -> Result<(), DevError> {
+pub(crate) fn check_paths(
+    console: &ConsoleSession,
+    paths: &[(&str, &Path)],
+) -> Result<(), DevError> {
     if paths.is_empty() {
         return Ok(());
     }
@@ -227,7 +238,7 @@ pub(crate) fn check_paths(paths: &[(&str, &Path)]) -> Result<(), DevError> {
         let fs = match probe {
             Ok(fs) => fs,
             Err(error) => {
-                output::warn(&format!(
+                console.warn(&format!(
                     "could not read free space for {label} ({}) ({error})",
                     output::path(path),
                 ));
@@ -245,7 +256,7 @@ pub(crate) fn check_paths(paths: &[(&str, &Path)]) -> Result<(), DevError> {
                     percent(space),
                 ));
             }
-            Err(error) => output::warn(&format!(
+            Err(error) => console.warn(&format!(
                 "could not read free space for {label} ({}) ({error})",
                 output::path(path),
             )),

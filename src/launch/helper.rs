@@ -6,6 +6,7 @@
 //! always the one it was built with, and no install step can leave a stale
 //! one behind.
 
+use crate::output::ConsoleSession;
 use std::path::{Path, PathBuf};
 
 use super::protocol::HELPER_NAME;
@@ -84,7 +85,7 @@ pub(crate) fn scan_obsolete(scan: &mut Scan<'_>, launch: &Location) {
 }
 
 /// The path of this brokkr's helper, written there first if absent.
-pub(crate) fn path() -> Result<PathBuf, DevError> {
+pub(crate) fn path(console: &ConsoleSession) -> Result<PathBuf, DevError> {
     #[cfg(not(launch_helper))]
     {
         Err(DevError::Refused(format!(
@@ -98,14 +99,14 @@ pub(crate) fn path() -> Result<PathBuf, DevError> {
         let base = crate::user_dirs::launch_dir().ok_or_else(|| {
             DevError::Config("cannot place brokkr-launch: $HOME is not set".into())
         })?;
-        install_at(&base, BYTES)
+        install_at(console, &base, BYTES)
     }
 }
 
 /// Write `bytes` to `base/helper/DIGEST/brokkr-launch`, executable, unless an
 /// regular file with matching bytes and permissions is already there.
 #[cfg_attr(not(launch_helper), allow(dead_code))]
-fn install_at(base: &Path, bytes: &[u8]) -> Result<PathBuf, DevError> {
+fn install_at(console: &ConsoleSession, base: &Path, bytes: &[u8]) -> Result<PathBuf, DevError> {
     use std::io::{Read as _, Write as _};
     use std::os::unix::fs::PermissionsExt;
 
@@ -133,7 +134,7 @@ fn install_at(base: &Path, bytes: &[u8]) -> Result<PathBuf, DevError> {
         Err(_) if matches() => return Ok(file),
         Err(e) => return Err(e),
     };
-    remove_staging(&publication);
+    remove_staging(console, &publication);
     if matches() {
         return Ok(file);
     }
@@ -141,7 +142,7 @@ fn install_at(base: &Path, bytes: &[u8]) -> Result<PathBuf, DevError> {
     // atomic writer creates stages with 0666 less umask and requires a file
     // fsync. This rebuildable copy needs private creation, an explicit
     // executable mode and atomic visibility under the publication lock.
-    let (staging, mut copy) = Staging::create(&dir)?;
+    let (staging, mut copy) = Staging::create(console, &dir)?;
     copy.write_all(bytes)
         .map_err(|e| DevError::io_at("cannot write staged launch helper", staging.path(), e))?;
     copy.set_permissions(std::fs::Permissions::from_mode(0o755))
@@ -153,8 +154,8 @@ fn install_at(base: &Path, bytes: &[u8]) -> Result<PathBuf, DevError> {
 /// Sweep only helper staging files, while the publication lock is held.
 /// The maintenance scanner reports partial listings and file-type errors.
 #[cfg_attr(not(launch_helper), allow(dead_code))]
-fn remove_staging(publication: &Publication<'_>) {
-    crate::maintenance::recover_files(publication, |scan, root| {
+fn remove_staging(console: &ConsoleSession, publication: &Publication<'_>) {
+    crate::maintenance::recover_files(console, publication, |scan, root| {
         scan.entries(
             root,
             |name, kind| kind.is_dir() && is_digest_dir_name(name),
@@ -168,7 +169,9 @@ fn remove_staging(publication: &Publication<'_>) {
             },
         );
     })
-    .report("launch helper staging scan", crate::output::warn);
+    .report("launch helper staging scan", |message| {
+        console.warn(message);
+    });
 }
 
 #[cfg(test)]
@@ -178,18 +181,19 @@ mod tests {
 
     #[test]
     fn the_copy_is_content_addressed_and_repaired() {
+        let console = &crate::output::ConsoleSession::new();
         use std::os::unix::fs::{PermissionsExt, symlink};
 
         let base = crate::test_scratch::scratch("launch", "helper");
-        let first = install_at(&base, b"helper bytes").unwrap();
+        let first = install_at(console, &base, b"helper bytes").unwrap();
         assert_eq!(first.file_name().unwrap(), HELPER_NAME);
-        assert_eq!(install_at(&base, b"helper bytes").unwrap(), first);
+        assert_eq!(install_at(console, &base, b"helper bytes").unwrap(), first);
         // A truncated copy is rewritten rather than run.
         std::fs::write(&first, b"helper").unwrap();
-        assert_eq!(install_at(&base, b"helper bytes").unwrap(), first);
+        assert_eq!(install_at(console, &base, b"helper bytes").unwrap(), first);
         assert_eq!(std::fs::read(&first).unwrap(), b"helper bytes");
         std::fs::set_permissions(&first, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(install_at(&base, b"helper bytes").unwrap(), first);
+        assert_eq!(install_at(console, &base, b"helper bytes").unwrap(), first);
         assert_eq!(
             std::fs::metadata(&first).unwrap().permissions().mode() & 0o7777,
             0o755
@@ -198,20 +202,21 @@ mod tests {
         let other = base.join("same-bytes");
         std::fs::rename(&first, &other).unwrap();
         symlink(&other, &first).unwrap();
-        assert_eq!(install_at(&base, b"helper bytes").unwrap(), first);
+        assert_eq!(install_at(console, &base, b"helper bytes").unwrap(), first);
         assert!(std::fs::symlink_metadata(&first).unwrap().is_file());
         assert_eq!(std::fs::read(&other).unwrap(), b"helper bytes");
         // Other bytes get their own directory.
-        assert_ne!(install_at(&base, b"other").unwrap(), first);
+        assert_ne!(install_at(console, &base, b"other").unwrap(), first);
     }
 
     #[test]
     fn helper_reuse_sweeps_only_staging_files_in_real_digest_directories() {
+        let console = &crate::output::ConsoleSession::new();
         use std::os::unix::fs::symlink;
 
         let base = crate::test_scratch::scratch("launch", "helper-staging");
-        let old = install_at(&base, b"old helper").unwrap();
-        let current = install_at(&base, b"current helper").unwrap();
+        let old = install_at(console, &base, b"old helper").unwrap();
+        let current = install_at(console, &base, b"current helper").unwrap();
         let old_dir = old.parent().unwrap();
         let current_dir = current.parent().unwrap();
         let interrupted = [
@@ -232,7 +237,10 @@ mod tests {
         std::fs::write(&outside_file, b"outside").unwrap();
         symlink(&outside, base.join("helper").join("0".repeat(32))).unwrap();
 
-        assert_eq!(install_at(&base, b"current helper").unwrap(), current);
+        assert_eq!(
+            install_at(console, &base, b"current helper").unwrap(),
+            current
+        );
         for path in interrupted {
             assert_eq!(
                 std::fs::symlink_metadata(path).unwrap_err().kind(),
@@ -248,15 +256,16 @@ mod tests {
 
     #[test]
     fn an_unavailable_publication_lock_allows_reuse_but_requires_it_for_repair() {
+        let console = &crate::output::ConsoleSession::new();
         let base = crate::test_scratch::scratch("launch", "helper-lock-unavailable");
-        let first = install_at(&base, b"helper bytes").unwrap();
+        let first = install_at(console, &base, b"helper bytes").unwrap();
         let lock = base.join("helper/.publish.lock");
         std::fs::remove_file(&lock).unwrap();
         std::fs::create_dir(&lock).unwrap();
 
-        assert_eq!(install_at(&base, b"helper bytes").unwrap(), first);
+        assert_eq!(install_at(console, &base, b"helper bytes").unwrap(), first);
         std::fs::write(&first, b"partial").unwrap();
-        assert!(install_at(&base, b"helper bytes").is_err());
+        assert!(install_at(console, &base, b"helper bytes").is_err());
         assert_eq!(std::fs::read(first).unwrap(), b"partial");
     }
 

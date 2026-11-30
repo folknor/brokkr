@@ -112,7 +112,11 @@ fn nextest_engine_version() -> Result<String, DevError> {
 /// brokkr-owned state dir (never into the code tree) and handed to the
 /// engine as its ONLY config file, which is what replaces - not merely
 /// shadows - any `.config/nextest.toml` the checkout carries.
-fn write_synthesized_config(state_root: &Path, ceiling: std::time::Duration) -> Result<GeneratedEngineConfig, DevError> {
+fn write_synthesized_config(
+    console: &ConsoleSession,
+    state_root: &Path,
+    ceiling: std::time::Duration,
+) -> Result<GeneratedEngineConfig, DevError> {
     let state = crate::clean::layout::ProjectState::new(state_root);
     state.store_dir(state.root())?;
     let path = state.nextest_synth_file();
@@ -132,7 +136,7 @@ fn write_synthesized_config(state_root: &Path, ceiling: std::time::Duration) -> 
          retries = {NEXTEST_RETRIES}\n\
          slow-timeout = {{ period = \"{seconds}s {nanos}ns\", terminate-after = {NEXTEST_TIMEOUT_PERIODS}, grace-period = \"{NEXTEST_GRACE_SECS}s\" }}\n"
     );
-    GeneratedEngineConfig::write(&path, body.as_bytes())
+    GeneratedEngineConfig::write(console, &path, body.as_bytes())
 }
 
 /// The cargo config set the engine reads, carrying every env var its test
@@ -157,8 +161,13 @@ fn write_synthesized_config(state_root: &Path, ceiling: std::time::Duration) -> 
 /// Cargo from resolving values as paths. The hold variables and orphan-reap
 /// token come from the child policy after sweep values, matching the libtest
 /// lanes' final policy stamp.
-fn engine_cargo_configs(project_root: &Path, state_root: &Path, env: &[(&str, &str)]) -> Result<CargoConfigs, DevError> {
-    let sweep_config = write_sweep_env_config(state_root, env)?;
+fn engine_cargo_configs(
+    console: &ConsoleSession,
+    project_root: &Path,
+    state_root: &Path,
+    env: &[(&str, &str)],
+) -> Result<CargoConfigs, DevError> {
+    let sweep_config = write_sweep_env_config(console, state_root, env)?;
     let mut overrides = vec![sweep_config.path.as_str().to_owned()];
     let effective = crate::rustflags::EffectiveEnv::new(env);
     // Supply the files found under the sweep's CARGO_HOME and build root.
@@ -188,7 +197,7 @@ fn engine_cargo_configs(project_root: &Path, state_root: &Path, env: &[(&str, &s
 
 /// The sweep env as a cargo `[env]` config body. Split from the write so the
 /// rendering is testable without touching disk.
-fn sweep_env_config_body(env: &[(&str, &str)]) -> String {
+fn sweep_env_config_body(console: &ConsoleSession, env: &[(&str, &str)]) -> String {
     let mut table = toml_edit::Table::new();
     for (key, value) in env {
         // Some protocol keys are absent from ChildPolicy's rendering when
@@ -205,7 +214,9 @@ fn sweep_env_config_body(env: &[(&str, &str)]) -> String {
     }
     // Match the spawn boundary: process policy, including the capability,
     // wins over caller values and is captured in this reader's private file.
-    for (key, value) in crate::process::spawn::ChildPolicy::test_process().render_env("nextest lane") {
+    for (key, value) in
+        crate::process::spawn::ChildPolicy::test_process().render_env(console, "nextest lane")
+    {
         let mut entry = toml_edit::InlineTable::new();
         entry.insert("value", value.into());
         entry.insert("force", true.into());
@@ -235,11 +246,12 @@ pub(crate) fn is_generated_config_name(base: &Path, name: &str) -> bool {
 /// command capability. Atomic replacement of a shared name cannot keep another
 /// writer's complete environment from being read between write and discovery.
 struct GeneratedEngineConfig {
+    console: ConsoleSession,
     path: Utf8PathBuf,
 }
 
 impl GeneratedEngineConfig {
-    fn write(base: &Path, body: &[u8]) -> Result<Self, DevError> {
+    fn write(console: &ConsoleSession, base: &Path, body: &[u8]) -> Result<Self, DevError> {
         use std::io::Write as _;
         use std::os::unix::fs::OpenOptionsExt as _;
         static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -253,7 +265,10 @@ impl GeneratedEngineConfig {
                 .map_err(|p| DevError::Config(format!("state dir is not UTF-8: {}", crate::output::path(&p))))?;
             match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
                 Ok(mut file) => {
-                    let config = Self { path };
+                    let config = Self {
+                        console: console.clone(),
+                        path,
+                    };
                     file.write_all(body)?;
                     // Nextest opens the pathname synchronously in this
                     // process. The file has no durability requirement.
@@ -272,10 +287,11 @@ impl GeneratedEngineConfig {
 
 impl Drop for GeneratedEngineConfig {
     fn drop(&mut self) {
+        let console = &self.console;
         if let Err(error) = std::fs::remove_file(&self.path)
             && error.kind() != std::io::ErrorKind::NotFound
         {
-            output::warn(&format!(
+            console.warn(&format!(
                 "could not remove private nextest config {}: {error}",
                 output::path(self.path.as_std_path())
             ));
@@ -287,10 +303,18 @@ impl Drop for GeneratedEngineConfig {
 /// discovery succeeds or fails. Nextest requires a pathname and canonicalizes
 /// it before opening it, so a killed process can leave the owner-only file for
 /// store maintenance. Sweep values never share a writable pathname.
-fn write_sweep_env_config(state_root: &Path, env: &[(&str, &str)]) -> Result<GeneratedEngineConfig, DevError> {
+fn write_sweep_env_config(
+    console: &ConsoleSession,
+    state_root: &Path,
+    env: &[(&str, &str)],
+) -> Result<GeneratedEngineConfig, DevError> {
     let state = crate::clean::layout::ProjectState::new(state_root);
     state.store_dir(state.root())?;
-    GeneratedEngineConfig::write(&state.nextest_sweep_env_file(), sweep_env_config_body(env).as_bytes())
+    GeneratedEngineConfig::write(
+        console,
+        &state.nextest_sweep_env_file(),
+        sweep_env_config_body(console, env).as_bytes(),
+    )
 }
 
 /// The engine lane, prepared: the listing it will execute, and everything the
@@ -360,24 +384,39 @@ fn nextest_lane_artifacts(
 /// Prepare one `harness = "nextest"` sweep: build its shape, read the artifact
 /// stream into the engine, list under the sweep's filters, and keep the list.
 fn prepare_nextest(
+    console: &ConsoleSession,
     inputs: &LaneInputs<'_>,
     sweep: &PlannedSweep,
     attempt: &Attempt,
     extra_args: &[String],
     env: &LaneEnv,
 ) -> Result<PreparedLane, DevError> {
-    let built = build_nextest(inputs, sweep, attempt, extra_args, env)?;
-    assemble_nextest_lane(inputs, sweep, built.selection.clone(), env, &built.as_build(), crate::check_cmd::Digests::READ)
-        .inspect_err(|e| report_certifying_failure(inputs, sweep, attempt, e))
+    let built = build_nextest(console, inputs, sweep, attempt, extra_args, env)?;
+    assemble_nextest_lane(
+        console,
+        inputs,
+        sweep,
+        built.selection.clone(),
+        env,
+        &built.as_build(),
+        crate::check_cmd::Digests::READ,
+    )
+    .inspect_err(|e| report_certifying_failure(console, inputs, sweep, attempt, e))
 }
 
 /// A complete profile stops in preparation, before the test phase can print
 /// its usual failure shape. Non-certifying runs defer this to the lane's report
 /// in that phase. A stop is not a failure of this lane and gets no failure
 /// shape.
-fn report_certifying_failure(inputs: &LaneInputs<'_>, sweep: &PlannedSweep, attempt: &Attempt, e: &DevError) {
+fn report_certifying_failure(
+    console: &ConsoleSession,
+    inputs: &LaneInputs<'_>,
+    sweep: &PlannedSweep,
+    attempt: &Attempt,
+    e: &DevError,
+) {
     if inputs.certifying && !matches!(e, DevError::Interrupted) {
-        output::error(&format!(
+        console.error(&format!(
             "test {}: {}",
             sweep.label,
             describe_sweep(sweep, true, attempt.selection(), attempt.described_features())
@@ -388,6 +427,7 @@ fn report_certifying_failure(inputs: &LaneInputs<'_>, sweep: &PlannedSweep, atte
 /// The engine lane's build half: its selection, `cargo metadata` and the
 /// `cargo test --no-run` artifact stream. No binary runs here.
 pub(crate) fn build_nextest(
+    console: &ConsoleSession,
     inputs: &LaneInputs<'_>,
     sweep: &PlannedSweep,
     attempt: &Attempt,
@@ -428,8 +468,15 @@ pub(crate) fn build_nextest(
     if sweep.lane_filters().targets.is_empty() && !forwarded.has_target_selector() {
         selection.push("--tests".into());
     }
-    build_nextest_shape(inputs, sweep, selection, forwarded.positional_test_name(), env)
-        .inspect_err(|e| report_certifying_failure(inputs, sweep, attempt, e))
+    build_nextest_shape(
+        console,
+        inputs,
+        sweep,
+        selection,
+        forwarded.positional_test_name(),
+        env,
+    )
+    .inspect_err(|e| report_certifying_failure(console, inputs, sweep, attempt, e))
 }
 
 /// The engine's build platforms: the host, with the libdir of the compiler
@@ -437,11 +484,13 @@ pub(crate) fn build_nextest(
 /// nextest records it), plus a target sweep's own triple with the libdir its
 /// preflight resolved.
 fn build_platforms(
+    console: &ConsoleSession,
     project_root: &Path,
     env_refs: &[(&str, &str)],
     target: Option<&crate::target_platform::SweepTarget>,
 ) -> Result<BuildPlatforms, DevError> {
     let host_libdir = crate::target_platform::host_libdir(
+        console,
         project_root,
         crate::rustflags::EffectiveEnv::new(env_refs),
     )
@@ -496,6 +545,7 @@ impl NextestBuilt {
 /// The engine lane's build from a cargo `selection`: the one place the engine
 /// lane is compiled.
 fn build_nextest_shape(
+    console: &ConsoleSession,
     inputs: &LaneInputs<'_>,
     sweep: &PlannedSweep,
     selection: Vec<String>,
@@ -510,7 +560,7 @@ fn build_nextest_shape(
     // artifact resolution. `--all-features --filter-platform` mirrors what
     // cargo-nextest itself asks for - the graph is a naming universe, not the
     // build's resolution.
-    let build_platforms = build_platforms(project_root, &env_refs, env.target.as_ref())?;
+    let build_platforms = build_platforms(console, project_root, &env_refs, env.target.as_ref())?;
     let triple = match &env.target {
         Some(t) => t.triple().to_owned(),
         None => build_platforms.host.platform.triple_str().to_owned(),
@@ -518,7 +568,7 @@ fn build_nextest_shape(
 
     let report_launch = |command: &str, e: DevError| {
         if !matches!(e, DevError::Interrupted) {
-            DevError::ReportedDiagnostic(output::report_errors([
+            DevError::ReportedDiagnostic(console.report_errors([
                 format!("sweep '{label}' could not be prepared: {e}"),
                 format!("failing command: {command}"),
             ]))
@@ -532,8 +582,9 @@ fn build_nextest_shape(
         ..Default::default()
     };
     let metadata_command = metadata_query.command_line(project_root, &env_refs);
-    cargo_line(inputs.commands, &metadata_command);
+    cargo_line(console, inputs.commands, &metadata_command);
     let metadata = crate::cargo::metadata::load(
+        console,
         project_root,
         metadata_query,
         &env_refs,
@@ -552,18 +603,18 @@ fn build_nextest_shape(
     args.extend(selection.iter().cloned());
     let command = output::CommandLine::cargo(project_root, &args)
         .with_environment(env_refs.iter().map(|&(key, _)| key), &[]);
-    cargo_line(inputs.commands, &command);
+    cargo_line(console, inputs.commands, &command);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let build = run_check_cargo(&arg_refs, project_root, &env_refs)
+    let build = run_check_cargo(console, &arg_refs, project_root, &env_refs)
         .map_err(|e| report_launch(&command, e))?;
     if !build.success() {
         let failed = format!("sweep '{label}' could not be prepared: build failed");
         // Keep the compiler report and Cargo stderr together for preparation
         // replay. Warning events go directly to the console, outside capture.
         let mut lines = vec![failed, format!("failing command: {command}")];
-        lines.extend(crate::build::compiler_errors(&build.stdout));
+        lines.extend(crate::build::compiler_errors(console, &build.stdout));
         lines.push(String::from_utf8_lossy(&build.stderr).into_owned());
-        return Err(DevError::ReportedDiagnostic(output::report_errors(lines)));
+        return Err(DevError::ReportedDiagnostic(console.report_errors(lines)));
     }
     // Cargo exited 0; did it actually say anything? Without a `build-finished`
     // record this stdout is not cargo's artifact stream, and an empty case set
@@ -596,6 +647,7 @@ pub(crate) struct NextestBuild<'a> {
 // Preparation and execution share this assembly and its retained TestList;
 // execution must never set up or enumerate a second engine selection.
 pub(crate) fn assemble_nextest_lane(
+    console: &ConsoleSession,
     inputs: &LaneInputs<'_>,
     sweep: &PlannedSweep,
     selection: Vec<String>,
@@ -617,7 +669,8 @@ pub(crate) fn assemble_nextest_lane(
             })?,
     ));
     let workspace_root: Utf8PathBuf = graph.workspace().root().to_owned();
-    let cargo_configs = engine_cargo_configs(inputs.project_root, inputs.state_root, &env_refs)?;
+    let cargo_configs =
+        engine_cargo_configs(console, inputs.project_root, inputs.state_root, &env_refs)?;
     let mut builder = BinaryListBuilder::new(graph, build_platforms.clone());
     // Use the typed artifact decoder's terminal record for both readers.
     let artifacts = nextest_lane_artifacts(stdout, digests, |line| {
@@ -633,7 +686,7 @@ pub(crate) fn assemble_nextest_lane(
     // explicit config source so the checkout's `.config/nextest.toml` (if
     // any) is never consulted, and `NEXTEST_PROFILE` is never read: a
     // foreign config gets no vote in what a brokkr sweep runs.
-    let synth = write_synthesized_config(inputs.state_root, ceiling)?;
+    let synth = write_synthesized_config(console, inputs.state_root, ceiling)?;
     let pcx = ParseContext::new(graph);
     let config: &'static NextestConfig = Box::leak(Box::new(
         NextestConfig::from_sources(
@@ -850,6 +903,7 @@ fn cancel_cause(reason: Option<CancelReason>) -> TerminationCause {
 /// ordinary failed test run. A per-test timeout is an `Err` so the phase
 /// records and reports the run-wide stop rather than an ordinary red sweep.
 fn run_nextest_sweep(
+    console: &ConsoleSession,
     sweep: &PlannedSweep,
     attempt: &Attempt,
     prepared: &PreparedLane,
@@ -860,6 +914,7 @@ fn run_nextest_sweep(
         return Err(DevError::Build(format!("sweep '{}' reached the engine lane unprepared", sweep.label)));
     };
     announce_sweep(
+        console,
         &format!(
             "test {}: {}, nextest engine {}, process-per-test, brokkr-owned config",
             sweep.label,
@@ -875,13 +930,14 @@ fn run_nextest_sweep(
             sweep.label, sweep.lane_exec
         )));
     };
-    run_nextest_engine(&sweep.label, threads, np, tap)
+    run_nextest_engine(console, &sweep.label, threads, np, tap)
 }
 
 /// Execute a prepared engine lane under the lane's own policy, returning
 /// whether it passed.
 #[allow(clippy::too_many_lines)]
 fn run_nextest_engine(
+    console: &ConsoleSession,
     label: &str,
     threads: Option<u32>,
     np: &NextestPrepared,
@@ -917,7 +973,9 @@ fn run_nextest_engine(
         None => crate::cpu_topology::current().os_logical_parallelism(),
     };
     runner_builder.set_test_threads(nextest_runner::config::elements::TestThreads::Count(count));
-    output::detail(&format!("nextest sweep {label:?} uses {count} test threads"));
+    console.detail(&format!(
+        "nextest sweep {label:?} uses {count} test threads"
+    ));
     let run_id = nextest_runner::helpers::force_or_new_run_id();
     let runner = runner_builder
         .build(
@@ -1080,7 +1138,7 @@ fn run_nextest_engine(
             event,
         });
         tap.terminate(TerminationScope::Lane, TerminationCause::EngineError, None);
-        output::error(&format!("nextest run failed to execute: {detail}"));
+        console.error(&format!("nextest run failed to execute: {detail}"));
     }
 
     // A timeout's per-test termination is already on its test event and wins
@@ -1127,7 +1185,7 @@ fn run_nextest_engine(
             ),
             None => format!("sweep '{label}' exceeded its run budget - stopping"),
         };
-        return Err(DevError::ReportedDiagnostic(output::report_error(message)));
+        return Err(DevError::ReportedDiagnostic(console.report_error(message)));
     }
     if verdict == crate::test_runner::LaneVerdict::Stopped {
         return Err(DevError::Interrupted);
@@ -1141,8 +1199,8 @@ fn run_nextest_engine(
         // Into the grouped test line like every other lane. The engine's
         // `skipped` folds filtered-out and ignored tests into one number, so
         // it goes to the log rather than being passed off as either.
-        note_tests(run_stats.passed, 0, 0);
-        output::detail(&format!(
+        note_tests(console, run_stats.passed, 0, 0);
+        console.detail(&format!(
             "test {label}: {} passed, {} skipped by the engine",
             run_stats.passed, run_stats.skipped
         ));
@@ -1269,11 +1327,12 @@ mod nextest_lane_tests {
 
     #[test]
     fn generated_configs_are_private_complete_and_owner_only() {
+        let console = &crate::output::ConsoleSession::new();
         use std::os::unix::fs::PermissionsExt as _;
         let root = crate::test_scratch::scratch("nextest_lane", "atomic_config");
         let path = root.join("config.toml");
-        let first = GeneratedEngineConfig::write(&path, b"old = true\n").unwrap();
-        let second = GeneratedEngineConfig::write(&path, b"new = true\n").unwrap();
+        let first = GeneratedEngineConfig::write(console, &path, b"old = true\n").unwrap();
+        let second = GeneratedEngineConfig::write(console, &path, b"new = true\n").unwrap();
         assert_ne!(first.path, second.path);
         assert_eq!(std::fs::read_to_string(&first.path).unwrap(), "old = true\n");
         assert_eq!(std::fs::read_to_string(&second.path).unwrap(), "new = true\n");
@@ -1387,7 +1446,10 @@ mod nextest_lane_tests {
     // orphan-reap token come from the final child policy.
     #[test]
     fn the_sweep_env_renders_as_a_forced_cargo_env_table() {
-        use crate::child_env::{CAPABILITY_ENV, EXEC_ENV, LEASE_MARKER_ENV, RUSTC_INFO_CACHE_ENV, TEST_RUN_ENV};
+        let console = &crate::output::ConsoleSession::new();
+        use crate::child_env::{
+            CAPABILITY_ENV, EXEC_ENV, LEASE_MARKER_ENV, RUSTC_INFO_CACHE_ENV, TEST_RUN_ENV,
+        };
 
         let pairs = [
             ("BROKKR_TEST_PLATFORM", "1"),
@@ -1398,7 +1460,7 @@ mod nextest_lane_tests {
             (RUSTC_INFO_CACHE_ENV, "1"),
             (LEASE_MARKER_ENV, "legacy"),
         ];
-        let body = sweep_env_config_body(&pairs);
+        let body = sweep_env_config_body(console, &pairs);
         let parsed: toml::Table = toml::from_str(&body).unwrap();
         let env = parsed["env"].as_table().unwrap();
         let platform = env["BROKKR_TEST_PLATFORM"].as_table().unwrap();
@@ -1407,7 +1469,8 @@ mod nextest_lane_tests {
         assert_eq!(platform["relative"].as_bool(), Some(false));
         assert_eq!(env["WEIRD.KEY"]["value"].as_str(), Some("a \"quoted\" value"));
         assert_eq!(env[LEASE_MARKER_ENV]["value"].as_str(), Some("legacy"));
-        let without_overrides: toml::Table = toml::from_str(&sweep_env_config_body(&[])).unwrap();
+        let without_overrides: toml::Table =
+            toml::from_str(&sweep_env_config_body(console, &[])).unwrap();
         let baseline = without_overrides["env"].as_table().unwrap();
         for key in [CAPABILITY_ENV, TEST_RUN_ENV, RUSTC_INFO_CACHE_ENV] {
             assert_eq!(env.get(key), baseline.get(key), "{key}: {body}");
@@ -1505,6 +1568,7 @@ mod nextest_lane_tests {
     /// preparation cannot substitute another selection's environment.
     #[test]
     fn a_real_engine_run_reports_its_timeout() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("nextest_lane", "real_engine");
         let (metadata, stream) = engine_fixture(&root);
         let owners = crate::diagnostic::OwnerIndex::from_metadata_at(
@@ -1527,6 +1591,7 @@ mod nextest_lane_tests {
         };
         let assemble = |sweep: &PlannedSweep| {
             assemble_nextest_lane(
+                console,
                 &inputs,
                 sweep,
                 vec!["-p".into(), "core".into()],
@@ -1535,7 +1600,7 @@ mod nextest_lane_tests {
                     metadata_json: &metadata,
                     stdout: &stream,
                     test_name: None,
-                    build_platforms: build_platforms(&root, &[], None).unwrap(),
+                    build_platforms: build_platforms(console, &root, &[], None).unwrap(),
                     // One second: the cap the synthesized config carries.
                     ceiling: std::time::Duration::from_secs(1),
                 },
@@ -1554,7 +1619,7 @@ mod nextest_lane_tests {
         assert_eq!(prepared.resolutions[0].binaries[0].selected, ["fast", "slow"]);
         let np = prepared.nextest.as_ref().expect("an engine lane");
         let tap = LaneTap::new(0);
-        let timed_out = run_nextest_engine("engine", Some(1), np, &tap).unwrap_err();
+        let timed_out = run_nextest_engine(console, "engine", Some(1), np, &tap).unwrap_err();
         assert!(matches!(timed_out, DevError::ReportedDiagnostic(_)));
         assert_eq!(
             tap.decisive_termination().map(|t| t.cause),
@@ -1576,7 +1641,14 @@ mod nextest_lane_tests {
             ..sweep.declaration().clone()
         });
         let quick = assemble(&fast);
-        let passed = run_nextest_engine("engine", Some(1), quick.nextest.as_ref().unwrap(), &LaneTap::new(0)).unwrap();
+        let passed = run_nextest_engine(
+            console,
+            "engine",
+            Some(1),
+            quick.nextest.as_ref().unwrap(),
+            &LaneTap::new(0),
+        )
+        .unwrap();
         assert!(passed);
     }
 
@@ -1585,6 +1657,7 @@ mod nextest_lane_tests {
     /// engine applied it), and a name matching no target is refused as stale.
     #[test]
     fn an_exclusion_reaches_the_engine_filter() {
+        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("nextest_lane", "exclusion");
         let (metadata, stream) = engine_fixture(&root);
         let owners = crate::diagnostic::OwnerIndex::from_metadata_at(
@@ -1616,6 +1689,7 @@ mod nextest_lane_tests {
                 ..Default::default()
             });
             assemble_nextest_lane(
+                console,
                 &inputs,
                 &sweep,
                 vec!["-p".into(), "core".into()],
@@ -1624,7 +1698,7 @@ mod nextest_lane_tests {
                     metadata_json: &metadata,
                     stdout: &stream,
                     test_name: None,
-                    build_platforms: build_platforms(&root, &[], None).unwrap(),
+                    build_platforms: build_platforms(console, &root, &[], None).unwrap(),
                     ceiling: std::time::Duration::from_secs(1),
                 },
                 crate::check_cmd::Digests::READ,

@@ -1,6 +1,7 @@
 //! Conversion between typed lock state and the stable lock-file wire record
 //! (`lock_record_codec.rs`), plus the record's reads and writes.
 
+use crate::output::ConsoleSession;
 use std::os::unix::io::RawFd;
 
 use super::{AcqId, AuthHash, LockRecord, LockState};
@@ -80,10 +81,10 @@ impl LockInfo {
 /// So on failure the metadata is invalidated (truncated to zero, readers
 /// fail closed) and the run continues; a later successful update republishes
 /// in full, since every rewrite carries the complete state.
-pub(super) fn publish(fd: RawFd, state: &LockState) {
+pub(super) fn publish(console: &ConsoleSession, fd: RawFd, state: &LockState) {
     if let Err(e) = rewrite_from_state(fd, state) {
-        invalidate_mutable_metadata(fd, state);
-        crate::output::warn_forced(&format!("lock: failed to write lock metadata: {e}"));
+        invalidate_mutable_metadata(console, fd, state);
+        console.warn_forced(&format!("lock: failed to write lock metadata: {e}"));
     }
 }
 
@@ -101,7 +102,7 @@ pub(super) fn publish(fd: RawFd, state: &LockState) {
 /// invalidation: readers fail closed, and this holder's own later compiles are
 /// refused. That is the correct direction - a reader trusting a stale child PID
 /// is worse than a build that stops.
-fn invalidate_mutable_metadata(fd: RawFd, state: &LockState) {
+fn invalidate_mutable_metadata(console: &ConsoleSession, fd: RawFd, state: &LockState) {
     let cleared = LockState {
         configured: state.configured,
         project: state.project.clone(),
@@ -118,17 +119,17 @@ fn invalidate_mutable_metadata(fd: RawFd, state: &LockState) {
         progress: None,
     };
     if let Err(e) = rewrite_from_state(fd, &cleared) {
-        invalidate_metadata(fd);
-        crate::output::warn_forced(&format!("lock: failed to preserve lock authorization: {e}"));
+        invalidate_metadata(console, fd);
+        console.warn_forced(&format!("lock: failed to preserve lock authorization: {e}"));
     }
 }
 
 /// Truncate the metadata to zero length so readers fail closed. Used on
 /// release (while still holding the flock) and after a failed publish.
-pub(super) fn invalidate_metadata(fd: RawFd) {
+pub(super) fn invalidate_metadata(console: &ConsoleSession, fd: RawFd) {
     unsafe {
         if libc::ftruncate(fd, 0) == -1 {
-            crate::output::warn_forced(&format!(
+            console.warn_forced(&format!(
                 "lock: failed to invalidate lock metadata: {}",
                 std::io::Error::last_os_error()
             ));

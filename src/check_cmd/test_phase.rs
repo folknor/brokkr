@@ -44,6 +44,7 @@ impl From<DevError> for TestPhaseFailure {
 /// unobserved for a stated reason. `stop` receives the termination that
 /// decided the phase, when one did.
 fn run_test_phase(
+    console: &ConsoleSession,
     t: &TestPhaseArgs<'_>,
     prepared: Option<&Lanes<Option<PreparedLane>>>,
     mut timings: Option<&mut Vec<TestTiming>>,
@@ -74,7 +75,7 @@ fn run_test_phase(
     // profile guess (which silently lies when a workspace pins
     // `[profile.test]` overrides, and now also when a sweep opts into
     // release).
-    let info = build::project_info(project_root)?;
+    let info = build::project_info(console, project_root)?;
     let owners = OwnerIndex::from_metadata_at(
         &info.workspace_root,
         project_root,
@@ -105,12 +106,12 @@ fn run_test_phase(
             Some(LaneEntry::Attempt(a)) => a,
             other => {
                 let reason = other.and_then(LaneEntry::skip_reason).unwrap_or_default();
-                output::detail(&format!("test {}: skipped ({reason})", sweep.label));
+                console.detail(&format!("test {}: skipped ({reason})", sweep.label));
                 continue;
             }
         };
         for note in attempt.notes() {
-            output::detail(&format!("test {}: {note} (dropped)", sweep.label));
+            console.detail(&format!("test {}: {note} (dropped)", sweep.label));
         }
         sweeps_run += 1;
         // Record before the run: the sweep is reached, pass or fail. A sweep
@@ -120,6 +121,7 @@ fn run_test_phase(
         let tap = LaneTap::new(i);
         tap.record(JournalRecord::LaneStarted { lane: i });
         let lane = run_test_lane(
+            console,
             &LaneArgs {
                 project: project.clone(),
                 project_root,
@@ -155,7 +157,7 @@ fn run_test_phase(
         // does not advance to another sweep. Timeouts return `Err` so their
         // per-test stop reason survives instead of becoming a generic red run.
         if let Some(e) = failed {
-            output::error(&format!(
+            console.error(&format!(
                 "test {}: {}",
                 sweep.label,
                 describe_sweep(sweep, true, attempt.selection(), attempt.described_features())
@@ -172,10 +174,10 @@ fn run_test_phase(
 
     // Held warnings print either way: a warning from a sweep that passed
     // before a later one failed is still a warning.
-    flush_warnings(sweeps_run);
+    flush_warnings(console, sweeps_run);
     outcome?;
 
-    print_test_line(sweeps_run, phase_elapsed());
+    print_test_line(console, sweeps_run, phase_elapsed());
     Ok(())
 }
 
@@ -263,6 +265,7 @@ struct LaneArgs<'a> {
 
 /// A lane's `build_packages` pre-builds, run again before a lane that builds.
 fn build_lane_support(
+    console: &ConsoleSession,
     a: &LaneArgs<'_>,
     sweep: &PlannedSweep,
     env: &LaneEnv,
@@ -272,6 +275,7 @@ fn build_lane_support(
     let mut support: Vec<SupportArtifact> = Vec::new();
     for req in a.attempt.support() {
         support.extend(run_sweep_pre_build(
+            console,
             a.project_root,
             sweep,
             req,
@@ -296,6 +300,7 @@ fn build_lane_support(
 /// another lane's build) re-prepares.
 #[allow(clippy::too_many_lines)]
 fn run_test_lane(
+    console: &ConsoleSession,
     a: &LaneArgs<'_>,
     prepared: Option<&PreparedLane>,
     owners: &OwnerIndex,
@@ -316,7 +321,7 @@ fn run_test_lane(
             if let Some(f) = &p.prepare_failed
                 && matches!(lane_kind(sweep), LaneKind::Parallel | LaneKind::Isolated | LaneKind::Nextest)
             {
-                return Err(f.report());
+                return Err(f.report(console));
             }
             None
         }
@@ -343,9 +348,9 @@ fn run_test_lane(
     // `cargo test` is ever reached.
     let env = match prepared {
         Some(p) => p.env.clone(),
-        None => lane_env(&inputs, sweep, &forwarded)?,
+        None => lane_env(console, &inputs, sweep, &forwarded)?,
     };
-    allow_notes.report(sweep, env.allow_placement.as_ref());
+    allow_notes.report(console, sweep, env.allow_placement.as_ref());
     let kind = lane_kind(sweep);
     let needs_selection = matches!(kind, LaneKind::Parallel | LaneKind::Isolated | LaneKind::Nextest);
     // Preparation used this Cargo config snapshot for its shim decision.
@@ -367,7 +372,7 @@ fn run_test_lane(
     // A stop during the reads ends the lane as a stop, not as drift.
     let snapshot_holds = |p: &PreparedLane| -> Result<bool, DevError> {
         match p.snapshot.as_ref() {
-            Some(s) => Ok(snapshot_drift(s)?.is_empty()),
+            Some(s) => Ok(snapshot_drift(console, s)?.is_empty()),
             None => Ok(false),
         }
     };
@@ -397,26 +402,29 @@ fn run_test_lane(
     let prepared = match prepared {
         Some(p) if unchanged => Some(p),
         Some(p) if gated => {
-            gated_support =
-                Some(if snapshot_holds(p)? { p.support.clone() } else { build_lane_support(a, sweep, &env, owners)? });
+            gated_support = Some(if snapshot_holds(p)? {
+                p.support.clone()
+            } else {
+                build_lane_support(console, a, sweep, &env, owners)?
+            });
             Some(p)
         }
         // A serial lane whose harnesses cannot be attributed: it runs through
         // cargo, as it always has, with no plan to hold it to.
         Some(p) if p.unavailable.is_some() => {
-            build_lane_support(a, sweep, &env, owners)?;
+            build_lane_support(console, a, sweep, &env, owners)?;
             None
         }
         Some(p) if !p.verify => {
-            build_lane_support(a, sweep, &env, owners)?;
+            build_lane_support(console, a, sweep, &env, owners)?;
             Some(p)
         }
         Some(p) => {
             // Something the plan listed changed since: build the lane again
             // (re-uplifting the support binaries first) and prove it is about
             // to run what was enumerated.
-            let support = build_lane_support(a, sweep, &env, owners)?;
-            let drift = lane_drift_of(&inputs, p, &support)?;
+            let support = build_lane_support(console, a, sweep, &env, owners)?;
+            let drift = lane_drift_of(console, &inputs, p, &support)?;
             if drift.is_empty() {
                 Some(p)
             } else if a.certifying {
@@ -432,13 +440,16 @@ fn run_test_lane(
                 // describes it: its observations are not read against a
                 // selection it did not run.
                 let reason = format!("artifacts changed since the plan - {}", drift.join("; "));
-                tap.record(JournalRecord::LaneSuperseded { lane: tap.lane(), reason: reason.clone() });
-                output::detail(&format!(
+                tap.record(JournalRecord::LaneSuperseded {
+                    lane: tap.lane(),
+                    reason: reason.clone(),
+                });
+                console.detail(&format!(
                     "test {}: {reason}; the lane runs what it builds now, and its inventory is unavailable",
                     sweep.label
                 ));
                 if needs_selection {
-                    own = prepare_lane(&inputs, sweep, a.attempt, a.extra_args)?;
+                    own = prepare_lane(console, &inputs, sweep, a.attempt, a.extra_args)?;
                     Some(&own)
                 } else {
                     None
@@ -446,9 +457,9 @@ fn run_test_lane(
             }
         }
         None => {
-            build_lane_support(a, sweep, &env, owners)?;
+            build_lane_support(console, a, sweep, &env, owners)?;
             if needs_selection {
-                own = prepare_lane(&inputs, sweep, a.attempt, a.extra_args)?;
+                own = prepare_lane(console, &inputs, sweep, a.attempt, a.extra_args)?;
                 Some(&own)
             } else {
                 None
@@ -457,8 +468,11 @@ fn run_test_lane(
     };
 
     match (sweep.lane_exec(), prepared) {
-        (LaneExec::Nextest { .. }, Some(p)) => run_nextest_sweep(sweep, a.attempt, p, tap, a.commands),
+        (LaneExec::Nextest { .. }, Some(p)) => {
+            run_nextest_sweep(console, sweep, a.attempt, p, tap, a.commands)
+        }
         (LaneExec::Parallel { budget }, Some(p)) => run_parallel_sweep(
+            console,
             a.project_root,
             a.state_root,
             sweep,
@@ -470,6 +484,7 @@ fn run_test_lane(
             timings,
         ),
         (LaneExec::Isolated, Some(p)) => run_isolated_sweep(
+            console,
             a.project_root,
             a.state_root,
             sweep,
@@ -480,6 +495,7 @@ fn run_test_lane(
             timings,
         ),
         _ => run_sequential_resolutions(
+            console,
             a.project_root,
             a.state_root,
             sweep,

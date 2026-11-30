@@ -1,8 +1,7 @@
 //! The output policy of the shared diagnostics pipeline: `Check { commands }`
 //! for `brokkr check`, `Clippy` for `brokkr clippy`.
 
-use crate::output;
-
+use crate::output::ConsoleSession;
 /// The audience and output policy for the shared diagnostic pipeline.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Reporter {
@@ -11,29 +10,42 @@ pub(super) enum Reporter {
 }
 
 impl Reporter {
-    pub(super) fn config_note(self, line: &str) {
+    pub(super) fn config_note(self, console: &ConsoleSession, line: &str) {
         match self {
-            Self::Check { .. } => output::detail(line),
-            Self::Clippy => output::run_msg(line),
+            Self::Check { .. } => console.detail(line),
+            Self::Clippy => console.run_msg(line),
         }
     }
 
-    pub(super) fn diagnostic_invocation(self, shape: &str, command: &str) {
+    pub(super) fn diagnostic_invocation(
+        self,
+        console: &ConsoleSession,
+        shape: &str,
+        command: &str,
+    ) {
         match self {
-            Self::Check { commands } => announce_sweep(shape, Some(command), commands),
-            Self::Clippy => output::status(shape),
+            Self::Check { commands } => announce_sweep(console, shape, Some(command), commands),
+            Self::Clippy => console.status(shape),
         }
     }
 
-    pub(super) fn failed_invocation(self, phase: Phase, label: &str, shape: &str, command: &str) {
+    pub(super) fn failed_invocation(
+        self,
+        console: &ConsoleSession,
+        phase: Phase,
+        label: &str,
+        shape: &str,
+        command: &str,
+    ) {
         if matches!(self, Self::Clippy) {
-            output::error(&format!("{}: {shape}", phase_sweep_tag(phase, label)));
-            output::error(&format!("failing command: {command}"));
+            console.error(&format!("{}: {shape}", phase_sweep_tag(phase, label)));
+            console.error(&format!("failing command: {command}"));
         }
     }
 
     pub(super) fn allow_notice(
         self,
+        console: &ConsoleSession,
         blanket: &[crate::config::check::LintName],
         exact_summary: Option<&str>,
     ) {
@@ -44,28 +56,28 @@ impl Reporter {
                 .collect();
             let line = format!("clippy: allowing {} ([lints] allow)", names.join(", "));
             match self {
-                Self::Check { commands: true } => output::run_msg(&line),
-                Self::Check { commands: false } | Self::Clippy => output::detail(&line),
+                Self::Check { commands: true } => console.run_msg(&line),
+                Self::Check { commands: false } | Self::Clippy => console.detail(&line),
             }
         }
         if let Some(summary) = exact_summary {
             let line = format!("clippy: allowing {summary} ([lints] allow_exact)");
             match self {
-                Self::Check { commands: true } | Self::Clippy => output::run_msg(&line),
-                Self::Check { commands: false } => output::detail(&line),
+                Self::Check { commands: true } | Self::Clippy => console.run_msg(&line),
+                Self::Check { commands: false } => console.detail(&line),
             }
         }
     }
 
-    pub(super) fn green_line(self, line: &str) {
+    pub(super) fn green_line(self, console: &ConsoleSession, line: &str) {
         if matches!(self, Self::Check { .. }) {
-            output::run_msg(line);
+            console.run_msg(line);
         }
     }
 
-    pub(super) fn command_after_success(self, command: &str) {
+    pub(super) fn command_after_success(self, console: &ConsoleSession, command: &str) {
         if matches!(self, Self::Clippy) {
-            output::run_msg(command);
+            console.run_msg(command);
         }
     }
 }

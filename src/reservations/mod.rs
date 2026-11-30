@@ -51,6 +51,7 @@
 //! while it can still use the iteration. Other users, other hosts, bind-mount
 //! aliases of one directory and an NFS `HOME` are outside it.
 
+use crate::output::ConsoleSession;
 mod guard;
 mod iteration;
 #[cfg(test)]
@@ -72,7 +73,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// Reclaim free leases with their private directories. Return one line for
 /// each lease kept, saying why (`brokkr clean` prints them).
-pub(crate) fn reclaim() -> Vec<String> {
+pub(crate) fn reclaim(console: &ConsoleSession) -> Vec<String> {
     let Some(store) = store() else {
         // A home from another realm would not identify leases we can reclaim.
         return Vec::new();
@@ -81,7 +82,7 @@ pub(crate) fn reclaim() -> Vec<String> {
         Ok(serial) => serial,
         Err(e) => return vec![format!("launch leases were not reclaimed: {e}")],
     };
-    let scan = store.scan();
+    let scan = store.scan(console);
     let root = store.root();
     let mut lines: Vec<String> = scan
         .reservations

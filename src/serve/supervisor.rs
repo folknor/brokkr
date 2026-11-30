@@ -24,6 +24,7 @@
 //! 5. Sweep the generation's remaining carriers, finish the log, record
 //!    the ending, and exit, freeing the flock.
 
+use crate::output::ConsoleSession;
 use std::ffi::OsString;
 use std::io::{PipeWriter, Read as _};
 use std::os::fd::{AsRawFd as _, RawFd};
@@ -41,30 +42,30 @@ pub(super) const EXIT_FILE: &str = "exit.json";
 
 /// A recognised supervisor marker owns its errors, including malformed
 /// protocol arguments. Reserve stdout before validating the descriptor.
-pub(crate) fn run_invocation(args: &[OsString]) -> i32 {
+pub(crate) fn run_invocation(console: &ConsoleSession, args: &[OsString]) -> i32 {
     // Stdout is a one-byte notification pipe when readiness was requested.
     // The common output renderer sends all supervisor diagnostics, including
     // the server's ending notice, to stderr.
-    output::reserve_stdout();
+    console.reserve_stdout();
     let result = match args {
         [entry, fd] => fd
             .to_str()
             .and_then(|fd| fd.parse::<RawFd>().ok())
             .filter(|&fd| fd >= 0)
             .ok_or_else(|| "invalid serve supervisor flock descriptor".to_owned())
-            .and_then(|fd| run(Path::new(entry), fd)),
+            .and_then(|fd| run(console, Path::new(entry), fd)),
         _ => Err("serve supervisor requires an entry path and flock descriptor".to_owned()),
     };
     match result {
         Ok(()) => 0,
         Err(message) => {
-            output::error(&message);
+            console.error(&message);
             1
         }
     }
 }
 
-fn run(entry: &Path, fd: RawFd) -> Result<(), String> {
+fn run(console: &ConsoleSession, entry: &Path, fd: RawFd) -> Result<(), String> {
     // 1. The flock stays with this process alone.
     // SAFETY: fcntl on a descriptor number this process was handed; it
     // touches only descriptor flags.
@@ -92,7 +93,7 @@ fn run(entry: &Path, fd: RawFd) -> Result<(), String> {
 
     // 2. Stop handling first, then the identity stoppers act on.
     crate::shutdown::never_escalate();
-    let guard = crate::shutdown::SigtermGuard::install();
+    let guard = crate::shutdown::SigtermGuard::install(console);
     let me = crate::process::ProcStat::read_self()
         .map_err(|e| format!("cannot read this process's identity: {e}"))?
         .identity();
@@ -101,7 +102,7 @@ fn run(entry: &Path, fd: RawFd) -> Result<(), String> {
         server: None,
         phase: Phase::Supervising,
     };
-    registry::write_state(dir, &token, &state)
+    registry::write_state(console, dir, &token, &state)
         .map_err(|e| format!("cannot publish the supervisor's state: {e}"))?;
     if crate::shutdown::should_unwind() {
         return Ok(());
@@ -118,12 +119,12 @@ fn run(entry: &Path, fd: RawFd) -> Result<(), String> {
     let generation_path = PathBuf::from(format!("/proc/self/fd/{}", generation.as_raw_fd()));
     let (reader, writer) =
         std::io::pipe().map_err(|e| format!("cannot create the server's output pipe: {e}"))?;
-    let pump = Pump::start(&generation_path, reader, &ready)
+    let pump = Pump::start(console, &generation_path, reader, &ready)
         .map_err(|e| format!("cannot start the serve log: {e}"))?;
-    let child = match spawn_server(&intent, &guard, writer) {
+    let child = match spawn_server(console, &intent, &guard, writer) {
         Ok(child) => child,
         Err(e) => {
-            finish_log(pump);
+            finish_log(console, pump);
             return Err(e.to_string());
         }
     };
@@ -132,11 +133,12 @@ fn run(entry: &Path, fd: RawFd) -> Result<(), String> {
         .and_then(|pid| crate::process::ProcStat::read(pid).ok())
         .map(|stat| stat.identity());
     state.phase = Phase::Serving;
-    let published = registry::write_state(dir, &token, &state);
+    let published = registry::write_state(console, dir, &token, &state);
 
     // 4. Supervise. A state that could not be published still leaves the
     // server supervised; a stop then finds the supervisor by its first state.
     let ending = crate::output::child::supervise_group_leader(
+        console,
         child,
         crate::shutdown::ChildIsolation::ProcessGroup(&guard),
         intent.grace,
@@ -145,21 +147,22 @@ fn run(entry: &Path, fd: RawFd) -> Result<(), String> {
     // 5. Mark the end before the carrier sweep and final pipe drain. Even
     // when publication fails, the readiness pipe carries only server matches.
     state.phase = Phase::Ended;
-    let ended = registry::write_state(dir, &token, &state);
-    let left = match super::carriers::sweep(token.as_str(), super::carriers::Exempt::Nothing) {
-        super::carriers::Scan::Known(left) => left.len().to_string(),
-        super::carriers::Scan::Unknown(why) => format!("unknown ({why})"),
-    };
-    finish_log(pump);
-    if let Err(e) = write_ending(&generation_path, &ending) {
-        output::warn(&format!("cannot record the server's ending: {e}"));
+    let ended = registry::write_state(console, dir, &token, &state);
+    let left =
+        match super::carriers::sweep(console, token.as_str(), super::carriers::Exempt::Nothing) {
+            super::carriers::Scan::Known(left) => left.len().to_string(),
+            super::carriers::Scan::Unknown(why) => format!("unknown ({why})"),
+        };
+    finish_log(console, pump);
+    if let Err(e) = write_ending(console, &generation_path, &ending) {
+        console.warn(&format!("cannot record the server's ending: {e}"));
     }
-    output::serve_msg(&format!(
+    console.serve_msg(&format!(
         "server ended ({}); processes still carrying its token: {left}",
         describe(&ending)
     ));
     if let Err(e) = published {
-        output::warn(&format!("cannot publish the server's state: {e}"));
+        console.warn(&format!("cannot publish the server's state: {e}"));
     }
     if let Err(e) = ended {
         return Err(format!("cannot publish the server's ended state: {e}"));
@@ -167,9 +170,9 @@ fn run(entry: &Path, fd: RawFd) -> Result<(), String> {
     Ok(())
 }
 
-fn finish_log(pump: Pump) {
+fn finish_log(console: &ConsoleSession, pump: Pump) {
     if let Err(e) = pump.finish() {
-        output::warn(&format!("cannot finish reading the server's output: {e}"));
+        console.warn(&format!("cannot finish reading the server's output: {e}"));
     }
 }
 
@@ -184,7 +187,11 @@ fn describe(ending: &Ending) -> String {
     }
 }
 
-fn write_ending(generation: &Path, ending: &Ending) -> std::io::Result<()> {
+fn write_ending(
+    console: &ConsoleSession,
+    generation: &Path,
+    ending: &Ending,
+) -> std::io::Result<()> {
     let record = match ending {
         Ending::Exited(code) => serde_json::json!({"kind": "exited", "code": code}),
         Ending::Signalled(signal) => serde_json::json!({"kind": "signalled", "signal": signal}),
@@ -201,10 +208,11 @@ fn write_ending(generation: &Path, ending: &Ending) -> std::io::Result<()> {
     };
     let mut bytes = serde_json::to_vec(&record)?;
     bytes.push(b'\n');
-    crate::atomic_write::replace_no_follow(&generation.join(EXIT_FILE), &bytes, None)
+    crate::atomic_write::replace_no_follow(console, &generation.join(EXIT_FILE), &bytes, None)
 }
 
 fn spawn_server(
+    console: &ConsoleSession,
     intent: &registry::Intent,
     guard: &crate::shutdown::SigtermGuard,
     writer: PipeWriter,
@@ -223,5 +231,5 @@ fn spawn_server(
     );
     cmd.inner.stdin(Stdio::null()).stdout(writer).stderr(err);
     crate::shutdown::die_with_parent(&mut cmd.inner);
-    crate::process::spawn::spawn_full_env(cmd, None)
+    crate::process::spawn::spawn_full_env(console, cmd, None)
 }

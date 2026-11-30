@@ -6,23 +6,25 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use super::*;
+use crate::output::ConsoleSession;
 
 fn script(source: &str) -> lua::Script {
     lua::load_script(source.as_bytes(), Some("test"), None).unwrap()
 }
 
-fn run(source: &str, params: &lua::Args) -> lua::HookOutcome {
+fn run(console: &ConsoleSession, source: &str, params: &lua::Args) -> lua::HookOutcome {
     // A scratch name is one test's alone: each run takes the next.
     static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let root = crate::test_scratch::scratch("bench_preflight", &format!("run-{n}"));
     let host = PreflightHost {
+        console: console.clone(),
         config: Arc::new(lua::Value::Table(Vec::new())),
         cwd: root.clone(),
         since: Since::new(&root, "0".repeat(40).parse().unwrap()),
         inputs: Vec::new(),
     };
-    lua::run_hook(lua::Hook::Preflight, &script(source), params, host)
+    lua::run_hook(console, lua::Hook::Preflight, &script(source), params, host)
         .0
         .outcome
 }
@@ -31,10 +33,12 @@ fn run(source: &str, params: &lua::Args) -> lua::HookOutcome {
 /// prerequisites hold, the reason where the input is gone.
 #[test]
 fn page_cache_checks_a_bound_input_and_refuses_any_other_path() {
+    let console = &ConsoleSession::new();
     let root = crate::test_scratch::scratch("bench_preflight", "page-cache");
     let (input, gone) = (root.join("in.pbf"), root.join("gone.pbf"));
     std::fs::write(&input, b"data").unwrap();
     let host = || PreflightHost {
+        console: console.clone(),
         config: Arc::new(lua::Value::Table(Vec::new())),
         cwd: root.clone(),
         since: Since::new(&root, "0".repeat(40).parse().unwrap()),
@@ -53,6 +57,7 @@ fn page_cache_checks_a_bound_input_and_refuses_any_other_path() {
     );
     let why = refused(
         lua::run_hook(
+            console,
             lua::Hook::Preflight,
             &script(&source),
             &lua::Args::default(),
@@ -66,6 +71,7 @@ fn page_cache_checks_a_bound_input_and_refuses_any_other_path() {
         "function preflight() page_cache('/etc/hostname', 'warm') end\nfunction bench() end";
     let why = broken(
         lua::run_hook(
+            console,
             lua::Hook::Preflight,
             &script(other),
             &lua::Args::default(),
@@ -93,12 +99,14 @@ fn broken(outcome: lua::HookOutcome) -> String {
 
 #[test]
 fn a_preflight_runs_external_programs_and_passes_by_returning_nothing() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     let params = lua::Args {
         params: vec![("mode".into(), lua::Value::Text("uring".into()))],
         keys: vec![("mode".into(), lua::Value::Text("uring".into()))],
     };
     let outcome = run(
+        console,
         "function preflight(params, keys)\n\
            local r = binary_with({program = 'sh', env = {X = 'y'}}, '-c', 'printf \"$X\"; exit 3')\n\
            if r.stdout ~= 'y' or r.exit ~= 3 or r.program ~= 'sh' then fail('saw ' .. r.stdout) end\n\
@@ -115,9 +123,11 @@ fn a_preflight_runs_external_programs_and_passes_by_returning_nothing() {
 /// failed `r:ok()` does, rather than reading as a script error.
 #[test]
 fn a_probe_past_its_deadline_refuses_the_preflight() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     let started = std::time::Instant::now();
     let why = refused(run(
+        console,
         "function preflight()\n\
            binary_with({program = 'sh', deadline = 0.3}, '-c', 'sleep 30 & wait')\n\
          end\n\
@@ -130,8 +140,10 @@ fn a_probe_past_its_deadline_refuses_the_preflight() {
 
 #[test]
 fn a_program_that_cannot_start_is_a_result_the_script_reads() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     let why = refused(run(
+        console,
         "function preflight()\n\
            local r = binary_with({program = 'brokkr-no-such-program'}, '-v')\n\
            if r.exit ~= nil or r.stdout ~= nil then fail('a result for a start failure') end\n\
@@ -145,6 +157,7 @@ fn a_program_that_cannot_start_is_a_result_the_script_reads() {
         "{why}"
     );
     let why = refused(run(
+        console,
         "function preflight()\n\
            binary_with({program = 'brokkr-no-such-program'}):ok()\n\
          end\n\
@@ -164,6 +177,7 @@ fn a_program_that_cannot_start_is_a_result_the_script_reads() {
 /// could ignore.
 #[test]
 fn an_exec_failure_is_the_programs_only_when_the_program_is_at_fault() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     let dir = crate::test_scratch::scratch("bench_preflight", "exec");
     let junk = dir.join("junk");
@@ -173,6 +187,7 @@ fn an_exec_failure_is_the_programs_only_when_the_program_is_at_fault() {
         std::fs::set_permissions(&junk, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let why = refused(run(
+        console,
         &format!(
             "function preflight()\n\
                local r = binary_with({{program = '{}'}})\n\
@@ -195,6 +210,7 @@ fn an_exec_failure_is_the_programs_only_when_the_program_is_at_fault() {
         std::fs::set_permissions(&orphan, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let why = refused(run(
+        console,
         &format!(
             "function preflight()\n\
                local r = binary_with({{program = '{}'}})\n\
@@ -211,6 +227,7 @@ fn an_exec_failure_is_the_programs_only_when_the_program_is_at_fault() {
     );
 
     let outcome = run(
+        console,
         "function preflight()\n\
            binary_with({program = 'sh'}, '-c', 'rm -rf \"$PWD\"'):ok()\n\
            binary_with({program = '/bin/sh'}, '-c', 'true')\n\
@@ -226,6 +243,7 @@ fn an_exec_failure_is_the_programs_only_when_the_program_is_at_fault() {
 
 #[test]
 fn the_build_handles_and_measurement_are_out_of_reach() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     for (call, needle) in [
         ("binary('x')", "does not exist yet inside preflight()"),
@@ -251,12 +269,14 @@ fn the_build_handles_and_measurement_are_out_of_reach() {
         ),
     ] {
         let why = broken(run(
+            console,
             &format!("function preflight()\n  {call}\nend\nfunction bench() end"),
             &lua::Args::default(),
         ));
         assert!(why.contains(needle), "{call}: {why}");
     }
     let why = broken(run(
+        console,
         "binary_with({program = 'sh'}, '-c', 'true')\n\
          function preflight() end\n\
          function bench() end",
@@ -267,8 +287,10 @@ fn the_build_handles_and_measurement_are_out_of_reach() {
 
 #[test]
 fn a_preflight_that_is_no_function_or_returns_a_value_is_broken() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     let why = broken(run(
+        console,
         "if false then function preflight() end end\nfunction bench() end",
         &lua::Args::default(),
     ));
@@ -279,6 +301,7 @@ fn a_preflight_that_is_no_function_or_returns_a_value_is_broken() {
         ("nil, 'x'", "returned 2 values"),
     ] {
         let why = broken(run(
+            console,
             &format!("function preflight() return {returned} end\nfunction bench() end"),
             &lua::Args::default(),
         ));
@@ -286,12 +309,14 @@ fn a_preflight_that_is_no_function_or_returns_a_value_is_broken() {
     }
     assert_eq!(
         run(
+            console,
             "function preflight() return end\nfunction bench() end",
             &lua::Args::default()
         ),
         lua::HookOutcome::Passed
     );
     let why = broken(run(
+        console,
         "function preflight() local x = nil; x.y = 1 end\nfunction bench() end",
         &lua::Args::default(),
     ));
@@ -302,8 +327,10 @@ fn a_preflight_that_is_no_function_or_returns_a_value_is_broken() {
 /// finished: the preflight fails rather than pass with the work running on.
 #[test]
 fn a_descendant_still_holding_the_lease_fails_the_call() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     let outcome = run(
+        console,
         "function preflight()\n\
            binary_with({program = 'sh'}, '-c', 'sleep 4 >/dev/null 2>&1 &')\n\
          end\n\

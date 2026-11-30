@@ -67,6 +67,7 @@
 //! last two require a readable, clean worktree first. [`list`] must be
 //! given the build root, since the checkout key derives from it.
 
+use crate::output::ConsoleSession;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::ffi::OsStrExt as _;
@@ -237,9 +238,12 @@ pub(crate) enum SlotTarget {
 /// current allocation from one under a former target root, so it could not
 /// authorize removing that one either. Moving the targets into a marked cache
 /// root would strand every existing slot's target for the same gain.
-pub fn isolated_target_dir(build_root: &Path) -> Result<Option<PathBuf>, DevError> {
+pub fn isolated_target_dir(
+    console: &ConsoleSession,
+    build_root: &Path,
+) -> Result<Option<PathBuf>, DevError> {
     match isolated_target_dir_with(build_root, |origin| {
-        Ok(crate::build::project_info(origin)?.target_dir)
+        Ok(crate::build::project_info(console, origin)?.target_dir)
     })? {
         SlotTarget::Pinned(dir) => Ok(Some(dir)),
         SlotTarget::Ordinary => Ok(None),
@@ -410,6 +414,7 @@ impl Worktree {
     /// The caller must hold the global lock: this removes and creates
     /// directories another brokkr may be building in.
     pub fn create(
+        console: &ConsoleSession,
         lock: &crate::lockfile::LockGuard,
         git_root: &Path,
         commit_ref: &str,
@@ -423,9 +428,9 @@ impl Worktree {
                 output::path(git_root)
             )));
         }
-        let full_hash = crate::git::resolve_commit(git_root, commit_ref)?;
+        let full_hash = crate::git::resolve_commit(console, git_root, commit_ref)?;
         let short = full_hash.short();
-        let subject = crate::git::commit_subject(git_root, &full_hash)?;
+        let subject = crate::git::commit_subject(console, git_root, &full_hash)?;
 
         let [dir, legacy_dir] = checkout_dirs(git_root)?;
         directory_present(&dir)?;
@@ -434,7 +439,7 @@ impl Worktree {
         let legacy = if stale {
             None
         } else {
-            reusable_legacy_slot(git_root, &legacy_dir, &full_hash)?
+            reusable_legacy_slot(console, git_root, &legacy_dir, &full_hash)?
         };
         let reused_legacy = legacy.is_some();
         let slot = legacy.unwrap_or(full_slot);
@@ -456,13 +461,15 @@ impl Worktree {
 
         // Reuse path: if a worktree already exists here and its HEAD matches
         // the requested commit, skip remove + re-add.
-        if reused_legacy || (stale && has_checkout && complete_at(&slot, &checkout, &full_hash)?) {
+        if reused_legacy
+            || (stale && has_checkout && complete_at(console, &slot, &checkout, &full_hash)?)
+        {
             // The caller names the commit once; reuse vs cut is log narration.
             // `detail_or_console`: `run`, `verify` and `sync` take `--commit`
             // without opening a run log.
-            output::detail_or_console(&format!("reusing worktree for {short} ({subject})"));
-            let lfs_pointers = admit(git_root, &slot, &checkout, &short)?;
-            let lockfile = seed_lock(git_root, &slot, &checkout)?;
+            console.detail_or_console(&format!("reusing worktree for {short} ({subject})"));
+            let lfs_pointers = admit(console, git_root, &slot, &checkout, &short)?;
+            let lockfile = seed_lock(console, git_root, &slot, &checkout)?;
             return Ok(Self {
                 path: checkout,
                 commit: short,
@@ -477,7 +484,9 @@ impl Worktree {
         // slot stale. Replacement of a checkout goes through the same dirty
         // rule eviction obeys, with a status failure refusing replacement.
         // remove_one below also checks active serve pins before removing it.
-        if stale && has_checkout && crate::git::TreeState::read_worktree(&checkout)?.for_deletion()
+        if stale
+            && has_checkout
+            && crate::git::TreeState::read_worktree(console, &checkout)?.for_deletion()
         {
             return Err(DevError::Refused(format!(
                 "worktree at {} is not a complete checkout of {short} and has uncommitted \
@@ -487,7 +496,7 @@ impl Worktree {
             )));
         }
 
-        check_cut_capacity(git_root, &dir)?;
+        check_cut_capacity(console, git_root, &dir)?;
 
         // The path is made free before the cut hook, so a replacement that
         // must refuse (a serve pin, a Git lock, a launch lease, a backup)
@@ -495,23 +504,23 @@ impl Worktree {
         // Git registration at the checkout path, which `git worktree add`
         // refuses, so that is checked on every cut.
         if stale {
-            output::run_msg(&format!(
+            console.run_msg(&format!(
                 "removing stale worktree at {}",
                 crate::output::path(&slot)
             ));
-            if let Removal::Kept { why, .. } = remove_one(lock, git_root, &slot)? {
+            if let Removal::Kept { why, .. } = remove_one(console, lock, git_root, &slot)? {
                 return Err(DevError::Refused(format!(
                     "cannot replace the stale worktree at {}: {why}",
                     crate::output::path(&slot)
                 )));
             }
         } else {
-            free_registration(git_root, &checkout)?;
+            free_registration(console, git_root, &checkout)?;
         }
 
         before_cut(lock, &slot);
 
-        output::detail_or_console(&format!(
+        console.detail_or_console(&format!(
             "creating worktree for {short} ({subject}); it is persistent, `brokkr clean --worktrees` removes it"
         ));
 
@@ -520,6 +529,7 @@ impl Worktree {
         // A suppressed LFS download error can leave pointer text in a
         // usable checkout. `admit` reports the pointer text it finds.
         crate::git::run_mutation(
+            console,
             git_root,
             "worktree add",
             [
@@ -532,8 +542,8 @@ impl Worktree {
             ],
             &[("GIT_LFS_SKIP_DOWNLOAD_ERRORS", "1")],
         )?;
-        let lfs_pointers = admit(git_root, &slot, &checkout, &short)?;
-        let lockfile = seed_lock(git_root, &slot, &checkout)?;
+        let lfs_pointers = admit(console, git_root, &slot, &checkout, &short)?;
+        let lockfile = seed_lock(console, git_root, &slot, &checkout)?;
         std::fs::remove_file(slot.join(CUTTING_MARK))?;
 
         Ok(Self {
@@ -557,6 +567,7 @@ fn admitted(checkout: &Path, git_root: &Path) {
 /// Reuse a legacy slot only when both its Git repository and full HEAD
 /// match. Leave stale legacy slots for normal retention or explicit clean.
 fn reusable_legacy_slot(
+    console: &ConsoleSession,
     git_root: &Path,
     dir: &Path,
     commit: &crate::git::Commit,
@@ -571,8 +582,8 @@ fn reusable_legacy_slot(
             let checkout = checkout_in(git_root, &slot);
             if std::fs::symlink_metadata(&checkout).is_ok_and(|meta| meta.is_dir())
                 && let Some(repo) = legacy_git_dir(&checkout)?
-                && repo == git_common_dir(git_root)?
-                && complete_at(&slot, &checkout, commit)?
+                && repo == git_common_dir(console, git_root)?
+                && complete_at(console, &slot, &checkout, commit)?
             {
                 return Ok(Some(slot));
             }
@@ -582,6 +593,7 @@ fn reusable_legacy_slot(
 }
 
 fn complete_at(
+    console: &ConsoleSession,
     slot: &Path,
     checkout: &Path,
     commit: &crate::git::Commit,
@@ -593,7 +605,7 @@ fn complete_at(
         Err(error) => return Err(error.into()),
     }
     // A later clean status cannot establish the missing commit identity.
-    let head = crate::git::head(checkout, crate::git::ReadDeadline::Standard)?;
+    let head = crate::git::head(console, checkout, crate::git::ReadDeadline::Standard)?;
     Ok(&head == commit)
 }
 
@@ -614,12 +626,13 @@ fn directory_present(path: &Path) -> Result<bool, DevError> {
 /// After [`admit`], so a seeded file never decides the pristine check, and
 /// before any cargo call in the checkout.
 fn seed_lock(
+    console: &ConsoleSession,
     git_root: &Path,
     slot: &Path,
     checkout: &Path,
 ) -> Result<crate::worktree_lock::Source, DevError> {
-    let source = crate::worktree_lock::seed(git_root, slot, checkout)?;
-    output::detail_or_console(crate::worktree_lock::describe(source));
+    let source = crate::worktree_lock::seed(console, git_root, slot, checkout)?;
+    console.detail_or_console(crate::worktree_lock::describe(source));
     Ok(source)
 }
 
@@ -627,12 +640,13 @@ fn seed_lock(
 /// pristine, has working slot placement, and has its LFS pointers reported.
 /// Returns the pointers for the caller to record.
 fn admit(
+    console: &ConsoleSession,
     git_root: &Path,
     slot: &Path,
     checkout: &Path,
     short: &crate::git::ShortCommit,
 ) -> Result<Vec<crate::worktree_lfs::Pointer>, DevError> {
-    if crate::git::TreeState::read_worktree(checkout)?.for_reuse() {
+    if crate::git::TreeState::read_worktree(console, checkout)?.for_reuse(console) {
         return Err(DevError::Refused(format!(
             "worktree at {} has been modified since brokkr cut it (by a checkout hook, or by \
              hand), so a run would measure changed code under {short}'s name; refusing to use \
@@ -642,12 +656,12 @@ fn admit(
         )));
     }
     // Derive links only after checking that the manifests belong to this cut.
-    furnish(git_root, slot, checkout)?;
+    furnish(console, git_root, slot, checkout)?;
     // From here every Cargo call in the checkout is placed from this origin.
     admitted(checkout, git_root);
-    let pointers = crate::worktree_lfs::inspect(checkout)?;
+    let pointers = crate::worktree_lfs::inspect(console, checkout)?;
     if let Some(line) = crate::worktree_lfs::warning(checkout, short.as_str(), &pointers) {
-        output::warn(&line);
+        console.warn(&line);
     }
     Ok(pointers)
 }
@@ -687,15 +701,20 @@ fn target_destination(
 }
 
 /// Create the slot's links and repair an owned dangling target link.
-fn furnish(git_root: &Path, slot: &Path, checkout: &Path) -> Result<(), DevError> {
-    let siblings = sibling_links(git_root, slot, checkout)?;
+fn furnish(
+    console: &ConsoleSession,
+    git_root: &Path,
+    slot: &Path,
+    checkout: &Path,
+) -> Result<(), DevError> {
+    let siblings = sibling_links(console, git_root, slot, checkout)?;
     let target_link = slot.join(TARGET_LINK);
     let linked = match std::fs::read_link(&target_link) {
         Ok(path) => Some(path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
-    let base = crate::build::project_info(git_root)?.target_dir;
+    let base = crate::build::project_info(console, git_root)?.target_dir;
     let dir = target_destination(&base, slot, linked.as_deref())?
         .ok_or_else(|| unverified_link(&target_link))?;
     let create_target = !directory_present(&dir)?;
@@ -706,7 +725,7 @@ fn furnish(git_root: &Path, slot: &Path, checkout: &Path) -> Result<(), DevError
     if linked.is_none() || !siblings.is_empty() {
         paths.push(("worktree slot links", slot));
     }
-    crate::disk_gate::check_paths(&paths)?;
+    crate::disk_gate::check_paths(console, &paths)?;
     if create_target {
         std::fs::create_dir_all(&dir)?;
     }
@@ -733,6 +752,7 @@ fn furnish(git_root: &Path, slot: &Path, checkout: &Path) -> Result<(), DevError
 /// live parent determine placement on each admission. The links record the
 /// installed placements, so a separate record would duplicate that state.
 fn sibling_links(
+    console: &ConsoleSession,
     git_root: &Path,
     slot: &Path,
     checkout: &Path,
@@ -741,7 +761,7 @@ fn sibling_links(
         .parent()
         .ok_or_else(|| DevError::Config("project root has no parent directory".into()))?;
     let mut missing = Vec::new();
-    for dep in outside_path_deps(checkout)? {
+    for dep in outside_path_deps(console, checkout)? {
         if checkout.file_name() == Some(dep.as_os_str()) {
             // Re-entering the checkout by its own name uses the requested cut.
             continue;
@@ -804,12 +824,13 @@ fn sibling_link_present(slot: &Path, link: &Path, destination: &Path) -> Result<
 /// one level above the repo root, the first component out there (`pbfhogg` for
 /// `../pbfhogg/crates/x`). A dependency climbing further than one level is an
 /// error: the slot is the only level brokkr controls.
-fn outside_path_deps(checkout: &Path) -> Result<Vec<OsString>, DevError> {
+fn outside_path_deps(console: &ConsoleSession, checkout: &Path) -> Result<Vec<OsString>, DevError> {
     // Cargo config path overrides can come from outside the commit and use
     // Cargo's config-relative paths. This scan supplies links for manifest
     // declarations only.
     let root = checkout.to_path_buf();
     let manifests = crate::git::fold_nul_records(
+        console,
         checkout,
         "ls-files Cargo.toml",
         [
@@ -941,28 +962,34 @@ fn escape_of(manifest_dir: &Path, dep: &str) -> Escape {
 /// Every slot of `git_root`'s checkout, without touching them. `git_root` must
 /// be the **build** root - the same root [`Worktree::create`] was given - since
 /// the checkout key is derived from it.
-pub fn list(git_root: &Path) -> Result<Vec<PathBuf>, DevError> {
-    list_at(git_root, &checkout_dirs(git_root)?)
+pub fn list(console: &ConsoleSession, git_root: &Path) -> Result<Vec<PathBuf>, DevError> {
+    list_at(console, git_root, &checkout_dirs(git_root)?)
 }
 
-fn list_at(git_root: &Path, [current, legacy]: &[PathBuf; 2]) -> Result<Vec<PathBuf>, DevError> {
+fn list_at(
+    console: &ConsoleSession,
+    git_root: &Path,
+    [current, legacy]: &[PathBuf; 2],
+) -> Result<Vec<PathBuf>, DevError> {
     let mut scan = ScanErrors::default();
-    let found = list_at_with_scan(git_root, [current, legacy], &mut scan);
-    scan.report("worktree scan", output::detail);
+    let found = list_at_with_scan(console, git_root, [current, legacy], &mut scan);
+    scan.report("worktree scan", |message| console.detail(message));
     found
 }
 
 /// Collect clean's container slots and legacy siblings before removing any.
 pub(crate) fn list_for_clean(
+    console: &ConsoleSession,
     git_root: &Path,
     scan: &mut ScanErrors,
 ) -> Result<(Vec<PathBuf>, Vec<PathBuf>), DevError> {
     let [current, legacy] = checkout_dirs(git_root)?;
-    let slots = list_at_with_scan(git_root, [&current, &legacy], scan)?;
+    let slots = list_at_with_scan(console, git_root, [&current, &legacy], scan)?;
     Ok((slots, list_legacy(git_root, scan)?))
 }
 
 fn list_at_with_scan(
+    console: &ConsoleSession,
     git_root: &Path,
     [current, legacy]: [&Path; 2],
     scan: &mut ScanErrors,
@@ -972,7 +999,7 @@ fn list_at_with_scan(
     for slot in list_slots(legacy, scan)? {
         if let Some(repo) = legacy_git_dir(&checkout_in(git_root, &slot))? {
             if common_dir.is_none() {
-                common_dir = Some(git_common_dir(git_root)?);
+                common_dir = Some(git_common_dir(console, git_root)?);
             }
             if common_dir.as_ref() != Some(&repo) {
                 continue;
@@ -1068,25 +1095,30 @@ fn git_file(checkout: &Path) -> Result<Option<(PathBuf, Option<OsString>)>, DevE
 /// in the origin repository, which can be on a separate filesystem.
 /// Hooks and filters run during the cut and can choose their own destinations.
 /// Git exposes no write plan for those programs.
-fn check_cut_capacity(git_root: &Path, slot_parent: &Path) -> Result<(), DevError> {
+fn check_cut_capacity(
+    console: &ConsoleSession,
+    git_root: &Path,
+    slot_parent: &Path,
+) -> Result<(), DevError> {
     let mut paths = vec![("worktree slot parent", slot_parent)];
     let registration;
-    match git_common_dir(git_root) {
+    match git_common_dir(console, git_root) {
         Ok(common) => {
             registration = common.join("worktrees");
             paths.push(("Git worktree registration", &registration));
         }
         Err(DevError::Interrupted) => return Err(DevError::Interrupted),
-        Err(error) => output::warn(&format!(
+        Err(error) => console.warn(&format!(
             "could not locate the Git worktree registration directory for {} ({error})",
             output::path(git_root)
         )),
     }
-    crate::disk_gate::check_paths(&paths)
+    crate::disk_gate::check_paths(console, &paths)
 }
 
-fn git_common_dir(git_root: &Path) -> Result<PathBuf, DevError> {
+fn git_common_dir(console: &ConsoleSession, git_root: &Path) -> Result<PathBuf, DevError> {
     let bytes = crate::git::run(
+        console,
         git_root,
         "rev-parse --git-common-dir",
         ["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -1169,6 +1201,7 @@ pub fn is_worktree_name(prefix: &str, name: &str) -> bool {
 /// nothing (eviction only ranks slots on disk) and the next cut of this
 /// checkout prunes it, so a second writer of that file would buy nothing.
 pub(crate) fn purge_all(
+    console: &ConsoleSession,
     lock: &crate::lockfile::LockGuard,
     git_root: &Path,
     slots: &[PathBuf],
@@ -1186,7 +1219,7 @@ pub(crate) fn purge_all(
     for slot in slots {
         stop()?;
         let name = record_name(slot).unwrap_or_else(|| crate::output::path(slot).to_string());
-        if reported(remove_one(lock, git_root, slot), &name)? {
+        if reported(console, remove_one(console, lock, git_root, slot), &name)? {
             *removed += 1;
         }
     }
@@ -1197,7 +1230,8 @@ pub(crate) fn purge_all(
             .and_then(|n| n.to_str())
             .unwrap_or("(unnamed)");
         if reported(
-            remove_legacy(lock, git_root, path),
+            console,
+            remove_legacy(console, lock, git_root, path),
             &format!("legacy {name}"),
         )? {
             *removed += 1;
@@ -1248,7 +1282,11 @@ impl std::fmt::Display for Removal {
 /// Report one purge removal and say whether it went. A refusal by the
 /// reservation gate (a reserved launch still uses it, or it holds a pbfhogg
 /// backup) is a kept worktree too; any other error stops the purge.
-fn reported(result: Result<Removal, DevError>, name: &str) -> Result<bool, DevError> {
+fn reported(
+    console: &ConsoleSession,
+    result: Result<Removal, DevError>,
+    name: &str,
+) -> Result<bool, DevError> {
     let removal = match result {
         Ok(removal) => removal,
         Err(DevError::Io(e)) if crate::reservations::is_refusal(&e) => Removal::kept(e.to_string()),
@@ -1256,11 +1294,11 @@ fn reported(result: Result<Removal, DevError>, name: &str) -> Result<bool, DevEr
     };
     match removal {
         Removal::Removed => {
-            output::run_msg(&format!("removed worktree {name}"));
+            console.run_msg(&format!("removed worktree {name}"));
             Ok(true)
         }
         kept => {
-            output::warn(&format!("worktree {name} {kept}"));
+            console.warn(&format!("worktree {name} {kept}"));
             Ok(false)
         }
     }
@@ -1286,15 +1324,16 @@ fn reported(result: Result<Removal, DevError>, name: &str) -> Result<bool, DevEr
 /// between creating the target and writing the slot's link, is the one case
 /// that leaves a target no slot names.
 pub(crate) fn remove_one(
+    console: &ConsoleSession,
     _lock: &crate::lockfile::LockGuard,
     git_root: &Path,
     slot: &Path,
 ) -> Result<Removal, DevError> {
-    if let Some(why) = served(slot)? {
+    if let Some(why) = served(console, slot)? {
         return Ok(Removal::kept(why));
     }
     let checkout = checkout_in(git_root, slot);
-    let registered = match victim(git_root, &checkout)? {
+    let registered = match victim(console, git_root, &checkout)? {
         Ok(registered) => registered,
         Err(why) => return Ok(Removal::kept(why)),
     };
@@ -1313,7 +1352,7 @@ pub(crate) fn remove_one(
             )));
         }
         Ok(linked) => {
-            let candidate = crate::build::project_info(git_root)
+            let candidate = crate::build::project_info(console, git_root)
                 .and_then(|info| target_destination(&info.target_dir, slot, Some(&linked)));
             match candidate {
                 Ok(Some(dest)) => match std::fs::metadata(&dest) {
@@ -1327,7 +1366,7 @@ pub(crate) fn remove_one(
                     }
                 },
                 Ok(None) => {
-                    output::warn(&format!(
+                    console.warn(&format!(
                         "kept unverified worktree target {}",
                         output::path(&linked)
                     ));
@@ -1355,58 +1394,66 @@ pub(crate) fn remove_one(
         .as_ref()
         .map(|dest| dest.join(crate::target_namespace::VERIFY));
     let trees: Vec<&Path> = verify_out.iter().map(PathBuf::as_path).collect();
-    crate::reservations::mutate(&targets, &trees, || -> Result<Removal, DevError> {
-        if let Some(dest) = &dest {
-            std::fs::remove_dir_all(dest).map_err(|e| {
-                DevError::Io(std::io::Error::new(
-                    e.kind(),
-                    format!(
-                        "cannot remove worktree target dir {}: {e}",
-                        crate::output::path(dest)
-                    ),
-                ))
-            })?;
-        }
-        if let Some(why) = remove_checkout(git_root, &checkout, registered)? {
-            return Ok(Removal::Kept {
-                why,
-                target_removed: dest.is_some(),
-            });
-        }
-        // `remove_dir_all` does not follow symlinks: the dependency links
-        // go, the live checkouts they point at stay.
-        if slot.symlink_metadata().is_ok() {
-            std::fs::remove_dir_all(slot).map_err(|e| {
-                DevError::Io(std::io::Error::new(
-                    e.kind(),
-                    format!(
-                        "cannot remove worktree slot {}: {e}",
-                        crate::output::path(slot)
-                    ),
-                ))
-            })?;
-        }
-        Ok(Removal::Removed)
-    })
+    crate::reservations::mutate(
+        console,
+        &targets,
+        &trees,
+        || -> Result<Removal, DevError> {
+            if let Some(dest) = &dest {
+                std::fs::remove_dir_all(dest).map_err(|e| {
+                    DevError::Io(std::io::Error::new(
+                        e.kind(),
+                        format!(
+                            "cannot remove worktree target dir {}: {e}",
+                            crate::output::path(dest)
+                        ),
+                    ))
+                })?;
+            }
+            if let Some(why) = remove_checkout(console, git_root, &checkout, registered)? {
+                return Ok(Removal::Kept {
+                    why,
+                    target_removed: dest.is_some(),
+                });
+            }
+            // `remove_dir_all` does not follow symlinks: the dependency links
+            // go, the live checkouts they point at stay.
+            if slot.symlink_metadata().is_ok() {
+                std::fs::remove_dir_all(slot).map_err(|e| {
+                    DevError::Io(std::io::Error::new(
+                        e.kind(),
+                        format!(
+                            "cannot remove worktree slot {}: {e}",
+                            crate::output::path(slot)
+                        ),
+                    ))
+                })?;
+            }
+            Ok(Removal::Removed)
+        },
+    )
 }
 
 /// Remove a legacy sibling checkout (from before the container) by the same
 /// ownership and Git rules as a slot's. Gated for overlap only: a legacy
 /// checkout predates `verify --commit` outputs, and no serve records one.
 fn remove_legacy(
+    console: &ConsoleSession,
     _lock: &crate::lockfile::LockGuard,
     git_root: &Path,
     path: &Path,
 ) -> Result<Removal, DevError> {
-    let registered = match victim(git_root, path)? {
+    let registered = match victim(console, git_root, path)? {
         Ok(registered) => registered,
         Err(why) => return Ok(Removal::kept(why)),
     };
-    crate::reservations::mutate(&[path], &[], || {
-        Ok(match remove_checkout(git_root, path, registered)? {
-            Some(why) => Removal::kept(why),
-            None => Removal::Removed,
-        })
+    crate::reservations::mutate(console, &[path], &[], || {
+        Ok(
+            match remove_checkout(console, git_root, path, registered)? {
+                Some(why) => Removal::kept(why),
+                None => Removal::Removed,
+            },
+        )
     })
 }
 
@@ -1416,8 +1463,8 @@ fn remove_legacy(
 /// its target dir, so brokkr deleting them would change a running server
 /// under it. Only deletion is held off: a rebuild in the same slot, or
 /// `cargo clean` reaching its target dir, still changes those files.
-fn served(slot: &Path) -> Result<Option<String>, DevError> {
-    Ok(crate::serve::pinning(slot)?.map(|why| format!("in use: {why}")))
+fn served(console: &ConsoleSession, slot: &Path) -> Result<Option<String>, DevError> {
+    Ok(crate::serve::pinning(console, slot)?.map(|why| format!("in use: {why}")))
 }
 
 /// Whether brokkr may remove `checkout`, decided before anything is deleted:
@@ -1432,11 +1479,15 @@ fn served(slot: &Path) -> Result<Option<String>, DevError> {
 /// that makes every later cut of the path fail). The registration is read
 /// from the origin's own list, so a checkout with its `.git` file gone still
 /// matches; a list that cannot be read is an error, not an absence.
-fn victim(git_root: &Path, checkout: &Path) -> Result<Result<bool, String>, DevError> {
+fn victim(
+    console: &ConsoleSession,
+    git_root: &Path,
+    checkout: &Path,
+) -> Result<Result<bool, String>, DevError> {
     match checkout.symlink_metadata() {
         Ok(meta) if meta.is_dir() => {
             if let Some((common, _)) = git_file(checkout)?
-                && common != git_common_dir(git_root)?
+                && common != git_common_dir(console, git_root)?
             {
                 return Ok(Err(format!(
                     "its checkout belongs to the repository at {}",
@@ -1453,7 +1504,7 @@ fn victim(git_root: &Path, checkout: &Path) -> Result<Result<bool, String>, DevE
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    Ok(match registration(git_root, checkout)? {
+    Ok(match registration(console, git_root, checkout)? {
         Some(Registration { locked: true, .. }) => {
             Err("Git has it locked; run `git worktree unlock` to let it go".to_owned())
         }
@@ -1470,16 +1521,21 @@ struct Registration {
 }
 
 /// The origin's registration at `checkout`, if any.
-fn registration(git_root: &Path, checkout: &Path) -> Result<Option<Registration>, DevError> {
-    Ok(registrations(git_root)?
+fn registration(
+    console: &ConsoleSession,
+    git_root: &Path,
+    checkout: &Path,
+) -> Result<Option<Registration>, DevError> {
+    Ok(registrations(console, git_root)?
         .into_iter()
         .find(|r| same_place(Path::new(&r.path), checkout)))
 }
 
 /// Every worktree the origin repository has registered, its own checkout
 /// included. Read through the streaming runner in native bytes.
-fn registrations(git_root: &Path) -> Result<Vec<Registration>, DevError> {
+fn registrations(console: &ConsoleSession, git_root: &Path) -> Result<Vec<Registration>, DevError> {
     crate::git::fold_nul_records(
+        console,
         git_root,
         "worktree list",
         ["worktree", "list", "--porcelain", "-z"],
@@ -1530,8 +1586,12 @@ fn same_place(a: &Path, b: &Path) -> bool {
 /// left at the checkout path, which `git worktree add` refuses. A locked one
 /// refuses the cut; an unlocked one is removed by its exact path and must be
 /// gone afterwards.
-fn free_registration(git_root: &Path, checkout: &Path) -> Result<(), DevError> {
-    let Some(found) = registration(git_root, checkout)? else {
+fn free_registration(
+    console: &ConsoleSession,
+    git_root: &Path,
+    checkout: &Path,
+) -> Result<(), DevError> {
+    let Some(found) = registration(console, git_root, checkout)? else {
         return Ok(());
     };
     if found.locked {
@@ -1543,6 +1603,7 @@ fn free_registration(git_root: &Path, checkout: &Path) -> Result<(), DevError> {
     }
     let _cleanup = crate::shutdown::CleanupScope::enter();
     let removed = crate::git::run_mutation(
+        console,
         git_root,
         "worktree remove",
         [
@@ -1557,7 +1618,7 @@ fn free_registration(git_root: &Path, checkout: &Path) -> Result<(), DevError> {
     if matches!(removed, Err(DevError::Interrupted)) {
         return Err(DevError::Interrupted);
     }
-    if registration(git_root, checkout)?.is_some() {
+    if registration(console, git_root, checkout)?.is_some() {
         let why = removed.err().map_or_else(String::new, |e| format!(": {e}"));
         return Err(DevError::Refused(format!(
             "Git still has a worktree registered at {}, whose directory is gone{why}",
@@ -1581,6 +1642,7 @@ fn free_registration(git_root: &Path, checkout: &Path) -> Result<(), DevError> {
 /// must then be gone, or a later cut of the path would fail.
 /// Not gated itself: its callers run it under `crate::reservations::mutate`.
 fn remove_checkout(
+    console: &ConsoleSession,
     git_root: &Path,
     path: &Path,
     registered: bool,
@@ -1599,6 +1661,7 @@ fn remove_checkout(
         return Ok(None);
     }
     let git = crate::git::run_mutation(
+        console,
         git_root,
         "worktree remove",
         [
@@ -1616,7 +1679,7 @@ fn remove_checkout(
     let Err(git_error) = git else {
         return Ok(None);
     };
-    if registration(git_root, path)?.is_some_and(|r| r.locked) {
+    if registration(console, git_root, path)?.is_some_and(|r| r.locked) {
         return Ok(Some(format!(
             "Git has it locked; run `git worktree unlock` to let it go ({git_error})"
         )));
@@ -1632,11 +1695,17 @@ fn remove_checkout(
             ),
         )));
     }
-    let pruned = crate::git::run_mutation(git_root, "worktree prune", ["worktree", "prune"], &[]);
+    let pruned = crate::git::run_mutation(
+        console,
+        git_root,
+        "worktree prune",
+        ["worktree", "prune"],
+        &[],
+    );
     if matches!(pruned, Err(DevError::Interrupted)) {
         return Err(DevError::Interrupted);
     }
-    if registration(git_root, path)?.is_some() {
+    if registration(console, git_root, path)?.is_some() {
         let why = pruned.err().map_or_else(String::new, |e| format!(": {e}"));
         return Err(DevError::Io(io::Error::other(format!(
             "removed the checkout at {}, but Git still has it registered{why}; run `git worktree prune`",
@@ -1648,11 +1717,11 @@ fn remove_checkout(
 
 /// Whether deletion would lose changes. Unreadable checkouts return their
 /// error so retention can distinguish them from checkouts with changes.
-pub(crate) fn is_dirty(path: &Path) -> Result<bool, DevError> {
+pub(crate) fn is_dirty(console: &ConsoleSession, path: &Path) -> Result<bool, DevError> {
     // The answer gates a removal, itself cleanup, so the read must also run
     // while a stop unwinds the command.
     let _cleanup = crate::shutdown::CleanupScope::enter();
-    crate::git::TreeState::read_worktree(path).map(|state| state.for_deletion())
+    crate::git::TreeState::read_worktree(console, path).map(|state| state.for_deletion())
 }
 
 #[cfg(test)]
@@ -1665,6 +1734,7 @@ mod tests {
 
     #[test]
     fn admission_refreshes_retains_or_preserves_the_slots_lockfile() {
+        let console = &crate::output::ConsoleSession::new();
         use crate::worktree_lock::{ROOT_LOCKFILE, Source};
 
         let slot = crate::test_scratch::scratch("worktree", "seed_slot");
@@ -1674,10 +1744,16 @@ mod tests {
             std::fs::create_dir(root).expect("create fixture tree");
             std::fs::write(root.join("Cargo.toml"), "[workspace]\n").expect("write manifest");
         }
-        crate::git::run(&checkout, "init", ["init", "--quiet", "--template="])
-            .expect("init fixture checkout");
+        crate::git::run(
+            console,
+            &checkout,
+            "init",
+            ["init", "--quiet", "--template="],
+        )
+        .expect("init fixture checkout");
         let commit = |message: &str| {
             crate::git::run(
+                console,
                 &checkout,
                 "commit",
                 [
@@ -1696,13 +1772,13 @@ mod tests {
             )
             .expect("commit fixture");
         };
-        crate::git::run(&checkout, "add", ["add", "--force", "Cargo.toml"])
+        crate::git::run(console, &checkout, "add", ["add", "--force", "Cargo.toml"])
             .expect("stage manifest");
         commit("Untracked lockfile");
 
         let live_lock = live.join(ROOT_LOCKFILE);
         let slot_lock = checkout.join(ROOT_LOCKFILE);
-        let seed = || super::seed_lock(&live, &slot, &checkout).expect("seed lockfile");
+        let seed = || super::seed_lock(console, &live, &slot, &checkout).expect("seed lockfile");
         std::fs::write(&live_lock, b"initial seed\n").expect("write live lock");
         assert_eq!(seed(), Source::Seeded);
         assert_eq!(
@@ -1725,7 +1801,7 @@ mod tests {
         );
 
         std::fs::write(&slot_lock, b"committed lock\n").expect("write tracked lock");
-        crate::git::run(&checkout, "add", ["add", "--force", ROOT_LOCKFILE])
+        crate::git::run(console, &checkout, "add", ["add", "--force", ROOT_LOCKFILE])
             .expect("stage lockfile");
         commit("Tracked lockfile");
         std::fs::write(&live_lock, b"different live lock\n").expect("restore live lock");
@@ -1849,6 +1925,7 @@ mod tests {
 
     #[test]
     fn current_and_earlier_keys_are_both_listed_without_moving_slots() {
+        let console = &crate::output::ConsoleSession::new();
         let scratch = crate::test_scratch::scratch("worktree", "list_both_keys");
         let git_root = scratch.join("checkout");
         std::fs::create_dir(&git_root).expect("checkout directory");
@@ -1878,7 +1955,7 @@ mod tests {
             Some(earlier_target)
         );
 
-        let mut listed = list_at(&git_root, &dirs).expect("list both checkout keys");
+        let mut listed = list_at(console, &git_root, &dirs).expect("list both checkout keys");
         listed.sort();
         let mut expected = vec![current, earlier, earlier_short];
         expected.sort();
@@ -1887,12 +1964,19 @@ mod tests {
 
     #[test]
     fn a_colliding_legacy_slot_of_another_repo_is_skipped_even_at_the_same_commit() {
+        let console = &crate::output::ConsoleSession::new();
         let scratch = crate::test_scratch::scratch("worktree", "colliding_legacy_key");
         let git_root = scratch.join("mine/checkout");
         std::fs::create_dir_all(&git_root).expect("checkout directory");
-        crate::git::run(&git_root, "init", ["init", "--quiet", "--template="])
-            .expect("init Git repo");
         crate::git::run(
+            console,
+            &git_root,
+            "init",
+            ["init", "--quiet", "--template="],
+        )
+        .expect("init Git repo");
+        crate::git::run(
+            console,
             &git_root,
             "commit",
             [
@@ -1911,11 +1995,12 @@ mod tests {
             ],
         )
         .expect("commit");
-        let commit = crate::git::resolve_commit(&git_root, "HEAD").expect("resolve HEAD");
+        let commit = crate::git::resolve_commit(console, &git_root, "HEAD").expect("resolve HEAD");
         let other_parent = scratch.join("theirs");
         std::fs::create_dir(&other_parent).expect("clone parent");
         let other = other_parent.join("checkout");
         crate::git::run(
+            console,
             &scratch,
             "clone",
             [
@@ -1934,6 +2019,7 @@ mod tests {
         std::fs::create_dir_all(&slot).expect("slot directory");
         let checkout = super::checkout_in(&git_root, &slot);
         crate::git::run(
+            console,
             &other,
             "worktree add",
             [
@@ -1946,20 +2032,23 @@ mod tests {
         )
         .expect("linked worktree");
         assert_eq!(
-            reusable_legacy_slot(&other, &dirs[1], &commit).expect("own slot"),
+            reusable_legacy_slot(console, &other, &dirs[1], &commit).expect("own slot"),
             Some(slot.clone())
         );
         assert!(
-            reusable_legacy_slot(&git_root, &dirs[1], &commit)
+            reusable_legacy_slot(console, &git_root, &dirs[1], &commit)
                 .expect("foreign slot")
                 .is_none()
         );
         assert!(
-            list_at(&git_root, &dirs)
+            list_at(console, &git_root, &dirs)
                 .expect("foreign inventory")
                 .is_empty()
         );
-        assert_eq!(list_at(&other, &dirs).expect("own inventory"), vec![slot]);
+        assert_eq!(
+            list_at(console, &other, &dirs).expect("own inventory"),
+            vec![slot]
+        );
     }
 
     #[test]
@@ -2069,9 +2158,10 @@ mod tests {
 
     #[test]
     fn path_deps_are_read_from_manifests_under_native_filenames() {
+        let console = &crate::output::ConsoleSession::new();
         use std::os::unix::ffi::OsStrExt as _;
 
-        let root = crate::scope::test_git_tree("worktree", "native_manifest_parent");
+        let root = crate::scope::test_git_tree(console, "worktree", "native_manifest_parent");
         let parent = root.join(std::ffi::OsStr::from_bytes(b"crate-\xff\nname"));
         std::fs::create_dir(&parent).expect("manifest directory");
         std::fs::write(
@@ -2079,9 +2169,10 @@ mod tests {
             b"[dependencies]\npeer = { path = '../../peer' }\n",
         )
         .expect("manifest");
-        crate::git::run(&root, "add", ["add", "--force", "--all"]).expect("stage manifest");
+        crate::git::run(console, &root, "add", ["add", "--force", "--all"])
+            .expect("stage manifest");
         assert_eq!(
-            super::outside_path_deps(&root).expect("path deps"),
+            super::outside_path_deps(console, &root).expect("path deps"),
             ["peer"]
         );
     }

@@ -30,6 +30,7 @@
 //! name. What a child does with a path after its admission is outside the
 //! guarantee: handles reserve, they do not confine.
 
+use crate::output::ConsoleSession;
 use std::collections::BTreeSet;
 use std::ffi::{CString, OsStr};
 use std::fs::File;
@@ -96,17 +97,22 @@ struct AreaDir {
 }
 
 impl AreaDir {
-    fn create(&self, name: String, access: libc::c_int) -> io::Result<PendingEntry<'_>> {
+    fn create(
+        &self,
+        console: &ConsoleSession,
+        name: String,
+        access: libc::c_int,
+    ) -> io::Result<PendingEntry<'_>> {
         let file = open_at(&self.file, &name, access | libc::O_CREAT | libc::O_EXCL)?;
-        PendingEntry::new(self, name, file)
+        PendingEntry::new(console, self, name, file)
     }
 
-    fn mkdir(&self, name: String) -> io::Result<PendingEntry<'_>> {
+    fn mkdir(&self, console: &ConsoleSession, name: String) -> io::Result<PendingEntry<'_>> {
         mkdir_at(&self.file, &name)?;
         // If opening fails, the lease reclaims the staging directory with
         // the iteration. Without an open inode we cannot safely unlink it.
         let file = open_dir_at(&self.file, &name)?;
-        PendingEntry::new(self, name, file)
+        PendingEntry::new(console, self, name, file)
     }
 
     fn pinned_path(&self, name: &str) -> PathBuf {
@@ -123,10 +129,16 @@ struct PendingEntry<'a> {
 }
 
 impl<'a> PendingEntry<'a> {
-    fn new(dir: &'a AreaDir, name: String, file: File) -> io::Result<Self> {
+    fn new(
+        console: &ConsoleSession,
+        dir: &'a AreaDir,
+        name: String,
+        file: File,
+    ) -> io::Result<Self> {
         let meta = file.metadata()?;
         Ok(Self {
             rollback: EntryRollback {
+                console: console.clone(),
                 dir,
                 name,
                 identity: identity_of(&meta),
@@ -181,6 +193,7 @@ impl<'a> PendingEntry<'a> {
 }
 
 struct EntryRollback<'a> {
+    console: ConsoleSession,
     dir: &'a AreaDir,
     name: String,
     identity: (u64, u64),
@@ -190,6 +203,7 @@ struct EntryRollback<'a> {
 
 impl Drop for EntryRollback<'_> {
     fn drop(&mut self) {
+        let console = &self.console.clone();
         if self.keep {
             return;
         }
@@ -209,7 +223,7 @@ impl Drop for EntryRollback<'_> {
         if let Err(e) = removed
             && e.kind() != io::ErrorKind::NotFound
         {
-            crate::output::warn(&format!(
+            console.warn(&format!(
                 "cannot roll back {}: {e}",
                 crate::output::path(&self.dir.path.join(&self.name))
             ));
@@ -275,6 +289,7 @@ impl Names {
 /// [`Iteration::release`] once the run published or failed.
 #[derive(Debug)]
 pub(crate) struct Iteration {
+    console: ConsoleSession,
     lease: Option<Lease>,
     dir: PathBuf,
     identity: (u64, u64),
@@ -305,10 +320,14 @@ impl Iteration {
     /// directory made in `location`. Refused when a reservation conflicts,
     /// as a launch is. The caller must place it where every brokkr removal
     /// that can reach it goes through the gate (`reference/bench-resources.md`).
-    pub(crate) fn admit(location: &Path, inputs: &[PathBuf]) -> Result<Self, DevError> {
+    pub(crate) fn admit(
+        console: &ConsoleSession,
+        location: &Path,
+        inputs: &[PathBuf],
+    ) -> Result<Self, DevError> {
         let store = iteration_store()?;
         let _serial = super::serialize().map_err(|e| io_error("cannot admit an iteration", e))?;
-        let scan = store.scan();
+        let scan = store.scan(console);
         let mut resources = Vec::new();
         for input in inputs {
             resources.push(Resource::new(
@@ -325,11 +344,12 @@ impl Iteration {
             return Err(DevError::Config(why));
         }
         let lease = store
-            .create_tied(resources, Tie::Owner)
+            .create_tied(console, resources, Tie::Owner)
             .map_err(|e| io_error("cannot create an iteration lease", e))?;
-        let (lease, identity) = make_private_dir(lease, &dir)?;
+        let (lease, identity) = make_private_dir(console, lease, &dir)?;
         match lay_out(&dir, identity) {
             Ok(areas) => Ok(Self {
+                console: console.clone(),
                 lease: Some(lease),
                 dir,
                 identity,
@@ -341,7 +361,7 @@ impl Iteration {
             }),
             Err(e) => {
                 // The directory is the lease's: the release removes it.
-                let released = lease.release();
+                let released = lease.release(console);
                 Err(io_error(
                     &format!(
                         "cannot lay out the iteration directory {}",
@@ -375,13 +395,18 @@ impl Iteration {
     /// link. `name` is one path component, given once per iteration. Its
     /// creation is a write admitted as a call's would be, so a sibling
     /// borrow still reserving `scratch/` refuses it.
-    pub(crate) fn scratch(&mut self, name: &str) -> Result<PathBuf, DevError> {
+    pub(crate) fn scratch(
+        &mut self,
+        console: &ConsoleSession,
+        name: &str,
+    ) -> Result<PathBuf, DevError> {
         let claim = self.names.available(NameArea::Scratch, name)?;
         let store = iteration_store()?;
         let _serial = super::serialize().map_err(|e| io_error("cannot make scratch", e))?;
         let area = self.verified(Area::Scratch)?;
         let path = area.path.join(name);
         self.admit_declared(
+            console,
             store,
             &[Resource::new(
                 &spell(&path)?,
@@ -391,7 +416,7 @@ impl Iteration {
         )?;
         let failed = |e| io_error(&format!("cannot make scratch directory {name}"), e);
         let stage = staging_name(name).map_err(failed)?;
-        let mut made = area.mkdir(stage).map_err(failed)?;
+        let mut made = area.mkdir(console, stage).map_err(failed)?;
         self.verified(Area::Scratch)?;
         made.publish(name).map_err(failed)?;
         self.verified(Area::Scratch)?;
@@ -412,6 +437,7 @@ impl Iteration {
     /// the spool is and declared written as the spool is (`Call::report`).
     pub(crate) fn call(
         &mut self,
+        console: &ConsoleSession,
         resources: &[(PathBuf, Access)],
         stdin: Option<&Path>,
         report: bool,
@@ -438,26 +464,26 @@ impl Iteration {
                 Disposition::Reserve,
             ));
         }
-        self.admit_declared(store, &declared)?;
+        self.admit_declared(console, store, &declared)?;
         let stdin = match &stdin {
             Some((path, spelled)) => Some(self.open_admitted(path, spelled)?),
             None => None,
         };
-        let stdout = self.create_call_file(Area::Stdout, &name, libc::O_RDWR)?;
-        let stderr = self.create_call_file(Area::Stderr, &name, libc::O_RDWR)?;
+        let stdout = self.create_call_file(console, Area::Stdout, &name, libc::O_RDWR)?;
+        let stderr = self.create_call_file(console, Area::Stderr, &name, libc::O_RDWR)?;
         let stdout_pin = stdout.pin()?;
         let stderr_pin = stderr.pin()?;
         // The child opens the initially empty report by path.
         let report = report_path
             .as_ref()
-            .map(|_| self.create_call_file(Area::Profile, &name, libc::O_WRONLY))
+            .map(|_| self.create_call_file(console, Area::Profile, &name, libc::O_WRONLY))
             .transpose()?;
         let owner = self
             .lease
             .as_ref()
             .ok_or_else(|| DevError::Internal("a call on a released iteration".into()))?;
         let borrow = store
-            .create_borrow(declared, owner)
+            .create_borrow(console, declared, owner)
             .map_err(|e| io_error("cannot create a borrow lease", e))?;
         // Everything fallible has completed. Keep the files and publish
         // both pins and the index together before handing back the call.
@@ -476,6 +502,7 @@ impl Iteration {
         ]);
         self.calls += 1;
         Ok(Call {
+            console: console.clone(),
             lease: Some(borrow),
             spool: Some(Spool {
                 path: spool_path,
@@ -492,12 +519,13 @@ impl Iteration {
 
     fn create_call_file(
         &self,
+        console: &ConsoleSession,
         area: Area,
         name: &str,
         access: libc::c_int,
     ) -> Result<PendingEntry<'_>, DevError> {
         let dir = self.verified(area)?;
-        let file = dir.create(name.to_owned(), access).map_err(|e| {
+        let file = dir.create(console, name.to_owned(), access).map_err(|e| {
             io_error(
                 &format!(
                     "cannot create {}",
@@ -516,11 +544,16 @@ impl Iteration {
     /// veto, authority, conflicts) inside the store's critical section, then
     /// opened against that admission without following a link, and refused
     /// unless it is a regular file.
-    pub(crate) fn open_file(&mut self, path: &Path) -> Result<File, DevError> {
+    pub(crate) fn open_file(
+        &mut self,
+        console: &ConsoleSession,
+        path: &Path,
+    ) -> Result<File, DevError> {
         let store = iteration_store()?;
         let _serial = super::serialize().map_err(|e| io_error("cannot open a file", e))?;
         let spelled = spell(path)?;
         self.admit_declared(
+            console,
             store,
             &[Resource::new(&spelled, Access::Read, Disposition::Reserve)],
         )?;
@@ -531,7 +564,12 @@ impl Iteration {
     /// a call writing it would be. Fill a fresh file through `out/`'s held
     /// descriptor, then rename it over the output. A directory is refused,
     /// and links at the output name only lose that name.
-    pub(crate) fn write_file(&mut self, path: &Path, contents: &[u8]) -> Result<(), DevError> {
+    pub(crate) fn write_file(
+        &mut self,
+        console: &ConsoleSession,
+        path: &Path,
+        contents: &[u8],
+    ) -> Result<(), DevError> {
         let name = match self.place(path) {
             Some((Area::Out, name)) => name,
             _ => {
@@ -544,6 +582,7 @@ impl Iteration {
         let store = iteration_store()?;
         let _serial = super::serialize().map_err(|e| io_error("cannot write a file", e))?;
         self.admit_declared(
+            console,
             store,
             &[Resource::new(
                 &spell(path)?,
@@ -555,7 +594,9 @@ impl Iteration {
         let failed =
             |e: io::Error| DevError::io_at("cannot write iteration file", path, e);
         let stage = staging_name(name).map_err(failed)?;
-        let mut made = area.create(stage, libc::O_WRONLY).map_err(failed)?;
+        let mut made = area
+            .create(console, stage, libc::O_WRONLY)
+            .map_err(failed)?;
         io::Write::write_all(&mut made.file, contents).map_err(failed)?;
         self.verified(Area::Out)?;
         match made.publish(name) {
@@ -636,18 +677,18 @@ impl Iteration {
     /// Release the owner lease. The directory goes once no borrow of it is
     /// held; a held one keeps it, which is this call's error, and a later
     /// scan reclaims it.
-    pub(crate) fn release(mut self) -> Result<(), DevError> {
-        self.release_lease()
+    pub(crate) fn release(mut self, console: &ConsoleSession) -> Result<(), DevError> {
+        self.release_lease(console)
     }
 
-    fn release_lease(&mut self) -> Result<(), DevError> {
+    fn release_lease(&mut self, console: &ConsoleSession) -> Result<(), DevError> {
         let Some(lease) = self.lease.take() else {
             return Ok(());
         };
         let _serial = super::serialize()
             .map_err(|e| io_error("the iteration could not release its lease", e))?;
         lease
-            .release()
+            .release(console)
             .map_err(|e| io_error("the iteration could not release its lease", e))
     }
 
@@ -665,6 +706,7 @@ impl Iteration {
     /// conflicts against every reservation but this iteration's owner.
     fn admit_declared(
         &self,
+        console: &ConsoleSession,
         store: &super::store::Store,
         declared: &[Resource],
     ) -> Result<(), DevError> {
@@ -674,7 +716,7 @@ impl Iteration {
             .ok_or_else(|| DevError::Internal("an admission on a released iteration".into()))?;
         let spools: Vec<PathBuf> = self.spools.iter().map(|s| s.path.clone()).collect();
         authorize(owner.resources(), &self.inputs, &spools, declared)?;
-        let mut scan = store.scan();
+        let mut scan = store.scan(console);
         scan.reservations.retain(|r| r.id != owner.id());
         match conflict(&scan, declared) {
             Some(why) => Err(DevError::Config(why)),
@@ -699,8 +741,9 @@ impl Iteration {
 
 impl Drop for Iteration {
     fn drop(&mut self) {
-        if let Err(e) = self.release_lease() {
-            crate::output::warn(&e.to_string());
+        let console = &self.console.clone();
+        if let Err(e) = self.release_lease(console) {
+            console.warn(&e.to_string());
         }
     }
 }
@@ -709,6 +752,7 @@ impl Drop for Iteration {
 /// been reaped (or never spawned).
 #[derive(Debug)]
 pub(crate) struct Call {
+    console: ConsoleSession,
     lease: Option<Lease>,
     spool: Option<Spool>,
     stderr: Option<Spool>,
@@ -756,29 +800,37 @@ impl Call {
     /// Release the borrow. Its spool comes back only when no process holds
     /// the borrow any more: a borrow still held after the release window is
     /// this call's error, stays a live reservation and pins the iteration.
-    pub(crate) fn finish(self) -> Result<Spool, DevError> {
-        self.finish_observed(&mut || {})
+    pub(crate) fn finish(self, console: &ConsoleSession) -> Result<Spool, DevError> {
+        self.finish_observed(console, &mut || {})
     }
 
     /// [`finish`](Self::finish), calling `wait` while the release window
     /// waits for the borrow's last holder: a descendant still writing to
     /// something brokkr drains (the call's marker FIFO) is never left blocked
     /// on it until the window closes.
-    pub(crate) fn finish_observed(mut self, wait: &mut dyn FnMut()) -> Result<Spool, DevError> {
-        self.release(wait)?;
+    pub(crate) fn finish_observed(
+        mut self,
+        console: &ConsoleSession,
+        wait: &mut dyn FnMut(),
+    ) -> Result<Spool, DevError> {
+        self.release(console, wait)?;
         self.spool
             .take()
             .ok_or_else(|| DevError::Internal("a call finished twice".into()))
     }
 
-    fn release(&mut self, wait: &mut dyn FnMut()) -> Result<(), DevError> {
+    fn release(
+        &mut self,
+        console: &ConsoleSession,
+        wait: &mut dyn FnMut(),
+    ) -> Result<(), DevError> {
         let Some(lease) = self.lease.take() else {
             return Ok(());
         };
         let _serial =
             super::serialize().map_err(|e| io_error("the call could not release its borrow", e))?;
         lease
-            .release_with(wait)
+            .release_with(console, wait)
             .map_err(|e| io_error("the call could not release its borrow", e))
     }
 
@@ -800,8 +852,9 @@ impl SpawnLease for Call {
 
 impl Drop for Call {
     fn drop(&mut self) {
-        if let Err(e) = self.release(&mut || {}) {
-            crate::output::warn(&e.to_string());
+        let console = &self.console.clone();
+        if let Err(e) = self.release(console, &mut || {}) {
+            console.warn(&e.to_string());
         }
     }
 }

@@ -4,6 +4,7 @@
 
 #![allow(clippy::unwrap_used)]
 
+use crate::output::ConsoleSession;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
@@ -14,9 +15,9 @@ use super::store::{Access, Scan};
 const SH: &str = "/bin/sh";
 
 /// A scan of the process's test store, inside the critical section.
-fn scan() -> Scan {
+fn scan(console: &ConsoleSession) -> Scan {
     let _serial = super::serialize().unwrap();
-    super::store().unwrap().scan()
+    super::store().unwrap().scan(console)
 }
 
 /// The reservation whose resources include `dir`, if the scan kept one.
@@ -27,11 +28,11 @@ fn kept(scan: &Scan, dir: &Path) -> bool {
 }
 
 /// Run `script` under `sh` as the call's child, stdout into its spool.
-fn spawn(call: Call, script: &str, args: &[&Path]) -> (Child, Call) {
+fn spawn(console: &ConsoleSession, call: Call, script: &str, args: &[&Path]) -> (Child, Call) {
     let mut cmd = Command::new(SH);
     cmd.arg("-c").arg(script).arg("sh").args(args);
     cmd.stdout(Stdio::from(call.stdout().unwrap()));
-    crate::process::spawn::spawn_reserved_for_test(cmd, call)
+    crate::process::spawn::spawn_reserved_for_test(console, cmd, call)
         .unwrap()
         .into_parts_for_test()
 }
@@ -49,15 +50,17 @@ fn fixture(name: &str) -> (PathBuf, PathBuf) {
 /// removes the iteration.
 #[test]
 fn a_call_borrows_from_its_iteration_and_the_owner_release_reclaims_it() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     let (root, input) = fixture("iteration-cycle");
-    let mut iteration = Iteration::admit(&root, std::slice::from_ref(&input)).unwrap();
+    let mut iteration = Iteration::admit(console, &root, std::slice::from_ref(&input)).unwrap();
     let dir = iteration.dir().to_path_buf();
     let out = iteration.output("copy.txt").unwrap();
-    let scratch = iteration.scratch("tmp").unwrap();
+    let scratch = iteration.scratch(console, "tmp").unwrap();
     assert!(scratch.is_dir() && scratch.starts_with(&dir));
     let call = iteration
         .call(
+            console,
             &[
                 (input.clone(), Access::Read),
                 (out.clone(), Access::Write),
@@ -68,20 +71,21 @@ fn a_call_borrows_from_its_iteration_and_the_owner_release_reclaims_it() {
         )
         .unwrap();
     let (mut child, call) = spawn(
+        console,
         call,
         "sleep 0.5; cat \"$1\" > \"$2\"; echo done",
         &[&input, &out],
     );
     let rival = LaunchSpec::new(root.clone(), Vec::new(), vec![out.clone()], None);
     assert!(
-        rival.launch(&[], &root, &[]).is_err(),
+        rival.launch(console, &[], &root, &[]).is_err(),
         "the iteration's output is reserved while the call runs"
     );
     assert!(child.wait().unwrap().success());
-    let spool = call.finish().unwrap();
+    let spool = call.finish(console).unwrap();
     assert_eq!(spool.preview(64).unwrap().bytes, b"done\n");
     assert_eq!(std::fs::read(&out).unwrap(), b"input\n");
-    iteration.release().unwrap();
+    iteration.release(console).unwrap();
     assert!(!dir.exists(), "the owner's release removes the iteration");
     assert!(input.exists(), "an input is never removed");
 }
@@ -91,43 +95,50 @@ fn a_call_borrows_from_its_iteration_and_the_owner_release_reclaims_it() {
 /// holds, and a call conflicting with a sibling borrow still held.
 #[test]
 fn conflicting_declarations_are_refused_at_the_call() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     let (root, input) = fixture("iteration-conflict");
     let outside = root.join("outside.txt");
     std::fs::write(&outside, b"").unwrap();
-    let mut iteration = Iteration::admit(&root, std::slice::from_ref(&input)).unwrap();
+    let mut iteration = Iteration::admit(console, &root, std::slice::from_ref(&input)).unwrap();
     let dir = iteration.dir().to_path_buf();
     let out = iteration.output("o").unwrap();
 
     let third = LaunchSpec::new(root.clone(), Vec::new(), vec![dir.join("x")], None);
-    assert!(third.launch(&[], &root, &[]).is_err());
+    assert!(third.launch(console, &[], &root, &[]).is_err());
 
     let err = iteration
-        .call(&[(input.clone(), Access::Write)], None, false)
+        .call(console, &[(input.clone(), Access::Write)], None, false)
         .unwrap_err();
     assert!(err.to_string().contains("read-only for the run"), "{err}");
     let err = iteration
-        .call(&[(outside.clone(), Access::Read)], None, false)
+        .call(console, &[(outside.clone(), Access::Read)], None, false)
         .unwrap_err();
     assert!(err.to_string().contains("not within"), "{err}");
 
     let first = iteration
-        .call(&[(out.clone(), Access::Write)], None, false)
+        .call(console, &[(out.clone(), Access::Write)], None, false)
         .unwrap();
     let err = iteration
-        .call(&[(out.clone(), Access::Read)], None, false)
+        .call(console, &[(out.clone(), Access::Read)], None, false)
         .unwrap_err();
     assert!(
         err.to_string().contains("overlaps"),
         "a sibling borrow still held: {err}"
     );
-    let spool = first.finish().unwrap();
+    let spool = first.finish(console).unwrap();
     let err = iteration
-        .call(&[(spool.path().to_path_buf(), Access::Write)], None, false)
+        .call(
+            console,
+            &[(spool.path().to_path_buf(), Access::Write)],
+            None,
+            false,
+        )
         .unwrap_err();
     assert!(err.to_string().contains("read-only for the run"), "{err}");
     iteration
         .call(
+            console,
             &[
                 (out.clone(), Access::Read),
                 (spool.path().to_path_buf(), Access::Read),
@@ -136,28 +147,29 @@ fn conflicting_declarations_are_refused_at_the_call() {
             false,
         )
         .unwrap()
-        .finish()
+        .finish(console)
         .unwrap();
-    iteration.release().unwrap();
+    iteration.release(console).unwrap();
 }
 
 /// brokkr's own scratch creation is a write admitted like a call's: a
 /// sibling borrow still reserving `scratch/` refuses it.
 #[test]
 fn scratch_creation_respects_a_sibling_borrow() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     let (root, input) = fixture("iteration-scratch-sibling");
-    let mut iteration = Iteration::admit(&root, std::slice::from_ref(&input)).unwrap();
+    let mut iteration = Iteration::admit(console, &root, std::slice::from_ref(&input)).unwrap();
     let area = iteration.dir().join("scratch");
     let reader = iteration
-        .call(&[(area.clone(), Access::Read)], None, false)
+        .call(console, &[(area.clone(), Access::Read)], None, false)
         .unwrap();
-    let err = iteration.scratch("tmp").unwrap_err();
+    let err = iteration.scratch(console, "tmp").unwrap_err();
     assert!(err.to_string().contains("overlaps"), "{err}");
     assert!(!area.join("tmp").exists());
-    reader.finish().unwrap();
-    iteration.scratch("tmp2").unwrap();
-    iteration.release().unwrap();
+    reader.finish(console).unwrap();
+    iteration.scratch(console, "tmp2").unwrap();
+    iteration.release(console).unwrap();
 }
 
 /// The veto resolves an input as the caller spelled it, at the call: a link
@@ -165,6 +177,7 @@ fn scratch_creation_respects_a_sibling_borrow() {
 /// where the input now resolves.
 #[test]
 fn the_veto_follows_an_input_spelling_retargeted_since_admission() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     let root = crate::test_scratch::scratch("reservations", "iteration-retarget");
     std::fs::create_dir_all(root.join("a/b")).unwrap();
@@ -172,16 +185,16 @@ fn the_veto_follows_an_input_spelling_retargeted_since_admission() {
     let link = root.join("link");
     std::os::unix::fs::symlink(root.join("a/b"), &link).unwrap();
     let input = link.join("..").join("in.txt");
-    let mut iteration = Iteration::admit(&root, std::slice::from_ref(&input)).unwrap();
+    let mut iteration = Iteration::admit(console, &root, std::slice::from_ref(&input)).unwrap();
     let out = iteration.dir().join("out");
     std::fs::create_dir(out.join("sub")).unwrap();
     std::fs::remove_file(&link).unwrap();
     std::os::unix::fs::symlink(out.join("sub"), &link).unwrap();
     let err = iteration
-        .call(&[(out.join("in.txt"), Access::Write)], None, false)
+        .call(console, &[(out.join("in.txt"), Access::Write)], None, false)
         .unwrap_err();
     assert!(err.to_string().contains("read-only for the run"), "{err}");
-    iteration.release().unwrap();
+    iteration.release(console).unwrap();
 }
 
 /// Crash mid-borrow: brokkr's own descriptors on the owner and the borrow
@@ -189,26 +202,30 @@ fn the_veto_follows_an_input_spelling_retargeted_since_admission() {
 /// iteration until the child is gone; the next one reclaims it.
 #[test]
 fn a_crash_mid_borrow_keeps_the_iteration_until_the_child_is_gone() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     let (root, input) = fixture("iteration-crash-mid");
-    let mut iteration = Iteration::admit(&root, std::slice::from_ref(&input)).unwrap();
+    let mut iteration = Iteration::admit(console, &root, std::slice::from_ref(&input)).unwrap();
     let dir = iteration.dir().to_path_buf();
-    let call = iteration.call(&[], None, false).unwrap();
-    let (mut child, call) = spawn(call, "exec sleep 30", &[]);
+    let call = iteration.call(console, &[], None, false).unwrap();
+    let (mut child, call) = spawn(console, call, "exec sleep 30", &[]);
     call.abandon_for_test();
     iteration.abandon_for_test();
 
-    let found = scan();
+    let found = scan(console);
     assert!(kept(&found, &dir), "{found:?}");
     assert!(
         dir.exists(),
         "the borrow the child carries pins the iteration"
     );
-    assert!(dir.exists() && kept(&scan(), &dir), "and keeps pinning it");
+    assert!(
+        dir.exists() && kept(&scan(console), &dir),
+        "and keeps pinning it"
+    );
 
     child.kill().unwrap();
     child.wait().unwrap();
-    let found = scan();
+    let found = scan(console);
     assert!(!kept(&found, &dir), "{found:?}");
     assert!(!dir.exists(), "reclaimed once the child is gone");
 }
@@ -217,16 +234,17 @@ fn a_crash_mid_borrow_keeps_the_iteration_until_the_child_is_gone() {
 /// either lease, so the next scan reclaims the iteration.
 #[test]
 fn a_crash_after_the_child_exited_is_reclaimed_by_the_next_scan() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     let (root, input) = fixture("iteration-crash-after");
-    let mut iteration = Iteration::admit(&root, std::slice::from_ref(&input)).unwrap();
+    let mut iteration = Iteration::admit(console, &root, std::slice::from_ref(&input)).unwrap();
     let dir = iteration.dir().to_path_buf();
-    let call = iteration.call(&[], None, false).unwrap();
-    let (mut child, call) = spawn(call, "echo gone", &[]);
+    let call = iteration.call(console, &[], None, false).unwrap();
+    let (mut child, call) = spawn(console, call, "echo gone", &[]);
     assert!(child.wait().unwrap().success());
     call.abandon_for_test();
     iteration.abandon_for_test();
-    let found = scan();
+    let found = scan(console);
     assert!(!kept(&found, &dir), "{found:?}");
     assert!(!dir.exists());
 }
@@ -235,20 +253,21 @@ fn a_crash_after_the_child_exited_is_reclaimed_by_the_next_scan() {
 /// iteration, and is the error; the scan after the holder is gone reclaims.
 #[test]
 fn an_owner_release_under_a_surviving_descendant_keeps_the_iteration() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     let (root, input) = fixture("iteration-survivor");
-    let mut iteration = Iteration::admit(&root, std::slice::from_ref(&input)).unwrap();
+    let mut iteration = Iteration::admit(console, &root, std::slice::from_ref(&input)).unwrap();
     let dir = iteration.dir().to_path_buf();
-    let call = iteration.call(&[], None, false).unwrap();
-    let (mut child, call) = spawn(call, "exec sleep 30", &[]);
-    let err = call.finish().unwrap_err();
+    let call = iteration.call(console, &[], None, false).unwrap();
+    let (mut child, call) = spawn(console, call, "exec sleep 30", &[]);
+    let err = call.finish(console).unwrap_err();
     assert!(err.to_string().contains("still held"), "{err}");
-    let err = iteration.release().unwrap_err();
+    let err = iteration.release(console).unwrap_err();
     assert!(err.to_string().contains("borrow"), "{err}");
     assert!(dir.exists());
     child.kill().unwrap();
     child.wait().unwrap();
-    assert!(!kept(&scan(), &dir));
+    assert!(!kept(&scan(console), &dir));
     assert!(!dir.exists());
 }
 
@@ -257,30 +276,31 @@ fn an_owner_release_under_a_surviving_descendant_keeps_the_iteration() {
 /// link leads.
 #[test]
 fn a_displaced_area_fails_the_next_creation() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     let (root, input) = fixture("iteration-displaced");
     let elsewhere = root.join("elsewhere");
     std::fs::create_dir_all(&elsewhere).unwrap();
-    let mut iteration = Iteration::admit(&root, std::slice::from_ref(&input)).unwrap();
+    let mut iteration = Iteration::admit(console, &root, std::slice::from_ref(&input)).unwrap();
     let dir = iteration.dir().to_path_buf();
 
     std::fs::rename(dir.join("stdout"), dir.join("moved")).unwrap();
     std::fs::create_dir(dir.join("stdout")).unwrap();
-    let err = iteration.call(&[], None, false).unwrap_err();
+    let err = iteration.call(console, &[], None, false).unwrap_err();
     assert!(err.to_string().contains("replaced"), "{err}");
     std::fs::remove_dir(dir.join("stdout")).unwrap();
     std::os::unix::fs::symlink(&elsewhere, dir.join("stdout")).unwrap();
-    assert!(iteration.call(&[], None, false).is_err());
+    assert!(iteration.call(console, &[], None, false).is_err());
 
     std::fs::rename(dir.join("scratch"), dir.join("moved-scratch")).unwrap();
     std::os::unix::fs::symlink(&elsewhere, dir.join("scratch")).unwrap();
-    assert!(iteration.scratch("tmp").is_err());
+    assert!(iteration.scratch(console, "tmp").is_err());
     assert_eq!(
         std::fs::read_dir(&elsewhere).unwrap().count(),
         0,
         "nothing made through a link"
     );
-    iteration.release().unwrap();
+    iteration.release(console).unwrap();
     assert!(!dir.exists());
     assert!(elsewhere.exists(), "a link's target is not the iteration's");
 }
@@ -290,27 +310,32 @@ fn a_displaced_area_fails_the_next_creation() {
 /// call that does not ask gets none.
 #[test]
 fn a_report_is_made_empty_reserved_and_read_back() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     let (root, input) = fixture("iteration-report");
-    let mut iteration = Iteration::admit(&root, std::slice::from_ref(&input)).unwrap();
+    let mut iteration = Iteration::admit(console, &root, std::slice::from_ref(&input)).unwrap();
     let dir = iteration.dir().to_path_buf();
-    let plain = iteration.call(&[], None, false).unwrap();
+    let plain = iteration.call(console, &[], None, false).unwrap();
     assert!(plain.report().is_none());
-    plain.finish().unwrap();
-    let call = iteration.call(&[], None, true).unwrap();
+    plain.finish(console).unwrap();
+    let call = iteration.call(console, &[], None, true).unwrap();
     let report = call.report().unwrap().to_path_buf();
     assert!(report.starts_with(dir.join("profile")));
     assert_eq!(std::fs::read(&report).unwrap(), b"");
     let err = iteration
-        .call(&[(report.clone(), Access::Read)], None, false)
+        .call(console, &[(report.clone(), Access::Read)], None, false)
         .unwrap_err();
     assert!(err.to_string().contains("overlaps"), "a held report: {err}");
     std::fs::write(&report, b"{}").unwrap();
-    call.finish().unwrap();
+    call.finish(console).unwrap();
     let mut read = String::new();
-    std::io::Read::read_to_string(&mut iteration.open_file(&report).unwrap(), &mut read).unwrap();
+    std::io::Read::read_to_string(
+        &mut iteration.open_file(console, &report).unwrap(),
+        &mut read,
+    )
+    .unwrap();
     assert_eq!(read, "{}");
-    iteration.release().unwrap();
+    iteration.release(console).unwrap();
     assert!(!dir.exists());
 }
 
@@ -318,37 +343,40 @@ fn a_report_is_made_empty_reserved_and_read_back() {
 /// whether there was more.
 #[test]
 fn a_spool_keeps_everything_and_previews_a_bounded_start() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     let (root, input) = fixture("iteration-spool");
-    let mut iteration = Iteration::admit(&root, std::slice::from_ref(&input)).unwrap();
-    let call = iteration.call(&[], None, false).unwrap();
+    let mut iteration = Iteration::admit(console, &root, std::slice::from_ref(&input)).unwrap();
+    let call = iteration.call(console, &[], None, false).unwrap();
     let (mut child, call) = spawn(
+        console,
         call,
         "i=0; while [ $i -lt 100 ]; do printf x; i=$((i+1)); done",
         &[],
     );
     assert!(child.wait().unwrap().success());
-    let spool = call.finish().unwrap();
+    let spool = call.finish(console).unwrap();
     let short = spool.preview(10).unwrap();
     assert_eq!((short.bytes.len(), short.truncated), (10, true));
     let whole = spool.preview(1000).unwrap();
     assert_eq!((whole.bytes.len(), whole.truncated), (100, false));
     assert_eq!(std::fs::metadata(spool.path()).unwrap().len(), 100);
-    iteration.release().unwrap();
+    iteration.release(console).unwrap();
 }
 
 #[test]
 fn output_and_scratch_names_are_single_components_given_once() {
+    let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
     let (root, input) = fixture("iteration-names");
-    let mut iteration = Iteration::admit(&root, std::slice::from_ref(&input)).unwrap();
+    let mut iteration = Iteration::admit(console, &root, std::slice::from_ref(&input)).unwrap();
     for bad in ["", ".", "..", "a/b"] {
         assert!(iteration.output(bad).is_err(), "{bad:?}");
-        assert!(iteration.scratch(bad).is_err(), "{bad:?}");
+        assert!(iteration.scratch(console, bad).is_err(), "{bad:?}");
     }
     iteration.output("x").unwrap();
     assert!(iteration.output("x").is_err());
-    iteration.scratch("x").unwrap();
-    assert!(iteration.scratch("x").is_err());
-    iteration.release().unwrap();
+    iteration.scratch(console, "x").unwrap();
+    assert!(iteration.scratch(console, "x").is_err());
+    iteration.release(console).unwrap();
 }

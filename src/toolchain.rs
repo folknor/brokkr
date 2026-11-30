@@ -60,6 +60,7 @@
 //! the lock only when the tree has an active policy or an interrupted edit to
 //! recover; with nothing to apply or restore they stay lock-free.
 
+use crate::output::ConsoleSession;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -69,22 +70,26 @@ use crate::output;
 use crate::tree_policy::Fence;
 
 /// Restore leftover pins in the reserved checkout when disabling is off.
-pub(crate) fn recover(dir: &Directory) -> Result<(), DevError> {
+pub(crate) fn recover(console: &ConsoleSession, dir: &Directory) -> Result<(), DevError> {
     let Some(fence) = crate::tree_policy::fence() else {
         return Err(DevError::Interrupted);
     };
-    for error in recover_fenced(dir, &fence) {
-        output::warn(&error.to_string());
+    for error in recover_fenced(console, dir, &fence) {
+        console.warn(&error.to_string());
     }
     Ok(())
 }
 
 /// Restore every leftover pin in the reserved checkout. The caller holds the
 /// fence (the watchdog holds the one it took over).
-pub(crate) fn recover_fenced(dir: &Directory, _fence: &Fence) -> Vec<DevError> {
+pub(crate) fn recover_fenced(
+    console: &ConsoleSession,
+    dir: &Directory,
+    _fence: &Fence,
+) -> Vec<DevError> {
     FILES
         .into_iter()
-        .filter_map(|name| restore_pin(dir, name).err())
+        .filter_map(|name| restore_pin(console, dir, name).err())
         .collect()
 }
 
@@ -94,7 +99,7 @@ fn aside_name(name: &str) -> PathBuf {
 
 /// Put one pin back, relative to the reserved checkout's descriptor, so a
 /// checkout path that now names another directory is never touched.
-fn restore_pin(dir: &Directory, name: &str) -> Result<(), DevError> {
+fn restore_pin(console: &ConsoleSession, dir: &Directory, name: &str) -> Result<(), DevError> {
     let aside = aside_name(name);
     match dir.rename(&aside, Path::new(name)) {
         Ok(()) => Ok(()),
@@ -102,7 +107,7 @@ fn restore_pin(dir: &Directory, name: &str) -> Result<(), DevError> {
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             // A recreated pin is current. Use the same precedence here as
             // activation uses for a stale sidecar beside a current pin.
-            discard_superseded_pin(dir, name)
+            discard_superseded_pin(console, dir, name)
         }
         Err(error) => Err(DevError::Io(std::io::Error::new(
             error.kind(),
@@ -114,11 +119,15 @@ fn restore_pin(dir: &Directory, name: &str) -> Result<(), DevError> {
     }
 }
 
-fn discard_superseded_pin(dir: &Directory, name: &str) -> Result<(), DevError> {
+fn discard_superseded_pin(
+    console: &ConsoleSession,
+    dir: &Directory,
+    name: &str,
+) -> Result<(), DevError> {
     let aside = aside_name(name);
     match dir.remove(&aside) {
         Ok(()) => {
-            output::warn(&format!(
+            console.warn(&format!(
                 "disable_toolchain: kept the current {}; discarded {}",
                 output::path(&dir.path.join(name)),
                 output::path(&dir.path.join(&aside))
@@ -166,6 +175,7 @@ pub(crate) fn moved_paths() -> impl Iterator<Item = (&'static str, PathBuf)> {
 /// Guard that has moved a project's toolchain file(s) aside and restores them
 /// when dropped. An empty guard (no files found) is a harmless no-op.
 pub struct DisabledToolchain {
+    console: ConsoleSession,
     /// The reserved checkout, whose descriptor every move is relative to.
     dir: Arc<Directory>,
     /// The pin names moved aside (or adopted), to rename back on drop.
@@ -185,34 +195,42 @@ impl DisabledToolchain {
     /// under one hold of the fence, so the watchdog's recovery never
     /// interleaves with a move (it could otherwise delete, as a stale
     /// sidecar, a pin moved into that name after it looked).
-    pub(crate) fn activate(dir: &Arc<Directory>) -> Result<Self, DevError> {
+    pub(crate) fn activate(
+        console: &ConsoleSession,
+        dir: &Arc<Directory>,
+    ) -> Result<Self, DevError> {
         let Some(fence) = crate::tree_policy::fence() else {
             return Err(DevError::Interrupted);
         };
         let mut moved = Vec::new();
-        if let Err(error) = move_aside(dir, &mut moved) {
+        if let Err(error) = move_aside(console, dir, &mut moved) {
             for name in &moved {
-                if let Err(undo) = restore_pin(dir, name) {
-                    output::warn(&undo.to_string());
+                if let Err(undo) = restore_pin(console, dir, name) {
+                    console.warn(&undo.to_string());
                 }
             }
             return Err(error);
         }
         drop(fence);
         Ok(Self {
+            console: console.clone(),
             dir: Arc::clone(dir),
             moved,
         })
     }
 }
 
-fn move_aside(dir: &Directory, moved: &mut Vec<&'static str>) -> Result<(), DevError> {
+fn move_aside(
+    console: &ConsoleSession,
+    dir: &Directory,
+    moved: &mut Vec<&'static str>,
+) -> Result<(), DevError> {
     for name in FILES {
         let orig = Path::new(name);
         let aside = aside_name(name);
         if exists(dir, orig)? {
             if exists(dir, &aside)? {
-                discard_superseded_pin(dir, name)?;
+                discard_superseded_pin(console, dir, name)?;
             }
             // Hide the intact pin for the locked window. A sidecar created
             // concurrently must not be overwritten.
@@ -231,7 +249,7 @@ fn move_aside(dir: &Directory, moved: &mut Vec<&'static str>) -> Result<(), DevE
             // Config-derived and identical on every run: the run log when the
             // command keeps one, else the console (most locked commands keep
             // none, and a log-only line would vanish).
-            output::detail_or_console(&format!(
+            console.detail_or_console(&format!(
                 "toolchain disabled: {} moved aside",
                 output::path(&dir.path.join(name))
             ));
@@ -241,7 +259,7 @@ fn move_aside(dir: &Directory, moved: &mut Vec<&'static str>) -> Result<(), DevE
             // returns to normal afterwards. Worth saying: it means an earlier
             // run did not clean up after itself.
             moved.push(name);
-            output::warn(&format!(
+            console.warn(&format!(
                 "adopting stale {} left by an interrupted run; it is restored when this command ends",
                 output::path(&dir.path.join(&aside))
             ));
@@ -252,13 +270,14 @@ fn move_aside(dir: &Directory, moved: &mut Vec<&'static str>) -> Result<(), DevE
 
 impl Drop for DisabledToolchain {
     fn drop(&mut self) {
+        let console = &self.console;
         // After a watchdog takeover the watchdog restores; skip.
         let Some(_fence) = crate::tree_policy::fence() else {
             return;
         };
         for name in &self.moved {
-            if let Err(error) = restore_pin(&self.dir, name) {
-                output::warn(&error.to_string());
+            if let Err(error) = restore_pin(console, &self.dir, name) {
+                console.warn(&error.to_string());
             }
         }
     }
@@ -284,18 +303,22 @@ mod tests {
         Arc::new(Directory::open(dir).unwrap())
     }
 
-    fn activate(dir: &Path) -> Result<DisabledToolchain, DevError> {
-        DisabledToolchain::activate(&open(dir))
+    fn activate(
+        console: &crate::output::ConsoleSession,
+        dir: &Path,
+    ) -> Result<DisabledToolchain, DevError> {
+        DisabledToolchain::activate(console, &open(dir))
     }
 
     #[test]
     fn moves_aside_and_restores_on_drop() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = tmpdir("roundtrip");
         let toml = dir.join("rust-toolchain.toml");
         fs::write(&toml, "[toolchain]\nchannel = \"nightly\"\n").unwrap();
 
         {
-            let _guard = activate(&dir).unwrap();
+            let _guard = activate(console, &dir).unwrap();
             // Disabled: original gone, sidecar present.
             assert!(!toml.exists());
             assert!(dir.join(format!("rust-toolchain.toml{SUFFIX}")).exists());
@@ -311,8 +334,9 @@ mod tests {
 
     #[test]
     fn no_file_is_a_noop() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = tmpdir("noop");
-        let guard = activate(&dir).unwrap();
+        let guard = activate(console, &dir).unwrap();
         assert!(guard.moved.is_empty());
         drop(guard);
         // Nothing created.
@@ -321,11 +345,12 @@ mod tests {
 
     #[test]
     fn handles_both_file_names() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = tmpdir("both_names");
         fs::write(dir.join("rust-toolchain.toml"), "a").unwrap();
         fs::write(dir.join("rust-toolchain"), "b").unwrap();
         {
-            let _guard = activate(&dir).unwrap();
+            let _guard = activate(console, &dir).unwrap();
             assert!(!dir.join("rust-toolchain.toml").exists());
             assert!(!dir.join("rust-toolchain").exists());
         }
@@ -338,6 +363,7 @@ mod tests {
 
     #[test]
     fn stale_sidecar_beside_current_original_is_not_clobbered() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = tmpdir("both_present");
         // A current original plus a stale sidecar from a prior aborted run.
         let toml = dir.join("rust-toolchain.toml");
@@ -346,7 +372,7 @@ mod tests {
         fs::write(&aside, "stale").unwrap();
 
         {
-            let _guard = activate(&dir).unwrap();
+            let _guard = activate(console, &dir).unwrap();
             // Disabled during the run: original moved aside.
             assert!(!toml.exists());
             assert!(aside.exists());
@@ -358,13 +384,14 @@ mod tests {
 
     #[test]
     fn adopts_leftover_sidecar_from_aborted_run() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = tmpdir("leftover");
         // Simulate a prior hard-killed run: only the sidecar exists.
         let aside = dir.join(format!("rust-toolchain.toml{SUFFIX}"));
         fs::write(&aside, "pinned").unwrap();
 
         {
-            let _guard = activate(&dir).unwrap();
+            let _guard = activate(console, &dir).unwrap();
             // Still disabled during this run.
             assert!(!dir.join("rust-toolchain.toml").exists());
             assert!(aside.exists());
@@ -376,6 +403,7 @@ mod tests {
 
     #[test]
     fn drop_and_watchdog_keep_a_recreated_pin() {
+        let console = &crate::output::ConsoleSession::new();
         for watchdog in [false, true] {
             let dir = tmpdir(if watchdog {
                 "recreated_watchdog"
@@ -385,11 +413,11 @@ mod tests {
             let orig = dir.join("rust-toolchain.toml");
             let aside = dir.join(format!("rust-toolchain.toml{SUFFIX}"));
             fs::write(&orig, "saved").unwrap();
-            let guard = activate(&dir).unwrap();
+            let guard = activate(console, &dir).unwrap();
             fs::write(&orig, "current").unwrap();
             if watchdog {
                 let fence = crate::tree_policy::fence().unwrap();
-                assert!(super::recover_fenced(&open(&dir), &fence).is_empty());
+                assert!(super::recover_fenced(console, &open(&dir), &fence).is_empty());
                 drop(fence);
                 assert!(!aside.exists());
             }
@@ -401,6 +429,7 @@ mod tests {
 
     #[test]
     fn moves_go_to_the_reserved_directory_not_the_path() {
+        let console = &crate::output::ConsoleSession::new();
         let root = tmpdir("retarget");
         let first = root.join("first");
         let second = root.join("second");
@@ -409,7 +438,7 @@ mod tests {
         fs::write(first.join("rust-toolchain.toml"), "first").unwrap();
         let link = root.join("checkout");
         std::os::unix::fs::symlink(&first, &link).unwrap();
-        let guard = activate(&link).unwrap();
+        let guard = activate(console, &link).unwrap();
         // The checkout path now names another directory with its own pin.
         fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(&second, &link).unwrap();
@@ -428,6 +457,7 @@ mod tests {
 
     #[test]
     fn a_failed_later_move_puts_back_the_earlier_one() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = tmpdir("rollback");
         let toml = dir.join("rust-toolchain.toml");
         fs::write(&toml, "a").unwrap();
@@ -435,7 +465,7 @@ mod tests {
         // stale sidecar fails after the first pin has moved.
         fs::write(dir.join("rust-toolchain"), "b").unwrap();
         fs::create_dir(dir.join(format!("rust-toolchain{SUFFIX}"))).unwrap();
-        assert!(activate(&dir).is_err());
+        assert!(activate(console, &dir).is_err());
         assert_eq!(fs::read_to_string(&toml).unwrap(), "a");
     }
 }

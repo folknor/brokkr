@@ -10,6 +10,7 @@
 //! the ambiguity check and visit identity still consult the live
 //! filesystem.
 
+use crate::output::ConsoleSession;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
@@ -92,8 +93,12 @@ pub(crate) struct Root {
 
 /// Every workspace target as a root: `test` targets are test roots, every
 /// other kind (unknown ones included) a production root.
-pub(crate) fn workspace_roots(root: &Path) -> Result<Vec<Root>, DevError> {
+pub(crate) fn workspace_roots(
+    console: &ConsoleSession,
+    root: &Path,
+) -> Result<Vec<Root>, DevError> {
     let metadata = crate::cargo::metadata::load(
+        console,
         root,
         crate::cargo::metadata::Query::workspace(),
         &[],

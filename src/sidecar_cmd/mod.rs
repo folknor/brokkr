@@ -11,6 +11,7 @@
 //! run is read one child of each selected iteration at a time (`bench.rs`),
 //! and the views (`views.rs`) are written once over either (`source.rs`).
 
+use crate::output::ConsoleSession;
 mod bench;
 mod source;
 mod views;
@@ -65,20 +66,21 @@ pub(crate) fn view_selector_hint() -> &'static str {
 
 /// Validate the typed selection before printing provenance or reading evidence.
 fn resolve_run_filter(
+    console: &ConsoleSession,
     store: &db::RunStore,
     id: &db::RunId,
     run_arg: Option<&str>,
 ) -> Result<Option<usize>, DevError> {
     let (best_idx, total) = store.query_sidecar_meta(id)?;
     let run_filter = typed_run_filter(id, run_arg, best_idx, total)?;
-    crate::sidecar_fmt::print_run_info(store, id, run_filter)?;
-    warn_about_stored_capture(store, id, run_filter)?;
+    crate::sidecar_fmt::print_run_info(console, store, id, run_filter)?;
+    warn_about_stored_capture(console, store, id, run_filter)?;
     if total > 1 {
         let showing = match run_filter {
             Some(idx) => format!("run {idx}/{total}"),
             None => "all runs".to_owned(),
         };
-        output::sidecar_msg(&format!("showing {showing} (use --run to override)"));
+        console.sidecar_msg(&format!("showing {showing} (use --run to override)"));
     }
     Ok(run_filter)
 }
@@ -113,30 +115,31 @@ fn parse_run_index(value: &str) -> Result<usize, DevError> {
 }
 
 fn warn_about_stored_capture(
+    console: &ConsoleSession,
     store: &db::RunStore,
     id: &db::RunId,
     run_idx: Option<usize>,
 ) -> Result<(), DevError> {
     let truncated = store.query_sidecar_truncated_runs(id, run_idx)?;
     if truncated.contains(&None) {
-        warn_capture_loss(id, "all");
+        warn_capture_loss(console, id, "all");
     }
     for idx in truncated.into_iter().flatten() {
-        warn_capture_loss(id, &idx.to_string());
+        warn_capture_loss(console, id, &idx.to_string());
     }
     // A separate fact from truncation: every record may have arrived intact
     // and still sit off the sample clock. One line per run, so `--run all`
     // and `--compare` never fold several runs' counts into one.
     for (run, outliers) in store.query_sidecar_clock_outliers(id, run_idx)? {
         if let Some(message) = outliers.message(&format!("sidecar {} --run {run}", id.as_str())) {
-            output::sidecar_warn(&message);
+            console.query_warn(&message);
         }
     }
     Ok(())
 }
 
-fn warn_capture_loss(id: &db::RunId, selection: &str) {
-    output::sidecar_warn(&format!(
+fn warn_capture_loss(console: &ConsoleSession, id: &db::RunId, selection: &str) {
+    console.query_warn(&format!(
         "sidecar {} --run {selection}: stored sidecar trajectory is incomplete: \
          a capture limit was reached, FIFO lines were rejected or left unread, \
          child output was cut, or (for a run stored before sidecar.db v10) \
@@ -154,6 +157,7 @@ struct Stores {
 }
 
 pub(crate) fn cmd_sidecar(
+    console: &ConsoleSession,
     dev_config: &DevConfig,
     project_root: &Path,
     project: &str,
@@ -173,12 +177,14 @@ pub(crate) fn cmd_sidecar(
     // it fails `brokkr results`: an unanswerable history is not an empty one.
     let bench = BenchReader::open(project, dev_config.results_server.as_ref())?;
     if !typed.has_sidecar_db() && bench.is_none() {
-        output::result_msg("no sidecar.db found");
+        console.result_msg("no sidecar.db found");
         return Ok(());
     }
     let stores = Stores { typed, bench };
     let uuid = match &q.view {
-        SidecarView::Compare { operands: (a, b) } => return run_compare(&stores, a, b, q.human),
+        SidecarView::Compare { operands: (a, b) } => {
+            return run_compare(console, &stores, a, b, q.human);
+        }
         SidecarView::Summary { uuid }
         | SidecarView::Samples { uuid }
         | SidecarView::Markers { uuid }
@@ -187,14 +193,14 @@ pub(crate) fn cmd_sidecar(
         | SidecarView::Stalls { uuid }
         | SidecarView::Stat { uuid, .. } => uuid,
     };
-    with_resolved(&stores, uuid, q, |src| match &q.view {
-        SidecarView::Summary { .. } => views::phase_summary(src, q),
-        SidecarView::Samples { .. } => views::samples(src, q),
-        SidecarView::Markers { .. } => views::markers(src, q),
-        SidecarView::Durations { .. } => views::durations(src, q),
-        SidecarView::Counters { .. } => views::counters(src, q),
-        SidecarView::Stalls { .. } => views::stalls(src, q),
-        SidecarView::Stat { field, .. } => views::stat(src, field, q),
+    with_resolved(console, &stores, uuid, q, |src| match &q.view {
+        SidecarView::Summary { .. } => views::phase_summary(console, src, q),
+        SidecarView::Samples { .. } => views::samples(console, src, q),
+        SidecarView::Markers { .. } => views::markers(console, src, q),
+        SidecarView::Durations { .. } => views::durations(console, src, q),
+        SidecarView::Counters { .. } => views::counters(console, src, q),
+        SidecarView::Stalls { .. } => views::stalls(console, src, q),
+        SidecarView::Stat { field, .. } => views::stat(console, src, field, q),
         SidecarView::Compare { .. } => Ok(()),
     })
 }
@@ -279,23 +285,24 @@ fn ambiguous(prefix: &str, typed: &[db::RunId], bench: &[String]) -> DevError {
 }
 
 /// The message for a prefix that names nothing readable here.
-fn report_missing(found: &Found, missing: &str) {
+fn report_missing(console: &ConsoleSession, found: &Found, missing: &str) {
     match found {
-        Found::NoSidecarDb => output::result_msg("no sidecar.db found"),
+        Found::NoSidecarDb => console.result_msg("no sidecar.db found"),
         Found::Missing { elsewhere } if !elsewhere.is_empty() => {
             for (uuid, project) in elsewhere {
-                output::result_msg(&format!(
+                console.result_msg(&format!(
                     "script-bench run {} belongs to project {project}; `brokkr sidecar` reads \
                      the current project's runs",
                     db::short_uuid(uuid)
                 ));
             }
         }
-        _ => output::result_msg(missing),
+        _ => console.result_msg(missing),
     }
 }
 
 fn with_resolved(
+    console: &ConsoleSession,
     stores: &Stores,
     prefix: &str,
     q: &SidecarQuery,
@@ -318,14 +325,14 @@ fn with_resolved(
         Found::Bench(run) => {
             let run = bench::select(*run, q.run.as_deref(), q.child)?;
             if !run.has_child() {
-                run.print_header();
-                output::result_msg(&run.no_child_message());
+                run.print_header(console);
+                console.result_msg(&run.no_child_message());
                 return Ok(());
             }
             view(&Source::Bench(Box::new(run)))
         }
         found => {
-            report_missing(&found, "no sidecar data for this result");
+            report_missing(console, &found, "no sidecar data for this result");
             Ok(())
         }
     }
@@ -341,7 +348,11 @@ enum Side {
 /// its best run; a bench side its result iteration unless `/ITER` names
 /// another, and the iteration's sole child unless `/CHILD` names one. A
 /// bench run without a result never compares, whatever the operand says.
-fn compare_side(stores: &Stores, operand: &CompareOperand) -> Result<Option<Side>, DevError> {
+fn compare_side(
+    console: &ConsoleSession,
+    stores: &Stores,
+    operand: &CompareOperand,
+) -> Result<Option<Side>, DevError> {
     let CompareOperand { value, prefix, .. } = operand;
     match resolve(stores, prefix)? {
         Found::Typed(id) => {
@@ -372,7 +383,7 @@ fn compare_side(stores: &Stores, operand: &CompareOperand) -> Result<Option<Side
             Ok(Some(Side::Bench(Box::new(run))))
         }
         found => {
-            report_missing(&found, "one or both results have no sidecar data");
+            report_missing(console, &found, "one or both results have no sidecar data");
             Ok(None)
         }
     }
@@ -387,7 +398,7 @@ struct SideData {
     process: Process,
 }
 
-fn side_data(stores: &Stores, side: &Side) -> Result<SideData, DevError> {
+fn side_data(console: &ConsoleSession, stores: &Stores, side: &Side) -> Result<SideData, DevError> {
     match side {
         Side::Typed { id, best } => Ok(SideData {
             uuid: id.as_str().to_owned(),
@@ -405,7 +416,7 @@ fn side_data(stores: &Stores, side: &Side) -> Result<SideData, DevError> {
                 child: Some((iteration, child)),
                 samples: run.samples(Some(iteration)).0,
                 markers: run.markers(Some(iteration)),
-                process: run.process(iteration),
+                process: run.process(console, iteration),
             })
         }
     }
@@ -415,6 +426,7 @@ fn side_data(stores: &Stores, side: &Side) -> Result<SideData, DevError> {
 /// boundaries and sink ends are not compared here, deliberately: the view is
 /// process-only (`docs/commands/measure.md`, Marker and counter rules).
 fn run_compare(
+    console: &ConsoleSession,
     stores: &Stores,
     a: &CompareOperand,
     b: &CompareOperand,
@@ -422,25 +434,27 @@ fn run_compare(
 ) -> Result<(), DevError> {
     // The request checked both operands' syntax. If A is missing, skip B's
     // history lookup since there can be no timeline to compare.
-    let Some(a) = compare_side(stores, a)? else {
+    let Some(a) = compare_side(console, stores, a)? else {
         return Ok(());
     };
-    let Some(b) = compare_side(stores, b)? else {
+    let Some(b) = compare_side(console, stores, b)? else {
         return Ok(());
     };
     for side in [&a, &b] {
         match side {
-            Side::Typed { id, best } => warn_about_stored_capture(&stores.typed, id, Some(*best))?,
-            Side::Bench(run) => run.warn_capture(),
+            Side::Typed { id, best } => {
+                warn_about_stored_capture(console, &stores.typed, id, Some(*best))?;
+            }
+            Side::Bench(run) => run.warn_capture(console),
         }
     }
-    let mut data_a = side_data(stores, &a)?;
-    let mut data_b = side_data(stores, &b)?;
+    let mut data_a = side_data(console, stores, &a)?;
+    let mut data_b = side_data(console, stores, &b)?;
     // A typed side without samples has no timeline to compare; a bench
     // child's interval is known whether or not a sample landed in it.
     let empty = |d: &SideData| d.process == Process::Sampled && d.samples.is_empty();
     if empty(&data_a) || empty(&data_b) {
-        output::result_msg("one or both results have no sidecar data");
+        console.result_msg("one or both results have no sidecar data");
         return Ok(());
     }
     for (side, data) in [(&a, &mut data_a), (&b, &mut data_b)] {
@@ -481,6 +495,7 @@ mod tests {
     #[test]
     #[allow(clippy::unwrap_used)]
     fn typed_capture_warnings_name_each_affected_run_on_stderr() {
+        let console = &crate::output::ConsoleSession::new();
         const CHILD: &str = "BROKKR_SIDECAR_CAPTURE_TEST_CHILD";
         const UUID: &str = "0123456789abcdef";
         const MISSING_META: &str = "fedcba9876543210";
@@ -515,10 +530,10 @@ mod tests {
             let store = db::RunStore::open_read_only(&root.join("results.db"), &path).unwrap();
             let id = db::RunId::new(UUID.to_owned());
             for selected in [Some(0), Some(1), None] {
-                warn_about_stored_capture(&store, &id, selected).unwrap();
+                warn_about_stored_capture(console, &store, &id, selected).unwrap();
             }
             let id = db::RunId::new(MISSING_META.to_owned());
-            warn_about_stored_capture(&store, &id, None).unwrap();
+            warn_about_stored_capture(console, &store, &id, None).unwrap();
             return;
         }
         let capture = std::process::Command::new(std::env::current_exe().unwrap())

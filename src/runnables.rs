@@ -8,6 +8,7 @@
 //! `profile`/`debug` default shared by both commands (release when unset,
 //! matching `brokkr test`; `--debug`/`--release`/`--profile` override).
 
+use crate::output::ConsoleSession;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -74,12 +75,16 @@ struct Discovered {
 
 /// Discover every bin and executable example target in the workspace via
 /// `cargo metadata --no-deps`.
-fn discover(project_root: &Path, env: &[(String, String)]) -> Result<Discovered, DevError> {
+fn discover(
+    console: &ConsoleSession,
+    project_root: &Path,
+    env: &[(String, String)],
+) -> Result<Discovered, DevError> {
     let env: Vec<_> = env
         .iter()
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
-    let metadata = metadata::load(project_root, Query::workspace(), &env, None)?;
+    let metadata = metadata::load(console, project_root, Query::workspace(), &env, None)?;
     runnables_of(&metadata)
 }
 
@@ -153,6 +158,7 @@ fn index_line(r: &Runnable) -> String {
 /// examples is refused naming them, and one shared with an executable
 /// target resolves to that target.
 fn resolve_target<'a>(
+    console: &ConsoleSession,
     discovered: &'a Discovered,
     cfg: Option<&BinConfig>,
     name: Option<&str>,
@@ -222,7 +228,7 @@ fn resolve_target<'a>(
                 msg.push('\n');
             }
             msg.push_str("run one with `brokkr run <name>`, or set [bin] default");
-            output::run_msg(msg.trim_end());
+            console.run_msg(msg.trim_end());
             return Ok(None);
         }
     };
@@ -242,6 +248,7 @@ fn resolve_target<'a>(
 /// the commit may predate a target, or carry one the live tree dropped.
 #[allow(clippy::too_many_arguments)]
 pub fn cmd_run(
+    console: &ConsoleSession,
     build_root: &Path,
     run_dir: &Path,
     cfg: Option<&BinConfig>,
@@ -252,9 +259,9 @@ pub fn cmd_run(
     lock: Option<&crate::lockfile::LockGuard>,
 ) -> Result<(), DevError> {
     // Discovery, the captured build and the launching Cargo share the pins.
-    let env = worktree_env(build_root)?;
-    let discovered = discover(build_root, &env)?;
-    let Some(target) = resolve_target(&discovered, cfg, name)? else {
+    let env = worktree_env(console, build_root)?;
+    let discovered = discover(console, build_root, &env)?;
+    let Some(target) = resolve_target(console, &discovered, cfg, name)? else {
         return Ok(());
     };
     let lock = lock.ok_or_else(|| DevError::Internal("run requires the brokkr lock".into()))?;
@@ -262,7 +269,7 @@ pub fn cmd_run(
     let purpose = crate::build_purpose::Purpose::Run;
     let shape = crate::build_purpose::resolve(crate::build_purpose::Request {
         purpose,
-        profile: build_profile(cfg, choice).into(),
+        profile: build_profile(console, cfg, choice).into(),
         packages: vec!["-p".into(), target.package.clone()],
         features: crate::build_purpose::Features::values(feat.features, feat.all, feat.no_default),
         unification: Vec::new(),
@@ -283,10 +290,11 @@ pub fn cmd_run(
     build_args.extend(selection.iter().cloned());
     build_args.push("--message-format=json".into());
     // Cover evaluation, preflight and the handoff between the two cargos.
-    let _interrupts = crate::shutdown::SigtermGuard::install();
-    let inputs = CargoInputs::prepare(&build_args, build_root, &shape.env)?;
-    let launch = prepare_launch(build_root, run_dir, &inputs)?;
+    let _interrupts = crate::shutdown::SigtermGuard::install(console);
+    let inputs = CargoInputs::prepare(console, &build_args, build_root, &shape.env)?;
+    let launch = prepare_launch(console, build_root, run_dir, &inputs)?;
     crate::build::cargo_captured(
+        console,
         &build_args,
         crate::build::CargoCaptureEnv::Prepared(&inputs),
         build_root,
@@ -305,7 +313,7 @@ pub fn cmd_run(
             Some(prepared)
         }
         RunLaunch::Plain(why) => {
-            output::run_msg(&format!(
+            console.run_msg(&format!(
                 "{why}, so brokkr cannot place its launch helper; launching with plain cargo run"
             ));
             None
@@ -321,13 +329,14 @@ pub fn cmd_run(
     // exiting 1 only lost the code.
     let arg_refs: Vec<&str> = cargo_args.iter().map(String::as_str).collect();
     let ended = output::child::run_passthrough_full_env(
+        console,
         Path::new("cargo"),
         &arg_refs,
         build_root,
         inputs.env(),
         lock,
     );
-    finish_run(&target.name, ended, prepared.as_ref())
+    finish_run(console, &target.name, ended, prepared.as_ref())
 }
 
 /// The launch that preflight admitted. The plain fallback uses Cargo's
@@ -338,6 +347,7 @@ enum RunLaunch {
 }
 
 fn prepare_launch(
+    console: &ConsoleSession,
     build_root: &Path,
     run_dir: &Path,
     inputs: &CargoInputs,
@@ -346,6 +356,7 @@ fn prepare_launch(
     // This validates the admitted environment and the current Cargo config.
     // Cargo reads the config files again on launch, after the captured build.
     match crate::launch::runner::preflight(
+        console,
         build_root,
         crate::rustflags::EffectiveEnv::full(inputs.env()),
     )? {
@@ -361,7 +372,7 @@ fn prepare_launch(
                 cwd: (build_root != run_dir).then(|| run_dir.to_path_buf()),
                 runner,
             };
-            Prepared::new(&plan, &triple, string).map(RunLaunch::ThroughHelper)
+            Prepared::new(console, &plan, &triple, string).map(RunLaunch::ThroughHelper)
         }
         Preflight::Blocked(why) if build_root == run_dir => Ok(RunLaunch::Plain(why)),
         Preflight::Blocked(why) => Err(DevError::Refused(format!(
@@ -407,17 +418,18 @@ const CARGO_FAILED: i32 = 101;
 /// Report the run's elapsed time and forward the exit code once the receipt,
 /// if expected, permits it. The supervisor handles signal deaths and stops.
 fn finish_run(
+    console: &ConsoleSession,
     name: &str,
     ended: Result<PassthroughOutput, DevError>,
     prepared: Option<&Prepared>,
 ) -> Result<(), DevError> {
     if matches!(ended, Err(DevError::Interrupted)) {
-        output::run_msg(&format!("{name} interrupted"));
+        console.run_msg(&format!("{name} interrupted"));
     }
     let ended = ended?;
     let code = ended.ending.exit_code().unwrap_or(EXIT_SUCCESS);
     let receipt = prepared.map(Prepared::receipt).transpose()?;
-    output::run_msg(&runtime_line(name, code, ended.elapsed, receipt.as_ref())?);
+    console.run_msg(&runtime_line(name, code, ended.elapsed, receipt.as_ref())?);
     match code {
         EXIT_SUCCESS => Ok(()),
         code => Err(DevError::ExitCode(code)),
@@ -431,8 +443,11 @@ pub(crate) struct PendingLaunch {
 }
 
 impl PendingLaunch {
-    pub(crate) fn probe(self) -> Result<crate::launch::probed::Program, DevError> {
-        let env = self.built.probe(&self.path)?;
+    pub(crate) fn probe(
+        self,
+        console: &ConsoleSession,
+    ) -> Result<crate::launch::probed::Program, DevError> {
+        let env = self.built.probe(console, &self.path)?;
         Ok(crate::launch::probed::Program {
             path: self.path,
             env,
@@ -442,6 +457,7 @@ impl PendingLaunch {
 
 /// Build and snapshot a target that will be launched directly.
 pub(crate) fn cmd_build_probed(
+    console: &ConsoleSession,
     build_root: &Path,
     store: &Path,
     cfg: Option<&BinConfig>,
@@ -449,13 +465,13 @@ pub(crate) fn cmd_build_probed(
     choice: Option<crate::build::RustProfile>,
     feat: &FeatureArgs<'_>,
 ) -> Result<Option<PendingLaunch>, DevError> {
-    let discovered = discover(build_root, &worktree_env(build_root)?)?;
-    let Some(target) = resolve_target(&discovered, cfg, name)? else {
+    let discovered = discover(console, build_root, &worktree_env(console, build_root)?)?;
+    let Some(target) = resolve_target(console, &discovered, cfg, name)? else {
         return Ok(None);
     };
-    let config = build_config(target, build_profile(cfg, choice), feat);
-    let built = crate::build::cargo_build_probed(&config, build_root, None)?;
-    let (path, _) = snapshot_executable(&build_root.join(&built.path), store)?;
+    let config = build_config(target, build_profile(console, cfg, choice), feat);
+    let built = crate::build::cargo_build_probed(console, &config, build_root, None)?;
+    let (path, _) = snapshot_executable(console, &build_root.join(&built.path), store)?;
     let path = std::path::absolute(path)?;
     Ok(Some(PendingLaunch { path, built }))
 }
@@ -463,6 +479,7 @@ pub(crate) fn cmd_build_probed(
 /// Probe the peer, probe the outer program, and run the outer snapshot
 /// from the live invocation directory.
 pub(crate) fn cmd_run_built(
+    console: &ConsoleSession,
     peer: PendingLaunch,
     outer: PendingLaunch,
     run_dir: &Path,
@@ -472,18 +489,24 @@ pub(crate) fn cmd_run_built(
     use crate::launch::probed::{PeerLauncher, peer_additions};
 
     let name = outer.built.target.clone();
-    let peer = peer.probe()?;
-    let outer = outer.probe()?;
-    let launcher = PeerLauncher::new()?;
+    let peer = peer.probe(console)?;
+    let outer = outer.probe(console)?;
+    let launcher = PeerLauncher::new(console)?;
     let env = outer
         .env
         .with_additions(peer_additions(&launcher.path, &peer.path));
     // The same map the outer program starts with is the peer plan's base.
-    launcher.install(&peer, &env)?;
+    launcher.install(console, &peer, &env)?;
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let ended =
-        output::child::run_passthrough_full_env(&outer.path, &arg_refs, run_dir, &env, lock);
-    finish_run(&name, ended, None)
+    let ended = output::child::run_passthrough_full_env(
+        console,
+        &outer.path,
+        &arg_refs,
+        run_dir,
+        &env,
+        lock,
+    );
+    finish_run(console, &name, ended, None)
 }
 
 /// `brokkr build [NAME]`: build the target in `build_root` - the live tree,
@@ -495,6 +518,7 @@ pub(crate) fn cmd_run_built(
 /// has nothing to print when it chose nothing, and exiting 0 would hand a
 /// script an empty value.
 pub fn cmd_build(
+    console: &ConsoleSession,
     build_root: &Path,
     store: &Path,
     cfg: Option<&BinConfig>,
@@ -502,15 +526,15 @@ pub fn cmd_build(
     choice: Option<crate::build::RustProfile>,
     feat: &FeatureArgs<'_>,
 ) -> Result<PathBuf, DevError> {
-    let discovered = discover(build_root, &worktree_env(build_root)?)?;
-    let Some(target) = resolve_target(&discovered, cfg, name)? else {
+    let discovered = discover(console, build_root, &worktree_env(console, build_root)?)?;
+    let Some(target) = resolve_target(console, &discovered, cfg, name)? else {
         return Err(DevError::Refused(
             "no target chosen: name one (`brokkr build <name>`) or set [bin] default".into(),
         ));
     };
-    let build = build_config(target, build_profile(cfg, choice), feat);
-    let exe = crate::build::cargo_build(&build, build_root)?;
-    snapshot_executable(&exe.path, store).map(|(path, _)| path)
+    let build = build_config(target, build_profile(console, cfg, choice), feat);
+    let exe = crate::build::cargo_build(console, &build, build_root)?;
+    snapshot_executable(console, &exe.path, store).map(|(path, _)| path)
 }
 
 fn build_config(
@@ -544,18 +568,19 @@ fn build_config(
 /// This query supplies the target identity. A bench's rustflags subdirectory
 /// is selected later, when the build recipe is known.
 pub(crate) fn resolve_build_target(
+    console: &ConsoleSession,
     build_root: &Path,
     cfg: Option<&BinConfig>,
     name: Option<&str>,
 ) -> Result<(crate::build::BuildPackage, String, bool), DevError> {
-    let pins = worktree_env(build_root)?;
+    let pins = worktree_env(console, build_root)?;
     let env: Vec<_> = pins
         .iter()
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
-    let metadata = metadata::load_fresh(build_root, &Query::workspace(), &env, None)?;
+    let metadata = metadata::load_fresh(console, build_root, &Query::workspace(), &env, None)?;
     let discovered = runnables_of(&metadata)?;
-    let Some(target) = resolve_target(&discovered, cfg, name)? else {
+    let Some(target) = resolve_target(console, &discovered, cfg, name)? else {
         return Err(DevError::Refused(
             "no target chosen: name one in the bench's `target` or set [bin] default".into(),
         ));
@@ -577,7 +602,11 @@ pub(crate) fn resolve_build_target(
 /// permissions is reused. The file keeps its name, so it is the same executable
 /// under another directory - which is all it is: a program that looks beside
 /// itself for siblings or resources sees the snapshot directory.
-pub(crate) fn snapshot_executable(exe: &Path, store: &Path) -> Result<(PathBuf, String), DevError> {
+pub(crate) fn snapshot_executable(
+    console: &ConsoleSession,
+    exe: &Path,
+    store: &Path,
+) -> Result<(PathBuf, String), DevError> {
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
     let file_name = exe.file_name().ok_or_else(|| {
@@ -603,12 +632,17 @@ pub(crate) fn snapshot_executable(exe: &Path, store: &Path) -> Result<(PathBuf, 
     // staging copy will write. A new store can use its existing ancestor.
     let state = store.parent().unwrap_or(store);
     crate::clean::layout::ProjectState::existing_store_dir_under(state, store)?;
-    crate::disk_gate::check_paths(&[("executable snapshot staging", store)])?;
+    crate::disk_gate::check_paths(console, &[("executable snapshot staging", store)])?;
     crate::clean::layout::store_dir_under(state, store)?;
     let permissions = metadata.permissions();
-    let (staging, mut copy) = Staging::create(store)?;
-    std::io::copy(&mut source, &mut copy)
-        .map_err(|e| DevError::io_at("cannot copy executable into snapshot stage", staging.path(), e))?;
+    let (staging, mut copy) = Staging::create(console, store)?;
+    std::io::copy(&mut source, &mut copy).map_err(|e| {
+        DevError::io_at(
+            "cannot copy executable into snapshot stage",
+            staging.path(),
+            e,
+        )
+    })?;
     let digest = crate::preflight::compute_file_digest(staging.path())?;
     let digest_name = digest.to_string();
     let dir = store.join(&digest_name);
@@ -670,12 +704,16 @@ pub(crate) fn is_staging_copy_name(name: &str) -> bool {
 /// stage was created in. The stage stays private at `0600` until the caller
 /// sets its final mode; the copy is rebuildable, so it is not synced.
 pub(crate) struct Staging {
+    console: ConsoleSession,
     path: PathBuf,
     dir: std::fs::File,
 }
 
 impl Staging {
-    pub(crate) fn create(dir: &Path) -> Result<(Self, std::fs::File), DevError> {
+    pub(crate) fn create(
+        console: &ConsoleSession,
+        dir: &Path,
+    ) -> Result<(Self, std::fs::File), DevError> {
         use std::os::unix::fs::OpenOptionsExt;
 
         let dir_handle = open_directory(dir)
@@ -693,6 +731,7 @@ impl Staging {
                 Ok(file) => {
                     return Ok((
                         Self {
+                            console: console.clone(),
                             path,
                             dir: dir_handle,
                         },
@@ -745,13 +784,14 @@ fn open_directory(dir: &Path) -> std::io::Result<std::fs::File> {
 
 impl Drop for Staging {
     fn drop(&mut self) {
+        let console = &self.console;
         if self.path.as_os_str().is_empty() {
             return;
         }
         match std::fs::remove_file(&self.path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => output::warn(&format!(
+            Err(e) => console.warn(&format!(
                 "could not remove executable staging copy {}: {e}",
                 output::path(&self.path)
             )),
@@ -818,10 +858,11 @@ fn resolve_install_packages(
 /// The packages `install` installs: `[bin] install`, or the workspace's sole
 /// bin-carrying package; and metadata's `workspace_root`.
 fn select_install_packages(
+    console: &ConsoleSession,
     build_root: &Path,
     cfg: Option<&BinConfig>,
 ) -> Result<(Vec<InstallPackage>, PathBuf), DevError> {
-    let metadata = metadata::load(build_root, Query::workspace(), &[], None)?;
+    let metadata = metadata::load(console, build_root, Query::workspace(), &[], None)?;
     let Discovered {
         runnables,
         workspace_root,
@@ -865,8 +906,12 @@ fn select_install_packages(
 /// on stdout, in package order. Dispatch handles the tree policy needed for
 /// metadata. A package whose bins brokkr cannot name refuses the whole listing:
 /// a partial one would hide a binary from whoever audits the list.
-pub fn cmd_install_names(build_root: &Path, cfg: Option<&BinConfig>) -> Result<(), DevError> {
-    let (selected, _) = select_install_packages(build_root, cfg)?;
+pub fn cmd_install_names(
+    console: &ConsoleSession,
+    build_root: &Path,
+    cfg: Option<&BinConfig>,
+) -> Result<(), DevError> {
+    let (selected, _) = select_install_packages(console, build_root, cfg)?;
     let mut names = Vec::new();
     for package in selected {
         names.extend(package.bins?);
@@ -875,7 +920,7 @@ pub fn cmd_install_names(build_root: &Path, cfg: Option<&BinConfig>) -> Result<(
     // (`| head`) has what it asked for, and failing the listing there would
     // change a status scripts already rely on. Each failed record warns.
     for name in names {
-        output::data_stdout(&name);
+        console.data_stdout(&name);
     }
     Ok(())
 }
@@ -901,6 +946,7 @@ pub fn cmd_install_names(build_root: &Path, cfg: Option<&BinConfig>) -> Result<(
 /// copies recovered) before the first package, run in order after the last
 /// one succeeded. See [`crate::install_step`].
 pub fn cmd_install(
+    console: &ConsoleSession,
     build_root: &Path,
     cfg: Option<&BinConfig>,
     steps: Option<crate::install_step::Steps<'_>>,
@@ -910,16 +956,16 @@ pub fn cmd_install(
 ) -> Result<(), DevError> {
     let purpose = crate::build_purpose::Purpose::Install;
     // Resolve the profile once and share it across all install packages.
-    let profile = crate::build_purpose::Profile::from(build_profile(cfg, choice));
-    let (selected, workspace_root) = select_install_packages(build_root, cfg)?;
+    let profile = crate::build_purpose::Profile::from(build_profile(console, cfg, choice));
+    let (selected, workspace_root) = select_install_packages(console, build_root, cfg)?;
     // Sampled here, under the lock and before anything installs: each
     // package's stamp names its own checkout, which need not be the build
     // root's (`crate::build_info`).
     let mut stamps = Vec::with_capacity(selected.len());
     for package in &selected {
-        stamps.push(crate::build_info::sample(&package.package_dir)?);
+        stamps.push(crate::build_info::sample(console, &package.package_dir)?);
     }
-    let plan = crate::install_step::preflight(steps, build_root)?;
+    let plan = crate::install_step::preflight(console, steps, build_root)?;
 
     // A lock cargo cannot find is a lock `--locked` would only make it abort
     // over. Look where cargo does: every package discovered here is a member
@@ -991,7 +1037,7 @@ pub fn cmd_install(
             && package.bins.as_ref().is_ok_and(|bins| !bins.is_empty());
         planned.push((package, stamp, root, cargo_args, shape.env));
     }
-    check_install_publication(planned.iter().map(|(_, _, root, _, _)| root))?;
+    check_install_publication(console, planned.iter().map(|(_, _, root, _, _)| root))?;
     let mut objcopy = if needs_objcopy {
         Some(crate::build_info::objcopy()?)
     } else {
@@ -1000,22 +1046,30 @@ pub fn cmd_install(
 
     for (package, stamp, root, cargo_args, env) in planned {
         if !unlocked && !has_lock {
-            output::run_msg(&format!(
+            console.run_msg(&format!(
                 "no Cargo.lock for {} - installing with cargo's own \
                  dependency resolution, not the one check validated",
                 package.name
             ));
         }
         let stdout = crate::build::cargo_captured(
+            console,
             &cargo_args,
             crate::build::CargoCaptureEnv::Evaluate(&env),
             build_root,
             &format!("cargo install failed for {}", package.name),
             crate::build::CompilerWarnings::Print,
         )?;
-        stamp_installed(&package, stamp.as_ref(), &root, &stdout, &mut objcopy)?;
+        stamp_installed(
+            console,
+            &package,
+            stamp.as_ref(),
+            &root,
+            &stdout,
+            &mut objcopy,
+        )?;
     }
-    plan.execute(lock)
+    plan.execute(console, lock)
 }
 
 /// Check each known publication root before the first package installs.
@@ -1023,6 +1077,7 @@ pub fn cmd_install(
 /// can reach a separate mount. Cargo's stable CLI has no read-only query
 /// for the effective publication root of an install recipe.
 fn check_install_publication<'a>(
+    console: &ConsoleSession,
     planned: impl Iterator<Item = &'a InstallRoot>,
 ) -> Result<(), DevError> {
     let mut roots = Vec::new();
@@ -1031,7 +1086,7 @@ fn check_install_publication<'a>(
             InstallRoot::Default(path) => (path, true),
             InstallRoot::Environment(path) => (path, false),
             InstallRoot::Overridden(why) => {
-                output::warn(&format!(
+                console.warn(&format!(
                     "could not resolve Cargo install publication directories ({why})"
                 ));
                 continue;
@@ -1041,7 +1096,7 @@ fn check_install_publication<'a>(
             if sweep {
                 // A killed stamp's stage can hold whole binaries. Reclaim
                 // it under the hold before checking available space.
-                crate::build_info::sweep_stages(&path.join("bin"));
+                crate::build_info::sweep_stages(console, &path.join("bin"));
             }
             roots.push(path);
         }
@@ -1063,7 +1118,7 @@ fn check_install_publication<'a>(
         .iter()
         .map(|(label, path)| (*label, path.as_path()))
         .collect();
-    crate::disk_gate::check_paths(&paths)
+    crate::disk_gate::check_paths(console, &paths)
 }
 
 /// Stamp the bins cargo just installed for `package`, or say why they carry
@@ -1081,6 +1136,7 @@ fn check_install_publication<'a>(
 /// installs into the root while a brokkr command runs; Cargo's tracker lock
 /// ends with its own run.
 fn stamp_installed(
+    console: &ConsoleSession,
     package: &InstallPackage,
     stamp: Option<&crate::build_info::Stamp>,
     root: &crate::build_info::InstallRoot,
@@ -1088,7 +1144,7 @@ fn stamp_installed(
     objcopy: &mut Option<PathBuf>,
 ) -> Result<(), DevError> {
     let Some(stamp) = stamp else {
-        output::run_msg(&format!(
+        console.run_msg(&format!(
             "{} is not in a git checkout with a commit - its bins carry no build stamp",
             package.name
         ));
@@ -1100,7 +1156,7 @@ fn stamp_installed(
         InstallRoot::Overridden(why) => Some(why.as_str()),
     };
     if let Some(why) = why {
-        output::warn(&format!(
+        console.warn(&format!(
             "{why}, so cargo chose where {}'s bins went - they carry no build stamp",
             package.name
         ));
@@ -1116,7 +1172,7 @@ fn stamp_installed(
         let mut predicted: Vec<&str> = predicted.iter().map(String::as_str).collect();
         predicted.sort_unstable();
         if predicted != names {
-            output::warn(&format!(
+            console.warn(&format!(
                 "cargo built {} for {}, where install --names lists {}; \
                  the listing is wrong for this package",
                 list_or_none(&names),
@@ -1167,14 +1223,14 @@ fn stamp_installed(
     };
     for (bin, bound) in &mut targets {
         bin_dir
-            .stamp(&objcopy, bound, stamp.content.as_bytes())
+            .stamp(console, &objcopy, bound, stamp.content.as_bytes())
             .map_err(|e| {
                 DevError::Build(format!(
                     "{bin} is installed but unstamped, so it reads as unknown: {e}"
                 ))
             })?;
     }
-    output::run_msg(&format!(
+    console.run_msg(&format!(
         "stamped {} with {}",
         names.join(", "),
         stamp.content.trim_end()
@@ -1206,11 +1262,13 @@ fn list_or_none(names: &[&str]) -> String {
 /// No `current_dir`: `build_root` is cwd by construction, which is where the
 /// caller's `project_root` argument comes from.
 pub(crate) fn run_cargo(
+    console: &ConsoleSession,
     args: &[String],
     lock: Option<&crate::lockfile::LockGuard>,
 ) -> Result<i32, DevError> {
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     output::run_passthrough_in(
+        console,
         "cargo",
         &arg_refs,
         None,
@@ -1228,6 +1286,7 @@ mod tests {
 
     #[test]
     fn plain_and_confirmed_launches_forward_the_program_exit() {
+        let console = &crate::output::ConsoleSession::new();
         let elapsed = Duration::from_millis(42);
         for code in [0, 1, 10, 42, 101, 124, 127, 130, 255] {
             for receipt in [None, Some(Receipt::Exec)] {
@@ -1240,7 +1299,7 @@ mod tests {
                 ending: output::child::Ending::Exited(code),
                 elapsed,
             };
-            let result = finish_run("app", Ok(ended), None);
+            let result = finish_run(console, "app", Ok(ended), None);
             let verdict = ProcessVerdict::from_result(&result);
             assert_eq!(verdict.code(), code);
         }
@@ -1301,6 +1360,7 @@ mod tests {
     #[test]
     #[allow(clippy::unwrap_used)]
     fn a_library_example_is_never_a_runnable() {
+        let console = &crate::output::ConsoleSession::new();
         let d = discovered(&[
             ("app", "bin", &["bin"]),
             ("plugin", "example", &["cdylib"]),
@@ -1315,13 +1375,15 @@ mod tests {
             .collect();
         assert_eq!(names, [("app", false), ("demo", true)]);
 
-        let shared = resolve_target(&d, None, Some("app")).unwrap().unwrap();
+        let shared = resolve_target(console, &d, None, Some("app"))
+            .unwrap()
+            .unwrap();
         assert!(
             !shared.example,
             "a name shared with a library example is the bin's"
         );
         for lib in ["plugin", "mixed"] {
-            let err = resolve_target(&d, None, Some(lib))
+            let err = resolve_target(console, &d, None, Some(lib))
                 .err()
                 .unwrap()
                 .to_string();
@@ -1329,14 +1391,17 @@ mod tests {
         }
 
         let only_lib = discovered(&[("plugin", "example", &["cdylib"])]);
-        let err = resolve_target(&only_lib, None, Some("plugin"))
+        let err = resolve_target(console, &only_lib, None, Some("plugin"))
             .err()
             .unwrap()
             .to_string();
         assert!(err.contains("library example"), "{err}");
         let sole = discovered(&[("app", "bin", &["bin"]), ("plugin", "example", &["lib"])]);
         assert_eq!(
-            resolve_target(&sole, None, None).unwrap().unwrap().name,
+            resolve_target(console, &sole, None, None)
+                .unwrap()
+                .unwrap()
+                .name,
             "app"
         );
     }
@@ -1344,6 +1409,7 @@ mod tests {
     #[test]
     #[allow(clippy::unwrap_used)]
     fn a_snapshot_is_keyed_by_content_and_survives_a_rebuild() {
+        let console = &crate::output::ConsoleSession::new();
         use std::os::unix::fs::{PermissionsExt, symlink};
 
         let root = crate::test_scratch::scratch("runnables", "snapshot");
@@ -1353,7 +1419,7 @@ mod tests {
 
         std::fs::write(&exe, b"first build").unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let (first, digest) = snapshot_executable(&exe, &store).unwrap();
+        let (first, digest) = snapshot_executable(console, &exe, &store).unwrap();
         assert_eq!(first.file_name().unwrap(), "tool", "the name is kept");
         assert_eq!(
             first.parent().unwrap(),
@@ -1361,14 +1427,14 @@ mod tests {
             "named by its digest"
         );
         // The same bytes again reuse the snapshot rather than rewrite it.
-        assert_eq!(snapshot_executable(&exe, &store).unwrap().0, first);
+        assert_eq!(snapshot_executable(console, &exe, &store).unwrap().0, first);
 
         std::fs::write(&first, b"edited snapshot").unwrap();
-        assert_eq!(snapshot_executable(&exe, &store).unwrap().0, first);
+        assert_eq!(snapshot_executable(console, &exe, &store).unwrap().0, first);
         assert_eq!(std::fs::read(&first).unwrap(), b"first build");
 
         std::fs::set_permissions(&first, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(snapshot_executable(&exe, &store).unwrap().0, first);
+        assert_eq!(snapshot_executable(console, &exe, &store).unwrap().0, first);
         assert_eq!(
             std::fs::metadata(&first).unwrap().permissions().mode() & 0o7777,
             0o755
@@ -1376,13 +1442,13 @@ mod tests {
 
         std::fs::remove_file(&first).unwrap();
         symlink(&exe, &first).unwrap();
-        assert_eq!(snapshot_executable(&exe, &store).unwrap().0, first);
+        assert_eq!(snapshot_executable(console, &exe, &store).unwrap().0, first);
         assert!(std::fs::symlink_metadata(&first).unwrap().is_file());
 
         // A rebuild replaces the uplifted file; the snapshot a script holds
         // keeps the bytes it was handed, and the new build gets its own.
         std::fs::write(&exe, b"second build").unwrap();
-        let (second, _) = snapshot_executable(&exe, &store).unwrap();
+        let (second, _) = snapshot_executable(console, &exe, &store).unwrap();
         assert_ne!(second, first);
         assert_eq!(std::fs::read(&first).unwrap(), b"first build");
         assert_eq!(std::fs::read(&second).unwrap(), b"second build");
@@ -1402,7 +1468,7 @@ mod tests {
         std::fs::write(&exe, b"third build").unwrap();
         let digest = crate::preflight::compute_file_digest(&exe).unwrap();
         std::fs::write(store.join(digest.to_string()), b"in the way").unwrap();
-        assert!(snapshot_executable(&exe, &store).is_err());
+        assert!(snapshot_executable(console, &exe, &store).is_err());
         assert_eq!(
             staged(&store),
             0,
@@ -1413,9 +1479,10 @@ mod tests {
     #[test]
     #[allow(clippy::unwrap_used)]
     fn concurrent_staging_files_have_distinct_names() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("runnables", "staging");
-        let (first, _first_file) = Staging::create(&dir).unwrap();
-        let (second, _second_file) = Staging::create(&dir).unwrap();
+        let (first, _first_file) = Staging::create(console, &dir).unwrap();
+        let (second, _second_file) = Staging::create(console, &dir).unwrap();
         assert_ne!(first.path, second.path);
         for entry in std::fs::read_dir(&dir).unwrap() {
             assert!(is_staging_copy_name(

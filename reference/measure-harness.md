@@ -163,8 +163,8 @@ Metadata and evidence queries that identify a run decode its stored index
 as an unsigned integer. An index outside the supported range makes that
 query return a database error.
 
-The prefixed console printers live in `src/output/console.rs` and share one
-renderer (see `reference/output.md`).
+The prefixed console printers use the invocation's renderer.
+See [Console output](output.md).
 
 ## Hotpath reports
 

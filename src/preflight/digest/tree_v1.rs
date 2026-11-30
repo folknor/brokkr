@@ -179,11 +179,12 @@ mod tests {
 
     #[test]
     fn v1_frames_raw_path_bytes_and_empty_directories() {
+        let console = &crate::output::ConsoleSession::new();
         let base = crate::test_scratch::scratch("preflight-tree", "v1-bytes");
         let tree = base.join("tree");
         std::fs::create_dir(&tree).unwrap();
         let digest = || {
-            read_only_path_digest(&tree, &base, TreeDigestVersion::V1)
+            read_only_path_digest(console, &tree, &base, TreeDigestVersion::V1)
                 .unwrap()
                 .value()
         };
@@ -208,12 +209,13 @@ mod tests {
 
     #[test]
     fn v1_follows_the_configured_root_but_refuses_links_inside() {
+        let console = &crate::output::ConsoleSession::new();
         let base = crate::test_scratch::scratch("preflight-tree", "v1-links");
         let tree = base.join("tree");
         let alias = base.join("alias");
         std::fs::create_dir(&tree).unwrap();
         std::os::unix::fs::symlink(&tree, &alias).unwrap();
-        let digest = |path| read_only_path_digest(path, &base, TreeDigestVersion::V1);
+        let digest = |path| read_only_path_digest(console, path, &base, TreeDigestVersion::V1);
         assert_eq!(digest(&tree).unwrap(), digest(&alias).unwrap());
         std::os::unix::fs::symlink("missing", tree.join("link")).unwrap();
         let error = digest(&alias).unwrap_err();

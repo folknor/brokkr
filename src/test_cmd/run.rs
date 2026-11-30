@@ -1,5 +1,6 @@
 //! Sweep preparation, execution order, and run accounting.
 
+use crate::output::ConsoleSession;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -35,6 +36,7 @@ use super::verdict::{
 /// watchdog exits 124 whatever the kill surfaced as.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
+    console: &ConsoleSession,
     dev_config: &DevConfig,
     project: Project,
     project_root: &Path,
@@ -49,9 +51,10 @@ pub(crate) fn run(
     timings: bool,
 ) -> Result<(), DevError> {
     // The caller's run log outlives the watchdog's shutdown and join.
-    let mut ceiling = check_cmd::CheckWatchdog::arm_for("brokkr test", None)?;
+    let mut ceiling = check_cmd::CheckWatchdog::arm_for(console, "brokkr test", None)?;
     let collected = std::cell::RefCell::new(Vec::new());
     let result = run_sweeps(
+        console,
         dev_config,
         project,
         project_root,
@@ -67,14 +70,14 @@ pub(crate) fn run(
     );
     // What the plan's content hashes cost, per site, however the run ended.
     for line in crate::test_runner::hash_report("test") {
-        output::detail(&line);
+        console.detail(&line);
     }
     // Printed however the run ended: a failing, stopped or capped run's
     // timings are exactly the ones a slow-test hunt is after.
     if timings {
         let collected = collected.into_inner();
         let multi = collected.iter().any(|t| t.sweep != collected[0].sweep);
-        check_cmd::emit_timings(&collected, multi);
+        check_cmd::emit_timings(console, &collected, multi);
     }
     // Whatever `result` is: a ceiling that fired as the last child exited can
     // leave an `Ok` behind it, and a killed run is not a pass.
@@ -89,6 +92,7 @@ pub(crate) fn run(
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) fn run_sweeps(
+    console: &ConsoleSession,
     dev_config: &DevConfig,
     project: Project,
     project_root: &Path,
@@ -107,16 +111,26 @@ pub(super) fn run_sweeps(
     // here because an explicit timeout also selects process-per-test runs.
     let ceiling = timeout.map_or(test_runner::TEST_TIMEOUT, Duration::from_secs);
     if timeout.is_some() {
-        output::detail(&format!("per-test ceiling from --timeout: {}s", ceiling.as_secs()));
+        console.detail(&format!(
+            "per-test ceiling from --timeout: {}s",
+            ceiling.as_secs()
+        ));
     }
     // Selection reads metadata and can run Cargo, so it runs under the
     // prepare phase's ceiling. Each sweep's preparation resets the clock.
     check_cmd::enter_phase(check_cmd::Phase::Prepare);
     let test_cfg = dev_config.test.as_ref();
-    let sweeps = resolve_sweeps(test_cfg, &dev_config.check, sweep_filter, project_root)?;
+    let sweeps = resolve_sweeps(
+        console,
+        test_cfg,
+        &dev_config.check,
+        sweep_filter,
+        project_root,
+    )?;
 
     let (pkg, source) = resolve_package(package, dev_config, &project)?;
     let (sweeps, selection) = select_for_package(
+        console,
         sweeps,
         &pkg,
         source,
@@ -124,7 +138,7 @@ pub(super) fn run_sweeps(
         profile_override,
         project_root,
     )?;
-    check_cmd::announce_feature_drops(&[(&sweeps[..], &selection)]);
+    check_cmd::announce_feature_drops(console, &[(&sweeps[..], &selection)]);
     // A deduped sweep is not a sweep this run goes through.
     let multi = selection
         .entries()
@@ -143,8 +157,9 @@ pub(super) fn run_sweeps(
     // project-wide default is what a sweep that doesn't care inherits, not
     // a decision imposed on one that does.
     let allow_flags = lint_allow_flags(dev_config);
-    let target_dir = build::project_info(project_root)?.target_dir;
+    let target_dir = build::project_info(console, project_root)?.target_dir;
     let cx = SweepContext {
+        console,
         project,
         project_root,
         state_root,
@@ -162,7 +177,7 @@ pub(super) fn run_sweeps(
     let mut reports: Vec<SweepReport<'_>> = Vec::new();
 
     if multi {
-        output::test_msg(&sweep_plan_line(&sweeps, &selection, &pkg));
+        console.test_msg(&sweep_plan_line(&sweeps, &selection, &pkg));
     }
     // No per-sweep header lines: every line that belongs to one sweep says
     // which (the build line, the PASS/FAIL tags), when several run.
@@ -201,7 +216,7 @@ pub(super) fn run_sweeps(
             // so it says so here.
             LaneEntry::Excluded(e) => {
                 if !multi {
-                    output::test_msg(&format!("SKIP {pkg}::{name} - {}", exclusion_describe(e)));
+                    console.test_msg(&format!("SKIP {pkg}::{name} - {}", exclusion_describe(e)));
                 }
                 reports.push(sweep_report(
                     ordinal,
@@ -216,7 +231,7 @@ pub(super) fn run_sweeps(
                 continue;
             }
         };
-        match prepare_sweep(sweep, ordinal, attempt, &cx)? {
+        match prepare_sweep(console, sweep, ordinal, attempt, &cx)? {
             SweepOutcome::Ready(r) => ready.push(*r),
             SweepOutcome::Done(report) => {
                 reports.push(sweep_report(ordinal, sweep, multi, report));
@@ -224,7 +239,7 @@ pub(super) fn run_sweeps(
         }
     }
 
-    let inventory = TestInventory::open(&ready, &cx, repeat);
+    let inventory = TestInventory::open(console, &ready, &cx, repeat);
     let mut notes: Vec<NoMatchNote> = Vec::new();
     let ran = run_ready(
         &ready,
@@ -239,10 +254,10 @@ pub(super) fn run_sweeps(
     // The journal says the run is over, however it ended; then what it left
     // unresolved is read back from disk.
     let continuation = inventory
-        .map(TestInventory::close)
+        .map(|inventory| inventory.close(console))
         .and_then(|i| i.continuation());
     if let Some(c) = &continuation {
-        output::error(&check_cmd::render_continuation(c).join("\n"));
+        console.error(&check_cmd::render_continuation(c).join("\n"));
     }
     ran?;
 
@@ -254,7 +269,7 @@ pub(super) fn run_sweeps(
         .any(|r| matches!(r.report.outcome, Outcome::Pass | Outcome::Fail))
     {
         for note in &notes {
-            output::test_msg(&format!(
+            console.test_msg(&format!(
                 "SKIP {pkg}::{name} [{}] - {}",
                 note.label, note.detail
             ));
@@ -263,7 +278,7 @@ pub(super) fn run_sweeps(
 
     if repeat > 1 {
         for line in format_repeat_summary(&reports) {
-            output::test_msg(&line);
+            console.test_msg(&line);
         }
     }
 
@@ -286,6 +301,7 @@ pub(super) fn run_sweeps(
 /// whose target differs from the compiler host is said so here, as `check`
 /// says it at planning.
 fn select_for_package(
+    console: &ConsoleSession,
     sweeps: Vec<PlannedSweep>,
     pkg: &str,
     source: check_cmd::TestPackageSource,
@@ -293,11 +309,12 @@ fn select_for_package(
     profile_override: Option<bool>,
     project_root: &Path,
 ) -> Result<(Vec<PlannedSweep>, check_cmd::PhaseSelection), DevError> {
-    let (sweeps, untargeted) = project_targets(sweeps, pkg, project_root)?;
+    let (sweeps, untargeted) = project_targets(console, sweeps, pkg, project_root)?;
     let test_cfg = dev_config.test.as_ref();
     let profile_of = |s: &PlannedSweep| resolve_eligible(profile_override, test_cfg, s);
     let oracle = check_cmd::FeatureOracle::at(project_root);
     let selection = check_cmd::PhaseSelection::for_brokkr_test(
+        console,
         &sweeps,
         pkg,
         source,
@@ -306,10 +323,11 @@ fn select_for_package(
         &oracle,
     )?;
     check_cmd::announce_target_hosts(
+        console,
         project_root,
         &sweeps,
         selection.entries().iter(),
-        output::run_msg,
+        |message| console.run_msg(message),
     );
     Ok((sweeps, selection))
 }
@@ -355,6 +373,7 @@ pub(super) fn run_ready<'s>(
     reports: &mut Vec<SweepReport<'s>>,
     notes: &mut Vec<NoMatchNote>,
 ) -> Result<(), DevError> {
+    let console = cx.console;
     for (si, prepared) in ready.iter().enumerate() {
         // A rebuilt sweep is re-prepared from this same planned sweep, so its
         // reports carry the prepared one's tag.
@@ -375,7 +394,7 @@ pub(super) fn run_ready<'s>(
         // Combining them with preparation would newly time out slow sweeps.
         check_cmd::enter_phase(check_cmd::Phase::Test);
         let fresh;
-        let r: &ReadySweep<'_> = match settle_sweep(prepared, cx, inventory, si, repeat) {
+        let r: &ReadySweep<'_> = match settle_sweep(console, prepared, cx, inventory, si, repeat) {
             Ok(Settled::Unchanged) => prepared,
             Ok(Settled::Rebuilt(f)) => {
                 fresh = *f;
@@ -433,7 +452,7 @@ pub(super) fn run_ready<'s>(
             if let Some(tap) = &tap {
                 tap.record(check_cmd::JournalRecord::LaneStarted { lane: tap.lane() });
             }
-            let result = run_iteration(&plan, n, tap.as_ref());
+            let result = run_iteration(console, &plan, n, tap.as_ref());
             if let Some(tap) = &tap {
                 match &result {
                     Ok(report) if report.outcome == Outcome::BuildFailed => {
@@ -466,7 +485,7 @@ pub(super) fn run_ready<'s>(
             // whatever wedged it is still there for the next iteration and the
             // next sweep to inherit.
             if timed_out {
-                return Err(stop(stop_for_budget(reports, repeat)));
+                return Err(stop(stop_for_budget(console, reports, repeat)));
             }
         }
     }
@@ -491,6 +510,7 @@ pub(super) enum Settled<'s> {
 /// reconciliation does not read their observations against it), and it says so.
 /// Nothing builds between this verification and the sweep's first launch.
 pub(super) fn settle_sweep<'s>(
+    console: &ConsoleSession,
     prepared: &ReadySweep<'s>,
     cx: &SweepContext<'_>,
     inventory: Option<&TestInventory>,
@@ -500,8 +520,8 @@ pub(super) fn settle_sweep<'s>(
     // The re-verification runs quiet, so an error out of it (cargo could not
     // start, went idle, a hash failed) would otherwise arrive with nothing
     // saying which sweep it was.
-    let rechecked = recheck_sweep(prepared, cx).inspect_err(|_| {
-        output::error(&format!(
+    let rechecked = recheck_sweep(console, prepared, cx).inspect_err(|_| {
+        console.error(&format!(
             "test {}: re-verifying the sweep's build before it runs failed",
             prepared.sweep.label
         ));
@@ -524,12 +544,18 @@ pub(super) fn settle_sweep<'s>(
     }
     // On the console: it explains the second build narration that follows and
     // why this sweep has no inventory.
-    output::run_msg(&format!(
+    console.run_msg(&format!(
         "test {}: {reason}; the sweep runs what it builds now, and its inventory is unavailable",
         prepared.sweep.label
     ));
     Ok(
-        match prepare_sweep(prepared.sweep, prepared.ordinal, &prepared.attempt, cx)? {
+        match prepare_sweep(
+            console,
+            prepared.sweep,
+            prepared.ordinal,
+            &prepared.attempt,
+            cx,
+        )? {
             SweepOutcome::Ready(f) => Settled::Rebuilt(f),
             SweepOutcome::Done(report) => Settled::Failed(report),
         },
@@ -539,10 +565,12 @@ pub(super) fn settle_sweep<'s>(
 /// The sweep's support builds and test build, again, held to the prepared
 /// record. `Ok(None)` is a build that failed (already reported).
 pub(super) fn recheck_sweep(
+    console: &ConsoleSession,
     prepared: &ReadySweep<'_>,
     cx: &SweepContext<'_>,
 ) -> Result<Option<Vec<String>>, DevError> {
     let (env, config_args) = sweep_env(
+        console,
         prepared.sweep,
         &cx.project,
         cx.project_root,
@@ -559,6 +587,7 @@ pub(super) fn recheck_sweep(
     let mut support: Vec<check_cmd::SupportArtifact> = Vec::new();
     for req in prepared.attempt.support() {
         match run_pre_build(
+            console,
             cx.project_root,
             prepared.sweep,
             req,
@@ -583,14 +612,15 @@ pub(super) fn recheck_sweep(
             .compare_built(&[], &check_cmd::BuildRuntimeIndex::default(), &support)
             .map(Some);
     };
-    let Some((binaries, index)) = prebuild_targets(&shape, &env_refs, cx.project_root, true, None)?
+    let Some((binaries, index)) =
+        prebuild_targets(console, &shape, &env_refs, cx.project_root, true, None)?
     else {
         return Ok(None);
     };
     let rebuilt = [(None, binaries)];
     let mut drift = check.compare_built(&rebuilt, &index, &support)?;
     if drift.is_empty() && !plan.runs.is_empty() {
-        let runtime = focused_runtime(prepared.sweep, cx.project_root, &env_refs, index)?;
+        let runtime = focused_runtime(console, prepared.sweep, cx.project_root, &env_refs, index)?;
         let mut checked = std::collections::HashSet::new();
         for run in &plan.runs {
             if !checked.insert((&run.program, &run.unit)) {
@@ -672,6 +702,7 @@ impl TestInventory {
     /// run whose plan cannot be persisted logs the cause and goes on without
     /// the execution record used for diagnostic continuation.
     pub(super) fn open(
+        console: &ConsoleSession,
         ready: &[ReadySweep<'_>],
         cx: &SweepContext<'_>,
         repeat: u32,
@@ -693,7 +724,7 @@ impl TestInventory {
             }
         }
         let plan = check_cmd::AccountingPlan {
-            run_id: check_cmd::new_run_id(),
+            run_id: check_cmd::new_run_id(console),
             certifying: false,
             complete: true,
             lanes,
@@ -702,9 +733,9 @@ impl TestInventory {
         let record_dir = crate::clean::layout::ProjectState::new(cx.state_root)
             .accounting_dir()
             .join(&plan.run_id);
-        match check_cmd::accounting_open(cx.state_root, &plan) {
+        match check_cmd::accounting_open(console, cx.state_root, &plan) {
             Ok(paths) => {
-                output::detail(&format!(
+                console.detail(&format!(
                     "test: run {}, plan {}, journal {}",
                     plan.run_id,
                     output::path(&paths.plan),
@@ -717,7 +748,7 @@ impl TestInventory {
                 })
             }
             Err(e) => {
-                output::detail(&format!(
+                console.detail(&format!(
                     "test: could not open run accounting at {}: {e}\n  continuing without an execution record",
                     output::path(&record_dir)
                 ));
@@ -745,11 +776,11 @@ impl TestInventory {
     }
 
     /// The journal's closing line: the run is over.
-    pub(super) fn close(self) -> ClosedInventory {
+    pub(super) fn close(self, console: &ConsoleSession) -> ClosedInventory {
         ClosedInventory {
             plan: self.plan,
             journal: self.journal,
-            journal_marker_unconfirmed: check_cmd::close_run_journal(),
+            journal_marker_unconfirmed: check_cmd::close_run_journal(console),
         }
     }
 }
@@ -834,6 +865,7 @@ pub(super) struct SweepPlan<'a> {
 /// the iteration's lane in the run's journal.
 #[allow(clippy::too_many_lines)] // linear: run, account, report, footers
 pub(super) fn run_iteration(
+    console: &ConsoleSession,
     plan: &SweepPlan<'_>,
     n: u32,
     tap: Option<&check_cmd::LaneTap>,
@@ -883,7 +915,7 @@ pub(super) fn run_iteration(
         };
         let invocation = format!("{command} # sweep {:?}", s.sweep.label);
         if announce {
-            output::detail(&invocation);
+            console.detail(&invocation);
         }
         let observe = tap.map_or_else(test_runner::Observe::default, |tap| {
             let sink = tap.sink(
@@ -907,6 +939,7 @@ pub(super) fn run_iteration(
             }
         });
         let report = run_one(
+            console,
             launch,
             libtest,
             plan.project_root,
@@ -925,8 +958,9 @@ pub(super) fn run_iteration(
             plan.repeat_state,
             n > 1,
         )
-        .inspect_err(|_| show_failed_invocation(plan.repeat_state, &invocation))?;
+        .inspect_err(|_| show_failed_invocation(console, plan.repeat_state, &invocation))?;
         show_reproduction(
+            console,
             plan.repeat_state,
             matches!(report.outcome, Outcome::Fail | Outcome::BuildFailed),
             &invocation,
@@ -965,7 +999,7 @@ pub(super) fn run_iteration(
             plan.shape.sweep.label, run.label
         );
         if announce {
-            output::detail(&invocation);
+            console.detail(&invocation);
         }
         let test_tag = |test: &str, wall: &str| lone_test_tag(plan, &run.label, n, test, wall);
         let env: Vec<_> = run
@@ -994,6 +1028,7 @@ pub(super) fn run_iteration(
         // support binaries or libraries, and would change AT_EXECFN and the
         // filename a script interpreter receives.
         let report = run_one(
+            console,
             launch,
             libtest,
             &run.cwd,
@@ -1013,8 +1048,9 @@ pub(super) fn run_iteration(
             plan.repeat_state,
             n > 1,
         )
-        .inspect_err(|_| show_failed_invocation(plan.repeat_state, &invocation))?;
+        .inspect_err(|_| show_failed_invocation(console, plan.repeat_state, &invocation))?;
         show_reproduction(
+            console,
             plan.repeat_state,
             matches!(report.outcome, Outcome::Fail | Outcome::BuildFailed),
             &invocation,

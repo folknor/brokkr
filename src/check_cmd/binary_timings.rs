@@ -130,14 +130,14 @@ impl TimingHistory {
         }
     }
 
-    fn or_empty(self, path: &Path, scope: &str, effect: &str) -> Store {
+    fn or_empty(self, console: &ConsoleSession, path: &Path, scope: &str, effect: &str) -> Store {
         let reason = match self {
             Self::Loaded(store) => return store,
             Self::Missing => "file is missing".to_owned(),
             Self::Unreadable(error) => format!("could not read: {error}"),
             Self::Invalid(error) => format!("invalid timing data: {error}"),
         };
-        output::detail(&format!(
+        console.detail(&format!(
             "test timings for {scope} at {}: {reason}\n  {effect}",
             output::path(path)
         ));
@@ -146,9 +146,9 @@ impl TimingHistory {
 }
 
 /// Read the recorded times, logging any fallback the allocator has to use.
-pub(crate) fn timings_load(state_root: &Path, lane: &str) -> Store {
+pub(crate) fn timings_load(console: &ConsoleSession, state_root: &Path, lane: &str) -> Store {
     let path = store_path(state_root);
-    TimingHistory::read(&path).or_empty(&path, lane, "allocating from test counts")
+    TimingHistory::read(&path).or_empty(console, &path, lane, "allocating from test counts")
 }
 
 /// One binary of a plan as the allocator sees it: its measurement key and the
@@ -239,14 +239,19 @@ pub(crate) struct Observed {
 
 /// The timing store needs a usable wall stamp for both observations and
 /// expiry. Preserve its previous state while the clock is before the epoch.
-pub(crate) fn timings_record_now(state_root: &Path, entry: &str, observed: &[Observed]) {
+pub(crate) fn timings_record_now(
+    console: &ConsoleSession,
+    state_root: &Path,
+    entry: &str,
+    observed: &[Observed],
+) {
     let Ok(now) = crate::wall_clock::since_unix_epoch(std::time::SystemTime::now()) else {
-        output::detail(&format!(
+        console.detail(&format!(
             "could not record test timings for {entry}: the system clock is before the Unix epoch"
         ));
         return;
     };
-    timings_record(state_root, entry, observed, now.as_secs());
+    timings_record(console, state_root, entry, observed, now.as_secs());
 }
 
 /// Merge this sweep's observations into the store and write it back.
@@ -255,10 +260,19 @@ pub(crate) fn timings_record_now(state_root: &Path, entry: &str, observed: &[Obs
 /// last sample of a name within the run wins), and every name the run did not
 /// complete - unselected, ignored, unstarted, hung - keeps its record. Names
 /// unobserved for [`RETENTION_SECS`] are then dropped store-wide.
-fn timings_record(state_root: &Path, entry: &str, observed: &[Observed], now: u64) {
+fn timings_record(
+    console: &ConsoleSession,
+    state_root: &Path,
+    entry: &str,
+    observed: &[Observed],
+    now: u64,
+) {
     let path = store_path(state_root);
     let mut store = TimingHistory::read(&path).or_empty(
-        &path, entry, "merging observations into an empty history",
+        console,
+        &path,
+        entry,
+        "merging observations into an empty history",
     );
     let entries = store.entry(entry.to_owned()).or_default();
     for binary in observed {
@@ -273,23 +287,25 @@ fn timings_record(state_root: &Path, entry: &str, observed: &[Observed], now: u6
     }
     expire(&mut store, now);
 
-    if let Err(reason) = write_timings(&path, &store) {
-        output::detail(&format!(
+    if let Err(reason) = write_timings(console, &path, &store) {
+        console.detail(&format!(
             "could not record test timings for {entry} in {}: {reason}",
             output::path(&path)
         ));
     }
 }
 
-fn write_timings(path: &Path, store: &Store) -> Result<(), String> {
-    let parent = path.parent().ok_or_else(|| "timing store has no parent directory".to_owned())?;
+fn write_timings(console: &ConsoleSession, path: &Path, store: &Store) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "timing store has no parent directory".to_owned())?;
     // The store sits in the state root, which must be a real directory.
     crate::clean::layout::store_dir_under(parent, parent)
         .map_err(|error| format!("could not create the directory: {error}"))?;
     let text = toml::to_string(store).map_err(|error| format!("could not serialize: {error}"))?;
     // Atomic publication stages each write at its own name. The brokkr lock
     // protects the read/merge/write transaction across sweeps and invocations.
-    crate::atomic_write::replace_no_follow_logged(path, text.as_bytes())
+    crate::atomic_write::replace_no_follow_logged(console, path, text.as_bytes())
         .map_err(|error| format!("could not replace the store: {error}"))
 }
 
@@ -428,25 +444,39 @@ mod binary_timings_tests {
     // it did is replaced, and the last sample of a repeated name wins.
     #[test]
     fn recording_merges_per_name() {
+        let console = &crate::output::ConsoleSession::new();
         let root = state("timings-merge");
         let ms = Duration::from_millis;
         let gate = Observed {
             key: "k".into(),
             completed: vec![("slow".into(), ms(9_000)), ("unit".into(), ms(5))],
         };
-        timings_record(&root, "e", &[gate], 100);
+        timings_record(console, &root, "e", &[gate], 100);
         let plain = Observed {
             key: "k".into(),
             completed: vec![("unit".into(), ms(7)), ("unit".into(), ms(8))],
         };
-        timings_record(&root, "e", &[plain], 200);
-        let got = &timings_load(&root, "e")["e"]["k"];
-        assert_eq!(got["slow"], TestCost { us: 9_000_000, seen: 100 });
-        assert_eq!(got["unit"], TestCost { us: 8_000, seen: 200 });
+        timings_record(console, &root, "e", &[plain], 200);
+        let got = &timings_load(console, &root, "e")["e"]["k"];
+        assert_eq!(
+            got["slow"],
+            TestCost {
+                us: 9_000_000,
+                seen: 100
+            }
+        );
+        assert_eq!(
+            got["unit"],
+            TestCost {
+                us: 8_000,
+                seen: 200
+            }
+        );
     }
 
     #[test]
     fn recording_leaves_a_link_at_the_old_partial_name_alone() {
+        let console = &crate::output::ConsoleSession::new();
         let root = state("timings-publication");
         let path = store_path(&root);
         let dir = path.parent().unwrap();
@@ -462,11 +492,23 @@ mod binary_timings_tests {
             key: "k".into(),
             completed: vec![("unit".into(), Duration::from_millis(8))],
         };
-        timings_record(&root, "e", &[sample], 200);
+        timings_record(console, &root, "e", &[sample], 200);
 
-        let got = &timings_load(&root, "e")["e"]["k"];
-        assert_eq!(got["slow"], TestCost { us: 9_000, seen: 100 });
-        assert_eq!(got["unit"], TestCost { us: 8_000, seen: 200 });
+        let got = &timings_load(console, &root, "e")["e"]["k"];
+        assert_eq!(
+            got["slow"],
+            TestCost {
+                us: 9_000,
+                seen: 100
+            }
+        );
+        assert_eq!(
+            got["unit"],
+            TestCost {
+                us: 8_000,
+                seen: 200
+            }
+        );
         assert_eq!(std::fs::read_link(&partial).unwrap(), sentinel);
         assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "keep");
     }
@@ -475,12 +517,31 @@ mod binary_timings_tests {
     // write, and a binary left empty goes with it.
     #[test]
     fn unobserved_names_expire_on_write() {
+        let console = &crate::output::ConsoleSession::new();
         let root = state("timings-expire");
         let ms = Duration::from_millis;
-        timings_record(&root, "e", &[Observed { key: "gone".into(), completed: vec![("t".into(), ms(1))] }], 0);
+        timings_record(
+            console,
+            &root,
+            "e",
+            &[Observed {
+                key: "gone".into(),
+                completed: vec![("t".into(), ms(1))],
+            }],
+            0,
+        );
         let later = RETENTION_SECS + 1;
-        timings_record(&root, "e", &[Observed { key: "live".into(), completed: vec![("t".into(), ms(1))] }], later);
-        let store = timings_load(&root, "e");
+        timings_record(
+            console,
+            &root,
+            "e",
+            &[Observed {
+                key: "live".into(),
+                completed: vec![("t".into(), ms(1))],
+            }],
+            later,
+        );
+        let store = timings_load(console, &root, "e");
         assert!(!store["e"].contains_key("gone"));
         assert!(store["e"].contains_key("live"));
     }

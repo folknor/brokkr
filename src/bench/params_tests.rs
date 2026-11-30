@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use super::*;
+use crate::output::ConsoleSession;
 
 /// A project with `body` after its project line, its bench `b`, its sources
 /// and the view on host `box`.
@@ -11,10 +12,10 @@ struct Fixture {
     view: View,
 }
 
-fn fixture(test_name: &str, body: &str) -> Fixture {
+fn fixture(console: &ConsoleSession, test_name: &str, body: &str) -> Fixture {
     let dir = crate::test_scratch::scratch("bench_params", test_name);
     std::fs::write(dir.join("brokkr.toml"), format!("project = \"p\"\n{body}")).unwrap();
-    let (_, config, _, sources) = crate::config::load_with_sources(&dir).unwrap();
+    let (_, config, _, sources) = crate::config::load_with_sources(console, &dir).unwrap();
     let view = view::build(sources.composed(), "box", &dir);
     Fixture {
         bench: config.benches["b"].clone(),
@@ -85,7 +86,8 @@ file = "se.pbf"
 
 #[test]
 fn tokens_are_name_value_pairs_and_help_only_where_a_name_stands() {
-    let f = fixture("parse", DATASETS);
+    let console = &ConsoleSession::new();
+    let f = fixture(console, "parse", DATASETS);
     let given = parse(&f.bench, &tokens(&["--jobs", "--help", "--variant=raw"])).unwrap();
     assert!(!given.help, "--help taken as --jobs's value is data");
     assert_eq!(given.values["jobs"], ["--help"]);
@@ -121,13 +123,14 @@ fn tokens_are_name_value_pairs_and_help_only_where_a_name_stands() {
 
 #[test]
 fn params_bind_in_dependency_order_into_the_document() {
-    let f = fixture("bind", DATASETS);
+    let console = &ConsoleSession::new();
+    let f = fixture(console, "bind", DATASETS);
     let mut bound = one(&f, &["--osc", "4705"]);
-    bound.digest(&f.dir, &f.sources).unwrap_err();
+    bound.digest(console, &f.dir, &f.sources).unwrap_err();
     std::fs::create_dir_all(f.dir.join("data")).unwrap();
     std::fs::write(f.dir.join("data/dk.pbf"), b"pbf").unwrap();
     std::fs::write(f.dir.join("data/dk.osc"), b"osc").unwrap();
-    bound.digest(&f.dir, &f.sources).unwrap();
+    bound.digest(console, &f.dir, &f.sources).unwrap();
     let doc = bound.document();
     assert_eq!(
         doc.keys().collect::<Vec<_>>(),
@@ -176,7 +179,8 @@ fn params_bind_in_dependency_order_into_the_document() {
 
 #[test]
 fn the_dynamic_refusals_name_the_valid_keys() {
-    let f = fixture("refusals", DATASETS);
+    let console = &ConsoleSession::new();
+    let f = fixture(console, "refusals", DATASETS);
     let refused = |words: &[&str]| refusal(&f, words);
     // A key this host's view lacks says so, naming the bench, the key and
     // the host.
@@ -250,7 +254,8 @@ file = "ha.lua"
 
 #[test]
 fn a_required_param_absent_is_one_refusal_whatever_its_arms() {
-    let f = fixture("required", REQUIRED);
+    let console = &ConsoleSession::new();
+    let f = fixture(console, "required", REQUIRED);
     let bind_err = |words: &[&str]| {
         let given = parse(&f.bench, &tokens(words)).unwrap();
         bind(&f.bench, &given, &f.view).unwrap_err()
@@ -353,7 +358,8 @@ fn a_required_param_absent_is_one_refusal_whatever_its_arms() {
 
 #[test]
 fn help_names_a_required_absence_once() {
-    let f = fixture("required_help", REQUIRED);
+    let console = &ConsoleSession::new();
+    let f = fixture(console, "required_help", REQUIRED);
     // Help never fails over it: a dependent's keys are unknown, the absence
     // said once.
     let help = parse(&f.bench, &tokens(&["--help"])).unwrap();
@@ -406,7 +412,8 @@ file = "se.pbf"
 
 #[test]
 fn a_collection_binds_lists_ranges_repeats_and_all_in_order() {
-    let f = fixture("collections", COLLECTIONS);
+    let console = &ConsoleSession::new();
+    let f = fixture(console, "collections", COLLECTIONS);
     let osc = |words: &[&str]| arms(&f, words).remove(0)["osc"].clone();
     assert_eq!(
         osc(&["--osc", "4707,4705..4706"]),
@@ -458,7 +465,8 @@ fn a_collection_binds_lists_ranges_repeats_and_all_in_order() {
 
 #[test]
 fn fanned_params_make_one_arm_per_value_resolved_per_parent() {
-    let f = fixture("fanout", DATASETS);
+    let console = &ConsoleSession::new();
+    let f = fixture(console, "fanout", DATASETS);
     let arms_of = |words: &[&str]| {
         arms(&f, words)
             .into_iter()
@@ -513,6 +521,7 @@ fn fanned_params_make_one_arm_per_value_resolved_per_parent() {
 
 #[test]
 fn a_fan_out_over_no_keys_is_refused_and_defaults_may_fan_out() {
+    let console = &ConsoleSession::new();
     let body = r#"
 [bench.b]
 script = "function bench() end"
@@ -525,7 +534,7 @@ params.coll = { from = "data.groups.{group}.items", many = true }
 v = 1
 [data.groups.b.items]
 "#;
-    let f = fixture("emptyfan", body);
+    let f = fixture(console, "emptyfan", body);
     let err = refusal(&f, &["--group", "all", "--item", "all"]);
     assert!(
         err.contains("selects no key") && err.contains("data.groups.b.items"),
@@ -544,6 +553,7 @@ v = 1
 
 #[test]
 fn every_entry_is_judged_against_its_own_pin_and_every_refusal_named() {
+    let console = &ConsoleSession::new();
     let body = r#"
 [bench.b]
 script = "function bench() end"
@@ -560,12 +570,12 @@ file = "missing.bin"
 [data.w.q]
 file = "gone.bin"
 "#;
-    let f = fixture("sharedpin", body);
+    let f = fixture(console, "sharedpin", body);
     std::fs::write(f.dir.join("f.bin"), b"f").unwrap();
     let given = parse(&f.bench, &tokens(&["--w", "x,y"])).unwrap();
     let mut bound = bind(&f.bench, &given, &f.view).unwrap();
     assert_eq!(union_inputs(&bound), [f.dir.join("f.bin")]);
-    let err = digest_arms(&mut bound, Depth::Every, &f.dir, &f.sources)
+    let err = digest_arms(console, &mut bound, Depth::Every, &f.dir, &f.sources)
         .unwrap_err()
         .to_string();
     assert!(
@@ -574,11 +584,11 @@ file = "gone.bin"
     );
     let given = parse(&f.bench, &tokens(&["--w", "x"])).unwrap();
     let mut bound = bind(&f.bench, &given, &f.view).unwrap();
-    digest_arms(&mut bound, Depth::Every, &f.dir, &f.sources).unwrap();
+    digest_arms(console, &mut bound, Depth::Every, &f.dir, &f.sources).unwrap();
     // Within one arm too, a refused file does not hide the next.
     let given = parse(&f.bench, &tokens(&["--c", "z,q"])).unwrap();
     let mut bound = bind(&f.bench, &given, &f.view).unwrap();
-    let err = digest_arms(&mut bound, Depth::Every, &f.dir, &f.sources)
+    let err = digest_arms(console, &mut bound, Depth::Every, &f.dir, &f.sources)
         .unwrap_err()
         .to_string();
     assert!(
@@ -589,6 +599,7 @@ file = "gone.bin"
 
 #[test]
 fn a_dotted_key_is_refused_only_where_it_is_substituted() {
+    let console = &ConsoleSession::new();
     let body = r#"
 [bench.b]
 script = "function bench() end"
@@ -599,7 +610,7 @@ params.leaf = { from = "data.cases" }
 [data.cases."v1.2"]
 count = 10
 "#;
-    let f = fixture("dotted", body);
+    let f = fixture(console, "dotted", body);
     let bound = one(&f, &["--leaf", "v1.2"]);
     assert_eq!(bound.document()["leaf"].values[0].key, "v1.2");
     let given = parse(&f.bench, &tokens(&["--group", "a.b", "--case", "x"])).unwrap();
@@ -615,6 +626,7 @@ count = 10
 
 #[test]
 fn a_drifted_pin_is_refused_naming_where_it_was_set() {
+    let console = &ConsoleSession::new();
     let body = r#"
 [bench.b]
 script = "function bench() end"
@@ -624,10 +636,13 @@ params.w = { from = "data.workloads", default = "small" }
 file = "w.lua"
 xxhash = "00000000000000000000000000000000"
 "#;
-    let f = fixture("pin", body);
+    let f = fixture(console, "pin", body);
     std::fs::write(f.dir.join("w.lua"), b"return 1").unwrap();
     let mut bound = one(&f, &[]);
-    let err = bound.digest(&f.dir, &f.sources).unwrap_err().to_string();
+    let err = bound
+        .digest(console, &f.dir, &f.sources)
+        .unwrap_err()
+        .to_string();
     assert!(
         err.contains("hash mismatch")
             && err.contains("data.workloads.small.xxhash")
@@ -638,6 +653,7 @@ xxhash = "00000000000000000000000000000000"
 
 #[test]
 fn a_directory_can_be_bound_with_both_tree_codecs() {
+    let console = &ConsoleSession::new();
     let body = r#"
 [bench.b]
 script = "function bench() end"
@@ -652,12 +668,13 @@ path = "tree"
 tree_digest = "v1"
 xxh128 = "6a7bfd08ada54d9bfe96cf9b44ce993a"
 "#;
-    let f = fixture("tree_codecs", body);
+    let f = fixture(console, "tree_codecs", body);
     let tree = f.dir.join("tree");
     std::fs::create_dir(&tree).unwrap();
     std::fs::write(tree.join("input"), b"contents").unwrap();
     let mut bound = one(&f, &["--dataset", "legacy,v1"]);
     digest_arms(
+        console,
         std::slice::from_mut(&mut bound),
         Depth::PinsOnly,
         &f.dir,
@@ -673,13 +690,14 @@ xxh128 = "6a7bfd08ada54d9bfe96cf9b44ce993a"
         values[1].digest.as_deref(),
         Some("6a7bfd08ada54d9bfe96cf9b44ce993a")
     );
-    bound.digest(&f.dir, &f.sources).unwrap();
+    bound.digest(console, &f.dir, &f.sources).unwrap();
 }
 
 /// `a` depends on `b`, which depends on `c`: alphabetical binding would
 /// meet each before its parent.
 #[test]
 fn a_reversed_chain_binds_parents_first() {
+    let console = &ConsoleSession::new();
     let body = r#"
 [bench.b]
 script = "function bench() end"
@@ -692,7 +710,7 @@ v = 1
 [data.m.x]
 v = 2
 "#;
-    let f = fixture("chain2", body);
+    let f = fixture(console, "chain2", body);
     let bound = one(&f, &[]);
     let doc = bound.document();
     assert_eq!(doc["c"].from.as_deref(), Some("data"));
@@ -702,6 +720,7 @@ v = 2
 
 #[test]
 fn nested_entries_bad_pins_and_special_files_are_judged() {
+    let console = &ConsoleSession::new();
     let body = r#"
 [bench.b]
 script = "function bench() end"
@@ -718,7 +737,7 @@ file = "child.bin"
 file = "p.bin"
 xxhash = 123
 "#;
-    let f = fixture("nested", body);
+    let f = fixture(console, "nested", body);
     std::fs::write(f.dir.join("child.bin"), b"c").unwrap();
     std::fs::write(f.dir.join("p.bin"), b"p").unwrap();
     let mut bound = one(&f, &[]);
@@ -726,7 +745,10 @@ xxhash = 123
         bound.inputs(),
         [f.dir.join("p.bin"), f.dir.join("child.bin")]
     );
-    let err = bound.digest(&f.dir, &f.sources).unwrap_err().to_string();
+    let err = bound
+        .digest(console, &f.dir, &f.sources)
+        .unwrap_err()
+        .to_string();
     assert!(
         err.contains("not a digest") && err.contains("data.pins.p.xxhash"),
         "{err}"
@@ -740,15 +762,19 @@ params.dataset = { from = "datasets", default = "null" }
 [box.datasets.null]
 path = "/dev/null"
 "#;
-    let f = fixture("special", body);
+    let f = fixture(console, "special", body);
     let mut bound = one(&f, &[]);
-    let err = bound.digest(&f.dir, &f.sources).unwrap_err().to_string();
+    let err = bound
+        .digest(console, &f.dir, &f.sources)
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("not a regular file or a directory"), "{err}");
 }
 
 #[test]
 fn help_lists_keys_under_the_parents_given_or_default() {
-    let f = fixture("help", DATASETS);
+    let console = &ConsoleSession::new();
+    let f = fixture(console, "help", DATASETS);
     let keys = |words: &[&str], name: &str| {
         let given = parse(&f.bench, &tokens(words)).unwrap();
         values_for(&f.bench, &given, &f.view, name)
@@ -792,7 +818,9 @@ fn help_lists_keys_under_the_parents_given_or_default() {
 /// flag to fix what the host's config does not hold (brokkr#162).
 #[test]
 fn an_empty_host_table_names_the_host() {
+    let console = &ConsoleSession::new();
     let f = fixture(
+        console,
         "host-empty",
         r#"
 [bench.b]
@@ -827,7 +855,9 @@ file = "dk.pbf"
 /// keys, and the command line still chooses (brokkr#144).
 #[test]
 fn default_only_binds_the_sole_key_or_refuses() {
+    let console = &ConsoleSession::new();
     let f = fixture(
+        console,
         "default-only",
         r#"
 [bench.b]
@@ -883,7 +913,7 @@ params.osc = { from = "data.sets.{dataset}", default_only = true }
             ),
         )
         .unwrap();
-        let err = crate::config::load_with_sources(&dir)
+        let err = crate::config::load_with_sources(console, &dir)
             .err()
             .unwrap()
             .to_string();
@@ -896,7 +926,9 @@ params.osc = { from = "data.sets.{dataset}", default_only = true }
 /// ranges keep their meaning (brokkr#141).
 #[test]
 fn an_unsplit_param_takes_each_value_whole() {
+    let console = &ConsoleSession::new();
     let f = fixture(
+        console,
         "unsplit",
         r#"
 [bench.b]
@@ -956,7 +988,9 @@ v = 2
 /// naming where it lies.
 #[test]
 fn rustflags_splice_the_selected_array() {
+    let console = &ConsoleSession::new();
     let f = fixture(
+        console,
         "rustflags_splice",
         r#"
 [data.layouts]
@@ -1000,7 +1034,9 @@ rustflags = ["--cfg", "ab", { from_param = "layout" }]
 
 #[test]
 fn typed_params_are_judged_at_bind_and_delivered_as_given() {
+    let console = &ConsoleSession::new();
     let f = fixture(
+        console,
         "typed",
         r#"
 [bench.b]

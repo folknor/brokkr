@@ -952,6 +952,7 @@ mod accounting_tests {
     /// beyond retention, and leaves the journal readable back.
     #[test]
     fn opening_a_run_prunes_old_records_and_journals() {
+        let console = &crate::output::ConsoleSession::new();
         let journal = RunJournal::default();
         let dir = crate::test_scratch::scratch("accounting", "open_prunes");
         let u = unit("core", "lib", "core");
@@ -961,9 +962,9 @@ mod accounting_tests {
         }
         let mut p = plan(vec![lane(31_001, vec![pair(&u, "a")])]);
         p.run_id = "2000000000100-9".into();
-        let paths = journal.open(&dir, &p).unwrap();
+        let paths = journal.open(console, &dir, &p).unwrap();
         journal.append(&JournalRecord::LaneStarted { lane: 31_001 });
-        journal.close(|| false);
+        journal.close(console, || false);
         let kept = std::fs::read_dir(&base).unwrap().count();
         assert_eq!(kept, journal::ACCOUNTING_RUNS_KEPT, "the opening run counts among the newest");
         assert!(paths.plan.exists() && paths.journal.exists());

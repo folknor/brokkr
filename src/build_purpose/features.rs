@@ -28,6 +28,7 @@
 // `build_purpose/requests.rs` call `project` once per planned request and keep
 // the answer on the request.
 
+use crate::output::ConsoleSession;
 use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -282,14 +283,14 @@ impl<'a> FeatureOracle<'a> {
         }
     }
 
-    pub(crate) fn get(&self) -> Result<&WorkspaceFeatures, DevError> {
+    pub(crate) fn get(&self, console: &ConsoleSession) -> Result<&WorkspaceFeatures, DevError> {
         if let Some(snapshot) = self.snapshot.get() {
             return Ok(snapshot);
         }
         let root = self
             .root
             .ok_or_else(|| DevError::Build("no workspace metadata is available".to_owned()))?;
-        let metadata = crate::cargo::metadata::load(root, Query::workspace(), &[], None)?;
+        let metadata = crate::cargo::metadata::load(console, root, Query::workspace(), &[], None)?;
         Ok(self
             .snapshot
             .get_or_init(|| WorkspaceFeatures::from_metadata(&metadata)))
@@ -543,9 +544,10 @@ mod tests {
 
     #[test]
     fn the_oracle_is_consulted_lazily_and_fails_without_a_workspace() {
-        assert!(FeatureOracle::unavailable().get().is_err());
+        let console = &crate::output::ConsoleSession::new();
+        assert!(FeatureOracle::unavailable().get(console).is_err());
         let ws = workspace(&[member("a", &[], &[])]);
-        assert_eq!(FeatureOracle::fixed(ws.clone()).get().unwrap(), &ws);
+        assert_eq!(FeatureOracle::fixed(ws.clone()).get(console).unwrap(), &ws);
     }
 }
 

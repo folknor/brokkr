@@ -17,6 +17,7 @@
 //! bench target, and a baseline verb aimed at a non-criterion one fails when
 //! the child rejects the flag. See `docs/commands/crit.md`.
 
+use crate::output::ConsoleSession;
 use std::path::{Path, PathBuf};
 
 use crate::cargo::metadata::{self, Query};
@@ -32,13 +33,16 @@ pub struct BenchTarget {
 
 /// Discover every bench target in the workspace, and the Cargo workspace
 /// root, whose `Cargo.lock` the build resolves against.
-pub fn discover(build_root: &Path) -> Result<(Vec<BenchTarget>, PathBuf), DevError> {
-    let pins = crate::build_purpose::environment::worktree_env(build_root)?;
+pub fn discover(
+    console: &ConsoleSession,
+    build_root: &Path,
+) -> Result<(Vec<BenchTarget>, PathBuf), DevError> {
+    let pins = crate::build_purpose::environment::worktree_env(console, build_root)?;
     let env: Vec<_> = pins
         .iter()
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
-    let metadata = metadata::load(build_root, Query::workspace(), &env, None)?;
+    let metadata = metadata::load(console, build_root, Query::workspace(), &env, None)?;
 
     let mut out = Vec::new();
     for pkg in &metadata.packages {
@@ -57,8 +61,11 @@ pub fn discover(build_root: &Path) -> Result<(Vec<BenchTarget>, PathBuf), DevErr
 }
 
 /// [`discover`], refusing a workspace with no bench target.
-pub fn discover_some(build_root: &Path) -> Result<(Vec<BenchTarget>, PathBuf), DevError> {
-    let found = discover(build_root)?;
+pub fn discover_some(
+    console: &ConsoleSession,
+    build_root: &Path,
+) -> Result<(Vec<BenchTarget>, PathBuf), DevError> {
+    let found = discover(console, build_root)?;
     if found.0.is_empty() {
         return Err(DevError::Refused(
             "no bench targets in this workspace - nothing to benchmark".into(),

@@ -11,6 +11,7 @@ use super::{
 use crate::bench::store::search::{CommitPrefix, Substring};
 use crate::error::DevError;
 use crate::git::ShortCommit;
+use crate::output::ConsoleSession;
 use rusqlite::OptionalExtension;
 
 // ---------------------------------------------------------------------------
@@ -36,6 +37,7 @@ impl ResultsDb {
     /// the number omitted by `filter.limit` alongside the selected rows.
     pub(crate) fn query_by_run_ids(
         &self,
+        console: &ConsoleSession,
         ids: &[RunId],
         filter: &QueryFilter,
     ) -> Result<(Vec<StoredRow>, usize), DevError> {
@@ -80,7 +82,8 @@ impl ResultsDb {
                 selected_params.len(),
             );
             let mut stmt = self.conn.prepare(&sql)?;
-            let rows = stmt.query_map(selected_refs.as_slice(), map_stored_row)?;
+            let rows =
+                stmt.query_map(selected_refs.as_slice(), |row| map_stored_row(console, row))?;
             selected.extend(collect_rows(rows)?);
         }
 
@@ -134,7 +137,11 @@ impl ResultsDb {
     /// Query rows with optional filters. Commit matches by prefix (LIKE).
     /// Results include captured env and are ordered by id descending,
     /// limited to `filter.limit`.
-    pub fn query(&self, filter: &QueryFilter) -> Result<Vec<StoredRow>, DevError> {
+    pub fn query(
+        &self,
+        console: &ConsoleSession,
+        filter: &QueryFilter,
+    ) -> Result<Vec<StoredRow>, DevError> {
         let (sql, params) = build_query_sql(filter);
         // Limit the parent rows before joining their environment. The join
         // keeps filters and displayed values on the same SQLite snapshot.
@@ -154,7 +161,7 @@ impl ResultsDb {
         while let Some(row) = joined.next()? {
             let id: i64 = row.get("id")?;
             if rows.last().is_none_or(|last| last.id != id) {
-                rows.push(map_stored_row(row)?);
+                rows.push(map_stored_row(console, row)?);
             }
             if row.get_ref(0)?.data_type() != rusqlite::types::Type::Null
                 && let Some(last) = rows.last_mut()
@@ -204,6 +211,7 @@ pub(super) fn commit_params(commit: &str) -> (String, String) {
 /// Run `sql` with `?1`/`?2` bound to `commit`'s [`commit_params`] (the
 /// clause is [`commit_match_expr`]`(1, 2)`) and the rest of `params` as-is.
 pub(super) fn query_commit_filtered(
+    console: &ConsoleSession,
     conn: &rusqlite::Connection,
     sql: &str,
     commit: &str,
@@ -218,7 +226,7 @@ pub(super) fn query_commit_filtered(
         .map(|p| p as &dyn rusqlite::types::ToSql)
         .collect();
     let mut stmt = conn.prepare(sql)?;
-    let rows = stmt.query_map(param_refs.as_slice(), map_stored_row)?;
+    let rows = stmt.query_map(param_refs.as_slice(), |row| map_stored_row(console, row))?;
     collect_rows(rows)
 }
 
@@ -269,7 +277,7 @@ fn collect_rows(
 /// the same typo would otherwise repeat the line for each. A warning, not an
 /// error: the row is still read, its profile marked unknown - never guessed,
 /// since a guessed profile would let it pair with rows it cannot be compared to.
-fn warn_unknown_profile_once(raw: &str) {
+fn warn_unknown_profile_once(console: &ConsoleSession, raw: &str) {
     use std::collections::HashSet;
     use std::sync::{Mutex, OnceLock, PoisonError};
     static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
@@ -279,14 +287,17 @@ fn warn_unknown_profile_once(raw: &str) {
         .unwrap_or_else(PoisonError::into_inner)
         .insert(raw.to_owned());
     if first {
-        crate::output::warn(&format!(
+        console.warn(&format!(
             "unknown cargo_profile {raw:?} in results DB - \
              its rows pair with nothing (likely a migration typo)"
         ));
     }
 }
 
-fn map_stored_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRow> {
+fn map_stored_row(
+    console: &ConsoleSession,
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<StoredRow> {
     Ok(StoredRow {
         id: row.get("id")?,
         timestamp: row.get("timestamp")?,
@@ -312,7 +323,7 @@ fn map_stored_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRow> {
             .map(|s| match crate::build::BuildKind::from_db(s) {
                 Ok(kind) => crate::db::types::StoredProfile::Known(kind),
                 Err(crate::build::UnknownCargoProfile(raw)) => {
-                    warn_unknown_profile_once(&raw);
+                    warn_unknown_profile_once(console, &raw);
                     crate::db::types::StoredProfile::Unknown(raw)
                 }
             }),
@@ -1283,6 +1294,7 @@ mod tests {
 
     #[test]
     fn meta_filter_excludes_rows_without_key() {
+        let console = &crate::output::ConsoleSession::new();
         let (dir, db_path) = test_db("meta_filter_missing");
         let db = ResultsDb::open(&db_path).expect("open");
 
@@ -1314,48 +1326,57 @@ mod tests {
             .unwrap();
 
         let osc_only = db
-            .query(&QueryFilter {
-                commit: None,
-                command: None,
-                mode: None,
-                dataset: None,
-                meta: vec![("format".into(), "osc".into())],
-                grep: Vec::new(),
-                grep_v: Vec::new(),
-                env: Vec::new(),
-                limit: 50,
-            })
+            .query(
+                console,
+                &QueryFilter {
+                    commit: None,
+                    command: None,
+                    mode: None,
+                    dataset: None,
+                    meta: vec![("format".into(), "osc".into())],
+                    grep: Vec::new(),
+                    grep_v: Vec::new(),
+                    env: Vec::new(),
+                    limit: 50,
+                },
+            )
             .unwrap();
         assert_eq!(osc_only.len(), 1, "only the osc row should match");
 
         let default_only = db
-            .query(&QueryFilter {
-                commit: None,
-                command: None,
-                mode: None,
-                dataset: None,
-                meta: vec![("format".into(), "default".into())],
-                grep: Vec::new(),
-                grep_v: Vec::new(),
-                env: Vec::new(),
-                limit: 50,
-            })
+            .query(
+                console,
+                &QueryFilter {
+                    commit: None,
+                    command: None,
+                    mode: None,
+                    dataset: None,
+                    meta: vec![("format".into(), "default".into())],
+                    grep: Vec::new(),
+                    grep_v: Vec::new(),
+                    env: Vec::new(),
+                    limit: 50,
+                },
+            )
             .unwrap();
         assert_eq!(default_only.len(), 1, "only the default row should match");
 
         // No filter - all 3 rows.
         let all = db
-            .query(&QueryFilter {
-                commit: None,
-                command: None,
-                mode: None,
-                dataset: None,
-                meta: vec![],
-                grep: Vec::new(),
-                grep_v: Vec::new(),
-                env: Vec::new(),
-                limit: 50,
-            })
+            .query(
+                console,
+                &QueryFilter {
+                    commit: None,
+                    command: None,
+                    mode: None,
+                    dataset: None,
+                    meta: vec![],
+                    grep: Vec::new(),
+                    grep_v: Vec::new(),
+                    env: Vec::new(),
+                    limit: 50,
+                },
+            )
             .unwrap();
         assert_eq!(all.len(), 3);
 
@@ -1369,6 +1390,7 @@ mod tests {
 
     #[test]
     fn query_command_contains_match() {
+        let console = &crate::output::ConsoleSession::new();
         let (dir, db_path) = test_db("query_cmd_contains");
 
         let db = ResultsDb::open(&db_path).expect("open");
@@ -1391,66 +1413,78 @@ mod tests {
 
         // "merge" matches "bench merge" rows only.
         let rows = db
-            .query(&QueryFilter {
-                commit: None,
-                command: Some(String::from("merge")),
-                mode: None,
-                dataset: None,
-                meta: vec![],
-                grep: Vec::new(),
-                grep_v: Vec::new(),
-                env: Vec::new(),
-                limit: 50,
-            })
+            .query(
+                console,
+                &QueryFilter {
+                    commit: None,
+                    command: Some(String::from("merge")),
+                    mode: None,
+                    dataset: None,
+                    meta: vec![],
+                    grep: Vec::new(),
+                    grep_v: Vec::new(),
+                    env: Vec::new(),
+                    limit: 50,
+                },
+            )
             .unwrap();
         assert_eq!(rows.len(), 2, "merge should match 2 bench merge rows");
 
         // "bench" matches all 3 rows.
         let rows = db
-            .query(&QueryFilter {
-                commit: None,
-                command: Some(String::from("bench")),
-                mode: None,
-                dataset: None,
-                meta: vec![],
-                grep: Vec::new(),
-                grep_v: Vec::new(),
-                env: Vec::new(),
-                limit: 50,
-            })
+            .query(
+                console,
+                &QueryFilter {
+                    commit: None,
+                    command: Some(String::from("bench")),
+                    mode: None,
+                    dataset: None,
+                    meta: vec![],
+                    grep: Vec::new(),
+                    grep_v: Vec::new(),
+                    env: Vec::new(),
+                    limit: 50,
+                },
+            )
             .unwrap();
         assert_eq!(rows.len(), 3, "bench should match all rows");
 
         // "read" matches only bench read.
         let rows = db
-            .query(&QueryFilter {
-                commit: None,
-                command: Some(String::from("read")),
-                mode: None,
-                dataset: None,
-                meta: vec![],
-                grep: Vec::new(),
-                grep_v: Vec::new(),
-                env: Vec::new(),
-                limit: 50,
-            })
+            .query(
+                console,
+                &QueryFilter {
+                    commit: None,
+                    command: Some(String::from("read")),
+                    mode: None,
+                    dataset: None,
+                    meta: vec![],
+                    grep: Vec::new(),
+                    grep_v: Vec::new(),
+                    env: Vec::new(),
+                    limit: 50,
+                },
+            )
             .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].command, "bench read");
 
         // Full exact value still works.
         let rows = db
-            .query(&QueryFilter {
-                commit: None,
-                command: Some(String::from("bench merge")),
-                mode: None,
-                dataset: None,
-                meta: vec![],
-                grep: Vec::new(),
-                grep_v: Vec::new(),
-                env: Vec::new(),
-                limit: 50,
-            })
+            .query(
+                console,
+                &QueryFilter {
+                    commit: None,
+                    command: Some(String::from("bench merge")),
+                    mode: None,
+                    dataset: None,
+                    meta: vec![],
+                    grep: Vec::new(),
+                    grep_v: Vec::new(),
+                    env: Vec::new(),
+                    limit: 50,
+                },
+            )
             .unwrap();
         assert_eq!(rows.len(), 2);
 
@@ -1462,17 +1496,20 @@ mod tests {
         db.insert(&make_row("bench apply-changes", "direct-io"))
             .unwrap();
         let rows = db
-            .query(&QueryFilter {
-                commit: None,
-                command: Some(String::from("zstd1")),
-                mode: None,
-                dataset: None,
-                meta: vec![],
-                grep: Vec::new(),
-                grep_v: Vec::new(),
-                env: Vec::new(),
-                limit: 50,
-            })
+            .query(
+                console,
+                &QueryFilter {
+                    commit: None,
+                    command: Some(String::from("zstd1")),
+                    mode: None,
+                    dataset: None,
+                    meta: vec![],
+                    grep: Vec::new(),
+                    grep_v: Vec::new(),
+                    env: Vec::new(),
+                    limit: 50,
+                },
+            )
             .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].mode, "direct-io+zstd1");
@@ -1483,6 +1520,7 @@ mod tests {
 
     #[test]
     fn query_variant_contains_match() {
+        let console = &crate::output::ConsoleSession::new();
         let (dir, db_path) = test_db("query_var_contains");
 
         let db = ResultsDb::open(&db_path).expect("open");
@@ -1503,49 +1541,58 @@ mod tests {
 
         // "zlib" matches buffered+zlib and direct+zlib.
         let rows = db
-            .query(&QueryFilter {
-                commit: None,
-                command: None,
-                mode: Some(String::from("zlib")),
-                dataset: None,
-                meta: vec![],
-                grep: Vec::new(),
-                grep_v: Vec::new(),
-                env: Vec::new(),
-                limit: 50,
-            })
+            .query(
+                console,
+                &QueryFilter {
+                    commit: None,
+                    command: None,
+                    mode: Some(String::from("zlib")),
+                    dataset: None,
+                    meta: vec![],
+                    grep: Vec::new(),
+                    grep_v: Vec::new(),
+                    env: Vec::new(),
+                    limit: 50,
+                },
+            )
             .unwrap();
         assert_eq!(rows.len(), 2, "zlib should match 2 rows");
 
         // "buffered" matches both buffered variants.
         let rows = db
-            .query(&QueryFilter {
-                commit: None,
-                command: None,
-                mode: Some(String::from("buffered")),
-                dataset: None,
-                meta: vec![],
-                grep: Vec::new(),
-                grep_v: Vec::new(),
-                env: Vec::new(),
-                limit: 50,
-            })
+            .query(
+                console,
+                &QueryFilter {
+                    commit: None,
+                    command: None,
+                    mode: Some(String::from("buffered")),
+                    dataset: None,
+                    meta: vec![],
+                    grep: Vec::new(),
+                    grep_v: Vec::new(),
+                    env: Vec::new(),
+                    limit: 50,
+                },
+            )
             .unwrap();
         assert_eq!(rows.len(), 2, "buffered should match 2 rows");
 
         // "none" matches only buffered+none.
         let rows = db
-            .query(&QueryFilter {
-                commit: None,
-                command: None,
-                mode: Some(String::from("none")),
-                dataset: None,
-                meta: vec![],
-                grep: Vec::new(),
-                grep_v: Vec::new(),
-                env: Vec::new(),
-                limit: 50,
-            })
+            .query(
+                console,
+                &QueryFilter {
+                    commit: None,
+                    command: None,
+                    mode: Some(String::from("none")),
+                    dataset: None,
+                    meta: vec![],
+                    grep: Vec::new(),
+                    grep_v: Vec::new(),
+                    env: Vec::new(),
+                    limit: 50,
+                },
+            )
             .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].mode, "buffered+none");
@@ -1560,6 +1607,7 @@ mod tests {
 
     #[test]
     fn load_children_hydrates_all_child_data() {
+        let console = &crate::output::ConsoleSession::new();
         use crate::db::{HotpathData, HotpathFunction, HotpathThread, KvPair};
 
         let (dir, db_path) = test_db("hydration");
@@ -1625,6 +1673,7 @@ mod tests {
         // query_by_run_ids triggers load_children for each row.
         let (rows, omitted) = db
             .query_by_run_ids(
+                console,
                 &[RunId::new(full)],
                 &QueryFilter {
                     limit: 100,
@@ -1688,6 +1737,7 @@ mod tests {
 
     #[test]
     fn query_grep_multi_term_and_semantics() {
+        let console = &crate::output::ConsoleSession::new();
         let (dir, db_path) = test_db("query_grep_and");
         let db = ResultsDb::open(&db_path).expect("open");
 
@@ -1723,33 +1773,39 @@ mod tests {
 
         // Single term still works: `zstd` matches rows 1+2.
         let rows = db
-            .query(&QueryFilter {
-                commit: None,
-                command: None,
-                mode: None,
-                dataset: None,
-                meta: vec![],
-                grep: vec!["zstd".into()],
-                grep_v: Vec::new(),
-                env: Vec::new(),
-                limit: 50,
-            })
+            .query(
+                console,
+                &QueryFilter {
+                    commit: None,
+                    command: None,
+                    mode: None,
+                    dataset: None,
+                    meta: vec![],
+                    grep: vec!["zstd".into()],
+                    grep_v: Vec::new(),
+                    env: Vec::new(),
+                    limit: 50,
+                },
+            )
             .unwrap();
         assert_eq!(rows.len(), 2, "single --grep zstd matches rows 1+2");
 
         // AND: `zstd` + `uring` matches only row 1.
         let rows = db
-            .query(&QueryFilter {
-                commit: None,
-                command: None,
-                mode: None,
-                dataset: None,
-                meta: vec![],
-                grep: vec!["zstd".into(), "uring".into()],
-                grep_v: Vec::new(),
-                env: Vec::new(),
-                limit: 50,
-            })
+            .query(
+                console,
+                &QueryFilter {
+                    commit: None,
+                    command: None,
+                    mode: None,
+                    dataset: None,
+                    meta: vec![],
+                    grep: vec!["zstd".into(), "uring".into()],
+                    grep_v: Vec::new(),
+                    env: Vec::new(),
+                    limit: 50,
+                },
+            )
             .unwrap();
         assert_eq!(
             rows.len(),
@@ -1765,33 +1821,39 @@ mod tests {
         // brokkr_args. Row 1 has zstd only in cli_args and uring only in
         // brokkr_args - AND still resolves.
         let rows = db
-            .query(&QueryFilter {
-                commit: None,
-                command: None,
-                mode: None,
-                dataset: None,
-                meta: vec![],
-                grep: vec!["zstd:1".into(), "io-uring".into()],
-                grep_v: Vec::new(),
-                env: Vec::new(),
-                limit: 50,
-            })
+            .query(
+                console,
+                &QueryFilter {
+                    commit: None,
+                    command: None,
+                    mode: None,
+                    dataset: None,
+                    meta: vec![],
+                    grep: vec!["zstd:1".into(), "io-uring".into()],
+                    grep_v: Vec::new(),
+                    env: Vec::new(),
+                    limit: 50,
+                },
+            )
             .unwrap();
         assert_eq!(rows.len(), 1);
 
         // No rows have both "direct-io" AND "zstd" - AND returns empty.
         let rows = db
-            .query(&QueryFilter {
-                commit: None,
-                command: None,
-                mode: None,
-                dataset: None,
-                meta: vec![],
-                grep: vec!["direct-io".into(), "zstd".into()],
-                grep_v: Vec::new(),
-                env: Vec::new(),
-                limit: 50,
-            })
+            .query(
+                console,
+                &QueryFilter {
+                    commit: None,
+                    command: None,
+                    mode: None,
+                    dataset: None,
+                    meta: vec![],
+                    grep: vec!["direct-io".into(), "zstd".into()],
+                    grep_v: Vec::new(),
+                    env: Vec::new(),
+                    limit: 50,
+                },
+            )
             .unwrap();
         assert!(rows.is_empty(), "no row has both direct-io and zstd");
 
@@ -1801,6 +1863,7 @@ mod tests {
 
     #[test]
     fn query_grep_v_excludes_and_composes() {
+        let console = &crate::output::ConsoleSession::new();
         let (dir, db_path) = test_db("query_grep_v");
         let db = ResultsDb::open(&db_path).expect("open");
 
@@ -1837,17 +1900,20 @@ mod tests {
         // Exclusion reaches into brokkr_args, not just cli_args: rows 1 and 3
         // carry `uring` only there.
         let rows = db
-            .query(&QueryFilter {
-                commit: None,
-                command: None,
-                mode: None,
-                dataset: None,
-                meta: vec![],
-                grep: Vec::new(),
-                grep_v: vec!["uring".into()],
-                env: Vec::new(),
-                limit: 50,
-            })
+            .query(
+                console,
+                &QueryFilter {
+                    commit: None,
+                    command: None,
+                    mode: None,
+                    dataset: None,
+                    meta: vec![],
+                    grep: Vec::new(),
+                    grep_v: vec!["uring".into()],
+                    env: Vec::new(),
+                    limit: 50,
+                },
+            )
             .unwrap();
         assert_eq!(rows.len(), 1, "--grep-v uring must exclude rows 1 and 3");
         assert!(
@@ -1858,17 +1924,20 @@ mod tests {
         // The motivating case: select the OFF arm of an A/B, which --grep
         // alone cannot express because the arm is defined by an absent flag.
         let rows = db
-            .query(&QueryFilter {
-                commit: None,
-                command: None,
-                mode: None,
-                dataset: None,
-                meta: vec![],
-                grep: vec!["zstd".into()],
-                grep_v: vec!["uring".into()],
-                env: Vec::new(),
-                limit: 50,
-            })
+            .query(
+                console,
+                &QueryFilter {
+                    commit: None,
+                    command: None,
+                    mode: None,
+                    dataset: None,
+                    meta: vec![],
+                    grep: vec!["zstd".into()],
+                    grep_v: vec!["uring".into()],
+                    env: Vec::new(),
+                    limit: 50,
+                },
+            )
             .unwrap();
         assert_eq!(
             rows.len(),
@@ -1879,17 +1948,20 @@ mod tests {
 
         // Multiple --grep-v terms OR together: any hit excludes.
         let rows = db
-            .query(&QueryFilter {
-                commit: None,
-                command: None,
-                mode: None,
-                dataset: None,
-                meta: vec![],
-                grep: Vec::new(),
-                grep_v: vec!["zstd".into(), "direct-io".into()],
-                env: Vec::new(),
-                limit: 50,
-            })
+            .query(
+                console,
+                &QueryFilter {
+                    commit: None,
+                    command: None,
+                    mode: None,
+                    dataset: None,
+                    meta: vec![],
+                    grep: Vec::new(),
+                    grep_v: vec!["zstd".into(), "direct-io".into()],
+                    env: Vec::new(),
+                    limit: 50,
+                },
+            )
             .unwrap();
         assert!(
             rows.is_empty(),
@@ -1902,6 +1974,7 @@ mod tests {
 
     #[test]
     fn query_grep_reaches_captured_env() {
+        let console = &crate::output::ConsoleSession::new();
         let (dir, db_path) = test_db("query_grep_env");
         let db = ResultsDb::open(&db_path).expect("open");
 
@@ -1931,17 +2004,20 @@ mod tests {
         db.insert(&make_row(103, None)).unwrap();
 
         let grep = |terms: Vec<String>, not: Vec<String>| {
-            db.query(&QueryFilter {
-                commit: None,
-                command: None,
-                mode: None,
-                dataset: None,
-                meta: vec![],
-                grep: terms,
-                grep_v: not,
-                env: Vec::new(),
-                limit: 50,
-            })
+            db.query(
+                console,
+                &QueryFilter {
+                    commit: None,
+                    command: None,
+                    mode: None,
+                    dataset: None,
+                    meta: vec![],
+                    grep: terms,
+                    grep_v: not,
+                    env: Vec::new(),
+                    limit: 50,
+                },
+            )
             .unwrap()
         };
 
@@ -1994,6 +2070,7 @@ mod tests {
 
     #[test]
     fn meta_and_env_filters_match_numeric_values() {
+        let console = &crate::output::ConsoleSession::new();
         let db_path = crate::test_scratch::scratch("db-query", "meta_filter_numeric").join("t.db");
         let db = ResultsDb::open(&db_path).expect("open");
         db.insert(&plain_row("read", vec![KvPair::int("meta.threads", 8)]))
@@ -2004,11 +2081,14 @@ mod tests {
             .unwrap();
 
         let rows = db
-            .query(&QueryFilter {
-                meta: vec![("threads".into(), "8".into())],
-                limit: 50,
-                ..Default::default()
-            })
+            .query(
+                console,
+                &QueryFilter {
+                    meta: vec![("threads".into(), "8".into())],
+                    limit: 50,
+                    ..Default::default()
+                },
+            )
             .unwrap();
         assert_eq!(
             rows.len(),
@@ -2017,11 +2097,14 @@ mod tests {
         );
 
         let rows = db
-            .query(&QueryFilter {
-                env: vec![("RATIO".into(), "1.5".into())],
-                limit: 50,
-                ..Default::default()
-            })
+            .query(
+                console,
+                &QueryFilter {
+                    env: vec![("RATIO".into(), "1.5".into())],
+                    limit: 50,
+                    ..Default::default()
+                },
+            )
             .unwrap();
         assert_eq!(rows.len(), 1, "a Real env value must be matchable by --env");
         assert_eq!(
@@ -2032,6 +2115,7 @@ mod tests {
 
     #[test]
     fn listing_limits_runs_before_joining_captured_env() {
+        let console = &crate::output::ConsoleSession::new();
         let path = crate::test_scratch::scratch_path("db-query", "listing-env.db");
         let db = ResultsDb::open(&path).unwrap();
         db.insert(&plain_row("older", vec![KvPair::text("env.FLAG", "old")]))
@@ -2050,10 +2134,13 @@ mod tests {
             .unwrap();
 
         let rows = db
-            .query(&QueryFilter {
-                limit: 1,
-                ..QueryFilter::default()
-            })
+            .query(
+                console,
+                &QueryFilter {
+                    limit: 1,
+                    ..QueryFilter::default()
+                },
+            )
             .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].command, "newer");
@@ -2070,17 +2157,21 @@ mod tests {
 
     #[test]
     fn command_filter_underscore_is_literal() {
+        let console = &crate::output::ConsoleSession::new();
         let db_path = crate::test_scratch::scratch("db-query", "underscore_literal").join("t.db");
         let db = ResultsDb::open(&db_path).expect("open");
         db.insert(&plain_row("tags-filter", vec![])).unwrap();
         db.insert(&plain_row("tags_filter", vec![])).unwrap();
 
         let rows = db
-            .query(&QueryFilter {
-                command: Some(String::from("tags_filter")),
-                limit: 50,
-                ..Default::default()
-            })
+            .query(
+                console,
+                &QueryFilter {
+                    command: Some(String::from("tags_filter")),
+                    limit: 50,
+                    ..Default::default()
+                },
+            )
             .unwrap();
         assert_eq!(rows.len(), 1, "_ must not act as a LIKE wildcard");
         assert_eq!(rows[0].command, "tags_filter");

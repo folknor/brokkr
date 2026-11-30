@@ -177,6 +177,7 @@ impl DirectRuntime {
     /// compiler that read selects, so one child's `[env]` and loader
     /// directory never come from two observations of the config.
     pub(crate) fn load_with_config(
+        console: &ConsoleSession,
         project_root: &Path,
         env_refs: &[(&str, &str)],
         index: BuildRuntimeIndex,
@@ -187,16 +188,16 @@ impl DirectRuntime {
         let linked_paths = index.all_linked_paths();
         let effective_env = rustflags::EffectiveEnv::new(env_refs);
         let target = target
-            .map(|t| target_roots(project_root, env_refs, &t))
+            .map(|t| target_roots(console, project_root, env_refs, &t))
             .transpose()?;
         Ok(Self {
             project_root: project_root.to_path_buf(),
-            packages: workspace_pkg_meta(project_root)?,
+            packages: workspace_pkg_meta(console, project_root)?,
             linked_paths,
             index,
-            libdir: toolchain_libdir(project_root, env_refs, files)?,
+            libdir: toolchain_libdir(console, project_root, env_refs, files)?,
             target,
-            cargo: crate::target_platform::cargo_program(project_root, effective_env),
+            cargo: crate::target_platform::cargo_program(console, project_root, effective_env),
             launch_config,
         })
     }
@@ -291,11 +292,13 @@ impl DirectRuntime {
 /// A target sweep's roots under the lane's env: the target and build dirs
 /// cargo reports when the lane's own `CARGO_TARGET_DIR` and config apply.
 fn target_roots(
+    console: &ConsoleSession,
     project_root: &Path,
     env_refs: &[(&str, &str)],
     target: &crate::target_platform::SweepTarget,
 ) -> Result<TargetRoots, DevError> {
     let metadata = crate::cargo::metadata::load(
+        console,
         project_root,
         crate::cargo::metadata::Query::workspace(),
         env_refs,
@@ -380,12 +383,16 @@ fn join_dylib_path(search: &[OsString], existing: Option<&OsStr>) -> OsString {
 }
 
 /// Every workspace member's manifest facts, keyed by full package id.
-fn workspace_pkg_meta(project_root: &Path) -> Result<HashMap<String, PkgRuntimeMeta>, DevError> {
+fn workspace_pkg_meta(
+    console: &ConsoleSession,
+    project_root: &Path,
+) -> Result<HashMap<String, PkgRuntimeMeta>, DevError> {
     // Keep the workspace metadata query under the invocation's environment.
     // Switching it to the lane's PATH, CARGO_HOME or rustup settings can
     // select another metadata provider and change the generated package
     // values, or require a toolchain that the existing query never used.
     let metadata = crate::cargo::metadata::load(
+        console,
         project_root,
         crate::cargo::metadata::Query::workspace(),
         &[],

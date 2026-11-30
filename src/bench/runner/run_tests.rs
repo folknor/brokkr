@@ -16,6 +16,7 @@
 
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
 
+use crate::output::ConsoleSession;
 use std::io::Write as _;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -290,13 +291,13 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(name: &str) -> Self {
-        Self::with_files(name, &[])
+    fn new(console: &ConsoleSession, name: &str) -> Self {
+        Self::with_files(console, name, &[])
     }
 
     /// As [`Fixture::new`], with `files` (relative path, content) committed
     /// beside the crate.
-    fn with_files(name: &str, files: &[(&str, &str)]) -> Self {
+    fn with_files(console: &ConsoleSession, name: &str, files: &[(&str, &str)]) -> Self {
         for var in GIT_REDIRECTS {
             assert!(
                 std::env::var_os(var).is_none(),
@@ -326,40 +327,69 @@ impl Fixture {
             }
             std::fs::write(path, content).unwrap();
         }
-        git(&root, &["init", "--quiet"]);
-        git(&root, &["config", "user.name", "brokkr test"]);
-        git(&root, &["config", "user.email", "test@example.invalid"]);
-        git(&root, &["add", "--all"]);
-        git(&root, &["commit", "--quiet", "-m", "fixture"]);
-        let detection = Detection::load(root.clone(), root.clone()).unwrap();
+        git(console, &root, &["init", "--quiet"]);
+        git(console, &root, &["config", "user.name", "brokkr test"]);
+        git(
+            console,
+            &root,
+            &["config", "user.email", "test@example.invalid"],
+        );
+        git(console, &root, &["add", "--all"]);
+        git(console, &root, &["commit", "--quiet", "-m", "fixture"]);
+        let detection = Detection::load(console, root.clone(), root.clone()).unwrap();
         Self { root, detection }
     }
 
-    fn head(&self) -> String {
-        git(&self.root, &["rev-parse", "HEAD"])
+    fn head(&self, console: &ConsoleSession) -> String {
+        git(console, &self.root, &["rev-parse", "HEAD"])
     }
 
     /// `brokkr bench --iterations N BENCH PARAMS...`, its console lines
     /// captured from the run log.
-    fn bench(&self, log: &str, bench: &str, iterations: u32, params: &[&str]) -> Ran {
-        self.bench_as(log, bench, iterations, store::Measurement::Timing, params)
+    fn bench(
+        &self,
+        console: &ConsoleSession,
+        log: &str,
+        bench: &str,
+        iterations: u32,
+        params: &[&str],
+    ) -> Ran {
+        self.bench_as(
+            console,
+            log,
+            bench,
+            iterations,
+            store::Measurement::Timing,
+            params,
+        )
     }
 
     /// [`Fixture::bench`], with the flag that asks for `measurement`.
     fn bench_as(
         &self,
+        console: &ConsoleSession,
         log: &str,
         bench: &str,
         iterations: u32,
         measurement: store::Measurement,
         params: &[&str],
     ) -> Ran {
-        self.invoke(log, bench, iterations, measurement, false, None, params)
+        self.invoke(
+            console,
+            log,
+            bench,
+            iterations,
+            measurement,
+            false,
+            None,
+            params,
+        )
     }
 
     /// `brokkr bench --dry-run BENCH PARAMS...`.
-    fn dry(&self, log: &str, bench: &str, params: &[&str]) -> Ran {
+    fn dry(&self, console: &ConsoleSession, log: &str, bench: &str, params: &[&str]) -> Ran {
         self.invoke(
+            console,
             log,
             bench,
             1,
@@ -372,8 +402,17 @@ impl Fixture {
 
     /// `brokkr bench --rounds N --versus PARAM BENCH PARAMS...`, one
     /// iteration per cell.
-    fn rounds(&self, log: &str, bench: &str, rounds: u32, versus: &str, params: &[&str]) -> Ran {
+    fn rounds(
+        &self,
+        console: &ConsoleSession,
+        log: &str,
+        bench: &str,
+        rounds: u32,
+        versus: &str,
+        params: &[&str],
+    ) -> Ran {
         self.invoke(
+            console,
             log,
             bench,
             0,
@@ -387,6 +426,7 @@ impl Fixture {
     #[allow(clippy::too_many_arguments)]
     fn invoke(
         &self,
+        console: &ConsoleSession,
         log: &str,
         bench: &str,
         iterations: u32,
@@ -395,7 +435,7 @@ impl Fixture {
         rounds: Option<(u32, &str)>,
         params: &[&str],
     ) -> Ran {
-        let console = Console::open(log);
+        let capture = LogCapture::open(console, log);
         let args = BenchArgs {
             name: Some(bench.to_owned()),
             commits: Vec::new(),
@@ -413,14 +453,14 @@ impl Fixture {
         let invocation = crate::db::RunInvocation::from_argv(argv);
         let result = args
             .request(&self.detection.config.benches)
-            .and_then(|request| request.run(&self.detection, &invocation));
+            .and_then(|request| request.run(console, &self.detection, &invocation));
         assert!(
             !crate::shutdown::should_unwind(),
             "a stop outlived the invocation that caught it"
         );
         Ran {
             result,
-            console: console.text(),
+            console: capture.text(),
         }
     }
 
@@ -454,7 +494,7 @@ fn mode(run: &store::RunDocument) -> &str {
     &run.params["mode"].values[0].key
 }
 
-fn git(root: &Path, args: &[&str]) -> String {
+fn git(console: &ConsoleSession, root: &Path, args: &[&str]) -> String {
     let mut command = crate::process::spawn::ChildPolicy::plain_command("git");
     for (name, _) in std::env::vars_os() {
         if name.to_string_lossy().starts_with("GIT_") {
@@ -470,7 +510,8 @@ fn git(root: &Path, args: &[&str]) -> String {
         ])
         .args(args)
         .current_dir(root);
-    let output = crate::output::child::command_output(&mut command).expect("git is available");
+    let output =
+        crate::output::child::command_output(console, &mut command).expect("git is available");
     assert!(
         output.status.success(),
         "git {args:?}: {}",
@@ -508,23 +549,26 @@ impl Ran {
 
 /// The run log teed to a file for one invocation, closed when dropped, so a
 /// failed assertion never leaves the console redirected.
-struct Console(PathBuf);
+struct LogCapture<'a> {
+    console: &'a ConsoleSession,
+    path: PathBuf,
+}
 
-impl Console {
-    fn open(name: &str) -> Self {
+impl<'a> LogCapture<'a> {
+    fn open(console: &'a ConsoleSession, name: &str) -> Self {
         let path = crate::test_scratch::scratch_path("bench_runner_e2e", &format!("{name}.log"));
-        crate::output::open_run_log(std::fs::File::create(&path).unwrap());
-        Self(path)
+        console.open_run_log(std::fs::File::create(&path).unwrap());
+        Self { console, path }
     }
 
     fn text(&self) -> String {
-        std::fs::read_to_string(&self.0).unwrap()
+        std::fs::read_to_string(&self.path).unwrap()
     }
 }
 
-impl Drop for Console {
+impl Drop for LogCapture<'_> {
     fn drop(&mut self) {
-        crate::output::close_run_log();
+        self.console.close_run_log();
     }
 }
 
@@ -666,19 +710,22 @@ fn completed_twice(run: &store::RunDocument) {
 
 #[test]
 fn bench_iteration_default_and_cli_override_reach_the_run_document() {
+    let console = &ConsoleSession::new();
     let _serial = crate::test_scratch::process_global_lock();
     let config = format!(
         "project = \"e2e-iteration-default\"\n{}",
         BENCHES.replace("[bench.probe]", "[bench.probe]\niterations = 1")
     );
-    let fixture = Fixture::with_files("iteration-default", &[("brokkr.toml", &config)]);
+    let fixture = Fixture::with_files(console, "iteration-default", &[("brokkr.toml", &config)]);
     let _hold = crate::lockfile::test_hold(
+        console,
         &fixture.detection.project_root,
         &fixture.detection.build_root,
     );
     // Zero in this test helper means no CLI override; the CLI itself refuses zero.
     for (label, override_count, expected) in [("configured", 0, 1), ("override", 4, 4)] {
         let dry = fixture.invoke(
+            console,
             &format!("iteration-default-dry-{label}"),
             "probe",
             override_count,
@@ -697,6 +744,7 @@ fn bench_iteration_default_and_cli_override_reach_the_run_document() {
             }
         ));
         let ran = fixture.bench(
+            console,
             &format!("iteration-default-run-{label}"),
             "probe",
             override_count,
@@ -709,6 +757,7 @@ fn bench_iteration_default_and_cli_override_reach_the_run_document() {
         assert_eq!(run.iterations.len(), expected as usize);
     }
     let dry = fixture.invoke(
+        console,
         "iteration-default-fallback",
         "broken",
         0,
@@ -725,15 +774,17 @@ fn bench_iteration_default_and_cli_override_reach_the_run_document() {
 /// stored on its own, and the command then fails naming the failed ones.
 #[test]
 fn every_arm_runs_and_is_stored_and_the_failed_ones_are_named() {
+    let console = &ConsoleSession::new();
     let _serial = crate::test_scratch::process_global_lock();
-    let fixture = Fixture::new("fan-out");
+    let fixture = Fixture::new(console, "fan-out");
     let _hold = crate::lockfile::test_hold(
+        console,
         &fixture.detection.project_root,
         &fixture.detection.build_root,
     );
-    let head = fixture.head();
+    let head = fixture.head(console);
 
-    let ran = fixture.bench("fan-out", "probe", 2, &["--mode", "a,fail,b"]);
+    let ran = fixture.bench(console, "fan-out", "probe", 2, &["--mode", "a,fail,b"]);
     ran.exited_with_failure();
     ran.says("1 of 3 arms of bench probe failed: mode=fail");
     ran.says("arm 1/3: mode=a");
@@ -764,7 +815,7 @@ fn every_arm_runs_and_is_stored_and_the_failed_ones_are_named() {
     );
 
     // One arm: its report already names the bench and the cause.
-    let ran = fixture.bench("single", "probe", 1, &["--mode", "fail"]);
+    let ran = fixture.bench(console, "single", "probe", 1, &["--mode", "fail"]);
     ran.exited_with_failure();
     ran.says("bench probe failed: ");
     assert!(!ran.console.lines().any(|line| line.ends_with("bench probe failed")));
@@ -777,13 +828,15 @@ fn every_arm_runs_and_is_stored_and_the_failed_ones_are_named() {
 /// competitor's cells fail without stopping the rest.
 #[test]
 fn rounds_interleave_the_competitors_and_store_every_cell_with_its_slot() {
+    let console = &ConsoleSession::new();
     let _serial = crate::test_scratch::process_global_lock();
-    let fixture = Fixture::new("rounds");
+    let fixture = Fixture::new(console, "rounds");
     let _hold = crate::lockfile::test_hold(
+        console,
         &fixture.detection.project_root,
         &fixture.detection.build_root,
     );
-    let ran = fixture.rounds("rounds", "probe", 3, "mode", &["--mode", "a,b"]);
+    let ran = fixture.rounds(console, "rounds", "probe", 3, "mode", &["--mode", "a,b"]);
     assert!(ran.result.is_ok(), "{}", ran.console);
     ran.says("build 1/1: probe for a");
     assert!(!ran.console.contains("build 2/"), "{}", ran.console);
@@ -808,16 +861,23 @@ fn rounds_interleave_the_competitors_and_store_every_cell_with_its_slot() {
         assert_eq!(run.outcome, store::RunOutcome::Completed);
     }
 
-    let ran = fixture.rounds("rounds-fail", "probe", 2, "mode", &["--mode", "a,fail"]);
+    let ran = fixture.rounds(
+        console,
+        "rounds-fail",
+        "probe",
+        2,
+        "mode",
+        &["--mode", "a,fail"],
+    );
     ran.exited_with_failure();
     ran.says("bench probe: 2 failed: fail, round 1/2");
-    let ran = fixture.rounds("rounds-one", "probe", 2, "mode", &["--mode", "a"]);
+    let ran = fixture.rounds(console, "rounds-one", "probe", 2, "mode", &["--mode", "a"]);
     assert!(
         ran.error().contains("the competitors need two or more"),
         "{}",
         ran.error()
     );
-    let ran = fixture.bench("rounds-only", "probe,probe", 1, &[]);
+    let ran = fixture.bench(console, "rounds-only", "probe,probe", 1, &[]);
     assert!(
         ran.error().contains("--rounds, which was not given"),
         "{}",
@@ -833,17 +893,19 @@ fn rounds_interleave_the_competitors_and_store_every_cell_with_its_slot() {
 /// before anything is stored.
 #[test]
 fn hotpath_runs_profile_with_their_features_and_timing_runs_stay_clean() {
+    let console = &ConsoleSession::new();
     let _serial = crate::test_scratch::process_global_lock();
-    let fixture = Fixture::new("hotpath");
+    let fixture = Fixture::new(console, "hotpath");
     let _hold = crate::lockfile::test_hold(
+        console,
         &fixture.detection.project_root,
         &fixture.detection.build_root,
     );
     let hotpath = store::Measurement::Hotpath;
-    let ran = fixture.bench_as("hotpath", "profiled", 2, hotpath, &["--mode", "p"]);
+    let ran = fixture.bench_as(console, "hotpath", "profiled", 2, hotpath, &["--mode", "p"]);
     assert!(ran.result.is_ok(), "{}", ran.console);
     let timing = store::Measurement::Timing;
-    let ran = fixture.bench_as("timing", "profiled", 1, timing, &["--mode", "t"]);
+    let ran = fixture.bench_as(console, "timing", "profiled", 1, timing, &["--mode", "t"]);
     assert!(ran.result.is_ok(), "{}", ran.console);
     let runs: Vec<_> = fixture
         .stored()
@@ -873,11 +935,11 @@ fn hotpath_runs_profile_with_their_features_and_timing_runs_stay_clean() {
     );
     assert!(timing.pairing_key().starts_with("[\"bench-pair-v1\""));
 
-    let ran = fixture.bench("leaky", "leaky", 1, &[]);
+    let ran = fixture.bench(console, "leaky", "leaky", 1, &[]);
     ran.error();
     ran.says("resolved profiling feature \"profiled\"");
 
-    let ran = fixture.bench_as("unprofilable", "probe", 1, hotpath, &[]);
+    let ran = fixture.bench_as(console, "unprofilable", "probe", 1, hotpath, &[]);
     assert!(
         ran.error().contains("sets no hotpath_features"),
         "{}",
@@ -891,14 +953,16 @@ fn hotpath_runs_profile_with_their_features_and_timing_runs_stay_clean() {
 /// bench with no alloc features is refused before anything is stored.
 #[test]
 fn alloc_runs_profile_with_their_alloc_features() {
+    let console = &ConsoleSession::new();
     let _serial = crate::test_scratch::process_global_lock();
-    let fixture = Fixture::new("alloc");
+    let fixture = Fixture::new(console, "alloc");
     let _hold = crate::lockfile::test_hold(
+        console,
         &fixture.detection.project_root,
         &fixture.detection.build_root,
     );
     let alloc = store::Measurement::Alloc;
-    let ran = fixture.bench_as("alloc", "allocs", 1, alloc, &["--mode", "a"]);
+    let ran = fixture.bench_as(console, "alloc", "allocs", 1, alloc, &["--mode", "a"]);
     assert!(ran.result.is_ok(), "{}", ran.console);
     let runs: Vec<_> = fixture
         .stored()
@@ -916,11 +980,11 @@ fn alloc_runs_profile_with_their_alloc_features() {
     );
     assert!(run.pairing_key().contains("\"alloc\""));
 
-    let ran = fixture.bench("alloc-leaky", "allocleaky", 1, &[]);
+    let ran = fixture.bench(console, "alloc-leaky", "allocleaky", 1, &[]);
     ran.error();
     ran.says("resolved profiling feature \"profiled\"");
 
-    let ran = fixture.bench_as("unallocable", "profiled", 1, alloc, &[]);
+    let ran = fixture.bench_as(console, "unallocable", "profiled", 1, alloc, &[]);
     assert!(
         ran.error().contains("sets no alloc_features"),
         "{}",
@@ -933,13 +997,21 @@ fn alloc_runs_profile_with_their_alloc_features() {
 /// built and nothing stored; when every arm passes, the arms run as ever.
 #[test]
 fn a_preflight_refusal_refuses_every_arm_before_any_build() {
+    let console = &ConsoleSession::new();
     let _serial = crate::test_scratch::process_global_lock();
-    let fixture = Fixture::new("preflight");
+    let fixture = Fixture::new(console, "preflight");
     let _hold = crate::lockfile::test_hold(
+        console,
         &fixture.detection.project_root,
         &fixture.detection.build_root,
     );
-    let ran = fixture.bench("refused", "gated", 1, &["--mode", "a,refused,also"]);
+    let ran = fixture.bench(
+        console,
+        "refused",
+        "gated",
+        1,
+        &["--mode", "a,refused,also"],
+    );
     let error = ran.error();
     for arm in ["mode=refused", "mode=also"] {
         let line = error
@@ -960,7 +1032,7 @@ fn a_preflight_refusal_refuses_every_arm_before_any_build() {
     assert!(!ran.console.contains("arm 1/3"), "{}", ran.console);
     assert!(fixture.stored().is_empty(), "nothing is stored");
 
-    let ran = fixture.bench("passed", "gated", 1, &["--mode", "a,b"]);
+    let ran = fixture.bench(console, "passed", "gated", 1, &["--mode", "a,b"]);
     assert!(ran.result.is_ok(), "{}", ran.console);
     let runs = fixture.stored();
     assert_eq!(runs.iter().map(mode).collect::<Vec<_>>(), ["a", "b"]);
@@ -975,13 +1047,15 @@ fn a_preflight_refusal_refuses_every_arm_before_any_build() {
 /// a `validated` param with no `validate()` to check it is refused.
 #[test]
 fn validate_and_dry_run_judge_the_invocation_before_anything_is_built() {
+    let console = &ConsoleSession::new();
     let _serial = crate::test_scratch::process_global_lock();
-    let fixture = Fixture::new("validate");
+    let fixture = Fixture::new(console, "validate");
     let _hold = crate::lockfile::test_hold(
+        console,
         &fixture.detection.project_root,
         &fixture.detection.build_root,
     );
-    let ran = fixture.bench("typo", "checked", 1, &["--mode", "a,typo"]);
+    let ran = fixture.bench(console, "typo", "checked", 1, &["--mode", "a,typo"]);
     let error = ran.error();
     assert!(
         error.contains("bench checked (mode=typo): validate refused: ")
@@ -995,31 +1069,33 @@ fn validate_and_dry_run_judge_the_invocation_before_anything_is_built() {
     assert!(!ran.console.contains("cargo build"), "{}", ran.console);
 
     let error = fixture
-        .bench("choice", "checked", 1, &["--cache", "tepid"])
+        .bench(console, "choice", "checked", 1, &["--cache", "tepid"])
         .error();
     assert!(
         error.contains("holds \"tepid\", not among its choices: cold, warm"),
         "{error}"
     );
 
-    let ran = fixture.dry("dry", "checked", &["--mode", "a,b"]);
+    let ran = fixture.dry(console, "dry", "checked", &["--mode", "a,b"]);
     assert!(ran.result.is_ok(), "{}", ran.console);
     ran.says("arm 1/2 (mode=a): --cache cold --mode a");
     ran.says("arm 2/2 (mode=b): --cache cold --mode b");
     ran.says("preflight not run");
     assert!(!ran.console.contains("cargo build"), "{}", ran.console);
     let error = fixture
-        .dry("dry-typo", "checked", &["--mode", "typo"])
+        .dry(console, "dry-typo", "checked", &["--mode", "typo"])
         .error();
     assert!(error.contains("validate refused"), "{error}");
 
     let error = fixture
-        .bench("real", "checked", 1, &["--mode", "a"])
+        .bench(console, "real", "checked", 1, &["--mode", "a"])
         .error();
     assert!(error.contains("preflight refused"), "{error}");
     assert!(fixture.stored().is_empty(), "nothing is stored");
 
-    let error = fixture.bench("unvalidated", "unchecked", 1, &[]).error();
+    let error = fixture
+        .bench(console, "unvalidated", "unchecked", 1, &[])
+        .error();
     assert!(
         error.contains("--mode is validated = true, but the script declares no validate()"),
         "{error}"
@@ -1032,13 +1108,15 @@ fn validate_and_dry_run_judge_the_invocation_before_anything_is_built() {
 /// answer that is not one boolean is a script error.
 #[test]
 fn fstrim_answers_per_arm_and_a_trimming_run_needs_the_helper() {
+    let console = &ConsoleSession::new();
     let _serial = crate::test_scratch::process_global_lock();
-    let fixture = Fixture::new("fstrim");
+    let fixture = Fixture::new(console, "fstrim");
     let _hold = crate::lockfile::test_hold(
+        console,
         &fixture.detection.project_root,
         &fixture.detection.build_root,
     );
-    let ran = fixture.dry("fstrim-dry", "trimmed", &["--mode", "a,b"]);
+    let ran = fixture.dry(console, "fstrim-dry", "trimmed", &["--mode", "a,b"]);
     assert!(ran.result.is_ok(), "{}", ran.console);
     ran.says("arm 1/2 (mode=a): --answer bool --mode a, trims scratch before each iteration");
     assert!(
@@ -1049,7 +1127,7 @@ fn fstrim_answers_per_arm_and_a_trimming_run_needs_the_helper() {
 
     // The fixture helper is absent. In a user namespace the helper walk can
     // refuse an unmapped root-owned ancestor before it reaches that path.
-    let unavailable = match crate::fstrim::require_ready() {
+    let unavailable = match crate::fstrim::require_ready(console) {
         Err(error) => error,
         Ok(_) => panic!("the fixture unexpectedly found a usable trim helper"),
     };
@@ -1059,7 +1137,7 @@ fn fstrim_answers_per_arm_and_a_trimming_run_needs_the_helper() {
         "{unavailable}"
     );
     let error = fixture
-        .bench("fstrim-real", "trimmed", 1, &["--mode", "a"])
+        .bench(console, "fstrim-real", "trimmed", 1, &["--mode", "a"])
         .error();
     assert_eq!(
         error,
@@ -1069,6 +1147,7 @@ fn fstrim_answers_per_arm_and_a_trimming_run_needs_the_helper() {
 
     let error = fixture
         .dry(
+            console,
             "fstrim-broken",
             "trimmed",
             &["--mode", "a", "--answer", "number"],
@@ -1086,6 +1165,7 @@ fn fstrim_answers_per_arm_and_a_trimming_run_needs_the_helper() {
 /// are compared.
 #[test]
 fn modules_from_bench_lib_are_required_and_stored_with_the_run() {
+    let console = &ConsoleSession::new();
     let _serial = crate::test_scratch::process_global_lock();
     let config = "project = \"e2e-modules\"\n\
                   bench_lib = \"lib\"\n\
@@ -1100,6 +1180,7 @@ fn modules_from_bench_lib_are_required_and_stored_with_the_run() {
                   \x20   record.word = require('io.word').word\n\
                   end\"\"\"\n";
     let fixture = Fixture::with_files(
+        console,
         "modules",
         &[
             ("brokkr.toml", config),
@@ -1116,10 +1197,11 @@ fn modules_from_bench_lib_are_required_and_stored_with_the_run() {
         ],
     );
     let _hold = crate::lockfile::test_hold(
+        console,
         &fixture.detection.project_root,
         &fixture.detection.build_root,
     );
-    let ran = fixture.bench("modules", "mods", 1, &[]);
+    let ran = fixture.bench(console, "modules", "mods", 1, &[]);
     assert!(ran.result.is_ok(), "{}", ran.console);
     let runs = fixture.stored();
     let [run] = runs.as_slice() else {
@@ -1154,13 +1236,15 @@ fn completed_once(run: &store::RunDocument) {
 /// fails and is stored, and the command names them all.
 #[test]
 fn a_build_failure_fails_its_arm_and_the_rest_still_run() {
+    let console = &ConsoleSession::new();
     let _serial = crate::test_scratch::process_global_lock();
-    let fixture = Fixture::new("build-fails");
+    let fixture = Fixture::new(console, "build-fails");
     let _hold = crate::lockfile::test_hold(
+        console,
         &fixture.detection.project_root,
         &fixture.detection.build_root,
     );
-    let ran = fixture.bench("broken", "broken", 1, &["--mode", "a,b"]);
+    let ran = fixture.bench(console, "broken", "broken", 1, &["--mode", "a,b"]);
     ran.exited_with_failure();
     ran.says("2 of 2 arms of bench broken failed: mode=a; mode=b");
     ran.says("arm 2/2: mode=b");
@@ -1186,16 +1270,18 @@ fn a_build_failure_fails_its_arm_and_the_rest_still_run() {
 /// the recorded commit, so it completes.
 #[test]
 fn head_moving_off_the_invocations_commit_ends_it_before_the_next_arm() {
+    let console = &ConsoleSession::new();
     let _serial = crate::test_scratch::process_global_lock();
-    let fixture = Fixture::new("head-moves");
+    let fixture = Fixture::new(console, "head-moves");
     let _hold = crate::lockfile::test_hold(
+        console,
         &fixture.detection.project_root,
         &fixture.detection.build_root,
     );
-    let before = fixture.head();
+    let before = fixture.head(console);
 
-    let ran = fixture.bench("head-moves", "probe", 1, &["--mode", "commit,b,c"]);
-    let after = fixture.head();
+    let ran = fixture.bench(console, "head-moves", "probe", 1, &["--mode", "commit,b,c"]);
+    let after = fixture.head(console);
     assert_ne!(before, after, "the fixture's child moved HEAD");
     let error = ran.error();
     assert!(
@@ -1216,16 +1302,18 @@ fn head_moving_off_the_invocations_commit_ends_it_before_the_next_arm() {
 /// then ends the invocation before the next arm.
 #[test]
 fn head_moving_during_the_build_fails_the_arm() {
+    let console = &ConsoleSession::new();
     let _serial = crate::test_scratch::process_global_lock();
-    let fixture = Fixture::with_files("build-moves", &[("build.rs", BUILD_RS)]);
+    let fixture = Fixture::with_files(console, "build-moves", &[("build.rs", BUILD_RS)]);
     let _hold = crate::lockfile::test_hold(
+        console,
         &fixture.detection.project_root,
         &fixture.detection.build_root,
     );
-    let before = fixture.head();
+    let before = fixture.head(console);
 
-    let ran = fixture.bench("build-moves", "moves", 1, &["--mode", "a,b"]);
-    let after = fixture.head();
+    let ran = fixture.bench(console, "build-moves", "moves", 1, &["--mode", "a,b"]);
+    let after = fixture.head(console);
     assert_ne!(before, after, "the build script moved HEAD");
     let moved = format!("HEAD moved from {before} to {after}");
     ran.says(&format!(
@@ -1260,13 +1348,15 @@ fn head_moving_during_the_build_fails_the_arm() {
 /// completes.
 #[test]
 fn a_tree_dirty_before_or_after_the_build_marks_the_run_dirty() {
+    let console = &ConsoleSession::new();
     let _serial = crate::test_scratch::process_global_lock();
-    let fixture = Fixture::with_files("build-dirt", &[("build.rs", BUILD_RS)]);
+    let fixture = Fixture::with_files(console, "build-dirt", &[("build.rs", BUILD_RS)]);
     let _hold = crate::lockfile::test_hold(
+        console,
         &fixture.detection.project_root,
         &fixture.detection.build_root,
     );
-    let head = fixture.head();
+    let head = fixture.head(console);
     let run_of = |bench: &str| {
         let runs: Vec<_> = fixture
             .stored()
@@ -1281,19 +1371,19 @@ fn a_tree_dirty_before_or_after_the_build_marks_the_run_dirty() {
     };
 
     // Clean before, dirty after: the build left a file.
-    let ran = fixture.bench("dirties", "dirties", 1, &[]);
+    let ran = fixture.bench(console, "dirties", "dirties", 1, &[]);
     assert!(ran.result.is_ok(), "{:?}\n{}", ran.result, ran.console);
     assert!(fixture.root.join("dirt").exists());
     assert!(run_of("dirties").dirty);
 
     // Dirty before, clean after: the build removed it.
-    let ran = fixture.bench("cleans", "cleans", 1, &[]);
+    let ran = fixture.bench(console, "cleans", "cleans", 1, &[]);
     assert!(ran.result.is_ok(), "{:?}\n{}", ran.result, ran.console);
     assert!(!fixture.root.join("dirt").exists());
     assert!(run_of("cleans").dirty);
 
     // Clean on both sides.
-    let ran = fixture.bench("clean", "probe", 1, &[]);
+    let ran = fixture.bench(console, "clean", "probe", 1, &[]);
     assert!(ran.result.is_ok(), "{:?}\n{}", ran.result, ran.console);
     assert!(!run_of("probe").dirty);
 }
@@ -1303,14 +1393,16 @@ fn a_tree_dirty_before_or_after_the_build_marks_the_run_dirty() {
 /// invocation with the rest named and not run.
 #[test]
 fn a_stop_inside_an_iteration_stores_its_arm_interrupted_and_ends_the_invocation() {
+    let console = &ConsoleSession::new();
     let _serial = crate::test_scratch::process_global_lock();
-    let fixture = Fixture::new("stopped");
+    let fixture = Fixture::new(console, "stopped");
     let _hold = crate::lockfile::test_hold(
+        console,
         &fixture.detection.project_root,
         &fixture.detection.build_root,
     );
 
-    let ran = fixture.bench("stopped", "probe", 1, &["--mode", "stop,b"]);
+    let ran = fixture.bench(console, "stopped", "probe", 1, &["--mode", "stop,b"]);
     assert!(
         matches!(ran.result, Err(DevError::Interrupted)),
         "{:?}\n{}",
@@ -1336,9 +1428,11 @@ fn a_stop_inside_an_iteration_stores_its_arm_interrupted_and_ends_the_invocation
 /// that arm is stored; one landing while the last arm is stored ends nothing.
 #[test]
 fn a_stop_while_an_arm_is_stored_ends_the_invocation_unless_it_was_the_last() {
+    let console = &ConsoleSession::new();
     let _serial = crate::test_scratch::process_global_lock();
-    let mut fixture = Fixture::new("stored-stop");
+    let mut fixture = Fixture::new(console, "stored-stop");
     let _hold = crate::lockfile::test_hold(
+        console,
         &fixture.detection.project_root,
         &fixture.detection.build_root,
     );
@@ -1346,7 +1440,7 @@ fn a_stop_while_an_arm_is_stored_ends_the_invocation_unless_it_was_the_last() {
 
     let first = Loopback::serve("stop-at-first", OnPublish::StoreStoppingAt(1));
     fixture.detection.config.results_server = Some(first.url.clone());
-    let ran = fixture.bench("stop-at-first", "probe", 1, &["--mode", "a,b,c"]);
+    let ran = fixture.bench(console, "stop-at-first", "probe", 1, &["--mode", "a,b,c"]);
     assert!(
         matches!(ran.result, Err(DevError::Interrupted)),
         "{:?}\n{}",
@@ -1362,7 +1456,7 @@ fn a_stop_while_an_arm_is_stored_ends_the_invocation_unless_it_was_the_last() {
 
     let last = Loopback::serve("stop-at-last", OnPublish::StoreStoppingAt(2));
     fixture.detection.config.results_server = Some(last.url.clone());
-    let ran = fixture.bench("stop-at-last", "probe", 1, &["--mode", "a,b"]);
+    let ran = fixture.bench(console, "stop-at-last", "probe", 1, &["--mode", "a,b"]);
     assert!(ran.result.is_ok(), "{:?}\n{}", ran.result, ran.console);
     assert!(!ran.console.contains("not run"), "{}", ran.console);
     let runs = last.stored(&project);
@@ -1377,16 +1471,18 @@ fn a_stop_while_an_arm_is_stored_ends_the_invocation_unless_it_was_the_last() {
 /// printed, since it is stored nowhere, and the arms after it are named.
 #[test]
 fn a_run_that_cannot_be_stored_ends_the_invocation() {
+    let console = &ConsoleSession::new();
     let _serial = crate::test_scratch::process_global_lock();
-    let mut fixture = Fixture::new("unstored");
+    let mut fixture = Fixture::new(console, "unstored");
     let _hold = crate::lockfile::test_hold(
+        console,
         &fixture.detection.project_root,
         &fixture.detection.build_root,
     );
 
     let server = Loopback::serve("refusing", OnPublish::Refuse);
     fixture.detection.config.results_server = Some(server.url.clone());
-    let ran = fixture.bench("unstored", "probe", 1, &["--mode", "fail,b"]);
+    let ran = fixture.bench(console, "unstored", "probe", 1, &["--mode", "fail,b"]);
     let error = ran.error();
     assert!(error.contains("was not stored"), "{error}");
     ran.says("bench probe (mode=fail) failed: iteration 1/1: ");
@@ -1404,9 +1500,10 @@ const STOP_CHILD: &str = "BROKKR_TEST_COMMITTED_STOP_CHILD";
 /// a launch after the stop is refused instead of spawning.
 #[test]
 fn a_committed_stop_refuses_a_launch_but_not_its_stamp() {
+    let console = &ConsoleSession::new();
     if std::env::var_os(STOP_CHILD).is_some() {
         let roots = crate::project::detect_roots().unwrap();
-        let _hold = crate::lockfile::test_hold(&roots.0, &roots.1);
+        let _hold = crate::lockfile::test_hold(console, &roots.0, &roots.1);
         let hold = super::host::launch_hold().unwrap().expect("the test hold");
         crate::shutdown::commit_stop();
         assert!(matches!(
@@ -1419,7 +1516,7 @@ fn a_committed_stop_refuses_a_launch_but_not_its_stamp() {
             "the run log still finds it"
         );
         let me = std::process::id();
-        let _registration = hold.register_child(me).unwrap();
+        let _registration = hold.register_child(console, me).unwrap();
         let info = crate::lockfile::status().unwrap().expect("a held lock");
         assert!(
             info.children.iter().any(|(pid, _)| *pid == me),

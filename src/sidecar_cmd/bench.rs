@@ -7,6 +7,7 @@ use crate::bench::evidence::{ChildEvidence, capture_loss, child_evidence};
 use crate::bench::store::{IterationOutcome, RunOutcome, StoredRun};
 use crate::error::DevError;
 use crate::output;
+use crate::output::ConsoleSession;
 use crate::sidecar_fmt::Process;
 
 /// One selected child of each selected iteration, its evidence converted.
@@ -181,7 +182,7 @@ impl BenchRun {
 
     /// The provenance header, on stderr: the run, then the selection and,
     /// for one child, how it ran.
-    pub(super) fn print_header(&self) {
+    pub(super) fn print_header(&self, console: &ConsoleSession) {
         let doc = &self.run.doc;
         let commit: String = doc.commit.chars().take(8).collect();
         let dirty = if doc.dirty { "-dirty" } else { "" };
@@ -192,7 +193,7 @@ impl BenchRun {
             RunOutcome::Failed { reason } => format!("failed: {reason}"),
             RunOutcome::Interrupted => "interrupted".to_owned(),
         };
-        output::sidecar_info(&format!(
+        console.sidecar_msg(&format!(
             "bench {} (project {})  started {started}  commit: {commit}{dirty}  run {result}",
             doc.bench, doc.project
         ));
@@ -206,7 +207,7 @@ impl BenchRun {
             && let Some(c) = self.child
             && self.iterations.len() > 1
         {
-            output::sidecar_info(&format!("all {total} iterations, child {c} of each"));
+            console.sidecar_msg(&format!("all {total} iterations, child {c} of each"));
             return;
         }
         let Some(&i) = self.iterations.first() else {
@@ -218,7 +219,7 @@ impl BenchRun {
         } else {
             ""
         };
-        output::sidecar_info(&format!(
+        console.sidecar_msg(&format!(
             "iteration {i} of {total}{marked}: {}",
             outcome(&iteration.outcome)
         ));
@@ -229,7 +230,7 @@ impl BenchRun {
         let pid = child.pid.map_or_else(String::new, |p| format!("  PID {p}"));
         #[allow(clippy::cast_precision_loss)]
         let ms = |us: i64| format!("{:.3} ms", us as f64 / 1000.0);
-        output::sidecar_info(&format!(
+        console.sidecar_msg(&format!(
             "child {c} of {}: {} {}{pid}  at +{}  wall {}",
             iteration.children.len(),
             child.program,
@@ -241,7 +242,7 @@ impl BenchRun {
             child.ending,
             crate::bench::store::ChildEnding::Exited { code: 0 }
         ) {
-            output::sidecar_error(&crate::bench::results::child_ending(&child.ending));
+            console.sidecar_error(&crate::bench::results::child_ending(&child.ending));
         }
     }
 
@@ -259,21 +260,21 @@ impl BenchRun {
 
     /// The capture warnings, then which iteration is shown when the run has
     /// several.
-    pub(super) fn warn_and_show(&self) {
-        self.warn_capture();
+    pub(super) fn warn_and_show(&self, console: &ConsoleSession) {
+        self.warn_capture(console);
         let total = self.run.doc.iterations.len();
         if total > 1 && self.child.is_some() {
             let showing = match self.filter() {
                 Some(i) => format!("iteration {i}/{total}"),
                 None => format!("all {total} iterations"),
             };
-            output::sidecar_msg(&format!("showing {showing} (use --run to override)"));
+            console.sidecar_msg(&format!("showing {showing} (use --run to override)"));
         }
     }
 
     /// Each selected child's capture warnings, one line per cause set and
     /// per clock finding, labelled with the selection that reads it.
-    pub(super) fn warn_capture(&self) {
+    pub(super) fn warn_capture(&self, console: &ConsoleSession) {
         let Some(c) = self.child else {
             return;
         };
@@ -288,7 +289,7 @@ impl BenchRun {
                 causes.push("more call ids arrived than the census holds".to_owned());
             }
             if !causes.is_empty() {
-                output::warn(&format!(
+                console.warn(&format!(
                     "{label}: stored capture is incomplete: {}",
                     causes.join(", ")
                 ));
@@ -298,7 +299,7 @@ impl BenchRun {
                 min_us: e.clock.min_us,
             };
             if let Some(message) = clock.message(&label) {
-                output::warn(&message);
+                console.warn(&message);
             }
         }
     }
@@ -363,7 +364,7 @@ impl BenchRun {
 
     /// The process of iteration `run`'s child: its interval is known, on
     /// its boot clock when stored, else from its wall.
-    pub(super) fn process(&self, run: usize) -> Process {
+    pub(super) fn process(&self, console: &ConsoleSession, run: usize) -> Process {
         use crate::boot_clock::BootElapsed;
         use crate::sidecar::ChildEnd;
         let Some(child) = self.child_of(run) else {
@@ -372,7 +373,7 @@ impl BenchRun {
         let end = child.boot.and_then(|boot| boot.interval_us).and_then(|us| {
             let interval = BootElapsed::try_decoded_us(us);
             if interval.is_none() {
-                output::sidecar_warn(&format!(
+                console.query_warn(&format!(
                     "iteration {run}: invalid stored boot interval {us} us, using the recorded wall time"
                 ));
             }
@@ -388,7 +389,12 @@ impl BenchRun {
     /// retained evidence before any view filter, and say which iterations
     /// know it only through the census of call ids (their records of it
     /// were not kept).
-    pub(super) fn check_call(&self, run: Option<usize>, call: &str) -> Result<(), DevError> {
+    pub(super) fn check_call(
+        &self,
+        console: &ConsoleSession,
+        run: Option<usize>,
+        call: &str,
+    ) -> Result<(), DevError> {
         let mut known = false;
         let mut census_only = Vec::new();
         let mut overflowed = false;
@@ -415,7 +421,7 @@ impl BenchRun {
             )));
         }
         for i in census_only {
-            output::sidecar_msg(&format!(
+            console.sidecar_msg(&format!(
                 "iteration {i}: call '{call}' was named by records the capture did not keep"
             ));
         }

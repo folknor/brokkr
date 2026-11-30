@@ -12,6 +12,7 @@
 //! made it, and why the retries ended (a non-retryable failure, a stop, or
 //! the spent budget).
 
+use crate::output::ConsoleSession;
 crate::policy::declare! {
     PUBLICATION_POLICIES in "src/bench/publication.rs" {
         const LOCAL_WINDOW: Seconds = 3600;
@@ -240,6 +241,7 @@ impl Subject<'_> {
 /// Publish run `uuid` to the store `place` names, one `attempt` at a time,
 /// under `policy`, latching uncertainty.
 pub(crate) fn publish(
+    console: &ConsoleSession,
     uuid: &str,
     place: &str,
     policy: Policy,
@@ -247,6 +249,7 @@ pub(crate) fn publish(
 ) -> Result<(), DevError> {
     let (named, uncertain_hint) = Subject::run(uuid);
     write(
+        console,
         &Subject {
             named: &named,
             uncertain_hint: &uncertain_hint,
@@ -261,6 +264,7 @@ pub(crate) fn publish(
 /// time, under `policy`, latching uncertainty: the same request every time,
 /// its request id included.
 pub(crate) fn write(
+    console: &ConsoleSession,
     subject: &Subject<'_>,
     place: &str,
     policy: Policy,
@@ -278,7 +282,7 @@ pub(crate) fn write(
         match attempt() {
             Attempt::Settled => {
                 if let Some((_, why)) = &uncertain {
-                    crate::output::bench_msg(&format!(
+                    console.bench_msg(&format!(
                         "{named} stored at {place} on attempt {}, after an attempt whose outcome was unknown ({why})",
                         admission.made()
                     ));
@@ -375,10 +379,14 @@ mod tests {
 
     /// Run the latch over scripted attempts; the error text, and how many
     /// attempts it made.
-    fn script(policy: Policy, attempts: Vec<Attempt>) -> (Result<(), String>, usize) {
+    fn script(
+        console: &crate::output::ConsoleSession,
+        policy: Policy,
+        attempts: Vec<Attempt>,
+    ) -> (Result<(), String>, usize) {
         let mut queue = std::collections::VecDeque::from(attempts);
         let mut made = 0;
-        let result = publish("u", "the store", policy, || {
+        let result = publish(console, "u", "the store", policy, || {
             made += 1;
             queue.pop_front().unwrap()
         });
@@ -387,7 +395,8 @@ mod tests {
 
     #[test]
     fn a_refusal_before_any_uncertainty_is_not_stored_and_final() {
-        let (result, made) = script(QUICK, vec![failed(true, false, "refused: bad")]);
+        let console = &crate::output::ConsoleSession::new();
+        let (result, made) = script(console, QUICK, vec![failed(true, false, "refused: bad")]);
         let error = result.unwrap_err();
         assert!(
             error.contains("run u was not stored at the store") && error.contains("refused: bad"),
@@ -398,7 +407,9 @@ mod tests {
 
     #[test]
     fn uncertainty_survives_later_refusals_and_names_the_uncertain_attempt() {
+        let console = &crate::output::ConsoleSession::new();
         let (result, made) = script(
+            console,
             QUICK,
             vec![
                 failed(false, true, "commit_uncertain: disk"),
@@ -423,7 +434,9 @@ mod tests {
 
     #[test]
     fn an_uncertain_final_attempt_is_named_once_with_the_spent_budget() {
+        let console = &crate::output::ConsoleSession::new();
         let (result, _) = script(
+            console,
             QUICK,
             vec![
                 failed(false, true, "reset"),
@@ -442,7 +455,9 @@ mod tests {
 
     #[test]
     fn only_a_success_settles_an_uncertain_publication() {
+        let console = &crate::output::ConsoleSession::new();
         let (result, made) = script(
+            console,
             QUICK,
             vec![
                 failed(false, true, "connection reset"),
@@ -456,8 +471,10 @@ mod tests {
 
     #[test]
     fn a_latched_publication_gets_one_attempt_past_the_cap_and_no_more() {
+        let console = &crate::output::ConsoleSession::new();
         // The cap is reached uncertain: one more attempt, which settles.
         let (result, made) = script(
+            console,
             QUICK,
             vec![
                 failed(true, true, "refused connection"),
@@ -470,6 +487,7 @@ mod tests {
         assert_eq!(made, 4);
         // That attempt ending uncertain too stops the loop, still uncertain.
         let (result, made) = script(
+            console,
             QUICK,
             vec![
                 failed(false, true, "reset"),
@@ -482,6 +500,7 @@ mod tests {
         assert_eq!(made, 4);
         // Without uncertainty the cap is the cap.
         let (result, made) = script(
+            console,
             QUICK,
             vec![
                 failed(true, true, "refused connection"),
@@ -495,19 +514,29 @@ mod tests {
 
     #[test]
     fn a_closed_window_starts_no_ordinary_retry_but_a_latched_one_gets_its_exception() {
+        let console = &crate::output::ConsoleSession::new();
         let closed = Policy {
             window: Duration::ZERO,
             attempts: 10,
             ..QUICK
         };
-        let (result, made) = script(closed, vec![failed(true, true, "refused connection")]);
+        let (result, made) = script(
+            console,
+            closed,
+            vec![failed(true, true, "refused connection")],
+        );
         assert!(result.unwrap_err().contains("was not stored"));
         assert_eq!(made, 1);
-        let (result, made) = script(closed, vec![failed(false, true, "reset"), Attempt::Settled]);
+        let (result, made) = script(
+            console,
+            closed,
+            vec![failed(false, true, "reset"), Attempt::Settled],
+        );
         result.unwrap();
         assert_eq!(made, 2);
         // The exception is spent once.
         let (result, made) = script(
+            console,
             closed,
             vec![
                 failed(false, true, "reset"),

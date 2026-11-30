@@ -5,6 +5,7 @@
 //! inheritable for one child. [`ReadHold`] reserves a run's inputs for
 //! reading with no child. Iterations also use the private-directory helper.
 
+use crate::output::ConsoleSession;
 use std::io;
 use std::os::fd::BorrowedFd;
 use std::path::Path;
@@ -40,16 +41,17 @@ pub(crate) struct LaunchSpec {
 impl LaunchSpec {
     /// Admit a child with no declared resources. Still scan under the gate
     /// to reclaim free leases and refuse when a lease cannot be established.
-    pub(crate) fn admit_child() -> Result<Launched, DevError> {
+    pub(crate) fn admit_child(console: &ConsoleSession) -> Result<Launched, DevError> {
         let store = super::store().ok_or_else(|| {
             DevError::Config("$HOME is not set: the launch lease store has nowhere to live".into())
         })?;
         let _serial = super::serialize().map_err(|e| io_error("cannot admit a launch", e))?;
-        refuse_conflicts(&store.scan(), &[])?;
+        refuse_conflicts(&store.scan(console), &[])?;
         let lease = store
-            .create(Vec::new())
+            .create(console, Vec::new())
             .map_err(|e| io_error("cannot create a launch lease", e))?;
         Ok(Launched {
+            console: console.clone(),
             #[cfg(test)]
             args: Vec::new(),
             lease: Some(lease),
@@ -82,6 +84,7 @@ impl LaunchSpec {
     #[cfg(test)]
     pub(crate) fn launch(
         &self,
+        console: &ConsoleSession,
         args: &[String],
         cwd: &Path,
         disposable: &[PathBuf],
@@ -97,7 +100,7 @@ impl LaunchSpec {
             DevError::Config("$HOME is not set: the launch lease store has nowhere to live".into())
         })?;
         let _serial = super::serialize().map_err(|e| io_error("cannot admit a launch", e))?;
-        let scan = store.scan();
+        let scan = store.scan(console);
         let spell = |path: &Path| {
             Spelled::of(path, &self.cwd).map_err(|e| {
                 DevError::io_at("cannot resolve launch path", path, e)
@@ -137,12 +140,12 @@ impl LaunchSpec {
         };
         refuse_conflicts(&scan, &resources)?;
         let mut lease = store
-            .create(resources)
+            .create(console, resources)
             .map_err(|e| io_error("cannot create a launch lease", e))?;
         for (offset, path) in disposable.iter().enumerate() {
             if let Err(e) = lease.claim_disposable(first_disposable + offset) {
-                if let Err(error) = lease.release() {
-                    crate::output::warn(&format!(
+                if let Err(error) = lease.release(console) {
+                    console.warn(&format!(
                         "the failed launch could not release its lease: {error}"
                     ));
                 }
@@ -150,7 +153,7 @@ impl LaunchSpec {
             }
         }
         if let Some((dir, _)) = &private {
-            lease = make_private_dir(lease, dir)?.0;
+            lease = make_private_dir(console, lease, dir)?.0;
         }
         let args = match &private {
             Some((_, dir)) => args
@@ -166,6 +169,7 @@ impl LaunchSpec {
             None => args.to_vec(),
         };
         Ok(Launched {
+            console: console.clone(),
             args,
             lease: Some(lease),
         })
@@ -177,6 +181,7 @@ impl LaunchSpec {
 /// after a failure to start.
 #[derive(Debug)]
 pub(crate) struct Launched {
+    console: ConsoleSession,
     #[cfg(test)]
     pub(crate) args: Vec<String>,
     lease: Option<Lease>,
@@ -194,18 +199,18 @@ impl Launched {
 
     /// Release the lease. A lease another process still holds is kept as a
     /// live reservation and is this launch's error.
-    pub(crate) fn finish(mut self) -> Result<(), DevError> {
-        self.release()
+    pub(crate) fn finish(mut self, console: &ConsoleSession) -> Result<(), DevError> {
+        self.release(console)
     }
 
-    fn release(&mut self) -> Result<(), DevError> {
+    fn release(&mut self, console: &ConsoleSession) -> Result<(), DevError> {
         let Some(lease) = self.lease.take() else {
             return Ok(());
         };
         let _serial = super::serialize()
             .map_err(|e| io_error("the launch could not release its lease", e))?;
         lease
-            .release()
+            .release(console)
             .map_err(|e| io_error("the launch could not release its lease", e))
     }
 }
@@ -218,8 +223,9 @@ impl SpawnLease for Launched {
 
 impl Drop for Launched {
     fn drop(&mut self) {
-        if let Err(e) = self.release() {
-            crate::output::warn(&e.to_string());
+        let console = &self.console.clone();
+        if let Err(e) = self.release(console) {
+            console.warn(&e.to_string());
         }
     }
 }
@@ -227,14 +233,15 @@ impl Drop for Launched {
 /// Establish ownership of the proposed directory, then advertise it. On
 /// failure, release the lease using the last ownership state it reached.
 pub(super) fn make_private_dir(
+    console: &ConsoleSession,
     mut lease: Lease,
     dir: &Path,
 ) -> Result<(Lease, (u64, u64)), DevError> {
     match lease.create_private_directory(dir) {
         Ok(identity) => Ok((lease, identity)),
         Err(e) => {
-            if let Err(error) = lease.release() {
-                crate::output::warn(&format!(
+            if let Err(error) = lease.release(console) {
+                console.warn(&format!(
                     "the failed launch could not release its lease: {error}"
                 ));
             }
@@ -295,18 +302,19 @@ pub(super) fn conflict(scan: &super::store::Scan, ours: &[Resource]) -> Option<S
 /// records the same inputs and is pinned by any borrow still running.
 #[derive(Debug)]
 pub(crate) struct ReadHold {
+    console: ConsoleSession,
     lease: Option<Lease>,
 }
 
 /// Reserve `paths` for reading, refused when any lease writes an overlapping
 /// path or cannot be established. It fails closed: without a lease store
 /// there is no reservation to stand on, so it is refused.
-pub(crate) fn hold_reads(paths: &[&Path]) -> Result<ReadHold, DevError> {
+pub(crate) fn hold_reads(console: &ConsoleSession, paths: &[&Path]) -> Result<ReadHold, DevError> {
     let store = super::store().ok_or_else(|| {
         DevError::Config("$HOME is not set: the launch lease store has nowhere to live".into())
     })?;
     let _serial = super::serialize().map_err(|e| io_error("cannot reserve the inputs", e))?;
-    let scan = store.scan();
+    let scan = store.scan(console);
     let resources = paths
         .iter()
         .map(|path| {
@@ -317,9 +325,10 @@ pub(crate) fn hold_reads(paths: &[&Path]) -> Result<ReadHold, DevError> {
         .collect::<Result<Vec<_>, _>>()?;
     refuse_conflicts(&scan, &resources)?;
     Ok(ReadHold {
+        console: console.clone(),
         lease: Some(
             store
-                .create(resources)
+                .create(console, resources)
                 .map_err(|e| io_error("cannot create the input reservation", e))?,
         ),
     })
@@ -327,14 +336,15 @@ pub(crate) fn hold_reads(paths: &[&Path]) -> Result<ReadHold, DevError> {
 
 impl Drop for ReadHold {
     fn drop(&mut self) {
+        let console = &self.console.clone();
         let Some(lease) = self.lease.take() else {
             return;
         };
         // Without the critical section the lease is dropped unreleased: its
         // descriptor closes, so a later scan finds it free and reclaims it.
-        let released = super::serialize().and_then(|_serial| lease.release());
+        let released = super::serialize().and_then(|_serial| lease.release(console));
         if let Err(e) = released {
-            crate::output::warn(&format!(
+            console.warn(&format!(
                 "a bench run could not release its input reservation: {e}"
             ));
         }
@@ -426,6 +436,7 @@ mod tests {
     /// child exits removes the directory.
     #[test]
     fn a_launch_lends_its_lease_to_the_child_and_releases_after_it() {
+        let console = &crate::output::ConsoleSession::new();
         let _serial = crate::test_scratch::process_global_lock();
         let root = crate::test_scratch::scratch("reservations", "launch-cycle");
         let out = root.join("out.pbf");
@@ -442,18 +453,18 @@ mod tests {
             "sh".to_owned(),
             PRIVATE_DIR_PLACEHOLDER.to_owned(),
         ];
-        let launched = spec.launch(&args, &root, &[]).unwrap();
+        let launched = spec.launch(console, &args, &root, &[]).unwrap();
         let dir = PathBuf::from(&launched.args[3]);
         assert!(dir.starts_with(&root) && dir.is_dir(), "{}", dir.display());
         let mut cmd = std::process::Command::new(program);
         cmd.args(&launched.args);
-        let child = crate::process::spawn::spawn_reserved_for_test(cmd, launched).unwrap();
+        let child = crate::process::spawn::spawn_reserved_for_test(console, cmd, launched).unwrap();
         let (mut child, mut launched) = child.into_parts_for_test();
         launched.close_own_hold_for_test();
 
         let rival = LaunchSpec::new(root.clone(), vec![out.clone()], Vec::new(), None);
         assert!(
-            rival.launch(&[], &root, &[]).is_err(),
+            rival.launch(console, &[], &root, &[]).is_err(),
             "the child's inherited descriptor alone keeps the lease held"
         );
 
@@ -461,26 +472,33 @@ mod tests {
             child.wait().unwrap().success(),
             "the child saw its private directory"
         );
-        launched.finish().unwrap();
+        launched.finish(console).unwrap();
         assert!(!dir.exists(), "released after the child exited");
-        assert!(rival.launch(&[], &root, &[]).unwrap().finish().is_ok());
+        assert!(
+            rival
+                .launch(console, &[], &root, &[])
+                .unwrap()
+                .finish(console)
+                .is_ok()
+        );
     }
 
     /// A disposable file the launcher names is reserved while the launch
     /// lives and removed with its lease.
     #[test]
     fn disposable_files_are_reserved_then_removed_with_the_launch() {
+        let console = &crate::output::ConsoleSession::new();
         let _serial = crate::test_scratch::process_global_lock();
         let root = crate::test_scratch::scratch("reservations", "launch-extra");
         let report = root.join("report.json");
         let spec = LaunchSpec::new(root.clone(), Vec::new(), Vec::new(), None);
         let launched = spec
-            .launch(&[], &root, std::slice::from_ref(&report))
+            .launch(console, &[], &root, std::slice::from_ref(&report))
             .unwrap();
         std::fs::write(&report, b"{}").unwrap();
-        let err = super::super::guard::remove_file(&report).unwrap_err();
+        let err = super::super::guard::remove_file(console, &report).unwrap_err();
         assert!(super::super::guard::is_refusal(&err), "{err}");
-        launched.finish().unwrap();
+        launched.finish(console).unwrap();
         assert!(!report.exists(), "removed with the lease");
     }
 }

@@ -8,7 +8,7 @@ use crate::build;
 use crate::config;
 use crate::error::DevError;
 use crate::lockfile;
-use crate::output;
+use crate::output::ConsoleSession;
 use crate::project::{BuildRoot, Project, ProjectRoot};
 
 /// The build root a fresh hold edits and the policy it applies, recorded once
@@ -37,9 +37,11 @@ fn configured_tree() -> Option<crate::tree_policy::TreeTarget<'static>> {
 
 /// Re-enter the invocation's hold without inventing a second lock label.
 /// Root discovery uses the same startup working directory as dispatch.
-pub(crate) fn reenter_command_lock() -> Result<lockfile::LockGuard, DevError> {
+pub(crate) fn reenter_command_lock(
+    console: &ConsoleSession,
+) -> Result<lockfile::LockGuard, DevError> {
     let (project_root, build_root) = crate::project::detect_roots()?;
-    acquire_cmd_lock(None, &project_root, &build_root, None)
+    acquire_cmd_lock(console, None, &project_root, &build_root, None)
 }
 
 /// Acquire the global per-user lock for a non-bench command.
@@ -53,6 +55,7 @@ pub(crate) fn reenter_command_lock() -> Result<lockfile::LockGuard, DevError> {
 /// proceeds once it acquires the lock. Without a configured project,
 /// the lock label defaults to `"brokkr"`.
 pub(crate) fn acquire_cmd_lock(
+    console: &ConsoleSession,
     project: Option<&Project>,
     project_root: &ProjectRoot,
     build_root: &BuildRoot,
@@ -61,19 +64,25 @@ pub(crate) fn acquire_cmd_lock(
     // The stray reap and the stale-guard warning run inside
     // `lockfile::acquire`'s fresh-hold path, so every acquirer gets them -
     // not only the commands that come through here.
-    lockfile::acquire(&lockfile::LockContext {
-        project: project.map(Project::name),
-        command: crate::cli::invocation()?,
-        project_root,
-        build_root,
-        tree: configured_tree(),
-        run_log,
-    })
+    lockfile::acquire(
+        console,
+        &lockfile::LockContext {
+            project: project.map(Project::name),
+            command: crate::cli::invocation()?,
+            project_root,
+            build_root,
+            tree: configured_tree(),
+            run_log,
+        },
+    )
 }
 
 /// Resolve project info (target_dir) using cargo metadata.
-pub(crate) fn bootstrap(build_root: &BuildRoot) -> Result<build::ProjectInfo, DevError> {
-    build::project_info(build_root.as_path())
+pub(crate) fn bootstrap(
+    console: &ConsoleSession,
+    build_root: &BuildRoot,
+) -> Result<build::ProjectInfo, DevError> {
+    build::project_info(console, build_root.as_path())
 }
 
 /// Resolve paths for the current host from an already-loaded config: config
@@ -118,6 +127,7 @@ pub(crate) fn worktree_keep(dev_config: &config::DevConfig) -> Result<usize, Dev
 /// `brokkr clean --worktrees` to garbage collect.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn with_worktree<F, T>(
+    console: &ConsoleSession,
     project: Option<&Project>,
     project_root: &ProjectRoot,
     build_root: &BuildRoot,
@@ -136,7 +146,7 @@ where
     let git_root = build_root.as_path();
     match commit {
         Some(hash) if dry_run => {
-            output::dry_run_msg(&format!("skipping worktree creation for {hash}"));
+            console.dry_run_msg(&format!("skipping worktree creation for {hash}"));
             f(build_root)
         }
         Some(hash) => {
@@ -157,14 +167,17 @@ where
             // The live build root's tree is unrelated to this run. Leave it
             // alone and explicitly activate the worktree's tree below, once
             // its checkout exists.
-            let lock = lockfile::acquire_without_tree(&lockfile::LockContext {
-                project: project.map(Project::name),
-                command: crate::cli::invocation()?,
-                project_root,
-                build_root,
-                tree: None,
-                run_log,
-            })?;
+            let lock = lockfile::acquire_without_tree(
+                console,
+                &lockfile::LockContext {
+                    project: project.map(Project::name),
+                    command: crate::cli::invocation()?,
+                    project_root,
+                    build_root,
+                    tree: None,
+                    run_log,
+                },
+            )?;
 
             // Retention runs from `create`'s cut hook: only when a worktree is
             // actually cut, never on reuse, so the cost lands beside a build
@@ -175,10 +188,12 @@ where
             // not fail the measurement that was actually asked for.
             let project_path = project_root.as_path();
             let mut cut_store = None;
-            let wt = build_root.at_commit(&lock, hash, |held, cutting| {
-                let mut store = crate::worktree_record::Store::load_for_use(held, project_path);
+            let wt = build_root.at_commit(console, &lock, hash, |held, cutting| {
+                let mut store =
+                    crate::worktree_record::Store::load_for_use(console, held, project_path);
                 if let Some(store) = &mut store
                     && let Err(e) = crate::worktree_record::enforce(
+                        console,
                         store,
                         held,
                         project_path,
@@ -187,28 +202,28 @@ where
                         cutting,
                     )
                 {
-                    output::warn(&format!("worktree retention: {e}"));
+                    console.warn(&format!("worktree retention: {e}"));
                 }
                 // Remember failed reads too, so bookkeeping reports them once.
                 cut_store = Some(store);
             })?;
             let store = cut_store.unwrap_or_else(|| {
-                crate::worktree_record::Store::load_for_use(&lock, project_path)
+                crate::worktree_record::Store::load_for_use(console, &lock, project_path)
             });
             if let Some(mut store) = store
-                && let Err(e) = store.touch(&lock, project_path, wt.record_name())
+                && let Err(e) = store.touch(console, &lock, project_path, wt.record_name())
             {
-                output::warn(&format!("worktree bookkeeping: {e}"));
+                console.warn(&format!("worktree bookkeeping: {e}"));
             }
             // The one line naming the commit. Neutral wording: this serves
             // `run`, `crit` and the measured commands alike.
-            output::run_msg(&format!("commit {} ({})", wt.commit(), wt.subject()));
+            console.run_msg(&format!("commit {} ({})", wt.commit(), wt.subject()));
             // The worktree is a checkout of `hash`, which carries its own
             // committed toolchain pin and cargo config. Apply the tree policy
             // to it for the closure. The edit borrows `lock`, so it is undone
             // before the flock is released. An inactive policy still reserves
             // the checkout, which keeps retention from evicting it meanwhile.
-            let tree_edit = lock.edit_tree(wt.as_path(), tree)?;
+            let tree_edit = lock.edit_tree(console, wt.as_path(), tree)?;
             let result = f(&wt);
             drop(tree_edit);
             drop(lock);

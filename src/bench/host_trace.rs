@@ -14,6 +14,7 @@
 //! The reader's derivations, [`window`] and [`gap`], live here so
 //! `brokkr results` and the sidecar phase views derive them alike.
 
+use crate::output::ConsoleSession;
 use std::io::{self, Read as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
@@ -123,7 +124,7 @@ pub(crate) struct Sampler {
 
 impl Sampler {
     /// Start sampling `device`, keeping at most `budget` readings.
-    pub(crate) fn start(device: Option<Device>, budget: usize) -> Self {
+    pub(crate) fn start(console: &ConsoleSession, device: Option<Device>, budget: usize) -> Self {
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let flag = Arc::clone(&stop);
         let thread = std::thread::Builder::new()
@@ -162,7 +163,7 @@ impl Sampler {
         let thread = match thread {
             Ok(thread) => Some(thread),
             Err(error) => {
-                crate::output::detail(&format!("host trace sampler did not start: {error}"));
+                console.detail(&format!("host trace sampler did not start: {error}"));
                 None
             }
         };
@@ -170,14 +171,14 @@ impl Sampler {
     }
 
     /// Stop and join: the readings kept and whether any were dropped.
-    pub(crate) fn finish(mut self) -> (Vec<Reading>, bool) {
+    pub(crate) fn finish(mut self, console: &ConsoleSession) -> (Vec<Reading>, bool) {
         self.signal();
         // Boundary readings still describe the iteration when periodic
         // sampling fails. The document has no sampler-status field.
         match self.thread.take().map(std::thread::JoinHandle::join) {
             Some(Ok(result)) => result,
             Some(Err(_)) => {
-                crate::output::detail("host trace sampler did not return its readings");
+                console.detail("host trace sampler did not return its readings");
                 (Vec::new(), false)
             }
             None => (Vec::new(), false),
@@ -287,6 +288,7 @@ impl CellCursor {
     /// A start that could not be written is returned for the caller to
     /// report, once, with its cause.
     pub(crate) fn begin(
+        console: &ConsoleSession,
         cell: &Cell,
     ) -> (Option<Self>, Option<Cursor>, Result<(), CursorStartError>) {
         let cursor = match Self::locked() {
@@ -296,7 +298,7 @@ impl CellCursor {
         let previous = match cursor.read(cell.boot_id.as_deref()) {
             Ok(previous) => previous,
             Err(error) => {
-                crate::output::detail(&format!(
+                console.detail(&format!(
                     "bench cell cursor {} could not be read for {}: {error}",
                     crate::output::path(&cursor.path),
                     cell_label(cell)
@@ -304,7 +306,7 @@ impl CellCursor {
                 None
             }
         };
-        let started = match cursor.write(Cursor::InProgress { cell: cell.clone() }) {
+        let started = match cursor.write(console, Cursor::InProgress { cell: cell.clone() }) {
             Ok(()) => Ok(()),
             Err(source) => Err(CursorStartError::Write {
                 path: cursor.path.clone(),
@@ -317,18 +319,18 @@ impl CellCursor {
 
     /// Publish the release observation, or keep the in-progress entry when
     /// the boot clock could not stamp the release.
-    pub(crate) fn end(&self, cell: &Cell, ended: Option<Cursor>) {
-        match ended.map(|cursor| self.write(cursor)) {
+    pub(crate) fn end(&self, console: &ConsoleSession, cell: &Cell, ended: Option<Cursor>) {
+        match ended.map(|cursor| self.write(console, cursor)) {
             Some(Ok(())) => {}
             Some(Err(error)) => {
-                crate::output::warn(&format!(
+                console.warn(&format!(
                     "bench cell cursor {} not written for {}: {error}",
                     crate::output::path(&self.path),
                     cell_label(cell)
                 ));
             }
             None => {
-                crate::output::warn(&format!(
+                console.warn(&format!(
                     "bench cell cursor {} not ended for {}: the boot clock could not be read",
                     crate::output::path(&self.path),
                     cell_label(cell)
@@ -378,8 +380,9 @@ impl CellCursor {
         Ok(Some(cursor))
     }
 
-    fn write(&self, cursor: Cursor) -> io::Result<()> {
+    fn write(&self, console: &ConsoleSession, cursor: Cursor) -> io::Result<()> {
         write_cursor_at(
+            console,
             &self.path,
             &CursorFile {
                 boot_offset: self.boot_offset,
@@ -399,14 +402,18 @@ impl CellCursor {
     }
 }
 
-fn write_cursor_at(path: &Path, cursor: &impl Serialize) -> io::Result<()> {
+fn write_cursor_at(
+    console: &ConsoleSession,
+    path: &Path,
+    cursor: &impl Serialize,
+) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let bytes = serde_json::to_vec(cursor)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     // Diagnostic state uses the atomic tier. Replace the cursor entry itself.
-    crate::atomic_write::replace_no_follow(path, &bytes, None)
+    crate::atomic_write::replace_no_follow(console, path, &bytes, None)
 }
 
 /// Which iteration a cursor names.
@@ -601,6 +608,7 @@ mod tests {
 
     #[test]
     fn cursor_updates_with_an_obstruction_at_the_old_stage_name() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("host_trace", "cursor_publication");
         let path = dir.join("bench-cell.json");
         let legacy_stage = path.with_extension("json.tmp");
@@ -613,7 +621,7 @@ mod tests {
             boot_id: Some("boot".into()),
         };
         let started = Cursor::InProgress { cell: cell.clone() };
-        write_cursor_at(&path, &started).unwrap();
+        write_cursor_at(console, &path, &started).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(serde_json::from_slice::<Cursor>(&bytes).unwrap(), started);
 
@@ -628,7 +636,7 @@ mod tests {
             },
             release_completed: true,
         };
-        write_cursor_at(&path, &ended).unwrap();
+        write_cursor_at(console, &path, &ended).unwrap();
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(serde_json::from_slice::<Cursor>(&bytes).unwrap(), ended);
         assert!(legacy_stage.is_dir());
@@ -661,9 +669,10 @@ mod tests {
 
     #[test]
     fn sampler_stops_promptly_and_respects_budget() {
-        let sampler = Sampler::start(None, 0);
+        let console = &crate::output::ConsoleSession::new();
+        let sampler = Sampler::start(console, None, 0);
         std::thread::sleep(INTERVAL * 3);
-        let (readings, capped) = sampler.finish();
+        let (readings, capped) = sampler.finish(console);
         assert!(readings.is_empty());
         assert!(capped);
     }

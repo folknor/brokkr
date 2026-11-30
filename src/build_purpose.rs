@@ -14,6 +14,7 @@
 //! values remain spawn-time inputs: resolving a shape must not evaluate or
 //! cache commands that the contract requires before every Cargo launch.
 
+use crate::output::ConsoleSession;
 pub(crate) mod environment;
 pub(crate) mod features;
 pub(crate) mod requests;
@@ -105,8 +106,12 @@ impl Purpose {
 /// Resolve a program recipe's profile from the invocation, `[bin] profile`,
 /// `[bin] debug` or release. Read the config even when the invocation wins
 /// so a conflict between the two config keys still gets reported.
-pub(crate) fn profile(bin: Option<&BinConfig>, invocation: Option<RustProfile>) -> RustProfile {
-    let configured = bin.and_then(BinConfig::configured_profile);
+pub(crate) fn profile(
+    console: &ConsoleSession,
+    bin: Option<&BinConfig>,
+    invocation: Option<RustProfile>,
+) -> RustProfile {
+    let configured = bin.and_then(|config| config.configured_profile(console));
     invocation.or(configured).unwrap_or_default()
 }
 
@@ -325,7 +330,8 @@ mod tests {
 
     #[test]
     fn program_profile_precedence_and_cargo_flags() {
-        assert_eq!(profile(None, None), RustProfile::Release);
+        let console = &crate::output::ConsoleSession::new();
+        assert_eq!(profile(console, None, None), RustProfile::Release);
         // Config profile, config debug, invocation, chosen name.
         for (named, debug, invocation, expected) in [
             (None, None, None, "release"),
@@ -344,7 +350,7 @@ mod tests {
                 ..BinConfig::default()
             };
             let invocation = invocation.map(|name| RustProfile::parse(name).unwrap());
-            let resolved = profile(Some(&bin), invocation);
+            let resolved = profile(console, Some(&bin), invocation);
             assert_eq!(resolved.label(), expected, "{named:?} / {debug:?}");
             let named_flags = ["--profile", expected];
             let (build_flags, install_flags): (&[&str], &[&str]) = match expected {

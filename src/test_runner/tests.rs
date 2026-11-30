@@ -1,6 +1,7 @@
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
 use super::*;
+use crate::output::ConsoleSession;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -102,6 +103,7 @@ fn the_hung_test_report_is_terse() {
 /// for that process, and what arrived before the exit is kept.
 #[test]
 fn a_leaked_pipe_holder_does_not_hang_the_drain_join() {
+    let console = &ConsoleSession::new();
     let mut child = Command::new("sh")
         .arg("-c")
         .arg("sleep 15 & echo $!; echo captured")
@@ -118,6 +120,7 @@ fn a_leaked_pipe_holder_does_not_hang_the_drain_join() {
     child.wait().expect("sh exits");
     let started = Instant::now();
     join_drains(
+        console,
         vec![procgroup::Drain {
             label: "test stdout".into(),
             thread: drain,
@@ -205,7 +208,7 @@ fn collecting_sink() -> (ObservationSink, Arc<Mutex<Vec<Observation>>>) {
     (sink, seen)
 }
 
-fn drained_end(script: &str) -> (Option<StreamEnd>, String) {
+fn drained_end(console: &ConsoleSession, script: &str) -> (Option<StreamEnd>, String) {
     let mut child = Command::new("sh")
         .arg("-c")
         .arg(script)
@@ -224,6 +227,7 @@ fn drained_end(script: &str) -> (Option<StreamEnd>, String) {
     });
     child.wait().expect("sh exits");
     join_drains(
+        console,
         vec![procgroup::Drain {
             label: "test stdout".into(),
             thread: drain,
@@ -244,7 +248,8 @@ fn drained_end(script: &str) -> (Option<StreamEnd>, String) {
 /// closed says EOF.
 #[test]
 fn a_cancelled_drain_is_told_apart_from_an_eof() {
-    let (end, text) = drained_end("sleep 15 & echo $!; echo captured");
+    let console = &ConsoleSession::new();
+    let (end, text) = drained_end(console, "sleep 15 & echo $!; echo captured");
     assert_eq!(end, Some(StreamEnd::Cancelled), "{text}");
     if let Some(pid) = text
         .lines()
@@ -253,7 +258,7 @@ fn a_cancelled_drain_is_told_apart_from_an_eof() {
     {
         crate::process::signal_pid(pid, libc::SIGKILL).ok();
     }
-    let (end, _) = drained_end("echo done");
+    let (end, _) = drained_end(console, "echo done");
     assert_eq!(end, Some(StreamEnd::Eof));
 }
 
@@ -415,6 +420,7 @@ fn idle_wedge_fires_only_with_nothing_in_flight() {
 /// joined; the join returning at all is the proof, the clock is a sanity bound.
 #[test]
 fn ringing_the_doorbell_wakes_a_sleeping_watchdog() {
+    let console = &ConsoleSession::new();
     let root = test_root("watchdog_doorbell");
     let done = Arc::new(Doorbell::default());
     let hung = Arc::new(Mutex::new(None::<HungTest>));
@@ -429,8 +435,10 @@ fn ringing_the_doorbell_wakes_a_sleeping_watchdog() {
     let watchdog = {
         let done = Arc::clone(&done);
         let hung = Arc::clone(&hung);
+        let console = console.clone();
         thread::spawn(move || {
             watchdog_loop_with_timing(
+                &console,
                 root,
                 leader,
                 Leader::Cargo,
@@ -496,6 +504,7 @@ fn a_pidfd_wait_wakes_on_child_exit() {
 #[cfg(target_os = "linux")]
 #[test]
 fn the_wall_deadline_fires_with_no_events_at_all() {
+    let console = &ConsoleSession::new();
     use std::os::unix::process::CommandExt;
 
     let root = test_root("watchdog_wall_deadline");
@@ -519,6 +528,7 @@ fn the_wall_deadline_fires_with_no_events_at_all() {
     let hung = Arc::new(Mutex::new(None::<HungTest>));
 
     watchdog_loop_with_timing(
+        console,
         root.clone(),
         Arc::new(LeaderHandle::new(&child)),
         Leader::Cargo,
@@ -656,6 +666,7 @@ fn a_repeated_forged_completion_cannot_refresh_the_clock() {
 #[cfg(target_os = "linux")]
 #[test]
 fn an_expired_per_test_cap_kills_even_with_the_wall_far_away() {
+    let console = &ConsoleSession::new();
     use std::os::unix::process::CommandExt;
 
     let root = test_root("watchdog_expired_per_test_cap");
@@ -693,6 +704,7 @@ fn an_expired_per_test_cap_kills_even_with_the_wall_far_away() {
     // The wall is an hour away and must not be what saves or condemns this
     // run: the per-test cap alone has to fire.
     watchdog_loop_with_timing(
+        console,
         root.clone(),
         Arc::new(LeaderHandle::new(&child)),
         Leader::Cargo,
@@ -737,6 +749,7 @@ fn an_expired_per_test_cap_kills_even_with_the_wall_far_away() {
 #[cfg(target_os = "linux")]
 #[test]
 fn watchdog_kills_process_group_and_writes_snapshot() {
+    let console = &ConsoleSession::new();
     use std::os::unix::process::CommandExt;
 
     let root = test_root("watchdog_kill_snapshot");
@@ -771,6 +784,7 @@ fn watchdog_kills_process_group_and_writes_snapshot() {
     let hung = Arc::new(Mutex::new(None::<HungTest>));
 
     watchdog_loop_with_timing(
+        console,
         root.clone(),
         Arc::new(LeaderHandle::new(&child)),
         Leader::Cargo,
@@ -813,7 +827,7 @@ fn watchdog_kills_process_group_and_writes_snapshot() {
 /// Run a one-test watchdog over `sh -c 'sleep 60 & wait'` whose test is
 /// named `sh`, the shell's own thread name, and return its report.
 #[cfg(target_os = "linux")]
-fn hung_shell(name: &str, kind: Leader) -> (u32, HungTest) {
+fn hung_shell(console: &ConsoleSession, name: &str, kind: Leader) -> (u32, HungTest) {
     use std::os::unix::process::CommandExt;
 
     let root = test_root(name);
@@ -834,6 +848,7 @@ fn hung_shell(name: &str, kind: Leader) -> (u32, HungTest) {
     );
     let hung = Arc::new(Mutex::new(None::<HungTest>));
     watchdog_loop_with_timing(
+        console,
         root,
         Arc::new(LeaderHandle::new(&child)),
         kind,
@@ -857,7 +872,8 @@ fn hung_shell(name: &str, kind: Leader) -> (u32, HungTest) {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_direct_launch_names_the_leader_threads_and_cargo_names_none() {
-    let (leader, direct) = hung_shell("direct_leader_evidence", Leader::TestBinary);
+    let console = &ConsoleSession::new();
+    let (leader, direct) = hung_shell(console, "direct_leader_evidence", Leader::TestBinary);
     let line = direct
         .evidence
         .iter()
@@ -866,7 +882,7 @@ fn a_direct_launch_names_the_leader_threads_and_cargo_names_none() {
     assert!(!line.contains("do_signal_stop"), "{line}");
     assert!(line.contains("after the stop request"), "{line}");
 
-    let (_, cargo) = hung_shell("cargo_leader_evidence", Leader::Cargo);
+    let (_, cargo) = hung_shell(console, "cargo_leader_evidence", Leader::Cargo);
     assert!(
         !cargo.evidence.iter().any(|l| l.contains("candidate")),
         "{:?}",

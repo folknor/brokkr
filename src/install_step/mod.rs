@@ -16,6 +16,7 @@
 //! may have changed the filesystem. A copy source an earlier `run` step may
 //! generate is allowed to be missing at preflight.
 
+use crate::output::ConsoleSession;
 mod fs;
 mod registry;
 mod transaction;
@@ -129,24 +130,30 @@ fn refused(step: &str, msg: &str) -> DevError {
 /// Recover interrupted installs and check every step, before any package is
 /// installed. `steps` is `None` in a tree with no `brokkr.toml`, which still
 /// recovers: the registry is per user, not per project.
-pub fn preflight<'a>(steps: Option<Steps<'a>>, build_root: &'a Path) -> Result<Plan<'a>, DevError> {
+pub fn preflight<'a>(
+    console: &ConsoleSession,
+    steps: Option<Steps<'a>>,
+    build_root: &'a Path,
+) -> Result<Plan<'a>, DevError> {
     // The runnable already holds this lock. Use the live hold so journal
     // recovery can finish if a stop arrives before preflight.
     let hold = crate::lockfile::live_hold().ok_or_else(|| {
         DevError::Internal("install preflight reached without the brokkr lock".into())
     })?;
-    preflight_on(&hold, steps, build_root)
+    preflight_on(console, &hold, steps, build_root)
 }
 
 pub(crate) fn preflight_on<'a>(
+    console: &ConsoleSession,
     hold: &LockGuard,
     steps: Option<Steps<'a>>,
     build_root: &'a Path,
 ) -> Result<Plan<'a>, DevError> {
-    preflight_with(hold, steps, build_root, Home::from_env())
+    preflight_with(console, hold, steps, build_root, Home::from_env())
 }
 
 fn preflight_with<'a>(
+    console: &ConsoleSession,
     _hold: &LockGuard,
     steps: Option<Steps<'a>>,
     build_root: &'a Path,
@@ -169,7 +176,7 @@ fn preflight_with<'a>(
         },
     };
     if let Some(home) = &plan.home {
-        transaction::recover_all(&home.registry)?;
+        transaction::recover_all(console, &home.registry)?;
     }
     let copies = plan
         .steps
@@ -199,7 +206,9 @@ fn preflight_with<'a>(
             }
             InstallAction::Copy { from, to } => (from, to),
         };
-        let resolved = plan.admit(&step.name, from, to, after_run, false)?.resolved;
+        let resolved = plan
+            .admit(console, &step.name, from, to, after_run, false)?
+            .resolved;
         if let Some((other, _)) = destinations
             .iter()
             .find(|(_, d)| d.starts_with(&resolved.path) || resolved.path.starts_with(d))
@@ -228,11 +237,15 @@ impl Plan<'_> {
     }
 
     /// Run every step in order. The first failure stops the rest.
-    pub fn execute(&self, lock: Option<&crate::lockfile::LockGuard>) -> Result<(), DevError> {
+    pub fn execute(
+        &self,
+        console: &ConsoleSession,
+        lock: Option<&crate::lockfile::LockGuard>,
+    ) -> Result<(), DevError> {
         for step in self.steps {
             match &step.action {
-                InstallAction::Run { command } => self.run(&step.name, command, lock)?,
-                InstallAction::Copy { from, to } => self.copy(&step.name, from, to)?,
+                InstallAction::Run { command } => self.run(console, &step.name, command, lock)?,
+                InstallAction::Copy { from, to } => self.copy(console, &step.name, from, to)?,
             }
         }
         Ok(())
@@ -240,12 +253,14 @@ impl Plan<'_> {
 
     fn run(
         &self,
+        console: &ConsoleSession,
         step: &str,
         command: &str,
         lock: Option<&crate::lockfile::LockGuard>,
     ) -> Result<(), DevError> {
-        output::install_msg(&format!("{step}: sh -c {command}"));
+        console.install_msg(&format!("{step}: sh -c {command}"));
         let out = output::run_passthrough_in(
+            console,
             "sh",
             &["-c", command],
             Some(self.build_root),
@@ -267,17 +282,23 @@ impl Plan<'_> {
         }
     }
 
-    fn copy(&self, step: &str, from: &str, to: &str) -> Result<(), DevError> {
-        output::install_msg(&format!("{step}: copy {from} -> {to}"));
+    fn copy(
+        &self,
+        console: &ConsoleSession,
+        step: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<(), DevError> {
+        console.install_msg(&format!("{step}: copy {from} -> {to}"));
         let Admitted {
             resolved,
             source,
             admission,
-        } = self.admit(step, from, to, false, true)?;
+        } = self.admit(console, step, from, to, false, true)?;
         let home = self.home(step)?;
         let (prior, displaced) = match admission {
             Admission::Unchanged => {
-                output::install_msg(&format!("{step}: already up to date"));
+                console.install_msg(&format!("{step}: already up to date"));
                 return Ok(());
             }
             Admission::Fresh { prior } => (prior, None),
@@ -308,6 +329,7 @@ impl Plan<'_> {
             fingerprint,
         };
         let installed = transaction::install(
+            console,
             &home.registry,
             step,
             &target,
@@ -317,7 +339,7 @@ impl Plan<'_> {
             displaced.as_deref(),
         )?;
         if installed == transaction::Installed::UpToDate {
-            output::install_msg(&format!("{step}: already up to date"));
+            console.install_msg(&format!("{step}: already up to date"));
         }
         Ok(())
     }
@@ -329,6 +351,7 @@ impl Plan<'_> {
     /// on the created one - so a refused step creates nothing.
     fn admit(
         &self,
+        console: &ConsoleSession,
         step: &str,
         from: &str,
         to: &str,
@@ -377,10 +400,13 @@ impl Plan<'_> {
         if create && !matches!(admission, Admission::Unchanged) {
             // Stage beside the destination and journal in the registry. An
             // earlier run step can change either mount before this check.
-            crate::disk_gate::check_paths(&[
-                ("install copy staging", &resolved.parent),
-                ("install copy registry", home.registry.directory()),
-            ])?;
+            crate::disk_gate::check_paths(
+                console,
+                &[
+                    ("install copy staging", &resolved.parent),
+                    ("install copy registry", home.registry.directory()),
+                ],
+            )?;
             // Created from the very base the first pass checked, then
             // judged again on what was created.
             resolved = create_parents(&resolved, &home.home).map_err(|msg| refused(step, &msg))?;
@@ -1108,9 +1134,9 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
 
-    fn hold() -> LockGuard {
+    fn hold(console: &crate::output::ConsoleSession) -> LockGuard {
         let (project, build) = crate::project::detect_roots().unwrap();
-        crate::lockfile::test_hold(&project, &build)
+        crate::lockfile::test_hold(console, &project, &build)
     }
 
     /// A project tree, a home directory and a registry, all under scratch.
@@ -1145,14 +1171,20 @@ mod tests {
             }
         }
 
-        fn install(&self, project: &str, steps: &[InstallStep]) -> Result<(), DevError> {
+        fn install(
+            &self,
+            console: &crate::output::ConsoleSession,
+            project: &str,
+            steps: &[InstallStep],
+        ) -> Result<(), DevError> {
             let s = Steps {
                 steps,
                 project,
                 project_root: &self.project,
             };
-            let hold = hold();
-            preflight_with(&hold, Some(s), &self.project, Some(self.home()))?.execute(Some(&hold))
+            let hold = hold(console);
+            preflight_with(console, &hold, Some(s), &self.project, Some(self.home()))?
+                .execute(console, Some(&hold))
         }
     }
 
@@ -1175,6 +1207,7 @@ mod tests {
 
     #[test]
     fn a_parent_creation_fault_leaves_the_prefix_for_retry() {
+        let console = &crate::output::ConsoleSession::new();
         for (name, op, skip, diagnostic, prefix) in [
             (
                 "parent_mkdir_fault",
@@ -1195,8 +1228,9 @@ mod tests {
             let w = world(name);
             let steps = [copy("mod", "mod", "~/outer/middle/inner/mod")];
             let dest = w.home.join("outer/middle/inner/mod");
-            let hold = hold();
+            let hold = hold(console);
             let plan = preflight_with(
+                console,
                 &hold,
                 Some(Steps {
                     steps: &steps,
@@ -1209,7 +1243,7 @@ mod tests {
             .expect("preflight");
 
             let armed = fs::fault::arm(op, skip, 1, libc::EIO);
-            let msg = message(plan.execute(Some(&hold)));
+            let msg = message(plan.execute(console, Some(&hold)));
             assert_eq!(armed.fired(), 1, "{name}");
             assert_eq!(armed.renamed(), 0, "{name}");
             drop(armed);
@@ -1228,7 +1262,7 @@ mod tests {
             assert!(!dest.exists(), "{name}");
             assert!(!w.home.join("state/install").exists(), "{name}");
 
-            plan.execute(Some(&hold)).expect("retry copy");
+            plan.execute(console, Some(&hold)).expect("retry copy");
             assert_eq!(
                 std::fs::read(dest.join("SKILL.md")).expect("payload"),
                 b"v1"
@@ -1267,9 +1301,10 @@ mod tests {
 
     #[test]
     fn an_owned_destination_is_replaced_kept_when_unchanged_and_refused_when_edited() {
+        let console = &crate::output::ConsoleSession::new();
         let w = world("owned_lifecycle");
         let step = [copy("mod", "mod", "~/skills/mod")];
-        w.install("p", &step).unwrap();
+        w.install(console, "p", &step).unwrap();
         let dest = w.home.join("skills/mod");
         assert_eq!(
             std::fs::read_to_string(dest.join("SKILL.md")).unwrap(),
@@ -1277,10 +1312,10 @@ mod tests {
         );
 
         // Unchanged: nothing is staged, so no container ever appears.
-        w.install("p", &step).unwrap();
+        w.install(console, "p", &step).unwrap();
 
         std::fs::write(w.project.join("mod/SKILL.md"), "v2").unwrap();
-        w.install("p", &step).unwrap();
+        w.install(console, "p", &step).unwrap();
         assert_eq!(
             std::fs::read_to_string(dest.join("SKILL.md")).unwrap(),
             "v2"
@@ -1289,7 +1324,9 @@ mod tests {
 
         std::fs::write(dest.join("mine.md"), "hand edit").unwrap();
         std::fs::write(w.project.join("mod/SKILL.md"), "v3").unwrap();
-        assert!(message(w.install("p", &step)).contains("changed since brokkr installed it"));
+        assert!(
+            message(w.install(console, "p", &step)).contains("changed since brokkr installed it")
+        );
         assert_eq!(
             std::fs::read_to_string(dest.join("mine.md")).unwrap(),
             "hand edit"
@@ -1298,25 +1335,28 @@ mod tests {
 
     #[test]
     fn a_destination_brokkr_did_not_install_or_another_step_owns_is_refused() {
+        let console = &crate::output::ConsoleSession::new();
         let w = world("foreign_destinations");
         std::fs::create_dir_all(w.home.join("theirs")).unwrap();
         std::fs::write(w.home.join("theirs/data"), "keep").unwrap();
-        let msg = message(w.install("p", &[copy("mod", "mod", "~/theirs")]));
+        let msg = message(w.install(console, "p", &[copy("mod", "mod", "~/theirs")]));
         assert!(msg.contains("brokkr did not install it"), "{msg}");
         assert!(w.home.join("theirs/data").exists());
 
-        w.install("p", &[copy("a", "mod", "~/shared")]).unwrap();
-        let msg = message(w.install("p", &[copy("b", "mod", "~/shared")]));
+        w.install(console, "p", &[copy("a", "mod", "~/shared")])
+            .unwrap();
+        let msg = message(w.install(console, "p", &[copy("b", "mod", "~/shared")]));
         assert!(msg.contains("installed by project p step 'a'"), "{msg}");
-        let msg = message(w.install("q", &[copy("a", "mod", "~/shared")]));
+        let msg = message(w.install(console, "q", &[copy("a", "mod", "~/shared")]));
         assert!(msg.contains("installed by project p step 'a'"), "{msg}");
     }
 
     #[test]
     fn protected_paths_overlaps_and_nesting_are_refused_before_anything_is_created() {
+        let console = &crate::output::ConsoleSession::new();
         let w = world("protected");
         let refuse = |to: &str, want: &str| {
-            let msg = message(w.install("p", &[copy("mod", "mod", to)]));
+            let msg = message(w.install(console, "p", &[copy("mod", "mod", to)]));
             assert!(msg.contains(want), "{to}: {msg}");
         };
         refuse(w.root.to_str().unwrap(), "contains your home directory");
@@ -1327,19 +1367,23 @@ mod tests {
         refuse("~/state/x", "inside brokkr's state directory");
 
         let two = [copy("a", "mod", "~/out/a"), copy("b", "mod", "~/out/a/b")];
-        assert!(message(w.install("p", &two)).contains("overlaps the destination of step 'a'"));
+        assert!(
+            message(w.install(console, "p", &two)).contains("overlaps the destination of step 'a'")
+        );
         assert!(
             !w.home.join("out").exists(),
             "a refused preflight creates no parent"
         );
 
-        w.install("p", &[copy("a", "mod", "~/out/a")]).unwrap();
+        w.install(console, "p", &[copy("a", "mod", "~/out/a")])
+            .unwrap();
         refuse("~/out", "nests with the managed destination");
         refuse("~/out/a/deeper", "nests with the managed destination");
     }
 
     #[test]
     fn a_source_a_run_step_generates_may_be_missing_at_preflight_only() {
+        let console = &crate::output::ConsoleSession::new();
         let w = world("generated_source");
         let steps = [
             InstallStep {
@@ -1355,19 +1399,20 @@ mod tests {
             project: "p",
             project_root: &w.project,
         };
-        preflight_with(&hold(), Some(s), &w.project, Some(w.home())).unwrap();
+        preflight_with(console, &hold(console), Some(s), &w.project, Some(w.home())).unwrap();
         let missing = [copy("pub", "gen", "~/gen")];
-        assert!(message(w.install("p", &missing)).contains("does not exist"));
+        assert!(message(w.install(console, "p", &missing)).contains("does not exist"));
     }
 
     #[test]
     fn a_source_reached_through_a_link_must_stay_inside_the_project() {
+        let console = &crate::output::ConsoleSession::new();
         let w = world("source_links");
         let outside = w.root.join("outside");
         std::fs::create_dir_all(outside.join("secret")).unwrap();
         std::fs::write(outside.join("secret/key"), "k").unwrap();
         std::os::unix::fs::symlink(&outside, w.project.join("out")).unwrap();
-        let msg = message(w.install("p", &[copy("leak", "out/secret", "~/leak")]));
+        let msg = message(w.install(console, "p", &[copy("leak", "out/secret", "~/leak")]));
         assert!(msg.contains("leads outside the project root"), "{msg}");
         assert!(!w.home.join("leak").exists());
 
@@ -1375,17 +1420,19 @@ mod tests {
         std::fs::create_dir_all(w.project.join("real/inner")).unwrap();
         std::fs::write(w.project.join("real/inner/f"), "x").unwrap();
         std::os::unix::fs::symlink(w.project.join("real"), w.project.join("via")).unwrap();
-        w.install("p", &[copy("ok", "via/inner", "~/ok")]).unwrap();
+        w.install(console, "p", &[copy("ok", "via/inner", "~/ok")])
+            .unwrap();
         assert_eq!(std::fs::read_to_string(w.home.join("ok/f")).unwrap(), "x");
 
         // The source itself is never followed.
         std::os::unix::fs::symlink(w.project.join("mod"), w.project.join("alias")).unwrap();
-        let msg = message(w.install("p", &[copy("leaf", "alias", "~/leaf")]));
+        let msg = message(w.install(console, "p", &[copy("leaf", "alias", "~/leaf")]));
         assert!(msg.contains("symlink"), "{msg}");
     }
 
     #[test]
     fn an_unresolved_install_blocks_absent_names_beside_it() {
+        let console = &crate::output::ConsoleSession::new();
         use std::os::unix::fs::MetadataExt as _;
         let w = world("pending_sibling");
         std::fs::create_dir_all(w.home.join("x")).unwrap();
@@ -1408,18 +1455,20 @@ mod tests {
             dev: meta.dev(),
             ino: meta.ino(),
         });
-        w.home().registry.store(&record).unwrap();
-        let msg = message(w.install("p", &[copy("b", "mod", "~/x/b")]));
+        w.home().registry.store(console, &record).unwrap();
+        let msg = message(w.install(console, "p", &[copy("b", "mod", "~/x/b")]));
         assert!(msg.contains("may be another spelling"), "{msg}");
         // A missing parent created beside it is a name in that slot too.
-        let msg = message(w.install("p", &[copy("b", "mod", "~/x/new/b")]));
+        let msg = message(w.install(console, "p", &[copy("b", "mod", "~/x/new/b")]));
         assert!(msg.contains("may be another spelling"), "{msg}");
         assert!(!w.home.join("x/new").exists());
-        w.install("p", &[copy("b", "mod", "~/y/b")]).unwrap();
+        w.install(console, "p", &[copy("b", "mod", "~/y/b")])
+            .unwrap();
     }
 
     #[test]
     fn on_a_case_folding_directory_another_spelling_of_a_managed_destination_is_refused() {
+        let console = &crate::output::ConsoleSession::new();
         use std::os::unix::fs::MetadataExt as _;
         if !userns::inside(
             module_path!(),
@@ -1440,13 +1489,14 @@ mod tests {
         let d = cf.join("d");
         std::fs::create_dir(&d).unwrap();
         userns::casefold(&d).unwrap();
-        w.install("p", &[copy("a", "mod", "~/cf/d/Skill")]).unwrap();
+        w.install(console, "p", &[copy("a", "mod", "~/cf/d/Skill")])
+            .unwrap();
         assert_eq!(
             std::fs::metadata(d.join("Skill")).unwrap().ino(),
             std::fs::metadata(d.join("skill")).unwrap().ino(),
             "the directory folds the two spellings together"
         );
-        let msg = message(w.install("p", &[copy("b", "mod", "~/cf/d/skill")]));
+        let msg = message(w.install(console, "p", &[copy("b", "mod", "~/cf/d/skill")]));
         assert!(
             msg.contains("is the same object as the managed destination"),
             "{msg}"
@@ -1456,18 +1506,20 @@ mod tests {
 
     #[test]
     fn a_destination_with_a_staging_name_is_refused() {
+        let console = &crate::output::ConsoleSession::new();
         let w = world("reserved_name");
-        let msg = message(w.install("p", &[copy("m", "mod", "~/.brokkr-install-x")]));
+        let msg = message(w.install(console, "p", &[copy("m", "mod", "~/.brokkr-install-x")]));
         assert!(msg.contains("reserves for its staging"), "{msg}");
     }
 
     #[test]
     fn an_unreadable_registry_file_refuses_copy_steps_only() {
+        let console = &crate::output::ConsoleSession::new();
         let w = world("broken_registry");
         std::fs::create_dir_all(w.home.join("state/install")).unwrap();
         std::fs::write(w.home.join("state/install/0000.json"), "{").unwrap();
-        let msg = message(w.install("p", &[copy("mod", "mod", "~/m")]));
+        let msg = message(w.install(console, "p", &[copy("mod", "mod", "~/m")]));
         assert!(msg.contains("cannot be read whole"), "{msg}");
-        w.install("p", &[]).unwrap();
+        w.install(console, "p", &[]).unwrap();
     }
 }

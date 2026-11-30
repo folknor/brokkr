@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use super::*;
+use crate::output::ConsoleSession;
 
 const CONFIG: &str = r#"project = "p"
 bench_tests = "tests"
@@ -35,13 +36,13 @@ end
 
 /// A project with one bench and a test file `source`, and every finding its
 /// run of the test file makes.
-fn findings(name: &str, source: &str) -> Vec<String> {
+fn findings(console: &ConsoleSession, name: &str, source: &str) -> Vec<String> {
     let dir = std::fs::canonicalize(crate::test_scratch::scratch("bench_contract", name)).unwrap();
     std::fs::write(dir.join("brokkr.toml"), CONFIG).unwrap();
     std::fs::write(dir.join("cat.lua"), SCRIPT).unwrap();
     std::fs::create_dir_all(dir.join("tests")).unwrap();
     std::fs::write(dir.join("tests/cat.lua"), source).unwrap();
-    let (_, config, _, sources) = crate::config::load_with_sources(&dir).unwrap();
+    let (_, config, _, sources) = crate::config::load_with_sources(console, &dir).unwrap();
     assert_eq!(
         config.bench_tests.as_deref(),
         Some(dir.join("tests").as_path())
@@ -52,7 +53,7 @@ fn findings(name: &str, source: &str) -> Vec<String> {
         project_root: dir.clone(),
         library: None,
     };
-    let suite = run_files(context, &dir.join("tests")).unwrap();
+    let suite = run_files(console, context, &dir.join("tests")).unwrap();
     assert!(suite.discovery.is_empty(), "{:?}", suite.discovery);
     suite.execution.iter().map(ToString::to_string).collect()
 }
@@ -74,6 +75,7 @@ end
 /// child's outputs read back, the record and verdict handed to the test.
 #[test]
 fn a_test_drives_the_real_script_through_bind_validate_and_bench() {
+    let console = &ConsoleSession::new();
     let source = format!(
         "{SPEC}
 test(\"completes\", function()
@@ -128,7 +130,7 @@ test(\"a bind refusal is a result\", function()
 end)
 "
     );
-    let found = findings("passing", &source);
+    let found = findings(console, "passing", &source);
     assert!(found.is_empty(), "{found:#?}");
 }
 
@@ -136,6 +138,7 @@ end)
 /// script: each of these is a finding naming its case.
 #[test]
 fn fixture_faults_fail_the_case_and_the_file_goes_on() {
+    let console = &ConsoleSession::new();
     let source = format!(
         "{SPEC}
 test(\"misspelt\", function() run(spec({{cals = {{}}}})) end)
@@ -169,7 +172,7 @@ end)
 test(\"passes\", function() assert(run(spec()).outcome == \"completed\") end)
 "
     );
-    let found = findings("faults", &source);
+    let found = findings(console, "faults", &source);
     let expect = [
         ("misspelt", "has no key cals"),
         ("unasked", "every declared response must be asked for"),
@@ -194,17 +197,19 @@ test(\"passes\", function() assert(run(spec()).outcome == \"completed\") end)
 /// case inside a case is refused.
 #[test]
 fn a_file_without_cases_or_failing_outside_them_is_a_finding() {
-    let found = findings("empty", "local x = 1\n");
+    let console = &ConsoleSession::new();
+    let found = findings(console, "empty", "local x = 1\n");
     assert!(
         found.len() == 1 && found[0].contains("declares no test case"),
         "{found:#?}"
     );
-    let found = findings("outside", "error(\"setup broke\")\n");
+    let found = findings(console, "outside", "error(\"setup broke\")\n");
     assert!(
         found.len() == 1 && found[0].contains("setup broke"),
         "{found:#?}"
     );
     let found = findings(
+        console,
         "nested",
         "test(\"outer\", function() test(\"inner\", function() end) end)\n",
     );
@@ -212,7 +217,11 @@ fn a_file_without_cases_or_failing_outside_them_is_a_finding() {
         found.len() == 1 && found[0].contains("inside another case"),
         "{found:#?}"
     );
-    let found = findings("builtins", "test(\"x\", function() binary(\"cat\") end)\n");
+    let found = findings(
+        console,
+        "builtins",
+        "test(\"x\", function() binary(\"cat\") end)\n",
+    );
     assert!(
         found.len() == 1 && found[0].contains("attempt to call a nil value"),
         "{found:#?}"

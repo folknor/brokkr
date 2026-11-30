@@ -27,6 +27,7 @@
 //! though: a `custom_test_frameworks` runner keeps it, so a target that is
 //! merely *eligible* for discovery still has to produce a valid listing.
 
+use crate::output::ConsoleSession;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -153,6 +154,7 @@ pub(super) struct Discovery {
 /// A failed process, timeout or incomplete capture or discovery sequence
 /// reports the command and cause.
 pub(super) fn discover(
+    console: &ConsoleSession,
     binary: &TestBinary,
     runtime: &DirectRuntime,
     env: &[(&str, &str)],
@@ -175,12 +177,13 @@ pub(super) fn discover(
     }
     .with_environment(env_pairs.iter().map(|&(key, _)| key), &[]);
     let run = test_runner::run_listing(
+        console,
         &binary.executable,
         &DISCOVERY_ARGS,
         &cwd,
         &env_pairs,
         LISTING_WALL_TIMEOUT,
-        &test_runner::RunContext::process(),
+        &test_runner::RunContext::process(console),
     )
     .map_err(|error| match error {
         DevError::Interrupted => DevError::Interrupted,

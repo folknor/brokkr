@@ -185,9 +185,10 @@ mod tests {
 
     #[test]
     fn a_wait_wakes_at_the_exit_and_times_out_while_running() {
+        let console = &crate::output::ConsoleSession::new();
         let mut command = crate::process::spawn::ChildPolicy::plain_command("/bin/sleep");
         command.arg("0.2");
-        let mut child = crate::process::spawn::spawn(command, None).expect("spawn sleep");
+        let mut child = crate::process::spawn::spawn(console, command, None).expect("spawn sleep");
         let fd = open_own(child.id()).expect("pidfd");
         assert!(matches!(
             wait(&fd, Duration::from_millis(1)),

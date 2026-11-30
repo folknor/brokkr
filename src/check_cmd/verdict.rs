@@ -1,6 +1,7 @@
 //! A check run's final verdict, stop precedence and test timings, and the
 //! one schema-versioned `--json` summary trailer (`CheckSummary`).
 
+use crate::output::ConsoleSession;
 crate::policy::declare! {
     CHECK_VERDICT_POLICIES in "src/check_cmd/verdict.rs" {
         const LIMIT: Count(usize) = 6;
@@ -164,7 +165,10 @@ pub(super) struct FinishInput<'a> {
 /// exit contract. All run facts arrive together so the human and JSON forms
 /// cannot select different outcomes.
 #[allow(clippy::too_many_lines)]
-pub(super) fn finish_check(input: FinishInput<'_>) -> Result<(), DevError> {
+pub(super) fn finish_check(
+    console: &ConsoleSession,
+    input: FinishInput<'_>,
+) -> Result<(), DevError> {
     let FinishInput {
         outcome,
         stop,
@@ -223,13 +227,14 @@ pub(super) fn finish_check(input: FinishInput<'_>) -> Result<(), DevError> {
             } else {
                 ""
             };
-            output::result_msg(&format!(
+            console.result_msg(&format!(
                 "check {}{scope} in {}{context}",
                 verdict.word(),
                 fmt_wall(started.elapsed())
             ));
             if json {
                 emit_json_summary(
+                    console,
                     &verdict,
                     certifies,
                     profile_label,
@@ -245,13 +250,14 @@ pub(super) fn finish_check(input: FinishInput<'_>) -> Result<(), DevError> {
         }
         (Verdict::Complete, None) => {
             report.continuation = None;
-            output::result_msg(&format!(
+            console.result_msg(&format!(
                 "check {} in {}{context}",
                 verdict.word(),
                 fmt_wall(started.elapsed())
             ));
             if json {
                 emit_json_summary(
+                    console,
                     &verdict,
                     certifies,
                     profile_label,
@@ -267,7 +273,7 @@ pub(super) fn finish_check(input: FinishInput<'_>) -> Result<(), DevError> {
         }
         (Verdict::Partial { .. }, None) => {
             report.continuation = None;
-            output::result_msg(&format!(
+            console.result_msg(&format!(
                 "check {} in {}{}{context}",
                 verdict.word(),
                 fmt_wall(started.elapsed()),
@@ -275,6 +281,7 @@ pub(super) fn finish_check(input: FinishInput<'_>) -> Result<(), DevError> {
             ));
             if json {
                 emit_json_summary(
+                    console,
                     &verdict,
                     certifies,
                     profile_label,
@@ -293,18 +300,19 @@ pub(super) fn finish_check(input: FinishInput<'_>) -> Result<(), DevError> {
             let stopped = *kind == FailureKind::Deadline;
             let interrupted = *kind == FailureKind::Interrupt;
             if !stopped && !interrupted && error.has_pending_diagnostic() {
-                output::error(&error.to_string());
+                console.error(&error.to_string());
             }
-            output::error(&format!(
+            console.error(&format!(
                 "check {} in {}{context}",
                 verdict.word(),
                 fmt_wall(started.elapsed())
             ));
             if let Some(continuation) = &report.continuation {
-                output::error(&render_continuation(continuation).join("\n"));
+                console.error(&render_continuation(continuation).join("\n"));
             }
             if json {
                 emit_json_summary(
+                    console,
                     &verdict,
                     certifies,
                     profile_label,
@@ -529,6 +537,7 @@ fn check_summary<'a>(
 
 #[allow(clippy::too_many_arguments)]
 fn emit_json_summary(
+    console: &ConsoleSession,
     verdict: &Verdict,
     certifies: Option<Certifies>,
     profile: &Option<String>,
@@ -553,8 +562,8 @@ fn emit_json_summary(
     match serde_json::to_string(&summary) {
         // Unprefixed, but through the renderer so the run log records the
         // machine-readable verdict too.
-        Ok(line) => output::plain(&line),
-        Err(e) => output::error(&format!("--json summary serialization failed: {e}")),
+        Ok(line) => console.plain(&line),
+        Err(e) => console.error(&format!("--json summary serialization failed: {e}")),
     }
 }
 
@@ -566,9 +575,9 @@ pub(crate) struct TestTiming {
     pub(crate) elapsed: std::time::Duration,
 }
 
-pub(crate) fn emit_timings(timings: &[TestTiming], multi_sweep: bool) {
+pub(crate) fn emit_timings(console: &ConsoleSession, timings: &[TestTiming], multi_sweep: bool) {
     if timings.is_empty() {
-        output::run_msg("timings: no tests ran");
+        console.run_msg("timings: no tests ran");
         return;
     }
 
@@ -587,7 +596,7 @@ pub(crate) fn emit_timings(timings: &[TestTiming], multi_sweep: bool) {
             msg.push_str(&format!("  {secs:>7.3}s {}\n", t.name));
         }
     }
-    output::run_msg(msg.trim_end());
+    console.run_msg(msg.trim_end());
 }
 
 #[cfg(test)]
@@ -747,38 +756,46 @@ mod failure_exit_tests {
         assert_eq!(ProcessVerdict::from_result(&result).code(), 10);
     }
 
-    fn finish(outcome: &Result<(), DevError>) -> Result<(), DevError> {
-        finish_stopped(outcome, run_stop(outcome, None, false), None)
+    fn finish(
+        console: &crate::output::ConsoleSession,
+        outcome: &Result<(), DevError>,
+    ) -> Result<(), DevError> {
+        finish_stopped(console, outcome, run_stop(outcome, None, false), None)
     }
 
     fn finish_stopped(
+        console: &crate::output::ConsoleSession,
         outcome: &Result<(), DevError>,
         stop: Option<RunStop>,
         certifies: Option<Certifies>,
     ) -> Result<(), DevError> {
-        finish_check(FinishInput {
-            outcome,
-            stop,
-            certifies,
-            profile_label: &None,
-            sweep_labels: &[],
-            lints: &crate::config::LintsConfig::default(),
-            skip_phases: &[],
-            prose_only: false,
-            package: None,
-            failing_phase: Some(Phase::Test),
-            report: RunReport::default(),
-            json: false,
-            started: std::time::Instant::now(),
-        })
+        finish_check(
+            console,
+            FinishInput {
+                outcome,
+                stop,
+                certifies,
+                profile_label: &None,
+                sweep_labels: &[],
+                lints: &crate::config::LintsConfig::default(),
+                skip_phases: &[],
+                prose_only: false,
+                package: None,
+                failing_phase: Some(Phase::Test),
+                report: RunReport::default(),
+                json: false,
+                started: std::time::Instant::now(),
+            },
+        )
     }
 
     /// A graceful `brokkr kill` must reach main as `Interrupted`, which is
     /// what buys exit 130 - not a plain exit 1.
     #[test]
     fn an_interrupted_run_keeps_its_exit_path() {
+        let console = &crate::output::ConsoleSession::new();
         assert!(matches!(
-            finish(&Err(DevError::Interrupted)),
+            finish(console, &Err(DevError::Interrupted)),
             Err(DevError::Interrupted)
         ));
     }
@@ -789,6 +806,7 @@ mod failure_exit_tests {
     /// and an interrupt the same way, exit 130, complete claim or not.
     #[test]
     fn a_late_stop_fails_a_run_whose_phases_succeeded() {
+        let console = &crate::output::ConsoleSession::new();
         let ok: Result<(), DevError> = Ok(());
         let deadline = WatchdogDeadline {
             phase: Some(Phase::Coverage),
@@ -802,15 +820,15 @@ mod failure_exit_tests {
         assert_eq!(run_stop(&ok, None, false), None);
         for certifies in [Some(Certifies::Complete), Some(Certifies::Partial), None] {
             assert!(matches!(
-                finish_stopped(&ok, Some(RunStop::Watchdog(deadline)), certifies),
+                finish_stopped(console, &ok, Some(RunStop::Watchdog(deadline)), certifies),
                 Err(DevError::ExitCode(124))
             ));
             assert!(matches!(
-                finish_stopped(&ok, Some(RunStop::Interrupt), certifies),
+                finish_stopped(console, &ok, Some(RunStop::Interrupt), certifies),
                 Err(DevError::Interrupted)
             ));
         }
-        assert!(finish_stopped(&ok, None, Some(Certifies::Complete)).is_ok());
+        assert!(finish_stopped(console, &ok, None, Some(Certifies::Complete)).is_ok());
     }
 
     #[test]
@@ -841,11 +859,15 @@ mod failure_exit_tests {
 
     #[test]
     fn any_other_failure_exits_one() {
+        let console = &crate::output::ConsoleSession::new();
         for e in [
             DevError::ExitCode(1),
             DevError::Config("printed by the summary".into()),
         ] {
-            assert!(matches!(finish(&Err(e)), Err(DevError::ExitCode(1))));
+            assert!(matches!(
+                finish(console, &Err(e)),
+                Err(DevError::ExitCode(1))
+            ));
         }
     }
 

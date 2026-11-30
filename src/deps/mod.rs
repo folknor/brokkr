@@ -7,6 +7,7 @@
 //!
 //! The phases are listed in `docs/commands/deps.md`.
 
+use crate::output::ConsoleSession;
 use std::path::Path;
 
 use serde::Serialize;
@@ -76,17 +77,18 @@ pub struct DepsArgs {
     pub workspace_dep_ignore: Vec<String>,
 }
 
-pub fn run(project_root: &Path, args: &DepsArgs) -> Result<(), DevError> {
+pub fn run(console: &ConsoleSession, project_root: &Path, args: &DepsArgs) -> Result<(), DevError> {
     // The CLI entry uses the compiler's host. Both report modes take their
     // projection input through the same audit entry point. An explicit
     // triple would be a new user-facing `deps --target` option, so the CLI
     // stays host-only until one is approved.
-    run_for_target(project_root, args, None)
+    run_for_target(console, project_root, args, None)
 }
 
 /// An explicit triple selects the projection. An absent triple selects the
 /// host of Cargo's configured compiler in the audited directory.
 pub(crate) fn run_for_target(
+    console: &ConsoleSession,
     project_root: &Path,
     args: &DepsArgs,
     target: Option<&str>,
@@ -94,13 +96,13 @@ pub(crate) fn run_for_target(
     // One guard for the whole audit: its `cargo metadata` calls and the ccu
     // network client all poll the flag, so a `brokkr kill` ends the audit as
     // `Interrupted` instead of killing brokkr mid-child.
-    let _interrupts = crate::shutdown::SigtermGuard::install();
+    let _interrupts = crate::shutdown::SigtermGuard::install(console);
     if let Some(spec) = args.focus.as_deref() {
-        return run_focus(project_root, spec, target, args.json);
+        return run_focus(console, project_root, spec, target, args.json);
     }
 
-    let metadata = load_metadata(project_root)?;
-    let (projected, projection) = project_metadata(project_root, &metadata, target)?;
+    let metadata = load_metadata(console, project_root)?;
+    let (projected, projection) = project_metadata(console, project_root, &metadata, target)?;
     // duplicate_version uses projected metadata so transitive crates
     // brought in only for inactive targets (e.g. wasmparser -> hashbrown
     // 0.15.5 on a linux host) don't show up as bogus duplicates.
@@ -152,7 +154,7 @@ pub(crate) fn run_for_target(
             .map(DepsEvent::NativeDependency)
             .collect(),
     ));
-    outcomes.extend(ccu::run(project_root)?);
+    outcomes.extend(ccu::run(console, project_root)?);
     outcomes.sort_by_key(|outcome| outcome.phase);
 
     let findings: usize = outcomes.iter().map(PhaseOutcome::findings).sum();
@@ -175,9 +177,9 @@ pub(crate) fn run_for_target(
     }));
 
     if args.json {
-        render::render_json(&events)?;
+        render::render_json(console, &events)?;
     } else {
-        render::render_text(&events);
+        render::render_text(console, &events);
     }
 
     // Only a completed audit's findings are advisory under --no-fail.
@@ -189,6 +191,7 @@ pub(crate) fn run_for_target(
 }
 
 fn project_metadata(
+    console: &ConsoleSession,
     root: &Path,
     metadata: &CargoMetadata,
     target: Option<&str>,
@@ -199,12 +202,12 @@ fn project_metadata(
         // One chain for the triple and its facts, with the `[env]` of the
         // files just read, not a second discovery. Without a target the
         // facts are the implicit host's, asked without `--target`.
-        let probe = CargoProbe::for_files(root, env, &files)?;
+        let probe = CargoProbe::for_files(console, root, env, &files)?;
         let triple = match target {
             Some(triple) => triple.to_owned(),
-            None => probe.host_triple()?,
+            None => probe.host_triple(console)?,
         };
-        let facts = probe.facts(&triple, target.is_some());
+        let facts = probe.facts(console, &triple, target.is_some());
         Ok((triple, facts))
     })();
     let (triple, facts) = match probes {
@@ -213,11 +216,11 @@ fn project_metadata(
         }
         Ok((triple, Ok(facts))) => (Some(triple), Some(facts)),
         Ok((triple, Err(error))) => {
-            crate::output::detail(&format!("dependency audit target cfg unavailable: {error}"));
+            console.detail(&format!("dependency audit target cfg unavailable: {error}"));
             (Some(triple), None)
         }
         Err(error) => {
-            crate::output::detail(&format!(
+            console.detail(&format!(
                 "dependency audit compiler probe unavailable: {error}"
             ));
             (target.map(str::to_owned), None)
@@ -234,8 +237,12 @@ fn project_metadata(
 
 /// Audit the lockfile with a resolving `--locked` query. Cargo can still
 /// download source manifests that are missing from the local cache.
-fn load_metadata(project_root: &Path) -> Result<std::sync::Arc<CargoMetadata>, DevError> {
+fn load_metadata(
+    console: &ConsoleSession,
+    project_root: &Path,
+) -> Result<std::sync::Arc<CargoMetadata>, DevError> {
     metadata::load(
+        console,
         project_root,
         Query {
             locked: true,
@@ -262,8 +269,11 @@ pub(crate) use publish_cycle::INVENTORY_CAVEAT as PUBLISH_CYCLE_CAVEAT;
 /// deliberately the *same* `publish_cycle::run` the `deps` command drives:
 /// a cycle that fails `brokkr deps` must fail `brokkr check` identically,
 /// or `deps` and `check` could disagree about the same tree.
-pub(crate) fn publication_cycles(project_root: &Path) -> Result<Vec<PublishCycleEvent>, DevError> {
-    let metadata = metadata::load(project_root, Query::workspace(), &[], None)?;
+pub(crate) fn publication_cycles(
+    console: &ConsoleSession,
+    project_root: &Path,
+) -> Result<Vec<PublishCycleEvent>, DevError> {
+    let metadata = metadata::load(console, project_root, Query::workspace(), &[], None)?;
     publish_cycle::run(&metadata)
 }
 

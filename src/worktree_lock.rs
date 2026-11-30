@@ -17,6 +17,7 @@
 //! conventional seed keeps existing slots usable without dependency
 //! resolution. A `resolver.lockfile-path` override is outside that rule.
 
+use crate::output::ConsoleSession;
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read};
 use std::os::unix::fs::OpenOptionsExt;
@@ -154,8 +155,9 @@ fn open_lock(path: &Path) -> Result<Option<File>, DevError> {
 }
 
 /// Whether the commit checked out at `checkout` tracks its root lock.
-fn tracked(checkout: &Path) -> Result<bool, DevError> {
+fn tracked(console: &ConsoleSession, checkout: &Path) -> Result<bool, DevError> {
     let stdout = crate::git::run(
+        console,
         checkout,
         "ls-tree",
         ["ls-tree", "--name-only", "HEAD", "--", ROOT_LOCKFILE],
@@ -167,11 +169,16 @@ fn tracked(checkout: &Path) -> Result<bool, DevError> {
 /// where it came from. Run after admission and before any cargo call in the
 /// checkout. The live lock is read now, so an edit to it after this point
 /// does not reach this build.
-pub fn seed(live_root: &Path, slot: &Path, checkout: &Path) -> Result<Source, DevError> {
+pub fn seed(
+    console: &ConsoleSession,
+    live_root: &Path,
+    slot: &Path,
+    checkout: &Path,
+) -> Result<Source, DevError> {
     if !conventional(live_root) || !conventional(checkout) {
         return Ok(Source::Unmanaged);
     }
-    if tracked(checkout)? {
+    if tracked(console, checkout)? {
         return Ok(Source::Tracked);
     }
     let dest = checkout.join(ROOT_LOCKFILE);
@@ -208,16 +215,16 @@ pub fn seed(live_root: &Path, slot: &Path, checkout: &Path) -> Result<Source, De
 /// The xxh3-128 digest of `root/Cargo.lock` once a build there succeeded:
 /// `None` for an unmanaged layout, an absent or non-regular lockfile, or a
 /// failed read. Read errors are warned about without failing the build.
-pub fn digest(root: &Path, source: Source) -> Option<String> {
+pub fn digest(console: &ConsoleSession, root: &Path, source: Source) -> Option<String> {
     if source == Source::Unmanaged {
         return None;
     }
-    lockfile_digest(&root.join(ROOT_LOCKFILE))
+    lockfile_digest(console, &root.join(ROOT_LOCKFILE))
 }
 
 /// The xxh3-128 digest of the lockfile at `path`, with [`digest`]'s rules
 /// for an absent, non-regular or unreadable file, whatever the layout.
-pub fn lockfile_digest(path: &Path) -> Option<String> {
+pub fn lockfile_digest(console: &ConsoleSession, path: &Path) -> Option<String> {
     let read = || -> Result<Option<String>, DevError> {
         let Some(mut file) = open_lock(path)? else {
             return Ok(None);
@@ -233,7 +240,7 @@ pub fn lockfile_digest(path: &Path) -> Option<String> {
         Ok(digest) => digest,
         Err(DevError::Refused(_)) => None,
         Err(e) => {
-            crate::output::warn(&format!(
+            console.warn(&format!(
                 "lockfile: cannot read {}: {e}",
                 crate::output::path(path)
             ));
@@ -291,11 +298,12 @@ mod tests {
 
     #[test]
     fn digest_is_absent_for_an_unmanaged_layout_or_a_missing_file() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = tree("digest", "[workspace]\n");
-        assert_eq!(digest(&dir, Source::Live), None);
+        assert_eq!(digest(console, &dir, Source::Live), None);
         std::fs::write(dir.join(ROOT_LOCKFILE), b"version = 4\n").expect("lock");
-        assert_eq!(digest(&dir, Source::Unmanaged), None);
-        let d = digest(&dir, Source::Live).expect("digest");
+        assert_eq!(digest(console, &dir, Source::Unmanaged), None);
+        let d = digest(console, &dir, Source::Live).expect("digest");
         assert_eq!(d.len(), 32);
     }
 

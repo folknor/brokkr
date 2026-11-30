@@ -35,6 +35,7 @@
 //! kernel-contained generation (its own delegated cgroup) is what would make
 //! it strict.
 
+use crate::output::ConsoleSession;
 use std::io::PipeReader;
 use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
@@ -215,8 +216,8 @@ fn io(context: &str) -> impl FnOnce(std::io::Error) -> DevError + '_ {
 /// abandoned ones on the way: a generation whose supervisor is gone has its
 /// visible carriers SIGKILLed and is retired once a scan in its namespace
 /// finds none. A generation from an earlier boot is retired outright.
-fn outstanding(dir: &Path) -> Result<Vec<Outstanding>, DevError> {
-    collect(dir, Reconcile::Act)
+fn outstanding(console: &ConsoleSession, dir: &Path) -> Result<Vec<Outstanding>, DevError> {
+    collect(console, dir, Reconcile::Act)
 }
 
 /// A registry read can sweep abandoned carriers and retire quiescent entries.
@@ -227,11 +228,16 @@ enum Reconcile {
     Look,
 }
 
-fn collect(dir: &Path, mode: Reconcile) -> Result<Vec<Outstanding>, DevError> {
-    collect_matching(dir, mode, |_| true)
+fn collect(
+    console: &ConsoleSession,
+    dir: &Path,
+    mode: Reconcile,
+) -> Result<Vec<Outstanding>, DevError> {
+    collect_matching(console, dir, mode, |_| true)
 }
 
 fn collect_matching(
+    console: &ConsoleSession,
     dir: &Path,
     mode: Reconcile,
     matches: impl Fn(&Entry) -> bool,
@@ -239,7 +245,7 @@ fn collect_matching(
     let mut out = Vec::new();
     for entry in registry::entries(dir).map_err(io("cannot read the serve registry"))? {
         if matches(&entry)
-            && let Some(found) = reconcile(dir, entry, mode)?
+            && let Some(found) = reconcile(console, dir, entry, mode)?
         {
             out.push(found);
         }
@@ -247,7 +253,12 @@ fn collect_matching(
     Ok(out)
 }
 
-fn reconcile(dir: &Path, entry: Entry, mode: Reconcile) -> Result<Option<Outstanding>, DevError> {
+fn reconcile(
+    console: &ConsoleSession,
+    dir: &Path,
+    entry: Entry,
+    mode: Reconcile,
+) -> Result<Option<Outstanding>, DevError> {
     let Entry {
         token,
         held,
@@ -266,7 +277,7 @@ fn reconcile(dir: &Path, entry: Entry, mode: Reconcile) -> Result<Option<Outstan
     // record is written in full before the supervisor is spawned.
     let Some(record) = intent.as_ref() else {
         if mode == Reconcile::Act {
-            retire(dir, &token, None)?;
+            retire(console, dir, &token, None)?;
         }
         return Ok(None);
     };
@@ -274,7 +285,7 @@ fn reconcile(dir: &Path, entry: Entry, mode: Reconcile) -> Result<Option<Outstan
         registry::Scope::Here => {}
         registry::Scope::EarlierBoot => {
             if mode == Reconcile::Act {
-                retire(dir, &token, Some(record))?;
+                retire(console, dir, &token, Some(record))?;
             }
             return Ok(None);
         }
@@ -291,13 +302,13 @@ fn reconcile(dir: &Path, entry: Entry, mode: Reconcile) -> Result<Option<Outstan
         }
     }
     let scanned = match mode {
-        Reconcile::Act => carriers::sweep(token.as_str(), carriers::Exempt::Family),
+        Reconcile::Act => carriers::sweep(console, token.as_str(), carriers::Exempt::Family),
         Reconcile::Look => carriers::scan(token.as_str(), carriers::Exempt::Family),
     };
     let standing = match scanned {
         Scan::Known(left) if left.is_empty() && mode == Reconcile::Look => return Ok(None),
         Scan::Known(left) if left.is_empty() => {
-            if retire(dir, &token, Some(record))? {
+            if retire(console, dir, &token, Some(record))? {
                 return Ok(None);
             }
             Standing::Starting
@@ -312,8 +323,13 @@ fn reconcile(dir: &Path, entry: Entry, mode: Reconcile) -> Result<Option<Outstan
     }))
 }
 
-fn retire(dir: &Path, token: &RunToken, intent: Option<&Intent>) -> Result<bool, DevError> {
-    registry::retire(dir, token, intent).map_err(io("cannot retire a serve entry"))
+fn retire(
+    console: &ConsoleSession,
+    dir: &Path,
+    token: &RunToken,
+    intent: Option<&Intent>,
+) -> Result<bool, DevError> {
+    registry::retire(console, dir, token, intent).map_err(io("cannot retire a serve entry"))
 }
 
 /// Refuse a measurement while any generation is outstanding. Called at every
@@ -322,19 +338,19 @@ fn retire(dir: &Path, token: &RunToken, intent: Option<&Intent>) -> Result<bool,
 /// under the global hold, which no serve can start inside, so the answer
 /// holds for the measurement's whole hold. A process that itself carries a
 /// serve token belongs to a served program and never measures.
-pub(crate) fn refuse_measurement(what: &str) -> Result<(), DevError> {
+pub(crate) fn refuse_measurement(console: &ConsoleSession, what: &str) -> Result<(), DevError> {
     if crate::startup::var_os(SERVE_ENV).is_some() {
         return Err(DevError::Refused(format!(
             "{what} refuses inside a served program (this process carries {SERVE_ENV})"
         )));
     }
-    crate::lockfile::require_hold(|| {
+    crate::lockfile::require_hold(console, || {
         DevError::Internal(format!(
             "{what} checked for live serves without holding the brokkr lock"
         ))
     })?;
     let dir = registry_dir()?;
-    let live = outstanding(&dir)?;
+    let live = outstanding(console, &dir)?;
     if live.is_empty() {
         return Ok(());
     }
@@ -362,14 +378,18 @@ pub(crate) fn refuse_measurement(what: &str) -> Result<(), DevError> {
 /// standing is unknown keeps its pins. A registry that cannot be read is an
 /// error, never "unpinned". A held entry whose record does not parse names no
 /// slots; it is reported, not taken to pin every slot.
-pub(crate) fn pinning(slot: &Path) -> Result<Option<String>, DevError> {
+pub(crate) fn pinning(console: &ConsoleSession, slot: &Path) -> Result<Option<String>, DevError> {
     let Some(dir) = registry::dir() else {
         return Ok(None);
     };
-    pinning_in(&dir, slot)
+    pinning_in(console, &dir, slot)
 }
 
-fn pinning_in(dir: &Path, slot: &Path) -> Result<Option<String>, DevError> {
+fn pinning_in(
+    console: &ConsoleSession,
+    dir: &Path,
+    slot: &Path,
+) -> Result<Option<String>, DevError> {
     let canonical = std::fs::canonicalize(slot).ok();
     let names = |recorded: &PathBuf| {
         recorded == slot
@@ -378,7 +398,7 @@ fn pinning_in(dir: &Path, slot: &Path) -> Result<Option<String>, DevError> {
                 .is_some_and(|c| std::fs::canonicalize(recorded).is_ok_and(|r| &r == c))
     };
     let unreadable = std::cell::Cell::new(0usize);
-    let found = collect_matching(dir, Reconcile::Look, |entry| match &entry.intent {
+    let found = collect_matching(console, dir, Reconcile::Look, |entry| match &entry.intent {
         Some(intent) => intent.worktrees.iter().any(names),
         None => {
             if entry.held {
@@ -388,7 +408,7 @@ fn pinning_in(dir: &Path, slot: &Path) -> Result<Option<String>, DevError> {
         }
     })?;
     if unreadable.get() > 0 {
-        output::warn(&format!(
+        console.warn(&format!(
             "{} with an unreadable record can't name the worktrees it uses; `brokkr serve` lists it",
             output::count(unreadable.get(), "serve")
         ));
@@ -405,7 +425,7 @@ fn pinning_in(dir: &Path, slot: &Path) -> Result<Option<String>, DevError> {
 /// Warn, once per process, when a fresh hold finds serves registered: the
 /// command proceeds beside them, but a measurement would refuse. Reads the
 /// registry only; reconciling is for the commands that act on it.
-pub(crate) fn warn_if_live() {
+pub(crate) fn warn_if_live(console: &ConsoleSession) {
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if cfg!(test) || matches!(crate::cli::invocation(), Ok(crate::cli::CommandId::Serve)) {
         return;
@@ -424,7 +444,7 @@ pub(crate) fn warn_if_live() {
             None => registry::short_id(&e.token).to_owned(),
         })
         .collect();
-    output::warn(&format!(
+    console.warn(&format!(
         "{} registered ({}): this command runs beside them, a measurement would refuse; \
          `brokkr serve` lists them",
         output::count(entries.len(), "serve"),
@@ -433,11 +453,11 @@ pub(crate) fn warn_if_live() {
 }
 
 /// The outstanding generations as `brokkr lock` reports them, one line each.
-pub(crate) fn lock_report() -> Vec<String> {
+pub(crate) fn lock_report(console: &ConsoleSession) -> Vec<String> {
     let Some(dir) = registry::dir() else {
         return Vec::new();
     };
-    match collect(&dir, Reconcile::Look) {
+    match collect(console, &dir, Reconcile::Look) {
         Ok(live) => live
             .iter()
             .map(|serve| serve.describe_with_id(&serve.listed_id(&live)))
@@ -452,11 +472,14 @@ pub(crate) fn lock_report() -> Vec<String> {
 /// [`lock_report`]. A kill never
 /// stops an established serve: it cancels commands, and a serve whose start
 /// returned is no command in flight.
-pub(crate) fn kill_report(in_scope: &dyn Fn(bool, &str, &Path) -> bool) -> Vec<String> {
+pub(crate) fn kill_report(
+    console: &ConsoleSession,
+    in_scope: &dyn Fn(bool, &str, &Path) -> bool,
+) -> Vec<String> {
     let Some(dir) = registry::dir() else {
         return Vec::new();
     };
-    match collect(&dir, Reconcile::Look) {
+    match collect(console, &dir, Reconcile::Look) {
         Ok(live) => live
             .iter()
             .filter(|o| {
@@ -477,17 +500,20 @@ pub(crate) fn kill_report(in_scope: &dyn Fn(bool, &str, &Path) -> bool) -> Vec<S
 }
 
 /// Bare `brokkr serve`: every outstanding generation, all projects.
-pub(crate) fn cmd_list() -> Result<(), DevError> {
+pub(crate) fn cmd_list(console: &ConsoleSession) -> Result<(), DevError> {
     let dir = registry_dir()?;
-    let live = outstanding(&dir)?;
+    let live = outstanding(console, &dir)?;
     if live.is_empty() {
-        output::serve_msg("no live serves");
+        console.serve_msg("no live serves");
         return Ok(());
     }
-    output::serve_msg(&format!("{}:", output::count(live.len(), "serve")));
+    console.serve_msg(&format!("{}:", output::count(live.len(), "serve")));
     let now = unix_now();
     for one in &live {
-        output::serve_msg(&format!("  {}", one.describe_with_id(&one.listed_id(&live))));
+        console.serve_msg(&format!(
+            "  {}",
+            one.describe_with_id(&one.listed_id(&live))
+        ));
         if let Some(i) = &one.intent {
             let age = match now.zip(i.launched) {
                 Some((now, launched)) => format!(
@@ -496,12 +522,12 @@ pub(crate) fn cmd_list() -> Result<(), DevError> {
                 ),
                 None => "age unavailable".to_owned(),
             };
-            output::serve_msg(&format!(
+            console.serve_msg(&format!(
                 "    target {}, {age}, root {}",
                 i.target,
                 crate::output::path(&i.root)
             ));
-            output::serve_msg(&format!("    log {}", crate::output::path(&i.log)));
+            console.serve_msg(&format!("    log {}", crate::output::path(&i.log)));
         }
     }
     Ok(())
@@ -519,7 +545,11 @@ fn unix_now() -> Option<u64> {
 /// id (any prefix of a token) in any project; a WHICH matching more than one
 /// generation refuses. Takes no lock: the generation is resolved once, to a
 /// token, and only that token is acted on.
-pub(crate) fn cmd_stop(which: Option<&str>, root: Option<&Path>) -> Result<(), DevError> {
+pub(crate) fn cmd_stop(
+    console: &ConsoleSession,
+    which: Option<&str>,
+    root: Option<&Path>,
+) -> Result<(), DevError> {
     let started = Instant::now();
     let dir = registry_dir()?;
     if let Some(which) = which {
@@ -527,9 +557,9 @@ pub(crate) fn cmd_stop(which: Option<&str>, root: Option<&Path>) -> Result<(), D
         // never consults unrelated entries, even for an expired token.
         let explicit = which.strip_prefix("id:");
         if let Some(token) = RunToken::parse(explicit.unwrap_or(which))
-            && let Some(one) = lookup_stop_id(&dir, &token)?
+            && let Some(one) = lookup_stop_id(console, &dir, &token)?
         {
-            return stop_selected(&dir, &one, started);
+            return stop_selected(console, &dir, &one, started);
         }
         if explicit.is_some() {
             return Err(DevError::Refused(format!(
@@ -539,7 +569,7 @@ pub(crate) fn cmd_stop(which: Option<&str>, root: Option<&Path>) -> Result<(), D
     }
     // A bare token can also be a name. Read the registry for names and
     // prefixes, but only run carrier scans on candidates.
-    let chosen = collect_matching(&dir, Reconcile::Look, |entry| {
+    let chosen = collect_matching(console, &dir, Reconcile::Look, |entry| {
         let in_project = entry
             .intent
             .as_ref()
@@ -547,10 +577,10 @@ pub(crate) fn cmd_stop(which: Option<&str>, root: Option<&Path>) -> Result<(), D
         in_project || which.is_some_and(|w| w.len() >= 4 && entry.token.as_str().starts_with(w))
     })?;
     if let Some(one) = chosen.iter().find(|one| which == Some(one.token.as_str())) {
-        return stop_selected(&dir, one, started);
+        return stop_selected(console, &dir, one, started);
     }
     match chosen.as_slice() {
-        [one] => stop_selected(&dir, one, started),
+        [one] => stop_selected(console, &dir, one, started),
         [] => {
             let what = which.map_or_else(
                 || "no live serve in this project".to_owned(),
@@ -558,7 +588,7 @@ pub(crate) fn cmd_stop(which: Option<&str>, root: Option<&Path>) -> Result<(), D
             );
             // A name or prefix miss still lists live alternatives. An exact
             // id miss returned above and never needs that census.
-            let live = collect(&dir, Reconcile::Look)?;
+            let live = collect(console, &dir, Reconcile::Look)?;
             Err(DevError::Refused(with_listing(what, &live)))
         }
         many => {
@@ -571,16 +601,25 @@ pub(crate) fn cmd_stop(which: Option<&str>, root: Option<&Path>) -> Result<(), D
     }
 }
 
-fn lookup_stop_id(dir: &Path, token: &RunToken) -> Result<Option<Outstanding>, DevError> {
+fn lookup_stop_id(
+    console: &ConsoleSession,
+    dir: &Path,
+    token: &RunToken,
+) -> Result<Option<Outstanding>, DevError> {
     match registry::read_entry(dir, token).map_err(io("cannot read a serve entry"))? {
-        Some(entry) => reconcile(dir, entry, Reconcile::Look),
+        Some(entry) => reconcile(console, dir, entry, Reconcile::Look),
         None => Ok(None),
     }
 }
 
-fn stop_selected(dir: &Path, one: &Outstanding, started: Instant) -> Result<(), DevError> {
-    stop_from(dir, &one.token, started)?;
-    output::serve_msg(&format!("stopped {} [{}]", one.name(), one.short_id()));
+fn stop_selected(
+    console: &ConsoleSession,
+    dir: &Path,
+    one: &Outstanding,
+    started: Instant,
+) -> Result<(), DevError> {
+    stop_from(console, dir, &one.token, started)?;
+    console.serve_msg(&format!("stopped {} [{}]", one.name(), one.short_id()));
     Ok(())
 }
 
@@ -603,11 +642,16 @@ fn with_listing(mut what: String, live: &[Outstanding]) -> String {
 /// and a carrier scan in its namespace found nothing left - the best-effort
 /// limit the module doc states. Anything less is an error that leaves the
 /// generation outstanding.
-fn stop(dir: &Path, token: &RunToken) -> Result<(), DevError> {
-    stop_from(dir, token, Instant::now())
+fn stop(console: &ConsoleSession, dir: &Path, token: &RunToken) -> Result<(), DevError> {
+    stop_from(console, dir, token, Instant::now())
 }
 
-fn stop_from(dir: &Path, token: &RunToken, started: Instant) -> Result<(), DevError> {
+fn stop_from(
+    console: &ConsoleSession,
+    dir: &Path,
+    token: &RunToken,
+    started: Instant,
+) -> Result<(), DevError> {
     let Some(entry) = registry::read_entry(dir, token).map_err(io("cannot read a serve entry"))?
     else {
         return Ok(());
@@ -620,14 +664,20 @@ fn stop_from(dir: &Path, token: &RunToken, started: Instant) -> Result<(), DevEr
             )));
         }
         // A free entry that never had a supervisor (see `reconcile`).
-        return retire_stopped(dir, token, None, Deadline::new(started, CLEANUP_WAIT));
+        return retire_stopped(
+            console,
+            dir,
+            token,
+            None,
+            Deadline::new(started, CLEANUP_WAIT),
+        );
     };
     let supervisor_budget = STATE_WAIT + intent.grace + STOP_MARGIN + KILL_WAIT;
     let deadline = Deadline::new(started, supervisor_budget + CLEANUP_WAIT);
     match registry::scope_of(&intent) {
         registry::Scope::Here => {}
         registry::Scope::EarlierBoot => {
-            return retire_stopped(dir, token, Some(&intent), deadline);
+            return retire_stopped(console, dir, token, Some(&intent), deadline);
         }
         registry::Scope::Unknown => {
             return Err(DevError::Refused(format!(
@@ -639,6 +689,7 @@ fn stop_from(dir: &Path, token: &RunToken, started: Instant) -> Result<(), DevEr
     }
     if entry.held {
         stop_supervisor(
+            console,
             dir,
             token,
             &intent,
@@ -656,7 +707,9 @@ fn stop_from(dir: &Path, token: &RunToken, started: Instant) -> Result<(), DevEr
         )
     };
     match scanned {
-        Scan::Known(left) if left.is_empty() => retire_stopped(dir, token, Some(&intent), deadline),
+        Scan::Known(left) if left.is_empty() => {
+            retire_stopped(console, dir, token, Some(&intent), deadline)
+        }
         Scan::Known(left) => {
             let own = left.iter().any(|c| c.exempt);
             Err(DevError::Refused(format!(
@@ -682,12 +735,13 @@ fn stop_from(dir: &Path, token: &RunToken, started: Instant) -> Result<(), DevEr
 }
 
 fn retire_stopped(
+    console: &ConsoleSession,
     dir: &Path,
     token: &RunToken,
     intent: Option<&Intent>,
     deadline: Deadline,
 ) -> Result<(), DevError> {
-    if registry::retire_before(dir, token, intent, Some(deadline))
+    if registry::retire_before(console, dir, token, intent, Some(deadline))
         .map_err(io("cannot retire the stopped serve"))?
     {
         Ok(())
@@ -704,6 +758,7 @@ fn retire_stopped(
 /// SIGKILL (parent-death takes the server with it). Returns once the flock is
 /// free; an error if it never frees.
 fn stop_supervisor(
+    console: &ConsoleSession,
     dir: &Path,
     token: &RunToken,
     intent: &Intent,
@@ -775,7 +830,7 @@ fn stop_supervisor(
     if confirm_release(term_deadline, term_error.as_deref().unwrap_or_default())? {
         return Ok(());
     }
-    output::serve_msg(&format!(
+    console.serve_msg(&format!(
         "the supervisor of {}/{} did not release its flock within {}{}; sending SIGKILL",
         intent.project,
         intent.name,
@@ -893,12 +948,12 @@ fn local_scope() -> Result<(String, String, String), DevError> {
 
 /// Start a generation, replacing one of the same identity. Runs under the
 /// dispatch hold, which it needs: a generation is published only under it.
-pub(crate) fn start(mut req: StartRequest<'_>) -> Result<(), DevError> {
+pub(crate) fn start(console: &ConsoleSession, mut req: StartRequest<'_>) -> Result<(), DevError> {
     let StartHost {
         dir,
         scope: (boot_id, pid_ns, time_ns),
     } = preflight_start(req.name)?;
-    crate::lockfile::require_hold(|| {
+    crate::lockfile::require_hold(console, || {
         DevError::Internal("a serve started without holding the brokkr lock".into())
     })?;
     let target = req
@@ -918,8 +973,8 @@ pub(crate) fn start(mut req: StartRequest<'_>) -> Result<(), DevError> {
     let token = RunToken::mint()
         .ok_or_else(|| DevError::Internal("no entropy for a serve token".into()))?;
     let generation = state.serve_dir().join(format!("{name}.{}", token.as_str()));
-    let mut pending = UnpublishedGeneration::new(&generation)?;
-    let (program, with) = prepare_generation(&generation, &token, &mut req)?;
+    let mut pending = UnpublishedGeneration::new(console, &generation)?;
+    let (program, with) = prepare_generation(console, &generation, &token, &mut req)?;
     // The supervisor creates the log itself, exclusively, before the server.
     let log = generation.join(log::LOG);
     let (mut command, ready) = prepare_supervisor(&dir, &token, &generation, req.ready)?;
@@ -946,11 +1001,11 @@ pub(crate) fn start(mut req: StartRequest<'_>) -> Result<(), DevError> {
     // Before the supervisor exists: a stop from here on is a request the
     // waits below poll, so it takes the started server down through `stop`
     // rather than killing this process and leaving the supervisor running.
-    let _interrupts = crate::shutdown::SigtermGuard::install();
+    let _interrupts = crate::shutdown::SigtermGuard::install(console);
     // Prepare the new generation before stopping the live one. Publish it
     // after the stop so each registered name selects one generation. The new
     // server can need the old one's port, so spawn is also after the stop.
-    stop_replaced(&dir, req.root, &name)?;
+    stop_replaced(console, &dir, req.root, &name)?;
     if crate::shutdown::should_unwind() {
         return Err(DevError::Interrupted);
     }
@@ -961,7 +1016,7 @@ pub(crate) fn start(mut req: StartRequest<'_>) -> Result<(), DevError> {
         .map_err(io("cannot publish the serve"))?;
     pending.published = true;
     command.arg(flock.as_raw_fd().to_string());
-    let spawned = crate::process::spawn::spawn_detached(command, flock.as_raw_fd());
+    let spawned = crate::process::spawn::spawn_detached(console, command, flock.as_raw_fd());
     // From here the supervisor, if it was spawned, holds the flock alone.
     drop(flock);
     let result = spawned.and_then(|_| wait_started(&dir, &intent, start_deadline));
@@ -974,28 +1029,28 @@ pub(crate) fn start(mut req: StartRequest<'_>) -> Result<(), DevError> {
             let deadline = Deadline::new(started, budget);
             wait_ready(&dir, &intent, reader, text, req.ready_timeout, deadline)?;
         }
-        sweep_retired_generations(&state.serve_dir(), &name, &generation);
+        sweep_retired_generations(console, &state.serve_dir(), &name, &generation);
         if crate::shutdown::should_unwind() {
             return Err(DevError::Interrupted);
         }
         Ok(server)
     }) {
         Ok(server) => {
-            output::serve_msg(&format!(
+            console.serve_msg(&format!(
                 "serving {}/{name} [{}], PID {server}; log {}",
                 intent.project,
                 intent.short_id(),
                 crate::output::path(&log)
             ));
-            output::serve_msg(&format!(
+            console.serve_msg(&format!(
                 "stop it with `brokkr serve --stop id:{}`; measurements refuse until then",
                 token.as_str()
             ));
             Ok(())
         }
         Err(e) => {
-            if let Err(stop_error) = stop(&dir, &token) {
-                output::error(&format!(
+            if let Err(stop_error) = stop(console, &dir, &token) {
+                console.error(&format!(
                     "could not take the failed serve down: {stop_error}\n\
                      retry with `brokkr serve --stop id:{}`",
                     token.as_str()
@@ -1006,8 +1061,13 @@ pub(crate) fn start(mut req: StartRequest<'_>) -> Result<(), DevError> {
     }
 }
 
-fn stop_replaced(dir: &Path, root: &Path, name: &str) -> Result<(), DevError> {
-    let replaced = collect_matching(dir, Reconcile::Look, |entry| {
+fn stop_replaced(
+    console: &ConsoleSession,
+    dir: &Path,
+    root: &Path,
+    name: &str,
+) -> Result<(), DevError> {
+    let replaced = collect_matching(console, dir, Reconcile::Look, |entry| {
         entry
             .intent
             .as_ref()
@@ -1017,20 +1077,21 @@ fn stop_replaced(dir: &Path, root: &Path, name: &str) -> Result<(), DevError> {
         if crate::shutdown::should_unwind() {
             return Err(DevError::Interrupted);
         }
-        output::serve_msg(&format!("replacing {}", old.describe()));
-        stop(dir, &old.token)?;
+        console.serve_msg(&format!("replacing {}", old.describe()));
+        stop(console, dir, &old.token)?;
     }
     Ok(())
 }
 
 /// Until the intent is published, the launcher owns setup and cleanup.
 struct UnpublishedGeneration<'a> {
+    console: ConsoleSession,
     path: &'a Path,
     published: bool,
 }
 
 impl<'a> UnpublishedGeneration<'a> {
-    fn new(path: &'a Path) -> Result<Self, DevError> {
+    fn new(console: &ConsoleSession, path: &'a Path) -> Result<Self, DevError> {
         let parent = path.parent().ok_or_else(|| {
             DevError::Internal("the serve generation has no parent directory".into())
         })?;
@@ -1038,6 +1099,7 @@ impl<'a> UnpublishedGeneration<'a> {
         crate::clean::layout::store_dir_under(parent.parent().unwrap_or(parent), parent)?;
         std::fs::create_dir(path)?;
         Ok(Self {
+            console: console.clone(),
             path,
             published: false,
         })
@@ -1046,10 +1108,11 @@ impl<'a> UnpublishedGeneration<'a> {
 
 impl Drop for UnpublishedGeneration<'_> {
     fn drop(&mut self) {
+        let console = &self.console;
         if !self.published
             && let Err(error) = std::fs::remove_dir_all(self.path)
         {
-            output::warn(&format!(
+            console.warn(&format!(
                 "could not remove unpublished serve generation: {error}"
             ));
         }
@@ -1057,6 +1120,7 @@ impl Drop for UnpublishedGeneration<'_> {
 }
 
 fn prepare_generation(
+    console: &ConsoleSession,
     generation: &Path,
     token: &RunToken,
     req: &mut StartRequest<'_>,
@@ -1093,7 +1157,7 @@ fn prepare_generation(
     // OS assignments. The supervisor uses it as the entire server environment
     // and the peer plan uses it as its base.
     if let Some((peer, dir)) = &peer {
-        probed::place_peer(peer, dir, &env)?;
+        probed::place_peer(console, peer, dir, &env)?;
     }
     probed::save_env(&generation.join(LAUNCH_ENV_FILE), &env)?;
     Ok((program, peer.map(|(peer, _)| peer.path)))
@@ -1251,13 +1315,13 @@ fn with_failure_tail(intent: &Intent, error: DevError) -> DevError {
 /// retired (no registry entry names its token), optionally only those of one
 /// name; returns what it removed. A generation still outstanding is never
 /// touched, whatever its standing.
-fn sweep_retired_generations(serve_dir: &Path, name: &str, keep: &Path) {
-    for dir in retired_generations(serve_dir, Some(name), output::detail) {
+fn sweep_retired_generations(console: &ConsoleSession, serve_dir: &Path, name: &str, keep: &Path) {
+    for dir in retired_generations(serve_dir, Some(name), |message| console.detail(message)) {
         if dir == keep {
             continue;
         }
         if let Err(e) = std::fs::remove_dir_all(&dir) {
-            output::warn(&format!(
+            console.warn(&format!(
                 "could not remove the ended serve generation {}: {e}",
                 crate::output::path(&dir)
             ));
@@ -1270,28 +1334,37 @@ fn sweep_retired_generations(serve_dir: &Path, name: &str, keep: &Path) {
 /// generation's directory under `serve_dir` - what a server that ended left,
 /// its log included. A dry run only looks: it kills and retires nothing, so
 /// it names only generations retired already.
-pub(crate) fn ended_generations(serve_dir: &Path, dry_run: bool) -> Vec<PathBuf> {
+pub(crate) fn ended_generations(
+    console: &ConsoleSession,
+    serve_dir: &Path,
+    dry_run: bool,
+) -> Vec<PathBuf> {
     if let Some(dir) = registry::dir()
         && !dry_run
-        && let Err(e) = outstanding(&dir)
+        && let Err(e) = outstanding(console, &dir)
     {
-        output::warn(&format!(
+        console.warn(&format!(
             "could not reconcile the serve registry ({e}); only generations already retired \
              are removed"
         ));
     }
-    let report: fn(&str) = if dry_run {
-        output::dry_run_msg
-    } else {
-        output::warn
-    };
-    retired_generations(serve_dir, None, report)
+    retired_generations(serve_dir, None, |message| {
+        if dry_run {
+            console.dry_run_msg(message);
+        } else {
+            console.warn(message);
+        }
+    })
 }
 
 /// The generation directories under `serve_dir` whose generation is retired,
 /// optionally only those of one name. A partial scan is reported once
 /// through `report` and still returns only generations proved retired.
-fn retired_generations(serve_dir: &Path, name: Option<&str>, report: fn(&str)) -> Vec<PathBuf> {
+fn retired_generations(
+    serve_dir: &Path,
+    name: Option<&str>,
+    report: impl Fn(&str),
+) -> Vec<PathBuf> {
     // A retired record no longer establishes ownership of a root. Discover
     // old generation directories through the current project layout only.
     // A global policy would need a durable, rename-safe ownership index.
@@ -1388,23 +1461,26 @@ mod tests {
     /// error, never a silent pass.
     #[test]
     fn a_measurement_refuses_exactly_while_a_generation_is_outstanding() {
+        let console = &crate::output::ConsoleSession::new();
         // Serialised with the script-bench tests, which measure under a hold
         // against the same scratch registry.
         let _serial = crate::test_scratch::process_global_lock();
         assert!(matches!(
-            refuse_measurement("a test"),
+            refuse_measurement(console, "a test"),
             Err(DevError::Internal(_))
         ));
         let roots = crate::project::detect_roots().unwrap();
-        let _hold = crate::lockfile::test_hold(&roots.0, &roots.1);
-        refuse_measurement("a test").unwrap();
+        let _hold = crate::lockfile::test_hold(console, &roots.0, &roots.1);
+        refuse_measurement(console, "a test").unwrap();
         let dir = registry::dir().unwrap();
         let intent = fixture(&dir);
         let held = registry::publish(&dir, &intent).unwrap();
-        let refused = refuse_measurement("a test").unwrap_err().to_string();
+        let refused = refuse_measurement(console, "a test")
+            .unwrap_err()
+            .to_string();
         assert!(refused.contains("demo/srv"), "{refused}");
         drop(held);
-        refuse_measurement("a test").unwrap();
+        refuse_measurement(console, "a test").unwrap();
     }
 
     /// An intent recorded here, now, with this process's scope.
@@ -1437,24 +1513,25 @@ mod tests {
     /// whose scope has a gap stays outstanding, never judged gone.
     #[test]
     fn reconcile_retires_only_what_it_can_judge_gone() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("serve", "reconcile");
         let earlier = Intent {
             boot_id: "00000000-0000-0000-0000-000000000000".into(),
             ..fixture(&dir)
         };
         let held = registry::publish(&dir, &earlier).unwrap();
-        let live = outstanding(&dir).unwrap();
+        let live = outstanding(console, &dir).unwrap();
         assert_eq!(live.len(), 1);
         assert!(matches!(live[0].standing, Standing::Starting));
         drop(held);
         assert!(
-            outstanding(&dir).unwrap().is_empty(),
+            outstanding(console, &dir).unwrap().is_empty(),
             "an earlier boot's entry retires"
         );
 
         drop(registry::publish(&dir, &fixture(&dir)).unwrap());
         assert!(
-            outstanding(&dir).unwrap().is_empty(),
+            outstanding(console, &dir).unwrap().is_empty(),
             "no carrier of a fresh token is visible, so it retires"
         );
 
@@ -1463,10 +1540,13 @@ mod tests {
             ..fixture(&dir)
         };
         drop(registry::publish(&dir, &gap).unwrap());
-        let live = outstanding(&dir).unwrap();
+        let live = outstanding(console, &dir).unwrap();
         assert_eq!(live.len(), 1);
         assert!(matches!(live[0].standing, Standing::Unknown(_)));
-        assert!(stop(&dir, &gap.token).is_err(), "nor does a stop retire it");
+        assert!(
+            stop(console, &dir, &gap.token).is_err(),
+            "nor does a stop retire it"
+        );
     }
 
     /// A slot stays pinned while the generation that recorded it is
@@ -1474,6 +1554,7 @@ mod tests {
     /// once the generation is judged gone, without retiring the entry.
     #[test]
     fn a_recorded_worktree_is_pinned_while_its_generation_is_outstanding() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("serve", "pinning");
         let slot = dir.join("slot");
         let other = dir.join("other");
@@ -1484,12 +1565,16 @@ mod tests {
             ..fixture(&dir)
         };
         let held = registry::publish(&dir, &intent).unwrap();
-        let why = pinning_in(&dir, &slot).unwrap().unwrap();
+        let why = pinning_in(console, &dir, &slot).unwrap().unwrap();
         assert!(why.contains(intent.token.as_str()), "{why}");
-        assert!(pinning_in(&dir, &other.join("../slot")).unwrap().is_some());
-        assert!(pinning_in(&dir, &other).unwrap().is_none());
+        assert!(
+            pinning_in(console, &dir, &other.join("../slot"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(pinning_in(console, &dir, &other).unwrap().is_none());
         drop(held);
-        assert!(pinning_in(&dir, &slot).unwrap().is_none());
+        assert!(pinning_in(console, &dir, &slot).unwrap().is_none());
         assert!(
             registry::read_entry(&dir, &intent.token).unwrap().is_some(),
             "a pin check only looks"

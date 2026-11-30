@@ -62,6 +62,7 @@
 //! brokkr is the one that died, the reap must not kill the brokkr running it,
 //! the orphaned test binary it is running under, or its own cargo.
 
+use crate::output::ConsoleSession;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -133,7 +134,7 @@ fn runs_dir() -> Option<PathBuf> {
 /// Unit tests never register: that would write under the real `~/.brokkr`. The
 /// registration itself is tested against a scratch directory through
 /// [`register_in`].
-pub fn marker() -> Option<&'static str> {
+pub fn marker(console: &ConsoleSession) -> Option<&'static str> {
     if cfg!(test) {
         return None;
     }
@@ -145,7 +146,7 @@ pub fn marker() -> Option<&'static str> {
         Ok(reg) => Some(reg.token.as_str()),
         Err(e) => {
             if !WARNED.swap(true, Ordering::Relaxed) {
-                output::warn(&format!(
+                console.warn(&format!(
                     "could not register this run for orphan cleanup ({e}); later spawns will retry"
                 ));
             }
@@ -155,14 +156,14 @@ pub fn marker() -> Option<&'static str> {
 }
 
 /// The liveness marker to carry into a child, if this process registered.
-pub(crate) fn child_env() -> Option<(&'static str, &'static str)> {
-    marker().map(|token| (TEST_RUN_ENV, token))
+pub(crate) fn child_env(console: &ConsoleSession) -> Option<(&'static str, &'static str)> {
+    marker(console).map(|token| (TEST_RUN_ENV, token))
 }
 
 /// Stamp this process's token onto a test child. Called from the test runners'
 /// spawn choke point, after the caller's env so a sweep env cannot displace it.
-pub fn stamp(cmd: &mut std::process::Command) {
-    if let Some((name, token)) = child_env() {
+pub fn stamp(console: &ConsoleSession, cmd: &mut std::process::Command) {
+    if let Some((name, token)) = child_env(console) {
         cmd.env(name, token);
     }
 }
@@ -564,17 +565,17 @@ fn reap_line(report: &ReapReport) -> String {
 /// Inert in unit tests, like [`marker`]: a test must never signal a host
 /// process or delete a file under the real `~/.brokkr`. The reap itself is
 /// tested against a scratch directory through [`reap_in`].
-pub fn reap_after_lock() {
+pub fn reap_after_lock(console: &ConsoleSession) {
     if cfg!(test) {
         return;
     }
     let Some(dir) = runs_dir() else { return };
     let report = reap_in(&dir, std::process::id(), read_table);
     if report.failures.count() > 0 {
-        output::detail(&format!("orphan cleanup: {}", report.failures));
+        console.detail(&format!("orphan cleanup: {}", report.failures));
     }
     if let Some(error) = &report.scan_error {
-        output::warn(&format!(
+        console.warn(&format!(
             "could not complete the process scan for orphan cleanup ({error}); \
              registrations kept for the next hold"
         ));
@@ -582,7 +583,7 @@ pub fn reap_after_lock() {
     if report.killed.is_empty() && report.survivors == 0 {
         return;
     }
-    output::strays_msg(&reap_line(&report));
+    console.strays_msg(&reap_line(&report));
 }
 
 #[cfg(test)]

@@ -1,5 +1,6 @@
 //! Process-sensitive services supplied to the test runner by its caller.
 
+use crate::output::ConsoleSession;
 use std::sync::Arc;
 
 /// A cooperative stop source. Production callers bridge this to brokkr's
@@ -37,8 +38,9 @@ impl RunContext {
         }
     }
 
-    pub(crate) fn process() -> Self {
-        Self::new(StopSignal::process(), crate::output::warn)
+    pub(crate) fn process(console: &ConsoleSession) -> Self {
+        let console = console.clone();
+        Self::new(StopSignal::process(), move |message| console.warn(message))
     }
 
     pub(crate) fn warn(&self, message: &str) {

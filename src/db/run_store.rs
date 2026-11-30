@@ -1,5 +1,6 @@
 //! Shared identity and selection policy for the results and sidecar stores.
 
+use crate::output::ConsoleSession;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -244,11 +245,12 @@ impl RunStore {
     /// count after applying `filter.limit`, so UUID views can disclose the cap.
     pub(crate) fn query_results(
         &self,
+        console: &ConsoleSession,
         ids: &[RunId],
         filter: &QueryFilter,
     ) -> Result<(Vec<StoredRow>, usize), DevError> {
         match &self.results {
-            Some(results) => results.query_by_run_ids(ids, filter),
+            Some(results) => results.query_by_run_ids(console, ids, filter),
             None => Ok((Vec::new(), 0)),
         }
     }
@@ -260,7 +262,11 @@ impl RunStore {
         }
     }
 
-    pub(crate) fn result_preview(&self, id: &RunId) -> Result<Option<StoredRow>, DevError> {
+    pub(crate) fn result_preview(
+        &self,
+        console: &ConsoleSession,
+        id: &RunId,
+    ) -> Result<Option<StoredRow>, DevError> {
         let Some(results) = &self.results else {
             return Ok(None);
         };
@@ -268,7 +274,7 @@ impl RunStore {
             limit: 1,
             ..QueryFilter::default()
         };
-        let (mut rows, _) = results.query_by_run_ids(std::slice::from_ref(id), &filter)?;
+        let (mut rows, _) = results.query_by_run_ids(console, std::slice::from_ref(id), &filter)?;
         Ok(rows.pop())
     }
 

@@ -218,6 +218,7 @@ fn shapes_from_plan(plan: &AccountingPlan) -> Vec<ShapeCoverage> {
 /// could not be prepared.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn report_policy(
+    console: &ConsoleSession,
     plan: &AccountingPlan,
     sweeps: &[PlannedSweep],
     quarantine: &[QuarantineEntry],
@@ -256,13 +257,13 @@ pub(crate) fn report_policy(
     let failing = !report.orphans.is_empty() || !stale.is_empty() || !dead.is_empty();
     let green = !failing && plan.complete;
     if !green && !quarantine.is_empty() {
-        output::run_msg(&quarantine_rollup(quarantine, &report.per_entry));
+        console.run_msg(&quarantine_rollup(quarantine, &report.per_entry));
     }
     if (failing || !plan.complete) && !outside.is_empty() {
-        output::run_msg(&format!("coverage:{outside_clause}"));
+        console.run_msg(&format!("coverage:{outside_clause}"));
     }
     if !plan.complete {
-        output::error(&format!(
+        console.error(&format!(
             "coverage: the plan is incomplete - {}. Policy is reported for what was prepared, and \
              cannot pass.",
             plan.incomplete.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")
@@ -271,9 +272,11 @@ pub(crate) fn report_policy(
 
     if !report.orphans.is_empty() {
         for orphan in &report.orphans {
-            output::error(&format!("orphaned: {orphan} (selected nowhere, quarantined nowhere)"));
+            console.error(&format!(
+                "orphaned: {orphan} (selected nowhere, quarantined nowhere)"
+            ));
         }
-        output::error(&format!(
+        console.error(&format!(
             "{}: every unselected test needs a [[quarantine]] \
              entry with an issue, or a lane that selects it under this build shape",
             output::count(report.orphans.len(), "orphaned pair")
@@ -281,7 +284,7 @@ pub(crate) fn report_policy(
     }
 
     if !stale.is_empty() {
-        output::error(&format!(
+        console.error(&format!(
             "stale [[quarantine]] entries ({}): every matching pair is selected (or no \
              pair matches). The ledger must shrink when a suppression is \
              removed - delete the entries.",
@@ -289,7 +292,7 @@ pub(crate) fn report_policy(
         ));
     }
 
-    report_dead_filters(dead);
+    report_dead_filters(console, dead);
 
     if green {
         let curated_frag = if stats.curated > 0 {
@@ -302,7 +305,7 @@ pub(crate) fn report_policy(
         } else {
             format!(" ({})", quarantine_breakdown(quarantine, &report.per_entry))
         };
-        output::run_msg(&format!(
+        console.run_msg(&format!(
             "coverage: {} shapes, {} pairs - {} selected, {} quarantined{quarantine_frag}, \
              {} ignored, {curated_frag}0 orphaned{outside_clause}",
             shapes.len(),
@@ -338,16 +341,16 @@ pub(crate) fn report_policy(
 
 /// Print each dead filter and the rollup that says why it fails the run.
 /// Shared by the certifying audit and a non-certifying run's judgement.
-pub(crate) fn report_dead_filters(dead: &[DeadFilterRecord]) {
+pub(crate) fn report_dead_filters(console: &ConsoleSession, dead: &[DeadFilterRecord]) {
     for d in dead {
-        output::error(&format!(
+        console.error(&format!(
             "dead filter: {} in {} - matches no test in any sweep it applies \
              to ({})",
             d.label, d.origin, d.sweeps
         ));
     }
     if !dead.is_empty() {
-        output::error(&format!(
+        console.error(&format!(
             "{}: a filter that selects nothing is a \
              name that drifted, not a no-op - a dead `skip` no longer excludes \
              what it names, and a dead `only` leaves its lane evaluating \
@@ -585,6 +588,7 @@ fn lane_candidates(
 /// lane run with forwarded libtest args, and any binary without an
 /// unfiltered listing. [`wants_existence`] decides where the listing is taken.
 pub(crate) fn advisory_dead_filters(
+    console: &ConsoleSession,
     sweeps: &[PlannedSweep],
     selection: &PhaseSelection,
     lanes: &Lanes<Option<PreparedLane>>,
@@ -603,7 +607,7 @@ pub(crate) fn advisory_dead_filters(
                 let labels: Vec<_> = filters.filters.iter()
                     .map(|f| format!("{} in {}", f.label(), f.origin.display())) // display-contract: filter origin label
                     .collect();
-                output::detail(&format!(
+                console.detail(&format!(
                     "filter liveness for sweep '{}': unjudged ({})\n  {}",
                     sweep.label, labels.join(", "), gap.reason()
                 ));
@@ -771,6 +775,7 @@ fn push_shape_records(
 /// filter liveness from the per-lane inventories. The first pass has already
 /// fixed every lane's executable selection and artifact record.
 fn prepare_policy_universes(
+    console: &ConsoleSession,
     sweeps: &[PlannedSweep],
     selection: &PhaseSelection,
     plan: &mut AccountingPlan,
@@ -806,13 +811,17 @@ fn prepare_policy_universes(
             let key = (shape.clone(), resolution_id.clone());
             if !universes.contains_key(&key) {
                 shape_order.push((shape.clone(), resolution_id.clone(), lane_idx));
-                let planned = attempt.run_for(resolution.resolution.as_deref()).ok_or_else(|| {
-                    DevError::Build(format!(
-                        "sweep '{}': no planned request for resolution {:?}",
-                        sweep.label, resolution.resolution
-                    ))
-                });
-                let universe = match planned.and_then(|run| preparer.universe(sweep, run, &prepared.env)) {
+                let planned = attempt
+                    .run_for(resolution.resolution.as_deref())
+                    .ok_or_else(|| {
+                        DevError::Build(format!(
+                            "sweep '{}': no planned request for resolution {:?}",
+                            sweep.label, resolution.resolution
+                        ))
+                    });
+                let universe = match planned
+                    .and_then(|run| preparer.universe(console, sweep, run, &prepared.env))
+                {
                     Ok(universe) => Some(universe),
                     Err(e) => {
                         let reason = if matches!(e.original(), DevError::ReportedDiagnostic(_)) {
@@ -992,6 +1001,7 @@ mod coverage_tests {
 
     #[test]
     fn enumeration_selection_carries_the_lint_allows() {
+        let console = &crate::output::ConsoleSession::new();
         // The universe's `cargo test --no-run` compiles, so it is in the test
         // phase's class: a lint the project's `-Dwarnings` turns into an error
         // kills the build before any diagnostic exists to filter.
@@ -1003,7 +1013,7 @@ mod coverage_tests {
             "--config".to_owned(),
             "target.\"cfg(all())\".rustflags=[\"-A\",\"deprecated\"]".to_owned(),
         ];
-        let run = planned_run(&sweep, None);
+        let run = planned_run(console, &sweep, None);
         let args = shape_enumeration_args(&sweep, &run, allows.clone());
         // Prepended, and the shape survives intact behind it.
         assert_eq!(args[..2], allows[..]);
@@ -1018,8 +1028,13 @@ mod coverage_tests {
 
     /// The lane's planned request for `resolution`, as the test selection
     /// builds it with no invocation override (a complete claim refuses `-p`).
-    fn planned_run(sweep: &PlannedSweep, resolution: Option<&str>) -> ResolutionRun {
+    fn planned_run(
+        console: &crate::output::ConsoleSession,
+        sweep: &PlannedSweep,
+        resolution: Option<&str>,
+    ) -> ResolutionRun {
         let sel = PhaseSelection::for_check(
+            console,
             SelectionPhase::Test,
             std::slice::from_ref(sweep),
             &[],
@@ -1034,6 +1049,7 @@ mod coverage_tests {
     /// the same features its prebuild compiled.
     #[test]
     fn a_package_mode_universe_is_enumerated_from_the_planned_request() {
+        let console = &crate::output::ConsoleSession::new();
         let sweep = planned(SweepDecl {
             packages: vec!["piners-vm".into(), "piners-strategy".into()],
             features: crate::profile::FeatureConfig {
@@ -1043,15 +1059,26 @@ mod coverage_tests {
             feature_unification: FeatureUnification::Package,
             ..SweepDecl::default()
         });
-        let vm = shape_enumeration_args(&sweep, &planned_run(&sweep, Some("piners-vm")), Vec::new());
+        let vm = shape_enumeration_args(
+            &sweep,
+            &planned_run(console, &sweep, Some("piners-vm")),
+            Vec::new(),
+        );
         assert!(vm.ends_with(&[
             "-p".to_owned(),
             "piners-vm".to_owned(),
             "--features".to_owned(),
             "piners-vm/opcode-counts".to_owned()
         ]));
-        let strategy = shape_enumeration_args(&sweep, &planned_run(&sweep, Some("piners-strategy")), Vec::new());
-        assert!(strategy.ends_with(&["--features".to_owned(), "piners-vm/opcode-counts,piners-strategy/hotpath".to_owned()]));
+        let strategy = shape_enumeration_args(
+            &sweep,
+            &planned_run(console, &sweep, Some("piners-strategy")),
+            Vec::new(),
+        );
+        assert!(strategy.ends_with(&[
+            "--features".to_owned(),
+            "piners-vm/opcode-counts,piners-strategy/hotpath".to_owned()
+        ]));
     }
 
     fn filter(kind: FilterKind, pattern: &str) -> DeclaredFilter {
@@ -1154,15 +1181,21 @@ mod coverage_tests {
         lanes
     }
 
-    fn advisory(sweep: &PlannedSweep, lanes: &super::Lanes<Option<super::PreparedLane>>, doctests: bool) -> Vec<String> {
+    fn advisory(
+        console: &crate::output::ConsoleSession,
+        sweep: &PlannedSweep,
+        lanes: &super::Lanes<Option<super::PreparedLane>>,
+        doctests: bool,
+    ) -> Vec<String> {
         let sel = PhaseSelection::for_check(
+            console,
             SelectionPhase::Test,
             std::slice::from_ref(sweep),
             &[],
             &FeatureOracle::unavailable(),
         )
         .unwrap();
-        super::advisory_dead_filters(std::slice::from_ref(sweep), &sel, lanes, |s| {
+        super::advisory_dead_filters(console, std::slice::from_ref(sweep), &sel, lanes, |s| {
             super::lane_runs_doctests(s, doctests)
         })
             .into_iter()
@@ -1175,12 +1208,21 @@ mod coverage_tests {
     /// does not, and an `#[ignore]`d name counts as existing.
     #[test]
     fn a_partial_run_reports_a_skip_that_matches_no_listed_test() {
+        let console = &crate::output::ConsoleSession::new();
         let sweep = sweep_with_filters(
             "all",
-            vec![filter(FilterKind::Skip, "renamed_away"), filter(FilterKind::Skip, "still_here")],
+            vec![
+                filter(FilterKind::Skip, "renamed_away"),
+                filter(FilterKind::Skip, "still_here"),
+            ],
             false,
         );
-        let dead = advisory(&sweep, &advisory_lane(&sweep, Some(&["mod::still_here_test"]), &[]), false);
+        let dead = advisory(
+            console,
+            &sweep,
+            &advisory_lane(&sweep, Some(&["mod::still_here_test"]), &[]),
+            false,
+        );
         assert_eq!(dead.len(), 1, "{dead:?}");
         assert!(dead[0].contains("renamed_away"), "{dead:?}");
     }
@@ -1191,12 +1233,30 @@ mod coverage_tests {
     /// filters also reach.
     #[test]
     fn a_partial_run_leaves_filters_unknown_without_sound_evidence() {
-        let sweep = sweep_with_filters("all", vec![filter(FilterKind::Skip, "renamed_away")], false);
-        assert!(advisory(&sweep, &advisory_lane(&sweep, None, &[]), false).is_empty());
-        assert!(advisory(&sweep, &advisory_lane(&sweep, Some(&["other"]), &["--exact"]), false).is_empty());
-        assert!(advisory(&sweep, &advisory_lane(&sweep, Some(&["other"]), &[]), true).is_empty());
+        let console = &crate::output::ConsoleSession::new();
+        let sweep =
+            sweep_with_filters("all", vec![filter(FilterKind::Skip, "renamed_away")], false);
+        assert!(advisory(console, &sweep, &advisory_lane(&sweep, None, &[]), false).is_empty());
+        assert!(
+            advisory(
+                console,
+                &sweep,
+                &advisory_lane(&sweep, Some(&["other"]), &["--exact"]),
+                false
+            )
+            .is_empty()
+        );
+        assert!(
+            advisory(
+                console,
+                &sweep,
+                &advisory_lane(&sweep, Some(&["other"]), &[]),
+                true
+            )
+            .is_empty()
+        );
         let unprepared = super::Lanes::from_sweeps(std::slice::from_ref(&sweep), |_, _| None);
-        assert!(advisory(&sweep, &unprepared, false).is_empty());
+        assert!(advisory(console, &sweep, &unprepared, false).is_empty());
     }
 
     fn dead_labels(

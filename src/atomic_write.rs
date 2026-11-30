@@ -34,6 +34,7 @@
 //!   below an anchor the caller vouches for. A failure says whether the
 //!   target was replaced ([`DurableError`]).
 
+use crate::output::ConsoleSession;
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Write};
@@ -49,17 +50,28 @@ const PER_PROCESS_STAGE_PREFIX: &str = "tmp-";
 /// Resolve an existing target before replacing it and carry over its mode.
 /// A dangling final symlink is replaced at its own entry. A new regular file
 /// gets the directory's ordinary creation permissions.
-pub(crate) fn replace(path: &Path, contents: &[u8]) -> io::Result<()> {
+pub(crate) fn replace(console: &ConsoleSession, path: &Path, contents: &[u8]) -> io::Result<()> {
     let destination = Destination::open(path, Leaf::FollowExisting)?;
-    write(destination, contents, Mode::Inherit, crate::output::warn)
+    write(
+        console,
+        destination,
+        contents,
+        Mode::Inherit,
+        ConsoleSession::warn,
+    )
 }
 
 /// Replace the final entry, using `mode` or ordinary creation permissions.
 /// A symlink at that entry is replaced without reading or writing its target.
-pub(crate) fn replace_no_follow(path: &Path, contents: &[u8], mode: Option<u32>) -> io::Result<()> {
+pub(crate) fn replace_no_follow(
+    console: &ConsoleSession,
+    path: &Path,
+    contents: &[u8],
+    mode: Option<u32>,
+) -> io::Result<()> {
     let destination = Destination::open(path, Leaf::Replace)?;
     let mode = mode.map_or(Mode::Create, Mode::Exact);
-    write(destination, contents, mode, crate::output::warn)
+    write(console, destination, contents, mode, ConsoleSession::warn)
 }
 
 /// Remove per-process stages for `target` as spelled, without following its
@@ -102,29 +114,39 @@ pub(crate) fn clear_per_process_stages(target: &Path) -> std::io::Result<()> {
 
 /// Replace brokkr-owned state, inheriting a regular entry's mode. A final
 /// symlink is replaced as an entry. Send sync and cleanup failures to the log.
-pub(crate) fn replace_no_follow_logged(path: &Path, contents: &[u8]) -> io::Result<()> {
+pub(crate) fn replace_no_follow_logged(
+    console: &ConsoleSession,
+    path: &Path,
+    contents: &[u8],
+) -> io::Result<()> {
     let destination = Destination::open(path, Leaf::Replace)?;
     write(
+        console,
         destination,
         contents,
         Mode::InheritRegular,
-        crate::output::detail,
+        ConsoleSession::detail,
     )
 }
 
 fn write(
+    console: &ConsoleSession,
     destination: Destination,
     contents: &[u8],
     mode: Mode,
-    report: fn(&str),
+    report: fn(&ConsoleSession, &str),
 ) -> io::Result<()> {
-    let mut staged = Staged::new(destination, StageName::PerProcess, mode)?;
+    let mut staged = Staged::new(console, destination, StageName::PerProcess, mode)?;
     staged.file().write_all(contents)?;
     staged.commit_with_reporter(report)
 }
 
 /// Atomically restore a symlink entry with its original link text.
-pub(crate) fn replace_symlink(path: &Path, link: &Path) -> io::Result<()> {
+pub(crate) fn replace_symlink(
+    console: &ConsoleSession,
+    path: &Path,
+    link: &Path,
+) -> io::Result<()> {
     let destination = Destination::open(path, Leaf::Replace)?;
     let dir = &destination.dir;
     let name = stage_name(&destination.name, &per_process_suffix());
@@ -140,7 +162,7 @@ pub(crate) fn replace_symlink(path: &Path, link: &Path) -> io::Result<()> {
         drop(clear_owned_at(dir, &name, &meta));
     }
     renamed?;
-    DirSync::sync(dir).report_if_failed(&destination, crate::output::warn);
+    DirSync::sync(dir).report_if_failed(console, &destination, ConsoleSession::warn);
     Ok(())
 }
 
@@ -171,10 +193,14 @@ impl std::fmt::Display for DurableError {
 /// Refuse a final symlink in the opened directory before staging. A link
 /// installed later can only be replaced as an entry. The caller establishes
 /// the durability of the parent path ([`create_dir_all_durable`]).
-pub(crate) fn replace_durable(path: &Path, contents: &[u8]) -> Result<(), DurableError> {
+pub(crate) fn replace_durable(
+    console: &ConsoleSession,
+    path: &Path,
+    contents: &[u8],
+) -> Result<(), DurableError> {
     let destination =
         Destination::open(path, Leaf::RefuseSymlink).map_err(DurableError::Unpublished)?;
-    let mut staged = Staged::new(destination, StageName::PerProcess, Mode::Inherit)
+    let mut staged = Staged::new(console, destination, StageName::PerProcess, Mode::Inherit)
         .map_err(DurableError::Unpublished)?;
     staged
         .file()
@@ -302,6 +328,7 @@ impl Destination {
 /// A sibling file owned by the transaction. Callers fill its descriptor
 /// directly. Dropping it before publication removes its entry if still owned.
 pub(crate) struct Staged {
+    console: ConsoleSession,
     destination: Destination,
     name: OsString,
     _claim: Option<UnixDatagram>,
@@ -351,26 +378,34 @@ impl DirSync {
         }
     }
 
-    fn report_if_failed(self, destination: &Destination, report: fn(&str)) {
+    fn report_if_failed(
+        self,
+        console: &ConsoleSession,
+        destination: &Destination,
+        report: fn(&ConsoleSession, &str),
+    ) {
         let (error, report) = match self {
             Self::Synced => return,
-            Self::Unsupported(e) => (e, crate::output::detail as fn(&str)),
+            Self::Unsupported(e) => (e, ConsoleSession::detail as fn(&ConsoleSession, &str)),
             Self::Failed(e) => (e, report),
         };
-        report(&format!(
-            "{} was replaced, but syncing {} failed: {error}. Crash durability is unconfirmed",
-            crate::output::path(&destination.path),
-            crate::output::path(parent_dir(&destination.path))
-        ));
+        report(
+            console,
+            &format!(
+                "{} was replaced, but syncing {} failed: {error}. Crash durability is unconfirmed",
+                crate::output::path(&destination.path),
+                crate::output::path(parent_dir(&destination.path))
+            ),
+        );
     }
 }
 
 impl Staged {
     /// Keep at most one interrupted stage per target at `.<name>.partial`.
     /// Return `WouldBlock` when another stable writer claims that entry.
-    pub(crate) fn stable(path: &Path, leaf: Leaf) -> io::Result<Self> {
+    pub(crate) fn stable(console: &ConsoleSession, path: &Path, leaf: Leaf) -> io::Result<Self> {
         let destination = Destination::open(path, leaf)?;
-        Self::new(destination, StageName::Stable, Mode::Inherit)
+        Self::new(console, destination, StageName::Stable, Mode::Inherit)
     }
 
     /// Stage another spelled entry in the same opened directory.
@@ -386,16 +421,21 @@ impl Staged {
             dir: self.destination.dir.try_clone()?,
             name: name.to_owned(),
         };
-        Self::new(destination, StageName::Stable, Mode::Inherit)
+        Self::new(&self.console, destination, StageName::Stable, Mode::Inherit)
     }
 
     /// Stage private brokkr state at its spelled entry.
-    pub(crate) fn stable_private(path: &Path) -> io::Result<Self> {
+    pub(crate) fn stable_private(console: &ConsoleSession, path: &Path) -> io::Result<Self> {
         let destination = Destination::open(path, Leaf::Replace)?;
-        Self::new(destination, StageName::Stable, Mode::Private)
+        Self::new(console, destination, StageName::Stable, Mode::Private)
     }
 
-    fn new(destination: Destination, stage: StageName, mode: Mode) -> io::Result<Self> {
+    fn new(
+        console: &ConsoleSession,
+        destination: Destination,
+        stage: StageName,
+        mode: Mode,
+    ) -> io::Result<Self> {
         let (name, file, claim) = match stage {
             StageName::Stable => {
                 let name = stage_name(&destination.name, "partial");
@@ -410,6 +450,7 @@ impl Staged {
             }
         };
         let mut staged = Self {
+            console: console.clone(),
             destination,
             name,
             _claim: claim,
@@ -460,11 +501,12 @@ impl Staged {
     }
 
     pub(crate) fn commit(self) -> io::Result<()> {
-        self.commit_with_reporter(crate::output::warn)
+        self.commit_with_reporter(ConsoleSession::warn)
     }
 
-    fn commit_with_reporter(mut self, report: fn(&str)) -> io::Result<()> {
-        self.publish()?.report_if_failed(&self.destination, report);
+    fn commit_with_reporter(mut self, report: fn(&ConsoleSession, &str)) -> io::Result<()> {
+        self.publish()?
+            .report_if_failed(&self.console, &self.destination, report);
         Ok(())
     }
 
@@ -490,6 +532,7 @@ impl Staged {
 
 impl Drop for Staged {
     fn drop(&mut self) {
+        let console = &self.console;
         if self.committed {
             return;
         }
@@ -498,7 +541,7 @@ impl Drop for Staged {
             .metadata()
             .and_then(|meta| clear_owned_at(&self.destination.dir, &self.name, &meta));
         if let Err(error) = cleanup {
-            crate::output::detail(&format!(
+            console.detail(&format!(
                 "could not remove the temporary file {} for {}: {error}",
                 crate::output::path(&self.path()),
                 crate::output::path(&self.destination.path)
@@ -795,11 +838,12 @@ mod tests {
 
     #[test]
     fn replaces_contents_and_leaves_no_temp_behind() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("atomic_write", "replace");
         let path = dir.join("pins.toml");
         std::fs::write(&path, "old = 1\n").unwrap();
 
-        replace(&path, b"new = 2\n").unwrap();
+        replace(console, &path, b"new = 2\n").unwrap();
 
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new = 2\n");
         let leftovers: Vec<_> = std::fs::read_dir(&dir)
@@ -812,21 +856,23 @@ mod tests {
 
     #[test]
     fn creates_a_missing_file() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("atomic_write", "create");
         let path = dir.join("new.toml");
-        replace(&path, b"a = 1\n").unwrap();
+        replace(console, &path, b"a = 1\n").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "a = 1\n");
     }
 
     #[test]
     fn a_symlink_survives_and_its_target_is_replaced() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("atomic_write", "symlink");
         let real = dir.join("real.toml");
         let link = dir.join("brokkr.toml");
         std::fs::write(&real, "old\n").unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
 
-        replace(&link, b"new\n").unwrap();
+        replace(console, &link, b"new\n").unwrap();
 
         assert!(
             std::fs::symlink_metadata(&link)
@@ -839,6 +885,7 @@ mod tests {
 
     #[test]
     fn a_logged_no_follow_replacement_replaces_a_link_and_keeps_a_files_mode() {
+        let console = &crate::output::ConsoleSession::new();
         use std::os::unix::fs::PermissionsExt;
         let dir = crate::test_scratch::scratch("atomic_write", "logged_no_follow");
         let real = dir.join("elsewhere.txt");
@@ -846,14 +893,14 @@ mod tests {
         std::fs::write(&real, "theirs\n").unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
 
-        replace_no_follow_logged(&link, b"ours\n").unwrap();
+        replace_no_follow_logged(console, &link, b"ours\n").unwrap();
 
         assert!(std::fs::symlink_metadata(&link).unwrap().is_file());
         assert_eq!(std::fs::read_to_string(&link).unwrap(), "ours\n");
         assert_eq!(std::fs::read_to_string(&real).unwrap(), "theirs\n");
 
         std::fs::set_permissions(&link, std::fs::Permissions::from_mode(0o600)).unwrap();
-        replace_no_follow_logged(&link, b"again\n").unwrap();
+        replace_no_follow_logged(console, &link, b"again\n").unwrap();
         let meta = std::fs::metadata(&link).unwrap();
         assert_eq!(meta.permissions().mode() & 0o7777, 0o600);
         assert_eq!(std::fs::read_to_string(&link).unwrap(), "again\n");
@@ -861,12 +908,13 @@ mod tests {
 
     #[test]
     fn permissions_carry_over() {
+        let console = &crate::output::ConsoleSession::new();
         use std::os::unix::fs::PermissionsExt;
         let dir = crate::test_scratch::scratch("atomic_write", "permissions");
         let path = dir.join("run.sh");
         std::fs::write(&path, "old").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o750)).unwrap();
-        replace(&path, b"new").unwrap();
+        replace(console, &path, b"new").unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o7777, 0o750);
     }
@@ -876,6 +924,7 @@ mod tests {
 
     #[test]
     fn a_link_at_the_temp_name_never_receives_the_bytes() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("atomic_write", "temp_alias");
         let path = dir.join("pins.toml");
         let other = dir.join("other.toml");
@@ -883,12 +932,12 @@ mod tests {
         std::fs::write(&other, "theirs").unwrap();
         let tmp = dir.join(".pins.toml.partial");
         symlink(&path, &tmp).unwrap();
-        let mut staged = Staged::stable(&path, Leaf::Replace).unwrap();
+        let mut staged = Staged::stable(console, &path, Leaf::Replace).unwrap();
         staged.file().write_all(b"one").unwrap();
         staged.commit().unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "one");
         std::fs::hard_link(&other, &tmp).unwrap();
-        let mut staged = Staged::stable(&path, Leaf::Replace).unwrap();
+        let mut staged = Staged::stable(console, &path, Leaf::Replace).unwrap();
         staged.file().write_all(b"two").unwrap();
         staged.commit().unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "two");
@@ -898,17 +947,18 @@ mod tests {
 
     #[test]
     fn a_live_stage_excludes_competitors_until_cleanup_or_publication() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("atomic_write", "stage_claim");
         let real = dir.join("real");
         let alias = dir.join("alias");
         std::fs::create_dir(&real).unwrap();
         symlink(&real, &alias).unwrap();
         let path = real.join("target");
-        let mut first = Staged::stable_private(&path).unwrap();
+        let mut first = Staged::stable_private(console, &path).unwrap();
         first.file().write_all(b"first").unwrap();
         let sibling = first.stable_sibling("sibling".as_ref()).unwrap();
 
-        let refused = Staged::stable(&alias.join("target"), Leaf::Replace);
+        let refused = Staged::stable(console, &alias.join("target"), Leaf::Replace);
         assert_eq!(refused.err().unwrap().kind(), ErrorKind::WouldBlock);
         let refused = sibling.stable_sibling("target".as_ref());
         assert_eq!(refused.err().unwrap().kind(), ErrorKind::WouldBlock);
@@ -919,14 +969,18 @@ mod tests {
         retry.file().write_all(b"retry").unwrap();
         retry.commit().unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"retry");
-        Staged::stable_private(&path).unwrap().commit().unwrap();
+        Staged::stable_private(console, &path)
+            .unwrap()
+            .commit()
+            .unwrap();
     }
 
     #[test]
     fn commit_refuses_a_hard_link_to_the_stage() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("atomic_write", "stream_alias");
         let path = dir.join("tool.jar");
-        let mut staged = Staged::stable(&path, Leaf::Replace).unwrap();
+        let mut staged = Staged::stable(console, &path, Leaf::Replace).unwrap();
         staged.file().write_all(b"ours").unwrap();
         let alias = dir.join("alias.jar");
         std::fs::hard_link(staged.path(), &alias).unwrap();
@@ -939,9 +993,10 @@ mod tests {
 
     #[test]
     fn a_substituted_stage_is_neither_published_nor_removed() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("atomic_write", "foreign_stage");
         let path = dir.join("target");
-        let mut staged = Staged::stable(&path, Leaf::Replace).unwrap();
+        let mut staged = Staged::stable(console, &path, Leaf::Replace).unwrap();
         let tmp = staged.path();
         let moved = dir.join("moved");
         std::fs::rename(&tmp, &moved).unwrap();
@@ -956,12 +1011,14 @@ mod tests {
 
     #[test]
     fn directory_rename_keeps_publication_and_cleanup_on_the_opened_directory() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("atomic_write", "pinned_parent");
         let original = dir.join("original");
         let moved = dir.join("moved");
         std::fs::create_dir(&original).unwrap();
-        let mut publish = Staged::stable(&original.join("publish"), Leaf::Replace).unwrap();
-        let discard = Staged::stable(&original.join("discard"), Leaf::Replace).unwrap();
+        let mut publish =
+            Staged::stable(console, &original.join("publish"), Leaf::Replace).unwrap();
+        let discard = Staged::stable(console, &original.join("discard"), Leaf::Replace).unwrap();
         let discard_name = discard.path().file_name().unwrap().to_owned();
         std::fs::rename(&original, &moved).unwrap();
         std::fs::create_dir(&original).unwrap();
@@ -985,12 +1042,13 @@ mod tests {
 
     #[test]
     fn new_files_stage_privately_and_publish_with_ordinary_creation_mode() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("atomic_write", "new_mode");
         let path = dir.join("target");
         let control = dir.join("control");
         std::fs::write(&control, "").unwrap();
         let expected = std::fs::metadata(control).unwrap().mode() & 0o7777;
-        let mut staged = Staged::stable(&path, Leaf::Replace).unwrap();
+        let mut staged = Staged::stable(console, &path, Leaf::Replace).unwrap();
 
         assert_eq!(staged.file().metadata().unwrap().mode() & 0o077, 0);
         staged.file().write_all(b"ours").unwrap();
@@ -1001,12 +1059,13 @@ mod tests {
 
     #[test]
     fn a_dangling_final_symlink_is_replaced_as_an_entry() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("atomic_write", "dangling");
         let path = dir.join("target");
         let missing = dir.join("missing");
         symlink(&missing, &path).unwrap();
 
-        replace(&path, b"ours").unwrap();
+        replace(console, &path, b"ours").unwrap();
 
         assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
         assert_eq!(std::fs::read_to_string(path).unwrap(), "ours");
@@ -1015,19 +1074,21 @@ mod tests {
 
     #[test]
     fn a_missing_directory_publishes_nothing() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("atomic_write", "no_dir");
-        let err = replace(&dir.join("gone/x.toml"), b"a").unwrap_err();
+        let err = replace(console, &dir.join("gone/x.toml"), b"a").unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
         assert!(!dir.join("gone").exists());
     }
 
     #[test]
     fn an_uncommitted_stage_leaves_the_target_and_no_temp() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("atomic_write", "uncommitted");
         let path = dir.join("planet.osm.pbf");
         std::fs::write(&path, "old").unwrap();
         {
-            let mut staged = Staged::stable(&path, Leaf::Replace).unwrap();
+            let mut staged = Staged::stable(console, &path, Leaf::Replace).unwrap();
             // Distinct from the `.with_extension("tmp")` shape, which mapped
             // `a.osm.pbf` and `a.osm.gz` onto one `a.osm.tmp`.
             assert_eq!(
@@ -1042,9 +1103,10 @@ mod tests {
 
     #[test]
     fn a_committed_stage_replaces_the_target() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("atomic_write", "committed");
         let path = dir.join("tool.jar");
-        let mut staged = Staged::stable(&path, Leaf::Replace).unwrap();
+        let mut staged = Staged::stable(console, &path, Leaf::Replace).unwrap();
         staged.file().write_all(b"whole").unwrap();
         staged.commit().unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "whole");
@@ -1053,9 +1115,10 @@ mod tests {
 
     #[test]
     fn a_durable_replacement_writes_and_refuses_a_symlink() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("atomic_write", "durable");
         let path = dir.join("record.json");
-        replace_durable(&path, b"{}").unwrap();
+        replace_durable(console, &path, b"{}").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
 
         let real = dir.join("real.json");
@@ -1063,7 +1126,7 @@ mod tests {
         std::fs::write(&real, "old").unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
         assert!(matches!(
-            replace_durable(&link, b"new"),
+            replace_durable(console, &link, b"new"),
             Err(DurableError::Unpublished(_))
         ));
         assert_eq!(std::fs::read_to_string(&real).unwrap(), "old");

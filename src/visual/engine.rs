@@ -1,5 +1,6 @@
 //! Shared command mechanics for visual subjects.
 
+use crate::output::ConsoleSession;
 use std::path::Path;
 
 use crate::clean::layout::ProjectState;
@@ -143,13 +144,18 @@ pub(crate) fn format_status_row(
 }
 
 pub(crate) fn collect_clean_approval(
+    console: &ConsoleSession,
     subject: &str,
     build_root: &Path,
     included_config_files: &[std::path::PathBuf],
     approved_baseline_root: Option<&Path>,
 ) -> Result<GitInfo, DevError> {
-    let (commit, cleanliness) =
-        git::observe_measurement(build_root, included_config_files, approved_baseline_root)?;
+    let (commit, cleanliness) = git::observe_measurement(
+        console,
+        build_root,
+        included_config_files,
+        approved_baseline_root,
+    )?;
     match cleanliness {
         git::Cleanliness::Clean => Ok(GitInfo {
             commit,
@@ -170,6 +176,7 @@ pub(crate) fn collect_clean_approval(
 /// Keep results available when we cannot certify that the checkout stayed
 /// clean across the build and render. An interruption still aborts the run.
 pub(crate) fn visual_checkout_changed(
+    console: &ConsoleSession,
     initial: &GitInfo,
     build_root: &Path,
     included_config_files: &[std::path::PathBuf],
@@ -178,20 +185,30 @@ pub(crate) fn visual_checkout_changed(
     if !initial.is_clean {
         return Ok(false);
     }
-    match git::collect_with_config_paths(build_root, included_config_files, approved_baseline_root)
-    {
+    match git::collect_with_config_paths(
+        console,
+        build_root,
+        included_config_files,
+        approved_baseline_root,
+    ) {
         Ok(current) => Ok(!current.is_clean || current.commit != initial.commit),
         Err(DevError::Interrupted) => Err(DevError::Interrupted),
         Err(error) => {
-            crate::output::detail(&error.to_string());
+            console.detail(&error.to_string());
             Ok(true)
         }
     }
 }
 
-pub(crate) fn report_partial_approval(subject: &str, id: &str, published: usize, total: usize) {
+pub(crate) fn report_partial_approval(
+    console: &ConsoleSession,
+    subject: &str,
+    id: &str,
+    published: usize,
+    total: usize,
+) {
     if published != 0 {
-        crate::output::result_forced(&format!(
+        console.result_msg(&format!(
             "published {published} of {total} {subject} approvals before '{id}' failed"
         ));
     }

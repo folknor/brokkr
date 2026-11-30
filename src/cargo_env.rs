@@ -69,6 +69,7 @@
 //!   (`compose::is_atomic`), so a redefined command never inherits another
 //!   layer's `if_exists` guard.
 
+use crate::output::ConsoleSession;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
@@ -228,16 +229,18 @@ pub fn seal(result: Result<(), DevError>) -> Result<(), DevError> {
 /// plain spawn profile, invocations that run no build script, and no entries.
 /// Retain the returned admission with the prepared command until it spawns.
 pub(crate) fn apply(
+    console: &ConsoleSession,
     cmd: &mut Command,
     profile: SpawnProfile,
     args: &[&str],
     cwd: Option<&Path>,
     env: &[(&str, &str)],
 ) -> Result<Admission, DevError> {
-    apply_unsetting(cmd, profile, args, cwd, env, &[])
+    apply_unsetting(console, cmd, profile, args, cwd, env, &[])
 }
 
 pub(crate) fn apply_unsetting(
+    console: &ConsoleSession,
     cmd: &mut Command,
     profile: SpawnProfile,
     args: &[&str],
@@ -257,12 +260,17 @@ pub(crate) fn apply_unsetting(
     }
     let admission = Admission(Some(Arc::clone(&invocation)));
     admission.at_spawn(|| ())?;
-    prepare(cmd, &invocation, &prefix, cwd, env, unset, phase)?;
+    prepare(console, cmd, &invocation, &prefix, cwd, env, unset, phase)?;
     admission.at_spawn(|| ())?;
     Ok(admission)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The launch directory and environment belong to this Cargo request."
+)]
 fn prepare(
+    console: &ConsoleSession,
     cmd: &mut Command,
     invocation: &Invocation,
     prefix: &CargoPrefix<'_>,
@@ -276,6 +284,7 @@ fn prepare(
         Some(d) => d.to_path_buf(),
         None => std::env::current_dir().map_err(|error| {
             failed.record(
+                console,
                 "could not determine the cargo launch directory".into(),
                 Some(Box::new(error)),
                 phase,
@@ -289,7 +298,11 @@ fn prepare(
     let effective_env = EffectiveEnv::unsetting(env, unset);
     // The config chain depends on this launch directory, environment and
     // arguments. Only the launch caller knows all three.
-    failed.check_config(config_conflict(&names, &dir, prefix, effective_env), phase)?;
+    failed.check_config(
+        console,
+        config_conflict(&names, &dir, prefix, effective_env),
+        phase,
+    )?;
     for (name, entry) in &invocation.entries {
         if crate::shutdown::should_unwind() {
             return Err(DevError::Interrupted);
@@ -302,7 +315,7 @@ fn prepare(
                 // value must not stand in for one this tree does not have.
                 cmd.env_remove(name);
                 let guard = entry.if_exists.as_deref().unwrap_or(Path::new(""));
-                output::detail_or_console(&format!(
+                console.detail_or_console(&format!(
                     "cargo_env {name} unset: {} does not exist in {} (for cargo {})",
                     crate::output::path(guard),
                     output::path(&dir),
@@ -312,6 +325,7 @@ fn prepare(
             }
             Err((guard, error)) => {
                 return Err(failed.record(
+                    console,
                     format!(
                         "{name}: if_exists {} could not be checked (in {})",
                         output::path(guard),
@@ -323,9 +337,9 @@ fn prepare(
             }
         }
         let started = Instant::now();
-        match evaluate(command, &dir, env, unset, &names) {
+        match evaluate(console, command, &dir, env, unset, &names) {
             Ok(value) => {
-                output::detail(&format!(
+                console.detail(&format!(
                     "cargo_env {name}={value} ({} in {}, for cargo {})",
                     output::format_duration(started.elapsed()),
                     crate::output::path(&dir),
@@ -336,6 +350,7 @@ fn prepare(
             Err(Failure::Interrupted) => return Err(DevError::Interrupted),
             Err(Failure::Failed(why)) => {
                 return Err(failed.record(
+                    console,
                     format!(
                         "{name}: `{command}` (in {}) {why}",
                         crate::output::path(&dir)
@@ -346,6 +361,7 @@ fn prepare(
             }
             Err(Failure::Capture(error)) => {
                 return Err(failed.record(
+                    console,
                     format!(
                         "{name}: `{command}` (in {}) could not be started or waited on",
                         output::path(&dir)
@@ -391,14 +407,16 @@ impl FailureState {
 
     fn check_config(
         &self,
+        console: &ConsoleSession,
         result: Result<Option<String>, DevError>,
         phase: Option<Phase>,
     ) -> Result<(), DevError> {
         match result {
             Ok(None) => Ok(()),
-            Ok(Some(conflict)) => Err(self.record(conflict, None, phase)),
+            Ok(Some(conflict)) => Err(self.record(console, conflict, None, phase)),
             Err(DevError::Interrupted) => Err(DevError::Interrupted),
             Err(error) => Err(self.record(
+                console,
                 "could not check cargo configuration".into(),
                 Some(Box::new(error)),
                 phase,
@@ -410,6 +428,7 @@ impl FailureState {
     /// lock. Its effect is invocation-wide even inside speculative work.
     fn record(
         &self,
+        console: &ConsoleSession,
         message: String,
         source: Option<Box<dyn Error + Send + Sync>>,
         phase: Option<Phase>,
@@ -421,7 +440,7 @@ impl FailureState {
         let record = Arc::new(FailureRecord { message, source, phase });
         *failed = Some(Arc::clone(&record));
         drop(failed);
-        output::error_now(&record.to_string());
+        console.error_now(&record.to_string());
         DevError::CargoEnv(record)
     }
 }
@@ -749,6 +768,7 @@ enum Failure {
 
 /// Run one entry's command and return its value.
 fn evaluate(
+    console: &ConsoleSession,
     command: &str,
     cwd: &Path,
     env: &[(&str, &str)],
@@ -761,10 +781,11 @@ fn evaluate(
     // valid shell identifiers.
     let script = format!("unset {}; exec sh -c \"$1\" </dev/null", names.join(" "));
     let args = ["-c", script.as_str(), "brokkr-cargo-env", command];
-    let signal_guard = crate::shutdown::SigtermGuard::install();
+    let signal_guard = crate::shutdown::SigtermGuard::install(console);
     // Capture one byte past each limit: enough to tell "too long" from "at
     // the limit", and no more held in memory however much the command prints.
     let captured = crate::output::child::capture_cargo_env(
+        console,
         &args,
         cwd,
         env,
@@ -959,14 +980,15 @@ mod tests {
 
     #[test]
     fn a_value_is_one_trimmed_line() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("cargo_env", "value");
         assert_eq!(
-            evaluate("printf '  abc123 \\n'", &dir, &[], &[], &[])
+            evaluate(console, "printf '  abc123 \\n'", &dir, &[], &[], &[])
                 .ok()
                 .unwrap(),
             "abc123"
         );
-        let fails = |cmd: &str| match evaluate(cmd, &dir, &[], &[], &[]) {
+        let fails = |cmd: &str| match evaluate(console, cmd, &dir, &[], &[], &[]) {
             Err(Failure::Failed(why)) => why,
             _ => panic!("{cmd} should fail"),
         };
@@ -1000,8 +1022,10 @@ mod tests {
 
     #[test]
     fn the_evaluator_never_sees_a_configured_name() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("cargo_env", "names");
         let got = evaluate(
+            console,
             "printf '%s' \"${FX_ID:-unset}\"",
             &dir,
             &[("FX_ID", "stale")],
@@ -1013,8 +1037,10 @@ mod tests {
 
     #[test]
     fn the_evaluator_observes_caller_removals() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("cargo_env", "caller_removals");
         let got = evaluate(
+            console,
             "printf '%s' \"${FX_INPUT-unset}\"",
             &dir,
             &[("FX_INPUT", "stale")],
@@ -1119,6 +1145,7 @@ mod tests {
 
     #[test]
     fn cargo_config_load_error_records_the_first_failure_and_phase() {
+        let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("cargo_env", "config_load_failure");
         std::fs::create_dir(dir.join(".cargo")).unwrap();
         let config = dir.join(".cargo/config.toml");
@@ -1141,12 +1168,12 @@ mod tests {
         let failed = &invocation.failed;
         let phase = Some(Phase::Prepare);
         assert!(matches!(
-            failed.check_config(Err(DevError::Interrupted), phase),
+            failed.check_config(console, Err(DevError::Interrupted), phase),
             Err(DevError::Interrupted)
         ));
         assert!(failed.failure().is_none());
-        let ((first, inner), outer) = output::capture_errors(|| {
-            output::capture_errors(|| failed.check_config(result, phase).unwrap_err())
+        let ((first, inner), outer) = console.capture_errors(|| {
+            console.capture_errors(|| failed.check_config(console, result, phase).unwrap_err())
         });
         assert!(inner.is_empty() && outer.is_empty());
         let record = failed.failure().unwrap();
@@ -1157,7 +1184,9 @@ mod tests {
         assert!(matches!(record.source().and_then(|source| source.downcast_ref::<DevError>()),
             Some(DevError::Config(message)) if message.contains(filename)));
 
-        let later = failed.check_config(Ok(Some("later conflict".into())), None).unwrap_err();
+        let later = failed
+            .check_config(console, Ok(Some("later conflict".into())), None)
+            .unwrap_err();
         let mut spawned = false;
         let refused = admission.at_spawn(|| spawned = true).unwrap_err();
         assert!(!spawned);

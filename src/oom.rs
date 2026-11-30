@@ -1,6 +1,7 @@
 //! OOM protection: `protect_child` marks a child as the kernel OOM killer's
 //! preferred target.
 
+use crate::output::ConsoleSession;
 crate::policy::declare! {
     OOM_POLICIES in "src/oom.rs" {
         const OOM_SCORE_ADJ: Text(&'static str) = "1000";
@@ -50,11 +51,11 @@ pub(crate) fn protect_child() -> io::Result<()> {
 /// Report the first failure in this process, to the run log only. An
 /// unwritable procfs (a container without permission) fails for every child
 /// of every command, so a console line would repeat on each invocation.
-pub(crate) fn report_failure(program: &str, errno: libc::c_int) {
+pub(crate) fn report_failure(console: &ConsoleSession, program: &str, errno: libc::c_int) {
     static REPORTED: AtomicBool = AtomicBool::new(false);
     if !REPORTED.swap(true, Ordering::Relaxed) {
         let error = io::Error::from_raw_os_error(errno);
-        crate::output::detail(&format!(
+        console.detail(&format!(
             "could not set the OOM score for {program}: {error}"
         ));
     }

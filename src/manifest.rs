@@ -1141,7 +1141,8 @@ mod tests {
 
     #[test]
     fn scan_walks_git_manifests_and_runs_enabled_checks() {
-        let root = crate::scope::test_git_tree("manifest", "scan_tree");
+        let console = &crate::output::ConsoleSession::new();
+        let root = crate::scope::test_git_tree(console, "manifest", "scan_tree");
         std::fs::write(
             root.join("Cargo.toml"),
             "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
@@ -1154,7 +1155,7 @@ mod tests {
             ..ManifestConfig::default()
         };
 
-        let tree = crate::scope::TreeSnapshot::load(&root).unwrap();
+        let tree = crate::scope::TreeSnapshot::load(console, &root).unwrap();
         let violations = scan(&tree, &cfg).unwrap();
         assert_eq!(violations.len(), 1);
         assert_eq!(violations[0].file, PathBuf::from("Cargo.toml"));
@@ -1677,7 +1678,8 @@ not-a-cargo-dependency = \"1\"\n";
 
     #[test]
     fn scan_resolves_aliases_and_versions_in_each_member_workspace() {
-        let root = crate::scope::test_git_tree("manifest", "multiple_workspaces");
+        let console = &crate::output::ConsoleSession::new();
+        let root = crate::scope::test_git_tree(console, "manifest", "multiple_workspaces");
         let root_manifest = r#"
 [workspace]
 members = ["main"]
@@ -1742,7 +1744,7 @@ peer = "1"
             }),
             ..ManifestConfig::default()
         };
-        let tree = crate::scope::TreeSnapshot::load(&root).unwrap();
+        let tree = crate::scope::TreeSnapshot::load(console, &root).unwrap();
         let out = scan(&tree, &cfg).unwrap();
 
         assert_eq!(out.len(), 3, "{out:?}");

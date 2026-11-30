@@ -52,57 +52,57 @@ struct Report {
     warnings: Vec<(String, Vec<String>)>,
 }
 
-fn with_report<R>(f: impl FnOnce(&mut Report) -> R) -> Option<R> {
+fn with_report<R>(console: &ConsoleSession, f: impl FnOnce(&mut Report) -> R) -> Option<R> {
     let run = active_check_run()?;
     let mut guard = match run.report.lock() {
         Ok(guard) => guard,
         Err(poisoned) => {
             drop(poisoned.into_inner());
-            report_poisoned(&run);
+            report_poisoned(console, &run);
             return None;
         }
     };
     guard.as_mut().map(f)
 }
 
-fn report_poisoned(run: &CheckRun) {
+fn report_poisoned(console: &ConsoleSession, run: &CheckRun) {
     if !run.report_poison_reported.swap(true, Ordering::Relaxed) {
-        output::error("check report state is poisoned; check output may be incomplete");
+        console.error("check report state is poisoned; check output may be incomplete");
     }
 }
 
 /// Record a green phase. Collected into the conventions line while that
 /// group is open, else printed as `<name>: ok (<counts>)` on its own.
-fn phase_ok(name: &'static str, counts: Option<String>) {
+fn phase_ok(console: &ConsoleSession, name: &'static str, counts: Option<String>) {
     let mut pending = Some(Pass { name, counts });
-    with_report(|r| {
+    with_report(console, |r| {
         if let Some(passes) = r.conventions.as_mut() {
             passes.extend(pending.take());
         }
     });
     if let Some(p) = pending {
         match &p.counts {
-            Some(c) => output::run_msg(&format!("{}: ok ({c})", p.name)),
-            None => output::run_msg(&format!("{}: ok", p.name)),
+            Some(c) => console.run_msg(&format!("{}: ok ({c})", p.name)),
+            None => console.run_msg(&format!("{}: ok", p.name)),
         }
     }
 }
 
 /// Log that `phase` had nothing to run, pairing its `started` line: without
 /// it an unconfigured phase reads in the log as one that checked something.
-fn phase_inert(phase: Phase) {
-    output::detail(&format!("phase {}: not configured", phase.as_str()));
+fn phase_inert(console: &ConsoleSession, phase: Phase) {
+    console.detail(&format!("phase {}: not configured", phase.as_str()));
 }
 
-fn conventions_open() {
-    with_report(|r| r.conventions = Some(Vec::new()));
+fn conventions_open(console: &ConsoleSession) {
+    with_report(console, |r| r.conventions = Some(Vec::new()));
 }
 
 /// Close the conventions group and print its one line. Silent when no
 /// convention phase ran (all skipped or inert), and on a failing group - the
 /// failing phase already printed its own detail, and the verdict names it.
-fn conventions_close(passed: bool, elapsed: std::time::Duration) {
-    let Some(passes) = with_report(|r| r.conventions.take()).flatten() else {
+fn conventions_close(console: &ConsoleSession, passed: bool, elapsed: std::time::Duration) {
+    let Some(passes) = with_report(console, |r| r.conventions.take()).flatten() else {
         return;
     };
     if !passed || passes.is_empty() {
@@ -115,31 +115,36 @@ fn conventions_close(passed: bool, elapsed: std::time::Duration) {
             None => p.name.to_owned(),
         })
         .collect();
-    output::run_msg(&format!(
+    console.run_msg(&format!(
         "{}: ok in {}",
         parts.join(", "),
         fmt_wall(elapsed)
     ));
 }
 
-fn note_tests(passed: usize, ignored: usize, filtered_out: usize) {
-    with_report(|r| {
+fn note_tests(console: &ConsoleSession, passed: usize, ignored: usize, filtered_out: usize) {
+    with_report(console, |r| {
         r.test.passed += passed;
         r.test.ignored += ignored;
         r.test.filtered_out += filtered_out;
     });
 }
 
-fn note_pkg_skipped(n: usize) {
-    with_report(|r| r.test.pkg_skipped += n);
+fn note_pkg_skipped(console: &ConsoleSession, n: usize) {
+    with_report(console, |r| r.test.pkg_skipped += n);
 }
 
-fn note_empty_unit(label: String) {
-    with_report(|r| r.test.empty_units.push(label));
+fn note_empty_unit(console: &ConsoleSession, label: String) {
+    with_report(console, |r| r.test.empty_units.push(label));
 }
 
-fn note_parallel_slowest(sweep: &str, binary: &str, wall: std::time::Duration) {
-    with_report(|r| {
+fn note_parallel_slowest(
+    console: &ConsoleSession,
+    sweep: &str,
+    binary: &str,
+    wall: std::time::Duration,
+) {
+    with_report(console, |r| {
         if r.test
             .slowest_parallel
             .as_ref()
@@ -152,26 +157,28 @@ fn note_parallel_slowest(sweep: &str, binary: &str, wall: std::time::Duration) {
 
 /// Hold a warning block for the end of its phase, merged with any identical
 /// block another sweep produced. Printed at once when no report is active.
-fn note_warning(block: &str, sweep: &str) {
-    let held = with_report(|r| match r.warnings.iter_mut().find(|(b, _)| b == block) {
-        Some((_, sweeps)) => {
-            if !sweeps.iter().any(|s| s == sweep) {
-                sweeps.push(sweep.to_owned());
+fn note_warning(console: &ConsoleSession, block: &str, sweep: &str) {
+    let held = with_report(console, |r| {
+        match r.warnings.iter_mut().find(|(b, _)| b == block) {
+            Some((_, sweeps)) => {
+                if !sweeps.iter().any(|s| s == sweep) {
+                    sweeps.push(sweep.to_owned());
+                }
             }
+            None => r.warnings.push((block.to_owned(), vec![sweep.to_owned()])),
         }
-        None => r.warnings.push((block.to_owned(), vec![sweep.to_owned()])),
     })
     .is_some();
     if !held {
-        output::warn(block);
+        console.warn(block);
     }
 }
 
 /// Print every held warning once, with the sweeps that produced it when more
 /// than one sweep ran - `every sweep` when that is all of them, so a reader
 /// can tell a property of the code from a property of one build shape.
-fn flush_warnings(sweeps_run: usize) {
-    let held = with_report(|r| std::mem::take(&mut r.warnings)).unwrap_or_default();
+fn flush_warnings(console: &ConsoleSession, sweeps_run: usize) {
+    let held = with_report(console, |r| std::mem::take(&mut r.warnings)).unwrap_or_default();
     for (block, sweeps) in held {
         let from = if sweeps_run <= 1 {
             String::new()
@@ -180,13 +187,13 @@ fn flush_warnings(sweeps_run: usize) {
         } else {
             format!("\n  (sweeps: {})", sweeps.join(", "))
         };
-        output::warn(&format!("{block}{from}"));
+        console.warn(&format!("{block}{from}"));
     }
 }
 
 /// The test phase's grouped green line.
-fn print_test_line(sweeps_run: usize, elapsed: std::time::Duration) {
-    let Some(t) = with_report(|r| std::mem::take(&mut r.test)) else {
+fn print_test_line(console: &ConsoleSession, sweeps_run: usize, elapsed: std::time::Duration) {
+    let Some(t) = with_report(console, |r| std::mem::take(&mut r.test)) else {
         return;
     };
     let mut extra = String::new();
@@ -211,7 +218,7 @@ fn print_test_line(sweeps_run: usize, elapsed: std::time::Duration) {
     if !t.empty_units.is_empty() {
         detail.push(format!("no tests ran in {}", t.empty_units.join(", ")));
     }
-    output::run_msg(&format!(
+    console.run_msg(&format!(
         "test: {} passed{extra} ({}) in {}",
         t.passed,
         detail.join("; "),
@@ -223,30 +230,36 @@ fn print_test_line(sweeps_run: usize, elapsed: std::time::Duration) {
 /// `--commands` the argv also prints, before the run, exactly as it always
 /// did; otherwise a green run prints nothing for it - the shape is config
 /// plus invocation, identical run to run, and a failing sweep reprints it.
-fn announce_sweep(line_shape: &str, command: Option<&str>, commands: bool) {
-    output::detail(line_shape);
+fn announce_sweep(
+    console: &ConsoleSession,
+    line_shape: &str,
+    command: Option<&str>,
+    commands: bool,
+) {
+    console.detail(line_shape);
     if let Some(cmd) = command {
-        cargo_line(commands, cmd);
+        cargo_line(console, commands, cmd);
     }
-    output::status(line_shape);
+    console.status(line_shape);
 }
 
 /// A cargo invocation about to run: printed under `--commands`, logged always.
-fn cargo_line(commands: bool, line: &str) {
+fn cargo_line(console: &ConsoleSession, commands: bool, line: &str) {
     if commands {
-        output::run_msg(line);
+        console.run_msg(line);
     } else {
-        output::detail(line);
+        console.detail(line);
     }
 }
 
 /// Holds a check's report and status line open. Dispatch owns the run log.
 struct RunScope {
+    console: ConsoleSession,
     run: Arc<CheckRun>,
 }
 
 impl RunScope {
-    fn begin() -> Result<Self, DevError> {
+    fn begin(console: &ConsoleSession) -> Result<Self, DevError> {
         let run = active_check_run()
             .ok_or_else(|| DevError::Internal("check started without its watchdog".into()))?;
         {
@@ -261,21 +274,25 @@ impl RunScope {
             }
             *report = Some(Report::default());
         }
-        output::enable_status_line();
-        Ok(Self { run })
+        console.enable_status_line();
+        Ok(Self {
+            console: console.clone(),
+            run,
+        })
     }
 }
 
 impl Drop for RunScope {
     fn drop(&mut self) {
-        output::disable_status_line();
+        let console = &self.console;
+        console.disable_status_line();
         match self.run.report.lock() {
             Ok(mut report) => {
                 report.take();
             }
             Err(poisoned) => {
                 poisoned.into_inner().take();
-                report_poisoned(&self.run);
+                report_poisoned(console, &self.run);
             }
         }
     }

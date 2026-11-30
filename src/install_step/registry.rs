@@ -9,6 +9,7 @@
 //! home down, and every removal is followed by a strict fsync of the registry
 //! directory: a phase is only acted on once its record is durable.
 
+use crate::output::ConsoleSession;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -238,7 +239,7 @@ impl Registry {
     /// write, and the directory is synced after a removal even when the
     /// record was already gone. An absent directory holds no record, so its
     /// absence needs no sync.
-    pub(super) fn store(&self, record: &Record) -> Result<(), DevError> {
+    pub(super) fn store(&self, console: &ConsoleSession, record: &Record) -> Result<(), DevError> {
         record.validate().map_err(|why| {
             DevError::Internal(format!("install record for {}: {why}", record.destination))
         })?;
@@ -260,7 +261,7 @@ impl Registry {
             .map_err(|e| registry_error(&self.dir, &e.to_string()))?;
         let json = serde_json::to_vec_pretty(record)
             .map_err(|e| DevError::Internal(format!("install record does not serialize: {e}")))?;
-        crate::atomic_write::replace_durable(&path, &json)
+        crate::atomic_write::replace_durable(console, &path, &json)
             .map_err(|e| registry_error(&path, &e.to_string()))
     }
 }
@@ -414,6 +415,7 @@ mod tests {
 
     #[test]
     fn a_record_round_trips_and_an_empty_one_is_removed() {
+        let console = &crate::output::ConsoleSession::new();
         let state = crate::test_scratch::scratch("install_step_registry", "round_trip");
         let registry = Registry::at(state.clone(), state.join("install"));
         let owner = Owner {
@@ -427,29 +429,33 @@ mod tests {
             prior: Some(owner),
         });
         record.parent = Some(DirId { dev: 1, ino: 2 });
-        registry.store(&record).unwrap();
+        registry.store(console, &record).unwrap();
         assert_eq!(registry.load("/x/y").unwrap(), Some(record.clone()));
         assert_eq!(registry.all().unwrap().records.len(), 1);
 
         record.settle(None);
-        registry.store(&record).unwrap();
+        registry.store(console, &record).unwrap();
         assert_eq!(registry.load("/x/y").unwrap(), None);
         assert!(registry.all().unwrap().records.is_empty());
     }
 
     #[test]
     fn a_record_for_another_destination_is_refused() {
+        let console = &crate::output::ConsoleSession::new();
         let state = crate::test_scratch::scratch("install_step_registry", "mismatch");
         let registry = Registry::at(state.clone(), state.join("install"));
         registry
-            .store(&Record::new(
-                "/a",
-                Some(Owner {
-                    project: "p".into(),
-                    step: "s".into(),
-                    fingerprint: "f".repeat(64),
-                }),
-            ))
+            .store(
+                console,
+                &Record::new(
+                    "/a",
+                    Some(Owner {
+                        project: "p".into(),
+                        step: "s".into(),
+                        fingerprint: "f".repeat(64),
+                    }),
+                ),
+            )
             .unwrap();
         std::fs::rename(registry.file_for("/a"), registry.file_for("/b")).unwrap();
         assert!(registry.load("/b").is_err());
