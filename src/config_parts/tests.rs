@@ -1635,14 +1635,14 @@ capture_env = ["  PBFHOGG*  ", "MALLOC_CONF"]
         let mut osc = HashMap::new();
         osc.insert(
             "4705".into(),
-            OscEntry {
+            RegisteredFile {
                 file: "dk-4705.osc.gz".into(),
                 xxhash: Some(pin('c')),
             },
         );
         osc.insert(
             "4706".into(),
-            OscEntry {
+            RegisteredFile {
                 file: "dk-4706.osc.gz".into(),
                 xxhash: None,
             },

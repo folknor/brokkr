@@ -59,24 +59,11 @@ impl Inputs {
         paths: &config::ResolvedPaths,
         project_root: &Path,
     ) -> Self {
-        let mut spelled = Vec::new();
-        for dataset in paths.datasets.values() {
-            let files = dataset
-                .pbf
-                .values()
-                .map(|e| &e.file)
-                .chain(dataset.osc.values().map(|e| &e.file))
-                .chain(dataset.pmtiles.values().map(|e| &e.file))
-                .chain(dataset.polygon.values().map(|e| &e.file))
-                .chain(dataset.snapshot.values().flat_map(|s| {
-                    s.pbf
-                        .values()
-                        .map(|e| &e.file)
-                        .chain(s.osc.values().map(|e| &e.file))
-                }));
-            spelled.extend(files.map(|file| paths.data_dir.join(file)));
-            spelled.extend(dataset.resolve_path(project_root));
-        }
+        let spelled = paths.datasets.values().flat_map(|dataset| {
+            dataset
+                .inputs(&paths.data_dir, project_root)
+                .map(|input| input.path)
+        });
         let cwd = std::env::current_dir().unwrap_or_else(|_| project_root.to_path_buf());
         let mut out = Self::none();
         for path in spelled {

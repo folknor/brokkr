@@ -6,7 +6,7 @@
 //! the writer's own construction rule (a retired library `run-N`), and never
 //! decodes a filename for meaning.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Write as _};
 use std::os::fd::AsRawFd as _;
@@ -559,36 +559,14 @@ impl<'a> PbfhoggLayout<'a> {
     /// name that reaches a configured input is not dropped here: clean holds
     /// every candidate against the inputs by identity before removing it.
     fn add_merged_pbf_caches(&self, files: &mut BTreeSet<PathBuf>) {
-        for dataset in self.paths.datasets.values() {
-            self.add_merged_names(files, "base", &dataset.pbf, &dataset.osc);
-            for (key, snapshot) in &dataset.snapshot {
-                // Snapshot PBFs can be diffed with their own OSC chain. A
-                // union of the configured chains also covers the resolver's
-                // base-OSC fallback without trying to decode a filename.
-                self.add_merged_names(files, key, &snapshot.pbf, &dataset.osc);
-                self.add_merged_names(files, key, &snapshot.pbf, &snapshot.osc);
-            }
-        }
-    }
-
-    fn add_merged_names(
-        &self,
-        files: &mut BTreeSet<PathBuf>,
-        snapshot_key: &str,
-        pbfs: &HashMap<String, config::PbfEntry>,
-        oscs: &HashMap<String, config::OscEntry>,
-    ) {
-        let scratch_dir = self.scratch();
-        for pbf in pbfs.values() {
-            for seq in oscs.keys() {
-                files.insert(Self::merged_pbf_cache(
-                    scratch_dir,
-                    Path::new(&pbf.file),
-                    snapshot_key,
-                    seq,
-                ));
-            }
-        }
+        let sources = self
+            .paths
+            .datasets
+            .values()
+            .flat_map(config::Dataset::legacy_merge_sources);
+        files.extend(sources.map(|(snapshot, pbf, seq)| {
+            Self::merged_pbf_cache(self.scratch(), pbf, snapshot, seq.as_str())
+        }));
     }
 }
 

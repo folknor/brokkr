@@ -81,7 +81,7 @@ pub fn collect(
         drives: collect_drives(paths),
         storage,
         tools: collect_tools(console, project, project_root, invocation_dir),
-        datasets: paths.dataset_status(console, project_root),
+        datasets: paths.dataset_status(project_root),
         user_config: collect_user_config(sources),
     }
 }
@@ -542,6 +542,7 @@ fn format_dataset(name: &str, status: &DatasetStatus) -> String {
             format!("{name} \u{2717} (hash mismatch, actual: {hash})")
         }
         DatasetStatus::Missing => format!("{name} \u{2717} (missing)"),
+        DatasetStatus::InspectError(why) => format!("{name} \u{2717} (cannot inspect: {why})"),
         DatasetStatus::NotRegularFile => format!("{name} \u{2717} (not a regular file)"),
         DatasetStatus::HashError(why) => format!("{name} \u{2717} (cannot hash: {why})"),
         DatasetStatus::NoFiles => format!("{name} (no files configured)"),

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use xxhash_rust::xxh3::Xxh3;
 
-use super::{FileStamp, HashCache, TreeDigest, Xxh128, hash_open_file_cached};
+use super::{DigestWork, FileStamp, TreeDigest, Xxh128, hash_open_file_cached};
 use crate::error::DevError;
 use crate::fs_probe::{PathPin, Pinned, ProcRoot};
 
@@ -22,7 +22,7 @@ enum Entry {
     File(Xxh128),
 }
 
-pub(super) fn compute(path: &Path, cache: &mut HashCache) -> Result<TreeDigest, DevError> {
+pub(super) fn compute(path: &Path, work: &mut DigestWork) -> Result<TreeDigest, DevError> {
     // Resolve the configured path normally. The pinned directory sets the
     // boundary for every lookup beneath it, even if it is a mount root.
     let root = OpenOptions::new()
@@ -35,6 +35,7 @@ pub(super) fn compute(path: &Path, cache: &mut HashCache) -> Result<TreeDigest, 
     let mut entries = Vec::new();
     let mut pending = vec![PathBuf::new()];
     while let Some(relative) = pending.pop() {
+        work.check_time()?;
         let location = path.join(&relative);
         let dir = open_beneath(&root, &relative, libc::O_DIRECTORY)
             .map_err(|e| lookup_error(&location, e))?;
@@ -44,12 +45,13 @@ pub(super) fn compute(path: &Path, cache: &mut HashCache) -> Result<TreeDigest, 
         let reader = std::fs::read_dir(format!("/proc/thread-self/fd/{}", dir.as_raw_fd()))
             .map_err(|e| DevError::io_at("cannot list tree digest directory", &location, e))?;
         for entry in reader {
+            work.visit_tree_entry()?;
             let entry = entry.map_err(|e| {
                 DevError::io_at("cannot read tree digest directory entry in", &location, e)
             })?;
             let child = relative.join(entry.file_name());
             let location = path.join(&child);
-            let entry = read_entry(&root, &child, &location, &proc, cache)?;
+            let entry = read_entry(&root, &child, &location, &proc, work)?;
             if matches!(entry, Entry::Directory) {
                 pending.push(child.clone());
             }
@@ -71,7 +73,7 @@ fn read_entry(
     relative: &Path,
     path: &Path,
     proc: &ProcRoot,
-    cache: &mut HashCache,
+    work: &mut DigestWork,
 ) -> Result<Entry, DevError> {
     let file = open_beneath(root, relative, 0).map_err(|e| lookup_error(path, e))?;
     match PathPin::from_file(file)
@@ -82,7 +84,7 @@ fn read_entry(
             let opened = pin
                 .reopen_verified(proc)
                 .map_err(|e| DevError::io_at("cannot reopen digest input", path, e))?;
-            hash_open_file_cached(path, opened, cache, || {
+            hash_open_file_cached(path, opened, work, || {
                 open_beneath(root, relative, 0)?.metadata()
             })
             .map(Entry::File)

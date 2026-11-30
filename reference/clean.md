@@ -62,6 +62,13 @@ case-folding filesystem defeated. Worktree purge, isolated targets,
 `cargo clean`, maintenance, lease reclamation and serve reconciliation
 carry their own ownership proofs and are not checked against inputs.
 
+Clean takes the configured input paths from the same dataset registry as
+bench binding and environment inventory. For retired merge-cache names,
+the registry yields the OSC keys from each named snapshot and from the
+primary chain. The retired merge operation could use either chain. Clean
+uses the keys as written and keeps the registered PBF stem in each cache
+name.
+
 Steps are independent. A failed removal, a failed listing in the isolated
 target sweep, or a target root Cargo cannot resolve is printed where it
 happens and counted, and the clean goes on; the count makes the exit an

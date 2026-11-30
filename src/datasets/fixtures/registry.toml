@@ -1,0 +1,51 @@
+project = "p"
+
+[data.workloads.w.bench]
+file = "examples/w.lua"
+xxhash = "00000000000000000000000000000001"
+
+[box]
+data = "/srv/data"
+features = ["f"]
+
+[box.datasets.denmark]
+download_date = "2026-02-20"
+
+[box.datasets.denmark.pbf.indexed]
+file = "dk.osm.pbf"
+xxhash = "00000000000000000000000000000002"
+seq = 4704
+
+[box.datasets.denmark.pbf.indexed.expect]
+diff = { "file" = "same" }
+
+[box.datasets.denmark.osc.4705]
+file = "dk-4705.osc.gz"
+
+[box.datasets.denmark.osc."04705"]
+file = "../external/dk.osc.gz"
+
+[box.datasets.denmark.osc."older.key"]
+file = "  "
+
+[box.datasets.denmark.pmtiles.world]
+file = "/mnt/data/world.pmtiles"
+
+[box.datasets.denmark.polygon.city]
+file = "city.geojson"
+
+[box.datasets.denmark.snapshot.s1.osc.99]
+file = "s1/dk-99.osc.gz"
+
+[box.datasets.denmark.snapshot.s1.pbf.raw]
+file = "s1/dk.osm.pbf"
+
+[box.datasets.delivery]
+path = "deliveries/a"
+xxh128 = "00000000000000000000000000000003"
+
+[box.datasets.unused]
+xxh128 = "00000000000000000000000000000004"
+
+[other.datasets.elsewhere.pbf.raw]
+file = "x.pbf"

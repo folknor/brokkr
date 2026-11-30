@@ -2,6 +2,8 @@
 // sections, textlint presets, script checks, `[[check]]`, `[test]` profiles
 // and quarantine, install steps and datasets. `include!`d into `config.rs`.
 
+use crate::datasets::registry::{BASE_SNAPSHOT, FileKind, SNAPSHOT};
+
 pub(crate) use crate::host::hostname::hostname;
 
 /// The obligations a profile claim places on config validation and check
@@ -2755,56 +2757,22 @@ mod retired_dataset_pin_tests {
 fn validate_datasets(hosts: &HashMap<String, HostConfig>) -> Result<(), DevError> {
     for (host, hc) in hosts {
         for (ds_name, ds) in &hc.datasets {
-            for (variant, entry) in &ds.pbf {
-                if entry.file.is_empty() {
-                    return Err(DevError::Config(format!(
-                        "{host}.datasets.{ds_name}.pbf.{variant}: file name is empty"
-                    )));
-                }
-            }
-            for (seq, entry) in &ds.osc {
-                if entry.file.is_empty() {
-                    return Err(DevError::Config(format!(
-                        "{host}.datasets.{ds_name}.osc.{seq}: file name is empty"
-                    )));
-                }
-            }
-            for (variant, entry) in &ds.pmtiles {
-                if entry.file.is_empty() {
-                    return Err(DevError::Config(format!(
-                        "{host}.datasets.{ds_name}.pmtiles.{variant}: file name is empty"
-                    )));
-                }
-            }
-            for (name, entry) in &ds.polygon {
-                validate_polygon_name(name).map_err(|e| {
-                    DevError::Config(format!("{host}.datasets.{ds_name}.polygon.{name}: {e}"))
+            for key in ds.snapshot.keys() {
+                validate_snapshot_key(key).map_err(|e| {
+                    DevError::Config(format!("{host}.datasets.{ds_name}.{SNAPSHOT}.{key}: {e}"))
                 })?;
-                if entry.file.is_empty() {
-                    return Err(DevError::Config(format!(
-                        "{host}.datasets.{ds_name}.polygon.{name}: file name is empty"
-                    )));
-                }
             }
-            for (snap_key, snap) in &ds.snapshot {
-                validate_snapshot_key(snap_key).map_err(|e| {
-                    DevError::Config(format!(
-                        "{host}.datasets.{ds_name}.snapshot.{snap_key}: {e}"
-                    ))
-                })?;
-                for (variant, entry) in &snap.pbf {
-                    if entry.file.is_empty() {
-                        return Err(DevError::Config(format!(
-                            "{host}.datasets.{ds_name}.snapshot.{snap_key}.pbf.{variant}: file name is empty"
-                        )));
-                    }
+            for entry in ds.files() {
+                let at = || {
+                    format!("{host}.datasets.{ds_name}.{}", entry.key.segments().join("."))
+                };
+                if entry.key.kind == FileKind::Polygon {
+                    validate_polygon_name(entry.key.name)
+                        .map_err(|e| DevError::Config(format!("{}: {e}", at())))?;
                 }
-                for (seq, entry) in &snap.osc {
-                    if entry.file.is_empty() {
-                        return Err(DevError::Config(format!(
-                            "{host}.datasets.{ds_name}.snapshot.{snap_key}.osc.{seq}: file name is empty"
-                        )));
-                    }
+                // File names are literal, including names made of spaces.
+                if entry.file.is_empty() {
+                    return Err(DevError::Config(format!("{}: file name is empty", at())));
                 }
             }
         }
@@ -2816,11 +2784,10 @@ fn validate_datasets(hosts: &HashMap<String, HostConfig>) -> Result<(), DevError
 /// sentinel `base` (which the CLI uses to refer to the dataset's legacy
 /// top-level pbf/osc data).
 pub(crate) fn validate_snapshot_key(key: &str) -> Result<(), String> {
-    if key == "base" {
-        return Err(
-            "'base' is a reserved snapshot name (CLI sentinel for the dataset's primary data)"
-                .into(),
-        );
+    if key == BASE_SNAPSHOT {
+        return Err(format!(
+            "'{BASE_SNAPSHOT}' is a reserved snapshot name (CLI sentinel for the dataset's primary data)"
+        ));
     }
     if key.is_empty() {
         return Err("snapshot key must not be empty".into());

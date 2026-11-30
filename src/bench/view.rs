@@ -25,10 +25,14 @@
 //! drifted pin can be named.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 
+use serde::Deserialize;
+
 use super::{json, lua};
-use crate::preflight::TreeDigestVersion;
+use crate::datasets::registry::{BASE_SNAPSHOT, FileKey, FileKind, SNAPSHOT};
+use crate::preflight::{TreeDigestVersion, Xxh128};
 
 /// A config path as segments: a key may hold a dot, so a joined string
 /// would alias two nodes.
@@ -41,12 +45,37 @@ pub(crate) struct FileNode {
     pub(crate) field: &'static str,
     /// The path, absolute.
     pub(crate) path: PathBuf,
-    /// The pin as written, when the entry has one.
-    pub(crate) pin: Option<String>,
+    pub(crate) pin: Option<Pin>,
     /// Where the pin is (or would be) in the composed config.
     pub(crate) pin_at: Segments,
     /// The codec if this is a plain dataset's path and names a directory.
     pub(crate) tree: Option<TreeDigestVersion>,
+}
+
+/// A registry pin has already been decoded at config load. Project data and
+/// historical pins retain their original spelling for bind-time diagnostics.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum Pin {
+    Registered(Xxh128),
+    Raw(String),
+}
+
+impl Pin {
+    pub(crate) fn parse(&self) -> Result<Xxh128, String> {
+        match self {
+            Self::Registered(expected) => Ok(*expected),
+            Self::Raw(text) => text.parse(),
+        }
+    }
+}
+
+impl fmt::Debug for Pin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Registered(expected) => fmt::Debug::fmt(expected, f),
+            Self::Raw(text) => fmt::Debug::fmt(text, f),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -152,14 +181,108 @@ fn dataset_view(
     project_root: &Path,
     files: &mut BTreeMap<Segments, FileNode>,
 ) {
+    if let Ok(registry) = crate::config::Dataset::deserialize(dataset.clone()) {
+        for input in registry.inputs(data_dir, project_root) {
+            let relative = input.key.map_or_else(Vec::new, FileKey::segments);
+            let Some(entry) = table_at_mut(dataset, &relative) else {
+                continue;
+            };
+            let segments: Vec<String> = relative.into_iter().map(str::to_owned).collect();
+            let field = input.pin.path_field();
+            entry.insert(field.into(), path_value(&input.path));
+            let at = [at, &segments].concat();
+            let raw = [raw, &segments].concat();
+            files.insert(
+                at.clone(),
+                FileNode {
+                    field,
+                    path: input.path,
+                    pin: input.pin.expected().map(Pin::Registered),
+                    pin_at: [raw.as_slice(), &[input.pin.pin_field().to_owned()]].concat(),
+                    tree: input.pin.tree(),
+                },
+            );
+            // Retired verdict maps take literal OSC keys. The old recursive
+            // view treated a verdict keyed "file" as a nested file entry.
+            if input.key.is_some_and(|key| key.kind == FileKind::Pbf)
+                && let Some(diff) = table_at_mut(entry, &["expect", "diff"])
+                && diff.contains_key("file")
+            {
+                let suffix = ["expect".to_owned(), "diff".to_owned()];
+                let at = [at.as_slice(), &suffix].concat();
+                let raw = [raw.as_slice(), &suffix].concat();
+                walk_files(diff, Some(&at), &raw, data_dir, files);
+            }
+        }
+    } else {
+        // The live loader validates datasets. Keep the original projection
+        // for older stored tables whose schema predates the typed registry.
+        legacy_dataset_view(dataset, at, raw, data_dir, project_root, files);
+    }
+    // The primary as a snapshot beside the named ones, whose files are the
+    // primary's and whose pins are the primary's pins.
+    let mut base = toml::Table::new();
+    for section in [FileKind::Pbf.table(), FileKind::Osc.table()] {
+        let entries = match dataset.get(section) {
+            Some(value @ toml::Value::Table(_)) => value.clone(),
+            _ => toml::Value::Table(toml::Table::new()),
+        };
+        base.insert(section.into(), entries);
+        let from = [at, &[section.to_owned()]].concat();
+        let to = [
+            at,
+            &[SNAPSHOT.into(), BASE_SNAPSHOT.into(), section.to_owned()],
+        ]
+        .concat();
+        let copies: Vec<(Segments, FileNode)> = files
+            .range(from.clone()..)
+            .take_while(|(path, _)| path.starts_with(&from))
+            .map(|(path, node)| ([to.as_slice(), &path[from.len()..]].concat(), node.clone()))
+            .collect();
+        files.extend(copies);
+    }
+    if let Some(date) = dataset.get("download_date") {
+        base.insert("download_date".into(), date.clone());
+    }
+    match dataset.get_mut(SNAPSHOT) {
+        Some(toml::Value::Table(snapshots)) => {
+            snapshots.insert(BASE_SNAPSHOT.into(), toml::Value::Table(base));
+        }
+        _ => {
+            let mut snapshots = toml::Table::new();
+            snapshots.insert(BASE_SNAPSHOT.into(), toml::Value::Table(base));
+            dataset.insert(SNAPSHOT.into(), toml::Value::Table(snapshots));
+        }
+    }
+}
+
+fn table_at_mut<'a>(
+    mut table: &'a mut toml::Table,
+    segments: &[&str],
+) -> Option<&'a mut toml::Table> {
+    for segment in segments {
+        table = table.get_mut(*segment)?.as_table_mut()?;
+    }
+    Some(table)
+}
+
+fn legacy_dataset_view(
+    dataset: &mut toml::Table,
+    at: &[String],
+    raw: &[String],
+    data_dir: &Path,
+    project_root: &Path,
+    files: &mut BTreeMap<Segments, FileNode>,
+) {
     if let Some(toml::Value::String(path)) = dataset.get("path") {
-        let path = resolve(project_root, path);
+        let path = project_root.join(path);
+        let pin_at = [raw, &["xxh128".to_owned()]].concat();
         files.insert(
             at.to_vec(),
             FileNode {
                 field: "path",
-                pin: dataset.get("xxh128").map(pin_text),
-                pin_at: [raw, &["xxh128".to_owned()]].concat(),
+                pin: dataset.get("xxh128").map(raw_pin),
+                pin_at,
                 path: path.clone(),
                 // Live configs have already validated this field. The view
                 // also reads stored TOML, which can predate the selector.
@@ -181,37 +304,6 @@ fn dataset_view(
         let raw = [raw, std::slice::from_ref(key)].concat();
         walk_value(value, Some(&at), &raw, data_dir, files);
     }
-    // The primary as a snapshot beside the named ones, whose files are the
-    // primary's and whose pins are the primary's pins.
-    let mut base = toml::Table::new();
-    for section in ["pbf", "osc"] {
-        let entries = match dataset.get(section) {
-            Some(value @ toml::Value::Table(_)) => value.clone(),
-            _ => toml::Value::Table(toml::Table::new()),
-        };
-        base.insert(section.into(), entries);
-        let from = [at, &[section.to_owned()]].concat();
-        let to = [at, &["snapshot".into(), "base".into(), section.to_owned()]].concat();
-        let copies: Vec<(Segments, FileNode)> = files
-            .range(from.clone()..)
-            .take_while(|(path, _)| path.starts_with(&from))
-            .map(|(path, node)| ([to.as_slice(), &path[from.len()..]].concat(), node.clone()))
-            .collect();
-        files.extend(copies);
-    }
-    if let Some(date) = dataset.get("download_date") {
-        base.insert("download_date".into(), date.clone());
-    }
-    match dataset.get_mut("snapshot") {
-        Some(toml::Value::Table(snapshots)) => {
-            snapshots.insert("base".into(), toml::Value::Table(base));
-        }
-        _ => {
-            let mut snapshots = toml::Table::new();
-            snapshots.insert("base".into(), toml::Value::Table(base));
-            dataset.insert("snapshot".into(), toml::Value::Table(snapshots));
-        }
-    }
 }
 
 /// Make every file entry at or below `table` absolute against `base`,
@@ -226,14 +318,15 @@ fn walk_files(
     files: &mut BTreeMap<Segments, FileNode>,
 ) {
     if let Some(toml::Value::String(file)) = table.get("file") {
-        let path = resolve(base, file);
+        let path = base.join(file);
         if let Some(at) = at {
+            let pin_at = [raw, &["xxhash".to_owned()]].concat();
             files.insert(
                 at.to_vec(),
                 FileNode {
                     field: "file",
-                    pin: table.get("xxhash").map(pin_text),
-                    pin_at: [raw, &["xxhash".to_owned()]].concat(),
+                    pin: table.get("xxhash").map(raw_pin),
+                    pin_at,
                     path: path.clone(),
                     tree: None,
                 },
@@ -267,25 +360,12 @@ fn walk_value(
     }
 }
 
-/// A pin as written: a string as it is, anything else as its TOML text,
-/// which no digest parses, so a malformed pin is refused when bound rather
-/// than read as no pin.
-fn pin_text(value: &toml::Value) -> String {
-    match value {
-        toml::Value::String(text) => text.clone(),
-        other => other.to_string(),
-    }
-}
-
-/// `rel` against `base`, an absolute `rel` as it is (as the typed resolver
-/// does).
-fn resolve(base: &Path, rel: &str) -> PathBuf {
-    let path = Path::new(rel);
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        base.join(path)
-    }
+fn raw_pin(value: &toml::Value) -> Pin {
+    Pin::Raw(
+        value
+            .as_str()
+            .map_or_else(|| value.to_string(), str::to_owned),
+    )
 }
 
 fn path_value(path: &Path) -> toml::Value {

@@ -13,54 +13,11 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::error::DevError;
 use crate::project::Project;
 use crate::datasets::{Bbox, ElementIdList};
+use crate::datasets::registry::{RegisteredFile, SequenceKey};
 
 // ---------------------------------------------------------------------------
 // Data structures
 // ---------------------------------------------------------------------------
-
-/// The one bbox text parser used by clap and host dataset deserialization.
-/// `datasets::Bbox::parse` owns the token and finite-number parsing; this
-/// adapter adds the geographic bounds and min/max ordering required by every
-/// configured or CLI bbox.
-impl FromStr for Bbox {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let bbox = Self::parse(value).map_err(|error| error.to_string())?;
-        let [lon_min, lat_min, lon_max, lat_max] = bbox.coordinates();
-        if !(-180.0..=180.0).contains(&lon_min) || !(-180.0..=180.0).contains(&lon_max) {
-            return Err(format!(
-                "bbox longitude coordinates must be between -180 and 180: '{value}'"
-            ));
-        }
-        if !(-90.0..=90.0).contains(&lat_min) || !(-90.0..=90.0).contains(&lat_max) {
-            return Err(format!(
-                "bbox latitude coordinates must be between -90 and 90: '{value}'"
-            ));
-        }
-        if lon_min > lon_max {
-            return Err(format!(
-                "bbox longitude minimum ({lon_min}) must be <= maximum ({lon_max})"
-            ));
-        }
-        if lat_min > lat_max {
-            return Err(format!(
-                "bbox latitude minimum ({lat_min}) must be <= maximum ({lat_max})"
-            ));
-        }
-        Ok(bbox)
-    }
-}
-
-impl<'de> Deserialize<'de> for Bbox {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let value = String::deserialize(deserializer)?;
-        value.parse().map_err(de::Error::custom)
-    }
-}
 
 #[derive(Debug)]
 pub struct DevConfig {
@@ -1991,31 +1948,6 @@ where
     Ok(out)
 }
 
-/// A single OSC diff file entry, keyed by sequence number.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OscEntry {
-    pub file: String,
-    pub xxhash: Option<FileDigest>,
-}
-
-/// A PMTiles archive entry, keyed by variant name (e.g. "elivagar").
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PmtilesEntry {
-    pub file: String,
-    pub xxhash: Option<FileDigest>,
-}
-
-/// A GeoJSON polygon extract region, keyed by a name matching
-/// `[A-Za-z0-9_-]+` (pbfhogg's extract `--polygon` and `polygon_file`).
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PolygonEntry {
-    pub file: String,
-    pub xxhash: Option<FileDigest>,
-}
-
 /// A historical snapshot of a dataset - a different point-in-time capture
 /// of the same region, available in the script-bench resolved view.
 ///
@@ -2034,7 +1966,7 @@ pub struct Snapshot {
     pub pbf: HashMap<String, PbfEntry>,
     /// OSC files keyed by sequence number, available in the resolved view.
     #[serde(default)]
-    pub osc: HashMap<String, OscEntry>,
+    pub osc: HashMap<SequenceKey, RegisteredFile>,
 }
 
 /// A dataset with structured PBF variants, multiple OSC entries, and zero
@@ -2069,14 +2001,14 @@ pub struct Dataset {
     pub pbf: HashMap<String, PbfEntry>,
     /// OSC files keyed by sequence number, anchored to the primary PBF.
     #[serde(default)]
-    pub osc: HashMap<String, OscEntry>,
+    pub osc: HashMap<SequenceKey, RegisteredFile>,
     /// PMTiles archives keyed by variant name (e.g. "elivagar").
     #[serde(default)]
-    pub pmtiles: HashMap<String, PmtilesEntry>,
+    pub pmtiles: HashMap<String, RegisteredFile>,
     /// GeoJSON extract regions keyed by name (pbfhogg): dataset-level like
     /// `bbox`, shared by every variant and snapshot.
     #[serde(default)]
-    pub polygon: HashMap<String, PolygonEntry>,
+    pub polygon: HashMap<String, RegisteredFile>,
     /// Additional historical snapshots keyed by snapshot name (e.g. a date
     /// like "20260411"). The reserved name "base" is rejected at parse time
     /// because it's the CLI sentinel for the legacy top-level data.
@@ -2122,22 +2054,6 @@ pub struct Dataset {
     /// unless this dataset opts into another version.
     #[serde(default)]
     pub tree_digest: TreeDigestVersion,
-}
-
-impl Dataset {
-    /// Absolute path to a plain input, if this dataset is one.
-    ///
-    /// Relative registrations resolve against the directory holding
-    /// `brokkr.toml`; absolute ones pass through, because a delivery commonly
-    /// sits outside the repository.
-    pub fn resolve_path(&self, project_root: &Path) -> Option<PathBuf> {
-        let path = self.path.as_ref()?;
-        Some(if path.is_absolute() {
-            path.clone()
-        } else {
-            project_root.join(path)
-        })
-    }
 }
 
 impl DevConfig {

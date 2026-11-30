@@ -129,12 +129,3 @@ Sites: `src/output/child.rs`, `src/litehtml/capture.js`, `scripts/litehtml-prepa
 Capture now takes layout and body height in one evaluation followed at once by the screenshot, and Node now starts Chrome itself inside the supervised process group, so the deadline and interrupt reach the browser. The preprocessing scripts stream UTF-8 into Cheerio's parser. Still open: a Chrome descendant that detaches into its own group escapes that group. Layout and screenshot can still see different frames. Sandboxing stays off with scripts and network on, the documented trusted-input boundary. The parsed tree and the full offender ranking stay in memory. Renderer-side allocation limits live in litehtml-rs and sluggrs, and no browser fidelity fixtures exist. The launch uses `PipeTransport` from Puppeteer's exported internals, so a Puppeteer upgrade must recheck it.
 Enforcement: a delegated kernel scope for capture, a chosen frame-control policy with fidelity fixtures, and producer limits in the sibling tools.
 Reported by: visual-projects.
-
-## Datasets
-
-## STORE-045 - Dataset paths and identity have several owners
-
-Sites: `src/datasets/status.rs`, `src/bench/view.rs`, `src/clean/layout.rs`, `src/config_parts/parser.rs`, `src/config_parts/schema.rs`, `src/bench/params.rs`, `../pbfhogg/crates/devkit/src/registry.rs`, `../pbfhogg/crates/devkit/src/selection.rs`, `docs/brokkr.toml.datasets.md`.
-Inventory enumerates file kinds, the bench view walks raw TOML, and cleanup reconstructs PBF and OSC paths itself, including the `base` sentinel and an old OSC fallback. Brokkr accepts a whitespace-only file name and arbitrary OSC keys, while pbfhogg trims and needs canonical sequences. The `Bbox` invariant is split between a public parser and `FromStr`, and pbfhogg has its own with a different range policy. `path` and `xxh128` are independently optional, so a pin with no path loads and does nothing. "Under data" is only documentation. Inventory rehashes aliases, has no work budget, conflates unreadable with absent, and keeps only the first line of errors. Validation defects are in `bugs.md`.
-Enforcement: one typed registry (file, tree, sequence, bounds and pin types) used by inventory, binding, cleanup and standalone consumers, with shared config fixtures. The devkit parser divergence is filed as pbfhogg#86.
-Reported by: visual-projects.

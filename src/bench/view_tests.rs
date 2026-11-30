@@ -19,38 +19,7 @@ fn get<'a>(table: &'a toml::Table, path: &[&str]) -> &'a toml::Value {
     &current[*last]
 }
 
-const CONFIG: &str = r#"
-project = "p"
-
-[data.workloads.w.bench]
-file = "examples/w.lua"
-xxhash = "00000000000000000000000000000001"
-
-[box]
-data = "/srv/data"
-features = ["f"]
-
-[box.datasets.denmark]
-download_date = "2026-02-20"
-
-[box.datasets.denmark.pbf.indexed]
-file = "dk.osm.pbf"
-xxhash = "00000000000000000000000000000002"
-seq = 4704
-
-[box.datasets.denmark.osc.4705]
-file = "dk-4705.osc.gz"
-
-[box.datasets.denmark.snapshot.s1.pbf.raw]
-file = "s1/dk.osm.pbf"
-
-[box.datasets.delivery]
-path = "deliveries/a"
-xxh128 = "00000000000000000000000000000003"
-
-[other.datasets.elsewhere.pbf.raw]
-file = "x.pbf"
-"#;
+const CONFIG: &str = include_str!("../datasets/fixtures/registry.toml");
 
 #[test]
 fn the_selected_hosts_datasets_resolve_and_other_hosts_drop_out() {
@@ -102,7 +71,12 @@ fn the_selected_hosts_datasets_resolve_and_other_hosts_drop_out() {
         .unwrap();
     assert_eq!(pbf.field, "file");
     assert_eq!(pbf.tree, None);
-    assert_eq!(pbf.pin.as_deref(), Some("00000000000000000000000000000002"));
+    assert_eq!(
+        pbf.pin,
+        Some(Pin::Registered(
+            "00000000000000000000000000000002".parse().unwrap()
+        ))
+    );
     assert_eq!(
         pbf.pin_at,
         at(&["box", "datasets", "denmark", "pbf", "indexed", "xxhash"])
@@ -124,6 +98,21 @@ fn the_selected_hosts_datasets_resolve_and_other_hosts_drop_out() {
         at(&["data", "workloads", "w", "bench", "xxhash"])
     );
     assert!(view.file(&at(&["datasets", "denmark", "pbf"])).is_none());
+    let legacy = ["datasets", "denmark", "pbf", "indexed", "expect", "diff"];
+    assert_eq!(
+        view.file(&at(&legacy)).unwrap().path,
+        Path::new("/srv/data/same")
+    );
+    assert!(view.file(&at(&["datasets", "unused"])).is_none());
+    for (kind, key, path) in [
+        ("osc", "04705", "/srv/data/../external/dk.osc.gz"),
+        ("osc", "older.key", "/srv/data/  "),
+        ("pmtiles", "world", "/mnt/data/world.pmtiles"),
+        ("polygon", "city", "/srv/data/city.geojson"),
+    ] {
+        let node = view.file(&at(&["datasets", "denmark", kind, key])).unwrap();
+        assert_eq!(node.path, Path::new(path));
+    }
 }
 
 #[test]

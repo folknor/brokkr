@@ -11,10 +11,11 @@ use crate::output::ConsoleSession;
 mod cache;
 mod tree_v1;
 
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::{File, Metadata};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
@@ -301,45 +302,130 @@ fn path_digest(
 ) -> Result<PathDigest, DevError> {
     let meta = std::fs::metadata(path)
         .map_err(|e| DevError::io_at("cannot inspect digest input", path, e))?;
-    if meta.is_dir() {
-        // Deliberately not cached against the directory's own mtime: a
-        // directory's mtime tracks its entry list, not its contents, so a file
-        // rewritten in place leaves it untouched and the cache would serve a
-        // digest for data that no longer exists. The per-file caches inside the
-        // fold are what keep a multi-gigabyte delivery from being re-read.
-        let mut cache = HashCache::load(project_root);
-        let digest = match version {
-            TreeDigestVersion::Legacy => compute_legacy_tree_digest(path, &mut cache),
-            TreeDigestVersion::V1 => tree_v1::compute(path, &mut cache),
-        };
-        // Keep stable file digests even if a later entry refused the tree.
-        if save_cache {
-            cache.save(console);
-        }
-        return digest.map(PathDigest::Tree);
-    }
-    if !meta.is_file() {
-        // A FIFO would block, a device hash whatever it yields (forever, for
-        // `/dev/zero`): no content a pin can describe.
+    if !(meta.is_dir() || meta.is_file()) {
+        // A FIFO would block, a device could provide non-ending data.
         return Err(DevError::Preflight(vec![format!(
             "{} is neither a regular file nor a directory: no digest can cover it",
             crate::output::path(path)
         )]));
     }
-    let mut cache = HashCache::load(project_root);
-    let digest = hash_file_cached(path, LeafSymlinks::Follow, &mut cache)?;
+
+    let mut work = DigestWork {
+        cache: HashCache::load(project_root),
+        inventory: None,
+    };
+    let digest = if meta.is_dir() {
+        work.tree(path, version).map(PathDigest::Tree)
+    } else {
+        work.file(path).map(PathDigest::File)
+    };
+    // Keep stable file digests even if a later entry refused the tree.
     if save_cache {
-        cache.save(console);
+        work.cache.save(console);
     }
-    Ok(PathDigest::File(FileDigest::new(digest)))
+    digest
 }
 
-/// One file's digest through `cache`: a hit when the file's stamp matches the
+const INVENTORY_TIME: Duration = Duration::from_secs(300);
+const INVENTORY_TREE_ENTRIES: usize = 250_000;
+
+/// State shared by the codecs. Inventory starts one bounded, read-only
+/// session for the whole report. Bench verification still digests any
+/// supported input to completion.
+pub(crate) struct DigestWork {
+    cache: HashCache,
+    inventory: Option<Inventory>,
+}
+
+struct Inventory {
+    deadline: Instant,
+    remaining_tree_entries: usize,
+    files: HashMap<FileStamp, Xxh128>,
+    trees: HashMap<(PathBuf, TreeDigestVersion), TreeDigest>,
+}
+
+impl DigestWork {
+    pub(crate) fn inventory(project_root: &Path) -> Self {
+        let deadline = Instant::now() + INVENTORY_TIME;
+        Self {
+            cache: HashCache::load(project_root),
+            inventory: Some(Inventory {
+                deadline,
+                remaining_tree_entries: INVENTORY_TREE_ENTRIES,
+                files: HashMap::new(),
+                trees: HashMap::new(),
+            }),
+        }
+    }
+
+    pub(crate) fn check_time(&self) -> Result<(), DevError> {
+        if self
+            .inventory
+            .as_ref()
+            .is_some_and(|work| Instant::now() >= work.deadline)
+        {
+            return Err(DevError::Preflight(vec![format!(
+                "dataset inventory reached its {} second digest budget",
+                INVENTORY_TIME.as_secs()
+            )]));
+        }
+        Ok(())
+    }
+
+    fn visit_tree_entry(&mut self) -> Result<(), DevError> {
+        self.check_time()?;
+        if let Some(work) = &mut self.inventory {
+            work.remaining_tree_entries =
+                work.remaining_tree_entries.checked_sub(1).ok_or_else(|| {
+                    DevError::Preflight(vec![format!(
+                        "dataset inventory reached its {INVENTORY_TREE_ENTRIES} tree entry budget"
+                    )])
+                })?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn file(&mut self, path: &Path) -> Result<FileDigest, DevError> {
+        self.check_time()?;
+        hash_file_cached(path, LeafSymlinks::Follow, self).map(FileDigest::new)
+    }
+
+    pub(crate) fn tree(
+        &mut self,
+        path: &Path,
+        version: TreeDigestVersion,
+    ) -> Result<TreeDigest, DevError> {
+        self.check_time()?;
+        // A directory mtime cannot validate its contents across requests.
+        // Inside one report, share an exact path and codec only. An alias
+        // can reach the same directory through a different mount layout.
+        let key = self.inventory.as_ref().map(|_| (path.to_owned(), version));
+        if let Some(hit) = self
+            .inventory
+            .as_ref()
+            .zip(key.as_ref())
+            .and_then(|(work, key)| work.trees.get(key))
+        {
+            return Ok(*hit);
+        }
+        let digest = match version {
+            TreeDigestVersion::Legacy => compute_legacy_tree_digest(path, self),
+            TreeDigestVersion::V1 => tree_v1::compute(path, self),
+        }?;
+        self.check_time()?;
+        if let Some((work, key)) = self.inventory.as_mut().zip(key) {
+            work.trees.insert(key, digest);
+        }
+        Ok(digest)
+    }
+}
+
+/// One file's digest through the cache: a hit when the file's stamp matches the
 /// recorded one, otherwise a full read, recorded for the next caller.
 fn hash_file_cached(
     path: &Path,
     symlinks: LeafSymlinks,
-    cache: &mut HashCache,
+    work: &mut DigestWork,
 ) -> Result<Xxh128, DevError> {
     // Resolve through the regular-file probe for both hits and misses. The
     // descriptor identifies the filesystem and the bytes to read on a miss.
@@ -351,7 +437,7 @@ fn hash_file_cached(
             crate::output::path(path)
         )]));
     };
-    hash_open_file_cached(path, opened, cache, || match symlinks {
+    hash_open_file_cached(path, opened, work, || match symlinks {
         LeafSymlinks::Follow => std::fs::metadata(path),
         LeafSymlinks::Reject => std::fs::symlink_metadata(path),
     })
@@ -362,19 +448,32 @@ fn hash_file_cached(
 fn hash_open_file_cached(
     path: &Path,
     (mut file, meta): (File, Metadata),
-    cache: &mut HashCache,
+    work: &mut DigestWork,
     inspect_name: impl FnOnce() -> std::io::Result<Metadata>,
 ) -> Result<Xxh128, DevError> {
     let stamp = FileStamp::of(&meta);
-    let candidate = cache.candidate(&file, stamp);
+    work.check_time()?;
+    // The descriptor stamp identifies a hard link, symlink target, or repeat
+    // spelling within this report. Persistent hits keep their stricter
+    // mount and age checks.
+    if let Some(hit) = work
+        .inventory
+        .as_ref()
+        .and_then(|work| work.files.get(&stamp))
+    {
+        return Ok(*hit);
+    }
+    let candidate = work.cache.candidate(&file, stamp);
     if let Some(candidate) = candidate
-        && let Some(hit) = cache.lookup(candidate)
+        && let Some(hit) = work.cache.lookup(candidate)
     {
         return Ok(hit);
     }
-    let digest = hash_file_stable(path, &mut file, stamp, inspect_name)?;
-    if let Some(candidate) = candidate {
-        cache.record(candidate, digest);
+    let digest = hash_file_stable(path, &mut file, stamp, inspect_name, work)?;
+    if let Some(inventory) = &mut work.inventory {
+        inventory.files.insert(stamp, digest);
+    } else if let Some(candidate) = candidate {
+        work.cache.record(candidate, digest);
     }
     Ok(digest)
 }
@@ -410,9 +509,14 @@ fn hash_file_stable(
     file: &mut File,
     before: FileStamp,
     inspect_name: impl FnOnce() -> std::io::Result<Metadata>,
+    work: &DigestWork,
 ) -> Result<Xxh128, DevError> {
-    let hasher = hash_stream(FILE_HASH_BUFFER_BYTES, |buf| file.read(buf))
-        .map_err(|e| DevError::io_at("cannot read digest input", path, e))?;
+    let hasher = hash_stream(FILE_HASH_BUFFER_BYTES, |buf| {
+        work.check_time()?;
+        file.read(buf)
+            .map_err(|e| DevError::io_at("cannot read digest input", path, e))
+    })?;
+    work.check_time()?;
     let after = file
         .metadata()
         .map_err(|e| DevError::io_at("cannot recheck the open digest input", path, e))?;
@@ -621,6 +725,49 @@ fn read_historical_file_digest(
 }
 
 #[cfg(test)]
+mod inventory_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn inventory_shares_aliases_and_bounds_both_tree_codecs() {
+        let root = crate::test_scratch::scratch("preflight", "inventory_budget");
+        let file = root.join("input");
+        let tree = root.join("tree");
+        std::fs::write(&file, b"content").unwrap();
+        std::fs::create_dir(&tree).unwrap();
+        let alias = tree.join("alias");
+        std::fs::hard_link(&file, &alias).unwrap();
+
+        let mut work = DigestWork::inventory(&root);
+        assert_eq!(work.file(&file).unwrap(), work.file(&alias).unwrap());
+        assert_eq!(work.inventory.as_ref().unwrap().files.len(), 1);
+
+        work.inventory.as_mut().unwrap().remaining_tree_entries = 1;
+        let legacy = work.tree(&tree, TreeDigestVersion::Legacy).unwrap();
+        assert_eq!(legacy, work.tree(&tree, TreeDigestVersion::Legacy).unwrap());
+        assert!(
+            work.tree(&tree, TreeDigestVersion::V1)
+                .unwrap_err()
+                .to_string()
+                .contains("tree entry budget")
+        );
+        assert!(work.file(&file).is_ok());
+
+        work.inventory.as_mut().unwrap().remaining_tree_entries = 1;
+        work.tree(&tree, TreeDigestVersion::V1).unwrap();
+        work.inventory.as_mut().unwrap().deadline = Instant::now();
+        assert!(
+            work.file(&file)
+                .unwrap_err()
+                .to_string()
+                .contains("second digest budget")
+        );
+    }
+}
+
+#[cfg(test)]
 mod historical_digest_tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
@@ -734,9 +881,9 @@ mod historical_digest_tests {
 ///
 /// A tree with no files or links is refused. The legacy codec treats a
 /// directory with no digestible entries as a likely wrong path.
-fn compute_legacy_tree_digest(root: &Path, cache: &mut HashCache) -> Result<TreeDigest, DevError> {
+fn compute_legacy_tree_digest(root: &Path, work: &mut DigestWork) -> Result<TreeDigest, DevError> {
     let mut entries: Vec<(String, Xxh128)> = Vec::new();
-    collect_tree_entries(root, cache, &mut entries)?;
+    collect_tree_entries(root, work, &mut entries)?;
 
     if entries.is_empty() {
         return Err(DevError::Preflight(vec![format!(
@@ -766,17 +913,18 @@ fn compute_legacy_tree_digest(root: &Path, cache: &mut HashCache) -> Result<Tree
 /// Walk `dir`, pushing `(path relative to root, digest)` for every entry.
 fn collect_tree_entries(
     root: &Path,
-    cache: &mut HashCache,
+    work: &mut DigestWork,
     out: &mut Vec<(String, Xxh128)>,
 ) -> Result<(), DevError> {
     // The final sort determines the digest order. Visit each directory with
-    // one open reader, regardless of depth. An entry or time limit could
-    // refuse a previously valid dataset pin, so finish the full walk.
+    // one open reader, regardless of depth.
     let mut pending = vec![root.to_owned()];
     while let Some(dir) = pending.pop() {
+        work.check_time()?;
         let entries = std::fs::read_dir(&dir)
             .map_err(|e| DevError::io_at("cannot open directory", &dir, e))?;
         for entry in entries {
+            work.visit_tree_entry()?;
             let entry =
                 entry.map_err(|e| DevError::io_at("cannot read directory entry in", &dir, e))?;
             let path = entry.path();
@@ -801,7 +949,7 @@ fn collect_tree_entries(
                 hasher.update(target.as_os_str().as_encoded_bytes());
                 Xxh128(hasher.digest128().to_be_bytes())
             } else if meta.is_file() {
-                hash_file_cached(&path, LeafSymlinks::Reject, cache)?
+                hash_file_cached(&path, LeafSymlinks::Reject, work)?
             } else {
                 // Special files have no finite content a pin can describe.
                 return Err(DevError::Preflight(vec![format!(
@@ -817,7 +965,7 @@ fn collect_tree_entries(
 }
 
 /// Metadata used to check a read and to match a cache entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct FileStamp {
     mtime_ns: i128,
     ctime_ns: i128,

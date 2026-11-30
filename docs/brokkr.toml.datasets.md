@@ -17,7 +17,10 @@ host-scoped: they live under `[HOSTNAME.datasets.NAME]`, never in a global
 You can keep host dataset blocks in a file shared between projects and pull
 them in with `include` (`brokkr man config include`). Registration edits the
 file that defines the dataset, not necessarily `brokkr.toml`. The `data` and
-dataset `file` paths still resolve against each including project's root.
+plain dataset `path` values resolve against each including project's root.
+Relative `file` paths resolve against the host's `data` directory. brokkr
+keeps spaces in filenames and accepts absolute paths and parent components
+(`..`), including paths that reach outside `data`.
 
 ## Dataset structure
 
@@ -42,8 +45,10 @@ fields:
   are `"XXHASH+XXHASH"`, in either order and hex case; values are `"same"`
   or `"differs"`. Invalid digests and duplicate unordered pairs still fail
   load.
-- **`osc.SEQ`**: OSC diff file entries keyed by sequence number. Each has
-  `file` and an optional `xxhash` (XXH128).
+- **`osc.SEQ`**: OSC diff file entries keyed by sequence, with `file` and an
+  optional `xxhash` (XXH128). Use decimal sequence numbers for consumers
+  that require them. brokkr keeps the key as written, so `4705` and
+  `04705` select different entries and existing nonnumeric keys still load.
 - **`snapshot.KEY`**: another point-in-time capture of the dataset. It has
   its own `pbf.VARIANT` and `osc.SEQ` tables, shaped like the top-level ones
   and resolved under the same data directory. The top-level tables are the
@@ -56,9 +61,8 @@ fields:
   them in the resolved view.
 - **`polygon.NAME`** (pbfhogg, optional): GeoJSON extract regions keyed by a
   name matching `[a-zA-Z0-9_-]+`. They're dataset-level like `bbox`, shared
-  by every variant and snapshot. Each has `file` (under the data directory,
-  like every entry) and an optional `xxhash` (XXH128). `brokkr env` and
-  script benches can use them.
+  by every variant and snapshot. Each has `file` and an optional `xxhash`
+  (XXH128). `brokkr env` and script benches can use them.
 - **`origin`, `download_date`, `bbox`**: top-level dataset fields. brokkr
   parses `bbox` at config load as four finite `lon_min,lat_min,lon_max,
   lat_max` coordinates. Longitude must be within -180..180, latitude within
@@ -75,6 +79,8 @@ case, and rejects other digest formats at config load. For a retired
 `sha256` field, use `xxhash` alongside `file` or `xxh128` alongside `path`.
 If you have a SHA-256 digest, delete the field and copy the XXH128 digest
 from `brokkr env`. Dataset, variant and snapshot names can be `sha256`.
+A dataset with `xxh128` and no `path` still loads for compatibility.
+That pin has no input to verify.
 
 `brokkr env` lists every `pbf`, `osc`, `pmtiles` and `polygon` entry, and
 every `snapshot.KEY.pbf.VARIANT` and `snapshot.KEY.osc.SEQ` entry. It names
@@ -87,9 +93,16 @@ a regular file. A plain `path` may also point to a directory. If an input
 has no pin, `brokkr env` prints the computed digest (`no hash configured,
 actual: ...`). A dataset with no inputs shows `(no files configured)`.
 
-`brokkr env` can reuse a cached digest for a settled file on a supported local
-filesystem. It reads the file when the cache lacks an eligible entry and
-leaves the cache untouched.
+`brokkr env` reports inspection errors separately from missing inputs.
+It can reuse a cached digest for a settled file on a supported local
+filesystem. A report shares file digests across aliases with matching
+file stamps and shares tree digests for repeat paths using the same codec.
+The report leaves the persistent cache untouched.
+
+A report shares a five-minute digest budget and a limit of 250,000 tree
+entries across all rows. It checks the time between filesystem operations
+and reports when a limit prevents a digest. An in-progress filesystem call
+can outlast the time limit. These limits apply to `brokkr env`.
 
 This example declares one dataset with a PBF variant, an OSC diff and a
 polygon:
