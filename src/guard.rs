@@ -349,29 +349,26 @@ fn probe_guard(
     console: &ConsoleSession,
     wrapper: &str,
     cwd: &Path,
-    env: &[(&str, &str)],
+    env: &crate::process::spawn::FullEnv,
 ) -> GuardProbe {
-    let capture = output::run_captured_with_env_and_deadline(
+    use output::child::{CaptureCap, ProbeFailure, run_probe_full_env};
+
+    match run_probe_full_env(
         console,
         wrapper,
         &[GUARD_INFO_ARG],
         cwd,
         env,
         GUARD_PROBE_TIMEOUT,
-        None,
-        crate::shutdown::ChildIsolation::Inherit,
-    );
-    let capture = match capture {
-        Ok(c) => c,
-        Err(e) => return GuardProbe::Stale(format!("could not be executed: {e}")),
-    };
-    if capture.killed_on_deadline() {
-        return GuardProbe::Stale(format!(
+        CaptureCap::DEFAULT,
+    ) {
+        Ok(capture) => interpret_handshake(&capture),
+        Err(ProbeFailure::TimedOut) => GuardProbe::Stale(format!(
             "did not answer the handshake within {}s",
             GUARD_PROBE_TIMEOUT.as_secs()
-        ));
+        )),
+        Err(error) => GuardProbe::Stale(format!("could not complete the handshake: {error}")),
     }
-    interpret_handshake(&capture.captured)
 }
 
 fn interpret_handshake(capture: &output::CapturedOutput) -> GuardProbe {
@@ -445,7 +442,12 @@ fn stale_warning(console: &ConsoleSession) -> Option<String> {
         "run `brokkr guard --remove` to clear the other install's path, then `brokkr guard --install` here"
             .to_owned()
     };
-    match probe_guard(console, wrapper, Path::new("/"), &[]) {
+    match probe_guard(
+        console,
+        wrapper,
+        Path::new("/"),
+        &crate::process::spawn::FullEnv::inherited(),
+    ) {
         GuardProbe::Current => None,
         GuardProbe::Mismatch(proto) => Some(format!(
             "the enrolled rustc guard speaks protocol {proto}, this brokkr expects {GUARD_PROTOCOL} - \
@@ -467,8 +469,8 @@ fn stale_warning(console: &ConsoleSession) -> Option<String> {
 /// through for `build_root` under the process environment are checked too
 /// ([`check_routed`], reached through the chain [`CargoProbe`] builds), and
 /// so is every chain brokkr's own compiler probes build later with a lane's
-/// environment. A Cargo launch that builds no probe (a lane's own Cargo
-/// build) is not checked beyond these.
+/// environment. The Cargo build preflight also checks the wrappers under
+/// the prepared environment.
 ///
 /// [`CargoProbe`]: crate::target_platform::CargoProbe
 pub fn warn_if_guard_stale(console: &ConsoleSession, build_root: &Path) {
@@ -530,8 +532,8 @@ fn is_brokkr_guard(spelling: &OsStr, resolved: Option<&Path>) -> bool {
 
 /// Check one wrapper a compiler chain will run, when it is a brokkr guard:
 /// handshake the executable its lookup found ([`RoutedWrapper`]) from
-/// `root` under `env` (the chain's own child environment, `None` when it is
-/// not plain text), and warn once per distinct message on a mismatch, a
+/// `root` under the chain's own child environment, and warn once per
+/// distinct message on a mismatch, a
 /// failed handshake or a guard that cannot be found. The route's source
 /// names where the selection came from, and the advice is about that
 /// selection: Cargo-home enrolment commands would not touch a guard a lane's
@@ -544,7 +546,7 @@ pub(crate) fn check_routed(
     console: &ConsoleSession,
     route: &crate::target_platform::RoutedWrapper,
     root: &Path,
-    env: Option<Vec<(&str, &str)>>,
+    env: &crate::process::spawn::FullEnv,
 ) {
     let program = route.word.as_os_str();
     let source = &route.source;
@@ -566,16 +568,16 @@ pub(crate) fn check_routed(
             return;
         }
     };
-    let (Some(env), Some(text)) = (env, resolved.to_str()) else {
+    let Some(text) = resolved.to_str() else {
         say_once(
             console,
             format!(
-                "cannot check the rustc guard {spelling} selected by {source}: its environment or path is not plain text"
+                "cannot check the rustc guard {spelling} selected by {source}: its path is not plain text"
             ),
         );
         return;
     };
-    match probe_guard(console, text, root, &env) {
+    match probe_guard(console, text, root, env) {
         GuardProbe::Current => {}
         GuardProbe::Mismatch(proto) => say_once(
             console,
@@ -720,7 +722,12 @@ fn report_configured_guard(
         );
         return;
     }
-    match probe_guard(console, wrapper, Path::new("/"), &[]) {
+    match probe_guard(
+        console,
+        wrapper,
+        Path::new("/"),
+        &crate::process::spawn::FullEnv::inherited(),
+    ) {
         GuardProbe::Current => {
             console.guard_msg(&format!("guard protocol {GUARD_PROTOCOL}: current"));
         }

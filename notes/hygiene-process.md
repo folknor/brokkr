@@ -89,13 +89,6 @@ Each represents project scope, root and identity. Queue decoding requires `confi
 Enforcement: typed `Scope`, `AcquisitionId`, `ProcessIdentity` and native paths in one versioned schema, with codec tests.
 Reported by: lock.
 
-## PROC-025 - Routed guards reached only by a lane's own Cargo build go unchecked
-
-Sites: `src/guard.rs` (`check_routed`), `src/target_platform.rs` (`CargoProbe::new`).
-A brokkr guard a compiler chain selects is checked whenever a `CargoProbe` is built (every brokkr compiler query, the base chain after each fresh acquisition, and `brokkr guard` status). A lane whose own Cargo build selects a guard through its env, with no brokkr query through the same chain (an explicit-target Clippy lane with an env rustflags source, say), is not checked before Cargo runs it. The check is static: an outer wrapper that changes the cwd, PATH or the inner word runs something else.
-Enforcement: the same check on the lane's Cargo launch path.
-Reported by: lock, cargo-integration; narrowed by the routed-guard check.
-
 ## Reservations
 
 ## PROC-031 - The reservation transaction is a convention
@@ -163,10 +156,3 @@ Sites: `src/serve.rs`, `src/serve/registry.rs`, `src/serve/carriers.rs`.
 Listing calls `outstanding`, which sweeps abandoned processes and retires entries, so an ordinary read can reconcile and kill. Stop reconciles every generation before selecting one, and lock reporting only looks. Fresh-hold warnings use raw entries, so they can warn about retired generations and skip errors. Readers take the same flock that establishes supervision, so a probe can be mistaken for a supervisor. A free record that parses badly is retired as an interrupted publication. Intent accepts arbitrary paths, a loosely parsed boolean and a token independent of the filename, and retirement removes files via the stored path. Publication and retirement hold the registry flock through `sync_data` or recursive removal, and publish discards its rollback error. Refusal hints give a bare name, which is ambiguous across roots, and a short id that can collide. `.lock` is repeated, and phase strings and record fields are hand-written and parsed. The persisted `with` field is written and parsed but unused by launch.
 Enforcement: one typed registry state machine with an atomic intent commit, an explicit corruption state, a separate ownership handle, and paths derived from verified roots.
 Reported by: worktree-clean-git-deps.
-
-## PROC-065 - The check journal closes before the run's last work
-
-Sites: `src/check_cmd/phase.rs`, `src/check_cmd/accounting/journal.rs`.
-The run journal closes before replay, coverage and post-test work, so a deadline after the close appears in the verdict but can leave an empty `watchdog.stop` in the accounting record. A watchdog marker written while the journal is still opening can be mirrored at close, or left empty by a backstop exit before close.
-Enforcement: keep the journal open until the verdict seal, and a test that expires each stage after the current close point.
-Reported by: wave 15 fixer (lateral).

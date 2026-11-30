@@ -277,6 +277,66 @@ fn config_env_overrides<'a>(
         .filter(move |entry| entry.force || !env.contains(&entry.key))
 }
 
+fn routed_wrappers(
+    root: &Path,
+    env: EffectiveEnv<'_>,
+    files: &[(PathBuf, toml::Table)],
+    config_env: &[ConfigEnvEntry],
+) -> Result<Vec<RoutedWrapper>, DevError> {
+    let mut routes = Vec::new();
+    for kind in WrapperKind::ALL {
+        if let Some(WrapperSelection::Enabled { value, source }) = kind.select(env, files)? {
+            routes.push(RoutedWrapper::route(
+                kind,
+                value,
+                source,
+                root,
+                env,
+                Ok(config_env),
+            ));
+        }
+    }
+    Ok(routes)
+}
+
+fn check_routed_wrappers(
+    console: &ConsoleSession,
+    root: &Path,
+    env: EffectiveEnv<'_>,
+    config_env: &[ConfigEnvEntry],
+    routes: &[RoutedWrapper],
+) {
+    if routes.is_empty() {
+        return;
+    }
+    let mut full = env
+        .full_env()
+        .cloned()
+        .unwrap_or_else(crate::process::spawn::FullEnv::inherited);
+    full.extend(
+        cargo_config_env(env, config_env)
+            .into_iter()
+            .map(|(k, v)| (k.into(), v)),
+    );
+    for route in routes {
+        crate::guard::check_routed(console, route, root, &full);
+    }
+}
+
+/// Inspect a prepared build even when no compiler query used its chain.
+/// Cargo remains responsible for diagnosing unreadable configuration.
+pub(crate) fn check_cargo_guards(
+    console: &ConsoleSession,
+    root: &Path,
+    env: EffectiveEnv<'_>,
+) -> Result<(), DevError> {
+    let files = crate::rustflags::read_config_files_under(root, env)?;
+    let config_env = crate::rustflags::merged_config_env(&files)?;
+    let routes = routed_wrappers(root, env, &files, &config_env)?;
+    check_routed_wrappers(console, root, env, &config_env, &routes);
+    Ok(())
+}
+
 /// The compiler chain for launch probes: the selected rustc behind the
 /// configured rustc wrapper (outer) and workspace wrapper (inner), with cargo
 /// config `[env]` applied (a forced entry overrides, a plain one fills a
@@ -299,19 +359,7 @@ impl CargoProbe {
         files: &[(PathBuf, toml::Table)],
         config_env: &[ConfigEnvEntry],
     ) -> Result<Self, DevError> {
-        let mut routes = Vec::new();
-        for kind in WrapperKind::ALL {
-            if let Some(WrapperSelection::Enabled { value, source }) = kind.select(env, files)? {
-                routes.push(RoutedWrapper::route(
-                    kind,
-                    value,
-                    source,
-                    root,
-                    env,
-                    Ok(config_env),
-                ));
-            }
-        }
+        let routes = routed_wrappers(root, env, files, config_env)?;
         Self::from_routes(console, root, env, files, config_env, &routes)
     }
 
@@ -332,20 +380,14 @@ impl CargoProbe {
             full.extend(pairs.iter().map(|(k, v)| (k.as_str().into(), v.clone())));
             full
         });
-        let probe = Self {
+        check_routed_wrappers(console, root, env, config_env, routes);
+        Ok(Self {
             root: root.to_path_buf(),
             chain,
             env: pairs,
             full_env,
             cargo: cargo_program(console, root, env),
-        };
-        // A brokkr guard this chain reaches is checked before the chain runs:
-        // one selected by a lane's environment or a project config is not
-        // the Cargo-home enrolment `brokkr guard` edits.
-        for route in routes {
-            crate::guard::check_routed(console, route, root, probe.text_env());
-        }
-        Ok(probe)
+        })
     }
 
     /// The chain's stdout for a cfg query `args`, or an error naming the
@@ -429,19 +471,6 @@ impl CargoProbe {
     ) -> Result<Self, DevError> {
         let config_env = crate::rustflags::merged_config_env(files)?;
         Self::new(console, root, env, files, &config_env)
-    }
-
-    /// The UTF-8 child environment pairs, for a caller spawning a sibling
-    /// tool (the guard handshake) under the same environment, or `None`
-    /// when a value is not UTF-8 or the probe carries a complete env.
-    fn text_env(&self) -> Option<Vec<(&str, &str)>> {
-        if self.full_env.is_some() {
-            return None;
-        }
-        self.env
-            .iter()
-            .map(|(k, v)| v.to_str().map(|v| (k.as_str(), v)))
-            .collect()
     }
 
     /// The host triple the chain reports. Cargo's own `-vV` query sets

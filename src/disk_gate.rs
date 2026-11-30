@@ -54,21 +54,29 @@ pub(crate) fn check_prepared_cargo(
     args: &[&str],
     command: &std::process::Command,
 ) -> Result<(), DevError> {
-    if !is_cargo_build(args) {
-        return Ok(());
-    }
     let env = FullEnv::from_snapshot_command(command);
     check_cargo(console, cwd, args, &env)
 }
 
-/// Query Cargo in the build's own directory, with the same config inputs
-/// and environment. Workspace metadata runs no build scripts.
+/// Check routed guards and query build destinations before the launch.
+/// The workspace metadata query uses the prepared build's config inputs
+/// and environment and runs no build scripts.
 pub(crate) fn check_cargo(
     console: &ConsoleSession,
     cwd: &Path,
     args: &[&str],
     env: &FullEnv,
 ) -> Result<(), DevError> {
+    if matches!(
+        args.first().copied(),
+        Some("build" | "run" | "check" | "test" | "clippy" | "doc" | "rustdoc" | "bench")
+    ) {
+        // This is the final Cargo environment, including lane overrides and
+        // evaluated [cargo_env]. An advisory handshake may use it even when
+        // preparing this build never needed to query the compiler.
+        let effective = crate::rustflags::EffectiveEnv::full(env);
+        drop(crate::target_platform::check_cargo_guards(console, cwd, effective));
+    }
     if !is_cargo_build(args) {
         return Ok(());
     }
@@ -106,6 +114,7 @@ pub(crate) fn check_cargo(
     }
     let result = output::child::run_probe_full_env(
         console,
+        "cargo",
         &metadata_args,
         cwd,
         probe_env.as_ref().unwrap_or(env),
@@ -286,6 +295,39 @@ pub(crate) fn check_paths(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn a_clippy_launch_checks_the_guard_selected_by_its_prepared_environment() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let console = &crate::output::ConsoleSession::new();
+        let root = crate::test_scratch::scratch("disk_gate", "clippy_guard");
+        let guard = root.join("brokkr-rustc-guard");
+        std::fs::write(
+            &guard,
+            "#!/bin/sh\ntest \"$1\" = --brokkr-guard-info && printf '%s' \"$LANE_GUARD_TEST\" > handshake\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&guard, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env = FullEnv::from([
+            (
+                "CARGO_HOME".into(),
+                root.join("cargo-home").into_os_string(),
+            ),
+            ("RUSTC_WRAPPER".into(), guard.into_os_string()),
+            ("LANE_GUARD_TEST".into(), "clippy".into()),
+        ]);
+
+        check_cargo(
+            console,
+            &root,
+            &["clippy", "--target", "x86_64-unknown-linux-gnu"],
+            &env,
+        )
+        .unwrap();
+
+        assert_eq!(std::fs::read(root.join("handshake")).unwrap(), b"clippy");
+    }
 
     #[test]
     fn admission_is_strictly_below_five_percent() {

@@ -1959,6 +1959,7 @@ pub(crate) fn run_probe(
 /// Run a diagnostic with the same environment as a prepared Cargo command.
 pub(crate) fn run_probe_full_env(
     console: &ConsoleSession,
+    program: &str,
     args: &[&str],
     cwd: &Path,
     env: &crate::process::spawn::FullEnv,
@@ -1970,14 +1971,14 @@ pub(crate) fn run_probe_full_env(
     let guard = crate::shutdown::SigtermGuard::install(console);
     let isolation = ChildIsolation::ProcessGroup(&guard);
     let start = Instant::now();
-    let mut command = ChildPolicy::full_env("cargo", args, Some(cwd), env, isolation);
+    let mut command = ChildPolicy::full_env(program, args, Some(cwd), env, isolation);
     command.inner.stdin(std::process::Stdio::null());
     spawn::capture_stdio(&mut command.inner);
     let child = spawn::spawn_full_env(console, command, None).map_err(ProbeFailure::from_launch)?;
     finish_probe(
         console,
         child,
-        "cargo",
+        program,
         start,
         deadline,
         isolation,

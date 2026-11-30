@@ -692,7 +692,10 @@ variable set.
 The report assumes cargo is invoked without command-line config overrides.
 `--install` also reports the selection after enrollment. Both report problems
 with the enrolled guard when they check its protocol. Locked commands warn
-about a stale enrolled guard.
+about a stale enrolled guard. Before a lane launches Cargo, brokkr also
+checks guards selected by its prepared environment and discovered Cargo
+config files. The check runs even when brokkr needs no compiler query for
+that lane.
 `--install` refuses to overwrite a wrapper brokkr didn't
 write (sccache, say), and `--remove` unsets brokkr's own. The command works
 with no `brokkr.toml`.

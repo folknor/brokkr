@@ -1074,11 +1074,13 @@ comes even when the lock infrastructure is wedged. brokkr compares it against
 process after acquisition. Routing is any brokkr guard a compiler chain
 selects: `guard::check_routed` runs for every wrapper word whenever a
 `CargoProbe` is built (each brokkr compiler query, the base chain after every
-fresh acquisition, and status), resolving the word the way the spawn will (a
-path against the root, a bare name on the chain's `PATH`), recognising a guard
-by its name, its resolved target's name or this install's file, and
-handshaking that spelling from the root under the chain's environment. Its
-warnings name the selection's source and are deduplicated by text. The
+fresh acquisition, and status). The Cargo launch preflight also runs the
+check using the prepared environment and discovered config files. That
+covers a lane whose build needs no compiler query of its own. The check
+recognises a guard by its name, its resolved target's name or this
+install's file. It handshakes the executable from the build root under the
+chain's environment. Its warnings name the selection's source and are
+deduplicated by text. The
 capability list after the number is not read: the number names the
 behaviour, so it implies the list.
 
@@ -3065,8 +3067,10 @@ config dir, before the first test executes. An accounting ID uses a zero
 prefix when the wall clock is before the Unix epoch. The run owns the
 writer, and each lane tap keeps a handle to that run. Observations append
 to `journal.jsonl` as they happen, one JSON line each. The journal keeps its
-first write failure and reports it at close. A journal without a closing
-line was cut short, and the audit says so.
+first write failure and reports it at close. The closing line completes
+the observation frame for coverage and continuation replay. A journal
+without that line has an incomplete observation frame, and the audit says
+so. The watchdog marker stays armed through the check verdict seal.
 
 A lane build-failure record can name the failed Cargo resolutions. The
 reader assigns `build_failed` to unobserved executions in those resolutions.
@@ -3427,16 +3431,22 @@ lane finish vetoes certification even when its recorded tests pass.
 
 A fired phase or whole-run ceiling starts a worker with that run's journal
 handle. It claims the open `watchdog.stop` file and writes a one-byte marker.
-Claim, close and write confirmation share a marker mutex held only for
-the state changes. The foreground mirrors a published deadline before
-closing, and the audit uses a written marker to recover the run-wide
-`phase_deadline` termination when the foreground cannot finish the journal.
+Claim and write confirmation share a marker mutex held only for the state
+changes. Opening accounting arms the marker before publishing the plan
+and observation frame. If the worker arrives before the file is available,
+the opener attempts the pending write as soon as it arms the marker.
 
-The worker retries on `EINTR` and reports a failed write on the forced error
+The foreground mirrors a published deadline when finishing the observation
+frame. A later deadline uses the same marker, which stays armed during
+replay and post-test phases. Sealing a check verdict attempts the write
+when the clock has expired. Replay uses a written marker to recover the
+run-wide `phase_deadline` termination, including after the observation frame
+is complete.
+
+The writer retries on `EINTR` and reports a failed write on the forced error
 channel. A blocked marker write can miss the backstop exit. If the worker
-claims the marker but close cannot confirm the write, the audit reports
-that uncertainty. Close returns that result, and reconciliation receives it
-from close rather than from process-wide state.
+claims the marker but observation close cannot confirm the write, the audit
+reports that uncertainty.
 
 Every journal record ends with its newline. The reader reports a trailing
 segment without a newline as a journal error and skips parsing it.

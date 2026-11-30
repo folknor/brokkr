@@ -517,7 +517,8 @@ nothing compiling alongside. It writes the plan to
 test executable's content hash, and the support executables. The plan can
 use up to 64 MiB. The journal beside it writes observations as they happen,
 with a 128 MiB total limit and a 1 MiB limit per record. A watchdog stop can
-leave a marker beside the journal.
+leave a marker beside the journal through the end of the check, including
+coverage and post-test work.
 
 If the plan exceeds its limit or accounting fails to open for another
 reason, a complete claim reports the error and stops before tests run. A

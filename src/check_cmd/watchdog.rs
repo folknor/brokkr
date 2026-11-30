@@ -249,6 +249,14 @@ impl CheckRun {
         self.journal.close(console, || self.fired().is_some())
     }
 
+    fn seal_check_verdict(&self, console: &ConsoleSession, now: Instant) -> Option<WatchdogDeadline> {
+        let deadline = self.seal_verdict(now);
+        if deadline.is_some() {
+            self.journal.write_watchdog_marker(console);
+        }
+        deadline
+    }
+
     fn seal_verdict(&self, now: Instant) -> Option<WatchdogDeadline> {
         // An expiry already published wins and keeps its unwind backstop.
         // Check the deadline here as well in case the worker is between polls.
@@ -775,6 +783,56 @@ mod watchdog_tests {
         let stop = WatchdogDeadline { phase: None, at };
         assert_eq!(third.seal_verdict(at), Some(stop));
         assert_eq!(third.poll_deadline(at), Some(stop));
+    }
+
+    #[test]
+    fn late_check_deadlines_are_replayed_from_the_sealed_run() {
+        let console = &crate::output::ConsoleSession::new();
+        let limit = Duration::from_secs(1);
+        // Coverage includes replay. The unlabelled case covers replay with
+        // coverage disabled, background join, timings and final status I/O.
+        for (index, phase) in [
+            Some(Phase::Coverage),
+            Some(Phase::ScriptCheck),
+            Some(Phase::MemberCheck),
+            Some(Phase::FixtureLint),
+            None,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let run = CheckRun::new(phase.is_none().then_some(limit));
+            let root = crate::test_scratch::scratch("watchdog", &format!("late_{index}"));
+            let plan = AccountingPlan {
+                run_id: new_run_id(console),
+                ..AccountingPlan::default()
+            };
+            let paths = run.journal.open(console, &root, &plan).expect("open journal");
+            assert!(!run.close_journal(console));
+            let (_, closed, errors) = read_journal(&paths.journal);
+            assert!(closed && errors.is_empty(), "{errors:?}");
+
+            let at = if let Some(phase) = phase {
+                run.enter_phase_with_clock(phase, || run.started);
+                let at = run.phase_clock().expect("phase in flight").deadline();
+                assert_eq!(run.poll_deadline(at), Some(WatchdogDeadline { phase: Some(phase), at }));
+                run.journal.write_watchdog_marker(console);
+                run.leave_phase();
+                at
+            } else {
+                // The foreground can discover expiry before the worker does.
+                run.started + limit
+            };
+            assert_eq!(run.seal_check_verdict(console, at), Some(WatchdogDeadline { phase, at }));
+            assert_eq!(std::fs::read(paths.journal.with_file_name("watchdog.stop")).expect("marker"), b"1");
+            let (records, closed, errors) = read_journal(&paths.journal);
+            assert!(closed && errors.is_empty(), "{errors:?}");
+            assert_eq!(records.iter().filter(|record| matches!(
+                record,
+                JournalRecord::Terminated(t)
+                    if t.scope == TerminationScope::Run && t.cause == TerminationCause::PhaseDeadline
+            )).count(), 1, "{records:?}");
+        }
     }
 
     /// The watchdog's append can record why the run stopped while an ordinary

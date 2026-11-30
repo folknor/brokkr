@@ -174,7 +174,7 @@ pub(crate) enum JournalRecord {
         lane: usize,
         reason: String,
     },
-    /// The test phase is over. A journal without this line was cut short.
+    /// The observation frame is complete and can be replayed.
     Closed,
 }
 
@@ -194,11 +194,11 @@ const WATCHDOG_MARKER: &[u8] = b"1";
 enum MarkerSlot {
     #[default]
     Unopened,
+    Pending,
     Armed(File),
     Claimed,
     Written,
     Failed,
-    Closed,
 }
 
 impl MarkerSlot {
@@ -257,12 +257,16 @@ pub(super) fn write_whole(fd: i32, mut buf: &[u8]) -> std::io::Result<()> {
 impl RunJournal {
     /// A completed marker survives a backstop exit even if the main writer
     /// wedges. The worker takes the file out before attempting the write.
-    /// If expiry precedes marker setup, the foreground mirrors it at close.
+    /// If expiry precedes marker setup, opening the run retries the write.
     pub(crate) fn write_watchdog_marker(&self, console: &ConsoleSession) {
         let file = {
             let mut slot = self.marker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             match std::mem::replace(&mut *slot, MarkerSlot::Claimed) {
                 MarkerSlot::Armed(file) => file,
+                MarkerSlot::Unopened => {
+                    *slot = MarkerSlot::Pending;
+                    return;
+                }
                 other => {
                     *slot = other;
                     return;
@@ -451,7 +455,7 @@ impl RunJournal {
             .map_err(|_| io::Error::other("accounting journal lock is poisoned"))?;
         let unopened = matches!(
             *self.marker.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
-            MarkerSlot::Unopened
+            MarkerSlot::Unopened | MarkerSlot::Pending
         );
         if !unopened {
             return Err(DevError::Internal("this run already opened an accounting journal".into()));
@@ -470,6 +474,16 @@ impl RunJournal {
             .map_err(|e| DevError::io_at("cannot create accounting run", &dir, e))?;
         let journal_path = dir.join("journal.jsonl");
         let prepared = (|| -> Result<_, DevError> {
+            let marker_path = dir.join(WATCHDOG_FILE);
+            let marker = File::create_new(&marker_path)
+                .map_err(|e| DevError::io_at("cannot create watchdog marker", &marker_path, e))?;
+            let pending = {
+                let mut slot = self.marker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                matches!(std::mem::replace(&mut *slot, MarkerSlot::Armed(marker)), MarkerSlot::Pending)
+            };
+            if pending {
+                self.write_watchdog_marker(console);
+            }
             crate::atomic_write::replace_no_follow_logged(console, &plan_path, &body.bytes)
                 .map_err(|e| DevError::io_at("cannot write accounting plan", &plan_path, e))?;
             let mut journal = JournalFile {
@@ -482,14 +496,18 @@ impl RunJournal {
             };
             journal.append(&JournalRecord::Opened { run_id: plan.run_id.clone() })
                 .map_err(|e| DevError::io_at("cannot start accounting journal", &journal_path, e))?;
-            let marker_path = dir.join(WATCHDOG_FILE);
-            let marker = File::create_new(&marker_path)
-                .map_err(|e| DevError::io_at("cannot create watchdog marker", &marker_path, e))?;
-            Ok((journal, marker))
+            Ok(journal)
         })();
-        let (journal, marker) = match prepared {
+        let journal = match prepared {
             Ok(files) => files,
             Err(e) => {
+                let mut slot = self.marker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                *slot = if slot.claimed() || matches!(*slot, MarkerSlot::Pending) {
+                    MarkerSlot::Pending
+                } else {
+                    MarkerSlot::Unopened
+                };
+                drop(slot);
                 if let Err(cleanup) = std::fs::remove_dir_all(&dir) {
                     console.detail(&format!(
                         "could not remove incomplete accounting run {}: {cleanup}",
@@ -500,7 +518,6 @@ impl RunJournal {
             }
         };
         *writer = Some(journal);
-        *self.marker.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = MarkerSlot::Armed(marker);
         drop(writer);
         for failure in prune_accounting_runs(&base, &plan.run_id, ACCOUNTING_RUNS_KEPT) {
             console.warn(&format!("accounting retention: {failure}"));
@@ -683,13 +700,12 @@ impl RunJournal {
         let Some(mut journal) = writer.take() else {
             return false;
         };
-        let detached = {
-            let mut slot = self.marker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            std::mem::replace(&mut *slot, MarkerSlot::Closed)
+        // Freeze the observation stream for replay. The separate watchdog
+        // file remains armed through coverage and the rest of the run.
+        let (claimed, unconfirmed) = {
+            let slot = self.marker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (slot.claimed(), matches!(*slot, MarkerSlot::Claimed | MarkerSlot::Failed))
         };
-        let claimed = detached.claimed();
-        let unconfirmed = claimed && !matches!(detached, MarkerSlot::Written);
-        drop(detached);
         // Close can get here after expiry but before its worker takes the marker.
         if claimed || watchdog_fired() {
             journal.record_watchdog();
@@ -1201,6 +1217,20 @@ mod journal_tests {
         assert_eq!(records.iter().filter(|r| is_watchdog_record(r)).count(), 1);
         assert_eq!(records.last(), Some(&JournalRecord::Closed));
         assert!(!unconfirmed);
+    }
+
+    #[test]
+    fn a_watchdog_stop_before_open_is_written_when_the_marker_becomes_available() {
+        let console = &crate::output::ConsoleSession::new();
+        let journal = RunJournal::default();
+        journal.write_watchdog_marker(console);
+        let dir = crate::test_scratch::scratch("accounting", "pending_watchdog");
+        let paths = journal.open(console, &dir, &plan("100-1")).unwrap();
+
+        assert_eq!(std::fs::read(paths.journal.with_file_name(WATCHDOG_FILE)).unwrap(), b"1");
+        let (records, closed, errors) = read_journal(&paths.journal);
+        assert!(!closed && errors.is_empty(), "{errors:?}");
+        assert_eq!(records.last(), Some(&watchdog_record()));
     }
 
     #[test]

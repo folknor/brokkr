@@ -212,7 +212,7 @@ pub(crate) fn cmd_check(
 
     // Finish the status-line write while the whole-run clock can still fire.
     console.disable_status_line();
-    let deadline = run.seal_verdict(std::time::Instant::now());
+    let deadline = run.seal_check_verdict(console, std::time::Instant::now());
     let shutdown = crate::shutdown::should_unwind();
     let stop = run_stop(&outcome, deadline, shutdown);
     finish_check(
@@ -1113,8 +1113,8 @@ fn run_build_phases(
                 PhaseFailure::Findings(Phase::Prepare),
             ));
         }
-        // Close before replay so reconciliation can verify the journal frame.
-        // Later phase deadlines are reported through the command verdict.
+        // Finish the observation frame so reconciliation can verify it.
+        // The watchdog marker stays armed until the verdict is sealed.
         if p.paths.is_some() {
             p.journal_marker_unconfirmed = run.close_journal(console);
         }
