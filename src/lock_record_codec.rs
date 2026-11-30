@@ -1,8 +1,15 @@
-// The lock file's full record codec: every key, emission order and value
-// escaping. Included inside the same module as `lock_record.rs`. The lock
-// holder uses the full codec. The standalone guard reads only `auth` during
-// compilation and uses the encoder to generate isolated admission fixtures.
+// The shared line-oriented identity schema for holder, queue, status and
+// serve records. Included beside lock_record.rs, which the guard also uses
+// to locate the early compile-admission key.
 
+use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use crate::process::{BootId, HostScope, NsInode, Pid, ProcIdentity, ProcNamespaces, StartTicks};
+
+const VERSION: &str = "schema";
 const PID: &str = "pid";
 const STARTTIME: &str = "starttime";
 const BOOT_ID: &str = "boot_id";
@@ -23,140 +30,510 @@ const COMMAND: &str = "command";
 const ROOT: &str = "root";
 const ARGS: &str = "args";
 
+/// The project key when configured and the native state root in either case.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StoredScope", into = "StoredScope")]
+pub struct Scope {
+    pub project: Option<String>,
+    pub root: PathBuf,
+}
+
+impl Scope {
+    pub(crate) fn new(project: Option<&str>, root: &Path) -> Self {
+        Self {
+            project: project.map(str::to_owned),
+            root: root.to_owned(),
+        }
+    }
+
+    pub(crate) fn write(&self, out: &mut impl Write) -> io::Result<()> {
+        writeln!(out, "{CONFIGURED}={}", u8::from(self.project.is_some()))?;
+        text(out, PROJECT, self.project.as_deref().unwrap_or_default())?;
+        write_path(out, ROOT, &self.root)
+    }
+
+    pub(crate) fn read(fields: &Fields<'_>) -> Option<Self> {
+        let configured = match fields.raw(CONFIGURED) {
+            Some("1") => true,
+            Some("0") => false,
+            None if fields.legacy => true,
+            _ => return None,
+        };
+        let project = fields.text(PROJECT)?;
+        let root = fields.path(ROOT).or_else(|| {
+            (fields.legacy && fields.raw(ROOT).is_none() && fields.raw("root_bytes").is_none())
+                .then(PathBuf::new)
+        })?;
+        Some(Self {
+            project: configured.then_some(project),
+            root,
+        })
+    }
+}
+
+// The durable serve intent stores the same scope in its JSON envelope.
+#[derive(Deserialize, Serialize)]
+struct StoredScope {
+    configured: bool,
+    project: String,
+    root: OsString,
+}
+
+impl From<StoredScope> for Scope {
+    fn from(scope: StoredScope) -> Self {
+        Self {
+            project: scope.configured.then_some(scope.project),
+            root: scope.root.into(),
+        }
+    }
+}
+
+impl From<Scope> for StoredScope {
+    fn from(scope: Scope) -> Self {
+        Self {
+            configured: scope.project.is_some(),
+            project: scope.project.unwrap_or_else(|| "brokkr".into()),
+            root: scope.root.into_os_string(),
+        }
+    }
+}
+
+/// Process namespace facts remain independently optional when procfs is
+/// restricted. Signalling callers still need a positively verified identity.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "StoredProcessScope", into = "StoredProcessScope")]
+pub struct ProcessScope {
+    pub boot: Option<BootId>,
+    pub pid: Option<NsInode>,
+    pub time: Option<NsInode>,
+}
+
+impl ProcessScope {
+    fn current() -> Self {
+        let namespaces = ProcNamespaces::current();
+        Self {
+            boot: crate::process::local_boot_id(),
+            pid: namespaces.pid,
+            time: namespaces.time,
+        }
+    }
+
+    pub(crate) fn complete(&self) -> Option<HostScope> {
+        Some(HostScope::new(self.boot.clone()?, self.pid?, self.time?))
+    }
+
+    pub(crate) fn shares_namespace(&self) -> bool {
+        crate::process::shares_namespaces(self.pid, self.time)
+    }
+
+    pub(crate) fn foreign_pid_namespace(&self) -> Option<NsInode> {
+        self.pid.filter(|&holder| {
+            crate::process::namespace_inode("/proc/self/ns/pid").is_some_and(|own| own != holder)
+        })
+    }
+
+    pub(crate) fn write(&self, out: &mut impl Write) -> io::Result<()> {
+        text(out, BOOT_ID, self.boot.as_ref().map_or("", BootId::as_str))?;
+        number(out, PID_NS, self.pid.map(NsInode::get))?;
+        number(out, TIME_NS, self.time.map(NsInode::get))
+    }
+
+    pub(crate) fn read(fields: &Fields<'_>) -> Option<Self> {
+        Some(Self {
+            boot: BootId::new(&fields.required_text(BOOT_ID)?),
+            pid: optional(&fields.required_text(PID_NS)?, NsInode::parse)?,
+            time: optional(&fields.required_text(TIME_NS)?, NsInode::parse)?,
+        })
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct StoredProcessScope {
+    boot_id: String,
+    pid_ns: String,
+    time_ns: String,
+}
+
+impl TryFrom<StoredProcessScope> for ProcessScope {
+    type Error = &'static str;
+
+    fn try_from(scope: StoredProcessScope) -> Result<Self, Self::Error> {
+        Ok(Self {
+            boot: BootId::new(&scope.boot_id),
+            pid: optional(&scope.pid_ns, NsInode::parse).ok_or("invalid PID namespace")?,
+            time: optional(&scope.time_ns, NsInode::parse).ok_or("invalid time namespace")?,
+        })
+    }
+}
+
+impl From<ProcessScope> for StoredProcessScope {
+    fn from(scope: ProcessScope) -> Self {
+        let namespace = |value: Option<NsInode>| {
+            value
+                .map(|inode| inode.get().to_string())
+                .unwrap_or_default()
+        };
+        Self {
+            boot_id: scope
+                .boot
+                .map(|boot| boot.as_str().to_owned())
+                .unwrap_or_default(),
+            pid_ns: namespace(scope.pid),
+            time_ns: namespace(scope.time),
+        }
+    }
+}
+
+impl From<HostScope> for ProcessScope {
+    fn from(scope: HostScope) -> Self {
+        Self {
+            boot: Some(scope.boot().clone()),
+            pid: Some(scope.pid_ns()),
+            time: Some(scope.time_ns()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RecordedProcess {
+    pub(crate) pid: Pid,
+    pub(crate) start: Option<StartTicks>,
+}
+
+impl RecordedProcess {
+    pub(crate) fn identity(self) -> Option<ProcIdentity> {
+        Some(ProcIdentity::new(self.pid, self.start?))
+    }
+
+    fn parse(pid: &str, start: &str) -> Option<Self> {
+        Some(Self {
+            pid: Pid::new(pid.parse().ok()?)?,
+            start: optional(start, StartTicks::parse)?,
+        })
+    }
+}
+
+/// The common invocation identity. Queue and status can represent incomplete
+/// observations, but any PID used for signalling must have start ticks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Identity {
+    pub scope: Scope,
+    pub command: String,
+    pub args: String,
+    pub codex_thread: String,
+    pub host: ProcessScope,
+    pub(crate) process: Option<RecordedProcess>,
+}
+
+impl Identity {
+    pub(crate) fn capture(scope: Scope, command: String, args: String) -> Self {
+        Self {
+            scope,
+            command,
+            args,
+            codex_thread: crate::startup::var("CODEX_THREAD_ID").unwrap_or_default(),
+            host: ProcessScope::current(),
+            process: Pid::new(std::process::id()).map(|pid| RecordedProcess {
+                pid,
+                start: crate::process::ProcStat::read_self()
+                    .ok()
+                    .map(|stat| stat.start()),
+            }),
+        }
+    }
+
+    // This block precedes the authorization key and contains only bounded
+    // process tokens. Invocation strings can exceed the guard's prefix cap.
+    pub(crate) fn write_process(&self, out: &mut impl Write) -> io::Result<()> {
+        number(
+            out,
+            PID,
+            self.process.map(|record| u64::from(record.pid.get())),
+        )?;
+        number(
+            out,
+            STARTTIME,
+            self.process
+                .and_then(|record| record.start)
+                .map(StartTicks::get),
+        )?;
+        self.host.write(out)
+    }
+
+    pub(crate) fn write_invocation(&self, out: &mut impl Write) -> io::Result<()> {
+        self.scope.write(out)?;
+        text(out, COMMAND, &self.command)?;
+        text(out, CODEX_THREAD, &self.codex_thread)?;
+        // Required by the external status decoder.
+        text(out, CODEX_SESSION, "")?;
+        text(out, ARGS, &self.args)
+    }
+
+    pub(crate) fn read(fields: &Fields<'_>) -> Option<Self> {
+        let pid = fields.required_text(PID)?;
+        let start = fields.required_text(STARTTIME)?;
+        Some(Self {
+            scope: Scope::read(fields)?,
+            command: fields.required_text(COMMAND)?,
+            args: fields.required_text(ARGS)?,
+            codex_thread: fields.required_text(CODEX_THREAD)?,
+            host: ProcessScope::read(fields)?,
+            process: if pid.is_empty() && start.is_empty() && fields.legacy {
+                None
+            } else {
+                Some(RecordedProcess::parse(&pid, &start)?)
+            },
+        })
+    }
+}
+
+/// A versioned field view. The legacy format predates the schema field.
+/// Duplicate keys keep first-occurrence semantics for the in-place record.
+pub(crate) struct Fields<'a> {
+    raw: std::collections::HashMap<&'a str, &'a str>,
+    legacy: bool,
+}
+
+impl<'a> Fields<'a> {
+    pub(crate) fn new(text: &'a str) -> Option<Self> {
+        let raw = fields(text.as_bytes())?;
+        let legacy = match raw.get(VERSION).copied() {
+            None => true,
+            Some("1") => false,
+            _ => return None,
+        };
+        Some(Self { raw, legacy })
+    }
+
+    pub(crate) fn raw(&self, key: &str) -> Option<&'a str> {
+        self.raw.get(key).copied()
+    }
+
+    pub(crate) fn text(&self, key: &str) -> Option<String> {
+        self.raw(key).map(unescape_value)
+    }
+
+    fn required_text(&self, key: &str) -> Option<String> {
+        self.text(key).or_else(|| self.legacy.then(String::new))
+    }
+
+    pub(crate) fn path(&self, key: &str) -> Option<PathBuf> {
+        if let Some(bytes) = self.raw(&format!("{key}_bytes"))
+            && !bytes.is_empty()
+        {
+            return decode_path(bytes);
+        }
+        self.text(key)
+            .filter(|value| !value.contains('\0'))
+            .map(PathBuf::from)
+    }
+
+    pub(crate) fn acquisition(&self) -> Option<Option<super::AcqId>> {
+        optional(&self.required_text(ACQ)?, super::AcqId::parse)
+    }
+
+    pub(crate) fn progress(&self) -> Option<Option<(u32, u32)>> {
+        let value = self.raw(PROGRESS).or_else(|| self.legacy.then_some(""))?;
+        optional(value, |value| {
+            let (run, total) = value.split_once('/')?;
+            Some((run.parse().ok()?, total.parse().ok()?))
+        })
+    }
+}
+
+pub(crate) fn write_version(out: &mut impl Write) -> io::Result<()> {
+    writeln!(out, "{VERSION}=1")
+}
+
+pub(crate) fn write_progress(out: &mut impl Write, progress: Option<(u32, u32)>) -> io::Result<()> {
+    match progress {
+        Some((run, total)) => writeln!(out, "{PROGRESS}={run}/{total}"),
+        None => writeln!(out, "{PROGRESS}="),
+    }
+}
+
+pub(crate) fn parse_bool(value: &str) -> Option<bool> {
+    match value {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    }
+}
+
+pub(crate) fn optional<T>(value: &str, parse: impl FnOnce(&str) -> Option<T>) -> Option<Option<T>> {
+    if value.is_empty() {
+        Some(None)
+    } else {
+        parse(value).map(Some)
+    }
+}
+
+fn number(out: &mut impl Write, key: &str, value: Option<u64>) -> io::Result<()> {
+    match value {
+        Some(value) => writeln!(out, "{key}={value}"),
+        None => writeln!(out, "{key}="),
+    }
+}
+
+fn text(out: &mut impl Write, key: &str, value: &str) -> io::Result<()> {
+    write!(out, "{key}=")?;
+    // Stream even large keys and argv through a bounded status writer.
+    let mut start = 0;
+    for (end, _) in value.char_indices().step_by(1024).skip(1) {
+        out.write_all(escape_value(&value[start..end]).as_bytes())?;
+        start = end;
+    }
+    out.write_all(escape_value(&value[start..]).as_bytes())?;
+    out.write_all(b"\n")
+}
+
+pub(crate) fn write_acq(out: &mut impl Write, id: Option<&super::AcqId>) -> io::Result<()> {
+    text(out, ACQ, id.map_or("", super::AcqId::as_str))
+}
+
+pub(crate) fn write_path(out: &mut impl Write, key: &str, path: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+    if let Some(text_path) = path.to_str() {
+        text(out, key, text_path)?;
+        return writeln!(out, "{key}_bytes=");
+    }
+    // Emit both keys every time. The empty text field shadows stale bytes
+    // when the holder rewrites a shorter record in place.
+    writeln!(out, "{key}=")?;
+    write!(out, "{key}_bytes=")?;
+    for byte in path.as_os_str().as_bytes() {
+        write!(out, "{byte:02x}")?;
+    }
+    writeln!(out)
+}
+
+pub(crate) fn decode_path(hex: &str) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt as _;
+    if hex.is_empty() || !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let (pairs, _) = hex.as_bytes().as_chunks::<2>();
+    let bytes = pairs
+        .iter()
+        .map(|pair| {
+            let byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+            (byte != 0 && pair.iter().all(u8::is_ascii_hexdigit)).then_some(byte)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(std::ffi::OsString::from_vec(bytes).into())
+}
+
 #[derive(Default)]
 pub struct Record {
-    pub pid: u32,
-    pub starttime: String,
-    pub boot_id: String,
-    pub acq: String,
-    pub pid_ns: String,
-    pub time_ns: String,
-    pub codex_thread: String,
-    /// Kept in the record's always-emitted key sequence. New holds leave it empty.
-    pub codex_session: String,
-    pub auth: String,
+    pub identity: Identity,
+    pub acq_id: Option<super::AcqId>,
+    pub auth: Option<super::AuthHash>,
     pub draining: bool,
-    /// Every published workload child. The first is also written as
-    /// `child_pid`/`child_starttime`, the single slot older readers know.
-    pub children: Vec<(u32, String)>,
-    /// New holds emit an empty key to shadow any stale tail. Hard kill still
-    /// verifies any mock identities it reads from a record.
-    pub mocks: Vec<(u32, String)>,
+    pub(crate) children: Vec<RecordedProcess>,
+    pub(crate) mocks: Vec<RecordedProcess>,
     pub progress: Option<(u32, u32)>,
-    /// Whether `project` is a `brokkr.toml` key; empty project and `false`
-    /// is a hold with no `brokkr.toml`. Absent reads as configured.
-    pub configured: bool,
-    pub project: String,
-    pub command: String,
-    pub root: String,
-    pub args: String,
 }
 
 impl Record {
-    pub fn encode(&self) -> Vec<u8> {
-        let mut contents = format!(
-            "{PID}={}\n{STARTTIME}={}\n{BOOT_ID}={}\n{ACQ}={}\n{PID_NS}={}\n{TIME_NS}={}\n{CODEX_THREAD}={}\n\
-             {CODEX_SESSION}={}\n{AUTH}={}\n{DRAINING}={}\n",
-            self.pid,
-            self.starttime,
-            self.boot_id,
-            self.acq,
-            self.pid_ns,
-            self.time_ns,
-            escape_value(&self.codex_thread),
-            escape_value(&self.codex_session),
-            self.auth,
-            u8::from(self.draining),
-        );
-        match self.children.first() {
-            Some((pid, starttime)) => {
-                contents.push_str(&format!("{CHILD_PID}={pid}\n{CHILD_STARTTIME}={starttime}\n"));
-            }
-            None => {
-                contents.push_str(&format!("{CHILD_PID}=\n{CHILD_STARTTIME}=\n"));
-            }
-        }
-        let list = |entries: &[(u32, String)]| {
-            entries
-                .iter()
-                .map(|(pid, starttime)| format!("{pid}:{starttime}"))
-                .collect::<Vec<_>>()
-                .join(",")
-        };
-        contents.push_str(&format!("{CHILD_PIDS}={}\n", list(&self.children)));
-        contents.push_str(&format!("{MOCK_PIDS}={}\n", list(&self.mocks)));
-        match self.progress {
-            Some((run, total)) => contents.push_str(&format!("{PROGRESS}={run}/{total}\n")),
-            None => contents.push_str(&format!("{PROGRESS}=\n")),
-        }
-        contents.push_str(&format!(
-            "{CONFIGURED}={}\n{PROJECT}={}\n{COMMAND}={}\n{ROOT}={}\n{ARGS}={}\n",
-            u8::from(self.configured),
-            escape_value(&self.project),
-            escape_value(&self.command),
-            escape_value(&self.root),
-            escape_value(&self.args),
-        ));
-        contents.into_bytes()
+    pub(super) fn write(&self, out: &mut impl Write) -> io::Result<()> {
+        write_version(out)?;
+        self.identity.write_process(out)?;
+        write_acq(out, self.acq_id.as_ref())?;
+        text(
+            out,
+            AUTH,
+            self.auth.as_ref().map_or("", super::AuthHash::as_str),
+        )?;
+        writeln!(out, "{DRAINING}={}", u8::from(self.draining))?;
+        number(
+            out,
+            CHILD_PID,
+            self.children
+                .first()
+                .map(|child| u64::from(child.pid.get())),
+        )?;
+        number(
+            out,
+            CHILD_STARTTIME,
+            self.children
+                .first()
+                .and_then(|child| child.start)
+                .map(StartTicks::get),
+        )?;
+        write_processes(out, CHILD_PIDS, &self.children)?;
+        write_processes(out, MOCK_PIDS, &self.mocks)?;
+        write_progress(out, self.progress)?;
+        self.identity.write_invocation(out)
     }
 
-    pub fn decode(bytes: &[u8]) -> Option<Self> {
-        let fields = fields(bytes)?;
-
-        let raw = |key: &str| fields.get(key).map_or("", |value| *value);
-        let decoded = |key: &str| unescape_value(raw(key));
-        let pid = raw(PID).parse().unwrap_or(0);
-        let project = decoded(PROJECT);
-        if pid == 0 && project.is_empty() {
-            return None;
+    pub(super) fn decode(text: &str) -> Option<Self> {
+        let fields = Fields::new(text)?;
+        let identity = Identity::read(&fields)?;
+        identity.process?;
+        let mut children = read_processes(&fields.required_text(CHILD_PIDS)?)?;
+        let child_pid = fields.required_text(CHILD_PID)?;
+        let child_start = fields.required_text(CHILD_STARTTIME)?;
+        if !child_pid.is_empty() || !child_start.is_empty() {
+            let child = RecordedProcess::parse(&child_pid, &child_start)?;
+            if children.is_empty() && fields.legacy {
+                children.push(child);
+            } else if children.first() != Some(&child) {
+                return None;
+            }
         }
-
-        let child = raw(CHILD_PID)
-            .parse()
-            .ok()
-            .map(|pid| (pid, raw(CHILD_STARTTIME).to_owned()));
-        let list = |key: &str| -> Vec<(u32, String)> {
-            raw(key)
-                .split(',')
-                .filter(|entry| !entry.is_empty())
-                .filter_map(|entry| {
-                    let (pid, starttime) = entry.split_once(':')?;
-                    Some((pid.trim().parse().ok()?, starttime.trim().to_owned()))
-                })
-                .collect()
-        };
-        let mocks = list(MOCK_PIDS);
-        let mut children = list(CHILD_PIDS);
-        if children.is_empty()
-            && let Some(only) = child
-        {
-            children.push(only);
-        }
-        let progress = raw(PROGRESS)
-            .split_once('/')
-            .and_then(|(run, total)| Some((run.parse::<u32>().ok()?, total.parse::<u32>().ok()?)));
-
         Some(Self {
-            pid,
-            starttime: raw(STARTTIME).to_owned(),
-            boot_id: raw(BOOT_ID).to_owned(),
-            acq: raw(ACQ).to_owned(),
-            pid_ns: raw(PID_NS).to_owned(),
-            time_ns: raw(TIME_NS).to_owned(),
-            codex_thread: decoded(CODEX_THREAD),
-            codex_session: decoded(CODEX_SESSION),
-            auth: raw(AUTH).to_owned(),
-            draining: raw(DRAINING) == "1",
+            identity,
+            acq_id: fields.acquisition()?,
+            auth: optional(&fields.required_text(AUTH)?, super::AuthHash::parse)?,
+            draining: parse_bool(
+                fields
+                    .raw(DRAINING)
+                    .or_else(|| fields.legacy.then_some("0"))?,
+            )?,
             children,
-            mocks,
-            progress,
-            configured: raw(CONFIGURED) != "0",
-            project,
-            command: decoded(COMMAND),
-            root: decoded(ROOT),
-            args: decoded(ARGS),
+            mocks: read_processes(&fields.required_text(MOCK_PIDS)?)?,
+            progress: fields.progress()?,
         })
     }
+
+    pub fn process_identity(&self) -> Option<ProcIdentity> {
+        self.identity.process?.identity()
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.identity.process.map_or(0, |process| process.pid.get())
+    }
+
+    pub fn acq(&self) -> &str {
+        self.acq_id.as_ref().map_or("", super::AcqId::as_str)
+    }
+}
+
+fn write_processes(out: &mut impl Write, key: &str, entries: &[RecordedProcess]) -> io::Result<()> {
+    write!(out, "{key}=")?;
+    for (index, entry) in entries.iter().enumerate() {
+        if index > 0 {
+            write!(out, ",")?;
+        }
+        write!(out, "{}:", entry.pid.get())?;
+        if let Some(start) = entry.start {
+            write!(out, "{}", start.get())?;
+        }
+    }
+    writeln!(out)
+}
+
+fn read_processes(value: &str) -> Option<Vec<RecordedProcess>> {
+    if value.is_empty() {
+        return Some(Vec::new());
+    }
+    value
+        .split(',')
+        .map(|entry| {
+            let (pid, start) = entry.split_once(':')?;
+            RecordedProcess::parse(pid, start)
+        })
+        .collect()
 }
 
 pub fn escape_value(value: &str) -> String {
@@ -202,4 +579,59 @@ pub fn unescape_value(value: &str) -> String {
         index += len;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    #[test]
+    fn round_trip_keeps_acquisition_and_native_scope_with_partial_namespace() {
+        let scope = Scope::new(
+            Some(" %0A \n"),
+            Path::new(std::ffi::OsStr::from_bytes(b"/root/\xff%\n")),
+        );
+        let id = super::super::AcqId::parse("0123456789abcdef0123456789abcdef").unwrap();
+        let record = Record {
+            identity: Identity {
+                scope,
+                host: ProcessScope {
+                    pid: Some(NsInode::new(9)),
+                    ..ProcessScope::default()
+                },
+                process: RecordedProcess::parse("1", "42"),
+                ..Identity::default()
+            },
+            acq_id: Some(id),
+            children: vec![RecordedProcess::parse("2", "").unwrap()],
+            progress: Some((1, 2)),
+            ..Record::default()
+        };
+        let mut bytes = Vec::new();
+        record.write(&mut bytes).unwrap();
+        let decoded = Record::decode(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        assert_eq!(decoded.identity, record.identity);
+        assert_eq!(decoded.acq_id, record.acq_id);
+        assert_eq!(decoded.children, record.children);
+        assert_eq!(decoded.progress, record.progress);
+    }
+
+    #[test]
+    fn malformed_scope_progress_and_child_lists_fail_closed() {
+        for bad in [
+            "configured=maybe\n",
+            "progress=1/bad\n",
+            "child_pids=2:8,bad\n",
+            "child_pid=3\nchild_starttime=4\nchild_pids=2:8\n",
+            "mock_pids=3:x\n",
+            "root_bytes=f\n",
+            "schema=2\n",
+        ] {
+            let text = format!("pid=1\nproject=p\nroot=/r\n{bad}");
+            assert!(Record::decode(&text).is_none(), "{bad}");
+        }
+    }
 }

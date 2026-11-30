@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise this checkout's guard against isolated records emitted by its Rust codec.
+"""Exercise this checkout's guard against isolated records emitted by the guard.
 
 The pre-test script check supplies the build's outer deadline and process
 group. The script builds the guard in a project-local cache because script
@@ -166,8 +166,8 @@ def run_case(guard, plan, case, home, owner):
     home.mkdir(mode=0o700)
     try:
         if case["state_dir"]:
-            lock_file.parent.mkdir(parents=True, exist_ok=True)
-            compile_lock.parent.mkdir(parents=True, exist_ok=True)
+            lock_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            compile_lock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         if case["record"] is not None:
             lock_file.write_text(case["record"], encoding="utf-8")
 
@@ -286,8 +286,8 @@ def real_cargo_stage(guard, plan, home, owner):
     try:
         lock_file = home / plan["lock_file"]
         compile_lock = home / plan["compile_lock"]
-        lock_file.parent.mkdir(parents=True, exist_ok=True)
-        compile_lock.parent.mkdir(parents=True, exist_ok=True)
+        lock_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        compile_lock.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         lock_file.write_text(active["record"], encoding="utf-8")
         crate = home / "fixture"
         (crate / "src").mkdir(parents=True)

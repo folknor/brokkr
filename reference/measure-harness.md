@@ -179,10 +179,12 @@ thread rows on each side.
 
 ## Control socket and guards
 
-Every fresh hold binds `~/.brokkr/lock/ACQUISITION_ID.sock` in
-`src/lock/service.rs`, which serves `stop` and status requests. Every
-tracked-child window installs a `SigtermGuard` from `src/shutdown.rs`; guards
-nest, and the outermost installs and restores the handlers. `src/oom.rs`
+Every fresh hold binds an acquisition-named socket in `src/lock/service.rs`.
+It serves stop and status requests. The runtime and fallback directories
+follow the [lock layout](check-internals.md#the-lock-queue).
+
+Every tracked-child window installs a `SigtermGuard` from `src/shutdown.rs`.
+Guards nest, and the outermost installs and restores the handlers. `src/oom.rs`
 writes `1000` to an ordinary child's `oom_score_adj` before exec. A failed
 adjustment sends its errno over the launch marker pipe. The parent reports
 the first adjustment failure per process and lets the launch proceed.

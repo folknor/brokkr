@@ -14,12 +14,13 @@
 //! the real ones.
 
 use crate::output::ConsoleSession;
-use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use crate::error::{DevError, LockError};
-use crate::process::{HostScope, Pid, ProcIdentity, StartTicks};
+use crate::process::Pid;
+use crate::user_dirs::{LockLayout, PrivateDir};
 
 pub(crate) mod activity;
 pub(crate) mod cgroup;
@@ -35,11 +36,13 @@ pub(crate) mod report;
 use self::hold_protocol::{HOST_EFFECTS, HOST_EFFECTS_WITHOUT_TREE, acquire_at};
 #[cfg(test)]
 use self::hold_protocol::{HoldEffects, INERT, LOCK_POLL, wait_for_flock};
+pub(crate) use self::lock_record as schema;
+pub use self::lock_record::Record as LockInfo;
 pub use self::presentation::{same_agent_hint, verified_uptime_for};
-pub use self::record::LockInfo;
 use self::record::{invalidate_metadata, publish, read_lock_contents};
+use self::schema::{Identity, RecordedProcess};
 
-mod lock_record {
+pub(crate) mod lock_record {
     include!("../lock_record.rs");
     // The full codec, kept out of `lock_record.rs` because the standalone
     // guard includes that file and only ever reads `auth`.
@@ -57,31 +60,15 @@ mod lock_probe {
 pub(crate) use hold_protocol::shell_quote;
 pub(crate) use lock_probe::protocol::{GUARD_HANDSHAKE_PREFIX, GUARD_INFO_ARG, GUARD_PROTOCOL};
 pub(crate) use lock_probe::{AcqId, AuthHash, Nonce, RunToken};
-pub(crate) use lock_record::{Record as LockRecord, escape_value, unescape_value};
+pub(crate) use lock_record::{escape_value, unescape_value};
 
 /// Mutable lock-file state - maintained while brokkr holds the lock so
 /// `brokkr lock` (from another invocation) can see the current child PIDs.
 struct LockState {
-    /// Whether the holder found a `brokkr.toml`; `project` is its key when it
-    /// did and empty when not.
-    configured: bool,
-    project: String,
-    command: String,
-    /// Full brokkr invocation minus `argv[0]` (e.g. `add-locations-to-ways
-    /// --dataset europe --bench 3`). Captured at acquire time.
-    args: String,
-    project_root: String,
-    /// Typed process identity and the host/namespace scope in which it was
-    /// captured. Missing values serialize as empty protocol fields and fail
-    /// closed when a reader tries to verify them.
-    process_identity: Option<ProcIdentity>,
-    scope: Option<HostScope>,
-    /// This acquisition's public id, naming its control socket
-    /// (`crate::lock_service`). `None` for a hold that runs no service (tests).
+    identity: Identity,
+    /// This acquisition's public ID, naming its control socket. Inert test
+    /// holds have no control service or ID.
     acq_id: Option<AcqId>,
-    /// `CODEX_THREAD_ID` from the holder's environment, when set. Advisory
-    /// attribution for the same-thread hint.
-    codex_thread: String,
     /// Hash of this acquisition's capability nonce (`crate::hold`). `None`
     /// during the drain and throughout an inert test hold. Empty `auth` makes
     /// the drain safe: a guard that reads it refuses, so no
@@ -97,21 +84,12 @@ struct LockState {
     /// Workload children in registration order. Each registration owns its
     /// slot, even when one thread starts multiple children. A missing start
     /// token fails verification closed.
-    children: Vec<Arc<TrackedProcess>>,
+    children: Vec<Arc<RecordedProcess>>,
     /// The nested-guard fixture publishes progress through the legacy field.
     progress: Option<(u32, u32)>,
 }
 
-/// A tracked process slot keeps a usable PID for diagnostics and an optional
-/// typed generation token for signalling. Missing start ticks are `None`,
-/// never an empty string that each caller must remember to reject.
-#[derive(Debug)]
-struct TrackedProcess {
-    pid: Pid,
-    start: Option<StartTicks>,
-}
-
-impl TrackedProcess {
+impl RecordedProcess {
     fn capture(pid: u32) -> Option<Self> {
         let pid = Pid::new(pid)?;
         // A child PID is local to the caller. An ancestor's procfs can use
@@ -132,19 +110,9 @@ impl TrackedProcess {
     /// may still run) all keep it, so a live target is never dropped from
     /// what `brokkr kill --hard` sees.
     fn gone(&self) -> bool {
-        self.start.is_some_and(|start| {
-            crate::process::generation(crate::process::ProcIdentity::new(self.pid, start))
-                == crate::process::Generation::Gone
+        self.identity().is_some_and(|identity| {
+            crate::process::generation(identity) == crate::process::Generation::Gone
         })
-    }
-
-    fn wire(&self) -> (u32, String) {
-        (
-            self.pid.get(),
-            self.start
-                .map(|start| start.get().to_string())
-                .unwrap_or_default(),
-        )
     }
 }
 
@@ -344,7 +312,7 @@ impl LockGuard {
     ) -> Option<ChildRegistration<'_>> {
         let registration = ChildRegistration {
             inner: &self.inner,
-            child: Arc::new(TrackedProcess::capture(pid)?),
+            child: Arc::new(RecordedProcess::capture(pid)?),
         };
         let mut state = self.inner.state();
         state.children.retain(|tracked| !tracked.gone());
@@ -370,7 +338,7 @@ impl LockGuard {
 #[must_use = "the child is unpublished when its registration drops"]
 pub(crate) struct ChildRegistration<'a> {
     inner: &'a LockInner,
-    child: Arc<TrackedProcess>,
+    child: Arc<RecordedProcess>,
 }
 
 impl Drop for ChildRegistration<'_> {
@@ -442,38 +410,34 @@ pub(crate) struct TreeEdit<'g> {
 ///
 /// An absolute `$HOME` gives the holder and its compilers the same lock from
 /// any working directory. An unset, empty or relative `$HOME` is an error.
+pub(crate) fn layout() -> Result<LockLayout, DevError> {
+    lock_home()?
+        .as_deref()
+        .map(LockLayout::home)
+        .ok_or_else(|| {
+            DevError::Lock(LockError::from(
+                "$HOME is not set or is empty - cannot locate the brokkr lock",
+            ))
+        })
+}
+
 fn lock_path() -> Result<PathBuf, DevError> {
-    crate::user_dirs::lock_file_at(lock_home()?.as_deref()).ok_or_else(|| {
-        DevError::Lock(LockError::from(
-            "$HOME is not set or is empty - cannot locate the brokkr lock",
-        ))
-    })
+    Ok(layout()?.lock_path().to_owned())
 }
 
-/// Directory creation belongs to acquisition, including compile leases.
-fn prepare_lock_path() -> Result<PathBuf, DevError> {
-    let path = lock_path()?;
-    let dir = path.parent().ok_or_else(|| {
-        DevError::Lock(LockError::from("cannot resolve the brokkr lock directory"))
-    })?;
-    std::fs::create_dir_all(dir)?;
-    Ok(path)
-}
-
-/// The lock queue's directory ([`queue`]), under the same home as the lock,
-/// so unit tests stay on their scratch queue.
-pub(crate) fn queue_dir() -> Option<PathBuf> {
-    crate::user_dirs::queue_dir_at(lock_home().ok().flatten().as_deref())
-}
-
-/// The queue that orders acquisitions of the lock file `lock`: the `queue`
-/// directory beside it. For the global lock this is [`queue_dir`], since both
-/// live in the state directory. The queue is per directory, so this assumes
-/// one lock file per directory: two in one would share an order and forfeit
-/// each other's places on unrelated flocks. Scratch locks in tests each get a
-/// directory of their own for that reason.
-pub(super) fn queue_dir_for(lock: &Path) -> Option<PathBuf> {
-    lock.parent().map(|dir| dir.join("queue"))
+/// The queue an observer uses, pinned for both listing and cancellation.
+pub(crate) fn queue_dir() -> Result<Option<PrivateDir>, DevError> {
+    let layout = layout()?;
+    let queue = layout
+        .directory(false)
+        .and_then(|state| PrivateDir::open(&state.fd_path().join(layout.queue_name())));
+    match queue {
+        Ok(dir) => Ok(Some(dir)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(DevError::Lock(LockError::from(format!(
+            "cannot open the lock queue: {error}"
+        )))),
+    }
 }
 
 /// The bench cell cursor (`crate::bench::host_trace`), in the lock's
@@ -513,7 +477,7 @@ pub(crate) fn test_hold(
     project_root: &crate::project::ProjectRoot,
     build_root: &crate::project::BuildRoot,
 ) -> LockGuard {
-    let path = prepare_lock_path().unwrap_or_else(|e| panic!("the test lock path: {e}"));
+    let path = lock_path().unwrap_or_else(|e| panic!("the test lock path: {e}"));
     acquire_at(
         console,
         &path,
@@ -570,7 +534,7 @@ pub(crate) fn test_hold(
 /// refusal, a drain timeout and lock infrastructure failures without parsing
 /// the message.
 pub fn acquire(console: &ConsoleSession, ctx: &LockContext<'_>) -> Result<LockGuard, DevError> {
-    let path = prepare_lock_path()?;
+    let path = lock_path()?;
     acquire_at(console, &path, ctx, &HOST_EFFECTS)
 }
 
@@ -597,7 +561,7 @@ pub(crate) fn acquire_without_tree(
     console: &ConsoleSession,
     ctx: &LockContext<'_>,
 ) -> Result<LockGuard, DevError> {
-    let path = prepare_lock_path()?;
+    let path = lock_path()?;
     acquire_at(console, &path, ctx, &HOST_EFFECTS_WITHOUT_TREE)
 }
 
@@ -611,7 +575,7 @@ pub(crate) fn acquire_for_command(
     console: &ConsoleSession,
     ctx: &LockContext<'_>,
 ) -> Result<LockGuard, DevError> {
-    let path = prepare_lock_path()?;
+    let path = lock_path()?;
     hold_protocol::acquire_at(
         console,
         &path,
@@ -779,16 +743,11 @@ pub(crate) fn current_hold_cgroup_parent() -> std::io::Result<Option<OwnedFd>> {
 /// old inode is flocked would let the next acquirer lock a *fresh* inode,
 /// silently splitting the serialization the lock exists to provide.
 pub fn status() -> Result<Option<LockInfo>, DevError> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-
-    let path = lock_path()?;
-    // Opening directly makes disappearance equivalent to an absent lock.
-    // Linux flock permits a shared probe on a read-only file description.
-    // Nonblocking open keeps an unexpected FIFO from stalling the probe.
-    let file = match std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
+    let layout = layout()?;
+    // Linux flock permits the shared probe on a read-only descriptor.
+    let file = match layout
+        .directory(false)
+        .and_then(|dir| layout.lock(&dir, false))
     {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -818,24 +777,7 @@ pub fn status() -> Result<Option<LockInfo>, DevError> {
 
     let Some(info) = info else {
         // Could not parse - report as unknown holder.
-        return Ok(Some(LockInfo {
-            pid: 0,
-            starttime: String::new(),
-            boot_id: String::new(),
-            acq_id: String::new(),
-            pid_ns: String::new(),
-            time_ns: String::new(),
-            codex_thread: String::new(),
-            auth: None,
-            configured: false,
-            project: "unknown".into(),
-            command: "unknown".into(),
-            args: String::new(),
-            project_root: "unknown".into(),
-            children: Vec::new(),
-            mocks: Vec::new(),
-            progress: None,
-        }));
+        return Ok(Some(LockInfo::default()));
     };
 
     Ok(Some(info))
@@ -846,65 +788,12 @@ pub fn status() -> Result<Option<LockInfo>, DevError> {
 pub(crate) fn confirms_release(info: Option<&LockInfo>, previous: Option<&AcqId>) -> bool {
     match info {
         None => true,
-        Some(info) if info.pid != 0 => AcqId::parse(&info.acq_id)
+        Some(info) => info
+            .acq_id
+            .as_ref()
             .zip(previous)
-            .is_some_and(|(current, previous)| &current != previous),
-        Some(_) => false,
+            .is_some_and(|(current, previous)| current != previous),
     }
-}
-
-/// Open (or create) the lock file, returning the raw fd.
-#[cfg(test)]
-fn open_lock_file(c_path: &std::ffi::CString) -> Result<RawFd, DevError> {
-    open_lock_file_raw(c_path).map_err(|source| {
-        DevError::Lock(LockError::from(format!(
-            "failed to open lock file: {source}"
-        )))
-    })
-}
-
-fn open_lock_file_raw(c_path: &std::ffi::CString) -> std::io::Result<RawFd> {
-    let fd = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_CREAT | libc::O_RDWR | libc::O_CLOEXEC,
-            0o644,
-        )
-    };
-
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-
-    Ok(fd)
-}
-
-/// The reader/writer lock that admitted compilation holds a share of.
-///
-/// A second file, distinct from `brokkr.lock`, because the two locks answer
-/// different questions and a process needs one while another holds the other.
-/// **Never unlinked and never replaced**: the proof that a drain succeeded is
-/// that an exclusive flock was obtained on *this inode*, so a fresh inode at
-/// the same path would silently split the exclusion in two.
-pub fn compile_lock_path() -> Result<PathBuf, DevError> {
-    // Acquisition creates the shared directory before opening the lease.
-    prepare_lock_path()?;
-    crate::user_dirs::compile_lock_at(lock_home()?.as_deref()).ok_or_else(|| {
-        DevError::Lock(LockError::from(
-            "$HOME is not set or is empty - cannot locate the compile lock",
-        ))
-    })
-}
-
-fn path_to_cstring(path: &std::path::Path) -> Result<std::ffi::CString, DevError> {
-    use std::os::unix::ffi::OsStrExt;
-
-    std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
-        DevError::Lock(LockError::from(format!(
-            "lock path contains nul byte: {}",
-            crate::output::path(path)
-        )))
-    })
 }
 
 #[cfg(test)]
@@ -913,12 +802,19 @@ mod tests {
 
     use super::record::parse_lock_contents;
     use super::*;
+    use std::os::fd::{IntoRawFd as _, RawFd};
+
+    fn open_lock_file(path: &Path) -> RawFd {
+        let layout = LockLayout::at(path);
+        let dir = layout.directory(true).unwrap();
+        layout.lock(&dir, true).unwrap().into_raw_fd()
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Per-test scratch lock file. Each test gets its own directory, so
     /// parallel test threads never contend (or falsely nest) with each other,
     /// nor wait in one admission order through the queue beside the lock
-    /// ([`queue_dir_for`]), and none of them ever touch the real global lock.
+    /// and none of them ever touch the real global lock.
     fn tmp_lock(name: &str) -> PathBuf {
         crate::test_scratch::scratch("lockfile", &format!("{name}.d")).join("lock")
     }
@@ -935,13 +831,13 @@ mod tests {
             ),
         )
         .unwrap();
-        let fd = open_lock_file(&path_to_cstring(path).unwrap()).unwrap();
+        let fd = open_lock_file(path);
         assert_eq!(unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) }, 0);
         unsafe { OwnedFd::from_raw_fd(fd) }
     }
 
     fn waiter(path: &Path) -> OwnedFd {
-        let fd = open_lock_file(&path_to_cstring(path).unwrap()).unwrap();
+        let fd = open_lock_file(path);
         unsafe { OwnedFd::from_raw_fd(fd) }
     }
 
@@ -958,24 +854,19 @@ mod tests {
             (1, previous_id, false),
             (1, "fedcba9876543210fedcba9876543210", true),
         ] {
-            let info =
-                parse_lock_contents(&format!("pid={pid}\nproject=test\nacq={acq}\n")).unwrap();
+            let info = parse_lock_contents(&format!("pid={pid}\nproject=test\nacq={acq}\n"))
+                .unwrap_or_default();
             assert_eq!(confirms_release(Some(&info), Some(&previous)), released);
         }
     }
 
     fn waiter_record() -> queue::WaiterRecord {
         queue::WaiterRecord {
-            pid: std::process::id(),
-            starttime: String::new(),
-            boot_id: String::new(),
-            pid_ns: String::new(),
-            time_ns: String::new(),
-            configured: true,
-            project: "test".into(),
-            root: "/test".into(),
-            command: "check".into(),
-            args: "check".into(),
+            identity: Identity::capture(
+                schema::Scope::new(Some("test"), Path::new("/test")),
+                "check".into(),
+                "check".into(),
+            ),
             joined: 0,
         }
     }
@@ -989,23 +880,34 @@ mod tests {
     ) -> Result<(queue::Ticket, bool), DevError> {
         // Only the descendant check reads the lock path, through a probe of
         // its own; the fd names the same file in every caller here.
-        let path = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))
-            .map_err(|e| DevError::Lock(LockError::from(e.to_string())))?;
-        wait_for_flock(
-            console,
-            fd.as_raw_fd(),
-            &path,
-            inherited,
-            queue,
-            &waiter_record,
-        )
+        wait_for_flock(console, fd.as_raw_fd(), inherited, queue, &waiter_record)
     }
 
-    /// The global lock's queue is the one beside it, so `brokkr kill` and
-    /// `brokkr lock` read the queue acquisition orders by.
     #[test]
-    fn the_global_locks_queue_is_the_one_beside_it() {
-        assert_eq!(queue_dir_for(&lock_path().unwrap()), queue_dir());
+    fn lock_layout_pins_its_directory_and_rejects_redirected_files() -> std::io::Result<()> {
+        use std::os::unix::fs::{MetadataExt as _, symlink};
+
+        let root = crate::test_scratch::scratch("lockfile", "pinned-layout");
+        let layout = LockLayout::at(&root.join("state").join("hold"));
+        let directory = layout.directory(true)?;
+        let lease = layout.compile(&directory)?;
+        std::fs::rename(root.join("state"), root.join("original"))?;
+        symlink(root.join("original"), root.join("state"))?;
+        assert!(layout.directory(true).is_err());
+        assert_eq!(
+            layout.compile(&directory)?.metadata()?.ino(),
+            lease.metadata()?.ino()
+        );
+
+        let target = root.join("target");
+        std::fs::write(&target, "unchanged")?;
+        symlink(&target, root.join("original").join("hold"))?;
+        assert!(layout.lock(&directory, true).is_err());
+        std::fs::remove_file(root.join("original").join("hold"))?;
+        std::fs::hard_link(&target, root.join("original").join("hold"))?;
+        assert!(layout.lock(&directory, true).is_err());
+        assert_eq!(std::fs::read_to_string(target)?, "unchanged");
+        Ok(())
     }
 
     // A waiter joins the queue before it announces itself, and a cancel
@@ -1031,7 +933,10 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
-        assert_eq!(entry.record.unwrap().project, "test");
+        assert_eq!(
+            entry.record.unwrap().identity.scope.project.as_deref(),
+            Some("test")
+        );
         assert!(matches!(
             queue::cancel(&dir, &entry.token).unwrap(),
             queue::Cancel::Committed(_)
@@ -1260,8 +1165,7 @@ mod tests {
     /// acquire) would be in, since flock treats each fd independently even
     /// within one process.
     fn flock_is_held(path: &Path) -> bool {
-        let c = path_to_cstring(path).unwrap();
-        let fd = open_lock_file(&c).unwrap();
+        let fd = open_lock_file(path);
         let ret = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
         let held = ret != 0;
         if !held {
@@ -1394,7 +1298,7 @@ mod tests {
         let first = guard.register_child(console, me).unwrap();
         let _second = guard.register_child(console, parent).unwrap();
         let info = parse_lock_contents(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        let pids: Vec<u32> = info.children.iter().map(|(pid, _)| *pid).collect();
+        let pids: Vec<u32> = info.children.iter().map(|child| child.pid.get()).collect();
         assert_eq!(pids, vec![me, parent]);
         let contents = std::fs::read_to_string(&path).unwrap();
         assert!(
@@ -1405,7 +1309,7 @@ mod tests {
             scope.spawn(move || drop(first)).join().unwrap();
         });
         let info = parse_lock_contents(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        let pids: Vec<u32> = info.children.iter().map(|(pid, _)| *pid).collect();
+        let pids: Vec<u32> = info.children.iter().map(|child| child.pid.get()).collect();
         assert_eq!(pids, vec![parent]);
     }
 
@@ -1460,14 +1364,14 @@ mod tests {
         let _guard = acquire_at(console, &path, &ctx(), &INERT).unwrap();
         let contents = std::fs::read_to_string(&path).unwrap();
         let info = parse_lock_contents(&contents).unwrap();
-        assert_eq!(info.pid, std::process::id());
+        assert_eq!(info.pid(), std::process::id());
         let identity = info.process_identity().expect("recorded identity decodes");
-        let boot = crate::process::BootId::new(&info.boot_id).expect("recorded boot id");
+        let boot = info.identity.host.boot.expect("recorded boot id");
         assert!(
             crate::process::verify_identity(identity, &boot),
             "self-identity must verify: starttime={} boot_id={}",
-            info.starttime,
-            info.boot_id
+            identity.start().get(),
+            boot.as_str()
         );
     }
 
@@ -1492,8 +1396,8 @@ mod tests {
     fn first_occurrence_parsing_ignores_stale_tail() {
         let text = "pid=100\nstarttime=5\nboot_id=b\nchild_pid=\nchild_starttime=\nmock_pids=\nprogress=\nproject=fresh\ncommand=run\nroot=/r\nargs=\nchild_pid=999\nproject=stale\n";
         let info = parse_lock_contents(text).unwrap();
-        assert_eq!(info.pid, 100);
-        assert_eq!(info.project, "fresh");
+        assert_eq!(info.pid(), 100);
+        assert_eq!(info.identity.scope.project.as_deref(), Some("fresh"));
         assert!(
             info.children.is_empty(),
             "stale child_pid tail must not win"

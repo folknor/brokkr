@@ -8,7 +8,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use super::{
-    NESTED_VERSION_ARGS, Nonce, ProtocolPaths, VERSION_PROBE_ARGS, child_env, lock_record::Record,
+    NESTED_VERSION_ARGS, Nonce, ProtocolPaths, VERSION_PROBE_ARGS, child_env, lock_record::AUTH,
     protocol,
 };
 
@@ -82,9 +82,9 @@ pub(super) fn emit(out: impl io::Write) -> io::Result<()> {
         .ok_or_else(|| io::Error::other("cannot resolve lock paths from a fixture home"))?;
     let nonce = Nonce::parse(MATCHING_NONCE)
         .ok_or_else(|| io::Error::other("invalid fixture capability"))?;
-    let active_record = record(nonce.auth_hash().as_str(), false)?;
-    let draining_record = record("", true)?;
-    let invalid_record = record("short", false)?;
+    let active_record = record(nonce.auth_hash().as_str(), false);
+    let draining_record = record("", true);
+    let invalid_record = record("short", false);
     let cases = cases(&active_record, &draining_record, &invalid_record);
     let plan = serde_json::json!({
         "home_env": protocol::HOME_ENV,
@@ -98,16 +98,11 @@ pub(super) fn emit(out: impl io::Write) -> io::Result<()> {
     serde_json::to_writer(out, &plan).map_err(io::Error::other)
 }
 
-fn record(auth: &str, draining: bool) -> io::Result<String> {
-    let record = Record {
-        pid: 1,
-        starttime: "1".into(),
-        boot_id: "fixture".into(),
-        auth: auth.into(),
-        draining,
-        ..Record::default()
-    };
-    String::from_utf8(record.encode()).map_err(io::Error::other)
+fn record(auth: &str, draining: bool) -> String {
+    format!(
+        "pid=1\nstarttime=1\nboot_id=fixture\n{AUTH}={auth}\ndraining={}\n",
+        u8::from(draining)
+    )
 }
 
 fn cases<'a>(active: &'a str, draining: &'a str, invalid: &'a str) -> [Case<'a>; 16] {

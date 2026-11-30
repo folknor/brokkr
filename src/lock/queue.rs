@@ -63,13 +63,14 @@
 //! holds `admit.lock` stops admission until it resumes or dies; cancellation
 //! does not need the mutex and keeps working.
 //!
-//! A lock file's queue is the directory beside it, so a scratch test lock
-//! gets a queue of its own.
+//! Each lock has a distinct queue in its layout. Queue paths used during
+//! admission are resolved through an open private directory.
 
 use crate::output::ConsoleSession;
+use crate::user_dirs::PrivateDir;
 use std::fs::File;
 use std::io::{self, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::io::AsRawFd as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -79,7 +80,7 @@ use crate::pending_lock::{
 };
 
 use super::RunToken;
-use super::lock_record::{escape_value, fields, unescape_value};
+use super::schema::{Fields, Identity, write_version};
 
 /// A published waiter.
 const QUEUED_EXT: &str = "queued";
@@ -111,83 +112,32 @@ crate::policy::declare! {
     }
 }
 
-const PID: &str = "pid";
-const STARTTIME: &str = "starttime";
-const BOOT_ID: &str = "boot_id";
-const PID_NS: &str = "pid_ns";
-const TIME_NS: &str = "time_ns";
-const CONFIGURED: &str = "configured";
-const PROJECT: &str = "project";
-const COMMAND: &str = "command";
-const ROOT: &str = "root";
 const JOINED: &str = "joined";
-const ARGS: &str = "args";
 
-/// What a waiter records about itself. PIDs are the waiter's own namespace's,
-/// meaningful to a reader only where `process::shares_namespace_tokens`
-/// holds.
+/// The common invocation identity with its queue join time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaiterRecord {
-    pub pid: u32,
-    pub starttime: String,
-    pub boot_id: String,
-    pub pid_ns: String,
-    pub time_ns: String,
-    /// Whether a `brokkr.toml` was found: `project` is its key when it was,
-    /// and empty (with the state root the only identity) when not.
-    pub configured: bool,
-    pub project: String,
-    pub root: String,
-    pub command: String,
-    /// The invocation minus `argv[0]`, shell-quoted for display.
-    pub args: String,
-    /// When the waiter joined, in seconds since the Unix epoch.
+    pub identity: Identity,
     pub joined: u64,
 }
 
 impl WaiterRecord {
-    fn encode(&self) -> Vec<u8> {
-        format!(
-            "{PID}={}\n{STARTTIME}={}\n{BOOT_ID}={}\n{PID_NS}={}\n{TIME_NS}={}\n{CONFIGURED}={}\n\
-             {PROJECT}={}\n{COMMAND}={}\n{ROOT}={}\n{JOINED}={}\n{ARGS}={}\n",
-            self.pid,
-            escape_value(&self.starttime),
-            escape_value(&self.boot_id),
-            escape_value(&self.pid_ns),
-            escape_value(&self.time_ns),
-            u8::from(self.configured),
-            escape_value(&self.project),
-            escape_value(&self.command),
-            escape_value(&self.root),
-            self.joined,
-            escape_value(&self.args),
-        )
-        .into_bytes()
+    fn encode(&self) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        write_version(&mut bytes)?;
+        self.identity.write_process(&mut bytes)?;
+        writeln!(bytes, "{JOINED}={}", self.joined)?;
+        self.identity.write_invocation(&mut bytes)?;
+        Ok(bytes)
     }
 
-    /// Strict: every key must be present and the numeric ones must parse.
     fn decode(bytes: &[u8]) -> Option<Self> {
-        let fields = fields(bytes)?;
-        let raw = |key: &str| fields.get(key).copied();
-        let text = |key: &str| raw(key).map(unescape_value);
-        let configured = match raw(CONFIGURED)? {
-            "1" => true,
-            "0" => false,
-            _ => return None,
-        };
-        let pid = raw(PID)?.parse().ok().filter(|&pid: &u32| pid > 0)?;
+        let fields = Fields::new(std::str::from_utf8(bytes).ok()?)?;
+        let identity = Identity::read(&fields)?;
+        identity.process?;
         Some(Self {
-            pid,
-            starttime: text(STARTTIME)?,
-            boot_id: text(BOOT_ID)?,
-            pid_ns: text(PID_NS)?,
-            time_ns: text(TIME_NS)?,
-            configured,
-            project: text(PROJECT)?,
-            root: text(ROOT)?,
-            command: text(COMMAND)?,
-            args: text(ARGS)?,
-            joined: raw(JOINED)?.parse().ok()?,
+            identity,
+            joined: fields.raw(JOINED)?.parse().ok()?,
         })
     }
 }
@@ -200,6 +150,7 @@ fn entry_path(dir: &Path, token: &RunToken, ext: &str) -> PathBuf {
 /// its names are removed, whichever one it holds by then.
 pub(super) struct Ticket {
     dir: PathBuf,
+    directory: PrivateDir,
     token: RunToken,
     /// Holds the exclusive flock that proves this waiter is alive.
     file: File,
@@ -208,15 +159,20 @@ pub(super) struct Ticket {
 impl Ticket {
     /// Publish `record` in `dir`, sweeping what dead waiters left first.
     pub(super) fn join(dir: &Path, record: &WaiterRecord) -> io::Result<Self> {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
-        sweep(dir);
-        let bytes = record.encode();
+        let directory = PrivateDir::create(dir)?;
+        let dir = directory.fd_path();
+        sweep(&dir);
+        let bytes = record.encode()?;
         for _ in 0..JOIN_ATTEMPTS {
-            match Self::try_join(dir, &bytes) {
-                Ok(ticket) => return Ok(ticket),
+            match Self::try_join(&dir, &bytes) {
+                Ok((token, file)) => {
+                    return Ok(Self {
+                        dir,
+                        directory,
+                        token,
+                        file,
+                    });
+                }
                 Err(PublishError::Raced(_)) => {}
                 Err(PublishError::Failed(e)) => return Err(e),
             }
@@ -226,7 +182,7 @@ impl Ticket {
         )))
     }
 
-    fn try_join(dir: &Path, bytes: &[u8]) -> Result<Self, PublishError> {
+    fn try_join(dir: &Path, bytes: &[u8]) -> Result<(RunToken, File), PublishError> {
         let token = RunToken::mint().ok_or_else(|| {
             PublishError::Failed(io::Error::other("no entropy for a queue token"))
         })?;
@@ -236,11 +192,7 @@ impl Ticket {
             |file| file.write_all(bytes),
             |from, to| std::fs::rename(from, to),
         )?;
-        Ok(Self {
-            dir: dir.to_owned(),
-            token,
-            file,
-        })
+        Ok((token, file))
     }
 
     /// Whether a `brokkr kill` has cancelled this waiter: its `.queued` name
@@ -296,7 +248,7 @@ impl Ticket {
                 }
             }
         }
-        let Some(admit) = Admit::try_take(&self.dir)? else {
+        let Some(admit) = Admit::try_take(&self.directory)? else {
             return Ok(false);
         };
         let mut gone = Vec::new();
@@ -345,11 +297,10 @@ pub(super) fn admit_nonblocking(
     dir: &Path,
     try_lock: &mut dyn FnMut() -> io::Result<bool>,
 ) -> io::Result<Option<bool>> {
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
-    let Some(admit) = Admit::try_take(dir)? else {
+    let directory = PrivateDir::create(dir)?;
+    let path = directory.fd_path();
+    let dir = path.as_path();
+    let Some(admit) = Admit::try_take(&directory)? else {
         return Ok(None);
     };
     let mut gone = Vec::new();
@@ -372,8 +323,8 @@ struct Admit {
 }
 
 impl Admit {
-    fn try_take(dir: &Path) -> io::Result<Option<Self>> {
-        let file = open_lock(&dir.join(ADMIT_LOCK), LockAccess::ReadWriteCreate)?;
+    fn try_take(dir: &PrivateDir) -> io::Result<Option<Self>> {
+        let file = dir.file(std::ffi::OsStr::new(ADMIT_LOCK), true)?;
         Ok(try_exclusive(&file)?.then_some(Self { _file: file }))
     }
 }
@@ -742,17 +693,12 @@ mod tests {
 
     fn record(project: &str) -> WaiterRecord {
         WaiterRecord {
-            pid: 4242,
-            starttime: "123".into(),
-            boot_id: "boot".into(),
-            pid_ns: "1".into(),
-            time_ns: "2".into(),
-            configured: true,
-            project: project.into(),
-            root: "/r\nkey=injected".into(),
-            command: "check".into(),
-            args: "check --x".into(),
-            joined: 7,
+            identity: Identity::capture(
+                super::super::schema::Scope::new(Some(project), Path::new("/root")),
+                "check".into(),
+                "check % \n".into(),
+            ),
+            joined: 100,
         }
     }
 
@@ -760,7 +706,7 @@ mod tests {
     fn a_record_round_trips_and_escapes_its_values() {
         // A key is compared as written, padding included.
         let r = record(" p ");
-        assert_eq!(WaiterRecord::decode(&r.encode()), Some(r));
+        assert_eq!(WaiterRecord::decode(&r.encode().unwrap()), Some(r));
         assert!(WaiterRecord::decode(b"pid=1\nproject=p\n").is_none());
     }
 
@@ -771,7 +717,17 @@ mod tests {
         let listed = list(&dir).unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].standing, Standing::Waiting);
-        assert_eq!(listed[0].record.as_ref().unwrap().project, "p");
+        assert_eq!(
+            listed[0]
+                .record
+                .as_ref()
+                .unwrap()
+                .identity
+                .scope
+                .project
+                .as_deref(),
+            Some("p")
+        );
         drop(ticket);
         assert!(list(&dir).unwrap().is_empty());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
@@ -1050,7 +1006,7 @@ mod tests {
         let dir = crate::test_scratch::scratch("lock_queue", "sweep");
         let token = RunToken::mint().unwrap();
         let dead = entry_path(&dir, &token, QUEUED_EXT);
-        std::fs::write(&dead, record("gone").encode()).unwrap();
+        std::fs::write(&dead, record("gone").encode().unwrap()).unwrap();
         assert!(list(&dir).unwrap().is_empty());
         let live = Ticket::join(&dir, &record("p")).unwrap();
         assert!(!dead.exists(), "the join swept the dead record");

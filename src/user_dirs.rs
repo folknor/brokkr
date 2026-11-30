@@ -12,9 +12,11 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+mod lock_layout;
 mod paths;
 
-pub(crate) use paths::{brokkr_state_dir_at, compile_lock_at, lock_file_at};
+pub(crate) use lock_layout::{LockLayout, PrivateDir};
+pub(crate) use paths::brokkr_state_dir_at;
 
 /// Check the per-user home at command and config entry points.
 pub(crate) fn checked_home() -> Result<Option<PathBuf>, crate::error::DevError> {
@@ -35,17 +37,6 @@ pub(crate) fn brokkr_state_dir() -> Option<PathBuf> {
 /// An environment variable's value, with an empty value treated as unset.
 fn non_empty_var(name: &str) -> Option<OsString> {
     crate::startup::var_os(name).filter(|v| !v.is_empty())
-}
-
-/// The control-socket directory for live lock acquisitions.
-pub(crate) fn socket_dir() -> Option<PathBuf> {
-    brokkr_state_dir().map(|dir| dir.join("lock"))
-}
-
-/// The lock queue under `home`: one record per brokkr waiting for the global
-/// lock, which `brokkr kill` cancels and `brokkr lock` lists.
-pub(crate) fn queue_dir_at(home: Option<&Path>) -> Option<PathBuf> {
-    paths::brokkr_state_dir_at(home).map(|dir| dir.join("queue"))
 }
 
 /// The bench cell cursor under `home`: the last script-bench iteration this

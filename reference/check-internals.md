@@ -1284,6 +1284,35 @@ if that path broke, no build on the machine would work.
 
 ## The lock queue
 
+The holder, guard and queue observer share `LockLayout`. Acquisition
+opens `$HOME/.brokkr` without following its final component and checks the
+owner before restricting the directory to mode `0700`. Observers require
+the private directory and open it read-only. Lock and compile lease opens
+use that descriptor, refuse symlinks and nonregular files, and verify
+ownership and link count. Keep both permanent files and the state directory
+in place. A descriptor keeps later lookups on the same directory, but a
+same-user unlink or replacement can let a subsequent invocation lock a
+different inode. An advisory flock can't prevent that mutation.
+
+The queue directory comes from the same layout. The global lock keeps
+`queue`, and scratch locks use their own lock names. Queue operations run
+through the private directory descriptor via `/proc/self/fd`. The control
+service first binds under `/run/user/UID`, in a private subdirectory named
+by the state directory's device and inode. If that fails, it binds in
+`$HOME/.brokkr/lock`. Both bind and connect use descriptor-relative
+spellings that fit the Unix socket address even under a long home path.
+
+`lock_record_codec.rs` owns the versioned line schema for the holder,
+waiters and status replies. The three share one capture of the project
+scope, native root, process and available namespace tokens. The holder and
+status use a typed acquisition ID. Decoders reject malformed scope,
+progress and process fields. A missing child start token stays explicit
+and blocks hard-kill preflight while a syntactically malformed child
+entry makes the record unreadable. The durable serve intent uses the same
+scope and namespace types in its JSON envelope and reads legacy line
+records. It retains its own generation token because a serve can outlive
+the acquisition that created it.
+
 The lock queue (`src/lock/queue.rs`) records every blocking acquisition so
 `brokkr kill` and `brokkr lock` can see it. A blocking acquisition joins the
 queue before its first flock attempt, so every waiter is recorded. Each

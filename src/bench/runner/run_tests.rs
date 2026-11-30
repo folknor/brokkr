@@ -1526,7 +1526,7 @@ fn a_committed_stop_refuses_a_launch_but_not_its_stamp() {
         let _registration = hold.register_child(console, me).unwrap();
         let info = crate::lockfile::status().unwrap().expect("a held lock");
         assert!(
-            info.children.iter().any(|(pid, _)| *pid == me),
+            info.children.iter().any(|child| child.pid.get() == me),
             "{:?}",
             info.children
         );

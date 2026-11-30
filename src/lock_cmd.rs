@@ -7,11 +7,12 @@
 
 use crate::output::ConsoleSession;
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::error::{DevError, LockError};
 use crate::lockfile;
+use crate::lockfile::schema::{Identity, RecordedProcess, Scope};
 use crate::output;
 use crate::process::pidfd::{GroupDelivery, ProcessGroup};
 
@@ -31,32 +32,36 @@ pub(crate) fn cmd_lock(console: &ConsoleSession) -> Result<(), DevError> {
 /// invocation marked as having no `brokkr.toml`. The invocation is spelled as
 /// a `brokkr` command line, so `piners: brokkr run ...` cannot read as a
 /// `piners` binary's own command.
-fn invocation_label(configured: bool, project: &str, command: &str, args: &str) -> String {
-    let what = if args.is_empty() { command } else { args };
-    if configured {
-        format!("{project}: brokkr {what}")
+fn invocation_label(identity: &Identity) -> String {
+    let what = if identity.args.is_empty() {
+        &identity.command
     } else {
-        format!("(no brokkr.toml): brokkr {what}")
-    }
+        &identity.args
+    };
+    let project = identity
+        .scope
+        .project
+        .as_deref()
+        .unwrap_or("(no brokkr.toml)");
+    format!("{project}: brokkr {what}")
 }
 
 /// One queued command, as `brokkr lock` and `brokkr kill` name it. Its PID
 /// only where it means the same thing here as to the waiter.
 fn waiter_label(record: &lockfile::queue::WaiterRecord) -> String {
-    let mut label = invocation_label(
-        record.configured,
-        &record.project,
-        &record.command,
-        &record.args,
-    );
+    let identity = &record.identity;
+    let mut label = invocation_label(identity);
     let waited = wait_duration(record.joined, SystemTime::now())
         .map_or_else(|| "n/a".into(), output::format_duration);
-    let pid = if crate::process::shares_namespace_tokens(&record.pid_ns, &record.time_ns) {
-        format!("PID {}, ", record.pid)
-    } else {
-        String::new()
-    };
-    label.push_str(&format!(" ({pid}waiting {waited}, root {})", record.root));
+    let pid = identity
+        .process
+        .filter(|_| identity.host.shares_namespace())
+        .map(|process| format!("PID {}, ", process.pid.get()))
+        .unwrap_or_default();
+    label.push_str(&format!(
+        " ({pid}waiting {waited}, root {})",
+        output::path(&identity.scope.root)
+    ));
     label
 }
 
@@ -79,10 +84,15 @@ fn unreadable_waiter(token: &lockfile::RunToken, why: &str) -> String {
 /// `brokkr lock`'s queue lines, oldest first. Reads only: a dead waiter's
 /// leftover is not listed. The next waiter sweeps it.
 fn queue_status(console: &ConsoleSession) {
-    let Some(dir) = lockfile::queue_dir() else {
-        console.warn("cannot locate the lock queue because $HOME is not set or is empty");
-        return;
+    let directory = match lockfile::queue_dir() {
+        Ok(Some(dir)) => dir,
+        Ok(None) => return,
+        Err(error) => {
+            console.warn(&error.to_string());
+            return;
+        }
     };
+    let dir = directory.fd_path();
     match lockfile::queue::list(&dir) {
         Ok(entries) => {
             for entry in entries {
@@ -111,18 +121,19 @@ fn holder_status(console: &ConsoleSession) -> Result<(), DevError> {
         console.lock_msg("no active lock");
         return Ok(());
     };
-    if info.pid == 0 {
+    if info.pid() == 0 {
         console.lock_msg("the lock is held, but its holder's record cannot be read");
         return Ok(());
     }
 
-    let invocation = invocation_label(info.configured, &info.project, &info.command, &info.args);
+    let invocation = invocation_label(&info.identity);
+    let root = &info.identity.scope.root;
 
     // First ask the holder itself, over its control socket. It answers about
     // its own process, so no PID crosses a namespace boundary - this works
     // from the host, from a sibling sandbox, from anywhere the socket is.
     let mut unanswered = "it records no control socket".to_owned();
-    if !info.acq_id.is_empty() {
+    if info.acq_id.is_some() {
         match crate::lock_service::request_status(&info) {
             crate::lock_service::Reply::Status(s) => {
                 let s = fresher_status(&info, s);
@@ -132,7 +143,7 @@ fn holder_status(console: &ConsoleSession) -> Result<(), DevError> {
             crate::lock_service::Reply::Busy => {
                 console.lock_msg(&invocation);
                 console.lock_msg("the holder was mid-update; run `brokkr lock` again for details");
-                console.lock_msg(&format!("root: {}", info.project_root));
+                console.lock_msg(&format!("root: {}", output::path(root)));
                 return Ok(());
             }
             crate::lock_service::Reply::InvalidStatus(reason) => {
@@ -163,24 +174,24 @@ fn holder_status(console: &ConsoleSession) -> Result<(), DevError> {
     // one is shown only when the namespaces match and its identity tokens
     // verify against this namespace's /proc - an unverified PID's stats
     // belong to some other process and are suppressed wholesale.
-    if !crate::process::shares_namespace_tokens(&info.pid_ns, &info.time_ns) {
+    if !info.identity.host.shares_namespace() {
         console.lock_msg(&invocation);
         console.lock_msg(&format!(
             "the holder did not answer its control socket, and it runs in {} - its process cannot \
              be inspected from here",
-            if crate::process::foreign_pid_namespace(&info.pid_ns).is_some() {
+            if info.identity.host.foreign_pid_namespace().is_some() {
                 "another PID namespace than this command (one of them is sandboxed)"
             } else {
                 "a PID or time namespace this process cannot verify"
             }
         ));
-        console.lock_msg(&format!("root: {}", info.project_root));
+        console.lock_msg(&format!("root: {}", output::path(root)));
         return Ok(());
     }
     let holder_identity = info.process_identity();
-    let holder_boot = crate::process::BootId::new(&info.boot_id);
+    let holder_boot = info.identity.host.boot.as_ref();
     let verified_holder = holder_identity
-        .zip(holder_boot.as_ref())
+        .zip(holder_boot)
         .filter(|&(identity, boot)| crate::process::verify_identity(identity, boot));
     let holder_verified = verified_holder.is_some();
     let uptime_suffix = verified_holder
@@ -190,7 +201,9 @@ fn holder_status(console: &ConsoleSession) -> Result<(), DevError> {
     if holder_verified {
         console.lock_msg(&format!(
             "brokkr PID {}{}: {}",
-            info.pid, uptime_suffix, invocation,
+            info.pid(),
+            uptime_suffix,
+            invocation,
         ));
         let stopped = verified_holder
             .and_then(|(identity, _)| crate::process::ProcStat::read(identity.pid()).ok())
@@ -206,7 +219,7 @@ fn holder_status(console: &ConsoleSession) -> Result<(), DevError> {
             "process details unavailable - holder identity could not be verified from this namespace",
         );
     }
-    console.lock_msg(&format!("root: {}", info.project_root));
+    console.lock_msg(&format!("root: {}", output::path(root)));
 
     if let Some((r, t)) = info.progress {
         console.lock_msg(&format!("run {r}/{t}"));
@@ -228,7 +241,7 @@ fn print_observed_processes(
     info: &lockfile::LockInfo,
     holder: crate::process::ProcIdentity,
 ) {
-    let acq = (!info.acq_id.is_empty()).then_some(info.acq_id.as_str());
+    let acq = info.acq_id.as_ref().map(lockfile::AcqId::as_str);
     // The holder's start: nothing carrying its token is older, so an
     // uninspectable process from before it is not counted as possibly its.
     let sample = lockfile::collector::sample(&lockfile::collector::SampleSpec {
@@ -240,7 +253,7 @@ fn print_observed_processes(
     });
     // The sample took a quarter second: the hold it describes must still be
     // the one that holds the lock, or the rows are another's.
-    let same_hold = matches!(lockfile::status(), Ok(Some(now)) if now.acq_id == info.acq_id && now.pid == info.pid);
+    let same_hold = matches!(lockfile::status(), Ok(Some(now)) if now.acq_id == info.acq_id && now.pid() == info.pid());
     if !same_hold {
         console.lock_msg("could not confirm the same hold after sampling its processes");
         return;
@@ -289,12 +302,7 @@ fn print_holder_status(
     info: &lockfile::LockInfo,
     s: &crate::lock_service::HolderStatus,
 ) {
-    let invocation = invocation_label(
-        s.identity.configured,
-        &s.identity.project,
-        &s.identity.command,
-        &s.identity.args,
-    );
+    let invocation = invocation_label(&s.identity);
     let mut facts = Vec::new();
     facts.push(format!("holding {}", output::format_duration(s.held)));
     // The holder's own figures: brokkr itself, which mostly waits on its
@@ -317,7 +325,7 @@ fn print_holder_status(
         format!(" ({})", facts.join(", "))
     };
     console.lock_msg(&format!("brokkr{facts}: {invocation}"));
-    console.lock_msg(&format!("root: {}", s.identity.root));
+    console.lock_msg(&format!("root: {}", output::path(&s.identity.scope.root)));
 
     let mut work = Vec::new();
     if let Some((run, total)) = s.snapshot.progress {
@@ -334,13 +342,13 @@ fn print_holder_status(
         console.lock_msg(&work.join(", "));
     }
     if let Some(ext) = &s.ext {
-        let same_ns = crate::process::shares_namespace_tokens(&info.pid_ns, &info.time_ns);
+        let same_ns = info.identity.host.shares_namespace();
         for line in lockfile::report::render(ext, same_ns) {
             console.lock_msg(&line);
         }
     }
 
-    if crate::process::foreign_pid_namespace(&info.pid_ns).is_some() {
+    if info.identity.host.foreign_pid_namespace().is_some() {
         console.lock_msg(
             "the holder runs in another PID namespace than this command (one of them is \
              sandboxed), so its PIDs are not shown; `brokkr kill` in its scope asks \
@@ -360,7 +368,7 @@ pub(crate) enum KillScope {
     Project(String),
     /// The commands run with no `brokkr.toml` under one state root: such a
     /// command has no key, and its root is the only identity it records.
-    Unconfigured(String),
+    Unconfigured(PathBuf),
     /// Every project's.
     All,
 }
@@ -393,14 +401,14 @@ impl KillScope {
             )));
         }
         let (root, _) = crate::project::detect_roots()?;
-        Ok(Self::Unconfigured(root.as_path().display().to_string())) // display-contract: lock scope key
+        Ok(Self::Unconfigured(root.as_path().to_owned()))
     }
 
     /// Whether a holder or waiter recording this identity is in the scope.
-    fn covers(&self, configured: bool, project: &str, root: &str) -> bool {
+    fn covers(&self, scope: &Scope) -> bool {
         match self {
-            Self::Project(key) => configured && project == key,
-            Self::Unconfigured(here) => !configured && root == here,
+            Self::Project(key) => scope.project.as_ref() == Some(key),
+            Self::Unconfigured(root) => scope.project.is_none() && scope.root == *root,
             Self::All => true,
         }
     }
@@ -408,15 +416,18 @@ impl KillScope {
     fn describe(&self) -> String {
         match self {
             Self::Project(key) => format!("project {key}"),
-            Self::Unconfigured(root) => format!("the commands with no brokkr.toml under {root}"),
+            Self::Unconfigured(root) => format!(
+                "the commands with no brokkr.toml under {}",
+                output::path(root)
+            ),
             Self::All => "any project".into(),
         }
     }
 }
 
 /// The explicit form that reaches a command recorded with this identity.
-fn reaching_form(configured: bool, project: &str) -> String {
-    if configured {
+fn reaching_form(scope: &Scope) -> String {
+    if let Some(project) = &scope.project {
         format!("`brokkr kill --project {project}` or `brokkr kill --all`")
     } else {
         "`brokkr kill --all`, or a bare `brokkr kill` from its root".into()
@@ -491,9 +502,7 @@ pub(crate) fn cmd_kill(
             console.lock_msg(&format!("  {label}"));
         }
     }
-    for line in crate::serve::kill_report(console, &|configured, project, root| {
-        scope.covers(configured, project, &root.display().to_string()) // display-contract: lock scope key
-    }) {
+    for line in crate::serve::kill_report(console, &|target| scope.covers(target)) {
         console.lock_msg(&format!("serve: {line}"));
     }
     if !acted && failures.is_empty() {
@@ -546,11 +555,10 @@ fn cancel_queued(
     scope: &KillScope,
     report: &mut KillReport,
 ) -> Result<(), DevError> {
-    let dir = lockfile::queue_dir().ok_or_else(|| {
-        DevError::Lock(LockError::from(
-            "$HOME is not set or is empty - cannot locate the lock queue",
-        ))
-    })?;
+    let Some(directory) = lockfile::queue_dir()? else {
+        return Ok(());
+    };
+    let dir = directory.fd_path();
     let entries = lockfile::queue::list(&dir).map_err(|e| {
         DevError::Lock(LockError::from(format!(
             "cannot read the lock queue {}: {e}",
@@ -560,10 +568,7 @@ fn cancel_queued(
     let mut committed = Vec::new();
     for entry in &entries {
         let (label, in_scope) = match &entry.record {
-            Ok(record) => (
-                waiter_label(record),
-                scope.covers(record.configured, &record.project, &record.root),
-            ),
+            Ok(record) => (waiter_label(record), scope.covers(&record.identity.scope)),
             Err(why) => (
                 unreadable_waiter(&entry.token, why),
                 *scope == KillScope::All,
@@ -628,7 +633,7 @@ fn stop_scoped_holder(
 ) -> Result<(), DevError> {
     match read_holder()? {
         None => {}
-        Some(info) if info.pid == 0 => {
+        Some(info) if info.pid() == 0 => {
             report.acted = true;
             report.failures.push(format!(
                 "the lock is held, but its holder's record cannot be read, so it {}",
@@ -639,7 +644,7 @@ fn stop_scoped_holder(
                 }
             ));
         }
-        Some(info) if scope.covers(info.configured, &info.project, &info.project_root) => {
+        Some(info) if scope.covers(&info.identity.scope) => {
             report.acted = true;
             if let Err(e) = stop_holder(console, &info, hard) {
                 report.record_failure(e, Some(&info));
@@ -647,20 +652,20 @@ fn stop_scoped_holder(
         }
         Some(info) => console.lock_msg(&format!(
             "left the lock holder alone: {} is not {}; {} stops it",
-            invocation_label(info.configured, &info.project, &info.command, &info.args),
+            invocation_label(&info.identity),
             scope.describe(),
-            reaching_form(info.configured, &info.project),
+            reaching_form(&info.identity.scope),
         )),
     }
     Ok(())
 }
 
 fn holder_stop_label(info: &lockfile::LockInfo) -> String {
-    let invocation = invocation_label(info.configured, &info.project, &info.command, &info.args);
-    let acq = if info.acq_id.is_empty() {
+    let invocation = invocation_label(&info.identity);
+    let acq = if info.acq_id.is_none() {
         "n/a"
     } else {
-        &info.acq_id
+        info.acq()
     };
     format!("{invocation} (acquisition {acq})")
 }
@@ -671,7 +676,7 @@ fn holder_stop_label(info: &lockfile::LockInfo) -> String {
 fn read_holder() -> Result<Option<lockfile::LockInfo>, DevError> {
     let mut info = lockfile::status()?;
     for _ in 0..UNREADABLE_RETRIES {
-        if !info.as_ref().is_some_and(|i| i.pid == 0) {
+        if !info.as_ref().is_some_and(|i| i.pid() == 0) {
             break;
         }
         std::thread::sleep(UNREADABLE_RETRY_GAP);
@@ -706,7 +711,7 @@ fn stop_holder(
 
     // Hard kill signals by number, so every recorded PID must mean the same
     // thing here as it did to the holder.
-    if !crate::process::shares_namespace_tokens(&info.pid_ns, &info.time_ns) {
+    if !info.identity.host.shares_namespace() {
         return Err(refuse_kill(
             "the holder runs in another PID or time namespace (a sandboxed command); `brokkr kill` \
              without --hard asks it to stop over its control socket, or stop the session that owns \
@@ -722,10 +727,8 @@ fn stop_holder(
 fn kill_graceful(console: &ConsoleSession, info: &lockfile::LockInfo) -> Result<(), DevError> {
     use crate::lock_service::Reply;
     let label = holder_stop_label(info);
-    let unanswered = if info.acq_id.is_empty() {
-        "the holder records no control socket".to_owned()
-    } else {
-        match crate::lock_service::request_stop(&info.acq_id) {
+    let unanswered = if let Some(id) = &info.acq_id {
+        match crate::lock_service::request_stop(id) {
             Reply::Accepted { signal_error: None } => {
                 console.lock_msg(&format!("stop accepted, cleanup in progress: {label}"));
                 return Ok(());
@@ -747,10 +750,12 @@ fn kill_graceful(console: &ConsoleSession, info: &lockfile::LockInfo) -> Result<
             Reply::InvalidStatus(why) => why,
             Reply::NoAnswer(why) => why,
         }
+    } else {
+        "the holder records no control socket".to_owned()
     };
     // No answer (no socket, or a stopped holder): the numeric path,
     // only where the recorded PID means the same thing here.
-    if !crate::process::shares_namespace_tokens(&info.pid_ns, &info.time_ns) {
+    if !info.identity.host.shares_namespace() {
         return Err(refuse_kill(&format!(
             "{unanswered}, and the holder runs in a PID or time namespace this process cannot \
              verify"
@@ -760,16 +765,16 @@ fn kill_graceful(console: &ConsoleSession, info: &lockfile::LockInfo) -> Result<
     match signal_target(&holder, libc::SIGTERM) {
         Ok(true) => console.lock_msg(&format!(
             "SIGTERM sent to brokkr PID {}, cleanup in progress: {label}",
-            info.pid,
+            info.pid(),
         )),
         Ok(false) => console.lock_msg(&format!(
             "brokkr PID {} exited before the signal arrived: {label}",
-            info.pid,
+            info.pid(),
         )),
         Err(e) => {
             return Err(DevError::Lock(LockError::from(format!(
                 "SIGTERM to brokkr PID {} failed: {e}",
-                info.pid
+                info.pid()
             ))));
         }
     }
@@ -787,11 +792,11 @@ fn stop_unconfirmed(
     label: &str,
     why: &str,
 ) -> Result<(), DevError> {
-    let previous = lockfile::AcqId::parse(&info.acq_id);
+    let previous = info.acq_id.as_ref();
     let deadline = std::time::Instant::now() + RELEASE_WAIT;
     loop {
-        let released = lockfile::status()
-            .is_ok_and(|now| lockfile::confirms_release(now.as_ref(), previous.as_ref()));
+        let released =
+            lockfile::status().is_ok_and(|now| lockfile::confirms_release(now.as_ref(), previous));
         if released {
             console.lock_msg(&format!(
                 "stop delivered, and the holder released the lock without confirming ({why}): {label}"
@@ -810,7 +815,7 @@ fn stop_unconfirmed(
 }
 
 /// SIGSTOP the holder, SIGKILL its recorded children, everything beneath it,
-/// then the holder. Callers have checked `shares_namespace_tokens`.
+/// then the holder. Callers have checked `ProcessScope::shares_namespace`.
 fn hard_kill(console: &ConsoleSession, info: &lockfile::LockInfo) -> Result<(), DevError> {
     // Preflight every advertised target: verify identity, open and retain a
     // pidfd (pinning the process generation for the whole operation, PG
@@ -836,26 +841,33 @@ fn preflight_recorded(
     let recorded = info
         .children
         .iter()
-        .map(|(pid, start)| ("child", *pid, start))
-        .chain(info.mocks.iter().map(|(pid, start)| ("mock", *pid, start)));
+        .map(|process| ("child", *process))
+        .chain(info.mocks.iter().map(|process| ("mock", *process)));
     let mut targets = Vec::new();
     let mut skipped = Vec::new();
     // Recorded processes whose own generation is gone (or goes before its
     // signal lands): a group they led may still have live members, which
     // only `kill_leaderless_groups` reaches once they leave brokkr's tree.
     let mut leaderless = Vec::new();
-    for (role, pid, starttime) in recorded {
-        if provably_gone(info, pid, starttime) {
+    for (role, process) in recorded {
+        let pid = process.pid.get();
+        if provably_gone(info, process) {
             skipped.push((role, pid));
-            if let Some(start) = crate::process::StartTicks::parse(starttime) {
+            if let Some(start) = process.start {
                 leaderless.push((role, pid, start));
             }
             continue;
         }
-        targets.push(
-            preflight_target(role, pid, starttime, &info.boot_id)
-                .map_err(|why| refuse_kill(&why))?,
-        );
+        let (identity, boot) = process
+            .identity()
+            .zip(info.identity.host.boot.as_ref())
+            .ok_or_else(|| {
+                refuse_kill(&format!(
+                    "{role} PID {pid}: identity could not be verified from this namespace"
+                ))
+            })?;
+        targets
+            .push(preflight_identity(role, pid, identity, boot).map_err(|why| refuse_kill(&why))?);
     }
     for (role, pid) in skipped {
         console.lock_msg(&format!(
@@ -879,12 +891,12 @@ fn hard_kill_signal(
     let mut failed = Vec::new();
     match signal_target(holder, libc::SIGSTOP) {
         Err(e) => {
-            failed.push(format!("SIGSTOP brokkr PID {}: {e}", info.pid));
+            failed.push(format!("SIGSTOP brokkr PID {}: {e}", info.pid()));
         }
         Ok(true) if !await_stopped(holder) => {
             failed.push(format!(
                 "SIGSTOP brokkr PID {}: could not confirm all tasks stopped within {}",
-                info.pid,
+                info.pid(),
                 output::format_duration(TASK_STOP_WAIT)
             ));
         }
@@ -956,7 +968,7 @@ fn hard_kill_signal(
     kill_leaderless_groups(console, info, leaderless, &mut failed);
     report_kill_delivery(
         console,
-        &format!("SIGKILL brokkr PID {}", info.pid),
+        &format!("SIGKILL brokkr PID {}", info.pid()),
         &signal_target(holder, libc::SIGKILL),
         &mut failed,
     );
@@ -1070,38 +1082,18 @@ fn preflight_holder(info: &lockfile::LockInfo) -> Result<KillTarget, String> {
     let identity = info.process_identity().ok_or_else(|| {
         format!(
             "brokkr PID {}: identity could not be verified from this namespace",
-            info.pid
+            info.pid()
         )
     })?;
-    let boot = info
-        .host_scope()
-        .map(|scope| scope.boot().clone())
-        .or_else(|| crate::process::BootId::new(&info.boot_id))
-        .ok_or_else(|| {
-            format!(
-                "brokkr PID {}: identity could not be verified from this namespace",
-                info.pid
-            )
-        })?;
-    let mut holder = preflight_identity("brokkr", info.pid, identity, &boot)?;
+    let boot = info.identity.host.boot.as_ref().ok_or_else(|| {
+        format!(
+            "brokkr PID {}: identity could not be verified from this namespace",
+            info.pid()
+        )
+    })?;
+    let mut holder = preflight_identity("brokkr", info.pid(), identity, boot)?;
     holder.group = None;
     Ok(holder)
-}
-
-/// Authenticate one recorded PID and pin it to a pidfd before any signal.
-fn preflight_target(
-    role: &'static str,
-    pid: u32,
-    starttime: &str,
-    boot_id: &str,
-) -> Result<KillTarget, String> {
-    let identity = typed_process_identity(pid, starttime).ok_or_else(|| {
-        format!("{role} PID {pid}: identity could not be verified from this namespace")
-    })?;
-    let boot = crate::process::BootId::new(boot_id).ok_or_else(|| {
-        format!("{role} PID {pid}: identity could not be verified from this namespace")
-    })?;
-    preflight_identity(role, pid, identity, &boot)
 }
 
 /// Whether a recorded child or mock is provably no longer the process brokkr
@@ -1111,18 +1103,15 @@ fn preflight_target(
 /// recorded boot to be this kernel's, a parseable starttime, and positive
 /// evidence from `process::generation` - never a bare missing `/proc` entry,
 /// which `hidepid` produces for live processes. Callers have verified the
-/// holder and checked `shares_namespace_tokens`.
-fn provably_gone(info: &lockfile::LockInfo, pid: u32, starttime: &str) -> bool {
-    if info.pid_ns.is_empty() || info.time_ns.is_empty() {
-        return false;
-    }
-    let Some(boot) = crate::process::BootId::new(&info.boot_id) else {
+/// holder and checked `ProcessScope::shares_namespace`.
+fn provably_gone(info: &lockfile::LockInfo, process: RecordedProcess) -> bool {
+    let Some(scope) = info.identity.host.complete() else {
         return false;
     };
-    if crate::process::local_boot_id().as_ref() != Some(&boot) {
+    if crate::process::local_boot_id().as_ref() != Some(scope.boot()) {
         return false;
     }
-    typed_process_identity(pid, starttime).is_some_and(|identity| {
+    process.identity().is_some_and(|identity| {
         crate::process::generation(identity) == crate::process::Generation::Gone
     })
 }
@@ -1149,10 +1138,10 @@ fn kill_leaderless_groups(
 ) {
     use crate::process::ProcTable;
 
-    if info.acq_id.is_empty() || candidates.is_empty() {
+    if info.acq_id.is_none() || candidates.is_empty() {
         return;
     }
-    let Some(boot) = crate::process::BootId::new(&info.boot_id) else {
+    let Some(boot) = info.identity.host.boot.as_ref() else {
         return;
     };
     let mut groups = BTreeMap::new();
@@ -1164,7 +1153,7 @@ fn kill_leaderless_groups(
             *group = (role, start, 0);
         }
     }
-    let exclude = [info.pid, std::process::id()];
+    let exclude = [info.pid(), std::process::id()];
     for pass in 1..=2 {
         let table = match ProcTable::snapshot() {
             Ok(table) => table,
@@ -1188,7 +1177,7 @@ fn kill_leaderless_groups(
             if exclude.contains(&pid.get()) || row.start() < *leader_start {
                 continue;
             }
-            match kill_leaderless_member(row, pgid, *leader_start, &info.acq_id, &boot) {
+            match kill_leaderless_member(row, pgid, *leader_start, info.acq(), boot) {
                 Ok(true) => *killed += 1,
                 Ok(false) => {}
                 Err(error) => failed.push(format!(
@@ -1273,13 +1262,6 @@ fn marked_for(marker: Option<&[u8]>, acq: &str) -> bool {
             .is_some_and(|(owner, _)| owner == acq)
 }
 
-fn typed_process_identity(pid: u32, starttime: &str) -> Option<crate::process::ProcIdentity> {
-    Some(crate::process::ProcIdentity::new(
-        crate::process::Pid::new(pid)?,
-        crate::process::StartTicks::parse(starttime)?,
-    ))
-}
-
 fn preflight_identity(
     role: &'static str,
     pid: u32,
@@ -1347,7 +1329,8 @@ fn report_kill_delivery(
 
 #[cfg(test)]
 mod tests {
-    use super::{Duration, KillScope, UNIX_EPOCH, wait_duration};
+    use super::{Duration, KillScope, Scope, UNIX_EPOCH, wait_duration};
+    use std::path::Path;
 
     #[test]
     fn wait_duration_distinguishes_zero_from_an_unusable_clock() {
@@ -1373,19 +1356,25 @@ mod tests {
     /// the empty string.
     #[test]
     fn a_scope_takes_its_own_commands_only() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let target = |project, root| Scope::new(project, Path::new(root));
         let project = KillScope::Project("nidhogg".into());
-        assert!(project.covers(true, "nidhogg", "/a"));
-        assert!(project.covers(true, "nidhogg", "/worktree"));
-        assert!(!project.covers(true, "pbfhogg", "/a"));
-        assert!(!project.covers(false, "nidhogg", "/a"));
+        assert!(project.covers(&target(Some("nidhogg"), "/a")));
+        assert!(project.covers(&target(Some("nidhogg"), "/worktree")));
+        assert!(!project.covers(&target(Some("pbfhogg"), "/a")));
+        assert!(!project.covers(&target(None, "/a")));
 
         let unconfigured = KillScope::Unconfigured("/a".into());
-        assert!(unconfigured.covers(false, "", "/a"));
-        assert!(!unconfigured.covers(false, "", "/b"));
-        assert!(!unconfigured.covers(true, "", "/a"));
+        assert!(unconfigured.covers(&target(None, "/a")));
+        assert!(!unconfigured.covers(&target(None, "/b")));
+        assert!(!unconfigured.covers(&target(Some(""), "/a")));
 
-        assert!(!KillScope::Project(String::new()).covers(false, "", "/a"));
-        assert!(KillScope::All.covers(false, "", "/b"));
+        assert!(!KillScope::Project(String::new()).covers(&target(None, "/a")));
+        assert!(KillScope::All.covers(&target(None, "/b")));
+        let first = Path::new(std::ffi::OsStr::from_bytes(b"/root/\xff"));
+        let second = Path::new(std::ffi::OsStr::from_bytes(b"/root/\xfe"));
+        assert!(KillScope::Unconfigured(first.into()).covers(&Scope::new(None, first)));
+        assert!(!KillScope::Unconfigured(first.into()).covers(&Scope::new(None, second)));
     }
 
     /// A stat row for `pid` in group `pgrp`, started at `start` ticks.

@@ -24,7 +24,7 @@
 
 use crate::output::ConsoleSession;
 use std::collections::BTreeMap;
-use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::io::{AsRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::TryLockError;
@@ -32,17 +32,19 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use super::record::{read_lock_contents, rewrite_from_state};
+use super::schema::{Identity, Scope};
 use super::{
-    AcqId, AuthHash, LockContext, LockGuard, LockInfo, LockInner, LockState, Nonce,
-    compile_lock_path, held_at, held_registry, open_lock_file_raw, path_to_cstring,
-    same_agent_hint, snapshot_of,
+    AcqId, AuthHash, LockContext, LockGuard, LockInfo, LockInner, LockState, Nonce, held_at,
+    held_registry, same_agent_hint, snapshot_of,
 };
 use crate::error::{AcquireRefusal, DevError, EntropyPurpose, LockError, MetadataStage};
-use crate::process::ProcNamespaces;
+use crate::user_dirs::{LockLayout, PrivateDir};
 
 /// The control socket a fresh hold starts: its acquisition id and the service.
 type ServiceStart =
-    fn(&LockContext<'_>) -> Result<Option<(AcqId, crate::lock_service::Service)>, DevError>;
+    fn(&Identity, &PrivateDir) -> Result<Option<(AcqId, crate::lock_service::Service)>, DevError>;
+
+type Drain = fn(&ConsoleSession, &LockLayout, &PrivateDir) -> Result<Option<OwnedFd>, DevError>;
 
 /// What a fresh hold does beyond taking the flock: the host-wide effects.
 ///
@@ -60,7 +62,7 @@ pub(super) struct HoldEffects {
     pub(super) service: ServiceStart,
     /// Wait out earlier compilation leases; the returned descriptor is the
     /// exclusive lease held while the capability is published.
-    pub(super) drain: fn(&ConsoleSession) -> Result<Option<OwnedFd>, DevError>,
+    pub(super) drain: Drain,
     /// Activate the context's tree policy, when one is carried.
     pub(super) tree: fn(
         &ConsoleSession,
@@ -131,8 +133,8 @@ pub(super) const HOST_EFFECTS_FOR_COMMAND: HoldEffects = HoldEffects {
 /// What remains is the flock, re-entry, and the lock-file metadata.
 #[cfg(test)]
 pub(super) const INERT: HoldEffects = HoldEffects {
-    service: |_| Ok(None),
-    drain: |_| Ok(None),
+    service: |_, _| Ok(None),
+    drain: |_, _, _| Ok(None),
     tree: no_tree,
     mint_capability: false,
     after_fresh_hold: |_, _| {},
@@ -141,16 +143,15 @@ pub(super) const INERT: HoldEffects = HoldEffects {
 };
 
 fn host_service(
-    ctx: &LockContext<'_>,
+    identity: &Identity,
+    dir: &PrivateDir,
 ) -> Result<Option<(AcqId, crate::lock_service::Service)>, DevError> {
-    crate::lock_service::sweep_leftovers();
     let id = crate::lock_service::mint_id().ok_or_else(|| {
         DevError::Lock(LockError::acquisition(AcquireRefusal::Entropy {
             purpose: EntropyPurpose::AcquisitionId,
         }))
     })?;
-    let identity = identity_of(ctx, ProcNamespaces::current());
-    let service = crate::lock_service::Service::start(&id, identity)?;
+    let service = crate::lock_service::Service::start(&id, identity.clone(), dir)?;
     Ok(Some((id, service)))
 }
 
@@ -168,8 +169,12 @@ fn refuse_if_stopping(console: &ConsoleSession) -> Result<(), DevError> {
     Ok(())
 }
 
-fn host_drain(console: &ConsoleSession) -> Result<Option<OwnedFd>, DevError> {
-    drain_compile_leases(console).map(Some)
+fn host_drain(
+    console: &ConsoleSession,
+    layout: &LockLayout,
+    directory: &PrivateDir,
+) -> Result<Option<OwnedFd>, DevError> {
+    drain_compile_leases(console, layout, directory).map(Some)
 }
 
 /// Under the lock, clear strays tied to this command's build directories.
@@ -292,14 +297,17 @@ pub(super) fn acquire_at_with(
         )));
     }
 
-    let c_path = path_to_cstring(path)?;
-    let fd = open_lock_file_raw(&c_path).map_err(|source| {
+    let layout = LockLayout::at(path);
+    let open_error = |source| {
         DevError::Lock(LockError::acquisition(AcquireRefusal::LockFileOpen {
             path: path.to_owned(),
             source,
         }))
-    })?;
-    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    };
+    let directory = layout.directory(true).map_err(open_error)?;
+    let owned = OwnedFd::from(layout.lock(&directory, true).map_err(open_error)?);
+    let queue = directory.fd_path().join(layout.queue_name());
+    let identity = identity_of(ctx);
     let mut flocked = Flocked {
         service: None,
         unpublish: Unpublish {
@@ -315,31 +323,25 @@ pub(super) fn acquire_at_with(
     match wait {
         FlockWait::Block => {
             let inherited = crate::hold::inherited_capability_hash();
-            let queue = super::queue_dir_for(path).ok_or_else(|| {
-                DevError::Lock(LockError::acquisition(AcquireRefusal::QueueJoin {
-                    source: std::io::Error::other("the lock file has no parent directory"),
-                }))
-            })?;
             let (ticket, waited) = wait_for_flock(
                 console,
                 flocked.fd.as_raw_fd(),
-                path,
                 inherited.as_ref(),
                 &queue,
-                &|| waiter_record(ctx),
+                &|| waiter_record(&identity),
             )?;
             flocked.ticket = Some(ticket);
             flocked.waited = waited;
         }
         #[cfg(test)]
-        FlockWait::NonBlocking => try_flock(console, flocked.fd.as_raw_fd(), path)?,
+        FlockWait::NonBlocking => try_flock(console, flocked.fd.as_raw_fd(), &queue)?,
     }
     // A stop accepted while this thread waited on the flock.
     refuse_if_stopping(console)?;
     // Each transition consumes its predecessor. Their order therefore stays
     // visible here and cannot be rearranged without changing the types.
-    let flocked = flocked.start_service(ctx, effects.service)?;
-    let drained = flocked.drain(console, ctx, effects.drain)?;
+    let flocked = flocked.start_service(&identity, &directory, effects.service)?;
+    let drained = flocked.drain(console, ctx, identity, &layout, &directory, effects.drain)?;
     let authorized = drained.authorize(console, effects.tree, effects.mint_capability, ctx)?;
     let guard = authorized.into_live(console, effects.cgroup, effects.maintenance);
     // Hooks can consult or re-enter the now-registered hold.
@@ -393,10 +395,11 @@ impl Flocked {
     /// another brokkr can stop a hold that is waiting for compilers to drain.
     fn start_service(
         mut self,
-        ctx: &LockContext<'_>,
+        identity: &Identity,
+        directory: &PrivateDir,
         start: ServiceStart,
     ) -> Result<Self, DevError> {
-        self.service = start(ctx)?;
+        self.service = start(identity, directory)?;
         Ok(self)
     }
 
@@ -413,10 +416,19 @@ impl Flocked {
         mut self,
         console: &ConsoleSession,
         ctx: &LockContext<'_>,
-        drain: fn(&ConsoleSession) -> Result<Option<OwnedFd>, DevError>,
+        identity: Identity,
+        layout: &LockLayout,
+        directory: &PrivateDir,
+        drain: Drain,
     ) -> Result<Drained, DevError> {
-        let acq_id = self.service.as_ref().map(|(id, _)| id);
-        let state = build_state(ctx, acq_id);
+        let state = LockState {
+            identity,
+            acq_id: self.service.as_ref().map(|(id, _)| id.clone()),
+            auth: None,
+            draining: true,
+            children: Vec::new(),
+            progress: None,
+        };
         self.unpublish.armed = true;
         rewrite_from_state(self.fd.as_raw_fd(), &state).map_err(|source| {
             DevError::Lock(LockError::acquisition(AcquireRefusal::MetadataPublish {
@@ -456,7 +468,7 @@ impl Flocked {
         if let Some(log) = ctx.run_log {
             log.activate(super::HoldAuthority::new());
         }
-        let compile_lease = drain(console)?;
+        let compile_lease = drain(console, layout, directory)?;
         Ok(Drained {
             compile_lease,
             // `compile_lease` is declared first so an acquisition refused
@@ -662,7 +674,6 @@ crate::policy::declare! {
 pub(super) fn wait_for_flock(
     console: &ConsoleSession,
     fd: RawFd,
-    path: &Path,
     inherited: Option<&AuthHash>,
     queue: &Path,
     record: &dyn Fn() -> super::queue::WaiterRecord,
@@ -691,7 +702,7 @@ pub(super) fn wait_for_flock(
             }
         }
         if let Some(mine) = inherited
-            && let Some(info) = ancestor_holder(fd, path, mine)
+            && let Some(info) = ancestor_holder(fd, mine)
         {
             return Err(DevError::Lock(LockError::acquisition(nested_refusal(
                 &info,
@@ -766,8 +777,8 @@ fn exclusive_try(fd: RawFd) -> std::io::Result<bool> {
 /// probe through a descriptor of its own, since a record alone can be a dead
 /// holder's residue; any failure to establish it is "no", and the next round
 /// looks again.
-fn ancestor_holder(fd: RawFd, path: &Path, mine: &AuthHash) -> Option<LockInfo> {
-    let probe = std::fs::File::open(path).ok()?;
+fn ancestor_holder(fd: RawFd, mine: &AuthHash) -> Option<LockInfo> {
+    let probe = std::fs::File::open(format!("/proc/self/fd/{fd}")).ok()?;
     if super::lock_probe::try_shared(probe.as_raw_fd()).ok()? {
         return None;
     }
@@ -784,27 +795,9 @@ fn announce_cancelled(console: &ConsoleSession) {
 
 /// The queue record a waiter publishes: who it is, in its own namespace, and
 /// what it was asked to do.
-fn waiter_record(ctx: &LockContext<'_>) -> super::queue::WaiterRecord {
-    let namespaces = ProcNamespaces::current();
-    let identity = identity_of(ctx, namespaces);
-    let starttime = crate::process::ProcStat::read_self()
-        .map(|stat| stat.identity().start().get().to_string())
-        .unwrap_or_default();
-    let boot_id = namespaces
-        .scope()
-        .map(|scope| scope.boot().as_str().to_owned())
-        .unwrap_or_default();
+fn waiter_record(identity: &Identity) -> super::queue::WaiterRecord {
     super::queue::WaiterRecord {
-        pid: std::process::id(),
-        starttime,
-        boot_id,
-        pid_ns: identity.pid_ns,
-        time_ns: identity.time_ns,
-        configured: identity.configured,
-        project: identity.project,
-        root: identity.root,
-        command: identity.command,
-        args: identity.args,
+        identity: identity.clone(),
         joined: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs()),
@@ -818,16 +811,13 @@ fn waiter_record(ctx: &LockContext<'_>) -> super::queue::WaiterRecord {
 /// [`AcquireRefusal::QueueBusy`]. Without a queue directory nobody can be
 /// waiting, so the try is plain.
 #[cfg(test)]
-fn try_flock(console: &ConsoleSession, fd: RawFd, path: &Path) -> Result<(), DevError> {
+fn try_flock(console: &ConsoleSession, fd: RawFd, queue: &Path) -> Result<(), DevError> {
     let mut try_lock = || exclusive_try(fd);
-    let outcome = match super::queue_dir_for(path) {
-        Some(queue) => super::queue::admit_nonblocking(console, &queue, &mut try_lock),
-        None => try_lock().map(Some),
-    };
+    let outcome = super::queue::admit_nonblocking(console, queue, &mut try_lock);
     match outcome {
         Ok(Some(true)) => Ok(()),
         Ok(Some(false)) => {
-            let holder = read_lock_contents(fd).map(|info| info.command);
+            let holder = read_lock_contents(fd).map(|info| info.identity.command);
             Err(DevError::Lock(LockError::acquisition(
                 AcquireRefusal::Busy { holder },
             )))
@@ -844,7 +834,7 @@ fn try_flock(console: &ConsoleSession, fd: RawFd, path: &Path) -> Result<(), Dev
 /// The refusal for a descendant of the live holder.
 fn nested_refusal(holder: &LockInfo) -> AcquireRefusal {
     AcquireRefusal::NestedDescendant {
-        command: holder.command.clone(),
+        command: holder.identity.command.clone(),
     }
 }
 
@@ -884,30 +874,19 @@ const DEFAULT_DRAIN_POLICY: DrainPolicy = DrainPolicy {
 /// must eventually succeed: the budget expiring is a real outcome, and the
 /// caller must release `brokkr.lock` and refuse to proceed rather than
 /// measuring alongside a compiler it failed to clear.
-fn drain_compile_leases(console: &ConsoleSession) -> Result<OwnedFd, DevError> {
-    let path = compile_lock_path()?;
-    drain_compile_leases_at(&path, DEFAULT_DRAIN_POLICY, || {
-        crate::stray::reap_for_drain(console);
-    })
-}
-
-/// Parameterized drain used by the production wrapper and any focused drain
-/// checks. Callers can use a scratch lock, short deadlines and an inert reaper
-/// without waiting on or signalling host compilers.
-fn drain_compile_leases_at(
-    path: &Path,
-    policy: DrainPolicy,
-    reap: impl Fn(),
+fn drain_compile_leases(
+    console: &ConsoleSession,
+    layout: &LockLayout,
+    directory: &PrivateDir,
 ) -> Result<OwnedFd, DevError> {
-    let c_path = path_to_cstring(path)?;
-    let fd = open_lock_file_raw(&c_path).map_err(|source| {
+    let path = layout.compile_path();
+    let owned = OwnedFd::from(layout.compile(directory).map_err(|source| {
         DevError::Lock(LockError::acquisition(AcquireRefusal::CompileLeaseOpen {
-            path: path.to_owned(),
+            path: path.clone(),
             source,
         }))
-    })?;
-    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-
+    })?);
+    let policy = DEFAULT_DRAIN_POLICY;
     let start = Instant::now();
     let mut reaped = false;
     loop {
@@ -924,10 +903,7 @@ fn drain_compile_leases_at(
             // protected work believing it has exclusion it never obtained.
             _ => {
                 return Err(DevError::Lock(LockError::acquisition(
-                    AcquireRefusal::CompileLeaseFlock {
-                        path: path.to_owned(),
-                        source: err,
-                    },
+                    AcquireRefusal::CompileLeaseFlock { path, source: err },
                 )));
             }
         }
@@ -948,59 +924,18 @@ fn drain_compile_leases_at(
         }
         if !reaped && waited >= policy.reap_after {
             reaped = true;
-            reap();
+            crate::stray::reap_for_drain(console, owned.as_raw_fd());
         }
         std::thread::sleep(policy.poll);
     }
 }
 
-/// Build the initial `LockState` for a freshly-acquired lock. Captures the
-/// current brokkr invocation args (argv minus `argv[0]`) for display and
-/// the identity tokens readers verify before trusting the PID.
-fn build_state(ctx: &LockContext<'_>, acq_id: Option<&AcqId>) -> LockState {
-    let namespaces = ProcNamespaces::current();
-    let identity = identity_of(ctx, namespaces);
-    let scope = namespaces.scope();
-    let process_identity = crate::process::ProcStat::read_self()
-        .ok()
-        .map(|stat| stat.identity());
-    LockState {
-        configured: identity.configured,
-        project: identity.project,
-        command: identity.command,
-        args: identity.args,
-        project_root: identity.root,
-        process_identity,
-        scope,
-        acq_id: acq_id.cloned(),
-        codex_thread: identity.codex_thread,
-        auth: None,
-        draining: true,
-        children: Vec::new(),
-        progress: None,
-    }
-}
-
-/// What this process states about itself as a lock holder, for the lock file
-/// and the control socket alike.
-fn identity_of(
-    ctx: &LockContext<'_>,
-    namespaces: ProcNamespaces,
-) -> crate::lock_service::Identity {
-    let token = |ns: Option<crate::process::NsInode>| {
-        ns.map(|inode| inode.get().to_string()).unwrap_or_default()
-    };
-    crate::lock_service::Identity {
-        configured: ctx.project.is_some(),
-        project: ctx.project.unwrap_or_default().to_owned(),
-        command: ctx.command.spec().name.to_owned(),
-        args: current_invocation_args(),
-        root: ctx.project_root.as_path().display().to_string(), // display-contract: lock record scope key
-        pid_ns: token(namespaces.pid),
-        time_ns: token(namespaces.time),
-        codex_thread: crate::startup::var("CODEX_THREAD_ID").unwrap_or_default(),
-        codex_session: String::new(),
-    }
+fn identity_of(ctx: &LockContext<'_>) -> Identity {
+    Identity::capture(
+        Scope::new(ctx.project, ctx.project_root.as_path()),
+        ctx.command.spec().name.to_owned(),
+        current_invocation_args(),
+    )
 }
 
 /// This invocation's arguments (argv minus `argv[0]`), shell-quoted for display.

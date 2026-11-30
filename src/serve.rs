@@ -45,6 +45,7 @@ use crate::child_env::SERVE_ENV;
 use crate::error::DevError;
 use crate::launch::probed::{self, Program};
 use crate::lockfile::RunToken;
+use crate::lockfile::schema::Scope;
 use crate::output;
 use crate::process::HostScope;
 
@@ -176,10 +177,7 @@ impl Outstanding {
         if live.iter().any(|other| {
             other.token != self.token
                 && (other.token.as_str().starts_with(short)
-                    || other
-                        .intent
-                        .as_ref()
-                        .is_some_and(|intent| intent.name == short))
+                    || other.intent.as_ref().is_some_and(|intent| intent.name == short))
         }) {
             format!("id:{}", self.token.as_str())
         } else {
@@ -447,7 +445,7 @@ pub(crate) fn lock_report(_console: &ConsoleSession) -> Vec<String> {
 /// returned is no command in flight.
 pub(crate) fn kill_report(
     _console: &ConsoleSession,
-    in_scope: &dyn Fn(bool, &str, &Path) -> bool,
+    in_scope: &dyn Fn(&Scope) -> bool,
 ) -> Vec<String> {
     let Some(dir) = registry::dir() else {
         return Vec::new();
@@ -455,11 +453,7 @@ pub(crate) fn kill_report(
     match inspect(&dir) {
         Ok(live) => live
             .iter()
-            .filter(|o| {
-                o.intent
-                    .as_ref()
-                    .is_some_and(|i| in_scope(i.configured, i.project(), &i.root))
-            })
+            .filter(|o| o.intent.as_ref().is_some_and(|i| in_scope(&i.scope)))
             .map(|o| {
                 format!(
                     "{} left running; `brokkr serve --stop id:{}` stops it",
@@ -498,7 +492,7 @@ pub(crate) fn cmd_list(console: &ConsoleSession) -> Result<(), DevError> {
             console.serve_msg(&format!(
                 "    target {}, {age}, root {}",
                 i.target,
-                crate::output::path(&i.root)
+                crate::output::path(&i.scope.root)
             ));
             console.serve_msg(&format!("    log {}", crate::output::path(&i.log())));
         }
@@ -543,10 +537,9 @@ pub(crate) fn cmd_stop(
     // A bare token can also be a name. Read the registry for names and
     // prefixes, but only run carrier scans on candidates.
     let chosen = collect_matching(&dir, |entry| {
-        let in_project = entry
-            .intent
-            .as_ref()
-            .is_some_and(|i| root == Some(i.root.as_path()) && which.is_none_or(|w| i.name == w));
+        let in_project = entry.intent.as_ref().is_some_and(|i| {
+            root == Some(i.scope.root.as_path()) && which.is_none_or(|w| i.name == w)
+        });
         in_project || which.is_some_and(|w| w.len() >= 4 && entry.token.as_str().starts_with(w))
     })?;
     if let Some(one) = chosen.iter().find(|one| which == Some(one.token.as_str())) {
@@ -745,7 +738,7 @@ fn stop_supervisor(
             )));
         }
     };
-    let boot = crate::process::BootId::new(&intent.boot_id);
+    let boot = intent.host.boot.as_ref();
     let held_error = |reason: &str| {
         DevError::Refused(format!(
             "the supervisor of {}/{} (PID {}) still holds its ownership lock; it stays outstanding{reason}",
@@ -763,7 +756,7 @@ fn stop_supervisor(
             }
         })
     };
-    let supervisor = match crate::process::VerifiedProcess::open(state.supervisor, boot.as_ref()) {
+    let supervisor = match crate::process::VerifiedProcess::open(state.supervisor, boot) {
         Ok(process) => process,
         Err(error) => {
             // A concurrent stop can release ownership while identity is being
@@ -940,18 +933,14 @@ pub(crate) fn start(console: &ConsoleSession, mut req: StartRequest<'_>) -> Resu
     let (mut command, ready) = prepare_supervisor(&dir, &token, &generation, req.ready)?;
     let intent = Intent {
         token: token.clone(),
-        project: req.project.to_owned(),
-        configured: req.configured,
-        root: req.root.to_owned(),
+        scope: Scope::new(req.configured.then_some(req.project), req.root),
         name: name.clone(),
         target,
         args: req.args.to_vec(),
         worktrees: std::mem::take(&mut req.worktrees),
         cwd: req.cwd.to_owned(),
         grace: req.grace,
-        boot_id: host.boot().as_str().to_owned(),
-        pid_ns: host.pid_ns().get().to_string(),
-        time_ns: host.time_ns().get().to_string(),
+        host: host.into(),
         launched: unix_now(),
     };
     // Before the supervisor exists: a stop from here on is a request the
@@ -1027,7 +1016,7 @@ fn stop_replaced(
         entry
             .intent
             .as_ref()
-            .is_some_and(|i| i.root == root && i.name == name)
+            .is_some_and(|i| i.scope.root == root && i.name == name)
     })?;
     for old in replaced {
         if crate::shutdown::should_unwind() {
@@ -1443,18 +1432,14 @@ mod tests {
         let host = local_scope().unwrap();
         Intent {
             token: RunToken::mint().unwrap(),
-            project: "demo".into(),
-            configured: true,
-            root: dir.to_owned(),
+            scope: Scope::new(Some("demo"), dir),
             name: "srv".into(),
             target: "srv".into(),
             args: Vec::new(),
             worktrees: Vec::new(),
             cwd: "/r".into(),
             grace: DEFAULT_GRACE,
-            boot_id: host.boot().as_str().to_owned(),
-            pid_ns: host.pid_ns().get().to_string(),
-            time_ns: host.time_ns().get().to_string(),
+            host: host.into(),
             launched: Some(1),
         }
     }
@@ -1467,7 +1452,10 @@ mod tests {
         let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("serve", "reconcile");
         let earlier = Intent {
-            boot_id: "00000000-0000-0000-0000-000000000000".into(),
+            host: crate::lockfile::schema::ProcessScope {
+                boot: crate::process::BootId::new("00000000-0000-0000-0000-000000000000"),
+                ..local_scope().unwrap().into()
+            },
             ..fixture(&dir)
         };
         let held = registry::publish(console, &dir, &earlier, None).unwrap();
@@ -1498,7 +1486,10 @@ mod tests {
         );
 
         let gap = Intent {
-            pid_ns: String::new(),
+            host: crate::lockfile::schema::ProcessScope {
+                pid: None,
+                ..local_scope().unwrap().into()
+            },
             ..fixture(&dir)
         };
         drop(registry::publish(console, &dir, &gap, None).unwrap());

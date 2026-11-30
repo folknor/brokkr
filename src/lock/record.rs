@@ -4,8 +4,7 @@
 use crate::output::ConsoleSession;
 use std::os::unix::io::RawFd;
 
-use super::{AcqId, AuthHash, LockRecord, LockState};
-use crate::process::{BootId, HostScope, NsInode, Pid, ProcIdentity, StartTicks};
+use super::{LockInfo, LockState};
 
 crate::policy::declare! {
     RECORD_POLICIES in "src/lock/record.rs" {
@@ -17,60 +16,6 @@ crate::policy::declare! {
         // record as unreadable, since a prefix could omit fields used to scope kills.
         const MAX_LOCK_RECORD_BYTES: Bytes(usize) = 32 * 1024 * 1024;
         "Holder lock record size cap";
-    }
-}
-
-/// Info read back from the lock file. `starttime` and `boot_id` are the
-/// holder's identity tokens; every PID here is meaningful only after
-/// [`crate::process::verify_identity`] passes for it - the numbers were written in the
-/// holder's PID namespace, which may not be the reader's.
-pub struct LockInfo {
-    pub pid: u32,
-    pub starttime: String,
-    pub boot_id: String,
-    /// The holder's acquisition id as read from the lock file. The service
-    /// reparses it as `AcqId` before constructing a socket path; it stays a
-    /// string here because the `brokkr lock` renderer prints it as read.
-    /// Empty when absent or unreadable.
-    pub acq_id: String,
-    pub pid_ns: String,
-    pub time_ns: String,
-    pub codex_thread: String,
-    /// The hash of the holder's capability nonce (`crate::hold`), `None` while
-    /// it drains or when unrecorded. What a waiting descendant compares its
-    /// inherited nonce against.
-    pub auth: Option<AuthHash>,
-    /// Whether the holder found a `brokkr.toml`: `project` is its key when it
-    /// did. A record without the key (an older brokkr) reads as configured.
-    pub configured: bool,
-    pub project: String,
-    pub command: String,
-    pub args: String,
-    pub project_root: String,
-    /// Every published workload child, in registration order.
-    pub children: Vec<(u32, String)>,
-    /// Mock generations from older records still enter hard-kill preflight.
-    pub mocks: Vec<(u32, String)>,
-    pub progress: Option<(u32, u32)>,
-}
-impl LockInfo {
-    /// Decode the holder's wire fields into a typed process identity.
-    pub fn process_identity(&self) -> Option<ProcIdentity> {
-        Some(ProcIdentity::new(
-            Pid::new(self.pid)?,
-            StartTicks::parse(&self.starttime)?,
-        ))
-    }
-
-    /// Decode the recorded boot and namespace scope, if every token is
-    /// present. Older records can still use the procfs-only compatibility
-    /// rule in `process::shares_namespace_tokens`.
-    pub fn host_scope(&self) -> Option<HostScope> {
-        Some(HostScope::new(
-            BootId::new(&self.boot_id)?,
-            NsInode::parse(&self.pid_ns)?,
-            NsInode::parse(&self.time_ns)?,
-        ))
     }
 }
 
@@ -104,15 +49,8 @@ pub(super) fn publish(console: &ConsoleSession, fd: RawFd, state: &LockState) {
 /// is worse than a build that stops.
 fn invalidate_mutable_metadata(console: &ConsoleSession, fd: RawFd, state: &LockState) {
     let cleared = LockState {
-        configured: state.configured,
-        project: state.project.clone(),
-        command: state.command.clone(),
-        args: state.args.clone(),
-        project_root: state.project_root.clone(),
-        process_identity: state.process_identity,
-        scope: state.scope.clone(),
+        identity: state.identity.clone(),
         acq_id: state.acq_id.clone(),
-        codex_thread: state.codex_thread.clone(),
         auth: state.auth.clone(),
         draining: state.draining,
         children: Vec::new(),
@@ -154,46 +92,17 @@ pub(super) fn rewrite_from_state(fd: RawFd, state: &LockState) -> std::io::Resul
     // mutable field: the authorization record must never be the line a
     // truncation sacrifices, and it must be byte-identical across a holder's
     // rewrites so a torn read cannot blend two holders' capabilities.
-    let contents = LockRecord {
-        pid: std::process::id(),
-        starttime: state
-            .process_identity
-            .map(|identity| identity.start().get().to_string())
-            .unwrap_or_default(),
-        boot_id: state
-            .scope
-            .as_ref()
-            .map(|scope| scope.boot().as_str().to_owned())
-            .unwrap_or_default(),
-        acq: state.acq_id.as_ref().map_or("", AcqId::as_str).to_owned(),
-        pid_ns: state
-            .scope
-            .as_ref()
-            .map(|scope| scope.pid_ns().get().to_string())
-            .unwrap_or_default(),
-        time_ns: state
-            .scope
-            .as_ref()
-            .map(|scope| scope.time_ns().get().to_string())
-            .unwrap_or_default(),
-        codex_thread: state.codex_thread.clone(),
-        codex_session: String::new(),
-        auth: state.auth.as_ref().map_or("", AuthHash::as_str).to_owned(),
+    let mut contents = Vec::new();
+    LockInfo {
+        identity: state.identity.clone(),
+        acq_id: state.acq_id.clone(),
+        auth: state.auth.clone(),
         draining: state.draining,
-        children: state
-            .children
-            .iter()
-            .map(|tracked| tracked.wire())
-            .collect(),
+        children: state.children.iter().map(|tracked| **tracked).collect(),
         mocks: Vec::new(),
         progress: state.progress,
-        configured: state.configured,
-        project: state.project.clone(),
-        command: state.command.clone(),
-        root: state.project_root.clone(),
-        args: state.args.clone(),
     }
-    .encode();
+    .write(&mut contents)?;
 
     // Write first, then truncate. The inverse order (truncate → write) gave
     // a concurrent `brokkr lock` reader a window to read 0 bytes and print
@@ -298,26 +207,8 @@ fn read_file_bytes(fd: RawFd) -> Option<Vec<u8>> {
     Some(contents)
 }
 
-/// Parse the `key=value` lines. First occurrence of each key wins (see
-/// [`read_lock_contents`]); an empty or unparseable value means unset.
+/// Parse the shared holder record. First occurrence of each key wins.
+/// An empty optional field is absent, and a malformed value fails decoding.
 pub(super) fn parse_lock_contents(text: &str) -> Option<LockInfo> {
-    let record = LockRecord::decode(text.as_bytes())?;
-    Some(LockInfo {
-        pid: record.pid,
-        starttime: record.starttime,
-        boot_id: record.boot_id,
-        acq_id: record.acq,
-        pid_ns: record.pid_ns,
-        time_ns: record.time_ns,
-        codex_thread: record.codex_thread,
-        auth: AuthHash::parse(&record.auth),
-        configured: record.configured,
-        project: record.project,
-        command: record.command,
-        args: record.args,
-        project_root: record.root,
-        children: record.children,
-        mocks: record.mocks,
-        progress: record.progress,
-    })
+    LockInfo::decode(text)
 }

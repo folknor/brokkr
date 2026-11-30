@@ -696,18 +696,19 @@ holder is in the kill's scope. That's the caller's project unless `--project
 NAME` or `--all` says otherwise, and queued commands in scope are cancelled
 first (see `brokkr man hygiene kill`).
 
-Every fresh hold binds `~/.brokkr/lock/ACQUISITION_ID.sock`, the id recorded
-in the lock file. The holder itself accepts a stop request naming the live
-acquisition. It sets a sticky stop flag that no guard clears and that refuses
+Every fresh hold binds a Unix socket named for the acquisition ID in the
+lock record. brokkr prefers the host's private per-user runtime directory
+and falls back to a private directory under `$HOME/.brokkr`. The holder
+accepts a stop request naming the live acquisition. It sets a sticky stop
+flag that no guard clears and that refuses
 every further lock acquisition and build admission. It answers `accepted`,
 then sends itself SIGTERM. The answer goes first, because outside a guard
 that SIGTERM kills the holder at once. "Accepted" means that commitment, not
 completed termination. A retry on the same live acquisition reports the same
 commitment and signal result without sending another signal.
 
-Because nothing crosses a PID namespace, this works from the host against a
-sandboxed holder and between sibling sandboxes. Codex and Claude Code run
-each command in its own PID namespace.
+The stop works across PID namespaces when both commands can reach the
+socket. Codex and Claude Code run each command in its own PID namespace.
 
 A request that was delivered but got no well-formed answer is reported as
 unconfirmed. `kill` watches the lock for a few seconds and says whether the

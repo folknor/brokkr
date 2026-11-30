@@ -330,9 +330,12 @@ host whose procfs refuses the write stays quiet.
 ## lock
 
 `brokkr lock` says who holds the lock and what it's doing right now. It asks
-the holder itself over its control socket, so it works from the host against
-a sandboxed holder and between sandboxes. The global lock lives at
+the holder itself over its control socket. The socket can cross PID
+namespaces when both commands can reach it. The global lock lives at
 `$HOME/.brokkr/brokkr.lock`. Set `HOME` to an absolute path to use it.
+A locked command makes `$HOME/.brokkr` private to its owner. Keep the lock
+files and their directory in place while brokkr or its compilers run.
+
 A typical report looks like this:
 
 ```text

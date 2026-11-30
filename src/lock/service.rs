@@ -10,15 +10,12 @@
 //! namespace other than the caller's, and a namespace inode is not a lasting
 //! identity. So the holder answers for itself instead.
 //!
-//! Each fresh acquisition binds `~/.brokkr/lock/<id>.sock`, where `<id>` is a
-//! random public acquisition id recorded in the lock file. It is deliberately
-//! NOT the compilation capability (`crate::hold`), whose raw value must stay
-//! unpublished. A pathname unix socket is reachable across PID namespaces
-//! wherever the file is: measured from a codex sandbox to the host, and between
-//! sibling codex sandboxes. Peer credentials cannot carry a usable pid across
-//! sibling namespaces (`SO_PEERCRED` reports pid 0), so the socket is gated by
-//! file permissions (directory 0700, socket 0600) and the id; the threat model
-//! is accidents, not a hostile process running as the same user.
+//! Each fresh acquisition binds a pathname socket named by its public
+//! acquisition ID. The host runtime directory is preferred. A private,
+//! descriptor-relative directory under the lock's state root is the fallback.
+//! The compilation capability remains private. Peer PIDs are not meaningful
+//! across PID namespaces, so private directory and socket permissions gate
+//! access and the acquisition ID identifies the request target.
 //!
 //! Two requests, one line each: `status <id>` and `stop <id>`.
 //!
@@ -59,7 +56,11 @@ use crate::error::{AcquireRefusal, DevError, LockError};
 use crate::lockfile::collector::Collector;
 use crate::lockfile::observe::Observed;
 use crate::lockfile::report::Extension;
+use crate::lockfile::schema::{
+    Fields, Identity, optional, parse_bool, write_acq, write_progress, write_version,
+};
 use crate::lockfile::{AcqId, LockInfo};
+use crate::user_dirs::{LockLayout, PrivateDir};
 
 crate::policy::declare! {
     SERVICE_POLICIES in "src/lock/service.rs" {
@@ -118,23 +119,6 @@ impl Verb {
     }
 }
 
-/// What the holder states about itself that never changes over the hold.
-#[derive(Clone, Default)]
-pub struct Identity {
-    /// Whether the holder found a `brokkr.toml`: `project` is its key then,
-    /// and empty otherwise.
-    pub configured: bool,
-    pub project: String,
-    pub command: String,
-    pub args: String,
-    pub root: String,
-    pub pid_ns: String,
-    pub time_ns: String,
-    pub codex_thread: String,
-    /// Required by the status decoder. New holds send an empty value.
-    pub codex_session: String,
-}
-
 /// The mutable part, republished by the holder whenever it rewrites the lock
 /// file.
 #[derive(Clone, Copy, Default)]
@@ -167,18 +151,8 @@ struct Shared {
 pub struct Service {
     shared: Arc<Shared>,
     path: PathBuf,
-}
-
-/// `~/.brokkr/lock`, created 0700.
-fn prepare_socket_dir() -> Result<PathBuf, DevError> {
-    let dir = crate::user_dirs::socket_dir().ok_or_else(|| {
-        DevError::Lock(LockError::acquisition(AcquireRefusal::SocketDirectory {
-            reason: "$HOME is not set or is empty - cannot place the lock socket".into(),
-        }))
-    })?;
-    std::fs::create_dir_all(&dir)?;
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-    Ok(dir)
+    // Keep the directory descriptor alive through Drop's unlink.
+    _directory: PrivateDir,
 }
 
 /// A fresh public acquisition id. A separate draw from the capability nonce.
@@ -186,59 +160,72 @@ pub fn mint_id() -> Option<AcqId> {
     AcqId::mint()
 }
 
-// Vendored clients derive this path from HOME and the acquisition ID.
-// Moving it to a shorter runtime directory requires updating those clients.
-fn socket_path(dir: &Path, id: &AcqId) -> PathBuf {
-    dir.join(format!("{}.sock", id.as_str()))
+fn socket_path(dir: &PrivateDir, id: &AcqId) -> PathBuf {
+    dir.fd_path().join(format!("{}.sock", id.as_str()))
 }
 
-/// Remove sockets left by acquisitions that are over. Called only while
-/// holding the flock, which proves no other acquisition is live; strictly
-/// limited to validated `<id>.sock` names that are sockets, never followed
-/// through a symlink.
-pub fn sweep_leftovers() {
-    use std::os::unix::fs::FileTypeExt;
-    let Some(dir) = crate::user_dirs::socket_dir() else {
-        return;
-    };
-    let Ok(entries) = std::fs::read_dir(&dir) else {
+/// The caller holds this layout's flock, so it can retire sockets left by
+/// previous acquisitions. Only validated socket names are removed.
+fn sweep_leftovers(dir: &PrivateDir) {
+    use std::os::unix::fs::FileTypeExt as _;
+    let Ok(entries) = std::fs::read_dir(dir.fd_path()) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".sock")) else {
-            continue;
-        };
-        if AcqId::parse(id).is_none() {
-            continue;
-        }
-        if entry.file_type().is_ok_and(|t| t.is_socket()) {
+        let valid = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".sock"))
+            .and_then(AcqId::parse)
+            .is_some();
+        if valid && entry.file_type().is_ok_and(|kind| kind.is_socket()) {
             std::fs::remove_file(entry.path()).ok();
         }
     }
 }
 
+fn bind(id: &AcqId, dir: PrivateDir) -> Result<(UnixListener, PathBuf, PrivateDir), DevError> {
+    sweep_leftovers(&dir);
+    let path = socket_path(&dir, id);
+    let error = |source| {
+        DevError::Lock(LockError::acquisition(AcquireRefusal::SocketBind {
+            path: path.clone(),
+            source,
+        }))
+    };
+    let listener = UnixListener::bind(&path).map_err(error)?;
+    if let Err(source) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        .and_then(|()| listener.set_nonblocking(true))
+    {
+        std::fs::remove_file(&path).ok();
+        return Err(error(source));
+    }
+    Ok((listener, path, dir))
+}
+
 impl Service {
     /// Bind and start serving. The socket is only reachable once this returns,
     /// so it is never published before it can answer.
-    pub fn start(id: &AcqId, identity: Identity) -> Result<Self, DevError> {
+    pub fn start(id: &AcqId, identity: Identity, state: &PrivateDir) -> Result<Self, DevError> {
         // Map the launch gate before any stop can be accepted, so committing
         // one never waits on a launcher mapping it first.
         crate::shutdown::launch_gate();
-        let path = socket_path(&prepare_socket_dir()?, id);
-        // `bind` refuses an existing path; a collision on a fresh 128-bit id is
-        // a bug, not something to unlink over.
-        let listener = UnixListener::bind(&path).map_err(|source| {
-            DevError::Lock(LockError::acquisition(AcquireRefusal::SocketBind {
-                path: path.clone(),
-                source,
-            }))
-        })?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).ok();
-        if let Err(e) = listener.set_nonblocking(true) {
-            std::fs::remove_file(&path).ok();
-            return Err(e.into());
-        }
+        let runtime = LockLayout::runtime(state, true)
+            .map_err(DevError::from)
+            .and_then(|dir| bind(id, dir));
+        let (listener, path, directory) = match runtime {
+            Ok(bound) => bound,
+            Err(runtime_error) => {
+                let dir = LockLayout::socket_fallback(state, true).map_err(|source| {
+                    DevError::Lock(LockError::acquisition(AcquireRefusal::SocketDirectory {
+                        reason: format!(
+                            "{source}. Host runtime directory also failed: {runtime_error}"
+                        ),
+                    }))
+                })?;
+                bind(id, dir)?
+            }
+        };
         let observed = Arc::new(Observed::new(id.clone()));
         let shared = Arc::new(Shared {
             id: id.clone(),
@@ -273,7 +260,11 @@ impl Service {
             .name("brokkr-lock-status".into())
             .spawn(move || serve_status(&pending, &reporting))
             .ok();
-        Ok(Self { shared, path })
+        Ok(Self {
+            shared,
+            path,
+            _directory: directory,
+        })
     }
 
     /// The acquisition's observation table, shared with the `LockInner`.
@@ -478,21 +469,11 @@ fn write_status(shared: &Shared, out: &mut impl Write) -> io::Result<()> {
     };
     let own_cpu = self_cpu();
     let own_rss = self_rss_kb();
-    let id = &shared.identity;
     writeln!(out, "{OK}")?;
-    write_text_field(out, STATUS_PROJECT, &id.project)?;
-    writeln!(out, "{STATUS_CONFIGURED}={}", u8::from(id.configured))?;
-    for (key, value) in [
-        (STATUS_COMMAND, &id.command),
-        (STATUS_ARGS, &id.args),
-        (STATUS_ROOT, &id.root),
-        (STATUS_PID_NS, &id.pid_ns),
-        (STATUS_TIME_NS, &id.time_ns),
-        (STATUS_CODEX_THREAD, &id.codex_thread),
-        (STATUS_CODEX_SESSION, &id.codex_session),
-    ] {
-        write_text_field(out, key, value)?;
-    }
+    write_version(out)?;
+    write_acq(out, Some(&shared.id))?;
+    shared.identity.write_process(out)?;
+    shared.identity.write_invocation(out)?;
     writeln!(
         out,
         "{STATUS_HELD_SECS}={}",
@@ -502,11 +483,7 @@ fn write_status(shared: &Shared, out: &mut impl Write) -> io::Result<()> {
     write_number_field(out, STATUS_RSS_KB, own_rss)?;
     writeln!(out, "{STATUS_THREADS}=")?;
     writeln!(out, "{STATUS_DRAINING}={}", u8::from(snapshot.draining))?;
-    if let Some((run, total)) = snapshot.progress {
-        writeln!(out, "{STATUS_PROGRESS}={run}/{total}")?;
-    } else {
-        writeln!(out, "{STATUS_PROGRESS}=")?;
-    }
+    write_progress(out, snapshot.progress)?;
     writeln!(out, "{STATUS_CHILD}={}", u8::from(snapshot.has_child))?;
     writeln!(out, "{STATUS_MOCKS}={}", snapshot.mocks)?;
     write_number_field(out, STATUS_OWN_CPU_MS, own_cpu.map(|cpu| cpu.as_millis()))?;
@@ -522,19 +499,6 @@ fn write_number_field<T: std::fmt::Display>(
         Some(value) => writeln!(out, "{key}={value}"),
         None => writeln!(out, "{key}="),
     }
-}
-
-fn write_text_field(out: &mut impl Write, key: &str, value: &str) -> io::Result<()> {
-    write!(out, "{key}=")?;
-    // Identity fields can contain a large config key or invocation. Keep
-    // their full legacy values and escape one bounded UTF-8 slice at a time.
-    let mut start = 0;
-    for (end, _) in value.char_indices().step_by(1024).skip(1) {
-        out.write_all(crate::lockfile::escape_value(&value[start..end]).as_bytes())?;
-        start = end;
-    }
-    out.write_all(crate::lockfile::escape_value(&value[start..]).as_bytes())?;
-    out.write_all(b"\n")
 }
 
 /// The report extension: activities and marker from memory, the cached
@@ -682,49 +646,18 @@ fn write_head(stream: &UnixStream, head: &str, deadline: Instant) -> io::Result<
 // Client side.
 // ---------------------------------------------------------------------------
 
-const STATUS_PROJECT: &str = "project";
-/// Optional: an older holder sends none, read as configured.
-const STATUS_CONFIGURED: &str = "configured";
-const STATUS_COMMAND: &str = "command";
-const STATUS_ARGS: &str = "args";
-const STATUS_ROOT: &str = "root";
-const STATUS_PID_NS: &str = "pid_ns";
-const STATUS_TIME_NS: &str = "time_ns";
-const STATUS_CODEX_THREAD: &str = "codex_thread";
-const STATUS_CODEX_SESSION: &str = "codex_session";
 const STATUS_HELD_SECS: &str = "held_secs";
 const STATUS_CPU_SECS: &str = "cpu_secs";
 const STATUS_RSS_KB: &str = "rss_kb";
 const STATUS_THREADS: &str = "threads";
 const STATUS_DRAINING: &str = "draining";
-const STATUS_PROGRESS: &str = "progress";
 const STATUS_CHILD: &str = "child";
 const STATUS_MOCKS: &str = "mocks";
 const STATUS_OWN_CPU_MS: &str = "own_cpu_ms";
-const STATUS_FIELDS: [&str; 18] = [
-    STATUS_PROJECT,
-    STATUS_CONFIGURED,
-    STATUS_COMMAND,
-    STATUS_ARGS,
-    STATUS_ROOT,
-    STATUS_PID_NS,
-    STATUS_TIME_NS,
-    STATUS_CODEX_THREAD,
-    STATUS_CODEX_SESSION,
-    STATUS_HELD_SECS,
-    STATUS_CPU_SECS,
-    STATUS_RSS_KB,
-    STATUS_THREADS,
-    STATUS_DRAINING,
-    STATUS_PROGRESS,
-    STATUS_CHILD,
-    STATUS_MOCKS,
-    STATUS_OWN_CPU_MS,
-];
-
 /// The typed answer the holder returns to `status`.
 pub struct HolderStatus {
     pub identity: Identity,
+    acquisition: Option<AcqId>,
     pub snapshot: Snapshot,
     pub held: Duration,
     pub cpu: Option<Duration>,
@@ -744,51 +677,27 @@ pub struct HolderStatus {
 }
 
 impl HolderStatus {
-    fn decode(lines: std::str::Lines<'_>) -> Option<Self> {
-        let mut fields: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
-        for line in lines.clone() {
-            if let Some((key, value)) = line.split_once('=')
-                && STATUS_FIELDS.contains(&key)
-            {
-                fields
-                    .entry(key)
-                    .or_insert_with(|| crate::lockfile::unescape_value(value));
-            }
-        }
-        let value = |key: &str| fields.get(key).map(String::as_str);
+    fn decode(text: &str) -> Option<Self> {
+        let fields = Fields::new(text)?;
+        let value = |key: &str| fields.raw(key);
         let draining = parse_bool(value(STATUS_DRAINING)?)?;
         let has_child = parse_bool(value(STATUS_CHILD)?)?;
-        let progress = parse_optional(value(STATUS_PROGRESS)?, |raw| {
-            let (run, total) = raw.split_once('/')?;
-            Some((run.parse::<u32>().ok()?, total.parse::<u32>().ok()?))
-        })?;
-        let cpu = parse_optional(value(STATUS_CPU_SECS)?, |raw| {
+        let progress = fields.progress()?;
+        let cpu = optional(value(STATUS_CPU_SECS)?, |raw| {
             raw.parse::<u64>().ok().map(Duration::from_secs)
         })?;
-        let rss_kb = parse_optional(value(STATUS_RSS_KB)?, |raw| raw.parse::<u64>().ok())?;
-        let threads = parse_optional(value(STATUS_THREADS)?, |raw| raw.parse::<u64>().ok())?;
+        let rss_kb = optional(value(STATUS_RSS_KB)?, |raw| raw.parse::<u64>().ok())?;
+        let threads = optional(value(STATUS_THREADS)?, |raw| raw.parse::<u64>().ok())?;
         let held = Duration::from_secs(value(STATUS_HELD_SECS)?.parse().ok()?);
         let mocks = value(STATUS_MOCKS)?.parse().ok()?;
         // Optional: an older holder sends neither.
         let own_cpu = value(STATUS_OWN_CPU_MS)
             .and_then(|raw| raw.parse::<u64>().ok())
             .map(Duration::from_millis);
-        let ext = Extension::decode(lines);
-        let configured = value(STATUS_CONFIGURED) != Some("0");
-        let mut text = |key| fields.remove(key);
-
+        let ext = Extension::decode(text.lines());
         Some(Self {
-            identity: Identity {
-                project: text(STATUS_PROJECT)?,
-                configured,
-                command: text(STATUS_COMMAND)?,
-                args: text(STATUS_ARGS)?,
-                root: text(STATUS_ROOT)?,
-                pid_ns: text(STATUS_PID_NS)?,
-                time_ns: text(STATUS_TIME_NS)?,
-                codex_thread: text(STATUS_CODEX_THREAD)?,
-                codex_session: text(STATUS_CODEX_SESSION)?,
-            },
+            identity: Identity::read(&fields)?,
+            acquisition: fields.acquisition()?,
             snapshot: Snapshot {
                 draining,
                 progress,
@@ -802,22 +711,6 @@ impl HolderStatus {
             own_cpu,
             ext,
         })
-    }
-}
-
-fn parse_bool(value: &str) -> Option<bool> {
-    match value {
-        "0" => Some(false),
-        "1" => Some(true),
-        _ => None,
-    }
-}
-
-fn parse_optional<T>(value: &str, parse: impl FnOnce(&str) -> Option<T>) -> Option<Option<T>> {
-    if value.is_empty() {
-        Some(None)
-    } else {
-        parse(value).map(Some)
     }
 }
 
@@ -853,36 +746,52 @@ pub(crate) fn request_status(info: &LockInfo) -> Reply {
     // same immutable identity as the record, so budget from the identity we
     // already read. Leave room for argv and environment at the Linux exec
     // limit even if the trailing args field was read mid-publication.
-    let limit = [&info.project, &info.command, &info.project_root]
-        .into_iter()
-        .fold(REPLY_ALLOWANCE + EXEC_TEXT_ALLOWANCE, |limit, value| {
-            let escaped = value.bytes().fold(value.len(), |len, byte| {
-                len.saturating_add(2 * usize::from(matches!(byte, b'%' | b'\n' | b'\r')))
-            });
-            limit.saturating_add(escaped)
-        });
-    request(&info.acq_id, Verb::Status, limit)
+    let scope = &info.identity.scope;
+    let limit = (REPLY_ALLOWANCE + EXEC_TEXT_ALLOWANCE)
+        .saturating_add(info.identity.command.len().saturating_mul(3))
+        .saturating_add(
+            scope
+                .project
+                .as_ref()
+                .map_or(0, String::len)
+                .saturating_mul(3),
+        )
+        .saturating_add(scope.root.as_os_str().as_bytes().len().saturating_mul(3));
+    let Some(id) = &info.acq_id else {
+        return Reply::NoAnswer("the lock file names no acquisition id".into());
+    };
+    match request(id, Verb::Status, limit) {
+        Reply::Status(status) if status.acquisition.as_ref().is_some_and(|reply| reply != id) => {
+            Reply::InvalidStatus("the holder replied for a different acquisition".into())
+        }
+        reply => reply,
+    }
 }
 
 /// Ask the named holder to commit to stopping.
-pub(crate) fn request_stop(id: &str) -> Reply {
+pub(crate) fn request_stop(id: &AcqId) -> Reply {
     request(id, Verb::Stop, REPLY_ALLOWANCE)
 }
 
-fn request(id: &str, verb: Verb, limit: usize) -> Reply {
-    let Some(id) = AcqId::parse(id) else {
-        return Reply::NoAnswer("the lock file names no valid acquisition id".into());
+fn request(id: &AcqId, verb: Verb, limit: usize) -> Reply {
+    let state = match crate::lockfile::layout().and_then(|layout| Ok(layout.directory(false)?)) {
+        Ok(state) => state,
+        Err(error) => {
+            return Reply::NoAnswer(format!("cannot open the holder's state directory: {error}"));
+        }
     };
-    let Some(dir) = crate::user_dirs::socket_dir() else {
-        return Reply::NoAnswer(
-            "$HOME is not set or is empty - cannot locate the lock socket".into(),
-        );
-    };
-    let path = socket_path(&dir, &id);
+    request_in(&state, id, verb, limit)
+}
+
+fn request_in(state: &PrivateDir, id: &AcqId, verb: Verb, limit: usize) -> Reply {
     let deadline = Instant::now() + CLIENT_DEADLINE;
-    let stream = match connect(&path, deadline) {
-        Ok(s) => s,
-        Err(e) => return Reply::NoAnswer(format!("cannot reach the holder's socket: {e}")),
+    let connect_in = |directory: PrivateDir| connect(&socket_path(&directory, id), deadline);
+    let stream = LockLayout::runtime(state, false)
+        .and_then(connect_in)
+        .or_else(|_| LockLayout::socket_fallback(state, false).and_then(connect_in));
+    let stream = match stream {
+        Ok(stream) => stream,
+        Err(error) => return Reply::NoAnswer(format!("cannot reach the holder's socket: {error}")),
     };
     let line = format!("{} {}\n", verb.wire(), id.as_str());
     if let Err(e) = write_all(&stream, line.as_bytes(), deadline) {
@@ -902,7 +811,7 @@ fn request(id: &str, verb: Verb, limit: usize) -> Reply {
 
 /// Linux pathname sockets return EAGAIN when a nonblocking connect finds a
 /// full listener backlog. Retry until the same deadline used by the exchange.
-/// Path resolution itself still depends on the filesystem serving `$HOME`.
+/// Socket paths are resolved through pinned directories.
 fn connect(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
     let bytes = path.as_os_str().as_bytes();
     // SAFETY: zero is a valid initial value, including the terminating NUL.
@@ -983,10 +892,10 @@ fn read_reply(stream: &UnixStream, deadline: Instant, limit: usize) -> io::Resul
 }
 
 fn parse_reply(text: &str) -> Reply {
-    let mut lines = text.lines();
-    let head = lines.next().unwrap_or("");
+    let (head, body) = text.split_once('\n').unwrap_or((text, ""));
+    let head = head.trim_end_matches('\r');
     match head.split_once(' ').map_or(head, |(h, _)| h) {
-        OK => match HolderStatus::decode(lines) {
+        OK => match HolderStatus::decode(body) {
             Some(status) => Reply::Status(Box::new(status)),
             None => {
                 Reply::InvalidStatus("the holder returned a missing or invalid status field".into())
@@ -996,7 +905,7 @@ fn parse_reply(text: &str) -> Reply {
         // `accepted`; an older one appended it to the head.
         ACCEPTED => Reply::Accepted {
             signal_error: std::iter::once(head)
-                .chain(lines)
+                .chain(body.lines())
                 .find_map(|line| line.split_once(SIGNAL_ERROR))
                 .map(|(_, e)| crate::lockfile::unescape_value(e)),
         },
@@ -1031,7 +940,7 @@ mod tests {
             panic!("status");
         };
         assert_eq!(s.identity.args, "a\nb%");
-        assert_eq!(s.identity.project, "p");
+        assert_eq!(s.identity.scope.project.as_deref(), Some("p"));
         assert_eq!(s.held, Duration::from_secs(3));
         assert_eq!(s.cpu, Some(Duration::from_secs(4)));
         assert_eq!(s.rss_kb, Some(5));
@@ -1075,7 +984,7 @@ mod tests {
             id,
             live: Mutex::new(true),
             stop_result: OnceLock::new(),
-            identity: Identity::default(),
+            identity: Identity::capture(Default::default(), String::new(), String::new()),
             snapshot: Mutex::new(Snapshot::default()),
             started: Instant::now(),
             collector: Arc::new(Collector::new(Arc::clone(&observed))),
@@ -1203,38 +1112,40 @@ mod tests {
 
     /// A status request is answered over a real socket, a request naming
     /// another acquisition is told `gone`, and once the service drops the
-    /// same id is no longer reachable. Uses the real socket dir; the id is
-    /// fresh, so it cannot collide with a live hold's.
+    /// same id is no longer reachable. Scratch state also covers a long home.
     #[test]
     fn service_answers_status_and_stops_answering_after_drop() {
         let id = mint_id().unwrap();
-        let identity = Identity {
-            project: "p".into(),
-            args: "x y".into(),
-            ..Identity::default()
-        };
-        let service = Service::start(&id, identity).unwrap();
+        let identity = Identity::capture(
+            crate::lockfile::schema::Scope::new(Some("p"), Path::new("/r")),
+            "run".into(),
+            "x y".into(),
+        );
+        let root = crate::test_scratch::scratch("lock-service", "socket");
+        let long = root.join("a".repeat(150));
+        let state = PrivateDir::create(&long).unwrap();
+        let service = Service::start(&id, identity, &state).unwrap();
         service.update(Snapshot {
             draining: false,
             progress: Some((2, 5)),
             has_child: true,
             mocks: 1,
         });
-        let Reply::Status(s) = request(id.as_str(), Verb::Status, REPLY_ALLOWANCE) else {
+        let Reply::Status(s) = request_in(&state, &id, Verb::Status, REPLY_ALLOWANCE) else {
             panic!("status")
         };
-        assert_eq!(s.identity.project, "p");
+        assert_eq!(s.identity.scope.project.as_deref(), Some("p"));
         assert_eq!(s.identity.args, "x y");
         assert_eq!(s.snapshot.progress, Some((2, 5)));
         assert!(!s.snapshot.draining);
         let other = mint_id().unwrap();
         assert!(matches!(
-            request(other.as_str(), Verb::Status, REPLY_ALLOWANCE),
+            request_in(&state, &other, Verb::Status, REPLY_ALLOWANCE),
             Reply::NoAnswer(_)
         ));
         drop(service);
         assert!(matches!(
-            request(id.as_str(), Verb::Status, REPLY_ALLOWANCE),
+            request_in(&state, &id, Verb::Status, REPLY_ALLOWANCE),
             Reply::NoAnswer(_) | Reply::Gone
         ));
     }

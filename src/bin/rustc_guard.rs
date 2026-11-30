@@ -35,10 +35,9 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -60,10 +59,9 @@ mod lock_probe {
     include!("../lock_probe.rs");
 }
 
-#[allow(dead_code)] // The fixture generator uses the encoder, but only the holder decodes full records.
+#[allow(dead_code)] // The guard needs only the authorization key.
 mod lock_record {
     include!("../lock_record.rs");
-    include!("../lock_record_codec.rs");
 }
 
 #[cfg(test)] // Only the tests hold the classifier's allowlists to rustc's arity.
@@ -85,12 +83,18 @@ mod output;
 
 use lock_probe::protocol;
 use lock_probe::{AuthHash, Nonce};
+use user_dirs::layout::{LockLayout, PrivateDir};
 
 /// The shared path source keeps the standalone guard and main crate on the same
 /// per-user HOME and lock-path rules without linking the brokkr crate.
 #[allow(dead_code)]
 mod user_dirs {
-    include!("../user_dirs/paths.rs");
+    pub(super) mod paths {
+        include!("../user_dirs/paths.rs");
+    }
+    pub(super) mod layout {
+        include!("../user_dirs/lock_layout.rs");
+    }
 }
 
 fn main() {
@@ -285,9 +289,10 @@ struct ProtocolPaths {
 
 impl ProtocolPaths {
     fn from_home(home: Option<&Path>) -> Option<Self> {
+        let layout = LockLayout::home(home?);
         Some(Self {
-            lock_file: user_dirs::lock_file_at(home)?,
-            compile_lock: user_dirs::compile_lock_at(home)?,
+            lock_file: layout.lock_path().to_owned(),
+            compile_lock: layout.compile_path(),
         })
     }
 }
@@ -304,16 +309,12 @@ struct Lease {
 
 impl Lease {
     /// Take a shared lease on the compile lock and make it survive `exec`.
-    fn take(path: &Path) -> Result<Self, ProtocolIo> {
+    fn take(path: &Path, layout: &LockLayout, directory: &PrivateDir) -> Result<Self, ProtocolIo> {
         // Created if absent, and never unlinked or replaced by anyone: the
         // drain's proof is an exclusive flock on this *inode*, so a fresh inode
         // at the same path would split the exclusion in two.
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
+        let file = layout
+            .compile(directory)
             .map_err(|source| ProtocolIo::at(Operation::OpenLease, path, source))?;
         let fd = file.as_raw_fd();
         // SAFETY: flock on an fd owned by `file`, live for the call.
@@ -711,7 +712,7 @@ impl fmt::Display for Refusal {
 fn decide() -> Decision {
     decide_with(
         || {
-            let home = user_dirs::checked_home(|key| std::env::var_os(key))
+            let home = user_dirs::paths::checked_home(|key| std::env::var_os(key))
                 .map_err(LeaseFailure::InvalidHome)?;
             ProtocolPaths::from_home(home.as_deref()).ok_or(LeaseFailure::NoHome)
         },
@@ -745,14 +746,30 @@ where
         Ok(paths) => paths,
         Err(error) => return Decision::Unleased(error),
     };
-    let lease = match Lease::take(&paths.compile_lock) {
+    let layout = LockLayout::at(&paths.lock_file);
+    let dir = match layout.directory(false) {
+        Ok(dir) => dir,
+        Err(error) => {
+            return Decision::Unleased(LeaseFailure::Io(ProtocolIo::at(
+                Operation::OpenLease,
+                &paths.compile_lock,
+                error,
+            )));
+        }
+    };
+    let lease = match Lease::take(&paths.compile_lock, &layout, &dir) {
         Ok(lease) => lease,
         Err(error) => return Decision::Unleased(LeaseFailure::Io(error)),
     };
 
-    let file = match open_hold(&paths.lock_file) {
+    let file = match layout.lock(&dir, false) {
         Ok(file) => file,
-        Err(cause) => return Decision::Unverified { lease, cause },
+        Err(source) => {
+            return Decision::Unverified {
+                lease,
+                cause: ProtocolIo::at(Operation::OpenHold, &paths.lock_file, source),
+            };
+        }
     };
     let published = read_auth(&file, &paths.lock_file);
 
@@ -804,21 +821,6 @@ where
         },
     };
     Decision::Refused { lease, why }
-}
-
-fn open_hold(path: &Path) -> Result<File, ProtocolIo> {
-    let open_error = |source| ProtocolIo::at(Operation::OpenHold, path, source);
-    // A FIFO can block in open itself. Check the type on the opened
-    // descriptor and use that same descriptor for the auth read and flock.
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .map_err(open_error)?;
-    if !file.metadata().map_err(open_error)?.is_file() {
-        return Err(open_error(io::Error::other("expected a regular lock file")));
-    }
-    Ok(file)
 }
 
 // The `/proc` ancestry walk that used to admit "anything under a process named
@@ -1060,7 +1062,7 @@ mod decision_tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        Decision, Nonce, ProtocolPaths, Refusal, child_env, decide_with, lock_record, protocol,
+        Decision, Nonce, PrivateDir, ProtocolPaths, Refusal, child_env, decide_with, protocol,
     };
 
     static NEXT_SCRATCH: AtomicU64 = AtomicU64::new(0);
@@ -1079,17 +1081,17 @@ mod decision_tests {
                 .join("rustc-guard-test-scratch")
                 .join(format!("{}-{serial}", std::process::id()));
             fs::create_dir_all(&path).unwrap();
+            PrivateDir::create(&path).unwrap();
             Self(path)
         }
 
         fn paths(&self, auth: Option<&str>) -> ProtocolPaths {
             let lock_file = self.0.join(protocol::LOCK_FILE);
-            let record = lock_record::Record {
-                auth: auth.unwrap_or_default().to_owned(),
-                draining: auth.is_none(),
-                ..lock_record::Record::default()
-            };
-            fs::write(&lock_file, record.encode()).unwrap();
+            fs::write(
+                &lock_file,
+                format!("pid=1\nauth={}\n", auth.unwrap_or_default()),
+            )
+            .unwrap();
 
             let compile_lock = self.0.join(protocol::COMPILE_LOCK_FILE);
             File::create(&compile_lock).unwrap();
@@ -1145,7 +1147,7 @@ mod decision_tests {
     fn missing_compile_lease_fails_open() {
         let scratch = Scratch::new();
         let paths = ProtocolPaths {
-            lock_file: scratch.0.join(protocol::LOCK_FILE),
+            lock_file: scratch.0.join("missing").join(protocol::LOCK_FILE),
             compile_lock: scratch.0.join("missing").join(protocol::COMPILE_LOCK_FILE),
         };
         let variables = HashMap::new();

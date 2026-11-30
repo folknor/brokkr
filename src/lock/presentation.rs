@@ -10,7 +10,7 @@ use crate::process::{BootId, ProcIdentity};
 /// own sandbox. Advisory, because the id is an environment variable.
 pub fn same_agent_hint(info: &LockInfo) -> Option<String> {
     let mine = crate::startup::var("CODEX_THREAD_ID")?;
-    if mine.is_empty() || mine != info.codex_thread {
+    if mine.is_empty() || mine != info.identity.codex_thread {
         return None;
     }
     Some(format!(

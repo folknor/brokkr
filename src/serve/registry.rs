@@ -23,16 +23,17 @@ use std::ffi::{CString, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::clean::layout::ProjectState;
 use crate::fs_probe::{LeafSymlinks, open_regular};
+use crate::lockfile::schema::{Fields, ProcessScope, Scope as ProjectScope, decode_path};
 use crate::lockfile::{RunToken, unescape_value};
 use crate::pending_lock::PENDING_EXT;
-use crate::process::{HostScope, NsInode, Pid, ProcIdentity, StartTicks};
+use crate::process::{HostScope, Pid, ProcIdentity, StartTicks};
 
 use super::Deadline;
 
@@ -62,14 +63,10 @@ pub(super) fn dir() -> Option<PathBuf> {
 pub(crate) struct Intent {
     #[serde(with = "token_field")]
     pub(crate) token: RunToken,
-    /// The project key, or `brokkr` outside a configured project.
-    pub(crate) project: String,
-    /// Whether a `brokkr.toml` supplied the project key.
-    pub(crate) configured: bool,
     /// With the serve name, the state root identifies the generation a
     /// start replaces.
-    #[serde(with = "native_path")]
-    pub(crate) root: PathBuf,
+    #[serde(flatten)]
+    pub(crate) scope: ProjectScope,
     pub(crate) name: String,
     /// The cargo target the program was built from.
     pub(crate) target: String,
@@ -90,9 +87,8 @@ pub(crate) struct Intent {
     /// The launcher's boot and PID and time namespaces: where the recorded
     /// identities mean what they say, and the only place a carrier scan can
     /// see the generation's processes.
-    pub(crate) boot_id: String,
-    pub(crate) pid_ns: String,
-    pub(crate) time_ns: String,
+    #[serde(flatten)]
+    pub(crate) host: ProcessScope,
     /// Seconds since the epoch at launch, when the clock supplies it.
     pub(crate) launched: Option<u64>,
 }
@@ -103,11 +99,11 @@ impl Intent {
     }
 
     pub(super) fn project(&self) -> &str {
-        &self.project
+        self.scope.project.as_deref().unwrap_or("brokkr")
     }
 
     pub(super) fn generation(&self) -> PathBuf {
-        generation_path(&self.root, &self.name, &self.token)
+        generation_path(&self.scope.root, &self.name, &self.token)
     }
 
     pub(super) fn log(&self) -> PathBuf {
@@ -128,7 +124,7 @@ impl Intent {
             && target
                 .file_name()
                 .is_some_and(|name| name == target.as_os_str())
-            && valid_absolute(&self.root)
+            && valid_absolute(&self.scope.root)
             && valid_absolute(&self.cwd)
             && self.worktrees.iter().all(|path| valid_absolute(path))
     }
@@ -187,22 +183,15 @@ impl Intent {
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from)
         };
+        let identity = Fields::new(text)?;
         let intent = Self {
             token: RunToken::parse(&take("token")?)?,
-            project: take("project")?,
-            configured: match take("configured").as_deref() {
-                None | Some("1") => true,
-                Some("0") => false,
-                _ => return None,
-            },
-            root: path("root")?,
+            scope: ProjectScope::read(&identity)?,
             name: take("name").filter(|n| !n.is_empty())?,
             target: take("target")?,
             cwd: path("cwd")?,
             grace: Duration::from_millis(take("grace_ms")?.parse().ok()?),
-            boot_id: take("boot_id")?,
-            pid_ns: take("pid_ns")?,
-            time_ns: take("time_ns")?,
+            host: ProcessScope::read(&identity)?,
             launched: match take("launched")?.as_str() {
                 "-" => None,
                 secs => Some(secs.parse().ok()?),
@@ -308,22 +297,6 @@ mod grace_millis {
     ) -> Result<Duration, D::Error> {
         u64::deserialize(deserializer).map(Duration::from_millis)
     }
-}
-
-fn decode_path(hex: &str) -> Option<PathBuf> {
-    if hex.is_empty() || !hex.len().is_multiple_of(2) {
-        return None;
-    }
-    let (pairs, _) = hex.as_bytes().as_chunks::<2>();
-    let raw = pairs
-        .iter()
-        .map(|pair| {
-            let digits = std::str::from_utf8(pair).ok()?;
-            let byte = u8::from_str_radix(digits, 16).ok()?;
-            (byte != 0).then_some(byte)
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some(OsString::from_vec(raw).into())
 }
 
 /// The listed short form of a token.
@@ -780,14 +753,14 @@ pub(super) fn open_generation(intent: &Intent) -> io::Result<Option<File>> {
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(path)
     };
-    let root = match open_dir(&intent.root) {
+    let root = match open_dir(&intent.scope.root) {
         Ok(root) => root,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
     let generation = intent.generation();
     let relative = generation
-        .strip_prefix(&intent.root)
+        .strip_prefix(&intent.scope.root)
         .map_err(|_| invalid("serve generation is outside its project root"))?;
     let mut dir = root;
     for component in relative.components() {
@@ -820,7 +793,10 @@ pub(super) fn scope_of(intent: &Intent) -> Scope {
     let Some(local_boot) = crate::process::local_boot_id() else {
         return Scope::Unknown;
     };
-    let boot = intent.boot_id.as_bytes();
+    let Some(boot) = &intent.host.boot else {
+        return Scope::Unknown;
+    };
+    let boot = boot.as_str().as_bytes();
     let local_boot = local_boot.as_str().as_bytes();
     // A malformed value is not evidence that this record predates the boot.
     if boot.len() != local_boot.len()
@@ -841,8 +817,8 @@ pub(super) fn scope_of(intent: &Intent) -> Scope {
         return Scope::Unknown;
     };
     if crate::process::procfs_is_own_namespace()
-        && NsInode::parse(&intent.pid_ns) == Some(local.pid_ns())
-        && NsInode::parse(&intent.time_ns) == Some(local.time_ns())
+        && intent.host.pid == Some(local.pid_ns())
+        && intent.host.time == Some(local.time_ns())
     {
         Scope::Here
     } else {
@@ -854,22 +830,24 @@ pub(super) fn scope_of(intent: &Intent) -> Scope {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use std::os::unix::ffi::OsStringExt as _;
 
     fn intent(root: &Path) -> Intent {
         Intent {
             token: RunToken::mint().unwrap(),
-            project: "demo".into(),
-            configured: false,
-            root: root.to_owned(),
+            scope: ProjectScope::new(None, root),
             name: "srv".into(),
             target: "srv".into(),
             args: vec!["--port".into(), "a\nb".into(), String::new()],
             worktrees: Vec::new(),
             cwd: "/r".into(),
             grace: Duration::from_millis(5000),
-            boot_id: "b".into(),
-            pid_ns: "1".into(),
-            time_ns: "2".into(),
+            host: HostScope::new(
+                crate::process::BootId::new("b").unwrap(),
+                crate::process::NsInode::new(1),
+                crate::process::NsInode::new(2),
+            )
+            .into(),
             launched: Some(7),
         }
     }
@@ -919,7 +897,7 @@ mod tests {
     fn a_generation_round_trips_non_utf8_paths() {
         let path = PathBuf::from(OsString::from_vec(b"/root/\xff%0A".to_vec()));
         let i = Intent {
-            root: path.clone(),
+            scope: ProjectScope::new(None, &path),
             worktrees: vec![
                 "/w/a".into(),
                 path.join("slot"),

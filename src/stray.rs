@@ -164,11 +164,16 @@ fn current_ownership(table: &HashMap<u32, ProcEntry>) -> Result<Ownership, ScanR
         return Ok(ownership);
     };
     let identity = info.process_identity().ok_or(ScanRefusal::UnknownHolder)?;
-    let boot = crate::process::BootId::new(&info.boot_id).ok_or(ScanRefusal::UnknownHolder)?;
+    let boot = info
+        .identity
+        .host
+        .boot
+        .clone()
+        .ok_or(ScanRefusal::UnknownHolder)?;
     if crate::process::local_boot_id().as_ref() != Some(&boot) {
         return Err(ScanRefusal::UnknownHolder);
     }
-    if let Some(ns) = crate::process::foreign_pid_namespace(&info.pid_ns) {
+    if let Some(ns) = info.identity.host.foreign_pid_namespace() {
         // The holder's namespace must be visible below ours. An enclosing
         // namespace is also foreign, but reaching our own inode would not
         // prove that a process was outside that holder's namespace.
@@ -179,9 +184,7 @@ fn current_ownership(table: &HashMap<u32, ProcEntry>) -> Result<Ownership, ScanR
             return Err(ScanRefusal::UnknownHolder);
         }
         ownership.foreign_ns = Some(ns.get());
-    } else if crate::process::shares_namespace_tokens(&info.pid_ns, &info.time_ns)
-        && crate::process::identity_matches(identity)
-    {
+    } else if info.identity.host.shares_namespace() && crate::process::identity_matches(identity) {
         ownership.holder = Some(identity.pid().get());
     } else {
         return Err(ScanRefusal::UnknownHolder);
@@ -797,11 +800,8 @@ pub fn reap_after_lock(console: &ConsoleSession, build_root: &crate::project::Bu
 
 /// Try to clear earlier compilers with a visible share of the lease flock.
 /// The exclusive flock in acquisition is still the proof that it drained.
-pub fn reap_for_drain(console: &ConsoleSession) {
-    let signalled = crate::lockfile::compile_lock_path()
-        .ok()
-        .as_deref()
-        .and_then(FileId::from_path)
+pub fn reap_for_drain(console: &ConsoleSession, lease: std::os::fd::RawFd) {
+    let signalled = FileId::from_path(Path::new(&format!("/proc/self/fd/{lease}")))
         .is_some_and(|lease| reap_automatically(console, ReapScope::CompileLease(lease)));
     if !signalled {
         console.lock_msg("stray reap sent no signals to visible compile lease holders");

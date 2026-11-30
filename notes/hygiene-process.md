@@ -63,10 +63,7 @@ Reported by: test-runner, process-and-reservations, host-fs-output, convention-g
 
 ## PROC-018 - Lock identity and the state directory are taken on trust
 
-Sites: `src/user_dirs/paths.rs`, `src/lock/mod.rs`, `src/bin/rustc_guard.rs`, `src/lock/service.rs`, `src/lock/queue.rs`, `src/user_dirs.rs`.
-Lock and compile-lock opens follow symlinks and don't check file type or owner, so an external delete splits the lock and a symlink redirects record writes. Queue and socket operations resolve directory paths, and the socket directory is chmodded. `user_dirs::queue_dir_at` and `queue_dir_for` each build the queue root, agree today, and the latter gives any two locks in one directory a shared index. A filesystem Unix socket under `$HOME/.brokkr/lock` makes a long home, a socket-less filesystem or bind permissions fatal, and chmod failure is ignored. A shared home across machines can give the same flock to processes whose PIDs and sockets belong to different kernels. See also `hygiene-host.md` (HOME).
-Enforcement: a private state-directory descriptor with validated descriptor-relative opens, one layout value for lock, queue, compile lock and socket, and a short host-local runtime dir for endpoints.
-Reported by: lock.
+A shared home across machines can give the same flock to processes whose PIDs and sockets belong to different kernels.
 
 ## PROC-020 - Queue order and liveness rest on mtime and a mutex over I/O
 
@@ -80,13 +77,6 @@ Reported by: lock.
 Sites: `src/lock/mod.rs`, `src/lock/record.rs`, `src/lock/hold_protocol.rs`, `src/disk_gate.rs`.
 A failed live metadata write clears file fields while `LockInner::publish` still sends the original snapshot, so status can show children hard kill has dropped. The file is rewritten in place (write then truncate) with double reads, which can match a paused partial write. `LockState` is held over process checks, writes, socket publication and warnings. Service setup and the disk gate run before the holder address is published, and release drops the service before restoring cgroup and tree, leaving windows with an unaddressable flock. The acquired line prints before drain and tree activation finish, though the docs say it avoids announcing a later-abandoned acquisition. The 120 s drain budget can be exceeded by synchronous reap, I/O or `EINTR`.
 Enforcement: stable flock inode for exclusion, a bounded atomic acquisition-tagged snapshot published elsewhere, and one deadline through bounded operations.
-Reported by: lock.
-
-## PROC-022 - Holder, queue, socket and serve schemas each restate identity
-
-Sites: `src/lock_record_codec.rs`, `src/lock/queue.rs`, `src/lock/service.rs`, `src/lock/hold_protocol.rs`, `src/lock_cmd.rs`.
-Each represents project scope, root and identity. Queue decoding requires `configured=0|1`, while malformed values elsewhere become configured. Malformed progress is dropped in the file but rejects socket status. Malformed child entries can vanish before hard-kill preflight. Namespace capture is repeated, the file gets namespaces from all-or-nothing `HostScope` while socket and queue publish partial fields, and unconfigured kill scope compares lossy display strings.
-Enforcement: typed `Scope`, `AcquisitionId`, `ProcessIdentity` and native paths in one versioned schema, with codec tests.
 Reported by: lock.
 
 ## Reservations

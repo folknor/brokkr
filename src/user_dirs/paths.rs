@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 #[allow(dead_code)]
-mod protocol {
+pub(super) mod protocol {
     include!("../lock_protocol.rs");
 }
 
@@ -35,17 +35,6 @@ fn resolve_home(value: Option<OsString>) -> Result<Option<PathBuf>, &'static str
 /// deterministic paths without reading the process environment.
 pub(crate) fn brokkr_state_dir_at(home: Option<&std::path::Path>) -> Option<PathBuf> {
     home.map(|home| home.join(protocol::STATE_DIRECTORY))
-}
-
-/// The global brokkr lock file under `home`.
-pub(crate) fn lock_file_at(home: Option<&std::path::Path>) -> Option<PathBuf> {
-    brokkr_state_dir_at(home).map(|dir| dir.join(protocol::LOCK_FILE))
-}
-
-/// The lock shared by rustc compilers and drained exclusively by a fresh
-/// hold, under `home`.
-pub(crate) fn compile_lock_at(home: Option<&std::path::Path>) -> Option<PathBuf> {
-    brokkr_state_dir_at(home).map(|dir| dir.join(protocol::COMPILE_LOCK_FILE))
 }
 
 #[cfg(test)]

@@ -58,30 +58,18 @@ fn nspid_is_own(status: &str, pid: u32) -> bool {
     entries.next().and_then(|p| p.parse::<u32>().ok()) == Some(pid) && entries.next().is_none()
 }
 
-/// Compare the namespace tokens from a lock record with this process.
-/// Records predating namespace fields retain the previous procfs-only rule.
-pub fn shares_namespace_tokens(pid_ns: &str, time_ns: &str) -> bool {
+/// Compare recorded namespace inodes with this process. Empty legacy
+/// records retain the procfs-only rule.
+pub(crate) fn shares_namespaces(pid_ns: Option<NsInode>, time_ns: Option<NsInode>) -> bool {
     let Some(local_scope) = HostScope::current() else {
         return false;
     };
-    if !procfs_is_own_namespace() {
-        return false;
-    }
-    if pid_ns.is_empty() && time_ns.is_empty() {
-        return true;
-    }
-    let (Some(holder_pid), Some(holder_time)) = (NsInode::parse(pid_ns), NsInode::parse(time_ns))
-    else {
-        return false;
-    };
-    local_scope.pid_ns() == holder_pid && local_scope.time_ns() == holder_time
-}
-
-/// Return the holder's namespace when it differs from this process's.
-pub fn foreign_pid_namespace(pid_ns: &str) -> Option<NsInode> {
-    let holder = NsInode::parse(pid_ns)?;
-    let own = namespace_inode("/proc/self/ns/pid")?;
-    (holder != own).then_some(holder)
+    procfs_is_own_namespace()
+        && match (pid_ns, time_ns) {
+            (None, None) => true,
+            (Some(pid), Some(time)) => pid == local_scope.pid_ns() && time == local_scope.time_ns(),
+            _ => false,
+        }
 }
 
 /// Whether a recorded process identity is still the same visible process.
