@@ -682,6 +682,7 @@ The rules for entries:
   brokkr checks for a recorded failure before and after preparing each cargo
   invocation that needs evaluation, and again as it spawns that cargo. The
   command exits non-zero even if a caller handled the failed build.
+  `brokkr env --policies` lists the time and output limits per evaluation.
 - **Build inputs, not test environment.** brokkr sets the value on cargo, so
   build scripts and rustc see it, and a test `cargo test` runs inherits it.
   The lanes that execute test binaries directly don't set it. Tests must not

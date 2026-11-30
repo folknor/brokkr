@@ -1373,7 +1373,44 @@ configured.
 ## Platform tunables index
 
 The index points to the code that owns each policy and names the inputs that
-can override it. Read the source for the current values.
+can override it. `brokkr env --policies` generates the table below from
+the declarations that supply the enforcement constants. The index test
+compares the generated table with this page. Refresh the table when adding
+or changing an entry. The remaining tables point to the source for values.
+
+`phase_ceiling` assigns the phase tiers in `src/test_runner/ceilings.rs`.
+The focused-test run log records the applied `--timeout` value when supplied.
+The watchdog's phase countdown takes an explicit timestamp. Its kill loop
+takes a clock and wait function through `FireEffects`, so tests can advance
+the unwind grace without sleeping. The scoped textlint rules flag literal
+duration constructors and Cargo evaluator capture limits at call sites in
+the catalogued owners.
+
+<!-- BEGIN GENERATED POLICY INDEX -->
+| Policy | Default | Override | Owner |
+| --- | --- | --- | --- |
+| Per-test watchdog cap | 20s | `brokkr test --timeout SECS` | `src/test_runner/ceilings.rs` |
+| Maximum focused test timeout override | 280s | Fixed | `src/test_runner/ceilings.rs` |
+| Direct harness listing wall ceiling, including startup | 20s | Fixed | `src/test_runner/ceilings.rs` |
+| Cargo test preparation output idle ceiling | 300s | Fixed | `src/test_runner/ceilings.rs` |
+| Libtest idle ceiling with no stricter active clock | 300s | Fixed | `src/test_runner/ceilings.rs` |
+| Source phase ceiling | 120s | Fixed | `src/test_runner/ceilings.rs` |
+| Build phase ceiling | 300s | Fixed | `src/test_runner/ceilings.rs` |
+| Test phase ceiling | 900s | Fixed | `src/test_runner/ceilings.rs` |
+| Whole-check ceiling from lock acquisition | 1500s | Fixed | `src/test_runner/ceilings.rs` |
+| Shared harness wall backstop | 1800s | Fixed | `src/test_runner/ceilings.rs` |
+| Test runner watchdog and harness shim poll interval | 250 ms | Fixed | `src/test_runner/ceilings.rs` |
+| Check watchdog unwind grace after firing a ceiling | 20s | Fixed | `src/test_runner/ceilings.rs` |
+| Check watchdog deadline poll interval | 1s | Fixed | `src/check_cmd/watchdog.rs` |
+| Check watchdog descendant sweep interval during unwind | 100 ms | Fixed | `src/check_cmd/watchdog.rs` |
+| Check watchdog console wait for the process report | 2s | Fixed | `src/check_cmd/watchdog.rs` |
+| Check watchdog backstop budget for tree restoration and history | 5s | Fixed | `src/check_cmd/watchdog.rs` |
+| Direct harness listing exit poll interval | 10 ms | Fixed | `src/test_runner/run.rs` |
+| Serial build verifier result poll interval | 10 ms | Fixed | `src/check_cmd/test_execution.rs` |
+| Cargo environment wall ceiling per evaluation | 30s | Fixed | `src/cargo_env.rs` |
+| Maximum stdout per Cargo environment evaluation | 4096 bytes | Fixed | `src/cargo_env.rs` |
+| Maximum stderr retained per Cargo environment evaluation | 16384 bytes | Fixed | `src/cargo_env.rs` |
+<!-- END GENERATED POLICY INDEX -->
 
 ### Check, tests and convention gates
 
@@ -1382,9 +1419,7 @@ the individual runners.
 
 | Policy | Owner |
 | --- | --- |
-| Per-test, listing, Cargo idle, phase and whole-run ceilings, watchdog poll and unwind grace | `src/test_runner/ceilings.rs` (`phase_ceiling` assigns the phase tiers). Focused `test --timeout` overrides the per-test cap within `MAX_TEST_TIMEOUT` |
-| Check watchdog idle poll, kill-sweep interval, report wait and backstop cleanup window for tree restore and history | `src/check_cmd/watchdog.rs` |
-| Listing process and result polling, artifact hash workers and per-name timing retention and file size | `run_listing` in `src/test_runner/run.rs`, `src/check_cmd/test_execution.rs`, `MAX_HASH_READERS` in `src/test_runner/plan.rs`, and `src/check_cmd/binary_timings.rs` |
+| Artifact hash workers and per-name timing retention and file size | `MAX_HASH_READERS` in `src/test_runner/plan.rs` and `src/check_cmd/binary_timings.rs` |
 | Nextest retries, stop after the first failure, and zero grace at the test ceiling | Generated engine profile and runner setup in `src/check_cmd/nextest_lane.rs` |
 | Signal crash tail, diagnostic argument preview, partial-result preview and status width | `SIGNAL_STDERR_LINES` in `src/check_cmd/parallel.rs`, `src/check_cmd/phase.rs`, `src/check_cmd/verdict.rs`, and `STATUS_WIDTH` in `src/output/console.rs` |
 | Plan, journal, record and retention limits | `src/check_cmd/accounting/journal.rs` |
@@ -1395,7 +1430,6 @@ the individual runners.
 | Serial script ceiling margin and floor, capture caps per stream, and script note count and width | `src/check_cmd/conventions.rs`, `src/script_check.rs` for scripts, and `src/output/child.rs` for plain and Cargo captures |
 | Textlint diagnostic excerpt and binary-file NUL probe | `DISPLAY_CAP` and `BINARY_PROBE` in `src/textlint.rs`. Textlint reads the file before probing its prefix |
 | Watchdog config takeover wait and poll | `restore_active_hold` and `take_over` in `src/tree_policy.rs` |
-| Cargo environment evaluator deadline and stream caps | `src/cargo_env.rs` (`EVAL_DEADLINE`, `STDOUT_LIMIT`, `STDERR_LIMIT`). The limits apply per evaluation of a configured `[cargo_env]` value |
 | Cargo toolchain probe limits and cross-target doctest toolchain floor | `src/cargo/rustc.rs` and `MIN_CARGO_MINOR` in `src/target_platform.rs`. Untimed captured probes use the `Duration::MAX` policy in `src/output/child.rs` |
 
 ### Lock, guard and process management

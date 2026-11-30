@@ -106,6 +106,9 @@ pub(super) fn run_sweeps(
     // The CLI parser bounds `--timeout` before dispatch. Keep the option
     // here because an explicit timeout also selects process-per-test runs.
     let ceiling = timeout.map_or(test_runner::TEST_TIMEOUT, Duration::from_secs);
+    if timeout.is_some() {
+        output::detail(&format!("per-test ceiling from --timeout: {}s", ceiling.as_secs()));
+    }
     // Selection reads metadata and can run Cargo, so it runs under the
     // prepare phase's ceiling. Each sweep's preparation resets the clock.
     check_cmd::enter_phase(check_cmd::Phase::Prepare);

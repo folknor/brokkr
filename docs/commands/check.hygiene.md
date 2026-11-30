@@ -11,7 +11,9 @@ shows about the holder and the queue, "kill" what `brokkr kill` stops,
 
 Time ceilings bound `check` work under the lock. The test runner applies the
 per-test and idle bounds. The check watchdog applies the phase and whole-run
-bounds.
+bounds. Run `brokkr env --policies` to see the built binary's policy defaults
+and supported overrides for check, test and Cargo environment evaluation.
+The command prints a Markdown table without collecting host facts or probing Cargo.
 
 Libtest lanes use brokkr's JSON event stream, and a forwarded `--format` value
 can't replace it. Raw passthrough also refuses `--format` and

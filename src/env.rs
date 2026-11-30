@@ -1,6 +1,7 @@
 //! `brokkr env`: collects host facts, tool versions, datasets and brokkr's
 //! own store sizes into one report and formats it. The host probes are
-//! `host`'s, the store observations `health`'s.
+//! `host`'s, the store observations `health`'s. `env --policies` renders the
+//! policy index without collecting host facts.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -80,6 +81,14 @@ pub fn collect(
         datasets: paths.dataset_status(project_root),
         user_config: collect_user_config(sources),
     }
+}
+
+/// Print the built-in policy values without probing the host or running Cargo.
+pub(crate) fn cmd_policies() -> Result<(), DevError> {
+    let mut report = Vec::new();
+    crate::policy::write_index(&mut report)?;
+    output::write_stdout_bytes(&report)?;
+    Ok(())
 }
 
 /// Collect and print the environment report for `brokkr env`.

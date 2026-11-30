@@ -4,6 +4,13 @@
 // artifact stream to the plan and settles the shim's build gate.
 // `test_execution_tests.rs` has the check command's extracted tests.
 
+crate::policy::declare! {
+    BUILD_VERIFIER_POLICIES in "src/check_cmd/test_execution.rs" {
+        const BUILD_VERIFIER_POLL: Milliseconds = 10;
+            "Serial build verifier result poll interval";
+    }
+}
+
 /// The feature-shape fragment of [`describe_sweep`], read back out of the
 /// feature argv a request hands cargo (its projection, not the configured
 /// list) so it can never drift from what cargo is actually handed.
@@ -926,7 +933,7 @@ impl BuildVerifier {
         }
 
         while !cancelled() {
-            match receive.recv_timeout(std::time::Duration::from_millis(10)) {
+            match receive.recv_timeout(BUILD_VERIFIER_POLL) {
                 Ok(verdict) => return (!cancelled()).then_some(verdict),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {

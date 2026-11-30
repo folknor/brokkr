@@ -513,7 +513,8 @@ fn run_project(
         | Command::Deps(_) => {
             unreachable!("top-level command dispatch must not re-enter through run_project")
         }
-        Command::Env => cmd_env(
+        Command::Env(cli::EnvCmd { policies: true }) => crate::env::cmd_policies(),
+        Command::Env(cli::EnvCmd { policies: false }) => cmd_env(
             dev_config,
             project,
             &detection.project_root,

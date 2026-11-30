@@ -76,19 +76,23 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 pub use crate::check_cmd::Phase;
 use crate::error::DevError;
 use crate::output;
 use crate::rustflags::{self, EffectiveEnv};
 
-/// Wall limit on one entry's evaluation.
-const EVAL_DEADLINE: Duration = Duration::from_secs(30);
-/// Raw stdout an evaluation may produce; more fails it, read or not.
-const STDOUT_LIMIT: usize = 4096;
-/// Stderr kept for the failure message; the rest is dropped and said to be.
-const STDERR_LIMIT: usize = 16 * 1024;
+crate::policy::declare! {
+    EVALUATION_POLICIES in "src/cargo_env.rs" {
+        const EVAL_DEADLINE: Seconds = 30;
+            "Cargo environment wall ceiling per evaluation";
+        const STDOUT_LIMIT: Bytes = 4096;
+            "Maximum stdout per Cargo environment evaluation";
+        const STDERR_LIMIT: Bytes = 16 * 1024;
+            "Maximum stderr retained per Cargo environment evaluation";
+    }
+}
 
 /// The spawn caller chooses whether this child is Cargo. This deliberately
 /// avoids classifying by executable basename, which misses wrappers and

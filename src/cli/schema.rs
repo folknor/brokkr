@@ -246,7 +246,7 @@ In depth: `brokkr man clippy`."
     Deps(DepsCmd),
     /// Show environment information
     #[command(display_order = 1)]
-    Env,
+    Env(EnvCmd),
     /// Query benchmark results
     #[command(
         display_order = 3,
@@ -1036,6 +1036,14 @@ pub(crate) struct DepsCmd {
     /// disambiguating one specific version of a duplicate.
     #[arg(value_name = "PKG")]
     pub(crate) focus: Option<String>,
+}
+
+// `brokkr env`'s arguments; see `Command::Env`.
+#[derive(Args)]
+pub(crate) struct EnvCmd {
+    /// Print the check, test and Cargo environment policy defaults in a Markdown table.
+    #[arg(long)]
+    pub(crate) policies: bool,
 }
 
 // `brokkr results`'s arguments; see `Command::Results`.

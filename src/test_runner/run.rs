@@ -20,6 +20,13 @@ use super::{
 use crate::error::DevError;
 use crate::output::{CapturedOutput, Ending};
 
+crate::policy::declare! {
+    LISTING_POLICIES in "src/test_runner/run.rs" {
+        const LISTING_POLL: Milliseconds = 10;
+            "Direct harness listing exit poll interval";
+    }
+}
+
 /// Whether, and how strictly, a cargo-launched run isolates its harnesses.
 #[derive(Clone, Default)]
 pub(crate) enum ShimMode {
@@ -639,7 +646,7 @@ pub(crate) fn run_listing(
                     timed_out = true;
                     break child.wait().map_err(spawn_err);
                 }
-                thread::sleep(Duration::from_millis(10));
+                thread::sleep(LISTING_POLL);
             }
             Err(error) => {
                 // ECHILD says the PID is no longer ours to signal by number.

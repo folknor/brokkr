@@ -1,26 +1,36 @@
 //! Time bounds for test preparation and execution, from child clocks to the
-//! outer watchdogs. Compile-time assertions check the ordering of the budgets.
+//! outer watchdogs. Compile-time assertions check budget ordering. The
+//! per-test cap bounds progress even when missing events blur attribution.
 use std::time::Duration;
 
-/// Hard per-test cap. Lost lifecycle events may blur attribution but never
-/// excuse a run with no completed test for longer than this bound.
-pub(crate) const TEST_TIMEOUT: Duration = Duration::from_secs(20);
-pub(crate) const MAX_TEST_TIMEOUT: Duration = Duration::from_secs(280);
-/// Wall budget for one direct listing process, including its startup.
-pub(crate) const LISTING_WALL_TIMEOUT: Duration = Duration::from_secs(20);
-/// Captured Cargo preparation: time since launch or the last output read.
-pub(crate) const CARGO_OUTPUT_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
-/// Libtest execution: time with no test in flight or stricter active clock.
-pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
-pub(crate) const SOURCE_PHASE_TIMEOUT: Duration = Duration::from_secs(2 * 60);
-pub(crate) const BUILD_PHASE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
-pub(crate) const TEST_PHASE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
-pub(crate) const CHECK_CEILING: Duration = Duration::from_secs(25 * 60);
-/// Standalone shared-harness backstop. The phase watchdog fires first in
-/// check/test; this also bounds a runner used without a command watchdog.
-pub(crate) const SWEEP_WALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-pub(super) const WATCHDOG_POLL: Duration = Duration::from_millis(250);
-pub(crate) const UNWIND_GRACE: Duration = Duration::from_secs(20);
+crate::policy::declare! {
+    CEILING_POLICIES in "src/test_runner/ceilings.rs" {
+        pub(crate) const TEST_TIMEOUT: Seconds = 20;
+            "Per-test watchdog cap" => "brokkr test --timeout SECS";
+        pub(crate) const MAX_TEST_TIMEOUT: Seconds = 280;
+            "Maximum focused test timeout override";
+        pub(crate) const LISTING_WALL_TIMEOUT: Seconds = 20;
+            "Direct harness listing wall ceiling, including startup";
+        pub(crate) const CARGO_OUTPUT_IDLE_TIMEOUT: Seconds = 5 * 60;
+            "Cargo test preparation output idle ceiling";
+        pub(crate) const IDLE_TIMEOUT: Seconds = 5 * 60;
+            "Libtest idle ceiling with no stricter active clock";
+        pub(crate) const SOURCE_PHASE_TIMEOUT: Seconds = 2 * 60;
+            "Source phase ceiling";
+        pub(crate) const BUILD_PHASE_TIMEOUT: Seconds = 5 * 60;
+            "Build phase ceiling";
+        pub(crate) const TEST_PHASE_TIMEOUT: Seconds = 15 * 60;
+            "Test phase ceiling";
+        pub(crate) const CHECK_CEILING: Seconds = 25 * 60;
+            "Whole-check ceiling from lock acquisition";
+        pub(crate) const SWEEP_WALL_TIMEOUT: Seconds = 30 * 60;
+            "Shared harness wall backstop";
+        pub(super) const WATCHDOG_POLL: Milliseconds = 250;
+            "Test runner watchdog and harness shim poll interval";
+        pub(crate) const UNWIND_GRACE: Seconds = 20;
+            "Check watchdog unwind grace after firing a ceiling";
+    }
+}
 
 /// Shorter source phases contain no tests; build phases can contain listings
 /// and prebuilds. The timeout override must expire before the idle bound.

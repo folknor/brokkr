@@ -225,6 +225,7 @@ impl CommandSpec {
     pub(crate) fn reads_only(command: &super::Command) -> bool {
         match command {
             super::Command::Clean(super::CleanCmd { dry_run: true, .. }) => true,
+            super::Command::Env(super::EnvCmd { policies: true }) => true,
             // Listing and stopping serves: the registry's own flocks govern
             // them, never the global lock (`crate::serve`).
             super::Command::Serve(super::ServeCmd { target, stop, .. }) => {
@@ -244,7 +245,7 @@ impl CommandSpec {
         matches!(
             command,
             super::Command::Fmt(_)
-                | super::Command::Env
+                | super::Command::Env(super::EnvCmd { policies: false })
                 | super::Command::Install(super::InstallCmd { names: true, .. })
         )
     }

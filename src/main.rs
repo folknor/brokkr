@@ -64,6 +64,7 @@ mod manifest;
 mod oom;
 mod output;
 mod pending_lock;
+mod policy;
 mod preflight;
 mod process;
 mod profile;

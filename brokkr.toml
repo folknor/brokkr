@@ -301,3 +301,23 @@ region = "code"
 multiline = true
 test_code = "skip"
 message = "keep the original I/O error as a source and attach context through DevError"
+
+# These owners declare time budgets in catalogues shared with env --policies.
+# Runtime conversions from observed durations and test fixtures stay local.
+[[textlint]]
+name = "catalogued-time-budgets-have-one-owner"
+pattern = '\bDuration\s*::\s*(?:new|from_\w+)\s*\(\s*[0-9]'
+paths = ["src/cargo_env.rs", "src/check_cmd/test_execution.rs", "src/check_cmd/watchdog.rs", "src/test_runner/ceilings.rs", "src/test_runner/run.rs"]
+region = "code"
+multiline = true
+test_code = "skip"
+message = "declare time budgets with the owning policy catalogue and use the named constant"
+
+[[textlint]]
+name = "cargo-env-capture-budgets-have-one-owner"
+pattern = '\b(?:stdout|stderr)\s*:\s*[0-9]'
+paths = ["src/cargo_env.rs"]
+region = "code"
+multiline = true
+test_code = "skip"
+message = "declare Cargo environment capture budgets with its policy catalogue"

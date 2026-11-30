@@ -403,8 +403,8 @@ nothing, and the run would silently execute no tests.
 
 `--timeout SECS` bounds a process, not a test body. It runs from the
 harness process's spawn to its exit, covering static constructors, the test
-itself and teardown. A constructor can spend the budget without the test
-body hanging, and the report then says the invocation selected for the test
-exceeded it. The build and every other harness's listing fall outside it,
-and so does the short grace brokkr gives the output pipes to close after
-exit.
+itself and teardown. The run log records the selected timeout. A constructor
+can spend the budget without the test body hanging, and the report then
+says the invocation selected for the test exceeded it. The build and every
+other harness's listing fall outside it, along with the grace brokkr gives
+the output pipes to close after exit.

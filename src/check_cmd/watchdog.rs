@@ -53,6 +53,19 @@ use crate::test_runner::ceilings::UNWIND_GRACE;
 use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+crate::policy::declare! {
+    WATCHDOG_POLICIES in "src/check_cmd/watchdog.rs" {
+        const CHECK_CLOCK_POLL: Seconds = 1;
+            "Check watchdog deadline poll interval";
+        const KILL_SWEEP_POLL: Milliseconds = 100;
+            "Check watchdog descendant sweep interval during unwind";
+        const REPORT_BUDGET: Seconds = 2;
+            "Check watchdog console wait for the process report";
+        const BACKSTOP_CLEANUP_BUDGET: Seconds = 5;
+            "Check watchdog backstop budget for tree restoration and history";
+    }
+}
+
 /// The clock that expired, captured before the run can advance to another phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct WatchdogDeadline {
@@ -72,8 +85,8 @@ impl PhaseClock {
         self.started + self.phase.ceiling()
     }
 
-    fn time_left(self) -> Duration {
-        self.deadline().saturating_duration_since(Instant::now())
+    fn time_left(self, now: Instant) -> Duration {
+        self.deadline().saturating_duration_since(now)
     }
 }
 
@@ -144,12 +157,16 @@ impl CheckRun {
     }
 
     fn enter_phase(&self, phase: Phase) {
+        self.enter_phase_with_clock(phase, Instant::now);
+    }
+
+    fn enter_phase_with_clock(&self, phase: Phase, now: impl FnOnce() -> Instant) {
         let Some(index) = Phase::ALL.iter().position(|p| *p == phase) else {
             return;
         };
         // Round up so encoding the start cannot shorten the ceiling.
         // The timestamp saturates after more than 140 years.
-        let elapsed = self.started.elapsed().as_nanos().div_ceil(1_000);
+        let elapsed = now().saturating_duration_since(self.started).as_nanos().div_ceil(1_000);
         let micros = u64::try_from(elapsed)
             .unwrap_or(u64::MAX)
             .min(u64::MAX >> CLOCK_SHIFT);
@@ -276,7 +293,7 @@ pub(crate) fn phase_elapsed() -> Duration {
 /// checks reserve time within this ceiling.
 pub(crate) fn phase_time_left() -> Option<Duration> {
     let clock = active_check_run()?.phase_clock()?;
-    Some(clock.time_left())
+    Some(clock.time_left(Instant::now()))
 }
 
 /// Arms the ceilings. Hold it for the whole command so the watchdog joins
@@ -330,9 +347,8 @@ impl CheckWatchdog {
                     if disarmed || clock & (STOP_MASK | VERDICT_SEALED) == VERDICT_SEALED {
                         return;
                     }
-                    // Retain the existing poll interval. Drop unparks the
-                    // worker so a normal join never waits out the poll.
-                    std::thread::park_timeout(Duration::from_secs(1));
+                    // Drop unparks the worker so a normal join skips the wait.
+                    std::thread::park_timeout(CHECK_CLOCK_POLL);
                 }
             })
             .map_err(|error| DevError::Spawn {
@@ -417,8 +433,10 @@ enum UnwindResult {
     Expired,
 }
 
-/// The process-wide effects of the timer path, injectable in tests.
+/// The clock, wait and process effects of the timer path, injectable in tests.
 struct FireEffects<'a> {
+    now: &'a dyn Fn() -> Instant,
+    wait: &'a dyn Fn(Duration),
     shutdown: &'a dyn Fn(),
     kill: &'a dyn Fn() -> usize,
     backstop: &'a dyn Fn(),
@@ -426,6 +444,8 @@ struct FireEffects<'a> {
 
 impl FireEffects<'static> {
     const REAL: Self = Self {
+        now: &Instant::now,
+        wait: &std::thread::park_timeout,
         shutdown: &crate::shutdown::request_shutdown,
         kill: &|| crate::shutdown::kill_descendants(std::process::id()),
         backstop: &|| {
@@ -440,7 +460,7 @@ fn fire_with(
     diagnostics: &WatchdogDiagnostics,
     fx: &FireEffects<'_>,
 ) -> bool {
-    let grace = std::time::Instant::now();
+    let grace = (fx.now)();
     // Runners polling the flag unwind with the published deadline and exit 124.
     (fx.shutdown)();
     // Two sweeps: a descendant killed mid-fork can leave a child that the
@@ -454,20 +474,18 @@ fn fire_with(
         if disarm.load(std::sync::atomic::Ordering::SeqCst) && diagnostics.is_finished() {
             return true;
         }
-        if grace.elapsed() >= unwind_grace {
+        if (fx.now)().saturating_duration_since(grace) >= unwind_grace {
             break;
         }
         // Catch processes started by runners that have yet to observe shutdown.
         (fx.kill)();
-        let remaining = unwind_grace.saturating_sub(grace.elapsed());
-        std::thread::park_timeout(remaining.min(std::time::Duration::from_millis(100)));
+        let elapsed = (fx.now)().saturating_duration_since(grace);
+        let remaining = unwind_grace.saturating_sub(elapsed);
+        (fx.wait)(remaining.min(KILL_SWEEP_POLL));
     }
     (fx.backstop)();
     false
 }
-
-/// How long the console worker waits for the separate process report.
-const REPORT_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
 struct WatchdogDiagnostics {
     journal: Option<std::thread::JoinHandle<()>>,
@@ -580,9 +598,6 @@ fn render_wait(wait: &crate::process::inflight::LockWait) -> String {
     }
 }
 
-/// The backstop gives tree restoration and history a shared cleanup window.
-const BACKSTOP_CLEANUP_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
-
 /// Exit directly after a best-effort cleanup. The kernel releases the flock,
 /// and lockfile readers fail closed on the stale record.
 fn backstop_exit() -> ! {
@@ -682,7 +697,7 @@ mod watchdog_tests {
     #[test]
     fn expiry_and_verdict_keep_their_order() {
         let first = CheckRun::new(None);
-        first.enter_phase(Phase::Gremlins);
+        first.enter_phase_with_clock(Phase::Gremlins, || first.started);
         let at = first.phase_clock().expect("phase in flight").deadline();
         let stop = WatchdogDeadline { phase: Some(Phase::Gremlins), at };
         assert_eq!(first.poll_deadline(at), Some(stop));
@@ -694,7 +709,7 @@ mod watchdog_tests {
         let second = CheckRun::new(Some(limit));
         assert!(second.fired().is_none());
         assert!(second.phase_clock().is_none());
-        second.enter_phase(Phase::ScriptCheck);
+        second.enter_phase_with_clock(Phase::ScriptCheck, || second.started);
         assert_eq!(second.phase_clock().expect("phase in flight").phase, Phase::ScriptCheck);
         assert!(second.seal_verdict(second.started).is_none());
         second.leave_phase();
@@ -791,26 +806,42 @@ mod watchdog_tests {
                 },
                 move |_| emit(),
             );
-            // Model Drop already waiting in join. Pending output must keep
-            // the backstop armed even when the foreground has disarmed.
+            // Model Drop already waiting in join. Blocked diagnostics must
+            // keep the kill sweeps and backstop active through the grace.
+            let now = std::cell::Cell::new(Instant::now());
+            let last_wait = KILL_SWEEP_POLL / 2;
             fire_with(
                 &std::sync::atomic::AtomicBool::new(true),
-                std::time::Duration::ZERO,
+                KILL_SWEEP_POLL + last_wait,
                 &diagnostics,
                 &FireEffects {
-                    shutdown: &|| control_tx.send("shutdown").expect("send shutdown"),
+                    now: &|| now.get(),
+                    wait: &|delay| {
+                        control_tx.send(("wait", delay)).expect("send wait");
+                        now.set(now.get() + delay);
+                    },
+                    shutdown: &|| control_tx.send(("shutdown", Duration::ZERO)).expect("send shutdown"),
                     kill: &|| {
-                        control_tx.send("kill").expect("send kill");
+                        control_tx.send(("kill", Duration::ZERO)).expect("send kill");
                         1
                     },
-                    backstop: &|| control_tx.send("backstop").expect("send backstop"),
+                    backstop: &|| control_tx.send(("backstop", Duration::ZERO)).expect("send backstop"),
                 },
             );
         });
         let mut started = [(); 3].map(|()| started_rx.recv_timeout(TEST_WAIT).expect("sink started"));
         started.sort_unstable();
         assert_eq!(started, ["journal", "output", "report"]);
-        for event in ["shutdown", "kill", "kill", "backstop"] {
+        for event in [
+            ("shutdown", Duration::ZERO),
+            ("kill", Duration::ZERO),
+            ("kill", Duration::ZERO),
+            ("kill", Duration::ZERO),
+            ("wait", KILL_SWEEP_POLL),
+            ("kill", Duration::ZERO),
+            ("wait", KILL_SWEEP_POLL / 2),
+            ("backstop", Duration::ZERO),
+        ] {
             assert_eq!(
                 control_rx.recv_timeout(TEST_WAIT).expect("timer progressed"),
                 event
@@ -892,12 +923,10 @@ mod watchdog_tests {
     #[test]
     fn phase_time_left_counts_down_from_the_ceiling() {
         let ceiling = Phase::ScriptCheck.ceiling();
-        let fresh = PhaseClock { phase: Phase::ScriptCheck, started: Instant::now() }.time_left();
-        assert!(fresh <= ceiling && fresh > ceiling - Duration::from_secs(5));
-        // A phase already past its ceiling has nothing left, not a wrapped value.
-        if let Some(overdue) = Instant::now().checked_sub(ceiling + Duration::from_secs(1)) {
-            let spent = PhaseClock { phase: Phase::ScriptCheck, started: overdue }.time_left();
-            assert_eq!(spent, Duration::ZERO);
-        }
+        let started = Instant::now();
+        let clock = PhaseClock { phase: Phase::ScriptCheck, started };
+        assert_eq!(clock.time_left(started), ceiling);
+        assert_eq!(clock.time_left(started + ceiling / 2), ceiling / 2);
+        assert_eq!(clock.time_left(started + ceiling + Duration::from_secs(1)), Duration::ZERO);
     }
 }
