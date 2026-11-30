@@ -2,7 +2,7 @@
 //! generation's server for its whole life.
 //!
 //! The launcher spawns the brokkr executable itself with [`SUPERVISOR_ARG`],
-//! the entry's path and the inherited descriptor holding the entry's flock
+//! the entry path and the descriptor holding its ownership lock
 //! (`process::spawn::spawn_detached`, which has already put it in its own
 //! session and out of the hold's cgroup). `main` routes that invocation here
 //! before detection, parsing, history or any lock: the supervisor is no
@@ -10,7 +10,7 @@
 //!
 //! Its order is the protocol `super::registry` relies on:
 //!
-//! 1. Re-mark the flock descriptor close-on-exec, so the server never
+//! 1. Re-mark the ownership lock descriptor close-on-exec, so the server never
 //!    inherits it; a failure aborts before anything runs.
 //! 2. Install the stop handling, in the mode where a repeated signal stays a
 //!    request (`shutdown::never_escalate`), and only then publish its own
@@ -22,13 +22,13 @@
 //!    group before reaping the leader, using only the retained pidfd if
 //!    waiting failed (`output::child::supervise_group_leader`).
 //! 5. Sweep the generation's remaining carriers, finish the log, record
-//!    the ending, and exit, freeing the flock.
+//!    the ending, and exit, freeing the ownership lock.
 
 use crate::output::ConsoleSession;
 use std::ffi::OsString;
 use std::io::{PipeWriter, Read as _};
-use std::os::fd::{AsRawFd as _, RawFd};
-use std::path::{Path, PathBuf};
+use std::os::fd::RawFd;
+use std::path::Path;
 use std::process::Stdio;
 
 use crate::output::{self, Ending};
@@ -52,9 +52,9 @@ pub(crate) fn run_invocation(console: &ConsoleSession, args: &[OsString]) -> i32
             .to_str()
             .and_then(|fd| fd.parse::<RawFd>().ok())
             .filter(|&fd| fd >= 0)
-            .ok_or_else(|| "invalid serve supervisor flock descriptor".to_owned())
+            .ok_or_else(|| "invalid serve supervisor ownership descriptor".to_owned())
             .and_then(|fd| run(console, Path::new(entry), fd)),
-        _ => Err("serve supervisor requires an entry path and flock descriptor".to_owned()),
+        _ => Err("serve supervisor requires an entry path and ownership descriptor".to_owned()),
     };
     match result {
         Ok(()) => 0,
@@ -66,30 +66,22 @@ pub(crate) fn run_invocation(console: &ConsoleSession, args: &[OsString]) -> i32
 }
 
 fn run(console: &ConsoleSession, entry: &Path, fd: RawFd) -> Result<(), String> {
-    // 1. The flock stays with this process alone.
+    // 1. Ownership stays with this process alone.
     // SAFETY: fcntl on a descriptor number this process was handed; it
     // touches only descriptor flags.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
     if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
         return Err(format!(
-            "cannot keep the serve flock from the server: {}",
+            "cannot keep serve ownership from the server: {}",
             std::io::Error::last_os_error()
         ));
     }
     let dir = entry
         .parent()
         .ok_or_else(|| "the serve entry has no directory".to_owned())?;
-    let token = entry
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .and_then(crate::lockfile::RunToken::parse)
-        .ok_or_else(|| "the serve entry is not named by a token".to_owned())?;
-    let found = registry::read_entry(dir, &token)
-        .map_err(|e| format!("cannot read the serve entry: {e}"))?
-        .ok_or_else(|| "the serve entry is gone".to_owned())?;
-    let intent = found
-        .intent
-        .ok_or_else(|| "the serve entry holds no complete record".to_owned())?;
+    let intent = registry::supervised_intent(entry, fd)
+        .map_err(|e| format!("cannot verify serve ownership: {e}"))?;
+    let token = &intent.token;
 
     // 2. Stop handling first, then the identity stoppers act on.
     crate::shutdown::never_escalate();
@@ -102,7 +94,7 @@ fn run(console: &ConsoleSession, entry: &Path, fd: RawFd) -> Result<(), String> 
         server: None,
         phase: Phase::Supervising,
     };
-    registry::write_state(console, dir, &token, &state)
+    registry::write_state(console, dir, token, &state)
         .map_err(|e| format!("cannot publish the supervisor's state: {e}"))?;
     if crate::shutdown::should_unwind() {
         return Ok(());
@@ -114,9 +106,10 @@ fn run(console: &ConsoleSession, entry: &Path, fd: RawFd) -> Result<(), String> 
         .read_to_end(&mut ready)
         .map_err(|e| format!("cannot read the serve readiness pattern: {e}"))?;
     // Keep output and the exit record in this generation if its root moves.
-    let generation = std::fs::File::open(&intent.generation)
-        .map_err(|e| format!("cannot open the serve generation: {e}"))?;
-    let generation_path = PathBuf::from(format!("/proc/self/fd/{}", generation.as_raw_fd()));
+    let generation = registry::open_generation(&intent)
+        .map_err(|e| format!("cannot open the serve generation: {e}"))?
+        .ok_or_else(|| "the serve generation directory is gone".to_owned())?;
+    let generation_path = registry::pinned_dir(&generation);
     let (reader, writer) =
         std::io::pipe().map_err(|e| format!("cannot create the server's output pipe: {e}"))?;
     let pump = Pump::start(console, &generation_path, reader, &ready)
@@ -133,7 +126,7 @@ fn run(console: &ConsoleSession, entry: &Path, fd: RawFd) -> Result<(), String> 
         .and_then(|pid| crate::process::ProcStat::read(pid).ok())
         .map(|stat| stat.identity());
     state.phase = Phase::Serving;
-    let published = registry::write_state(console, dir, &token, &state);
+    let published = registry::write_state(console, dir, token, &state);
 
     // 4. Supervise. A state that could not be published still leaves the
     // server supervised; a stop then finds the supervisor by its first state.
@@ -147,7 +140,7 @@ fn run(console: &ConsoleSession, entry: &Path, fd: RawFd) -> Result<(), String> 
     // 5. Mark the end before the carrier sweep and final pipe drain. Even
     // when publication fails, the readiness pipe carries only server matches.
     state.phase = Phase::Ended;
-    let ended = registry::write_state(console, dir, &token, &state);
+    let ended = registry::write_state(console, dir, token, &state);
     let left =
         match super::carriers::sweep(console, token.as_str(), super::carriers::Exempt::Nothing) {
             super::carriers::Scan::Known(left) => left.len().to_string(),
@@ -217,13 +210,14 @@ fn spawn_server(
     guard: &crate::shutdown::SigtermGuard,
     writer: PipeWriter,
 ) -> Result<std::process::Child, crate::error::DevError> {
-    let env = crate::launch::probed::load_env(&intent.generation.join(super::LAUNCH_ENV_FILE))?;
+    let env = crate::launch::probed::load_env(&intent.generation().join(super::LAUNCH_ENV_FILE))?;
     let err = writer
         .try_clone()
         .map_err(super::io("cannot share the server's output pipe"))?;
     let args: Vec<&str> = intent.args.iter().map(String::as_str).collect();
+    let program = intent.program();
     let mut cmd = crate::process::spawn::ChildPolicy::full_env(
-        &intent.program,
+        &program,
         &args,
         Some(&intent.cwd),
         &env,

@@ -121,8 +121,8 @@ brokkr checks for serves where the measurement starts, under its hold. No
 serve can start inside that hold, so the answer stays true for the whole
 measurement. The refusal names the live serves and how to stop them.
 
-Every other command that takes the lock (`check`, `test`, `run`, `build`)
-proceeds, with one warning naming the serves.
+Other commands that take the lock, such as `check`, warn once about
+outstanding serves or a registry read failure and proceed.
 
 An application's own exclusions are its own: a writer of the store a server
 serves, such as an ingest into it, takes the application's lock, not
@@ -134,13 +134,14 @@ Bare `brokkr serve` lists every outstanding serve of this user, in every
 project. Each line shows:
 
 - the project and name
-- a short ID, or `id:TOKEN` if another serve's token or name matches it
+- a short ID, or `id:TOKEN` for corrupt entries and ambiguous short IDs
 - whether it is serving, and the server's PID
 - the target and its age, when the wall-clock readings are available
 - the state root and the log
 
-`brokkr lock` prints the same lines after the lock holder's. Neither command
-takes the lock.
+`brokkr lock` prints the same liveness summary after the lock holder's.
+Both commands inspect the registry and carriers without taking the global
+lock, signalling processes or retiring entries.
 
 `brokkr serve --stop` stops the current project's one live serve. It refuses,
 listing them, when the project has none or several. `--stop WHICH` stops the
@@ -167,14 +168,14 @@ then does this:
    name the server and kernel support for signalling the group through it.
 4. SIGKILLs any process still carrying the serve's token, and exits.
 
-brokkr SIGKILLs a supervisor that still holds its flock after the grace plus
-10 seconds, which takes the server with it. The stop also allows up to 5
-seconds for a starting supervisor to publish its identity, up to 3 seconds
+brokkr SIGKILLs a supervisor that still holds ownership after the grace
+plus 10 seconds, which takes the server with it. The stop also allows up to
+5 seconds for a starting supervisor to publish its identity, up to 3 seconds
 to confirm release after SIGKILL, and time for carrier cleanup and
 retirement. The waits share one budget of the grace plus 23 seconds.
 Filesystem and process-table calls can take longer. A supervisor ignores a
 repeated SIGTERM, so two stops never turn a graceful shutdown into a kill.
-When the supervisor's flock stays held, stop reports any pidfd verification
+When the supervisor still holds ownership, stop reports any pidfd verification
 or signal failure. When carriers remain, it reports a sample of their PIDs
 and any delivery failures.
 
@@ -186,7 +187,7 @@ it (`brokkr man hygiene`).
 ## Guarantees
 
 While a serve's supervisor runs, every measurement refuses, strictly. The
-supervisor keeps the serve's flock through three cleanup steps:
+supervisor keeps the serve's ownership lock through three cleanup steps:
 
 - attempts to reap the server
 - attempts to SIGKILL the server's process group
@@ -197,10 +198,10 @@ What that sweep couldn't see or finish is left to the cleanup below.
 
 Once the supervisor is gone, because it exited or something SIGKILLed it,
 the serve stays outstanding and measurements keep refusing until a scan finds
-none of its processes left. A measurement's check, a listing and
-`brokkr clean` sweep all outstanding generations. A stop or a replacement
-sweeps the generation it stops. A sweep SIGKILLs surviving processes it
-finds and retires the generation once none remain.
+none of its processes left. A measurement's check and `brokkr clean` sweep
+released generations. Stop and replacement sweep only the generations they
+select. A sweep SIGKILLs surviving processes it finds and retires the
+generation once none remain.
 
 That cleanup is best effort. It rests on a contract the served program keeps:
 every process of a served program keeps `BROKKR_SERVE` in its environment,
@@ -215,20 +216,32 @@ brokkr never judges some serves gone. A serve recorded in another PID
 namespace than the reader's, or whose recorded scope this reader can't
 compare with its own, blocks measurement until you stop it from where it
 started. A start refuses where its own boot id or namespaces can't be read,
-since such a serve could never be judged. A serve from an earlier boot is
-retired on sight; brokkr takes `~/.brokkr` to belong to one host.
+since such a serve could never be judged. Cleanup can retire a released
+generation from an earlier boot without inspecting processes. brokkr treats
+the registry as local to one host.
+
+A committed intent that can't be decoded or read appears as corrupt and
+blocks measurements. A corrupt intent can also block worktree removal
+because brokkr can't determine which worktrees it pins. An unreadable or
+malformed supervisor snapshot blocks signalling while ownership persists.
+Once the owner releases, brokkr checks scope and carriers.
 
 ## Files
 
 A serve keeps its state in two places:
 
 - `~/.brokkr/serves/`: the registry, one generation per token.
-  `TOKEN.lock` holds the serve's record and the supervisor's flock;
-  `TOKEN.state` holds what the supervisor published about itself and the
-  server.
+  brokkr atomically renames the complete `TOKEN.pending` intent to
+  `TOKEN.lock` with ownership already acquired. The supervisor inherits the
+  open file description that owns that lock. Readers query ownership
+  without acquiring it. `TOKEN.state` is the supervisor's latest atomic
+  snapshot. A retirement holds only its own token's claim. Measurement
+  and clean discard intent stages left by interrupted starts.
 - `.brokkr/serve/NAME.TOKEN/` under the state root: the generation
   directory, holding the served executables' links (`program/`, `with/`),
-  private launch files, server logs and supervisor diagnostics. Retirement
+  private launch files, server logs and supervisor diagnostics. brokkr
+  derives this directory from the recorded root, name and token, and opens
+  the directory chain without following links below the root. Retirement
   removes the links and launch files. The next successful start of the same
   name removes its ended generations. `brokkr clean` removes ended
   generations under the project's state root.

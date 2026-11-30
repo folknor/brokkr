@@ -149,10 +149,3 @@ Enforcement: typed source spans adjudicated by one policy, language classificati
 Reported by: convention-gates, config-cli-startup, visual-projects.
 
 ## Serve
-
-## PROC-061 - "What is live?" has three answers in serve
-
-Sites: `src/serve.rs`, `src/serve/registry.rs`, `src/serve/carriers.rs`.
-Listing calls `outstanding`, which sweeps abandoned processes and retires entries, so an ordinary read can reconcile and kill. Stop reconciles every generation before selecting one, and lock reporting only looks. Fresh-hold warnings use raw entries, so they can warn about retired generations and skip errors. Readers take the same flock that establishes supervision, so a probe can be mistaken for a supervisor. A free record that parses badly is retired as an interrupted publication. Intent accepts arbitrary paths, a loosely parsed boolean and a token independent of the filename, and retirement removes files via the stored path. Publication and retirement hold the registry flock through `sync_data` or recursive removal, and publish discards its rollback error. Refusal hints give a bare name, which is ambiguous across roots, and a short id that can collide. `.lock` is repeated, and phase strings and record fields are hand-written and parsed. The persisted `with` field is written and parsed but unused by launch.
-Enforcement: one typed registry state machine with an atomic intent commit, an explicit corruption state, a separate ownership handle, and paths derived from verified roots.
-Reported by: worktree-clean-git-deps.

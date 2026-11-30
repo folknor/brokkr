@@ -171,6 +171,16 @@ purpose. A fresh global hold can't establish that every writer is gone.
 For example, serve supervisors replace their state under their own
 liveness locks.
 
+Serve reconciliation checks ownership and scope before sweeping token
+carriers. It retires a released generation only after an empty census or a
+confirmed earlier boot. Retirement takes a per-token claim, opens the
+derived generation directory without following links below the project root
+and removes launch files before unlinking the registry entry. Corrupt
+intents keep their records and generation directories. Once the registry
+entry is absent, clean can remove the generation directory and its logs.
+The same global hold that excludes serve publication also allows cleanup
+of unpublished intent stages.
+
 Clean doesn't run after an interrupt either: the interrupted command has
 released the lock by then, and another brokkr may already be using the same
 paths.
@@ -227,6 +237,7 @@ would misreport what it reclaimed.
 Purge, eviction and stale replacement share one removal (`remove_one`, and
 `remove_legacy` for siblings), which takes the hold as a parameter and
 returns removed or kept with a reason; only a real error stops a purge.
+A corrupt serve intent also keeps the slot because its pins are unknown.
 Before deleting anything it keeps a serve-pinned slot, a checkout entry that
 is a symlink or not a directory (Git resolves the whole operand and could
 remove the worktree it leads to), a checkout whose `.git` names another

@@ -11,20 +11,19 @@
 //! The snapshots are linked into the generation directory
 //! `.brokkr/serve/NAME.TOKEN/` under the state root.
 //!
-//! A reader reconciles each generation it considers: a free entry
-//! is SIGKILLed down by carrier scan and retired once none is left, an entry
-//! from a positively earlier boot retires unscanned, and another namespace's
-//! entry, or one whose scope can't be read, is unknown and blocks
-//! (`registry::scope_of`). [`lock_report`] and [`kill_report`] are the
-//! `brokkr lock` and `brokkr kill` lines.
+//! Listings and warnings observe the registry without changing it.
+//! Measurement and clean reconcile released entries. Stop and replacement
+//! act on the selected generations. Corrupt records and scope gaps remain
+//! outstanding. [`lock_report`] and [`kill_report`] render the lock and kill
+//! commands' lines.
 //!
 //! # What is guaranteed
 //!
 //! While a generation's supervisor executes its protocol, the generation's
-//! flock is held and every measurement refuses; the supervisor gives the
-//! flock up only after attempting to reap its server, SIGKILL its process
-//! group, and sweep its carriers. The flock exclusion is strict: measurement
-//! checks and generation publication both run under the global hold.
+//! ownership lock is held and every measurement refuses. The supervisor
+//! releases ownership after trying to reap its server, SIGKILL its process
+//! group, and sweep its carriers. Measurement checks and publication both
+//! run under the global hold, so ownership exclusion is strict.
 //!
 //! After the supervisor is gone - it exited, or something SIGKILLed it - the
 //! generation stays outstanding until a carrier scan in its namespace finds
@@ -47,6 +46,7 @@ use crate::error::DevError;
 use crate::launch::probed::{self, Program};
 use crate::lockfile::RunToken;
 use crate::output;
+use crate::process::HostScope;
 
 mod carriers;
 mod log;
@@ -60,7 +60,7 @@ pub(crate) use supervisor::{SUPERVISOR_ARG, run_invocation as run_supervisor};
 use carriers::{Carrier, Scan};
 #[cfg(test)]
 use log::contains;
-use registry::{Entry, Intent, Phase, State};
+use registry::{Entry, Intent, Phase, State, Status};
 
 /// The generation directory's slot for the served program.
 const PROGRAM_SLOT: &str = "program";
@@ -133,7 +133,7 @@ impl Deadline {
 
 /// Where one outstanding generation stands.
 #[derive(Debug)]
-pub(crate) enum Standing {
+enum Standing {
     /// Its flock is held but its supervisor has published nothing yet.
     Starting,
     /// Its supervisor executes the protocol.
@@ -142,11 +142,13 @@ pub(crate) enum Standing {
     Abandoned(Vec<Carrier>),
     /// Nothing can be established about it from here.
     Unknown(String),
+    /// The intent or live supervisor snapshot cannot be trusted.
+    Corrupt(String),
 }
 
 /// An outstanding generation: one whose responsibility is not retired.
 #[derive(Debug)]
-pub(crate) struct Outstanding {
+struct Outstanding {
     token: RunToken,
     intent: Option<Intent>,
     standing: Standing,
@@ -155,8 +157,8 @@ pub(crate) struct Outstanding {
 impl Outstanding {
     fn name(&self) -> String {
         match &self.intent {
-            Some(i) => format!("{}/{}", i.project, i.name),
-            None => format!("(unreadable entry {})", registry::short_id(&self.token)),
+            Some(i) => format!("{}/{}", i.project(), i.name),
+            None => "unreadable serve".into(),
         }
     }
 
@@ -167,11 +169,17 @@ impl Outstanding {
     /// Listing IDs double as stop selectors. A bare short ID can match
     /// another token or a name, so use the explicit token if either matches.
     fn listed_id(&self, live: &[Self]) -> String {
+        if matches!(self.standing, Standing::Corrupt(_)) {
+            return self.selector();
+        }
         let short = self.short_id();
         if live.iter().any(|other| {
             other.token != self.token
                 && (other.token.as_str().starts_with(short)
-                    || other.intent.as_ref().is_some_and(|intent| intent.name == short))
+                    || other
+                        .intent
+                        .as_ref()
+                        .is_some_and(|intent| intent.name == short))
         }) {
             format!("id:{}", self.token.as_str())
         } else {
@@ -179,8 +187,12 @@ impl Outstanding {
         }
     }
 
+    fn selector(&self) -> String {
+        format!("id:{}", self.token.as_str())
+    }
+
     fn describe(&self) -> String {
-        self.describe_with_id(self.short_id())
+        self.describe_with_id(&self.selector())
     }
 
     fn describe_with_id(&self, id: &str) -> String {
@@ -197,6 +209,7 @@ impl Outstanding {
                 carriers::describe_sample(left)
             ),
             Standing::Unknown(why) => format!("unknown: {why}"),
+            Standing::Corrupt(why) => format!("corrupt registry entry: {why}"),
         };
         format!("{} [{id}] {standing}", self.name())
     }
@@ -212,124 +225,92 @@ fn io(context: &str) -> impl FnOnce(std::io::Error) -> DevError + '_ {
     move |e| DevError::Config(format!("{context}: {e}"))
 }
 
-/// Every generation whose responsibility is not retired, reconciling the
-/// abandoned ones on the way: a generation whose supervisor is gone has its
-/// visible carriers SIGKILLed and is retired once a scan in its namespace
-/// finds none. A generation from an earlier boot is retired outright.
-fn outstanding(console: &ConsoleSession, dir: &Path) -> Result<Vec<Outstanding>, DevError> {
-    collect(console, dir, Reconcile::Act)
-}
-
-/// A registry read can sweep abandoned carriers and retire quiescent entries.
-/// Lock reporting and generation selection only inspect them.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Reconcile {
-    Act,
-    Look,
-}
-
-fn collect(
-    console: &ConsoleSession,
-    dir: &Path,
-    mode: Reconcile,
-) -> Result<Vec<Outstanding>, DevError> {
-    collect_matching(console, dir, mode, |_| true)
+/// Observe every outstanding generation without signalling or retiring it.
+fn inspect(dir: &Path) -> Result<Vec<Outstanding>, DevError> {
+    collect_matching(dir, |_| true)
 }
 
 fn collect_matching(
-    console: &ConsoleSession,
     dir: &Path,
-    mode: Reconcile,
     matches: impl Fn(&Entry) -> bool,
 ) -> Result<Vec<Outstanding>, DevError> {
-    let mut out = Vec::new();
-    for entry in registry::entries(dir).map_err(io("cannot read the serve registry"))? {
-        if matches(&entry)
-            && let Some(found) = reconcile(console, dir, entry, mode)?
-        {
-            out.push(found);
-        }
-    }
-    Ok(out)
+    let entries = registry::entries(dir).map_err(io("cannot read the serve registry"))?;
+    Ok(entries
+        .into_iter()
+        .filter(matches)
+        .filter_map(|entry| match assess(entry, None) {
+            Assessment::Outstanding(one) => Some(one),
+            Assessment::Quiescent(_) => None,
+        })
+        .collect())
 }
 
-fn reconcile(
-    console: &ConsoleSession,
-    dir: &Path,
-    entry: Entry,
-    mode: Reconcile,
-) -> Result<Option<Outstanding>, DevError> {
+/// An observation or a cleanup pass has the same outcomes. Only a quiescent
+/// generation supplies validated intent to retirement.
+enum Assessment {
+    Outstanding(Outstanding),
+    Quiescent(Intent),
+}
+
+fn assess(entry: Entry, sweep: Option<&ConsoleSession>) -> Assessment {
     let Entry {
         token,
-        held,
         intent,
-        state,
+        status,
     } = entry;
-    if held {
-        let standing = state.map_or(Standing::Starting, Standing::Supervised);
-        return Ok(Some(Outstanding {
-            token,
-            intent,
-            standing,
-        }));
-    }
-    // A free entry whose record is incomplete never had a supervisor: the
-    // record is written in full before the supervisor is spawned.
-    let Some(record) = intent.as_ref() else {
-        if mode == Reconcile::Act {
-            retire(console, dir, &token, None)?;
-        }
-        return Ok(None);
-    };
-    match registry::scope_of(record) {
-        registry::Scope::Here => {}
-        registry::Scope::EarlierBoot => {
-            if mode == Reconcile::Act {
-                retire(console, dir, &token, Some(record))?;
+    let standing = match status {
+        Status::Owned(state) => state.map_or(Standing::Starting, Standing::Supervised),
+        Status::Corrupt(why) => Standing::Corrupt(why),
+        Status::Released => match intent {
+            Some(intent) => {
+                return assess_released(intent, |token| match sweep {
+                    Some(console) => carriers::sweep(console, token, carriers::Exempt::Family),
+                    None => carriers::scan(token, carriers::Exempt::Family),
+                });
             }
-            return Ok(None);
-        }
-        registry::Scope::Unknown => {
-            return Ok(Some(Outstanding {
-                token,
-                intent,
-                standing: Standing::Unknown(
-                    "started in another PID namespace, or its scope cannot be read here; its \
-                     processes cannot be checked from here"
-                        .into(),
-                ),
-            }));
-        }
-    }
-    let scanned = match mode {
-        Reconcile::Act => carriers::sweep(console, token.as_str(), carriers::Exempt::Family),
-        Reconcile::Look => carriers::scan(token.as_str(), carriers::Exempt::Family),
+            None => Standing::Corrupt("released generation has no intent".into()),
+        },
     };
-    let standing = match scanned {
-        Scan::Known(left) if left.is_empty() && mode == Reconcile::Look => return Ok(None),
-        Scan::Known(left) if left.is_empty() => {
-            if retire(console, dir, &token, Some(record))? {
-                return Ok(None);
-            }
-            Standing::Starting
-        }
-        Scan::Known(left) => Standing::Abandoned(left),
-        Scan::Unknown(why) => Standing::Unknown(why),
-    };
-    Ok(Some(Outstanding {
+    Assessment::Outstanding(Outstanding {
         token,
         intent,
         standing,
-    }))
+    })
 }
 
-fn retire(
-    console: &ConsoleSession,
-    dir: &Path,
-    token: &RunToken,
-    intent: Option<&Intent>,
-) -> Result<bool, DevError> {
-    registry::retire(console, dir, token, intent).map_err(io("cannot retire a serve entry"))
+const UNKNOWN_SCOPE: &str = "started in another PID namespace, or its scope cannot be read here";
+
+fn assess_released(intent: Intent, census: impl FnOnce(&str) -> Scan) -> Assessment {
+    let standing = match registry::scope_of(&intent) {
+        registry::Scope::EarlierBoot => return Assessment::Quiescent(intent),
+        registry::Scope::Unknown => Standing::Unknown(UNKNOWN_SCOPE.into()),
+        registry::Scope::Here => match census(intent.token.as_str()) {
+            Scan::Known(left) if left.is_empty() => return Assessment::Quiescent(intent),
+            Scan::Known(left) => Standing::Abandoned(left),
+            Scan::Unknown(why) => Standing::Unknown(why),
+        },
+    };
+    Assessment::Outstanding(Outstanding {
+        token: intent.token.clone(),
+        intent: Some(intent),
+        standing,
+    })
+}
+
+/// Measurement and clean may sweep all released generations. The global
+/// hold excludes publication and lets us discard interrupted intent stages.
+fn outstanding(console: &ConsoleSession, dir: &Path) -> Result<Vec<Outstanding>, DevError> {
+    registry::clear_pending(console, dir);
+    let entries = registry::entries(dir).map_err(io("cannot read the serve registry"))?;
+    let mut live = Vec::new();
+    for entry in entries {
+        match assess(entry, Some(console)) {
+            Assessment::Outstanding(one) => live.push(one),
+            Assessment::Quiescent(intent) => registry::retire(console, dir, &intent, None)
+                .map_err(io("cannot retire a serve entry"))?,
+        }
+    }
+    Ok(live)
 }
 
 /// Refuse a measurement while any generation is outstanding. Called at every
@@ -363,7 +344,7 @@ pub(crate) fn refuse_measurement(console: &ConsoleSession, what: &str) -> Result
         message.push_str("\n  ");
         message.push_str(&one.describe());
     }
-    message.push_str("\nstop it with `brokkr serve --stop NAME`; bare `brokkr serve` lists them");
+    message.push_str("\nstop a serve with `brokkr serve --stop id:TOKEN` using the ID shown above");
     Err(DevError::Refused(message))
 }
 
@@ -373,23 +354,19 @@ pub(crate) fn refuse_measurement(console: &ConsoleSession, what: &str) -> Result
 /// where generations are published, so no pin appears behind the answer;
 /// retirement outside the hold only shrinks the set.
 ///
-/// Inspection only ([`Reconcile::Look`]): a removal path never SIGKILLs. A
+/// Inspection only: a removal path never SIGKILLs. A
 /// free entry here whose census finds nothing pins nothing, an entry whose
 /// standing is unknown keeps its pins. A registry that cannot be read is an
-/// error, never "unpinned". A held entry whose record does not parse names no
-/// slots; it is reported, not taken to pin every slot.
-pub(crate) fn pinning(console: &ConsoleSession, slot: &Path) -> Result<Option<String>, DevError> {
+/// error, never "unpinned". A corrupt intent cannot identify its slots, so
+/// it blocks worktree removal until the record can be checked.
+pub(crate) fn pinning(_console: &ConsoleSession, slot: &Path) -> Result<Option<String>, DevError> {
     let Some(dir) = registry::dir() else {
         return Ok(None);
     };
-    pinning_in(console, &dir, slot)
+    pinning_in(&dir, slot)
 }
 
-fn pinning_in(
-    console: &ConsoleSession,
-    dir: &Path,
-    slot: &Path,
-) -> Result<Option<String>, DevError> {
+fn pinning_in(dir: &Path, slot: &Path) -> Result<Option<String>, DevError> {
     let canonical = std::fs::canonicalize(slot).ok();
     let names = |recorded: &PathBuf| {
         recorded == slot
@@ -397,28 +374,24 @@ fn pinning_in(
                 .as_ref()
                 .is_some_and(|c| std::fs::canonicalize(recorded).is_ok_and(|r| &r == c))
     };
-    let unreadable = std::cell::Cell::new(0usize);
-    let found = collect_matching(console, dir, Reconcile::Look, |entry| match &entry.intent {
-        Some(intent) => intent.worktrees.iter().any(names),
-        None => {
-            if entry.held {
-                unreadable.set(unreadable.get() + 1);
-            }
-            false
-        }
+    let found = collect_matching(dir, |entry| {
+        entry
+            .intent
+            .as_ref()
+            .is_none_or(|intent| intent.worktrees.iter().any(names))
     })?;
-    if unreadable.get() > 0 {
-        console.warn(&format!(
-            "{} with an unreadable record can't name the worktrees it uses; `brokkr serve` lists it",
-            output::count(unreadable.get(), "serve")
-        ));
-    }
     Ok(found.first().map(|one| {
-        format!(
-            "{} was built in it and is outstanding; stop it with `brokkr serve --stop id:{}`",
-            one.describe(),
-            one.token.as_str()
-        )
+        if one.intent.is_none() {
+            format!(
+                "{} may use this worktree; repair its registry entry first",
+                one.describe()
+            )
+        } else {
+            format!(
+                "{} was built in this worktree and remains outstanding",
+                one.describe()
+            )
+        }
     }))
 }
 
@@ -430,34 +403,34 @@ pub(crate) fn warn_if_live(console: &ConsoleSession) {
     if cfg!(test) || matches!(crate::cli::invocation(), Ok(crate::cli::CommandId::Serve)) {
         return;
     }
-    let Some(dir) = registry::dir() else { return };
-    let Ok(entries) = registry::entries(&dir) else {
-        return;
-    };
-    if entries.is_empty() || WARNED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+    let live = registry_dir().and_then(|dir| inspect(&dir));
+    if live.as_ref().is_ok_and(Vec::is_empty)
+        || WARNED.swap(true, std::sync::atomic::Ordering::SeqCst)
+    {
         return;
     }
-    let names: Vec<String> = entries
-        .iter()
-        .map(|e| match &e.intent {
-            Some(i) => format!("{}/{}", i.project, i.name),
-            None => registry::short_id(&e.token).to_owned(),
-        })
-        .collect();
-    console.warn(&format!(
-        "{} registered ({}): this command runs beside them, a measurement would refuse; \
-         `brokkr serve` lists them",
-        output::count(entries.len(), "serve"),
-        names.join(", ")
-    ));
+    match live {
+        Ok(live) => {
+            let names = live
+                .iter()
+                .map(Outstanding::describe)
+                .collect::<Vec<_>>()
+                .join(", ");
+            console.warn(&format!(
+                "{} outstanding ({names}); measurements check these before starting",
+                output::count(live.len(), "serve")
+            ));
+        }
+        Err(e) => console.warn(&format!("cannot check for outstanding serves: {e}")),
+    }
 }
 
 /// The outstanding generations as `brokkr lock` reports them, one line each.
-pub(crate) fn lock_report(console: &ConsoleSession) -> Vec<String> {
+pub(crate) fn lock_report(_console: &ConsoleSession) -> Vec<String> {
     let Some(dir) = registry::dir() else {
         return Vec::new();
     };
-    match collect(console, &dir, Reconcile::Look) {
+    match inspect(&dir) {
         Ok(live) => live
             .iter()
             .map(|serve| serve.describe_with_id(&serve.listed_id(&live)))
@@ -473,19 +446,19 @@ pub(crate) fn lock_report(console: &ConsoleSession) -> Vec<String> {
 /// stops an established serve: it cancels commands, and a serve whose start
 /// returned is no command in flight.
 pub(crate) fn kill_report(
-    console: &ConsoleSession,
+    _console: &ConsoleSession,
     in_scope: &dyn Fn(bool, &str, &Path) -> bool,
 ) -> Vec<String> {
     let Some(dir) = registry::dir() else {
         return Vec::new();
     };
-    match collect(console, &dir, Reconcile::Look) {
+    match inspect(&dir) {
         Ok(live) => live
             .iter()
             .filter(|o| {
                 o.intent
                     .as_ref()
-                    .is_some_and(|i| in_scope(i.configured, &i.project, &i.root))
+                    .is_some_and(|i| in_scope(i.configured, i.project(), &i.root))
             })
             .map(|o| {
                 format!(
@@ -502,7 +475,7 @@ pub(crate) fn kill_report(
 /// Bare `brokkr serve`: every outstanding generation, all projects.
 pub(crate) fn cmd_list(console: &ConsoleSession) -> Result<(), DevError> {
     let dir = registry_dir()?;
-    let live = outstanding(console, &dir)?;
+    let live = inspect(&dir)?;
     if live.is_empty() {
         console.serve_msg("no live serves");
         return Ok(());
@@ -527,7 +500,7 @@ pub(crate) fn cmd_list(console: &ConsoleSession) -> Result<(), DevError> {
                 i.target,
                 crate::output::path(&i.root)
             ));
-            console.serve_msg(&format!("    log {}", crate::output::path(&i.log)));
+            console.serve_msg(&format!("    log {}", crate::output::path(&i.log())));
         }
     }
     Ok(())
@@ -557,7 +530,7 @@ pub(crate) fn cmd_stop(
         // never consults unrelated entries, even for an expired token.
         let explicit = which.strip_prefix("id:");
         if let Some(token) = RunToken::parse(explicit.unwrap_or(which))
-            && let Some(one) = lookup_stop_id(console, &dir, &token)?
+            && let Some(one) = lookup_stop_id(&dir, &token)?
         {
             return stop_selected(console, &dir, &one, started);
         }
@@ -569,7 +542,7 @@ pub(crate) fn cmd_stop(
     }
     // A bare token can also be a name. Read the registry for names and
     // prefixes, but only run carrier scans on candidates.
-    let chosen = collect_matching(console, &dir, Reconcile::Look, |entry| {
+    let chosen = collect_matching(&dir, |entry| {
         let in_project = entry
             .intent
             .as_ref()
@@ -588,7 +561,7 @@ pub(crate) fn cmd_stop(
             );
             // A name or prefix miss still lists live alternatives. An exact
             // id miss returned above and never needs that census.
-            let live = collect(console, &dir, Reconcile::Look)?;
+            let live = inspect(&dir)?;
             Err(DevError::Refused(with_listing(what, &live)))
         }
         many => {
@@ -601,13 +574,12 @@ pub(crate) fn cmd_stop(
     }
 }
 
-fn lookup_stop_id(
-    console: &ConsoleSession,
-    dir: &Path,
-    token: &RunToken,
-) -> Result<Option<Outstanding>, DevError> {
+fn lookup_stop_id(dir: &Path, token: &RunToken) -> Result<Option<Outstanding>, DevError> {
     match registry::read_entry(dir, token).map_err(io("cannot read a serve entry"))? {
-        Some(entry) => reconcile(console, dir, entry, Reconcile::Look),
+        Some(entry) => match assess(entry, None) {
+            Assessment::Outstanding(one) => Ok(Some(one)),
+            Assessment::Quiescent(_) => Ok(None),
+        },
         None => Ok(None),
     }
 }
@@ -632,8 +604,6 @@ fn with_listing(mut what: String, live: &[Outstanding]) -> String {
     for one in live {
         what.push_str("\n  ");
         what.push_str(&one.describe());
-        what.push_str(" id:");
-        what.push_str(one.token.as_str());
     }
     what
 }
@@ -656,38 +626,23 @@ fn stop_from(
     else {
         return Ok(());
     };
-    let Some(intent) = entry.intent else {
-        if entry.held {
-            return Err(DevError::Refused(format!(
-                "serve {} is still being published; try again",
-                registry::short_id(token)
-            )));
-        }
-        // A free entry that never had a supervisor (see `reconcile`).
-        return retire_stopped(
-            console,
-            dir,
-            token,
-            None,
-            Deadline::new(started, CLEANUP_WAIT),
-        );
-    };
+    let status = entry.status;
+    if let Status::Corrupt(why) = &status {
+        return Err(corrupt_stop(token, why));
+    }
+    let intent = entry
+        .intent
+        .ok_or_else(|| corrupt_stop(token, "intent is missing"))?;
     let supervisor_budget = STATE_WAIT + intent.grace + STOP_MARGIN + KILL_WAIT;
     let deadline = Deadline::new(started, supervisor_budget + CLEANUP_WAIT);
-    match registry::scope_of(&intent) {
-        registry::Scope::Here => {}
-        registry::Scope::EarlierBoot => {
-            return retire_stopped(console, dir, token, Some(&intent), deadline);
-        }
-        registry::Scope::Unknown => {
+    if matches!(status, Status::Owned(_)) {
+        if registry::scope_of(&intent) != registry::Scope::Here {
             return Err(DevError::Refused(format!(
-                "{}/{} was started in another PID namespace, or its scope cannot be read \
-                 here; stop it from where it was started",
-                intent.project, intent.name
+                "{}/{}: {UNKNOWN_SCOPE}; stop it from where it was started",
+                intent.project(),
+                intent.name
             )));
         }
-    }
-    if entry.held {
         stop_supervisor(
             console,
             dir,
@@ -696,8 +651,14 @@ fn stop_from(
             Deadline::new(started, supervisor_budget),
         )?;
     }
-    let (scanned, failures) =
-        carriers::sweep_until(token.as_str(), carriers::Exempt::Family, Some(deadline));
+    let label = format!("{}/{}", intent.project(), intent.name);
+    let mut failures = crate::process::ReapFailures::default();
+    let found = assess_released(intent, |token| {
+        let (scanned, reported) =
+            carriers::sweep_until(token, carriers::Exempt::Family, Some(deadline));
+        failures = reported;
+        scanned
+    });
     let delivery = if failures.count() == 0 {
         String::new()
     } else {
@@ -706,57 +667,56 @@ fn stop_from(
             output::count(failures.count(), "delivery failure")
         )
     };
-    match scanned {
-        Scan::Known(left) if left.is_empty() => {
-            retire_stopped(console, dir, token, Some(&intent), deadline)
-        }
-        Scan::Known(left) => {
-            let own = left.iter().any(|c| c.exempt);
-            Err(DevError::Refused(format!(
-                "{}/{}: its supervisor is gone but {} still carry its token ({}){}; it stays \
-                 outstanding{delivery}",
-                intent.project,
-                intent.name,
-                output::count(left.len(), "process"),
-                carriers::describe_sample(&left),
-                if own {
-                    ", this command among them or its own ancestors - a served program cannot \
-                     wait for its own end"
-                } else {
-                    ""
+    match found {
+        Assessment::Quiescent(intent) => retire_stopped(console, dir, &intent, deadline),
+        Assessment::Outstanding(one) => {
+            let reason = match one.standing {
+                Standing::Abandoned(left) => {
+                    let own = left.iter().any(|c| c.exempt);
+                    format!(
+                        "its supervisor is gone but {} still carry its token ({}){}; it stays outstanding",
+                        output::count(left.len(), "process"),
+                        carriers::describe_sample(&left),
+                        if own {
+                            ", including this command's family"
+                        } else {
+                            ""
+                        }
+                    )
                 }
-            )))
+                Standing::Unknown(why) => format!("{why}; it stays outstanding"),
+                _ => {
+                    return Err(DevError::Internal(
+                        "unexpected serve state after releasing ownership".into(),
+                    ));
+                }
+            };
+            Err(DevError::Refused(format!("{label}: {reason}{delivery}")))
         }
-        Scan::Unknown(why) => Err(DevError::Refused(format!(
-            "{}/{}: its supervisor is gone but what is left cannot be checked: {why}{delivery}",
-            intent.project, intent.name
-        ))),
     }
+}
+
+fn corrupt_stop(token: &RunToken, why: &str) -> DevError {
+    DevError::Refused(format!(
+        "serve id:{} has a corrupt registry entry: {why}; inspect the record before retrying",
+        token.as_str()
+    ))
 }
 
 fn retire_stopped(
     console: &ConsoleSession,
     dir: &Path,
-    token: &RunToken,
-    intent: Option<&Intent>,
+    intent: &Intent,
     deadline: Deadline,
 ) -> Result<(), DevError> {
-    if registry::retire_before(console, dir, token, intent, Some(deadline))
-        .map_err(io("cannot retire the stopped serve"))?
-    {
-        Ok(())
-    } else {
-        Err(DevError::Refused(format!(
-            "serve {} still holds its flock; it stays outstanding",
-            registry::short_id(token)
-        )))
-    }
+    registry::retire(console, dir, intent, Some(deadline))
+        .map_err(io("cannot retire the stopped serve"))
 }
 
 /// Ask the supervisor to stop, then make sure it has: SIGTERM through a
 /// verified pidfd, its grace plus the margin for its own cleanup, then
-/// SIGKILL (parent-death takes the server with it). Returns once the flock is
-/// free; an error if it never frees.
+/// SIGKILL (parent-death takes the server with it). Returns once ownership is
+/// released; an error if ownership persists.
 fn stop_supervisor(
     console: &ConsoleSession,
     dir: &Path,
@@ -771,24 +731,25 @@ fn stop_supervisor(
         else {
             return Ok(());
         };
-        if !now.held {
-            return Ok(());
-        }
-        if let Some(state) = now.state {
-            break state;
+        match now.status {
+            Status::Released => return Ok(()),
+            Status::Owned(Some(state)) => break state,
+            Status::Owned(None) => {}
+            Status::Corrupt(why) => return Err(corrupt_stop(token, &why)),
         }
         if !identity_deadline.sleep(POLL) {
             return Err(DevError::Refused(format!(
                 "{}/{} is still starting and has published no supervisor to signal; try again",
-                intent.project, intent.name
+                intent.project(),
+                intent.name
             )));
         }
     };
     let boot = crate::process::BootId::new(&intent.boot_id);
     let held_error = |reason: &str| {
         DevError::Refused(format!(
-            "the supervisor of {}/{} (PID {}) still holds its flock; it stays outstanding{reason}",
-            intent.project,
+            "the supervisor of {}/{} (PID {}) still holds its ownership lock; it stays outstanding{reason}",
+            intent.project(),
             intent.name,
             state.supervisor.pid().get()
         ))
@@ -805,9 +766,8 @@ fn stop_supervisor(
     let supervisor = match crate::process::VerifiedProcess::open(state.supervisor, boot.as_ref()) {
         Ok(process) => process,
         Err(error) => {
-            // A concurrent stop can free the flock while identity is being
-            // read. The flock, including release by an older supervisor,
-            // remains the confirmation that cleanup can proceed.
+            // A concurrent stop can release ownership while identity is being
+            // read. Ownership release confirms cleanup can proceed.
             let budget = deadline.started.elapsed().saturating_add(KILL_WAIT);
             let release = Deadline::new(deadline.started, budget.min(deadline.budget));
             let reason = format!("; {error}");
@@ -831,8 +791,8 @@ fn stop_supervisor(
         return Ok(());
     }
     console.serve_msg(&format!(
-        "the supervisor of {}/{} did not release its flock within {}{}; sending SIGKILL",
-        intent.project,
+        "the supervisor of {}/{} did not release its ownership lock within {}{}; sending SIGKILL",
+        intent.project(),
         intent.name,
         output::format_duration(grace),
         term_error.as_deref().unwrap_or_default()
@@ -852,13 +812,16 @@ fn stop_supervisor(
     Err(held_error(&reason))
 }
 
-/// Wait for the entry's flock to free within the current stop deadline.
+/// Wait for the entry's ownership lock to release within the current stop deadline.
 fn wait_free(dir: &Path, token: &RunToken, deadline: Deadline) -> Result<bool, DevError> {
     loop {
         match registry::read_entry(dir, token).map_err(io("cannot read a serve entry"))? {
             None => return Ok(true),
-            Some(entry) if !entry.held => return Ok(true),
-            Some(_) => {}
+            Some(entry) => match entry.status {
+                Status::Released => return Ok(true),
+                Status::Owned(_) => {}
+                Status::Corrupt(why) => return Err(corrupt_stop(token, &why)),
+            },
         }
         if !deadline.sleep(POLL) {
             return Ok(false);
@@ -869,7 +832,7 @@ fn wait_free(dir: &Path, token: &RunToken, deadline: Deadline) -> Result<bool, D
 /// What `brokkr serve TARGET` starts.
 pub(crate) struct StartRequest<'a> {
     pub(crate) project: &'a str,
-    /// Whether `project` is a `brokkr.toml` key ([`Intent::configured`]).
+    /// Whether `project` is a `brokkr.toml` key.
     pub(crate) configured: bool,
     /// The state root: with the name, the identity a start replaces.
     pub(crate) root: &'a Path,
@@ -913,7 +876,7 @@ fn valid_name(name: &str) -> bool {
 /// Facts a start can check before choosing any worktree or launching Cargo.
 pub(crate) struct StartHost {
     dir: PathBuf,
-    scope: (String, String, String),
+    scope: HostScope,
 }
 
 pub(crate) fn preflight_start(name: Option<&str>) -> Result<StartHost, DevError> {
@@ -936,8 +899,8 @@ fn validate_name(name: &str) -> Result<(), DevError> {
     )))
 }
 
-fn local_scope() -> Result<(String, String, String), DevError> {
-    registry::local_scope().ok_or_else(|| {
+fn local_scope() -> Result<HostScope, DevError> {
+    HostScope::current().ok_or_else(|| {
         DevError::Refused(
             "this host's boot id or this process's PID or time namespace cannot be read, so a \
              serve started here could never be judged gone; refusing to start one"
@@ -949,10 +912,7 @@ fn local_scope() -> Result<(String, String, String), DevError> {
 /// Start a generation, replacing one of the same identity. Runs under the
 /// dispatch hold, which it needs: a generation is published only under it.
 pub(crate) fn start(console: &ConsoleSession, mut req: StartRequest<'_>) -> Result<(), DevError> {
-    let StartHost {
-        dir,
-        scope: (boot_id, pid_ns, time_ns),
-    } = preflight_start(req.name)?;
+    let StartHost { dir, scope: host } = preflight_start(req.name)?;
     crate::lockfile::require_hold(console, || {
         DevError::Internal("a serve started without holding the brokkr lock".into())
     })?;
@@ -972,9 +932,9 @@ pub(crate) fn start(console: &ConsoleSession, mut req: StartRequest<'_>) -> Resu
 
     let token = RunToken::mint()
         .ok_or_else(|| DevError::Internal("no entropy for a serve token".into()))?;
-    let generation = state.serve_dir().join(format!("{name}.{}", token.as_str()));
+    let generation = registry::generation_path(req.root, &name, &token);
     let mut pending = UnpublishedGeneration::new(console, &generation)?;
-    let (program, with) = prepare_generation(console, &generation, &token, &mut req)?;
+    prepare_generation(console, &generation, &token, &mut req)?;
     // The supervisor creates the log itself, exclusively, before the server.
     let log = generation.join(log::LOG);
     let (mut command, ready) = prepare_supervisor(&dir, &token, &generation, req.ready)?;
@@ -985,17 +945,13 @@ pub(crate) fn start(console: &ConsoleSession, mut req: StartRequest<'_>) -> Resu
         root: req.root.to_owned(),
         name: name.clone(),
         target,
-        generation: generation.clone(),
-        program,
-        with,
         args: req.args.to_vec(),
         worktrees: std::mem::take(&mut req.worktrees),
         cwd: req.cwd.to_owned(),
-        log: log.clone(),
         grace: req.grace,
-        boot_id,
-        pid_ns,
-        time_ns,
+        boot_id: host.boot().as_str().to_owned(),
+        pid_ns: host.pid_ns().get().to_string(),
+        time_ns: host.time_ns().get().to_string(),
         launched: unix_now(),
     };
     // Before the supervisor exists: a stop from here on is a request the
@@ -1012,13 +968,13 @@ pub(crate) fn start(console: &ConsoleSession, mut req: StartRequest<'_>) -> Resu
 
     let started = Instant::now();
     let start_deadline = Deadline::new(started, START_BUDGET);
-    let flock = registry::publish_before(&dir, &intent, Some(start_deadline))
+    let owner = registry::publish(console, &dir, &intent, Some(start_deadline))
         .map_err(io("cannot publish the serve"))?;
     pending.published = true;
-    command.arg(flock.as_raw_fd().to_string());
-    let spawned = crate::process::spawn::spawn_detached(console, command, flock.as_raw_fd());
-    // From here the supervisor, if it was spawned, holds the flock alone.
-    drop(flock);
+    command.arg(owner.as_raw_fd().to_string());
+    let spawned = crate::process::spawn::spawn_detached(console, command, owner.as_raw_fd());
+    // From here the supervisor, if it was spawned, owns the generation alone.
+    drop(owner);
     let result = spawned.and_then(|_| wait_started(&dir, &intent, start_deadline));
     match result.and_then(|server| {
         if let (Some(reader), Some(text)) = (ready, req.ready) {
@@ -1038,7 +994,7 @@ pub(crate) fn start(console: &ConsoleSession, mut req: StartRequest<'_>) -> Resu
         Ok(server) => {
             console.serve_msg(&format!(
                 "serving {}/{name} [{}], PID {server}; log {}",
-                intent.project,
+                intent.project(),
                 intent.short_id(),
                 crate::output::path(&log)
             ));
@@ -1067,7 +1023,7 @@ fn stop_replaced(
     root: &Path,
     name: &str,
 ) -> Result<(), DevError> {
-    let replaced = collect_matching(console, dir, Reconcile::Look, |entry| {
+    let replaced = collect_matching(dir, |entry| {
         entry
             .intent
             .as_ref()
@@ -1124,8 +1080,8 @@ fn prepare_generation(
     generation: &Path,
     token: &RunToken,
     req: &mut StartRequest<'_>,
-) -> Result<(PathBuf, Option<PathBuf>), DevError> {
-    let program = place(&req.program.path, &generation.join(PROGRAM_SLOT))?;
+) -> Result<(), DevError> {
+    place(&req.program.path, &generation.join(PROGRAM_SLOT))?;
     // Both outlive the hold the probes ran under.
     req.program.env.detach();
     let mut additions = vec![(SERVE_ENV.into(), token.as_str().into())];
@@ -1160,7 +1116,7 @@ fn prepare_generation(
         probed::place_peer(console, peer, dir, &env)?;
     }
     probed::save_env(&generation.join(LAUNCH_ENV_FILE), &env)?;
-    Ok((program, peer.map(|(peer, _)| peer.path)))
+    Ok(())
 }
 
 /// Link `exe` into `slot` (a copy where a hard link is refused), so the
@@ -1219,22 +1175,14 @@ fn wait_started(dir: &Path, intent: &Intent, deadline: Deadline) -> Result<u32, 
         }
         let entry =
             registry::read_entry(dir, &intent.token).map_err(io("cannot read the serve entry"))?;
-        match entry {
-            Some(Entry {
-                held: true,
-                state: Some(state),
-                ..
-            }) => match (state.phase, state.server) {
+        match entry.map(|entry| entry.status) {
+            Some(Status::Owned(Some(state))) => match (state.phase, state.server) {
                 (Phase::Serving, Some(server)) => return Ok(server.pid().get()),
                 (Phase::Ended, _) => return Err(not_running(intent, "the server exited at once")),
                 _ => {}
             },
-            Some(Entry { held: true, .. }) => {}
-            Some(Entry {
-                state: Some(state), ..
-            }) if state.server.is_some() => {
-                return Err(not_running(intent, "the server exited at once"));
-            }
+            Some(Status::Owned(None)) => {}
+            Some(Status::Corrupt(why)) => return Err(not_running(intent, &why)),
             _ => return Err(not_running(intent, "the supervisor exited before serving")),
         }
         if !deadline.sleep(POLL) {
@@ -1263,9 +1211,10 @@ fn wait_ready(
             .map_err(|e| not_running(intent, &format!("cannot read readiness: {e}")))?;
         let entry =
             registry::read_entry(dir, &intent.token).map_err(io("cannot read the serve entry"))?;
-        let ended = match &entry {
-            Some(e) => !e.held || e.state.as_ref().is_some_and(|s| s.phase == Phase::Ended),
-            None => true,
+        let ended = match entry.map(|entry| entry.status) {
+            Some(Status::Owned(state)) => state.is_some_and(|state| state.phase == Phase::Ended),
+            Some(Status::Corrupt(why)) => return Err(not_running(intent, &why)),
+            Some(Status::Released) | None => true,
         };
         if found && !ended {
             return Ok(());
@@ -1291,9 +1240,9 @@ fn wait_ready(
 fn not_running(intent: &Intent, why: &str) -> DevError {
     DevError::Refused(format!(
         "{}/{}: {why}; log {}",
-        intent.project,
+        intent.project(),
         intent.name,
-        crate::output::path(&intent.log)
+        crate::output::path(&intent.log())
     ))
 }
 
@@ -1303,7 +1252,7 @@ fn with_failure_tail(intent: &Intent, error: DevError) -> DevError {
     let DevError::Refused(mut message) = error else {
         return error;
     };
-    let tail = log::failure_tail(&intent.generation);
+    let tail = log::failure_tail(&intent.generation());
     if !tail.is_empty() {
         message.push('\n');
         message.push_str(&tail);
@@ -1434,8 +1383,14 @@ mod tests {
             generation("12345678000000000000000000000001"),
             generation("87654321000000000000000000000000"),
         ];
-        assert_eq!(live[0].listed_id(&live), "id:12345678000000000000000000000000");
-        assert_eq!(live[1].listed_id(&live), "id:12345678000000000000000000000001");
+        assert_eq!(
+            live[0].listed_id(&live),
+            "id:12345678000000000000000000000000"
+        );
+        assert_eq!(
+            live[1].listed_id(&live),
+            "id:12345678000000000000000000000001"
+        );
         assert_eq!(live[2].listed_id(&live), "87654321");
     }
 
@@ -1474,7 +1429,7 @@ mod tests {
         refuse_measurement(console, "a test").unwrap();
         let dir = registry::dir().unwrap();
         let intent = fixture(&dir);
-        let held = registry::publish(&dir, &intent).unwrap();
+        let held = registry::publish(console, &dir, &intent, None).unwrap();
         let refused = refuse_measurement(console, "a test")
             .unwrap_err()
             .to_string();
@@ -1485,25 +1440,21 @@ mod tests {
 
     /// An intent recorded here, now, with this process's scope.
     fn fixture(dir: &Path) -> Intent {
-        let (boot_id, pid_ns, time_ns) = registry::local_scope().unwrap();
+        let host = local_scope().unwrap();
         Intent {
             token: RunToken::mint().unwrap(),
             project: "demo".into(),
             configured: true,
-            root: "/r".into(),
+            root: dir.to_owned(),
             name: "srv".into(),
             target: "srv".into(),
-            generation: dir.join("gen"),
-            program: dir.join("gen/program/srv"),
-            with: None,
             args: Vec::new(),
             worktrees: Vec::new(),
             cwd: "/r".into(),
-            log: dir.join("gen/log"),
             grace: DEFAULT_GRACE,
-            boot_id,
-            pid_ns,
-            time_ns,
+            boot_id: host.boot().as_str().to_owned(),
+            pid_ns: host.pid_ns().get().to_string(),
+            time_ns: host.time_ns().get().to_string(),
             launched: Some(1),
         }
     }
@@ -1519,17 +1470,28 @@ mod tests {
             boot_id: "00000000-0000-0000-0000-000000000000".into(),
             ..fixture(&dir)
         };
-        let held = registry::publish(&dir, &earlier).unwrap();
+        let held = registry::publish(console, &dir, &earlier, None).unwrap();
         let live = outstanding(console, &dir).unwrap();
         assert_eq!(live.len(), 1);
         assert!(matches!(live[0].standing, Standing::Starting));
         drop(held);
+        assert!(inspect(&dir).unwrap().is_empty());
+        assert!(
+            registry::read_entry(&dir, &earlier.token)
+                .unwrap()
+                .is_some()
+        );
         assert!(
             outstanding(console, &dir).unwrap().is_empty(),
             "an earlier boot's entry retires"
         );
+        assert!(
+            registry::read_entry(&dir, &earlier.token)
+                .unwrap()
+                .is_none()
+        );
 
-        drop(registry::publish(&dir, &fixture(&dir)).unwrap());
+        drop(registry::publish(console, &dir, &fixture(&dir), None).unwrap());
         assert!(
             outstanding(console, &dir).unwrap().is_empty(),
             "no carrier of a fresh token is visible, so it retires"
@@ -1539,7 +1501,7 @@ mod tests {
             pid_ns: String::new(),
             ..fixture(&dir)
         };
-        drop(registry::publish(&dir, &gap).unwrap());
+        drop(registry::publish(console, &dir, &gap, None).unwrap());
         let live = outstanding(console, &dir).unwrap();
         assert_eq!(live.len(), 1);
         assert!(matches!(live[0].standing, Standing::Unknown(_)));
@@ -1547,6 +1509,26 @@ mod tests {
             stop(console, &dir, &gap.token).is_err(),
             "nor does a stop retire it"
         );
+    }
+
+    #[test]
+    fn committed_corruption_stays_outstanding_and_keeps_its_files() {
+        let console = &crate::output::ConsoleSession::new();
+        let dir = crate::test_scratch::scratch("serve", "corrupt");
+        let intent = fixture(&dir);
+        std::fs::write(registry::lock_path(&dir, &intent.token), b"{\"token\":").unwrap();
+        let generation = intent.generation();
+        std::fs::create_dir_all(&generation).unwrap();
+        let file = generation.join(LAUNCH_ENV_FILE);
+        std::fs::write(&file, b"payload").unwrap();
+
+        for found in [inspect(&dir).unwrap(), outstanding(console, &dir).unwrap()] {
+            assert!(matches!(found[0].standing, Standing::Corrupt(_)));
+            assert_eq!(found[0].listed_id(&found), found[0].selector());
+        }
+        assert!(stop(console, &dir, &intent.token).is_err());
+        assert!(file.exists());
+        assert!(registry::lock_path(&dir, &intent.token).exists());
     }
 
     /// A slot stays pinned while the generation that recorded it is
@@ -1564,17 +1546,13 @@ mod tests {
             worktrees: vec![slot.clone()],
             ..fixture(&dir)
         };
-        let held = registry::publish(&dir, &intent).unwrap();
-        let why = pinning_in(console, &dir, &slot).unwrap().unwrap();
+        let held = registry::publish(console, &dir, &intent, None).unwrap();
+        let why = pinning_in(&dir, &slot).unwrap().unwrap();
         assert!(why.contains(intent.token.as_str()), "{why}");
-        assert!(
-            pinning_in(console, &dir, &other.join("../slot"))
-                .unwrap()
-                .is_some()
-        );
-        assert!(pinning_in(console, &dir, &other).unwrap().is_none());
+        assert!(pinning_in(&dir, &other.join("../slot")).unwrap().is_some());
+        assert!(pinning_in(&dir, &other).unwrap().is_none());
         drop(held);
-        assert!(pinning_in(console, &dir, &slot).unwrap().is_none());
+        assert!(pinning_in(&dir, &slot).unwrap().is_none());
         assert!(
             registry::read_entry(&dir, &intent.token).unwrap().is_some(),
             "a pin check only looks"
