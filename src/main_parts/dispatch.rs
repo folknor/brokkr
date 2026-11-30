@@ -177,6 +177,12 @@ pub(super) fn run(
             full,
         }) => run_man(console, topic.as_deref(), sections, *full, detection),
         Command::Lock => cmd_lock(console),
+        Command::CheckHistory(query) => {
+            let root = state_root.ok_or_else(|| {
+                DevError::Internal("check history resolves a state root".into())
+            })?;
+            crate::check_cmd::runtime_budget::history(console, root.as_path(), query)
+        }
         Command::Kill(cli::KillCmd {
             hard,
             project: named,
@@ -520,6 +526,7 @@ fn run_project(
         | Command::Guard(_)
         | Command::Fstrim(_)
         | Command::History(_)
+        | Command::CheckHistory(_)
         | Command::Check(_)
         | Command::Clippy(_)
         | Command::Fmt(_)

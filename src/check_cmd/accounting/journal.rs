@@ -1016,6 +1016,7 @@ pub(crate) struct LaneTap {
     lane: usize,
     run: Weak<CheckRun>,
     state: Arc<Mutex<TapState>>,
+    runtime: Option<Arc<super::super::runtime_budget::LaneTiming>>,
 }
 
 #[derive(Default)]
@@ -1038,6 +1039,19 @@ impl LaneTap {
             lane,
             run: run.map(Arc::downgrade).unwrap_or_default(),
             state: Arc::default(),
+            runtime: None,
+        }
+    }
+
+    pub(crate) fn for_check(lane: usize, label: &str) -> Self {
+        let mut tap = Self::new(lane);
+        tap.runtime = Some(Arc::new(super::super::runtime_budget::LaneTiming::new(label)));
+        tap
+    }
+
+    pub(crate) fn collect_runtime(&self) {
+        if let Some(runtime) = &self.runtime {
+            runtime.collect();
         }
     }
 
@@ -1050,6 +1064,9 @@ impl LaneTap {
     }
 
     fn record_acknowledged(&self, rec: JournalRecord) -> bool {
+        if let Some(runtime) = &self.runtime {
+            runtime.observe(&rec);
+        }
         let appended = self.run.upgrade().is_some_and(|run| run.journal.append(&rec));
         if let Ok(mut s) = self.state.lock() {
             match rec {

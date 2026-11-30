@@ -1,0 +1,445 @@
+//! Completed check runtime observations. The accounting tap supplies test
+//! events, and phase and sweep scopes supply wall time. The store owns
+//! comparison and retention.
+
+mod store;
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime};
+
+use serde::{Deserialize, Serialize};
+
+use super::{AccountingPlan, JournalRecord, Phase, StreamOrigin};
+use crate::config::CheckRuntimeConfig;
+use crate::git::{self, ReadDeadline, TreeState};
+use crate::output::{CapturedOutput, ConsoleSession};
+use crate::test_runner::{ObsEvent, TestResult};
+
+pub(crate) use store::history;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Work {
+    Phase,
+    Sweep,
+    Lane,
+    Script,
+    Rebuild,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+struct Measurements {
+    walls: Vec<Wall>,
+    lanes: BTreeMap<String, Lane>,
+    accounting_run: Option<String>,
+    fresh: u64,
+    rebuilt: u64,
+    #[serde(skip)]
+    artifacts: HashMap<Vec<String>, bool>,
+    #[serde(skip)]
+    tests: Vec<TestWall>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Wall {
+    kind: Work,
+    phase: String,
+    label: String,
+    micros: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+struct Lane {
+    expected: Option<usize>,
+    observed: u64,
+    timed: u64,
+    tail: Option<Tail>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(super) struct Tail {
+    pub(super) binary: String,
+    pub(super) binary_us: u64,
+    pub(super) alone_us: u64,
+    pub(super) slots: u32,
+    pub(super) budget: u32,
+    pub(super) cores: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct TestWall {
+    lane: String,
+    resolution: Option<String>,
+    binary: String,
+    name: String,
+    micros: u64,
+}
+
+impl TestWall {
+    fn key(&self) -> (&str, Option<&str>, &str, &str) {
+        (
+            &self.lane,
+            self.resolution.as_deref(),
+            &self.binary,
+            &self.name,
+        )
+    }
+}
+
+static ACTIVE: Mutex<Option<Measurements>> = Mutex::new(None);
+
+fn record(update: impl FnOnce(&mut Measurements)) {
+    if let Ok(mut active) = ACTIVE.lock()
+        && let Some(metrics) = active.as_mut()
+    {
+        update(metrics);
+    }
+}
+
+pub(super) fn micros(elapsed: Duration) -> u64 {
+    u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
+}
+
+pub(super) struct Timer {
+    kind: Work,
+    phase: Phase,
+    label: String,
+    started: Instant,
+}
+
+pub(super) fn measure(kind: Work, phase: Phase, label: &str) -> Timer {
+    Timer {
+        kind,
+        phase,
+        label: label.to_owned(),
+        started: Instant::now(),
+    }
+}
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        let elapsed = micros(self.started.elapsed());
+        record(|metrics| {
+            metrics.walls.push(Wall {
+                kind: self.kind,
+                phase: self.phase.as_str().into(),
+                label: std::mem::take(&mut self.label),
+                micros: elapsed,
+            });
+        });
+    }
+}
+
+pub(super) fn inventory(plan: &AccountingPlan, persisted: bool) {
+    record(|metrics| {
+        metrics.accounting_run = persisted.then(|| plan.run_id.clone());
+        for lane in &plan.lanes {
+            if matches!(
+                lane.inventory,
+                super::Inventory::Prepared { .. } | super::Inventory::Skipped(_)
+            ) {
+                metrics
+                    .lanes
+                    .entry(lane.label.clone())
+                    .or_default()
+                    .expected = Some(lane.inventory.executions().len());
+            }
+        }
+    });
+}
+
+pub(super) fn lane_tail(label: &str, tail: Tail) {
+    record(|metrics| metrics.lanes.entry(label.into()).or_default().tail = Some(tail));
+}
+
+fn lane_tests(label: &str, observations: LaneObservations) {
+    record(|metrics| {
+        let lane = metrics.lanes.entry(label.into()).or_default();
+        lane.observed = observations.completed;
+        lane.timed = observations.tests.len() as u64;
+        metrics.tests.extend(observations.tests.into_values());
+    });
+}
+
+/// Use Cargo's compiler-artifact freshness field, from the build output
+/// already captured by check. Stop at the build boundary in mixed streams.
+pub(super) fn cargo(
+    captured: &CapturedOutput,
+    phase: Option<Phase>,
+    build_wall: Option<Duration>,
+    mixed_stream: bool,
+) {
+    #[derive(Deserialize)]
+    struct Artifact {
+        reason: String,
+        fresh: bool,
+        filenames: Vec<String>,
+    }
+    if !ACTIVE.lock().is_ok_and(|active| active.is_some()) {
+        return;
+    }
+    let stdout = String::from_utf8_lossy(&captured.stdout);
+    let mut artifacts = Vec::new();
+    for line in stdout.lines() {
+        if mixed_stream
+            && line.contains("\"build-finished\"")
+            && matches!(
+                crate::cargo_json::CargoRecord::parse(line),
+                Some(crate::cargo_json::CargoRecord::BuildFinished(_))
+            )
+        {
+            break;
+        }
+        if !line.contains("\"compiler-artifact\"") {
+            continue;
+        }
+        if let Ok(mut artifact) = serde_json::from_str::<Artifact>(line)
+            && artifact.reason == "compiler-artifact"
+            && !artifact.filenames.is_empty()
+        {
+            artifact.filenames.sort_unstable();
+            artifacts.push(artifact);
+        }
+    }
+    record(|metrics| {
+        if let (Some(phase), Some(elapsed)) = (phase, build_wall)
+            && artifacts.iter().any(|artifact| !artifact.fresh)
+        {
+            metrics.walls.push(Wall {
+                kind: Work::Rebuild,
+                phase: phase.as_str().into(),
+                label: String::new(),
+                micros: micros(elapsed),
+            });
+        }
+        for artifact in artifacts {
+            metrics
+                .artifacts
+                .entry(artifact.filenames)
+                .and_modify(|fresh| *fresh &= artifact.fresh)
+                .or_insert(artifact.fresh);
+        }
+    });
+}
+
+/// Time the typed test events that already reach the accounting tap.
+/// Stream ids disambiguate concurrent harnesses and recurring test names.
+#[derive(Default)]
+struct LaneObservations {
+    started: HashMap<(u64, String), Instant>,
+    tests: HashMap<(Option<String>, String, String), TestWall>,
+    completed: u64,
+}
+
+pub(super) struct LaneTiming {
+    label: String,
+    observations: Mutex<LaneObservations>,
+}
+
+impl LaneTiming {
+    pub(super) fn new(label: &str) -> Self {
+        Self {
+            label: label.into(),
+            observations: Mutex::default(),
+        }
+    }
+
+    pub(super) fn observe(&self, record: &JournalRecord) {
+        let now = Instant::now();
+        if let Ok(mut observations) = self.observations.lock() {
+            observations.observe(&self.label, record, now);
+        }
+    }
+
+    pub(super) fn collect(&self) {
+        if let Ok(mut observations) = self.observations.lock() {
+            lane_tests(&self.label, std::mem::take(&mut *observations));
+        }
+    }
+}
+
+impl LaneObservations {
+    fn observe(&mut self, label: &str, record: &JournalRecord, now: Instant) {
+        let (stream, origin, event) = match record {
+            JournalRecord::Observed {
+                stream,
+                origin,
+                event,
+                ..
+            }
+            | JournalRecord::ObservedWithSignal {
+                stream,
+                origin,
+                event,
+                ..
+            } => (*stream, origin, event),
+            JournalRecord::LaneSuperseded { .. } => {
+                *self = Self::default();
+                return;
+            }
+            _ => return,
+        };
+        match event {
+            ObsEvent::Started { name } => {
+                self.started.entry((stream, name.clone())).or_insert(now);
+            }
+            ObsEvent::Finished { name, result } => {
+                let started = self.started.remove(&(stream, name.clone()));
+                if *result != TestResult::Ignored {
+                    self.completed += 1;
+                }
+                if *result == TestResult::Ok
+                    && let Some(started) = started
+                {
+                    self.finished(label, origin, name, now.saturating_duration_since(started));
+                }
+            }
+            ObsEvent::Measured { name } => {
+                self.started.remove(&(stream, name.clone()));
+                self.completed += 1;
+            }
+            _ => {}
+        }
+    }
+
+    fn finished(&mut self, label: &str, origin: &StreamOrigin, name: &str, elapsed: Duration) {
+        let (resolution, unit) = match origin {
+            StreamOrigin::Binary {
+                resolution, unit, ..
+            }
+            | StreamOrigin::Engine { resolution, unit } => (resolution, unit),
+            _ => return,
+        };
+        let binary = unit.id();
+        let key = (resolution.clone(), binary.clone(), name.to_owned());
+        self.tests.entry(key).or_insert_with(|| TestWall {
+            lane: label.into(),
+            resolution: resolution.clone(),
+            binary,
+            name: name.into(),
+            micros: micros(elapsed),
+        });
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Scope {
+    Full,
+    Partial,
+    Scoped,
+    Prose,
+    Selection,
+    Planning,
+}
+
+impl Scope {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Partial => "partial",
+            Self::Scoped => "scoped",
+            Self::Prose => "prose",
+            Self::Selection => "selection",
+            Self::Planning => "planning",
+        }
+    }
+}
+
+struct GitSample {
+    head: Option<git::Commit>,
+    clean: Option<bool>,
+}
+
+impl GitSample {
+    fn capture(console: &ConsoleSession, root: &Path) -> Self {
+        let head = git::head(console, root, ReadDeadline::Standard).ok();
+        let clean = head.as_ref().and_then(|_| {
+            TreeState::read_for_measurement(console, root, &[], None)
+                .map(|tree| !tree.for_install(console))
+        });
+        Self { head, clean }
+    }
+}
+
+pub(super) struct Recording<'a> {
+    state_root: &'a Path,
+    build_root: &'a Path,
+    git: GitSample,
+    started: SystemTime,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Outcome<'a> {
+    pub(super) profile: Option<&'a str>,
+    pub(super) scope: Scope,
+    pub(super) passed: bool,
+    pub(super) elapsed: Duration,
+    pub(super) policy: CheckRuntimeConfig,
+}
+
+impl<'a> Recording<'a> {
+    pub(super) fn begin(
+        console: &ConsoleSession,
+        state_root: &'a Path,
+        build_root: &'a Path,
+    ) -> Self {
+        let git = GitSample::capture(console, build_root);
+        if let Ok(mut active) = ACTIVE.lock() {
+            *active = Some(Measurements::default());
+        }
+        Self {
+            state_root,
+            build_root,
+            git,
+            started: SystemTime::now(),
+        }
+    }
+
+    /// Return whether an otherwise successful check failed its runtime policy.
+    pub(super) fn finish(self, console: &ConsoleSession, outcome: Outcome<'_>) -> bool {
+        let Some(mut measurements) = ACTIVE.lock().ok().and_then(|mut active| active.take()) else {
+            return false;
+        };
+        for fresh in measurements.artifacts.drain().map(|(_, fresh)| fresh) {
+            if fresh {
+                measurements.fresh += 1;
+            } else {
+                measurements.rebuilt += 1;
+            }
+        }
+        let clean = if self.git.clean == Some(true) && outcome.passed {
+            let end = GitSample::capture(console, self.build_root);
+            Some(end.clean == Some(true) && end.head == self.git.head)
+        } else {
+            self.git.clean
+        };
+        let assessed = store::record(
+            console,
+            self.state_root,
+            self.started,
+            self.git.head.as_ref(),
+            clean,
+            &outcome,
+            &measurements,
+        );
+        match assessed {
+            Ok(failed) => failed,
+            Err(error) => {
+                console.warn(&format!(
+                    "check runtime history could not be updated ({error})"
+                ));
+                store::absolute(console, &outcome)
+            }
+        }
+    }
+}
+
+impl Drop for Recording<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut active) = ACTIVE.lock() {
+            active.take();
+        }
+    }
+}

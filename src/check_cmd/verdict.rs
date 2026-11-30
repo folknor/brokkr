@@ -158,7 +158,7 @@ pub(super) struct FinishInput<'a> {
     pub(super) failing_phase: Option<Phase>,
     pub(super) report: RunReport,
     pub(super) json: bool,
-    pub(super) started: std::time::Instant,
+    pub(super) elapsed: std::time::Duration,
 }
 
 /// Print the summary line, emit the `--json` trailer, and return the enum's
@@ -182,7 +182,7 @@ pub(super) fn finish_check(
         failing_phase,
         mut report,
         json,
-        started,
+        elapsed,
     } = input;
 
     // A stop sampled at the verdict boundary outranks the lane-level account.
@@ -230,7 +230,7 @@ pub(super) fn finish_check(
             console.result_msg(&format!(
                 "check {}{scope} in {}{context}",
                 verdict.word(),
-                fmt_wall(started.elapsed())
+                fmt_wall(elapsed)
             ));
             if json {
                 emit_json_summary(
@@ -243,7 +243,7 @@ pub(super) fn finish_check(
                     None,
                     *prose_only,
                     report,
-                    started.elapsed(),
+                    elapsed,
                 );
             }
             verdict.exit()
@@ -253,7 +253,7 @@ pub(super) fn finish_check(
             console.result_msg(&format!(
                 "check {} in {}{context}",
                 verdict.word(),
-                fmt_wall(started.elapsed())
+                fmt_wall(elapsed)
             ));
             if json {
                 emit_json_summary(
@@ -266,7 +266,7 @@ pub(super) fn finish_check(
                     None,
                     false,
                     report,
-                    started.elapsed(),
+                    elapsed,
                 );
             }
             verdict.exit()
@@ -276,7 +276,7 @@ pub(super) fn finish_check(
             console.result_msg(&format!(
                 "check {} in {}{}{context}",
                 verdict.word(),
-                fmt_wall(started.elapsed()),
+                fmt_wall(elapsed),
                 verdict.partial_suffix()
             ));
             if json {
@@ -290,7 +290,7 @@ pub(super) fn finish_check(
                     None,
                     false,
                     report,
-                    started.elapsed(),
+                    elapsed,
                 );
             }
             verdict.exit()
@@ -305,7 +305,7 @@ pub(super) fn finish_check(
             console.error(&format!(
                 "check {} in {}{context}",
                 verdict.word(),
-                fmt_wall(started.elapsed())
+                fmt_wall(elapsed)
             ));
             if let Some(continuation) = &report.continuation {
                 console.error(&render_continuation(continuation).join("\n"));
@@ -321,7 +321,7 @@ pub(super) fn finish_check(
                     failing_phase,
                     prose_only,
                     report,
-                    started.elapsed(),
+                    elapsed,
                 );
             }
             verdict.exit()
@@ -494,6 +494,8 @@ struct CheckSummary<'a> {
     /// certifies nothing, and says so. `null` on a run that passed, one that left
     /// nothing unresolved, and one that failed before `prepare`.
     diagnostic_continuation: Option<ContinuationReport>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    runtime_budget_failed: bool,
     elapsed_ms: u64,
 }
 
@@ -531,6 +533,7 @@ fn check_summary<'a>(
         execution_accounting,
         doctests,
         diagnostic_continuation: report.continuation,
+        runtime_budget_failed: report.runtime_budget_failed,
         elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
     }
 }
@@ -681,6 +684,7 @@ mod json_summary_tests {
     fn schema_two_keeps_policy_and_execution_apart() {
         let verdict = Verdict::Failed(FailureKind::Error);
         let report = RunReport {
+            runtime_budget_failed: false,
             termination: Some(TerminationSummary {
                 kind: TerminationCause::PerTestDeadline,
                 scope: SummaryScope::Lane("serial".into()),
@@ -784,7 +788,7 @@ mod failure_exit_tests {
                 failing_phase: Some(Phase::Test),
                 report: RunReport::default(),
                 json: false,
-                started: std::time::Instant::now(),
+                elapsed: std::time::Duration::ZERO,
             },
         )
     }

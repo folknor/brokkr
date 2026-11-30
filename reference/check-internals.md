@@ -7,6 +7,7 @@ config schema lives in `docs/brokkr.toml.md`, `docs/brokkr.toml.conventions.md`
 and `docs/brokkr.toml.sweeps.md`. The sections cover, in order:
 
 - **Convention inputs**: the Git inventory and per-file observations
+- **Runtime budget**: phase measurements, the history store and comparisons
 - **Textlint source and match policy**: source observations and scan limits
 - **Invocation selection**: which lanes each phase attempts
 - **Time ceilings**: the per-test cap and the clocks behind it
@@ -52,6 +53,48 @@ compiled into help or doctests. Prior depfiles cover only builds that ran,
 and source searches miss generated dependencies and macro inputs. A
 complete answer would require the build the edit-loop shortcut skips.
 `--force-rust` runs that build on demand.
+
+## Runtime budget
+
+The runtime recorder in `src/check_cmd/runtime_budget.rs` measures work in
+the check handler. Phase scopes use their own monotonic timers. Diagnostic
+and prepare jobs record each sweep's work inside their workers. The test
+loop measures each reached lane. Background scripts record their own walls
+and the foreground wait at the first join. Job walls can overlap and do
+not add up to the run wall.
+
+The recorder consumes the accounting plan for expected counts and the same
+typed events that `LaneTap` journals for observed counts and test times.
+It pairs start and completion on a stream and keys comparisons by lane,
+resolution, binary identity and test name. It drops observations when a
+lane's plan is superseded, then accepts observations from the replacement.
+Unattributed test terminals contribute counts. Only attributable passing
+tests with both observations contribute durations. Event arrival times
+include observer and transport delay. The plan and journal wire formats
+and reconciliation rules stay intact.
+
+Cargo compiler-artifact records supply freshness. The sorted set of
+filenames identifies a Cargo unit for this measurement. A rebuild wins
+over any fresh sighting of the same unit, so a second preparation pass
+does not turn an initially cold build warm. Each captured Cargo build
+that reports a rebuilt unit contributes its invocation wall. Serial
+test commands use their existing build-only measurement.
+
+The parallel test runner records the last binary to finish and clips its
+solo wall to the time after the penultimate finish. A one-binary lane
+reports the whole binary wall as solo. These measurements use fixed thread
+claims and the host's available core budget to show the capacity outside
+the last claim. They measure scheduled work and do not sample CPU use.
+
+`src/check_cmd/runtime_budget/store.rs` owns the versioned project-local
+SQLite database. It writes the wall row and prunes per-test baseline
+samples in one transaction under the check hold. Retention of per-test
+details is independent of the durable timeline. A clean baseline candidate
+has the same HEAD at both ends and clean Git status at both observations.
+The start HEAD also labels dirty runs. The verdict seal fixes elapsed time
+and stop precedence before the store is opened. The comparison can turn a
+successful full verdict into exit 1. Storage failures report a warning,
+and absolute enforcement still applies when history is unavailable.
 
 ## Textlint source and match policy
 

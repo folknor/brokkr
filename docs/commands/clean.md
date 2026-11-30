@@ -88,6 +88,7 @@ No flag combination removes the measurement stores:
 | --- | --- |
 | `.brokkr/results.db` | the benchmark record `brokkr results` reads |
 | `.brokkr/sidecar.db` | the profiler record `brokkr sidecar` reads |
+| `.brokkr/check-runtime.db` | the wall time timeline and baseline samples `brokkr check-history` reads |
 | `.brokkr/litehtml-references/` | published Chrome references |
 | `.brokkr/litehtml-visual.db` | litehtml visual runs, results, and approvals |
 | `.brokkr/sluggrs-visual.db` | sluggrs visual runs, results, and approvals |

@@ -1613,6 +1613,7 @@ pub struct TestConfig {
     /// so AGENTS.md and pre-commit hooks can say `brokkr check --gate`
     /// and stay correct through profile renames.
     pub gate_profile: Option<String>,
+    pub check_runtime: Option<CheckRuntimeConfig>,
     #[serde(default)]
     pub debug: bool,
     #[serde(default)]
@@ -1626,6 +1627,14 @@ pub struct TestConfig {
     pub serial_builds: bool,
     #[serde(default)]
     pub profiles: BTreeMap<String, ProfileDef>,
+}
+
+/// Optional enforcement of runtime limits at the end of a full check.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckRuntimeConfig {
+    pub max_seconds: Option<std::num::NonZeroU32>,
+    pub tolerance_percent: Option<u32>,
 }
 
 /// What a green result from this profile claims.

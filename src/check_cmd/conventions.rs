@@ -546,7 +546,10 @@ pub(super) fn run_script_checks(
     let total = checks.len();
     let mut failures: Vec<(&ScriptCheck, crate::script_check::Outcome)> = Vec::new();
     for check in checks {
-        let outcome = run_script_entry(console, check, project_root)?;
+        let outcome = {
+            let _timer = super::runtime_budget::measure(super::runtime_budget::Work::Script, Phase::ScriptCheck, &check.name);
+            run_script_entry(console, check, project_root)?
+        };
         // Printed as each entry finishes, so a later entry's spawn error or
         // the phase watchdog cannot swallow a disclosure already earned.
         print_script_notes(console, check, &outcome);

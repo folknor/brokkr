@@ -128,6 +128,10 @@ impl ProjectState {
         self.root.join("accounting")
     }
 
+    pub(crate) fn check_runtime_db(&self) -> PathBuf {
+        self.root.join("check-runtime.db")
+    }
+
     pub(crate) fn parallel_timings_file(&self) -> PathBuf {
         self.root.join("parallel-timings.toml")
     }

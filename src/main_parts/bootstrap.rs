@@ -252,6 +252,7 @@ fn run_cli(console: &ConsoleSession) {
         && !matches!(
             cli.command,
             Command::History(_)
+                | Command::CheckHistory(_)
                 | Command::Clean(cli::CleanCmd { dry_run: true, .. })
                 | Command::Lock
                 | Command::Kill(_)
@@ -1013,6 +1014,7 @@ pub(super) fn run_check(
         return check_cmd::cmd_check_selected(
             console,
             project_root,
+            state_root,
             textlint_rules,
             script_checks,
             textlint_names,
@@ -1024,6 +1026,7 @@ pub(super) fn run_check(
         project,
         project_root,
         state_root,
+        test_cfg.and_then(|config| config.check_runtime).unwrap_or_default(),
         check_entries,
         lint_sweeps,
         dependency_rules,

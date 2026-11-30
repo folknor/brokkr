@@ -2291,6 +2291,7 @@ features = ["a"]
             },
         );
         let test = TestConfig {
+            check_runtime: None,
             default_package: None,
             default_profile: None,
             gate_profile: None,

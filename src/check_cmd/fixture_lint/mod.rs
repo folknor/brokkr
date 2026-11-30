@@ -752,6 +752,7 @@ fn lint_variant(
     args.push("--".into());
     args.extend(f.lint_args.iter().cloned());
     let captured = invocation.run(console, &args)?;
+    super::runtime_budget::cargo(&captured, Some(super::Phase::FixtureLint), Some(captured.elapsed), false);
     let stdout = String::from_utf8_lossy(&captured.stdout);
     let diagnostics = crate::cargo_json::parse_cargo_diagnostics(console, &stdout);
 

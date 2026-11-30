@@ -271,8 +271,10 @@ impl BackgroundScripts {
             .map(|check| {
                 let (owned, root) = (check.clone(), project_root.to_path_buf());
                 let console = console.clone();
-                let handle = std::thread::Builder::new()
-                    .spawn(move || conventions::run_script_entry(&console, &owned, &root));
+                let handle = std::thread::Builder::new().spawn(move || {
+                    let _timer = runtime_budget::measure(runtime_budget::Work::Script, Phase::ScriptCheck, &owned.name);
+                    conventions::run_script_entry(&console, &owned, &root)
+                });
                 (check.clone(), handle)
             })
             .collect();
@@ -295,6 +297,7 @@ impl BackgroundScripts {
             BackgroundState::Inert => return Ok(()),
             BackgroundState::Joined(verdict) => verdict,
             BackgroundState::Running(running) => {
+                let _timer = runtime_budget::measure(runtime_budget::Work::Phase, Phase::ScriptCheck, "background join");
                 join_background(console, running).map_err(std::sync::Arc::new)
             }
         };

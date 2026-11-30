@@ -118,8 +118,9 @@ fn run_test_phase(
         // the loop never reaches (an earlier one failed fast) stays unreached.
         ledger.reach_test(lane_idx);
 
-        let tap = LaneTap::new(i);
+        let tap = LaneTap::for_check(i, &sweep.label);
         tap.record(JournalRecord::LaneStarted { lane: i });
+        let wall = runtime_budget::measure(runtime_budget::Work::Lane, Phase::Test, &sweep.label);
         let lane = run_test_lane(
             console,
             &LaneArgs {
@@ -145,6 +146,8 @@ fn run_test_phase(
         // A failed finish vetoes accounting even if the observation stream
         // happened to contain passing terminals for all planned tests.
         tap.finish(matches!(lane, Ok(true)));
+        drop(wall);
+        tap.collect_runtime();
         // A green run never printed this sweep's shape, so a failure leaving
         // the lane - a red test, or any error: a pre-build, a lane refusal, a
         // spawn failure - names it here, once, whatever path it took.

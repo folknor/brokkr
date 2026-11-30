@@ -412,6 +412,8 @@ object. This is the result contract. Its fields:
   `brokkr man test-lanes coverage`).
 - **`diagnostic_continuation`**: set on a failed run, any profile, that left
   executions unresolved (see `brokkr man test-lanes diagnostic-continuation`).
+- **`runtime_budget_failed`** is `true` when an enforced runtime budget fails
+  an otherwise successful check. The field is absent on other runs.
 - **`elapsed_ms`**: the run's wall time.
 
 The object is versioned and additive within a version. Fields are only ever
@@ -423,6 +425,66 @@ listed it", with the separate policy and execution objects.
 A config error before the phases run (a bad profile name, conflicting flags, a
 certifies violation) emits no summary: resolve-time errors aren't run
 verdicts.
+
+## Runtime budget
+
+brokkr measures check wall time from planning through the phase verdict.
+The measurement excludes the lock wait and writing runtime history. At the
+end of a successful full check, brokkr compares the wall time with previous
+runs of the same profile, cache class and hostname. The default warning
+threshold is the baseline plus 20 percent or 2s, whichever is larger.
+
+The baseline uses full checks that passed on a clean checkout and stayed
+within budget. brokkr keeps the five fastest such samples and uses their
+middle wall time, starting once three samples exist. With four samples it
+uses the higher middle value. Slower runs cannot move the baseline up
+after the first five samples. A check of uncommitted changes can draw a
+warning against that baseline.
+
+Cargo artifact records distinguish three cache classes. brokkr counts each
+set of artifact paths once. Rebuilding a unit anywhere in the check counts
+that unit as rebuilt.
+
+- **Warm** if every observed unit was fresh.
+- **Cold** if every observed unit rebuilt.
+- **Rebuild** if some units were fresh and some rebuilt.
+
+Runs without freshness evidence show `unknown` and have no relative
+comparison. Cargo commands run by project scripts can contribute phase wall
+time. Freshness comes from Cargo output brokkr captures for its own builds.
+
+A warning shows the phases, sweeps, scripts and timed tests with the largest
+increases where measurements are available. It also shows changes in
+expected executions. For parallel lanes, look for the last binary, how long
+it ran alone, and how many slots it claimed. Comparing its claim with the
+lane budget and available cores shows capacity the lane left unused.
+Those counts describe the scheduler, since other processes can use the
+cores during the tail.
+
+To enforce a budget, set `[test.check_runtime]` in `brokkr.toml`. See
+[check_runtime](../brokkr.toml.sweeps.md#check_runtime) for the keys. An
+enforced overrun exits 1 after the phases pass. An unscoped `--gate` and
+`--profile` run qualify, as does a full unprofiled check. Prose-only,
+partial, scoped, repair and selected-entry runs appear in history. An
+`--audit` invocation only plans and leaves no runtime row.
+
+### Runtime history
+
+Run `brokkr check-history` to see the latest 30 checks per hostname in
+recorded order, oldest first. Use `--host NAME` to select a hostname,
+`-n COUNT` to change the count per host, and `--details` to show phase and
+sweep wall times, test counts and parallel lane tails. The walls of
+concurrent jobs can overlap. Cargo rebuild timing covers the whole build
+invocation when it rebuilt any unit. Use the accounting run ID in the
+detailed output to find the plan and journal within accounting retention.
+
+The query reads `.brokkr/check-runtime.db` under the config directory. Each
+row shows the code checkout's starting HEAD and whether brokkr could
+associate the run with a clean checkout. A row marked `first observed
+regression` is the first over-budget clean observation after an in-budget
+clean observation of that profile and cache class. Use their commits as
+endpoints for investigation. Changes between recorded commits remain
+unobserved.
 
 ## Invocation selection
 

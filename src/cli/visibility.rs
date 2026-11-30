@@ -95,6 +95,7 @@ macro_rules! commands {
 
 commands! {
 Check => ("check", Visibility::Any, Optional, Blocking, true, Some(RunLogKind::Check), &["cargo"]; Console),
+CheckHistory => ("check-history", Visibility::Any, Optional, None, false, None, &[]; Reserved),
 Clippy => ("clippy", Visibility::Any, Optional, Blocking, true, Some(RunLogKind::Shared), &["cargo"]; Console),
 Fmt => ("fmt", Visibility::Any, Optional, None, true, Some(RunLogKind::Shared), &["cargo"]; Console),
 Run => ("run", Visibility::Any, Optional, Blocking, true, Some(RunLogKind::Shared), &["cargo"]; Reserved, Direct),
@@ -225,6 +226,7 @@ impl CommandSpec {
     /// Dispatch asks the parsed request for bench modes.
     pub(crate) fn reads_only(command: &super::Command) -> bool {
         match command {
+            super::Command::CheckHistory(_) => true,
             super::Command::Clean(super::CleanCmd { dry_run: true, .. }) => true,
             super::Command::Env(super::EnvCmd { policies: true, .. }) => true,
             // Listing and stopping serves: the registry's own flocks govern

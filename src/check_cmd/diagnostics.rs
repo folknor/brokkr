@@ -209,6 +209,7 @@ fn run_one_diagnostic_cargo(
         .collect();
     let started = std::time::SystemTime::now();
     let captured = output::run_cargo(console, &arg_refs, project_root, &env_refs, Some(phase))?;
+    runtime_budget::cargo(&captured, Some(phase), Some(captured.elapsed), false);
     let stdout = String::from_utf8_lossy(&captured.stdout).into_owned();
     if doc_check && captured.success() {
         // The sweep's isolated target dir when it has one (its env points
@@ -671,6 +672,7 @@ fn run_per_build_shape(
         .collect();
     let outcomes = run_grouped(console, &keyed, serial_builds, &|j| {
         let (i, run) = jobs[j];
+        let _timer = runtime_budget::measure(runtime_budget::Work::Sweep, phase, &sweeps[i].label);
         run_one(&sweeps[i], run, meta_target_dir.as_deref())
     });
     let mut reached = vec![false; sweeps.len()];

@@ -2246,6 +2246,7 @@ pub(crate) fn build_profile(
             return Err(DevError::Build(format!("sweep '{}' is not attempted", sweep.label)));
         };
         let (built, held) = console.capture_errors(|| {
+            let _timer = runtime_budget::measure(runtime_budget::Work::Sweep, Phase::Prepare, &sweep.label);
             build_lane(
                 console,
                 inputs,
@@ -2385,6 +2386,7 @@ impl Preparer for CargoPreparer<'_> {
         sweep: &PlannedSweep,
         attempt: &Attempt,
     ) -> Result<PreparedLane, DevError> {
+        let _timer = runtime_budget::measure(runtime_budget::Work::Sweep, Phase::Prepare, &sweep.label);
         if let Some((warmed, held)) = self.builds.lanes.remove(&sweep.label) {
             // What the build step's attempt would have printed, printed
             // now - where this lane's preparation is reported.

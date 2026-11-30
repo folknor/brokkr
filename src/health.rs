@@ -146,6 +146,11 @@ pub(crate) fn state_stores(state_root: &Path) -> Vec<Store> {
             .into(),
         },
         Store {
+            name: "check-runtime.db",
+            path: state.check_runtime_db(),
+            remedy: "keeps the check timeline and baseline samples".into(),
+        },
+        Store {
             name: "accounting",
             path: state.accounting_dir(),
             // The journal owns the count. The opening run also stays when

@@ -111,8 +111,9 @@ and direct `stdout()` or `stderr()` calls outside the console and
 standalone executable adapters. The prefix check also scans intermediate
 strings for padded tags.
 
-`build`, `env`, `history`, `outline`, `results` and `deps --json` fail if a
-data write or flush fails, including on a broken pipe. `man` treats a
+`build`, `env`, `history`, `check-history`, `outline`, `results` and
+`deps --json` fail if a data write or flush fails, including on a broken
+pipe. `man` treats a
 broken pipe as successful completion for readers such as pagers that may
 close early. The guard's handshake and decision fixtures use stdout and
 exit 2 on a failed write or flush. Guard diagnostics use one best-effort

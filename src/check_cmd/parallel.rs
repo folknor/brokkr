@@ -115,6 +115,8 @@ struct BinaryRun {
     /// of the slots this run granted, so feeding it back oscillates. See
     /// `binary_timings`' header.
     elapsed: Duration,
+    finished_at: Option<Instant>,
+    slots: u32,
     /// Never started, because an earlier binary blew its budget and the lane is
     /// stopping. Reported as such rather than counted either way.
     skipped: bool,
@@ -140,6 +142,8 @@ impl BinaryRun {
             outcome: test_runner::ExecutionOutcome::default(),
             completed: Vec::new(),
             elapsed: Duration::ZERO,
+            finished_at: None,
+            slots: 0,
             skipped: true,
         }
     }
@@ -289,6 +293,7 @@ fn run_one_binary(
         tap.record(JournalRecord::SpawnFailed { lane: tap.lane(), origin, detail: error.to_string() });
     }
     let finished = run_result?;
+    let finished_at = Instant::now();
     let hung = finished.hung;
     let verdict = test_runner::lane_verdict(&finished.outcome);
     Ok(BinaryRun {
@@ -313,7 +318,9 @@ fn run_one_binary(
         verdict,
         outcome: finished.outcome,
         completed: finished.completed,
-        elapsed: started.elapsed(),
+        elapsed: finished_at.duration_since(started),
+        finished_at: Some(finished_at),
+        slots,
         skipped: false,
     })
 }
@@ -533,6 +540,7 @@ fn run_parallel_sweep(
         .flatten()
         .chain(worker_errors.into_iter().map(Err))
         .collect();
+    record_parallel_tail(&sweep.label, budget, &runs);
 
     // Recorded before reporting, and for a red, aborted or interrupted sweep
     // too: every test that completed took the time it took. Per test name,
@@ -570,6 +578,26 @@ fn run_parallel_sweep(
         build_elapsed,
         timings,
     )
+}
+
+fn record_parallel_tail(label: &str, budget: u32, runs: &[Result<BinaryRun, DevError>]) {
+    let mut finishes: Vec<_> = runs.iter()
+        .filter_map(|result| result.as_ref().ok())
+        .filter_map(|run| run.finished_at.map(|finish| (finish, run)))
+        .collect();
+    finishes.sort_unstable_by_key(|&(finish, _)| finish);
+    let Some((finish, pole)) = finishes.pop() else { return };
+    let alone = finishes.last().map_or(pole.elapsed, |(previous, _)| {
+        finish.saturating_duration_since(*previous).min(pole.elapsed)
+    });
+    runtime_budget::lane_tail(label, runtime_budget::Tail {
+        binary: pole.label.clone(),
+        binary_us: runtime_budget::micros(pole.elapsed),
+        alone_us: runtime_budget::micros(alone),
+        slots: pole.slots,
+        budget,
+        cores: crate::cpu_topology::current().all_cores.budget,
+    });
 }
 
 /// Every worker drains the same queue, so a failed start leaves its work

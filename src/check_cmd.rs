@@ -15,6 +15,7 @@ use crate::output::format_duration as fmt_wall;
 mod conventions;
 pub(crate) use conventions::CONVENTIONS_POLICIES;
 mod reporter;
+pub(crate) mod runtime_budget;
 mod verdict;
 pub(crate) use verdict::CHECK_VERDICT_POLICIES;
 

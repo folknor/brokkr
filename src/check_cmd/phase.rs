@@ -41,6 +41,7 @@ pub(crate) fn cmd_check(
     project: Option<Project>,
     project_root: &Path,
     state_root: &Path,
+    runtime_policy: crate::config::CheckRuntimeConfig,
     check_entries: &[CheckEntry],
     lint_sweeps: &[LintSweep],
     dependency_rules: &[DependencyRule],
@@ -67,25 +68,12 @@ pub(crate) fn cmd_check(
     commands: bool,
     extra_args: &[String],
 ) -> Result<(), DevError> {
-    let started = std::time::Instant::now();
     let scope = RunScope::begin(console)?;
     let run = &scope.run;
+    let recording = runtime_budget::Recording::begin(console, state_root, project_root);
+    let started = std::time::Instant::now();
     let tree = LazyTree::new(project_root);
-    let CheckPlan {
-        profile_label,
-        certifies,
-        claim,
-        skip_phases,
-        schedule,
-        owed_scripts,
-        sweeps,
-        doc_only_rules,
-        workspace_doctests,
-        doctests,
-        serial_builds,
-        diagnostic_serial_builds,
-        selections,
-    } = plan_check(
+    let plan = plan_check(
         console,
         &PlanInputs {
             project_root,
@@ -106,7 +94,35 @@ pub(crate) fn cmd_check(
         },
         &tree,
         &Narrator::live(),
-    )?;
+    );
+    let plan = match plan {
+        Ok(plan) => plan,
+        Err(error) => {
+            recording.finish(console, runtime_budget::Outcome {
+                profile: profile_name,
+                scope: runtime_budget::Scope::Planning,
+                passed: false,
+                elapsed: started.elapsed(),
+                policy: runtime_policy,
+            });
+            return Err(error);
+        }
+    };
+    let CheckPlan {
+        profile_label,
+        certifies,
+        claim,
+        skip_phases,
+        schedule,
+        owed_scripts,
+        sweeps,
+        doc_only_rules,
+        workspace_doctests,
+        doctests,
+        serial_builds,
+        diagnostic_serial_builds,
+        selections,
+    } = plan;
     let script_checks = owed_scripts.as_slice();
 
     let mut collected_timings: Vec<TestTiming> = Vec::new();
@@ -225,6 +241,32 @@ pub(crate) fn cmd_check(
     let deadline = run.seal_check_verdict(console, std::time::Instant::now());
     let shutdown = crate::shutdown::should_unwind();
     let stop = run_stop(&outcome, deadline, shutdown);
+    let elapsed = started.elapsed();
+    let runtime_scope = if schedule.prose_only {
+        runtime_budget::Scope::Prose
+    } else if certifies == Some(Certifies::Partial) || !skip_phases.is_empty() {
+        runtime_budget::Scope::Partial
+    } else if !features.is_empty() || no_default_features || !packages.is_empty()
+        || !extra_args.is_empty() || fix_gremlins
+    {
+        runtime_budget::Scope::Scoped
+    } else {
+        runtime_budget::Scope::Full
+    };
+    let budget_failed = recording.finish(console, runtime_budget::Outcome {
+        profile: profile_label.as_deref(),
+        scope: runtime_scope,
+        passed: outcome.is_ok() && stop.is_none(),
+        elapsed,
+        policy: runtime_policy,
+    });
+    let outcome = if budget_failed {
+        run_report.continuation = None;
+        run_report.runtime_budget_failed = true;
+        Err(DevError::ExitCode(crate::error::EXIT_FAILURE))
+    } else {
+        outcome
+    };
     finish_check(
         console,
         FinishInput {
@@ -240,7 +282,7 @@ pub(crate) fn cmd_check(
             failing_phase,
             report: run_report,
             json,
-            started,
+            elapsed,
         },
     )
 }
@@ -290,6 +332,28 @@ fn resolve_phase_outcome(
 pub(crate) fn cmd_check_selected(
     console: &ConsoleSession,
     project_root: &Path,
+    state_root: &Path,
+    textlint_rules: &[TextlintRule],
+    script_checks: &[ScriptCheck],
+    textlint_names: &[String],
+    script_names: &[String],
+) -> Result<(), DevError> {
+    let recording = runtime_budget::Recording::begin(console, state_root, project_root);
+    let started = std::time::Instant::now();
+    let result = run_selected_entries(console, project_root, textlint_rules, script_checks, textlint_names, script_names);
+    recording.finish(console, runtime_budget::Outcome {
+        profile: None,
+        scope: runtime_budget::Scope::Selection,
+        passed: result.is_ok(),
+        elapsed: started.elapsed(),
+        policy: crate::config::CheckRuntimeConfig::default(),
+    });
+    result
+}
+
+fn run_selected_entries(
+    console: &ConsoleSession,
+    project_root: &Path,
     textlint_rules: &[TextlintRule],
     script_checks: &[ScriptCheck],
     textlint_names: &[String],
@@ -299,12 +363,16 @@ pub(crate) fn cmd_check_selected(
     let checks = select_named(script_checks, script_names, |c| &c.name, "[[script_check]]")?;
     console.run_msg("selected entries only - not a gate; run `brokkr check` before committing");
     let started = std::time::Instant::now();
-    let textlint = run_textlint(console, &LazyTree::new(project_root), &rules);
+    let textlint = {
+        let _timer = runtime_budget::measure(runtime_budget::Work::Phase, Phase::Textlint, "");
+        run_textlint(console, &LazyTree::new(project_root), &rules)
+    };
     // Every stage in one pass: the selection names entries, and an entry's stage
     // only orders it around phases this run does not execute.
     let scripts = if checks.is_empty() {
         Ok(())
     } else {
+        let _timer = runtime_budget::measure(runtime_budget::Work::Phase, Phase::ScriptCheck, "");
         let mut checks = checks;
         for c in &mut checks {
             c.stage = Stage::PreClippy;
@@ -824,7 +892,10 @@ fn run_check_cargo(
     cwd: &Path,
     env: &[(&str, &str)],
 ) -> Result<output::CapturedOutput, DevError> {
-    output::run_cargo(console, args, cwd, env, current_phase())
+    let phase = current_phase();
+    let captured = output::run_cargo(console, args, cwd, env, phase)?;
+    runtime_budget::cargo(&captured, phase, Some(captured.elapsed), false);
+    Ok(captured)
 }
 
 /// A foreground error keeps its own phase after the live clock closes.
@@ -870,6 +941,7 @@ impl CheckRun {
         phase: Phase,
         work: impl FnOnce() -> Result<T, PhaseFailure>,
     ) -> Result<T, CheckFailure> {
+        let _timer = runtime_budget::measure(runtime_budget::Work::Phase, phase, "");
         self.enter_phase(phase);
         let _phase = CheckPhase {
             run: self,
@@ -1024,6 +1096,7 @@ impl BuildPhaseArgs<'_> {
 /// What a run reports beyond its verdict, for the `--json` trailer.
 #[derive(Default)]
 struct RunReport {
+    runtime_budget_failed: bool,
     /// How the run stopped, when something stopped it.
     termination: Option<TerminationSummary>,
     /// Under a complete claim: the policy, execution-accounting and doctest
@@ -1254,6 +1327,7 @@ fn run_prepare_phase(
             None
         }
     };
+    runtime_budget::inventory(&prep.plan, paths.is_some());
     if prep.error.is_none() && prep.plan.complete {
         let executions: usize = prep.plan.lanes.iter().map(|l| l.inventory.executions().len()).sum();
         let line = format!(

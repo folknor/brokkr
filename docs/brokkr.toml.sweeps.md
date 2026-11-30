@@ -1373,6 +1373,26 @@ every tested build's doctests, unless a `[[quarantine]] category =
 A profile without `certifies` uses binary exit codes and prints
 `check passed`. `extends` doesn't inherit `certifies` or `skip_phases`.
 
+## check_runtime
+
+The optional `[test.check_runtime]` table sets end-of-check runtime limits.
+Choose either or both keys. For example, this enforces a 90s limit and a
+25 percent tolerance over each host's baseline:
+
+```toml
+[test.check_runtime]
+max_seconds = 90
+tolerance_percent = 25
+```
+
+`max_seconds` is a positive integer. It applies from the first successful
+full check and across all cache classes. `tolerance_percent` is a
+nonnegative integer. It applies as soon as a comparable baseline exists.
+Set it to zero to enforce the baseline wall time itself. When both limits
+apply, exceeding either fails the check. An empty table uses the default
+advisory comparison. See [Runtime budget](commands/check.md#runtime-budget)
+for comparison, scope and history.
+
 ## quarantine
 
 The `[[quarantine]]` array is the justification ledger for coverage

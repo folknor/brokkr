@@ -116,6 +116,8 @@ Examples:
 In depth: `brokkr man check` (one section at a time, e.g. `man check clippy`)."
     )]
     Check(CheckCmd),
+    /// Show this project's check runtime history by host.
+    CheckHistory(CheckHistoryCmd),
     /// Run ONLY the clippy phase against an ad-hoc target (investigative).
     #[command(
         display_order = 0,
@@ -695,6 +697,21 @@ pub(crate) struct CheckCmd {
     /// unrecognised brokkr flag is a clap error instead of being
     /// silently forwarded to cargo.
     pub(crate) args: Vec<String>,
+}
+
+#[derive(Args)]
+pub(crate) struct CheckHistoryCmd {
+    /// Show only this hostname.
+    #[arg(long)]
+    pub(crate) host: Option<String>,
+
+    /// Number of recent checks to show per host.
+    #[arg(short = 'n', long, default_value = "30")]
+    pub(crate) limit: std::num::NonZeroU32,
+
+    /// Include phase and sweep walls, test counts and parallel lane tails.
+    #[arg(long)]
+    pub(crate) details: bool,
 }
 
 // `brokkr clippy`'s arguments; see `Command::Clippy`.

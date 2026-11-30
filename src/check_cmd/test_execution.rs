@@ -1416,7 +1416,8 @@ fn run_one_test_sweep(
     if verdict == test_runner::LaneVerdict::Stopped {
         return Err(DevError::Interrupted);
     }
-    let test_runner::LibtestRun { captured, hung, completed, outcome, stdout_clean_eof, .. } = libtest_run;
+    let test_runner::LibtestRun { captured, hung, completed, outcome, stdout_clean_eof, build_elapsed, .. } = libtest_run;
+    runtime_budget::cargo(&captured, Some(Phase::Test), build_elapsed, true);
     // Nothing connected, so nothing ran and no drain boundary ended the build
     // stream: a successful cargo's clean EOF ends it instead. A failed cargo
     // leaves the gate pending, which its exit already decides.
