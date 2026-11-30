@@ -117,11 +117,17 @@ fn children_write_relative_files_beside_their_leased_marker_fifo() {
     let _lock = crate::test_scratch::process_global_lock();
     let root = crate::test_scratch::scratch("bench_runner", "child-work");
     let container = root.join("iterations");
+    let scratch = root.join("scratch");
+    std::fs::create_dir(&scratch).unwrap();
+    let physical_container = scratch.canonicalize().unwrap();
+    std::os::unix::fs::symlink(&physical_container, &container).unwrap();
     std::os::unix::fs::symlink("/bin/sh", root.join("probe")).unwrap();
     let script = script(r#"
       function bench()
-        local command = 'test ! -e relative-file && test -p "$BROKKR_MARKER_FIFO" && '
-          .. 'test "${BROKKR_MARKER_FIFO%/*}" = "$(pwd -P)" && touch relative-file && pwd -P'
+        local command = 'fifo_dir="${BROKKR_MARKER_FIFO%/*}"; '
+          .. 'test ! -e relative-file && test -p "$BROKKR_MARKER_FIFO" && '
+          .. 'test "$fifo_dir" -ef . && touch relative-file && '
+          .. 'test -f "$fifo_dir/relative-file" && pwd -P'
         record.first = binary('-c', command):ok().stdout
         record.second = binary_with({program = './probe'}, '-c', command):ok().stdout
       end
@@ -130,7 +136,7 @@ fn children_write_relative_files_beside_their_leased_marker_fifo() {
     let record = record(&iteration);
     for (key, name) in [("first", "0"), ("second", "1")] {
         let work = Path::new(record[key].as_str().unwrap().trim_end());
-        assert!(work.starts_with(&container), "{}", work.display());
+        assert!(work.starts_with(&physical_container), "{}", work.display());
         assert!(work.ends_with(Path::new("work").join(name)));
         assert!(!work.exists(), "the iteration reclaimed the child work directory");
     }

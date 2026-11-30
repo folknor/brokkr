@@ -260,11 +260,11 @@ pub(crate) fn create_dir_all_durable(anchor: &Path, dir: &Path) -> std::io::Resu
             Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
             _ => {}
         }
-        current.sync_all()?;
+        crate::fs_sync::sync_all(&current)?;
         let follow = is_symlink_at(&current, name)?;
         current = open_dir_at(&current, name, follow)?;
     }
-    current.sync_all()
+    crate::fs_sync::sync_all(&current)
 }
 
 /// How to select the directory and entry a rename may replace.
@@ -371,7 +371,7 @@ enum DirSync {
 
 impl DirSync {
     fn sync(dir: &File) -> Self {
-        match dir.sync_all() {
+        match crate::fs_sync::sync_all(dir) {
             Ok(()) => Self::Synced,
             // ENOTSUP is EOPNOTSUPP on Linux.
             Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP)) => {
@@ -525,7 +525,7 @@ impl Staged {
             self.file
                 .set_permissions(std::fs::Permissions::from_mode(mode))?;
         }
-        self.file.sync_all()?;
+        crate::fs_sync::sync_all(&self.file)?;
         check_stage(dir, &self.name, &meta, &path)?;
         rename_at(dir, &self.name, &self.destination.name)?;
         self.committed = true;

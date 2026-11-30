@@ -1204,6 +1204,9 @@ mod tests {
     /// left, whole, with its owner recorded and nothing beside it. One fault
     /// per install, so the error handling a fault starts never meets a
     /// second; `openat2` is admission's, before `install`, and never fires.
+    /// The callers simulate successful syncs on this thread. Fsync faults
+    /// still fire before that simulation, and publication and recovery still
+    /// operate on the real journal and filesystem.
     fn sweep(console: &crate::output::ConsoleSession, replace: bool) {
         let kind = if replace { "replace" } else { "fresh" };
         for op in fs::Op::ALL {
@@ -1258,13 +1261,13 @@ mod tests {
     #[test]
     fn a_fresh_install_failing_at_any_call_recovers_to_one_side() {
         let console = &crate::output::ConsoleSession::new();
-        sweep(console, false);
+        crate::fs_sync::with_simulated_syncs(|| sweep(console, false));
     }
 
     #[test]
     fn a_replacement_failing_at_any_call_recovers_to_one_side() {
         let console = &crate::output::ConsoleSession::new();
-        sweep(console, true);
+        crate::fs_sync::with_simulated_syncs(|| sweep(console, true));
     }
 
     #[test]

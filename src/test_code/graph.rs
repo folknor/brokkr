@@ -870,7 +870,11 @@ mod tests {
     use super::*;
 
     fn tree(name: &str, files: &[(&str, &str)]) -> PathBuf {
-        let dir = crate::test_scratch::scratch("test_code_graph", name);
+        // Match the source resolver's canonical paths even when the test
+        // scratch base is reached through a symlink.
+        let dir = crate::test_scratch::scratch("test_code_graph", name)
+            .canonicalize()
+            .unwrap();
         for (rel, body) in files {
             let path = dir.join(rel);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();

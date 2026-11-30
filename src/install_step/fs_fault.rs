@@ -5,8 +5,9 @@
 //! reading of an errno (absent for `ENOENT`, unsupported for `ENOSYS`) is
 //! skipped: sound for `EIO` and for `EINVAL` from a rename, which no wrapper
 //! reinterprets, not for an errno one does. Registry files are written
-//! through `atomic_write`, which has no hook; the registry's directory fsync
-//! on removing a record goes through `Dir::sync` and does.
+//! through `atomic_write`, which has no failure injection hook. Removing a
+//! record syncs the registry directory through `Dir::sync`, where faults
+//! can fire.
 
 use std::cell::RefCell;
 

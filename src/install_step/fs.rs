@@ -128,7 +128,7 @@ fn injected(op: Op) -> io::Result<()> {
 /// `fsync` a staged file.
 pub(super) fn sync_file(file: &File) -> io::Result<()> {
     injected(Op::Fsync)?;
-    file.sync_all()
+    crate::fs_sync::sync_all(file)
 }
 
 fn cstr(name: &OsStr) -> io::Result<CString> {
