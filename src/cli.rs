@@ -4,6 +4,7 @@
 // by the command specification when the clap command tree is constructed.
 #![allow(rustdoc::broken_intra_doc_links, rustdoc::invalid_html_tags)]
 
+pub(crate) mod run_shortcuts;
 mod schema;
 pub(crate) use schema::CLI_DEFAULT_POLICIES;
 mod validation;

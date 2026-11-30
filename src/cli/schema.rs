@@ -164,6 +164,9 @@ In depth: `brokkr man clippy`."
     /// forwarded raw to the program after `--`. Flags for brokkr
     /// (`--debug`/`--release`, `--features`) go before the name.
     ///
+    /// A configured run shortcut forwards everything after its name to the
+    /// program. See `[bin.run.NAME]` in `brokkr man config`.
+    ///
     /// In depth: `brokkr man run`.
     #[command(display_order = 0)]
     Run(RunCmd),
@@ -182,7 +185,7 @@ In depth: `brokkr man clippy`."
     Serve(ServeCmd),
     /// Build one bin or example target and print a stable path to it.
     ///
-    /// Resolves NAME exactly as `run` does, builds it under the lock, copies
+    /// Resolves NAME to a Cargo target, builds it under the lock, copies
     /// the executable to `.brokkr/artifacts/<xxh128>/<name>` and prints that
     /// path - the only line on stdout; all narration goes to stderr. The copy
     /// never changes under a later build, so a script can run it as long as

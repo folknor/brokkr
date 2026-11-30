@@ -292,7 +292,7 @@ impl Detection {
         cwd: PathBuf,
     ) -> Result<Self, DevError> {
         let (project, config, project_config, config_sources) =
-            config::load_with_sources(console, &config_dir)?;
+            config::load_with_sources(console, &config_dir, &cwd)?;
         Ok(Self {
             project,
             config,

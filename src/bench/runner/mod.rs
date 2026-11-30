@@ -2207,7 +2207,7 @@ params.items = { free = true, many = true }
 script = "function bench() end"
 "#,
         )?;
-        let (_, config, _, _) = crate::config::load_with_sources(console, &root)?;
+        let (_, config, _, _) = crate::config::load_with_sources(console, &root, &root)?;
         let spec = CommandId::Bench.spec();
         let cases: &[(&[&str], &str, bool)] = &[
             (&[], "list", false),

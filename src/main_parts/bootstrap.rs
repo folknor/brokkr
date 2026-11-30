@@ -36,7 +36,8 @@ use std::time::{Instant, SystemTime};
 /// an unreadable cwd - leaves the full command list visible rather than
 /// hiding commands on the strength of a guess. A `brokkr.toml` so broken that
 /// the project is unknown must not also cost the user their `--help`.
-fn parse_cli(project: Option<&Project>, raw_argv: &[String]) -> (Cli, cli::CommandId) {
+fn parse_cli(detection: Option<&project::Detection>, raw_argv: &[String]) -> (Cli, cli::CommandId) {
+    let project = detection.map(|d| &d.project);
     let mut cmd = <Cli as clap::CommandFactory>::command();
     let names: Vec<String> = cmd
         .get_subcommands()
@@ -67,7 +68,17 @@ fn parse_cli(project: Option<&Project>, raw_argv: &[String]) -> (Cli, cli::Comma
         });
     }
 
-    let matches = match cmd.try_get_matches_from_mut(raw_argv.iter().map(String::as_str)) {
+    let expanded = if let Some(bin) = detection
+        .and_then(|d| d.config.bin.as_ref())
+        .filter(|bin| !bin.run.is_empty())
+    {
+        cmd = cli::run_shortcuts::add_help(cmd, &bin.run);
+        cli::run_shortcuts::expand(raw_argv, &bin.run)
+    } else {
+        None
+    };
+    let argv = expanded.as_deref().unwrap_or(raw_argv);
+    let matches = match cmd.try_get_matches_from_mut(argv.iter().map(String::as_str)) {
         Ok(matches) => matches,
         Err(e) => e.exit(),
     };
@@ -193,6 +204,9 @@ fn run_cli(console: &ConsoleSession) {
     // Detection reads the user config, so only run it after validating HOME.
     // Clap can still print help without detection or access to per-user state.
     let home = crate::user_dirs::checked_home();
+    // Config discovery may spawn Cargo metadata for run shortcuts. Lead our
+    // own process group before spawning children or acquiring the lock.
+    shutdown::isolate_process_group();
     let mut skipped_configs = Vec::new();
     let detection = if home.is_ok() {
         project::detect_optional(console, |path, error| skipped_configs.push((path, error)))
@@ -207,7 +221,7 @@ fn run_cli(console: &ConsoleSession) {
         let root = detection.as_ref().map_or(cwd, |d| d.project_root.as_path());
         output::set_path_anchor(cwd, root);
     }
-    let (cli, command_id) = parse_cli(detection.as_ref().map(|d| &d.project), raw_argv);
+    let (cli, command_id) = parse_cli(detection.as_ref(), raw_argv);
     let invocation = crate::db::RunInvocation::from_argv(raw_argv.to_vec());
     cli::set_invocation(command_id);
     if command_id.spec().reserves_stdout(&cli.command) {
@@ -230,12 +244,6 @@ fn run_cli(console: &ConsoleSession) {
         }
         _ => None,
     };
-
-    // Lead our own process group before spawning anything or acquiring the
-    // lock, so brokkr's internal `kill(-pgid, ...)` sweeps can't escape upward
-    // into a launcher that spawned us without its own session. No-op for the
-    // common interactive-foreground case; see `shutdown::isolate_process_group`.
-    shutdown::isolate_process_group();
 
     // Keep recovery and inspection independent of history I/O. Lock and
     // bare guard only inspect, and kill's authority is for cancellation and

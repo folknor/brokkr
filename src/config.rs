@@ -24,10 +24,11 @@ include!("config_parts/tests.rs");
 
 /// Load a project config while retaining the composition provenance for
 /// callers that need to report or apply file-level policy without composing
-/// the config a second time.
+/// the config a second time. Shortcut targets come from the build root.
 pub fn load_with_sources(
     console: &ConsoleSession,
-    project_root: &std::path::Path,
+    project_root: &Path,
+    build_root: &Path,
 ) -> Result<
     (
         crate::project::Project,
@@ -42,6 +43,9 @@ pub fn load_with_sources(
     let project_config = project_config::ProjectConfig::parse(console, &project, &root)?;
     let mut config = parse_dev_config(&root, &sources)?;
     refuse_gate_scripts_without_gate(&config, sources.user_layer().map(|u| &u.script_check_names))?;
+    if let Some(bin) = &config.bin {
+        crate::runnables::validate_shortcuts(console, build_root, &bin.run)?;
+    }
     config.included_config_files = sources.included().to_vec();
     sources.composed = root;
     Ok((project, config, project_config, sources))

@@ -213,6 +213,8 @@ pub struct BinConfig {
     /// them. Unset means `gate`. Only meaningful alongside `install`, and
     /// only without a `[member_check]` table, which supersedes it.
     pub install_feature_check: Option<Cadence>,
+    /// Named `brokkr run` shortcuts from `[bin.run.NAME]`.
+    pub run: BTreeMap<String, RunShortcut>,
 }
 
 impl BinConfig {
@@ -223,6 +225,16 @@ impl BinConfig {
     ) -> Option<crate::build::RustProfile> {
         crate::build::configured_profile(console, "[bin]", self.profile.as_ref(), self.debug)
     }
+}
+
+/// The target, optional peer and leading program arguments for a run shortcut.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunShortcut {
+    pub bin: String,
+    pub with: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
 }
 
 /// One `[[install]]` entry: a named post-install step. Exactly one action key

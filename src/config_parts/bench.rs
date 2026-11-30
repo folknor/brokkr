@@ -2089,7 +2089,8 @@ mod tests {
                     ),
                 ],
             );
-            let (_, cfg, _, sources) = super::super::load_with_sources(console, &dir).unwrap();
+            let (_, cfg, _, sources) =
+                super::super::load_with_sources(console, &dir, &dir).unwrap();
             let notes: Vec<String> = cfg.benches["cat"]
                 .annotations
                 .changelog

@@ -11,13 +11,13 @@ verification and dataset tools run through `run`; its benchmarks use
 
 None of them requires configuration. Targets come from `cargo metadata
 --no-deps`, so every bin and executable example in the workspace can be run
-by name as soon as it exists. The optional `[bin]` section only resolves
-what discovery leaves ambiguous (`brokkr man config bin`).
+by name as soon as it exists. The optional `[bin]` section sets defaults
+and names run shortcuts (`brokkr man config bin`).
 
 This page covers `run` and its features, how a program is launched, the
-`--commit` and `--with` flags, target discovery, the bare form, argument
-forwarding, stopping a run, `build`, `install`, the profile, the lock and
-toolchain, unconfigured trees and exit statuses.
+`--commit` and `--with` flags, shortcuts, target discovery, the bare form,
+argument forwarding, stopping a run, `build`, `install`, the profile, the
+lock and toolchain, unconfigured trees and exit statuses.
 
 ## run
 
@@ -30,6 +30,7 @@ brokkr run [NAME] [--debug|--release|--profile NAME] [--features LIST]
            [--with TARGET [--with-commit REF] [--with-features LIST]
             [--with-all-features] [--with-no-default-features]]
            [-- ARGS...]
+brokkr run [OPTIONS] SHORTCUT [ARGS...]
 ```
 
 From the build root, the working directory, brokkr runs:
@@ -83,7 +84,7 @@ runner, wrote. This holds under `--commit` and `--with` too.
 
 The target resolves in this order, first match wins:
 
-1. `NAME`
+1. `NAME`, expanded first if it names a shortcut
 2. `[bin] default`
 3. the workspace's sole runnable
 4. an index (see Bare form)
@@ -476,6 +477,29 @@ brokkr launches the outer snapshot from the directory where you invoked
 `brokkr run`. It adds the two peer paths only to that launch. Values for
 those names that you already exported remain ordinary build inputs.
 
+## Shortcuts
+
+Declare `[bin.run.NAME]` in `brokkr.toml` to give a run its own name.
+`brokkr run --help` lists the configured shortcuts and their targets.
+For example, with the `verify` and `download` entries shown in
+`brokkr man config bin-run`, these pairs run the same commands.
+
+```sh
+brokkr run verify CHECK --dataset NAME
+brokkr run --with pbfhogg pbfhogg-verify -- CHECK --dataset NAME
+
+brokkr run download REGION
+brokkr run --with pbfhogg pbfhogg-datasets -- download REGION
+```
+
+Put brokkr's options before the shortcut name, including any peer build
+options such as `--with-features`. The shortcut supplies `--with` when it
+declares a peer. After the name, every token goes to the program, including
+`--help`, `--` and empty arguments. The configured `args`, if any, come
+first. brokkr checks the shortcut against the live workspace when it loads
+the config. A `--commit` or `--with-commit` build then resolves the chosen
+target in that commit's workspace as usual.
+
 ## Target discovery
 
 `cargo metadata --format-version 1 --no-deps` yields every workspace member,
@@ -582,7 +606,7 @@ command's build directories (`brokkr man hygiene strays`). A script that runs
 anything sharing that path left there, possibly another commit's or another
 feature set's.
 
-`build` resolves `NAME` exactly as `run` does (see Target discovery). It
+`build` resolves `NAME` to a Cargo target (see Target discovery). It
 builds the target under the lock, from the live tree or a `--commit`
 worktree, and copies the executable to this path under the project root:
 
@@ -1053,9 +1077,8 @@ it lives (`brokkr man serve`).
 
 With no `brokkr.toml`, the working directory is the project root and there
 is no `[bin]` section. Discovery, the bare index, and the sole-runnable and
-sole-package rules all still work. For running, building and installing
-binaries, configuration buys disambiguation, never capability. The one
-thing only a `brokkr.toml` provides is `install`'s post-install steps.
+sole-package rules all still work. A `brokkr.toml` can set defaults,
+declare run shortcuts and add post-install steps.
 
 ## Exit statuses
 

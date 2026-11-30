@@ -10,6 +10,7 @@
 
 use crate::lockfile::LockGuard;
 use crate::output::ConsoleSession;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -17,7 +18,7 @@ use std::time::Duration;
 use crate::build_info::InstallRoot;
 use crate::build_purpose::environment::worktree_env;
 use crate::cargo::metadata::{self, PackageId, Query};
-use crate::config::BinConfig;
+use crate::config::{BinConfig, RunShortcut};
 use crate::error::{DevError, EXIT_SUCCESS};
 use crate::launch::{Prepared, Receipt};
 use crate::output;
@@ -87,6 +88,54 @@ fn discover(
         .collect();
     let metadata = metadata::load(console, project_root, Query::workspace(), &env, None)?;
     runnables_of(&metadata)
+}
+
+/// Check configured shortcuts against the same workspace targets `run` sees.
+pub(crate) fn validate_shortcuts(
+    console: &ConsoleSession,
+    build_root: &Path,
+    shortcuts: &BTreeMap<String, RunShortcut>,
+) -> Result<(), DevError> {
+    if shortcuts.is_empty() {
+        return Ok(());
+    }
+    let discovered = discover(console, build_root, &[])?;
+    for (name, shortcut) in shortcuts {
+        if discovered
+            .runnables
+            .iter()
+            .any(|target| target.name == *name)
+        {
+            return Err(DevError::Config(format!(
+                "[bin.run.{name}] shortcut name conflicts with a runnable Cargo target"
+            )));
+        }
+        for (key, target) in [
+            ("bin", Some(shortcut.bin.as_str())),
+            ("with", shortcut.with.as_deref()),
+        ] {
+            let Some(target) = target else { continue };
+            let count = discovered
+                .runnables
+                .iter()
+                .filter(|r| r.name == target)
+                .count();
+            match count {
+                0 => {
+                    return Err(DevError::Config(format!(
+                        "[bin.run.{name}] {key} names {target:?}, which is not a runnable Cargo target"
+                    )));
+                }
+                1 => {}
+                _ => {
+                    return Err(DevError::Config(format!(
+                        "[bin.run.{name}] {key} names {target:?}, shared by {count} runnable Cargo targets"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether an example target builds an executable. Cargo classifies an

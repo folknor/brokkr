@@ -58,11 +58,8 @@ pub fn load(
     console: &ConsoleSession,
     project_root: &Path,
 ) -> Result<(Project, DevConfig, project_config::ProjectConfig), DevError> {
-    let (root, sources) = compose(console, &project_root.join("brokkr.toml"))?;
-    let project = parse_project(&root)?;
-    let project_config = project_config::ProjectConfig::parse(console, &project, &root)?;
-    let config = parse_dev_config(&root, &sources)?;
-    refuse_gate_scripts_without_gate(&config, sources.user_layer().map(|u| &u.script_check_names))?;
+    let (project, config, project_config, _) =
+        load_with_sources(console, project_root, project_root)?;
     Ok((project, config, project_config))
 }
 
@@ -277,6 +274,16 @@ fn parse_bin(
              compiles the install packages, so list them."
                 .into(),
         ));
+    }
+    for (name, shortcut) in &cfg.run {
+        if name.is_empty() || name.starts_with('-') || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(DevError::Config(format!(
+                "[bin.run] shortcut name {name:?} must be a nonempty word without a leading hyphen"
+            )));
+        }
+        if shortcut.args.iter().any(|arg| arg.contains('\0')) {
+            return Err(DevError::Config(format!("[bin.run.{name}] args cannot contain NUL bytes")));
+        }
     }
     Ok(Some(cfg))
 }

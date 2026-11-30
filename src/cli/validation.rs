@@ -163,7 +163,7 @@ mod tests {
              params.n = { free = true }\n",
         )
         .unwrap();
-        let (_, config, _, _) = crate::config::load_with_sources(console, &dir).unwrap();
+        let (_, config, _, _) = crate::config::load_with_sources(console, &dir, &dir).unwrap();
         let bench = CommandId::Bench.spec();
         let reads = |cli: &Cli| {
             let Command::Bench(command) = &cli.command else {

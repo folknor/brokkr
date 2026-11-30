@@ -755,7 +755,8 @@ workspace_dep_ignore = ["lychee", "cargo-*", "backtest"]
 ## bin
 
 The optional `[bin]` table sets shared defaults for `brokkr run` and
-`brokkr install`. Both commands discover their targets from cargo metadata:
+`brokkr install` and names run shortcuts. Both commands discover their
+targets from cargo metadata:
 every workspace bin target, and for `run` every executable example target,
 is runnable by name with no config at all. The table curates what discovery
 leaves ambiguous:
@@ -786,6 +787,7 @@ The keys:
 - **`install_feature_check`**: when `brokkr check` compiles the `install`
   packages' bins under package-mode feature unification. See
   "install_feature_check" below.
+- **`[bin.run.NAME]`** defines a run shortcut. See `brokkr man config bin-run`.
 
 **profile.** `profile` wins over `debug` when both are set, with a warning,
 since `include` composition can leave both set from different layers.
@@ -807,6 +809,34 @@ profile. The key requires an explicit `install` list; without one it is a
 load error. This is the member-check phase run over the install set: a
 `[member_check]` table supersedes it, and setting both is a load error. See
 `brokkr man test-lanes member_check`.
+
+### run
+
+Each `[bin.run.NAME]` table gives `brokkr run NAME` a target, an optional
+`--with` peer and optional leading program arguments. For example, declare
+these shortcuts to run the verifier, list library entries or download data.
+
+```toml
+[bin.run.verify]
+bin = "pbfhogg-verify"
+with = "pbfhogg"
+
+[bin.run.library]
+bin = "pbfhogg-library"
+with = "pbfhogg-harness"
+args = ["list"]
+
+[bin.run.download]
+bin = "pbfhogg-datasets"
+with = "pbfhogg"
+args = ["download"]
+```
+
+`bin` is required. brokkr checks `bin` and any `with` against Cargo's
+workspace targets when it loads the config. Each must name a unique bin
+or executable example. The shortcut name must be a nonempty word without
+a leading hyphen, and brokkr refuses a name that matches a runnable target.
+Each string in `args` is one argument. See `brokkr man run shortcuts`.
 
 ## install
 

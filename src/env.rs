@@ -739,7 +739,7 @@ expected = "pass"
             root.join("local.toml"),
             "[bench.parse]\nscript = 'x = 1'\niterations = 7\n",
         )?;
-        let (_, config, project, _) = crate::config::load_with_sources(console, &root)?;
+        let (_, config, project, _) = crate::config::load_with_sources(console, &root, &root)?;
         let mut report = Vec::new();
         write_effective_policies(&mut report, "policy-test", &config, &project)?;
         let report = String::from_utf8(report)?;
@@ -915,7 +915,7 @@ expected = "pass"
             "project = \"brokkr\"\n[buildhost]\ntarget = \"fast/target\"\n",
         )
         .unwrap();
-        let (_, config, _, _) = crate::config::load_with_sources(console, &root).unwrap();
+        let (_, config, _, _) = crate::config::load_with_sources(console, &root, &root).unwrap();
         let target = resolve_target_dir(&config, "buildhost", &root, || {
             panic!("host target should have skipped Cargo")
         });
