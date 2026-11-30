@@ -1795,9 +1795,13 @@ pub(crate) fn run_passthrough_full_env(
         env,
         ChildIsolation::Inherit,
     );
-    passthrough(console, &program.to_string_lossy(), Some(lock), ChildIsolation::Inherit, |notify| {
-        crate::process::spawn::spawn_full_env(console, cmd, notify)
-    })
+    passthrough(
+        console,
+        &program.to_string_lossy(),
+        Some(lock),
+        ChildIsolation::Inherit,
+        |notify| crate::process::spawn::spawn_full_env(console, cmd, notify),
+    )
 }
 
 fn passthrough(
