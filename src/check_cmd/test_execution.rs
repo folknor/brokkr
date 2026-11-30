@@ -906,7 +906,7 @@ impl BuildVerifier {
         cancelled: &dyn Fn() -> bool,
     ) -> Option<crate::test_runner::GateState> {
         use crate::test_runner::GateState;
-        use std::sync::mpsc::{self, RecvTimeoutError};
+        use std::sync::mpsc;
 
         if cancelled() {
             return None;
@@ -924,8 +924,20 @@ impl BuildVerifier {
             return Some(GateState::Failed(format!("cannot start artifact comparison: {error}")));
         }
 
+        Self::poll_verdict(|wait| receive.recv_timeout(wait), cancelled)
+    }
+
+    // The timed receive wakes on a verdict. Its interval bounds how long a
+    // quiet worker can delay observing drain cancellation.
+    fn poll_verdict(
+        mut receive: impl FnMut(Duration) -> Result<crate::test_runner::GateState, std::sync::mpsc::RecvTimeoutError>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<crate::test_runner::GateState> {
+        use crate::test_runner::GateState;
+        use std::sync::mpsc::RecvTimeoutError;
+
         while !cancelled() {
-            match receive.recv_timeout(BUILD_VERIFIER_POLL) {
+            match receive(BUILD_VERIFIER_POLL) {
                 Ok(verdict) => return (!cancelled()).then_some(verdict),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
@@ -954,6 +966,30 @@ impl BuildVerifier {
             Err(e) => crate::test_runner::GateState::Failed(e.to_string()),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn build_verifier_cancellation_discards_a_verdict_arriving_after_the_poll() {
+    use crate::test_runner::GateState;
+    use std::cell::Cell;
+    use std::sync::mpsc::RecvTimeoutError;
+
+    let polls = Cell::new(0);
+    let verdict = BuildVerifier::poll_verdict(
+        |wait| {
+            assert_eq!(wait, BUILD_VERIFIER_POLL);
+            polls.set(polls.get() + 1);
+            if polls.get() == 1 {
+                Err(RecvTimeoutError::Timeout)
+            } else {
+                Ok(GateState::Clean)
+            }
+        },
+        &|| polls.get() == 2,
+    );
+    assert_eq!(polls.get(), 2);
+    assert!(verdict.is_none());
 }
 
 /// What a gated serial run's build verdict means once cargo is done.

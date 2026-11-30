@@ -78,9 +78,9 @@ The server binds its listen address before it creates the database directory
 or opens the store. It takes the file lock and migrates before answering
 requests. It checks the schema before requesting WAL mode. A second server
 on the same file exits at once naming the lock. On startup stderr shows
-the bound address, protocol and effective admission limits. Failure logs
-carry a server-local request ID where a connection was accepted. Busy
-replies and connection-cap refusals have separate cumulative counts.
+the bound address, protocol, effective admission limits and I/O worker count.
+Failure logs carry a server-local request ID where a connection was accepted.
+Busy replies and connection-cap refusals have separate cumulative counts.
 The server can drop log messages if stderr stalls and the queue fills.
 There is no access log.
 
@@ -217,8 +217,8 @@ The declaration has three keys:
   the declaration, executable digest, restart command and probes. It uses
   the monotonic clock, so time asleep doesn't count. Once the declaration is
   known, deploy stops waiting for its work within a second of the deadline.
-  It starts no restart after the deadline. Writing the last line can still
-  wait on a caller that doesn't read its output.
+  It starts no restart after the deadline. The success line includes the
+  resolved deadline and can wait on a caller that doesn't read its output.
 
 Deploy reads at most 64 KiB of declaration text and accepts regular files,
 including links to them. It allows up to 5s to load the declaration before

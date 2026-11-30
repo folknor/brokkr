@@ -917,6 +917,7 @@ fn run_nextest_engine(
         None => crate::cpu_topology::current().os_logical_parallelism(),
     };
     runner_builder.set_test_threads(nextest_runner::config::elements::TestThreads::Count(count));
+    output::detail(&format!("nextest sweep {label:?} uses {count} test threads"));
     let run_id = nextest_runner::helpers::force_or_new_run_id();
     let runner = runner_builder
         .build(

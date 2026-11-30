@@ -109,7 +109,7 @@ pub(crate) fn run() -> Result<(), String> {
         error => error.to_string(),
     })??;
     deploy_notice(&format!(
-        "the declared endpoint answers with this build ({digest})"
+        "the declared endpoint answers with this build ({digest}) within its {timeout}s deploy deadline"
     ));
     Ok(())
 }

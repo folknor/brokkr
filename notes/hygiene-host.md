@@ -28,14 +28,3 @@ Sites: `src/output/console.rs`.
 The shared printers submit typed events to a process-wide session.
 Enforcement: pass the session explicitly to output producers.
 Reported by: host-fs-output, config-cli-startup.
-
-## HOST-029 - Tunable policies are not uniformly typed
-
-Sites: the platform tunables index in `reference/check-internals.md`,
-`src/test_runner/run.rs`, `src/check_cmd/test_execution.rs`, and
-`src/check_cmd/watchdog.rs`.
-Enforcement: surface resolved values for policies with host or config
-overrides. Inject clocks and waits in the remaining timing loops, including
-listing and build-verifier polling and the watchdog's threaded report and
-cleanup waits.
-Reported by: all thirteen scopes.

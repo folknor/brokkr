@@ -395,7 +395,9 @@ where
         })
     };
 
-    let waited = wait_child(&mut child, &handle, program, abort, &context);
+    let waited = wait_child(&mut child, &handle, program, abort, &context, |wait| {
+        handle.wait_exit(wait);
+    });
     drop(reaper);
     if waited.is_err() {
         cancel.store(true, Ordering::Release);
@@ -512,6 +514,7 @@ fn wait_child(
     program: &str,
     abort: Option<&AtomicBool>,
     context: &RunContext,
+    wait_exit: impl Fn(Duration),
 ) -> Result<(std::process::ExitStatus, bool, bool), DevError> {
     // Exit wakes the wait through the leader's pidfd; the poll interval only
     // bounds how late a stop or a sibling's abort is noticed. Without a pidfd
@@ -533,7 +536,7 @@ fn wait_child(
                             cleanup_failed_wait(child, handle, program, observed_child, error)
                         });
                 }
-                handle.wait_exit(WATCHDOG_POLL);
+                wait_exit(WATCHDOG_POLL);
             }
             Err(error) => {
                 return Err(cleanup_failed_wait(
@@ -594,6 +597,61 @@ impl ListingRun {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ListingExit {
+    Reaped(std::process::ExitStatus),
+    Interrupted,
+    TimedOut,
+}
+
+// Poll the exit first so an already reaped child wins the wall deadline.
+// The start includes spawn and stream setup. Signal and reap stay with the caller.
+fn poll_listing(
+    started: Instant,
+    wall: Duration,
+    mut try_wait: impl FnMut() -> std::io::Result<Option<std::process::ExitStatus>>,
+    stopped: impl Fn() -> bool,
+    now: impl Fn() -> Instant,
+    sleep: impl Fn(Duration),
+) -> std::io::Result<ListingExit> {
+    loop {
+        if let Some(status) = try_wait()? {
+            return Ok(ListingExit::Reaped(status));
+        }
+        if stopped() {
+            return Ok(ListingExit::Interrupted);
+        }
+        if now().saturating_duration_since(started) >= wall {
+            return Ok(ListingExit::TimedOut);
+        }
+        sleep(LISTING_POLL);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn listing_polls_until_its_wall_and_prefers_a_ready_exit() -> std::io::Result<()> {
+    use std::cell::Cell;
+    use std::os::unix::process::ExitStatusExt;
+
+    let start = Instant::now();
+    let now = Cell::new(start + LISTING_POLL);
+    let wall = LISTING_POLL * 2;
+    let result = poll_listing(start, wall, || Ok(None), || false, || now.get(), |wait| {
+        assert_eq!(wait, LISTING_POLL);
+        now.set(now.get() + wait);
+    })?;
+    assert_eq!(result, ListingExit::TimedOut);
+    assert_eq!(now.get(), start + wall);
+
+    let status = std::process::ExitStatus::from_raw(0);
+    let result = poll_listing(start, wall, || Ok(Some(status)), || true, || now.get(), |_| {
+        unreachable!("the child has already exited");
+    })?;
+    assert_eq!(result, ListingExit::Reaped(status));
+    Ok(())
+}
+
 /// Run a prebuilt test binary to list its tests, under a wall deadline.
 #[allow(clippy::too_many_lines)] // One listing run: spawn, drain, deadline, ending.
 pub(crate) fn run_listing(
@@ -631,31 +689,33 @@ pub(crate) fn run_listing(
         program: program.into(),
         error,
     };
-    let mut timed_out = false;
-    let waited = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Ok(status),
-            Ok(None) => {
-                if context.stop.is_requested() {
-                    kill_group();
-                    child.wait().ok();
-                    break Err(DevError::Interrupted);
-                }
-                if start.elapsed() >= wall {
-                    kill_group();
-                    timed_out = true;
-                    break child.wait().map_err(spawn_err);
-                }
-                thread::sleep(LISTING_POLL);
+    let polled = poll_listing(
+        start,
+        wall,
+        || child.try_wait(),
+        || context.stop.is_requested(),
+        Instant::now,
+        thread::sleep,
+    );
+    let timed_out = matches!(polled, Ok(ListingExit::TimedOut));
+    let waited = match polled {
+        Ok(ListingExit::Reaped(status)) => Ok(status),
+        Ok(ListingExit::Interrupted) => {
+            kill_group();
+            child.wait().ok();
+            Err(DevError::Interrupted)
+        }
+        Ok(ListingExit::TimedOut) => {
+            kill_group();
+            child.wait().map_err(spawn_err)
+        }
+        Err(error) => {
+            // ECHILD says the PID is no longer ours to signal by number.
+            if error.raw_os_error() != Some(libc::ECHILD) {
+                kill_group();
+                child.wait().ok();
             }
-            Err(error) => {
-                // ECHILD says the PID is no longer ours to signal by number.
-                if error.raw_os_error() != Some(libc::ECHILD) {
-                    kill_group();
-                    child.wait().ok();
-                }
-                break Err(spawn_err(error));
-            }
+            Err(spawn_err(error))
         }
     };
     drop(reaper);

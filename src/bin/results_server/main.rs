@@ -257,6 +257,7 @@ fn serve(args: &ServeArgs) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| format!("cannot start the async runtime: {e}"))?;
+    let io_workers = runtime.metrics().num_workers();
     runtime.block_on(async {
         let listener = tokio::net::TcpListener::bind(args.listen)
             .await
@@ -274,7 +275,7 @@ fn serve(args: &ServeArgs) -> Result<(), String> {
             store::wire::PROTOCOL_VERSION
         ));
         log(&format!(
-            "serve limits: {limits:?}; byte reservation permits: {budget}"
+            "serve limits: {limits:?}; byte reservation permits: {budget}; I/O workers: {io_workers}"
         ));
         let shared = Arc::new(http::Shared::new(limits, budget, queue, identity));
         http::serve(listener, shared, worker_gone, std::future::pending()).await

@@ -52,6 +52,7 @@ use crate::test_runner::ceilings::UNWIND_GRACE;
 
 use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 
 crate::policy::declare! {
     WATCHDOG_POLICIES in "src/check_cmd/watchdog.rs" {
@@ -63,6 +64,35 @@ crate::policy::declare! {
             "Check watchdog console wait for the process report";
         const BACKSTOP_CLEANUP_BUDGET: Seconds = 5;
             "Check watchdog backstop budget for tree restoration and history";
+    }
+}
+
+// Keep channel wakeups and the disarm unpark in production. Tests can advance
+// the monotonic clock and expire either type of wait without sleeping.
+trait WatchdogTiming: Clone + Send + 'static {
+    fn now(&self) -> Instant;
+    fn park(&self, wait: Duration);
+    fn receive<T>(&self, receiver: &Receiver<T>, wait: Duration) -> Result<T, RecvTimeoutError>;
+
+    fn remaining(&self, started: Instant, budget: Duration) -> Duration {
+        budget.saturating_sub(self.now().saturating_duration_since(started))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SystemWatchdogTiming;
+
+impl WatchdogTiming for SystemWatchdogTiming {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn park(&self, wait: Duration) {
+        std::thread::park_timeout(wait);
+    }
+
+    fn receive<T>(&self, receiver: &Receiver<T>, wait: Duration) -> Result<T, RecvTimeoutError> {
+        receiver.recv_timeout(wait)
     }
 }
 
@@ -127,9 +157,14 @@ fn active_check_run() -> Option<Arc<CheckRun>> {
 }
 
 impl CheckRun {
+    #[cfg(test)]
     fn new(limit: Option<Duration>) -> Self {
+        Self::new_at(limit, Instant::now())
+    }
+
+    fn new_at(limit: Option<Duration>, started: Instant) -> Self {
         Self {
-            started: Instant::now(),
+            started,
             limit,
             clock: AtomicU64::new(0),
             disarm: AtomicBool::new(false),
@@ -313,42 +348,26 @@ impl CheckWatchdog {
 
     /// An optional whole-run limit plus the ceiling on each entered phase.
     pub(crate) fn arm_for(command: &'static str, limit: Option<Duration>) -> Result<Self, DevError> {
-        let run = Arc::new(CheckRun::new(limit));
+        let timing = SystemWatchdogTiming;
+        let run = Arc::new(CheckRun::new_at(limit, timing.now()));
         let interrupts = crate::shutdown::SigtermGuard::install();
         let worker = Arc::clone(&run);
         let thread = std::thread::Builder::new()
             .name("check-watchdog".into())
             .spawn(move || {
-                loop {
-                    let disarmed = worker.disarm.load(Ordering::Acquire);
-                    // Drop can follow a foreground expiry before the worker's
-                    // next poll. A published stop still belongs to this worker.
-                    let deadline = if disarmed {
-                        worker.fired()
-                    } else {
-                        worker.poll_deadline(Instant::now())
+                if let Some(deadline) = wait_for_check_deadline(&worker, &timing) {
+                    let why = match deadline.phase {
+                        None => format!(
+                            "{command} exceeded its {} whole-run ceiling",
+                            output::format_duration(deadline.at.duration_since(worker.started)),
+                        ),
+                        Some(phase) => format!(
+                            "{command}'s {} phase exceeded its {} ceiling",
+                            phase.as_str(),
+                            output::format_duration(phase.ceiling()),
+                        ),
                     };
-                    if let Some(deadline) = deadline {
-                        let why = match deadline.phase {
-                            None => format!(
-                                "{command} exceeded its {} whole-run ceiling",
-                                output::format_duration(deadline.at.duration_since(worker.started)),
-                            ),
-                            Some(phase) => format!(
-                                "{command}'s {} phase exceeded its {} ceiling",
-                                phase.as_str(),
-                                output::format_duration(phase.ceiling()),
-                            ),
-                        };
-                        fire(why, &worker);
-                        return;
-                    }
-                    let clock = worker.clock.load(Ordering::Acquire);
-                    if disarmed || clock & (STOP_MASK | VERDICT_SEALED) == VERDICT_SEALED {
-                        return;
-                    }
-                    // Drop unparks the worker so a normal join skips the wait.
-                    std::thread::park_timeout(CHECK_CLOCK_POLL);
+                    fire(why, &worker, &timing);
                 }
             })
             .map_err(|error| DevError::Spawn {
@@ -389,20 +408,39 @@ impl Drop for CheckWatchdog {
     }
 }
 
+fn wait_for_check_deadline(run: &CheckRun, timing: &impl WatchdogTiming) -> Option<WatchdogDeadline> {
+    loop {
+        // Drop can follow a foreground expiry before the worker's next poll.
+        // A published stop still belongs to this worker.
+        if run.disarm.load(Ordering::Acquire) {
+            return run.fired();
+        }
+        if let Some(deadline) = run.poll_deadline(timing.now()) {
+            return Some(deadline);
+        }
+        if run.clock.load(Ordering::Acquire) & (STOP_MASK | VERDICT_SEALED) == VERDICT_SEALED {
+            return None;
+        }
+        // Drop unparks the worker so a normal join skips the wait.
+        timing.park(CHECK_CLOCK_POLL);
+    }
+}
+
 /// Start best-effort diagnostics and stop the run after publishing expiry.
-fn fire(why: String, run: &Arc<CheckRun>) {
+fn fire(why: String, run: &Arc<CheckRun>, timing: &impl WatchdogTiming) {
     let (unwind, finished) = std::sync::mpsc::channel();
-    let started = std::time::Instant::now();
+    let started = timing.now();
+    let backstop_timing = timing.clone();
     // The sweep discovers and verifies process identities via /proc.
     // A slow or stuck procfs read must not prevent the parent from exiting.
     // The hold's optional cgroup includes the parent and cannot replace the
     // sweep without also killing brokkr during cleanup.
     let backstop = spawn_watchdog_worker("check-watchdog-backstop", move || {
         if !matches!(
-            finished.recv_timeout(UNWIND_GRACE.saturating_sub(started.elapsed())),
+            backstop_timing.receive(&finished, backstop_timing.remaining(started, UNWIND_GRACE)),
             Ok(UnwindResult::Complete)
         ) {
-            backstop_exit();
+            backstop_exit(&backstop_timing);
         }
     });
     let journal_run = Arc::clone(run);
@@ -411,20 +449,28 @@ fn fire(why: String, run: &Arc<CheckRun>) {
         move || journal_run.journal.write_watchdog_marker(),
         collect_in_flight,
         output::error_forced,
+        timing.clone(),
     );
+    let effects = FireEffects {
+        now: &|| timing.now(),
+        wait: &|wait| timing.park(wait),
+        shutdown: &crate::shutdown::request_shutdown,
+        kill: &|| crate::shutdown::kill_descendants(std::process::id()),
+        backstop: &|| backstop_exit(timing),
+    };
     if let Some(backstop) = backstop {
         if fire_with(&run.disarm, UNWIND_GRACE, &diagnostics, &FireEffects {
             backstop: &|| {
                 unwind.send(UnwindResult::Expired).ok();
             },
-            ..FireEffects::REAL
+            ..effects
         }) {
             unwind.send(UnwindResult::Complete).ok();
         }
         backstop.join().ok();
     } else {
         // Fall back to the timer on this thread if a worker cannot start.
-        fire_with(&run.disarm, UNWIND_GRACE, &diagnostics, &FireEffects::REAL);
+        fire_with(&run.disarm, UNWIND_GRACE, &diagnostics, &effects);
     }
 }
 
@@ -440,18 +486,6 @@ struct FireEffects<'a> {
     shutdown: &'a dyn Fn(),
     kill: &'a dyn Fn() -> usize,
     backstop: &'a dyn Fn(),
-}
-
-impl FireEffects<'static> {
-    const REAL: Self = Self {
-        now: &Instant::now,
-        wait: &std::thread::park_timeout,
-        shutdown: &crate::shutdown::request_shutdown,
-        kill: &|| crate::shutdown::kill_descendants(std::process::id()),
-        backstop: &|| {
-            backstop_exit();
-        },
-    };
 }
 
 fn fire_with(
@@ -499,6 +533,7 @@ impl WatchdogDiagnostics {
         append_journal: impl FnOnce() + Send + 'static,
         collect_report: impl FnOnce() -> String + Send + 'static,
         emit: impl Fn(&str) + Send + 'static,
+        timing: impl WatchdogTiming,
     ) -> Self {
         // The deadline marker can stall in the filesystem. Start its write
         // separately so a blocked report or console cannot suppress it.
@@ -510,13 +545,13 @@ impl WatchdogDiagnostics {
         let (kill_count, killed) = std::sync::mpsc::channel();
         let console = spawn_watchdog_worker("check-watchdog-output", move || {
             emit(&format!("{why} - stopping the run and signalling its live descendants"));
-            match report_rx.recv_timeout(REPORT_BUDGET) {
+            match timing.receive(&report_rx, REPORT_BUDGET) {
                 Ok(report) => emit(&report),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => emit(&format!(
+                Err(RecvTimeoutError::Timeout) => emit(&format!(
                     "the processes in flight could not be listed within {}s",
                     REPORT_BUDGET.as_secs()
                 )),
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+                Err(RecvTimeoutError::Disconnected) => {}
             }
             if let Ok(killed) = killed.recv() {
                 emit(&format!(
@@ -600,11 +635,13 @@ fn render_wait(wait: &crate::process::inflight::LockWait) -> String {
 
 /// Exit directly after a best-effort cleanup. The kernel releases the flock,
 /// and lockfile readers fail closed on the stale record.
-fn backstop_exit() -> ! {
+fn backstop_exit(timing: &impl WatchdogTiming) -> ! {
     let ended_at = std::time::SystemTime::now();
-    let ending = Instant::now();
+    let ending = timing.now();
+    let cleanup_timing = timing.clone();
     run_backstop_cleanup(
         BACKSTOP_CLEANUP_BUDGET,
+        timing,
         || {
             output::error_forced(&format!(
                 "watchdog shutdown did not finish within {}s; exiting {WATCHDOG_EXIT_CODE} directly",
@@ -615,7 +652,8 @@ fn backstop_exit() -> ! {
             crate::tree_policy::restore_active_hold();
             // History timing can block in procfs. Restore the hold first and
             // leave these reads inside the bounded cleanup worker.
-            let delay_ms = u64::try_from(ending.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let delay = cleanup_timing.now().saturating_duration_since(ending);
+            let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
             // The command history requires a numeric elapsed time.
             let elapsed_ms = process_age_ms().unwrap_or_default().saturating_sub(delay_ms);
             let raw_args = crate::startup::cli_argv()
@@ -636,11 +674,12 @@ fn backstop_exit() -> ! {
 }
 
 fn run_backstop_cleanup(
-    budget: std::time::Duration,
+    budget: Duration,
+    timing: &impl WatchdogTiming,
     notice: impl FnOnce() + Send + 'static,
     cleanup: impl FnOnce() + Send + 'static,
 ) {
-    let started = std::time::Instant::now();
+    let started = timing.now();
     drop(spawn_watchdog_worker("check-watchdog-exit-notice", notice));
     let (done, finished) = std::sync::mpsc::channel();
     drop(spawn_watchdog_worker("check-watchdog-cleanup", move || {
@@ -651,8 +690,8 @@ fn run_backstop_cleanup(
     // logging. Never join the worker on the timed exit path. A worker that
     // could not start, or did not finish, is said on a worker of its own, best
     // effort: the exit follows at once, and stderr may be what is blocked.
-    if finished
-        .recv_timeout(budget.saturating_sub(started.elapsed()))
+    if timing
+        .receive(&finished, timing.remaining(started, budget))
         .is_err()
     {
         drop(spawn_watchdog_worker("check-watchdog-cleanup-notice", || {
@@ -789,6 +828,79 @@ mod watchdog_tests {
 
     const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+    #[derive(Clone)]
+    struct ManualTiming {
+        now: std::cell::Cell<Instant>,
+        read_step: Duration,
+        waited: std::sync::mpsc::Sender<Duration>,
+    }
+
+    impl WatchdogTiming for ManualTiming {
+        fn now(&self) -> Instant {
+            let now = self.now.get();
+            self.now.set(now + self.read_step);
+            now
+        }
+
+        fn park(&self, wait: Duration) {
+            self.waited.send(wait).expect("poll wait");
+            self.now.set(self.now.get() + wait);
+        }
+
+        fn receive<T>(&self, _receiver: &Receiver<T>, wait: Duration) -> Result<T, RecvTimeoutError> {
+            self.waited.send(wait).ok();
+            Err(RecvTimeoutError::Timeout)
+        }
+    }
+
+    #[test]
+    fn watchdog_polls_the_injected_clock_to_expiry() {
+        let (waited, waits) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        let timing = ManualTiming {
+            now: std::cell::Cell::new(started),
+            read_step: Duration::ZERO,
+            waited,
+        };
+        let limit = CHECK_CLOCK_POLL * 2;
+        let run = CheckRun::new_at(Some(limit), started);
+        assert_eq!(
+            wait_for_check_deadline(&run, &timing),
+            Some(WatchdogDeadline { phase: None, at: started + limit })
+        );
+        assert_eq!(waits.try_iter().collect::<Vec<_>>(), [CHECK_CLOCK_POLL; 2]);
+    }
+
+    #[test]
+    fn blocked_report_expires_through_the_injected_receive() {
+        let (waited, waits) = std::sync::mpsc::channel();
+        let timing = ManualTiming {
+            now: std::cell::Cell::new(Instant::now()),
+            read_step: Duration::ZERO,
+            waited,
+        };
+        let (started, _report_started) = std::sync::mpsc::channel();
+        let (release_report, report) = blocked_watchdog_task(started, "report");
+        let (emit, lines) = std::sync::mpsc::channel();
+        let diagnostics = WatchdogDiagnostics::start(
+            "phase expired".into(),
+            || {},
+            move || {
+                report();
+                String::new()
+            },
+            move |line| emit.send(line.to_owned()).expect("diagnostic"),
+            timing,
+        );
+        diagnostics.kill_count.send(0).expect("send kill count");
+        assert_eq!(waits.recv_timeout(TEST_WAIT).expect("report wait"), REPORT_BUDGET);
+        diagnostics.console.expect("output thread").join().expect("output finished");
+        drop(release_report);
+        let lines: Vec<_> = lines.into_iter().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[1].contains("the processes in flight could not be listed"));
+    }
+
     #[test]
     fn blocked_firing_diagnostics_leave_shutdown_kills_and_backstop_runnable() {
         let (started_tx, started_rx) = std::sync::mpsc::channel();
@@ -805,6 +917,7 @@ mod watchdog_tests {
                     String::new()
                 },
                 move |_| emit(),
+                SystemWatchdogTiming,
             );
             // Model Drop already waiting in join. Blocked diagnostics must
             // keep the kill sweeps and backstop active through the grace.
@@ -856,14 +969,25 @@ mod watchdog_tests {
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (release_notice, notice) = blocked_watchdog_task(started_tx.clone(), "notice");
         let (release_cleanup, cleanup) = blocked_watchdog_task(started_tx, "cleanup");
+        let (waited, waits) = std::sync::mpsc::channel();
+        let setup = BACKSTOP_CLEANUP_BUDGET / 2;
         let (exiting, exit) = std::sync::mpsc::channel();
         let timer = std::thread::spawn(move || {
-            run_backstop_cleanup(std::time::Duration::ZERO, notice, cleanup);
+            let timing = ManualTiming {
+                now: std::cell::Cell::new(Instant::now()),
+                read_step: setup,
+                waited,
+            };
+            run_backstop_cleanup(BACKSTOP_CLEANUP_BUDGET, &timing, notice, cleanup);
             exiting.send(()).expect("exiting");
         });
         let mut started = [(); 2].map(|()| started_rx.recv_timeout(TEST_WAIT).expect("sink started"));
         started.sort_unstable();
         assert_eq!(started, ["cleanup", "notice"]);
+        assert_eq!(
+            waits.recv_timeout(TEST_WAIT).expect("cleanup wait"),
+            BACKSTOP_CLEANUP_BUDGET - setup
+        );
         exit.recv_timeout(TEST_WAIT).expect("ready to exit");
         drop((release_notice, release_cleanup));
         timer.join().expect("timer exits");

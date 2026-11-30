@@ -1050,9 +1050,13 @@ pub(crate) struct DepsCmd {
 // `brokkr env`'s arguments; see `Command::Env`.
 #[derive(Args)]
 pub(crate) struct EnvCmd {
-    /// Print the check, test and Cargo environment policy defaults in a Markdown table.
+    /// Print the built-in policy defaults in a Markdown table.
     #[arg(long)]
     pub(crate) policies: bool,
+
+    /// Also show policy values resolved for this host and project.
+    #[arg(long, requires = "policies")]
+    pub(crate) effective: bool,
 }
 
 // `brokkr results`'s arguments; see `Command::Results`.

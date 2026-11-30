@@ -87,6 +87,9 @@ The worker decodes the body, runs it through `wire::serve` and encodes the
 answer. The async threads move the store request and reply bytes. The worker
 runs every write serially under `BEGIN IMMEDIATE`.
 
+Startup reads the async worker count from the live Tokio runtime's metrics.
+Tokio chooses that count from the host or `TOKIO_WORKER_THREADS`.
+
 A job starts in the FIFO in `worker.rs`. The queue mutex serializes removal
 by the handler with the worker's deadline check and claim. Both use the
 runtime's monotonic clock. A drop guard withdraws the job when the handler

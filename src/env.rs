@@ -1,7 +1,8 @@
 //! `brokkr env`: collects host facts, tool versions, datasets and brokkr's
 //! own store sizes into one report and formats it. The host probes are
 //! `host`'s, the store observations `health`'s. `env --policies` renders the
-//! policy index without collecting host facts.
+//! built-in policy index. `--effective` adds the values resolved from the
+//! project config and host topology without collecting the full host report.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -83,11 +84,67 @@ pub fn collect(
     }
 }
 
-/// Print the built-in policy values without probing the host or running Cargo.
-pub(crate) fn cmd_policies() -> Result<(), DevError> {
+/// Print the built-in policy index and, when requested, its resolved companions.
+pub(crate) fn cmd_policies(effective: Option<&crate::project::Detection>) -> Result<(), DevError> {
     let mut report = Vec::new();
     crate::policy::write_index(&mut report)?;
+    if let Some(detection) = effective {
+        let hostname = crate::config::hostname()?;
+        write_effective_policies(
+            &mut report,
+            &hostname,
+            &detection.config,
+            &detection.project_config,
+        )?;
+    }
     output::write_stdout_bytes(&report)?;
+    Ok(())
+}
+
+fn write_effective_policies(
+    out: &mut impl Write,
+    hostname: &str,
+    config: &crate::config::DevConfig,
+    project: &crate::config::project_config::ProjectConfig,
+) -> io::Result<()> {
+    use crate::config::project_config::ProjectConfig;
+    use crate::profile::LaneBudget;
+
+    let topology = crate::cpu_topology::current();
+    let (parallel, source) = LaneBudget::CacheDomain.resolve();
+    writeln!(out, "\n## Effective values for {hostname:?}")?;
+    writeln!(out, "\n- Retained worktrees: {}", config.worktree_keep(hostname))?;
+    writeln!(out, "- Default parallel test budget: {parallel}{source}")?;
+    writeln!(out, "- Default nextest threads: {}", topology.os_logical_parallelism())?;
+    writeln!(out, "- Artifact hash worker limit: {}", crate::test_runner::hash_reader_count())?;
+    for sweep in &config.check {
+        if let Some(policy) = sweep.parallel {
+            let (budget, source) = policy.lane_budget().resolve();
+            writeln!(
+                out,
+                "- Parallel test budget for sweep {:?}: {budget}{source}",
+                sweep.name
+            )?;
+        }
+    }
+    for (name, bench) in &config.benches {
+        writeln!(out, "- Script bench iterations for {name:?}: {}", bench.iterations)?;
+    }
+    if let ProjectConfig::Litehtml(litehtml) = project {
+        let ratio = crate::policy::Value::Ratio(litehtml.effective_fallback_aspect_ratio());
+        writeln!(out, "- Litehtml placeholder fallback aspect ratio: {ratio}")?;
+        writeln!(out, "- Litehtml default viewport width: {} px", litehtml.viewport_width)?;
+        for fixture in &litehtml.fixtures {
+            if fixture.viewport_width.is_some() {
+                let width = fixture.resolved_viewport_width(litehtml);
+                writeln!(
+                    out,
+                    "- Litehtml viewport width for fixture {:?}: {width} px",
+                    fixture.id
+                )?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -625,6 +682,51 @@ mod tests {
     use super::*;
     use crate::host::cpu::{format_ghz, parse_cpuinfo};
     use crate::host::kernel::extract_kernel_version;
+
+    #[test]
+    fn effective_policies_use_the_named_hosts_and_composed_project_values() -> Result<(), Box<dyn std::error::Error>> {
+        let root = crate::test_scratch::scratch("env", "effective_policies");
+        std::fs::write(root.join("brokkr.toml"), r#"
+project = "litehtml-rs"
+include = ["local.toml"]
+
+[host.policy-test]
+worktree_keep = 13
+
+[[check]]
+name = "wide"
+parallel = { budget = 21 }
+
+[litehtml]
+viewport_width = 900
+mode = "default"
+pixel_diff_threshold = 1.0
+element_match_threshold = 90.0
+fallback_aspect_ratio = 1.25
+
+[[litehtml.fixture]]
+id = "narrow"
+path = "narrow.html"
+viewport_width = 640
+expected = "pass"
+"#)?;
+        std::fs::write(root.join("local.toml"), "[bench.parse]\nscript = 'x = 1'\niterations = 7\n")?;
+        let (_, config, project, _) = crate::config::load_with_sources(&root)?;
+        let mut report = Vec::new();
+        write_effective_policies(&mut report, "policy-test", &config, &project)?;
+        let report = String::from_utf8(report)?;
+        for expected in [
+            "Retained worktrees: 13",
+            "Parallel test budget for sweep \"wide\": 21",
+            "Script bench iterations for \"parse\": 7",
+            "Litehtml placeholder fallback aspect ratio: 1.25:1",
+            "Litehtml default viewport width: 900 px",
+            "Litehtml viewport width for fixture \"narrow\": 640 px",
+        ] {
+            assert!(report.contains(expected), "missing {expected:?} in {report}");
+        }
+        Ok(())
+    }
 
     fn space(available: u64, total: u64) -> Space {
         Space {

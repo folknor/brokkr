@@ -1382,13 +1382,25 @@ declarations and the JSON policy files the browser and prepare scripts read.
 Refresh the table when adding or changing a declaration. The index test
 compares the generated table with this page.
 
+`brokkr env --policies --effective` appends host and project values to the
+generated table. It uses the same resolvers as worktree retention, test
+concurrency and litehtml rendering. The nextest run log records the thread
+count passed to the engine after profile resolution. Bench iteration counts
+come from the composed benches before any invocation-specific override. The results
+server reports the live runtime's worker count at serve startup and the
+resolved deployment deadline on successful deploy.
+
 `phase_ceiling` assigns the phase tiers in `src/test_runner/ceilings.rs`.
 The focused-test run log records the applied `--timeout` value when supplied.
-The watchdog's phase countdown takes an explicit timestamp. Its kill loop
-takes a clock and wait function through `FireEffects`, so tests can advance
-the unwind grace without sleeping. Scoped textlint rules flag literal
-durations, capture and journal byte caps, and script budgets at call sites
-covered by the index.
+Listing polls take a monotonic clock and sleeper. The build verifier polls
+through an injected timed receive. The check watchdog takes an explicit
+timestamp for phase countdowns and uses `WatchdogTiming` for deadline polls
+and threaded report, unwind and cleanup waits. The kill loop takes its
+clock, wait and process effects through `FireEffects`. Production retains
+the timer's unpark on disarm and the channel's wake on a worker result.
+
+Scoped textlint rules flag literal durations, capture and journal byte
+caps, and script budgets at call sites covered by the index.
 
 <!-- BEGIN GENERATED POLICY INDEX -->
 | Policy | Default | Override | Owner |
@@ -1662,10 +1674,9 @@ covered by the index.
 <!-- END GENERATED POLICY INDEX -->
 
 Litehtml requires a project viewport width and accepts a per-fixture
-override. The results server uses Tokio's host-sized worker pool. The lock
-service reads `/proc/self/status` without an explicit byte cap. Shutdown
-keeps one record per registered process group. The trim command waits for
-the helper without a trim deadline.
+override. The lock service reads `/proc/self/status` without an explicit
+byte cap. Shutdown keeps one record per registered process group. The trim
+command waits for the helper without a trim deadline.
 
 ## Clippy and rustdoc phases
 
