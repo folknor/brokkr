@@ -81,9 +81,12 @@ files. Structural test-code scoping uses the Rust extension.
 
 The matcher holds the current file's masks and one rule's context index.
 The scan retains only admitted sentinel paths and bounded findings. The
-input budget counts selected bytes, and the search budget charges linear
-passes and the remaining bounded input of each multiline search. A limit
-yields an incomplete result so partial findings cannot certify the phase.
+input budget counts selected bytes. Each multiline rule has a fresh time
+budget per file for regex searches after the first in each eligible span.
+The matcher measures thread CPU time and falls back to elapsed time if the
+CPU clock is unavailable. Linear passes and the first search in each
+disjoint span run within the source byte limits. A limit yields an
+incomplete result so partial findings cannot certify the phase.
 
 ## Invocation selection
 
@@ -1625,7 +1628,7 @@ caps, and script budgets at call sites covered by the index.
 | Textlint binary prefix probe | 8000 bytes | Fixed | `src/textlint.rs` |
 | Textlint per-file source limit | 4194304 bytes | Fixed | `src/textlint.rs` |
 | Textlint aggregate selected source limit | 134217728 bytes | Fixed | `src/textlint.rs` |
-| Textlint search and projection work limit, in input byte visits | 3221225472 bytes | Fixed | `src/textlint.rs` |
+| Textlint multiline repeat search time limit per file and rule | 1s | Fixed | `src/textlint.rs` |
 | Textlint retained finding limit | 20000 | Fixed | `src/textlint.rs` |
 | Minimum Cargo minor version for cross-target doctests | 89 | Fixed | `src/target_platform.rs` |
 | Lock acquisition poll | 100 ms | Fixed | `src/lock/hold_protocol.rs` |

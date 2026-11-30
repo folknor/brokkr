@@ -350,8 +350,9 @@ line.
 at load. `must_scan` admits a file per line, as for any rule.
 
 One regex search is linear in the text it searches. Iterating multiline
-matches can rescan the remaining text after each hit. A work budget bounds
-that iteration. A line rule searches once per line.
+matches can rescan the remaining text after each hit. Each rule has a search
+time budget per file for the searches after the first in each eligible span.
+Exhaustion makes the scan incomplete. A line rule searches once per line.
 
 brokkr decodes a matched file that isn't valid UTF-8 lossily and scans it.
 ASCII, which patterns are written against, survives verbatim, and an invalid

@@ -103,8 +103,8 @@ crate::policy::declare! {
         "Textlint per-file source limit";
         const MAX_INPUT_BYTES: Bytes(usize) = 128 * 1024 * 1024;
         "Textlint aggregate selected source limit";
-        const MAX_MATCH_WORK: Bytes(usize) = 3 * 1024 * 1024 * 1024;
-        "Textlint search and projection work limit, in input byte visits";
+        const MAX_MULTILINE_RESEARCH: Seconds = 1;
+        "Textlint multiline repeat search time limit per file and rule";
         const MAX_FINDINGS: Count(usize) = 20_000;
         "Textlint retained finding limit";
     }
@@ -133,7 +133,6 @@ impl ScanLimit {
 
 struct ScanBudget {
     input_left: usize,
-    work_left: usize,
     findings_left: usize,
 }
 
@@ -141,18 +140,12 @@ impl ScanBudget {
     fn new() -> Self {
         Self {
             input_left: MAX_INPUT_BYTES,
-            work_left: MAX_MATCH_WORK,
             findings_left: MAX_FINDINGS,
         }
     }
 
     fn input(&mut self, bytes: usize) -> Result<(), ScanLimit> {
         self.input_left = self.input_left.checked_sub(bytes).ok_or(ScanLimit::Input)?;
-        Ok(())
-    }
-
-    fn work(&mut self, bytes: usize) -> Result<(), ScanLimit> {
-        self.work_left = self.work_left.checked_sub(bytes).ok_or(ScanLimit::Work)?;
         Ok(())
     }
 
@@ -2202,23 +2195,114 @@ mod tests {
     }
 
     #[test]
-    fn multiline_work_exhaustion_preserves_previous_findings() {
-        let mut budget = ScanBudget {
-            work_left: 132,
-            ..ScanBudget::new()
-        };
-        let compiled = compile_rule(&multiline("bad")).unwrap();
-        let mut findings = Vec::new();
-        let result = matcher::scan_file(
-            Path::new("lib.rs"),
-            "bad bad bad\n",
-            &[&compiled],
-            FileClass::default(),
-            &mut budget,
-            &mut findings,
+    fn large_rust_module_completes_with_multiline_rules_and_gates() {
+        use std::fmt::Write as _;
+
+        let console = &crate::output::ConsoleSession::new();
+        let root = crate::scope::test_git_tree(console, "textlint", "large_rust_module");
+        let path = "src/readers.rs";
+        let mut source = String::from(
+            r#"//! Readers for the fields of a binary record.
+use std::io;
+fn legacy_error(e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("legacy header"))
+}
+"#,
         );
-        assert!(matches!(result, Err(ScanLimit::Work)));
-        assert_eq!(findings.len(), 1);
+        for field in 0..2_999 {
+            writeln!(
+                source,
+                r#"
+/// Read field {field} of the record.
+fn read_{field}(input: &[u8]) -> io::Result<u32> {{
+    parse_field(input, {field}).map_err(|e| {{
+        // The wire error needs the field name.
+        io::Error::new(
+            e.kind(), format!("café field {field}: {{e}}"),
+        )
+    }})
+}}"#
+            )
+            .unwrap();
+        }
+        source.push_str(
+            r#"fn read_tail(e: io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("tail"))
+}
+#[cfg(test)]
+fn test_error(e: io::Error) { io::Error::new(e.kind(), format!("test")); }
+"#,
+        );
+        assert_eq!(source.lines().count(), 30_000);
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join(path), source).unwrap();
+        let tree = crate::scope::TreeSnapshot::load(console, &root).unwrap();
+
+        let mut errors = multiline(RESTRING);
+        errors.name = "preserve-io-error-source".into();
+        errors.only_if_file_matches = Some(r"^/// Read field 0\b".into());
+        errors.only_if_file_matches_above = true;
+        errors.skip_after = Some(r"^#\[cfg\(test\)\]".into());
+        errors.except_above = Some(win(2, "wire error needs the field name"));
+        errors.must_scan = vec![path.into()];
+
+        let mut index = multiline(r"\bparse_field\(\s*input,\s*\d+\s*\)");
+        index.name = "field-index-must-use-schema".into();
+        index.require_above = Some(win(2, r"^/// Read field \d+"));
+        index.region = Some("code".into());
+
+        let mut annotate = multiline(r"\.map_err\(\s*\|\w+\|\s*\{");
+        annotate.name = "use-error-context-helper".into();
+        annotate.require_below = Some(win(2, "wire error needs the field name"));
+
+        let rules = executable(vec![
+            errors,
+            index,
+            annotate,
+            AuthoredTextlintRule {
+                name: "no-debug-output".into(),
+                ..rule(r"\b(?:dbg|println)!\(")
+            },
+            AuthoredTextlintRule {
+                name: "no-unsafe-in-readers".into(),
+                ..rule(r"\bunsafe\s*\{")
+            },
+            AuthoredTextlintRule {
+                name: "borrow-input".into(),
+                ..multiline(r"\binput\s*\.\s*to_vec\(\)")
+            },
+        ]);
+        let scan = scan(console, &tree, &rules).unwrap();
+        assert!(scan.incomplete.is_none(), "{:?}", scan.incomplete);
+        assert_eq!(scan.files, 1);
+        assert_eq!(
+            hits(&scan),
+            vec![hit("preserve-io-error-source", path, 29_997)]
+        );
+    }
+
+    #[test]
+    fn multiline_work_exhaustion_preserves_previous_findings() {
+        let console = &crate::output::ConsoleSession::new();
+        let root = crate::scope::test_git_tree(console, "textlint", "quadratic_multiline");
+        let path = "input.txt";
+        std::fs::write(root.join(path), "A".repeat(512 * 1024)).unwrap();
+        let tree = crate::scope::TreeSnapshot::load(console, &root).unwrap();
+
+        // The first alternative searches to the end on every attempt before
+        // the second alternative matches one letter. The marker suppresses
+        // those matches, so the finding limit cannot end the scan first.
+        let mut quadratic = multiline(r".*[^A-Z]|[A-Z]");
+        quadratic.name = "quadratic".into();
+        quadratic.allow_marker = Some("AAAA".into());
+        let rules = executable(vec![rule("^AAAA"), quadratic]);
+        let scan = scan(console, &tree, &rules).unwrap();
+        let message = scan.incomplete.as_ref().unwrap().to_string();
+        assert!(
+            message.contains("matching work budget exhausted"),
+            "{message}"
+        );
+        assert_eq!(hits(&scan), vec![hit("r", path, 1)]);
     }
 
     #[test]

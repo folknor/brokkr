@@ -7,11 +7,13 @@
 use std::borrow::Cow;
 use std::ops::Range;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use regex_automata::util::iter::Searcher;
 
 use super::{
-    Compiled, FileClass, ScanBudget, ScanLimit, TestCode, TextlintViolation, cap, is_rust, lex,
+    Compiled, FileClass, MAX_MULTILINE_RESEARCH, ScanBudget, ScanLimit, TestCode,
+    TextlintViolation, cap, is_rust, lex,
 };
 
 /// Per-byte membership of `spans` in `content` (already BOM-stripped;
@@ -477,10 +479,6 @@ pub(super) fn scan_file(
 
     let mut admitted = Vec::new();
     for (index, rule) in rules.iter().enumerate() {
-        // Charge the linear passes together. Multiline iteration charges
-        // each attempted search separately, including failed searches.
-        let passes = 8 + rule.except.len();
-        budget.work((body.len() + file.lines.len() + 1).saturating_mul(passes))?;
         let Some(gates) = Gates::new(rule, &file.lines) else {
             continue;
         };
@@ -596,35 +594,61 @@ fn scan_multiline(
         return Ok(());
     }
     let view = View::of(file, gates.rule, hidden, gates.last);
+    let mut time_left = MAX_MULTILINE_RESEARCH;
     for range in view.ranges() {
         // The range bounds consumption. Assertions still see its neighbours.
-        let end = range.end;
         let mut search = Searcher::new(regex_automata::Input::new(&view.text).span(range));
-        loop {
-            budget.work(end.saturating_sub(search.input().start()) + 1)?;
-            let Some(matched) = search.advance(|input| Ok(re.search(input))) else {
-                break;
-            };
-            let text = &view.text[matched.range()];
-            let (Some(first), Some(last)) = (
+        let mut advance = || search.advance(|input| Ok(re.search(input)));
+        // The first search in each disjoint range is linear in that range.
+        // Later searches can revisit bytes the engine already examined.
+        let mut matched = advance();
+        while let Some(found) = matched {
+            let text = &view.text[found.range()];
+            if let (Some(first), Some(last)) = (
                 text.find(|c: char| !c.is_whitespace()),
                 text.rfind(|c: char| !c.is_whitespace()),
-            ) else {
-                continue;
-            };
-            gates.report(
-                file,
-                SourceSpan {
-                    first: view.line_of(matched.start() + first),
-                    last: view.line_of(matched.start() + last),
-                },
-                None,
-                budget,
-                out,
-            )?;
+            ) {
+                gates.report(
+                    file,
+                    SourceSpan {
+                        first: view.line_of(found.start() + first),
+                        last: view.line_of(found.start() + last),
+                    },
+                    None,
+                    budget,
+                    out,
+                )?;
+            }
+            // Regex exposes the match's end, but can look well past it to
+            // resolve a greedy or higher-priority alternative. Measure the
+            // search itself, excluding reporting and scheduler delays.
+            let wall_start = Instant::now();
+            let cpu_start = thread_cpu_time();
+            matched = advance();
+            let elapsed = cpu_start.zip(thread_cpu_time()).map_or_else(
+                || wall_start.elapsed(),
+                |(start, end)| end.saturating_sub(start),
+            );
+            time_left = time_left.checked_sub(elapsed).ok_or(ScanLimit::Work)?;
         }
     }
     Ok(())
+}
+
+fn thread_cpu_time() -> Option<Duration> {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `time` is a writable timespec for the duration of the call.
+    let status = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut time) };
+    if status != 0 {
+        return None;
+    }
+    Some(Duration::new(
+        time.tv_sec.try_into().ok()?,
+        time.tv_nsec.try_into().ok()?,
+    ))
 }
 
 /// Recognize the header's closing bracket outside quoted keys. Keep the
