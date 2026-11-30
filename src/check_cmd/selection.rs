@@ -709,6 +709,7 @@ impl ReproLine {
         sweep: &PlannedSweep,
         binary: &crate::check_cmd::TestBinary,
         request: &ResolutionRun,
+        cwd: &Path,
         config_args: &[String],
         forwarded_cargo: &[String],
         libtest: &[String],
@@ -732,11 +733,12 @@ impl ReproLine {
             args.push("--".into());
             args.extend(libtest.iter().cloned());
         }
-        let rendered: Vec<String> = args
-            .iter()
-            .map(|arg| crate::lockfile::shell_quote(std::ffi::OsStr::new(arg)))
-            .collect();
-        Self(format!("failing command: cargo {}", rendered.join(" ")))
+        let command = crate::output::CommandLine {
+            program: "cargo".as_ref(),
+            args: &args,
+            cwd,
+        };
+        Self(format!("failing command: {command}"))
     }
 
     pub(crate) fn as_str(&self) -> &str {

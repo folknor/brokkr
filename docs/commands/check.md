@@ -1359,9 +1359,10 @@ The shape is `PACKAGE-SCOPE[, FEATURES][, rustflags ...][, TEST-BITS]`:
 
 ### On failure
 
-Failures always print the shape and the full command, as
-`[error] PHASE NAME: SHAPE` and `[error] failing command: cargo ...`. When a
-sweep fails, the copy-pasteable line is the most useful thing in the output.
+Failures print the shape and the command, as
+`[error] PHASE NAME: SHAPE` and `[error] failing command: COMMAND`. Support
+builds and the serial and parallel test lanes include the working directory
+and quote each argument for the shell.
 This covers:
 
 - clippy and rustdoc failures and test failures

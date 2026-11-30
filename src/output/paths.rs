@@ -2,8 +2,8 @@
 //!
 //! A path inside the project tree prints relative to the directory brokkr was
 //! invoked from: `.brokkr/ratatoskr/sync/foo/run-7` when the config sits in cwd,
-//! `../.brokkr/...` in the layout where it sits one level up. Every other path
-//! prints absolute, unchanged.
+//! `../.brokkr/...` in the layout where it sits one level up. Other paths
+//! keep their spelling outside the absolute-path override.
 //!
 //! The decision is lexical over [`Path`] components, never over rendered text:
 //! a formatted message can carry captured child output or opaque values that
@@ -13,9 +13,12 @@
 //! the same from cwd), and a remainder with a `..` keeps its absolute form
 //! rather than being simplified across a possible symlink.
 //!
-//! Data (stored values, argv, `data_stdout`, JSON) keeps `Path::display`.
+//! Non-UTF-8 bytes, control characters and backslashes are escaped so the
+//! diagnostic can distinguish filenames and keep them on one line. Data
+//! records and argv have their own encodings.
 
 use std::fmt;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -23,6 +26,7 @@ use std::sync::OnceLock;
 /// the invocation directory (empty when they coincide, `..` when the config
 /// was found one level up).
 struct Anchor {
+    cwd: PathBuf,
     project_root: PathBuf,
     base: PathBuf,
     /// The invocation directory's own name when it is the root's child.
@@ -49,6 +53,7 @@ fn anchor_for(cwd: &Path, project_root: &Path) -> Option<Anchor> {
         return None;
     };
     Some(Anchor {
+        cwd: cwd.to_owned(),
         project_root: project_root.to_owned(),
         base,
         cwd_name,
@@ -74,20 +79,49 @@ thread_local! {
 /// reason): `DevError` messages use [`path`] for the operator, but a stored
 /// reason must not depend on the directory brokkr happened to be invoked from.
 pub fn with_absolute_paths<T>(f: impl FnOnce() -> T) -> T {
-    let prior = ABSOLUTE.replace(true);
-    let out = f();
-    ABSOLUTE.set(prior);
-    out
+    struct RestoreAbsolute(bool);
+    impl Drop for RestoreAbsolute {
+        fn drop(&mut self) {
+            ABSOLUTE.set(self.0);
+        }
+    }
+    let _restore = RestoreAbsolute(ABSOLUTE.replace(true));
+    f()
 }
 
 impl fmt::Display for PathDisplay<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let anchor = if ABSOLUTE.get() { None } else { ANCHOR.get() };
-        match anchor.and_then(|anchor| relative(anchor, self.path)) {
-            Some(rel) => write!(f, "{}", rel.display()),
-            None => write!(f, "{}", self.path.display()),
+        let anchor = ANCHOR.get();
+        if ABSOLUTE.get() {
+            if self.path.is_relative() {
+                if let Some(anchor) = anchor {
+                    return write_path(f, &anchor.cwd.join(self.path));
+                }
+                if let Ok(cwd) = std::env::current_dir() {
+                    return write_path(f, &cwd.join(self.path));
+                }
+            }
+        } else if let Some(rel) = anchor.and_then(|anchor| relative(anchor, self.path)) {
+            return write_path(f, &rel);
+        }
+        write_path(f, self.path)
+    }
+}
+
+fn write_path(f: &mut impl fmt::Write, path: &Path) -> fmt::Result {
+    for chunk in path.as_os_str().as_bytes().utf8_chunks() {
+        for ch in chunk.valid().chars() {
+            if ch == '\\' || ch.is_control() {
+                write!(f, "{}", ch.escape_default())?;
+            } else {
+                f.write_char(ch)?;
+            }
+        }
+        for byte in chunk.invalid() {
+            write!(f, "\\x{byte:02x}")?;
         }
     }
+    Ok(())
 }
 
 fn relative(anchor: &Anchor, path: &Path) -> Option<PathBuf> {
@@ -156,17 +190,32 @@ mod tests {
         assert_eq!(show("/p/sub", "/p", "/p/-report"), "../-report");
     }
 
-    /// Inside `with_absolute_paths` the anchor is ignored, and it applies
-    /// again after.
     #[test]
-    fn stored_text_renders_absolute() {
-        let anchor = anchor_for(Path::new("/p"), Path::new("/p")).unwrap();
-        let p = Path::new("/p/state/run-1");
-        assert!(relative(&anchor, p).is_some());
+    fn stored_text_renders_relative_inputs_absolute() {
+        let relative = Path::new("state/run-1");
+        let absolute = std::env::current_dir().unwrap().join(relative);
+        let shown = with_absolute_paths(|| path(relative).to_string());
+        assert_eq!(shown, with_absolute_paths(|| path(&absolute).to_string()));
+        assert_eq!(path(relative).to_string(), "state/run-1");
+    }
+
+    #[test]
+    fn absolute_path_scope_restores_after_unwinding() {
+        with_absolute_paths(|| {
+            let panic = std::panic::catch_unwind(|| with_absolute_paths(|| panic!("test unwind")));
+            assert!(panic.is_err());
+            assert!(ABSOLUTE.get());
+        });
         assert!(!ABSOLUTE.get());
-        let inside = with_absolute_paths(|| ABSOLUTE.get());
-        assert!(inside);
-        assert!(!ABSOLUTE.get());
+    }
+
+    #[test]
+    fn operator_paths_preserve_non_utf8_bytes_and_escape_controls() {
+        use std::ffi::OsStr;
+
+        let native = Path::new(OsStr::from_bytes(b"raw-\xff\n"));
+        assert_eq!(path(native).to_string(), r"raw-\xff\n");
+        assert_eq!(path(Path::new(r"raw-\xff\n")).to_string(), r"raw-\\xff\\n");
     }
 
     #[test]

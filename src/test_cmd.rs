@@ -1014,7 +1014,7 @@ lanes = ["tier1", "serial"]
         );
         assert_eq!(
             sweep_plan_line(&sweeps, &sel, "pkg"),
-            "[test]    1 sweep for pkg: tier1/all (deduped: serial/all (as tier1/all))"
+            "1 sweep for pkg: tier1/all (deduped: serial/all (as tier1/all))"
         );
     }
 
@@ -1852,7 +1852,7 @@ include_ignored = false
         ];
         assert_eq!(
             sweep_plan_line(&sweeps, &selection_for(&sweeps, "pkg"), "pkg"),
-            "[test]    1 sweep for pkg: default (not this package: vm; excluded by \
+            "1 sweep for pkg: default (not this package: vm; excluded by \
              test_exclude_packages: ffi)"
         );
     }
@@ -1899,7 +1899,7 @@ include_ignored = false
         let sel = selection_under(&sweeps, "pkg", Some(false));
         assert_eq!(
             sweep_plan_line(&sweeps, &sel, "pkg"),
-            "[test]    1 sweep for pkg: default (requires dev: faults; deduped: stack (as default))"
+            "1 sweep for pkg: default (requires dev: faults; deduped: stack (as default))"
         );
         // No flag, or the agreeing one: it runs (with no `[test]` section the
         // unpinned sweep is release, so the release pin folds onto it).

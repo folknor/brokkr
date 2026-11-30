@@ -62,7 +62,7 @@ pub(super) fn sweep_plan_line(
         }
     }
     let mut line = format!(
-        "[test]    {} for {pkg}: {}",
+        "{} for {pkg}: {}",
         output::count(eligible.len(), "sweep"),
         eligible.join(", ")
     );

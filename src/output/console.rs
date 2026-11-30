@@ -169,7 +169,7 @@ pub fn status(msg: &str) {
     if !renderer.status_enabled {
         return;
     }
-    let line: String = format!("[....]    {msg}")
+    let line: String = format!("{}{msg}", Tag::Status.prefix())
         .chars()
         .take(STATUS_WIDTH)
         .collect();
@@ -183,7 +183,7 @@ pub fn status(msg: &str) {
 /// command that opens one (such as `check`, `test`, `bench` or `crit`); code
 /// shared with commands that do not must use [`detail_or_console`].
 pub fn detail(msg: &str) {
-    let text = prefixed("[run]     ", msg);
+    let text = prefixed(&Tag::Run.prefix(), msg);
     report_log_failure(None, append_log(text.as_bytes(), false, false));
 }
 
@@ -192,7 +192,7 @@ pub fn detail(msg: &str) {
 /// worktrees) that also runs under commands with no run log, where a
 /// log-only line would vanish.
 pub fn detail_or_console(msg: &str) {
-    let text = prefixed("[run]     ", msg);
+    let text = prefixed(&Tag::Run.prefix(), msg);
     let mut renderer = lock(&CONSOLE.renderer);
     let logged = append_log(text.as_bytes(), false, false);
     if !matches!(logged, Ok(true)) {
@@ -240,7 +240,7 @@ fn append_log(text: &[u8], forced: bool, error: bool) -> io::Result<bool> {
 fn report_log_failure(renderer: Option<&mut Renderer>, logged: io::Result<bool>) {
     if let Err(error) = logged {
         let warning = prefixed(
-            "[warn]    ",
+            &Tag::Warn.prefix(),
             &format!("could not write run log: {error}. Continuing without a run log"),
         );
         if let Some(renderer) = renderer {
@@ -338,22 +338,70 @@ fn emit(prefix: &str, msg: &str) {
     emit_text(Stream::Out, &prefixed(prefix, msg));
 }
 
+#[derive(Clone, Copy)]
+enum Tag {
+    Status,
+    Run,
+    Warn,
+    Error,
+    Test,
+    Build,
+    Result,
+    Bench,
+    DryRun,
+    Lock,
+    Serve,
+    Strays,
+    Guard,
+    Sidecar,
+    Litehtml,
+    Sluggrs,
+    Install,
+    Deps,
+    Wc,
+}
+
+impl Tag {
+    fn prefix(self) -> String {
+        tag_prefix(match self {
+            Self::Status => "[....]",
+            Self::Run => "[run]",
+            Self::Warn => "[warn]",
+            Self::Error => "[error]",
+            Self::Test => "[test]",
+            Self::Build => "[build]",
+            Self::Result => "[result]",
+            Self::Bench => "[bench]",
+            Self::DryRun => "[dry-run]",
+            Self::Lock => "[lock]",
+            Self::Serve => "[serve]",
+            Self::Strays => "[strays]",
+            Self::Guard => "[guard]",
+            Self::Sidecar => "[sidecar]",
+            Self::Litehtml => "[litehtml]",
+            Self::Sluggrs => "[sluggrs]",
+            Self::Install => "[install]",
+            Self::Deps => "[deps]",
+            Self::Wc => "[wc]",
+        })
+    }
+}
+
 /// The prefix for `tag` (brackets included): padded to the 10-column prefix
 /// field, and always followed by a space even when the tag is wider.
 fn tag_prefix(tag: &str) -> String {
     format!("{tag:<9} ")
 }
 
-/// [`emit`] for a bare tag such as `"[lock]"`.
-fn emit_tag(tag: &str, msg: &str) {
-    emit(&tag_prefix(tag), msg);
+fn emit_tag(tag: Tag, msg: &str) {
+    emit(&tag.prefix(), msg);
 }
 
 /// A shutdown error on stderr, so a late message leaves the JSON trailer
 /// intact. The waits for the log and renderer mutexes are bounded, but the
 /// writes can still block. Skip a busy renderer.
 pub fn error_forced(msg: &str) {
-    emit_shutdown(&prefixed("[error]   ", msg), true);
+    emit_shutdown(&prefixed(&Tag::Error.prefix(), msg), true);
 }
 
 /// Print `msg` with no tag, through the renderer and into the run log - for
@@ -364,7 +412,7 @@ pub fn plain(msg: &str) {
 
 /// Narration for the test command, including its verdicts.
 pub fn test_msg(msg: &str) {
-    emit_tag("[test]", msg);
+    emit_tag(Tag::Test, msg);
 }
 
 /// Forward one displayed child line with its stream and without a prefix.
@@ -373,52 +421,52 @@ pub(crate) fn child_line(stream: Stream, line: &str) {
 }
 
 pub fn build_msg(msg: &str) {
-    emit("[build]   ", msg);
+    emit_tag(Tag::Build, msg);
 }
 
 pub fn run_msg(msg: &str) {
-    emit("[run]     ", msg);
+    emit_tag(Tag::Run, msg);
 }
 
 pub fn result_msg(msg: &str) {
-    emit("[result]  ", msg);
+    emit_tag(Tag::Result, msg);
 }
 
 /// Result narration for callers reporting a result that cannot be retrieved.
 pub use result_msg as result_forced;
 
 pub fn bench_msg(msg: &str) {
-    emit_tag("[bench]", msg);
+    emit_tag(Tag::Bench, msg);
 }
 
 /// A planned action under `--dry-run`, tagged `[dry-run]`.
 pub fn dry_run_msg(msg: &str) {
-    emit_tag("[dry-run]", msg);
+    emit_tag(Tag::DryRun, msg);
 }
 
 /// Lock events: acquisition, the wait, `brokkr lock`, `brokkr kill`.
 pub fn lock_msg(msg: &str) {
-    emit_tag("[lock]", msg);
+    emit_tag(Tag::Lock, msg);
 }
 
 /// `brokkr serve`: starting, listing and stopping served programs.
 pub fn serve_msg(msg: &str) {
-    emit_tag("[serve]", msg);
+    emit_tag(Tag::Serve, msg);
 }
 
 /// The stray-process reaps and `brokkr strays`.
 pub fn strays_msg(msg: &str) {
-    emit_tag("[strays]", msg);
+    emit_tag(Tag::Strays, msg);
 }
 
 /// `brokkr guard`: the rustc-wrapper fence.
 pub fn guard_msg(msg: &str) {
-    emit_tag("[guard]", msg);
+    emit_tag(Tag::Guard, msg);
 }
 
 /// Sidecar narration stays off its query data stream on stdout.
 pub fn sidecar_msg(msg: &str) {
-    emit_text(Stream::Err, &prefixed(&tag_prefix("[sidecar]"), msg));
+    emit_text(Stream::Err, &prefixed(&Tag::Sidecar.prefix(), msg));
 }
 
 /// Sidecar narration for requested provenance.
@@ -426,14 +474,14 @@ pub use sidecar_msg as sidecar_info;
 
 /// A warning about a query's data, kept off the query's stdout stream.
 pub fn query_warn(msg: &str) {
-    emit_text(Stream::Err, &prefixed("[warn]    ", msg));
+    emit_text(Stream::Err, &prefixed(&Tag::Warn.prefix(), msg));
 }
 
 pub use query_warn as sidecar_warn;
 
 /// An error in sidecar provenance, kept off the query data stream.
 pub fn sidecar_error(msg: &str) {
-    emit_text_with_priority(Stream::Err, &prefixed("[error]   ", msg), true);
+    emit_text_with_priority(Stream::Err, &prefixed(&Tag::Error.prefix(), msg), true);
 }
 
 pub fn litehtml_msg(msg: &str) {
@@ -452,15 +500,15 @@ pub(crate) enum VisualConsole {
 }
 
 impl VisualConsole {
-    fn prefix(&self) -> String {
-        tag_prefix(match self {
-            Self::Litehtml => "[litehtml]",
-            Self::Sluggrs => "[sluggrs]",
-        })
+    fn tag(&self) -> Tag {
+        match self {
+            Self::Litehtml => Tag::Litehtml,
+            Self::Sluggrs => Tag::Sluggrs,
+        }
     }
 
     fn message(&self, msg: &str) {
-        emit(&self.prefix(), msg);
+        emit_tag(self.tag(), msg);
     }
 
     pub(crate) fn note(&self, msg: &str) {
@@ -474,21 +522,21 @@ impl VisualConsole {
             "  ERROR {item} ({} at {path}): {reason}",
             failure.phase.label()
         );
-        emit_text_with_priority(Stream::Out, &prefixed(&self.prefix(), &line), true);
+        emit_text_with_priority(Stream::Out, &prefixed(&self.tag().prefix(), &line), true);
     }
 }
 
 /// `brokkr install`'s `[[install]]` steps, announced like its cargo runs.
 pub fn install_msg(msg: &str) {
-    emit_tag("[install]", msg);
+    emit_tag(Tag::Install, msg);
 }
 
 pub fn deps_msg(msg: &str) {
-    emit_tag("[deps]", msg);
+    emit_tag(Tag::Deps, msg);
 }
 
 pub fn wc_msg(msg: &str) {
-    emit_tag("[wc]", msg);
+    emit_tag(Tag::Wc, msg);
 }
 
 thread_local! {
@@ -529,7 +577,7 @@ pub fn error(msg: &str) {
             .is_some()
     });
     if !held {
-        emit_text_with_priority(Stream::Out, &prefixed("[error]   ", msg), true);
+        emit_text_with_priority(Stream::Out, &prefixed(&Tag::Error.prefix(), msg), true);
     }
 }
 
@@ -537,13 +585,13 @@ pub fn error(msg: &str) {
 /// `check --json` keeps ordinary warnings on stdout before its JSON summary.
 pub fn warn(msg: &str) {
     if !msg.is_empty() {
-        emit("[warn]    ", msg);
+        emit_tag(Tag::Warn, msg);
     }
 }
 
 /// Startup diagnostics use stderr even for invocations with no stream policy.
 pub(crate) fn startup_warn(msg: &str) {
-    emit_text(Stream::Err, &prefixed("[warn]    ", msg));
+    emit_text(Stream::Err, &prefixed(&Tag::Warn.prefix(), msg));
 }
 
 /// A late bookkeeping warning on stderr, with bounded log and renderer waits.
@@ -552,7 +600,7 @@ pub(crate) fn startup_warn(msg: &str) {
 /// This is ordinary thread code, never an async signal handler.
 pub fn warn_forced(msg: &str) {
     if !msg.is_empty() {
-        emit_shutdown(&prefixed("[warn]    ", msg), false);
+        emit_shutdown(&prefixed(&Tag::Warn.prefix(), msg), false);
     }
 }
 
@@ -630,6 +678,15 @@ pub fn format_duration(duration: Duration) -> String {
     }
 }
 
+/// Human-facing duration from an integer millisecond field. Preserve a
+/// negative value from a legacy record so it remains visible to the reader.
+pub(crate) fn format_duration_ms(ms: i64) -> String {
+    u64::try_from(ms).map_or_else(
+        |_| format!("{ms}ms"),
+        |ms| format_duration(Duration::from_millis(ms)),
+    )
+}
+
 #[cfg(test)]
 mod duration_tests {
     use super::*;
@@ -700,9 +757,14 @@ mod count_tests {
         assert_eq!(super::tag_prefix("[ratatoskr]"), "[ratatoskr] ");
         assert_eq!(super::tag_prefix("[dry-run]"), "[dry-run] ");
         assert_eq!(
-            super::prefixed(&super::tag_prefix("[lock]"), "a\nb"),
+            super::prefixed(&super::Tag::Lock.prefix(), "a\nb"),
             "[lock]    a\n[lock]    b\n"
         );
+        assert_eq!(
+            super::prefixed(&super::Tag::Sidecar.prefix(), "a\nb"),
+            "[sidecar] a\n[sidecar] b\n"
+        );
+        assert_eq!(super::prefixed(&super::Tag::Error.prefix(), ""), "[error]\n");
     }
 }
 

@@ -80,11 +80,13 @@ warnings.
 JSON, query tables, outlines and other data output use stdout. Formatting
 for operator prose doesn't touch data:
 
-- Human-readable durations appear in operator prose only, never in stored
-  metrics or table formats.
+- Operator messages and the command-history listing use human-readable
+  durations. Stored metrics keep their original units.
 - A path inside the project prints relative to the directory brokkr was
   invoked from in operator lines and in the run log, whose header records
-  that directory. Stored values, argv and data output keep it absolute.
+  that directory. Operator paths escape invalid UTF-8 bytes, control
+  characters and backslashes. Diagnostic commands quote argv and their
+  working directory for Bash or zsh.
 
 Commands can replay captured output after the child exits. Focused tests
 also show filtered child output live. See "Output" in `brokkr man test`.

@@ -159,7 +159,7 @@ pub(super) fn run_sweeps(
     let mut reports: Vec<SweepReport<'_>> = Vec::new();
 
     if multi {
-        output::plain(&sweep_plan_line(&sweeps, &selection, &pkg));
+        output::test_msg(&sweep_plan_line(&sweeps, &selection, &pkg));
     }
     // No per-sweep header lines: every line that belongs to one sweep says
     // which (the build line, the PASS/FAIL tags), when several run.
@@ -876,12 +876,14 @@ pub(super) fn run_iteration(
         // diagnostics on stderr.
         args.insert(1, "--message-format=json-render-diagnostics".into());
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let invocation = format!(
-            "cargo {} (sweep: {}; cwd {})",
-            arg_refs.join(" "),
-            s.sweep.label,
-            plan.project_root.display()
-        );
+        let launch = test_runner::Launch::Cargo;
+        let libtest = test_runner::LibtestArgs::from_argv(launch, &arg_refs)?;
+        let command = output::CommandLine {
+            program: "cargo".as_ref(),
+            args: &libtest.render(launch),
+            cwd: plan.project_root,
+        };
+        let invocation = format!("{command} # sweep {:?}", s.sweep.label);
         if announce {
             output::detail(&invocation);
         }
@@ -907,8 +909,8 @@ pub(super) fn run_iteration(
             }
         });
         let report = run_one(
-            test_runner::Launch::Cargo,
-            &arg_refs,
+            launch,
+            libtest,
             plan.project_root,
             plan.state_root,
             test_runner::LibtestEnv::Cargo(plan.env),
@@ -948,15 +950,20 @@ pub(super) fn run_iteration(
         let filter = run.exact.as_deref().unwrap_or(name);
         let args = direct_libtest_args(filter, run.exact.is_some());
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        // The cwd rides the invocation line: the harness runs outside cargo,
-        // under the envelope's cwd, and this is the one place it is named.
-        // It goes to the run log; the console shows it only for a harness
-        // that fails, where it is the reproduction line.
+        let launch = test_runner::Launch::Direct {
+            program: &run.program,
+        };
+        let libtest = test_runner::LibtestArgs::from_argv(launch, &arg_refs)?;
+        // Show the argv after the runner adds its protocol options. The
+        // reconstructed environment may contain secrets under any name.
+        let command = output::CommandLine {
+            program: run.program.as_ref(),
+            args: &libtest.render(launch),
+            cwd: &run.cwd,
+        };
         let invocation = format!(
-            "{} {} (cwd {})",
-            run.program,
-            arg_refs.join(" "),
-            run.cwd.display()
+            "{command} # sweep {:?}, harness {:?}",
+            plan.shape.sweep.label, run.label
         );
         if announce {
             output::detail(&invocation);
@@ -988,10 +995,8 @@ pub(super) fn run_iteration(
         // support binaries or libraries, and would change AT_EXECFN and the
         // filename a script interpreter receives.
         let report = run_one(
-            test_runner::Launch::Direct {
-                program: &run.program,
-            },
-            &arg_refs,
+            launch,
+            libtest,
             &run.cwd,
             plan.state_root,
             test_runner::LibtestEnv::Direct(&env),

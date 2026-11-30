@@ -219,6 +219,7 @@ struct PlannedRun<'a> {
 
 /// The forwarded args every binary of a lane shares.
 struct DirectExtras<'a> {
+    project_root: &'a Path,
     libtest_extra: &'a [String],
     config_args: &'a [String],
     /// The forwarded cargo args the prebuild carried (target selectors
@@ -298,6 +299,7 @@ fn run_one_binary(
             sweep,
             binary,
             run.request,
+            extras.project_root,
             extras.config_args,
             extras.cargo_extra,
             &repro_args,
@@ -450,6 +452,7 @@ fn run_parallel_sweep(
     // A timeout cancels both running siblings and work not yet dequeued.
     let aborted = std::sync::atomic::AtomicBool::new(false);
     let extras = DirectExtras {
+        project_root,
         libtest_extra: &prepared.libtest_extra,
         config_args: &prepared.env.config_args,
         cargo_extra: &prepared.cargo_extra,
@@ -1055,14 +1058,14 @@ mod parallel_lane_tests {
             ..bare_decl()
         });
         let request = request_for(&owner);
-        let line = ReproLine::parallel_binary(&owner, &b, &request, &[], &[], &[]);
+        let line = ReproLine::parallel_binary(&owner, &b, &request, Path::new("/ws"), &[], &[], &[]);
         let line = line.as_str();
-        assert!(line.starts_with("failing command: cargo test"), "{line}");
+        assert!(line.starts_with("failing command: (cd -- /ws && cargo test"), "{line}");
         assert!(line.contains("-Zfeature-unification"), "{line}");
         assert!(line.contains("-p pkg --test t"), "{line}");
         let bare = bare_sweep();
         let request = request_for(&bare);
-        let plain = ReproLine::parallel_binary(&bare, &b, &request, &[], &[], &[]);
+        let plain = ReproLine::parallel_binary(&bare, &b, &request, Path::new("/ws"), &[], &[], &[]);
         assert!(!plain.as_str().contains("-Zfeature-unification"), "{}", plain.as_str());
     }
 
@@ -1084,12 +1087,12 @@ mod parallel_lane_tests {
         )
         .unwrap();
         let request = selection.attempt(LaneIdx::new(0)).unwrap().runs()[0].clone();
-        let line = ReproLine::parallel_binary(&sweep, &binary("a", "test", "t"), &request, &[], &[], &[]);
+        let line = ReproLine::parallel_binary(&sweep, &binary("a", "test", "t"), &request, Path::new("/ws"), &[], &[], &[]);
         assert!(line.as_str().contains("-p a -p b"), "{}", line.as_str());
         assert!(line.as_str().contains("--test t"), "{}", line.as_str());
-        let lib = ReproLine::parallel_binary(&sweep, &binary("a", "lib", "a"), &request, &[], &[], &[]);
+        let lib = ReproLine::parallel_binary(&sweep, &binary("a", "lib", "a"), &request, Path::new("/ws"), &[], &[], &[]);
         assert!(lib.as_str().contains("-p a -p b"), "{}", lib.as_str());
-        assert!(lib.as_str().ends_with("--lib"), "{}", lib.as_str());
+        assert!(lib.as_str().ends_with("--lib)"), "{}", lib.as_str());
     }
 
     // Forwarded cargo args only cargo-mediated execution can honour are

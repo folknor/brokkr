@@ -1686,12 +1686,13 @@ fn stop_marker_message(requested: &str, matched: &str) -> String {
 fn run_summary_line(
     run_idx: usize,
     counts: [usize; 3],
-    wall_time_ms: impl std::fmt::Display,
+    wall: Duration,
 ) -> String {
     let [samples, markers, counters] = counts;
     format!(
-        "sidecar run {}: {samples} samples, {markers} markers, {counters} counters, {wall_time_ms}ms",
+        "sidecar run {}: {samples} samples, {markers} markers, {counters} counters, {}",
         run_idx + 1,
+        console::format_duration(wall),
     )
 }
 
@@ -1816,14 +1817,10 @@ impl OpenCapture {
         }
         announce_ending(&run.ending);
 
-        // Nearest, not floored: flooring reads every run as up to a whole
-        // millisecond faster than it was.
-        let wall_time_ms =
-            i64::try_from(run.elapsed.as_micros().saturating_add(500) / 1000).unwrap_or(i64::MAX);
         console::detail(&run_summary_line(
             run_idx,
             [samples.len(), marker_total, counter_total],
-            wall_time_ms,
+            run.elapsed,
         ));
         SidecarRunResult {
             elapsed: run.elapsed,

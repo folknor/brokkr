@@ -49,8 +49,10 @@ them from stderr. The build that prepares a nextest, parallel or isolated
 lane prints the compiler's own rendered errors instead, ahead of cargo's stderr.
 
 When cargo exits nonzero on a check support pre-build, the report opens
-with the package and sweep that failed, then the failing command. The
-`cargo build:` summary follows only when a diagnostic is visible, so a
+with the package and sweep that failed, then the failing command. Support
+builds and the serial and parallel test lanes show shell-quoted arguments
+and the working directory. They redact recognized credentials in argv.
+The `cargo build:` summary follows only when a diagnostic is visible, so a
 failure whose only diagnostics are dependency warnings goes straight to the
 rest of stderr. A pre-build cargo exits zero on is judged by its artifacts
 instead, and fails with that error alone. `brokkr test`'s own pre-build

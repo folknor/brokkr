@@ -83,27 +83,27 @@ pub(crate) fn cmd_invalidate(
 fn preview(ids: &[RunId], store: &RunStore, descriptor: &str) -> Result<(), DevError> {
     output::result_msg(&format!("{} UUID(s) match {descriptor}:", ids.len()));
     for id in ids {
-        let short = id.short();
+        let uuid = id.as_str();
         let results_row = store.result_preview(id)?;
         let sidecar_present = store.has_sidecar_data(id)?;
         let detail = match results_row {
             Some(row) => {
                 let commit = row.commit.to_string();
                 format!(
-                    "{commit} {} {} (elapsed {}ms)",
+                    "{commit} {} {} (elapsed {})",
                     row.command,
                     if row.mode.is_empty() {
                         "-"
                     } else {
                         row.mode.as_str()
                     },
-                    row.elapsed.ms(),
+                    output::format_duration_ms(row.elapsed.ms()),
                 )
             }
             None => String::from("(sidecar-only, no results row)"),
         };
         let sc_tag = if sidecar_present { " [+sidecar]" } else { "" };
-        output::result_msg(&format!("  {short}  {detail}{sc_tag}"));
+        output::result_msg(&format!("  {uuid}  {detail}{sc_tag}"));
     }
     Ok(())
 }

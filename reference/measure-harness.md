@@ -149,7 +149,9 @@ source rate and retains the local-rate estimate when available.
 Typed sidecar views validate an explicit run index against the session
 count before printing provenance. The header uses session metadata and
 shows a sample span only for a single selected run with a positive span.
-Script-bench provenance reads the recorded wall from the selected child.
+The sample span and the per-child run-log summary use the shared operator
+duration renderer. Script-bench provenance reads the recorded wall from the
+selected child.
 Typed `--run all` capture-loss warnings read flagged indices from
 `sidecar_summary` independently of `sidecar_meta.total_runs`. An invalid
 stored index contributes to one session-wide warning.

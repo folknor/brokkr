@@ -296,7 +296,7 @@ fn prepare(
             Ok(value) => {
                 output::detail(&format!(
                     "cargo_env {name}={value} ({} in {}, for cargo {})",
-                    fmt_ms(started.elapsed()),
+                    output::format_duration(started.elapsed()),
                     crate::output::path(&dir),
                     prefix.subcommand.unwrap_or("?")
                 ));
@@ -398,10 +398,6 @@ impl FailureState {
         }
         DevError::CargoEnv(REPORTED.into())
     }
-}
-
-fn fmt_ms(d: Duration) -> String {
-    format!("{}ms", d.as_millis())
 }
 
 /// Subcommands that run no build script, and so get no evaluation.
@@ -623,7 +619,7 @@ fn config_conflict(
             if let Some(name) = names_in(&doc) {
                 return Ok(Some(conflict_message(
                     &name,
-                    &config_path.display().to_string(),
+                    &output::path(&config_path).to_string(),
                 )));
             }
         }
@@ -663,7 +659,7 @@ fn config_conflict(
                 if let Some(name) = names_in(&doc) {
                     return Ok(Some(conflict_message(
                         &name,
-                        &config_path.display().to_string(),
+                        &output::path(&config_path).to_string(),
                     )));
                 }
             }
@@ -776,7 +772,10 @@ fn evaluate(
         }
     };
     if capture.captured.ending.is_deadline() {
-        return Err(Failure::Failed(with_stderr("was killed after 30s".into())));
+        return Err(Failure::Failed(with_stderr(format!(
+            "was killed after {}",
+            output::format_duration(EVAL_DEADLINE)
+        ))));
     }
     if capture.output_cut {
         return Err(Failure::Failed(with_stderr(

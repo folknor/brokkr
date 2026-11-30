@@ -16,6 +16,8 @@ operator messages use the console printers. The channel owns:
 
 `output::result_msg` and `output::result_forced` share one result renderer.
 Use `output::detail` for details that belong only in an open run log.
+The console's typed tag supplies framing for ordinary, forced, log-only and
+status messages.
 
 Dispatch owns one typed log reservation for the command. The fresh hold
 that receives it opens and prunes logs under the flock. Directory work
@@ -77,7 +79,9 @@ Data output keeps its format. Clippy denies `print_stdout` and
 `print_stderr`, with function-scoped exceptions for data and subprocess
 protocols. Textlint rejects hand-written operator prefixes, warning tags
 and direct `stdout()` or `stderr()` calls outside the console and
-standalone executable adapters.
+standalone executable adapters. The prefix check also scans intermediate
+strings for padded tags. In the diagnostic modules covered by the path
+rule, location messages must go through `output::path`.
 
 `build`, `env`, `history`, `outline`, `results` and `deps --json` fail if a
 data write or flush fails, including on a broken pipe. `man` treats a
@@ -101,17 +105,20 @@ Operator elapsed durations use `output::format_duration`, which prints:
 - hours and minutes above that
 
 At `59.95s`, rounding reaches one minute and brokkr prints `1m00s`.
-`format_duration_ms` adapts stored millisecond counts. Numeric measurement
-fields, data tables and the positive-integer frontmatter duration grammar are
-separate wire formats. `measure::ProfiledMode::print_note` emits the
-allocation-profile caveats.
+`format_duration_ms` adapts stored millisecond counts for the history
+listing, its lock-wait annotation and the invalidation preview. History
+detail keeps its integer millisecond fields. Numeric measurement fields and
+the positive-integer frontmatter duration grammar keep their own formats.
+`measure::ProfiledMode::print_note` emits the allocation-profile caveats.
 
 ## Paths
 
 Operator lines name a location with `output::path`, never `Path::display`. A
 path inside the project tree prints relative to the invocation directory
 (`.brokkr/...`, or `../.brokkr/...` when `brokkr.toml` sits one level up).
-Every other path prints absolute.
+Absolute paths outside the project and paths already supplied relative keep
+their spelling. The renderer escapes invalid UTF-8 bytes as `\xNN` and
+escapes control characters and backslashes.
 
 The decision is lexical over path components:
 
@@ -126,10 +133,11 @@ values, JSON and other data keep the absolute spelling.
 
 `DevError` text is operator text and uses `output::path`. Where an error's
 text becomes a stored value, brokkr renders it inside
-`output::with_absolute_paths`, which ignores the anchor for that thread while
-it runs. Stored error text includes a script-bench run's failure reason and
-the unreadable reason of a capture or a stderr tail. A new store of error
-text must do the same.
+`output::with_absolute_paths`, which renders from the invocation directory
+when the input is relative and the directory is known. The thread's prior
+mode is restored on return or unwind. Stored error text includes a
+script-bench run's failure reason and the unreadable reason of a capture or
+a stderr tail. A new store of error text must do the same.
 
 `DevError::io_at` keeps the action, native path and original I/O error
 together until rendering. The original error supplies the OS error code
@@ -139,9 +147,20 @@ The child supervisor distinguishes wait failures from spawn failures. A
 failed wait keeps its operation, child PID and original cause. Bench and serve
 records use the rendered reason, and older sidecar rows still decode as text.
 
-The anchor is fixed once at startup. Before that, and in unit tests, every
-path prints absolute. The run log's own header records the absolute
-invocation cwd, so its relative lines stay resolvable.
+The anchor is fixed once at startup. Before that, paths keep the spelling
+they were given unless absolute mode resolves them against the process cwd.
+The run log's header records the absolute invocation cwd.
+
+## Command lines
+
+Focused test invocations, check support builds and serial or parallel test
+reproduction lines use `output::CommandLine`. It quotes each argv element
+and the working directory for Bash or zsh. The runner determines the
+libtest protocol options before the line is rendered. The line for a
+parallel binary is a Cargo reproduction constructed from the lane's
+selection. The history argv redactor replaces recognized credentials.
+Launch environment values stay out of these lines because sweep config and
+build scripts can pass credentials under arbitrary variable names.
 
 ## Cargo diagnostic levels
 

@@ -310,7 +310,7 @@ pub(super) fn aggregate_exit(
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) fn run_one(
     launch: test_runner::Launch<'_>,
-    args: &[&str],
+    args: test_runner::LibtestArgs,
     cwd: &Path,
     state_root: &Path,
     env: test_runner::LibtestEnv<'_>,
@@ -327,7 +327,7 @@ pub(super) fn run_one(
     let run = test_runner::run_libtest(
         launch,
         test_runner::LibtestInvocation {
-            args: test_runner::LibtestArgs::from_argv(launch, args)?,
+            args,
             cwd,
             state_root,
             env,

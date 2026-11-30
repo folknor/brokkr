@@ -462,11 +462,11 @@ pub fn format_history(entries: &[HistoryEntry]) -> String {
         let project = entry.project.as_deref().unwrap_or("-");
         let elapsed = entry
             .run_ms()
-            .map_or_else(|| "-".to_owned(), short_duration);
+            .map_or_else(|| "-".to_owned(), crate::output::format_duration_ms);
         // The queue time rides after the command's own, only when there was
         // one: it says how busy the lock was, not how long the command took.
         let wait_tag = entry.wait_ms().map_or_else(String::new, |ms| {
-            format!("  (+{} lock)", short_duration(ms))
+            format!("  (+{} lock)", crate::output::format_duration_ms(ms))
         });
 
         let fail_tag = if entry.exit_status != 0 {
@@ -496,17 +496,6 @@ pub fn format_history(entries: &[HistoryEntry]) -> String {
     }
 
     lines.join("\n")
-}
-
-#[allow(clippy::cast_precision_loss)] // Display rounding to one decimal.
-fn short_duration(ms: i64) -> String {
-    if ms >= 60_000 {
-        format!("{:.1}m", ms as f64 / 60_000.0)
-    } else if ms >= 1_000 {
-        format!("{:.1}s", ms as f64 / 1_000.0)
-    } else {
-        format!("{ms}ms")
-    }
 }
 
 /// Render the structured argv used by new history rows. Older rows retain
@@ -1147,7 +1136,7 @@ mod tests {
         let output = format_history(&entries);
         let lines: Vec<&str> = output.lines().collect();
         assert!(lines[1].contains("4.0s"), "own time: {output}");
-        assert!(lines[1].ends_with("(+2.1m lock)"), "wait tag: {output}");
+        assert!(lines[1].ends_with("(+2m08s lock)"), "wait tag: {output}");
         assert!(!lines[0].contains("lock)"), "no wait, no tag: {output}");
 
         let detail = format_detail(&entries[1]);
@@ -1451,7 +1440,7 @@ mod tests {
         let entries = db.query(&filter).unwrap();
         let output = format_history(&entries);
         assert!(
-            output.contains("2.0m"),
+            output.contains("2m00s"),
             "120s should show as minutes: {output}"
         );
         assert!(

@@ -227,10 +227,32 @@ message = "read the procfs tick rate through process::clock_ticks_per_second"
 # Even data-printer lint exceptions must not hand-roll operator prefixes.
 [[textlint]]
 name = "operator-prefixes-use-output"
-pattern = '(?:e?print(?:ln)?!|plain(?:_stderr)?)\s*\(\s*(?:&format!\s*\(\s*)?"\[(?:build|run|result|bench|verify|hotpath|download|lock|strays|guard|sidecar|error|warn|test|ratatoskr|corpus|lint|litehtml|sluggrs|install)\]'
+pattern = '(?:e?print(?:ln)?!|plain(?:_stderr)?)\s*\(\s*(?:&format!\s*\(\s*)?"\[(?:build|run|result|bench|verify|hotpath|download|lock|strays|guard|sidecar|error|warn|test|ratatoskr|corpus|lint|litehtml|sluggrs|install|serve|deps|wc|dry-run)\]'
 paths = ["src/**/*.rs"]
 exclude = ["src/output/console.rs"]
 message = "send operator messages through the matching output printer"
+
+# Also catch padded operator tags in intermediate strings. Check for two
+# spaces to leave labels in data and config examples alone.
+[[textlint]]
+name = "padded-operator-prefixes-use-output"
+pattern = '\[(?:build|run|result|bench|verify|hotpath|download|lock|strays|guard|sidecar|error|warn|test|ratatoskr|corpus|lint|litehtml|sluggrs|install|serve|deps|wc|dry-run)\] {2,}'
+paths = ["src/**/*.rs"]
+exclude = ["src/output/console.rs"]
+region = "string"
+test_code = "skip"
+message = "leave operator tag padding to crate::output"
+
+# These modules format operator locations; argv and data encoders have
+# their own filename contracts.
+[[textlint]]
+name = "diagnostic-paths-use-output"
+pattern = '\.\s*display\s*\('
+paths = ["src/error.rs", "src/diagnostic.rs", "src/cargo_env.rs", "src/test_cmd/run.rs", "src/invalidate_cmd.rs", "src/sidecar.rs"]
+region = "code"
+multiline = true
+test_code = "skip"
+message = "render diagnostic paths through output::path"
 
 # Standard stream handles belong to the console and standalone adapters.
 # Methods on child captures are separate from opening the process streams.

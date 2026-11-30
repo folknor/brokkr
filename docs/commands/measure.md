@@ -16,7 +16,8 @@ flags any more. `brokkr results` lists and compares earlier typed rows,
 and `brokkr sidecar` queries their trajectories.
 
 When you read typed history or preview an invalidation, brokkr upgrades
-older schemas in memory. `brokkr invalidate --force` can upgrade a source
+older schemas in memory. The invalidation preview prints the full run IDs
+and human-readable elapsed times. `brokkr invalidate --force` can upgrade a source
 file before it deletes the selected rows. It refuses an older results
 file if the upgrade would discard any embedded sidecar rows.
 

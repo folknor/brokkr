@@ -511,10 +511,12 @@ fn run_sweep_pre_build(
     let shape = format!("build {package} (sweep: {})", sweep.label);
     output::status(&shape);
     output::detail(&shape);
-    cargo_line(
-        commands,
-        &format!("cargo {} (sweep build: {})", args.join(" "), sweep.label),
-    );
+    let command = output::CommandLine {
+        program: "cargo".as_ref(),
+        args: &args,
+        cwd: project_root,
+    };
+    cargo_line(commands, &format!("{command} # sweep build {:?}", sweep.label));
 
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let env_refs: Vec<(&str, &str)> = env
@@ -535,7 +537,7 @@ fn run_sweep_pre_build(
 
     // Printed even under `--commands`: the streamed line is neither adjacent
     // to this failure nor attributable among several runs.
-    let report = pre_build_failure_report(package, &sweep.label, &args, &stdout, &stderr, owners);
+    let report = pre_build_failure_report(package, &sweep.label, &command, &stdout, &stderr, owners);
     output::error(&report.headline);
     for message in &report.body {
         output::error(message);
@@ -559,13 +561,13 @@ struct PreBuildFailure {
 fn pre_build_failure_report(
     package: &str,
     sweep_label: &str,
-    args: &[String],
+    command: &output::CommandLine<'_>,
     stdout: &str,
     stderr: &str,
     owners: &crate::diagnostic::OwnerIndex,
 ) -> PreBuildFailure {
     let headline = format!("build failed for package '{package}' in sweep '{sweep_label}'");
-    let mut body = vec![format!("failing command: cargo {}", args.join(" "))];
+    let mut body = vec![format!("failing command: {command}")];
     let diagnostics = owned_build_diagnostics(stdout, stderr, owners);
     if let Some(rendered) = render_build_diagnostics("cargo build", &diagnostics, false) {
         body.push(rendered);
@@ -1253,14 +1255,22 @@ fn run_one_test_sweep(
         }
     }
 
-    let command = if multi {
-        format!("cargo {} (sweep: {})", args.join(" "), sweep.label)
+    let launch = test_runner::Launch::Cargo;
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let libtest = test_runner::LibtestArgs::from_argv(launch, &arg_refs)?;
+    let command = output::CommandLine {
+        program: "cargo".as_ref(),
+        args: &libtest.render(launch),
+        cwd: project_root,
+    };
+    let announced_command = if multi {
+        format!("{command} # sweep {:?}", sweep.label)
     } else {
-        format!("cargo {}", args.join(" "))
+        command.to_string()
     };
     announce_sweep(
         &format!("test {}: {}", sweep.label, describe_sweep(sweep, true, &run.selection, run.feature_args())),
-        Some(&command),
+        Some(&announced_command),
         commands,
     );
     // Once per sweep: a package-mode sweep resolves once per package, and the
@@ -1286,9 +1296,8 @@ fn run_one_test_sweep(
     // Reprinted on any failure below, `--commands` or not: when a sweep fails,
     // the copy-pasteable cargo line is the most useful thing in the output, and
     // one streamed earlier is neither beside the failure nor attributable.
-    let full_command = format!("failing command: cargo {}", args.join(" "));
+    let full_command = format!("failing command: {command} # sweep {unit:?}");
 
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let env_refs: Vec<(&str, &str)> = env
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -1300,9 +1309,9 @@ fn run_one_test_sweep(
     // are no siblings to cancel.
     let built_suffix = if parallel { " (parallel)" } else { "" };
     let libtest_run = test_runner::run_libtest_with_stdout_cancel(
-        test_runner::Launch::Cargo,
+        launch,
         test_runner::LibtestInvocation {
-            args: test_runner::LibtestArgs::from_argv(test_runner::Launch::Cargo, &arg_refs)?,
+            args: libtest,
             cwd: project_root,
             state_root,
             env: test_runner::LibtestEnv::Cargo(&env_refs),

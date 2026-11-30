@@ -289,6 +289,8 @@ help: consider removing the dependency on `anyhow`
 #[cfg(test)]
 mod pre_build_failure_tests {
     use super::pre_build_failure_report;
+    use crate::output::CommandLine;
+    use std::path::Path;
 
     const ERROR: &str = r#"{"reason":"compiler-message","package_id":"id-core","message":{"level":"error","code":{"code":"E0425"},"message":"cannot find value `x`","spans":[{"file_name":"core/src/a.rs","line_start":1,"column_start":1,"line_end":1,"column_end":2,"is_primary":true}],"children":[],"rendered":"RENDERED-E0425"}}"#;
     const DEP_ERROR: &str = r#"{"reason":"compiler-message","package_id":"registry+https://github.com/rust-lang/crates.io-index#regex@1.13.1","message":{"level":"error","code":{"code":"E0308"},"message":"mismatched types in dep","spans":[{"file_name":"/registry/regex/src/d.rs","line_start":4,"column_start":1,"line_end":4,"column_end":2,"is_primary":true}],"children":[],"rendered":"RENDERED-DEP-ERROR"}}"#;
@@ -319,16 +321,24 @@ help: consider removing the dependency on `anyhow`
         vec!["build".into(), "--message-format=json".into(), "-p".into(), "tool".into()]
     }
 
+    fn command(args: &[String]) -> CommandLine<'_> {
+        CommandLine {
+            program: "cargo".as_ref(),
+            args,
+            cwd: Path::new("/ws"),
+        }
+    }
+
     #[test]
     fn the_report_leads_with_its_identity_then_command_diagnostics_stderr_and_stdout() {
         let stdout = format!(
             "{ERROR}\n{ERROR}\n{DEP_ERROR}\n{DEP_WARNING}\n{BROKEN_RECORD}\n{{not a record\ntool print\n{FAILED_BUILD}\n"
         );
         let stderr = format!("{MANIFEST_LINT}error: could not compile `core`\n");
-        let report = pre_build_failure_report("tool", "default", &args(), &stdout, &stderr, &owners());
+        let report = pre_build_failure_report("tool", "default", &command(&args()), &stdout, &stderr, &owners());
         assert_eq!(report.headline, "build failed for package 'tool' in sweep 'default'");
         let body = &report.body;
-        assert_eq!(body[0], "failing command: cargo build --message-format=json -p tool");
+        assert_eq!(body[0], "failing command: (cd -- /ws && cargo build '--message-format=json' -p tool)");
         let typed = &body[1];
         assert!(typed.starts_with("cargo build:"), "{typed}");
         // Duplicates collapse; a dependency's error stays and its warning
@@ -355,7 +365,7 @@ help: consider removing the dependency on `anyhow`
         let stderr = format!(
             "{MANIFEST_LINT}   Compiling core v0.1.0\nbuild script says hi\nerror: could not compile `core`\n"
         );
-        let report = pre_build_failure_report("tool", "default", &args(), &stdout, &stderr, &owners());
+        let report = pre_build_failure_report("tool", "default", &command(&args()), &stdout, &stderr, &owners());
         let body = &report.body;
         // The report trims each part, so the status line loses its indent.
         assert_eq!(
@@ -367,16 +377,16 @@ help: consider removing the dependency on `anyhow`
 
     #[test]
     fn blank_streams_report_only_the_identity_and_command() {
-        let report = pre_build_failure_report("tool", "u", &args(), &format!("{FAILED_BUILD}\n"), " \n", &owners());
+        let report = pre_build_failure_report("tool", "u", &command(&args()), &format!("{FAILED_BUILD}\n"), " \n", &owners());
         assert_eq!(report.headline, "build failed for package 'tool' in sweep 'u'");
-        assert_eq!(report.body, ["failing command: cargo build --message-format=json -p tool"]);
+        assert_eq!(report.body, ["failing command: (cd -- /ws && cargo build '--message-format=json' -p tool)"]);
     }
 
     #[test]
     fn only_hidden_diagnostics_print_no_summary() {
         let stdout = format!("{DEP_WARNING}\n{FAILED_BUILD}\n");
-        let report = pre_build_failure_report("tool", "u", &args(), &stdout, "\n", &owners());
-        assert_eq!(report.body, ["failing command: cargo build --message-format=json -p tool"]);
+        let report = pre_build_failure_report("tool", "u", &command(&args()), &stdout, "\n", &owners());
+        assert_eq!(report.body, ["failing command: (cd -- /ws && cargo build '--message-format=json' -p tool)"]);
     }
 }
 

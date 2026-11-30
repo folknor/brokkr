@@ -73,11 +73,18 @@ Tree hashing converts relative names lossily, omits empty subdirectories, crosse
 Enforcement: a versioned byte-path tree codec with explicit traversal and coverage semantics that still verifies existing pins.
 Reported by: bench, host-fs-output, visual-projects, results-server-and-stores.
 
-## HOST-022 - Output presentation has many small owners
+## HOST-022 - Remaining output presentation owners
 
-Sites: `src/output/console.rs`, `src/history.rs`, `src/diagnostic.rs`, `src/cargo_env.rs`, `src/sidecar.rs`, `src/invalidate_cmd.rs`, `src/check_cmd/test_execution.rs`, `src/test_cmd/run.rs`, `src/test_cmd/display.rs`, `src/check_cmd/selection.rs`, `src/output/paths.rs`.
-Quiet, forced and sidecar paths hand-spell padded tags while `tag_prefix` owns the rule elsewhere. History renders `83s` as `1.4m` where the shared renderer says `1m23s`. `cargo_env` has a private millisecond formatter and a hardcoded `30s`. Invalidate prints elapsed ms, sidecar summaries append raw `ms`, and typed provenance rounds to seconds. Producers build "failing command" lines by joining argv with spaces, losing argument boundaries, cwd and lane. Focused execution prints arguments before the JSON protocol options are added, and the direct reproduction omits the environment. Many diagnostics use `Path::display` where the contract calls for `output::path`. `output::path` is lossy, leaves relative input relative under `with_absolute_paths`, and that thread-local override doesn't restore on unwind. Short ids have several implementations, and a fixed eight-character hint can be ambiguous. The prefix lint misses `[serve]`, `[deps]`, `[wc]` and intermediate strings.
-Enforcement: typed tag, severity, location, duration and command-event fields, one argv renderer (shell-quoted, redacted), and collision-aware short ids. A source rule for `Path::display` in diagnostics. Snapshot tests for layout boundaries.
+Other check phases and harness discovery still assemble command lines outside
+the shared renderer. Direct test reproductions omit launch environment values,
+which may contain credentials under arbitrary names. Run IDs outside the
+invalidation preview can still have ambiguous short forms. The path source
+rule covers a subset of diagnostic modules.
+Enforcement: migrate the remaining command producers and diagnose required
+environment overrides without disclosing values. Use collision-aware short
+IDs where a displayed prefix also serves as a selector hint. Extend the
+diagnostic path rule as more producers distinguish operator locations from
+wire paths. Carry typed console events through fan-out as described below.
 Reported by: check-orchestration, test-runner, convention-gates, launch-and-install, lock, config-cli-startup, host-fs-output, results-server-and-stores, worktree-clean-git-deps, visual-projects, bench.
 
 ## HOST-023 - Final diagnostics can repeat an already-reported failure
