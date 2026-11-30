@@ -100,17 +100,31 @@ Cargo build runners probe after `cargo_env` evaluation and caller
 removals. The metadata query uses the launch cwd and Cargo config
 arguments. For an install from a member in another directory, Cargo
 retains its cwd and reloads config from the package path. A metadata
-query has one cwd for both and cannot model that placement.
+query has one cwd for both. The launch checks an explicit `--target-dir`
+or `CARGO_TARGET_DIR` in that case, anchoring it to the launch cwd.
+An authoritative check of the rest requires a read-only Cargo query for
+the effective install layout. Cargo config inspection is unstable and
+does not take an install recipe. Cargo's install dry run can write to
+the filesystem during the probe.
 
 Worktree cuts check the slot parent and Git's registration directory.
-Executable snapshots, Criterion stages and install copies check the
-directory that holds the staging copy. Install checks the registry for
-copy steps. It checks Cargo's ledger and bin directory when the install
-root comes from the default or the environment.
+Slot setup also checks creation of the isolated target directory and
+links. Script benches check scratch when they open iteration storage
+and check the parent that stages a rustflags build cache. Executable
+snapshots, Criterion stages and install copies check the directory that
+holds the staging copy. Install checks the registry for copy steps. It
+checks Cargo's ledger and bin directory when the install root comes from
+the default or the environment. A root chosen by Cargo config gets a
+warning pending a query that reports Cargo's effective publication root.
 
-The hold protocol has no storage probe. State pressure is advisory.
-Missing destination or byte observations warn. The gate uses a zero
-available inode count only with a finite, positive inode total. It
+The gate checks planned destinations. A shell command, build script or
+Git hook or filter can choose additional paths at runtime. Discovering
+those writes would require running the code before admission. Routine
+state pressure stays advisory so history and logs can record failures and
+cleanup can reclaim space on a pressured state filesystem. The hold
+protocol has no storage probe. Missing destination or byte observations
+warn. The gate uses a zero available inode count only with a finite,
+positive inode total. It
 uses current filesystem figures and includes quota effects reported by
 `statvfs`. Separate quota queries require filesystem-specific support and
 knowledge of who is billed for each write. Estimating bytes and inodes

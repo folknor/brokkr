@@ -1011,7 +1011,8 @@ pub fn cmd_install(
 
 /// Check each known publication root before the first package installs.
 /// Cargo writes its ledger at the root and stages binaries in bin, which
-/// can reach a separate mount. Unknown config-selected roots stay with Cargo.
+/// can reach a separate mount. Cargo's stable CLI has no read-only query
+/// for the effective publication root of an install recipe.
 fn check_install_publication<'a>(
     planned: impl Iterator<Item = &'a InstallRoot>,
 ) -> Result<(), DevError> {
@@ -1020,7 +1021,12 @@ fn check_install_publication<'a>(
         let (path, sweep) = match root {
             InstallRoot::Default(path) => (path, true),
             InstallRoot::Environment(path) => (path, false),
-            InstallRoot::Overridden(_) => continue,
+            InstallRoot::Overridden(why) => {
+                output::warn(&format!(
+                    "could not resolve Cargo install publication directories ({why})"
+                ));
+                continue;
+            }
         };
         if !roots.contains(&path) {
             if sweep {

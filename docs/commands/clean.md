@@ -21,14 +21,24 @@ available to the caller or reports zero available inodes.
 Before compilation, brokkr asks Cargo where the prepared command writes
 its target files and intermediates. The probe uses the command's Cargo
 config and environment. This covers validation lanes, benchmark builds
-and isolated `--commit` builds. For `install`, the compilation probe
-applies to packages in Cargo's working directory.
+and isolated `--commit` builds. When `install` uses a package directory
+other than Cargo's working directory, brokkr checks a target directory
+set by `CARGO_TARGET_DIR` and warns that Cargo's full build layout is
+unknown.
 
 Worktree cuts check the slot parent and Git's registration directory.
-Brokkr also checks executable snapshot and Criterion baseline staging.
-`install` checks known Cargo publication roots, plus the staging parent
-and registry for a copy step that will write. `clean`, `env` and `fstrim`
-can run on a full disk.
+Slot setup checks space before creating the isolated target directory or
+adding links to the slot. Brokkr also checks script-bench iteration storage,
+bench build-cache staging, executable snapshots and Criterion baseline
+staging. `install` checks the default publication root or
+`CARGO_INSTALL_ROOT`, and warns if the root is left to Cargo config. Copy
+steps check the staging parent and registry.
+
+Build scripts, shell commands and Git hooks and filters can choose their
+own output paths while they run. Capacity checks cover the directories
+brokkr knows before starting them. Routine project state such as logs and
+history uses space warnings. `clean`, `env` and `fstrim` can run on a
+full disk.
 
 Brokkr follows symlinks and checks the nearest existing ancestor of a
 directory it will create. If brokkr cannot determine a destination or

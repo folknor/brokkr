@@ -7,8 +7,15 @@
 //! models for outputs such as compiler intermediates and script files. The
 //! cost of maintaining those models exceeds their value for a check whose
 //! observations can change as soon as work starts.
+//!
+//! A build script can pick paths outside Cargo's reported directories at
+//! runtime. Discovering those writes requires executing the script, so
+//! Cargo's placement is the boundary of the build preflight. Routine state
+//! such as history and logs stays advisory so it can record failures and
+//! commands can reclaim space while the state filesystem is under pressure.
 
-use std::path::Path;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::error::DevError;
@@ -39,7 +46,7 @@ pub(crate) fn check_prepared_cargo(
     args: &[&str],
     command: &std::process::Command,
 ) -> Result<(), DevError> {
-    if !is_cargo_build(cwd, args) {
+    if !is_cargo_build(args) {
         return Ok(());
     }
     let env = FullEnv::from_snapshot_command(command);
@@ -49,13 +56,35 @@ pub(crate) fn check_prepared_cargo(
 /// Query Cargo in the build's own directory, with the same config inputs
 /// and environment. Workspace metadata runs no build scripts.
 pub(crate) fn check_cargo(cwd: &Path, args: &[&str], env: &FullEnv) -> Result<(), DevError> {
-    if !is_cargo_build(cwd, args) {
+    if !is_cargo_build(args) {
         return Ok(());
     }
 
     let query = crate::cargo::metadata::Query::workspace().cargo_args();
     let mut metadata_args: Vec<_> = query.iter().map(String::as_str).collect();
-    let explicit_target = forward_placement_args(args, &mut metadata_args).map(|dir| cwd.join(dir));
+    let placement = forward_placement_args(args, &mut metadata_args);
+    let explicit_target = placement.target_dir.map(|dir| cwd.join(dir));
+    if args.first() == Some(&"install") {
+        let Some(package) = placement.install_path else {
+            return Ok(());
+        };
+        if !metadata_matches_install(cwd, package) {
+            // Install discovers config from --path while retaining its launch
+            // cwd and Cargo home. A metadata probe has one cwd for both. Cargo
+            // needs a read-only query for the install layout before we can gate
+            // its config-selected paths here.
+            output::warn(&format!(
+                "could not resolve all Cargo build destinations for install --path {} from {}",
+                output::path(&cwd.join(package)),
+                output::path(cwd),
+            ));
+            let target = explicit_target.or_else(|| env_target_dir(cwd, env));
+            return match target {
+                Some(path) => check_paths(&[("Cargo target directory", &path)]),
+                None => Ok(()),
+            };
+        }
+    }
     let mut probe_env = None;
     if let Some(target) = &explicit_target {
         let mut env = env.clone();
@@ -120,27 +149,42 @@ pub(crate) fn check_cargo(cwd: &Path, args: &[&str], env: &FullEnv) -> Result<()
     check_paths(&paths)
 }
 
-fn is_cargo_build(cwd: &Path, args: &[&str]) -> bool {
+fn is_cargo_build(args: &[&str]) -> bool {
     if !crate::cli::invocation().is_ok_and(|id| id.spec().disk_gate) {
         return false;
     }
-    match args.first().copied() {
-        Some("build" | "run" | "check" | "test" | "clippy" | "rustdoc" | "bench") => true,
-        // Install reloads config from the --path package directory while
-        // keeping its cwd. The metadata query can model both when the
-        // package path and cwd are the same. Publication is checked separately.
-        Some("install") => args
-            .windows(2)
-            .any(|pair| pair[0] == "--path" && Path::new(pair[1]) == cwd),
-        _ => false,
-    }
+    matches!(
+        args.first().copied(),
+        Some("build" | "run" | "check" | "test" | "clippy" | "rustdoc" | "bench" | "install")
+    )
+}
+
+fn env_target_dir(cwd: &Path, env: &FullEnv) -> Option<PathBuf> {
+    // Cargo reads this override as a native path, ahead of build.target-dir.
+    env.get(OsStr::new("CARGO_TARGET_DIR"))
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| cwd.join(dir))
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PlacementArgs<'a> {
+    target_dir: Option<&'a str>,
+    install_path: Option<&'a str>,
+}
+
+fn metadata_matches_install(cwd: &Path, package: &str) -> bool {
+    // Compare the spelled install path to Cargo's physical cwd. A
+    // symlink alias can reach the cwd through a different config chain.
+    cwd.canonicalize()
+        .is_ok_and(|physical| physical.join(package) == physical)
 }
 
 /// Forward the options that these build recipes use to choose
 /// their Cargo configuration. Cargo metadata has no --target-dir option,
-/// so return its operand separately for the environment and path probes.
-fn forward_placement_args<'a>(args: &[&'a str], metadata: &mut Vec<&'a str>) -> Option<&'a str> {
-    let mut target = None;
+/// and `install --path` changes config discovery as well as the manifest.
+fn forward_placement_args<'a>(args: &[&'a str], metadata: &mut Vec<&'a str>) -> PlacementArgs<'a> {
+    let mut placement = PlacementArgs::default();
+    let args_are_install = args.first() == Some(&"install");
     let mut args = args.iter().copied().skip(1);
     while let Some(arg) = args.next() {
         let (key, inline) = arg
@@ -148,7 +192,8 @@ fn forward_placement_args<'a>(args: &[&'a str], metadata: &mut Vec<&'a str>) -> 
             .map_or((arg, None), |(k, v)| (k, Some(v)));
         match key {
             "--" => break,
-            "--target-dir" => target = inline.or_else(|| args.next()),
+            "--target-dir" => placement.target_dir = inline.or_else(|| args.next()),
+            "--path" if args_are_install => placement.install_path = inline.or_else(|| args.next()),
             "--config" | "--manifest-path" | "-Z" => {
                 metadata.push(arg);
                 if inline.is_none() {
@@ -159,7 +204,7 @@ fn forward_placement_args<'a>(args: &[&'a str], metadata: &mut Vec<&'a str>) -> 
             _ => {}
         }
     }
-    target
+    placement
 }
 
 /// Refuse known low byte space or exhausted inodes on named destinations.
@@ -259,7 +304,10 @@ mod tests {
         let mut metadata = vec!["metadata"];
         assert_eq!(
             forward_placement_args(&args, &mut metadata),
-            Some("isolated")
+            PlacementArgs {
+                target_dir: Some("isolated"),
+                install_path: None,
+            }
         );
         assert_eq!(
             metadata,
@@ -273,5 +321,33 @@ mod tests {
                 "-Zunstable-options",
             ]
         );
+    }
+
+    #[test]
+    fn install_metadata_requires_the_same_discovery_and_launch_directory() {
+        let cwd = crate::test_scratch::scratch("disk_gate", "install");
+        let alias = cwd.join("alias");
+        std::os::unix::fs::symlink(&cwd, &alias).unwrap();
+        let mut metadata = vec!["metadata"];
+        let same = forward_placement_args(&["install", "--path=."], &mut metadata);
+        let alias = forward_placement_args(&["install", "--path", "alias"], &mut metadata);
+        assert!(metadata_matches_install(&cwd, same.install_path.unwrap()));
+        assert!(!metadata_matches_install(&cwd, alias.install_path.unwrap()));
+        assert_eq!(metadata, ["metadata"]);
+    }
+
+    #[test]
+    fn install_target_override_keeps_native_bytes_and_uses_the_launch_directory() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let cwd = Path::new("/checkout");
+        let path = OsString::from_vec(b"target-\xff".to_vec());
+        let mut env = FullEnv::new();
+        assert_eq!(env_target_dir(cwd, &env), None);
+        env.insert("CARGO_TARGET_DIR".into(), OsString::new());
+        assert_eq!(env_target_dir(cwd, &env), None);
+        env.insert("CARGO_TARGET_DIR".into(), path.clone());
+        assert_eq!(env_target_dir(cwd, &env), Some(cwd.join(path)));
     }
 }

@@ -447,6 +447,11 @@ fn a_container_check_observes_obstacles_without_preparing_scratch() -> Result<()
 
 /// Create the iteration's directory and admit its owner lease.
 fn open_resources(container: &Path, inputs: &[PathBuf]) -> Result<Resources, DevError> {
+    // The iteration owns the outputs, scratch and spools on this filesystem.
+    // Its children can choose other paths at runtime.
+    crate::output::with_absolute_paths(|| {
+        crate::disk_gate::check_paths(&[("bench iteration storage", container)])
+    })?;
     std::fs::create_dir_all(container)?;
     Resources::open(container, inputs)
 }

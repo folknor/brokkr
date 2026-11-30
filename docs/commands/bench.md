@@ -1313,12 +1313,12 @@ obstacles at the iteration container path, including a dangling symlink at
 the container or one of its ancestors.
 A symlink to a directory can serve as the container. A preflight or build
 can prepare scratch, and lease conflicts can change before an iteration
-starts. brokkr creates the container and checks lease admission at the start
-of each iteration. Both steps must succeed before `bench()` runs. If either
-fails, brokkr records a failed iteration. The scratch filesystem must
-support a no-clobber directory rename, as ext4, XFS, Btrfs and tmpfs do. A
-crash during allocation can leave an empty `.brokkr-private-ID` staging
-directory.
+starts. At the start of each iteration, brokkr checks capacity, creates the
+container and checks lease admission. If any of these steps fails, brokkr
+records a failed iteration before running `bench()`. See `brokkr man clean`
+for the disk gate. The scratch filesystem must support a no-clobber
+directory rename, as ext4, XFS, Btrfs and tmpfs do. A crash during allocation
+can leave an empty `.brokkr-private-ID` staging directory.
 
 ## Stored runs
 

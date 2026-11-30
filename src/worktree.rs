@@ -44,7 +44,8 @@
 //! accounts for `CARGO_TARGET_DIR`, `build.target-dir` and a `target` symlink),
 //! so a worktree build lands on the same disk as every other build of the
 //! project. The worktree cut checks the slot parent and Git's registration
-//! directory. Cargo builds check the final recipe's directories before compiling.
+//! directory. Slot setup checks the directories it will create or add links
+//! to. Cargo builds check the final recipe's directories before compiling.
 //! Each worktree still gets its own directory there: sharing one with the
 //! live tree lets a reused worktree re-link a stale binary (see
 //! `build::cargo_build`). Builds are pinned to the destination constructed
@@ -697,7 +698,18 @@ fn furnish(git_root: &Path, slot: &Path, checkout: &Path) -> Result<(), DevError
     let base = crate::build::project_info(git_root)?.target_dir;
     let dir = target_destination(&base, slot, linked.as_deref())?
         .ok_or_else(|| unverified_link(&target_link))?;
-    std::fs::create_dir_all(&dir)?;
+    let create_target = !directory_present(&dir)?;
+    let mut paths = Vec::new();
+    if create_target {
+        paths.push(("worktree target directory", dir.as_path()));
+    }
+    if linked.is_none() || !siblings.is_empty() {
+        paths.push(("worktree slot links", slot));
+    }
+    crate::disk_gate::check_paths(&paths)?;
+    if create_target {
+        std::fs::create_dir_all(&dir)?;
+    }
     if linked.is_none() {
         std::os::unix::fs::symlink(&dir, &target_link)?;
     }
@@ -1054,6 +1066,8 @@ fn git_file(checkout: &Path) -> Result<Option<(PathBuf, Option<OsString>)>, DevE
 
 /// The slot parent can be its own mount. Git registers the linked checkout
 /// in the origin repository, which can be on a separate filesystem.
+/// Hooks and filters run during the cut and can choose their own destinations.
+/// Git exposes no write plan for those programs.
 fn check_cut_capacity(git_root: &Path, slot_parent: &Path) -> Result<(), DevError> {
     let mut paths = vec![("worktree slot parent", slot_parent)];
     let registration;

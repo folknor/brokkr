@@ -319,10 +319,11 @@ that directory in its writable roots before it can create a slot there.
 Their isolated target dirs live under the project's own effective target
 dir (`TARGET/brokkr-worktrees/...`), so a worktree build writes to the same
 disk as any other build using that target root. Brokkr checks the slot
-parent and Git's registration directory before a cut, then checks the
-Cargo recipe's destinations before compilation. See `brokkr man clean`
-for the disk gate. If a reused
-slot's target link points outside the current target root, brokkr refuses reuse.
+parent and Git's registration directory before a cut. It checks capacity
+again where slot setup creates the target directory or adds links, and
+checks the Cargo recipe's destinations before compilation. See
+`brokkr man clean` for the disk gate. If a reused slot's target link points
+outside the current target root, brokkr refuses reuse.
 Remove the link to let brokkr recreate it under the current root.
 
 Builds use that constructed path directly, not the link. A brokkr command
@@ -638,7 +639,8 @@ not by target.
 
 Before the first package installs, brokkr checks capacity for Cargo's
 ledger and bin directory under the default root or `CARGO_INSTALL_ROOT`.
-See `brokkr man clean` for the disk gate.
+Brokkr warns when Cargo config selects the publication root. See
+`brokkr man clean` for the disk gate.
 
 Each `cargo install` runs with `--color=never --message-format=json` and
 its output captured, as `run`'s build is. A `[build]` line announces it and

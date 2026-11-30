@@ -22,19 +22,6 @@ The embedded nextest engine uses replacement text for the host and target libdir
 Enforcement: native libdirs upstream in nextest and a lossless path field in Cargo's artifact and metadata formats.
 Reported by: cargo-integration, launch-and-install, bench.
 
-## HOST-016 - Some writes still lack planned disk destinations
-
-Sites: `src/disk_gate.rs`, `src/build.rs`, `src/worktree.rs`.
-Cargo can load workspace-member config for `install --path` while retaining
-the original launch directory. Metadata alone cannot resolve that layout
-when those directories differ. Install roots selected by Cargo config
-remain opaque. External scripts and build scripts can choose their own
-destinations, and routine project state still has advisory pressure checks.
-Enforcement: obtain the effective install destinations from Cargo and
-allow writers to supply known output locations for the remaining operations.
-See also `hygiene-cargo.md`.
-Reported by: cargo-integration, lock, config-cli-startup, host-fs-output, worktree-clean-git-deps, launch-and-install.
-
 ## HOST-023 - Legacy labels still reach the final diagnostic
 
 Sites: `src/error.rs` and the legacy `DevError::Reported` producers outside

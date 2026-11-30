@@ -482,6 +482,11 @@ impl RustflagsInjection {
             &format!("{}{key}", crate::target_namespace::RUSTFLAGS_LEAF),
         );
         // Only an executing bench places a recipe, and it builds there next.
+        // Claim stages the cache in its parent before Cargo's own gate runs.
+        let cache_parent = base.join(crate::isolated_target::CONTAINER);
+        output::with_absolute_paths(|| {
+            crate::disk_gate::check_paths(&[("bench build cache staging", &cache_parent)])
+        })?;
         crate::isolated_target::claim(&target_dir)?;
         Ok(Self {
             placement,
