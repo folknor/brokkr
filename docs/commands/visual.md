@@ -68,8 +68,8 @@ limits. Brokkr prints the reason for each item failure and stores it with
 the row for `report`. A failed child that exits or is killed by a signal
 includes bounded tails of its available diagnostic streams.
 
-Brokkr preserves filesystem path bytes when it starts sluggrs. The snapshot
-example's argument parser still requires UTF-8 for output and font paths.
+Brokkr and the sluggrs snapshot renderer preserve the filesystem bytes of
+output and font paths, including names that contain non-UTF-8 bytes.
 
 ### Completion
 

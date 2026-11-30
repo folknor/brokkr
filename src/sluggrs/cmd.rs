@@ -368,8 +368,8 @@ fn run_snapshot(
     let width_str = config.width.to_string();
     let height_str = config.height.to_string();
 
-    // The renderer's args() parser still needs upstream args_os support
-    // for non-UTF-8 path values. Keep the bytes through exec and sampling.
+    // The renderer reads path arguments with args_os. Keep those bytes
+    // intact through exec and font sampling.
     let mut args = vec![
         OsStr::new("--id"),
         OsStr::new(&snapshot.id),

@@ -165,6 +165,8 @@ to a later score. A NULL digest on an older approval preserves its ratchet.
 The sluggrs code is split across these modules:
 
 - **`src/sluggrs/cmd.rs`**: snapshot rendering, approval and status commands.
+  It passes output and font paths as native arguments. The sluggrs snapshot
+  example reads them with `args_os` and uses them as filesystem paths.
   Its approved-image path helper also defines git's measurement-cleanliness
   exemption. Git matches that layout relative to the resolved sluggrs
   project root when it lies within the checkout. A change to where approvals

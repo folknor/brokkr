@@ -22,11 +22,11 @@ Project detection, setup, the CLI parser, watchdog history and log headers each 
 Enforcement: capture `args_os`, the environment and cwd once into a startup context. A lint restricting ambient argv and env access to the adapter. Parse the invocation mode once.
 Reported by: config-cli-startup, host-fs-output, lock.
 
-## HOST-007 - Non-UTF-8 paths survive some paths and change meaning on others
+## HOST-007 - Nextest libdirs and Cargo JSON paths lose non-UTF-8 bytes
 
-Sites: `src/runnables.rs`, `src/build_purpose.rs`, `src/build_purpose/environment.rs`, `src/main_parts/bootstrap.rs`, `src/target_platform.rs`, `src/rustflags.rs`, `src/launch/probed.rs`, `src/bench/view.rs`.
-Sweep runtime environment paths, direct-test Cargo `[env]` overlays, the loader path, the compiler `sysroot` and `target-libdir` reports, and the sluggrs executable, output and font paths now stay native bytes, and sluggrs fingerprints fonts by their path bytes. Still open, all on the other side of a wire: the embedded nextest engine's two platform libdirs keep replacement text, since `nextest-runner` stores them as UTF-8 paths. Cargo JSON artifact and metadata paths carry only what Cargo reports as text. The sluggrs snapshot example parses `std::env::args()`, so a non-UTF-8 output or font argument panics there. The reasons sit at each conversion site.
-Enforcement: native libdirs upstream in nextest, a lossless path field in Cargo's artifact and metadata formats, and `args_os` parsing in the sluggrs snapshot example.
+Sites: `src/check_cmd/nextest_lane.rs`, `src/executable_artifact.rs`, `src/cargo/metadata.rs`.
+The embedded nextest engine uses replacement text for the host and target libdirs because `nextest-runner` stores UTF-8 paths. Cargo JSON artifact and metadata paths carry only the text Cargo reports. The reasons sit at each conversion site.
+Enforcement: native libdirs upstream in nextest and a lossless path field in Cargo's artifact and metadata formats.
 Reported by: cargo-integration, launch-and-install, bench.
 
 ## HOST-008 - The default parallel budget sizes for L3 without pinning
