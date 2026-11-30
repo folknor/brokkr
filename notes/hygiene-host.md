@@ -71,11 +71,11 @@ Sites: `src/atomic_write.rs`.
 Enforcement: keep the directory and staged-file capability through the transaction, make destination authority, temp permissions and durability explicit, and default to private staging.
 Reported by: host-fs-output, convention-gates, visual-projects.
 
-## HOST-020 - The digest cache trusts host metadata
+## HOST-020 - Directory pins use the legacy tree encoding
 
 Sites: `src/preflight/digest.rs`, `src/datasets/status.rs`.
-Recording waits until the newer of mtime and ctime is over two seconds old by wall clock; a cache hit compares mtime, ctime, inode and size, omits device, and does not reapply that age gate. Remounts, stale network metadata and coarse timestamps can defeat the stamp. (A miss is read safely: `hash_file_stable` and `hash_file` both open through the shared nonblocking regular-file probe, and the stable reader checks device and inode after the read.) The cache file is read whole with no size limit, the initial load unlocked. Tree hashing converts relative names lossily, adds nothing for empty subdirectories, crosses mounts, and hashes the raw target bytes of a link inside the tree rather than what it points at. A save takes a blocking exclusive flock, re-reads and merges the whole file, calls `exists()` on every key, and atomically replaces the file, all under the lock. Pruning keeps every path that exists, whatever its age or count, and drops one whose metadata errors as if missing. Keys are canonical absolute paths, which carry personal home or delivery names.
-Enforcement: a versioned byte-path tree codec with explicit traversal semantics that still verifies existing pins, filesystem-aware cache eligibility, an entry and byte budget with the cache read through the shared bounded reader, and a bounded save critical section.
+Tree hashing converts relative names lossily, omits empty subdirectories, crosses mounts, and hashes internal links by their raw target text.
+Enforcement: a versioned byte-path tree codec with explicit traversal and coverage semantics that still verifies existing pins.
 Reported by: bench, host-fs-output, visual-projects, results-server-and-stores.
 
 ## HOST-022 - Output presentation has many small owners

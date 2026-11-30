@@ -92,7 +92,7 @@ anything does:
 | `$XDG_DATA_HOME/brokkr/bench.db` | nothing: every attempted run with its evidence, never pruned |
 | `SCRATCH/bench-iterations/` | each script-bench iteration's directory goes with its lease, at its end or, after a crash, once nothing holding its reservation runs; the empty container stays |
 | `$XDG_DATA_HOME/brokkr/sidecar-backups/` | nothing: up to three whole copies of each project root's sidecar.db, in a directory per root whose `origin` file names it, plus the kind-keyed `KIND-sidecar.db`, `.1` and `.2` at the top level; never written again, never pruned; delete by hand |
-| `.brokkr/hash_cache`, `hash_cache.lock` | a save drops entries for files that no longer exist; a run that only hits the cache does not save |
+| `.brokkr/hash_cache`, `hash_cache.lock` | a save keeps at most 4096 entries and 1 MiB, newest records first. A run that only hits the cache does not save |
 | `.brokkr/pbfhogg-capabilities` | not read or written; safe to delete |
 | `.brokkr/worktrees.toml` | cutting a new `--commit` worktree drops the vanished records of that checkout only; nothing else does |
 | `.brokkr/parallel-timings.toml` | each parallel sweep's write drops test records unobserved for 30 days, and a binary or entry left empty; safe to delete, at the cost of estimated allocations until the tests run again |
@@ -139,8 +139,8 @@ Nothing sweeps these, and they can accumulate:
 
 - `.NAME.tmp-PID-N` beside a file brokkr replaces atomically (the hash
   cache, `worktrees.toml` and others), removed once the replacement is
-  published. Their writers don't all share one exclusion, and a lockless
-  `brokkr env` writes the hash cache, so no sweep can prove one dead.
+  published. Writers use different locks, so clean's lock alone cannot
+  establish ownership of the staging files.
 - `.brokkr/.gitignore.tmp-PID-TOKEN`, a staged self-ignore marker.
   Marker setup removes its staging file when it finishes.
 - `.brokkr/hotpath-report.json`, at most one: each hotpath capture removes

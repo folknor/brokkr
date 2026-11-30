@@ -1,12 +1,15 @@
 //! Parsed digest values, streamed xxh3 and cached file/tree hashing.
 //!
 //! Parsed XXH128 and SHA-256 values, the file and tree digest distinction,
-//! and a stamp-keyed hash cache. On a miss a file is read through one
+//! and a bounded, mount-scoped hash cache. On a miss a file is read through one
 //! descriptor; if its stamp moves during the read, or its path names another
 //! file afterwards, the digest is refused and not cached. A FIFO, device or
 //! socket is refused, whether it is the path digested or inside a tree.
 
+mod cache;
+
 use std::fmt;
+use std::fs::{File, Metadata};
 use std::io::Read;
 use std::path::Path;
 use std::str::FromStr;
@@ -16,7 +19,9 @@ use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use xxhash_rust::xxh3::Xxh3;
 
+use self::cache::HashCache;
 use crate::error::DevError;
+use crate::fs_probe::{LeafSymlinks, open_regular};
 use crate::launch::protocol::sha256::Sha256State as CoreSha256State;
 
 /// A normalized XXH128 value. The serialized form is always 32 lowercase hex
@@ -246,11 +251,11 @@ impl fmt::Display for PathDigest {
     }
 }
 
-// XXH128 file verification with mtime cache
+// XXH128 file verification with a metadata cache
 // ---------------------------------------------------------------------------
 
 /// Compute a typed digest for a file or directory, preserving which shape was
-/// hashed in the return type, using the mtime cache for files.
+/// hashed in the return type, using the hash cache for eligible files.
 ///
 /// A DIRECTORY digests as the fold of its contents - see
 /// [`compute_tree_digest`]. Some inputs are delivered as a directory rather
@@ -289,7 +294,7 @@ fn path_digest(path: &Path, project_root: &Path, save_cache: bool) -> Result<Pat
         )]));
     }
     let mut cache = HashCache::load(project_root);
-    let digest = hash_file_cached(path, &meta, &mut cache)?;
+    let digest = hash_file_cached(path, LeafSymlinks::Follow, &mut cache)?;
     if save_cache {
         cache.save();
     }
@@ -300,19 +305,27 @@ fn path_digest(path: &Path, project_root: &Path, save_cache: bool) -> Result<Pat
 /// recorded one, otherwise a full read, recorded for the next caller.
 fn hash_file_cached(
     path: &Path,
-    meta: &std::fs::Metadata,
+    symlinks: LeafSymlinks,
     cache: &mut HashCache,
 ) -> Result<Xxh128, DevError> {
-    let key = cache_key(path);
-    let stamp = FileStamp::of(meta);
-    if let Some(key) = &key
-        && let Some(hit) = cache.lookup(key, stamp)
+    // Resolve through the regular-file probe for both hits and misses. The
+    // descriptor identifies the filesystem and the bytes to read on a miss.
+    let Some((mut file, opened)) = open_regular(path, symlinks)? else {
+        return Err(DevError::Preflight(vec![format!(
+            "{} is no longer a regular file: no digest can cover it",
+            crate::output::path(path)
+        )]));
+    };
+    let stamp = FileStamp::of(&opened);
+    let candidate = cache.candidate(&file, stamp);
+    if let Some(candidate) = candidate
+        && let Some(hit) = cache.lookup(candidate)
     {
         return Ok(hit);
     }
-    let (digest, stamp) = hash_file_stable(path)?;
-    if let Some(key) = key {
-        cache.record(key, stamp, digest);
+    let digest = hash_file_stable(path, &mut file, stamp, symlinks)?;
+    if let Some(candidate) = candidate {
+        cache.record(candidate, digest);
     }
     Ok(digest)
 }
@@ -343,32 +356,26 @@ pub(crate) fn hash_stream<E>(
 /// must agree, and the path must still name that file. Nothing a refused
 /// read saw is returned or cached. This catches a write or a replacement
 /// that overlaps the read, not one after it, and is no snapshot.
-fn hash_file_stable(path: &Path) -> Result<(Xxh128, FileStamp), DevError> {
-    use std::os::unix::fs::MetadataExt;
-    // The path inspection for the cache can race a replacement. Open without
-    // waiting for a FIFO writer and check the descriptor before reading it.
-    let Some((mut file, opened)) =
-        crate::fs_probe::open_regular(path, crate::fs_probe::LeafSymlinks::Follow)?
-    else {
-        return Err(DevError::Preflight(vec![format!(
-            "{} is no longer a regular file: no digest can cover it",
-            crate::output::path(path)
-        )]));
-    };
-    let before = FileStamp::of(&opened);
+fn hash_file_stable(
+    path: &Path,
+    file: &mut File,
+    before: FileStamp,
+    symlinks: LeafSymlinks,
+) -> Result<Xxh128, DevError> {
     let hasher = hash_stream(FILE_HASH_BUFFER_BYTES, |buf| file.read(buf))?;
     let after = FileStamp::of(&file.metadata()?);
-    // An inode number is unique on its device alone: the path must name the
-    // same (device, inode) the descriptor reads.
-    let named = std::fs::metadata(path)?;
-    if before != after || (named.dev(), named.ino()) != (opened.dev(), opened.ino()) {
+    let named = match symlinks {
+        LeafSymlinks::Follow => std::fs::metadata(path),
+        LeafSymlinks::Reject => std::fs::symlink_metadata(path),
+    }?;
+    if before != after || !named.is_file() || before != FileStamp::of(&named) {
         return Err(DevError::Preflight(vec![format!(
             "{} changed while it was hashed: something wrote or replaced it during the read, \
              so no digest describes it; run again once nothing writes it",
             crate::output::path(path)
         )]));
     }
-    Ok((Xxh128(hasher.digest128().to_be_bytes()), after))
+    Ok(Xxh128(hasher.digest128().to_be_bytes()))
 }
 
 /// Compute XXH128 of a file, reading in 64 KB chunks.
@@ -384,9 +391,7 @@ pub fn bytes_digest(bytes: &[u8]) -> FileDigest {
 }
 
 fn hash_file(path: &Path) -> Result<Xxh128, DevError> {
-    let Some((mut file, _)) =
-        crate::fs_probe::open_regular(path, crate::fs_probe::LeafSymlinks::Follow)?
-    else {
+    let Some((mut file, _)) = open_regular(path, LeafSymlinks::Follow)? else {
         return Err(DevError::Preflight(vec![format!(
             "{} is not a regular file: no digest can cover it",
             crate::output::path(path)
@@ -468,7 +473,6 @@ fn read_historical_file_digest(
     expired: impl Fn() -> bool,
 ) -> Result<FileDigest, HistoricalDigestError> {
     use crate::fs_probe::{LeafSymlinks, PathPin, Pinned, ProcCandidate};
-    use std::os::unix::fs::MetadataExt;
 
     let check_deadline = || {
         if expired() {
@@ -543,11 +547,7 @@ fn read_historical_file_digest(
     let named =
         std::fs::metadata(path).map_err(historical_io("cannot recheck the recorded path"))?;
     check_deadline()?;
-    if seen != opened.len()
-        || before != FileStamp::of(&after)
-        || before != FileStamp::of(&named)
-        || opened.dev() != named.dev()
-    {
+    if seen != opened.len() || before != FileStamp::of(&after) || before != FileStamp::of(&named) {
         return Err(HistoricalDigestError::Changed);
     }
     Ok(FileDigest::new(Xxh128(hasher.digest128().to_be_bytes())))
@@ -656,14 +656,16 @@ mod historical_digest_tests {
 /// renaming a file, or two files swapping contents, changes the digest: a
 /// delivery is its layout as well as its bytes.
 ///
-/// Per-file digests go through the hash cache, so re-running over an
-/// unchanged multi-gigabyte delivery is a stat per file rather than a re-read.
+/// Per-file digests go through the hash cache, so re-running over an eligible,
+/// unchanged multi-gigabyte delivery can skip reading the files again.
 /// The cache is loaded once for the whole walk and saved only by callers
 /// that publish cache entries.
 ///
 /// Symlinks are recorded by their TARGET TEXT and never followed. Following
 /// them would admit cycles and would silently pull in data from outside the
 /// tree being pinned; the target string is what the delivery actually contains.
+/// The existing encoding uses lossy path text, omits directory entries, and
+/// walks mounted directories. Those rules are part of the configured pins.
 ///
 /// An empty tree is refused. A directory with no files in it is a wrong path
 /// far more often than it is a real input, and a digest over nothing would
@@ -745,10 +747,12 @@ fn collect_tree_entries(
                 hasher.update(target.as_os_str().as_encoded_bytes());
                 Xxh128(hasher.digest128().to_be_bytes())
             } else if meta.is_file() {
-                hash_file_cached(&path, &meta, cache).map_err(|error| match error {
-                    DevError::Io(source) => tree_io("cannot hash", &path, source),
-                    other => other,
-                })?
+                hash_file_cached(&path, LeafSymlinks::Reject, cache).map_err(
+                    |error| match error {
+                        DevError::Io(source) => tree_io("cannot hash", &path, source),
+                        other => other,
+                    },
+                )?
             } else {
                 // Special files have no finite content a pin can describe.
                 return Err(DevError::Preflight(vec![format!(
@@ -771,233 +775,27 @@ fn tree_io(action: &str, path: &Path, source: std::io::Error) -> DevError {
     ))
 }
 
-// ---------------------------------------------------------------------------
-// The hash cache
-// ---------------------------------------------------------------------------
-//
-// `{project_root}/.brokkr/hash_cache`, one line per file:
-// `<canonical path>\t<mtime ns>\t<ctime ns>\t<inode>\t<size>\t<xxh128>`.
-//
-// The cache serves pinning - a hit is a claim that the bytes are the ones the
-// digest describes - so every rule below errs toward a re-read:
-//
-// - The key is the canonical absolute path, so a relative and an absolute
-//   spelling of one file share an entry. A path with a tab or line break in it
-//   (or one that is not UTF-8) is simply not cached; it could not be written
-//   back unambiguously.
-// - The stamp is nanosecond mtime AND ctime, inode and size. ctime cannot be
-//   set from userspace, so a rewrite that restores the old mtime (`touch -d`,
-//   `rsync -t`, `cp -p`) still misses.
-// - An entry is recorded only once the file has settled: if its mtime or ctime
-//   is within `RACY_WINDOW_NS` of the moment it was hashed, a further write in
-//   the same timestamp tick could leave the stamp unchanged with different
-//   bytes (git's "racy index" problem, and the reason whole-second mtimes
-//   served stale digests). A fresh file is hashed every time until it settles.
-// - Writers serialise on `hash_cache.lock` (flock) and re-read the file under
-//   it, merging their updates into what is on disk - so concurrent brokkr
-//   processes no longer overwrite each other's entries.
-// - Entries whose file no longer exists are pruned on every save, so a deleted
-//   file's entry does not linger. Nothing bounds the live entries: every
-//   existing path stays, whatever its age or count.
-// - A save happens once per top-level call, not once per miss, so digesting a
-//   tree of N new files is one write rather than N rewrites of a growing file.
-//
-// Lines in any other shape (including the old four-field format) are dropped
-// on read, which costs one re-hash per file after an upgrade.
-
-/// How long after a file's last change its stamp is trusted to identify its
-/// contents. Generous against coarse filesystem timestamp granularity.
-const RACY_WINDOW_NS: i128 = 2_000_000_000;
-
-/// A file's identity as the cache sees it.
+/// Metadata used to check a read and to match a cache entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
     mtime_ns: i128,
     ctime_ns: i128,
+    dev: u64,
     ino: u64,
     size: u64,
 }
 
 impl FileStamp {
-    fn of(meta: &std::fs::Metadata) -> Self {
-        use std::os::unix::fs::MetadataExt;
+    fn of(meta: &Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
         let ns = |secs: i64, nsec: i64| i128::from(secs) * 1_000_000_000 + i128::from(nsec);
         Self {
             mtime_ns: ns(meta.mtime(), meta.mtime_nsec()),
             ctime_ns: ns(meta.ctime(), meta.ctime_nsec()),
+            dev: meta.dev(),
             ino: meta.ino(),
             size: meta.len(),
         }
-    }
-
-    /// True when the last change is far enough in the past that another write
-    /// would necessarily move the stamp. An unreadable clock is "not settled".
-    fn is_settled(&self) -> bool {
-        let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
-            return false;
-        };
-        let Ok(now_ns) = i128::try_from(now.as_nanos()) else {
-            return false;
-        };
-        now_ns - self.mtime_ns.max(self.ctime_ns) > RACY_WINDOW_NS
-    }
-
-    fn render(&self) -> String {
-        format!(
-            "{}\t{}\t{}\t{}",
-            self.mtime_ns, self.ctime_ns, self.ino, self.size
-        )
-    }
-}
-
-/// The cache key for `path`: its canonical absolute path, or `None` when it
-/// cannot be stored unambiguously in the line format.
-fn cache_key(path: &Path) -> Option<String> {
-    let canonical = std::fs::canonicalize(path).ok()?;
-    let key = canonical.to_str()?.to_owned();
-    if key.contains(['\t', '\n', '\r']) {
-        return None;
-    }
-    Some(key)
-}
-
-/// Parse one cache line; `None` for anything not in the current format.
-fn parse_cache_line(line: &str) -> Option<(String, FileStamp, Xxh128)> {
-    let mut parts = line.split('\t');
-    let key = parts.next()?.to_owned();
-    let stamp = FileStamp {
-        mtime_ns: parts.next()?.parse().ok()?,
-        ctime_ns: parts.next()?.parse().ok()?,
-        ino: parts.next()?.parse().ok()?,
-        size: parts.next()?.parse().ok()?,
-    };
-    let digest = parts.next()?.parse().ok()?;
-    if parts.next().is_some() || key.is_empty() {
-        return None;
-    }
-    Some((key, stamp, digest))
-}
-
-/// Read every well-formed entry from the cache file. Missing or unreadable is
-/// an empty cache: the cache is an optimisation, never a source of truth.
-fn read_cache_file(path: &Path) -> std::collections::BTreeMap<String, (FileStamp, Xxh128)> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-
-    let mut text = String::new();
-    // Open without waiting on a FIFO and inspect the same descriptor we read.
-    // A symlink is a miss: the cache is brokkr's own file, and a link a
-    // checked-out tree put there must not supply digests.
-    std::fs::File::options()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-        .open(path)
-        .and_then(|mut file| {
-            if !file.metadata()?.is_file() {
-                return Ok(());
-            }
-            file.read_to_string(&mut text).map(|_| ())
-        })
-        .map(|()| text)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(parse_cache_line)
-        .map(|(key, stamp, digest)| (key, (stamp, digest)))
-        .collect()
-}
-
-/// The hash cache for one top-level digest request: loaded once, consulted
-/// and added to in memory, merged back to disk once by [`HashCache::save`].
-struct HashCache {
-    state: crate::clean::layout::ProjectState,
-    entries: std::collections::BTreeMap<String, (FileStamp, Xxh128)>,
-    updates: Vec<(String, FileStamp, Xxh128)>,
-}
-
-impl HashCache {
-    fn load(project_root: &Path) -> Self {
-        let state = crate::clean::layout::ProjectState::new(project_root);
-        let entries = read_cache_file(&state.hash_cache_file());
-        Self {
-            state,
-            entries,
-            updates: Vec::new(),
-        }
-    }
-
-    fn lookup(&self, key: &str, stamp: FileStamp) -> Option<Xxh128> {
-        match self.entries.get(key) {
-            Some((recorded, digest)) if *recorded == stamp => Some(*digest),
-            _ => None,
-        }
-    }
-
-    /// Record a freshly computed digest, if the file has settled.
-    fn record(&mut self, key: String, stamp: FileStamp, digest: Xxh128) {
-        if !stamp.is_settled() {
-            return;
-        }
-        self.entries.insert(key.clone(), (stamp, digest));
-        self.updates.push((key, stamp, digest));
-    }
-
-    /// Merge this request's new entries into the on-disk cache. Best-effort:
-    /// a cache that cannot be written costs a re-hash next time, never a
-    /// failed command.
-    fn save(self) {
-        if self.updates.is_empty() {
-            return;
-        }
-        // The cache is advisory - a lost save costs a re-hash next run, never a
-        // wrong digest - so a failure is reported, not propagated.
-        if let Err(error) = self.try_save() {
-            crate::output::warn(&format!(
-                "hash cache not saved under {}: {error}",
-                crate::output::path(self.state.root())
-            ));
-        }
-    }
-
-    fn try_save(&self) -> std::io::Result<()> {
-        use std::os::fd::AsRawFd;
-        use std::os::unix::fs::OpenOptionsExt as _;
-        self.state.store_dir(self.state.root())?;
-        // Never through a symlink, and never repaired by replacing the file:
-        // a waiter may hold the existing inode, so a link fails the save.
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
-            .open(self.state.hash_cache_lock_file())?;
-        if !lock.metadata()?.is_file() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "hash cache lock is not a regular file",
-            ));
-        }
-        // SAFETY: `lock` is an open file descriptor owned for the duration of
-        // the call; the lock is released when `lock` is dropped (closed).
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-
-        // Re-read under the lock: another process may have saved since `load`.
-        let cache_path = self.state.hash_cache_file();
-        let mut merged = read_cache_file(&cache_path);
-        for (key, stamp, digest) in &self.updates {
-            merged.insert(key.clone(), (*stamp, *digest));
-        }
-        merged.retain(|key, _| Path::new(key).exists());
-
-        let mut text = String::new();
-        for (key, (stamp, digest)) in &merged {
-            text.push_str(&format!("{key}\t{}\t{digest}\n", stamp.render()));
-        }
-        // Atomic replace so a reader outside the lock never sees a partial
-        // file; a link at the cache's path is replaced, its target untouched.
-        let written = crate::atomic_write::replace_no_follow_logged(&cache_path, text.as_bytes());
-        drop(lock);
-        written
     }
 }
 
@@ -1056,11 +854,6 @@ mod hash_cache_tests {
             .unwrap();
     }
 
-    fn cache_text(root: &Path) -> String {
-        std::fs::read_to_string(crate::clean::layout::ProjectState::new(root).hash_cache_file())
-            .unwrap_or_default()
-    }
-
     #[test]
     fn read_only_digest_matches_file_and_tree_without_creating_cache_state() {
         let root = crate::test_scratch::scratch("preflight", "read_only");
@@ -1093,92 +886,8 @@ mod hash_cache_tests {
             panic!("a regular file produced a tree digest");
         };
         assert_eq!(cached, compute_file_digest(&file).unwrap());
-        assert!(
-            !cache_text(&root).contains("f.bin"),
-            "{}",
-            cache_text(&root)
-        );
-    }
-
-    #[test]
-    fn a_settled_entry_is_keyed_canonically_and_served() {
-        let root = crate::test_scratch::scratch("preflight", "settled_served");
-        let file = root.join("g.bin");
-        std::fs::write(&file, b"settled").unwrap();
-        let meta = std::fs::metadata(&file).unwrap();
-        let mut stamp = FileStamp::of(&meta);
-        // Pretend the change happened long ago so the entry is recordable.
-        stamp.mtime_ns -= 10 * RACY_WINDOW_NS;
-        stamp.ctime_ns -= 10 * RACY_WINDOW_NS;
-        let mut cache = HashCache::load(&root);
-        let digest: Xxh128 = "000000000000000000000000feedface".parse().unwrap();
-        cache.record(cache_key(&file).unwrap(), stamp, digest);
-        cache.save();
-
-        let reloaded = HashCache::load(&root);
-        // A relative-vs-absolute spelling resolves to one key.
-        let key = cache_key(&root.join(".").join("g.bin")).unwrap();
-        assert_eq!(reloaded.lookup(&key, stamp), Some(digest));
-        // Any change to the stamp - here the real, current one - misses.
-        assert_eq!(reloaded.lookup(&key, FileStamp::of(&meta)), None);
-    }
-
-    #[test]
-    fn entries_for_deleted_files_are_pruned_on_save() {
-        let root = crate::test_scratch::scratch("preflight", "pruned");
-        let gone = root.join("gone.bin");
-        let kept = root.join("kept.bin");
-        std::fs::write(&gone, b"a").unwrap();
-        std::fs::write(&kept, b"b").unwrap();
-        let old = |p: &Path| {
-            let mut s = FileStamp::of(&std::fs::metadata(p).unwrap());
-            s.mtime_ns -= 10 * RACY_WINDOW_NS;
-            s.ctime_ns -= 10 * RACY_WINDOW_NS;
-            s
-        };
-        let mut cache = HashCache::load(&root);
-        cache.record(
-            cache_key(&gone).unwrap(),
-            old(&gone),
-            "000000000000000000000000000000aa".parse().unwrap(),
-        );
-        cache.save();
-        std::fs::remove_file(&gone).unwrap();
-
-        let mut cache = HashCache::load(&root);
-        cache.record(
-            cache_key(&kept).unwrap(),
-            old(&kept),
-            "000000000000000000000000000000bb".parse().unwrap(),
-        );
-        cache.save();
-        let text = cache_text(&root);
-        assert!(
-            text.contains("kept.bin") && !text.contains("gone.bin"),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn malformed_and_old_format_lines_are_ignored() {
-        assert!(parse_cache_line("/a\t1\t2\tdeadbeef").is_none());
-        assert!(parse_cache_line("/a\tx\t1\t2\t3\t00000000000000000000000000000000").is_none());
-        assert!(
-            parse_cache_line("/a\t1\t2\t3\t4\t00000000000000000000000000000000\textra").is_none()
-        );
-        let (key, stamp, digest) =
-            parse_cache_line("/a\t1\t2\t3\t4\t000000000000000000000000deadbeef").unwrap();
-        assert_eq!(key.as_str(), "/a");
-        assert_eq!(digest.to_string(), "000000000000000000000000deadbeef");
-        assert_eq!(
-            stamp,
-            FileStamp {
-                mtime_ns: 1,
-                ctime_ns: 2,
-                ino: 3,
-                size: 4
-            }
-        );
+        let state = crate::clean::layout::ProjectState::new(&root);
+        assert!(!state.hash_cache_file().exists());
     }
 }
 
@@ -1217,6 +926,25 @@ mod tree_hash_tests {
         assert_eq!(
             compute_tree_digest(&a, &base, true).unwrap(),
             compute_tree_digest(&b, &base, true).unwrap()
+        );
+    }
+
+    #[test]
+    fn legacy_tree_pin_covers_lossy_names_and_link_text() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let base = tmpdir("legacy-pin");
+        let root = base.join("d");
+        std::fs::create_dir_all(root.join("empty")).unwrap();
+        std::fs::write(root.join(OsStr::from_bytes(b"\x80")), b"a").unwrap();
+        std::fs::write(root.join(OsStr::from_bytes(b"\x81")), b"b").unwrap();
+        std::os::unix::fs::symlink("missing", root.join("link")).unwrap();
+
+        let pin = "0e39edb14a5361e2ae85418ef219d417".parse().unwrap();
+        assert_eq!(
+            compute_tree_digest(&root, &base, false).unwrap().value(),
+            pin
         );
     }
 
@@ -1270,7 +998,7 @@ mod tree_hash_tests {
         let base = tmpdir("dispatch");
         let root = base.join("d");
         delivery(&root);
-        // The entry point `brokkr env` goes through.
+        // The writable entry point used by bench preflight.
         let tree = cached_path_digest(&root, &base).unwrap();
         assert_eq!(
             tree,

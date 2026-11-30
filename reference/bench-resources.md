@@ -283,6 +283,18 @@ A dry run uses any current hash cache entries and keeps cache misses in
 memory. It skips the read hold so it checks the invocation without writing
 a lease. A real run takes the hold and checks the inputs again.
 
+The file digest cache in `src/preflight/digest/cache.rs` accepts ext-family,
+XFS and Btrfs files when Linux reports a unique mount ID. brokkr reads the
+mount ID and file stamp from the same descriptor it would hash. A cache hit
+requires the same boot, mount, device, inode, size, mtime and ctime. Both
+timestamps must be over two seconds old before a lookup or a cacheable read.
+
+The versioned cache stores inode keys without paths. A save takes a
+nonblocking exclusive lock, merges the bounded on-disk records with this
+request's records, and publishes by atomic replacement. Readers can use
+either complete version during a save. See "Unswept state" in
+`docs/commands/clean.md` for the size and entry limits.
+
 The runner takes the read hold before a script's preflight runs
 (`docs/commands/bench.md`, Preflight), so a preflight child that looks at
 an input's path finds it held against writers. The hold doesn't stop the

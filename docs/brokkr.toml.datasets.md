@@ -87,6 +87,15 @@ a regular file. A plain `path` may also point to a directory. If an input
 has no pin, `brokkr env` prints the computed digest (`no hash configured,
 actual: ...`). A dataset with no inputs shows `(no files configured)`.
 
+A directory pin covers the files by their relative names and contents. For
+a link inside the tree, brokkr hashes the link target text. The walk includes
+mounted directories and omits empty subdirectories. The pin format maps
+invalid UTF-8 bytes in names to replacement characters.
+
+`brokkr env` can reuse a cached digest for a settled file on a supported local
+filesystem. It reads the file when the cache lacks an eligible entry and
+leaves the cache untouched.
+
 This example declares one dataset with a PBF variant, an OSC diff and a
 polygon:
 

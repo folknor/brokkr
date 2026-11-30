@@ -1,4 +1,5 @@
 //! Non-failing dataset inventory and content-pin status for environment reports.
+//! The report may reuse eligible file digests, and leaves the cache untouched.
 
 use crate::config;
 use crate::preflight::{self, FileDigest, PathDigest};
