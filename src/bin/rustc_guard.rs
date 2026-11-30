@@ -23,8 +23,9 @@
 //!    not held - exec while keeping the lease through the compiler; held -
 //!    exec only with a matching `BROKKR_HOLD_NONCE`, refuse (exit 1) otherwise.
 //!
-//! Fail-open everywhere except a demonstrably held flock: an unset or empty
-//! `$HOME`, a missing lock file, or broken lease infrastructure all exec. The
+//! Fail-open everywhere except a demonstrably held flock. An unset, empty or
+//! relative `$HOME` leaves the guard without lock paths. A missing lock file
+//! or broken lease infrastructure also lets the compiler run. The
 //! guard is a benchmark-hygiene fence, not a security boundary - a wrong
 //! refusal breaks someone's build, a wrong pass costs one reap cycle.
 //!
@@ -72,8 +73,7 @@ use lock_probe::protocol;
 use lock_probe::{AuthHash, Nonce};
 
 /// The shared path source keeps the standalone guard and main crate on the same
-/// per-user lock-path rule without linking the brokkr crate. The guard reads
-/// only the `_at` resolvers; the environment-reading ones serve the main crate.
+/// per-user HOME and lock-path rules without linking the brokkr crate.
 #[allow(dead_code)]
 mod user_dirs {
     include!("../user_dirs/paths.rs");
@@ -265,7 +265,7 @@ fn read_auth(file: &File, path: &Path) -> Result<Option<AuthHash>, AuthReadError
 /// The two paths the admission decision reads. Supplying them separately from
 /// the environment lets tests exercise the production decision against
 /// isolated lock files without mutating process-global variables.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct ProtocolPaths {
     lock_file: PathBuf,
     compile_lock: PathBuf,
@@ -380,6 +380,7 @@ impl fmt::Display for ProtocolIo {
 
 enum LeaseFailure {
     NoHome,
+    InvalidHome(&'static str),
     Io(ProtocolIo),
 }
 
@@ -387,6 +388,7 @@ impl fmt::Display for LeaseFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoHome => f.write_str("HOME is unset or empty"),
+            Self::InvalidHome(error) => f.write_str(error),
             Self::Io(error) => fmt::Display::fmt(error, f),
         }
     }
@@ -695,68 +697,19 @@ impl fmt::Display for Refusal {
 }
 
 fn decide() -> Decision {
-    let home = protocol_home(
-        std::env::var_os(protocol::HOME_ENV),
+    decide_with(
+        || {
+            let home = user_dirs::checked_home().map_err(LeaseFailure::InvalidHome)?;
+            ProtocolPaths::from_home(home.as_deref()).ok_or(LeaseFailure::NoHome)
+        },
         |key| std::env::var_os(key),
-        another_directory,
-    );
-    let paths = ProtocolPaths::from_home(home.as_deref());
-    decide_with(paths.as_ref(), |key| std::env::var_os(key))
-}
-
-/// The home whose lock this compile leases. A relative `HOME` resolves
-/// against the cwd, and rustc runs in the package directory, so a holder's
-/// relative `HOME` would name another directory here. The holder stamps its
-/// spelling and absolute cwd beside its nonce (`crate::hold` in the main
-/// crate); when this process carries a well-formed nonce, the same relative
-/// spelling, and a cwd that is another directory, the home is anchored at the
-/// holder's cwd. A different `HOME` is a deliberate choice of another lock
-/// and is left alone. So is the holder's own directory, compared by identity
-/// rather than spelling so a renamed cwd keeps the lookup that reaches the
-/// held lock, and so is any case where either directory cannot be examined.
-/// The lease and hash checks that follow are unchanged: the hint only
-/// chooses which lock they run against.
-fn protocol_home<F, D>(home: Option<OsString>, mut env: F, elsewhere: D) -> Option<PathBuf>
-where
-    F: FnMut(&str) -> Option<OsString>,
-    D: FnOnce(&Path) -> bool,
-{
-    let home = home.filter(|home| !home.is_empty()).map(PathBuf::from)?;
-    if home.is_absolute() {
-        return Some(home);
-    }
-    let well_formed = env(child_env::CAPABILITY_ENV)
-        .and_then(|nonce| nonce.into_string().ok())
-        .and_then(|nonce| Nonce::parse(&nonce))
-        .is_some();
-    let same_spelling = env(child_env::HOLD_HOME_ENV).is_some_and(|held| held == home.as_os_str());
-    let holder_cwd = env(child_env::HOLD_CWD_ENV)
-        .map(PathBuf::from)
-        .filter(|cwd| cwd.is_absolute());
-    match holder_cwd {
-        Some(holder_cwd) if well_formed && same_spelling && elsewhere(&holder_cwd) => {
-            Some(holder_cwd.join(home))
-        }
-        _ => Some(home),
-    }
-}
-
-/// Whether `holder_cwd` is an existing directory other than this process's
-/// cwd, by device and inode. Unknown on either side is not elsewhere.
-fn another_directory(holder_cwd: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match (std::fs::metadata("."), std::fs::metadata(holder_cwd)) {
-        (Ok(here), Ok(there)) => {
-            there.is_dir() && (here.dev(), here.ino()) != (there.dev(), there.ino())
-        }
-        _ => false,
-    }
+    )
 }
 
 /// The guard's admission decision, with filesystem locations and environment
 /// lookup supplied by the caller. Production passes the current user's lock
 /// paths and `var_os`; tests pass scratch paths and a fixed lookup table.
-fn decide_with<F>(paths: Option<&ProtocolPaths>, mut env: F) -> Decision
+fn decide_with<F>(paths: impl FnOnce() -> Result<ProtocolPaths, LeaseFailure>, mut env: F) -> Decision
 where
     F: FnMut(&str) -> Option<OsString>,
 {
@@ -775,8 +728,9 @@ where
     // The holder owns creation of the state directory. Creating it here
     // could turn a formerly unleased fail-open into a refusal or a wait if
     // another hold acquires the newly reachable files first.
-    let Some(paths) = paths else {
-        return Decision::Unleased(LeaseFailure::NoHome);
+    let paths = match paths() {
+        Ok(paths) => paths,
+        Err(error) => return Decision::Unleased(error),
     };
     let lease = match Lease::take(&paths.compile_lock) {
         Ok(lease) => lease,
@@ -1146,59 +1100,8 @@ mod decision_tests {
             .collect()
     }
 
-    #[test]
-    fn a_holder_relative_home_is_anchored_at_its_cwd_only_for_the_same_spelling() {
-        let pair = |home: &str, cwd: &str, nonce: &str| {
-            vars(&[
-                (child_env::CAPABILITY_ENV, nonce),
-                (child_env::HOLD_HOME_ENV, home),
-                (child_env::HOLD_CWD_ENV, cwd),
-            ])
-        };
-        // `cwd` stands for this process's directory; a holder cwd is
-        // elsewhere when it names another one.
-        let resolve = |home: Option<&str>, cwd: &str, variables: &HashMap<String, OsString>| {
-            super::protocol_home(
-                home.map(OsString::from),
-                |name| variables.get(name).cloned(),
-                |holder: &Path| holder != Path::new(cwd),
-            )
-        };
-        let hint = pair("state", "/work", NONCE);
-        assert_eq!(
-            resolve(Some("state"), "/work/pkg", &hint),
-            Some(PathBuf::from("/work/state"))
-        );
-        // The same cwd already agrees; another spelling chose another lock.
-        assert_eq!(
-            resolve(Some("state"), "/work", &hint),
-            Some(PathBuf::from("state"))
-        );
-        assert_eq!(
-            resolve(Some("other"), "/work/pkg", &hint),
-            Some(PathBuf::from("other"))
-        );
-        assert_eq!(
-            resolve(Some("/home/u"), "/work/pkg", &hint),
-            Some(PathBuf::from("/home/u"))
-        );
-        assert_eq!(resolve(None, "/work/pkg", &hint), None);
-        // No usable hint: an empty pair, a relative holder cwd, a malformed nonce.
-        for variables in [
-            pair("", "", NONCE),
-            pair("state", "work", NONCE),
-            pair("state", "/work", "short"),
-            vars(&[]),
-        ] {
-            assert_eq!(
-                resolve(Some("state"), "/work/pkg", &variables),
-                Some(PathBuf::from("state"))
-            );
-        }
-    }
-
     fn decide_with_vars(paths: &ProtocolPaths, variables: &HashMap<String, OsString>) -> Decision {
-        decide_with(Some(paths), |name| variables.get(name).cloned())
+        decide_with(|| Ok(paths.clone()), |name| variables.get(name).cloned())
     }
 
     fn hold_exclusive(path: &Path) -> File {
@@ -1217,7 +1120,10 @@ mod decision_tests {
     fn override_is_checked_before_lock_infrastructure() {
         let variables = vars(&[(child_env::CARGO_OVERRIDE_ENV, "1")]);
         assert!(matches!(
-            decide_with(None, |name| variables.get(name).cloned()),
+            decide_with(
+                || panic!("override must skip lock path resolution"),
+                |name| variables.get(name).cloned()
+            ),
             Decision::Override
         ));
     }

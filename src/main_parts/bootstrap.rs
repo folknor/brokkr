@@ -175,10 +175,16 @@ pub(crate) fn main() {
     // Resolve the project once for help filtering, the toolchain setting, command
     // dispatch and history. Help still fails open on a bad config;
     // the command decides below whether that detection error is fatal.
+    // Detection reads the user config, so only run it after validating HOME.
+    // Clap can still print help without detection or access to per-user state.
+    let home = crate::user_dirs::checked_home();
     let mut skipped_configs = Vec::new();
-    let (detection, detection_error) = match project::detect_optional(|path, error| {
-        skipped_configs.push((path, error));
-    }) {
+    let detection = if home.is_ok() {
+        project::detect_optional(|path, error| skipped_configs.push((path, error)))
+    } else {
+        Ok(None)
+    };
+    let (detection, detection_error) = match detection {
         Ok(detection) => (detection, None),
         Err(error) => (None, Some(error)),
     };
@@ -200,6 +206,10 @@ pub(crate) fn main() {
     // handler can print narration or an error.
     if reserves_stdout(&cli.command) {
         output::reserve_stdout();
+    }
+    if let Err(error) = home {
+        ProcessVerdict::Failure(&error).finish();
+        return;
     }
     let audit = match &cli.command {
         Command::Check(check) if check.audit => {

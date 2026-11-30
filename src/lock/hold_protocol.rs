@@ -569,9 +569,7 @@ impl Authorized {
             hold
         });
         drop(unpublish);
-        let capability = self
-            .nonce
-            .map(|nonce| crate::hold::Capability::for_lock(nonce, &path));
+        let capability = self.nonce.map(crate::hold::Capability::new);
         let inner = Arc::new(LockInner {
             fd,
             path,

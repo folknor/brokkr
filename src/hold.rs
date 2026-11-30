@@ -38,92 +38,35 @@
 //! `/proc/<pid>/environ` of any descendant, and this fence never claimed
 //! otherwise.
 
-//!
-//! # Where the guard finds the holder's lock
-//!
-//! The guard resolves the lock from its own `HOME`. A relative `HOME` names a
-//! different directory from every cwd, and rustc runs in the package
-//! directory, not the holder's, so a holder with `HOME=h` and its own
-//! compilers would lease two different compile locks. The capability
-//! therefore carries the holder's relative `HOME` spelling and its absolute
-//! cwd beside the nonce. The guard uses them only when its own `HOME` is the
-//! same relative spelling and its cwd is another directory, so one that sets a
-//! different `HOME` keeps choosing its own lock. An absolute `HOME` needs no
-//! hint and none is sent. Both values are stamped, empty when there is no
-//! hint, with every owned nonce, so a fresh hold always replaces an inherited
-//! hint.
-
-use std::path::Path;
+//! The holder and guard each require an absolute `HOME` to resolve lock
+//! paths independently of their working directories.
 
 use crate::child_env::{
     CAPABILITY_ENV, HOLD_CWD_ENV, HOLD_HOME_ENV, LEASE_MARKER_ENV, RUSTC_INFO_CACHE_ENV,
 };
 use crate::lockfile::{AuthHash, Nonce};
 
-/// One hold's compilation capability: the nonce and, for a holder whose
-/// `HOME` is relative, where that `HOME` was anchored.
+/// One hold's compilation capability.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Capability {
-    nonce: Nonce,
-    relative_home: Option<RelativeHome>,
-}
-
-/// A relative `HOME` spelling and the absolute cwd it resolved against.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct RelativeHome {
-    home: String,
-    cwd: String,
-}
+pub(crate) struct Capability(Nonce);
 
 impl Capability {
-    /// The capability for a hold on `lock`. The hint is attached only when
-    /// `lock` is the global lock under the current relative `HOME`, so a
-    /// scratch lock never advertises the real one, and only when both values
-    /// are UTF-8, since the nextest lane renders them as text.
-    pub(crate) fn for_lock(nonce: Nonce, lock: &Path) -> Self {
-        let relative_home = crate::user_dirs::home().and_then(|home| {
-            let cwd = std::env::current_dir().ok()?;
-            RelativeHome::new(&home, &cwd, lock)
-        });
-        Self {
-            nonce,
-            relative_home,
-        }
+    pub(crate) fn new(nonce: Nonce) -> Self {
+        Self(nonce)
     }
 
     #[cfg(test)]
     pub(crate) fn expose(&self) -> &str {
-        self.nonce.expose()
+        self.0.expose()
     }
 
-    /// The three entries a child carries for this capability.
+    /// Stamp the nonce and preserve the empty anchor entries in child env.
     pub(crate) fn env(&self) -> [(String, String); 3] {
-        let (home, cwd) = self
-            .relative_home
-            .as_ref()
-            .map_or((String::new(), String::new()), |hint| {
-                (hint.home.clone(), hint.cwd.clone())
-            });
         [
-            (CAPABILITY_ENV.to_owned(), self.nonce.expose().to_owned()),
-            (HOLD_HOME_ENV.to_owned(), home),
-            (HOLD_CWD_ENV.to_owned(), cwd),
+            (CAPABILITY_ENV.to_owned(), self.0.expose().to_owned()),
+            (HOLD_HOME_ENV.to_owned(), String::new()),
+            (HOLD_CWD_ENV.to_owned(), String::new()),
         ]
-    }
-}
-
-impl RelativeHome {
-    fn new(home: &Path, cwd: &Path, lock: &Path) -> Option<Self> {
-        if home.is_absolute() || !cwd.is_absolute() {
-            return None;
-        }
-        if crate::user_dirs::lock_file_at(Some(home)).as_deref() != Some(lock) {
-            return None;
-        }
-        Some(Self {
-            home: home.to_str()?.to_owned(),
-            cwd: cwd.to_str()?.to_owned(),
-        })
     }
 }
 
@@ -215,31 +158,9 @@ mod tests {
     }
 
     #[test]
-    fn only_the_global_lock_under_a_relative_home_carries_a_hint() {
-        let cwd = Path::new("/work/project");
-        let home = Path::new("state");
-        let global = crate::user_dirs::lock_file_at(Some(home)).unwrap();
-        let hint = RelativeHome::new(home, cwd, &global).expect("relative home hint");
-        assert_eq!(hint.home, "state");
-        assert_eq!(hint.cwd, "/work/project");
-
-        let absolute = Path::new("/home/u");
-        let absolute_lock = crate::user_dirs::lock_file_at(Some(absolute)).unwrap();
-        assert_eq!(RelativeHome::new(absolute, cwd, &absolute_lock), None);
-        assert_eq!(
-            RelativeHome::new(home, cwd, Path::new("/scratch/brokkr.lock")),
-            None
-        );
-        assert_eq!(RelativeHome::new(home, Path::new("rel"), &global), None);
-    }
-
-    #[test]
-    fn a_capability_without_a_hint_stamps_empty_hint_values() {
+    fn a_capability_stamps_the_nonce_and_empty_anchor_values() {
         let nonce = Nonce::parse("0123456789abcdef0123456789abcdef").unwrap();
-        let capability = Capability {
-            nonce,
-            relative_home: None,
-        };
+        let capability = Capability::new(nonce);
         let env: std::collections::HashMap<_, _> = capability.env().into_iter().collect();
         assert_eq!(
             env.get(CAPABILITY_ENV).map(String::as_str),

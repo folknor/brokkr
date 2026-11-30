@@ -423,17 +423,10 @@ pub(crate) struct TreeEdit<'g> {
 /// holder keeps its flock on a now-nameless inode while the next invocation
 /// creates a fresh file and locks that instead. `~/.brokkr/` is not swept.
 ///
-/// A non-empty `$HOME` is the one input, and it is per-user by construction,
-/// which is what keeps the file writable and the lock scoped to the user whose
-/// builds it serialises. If `$HOME` is unset or empty there is no defensible
-/// default, so this errors rather than inventing a cwd-relative one. A
-/// relative `$HOME` is taken as given, resolved against the invocation cwd:
-/// refusing it would break setups that work today, and brokkr never changes
-/// its cwd, so it has one meaning within this process. The compilers this
-/// hold admits run elsewhere, so the capability carries the anchor to them
-/// (`crate::hold`).
+/// An absolute `$HOME` gives the holder and its compilers the same lock from
+/// any working directory. An unset, empty or relative `$HOME` is an error.
 fn lock_path() -> Result<PathBuf, DevError> {
-    crate::user_dirs::lock_file_at(lock_home().as_deref()).ok_or_else(|| {
+    crate::user_dirs::lock_file_at(lock_home()?.as_deref()).ok_or_else(|| {
         DevError::Lock(LockError::from(
             "$HOME is not set or is empty - cannot locate the brokkr lock",
         ))
@@ -453,7 +446,7 @@ fn prepare_lock_path() -> Result<PathBuf, DevError> {
 /// The lock queue's directory ([`queue`]), under the same home as the lock,
 /// so unit tests stay on their scratch queue.
 pub(crate) fn queue_dir() -> Option<PathBuf> {
-    crate::user_dirs::queue_dir_at(lock_home().as_deref())
+    crate::user_dirs::queue_dir_at(lock_home().ok().flatten().as_deref())
 }
 
 /// The queue that orders acquisitions of the lock file `lock`: the `queue`
@@ -469,7 +462,7 @@ pub(super) fn queue_dir_for(lock: &Path) -> Option<PathBuf> {
 /// The bench cell cursor (`crate::bench::host_trace`), in the lock's
 /// namespace: only a holder of this lock writes it.
 pub(crate) fn cell_cursor_path() -> Option<PathBuf> {
-    crate::user_dirs::cell_cursor_at(lock_home().as_deref())
+    crate::user_dirs::cell_cursor_at(lock_home().ok().flatten().as_deref())
 }
 
 /// The home both lock files live under: `$HOME`. Under `cfg(test)` it is one
@@ -477,18 +470,18 @@ pub(crate) fn cell_cursor_path() -> Option<PathBuf> {
 /// drains the real lock or compile lease through this module, as
 /// `reservations::store` keeps tests off the real leases. A test that needs
 /// `build::cargo_build` holds that scratch lock through `test_hold`.
-fn lock_home() -> Option<PathBuf> {
+fn lock_home() -> Result<Option<PathBuf>, DevError> {
     #[cfg(test)]
     {
         static HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-        Some(
+        Ok(Some(
             HOME.get_or_init(|| crate::test_scratch::scratch("lockfile", "process-home"))
                 .clone(),
-        )
+        ))
     }
     #[cfg(not(test))]
     {
-        crate::user_dirs::home()
+        crate::user_dirs::checked_home()
     }
 }
 
@@ -862,7 +855,7 @@ fn open_lock_file_raw(c_path: &std::ffi::CString) -> std::io::Result<RawFd> {
 pub fn compile_lock_path() -> Result<PathBuf, DevError> {
     // Acquisition creates the shared directory before opening the lease.
     prepare_lock_path()?;
-    crate::user_dirs::compile_lock_at(lock_home().as_deref()).ok_or_else(|| {
+    crate::user_dirs::compile_lock_at(lock_home()?.as_deref()).ok_or_else(|| {
         DevError::Lock(LockError::from(
             "$HOME is not set or is empty - cannot locate the compile lock",
         ))

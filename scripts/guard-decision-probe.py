@@ -183,23 +183,10 @@ def run_case(guard, plan, case, home, owner):
         env = dict(os.environ)
         env[plan["home_env"]] = str(home)
         env.pop(plan["lease_env"], None)
-        # The running check's own hold stamps a home hint; no case may inherit it.
-        env.pop(plan["hold_home_env"], None)
-        env.pop(plan["hold_cwd_env"], None)
         cwd = ROOT
-        if case["hint"] == "anchored":
-            # The holder ran in home's parent with HOME spelled as home's name;
-            # the guard runs inside home, where that spelling names nothing.
+        if case["relative_home"]:
+            # The relative spelling reaches the fixture from this cwd.
             env[plan["home_env"]] = home.name
-            env[plan["hold_home_env"]] = home.name
-            env[plan["hold_cwd_env"]] = str(home.parent)
-            cwd = home
-        elif case["hint"] == "foreign":
-            # The guard's own relative HOME names the fixture; the hint is for
-            # another spelling, anchored where no lock exists, and must not win.
-            env[plan["home_env"]] = home.name
-            env[plan["hold_home_env"]] = "elsewhere"
-            env[plan["hold_cwd_env"]] = str(home)
             cwd = home.parent
         for key, value in (
             ("capability_env", case["capability"]),

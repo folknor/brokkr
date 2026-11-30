@@ -90,9 +90,8 @@ fn say(message: &str) {
 /// TLS handshake, can hold the deploy past its declared bound.
 pub(crate) fn run() -> Result<(), String> {
     let started = Instant::now();
-    // Unlike brokkr's own state, which takes a relative HOME as given, deploy
-    // requires an absolute one: a fleet hook's cwd is arbitrary, and a
-    // declaration found relative to it is not this host's declaration.
+    // A fleet hook's cwd is arbitrary. Require an absolute HOME so the hook
+    // finds the same declaration as a login shell.
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|home| home.is_absolute())

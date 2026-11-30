@@ -18,6 +18,11 @@ pub(crate) use paths::{
     brokkr_state_dir, brokkr_state_dir_at, compile_lock_at, home, lock_file_at,
 };
 
+/// Check the per-user home at command and config entry points.
+pub(crate) fn checked_home() -> Result<Option<PathBuf>, crate::error::DevError> {
+    paths::checked_home().map_err(|error| crate::error::DevError::Config(error.into()))
+}
+
 /// An environment variable's value, with an empty value treated as unset.
 fn non_empty_var(name: &str) -> Option<OsString> {
     std::env::var_os(name).filter(|v| !v.is_empty())

@@ -868,18 +868,11 @@ flock records live on the open file description, so the compiler itself holds
 the lease, and the kernel releases it when the last holder of that
 description exits. A crash leaves nothing to clean up.
 
-The guard finds both lock files under its own `HOME`. A relative `HOME`
-resolves against the cwd, and rustc runs in the package directory rather
-than the holder's, so the holder stamps its relative `HOME` spelling and
-absolute cwd as `BROKKR_HOLD_HOME` and `BROKKR_HOLD_CWD` beside every nonce
-it owns, both empty when its `HOME` is absolute or either value is not
-UTF-8 (the guard then resolves its own `HOME` as before). A guard carrying a
-well-formed nonce and a `HOME` spelled the same, whose cwd is an existing
-directory other than the holder's by device and inode, anchors that `HOME`
-at the holder's cwd. Its own directory, or one it cannot examine, keeps the
-plain relative lookup. A different `HOME` keeps selecting its own
-lock, and the hint never admits anything: the lease and hash checks run
-unchanged against whichever lock it selects.
+The holder and guard use the same `HOME` validation in
+`src/user_dirs/paths.rs`. An absolute `HOME` lets rustc resolve the lock
+files from its package directory. brokkr refuses commands with a relative
+`HOME` before config or history I/O. The guard reports a relative `HOME` as
+a lease setup failure and runs the compiler outside the exclusion guarantee.
 
 Acquisition does this before the hold is usable:
 
@@ -1037,10 +1030,9 @@ spellings in production Rust.
 Sweep and profile `env` validation rejects `BROKKR_HOLD_NONCE`,
 `BROKKR_COMPILE_LEASE` and `CARGO_CACHE_RUSTC_INFO`, including empty values.
 It also rejects three Cargo isolation inputs listed in the catalogue.
-`BROKKR_HOLD_HOME` and `BROKKR_HOLD_CWD` are stamped with the nonce but stay
-loadable and outside the nextest filter, since refusing or filtering them
-would change configs that load today. Under an owned hold the stamp still
-overwrites any value a caller gave them.
+An owned hold stamps `BROKKR_HOLD_HOME` and `BROKKR_HOLD_CWD` empty to
+preserve the child environment. Both keys remain loadable in config and
+outside the nextest filter.
 Leave transport keys to brokkr in Cargo config, build scripts and shell
 commands. The guard decision probe sets the Cargo cache switch to `0` for
 its isolated Cargo build, which bypasses the spawn policy.

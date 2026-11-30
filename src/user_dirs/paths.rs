@@ -3,6 +3,7 @@
 // this file (so no inner doc comment here). The explicit-home `_at` helpers
 // let the guard's decision run on injected paths.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 #[allow(dead_code)]
@@ -10,17 +11,27 @@ mod protocol {
     include!("../lock_protocol.rs");
 }
 
-/// `$HOME`, if set to something non-empty. A relative value is kept, not
-/// refused or anchored: brokkr never changes its cwd, so it names one
-/// directory throughout a brokkr process, and refusing it would silently drop
-/// the history, the user config and the lock of setups that work today. The
-/// one consumer in another cwd, the rustc guard, receives the holder's anchor
-/// with the capability instead of calling this. No passwd fallback either:
-/// an unset home has no defensible lock location (`lock_path`).
+/// Validate HOME before a command uses per-user state. A relative value would
+/// give invocations from different directories different locks and stores.
+/// An unset or empty HOME leaves the home unavailable.
+pub(crate) fn checked_home() -> Result<Option<PathBuf>, &'static str> {
+    resolve_home(std::env::var_os(protocol::HOME_ENV))
+}
+
+fn resolve_home(value: Option<OsString>) -> Result<Option<PathBuf>, &'static str> {
+    let Some(path) = value.filter(|value| !value.is_empty()).map(PathBuf::from) else {
+        return Ok(None);
+    };
+    if path.is_absolute() {
+        Ok(Some(path))
+    } else {
+        Err("HOME is relative. Set HOME to an absolute path")
+    }
+}
+
+/// The optional directory for callers after startup has checked HOME.
 pub(crate) fn home() -> Option<PathBuf> {
-    std::env::var_os(protocol::HOME_ENV)
-        .filter(|home| !home.is_empty())
-        .map(PathBuf::from)
+    checked_home().ok().flatten()
 }
 
 /// The per-user directory for brokkr state shared across projects.
@@ -43,4 +54,28 @@ pub(crate) fn lock_file_at(home: Option<&std::path::Path>) -> Option<PathBuf> {
 /// hold, under `home`.
 pub(crate) fn compile_lock_at(home: Option<&std::path::Path>) -> Option<PathBuf> {
     brokkr_state_dir_at(home).map(|dir| dir.join(protocol::COMPILE_LOCK_FILE))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::ffi::OsStringExt;
+
+    use super::*;
+
+    #[test]
+    fn home_requires_an_absolute_path_and_preserves_native_bytes() {
+        assert_eq!(resolve_home(None), Ok(None));
+        assert_eq!(resolve_home(Some(OsString::new())), Ok(None));
+        for relative in [".", "../user", "user"] {
+            assert!(matches!(
+                resolve_home(Some(relative.into())),
+                Err(error) if error.contains("HOME is relative")
+            ));
+        }
+        let absolute = OsString::from_vec(b"/user-\xff".to_vec());
+        assert_eq!(
+            resolve_home(Some(absolute.clone())),
+            Ok(Some(absolute.into()))
+        );
+    }
 }

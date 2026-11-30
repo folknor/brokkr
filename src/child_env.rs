@@ -8,11 +8,8 @@ pub(crate) const HOTPATH_PREFIX: &str = "HOTPATH_";
 // The hold stamps a nonce if it owns one. Without a hold, inheritance is
 // allowed, but only a matching, nonempty canonical nonce admits compilation.
 pub(crate) const CAPABILITY_ENV: &str = "BROKKR_HOLD_NONCE";
-// Stamped with every owned nonce: the holder's relative HOME spelling and the
-// absolute cwd it resolved against, both empty when the holder's HOME needs
-// no anchoring. The guard reads them to find the holder's lock from another
-// cwd (`crate::hold`). Kept out of the sweep refusal and nextest filter sets,
-// which would change what a config that loads today passes through.
+// Stamped empty with every owned nonce. Keep the child environment for an
+// absolute HOME, including the sweep refusal and nextest filter policies.
 pub(crate) const HOLD_HOME_ENV: &str = "BROKKR_HOLD_HOME";
 pub(crate) const HOLD_CWD_ENV: &str = "BROKKR_HOLD_CWD";
 // The guard stamps 1 on a compiler holding a lease. Any nonempty inherited

@@ -86,6 +86,13 @@ resolving against the working directory. The user config holds the
 conventions that belong to you rather than to any one tree, and it applies in
 every project brokkr detects.
 
+Set `HOME` to an absolute path so brokkr uses the same per-user state from
+every working directory. A relative `HOME` stops commands before they open
+the lock, command history or user config. This applies even if you set
+absolute XDG directories or override the user config path. CLI help is
+still available. `brokkr --version` prints the `HOME` error on its server
+line and exits successfully.
+
 The user config accepts these top-level keys and nothing else:
 
 | Key | |

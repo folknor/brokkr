@@ -327,7 +327,9 @@ host whose procfs refuses the write stays quiet.
 
 `brokkr lock` says who holds the lock and what it's doing right now. It asks
 the holder itself over its control socket, so it works from the host against
-a sandboxed holder and between sandboxes. A typical report looks like this:
+a sandboxed holder and between sandboxes. The global lock lives at
+`$HOME/.brokkr/brokkr.lock`. Set `HOME` to an absolute path to use it.
+A typical report looks like this:
 
 ```text
 [lock]    brokkr (holding 29m24s, own CPU 1.2s, own RSS 19 MB): elivagar: brokkr bench ...
@@ -666,6 +668,7 @@ The guard follows these rules:
   files are unreachable (it fails open) can overlap it. If the guard can take
   a lease but can't verify the holder, it compiles silently and keeps the
   lease. If it can't take the lease, its warning gives the cause.
+  A relative `HOME` triggers this warning and the guard uses no lock files.
 - Enrolling costs one full rebuild per target dir, once. The wrapper is part
   of cargo's fingerprint, which is also why brokkr never bypasses it for its
   own builds.
@@ -713,6 +716,7 @@ fills in:
 
 | Message | Cause | Fix |
 |---|---|---|
+| `config: HOME is relative. Set HOME to an absolute path` | brokkr requires a working-directory-independent [per-user state location](../brokkr.toml.md#user-config). | Set `HOME` to your absolute home directory and rerun. |
 | `PATH/brokkr.toml does not load, so a bare brokkr kill cannot know this project's key` | A bare `brokkr kill` found a `brokkr.toml` that doesn't load, so it has no scope (see "kill"). | Fix the config, or name the scope with `brokkr kill --project NAME` or `--all`. |
 | `lock: the holder runs in another PID or time namespace (a sandboxed command)` | `--hard` signals by PID, and the holder's PIDs mean nothing in your namespace. | Run `brokkr kill` without `--hard`, or stop the session that owns the holder. |
 | `lock: ROLE PID N: identity could not be verified from this namespace - ... no signals were sent` | `--hard` couldn't verify a recorded process by starttime, so it sent nothing (see "Interrupts"). The same suffix follows `could not open a pidfd` and `process changed identity during verification`. | Run `brokkr lock` to see the holder, then retry, or use `brokkr kill` without `--hard`. |
