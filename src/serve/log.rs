@@ -1,6 +1,7 @@
 //! Drain the server's merged output, retain a bounded log and report readiness.
 
 use crate::output::ConsoleSession;
+use crate::process::pipe_capture::{self, PipeRead};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, PipeReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::fd::{AsRawFd as _, RawFd};
@@ -204,13 +205,10 @@ impl Pump {
                         let count = bytes.len().min(room);
                         reader.read(&mut bytes[..count])
                     } else {
-                        match crate::fs_probe::read_unless_cancelled(
-                            &mut reader,
-                            &mut bytes,
-                            &finishing,
-                        ) {
-                            Ok(Some(n)) => Ok(n),
-                            Ok(None) => {
+                        match pipe_capture::read(&mut reader, &mut bytes, &finishing) {
+                            Ok(PipeRead::Data(n)) => Ok(n),
+                            Ok(PipeRead::Eof) => Ok(0),
+                            Ok(PipeRead::Stopped) => {
                                 drain = Some(capacity);
                                 continue;
                             }

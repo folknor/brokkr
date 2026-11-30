@@ -24,7 +24,6 @@ pub(crate) use evidence::EVIDENCE_POLICIES;
 mod hung;
 mod invocation;
 mod leader;
-pub(crate) use leader::LEADER_POLICIES;
 mod libtest_json;
 mod outcome;
 mod output;
@@ -71,7 +70,6 @@ pub(crate) use plan::{
     BuildGate, GATE_PENDING_BOUND, GateState, HashSite, LibraryDoctest, StrictPlan,
     canonical_package_dir, hash_file, hash_file_at, hash_file_until, hash_reader_count, hash_report,
 };
-pub(crate) use procgroup::{Chunk, read_chunk};
 pub(crate) use run::LISTING_POLICIES;
 pub(crate) use run::{
     Launch, Leader, LibtestInvocation, LibtestRun, Observe, ShimMode, StdoutEvent,

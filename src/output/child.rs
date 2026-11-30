@@ -24,6 +24,10 @@ use crate::boot_clock::{BootInstant, RunEnd};
 pub use crate::cargo_env::SpawnProfile;
 use crate::error::{DevError, WaitFailure};
 use crate::lockfile::{ChildRegistration, LockGuard};
+use crate::process::{
+    child_wait,
+    pipe_capture::{self, PipeRead},
+};
 use crate::shutdown::ChildIsolation;
 
 crate::policy::declare! {
@@ -42,8 +46,6 @@ crate::policy::declare! {
         /// through [`ChildOptions`].
         const SIGTERM_FORWARD_BUDGET: Milliseconds = 1500;
         "Child forwarded SIGTERM budget";
-        const DRAIN_SETTLE_TICK: Milliseconds = 10;
-        "Maximum child stream drain settle tick";
         const NO_WALL_DEADLINE: Unbounded = Duration::MAX;
         "Untimed captured child wall deadline";
         const COMMAND_OUTPUT_POLL: Milliseconds = 1;
@@ -703,18 +705,17 @@ where
         let mut reader = pipe;
         let mut chunk = [0u8; 8192];
         loop {
-            let n = match crate::fs_probe::read_unless_cancelled(&mut reader, &mut chunk, &cancel_t)
-            {
-                Ok(Some(0)) => return None,
-                Ok(Some(n)) => n,
-                Ok(None) => return Some(DrainIssue::GraceExpired),
-                Err(_) => return Some(DrainIssue::ReadFailed),
+            let n = match pipe_capture::read(&mut reader, &mut chunk, &cancel_t) {
+                Ok(PipeRead::Eof) => return Ok(None),
+                Ok(PipeRead::Data(n)) => n,
+                Ok(PipeRead::Stopped) => return Ok(Some(DrainIssue::GraceExpired)),
+                Err(error) => return Err(error),
             };
             if let Some(sink) = &mut sink {
                 sink(&chunk[..n]);
             } else {
                 let Ok(mut b) = buf_t.lock() else {
-                    return Some(DrainIssue::ReaderPanicked);
+                    return Ok(Some(DrainIssue::ReaderPanicked));
                 };
                 let room = cap.saturating_sub(b.len());
                 let take = n.min(room);
@@ -740,7 +741,7 @@ struct Drain {
     buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     truncated: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    handle: std::thread::JoinHandle<Option<DrainIssue>>,
+    handle: std::thread::JoinHandle<std::io::Result<Option<DrainIssue>>>,
 }
 
 #[derive(Default)]
@@ -752,47 +753,57 @@ struct DrainOutput {
 
 fn settle_drains(
     console: &ConsoleSession,
-    drains: Vec<Option<Drain>>,
+    drains: [Option<Drain>; 2],
     label: &str,
     drain_grace: Duration,
-    poll_interval: Duration,
-) -> Vec<DrainOutput> {
-    let until = Instant::now() + drain_grace;
-    while Instant::now() < until
-        && !drains
-            .iter()
-            .flatten()
-            .all(|drain| drain.handle.is_finished())
-    {
-        std::thread::sleep(DRAIN_SETTLE_TICK.min(poll_interval));
-    }
-    for drain in drains.iter().flatten() {
-        drain.cancel.store(true, Ordering::Release);
-    }
-    let outputs: Vec<_> = drains
-        .into_iter()
-        .map(|drain| {
-            let Some(drain) = drain else {
-                return DrainOutput::default();
-            };
-            let issue = drain
-                .handle
-                .join()
-                .unwrap_or(Some(DrainIssue::ReaderPanicked));
-            let bytes = match drain.buf.lock() {
-                Ok(mut buf) => std::mem::take(&mut *buf),
-                Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
-            };
-            DrainOutput {
-                bytes,
-                truncated: drain.truncated.load(Ordering::Acquire),
-                issue,
+) -> [DrainOutput; 2] {
+    pipe_capture::settle(
+        drain_grace,
+        || {
+            drains
+                .iter()
+                .flatten()
+                .all(|drain| drain.handle.is_finished())
+        },
+        || {
+            for drain in drains.iter().flatten() {
+                drain.cancel.store(true, Ordering::Release);
             }
-        })
-        .collect();
-    if outputs
-        .iter()
-        .any(|out| out.issue == Some(DrainIssue::GraceExpired))
+        },
+    );
+    let outputs = drains.map(|drain| {
+        let Some(drain) = drain else {
+            return DrainOutput::default();
+        };
+        let issue = if drain.handle.is_finished() {
+            match drain.handle.join() {
+                Ok(Ok(issue)) => issue,
+                Ok(Err(error)) => {
+                    console.detail(&format!("{label}: pipe capture failed: {error}"));
+                    Some(DrainIssue::ReadFailed)
+                }
+                Err(_) => Some(DrainIssue::ReaderPanicked),
+            }
+        } else {
+            Some(DrainIssue::GraceExpired)
+        };
+        let bytes = match drain.buf.try_lock() {
+            Ok(mut buf) => std::mem::take(&mut *buf),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                std::mem::take(&mut *poisoned.into_inner())
+            }
+            Err(std::sync::TryLockError::WouldBlock) => Vec::new(),
+        };
+        DrainOutput {
+            bytes,
+            truncated: drain.truncated.load(Ordering::Acquire),
+            issue,
+        }
+    });
+    if !drain_grace.is_zero()
+        && outputs
+            .iter()
+            .any(|out| out.issue == Some(DrainIssue::GraceExpired))
     {
         console.warn(&format!(
             "{label} exited but its output did not close within {} - something it started \
@@ -988,18 +999,21 @@ pub(crate) fn supervise_child_with_stdout(
         ChildLimit::Wall(duration) => start.checked_add(duration),
         ChildLimit::None | ChildLimit::Idle(_) => None,
     };
-    let expired_at = |now: Instant| match limit {
+    let limit_deadline = || match limit {
         ChildLimit::None => None,
-        ChildLimit::Wall(duration) => wall_deadline
-            .filter(|deadline| now >= *deadline)
-            .map(|_| duration),
+        ChildLimit::Wall(_) => wall_deadline,
         ChildLimit::Idle(idle) => {
             let last = Duration::from_millis(last_output_ms.load(Ordering::Relaxed));
-            start
-                .checked_add(last.saturating_add(idle))
-                .filter(|deadline| now >= *deadline)
-                .map(|_| idle)
+            start.checked_add(last.saturating_add(idle))
         }
+    };
+    let expired = || match limit {
+        ChildLimit::Wall(duration) | ChildLimit::Idle(duration)
+            if limit_deadline().is_some_and(|deadline| Instant::now() >= deadline) =>
+        {
+            Some(duration)
+        }
+        _ => None,
     };
 
     // Our own unreaped child, so its pid cannot be recycled under the open.
@@ -1031,12 +1045,15 @@ pub(crate) fn supervise_child_with_stdout(
         };
         if let Some(marker) = observe(wake) {
             let ending = stop_at_marker(
+                console,
                 &mut child,
                 (isolation, group_fd.as_ref()),
                 &options,
-                wall_deadline,
-                limit,
-                expired_at(Instant::now()),
+                wall_deadline.zip(match limit {
+                    ChildLimit::Wall(duration) => Some(duration),
+                    ChildLimit::None | ChildLimit::Idle(_) => None,
+                }),
+                expired(),
                 marker,
             );
             child_elapsed = Some(RunEnd::now(start));
@@ -1045,9 +1062,10 @@ pub(crate) fn supervise_child_with_stdout(
 
         if crate::shutdown::should_unwind() {
             let ending = terminate_and_wait(
+                console,
                 &mut child,
                 (isolation, group_fd.as_ref()),
-                true,
+                wall_deadline,
                 &options,
                 Ending::Interrupted,
             );
@@ -1093,12 +1111,11 @@ pub(crate) fn supervise_child_with_stdout(
             }
             Ok(None) => {
                 observed_child = true;
-                if let Some(duration) = expired_at(Instant::now()) {
-                    let ending = terminate_and_wait(
+                if let Some(duration) = expired() {
+                    let ending = kill_and_reap(
+                        console,
                         &mut child,
                         (isolation, group_fd.as_ref()),
-                        false,
-                        &options,
                         Ending::Deadline(duration),
                     );
                     child_elapsed = Some(RunEnd::now(start));
@@ -1107,6 +1124,7 @@ pub(crate) fn supervise_child_with_stdout(
             }
             Err(error) => {
                 let ending = finish_wait_failure(
+                    console,
                     &mut child,
                     (isolation, group_fd.as_ref()),
                     observed_child,
@@ -1123,34 +1141,34 @@ pub(crate) fn supervise_child_with_stdout(
             // rather than spin on a readable pidfd.
             pidfd = None;
         }
-        next_tick += options.poll_interval;
-        exit_at = wait_for_tick(console, &mut pidfd, (label, child_pid), next_tick, start);
+        if Instant::now() >= next_tick {
+            next_tick += options.poll_interval;
+        }
+        let wake_at = limit_deadline().map_or(next_tick, |limit| next_tick.min(limit));
+        exit_at = wait_for_tick(console, &mut pidfd, (label, child_pid), wake_at, start);
     };
 
-    let drains = vec![stdout_thread, stderr_thread];
-    let bufs = settle_drains(
-        console,
-        drains,
-        label,
-        options.drain_grace,
-        options.poll_interval,
-    );
+    let drain_grace = if matches!(ending, Some(Ending::WaitFailed(_))) {
+        Duration::ZERO
+    } else {
+        options.drain_grace
+    };
+    let [stdout, stderr] =
+        settle_drains(console, [stdout_thread, stderr_thread], label, drain_grace);
     let ending = ending.unwrap_or_else(|| {
         // Preserve the evaluator's drain grace and incomplete-output verdict.
         // Killing pipe holders first could make an incomplete value look valid.
-        crate::process::pidfd::signal_owned_group(child_pid, group_fd.as_ref(), libc::SIGKILL).ok();
-        reap_with_ending(&mut child, None)
+        let kill_at = Instant::now();
+        signal_owned_group(console, child_pid, group_fd.as_ref(), libc::SIGKILL);
+        reap_with_ending(&mut child, group_fd.as_ref(), kill_at, None)
     });
     if options.cleanup_group_on_exit
         && !keep_group_leader
         && matches!(ending, Ending::Exited(_) | Ending::Signalled(_))
         && let Some(fd) = &group_fd
     {
-        crate::process::pidfd::signal_group(fd, libc::SIGKILL).ok();
+        signal_reaped_group(console, child_pid, fd);
     }
-    let mut bufs = bufs.into_iter();
-    let stdout = bufs.next().unwrap_or_default();
-    let stderr = bufs.next().unwrap_or_default();
     let end = child_elapsed.unwrap_or_else(|| RunEnd::now(start));
     SupervisedChild {
         ending,
@@ -1360,24 +1378,15 @@ fn deadline_capture_without_incomplete_output(
     Ok(capture)
 }
 
-/// End a child whose stop marker was recognised, and say how it ended.
-///
-/// The limit is a ceiling on the child's lifetime, and a marker does not
-/// discharge it. A marker recognised once the limit has passed (`expired`;
-/// the FIFO is read on ticks, so it may have been written before) keeps its
-/// phase evidence only when the leader is already gone, as an exit found
-/// after the limit stands; a leader still running past the limit is killed
-/// as overdue. A failed exit check preserves the wait error. A stop with a grace
-/// (`ChildOptions::stop_grace`) has that grace end at a wall limit too,
-/// measured from the launch, so the unwinding a report needs never outlives
-/// the child's ceiling; a leader still running when the limit cuts it is
-/// overdue.
+/// A queued marker keeps its ending after the deadline only if the leader
+/// has already exited. Otherwise the wall limit cuts the marker's SIGTERM
+/// grace short and a still-running leader is overdue.
 fn stop_at_marker(
+    console: &ConsoleSession,
     child: &mut std::process::Child,
     isolation: Signalling<'_>,
     options: &ChildOptions,
-    wall_deadline: Option<Instant>,
-    limit: ChildLimit,
+    wall: Option<(Instant, Duration)>,
     expired: Option<Duration>,
     marker: String,
 ) -> Ending {
@@ -1385,30 +1394,26 @@ fn stop_at_marker(
         match leader_exited(child.id()) {
             Ok(true) => {}
             Ok(false) => {
-                return terminate_and_wait(
-                    child,
-                    isolation,
-                    false,
-                    options,
-                    Ending::Deadline(duration),
-                );
+                return kill_and_reap(console, child, isolation, Ending::Deadline(duration));
             }
-            Err(error) => return finish_wait_failure(child, isolation, false, "waitid", error),
+            Err(error) => {
+                return finish_wait_failure(console, child, isolation, false, "waitid", error);
+            }
         }
     }
     let Some(grace) = options.stop_grace else {
-        return terminate_and_wait(child, isolation, false, options, Ending::StopMarker(marker));
+        return kill_and_reap(console, child, isolation, Ending::StopMarker(marker));
     };
-    let grace_ended = terminate_child(
-        child,
+    let grace_ended = forward_sigterm(
+        console,
+        child.id(),
         isolation,
-        true,
         grace,
         options.poll_interval,
-        wall_deadline,
+        wall.map(|(deadline, _)| deadline),
     );
-    let ending = match (grace_ended, limit) {
-        (Grace::Ceiling, ChildLimit::Wall(duration)) => Ending::Deadline(duration),
+    let ending = match (grace_ended, wall) {
+        (Grace::Ceiling, Some((_, duration))) => Ending::Deadline(duration),
         (
             Grace::WaitFailed {
                 error,
@@ -1416,46 +1421,69 @@ fn stop_at_marker(
             },
             _,
         ) => {
-            return finish_wait_failure(child, isolation, observed_child, "waitid", error);
+            return finish_wait_failure(console, child, isolation, observed_child, "waitid", error);
         }
         _ => Ending::StopMarker(marker),
     };
-    reap_with_ending(child, Some(ending))
+    kill_and_reap(console, child, isolation, ending)
 }
 
 /// Terminate the child, wait for it, and report `ending` unless the wait
 /// itself failed.
 fn terminate_and_wait(
+    console: &ConsoleSession,
     child: &mut std::process::Child,
     isolation: Signalling<'_>,
-    forward_term: bool,
+    ceiling: Option<Instant>,
     options: &ChildOptions,
     ending: Ending,
 ) -> Ending {
     if let Grace::WaitFailed {
         error,
         observed_child,
-    } = terminate_child(
-        child,
+    } = forward_sigterm(
+        console,
+        child.id(),
         isolation,
-        forward_term,
         options.sigterm_grace,
         options.poll_interval,
-        None,
+        ceiling,
     ) {
-        return finish_wait_failure(child, isolation, observed_child, "waitid", error);
+        return finish_wait_failure(console, child, isolation, observed_child, "waitid", error);
     }
-    reap_with_ending(child, Some(ending))
+    kill_and_reap(console, child, isolation, ending)
 }
 
-fn reap_with_ending(child: &mut std::process::Child, ending: Option<Ending>) -> Ending {
-    match child.wait() {
+fn kill_and_reap(
+    console: &ConsoleSession,
+    child: &mut std::process::Child,
+    (isolation, pidfd): Signalling<'_>,
+    ending: Ending,
+) -> Ending {
+    let pid = child.id();
+    let kill_at = Instant::now();
+    let group = isolation
+        .is_process_group()
+        .then(|| crate::process::pidfd::signal_owned_group(pid, pidfd, libc::SIGKILL));
+    // Also target the leader in case it left the group or group delivery failed.
+    let leader = child.kill().map(|()| true);
+    let ending = reap_with_ending(child, pidfd, kill_at, Some(ending));
+    if let Some(result) = group {
+        child_wait::report_signal(console, "process group", pid, libc::SIGKILL, result);
+    }
+    child_wait::report_signal(console, "PID", pid, libc::SIGKILL, leader);
+    ending
+}
+
+fn reap_with_ending(
+    child: &mut std::process::Child,
+    pidfd: Option<&std::os::fd::OwnedFd>,
+    kill_at: Instant,
+    ending: Option<Ending>,
+) -> Ending {
+    match child_wait::reap_child(child, pidfd, kill_at) {
         Ok(status) => ending.unwrap_or_else(|| Ending::from_exit_status(&status)),
-        Err(error) => Ending::WaitFailed(WaitFailure::Syscall {
-            operation: "wait",
-            pid: child.id(),
-            source: std::sync::Arc::new(error),
-        }),
+        Err(failure) => Ending::WaitFailed(failure),
     }
 }
 
@@ -1463,6 +1491,7 @@ fn reap_with_ending(child: &mut std::process::Child, ending: Option<Ending>) -> 
 /// A wait failure invalidates numeric group signalling. A fresh successful
 /// nonblocking wait can establish that leader-only cleanup is still safe.
 fn finish_wait_failure(
+    console: &ConsoleSession,
     child: &mut std::process::Child,
     (isolation, pidfd): Signalling<'_>,
     observed_child: bool,
@@ -1471,202 +1500,137 @@ fn finish_wait_failure(
 ) -> Ending {
     let pid = child.id();
     let retried = (error.raw_os_error() != Some(libc::ECHILD)).then(|| child.try_wait());
-    if isolation.is_process_group()
+    let original = child_wait::wait_error(operation, pid, error);
+    if matches!(retried, Some(Ok(None))) {
+        let cleaned = kill_and_reap(console, child, (isolation, pidfd), Ending::Interrupted);
+        if let Ending::WaitFailed(failure) = cleaned {
+            console.detail(&format!("previous child wait failed: {original}"));
+            return Ending::WaitFailed(failure);
+        }
+    } else if isolation.is_process_group()
         && let Some(fd) = pidfd
         && (observed_child || retried.as_ref().is_some_and(Result::is_ok))
     {
         // A successful child wait after pidfd_open establishes ownership.
         // With no such evidence, an inherited auto-reap disposition could
         // have recycled the PID before the open, even to another own child.
-        crate::process::pidfd::signal_group(fd, libc::SIGKILL).ok();
+        signal_reaped_group(console, pid, fd);
     }
-    if matches!(retried, Some(Ok(None))) && child.kill().is_ok() {
-        child.wait().ok();
-    }
-    Ending::WaitFailed(WaitFailure::Syscall {
-        operation,
-        pid,
-        source: std::sync::Arc::new(error),
-    })
+    Ending::WaitFailed(original)
 }
 
-/// End a child with SIGKILL to its group (when it has one), optionally
-/// forwarding SIGTERM first and giving it `sigterm_grace` to exit.
-///
-/// The grace is the leader's: once the leader exits, the group is SIGKILLed
-/// at once, so a member that outlived the SIGTERM does not outlive the stop.
-/// The leader's exit is observed without reaping it (`leader_exited`), so the
-/// zombie leader keeps the pgid allocated until the group SIGKILL is sent and
-/// the number cannot name a recycled group. That is escalation before
-/// reaping, not a barrier: `wait` does not wait for the killed members, and
-/// one that left the group is out of reach; reservation-gated removal stays
-/// what keeps a lease holder's paths. On a wait error, the caller decides
-/// how to clean up using the retained pidfd and the evidence so far.
-///
-/// `ceiling` cuts the grace short where it would run past the wall deadline.
-/// The final read distinguishes an exited leader from one still running.
-///
-/// Group signals go through the leader's pidfd where the kernel supports
-/// group delivery, with the numeric group signal as the fallback.
-fn terminate_child(
-    child: &mut std::process::Child,
+/// Forward SIGTERM and wait within its allowance. Observe exit without
+/// reaping so the lifecycle owner can still signal the group afterwards.
+/// A wall deadline shortens the allowance.
+fn forward_sigterm(
+    console: &ConsoleSession,
+    pid: u32,
     (isolation, pidfd): Signalling<'_>,
-    forward_term: bool,
-    sigterm_grace: Duration,
+    grace: Duration,
     poll_interval: Duration,
     ceiling: Option<Instant>,
 ) -> Grace {
-    let pid = child.id();
-    let mut ended = Grace::Elapsed;
-    if forward_term {
+    match leader_exited(pid) {
+        Ok(true) => return Grace::Exited,
+        Ok(false) => {}
+        Err(error) => {
+            return Grace::WaitFailed {
+                error,
+                observed_child: false,
+            };
+        }
+    }
+    let term_at = Instant::now();
+    if isolation.is_process_group() {
+        signal_owned_group(console, pid, pidfd, libc::SIGTERM);
+    } else {
+        child_wait::report_signal(
+            console,
+            "PID",
+            pid,
+            libc::SIGTERM,
+            crate::process::signal_pid(pid, libc::SIGTERM),
+        );
+    }
+    let room = ceiling.map_or(Duration::MAX, |deadline| {
+        deadline.saturating_duration_since(term_at)
+    });
+    loop {
         match leader_exited(pid) {
-            Ok(true) => ended = Grace::Exited,
+            Ok(true) => return Grace::Exited,
             Ok(false) => {}
             Err(error) => {
                 return Grace::WaitFailed {
                     error,
-                    observed_child: false,
+                    observed_child: true,
                 };
             }
         }
-        if isolation.is_process_group() {
-            crate::process::pidfd::signal_owned_group(pid, pidfd, libc::SIGTERM).ok();
-        } else {
-            crate::process::signal_pid(pid, libc::SIGTERM).ok();
+        let left = grace.min(room).saturating_sub(term_at.elapsed());
+        if left.is_zero() {
+            return if room <= grace {
+                Grace::Ceiling
+            } else {
+                Grace::Elapsed
+            };
         }
-        let term_sent = Instant::now();
-        // Which bound ends the grace is settled once, at the SIGTERM, before
-        // a late wake could saturate both to zero and lose their order.
-        let (bound, at_ceiling) = match ceiling {
-            Some(deadline) => {
-                let room = deadline.saturating_duration_since(term_sent);
-                if room <= sigterm_grace {
-                    (room, true)
-                } else {
-                    (sigterm_grace, false)
-                }
-            }
-            None => (sigterm_grace, false),
-        };
-        let left = || (bound.saturating_sub(term_sent.elapsed()), at_ceiling);
-        while !matches!(ended, Grace::Exited) {
-            match leader_exited(pid) {
-                Ok(true) => {
-                    ended = Grace::Exited;
-                    break;
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    return Grace::WaitFailed {
-                        error,
-                        observed_child: true,
-                    };
-                }
-            }
-            let (room, at_ceiling) = left();
-            if room.is_zero() {
-                if at_ceiling {
-                    ended = Grace::Ceiling;
-                }
-                break;
-            }
-            std::thread::sleep(poll_interval.min(room));
-        }
+        std::thread::sleep(poll_interval.min(left));
     }
-    if isolation.is_process_group() {
-        crate::process::pidfd::signal_owned_group(pid, pidfd, libc::SIGKILL).ok();
-    }
-    child.kill().ok();
-    ended
+}
+
+fn signal_owned_group(
+    console: &ConsoleSession,
+    pid: u32,
+    pidfd: Option<&std::os::fd::OwnedFd>,
+    signal: libc::c_int,
+) {
+    child_wait::report_signal(
+        console,
+        "process group",
+        pid,
+        signal,
+        crate::process::pidfd::signal_owned_group(pid, pidfd, signal),
+    );
+}
+
+fn signal_reaped_group(console: &ConsoleSession, pid: u32, fd: &std::os::fd::OwnedFd) {
+    use crate::process::pidfd::{self, GroupDelivery};
+    let result = pidfd::signal_group(fd, libc::SIGKILL)
+        .map(|delivery| matches!(delivery, GroupDelivery::Sent))
+        .map_err(std::io::Error::from_raw_os_error);
+    child_wait::report_signal(console, "process group", pid, libc::SIGKILL, result);
 }
 
 /// How a supervisor reaches its child's group: the isolation it was spawned
 /// under, and the leader's pidfd when one could be opened.
 type Signalling<'a> = (ChildIsolation<'a>, Option<&'a std::os::fd::OwnedFd>);
 
-/// Supervise a long-lived process-group leader with no output of brokkr's to
-/// capture (`brokkr serve`'s server, its streams on a file) until it exits on
-/// its own or a stop is requested.
-///
-/// An own exit is observed with `WNOWAIT` before the group SIGKILL, and a
-/// stop goes through [`terminate_child`]'s SIGTERM, `grace`, SIGKILL.
-/// If the wait fails, address the group only through a pidfd known to name
-/// this child. A killed member may outlive the leader's reap for a moment.
-/// Members that left the group remain for the serve carrier sweep.
+/// Supervise the serve leader with its output already directed to a log.
+/// Its group is killed before the leader is reaped.
 pub(crate) fn supervise_group_leader(
     console: &ConsoleSession,
-    mut child: std::process::Child,
+    child: std::process::Child,
     isolation: ChildIsolation<'_>,
     grace: Duration,
 ) -> Ending {
-    const LABEL: &str = "serve group leader";
-    let pid = child.id();
-    let group_fd = crate::process::pidfd::open_own(pid)
-        .inspect_err(|error| {
-            console.detail(&format!(
-                "could not open a pidfd for {LABEL} (PID {pid}): {error}"
-            ));
-        })
-        .ok();
-    let mut pidfd = group_fd.as_ref();
-    let mut observed_child = false;
-    loop {
-        if crate::shutdown::should_unwind() {
-            let grace_end = terminate_child(
-                &mut child,
-                (isolation, group_fd.as_ref()),
-                true,
-                grace,
-                DEADLINE_POLL_INTERVAL,
-                None,
-            );
-            if let Grace::WaitFailed {
-                error,
-                observed_child: observed_in_grace,
-            } = grace_end
-            {
-                return finish_wait_failure(
-                    &mut child,
-                    (isolation, group_fd.as_ref()),
-                    observed_child || observed_in_grace,
-                    "waitid",
-                    error,
-                );
-            }
-            return reap_with_ending(&mut child, Some(Ending::Interrupted));
-        }
-        match leader_exited(pid) {
-            Ok(true) => {
-                if isolation.is_process_group() {
-                    crate::process::pidfd::signal_owned_group(
-                        pid,
-                        group_fd.as_ref(),
-                        libc::SIGKILL,
-                    )
-                    .ok();
-                }
-                return reap_with_ending(&mut child, None);
-            }
-            Ok(false) => observed_child = true,
-            Err(error) => {
-                return finish_wait_failure(
-                    &mut child,
-                    (isolation, group_fd.as_ref()),
-                    observed_child,
-                    "waitid",
-                    error,
-                );
-            }
-        }
-        let next = Instant::now() + DEADLINE_POLL_INTERVAL;
-        if wait_for_tick(console, &mut pidfd, (LABEL, pid), next, Instant::now()).is_some() {
-            // The exit is read on the next round, through `leader_exited`.
-            pidfd = None;
-        }
-    }
+    supervise_child(
+        console,
+        child,
+        "serve group leader",
+        Instant::now(),
+        ChildLimit::None,
+        isolation,
+        ChildOptions {
+            sigterm_grace: grace,
+            cleanup_group_on_exit: isolation.is_process_group(),
+            ..ChildOptions::DEFAULT
+        },
+        |_| None,
+    )
+    .ending
 }
 
-/// How a stop's SIGTERM grace ended (`terminate_child`).
+/// How a stop's SIGTERM grace ended (`forward_sigterm`).
 enum Grace {
     /// The leader exited inside it.
     Exited,
@@ -1910,6 +1874,7 @@ pub(crate) enum ProbeFailure {
     Exit(i32),
     Signal(i32),
     WaitFailed,
+    IncompleteReap(u32),
     TimedOut,
     IncompleteCapture,
     Interrupted,
@@ -1935,6 +1900,7 @@ impl std::fmt::Display for ProbeFailure {
             Self::Exit(code) => write!(f, "failed (exit {code})"),
             Self::Signal(signal) => write!(f, "failed (signal {signal})"),
             Self::WaitFailed => f.write_str("failed waiting for process"),
+            Self::IncompleteReap(pid) => write!(f, "could not reap PID {pid} after SIGKILL"),
             Self::TimedOut => f.write_str("timed out"),
             Self::IncompleteCapture => f.write_str("incomplete output"),
             Self::Interrupted => f.write_str("interrupted"),
@@ -2053,6 +2019,9 @@ fn check_probe_capture(ending: &Ending, incomplete: bool) -> Result<(), ProbeFai
         Ending::Signalled(signal) => Err(ProbeFailure::Signal(*signal)),
         Ending::Deadline(_) => Err(ProbeFailure::TimedOut),
         Ending::Interrupted => Err(ProbeFailure::Interrupted),
+        Ending::WaitFailed(WaitFailure::IncompleteReap { pid, .. }) => {
+            Err(ProbeFailure::IncompleteReap(*pid))
+        }
         Ending::WaitFailed(_) | Ending::StopMarker(_) => Err(ProbeFailure::WaitFailed),
     }
 }
@@ -2101,11 +2070,6 @@ fn run_prepared_plain(
         options,
         |_| None,
     );
-    if run.output_cut || run.stdout_truncated || run.stderr_truncated {
-        return Err(std::io::Error::other(format!(
-            "{label}: captured output was incomplete"
-        )));
-    }
     let status = match run.ending {
         Ending::Exited(code) => ExitStatus::from_raw(code << 8),
         Ending::Signalled(signal) => ExitStatus::from_raw(signal),
@@ -2115,8 +2079,14 @@ fn run_prepared_plain(
                 "child interrupted",
             ));
         }
+        Ending::WaitFailed(failure) => return Err(std::io::Error::other(failure)),
         ending => return Err(std::io::Error::other(format!("{label}: {ending:?}"))),
     };
+    if run.output_cut || run.stdout_truncated || run.stderr_truncated {
+        return Err(std::io::Error::other(format!(
+            "{label}: captured output was incomplete"
+        )));
+    }
     Ok(std::process::Output {
         status,
         stdout: run.stdout,
@@ -2306,9 +2276,10 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         let started = Instant::now();
         let ending = terminate_and_wait(
+            console,
             &mut child,
             (isolation, None),
-            true,
+            None,
             &ChildOptions {
                 sigterm_grace: Duration::from_secs(20),
                 ..ChildOptions::DEFAULT
@@ -2539,14 +2510,11 @@ mod tests {
         );
         let drains = settle_drains(
             console,
-            vec![None, Some(drain)],
+            [None, Some(drain)],
             "reader test",
             Duration::from_secs(2),
-            DEADLINE_POLL_INTERVAL,
         );
-        let [stdout, stderr] = drains.as_slice() else {
-            unreachable!("one result per stream");
-        };
+        let [stdout, stderr] = drains;
         assert_eq!(stdout.issue, None);
         assert_eq!(stderr.bytes, b"DONE\n");
         assert_eq!(stderr.issue, Some(DrainIssue::ReadFailed));

@@ -39,8 +39,8 @@ mod civil_date;
 mod provenance;
 
 #[cfg(unix)]
-#[path = "src/process/pipe_capture.rs"]
-mod pipe_capture;
+#[path = "src/process/pipe_read.rs"]
+mod pipe_read;
 
 // The build script uses only the output name from the shared protocol.
 #[allow(dead_code)]
@@ -136,15 +136,16 @@ fn capture_git(
     // Drain through EOF before reaping the leader. A descendant can hold
     // stdout open, and then the deadline still needs a safe group to kill.
     loop {
-        let Some(n) = pipe_capture::read_until(&mut pipe, &mut buffer, poll_wait)? else {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Git stdout did not close",
-            ));
+        let n = match pipe_read::read_until(&mut pipe, &mut buffer, poll_wait)? {
+            pipe_read::PipeRead::Data(n) => n,
+            pipe_read::PipeRead::Eof => break,
+            pipe_read::PipeRead::Stopped => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Git stdout did not close",
+                ));
+            }
         };
-        if n == 0 {
-            break;
-        }
         if n > cap - stdout.len() {
             return Err(io::Error::other(
                 "Git stdout exceeded the build capture limit",

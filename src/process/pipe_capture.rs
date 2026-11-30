@@ -1,37 +1,69 @@
-//! Bounded pipe reads for both the runtime and Cargo build-script captures.
+//! Cancellable pipe reads and bounded settling for child output workers.
 
 use std::io::{self, Read};
-use std::os::fd::AsRawFd;
-use std::time::Duration;
+use std::os::fd::{AsRawFd, RawFd};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-/// Read a ready chunk, retrying poll timeouts and interruptions while
-/// `poll_wait` supplies a timeout. The caller owns the only reader.
-/// `None` means the caller stopped waiting and zero bytes means EOF.
-pub(crate) fn read_until<R: Read + AsRawFd>(
+crate::policy::declare! {
+    PIPE_CAPTURE_POLICIES in "src/process/pipe_capture.rs" {
+        pub(crate) const CANCEL_POLL: Milliseconds = 100;
+        "Cancellable pipe read poll";
+        const SETTLE_TICK: Milliseconds = 10;
+        "Child stream drain settle tick";
+        const STOP_GRACE: Milliseconds = 250;
+        "Child stream cancellation grace";
+    }
+}
+
+use super::pipe_read;
+pub(crate) use super::pipe_read::PipeRead;
+
+pub(crate) fn read_or_idle<R: Read + AsRawFd>(
     pipe: &mut R,
     buf: &mut [u8],
-    poll_wait: impl Fn() -> Option<Duration>,
-) -> io::Result<Option<usize>> {
-    let mut pfd = libc::pollfd {
-        fd: pipe.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    while let Some(wait) = poll_wait() {
-        let millis =
-            libc::c_int::try_from(wait.as_nanos().div_ceil(1_000_000)).unwrap_or(libc::c_int::MAX);
-        // SAFETY: one initialized pollfd for the reader's live descriptor.
-        let ready = unsafe { libc::poll(&mut pfd, 1, millis) };
-        let result = match ready {
-            i if i < 0 => Err(io::Error::last_os_error()),
-            0 => continue,
-            _ if poll_wait().is_none() => return Ok(None),
-            _ => pipe.read(buf),
-        };
-        match result {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            result => return result.map(Some),
-        }
+    cancel: &AtomicBool,
+) -> io::Result<Option<PipeRead>> {
+    pipe_read::read_or_idle(pipe, buf, || wait(cancel))
+}
+
+pub(crate) fn read<R: Read + AsRawFd>(
+    pipe: &mut R,
+    buf: &mut [u8],
+    cancel: &AtomicBool,
+) -> io::Result<PipeRead> {
+    pipe_read::read_until(pipe, buf, || wait(cancel))
+}
+
+fn wait(cancel: &AtomicBool) -> Option<Duration> {
+    (!cancel.load(Ordering::Acquire)).then_some(CANCEL_POLL)
+}
+
+/// A fresh observation after gate arrival. Data, hangup and errors all
+/// prevent declaring the stream idle.
+pub(crate) fn is_idle(fd: RawFd) -> bool {
+    pipe_read::poll(fd, Duration::ZERO).is_ok_and(|ready| !ready)
+}
+
+/// Settle workers owned by one run. After signalling cancellation, give
+/// a pipe poll time to wake. Callers join only workers that have finished.
+pub(crate) fn settle(grace: Duration, finished: impl Fn() -> bool, stop: impl FnOnce()) {
+    if !wait_for(grace, &finished) {
+        stop();
+        wait_for(STOP_GRACE, &finished);
     }
-    Ok(None)
+}
+
+fn wait_for(budget: Duration, finished: impl Fn() -> bool) -> bool {
+    let start = Instant::now();
+    loop {
+        if finished() {
+            return true;
+        }
+        let left = budget.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return false;
+        }
+        std::thread::sleep(SETTLE_TICK.min(left));
+    }
 }

@@ -401,6 +401,10 @@ pub enum WaitFailure {
         pid: u32,
         source: Arc<io::Error>,
     },
+    IncompleteReap {
+        pid: u32,
+        grace: Duration,
+    },
     UnexpectedStatus(i32),
     Recorded(String),
 }
@@ -411,6 +415,11 @@ impl fmt::Display for WaitFailure {
             Self::Syscall { operation, pid, source } => {
                 write!(f, "{operation} for PID {pid}: {source}")
             }
+            Self::IncompleteReap { pid, grace } => write!(
+                f,
+                "PID {pid} could not be reaped within {} after SIGKILL",
+                crate::output::format_duration(*grace)
+            ),
             Self::UnexpectedStatus(raw) => {
                 write!(f, "wait returned no exit code or signal (status {raw:#x})")
             }
@@ -423,7 +432,7 @@ impl StdError for WaitFailure {
     fn source(&self) -> Option<&(dyn StdError + 'static)> {
         match self {
             Self::Syscall { source, .. } => Some(source.as_ref()),
-            Self::UnexpectedStatus(_) | Self::Recorded(_) => None,
+            Self::IncompleteReap { .. } | Self::UnexpectedStatus(_) | Self::Recorded(_) => None,
         }
     }
 }

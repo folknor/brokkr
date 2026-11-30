@@ -10,19 +10,16 @@
 //! while the leader is unreaped, and is skipped after.
 
 use crate::output::ConsoleSession;
-crate::policy::declare! {
-    LEADER_POLICIES in "src/test_runner/leader.rs" {
-        const LEADER_EXIT_POLL: Milliseconds = 50;
-        "Harness leader exit poll";
-    }
-}
 
 use std::io;
 use std::os::fd::OwnedFd;
 use std::process::{Child, ExitStatus};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use crate::error::WaitFailure;
+use crate::process::child_wait;
 
 use crate::process::pidfd::{self, GroupDelivery, PidfdWait, ProcessGroup};
 
@@ -75,6 +72,7 @@ pub(crate) struct LeaderHandle {
     /// A failed poll disables exit waits through the pidfd. Group signalling
     /// can still use it.
     poll_failed: AtomicBool,
+    kill_at: Mutex<Option<Instant>>,
     /// Whether the leader has been reaped. Taken by the numeric signal path and
     /// by every reap; never by the group-pidfd path.
     reaped: Mutex<bool>,
@@ -83,14 +81,31 @@ pub(crate) struct LeaderHandle {
 impl LeaderHandle {
     /// Take ownership of a freshly spawned, unreaped group leader. The pidfd
     /// is opened here, before any reap, so it names this process.
+    #[cfg(test)]
     pub(crate) fn new(child: &Child) -> Self {
         let pgid = child.id();
+        Self::with_pidfd(pgid, pidfd::open_own(pgid).ok().map(Arc::new))
+    }
+
+    pub(super) fn register(
+        console: &ConsoleSession,
+        child: &Child,
+    ) -> (Self, crate::shutdown::GroupReaper) {
+        let pgid = child.id();
+        let pidfd = pidfd::open_own(pgid).ok().map(Arc::new);
+        let reaper =
+            crate::shutdown::GroupReaper::register(console, pgid, pidfd.as_ref().map(Arc::clone));
+        (Self::with_pidfd(pgid, pidfd), reaper)
+    }
+
+    fn with_pidfd(pgid: u32, pidfd: Option<Arc<OwnedFd>>) -> Self {
         UNREAPED_LEADERS.fetch_add(1, Ordering::Relaxed);
         Self {
             pgid,
             dir: ProcDir::open(pgid).ok().map(Arc::new),
-            pidfd: pidfd::open_own(pgid).ok().map(Arc::new),
+            pidfd,
             poll_failed: AtomicBool::new(false),
+            kill_at: Mutex::new(None),
             reaped: Mutex::new(false),
         }
     }
@@ -112,12 +127,44 @@ impl LeaderHandle {
         self.pgid
     }
 
-    pub(crate) fn register_reaper(&self, console: &ConsoleSession) -> crate::shutdown::GroupReaper {
-        crate::shutdown::GroupReaper::register(
-            console,
-            self.pgid,
-            self.pidfd.as_ref().map(Arc::clone),
-        )
+    /// Record the first kill attempt, whether or not delivery succeeds. The
+    /// thread owning Child uses that instant even when the watchdog sent it.
+    pub(super) fn kill(&self, console: &ConsoleSession) -> SignalOutcome {
+        self.kill_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert_with(Instant::now);
+        let group = self.signal_group(libc::SIGKILL);
+        if matches!(group, SignalOutcome::Failed(_) | SignalOutcome::Gone) {
+            let reaped = self
+                .reaped
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !*reaped {
+                let result = crate::process::signal_pid(self.pgid, libc::SIGKILL);
+                drop(reaped);
+                child_wait::report_signal(console, "PID", self.pgid, libc::SIGKILL, result);
+            }
+        }
+        if let SignalOutcome::Failed(error) = &group {
+            console.warn(&format!(
+                "could not send SIGKILL to test process group {}: {error}",
+                self.pgid
+            ));
+        }
+        group
+    }
+
+    fn kill_at(&self) -> Option<Instant> {
+        *self
+            .kill_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn reap_wait(&self, otherwise: Duration) -> Result<Duration, WaitFailure> {
+        self.kill_at()
+            .map_or(Ok(otherwise), |at| child_wait::reap_wait(self.pgid, at))
     }
 
     pub(crate) fn signal_group(&self, signal: libc::c_int) -> SignalOutcome {
@@ -128,10 +175,7 @@ impl LeaderHandle {
             match pidfd::signal_group(fd, signal) {
                 Ok(GroupDelivery::Sent) => return SignalOutcome::Sent,
                 Ok(GroupDelivery::Gone) => return SignalOutcome::Gone,
-                Ok(GroupDelivery::Unavailable) => {}
-                Err(errno) => {
-                    return SignalOutcome::Failed(io::Error::from_raw_os_error(errno).to_string());
-                }
+                Ok(GroupDelivery::Unavailable) | Err(_) => {}
             }
         }
         let reaped = self
@@ -150,9 +194,12 @@ impl LeaderHandle {
 
     /// A wait failure leaves no safe numeric fallback. The caller must have
     /// observed this child through a successful wait since opening the fd.
-    pub(crate) fn signal_group_after_wait_error(&self, signal: libc::c_int) {
+    pub(super) fn signal_group_after_wait_error(&self, console: &ConsoleSession) {
         if let Some(fd) = &self.pidfd {
-            pidfd::signal_group(fd, signal).ok();
+            let result = pidfd::signal_group(fd, libc::SIGKILL)
+                .map(|delivery| matches!(delivery, GroupDelivery::Sent))
+                .map_err(io::Error::from_raw_os_error);
+            child_wait::report_signal(console, "process group", self.pgid, libc::SIGKILL, result);
         }
     }
 
@@ -180,18 +227,18 @@ impl LeaderHandle {
         status
     }
 
-    /// Reap, waiting for the exit outside the lock.
-    pub(crate) fn reap(
+    pub(super) fn kill_and_reap(
         &self,
         console: &ConsoleSession,
         child: &mut Child,
-    ) -> io::Result<ExitStatus> {
-        loop {
-            if let Some(status) = self.try_reap(child)? {
-                return Ok(status);
-            }
-            self.wait_exit(console, LEADER_EXIT_POLL);
-        }
+    ) -> Result<ExitStatus, WaitFailure> {
+        self.kill(console);
+        child_wait::reap_after_kill(
+            self.pgid,
+            self.kill_at().unwrap_or_else(Instant::now),
+            || self.try_reap(child),
+            |wait| self.wait_exit(console, wait),
+        )
     }
 
     /// Wait up to `wait` for the leader to exit, without reaping it.
@@ -244,6 +291,7 @@ mod tests {
             dir: None,
             pidfd: Some(Arc::new(writer.into())),
             poll_failed: AtomicBool::new(false),
+            kill_at: Mutex::new(None),
             reaped: Mutex::new(true), // There is no child to count or reap.
         };
         let deadline = Instant::now() + Duration::from_secs(5);

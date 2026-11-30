@@ -664,11 +664,10 @@ visible on short single-iteration runs.
 
 ### Stop markers
 
-A stop marker SIGKILLs the whole child process group, so descendants are
-reaped too, the moment the marker arrives. That SIGKILL isn't a failure: the
-run is flagged as stopped by marker and records normally, so you can bench
-one phase in isolation. A script bench asks for one per call (`brokkr man
-bench`).
+A stop marker sends SIGKILL to the child's process group. Brokkr waits
+for the leader's reap and records the marker as the ending, so you can
+bench one phase in isolation. A script bench asks for one per call
+(`brokkr man bench`).
 
 A typed results row kept two facts apart: `stop_marker`, the marker that
 actually fired, shown as `killed at "..."`, and `stop_marker_requested`,
@@ -679,14 +678,16 @@ and cleared, so whether those stops fired is unknown.
 
 ### Deadlines
 
-A caller may bound each child's wall time, and the capture helpers pass the
-bound through. Past it, the child's process group is SIGKILLed, the run is
-flagged as stopped by deadline, and the run fails.
+A caller may bound each child's wall time. At the deadline, brokkr sends
+SIGKILL to a running child's group, records a deadline failure and waits
+up to 2s to reap the leader. If the kernel still hasn't returned the
+leader's exit, brokkr reports the incomplete reap and the child's process
+ID. Capturing the last output has a separate grace period.
 
-The deadline bounds the child's whole life, a stop marker included. A child
-still running when it passes is killed as overdue even with a stop marker
-queued, and a stop's SIGTERM grace ends at it. Paths with no deadline run until the child exits or
-`brokkr kill`.
+The wall deadline also ends a stop marker's SIGTERM grace. A queued stop
+marker still yields a deadline failure if the leader is running when the
+deadline arrives. Paths with no deadline run until the child exits or you
+run `brokkr kill`.
 
 ### Graceful kill
 

@@ -1,5 +1,6 @@
 //! Shared process identity, `/proc` snapshots and verified signalling.
 
+pub(crate) mod child_wait;
 mod directory;
 pub(crate) mod exec_fd;
 mod facts;
@@ -7,6 +8,8 @@ mod helpers;
 mod identity;
 pub(crate) mod inflight;
 pub(crate) mod pidfd;
+pub(crate) mod pipe_capture;
+mod pipe_read;
 mod reap;
 pub(crate) use reap::REAP_POLICIES;
 pub(crate) mod spawn;

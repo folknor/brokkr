@@ -529,8 +529,16 @@ requires both a persisted plan and a complete journal.
 
 If a libtest run loses stderr, brokkr names the affected pipe in the run log
 and marks the accounting incomplete. The test results still come from
-stdout and the process status. Brokkr rejects a listing if reading either
-pipe fails or a pipe stays open past the drain grace.
+stdout and the process status. After exit, the stdout and stderr readers
+get 2s to reach EOF, followed by up to 250 ms to stop after cancellation.
+Brokkr rejects a listing if reading either pipe fails or a pipe stays open
+past the drain grace.
+
+Live output uses separate workers. If one falls behind by 4096 queued
+events or fails to finish within its grace, brokkr reports incomplete
+presentation. A test deadline or stop request gives the process leader
+up to 2s to be reaped after SIGKILL. If the leader still hasn't exited,
+brokkr reports an incomplete reap with the affected process ID.
 
 Brokkr requests JSON test listings and checks the closing counts and unique
 names. Custom harnesses may return text listings with matching test and

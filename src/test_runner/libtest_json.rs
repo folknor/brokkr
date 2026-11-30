@@ -1,14 +1,14 @@
 //! libtest JSON parsing and reconstruction into the human output shape.
 
-use std::io::Read;
+use std::io::{self, Read};
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 
-use super::procgroup::{pipe_is_empty, read_chunk_or_idle};
 use super::{
-    BuildGate, Chunk, ObsEvent, ProtocolIssue, StreamEnd, StreamOutcome, StreamSource, StreamTap,
+    BuildGate, ObsEvent, ProtocolIssue, StreamEnd, StreamOutcome, StreamSource, StreamTap,
     TestResult, TestTracker,
 };
+use crate::process::pipe_capture::{self, PipeRead};
 use serde_json::Value;
 
 /// Line-buffered drain of the parallel runner's stdout, which is libtest's
@@ -37,7 +37,7 @@ pub(super) fn drain_libtest_json<R, F, D>(
     boundary: Option<&BuildGate>,
     mut forward_line: F,
     mut on_drained: D,
-) -> bool
+) -> io::Result<bool>
 where
     R: Read + std::os::fd::AsRawFd,
     F: FnMut(&str),
@@ -58,21 +58,21 @@ where
     let mut line = Vec::<u8>::new();
     let mut boundary = boundary;
     let end = loop {
-        let n = match read_chunk_or_idle(&mut pipe, &mut read_buf, cancel) {
-            None => {
+        let n = match pipe_capture::read_or_idle(&mut pipe, &mut read_buf, cancel) {
+            Ok(None) => {
                 if let Some(gate) = boundary
                     && gate.arrived()
-                    && pipe_is_empty(pipe.as_raw_fd())
+                    && pipe_capture::is_idle(pipe.as_raw_fd())
                 {
                     boundary = None;
                     on_drained(!line.is_empty());
                 }
                 continue;
             }
-            Some(Chunk::Data(n)) => n,
-            Some(Chunk::Eof) => break StreamEnd::Eof,
-            Some(Chunk::Error) => break StreamEnd::ReadError,
-            Some(Chunk::Cancelled) => break StreamEnd::Cancelled,
+            Ok(Some(PipeRead::Data(n))) => n,
+            Ok(Some(PipeRead::Eof)) => break Ok(StreamEnd::Eof),
+            Ok(Some(PipeRead::Stopped)) => break Ok(StreamEnd::Cancelled),
+            Err(error) => break Err(error),
         };
         for &byte in &read_buf[..n] {
             if byte == b'\n' {
@@ -92,8 +92,10 @@ where
         let out = recon.unframed(&line);
         emit(&out, buf, &mut forward_line);
     }
-    recon.report(ObsEvent::StreamEnded { end });
-    end == StreamEnd::Eof && framed
+    recon.report(ObsEvent::StreamEnded {
+        end: end.as_ref().copied().unwrap_or(StreamEnd::ReadError),
+    });
+    end.map(|end| end == StreamEnd::Eof && framed)
 }
 
 /// Turns libtest's JSON event stream back into the human libtest text the

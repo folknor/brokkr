@@ -120,8 +120,9 @@ stderr writer.
 
 Focused test forwarders send displayed lines through the renderer without
 a prefix. Live output and repeat replay keep each line on the child's
-stream and tee it to the run log. The repeat buffer keeps both streams in
-the order their reader callbacks recorded them.
+stream and tee it to the run log. The repeat buffer keeps the order in
+which the two presentation workers recorded lines. Each worker keeps its
+own stream order.
 
 ## Durations
 

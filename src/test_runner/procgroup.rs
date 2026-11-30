@@ -4,7 +4,7 @@ use crate::output::ConsoleSession;
 use std::ffi::OsStr;
 #[cfg(test)]
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::Path;
 use std::process::ChildStderr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,14 +12,18 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::{CargoLine, HungTest, RunContext, StderrCaptureLoss, StreamEnd};
+use super::{CargoLine, HungTest, RunContext, StreamEnd};
 use crate::error::DevError;
+use crate::process::pipe_capture::{self, PipeRead};
 
 /// Read `pipe` into a shared buffer on a new thread until EOF or `cancel`.
 pub(super) fn drain_to_buffer<R>(
     mut pipe: R,
     cancel: Arc<AtomicBool>,
-) -> (Arc<Mutex<Vec<u8>>>, thread::JoinHandle<StreamEnd>)
+) -> (
+    Arc<Mutex<Vec<u8>>>,
+    thread::JoinHandle<io::Result<StreamEnd>>,
+)
 where
     R: Read + std::os::fd::AsRawFd + Send + 'static,
 {
@@ -28,15 +32,14 @@ where
     let handle = thread::spawn(move || {
         let mut chunk = [0_u8; 8192];
         loop {
-            let n = match read_chunk(&mut pipe, &mut chunk, &cancel) {
-                Chunk::Data(n) => n,
-                Chunk::Eof => return StreamEnd::Eof,
-                Chunk::Error => return StreamEnd::ReadError,
-                Chunk::Cancelled => return StreamEnd::Cancelled,
+            let n = match pipe_capture::read(&mut pipe, &mut chunk, &cancel)? {
+                PipeRead::Data(n) => n,
+                PipeRead::Eof => return Ok(StreamEnd::Eof),
+                PipeRead::Stopped => return Ok(StreamEnd::Cancelled),
             };
-            let Ok(mut b) = buf_t.lock() else {
-                return StreamEnd::ReadError;
-            };
+            let mut b = buf_t
+                .lock()
+                .map_err(|_| io::Error::other("listing buffer poisoned"))?;
             b.extend_from_slice(&chunk[..n]);
         }
     });
@@ -123,24 +126,24 @@ pub(super) fn drain_stderr<F, G>(
     mut forward_line: F,
     start: Instant,
     mut on_build_finished: Option<G>,
-) -> Result<(), StderrCaptureLoss>
+) -> io::Result<StreamEnd>
 where
-    F: FnMut(&str),
+    F: FnMut(String),
     G: FnOnce(Duration),
 {
     let mut read_buf = [0_u8; 4096];
     let mut line = Vec::<u8>::new();
 
     let result = loop {
-        let n = match read_chunk(&mut pipe, &mut read_buf, cancel) {
-            Chunk::Data(n) => n,
-            Chunk::Eof => break Ok(()),
-            Chunk::Error => break Err(StderrCaptureLoss::ReadError),
-            Chunk::Cancelled => break Err(StderrCaptureLoss::Cancelled),
+        let n = match pipe_capture::read(&mut pipe, &mut read_buf, cancel) {
+            Ok(PipeRead::Data(n)) => n,
+            Ok(PipeRead::Eof) => break Ok(StreamEnd::Eof),
+            Ok(PipeRead::Stopped) => break Ok(StreamEnd::Cancelled),
+            Err(error) => break Err(error),
         };
-        let Ok(mut out) = buf.lock() else {
-            return Err(StderrCaptureLoss::ReadError);
-        };
+        let mut out = buf
+            .lock()
+            .map_err(|_| io::Error::other("stderr buffer poisoned"))?;
         out.extend_from_slice(&read_buf[..n]);
         drop(out);
         for &byte in &read_buf[..n] {
@@ -155,7 +158,7 @@ where
                 {
                     cb(start.elapsed());
                 }
-                forward_line(&text);
+                forward_line(text);
                 line.clear();
             } else {
                 line.push(byte);
@@ -165,92 +168,9 @@ where
 
     if !line.is_empty() {
         let text = String::from_utf8_lossy(&line).into_owned();
-        forward_line(&text);
+        forward_line(text);
     }
     result
-}
-
-/// What one read from a child's output pipe produced.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Chunk {
-    Data(usize),
-    /// The writer closed the pipe: everything it wrote was read.
-    Eof,
-    /// The read (or the poll before it) failed.
-    Error,
-    /// The caller told the reader to stop, so whatever was still unwritten or
-    /// unread is lost - the one end after which a stream may be truncated.
-    Cancelled,
-}
-
-/// One read from a child's output pipe. Waits in `poll` with a short timeout
-/// rather than in a blocking `read`, so cancellation is observed within one
-/// interval whether the pipe is idle or streaming.
-pub(crate) fn read_chunk<R: Read + std::os::fd::AsRawFd>(
-    pipe: &mut R,
-    buf: &mut [u8],
-    cancel: &AtomicBool,
-) -> Chunk {
-    loop {
-        if let Some(chunk) = read_chunk_or_idle(pipe, buf, cancel) {
-            return chunk;
-        }
-    }
-}
-
-/// [`read_chunk`], returning `None` when one poll interval passed with
-/// nothing to read, so a reader can act on an idle pipe.
-pub(crate) fn read_chunk_or_idle<R: Read + std::os::fd::AsRawFd>(
-    pipe: &mut R,
-    buf: &mut [u8],
-    cancel: &AtomicBool,
-) -> Option<Chunk> {
-    loop {
-        if cancel.load(Ordering::Acquire) {
-            return Some(Chunk::Cancelled);
-        }
-        let mut pfd = libc::pollfd {
-            fd: pipe.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: one valid pollfd for an fd we own, for the call's duration.
-        let ready = unsafe { libc::poll(&mut pfd, 1, PIPE_CANCEL_POLL_MS) };
-        if ready == 0 {
-            return None;
-        }
-        if ready < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Some(Chunk::Error);
-        }
-        return Some(match pipe.read(buf) {
-            Ok(0) => Chunk::Eof,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => Chunk::Error,
-            Ok(n) => Chunk::Data(n),
-        });
-    }
-}
-
-/// Whether a pipe holds nothing to read right now: a fresh zero-timeout
-/// poll, so it covers every byte written before the call. Readable data,
-/// a hangup or a poll error all answer `false`.
-pub(crate) fn pipe_is_empty(fd: std::os::fd::RawFd) -> bool {
-    loop {
-        let mut pfd = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: one valid pollfd for an fd the caller owns.
-        let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
-        if ready < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-            continue;
-        }
-        return ready == 0;
-    }
 }
 
 crate::policy::declare! {
@@ -259,10 +179,6 @@ crate::policy::declare! {
         /// exits. It starts after the child clocks stop and reads do not refresh it.
         pub(super) const DRAIN_GRACE: Seconds = 2;
         "Test stream drain grace";
-        const DRAIN_JOIN_TICK: Milliseconds = 10;
-        "Test stream drain join tick";
-        const PIPE_CANCEL_POLL_MS: Milliseconds(libc::c_int) = 100;
-        "Test stream cancellation poll";
     }
 }
 
@@ -271,47 +187,59 @@ pub(super) struct Drain<T> {
     pub(super) thread: thread::JoinHandle<T>,
 }
 
-/// Join a run's output drains after its child exited. They normally reach EOF
-/// at once; a process that inherited the child's stdout or stderr (a daemon a
-/// test leaked) keeps them open forever, and an unbounded join then hangs
-/// brokkr with the lock held. So after [`DRAIN_GRACE`] the drains are told to
-/// stop and joined - always joined, so no thread outlives the run to append to
-/// its buffers or print into the next one. No signal is sent: the run's
-/// process group may be gone and its id reused. A leaked process that keeps
-/// writing gets `EPIPE`; one carrying the run token is reaped at the next hold
-/// (`crate::test_orphans`).
+pub(super) enum DrainEnd<T> {
+    Finished(T),
+    Panicked,
+    Unsettled,
+}
+
+impl<T> Drain<T> {
+    pub(super) fn finish(self, console: &ConsoleSession) -> (String, DrainEnd<T>) {
+        let end = if self.thread.is_finished() {
+            match self.thread.join() {
+                Ok(result) => DrainEnd::Finished(result),
+                Err(_) => DrainEnd::Panicked,
+            }
+        } else {
+            DrainEnd::Unsettled
+        };
+        match end {
+            DrainEnd::Finished(_) => {}
+            DrainEnd::Panicked => {
+                console.detail(&format!("{}: output worker panicked", self.label));
+            }
+            DrainEnd::Unsettled => console.detail(&format!(
+                "{}: output worker did not stop after cancellation",
+                self.label
+            )),
+        }
+        (self.label, end)
+    }
+}
+
+/// Give both streams the same grace. A leaked writer gets EPIPE after its
+/// reader closes. Test orphans carrying the run token are swept at the next
+/// hold. A worker that cannot finish after cancellation cannot delay the run.
+pub(super) fn settle_workers(cancel: &AtomicBool, finished: impl Fn() -> bool) {
+    let grace = if cancel.load(Ordering::Acquire) {
+        Duration::ZERO
+    } else {
+        DRAIN_GRACE
+    };
+    pipe_capture::settle(grace, finished, || cancel.store(true, Ordering::Release));
+}
+
 pub(super) fn join_drains<T>(
     console: &ConsoleSession,
     drains: Vec<Drain<T>>,
     cancel: &AtomicBool,
-) -> Vec<(String, thread::Result<T>)> {
-    let until = Instant::now() + DRAIN_GRACE;
-    while Instant::now() < until && drains.iter().any(|drain| !drain.thread.is_finished()) {
-        thread::sleep(DRAIN_JOIN_TICK);
-    }
-    let open: Vec<_> = drains
-        .iter()
-        .filter(|drain| !drain.thread.is_finished())
-        .collect();
-    if !open.is_empty() {
-        cancel.store(true, Ordering::Release);
-        for drain in open {
-            console.detail(&format!(
-                "{}: output drain did not finish within {}s; capture cancelled",
-                drain.label,
-                DRAIN_GRACE.as_secs()
-            ));
-        }
-    }
+) -> Vec<(String, DrainEnd<T>)> {
+    settle_workers(cancel, || {
+        drains.iter().all(|drain| drain.thread.is_finished())
+    });
     drains
         .into_iter()
-        .map(|drain| {
-            let joined = drain.thread.join();
-            if joined.is_err() {
-                console.detail(&format!("{}: output drain panicked", drain.label));
-            }
-            (drain.label, joined)
-        })
+        .map(|drain| drain.finish(console))
         .collect()
 }
 

@@ -75,16 +75,30 @@ into a new visual store or finish a pending import on a current schema.
 
 ## Child supervisor
 
-The shared supervisor in `src/output/child.rs` waits on the child, through a
-pidfd between ticks. It handles stop markers, deadlines and interrupts, and
-drains stdout and stderr with a bounded settle period. It reports one typed
-ending, `Exited`, `Signalled`, `StopMarker`, `Deadline`, `Interrupted` or
-`WaitFailed`. It normally reaps the child before settling the drains. The
-cargo environment evaluator keeps its exited leader unreaped through the
-settle period so it can signal the group before releasing the leader's PID.
-If a syscall filter disallows that wait, it reaps normally and attempts
-group delivery through the retained pidfd.
-A caller that wants the stream shown replays the captured bytes afterwards.
+The shared supervisor in `src/output/child.rs` uses pidfd exit notifications
+between ticks. Without a usable pidfd it checks exit on timed wakes. It
+handles stop markers, deadlines and interrupts and reports an `Ending`.
+After SIGKILL, the supervisor uses only nonblocking reaps for up to 2s.
+It reports `WaitFailed` with the PID when the kernel still hasn't released
+the child. Linux can accept SIGKILL while a process remains in
+uninterruptible sleep. The kernel reparents any unreaped child when
+brokkr exits. The supervisor also reports signal delivery errors.
+
+The supervisor normally reaps the leader on exit and gives the pipes
+2s to reach EOF. It leaves background children alone on a normal command
+exit, since some commands intentionally start them. The Cargo environment
+evaluator keeps the leader unreaped through pipe settling to detect inherited
+writers before killing the group. Serve sends the group kill before reaping
+its log-directed leader. If a syscall filter disallows that exit-only wait,
+the supervisor uses a normal reap and attempts group delivery through the
+retained pidfd. The PID alone is safe only while the child is unreaped.
+
+Capture readers distinguish EOF, a read or poll error, and cancellation.
+After the settle period, the supervisor requests cancellation and waits
+at most another 250 ms for readers to stop. It joins finished workers and
+reports incomplete capture for a worker that has yet to return. A caller
+that wants the stream shown replays the captured bytes afterwards.
+
 At the end it reads the wall and then the boot clock in one observation, and
 keeps the boot read's error when it fails, so the sidecar's end-read warning
 can name the clock error.

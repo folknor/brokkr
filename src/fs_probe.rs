@@ -3,22 +3,10 @@
 //! The regular-file opens live in `fs_regular.rs`, shared by path with the
 //! results-server bin, and are re-exported here; their tests stay here.
 
-crate::policy::declare! {
-    FS_PROBE_POLICIES in "src/fs_probe.rs" {
-        const CANCELLED_READ_POLL: Milliseconds = 100;
-        "Cancellable pipe read poll";
-    }
-}
-
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt as _, OpenOptionsExt as _};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-
-#[path = "process/pipe_capture.rs"]
-mod pipe_capture;
 
 #[path = "fs_regular.rs"]
 mod regular;
@@ -98,25 +86,11 @@ fn open_nonblocking(path: &Path, symlinks: LeafSymlinks) -> io::Result<File> {
     OpenOptions::new().read(true).custom_flags(flags).open(path)
 }
 
-/// Read a ready chunk. Zero bytes means EOF, and `None` means cancellation.
-///
-/// Polling with a short timeout makes cancellation observable even while the
-/// descriptor is idle. This is used for child pipes whose reader thread must
-/// be joined before the owning run finishes.
-pub(crate) fn read_unless_cancelled<R: Read + AsRawFd>(
-    pipe: &mut R,
-    buf: &mut [u8],
-    cancel: &AtomicBool,
-) -> io::Result<Option<usize>> {
-    pipe_capture::read_until(pipe, buf, || {
-        (!cancel.load(Ordering::Acquire)).then_some(CANCELLED_READ_POLL)
-    })
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt as _;
 
     #[test]

@@ -314,7 +314,7 @@ pub(super) fn enforce_deadline(
     let stop = e.leader.signal_group(libc::SIGSTOP);
     let stop_at = verdict_at.elapsed();
     let post = evidence::run_pass(dir, Pass::PostStop, verdict_at + STOP_ALLOWANCE);
-    let kill = e.leader.signal_group(libc::SIGKILL);
+    let kill = e.leader.kill(console);
     let kill_at = verdict_at.elapsed();
 
     if let Some(tap) = e.tap {

@@ -191,7 +191,10 @@ fn the_build_stream_ends_at_the_first_idle_pipe_after_an_arrival() {
     // Written after the boundary: forwarded, never a second boundary.
     writeln!(write, "after").unwrap();
     drop(write);
-    assert!(drain.join().unwrap(), "the stream ended framed at EOF");
+    assert!(
+        drain.join().unwrap().unwrap(),
+        "the stream ended framed at EOF"
+    );
     assert_eq!(
         *events.lock().unwrap(),
         ["early", "late", "drained true", "tailafter"]
@@ -240,6 +243,53 @@ fn drained_end(console: &ConsoleSession, script: &str) -> (Option<StreamEnd>, St
     });
     let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
     (end, text)
+}
+
+#[test]
+fn a_libtest_pipe_error_preserves_the_os_cause_and_stream_end() -> std::io::Result<()> {
+    use std::os::fd::{AsRawFd, RawFd};
+    use std::os::unix::net::UnixStream;
+
+    struct BrokenPipe(UnixStream);
+
+    impl AsRawFd for BrokenPipe {
+        fn as_raw_fd(&self) -> RawFd {
+            self.0.as_raw_fd()
+        }
+    }
+
+    impl std::io::Read for BrokenPipe {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from_raw_os_error(libc::EIO))
+        }
+    }
+
+    let (pipe, peer) = UnixStream::pair()?;
+    drop(peer);
+    let (sink, seen) = collecting_sink();
+    let error = drain_libtest_json(
+        BrokenPipe(pipe),
+        &Mutex::new(Vec::new()),
+        &Mutex::new(TestTracker::default()),
+        &AtomicBool::new(false),
+        Some(StreamTap::new(&sink, StreamSource::Process)),
+        None,
+        |_| {},
+        |_| {},
+    )
+    .expect_err("the injected read must fail");
+    assert_eq!(error.raw_os_error(), Some(libc::EIO));
+    let observations = seen.lock().map_err(|_| std::io::Error::other("observations poisoned"))?;
+    assert!(matches!(
+        observations.as_slice(),
+        [Observation {
+            event: ObsEvent::StreamEnded {
+                end: StreamEnd::ReadError
+            },
+            ..
+        }]
+    ));
+    Ok(())
 }
 
 /// The three ends of a stream are three facts. A drain the grace period

@@ -65,6 +65,7 @@ use crate::child_env::{
 use crate::error::DevError;
 use crate::maintenance::{Candidate, Location, Scan};
 use crate::process::pidfd::{self, PidfdWait};
+use crate::process::pipe_capture::{self, PipeRead};
 use crate::process::{Pid, PidfdRefusal, ProcIdentity, ProcStat, VerifiedProcess};
 
 pub(super) struct Harness {
@@ -254,7 +255,7 @@ struct SessionState {
 #[derive(Default)]
 struct Admissions {
     harnesses: Vec<Arc<Harness>>,
-    drains: Vec<Drain<()>>,
+    drains: Vec<Drain<io::Result<()>>>,
 }
 
 fn accept_connections(console: &ConsoleSession, listener: UnixListener, state: &Arc<SessionState>) {
@@ -422,32 +423,65 @@ impl Session {
         self.state.cargo_pid.store(pid, Ordering::Release);
     }
 
-    /// Stop accepting and cancel admission path waits before joining the
-    /// listener, the admission workers and their registered drains.
-    /// A leaked descriptor gets the shared drain grace interval to close.
-    pub(super) fn finish(&self, console: &ConsoleSession) {
-        self.state.accepting.store(false, Ordering::Release);
+    /// Close admission and settle the registered drains. An admission worker
+    /// blocked in evidence I/O cannot make the runner wait indefinitely.
+    pub(super) fn finish(&self, console: &ConsoleSession) -> Result<(), DevError> {
+        if !self.state.accepting.swap(false, Ordering::AcqRel) {
+            return Ok(());
+        }
         self.stop_watchdog();
-        if self
-            .acceptor
-            .take()
-            .is_some_and(|acceptor| acceptor.join().is_err())
-        {
-            acceptor_failed(
-                console,
-                &self.state,
-                "harness listener thread panicked".into(),
+        let mut incomplete = None;
+        let mut detached_acceptor = false;
+        if let Some(acceptor) = self.acceptor.take() {
+            pipe_capture::settle(
+                HELLO_TIMEOUT,
+                || acceptor.is_finished(),
+                || self.cancel_drains(),
             );
+            if !acceptor.is_finished() {
+                detached_acceptor = true;
+                incomplete = Some("harness listener did not stop".to_owned());
+            } else if acceptor.join().is_err() {
+                incomplete = Some("harness listener thread panicked".to_owned());
+            }
         }
         let drains = {
-            let mut admissions = self
-                .state
-                .admissions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut admissions = if detached_acceptor {
+                match self.state.admissions.try_lock() {
+                    Ok(admissions) => admissions,
+                    Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        return Err(DevError::Build(
+                            "harness listener did not release the drains".into(),
+                        ));
+                    }
+                }
+            } else {
+                self.state
+                    .admissions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            };
             std::mem::take(&mut admissions.drains)
         };
-        super::procgroup::join_drains(console, drains, &self.state.drain_cancel);
+        for (label, end) in super::procgroup::join_drains(console, drains, &self.state.drain_cancel)
+        {
+            use super::procgroup::DrainEnd;
+            match end {
+                DrainEnd::Finished(Ok(())) => {}
+                DrainEnd::Finished(Err(error)) => {
+                    console.detail(&format!("{label} read failed: {error}"));
+                }
+                DrainEnd::Panicked | DrainEnd::Unsettled => {
+                    incomplete.get_or_insert_with(|| format!("{label} capture did not finish"));
+                }
+            }
+        }
+        incomplete.map_or(Ok(()), |message| Err(DevError::Build(message)))
+    }
+
+    pub(super) fn cancel_drains(&self) {
+        self.state.drain_cancel.store(true, Ordering::Release);
     }
 
     pub(super) fn stop_watchdog(&self) {
@@ -460,7 +494,7 @@ impl Session {
             if self
                 .state
                 .admissions
-                .lock()
+                .try_lock()
                 .is_ok_and(|all| all.harnesses.iter().all(|h| h.eof.load(Ordering::Acquire)))
             {
                 break;
@@ -631,7 +665,9 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         let console = &self.console;
-        self.finish(console);
+        if let Err(error) = self.finish(console) {
+            console.detail(&error.to_string());
+        }
     }
 }
 
@@ -1263,9 +1299,10 @@ fn hand_off_pipe(
                         &draining.tracker,
                         &draining.eof,
                         draining.tap.clone(),
-                    );
+                    )
                 } else {
                     draining.eof.store(true, Ordering::Release);
+                    Ok(())
                 }
             })
             .map_err(Refusal::SessionIo)?;
@@ -1298,15 +1335,15 @@ fn drain_harness(
     tracker: &Mutex<TestTracker>,
     eof: &AtomicBool,
     tap: Option<StreamTap>,
-) {
+) -> io::Result<()> {
     let mut reader = fs::File::from(reader);
     let mut recon = JsonReconstructor::new(tap);
     let mut pending = Vec::new();
     let mut block: Vec<String> = Vec::new();
     let mut bytes = [0_u8; 4096];
     let end = loop {
-        match super::read_chunk(&mut reader, &mut bytes, &state.drain_cancel) {
-            super::Chunk::Data(n) => {
+        match pipe_capture::read(&mut reader, &mut bytes, &state.drain_cancel) {
+            Ok(PipeRead::Data(n)) => {
                 for &byte in &bytes[..n] {
                     if byte == b'\n' {
                         block.extend(render_line(&mut pending, &mut recon, tracker));
@@ -1315,11 +1352,11 @@ fn drain_harness(
                     }
                 }
             }
-            super::Chunk::Eof => break StreamEnd::Eof,
-            super::Chunk::Error => break StreamEnd::ReadError,
+            Ok(PipeRead::Eof) => break Ok(StreamEnd::Eof),
+            Err(error) => break Err(error),
             // Drain cancellation while the pipe is still open: something left
             // behind holds it, and whatever it has not written yet is lost.
-            super::Chunk::Cancelled => break StreamEnd::Cancelled,
+            Ok(PipeRead::Stopped) => break Ok(StreamEnd::Cancelled),
         }
     };
     if !pending.is_empty() {
@@ -1337,9 +1374,12 @@ fn drain_harness(
         }
     }
     if let Some(tap) = &tap {
-        tap.emit(ObsEvent::StreamEnded { end });
+        tap.emit(ObsEvent::StreamEnded {
+            end: end.as_ref().copied().unwrap_or(StreamEnd::ReadError),
+        });
     }
     eof.store(true, Ordering::Release);
+    end.map(|_| ())
 }
 
 fn render_line(

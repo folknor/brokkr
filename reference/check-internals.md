@@ -292,6 +292,28 @@ This section covers how the per-test cap and its sibling clocks are enforced,
 what they can prove, and where each bound is defined. Usage is in
 `docs/commands/check.hygiene.md`.
 
+The test and listing runners register the child's group before pinning
+its procfs directory or starting the shim acceptor. The runner owns the
+reap even when the watchdog sends SIGKILL. It uses the first kill attempt
+to start the shared 2s reap budget. The pidfd wakes it on exit when
+available. A timed poll covers hosts where the pidfd is unavailable.
+A test that leaves background processes after a normal leader exit
+gets the pipe drain grace, then the readers close. The run token lets
+the next hold find survivors.
+
+Libtest readers reconstruct records and submit typed evidence while
+draining. Evidence stays synchronous because a journal acknowledgement
+can control whether a harness is admitted. The stdout build gate
+boundary and line presentation use a queue in stream order. Stderr
+presentation uses its own queue, including the build-finished callback.
+Each queue holds 4096 events. Pipe capture continues if a presentation
+worker stalls, and the runner reports overflow or incomplete delivery.
+If a callback is already blocked when cancellation arrives, it can
+finish that call later. The worker drops any queued callbacks before
+starting another. Arbitrary callback I/O has no safe thread interruption
+mechanism in Rust. The runner also bounds its join of shim admission
+and watchdog workers, which can wait on journal or filesystem I/O.
+
 ### Deadline precision
 
 Three details decide whether "20 seconds" means 20 seconds:
@@ -1500,6 +1522,7 @@ caps, and script budgets at call sites covered by the index.
 | Check watchdog console wait for the process report | 2s | Fixed | `src/check_cmd/watchdog.rs` |
 | Check watchdog backstop budget for tree restoration and history | 5s | Fixed | `src/check_cmd/watchdog.rs` |
 | Direct harness listing exit poll interval | 10 ms | Fixed | `src/test_runner/run.rs` |
+| Test stream presentation queue per stream | 4096 | Fixed | `src/test_runner/run.rs` |
 | Serial build verifier result poll interval | 10 ms | Fixed | `src/check_cmd/test_execution.rs` |
 | Cargo environment wall ceiling per evaluation | 30s | Fixed | `src/cargo_env.rs` |
 | Maximum stdout per Cargo environment evaluation | 4096 bytes | Fixed | `src/cargo_env.rs` |
@@ -1520,14 +1543,11 @@ caps, and script budgets at call sites covered by the index.
 | Check accounting retention byte cap | 536870912 bytes | Fixed | `src/check_cmd/accounting/journal.rs` |
 | Check accounting retained run cap | 10 | Fixed | `src/check_cmd/accounting/journal.rs` |
 | Test stream drain grace | 2s | Fixed | `src/test_runner/procgroup.rs` |
-| Test stream drain join tick | 10 ms | Fixed | `src/test_runner/procgroup.rs` |
-| Test stream cancellation poll | 100 ms | Fixed | `src/test_runner/procgroup.rs` |
 | Plain child capture cap per stream | 16777216 bytes | Fixed | `src/output/child.rs` |
 | Cargo child capture cap per stream | 134217728 bytes | Fixed | `src/output/child.rs` |
 | Child deadline poll | 50 ms | Fixed | `src/output/child.rs` |
 | Child capture drain settle budget | 2s | Fixed | `src/output/child.rs` |
 | Child forwarded SIGTERM budget | 1500 ms | Fixed | `src/output/child.rs` |
-| Maximum child stream drain settle tick | 10 ms | Fixed | `src/output/child.rs` |
 | Untimed captured child wall deadline | Unbounded | Fixed | `src/output/child.rs` |
 | Plain command output exit poll | 1 ms | Fixed | `src/output/child.rs` |
 | Command probe stream drain grace | 250 ms | Fixed | `src/output/child.rs` |
@@ -1695,8 +1715,11 @@ caps, and script budgets at call sites covered by the index.
 | Tree policy takeover poll | 20 ms | Fixed | `src/tree_policy.rs` |
 | Watchdog tree restoration takeover budget | 2s | Fixed | `src/tree_policy.rs` |
 | Test slot admission poll | 100 ms | Fixed | `src/test_runner/budget.rs` |
-| Harness leader exit poll | 50 ms | Fixed | `src/test_runner/leader.rs` |
-| Cancellable pipe read poll | 100 ms | Fixed | `src/fs_probe.rs` |
+| Child reap grace after SIGKILL | 2s | Fixed | `src/process/child_wait.rs` |
+| Child reap poll without a pidfd | 50 ms | Fixed | `src/process/child_wait.rs` |
+| Cancellable pipe read poll | 100 ms | Fixed | `src/process/pipe_capture.rs` |
+| Child stream drain settle tick | 10 ms | Fixed | `src/process/pipe_capture.rs` |
+| Child stream cancellation grace | 250 ms | Fixed | `src/process/pipe_capture.rs` |
 | Local bench publication admission window | 3600s | Fixed | `src/bench/publication.rs` |
 | Remote bench publication admission window | 120s | Fixed | `src/bench/publication.rs` |
 | Remote bench read retry admission window | 20s | Fixed | `src/bench/publication.rs` |

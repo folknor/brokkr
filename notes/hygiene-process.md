@@ -52,13 +52,6 @@ Sites: `src/process/reap.rs`, `src/process/mod.rs`, `src/stray.rs`, `src/test_or
 Enforcement: require a verified local PID view before building a signalable identity. Namespace fixtures.
 Reported by: process-and-reservations, lock.
 
-## PROC-014 - Supervisor deadlines are deadlines to start termination
-
-Sites: `src/output/child.rs`, `src/test_runner/run.rs`, `src/test_runner/procgroup.rs`, `src/fs_probe.rs`, `src/test_runner/libtest_json.rs`.
-The supervisor issues signals, discards delivery errors and can block in `Child::wait`. Drain settling joins normally after its grace. `fs_probe` and test `procgroup` each run a 100 ms `poll`/`read` loop. `read_unless_cancelled` maps EOF, cancellation and OS errors to `None`, and the JSON path keeps `ReadError` without the cause. Both supervisors give pipes two seconds, then join readers, and a test drain calling a blocked output callback isn't bounded by cancellation. `run_listing` returns directly on `try_wait` failure, dropping handles without cancelling drains. `run_libtest` registers its signal group after starting shim setup. A normal leader exit reaps at once, while serve kills the group first. A pidfd that's missing degrades to polling.
-Enforcement: one cancellable drain primitive with EOF, error and stopped results, one lifecycle owner that reports incomplete reap, and presentation kept off reader threads.
-Reported by: test-runner, process-and-reservations, host-fs-output, convention-gates.
-
 ## Lock and guard
 
 ## PROC-018 - Lock identity and the state directory are taken on trust
