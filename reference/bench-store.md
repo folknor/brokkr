@@ -343,7 +343,9 @@ including a cell whose run was never published. `in_progress` means that
 cell never recorded its end, so the gap and what happened in it are unknown.
 The local cursor also carries the writer's boot clock offset. The writer
 omits a same-boot ending when the offsets differ or either offset is
-unavailable. This includes a legacy cursor with no offset. Stored run
+unavailable. This includes a legacy cursor with no offset. A kernel built
+without time namespaces has no `timens_offsets` entry; its offset reads as
+zero, since nothing can shift its boot clock. Stored run
 documents carry the predecessor admitted when the run was written.
 
 A failed in-progress write is recorded as `cursor_written` false, and

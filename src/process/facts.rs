@@ -61,7 +61,24 @@ impl ProcNamespaces {
 
 /// The reading thread's boot-clock offset as seconds and nanoseconds.
 pub(crate) fn boot_clock_offset() -> Option<(i64, u32)> {
-    let offsets = std::fs::read_to_string("/proc/thread-self/timens_offsets").ok()?;
+    boot_clock_offset_at(Path::new("/proc"))
+}
+
+/// A kernel built without time namespaces has no `timens_offsets` entry
+/// but a readable `thread-self`: no namespace can offset its boot clock,
+/// so the offset is zero, not unknown.
+fn boot_clock_offset_at(procfs: &Path) -> Option<(i64, u32)> {
+    let thread = procfs.join("thread-self");
+    let offsets = match std::fs::read_to_string(thread.join("timens_offsets")) {
+        Ok(offsets) => offsets,
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && std::fs::metadata(&thread).is_ok_and(|m| m.is_dir()) =>
+        {
+            return Some((0, 0));
+        }
+        Err(_) => return None,
+    };
     let mut fields = offsets.lines().find_map(|line| {
         let mut fields = line.split_ascii_whitespace();
         (fields.next() == Some("boottime")).then_some(fields)
@@ -127,6 +144,24 @@ mod tests {
         for bad in ["", "-1.00", "NaN", "1.", "1.0e3", "1.0000000001"] {
             assert_eq!(parse_uptime(bad), None);
         }
+    }
+
+    /// Without time namespaces the offset is zero, so consecutive cells
+    /// agree on it and a same-boot predecessor is named.
+    #[test]
+    fn a_kernel_without_time_namespaces_reads_a_zero_boot_offset() {
+        #![allow(clippy::unwrap_used)]
+        let procfs = crate::test_scratch::scratch("facts", "timens_offsets");
+        assert_eq!(boot_clock_offset_at(&procfs), None);
+        let thread = procfs.join("thread-self");
+        std::fs::create_dir_all(&thread).unwrap();
+        assert_eq!(boot_clock_offset_at(&procfs), Some((0, 0)));
+        std::fs::write(
+            thread.join("timens_offsets"),
+            "monotonic 0 0\nboottime 5 7\n",
+        )
+        .unwrap();
+        assert_eq!(boot_clock_offset_at(&procfs), Some((5, 7)));
     }
 
     #[test]
