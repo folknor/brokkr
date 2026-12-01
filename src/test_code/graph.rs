@@ -234,12 +234,11 @@ impl Sources<'_> {
         let Ok(text) = std::str::from_utf8(bytes) else {
             return Ok(Analysis::Unreadable("is not valid UTF-8 source".into()));
         };
-        facts::check_nesting(text).map_err(|reason| {
-            DevError::Refused(format!(
-                "test_code classification incomplete: {}: {reason}",
-                crate::output::path(&pending.path)
-            ))
-        })?;
+        // No pre-parse depth or token-run guard against stack overflow here, on
+        // purpose. The sources are the project's own, which rustc must compile
+        // anyway; there is no hostile input to defend against. A guard of that
+        // kind was tried, refused an ordinary wide match arm, and failed check
+        // on real code. Do not add one back.
         Ok(
             match facts::analyze(text, &pending.entry, pending.context, pending.splice) {
                 Ok(facts) => Analysis::Parsed(Box::new(facts)),
@@ -985,19 +984,6 @@ mod tests {
             out.problem(&selected[0])
                 .unwrap()
                 .contains("does not parse")
-        );
-    }
-
-    #[test]
-    fn nesting_budget_refuses_before_parsing_deep_source() {
-        let dir = tree("deep_source", &[("src/lib.rs", "")]);
-        let nested = format!("const VALUE: u8 = {}1{};", "(".repeat(65), ")".repeat(65));
-        std::fs::write(dir.join("src/lib.rs"), nested).unwrap();
-        let result = run(&dir, &[("src/lib.rs", false)], &[]).unwrap_err();
-        assert!(
-            result
-                .to_string()
-                .contains("source nesting or token-run limit")
         );
     }
 

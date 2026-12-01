@@ -125,40 +125,12 @@ pub(super) struct Context {
     pub(super) dead: bool,
 }
 
-/// Bound recursion before handing external input to syn and its visitor.
-pub(super) fn check_nesting(src: &str) -> Result<(), String> {
-    use ra_ap_rustc_lexer::TokenKind as K;
-    let mut runs = vec![0usize];
-    for token in ra_ap_rustc_lexer::tokenize(src, ra_ap_rustc_lexer::FrontmatterAllowed::No) {
-        let can_close = runs.len() > 1;
-        let Some(run) = runs.last_mut() else { break };
-        match token.kind {
-            K::OpenParen | K::OpenBrace | K::OpenBracket => {
-                *run += 1;
-                runs.push(0);
-            }
-            K::CloseParen | K::CloseBrace | K::CloseBracket if can_close => {
-                runs.pop();
-                // A brace normally closes an item or block statement.
-                if token.kind == K::CloseBrace
-                    && let Some(run) = runs.last_mut()
-                {
-                    *run = 0;
-                }
-            }
-            K::Comma | K::Semi => *run = 0,
-            K::Whitespace | K::LineComment { .. } | K::BlockComment { .. } => {}
-            _ => *run += 1,
-        }
-        if runs.len() > 65 || runs.last().is_some_and(|&run| run > 512) {
-            return Err("exceeds the Rust source nesting or token-run limit".into());
-        }
-    }
-    Ok(())
-}
-
 /// Analyze `src` under `entry` and the inherited `context`. An `Err` is a
 /// parse failure, described with its position.
+///
+/// `src` goes straight to syn with no recursion-bounding pre-scan. It is the
+/// project's own source, not hostile input, so such a guard protects nothing
+/// and only risks refusing real code. Do not add one.
 pub(super) fn analyze(
     src: &str,
     entry: &Entry,
