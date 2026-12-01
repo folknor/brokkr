@@ -880,13 +880,11 @@ What it left, with sizes:
   the selection fixes and the header names (small, if several-child
   benches want it in the records).
 
-13. **The deadline.** The interrupt half has landed: a watcher thread per
-    sample triggers the State's interrupt on a pending stop. Left: a
-    per-iteration deadline (a `--deadline` before NAME or a bench key) that
-    covers state setup, top level and `bench()` through the same interrupt
-    and kills a running child's group through the supervisor's limit,
-    stored as failed. Test: a `while true do end` bench stopped by the
-    deadline.
+13. **The deadline.** Landed on dellingr 0.8.0: a watcher thread per
+    sample triggers the State's interrupt on a pending stop or at the
+    iteration's deadline (`--deadline` or the bench's `deadline` key), which
+    covers state setup, top level and `bench()`, clamps each child's
+    supervisor limit and stores the iteration as failed.
 
 ## A negative answer that is itself the bug
 

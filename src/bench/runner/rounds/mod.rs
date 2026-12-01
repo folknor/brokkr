@@ -82,6 +82,8 @@ struct Planned<'a> {
     builds: Vec<BuildKey>,
     plan: store::Plan,
     iterations: u32,
+    /// `--deadline`, which overrides every bench's own.
+    deadline: Option<std::time::Duration>,
 }
 
 pub(super) fn run(
@@ -299,6 +301,7 @@ fn plan_invocation<'a>(
         plan,
         // A round is the repetition: a cell runs once unless asked.
         iterations: args.iterations.map_or(DEFAULT_CELL_ITERATIONS, NonZeroU32::get),
+        deadline: args.deadline,
     })
 }
 
@@ -469,6 +472,7 @@ impl Run<'_, '_> {
             measurement: self.planned.measurement,
             preflight_modules: &self.modules[&(recipe.bench, recipe.commit)][recipe.arm],
             fstrim: self.helper.as_ref().filter(|_| entry.trims[recipe.arm]),
+            deadline: self.planned.deadline.or(entry.bench.deadline),
         }
     }
 

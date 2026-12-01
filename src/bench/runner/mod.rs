@@ -58,6 +58,8 @@ pub(crate) struct BenchArgs {
     /// without `--rounds`.
     pub(crate) commits: Vec<String>,
     pub(crate) iterations: Option<std::num::NonZeroU32>,
+    /// `--deadline SECONDS`: each iteration's deadline, over the bench's.
+    pub(crate) deadline: Option<std::time::Duration>,
     /// `--rounds N`: run the competitors as N interleaved rounds
     /// (`rounds`).
     pub(crate) rounds: Option<std::num::NonZeroU32>,
@@ -94,6 +96,7 @@ impl BenchArgs {
     fn intent<'a>(&'a self, benches: &'a BTreeMap<String, Bench>) -> Result<Intent<'a>, DevError> {
         let has_options = !self.commits.is_empty()
             || self.iterations.is_some()
+            || self.deadline.is_some()
             || self.rounds.is_some()
             || self.versus.is_some()
             || self.hotpath
@@ -408,6 +411,7 @@ fn run_arms(
             measurement,
             preflight_modules: &modules[index],
             fstrim: helper.as_ref().filter(|_| trims[index]),
+            deadline: args.deadline.or(bench.deadline),
         };
         let started = Instant::now();
         let document = match attempt.run(console, commit, &tree, keep, since.clone()) {
@@ -1562,6 +1566,8 @@ struct Attempt<'a> {
     preflight_modules: &'a BTreeSet<String>,
     /// The pinned trim helper when this arm's `fstrim()` answered true.
     fstrim: Option<&'a crate::fstrim::Helper>,
+    /// Each iteration's deadline: `--deadline`, else the bench's.
+    deadline: Option<std::time::Duration>,
 }
 
 impl Attempt<'_> {
@@ -2044,6 +2050,7 @@ impl Attempt<'_> {
                     budget,
                     run: document,
                     fstrim: self.fstrim,
+                    deadline: self.deadline,
                 },
             );
             since = returned;

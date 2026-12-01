@@ -29,6 +29,7 @@ fn setup<'a>(script: &'a lua::Script, root: &'a Path, container: &'a Path) -> It
         budget: super::Budget::RUN,
         run: &RUN,
         fstrim: None,
+        deadline: None,
     }
 }
 
@@ -558,6 +559,67 @@ fn a_child_past_its_deadline_fails_the_iteration() {
             nanos: 300_000_000
         }
     );
+}
+
+/// The iteration's deadline interrupts a script spinning in pure Lua, in
+/// `bench()` or at its top level, and fails the iteration naming the bound.
+#[test]
+fn an_iteration_deadline_stops_a_spinning_script() {
+    let console = &ConsoleSession::new();
+    let _lock = crate::test_scratch::process_global_lock();
+    for (name, source) in [
+        ("deadline-bench", "function bench() while true do end end"),
+        (
+            "deadline-top",
+            "while true do end\nfunction bench() record.after = true end",
+        ),
+    ] {
+        let root = crate::test_scratch::scratch("bench_runner", name);
+        let container = root.join("iterations");
+        let script = script(source);
+        let mut with = setup(&script, &root, &container);
+        with.deadline = Some(std::time::Duration::from_millis(300));
+        let started = std::time::Instant::now();
+        let (iteration, _, _, _) = run_iteration(console, with);
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "{name}");
+        let reason = failure(&iteration);
+        assert!(
+            reason.contains("iteration passed its deadline of 300ms"),
+            "{name}: {reason}"
+        );
+        assert!(iteration.record.is_none(), "{name}");
+    }
+}
+
+/// A child outliving the iteration's deadline is killed at it, though its
+/// own deadline is longer, and the iteration fails naming the iteration's.
+#[test]
+fn an_iteration_deadline_bounds_its_children() {
+    let console = &ConsoleSession::new();
+    let _lock = crate::test_scratch::process_global_lock();
+    let root = crate::test_scratch::scratch("bench_runner", "deadline-child");
+    let container = root.join("iterations");
+    let script = script(
+        "function bench()\n\
+           binary_with({deadline = 30}, '-c', 'sleep 30 & wait')\n\
+           record.after = true\n\
+         end",
+    );
+    let mut with = setup(&script, &root, &container);
+    with.deadline = Some(std::time::Duration::from_millis(500));
+    let started = std::time::Instant::now();
+    let (iteration, _, _, _) = run_iteration(console, with);
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    let reason = failure(&iteration);
+    assert!(
+        reason.contains("iteration passed its deadline of 500ms"),
+        "{reason}"
+    );
+    assert_eq!(iteration.children.len(), 1);
+    match iteration.children[0].ending {
+        store::ChildEnding::Deadline { secs: 0, nanos } => assert!(nanos <= 500_000_000),
+        ref other => panic!("expected a deadline ending, got {other:?}"),
+    }
 }
 
 /// A stop's SIGTERM grace ends at the call's deadline: a marked child that

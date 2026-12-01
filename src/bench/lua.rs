@@ -17,7 +17,8 @@
 //! while a sample runs a watcher thread polls [`Host::stop_requested`] and
 //! triggers the State's interrupt, so a script spinning in pure Lua fails
 //! with dellingr's `Interrupted` at its next safepoint (a backward jump or a
-//! call); both end the sample interrupted.
+//! call); both end the sample interrupted. The same watcher triggers the
+//! interrupt when an iteration's [`Deadline`] expires, and that sample fails.
 //!
 //! What a table is to brokkr is never a data key, so config data and decoded
 //! JSON are only data: a JSON array carries one metatable and `json.null` is
@@ -827,6 +828,69 @@ pub(crate) fn run_sample<H: Host>(
     args: &Args,
     host: H,
 ) -> (Sample, H) {
+    run_sample_until(console, script, args, host, None)
+}
+
+/// When an iteration must be over: `limit` as declared, expiring `at`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Deadline {
+    pub(crate) limit: Duration,
+    pub(crate) at: Instant,
+}
+
+impl Deadline {
+    /// A deadline of `limit` from now.
+    pub(crate) fn from_now(limit: Duration) -> Self {
+        Self {
+            limit,
+            at: Instant::now() + limit,
+        }
+    }
+
+    pub(crate) fn passed(&self) -> bool {
+        Instant::now() >= self.at
+    }
+
+    /// Why an iteration that ran past it failed.
+    pub(crate) fn reason(&self) -> String {
+        format!(
+            "the iteration passed its deadline of {}: brokkr interrupted its script and \
+             killed any child it had running",
+            crate::output::format_duration(self.limit)
+        )
+    }
+}
+
+/// [`run_sample`] bounded by `deadline`: at its expiry the State is
+/// interrupted, and a sample still running then, or ending after it, fails
+/// with the deadline's reason. A pending stop still ends it interrupted.
+pub(crate) fn run_sample_until<H: Host>(
+    console: &ConsoleSession,
+    script: &Script,
+    args: &Args,
+    host: H,
+    deadline: Option<Deadline>,
+) -> (Sample, H) {
+    let (mut sample, host) = sample_watched(console, script, args, host, deadline);
+    // The deadline's own interrupt reads as `Interrupted` too; only a
+    // pending stop keeps that outcome.
+    if let Some(deadline) = deadline
+        && deadline.passed()
+        && !H::stop_requested()
+    {
+        sample.outcome = SampleOutcome::Failed(deadline.reason());
+        sample.record = None;
+    }
+    (sample, host)
+}
+
+fn sample_watched<H: Host>(
+    console: &ConsoleSession,
+    script: &Script,
+    args: &Args,
+    host: H,
+    deadline: Option<Deadline>,
+) -> (Sample, H) {
     let interrupt = ::dellingr::Interrupt::new();
     let (mut state, ok, marks) = match fresh_state::<H>(Some((script, interrupt.clone(), console)))
     {
@@ -845,7 +909,9 @@ pub(crate) fn run_sample<H: Host>(
         marks: marks.clone(),
         modules: Modules::of(script),
     }));
-    let mut sample = watched::<H, _>(&interrupt, || sample::<H>(&mut state, script, args, &marks))
+    let mut sample = watched_until::<H, _>(&interrupt, deadline.map(|d| d.at), || {
+        sample::<H>(&mut state, script, args, &marks)
+    })
         .unwrap_or_else(|error| failed(error.to_string(), None));
     let ctx = state
         .user_data_mut::<Option<Ctx<H>>>()
@@ -902,16 +968,27 @@ fn watched<H: Host, T>(
     interrupt: &::dellingr::Interrupt,
     work: impl FnOnce() -> T,
 ) -> std::io::Result<T> {
+    watched_until::<H, T>(interrupt, None, work)
+}
+
+/// [`watched`], the watcher also triggering `interrupt` once `expires`
+/// passes, should no stop come first.
+fn watched_until<H: Host, T>(
+    interrupt: &::dellingr::Interrupt,
+    expires: Option<Instant>,
+    work: impl FnOnce() -> T,
+) -> std::io::Result<T> {
     let done = AtomicBool::new(false);
     std::thread::scope(|scope| {
         let watcher = std::thread::Builder::new()
             .spawn_scoped(scope, || {
                 while !done.load(Ordering::Relaxed) {
-                    if H::stop_requested() {
+                    let left = expires.map(|at| at.saturating_duration_since(Instant::now()));
+                    if H::stop_requested() || left.is_some_and(|left| left.is_zero()) {
                         interrupt.trigger();
                         return;
                     }
-                    std::thread::park_timeout(STOP_POLL);
+                    std::thread::park_timeout(left.map_or(STOP_POLL, |left| left.min(STOP_POLL)));
                 }
             })
             .map_err(|error| {

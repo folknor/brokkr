@@ -19,7 +19,7 @@ use std::ffi::OsStr;
 use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::PREVIEW_BYTES;
 use super::capture;
@@ -137,6 +137,9 @@ pub(super) struct IterationSetup<'a> {
     /// iteration then syncs and trims its scratch filesystem after its
     /// cursor is written and before its trace starts and `bench()` runs.
     pub(super) fstrim: Option<&'a crate::fstrim::Helper>,
+    /// The most one iteration's sample may take, from its State's setup
+    /// through `bench()`'s return: `--deadline`, else the bench's `deadline`.
+    pub(super) deadline: Option<Duration>,
 }
 
 /// What a reset needs of the iteration: where it trims through, and what
@@ -337,7 +340,8 @@ fn sample_unless_reset_failed(
 ) -> (lua::Sample, IterationHost) {
     if !reset_failed {
         let console = host.console.clone();
-        return lua::run_sample(&console, script, args, host);
+        let deadline = host.deadline;
+        return lua::run_sample_until(&console, script, args, host, deadline);
     }
     (
         lua::Sample {
@@ -577,6 +581,8 @@ pub(super) fn run_iteration(
         stages: BTreeMap::new(),
         budget,
         since,
+        // Started here, after the reset: a trim is not the script's time.
+        deadline: setup.deadline.map(lua::Deadline::from_now),
     };
     let (sample, mut host) =
         sample_unless_reset_failed(setup.script, setup.args, host, reset_failed.is_some());
@@ -813,6 +819,8 @@ struct IterationHost {
     /// What the run may still keep.
     budget: Budget,
     since: Since,
+    /// The iteration's deadline: it bounds every child's lifetime too.
+    deadline: Option<lua::Deadline>,
 }
 
 impl IterationHost {
@@ -906,6 +914,19 @@ impl IterationHost {
                 return Err(failed("the boot clock could not be read", &error));
             }
         };
+        // The child lives no longer than the iteration has left; its own
+        // deadline may be shorter.
+        let lifetime = match (call.deadline, self.deadline) {
+            (own, None) => own,
+            (own, Some(iteration)) => {
+                let left = iteration.at.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    release_unspawned(console, admitted.finish(console));
+                    return Err(Abort::Failed(iteration.reason()));
+                }
+                Some(own.map_or(left, |own| own.min(left)))
+            }
+        };
         let guard = crate::shutdown::SigtermGuard::install(console);
         let cwd = admitted.pinned_work_path();
         let child = spawn_child(
@@ -953,7 +974,7 @@ impl IterationHost {
                     call.hotpath.is_some().then_some(STOP_REPORT_GRACE),
                     // A ceiling on the child's lifetime from `start`, the stop's
                     // grace included.
-                    call.deadline,
+                    lifetime,
                     sampler,
                 );
                 drop(registration);
@@ -1487,7 +1508,11 @@ pub(super) fn stopping() -> Result<(), Abort> {
 
 impl lua::Host for IterationHost {
     fn stop(&mut self) -> Result<(), Abort> {
-        stopping()
+        stopping()?;
+        match self.deadline {
+            Some(deadline) if deadline.passed() => Err(Abort::Failed(deadline.reason())),
+            _ => Ok(()),
+        }
     }
 
     fn stop_requested() -> bool {

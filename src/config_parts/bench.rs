@@ -44,6 +44,10 @@ pub struct Bench {
     pub target: Option<String>,
     /// Default iteration count when the command line gives none.
     pub iterations: u32,
+    /// `deadline = SECONDS`: the most one iteration may take, from its Lua
+    /// state's setup through `bench()`'s return. `None` is unbounded;
+    /// `--deadline` overrides it.
+    pub deadline: Option<std::time::Duration>,
     pub profile: Option<RustProfile>,
     pub features: Vec<String>,
     /// Whether cargo builds the package's default features; `true` unless the
@@ -384,6 +388,7 @@ struct RawParam {
 #[serde(deny_unknown_fields)]
 struct RawBench {
     iterations: Option<std::num::NonZeroU32>,
+    deadline: Option<toml::Value>,
     script: Option<String>,
     script_file: Option<String>,
     target: Option<String>,
@@ -803,6 +808,15 @@ fn parse_bench(
             )));
         }
     }
+    let deadline = match &raw.deadline {
+        None => None,
+        Some(toml::Value::Float(seconds)) => Some(deadline(*seconds)),
+        #[allow(clippy::cast_precision_loss)] // A deadline that large is unbounded anyway.
+        Some(toml::Value::Integer(seconds)) => Some(deadline(*seconds as f64)),
+        Some(other) => Some(Err(format!("{other} is not a number of seconds"))),
+    }
+    .transpose()
+    .map_err(|why| err(format!("deadline {why}")))?;
     let params = effective_params(&raw.uses, raw.params, sets).map_err(err)?;
     check_references(&params).map_err(err)?;
     let rustflags = raw
@@ -815,6 +829,7 @@ fn parse_bench(
         script,
         target: raw.target,
         iterations: raw.iterations.map_or(DEFAULT_ITERATIONS, std::num::NonZeroU32::get),
+        deadline,
         profile: raw.profile,
         features: raw.features,
         default_features: raw.default_features.unwrap_or(true),
@@ -826,6 +841,16 @@ fn parse_bench(
         library: None,
         annotations,
     })
+}
+
+/// An iteration deadline of `seconds`: finite and above zero, fractions
+/// allowed, as the bench's `deadline` key and `--deadline` both take it.
+/// `Err` says why not, in words that follow the value's name.
+pub fn deadline(seconds: f64) -> Result<std::time::Duration, String> {
+    std::time::Duration::try_from_secs_f64(seconds)
+        .ok()
+        .filter(|limit| !limit.is_zero())
+        .ok_or_else(|| format!("{seconds} is not a finite number of seconds above zero"))
 }
 
 /// A bench's `rustflags`: each entry a token string or `{ from_param =
@@ -1258,6 +1283,38 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_deadline_is_seconds_above_zero() {
+        let console = &crate::output::ConsoleSession::new();
+        for (index, (value, expected)) in [
+            ("", None),
+            ("deadline = 2", Some(std::time::Duration::from_secs(2))),
+            ("deadline = 0.25", Some(std::time::Duration::from_millis(250))),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let benches = single(
+                console,
+                &format!("deadline_{index}"),
+                &format!("[bench.c]\nscript = \"x = 1\"\n{value}\n"),
+            )
+            .unwrap();
+            assert_eq!(benches["c"].deadline, expected, "{value}");
+        }
+        for (index, value) in ["0", "-1", "0.0", "nan", "inf", "\"5\"", "true"]
+            .iter()
+            .enumerate()
+        {
+            let error = err_of(
+                console,
+                &format!("deadline_bad_{index}"),
+                &format!("[bench.c]\nscript = \"x = 1\"\ndeadline = {value}\n"),
+            );
+            assert!(error.contains("[bench.c]: deadline"), "{value}: {error}");
+        }
     }
 
     #[test]

@@ -440,6 +440,7 @@ impl Fixture {
             name: Some(bench.to_owned()),
             commits: Vec::new(),
             iterations: std::num::NonZeroU32::new(iterations),
+            deadline: None,
             rounds: rounds.and_then(|(n, _)| std::num::NonZeroU32::new(n)),
             versus: rounds.map(|(_, v)| v.to_owned()),
             hotpath: measurement == store::Measurement::Hotpath,

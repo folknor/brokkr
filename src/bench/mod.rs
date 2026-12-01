@@ -455,6 +455,7 @@ mod tests {
             target: None,
             profile: None,
             iterations: 3,
+            deadline: None,
             features: Vec::new(),
             default_features: true,
             hotpath_features: Vec::new(),

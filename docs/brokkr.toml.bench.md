@@ -175,6 +175,10 @@ The build keys:
   internally and records its own summary. The command line overrides it,
   including with a larger count. The key belongs to the bench, not to a
   `bench_params` set.
+- **`deadline`**: the most one iteration may take, in seconds, a number
+  above zero with fractions allowed. Absent, an iteration is unbounded.
+  `brokkr bench --deadline` overrides it. See `brokkr man bench`, Iteration
+  deadline.
 - **`uses`**: `[bench_params]` sets whose params the bench takes
   (bench_params).
 - **`params`**: the bench's own params (Params).

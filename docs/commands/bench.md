@@ -59,6 +59,9 @@ collide with a param. brokkr's options are:
   `iterations` setting (default 3 when absent). Any positive u32 count is
   accepted, including one larger than the bench default. The result is the
   fastest. Under `--rounds` it counts per cell, default 1.
+- **`--deadline SECONDS`**: each iteration's deadline, overriding the bench
+  table's `deadline` setting (see Iteration deadline). Under `--rounds` it
+  applies to every bench.
 - **`--rounds N`**: an A/B: run the competitors N times as interleaved
   rounds, each cell its own run (see Rounds). At most 10000.
 - **`--versus PARAM`**: with `--rounds`, the param whose values are the
@@ -965,7 +968,8 @@ itself. These end the iteration before the script sees a result:
 - Ctrl-C or `brokkr kill`: brokkr stops the child's process group and the
   iteration is interrupted
 - a child that couldn't start or be waited for
-- a child that outlived its call's `deadline` (see binary_with)
+- a child that outlived its call's `deadline` (see binary_with) or the
+  iteration's (see Iteration deadline)
 - a child whose descendants still hold its reservation once the release
   window after its exit has passed
 
@@ -1302,6 +1306,18 @@ brokkr stores an iteration a stop reached as interrupted, whatever it would
 otherwise have been. A second Ctrl-C while the first is pending takes the
 default action and kills brokkr at once. That run isn't stored, and a later
 `brokkr clean` or lease scan reclaims its iteration directory.
+
+## Iteration deadline
+
+A bench's `deadline`, or `--deadline`, bounds each iteration. The clock
+starts after the iteration's trim, if any, and covers the Lua state's
+setup, the script's top level and `bench()`. When it expires, brokkr
+interrupts the script as a stop would, at its next safepoint, and stores
+the iteration as failed: the iteration passed its deadline. A child
+running then is killed with its process group: each child lives no longer
+than the iteration has left, or its call's own `deadline` when that is
+shorter. A builtin called after the expiry fails at once. A stop that
+arrives first still ends the iteration interrupted.
 
 ## Iteration directory
 

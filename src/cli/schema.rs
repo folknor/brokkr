@@ -990,6 +990,12 @@ pub(crate) struct BenchCmd {
     #[arg(long, value_name = "N")]
     pub(crate) iterations: Option<std::num::NonZeroU32>,
 
+    /// Fail an iteration still running after SECONDS (fractions
+    /// allowed), from its Lua state's setup through bench()'s return,
+    /// killing any child it has running. Overrides the bench's deadline.
+    #[arg(long, value_name = "SECONDS", value_parser = parse_deadline)]
+    pub(crate) deadline: Option<std::time::Duration>,
+
     /// A/B: run the competitors N times as interleaved rounds, the order
     /// reversed every other round, each cell its own run. The
     /// competitors are --versus's values, several --commit, or NAME as
@@ -1027,7 +1033,8 @@ pub(crate) struct BenchCmd {
 
     /// Replay a pending remote run from the bench outbox using its full UUID.
     #[arg(long, value_name = "UUID", conflicts_with_all = [
-        "bench", "commit", "iterations", "rounds", "versus", "hotpath", "alloc", "dry_run", "test"
+        "bench", "commit", "iterations", "deadline", "rounds", "versus", "hotpath", "alloc",
+        "dry_run", "test"
     ])]
     pub(crate) replay: Option<String>,
 
@@ -1037,12 +1044,21 @@ pub(crate) struct BenchCmd {
     pub(crate) bench: Vec<String>,
 }
 
+/// `--deadline`: the bench `deadline` key's rule on the command line.
+fn parse_deadline(text: &str) -> Result<std::time::Duration, String> {
+    let seconds = text
+        .parse::<f64>()
+        .map_err(|_| format!("{text:?} is not a number of seconds"))?;
+    crate::config::bench::deadline(seconds)
+}
+
 impl From<&BenchCmd> for crate::bench::runner::BenchArgs {
     fn from(command: &BenchCmd) -> Self {
         Self {
             name: command.bench.first().cloned(),
             commits: command.commit.clone(),
             iterations: command.iterations,
+            deadline: command.deadline,
             rounds: command.rounds,
             versus: command.versus.clone(),
             hotpath: command.hotpath,
