@@ -81,7 +81,7 @@ owo-colors = "4"
 # Reached only
 # through src/bench/lua.rs (the seam), since brokkr's own `dellingr` module
 # shares the name.
-dellingr = "0.7.1"
+dellingr = "0.8.0"
 # nextest, BUNDLED rather than shelled out to. brokkr links the engine and
 # drives `list::TestList` + `runner` in-process: no `cargo-nextest` on PATH, no per-host
 # install step, and no JSON round-trip - the coverage enumeration reads typed

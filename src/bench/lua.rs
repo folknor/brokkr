@@ -864,7 +864,7 @@ pub(crate) fn run_sample<H: Host>(
 /// a sample and a name check share, so they resolve the same names.
 fn fresh_state<H: Host>(
     execution: Option<(&Script, ::dellingr::Interrupt, &ConsoleSession)>,
-) -> Result<(State, RustFnHandle, Marks), Error> {
+) -> Result<(Box<State>, RustFnHandle, Marks), Error> {
     let mut builder = State::builder();
     if let Some((script, interrupt, console)) = execution {
         builder = builder.interrupt(interrupt).callbacks(Box::new(Console {
