@@ -1532,6 +1532,144 @@ capture_env = ["  PBFHOGG*  ", "MALLOC_CONF"]
         }
     }
 
+    #[derive(Deserialize)]
+    struct TopLevelKeys {
+        user_keys: Vec<String>,
+        key: Vec<TopLevelKey>,
+    }
+
+    #[derive(Deserialize)]
+    struct TopLevelKey {
+        name: String,
+        claim: KeyClaim,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum KeyClaim {
+        Always,
+        Value,
+        HostShaped,
+        UserOnly,
+    }
+
+    /// The fixture lists exactly the keys brokkr claims, so a key added
+    /// here without the fixture fails, and each claim behaves as named.
+    #[test]
+    fn top_level_keys_conformance() {
+        let fixture: TopLevelKeys =
+            toml::from_str(include_str!("../host/fixtures/top-level-keys.toml")).unwrap();
+        let mut expected = BTreeMap::new();
+        for key in SECTIONS
+            .iter()
+            .copied()
+            .chain(project_config::PROJECT_SECTIONS.iter().map(|s| s.key))
+        {
+            assert!(expected.insert(key, KeyClaim::Always).is_none(), "{key} twice");
+        }
+        for &key in VALUE_KEYS {
+            assert!(expected.insert(key, KeyClaim::Value).is_none(), "{key} twice");
+        }
+        assert!(expected.insert("program", KeyClaim::HostShaped).is_none());
+        assert!(expected.insert(RESULTS_SERVER_KEY, KeyClaim::UserOnly).is_none());
+        let mut listed = BTreeMap::new();
+        for key in &fixture.key {
+            assert!(listed.insert(key.name.as_str(), key.claim).is_none(), "{} twice", key.name);
+        }
+        assert_eq!(listed, expected, "top-level-keys.toml against brokkr's key sets");
+        assert_eq!(fixture.user_keys, USER_CONFIG_KEYS, "user_keys");
+
+        let host_table: toml::Value = toml::from_str::<toml::Table>("data = \"d\"").unwrap().into();
+        let other_table: toml::Value = toml::from_str::<toml::Table>("bogus = 1").unwrap().into();
+        let scalar = toml::Value::Boolean(true);
+        for (name, claim) in listed {
+            let host = |value: &toml::Value| is_host_key(name, value);
+            let (table, value) = match claim {
+                KeyClaim::Always => (false, false),
+                KeyClaim::Value | KeyClaim::UserOnly => (true, false),
+                KeyClaim::HostShaped => {
+                    assert!(!host(&other_table), "{name}: a non-host table");
+                    (true, false)
+                }
+            };
+            assert_eq!(host(&host_table), table, "{name}: as a table");
+            if claim != KeyClaim::UserOnly {
+                assert_eq!(host(&scalar), value, "{name}: as a value");
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct CompositionCase {
+        name: String,
+        root: Option<String>,
+        user: Option<String>,
+        files: BTreeMap<String, String>,
+        expected: ExpectedComposition,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(tag = "outcome", rename_all = "snake_case")]
+    enum ExpectedComposition {
+        Composed { composed: String },
+        Refused { refusal: String },
+    }
+
+    #[test]
+    fn composition_conformance() {
+        let fixtures: HostFixtures<CompositionCase> =
+            toml::from_str(include_str!("../host/fixtures/composition.toml")).unwrap();
+        for case in fixtures.case {
+            let name = &case.name;
+            let dir = crate::test_scratch::scratch("config-composition", name);
+            for (rel, text) in &case.files {
+                let path = dir.join(rel);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            }
+            let root = dir.join(case.root.as_deref().unwrap_or("brokkr.toml"));
+            let composed = (|| -> Result<(toml::Table, ConfigSources), DevError> {
+                let user = match &case.user {
+                    Some(text) => {
+                        let path = dir.join("user-layer").join("brokkr.toml");
+                        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                        std::fs::write(&path, text).unwrap();
+                        read_user_table(Some(path), true, |_| {})?
+                    }
+                    None => None,
+                };
+                compose_layers_with(user, Some(&root))
+            })();
+            match (case.expected, composed) {
+                (ExpectedComposition::Composed { composed }, Ok((table, _))) => {
+                    let expected: toml::Table = toml::from_str(&composed)
+                        .unwrap_or_else(|error| panic!("{name}: {error}"));
+                    assert_eq!(table, expected, "{name}");
+                }
+                (ExpectedComposition::Refused { refusal }, Err(DevError::Config(message))) => {
+                    let needle = match refusal.as_str() {
+                        "cycle" => "include cycle",
+                        "included_twice" => "included more than once",
+                        "project_in_include" => "'project' belongs in the project's own",
+                        "missing" => "os error 2",
+                        "include_shape" => "'include'",
+                        "results_server_in_project" => "belongs to the user, not to a project",
+                        "user_key" => "is not allowed in the user-wide config",
+                        other => panic!("{name}: unknown refusal {other}"),
+                    };
+                    assert!(message.contains(needle), "{name}: {message}");
+                }
+                (ExpectedComposition::Composed { .. }, Err(error)) => {
+                    panic!("{name}: expected a composition, got {error}")
+                }
+                (ExpectedComposition::Refused { refusal }, Ok(_)) => {
+                    panic!("{name}: expected the {refusal} refusal")
+                }
+                (_, Err(error)) => panic!("{name}: unexpected error {error}"),
+            }
+        }
+    }
+
     /// The host section's `target`, relative to the project root, else the
     /// cargo target dir handed in: what env reports and clean looks under.
     #[test]

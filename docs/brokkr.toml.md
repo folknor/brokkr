@@ -233,9 +233,14 @@ endless device such as `/dev/zero` fails at once. Include chains have no
 depth limit.
 
 **Dataset registration.** brokkr reads dataset tables from the composed
-config. In pbfhogg, `pbfhogg-datasets` uses `pbfhogg-devkit` to write
-registrations during dataset download and snapshot promotion. See
-`brokkr man pbfhogg`.
+config but never writes them. The project's own dataset tool owns
+registration: in pbfhogg, `pbfhogg-datasets`, run through
+`brokkr run --with pbfhogg pbfhogg-datasets`, writes registrations during
+dataset download and snapshot promotion, and its locking and publication
+rules are pbfhogg's to document. See `brokkr man pbfhogg`. Such a tool may
+leave `.NAME.registry.lock` files beside the config files it composed.
+brokkr never reads them, but one inside the checkout that Git doesn't ignore
+makes a measured run dirty like any other untracked file.
 
 **Clean-tree checks.** Included files inside the checkout are exempt from the
 measured-run dirty check, as is `brokkr.toml`.
