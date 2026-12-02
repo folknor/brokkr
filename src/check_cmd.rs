@@ -53,7 +53,6 @@ impl Benches<'_> {
         !self.benches.is_empty() || self.registry.is_some() || self.tests.is_some()
     }
 }
-use reporter::Reporter;
 
 #[cfg(test)]
 use crate::test_runner::hash_file;
@@ -64,8 +63,22 @@ pub(crate) use verdict::{TestTiming, emit_timings};
 mod phase_type;
 pub use phase_type::Phase;
 use phase_type::PhaseFailure;
-include!("check_cmd/check_plan.rs");
-include!("check_cmd/phase.rs");
+mod check_plan;
+pub(crate) use check_plan::{AuditInputs, CHECK_PLAN_POLICIES, PlanInputs, cmd_check_audit};
+mod phase;
+use phase::RunReport;
+pub(crate) use phase::{cmd_check, cmd_check_selected};
+// What the fragments still spliced below (prepare, coverage, test_phase and
+// nextest_lane) read through the shared namespace.
+use crate::config::{LintsConfig, QuarantineEntry, SitedAllow};
+use crate::diagnostic::OwnerIndex;
+use crate::error::DevError;
+use crate::output;
+use crate::profile::{DeclaredFilter, FilterKind, LaneExec, PlannedSweep};
+use crate::project::Project;
+use crate::{build, rustflags, test_runner};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 mod diagnostics;
 use diagnostics::{run_clippy_phase, run_rustdoc_phase};
 mod clippy_cmd;
@@ -79,15 +92,14 @@ pub(crate) use crate::build_purpose::features::FeatureOracle;
 #[cfg(test)]
 pub(crate) use crate::build_purpose::features::feature_fixture;
 pub(crate) use crate::build_purpose::requests::SupportRequest;
-use concurrency::{
-    BackgroundScripts, resolve_serial_builds, run_grouped, target_dir_key, target_dir_key_with_env,
-};
+use concurrency::{BackgroundScripts, run_grouped, target_dir_key, target_dir_key_with_env};
+#[cfg(test)]
+use selection::RunSweeps;
 pub(crate) use selection::{
-    AdmissionNote, AdmissionRule, Attempt, CheckSelections, Excluded, ExclusionCause,
-    ForwardedArgs, GatedPhases, LaneEntry, MemberSelection, PhaseSelection, ReachLedger,
-    Resolution, ResolutionRun, RunSweeps, Selection, SelectionPhase, ShapeId, TestPackageSource,
-    derive_doctest_carriers, feature_drop_lines, join_notes, plan_sweep,
-    reject_direct_execution_args, reject_forwarded_package_selectors, resolve_invocation_sweeps,
+    AdmissionNote, AdmissionRule, Attempt, Excluded, ExclusionCause, ForwardedArgs, GatedPhases,
+    LaneEntry, PhaseSelection, ReachLedger, Resolution, ResolutionRun, Selection, SelectionPhase,
+    ShapeId, TestPackageSource, plan_sweep, reject_direct_execution_args,
+    reject_forwarded_package_selectors,
 };
 pub(crate) use selection::{
     CargoSelectionPurpose, CargoTargetSelector, cargo_selection_args, lane_kind,
@@ -109,6 +121,7 @@ pub(crate) use cargo_call::{
     cargo_build_status, is_feature_unification_refusal, test_binaries_as_selected,
 };
 mod support;
+pub(crate) use reporter::announce_feature_drops;
 use reporter::describe_sweep;
 pub(crate) use support::{
     SupportArtifact, checked_support_artifacts, support_fingerprint, support_fingerprint_with,
@@ -137,9 +150,8 @@ pub(crate) use accounting::*;
 include!("check_cmd/coverage.rs");
 mod member_check;
 use member_check::{TargetClass, run_member_check_phase};
-mod fixture_lint;
-use fixture_lint::run_fixture_lint_phase;
 mod direct_runtime;
+mod fixture_lint;
 use direct_runtime::binary_list;
 pub(crate) use direct_runtime::{DirectRuntime, refuse_configured_runner_with_config};
 mod nextest;
@@ -154,26 +166,19 @@ pub(crate) use watchdog::{
 use watchdog::{CheckRun, active_check_run, phase_elapsed, phase_time_left};
 mod report;
 use report::{
-    RunScope, announce_sweep, cargo_line, conventions_close, conventions_open, flush_warnings,
-    note_empty_unit, note_parallel_slowest, note_pkg_skipped, note_tests, phase_inert, phase_ok,
-    print_test_line,
+    announce_sweep, cargo_line, flush_warnings, note_empty_unit, note_parallel_slowest,
+    note_pkg_skipped, note_tests, phase_inert, phase_ok, print_test_line,
 };
 
 // Never compiled: rustfmt does not follow `include!`, but it follows module
 // declarations whatever their cfg, so these put every file included above in
 // the walk of `brokkr fmt`. A new `include!` here needs its declaration too.
 #[cfg(false)]
-#[path = "check_cmd/check_plan.rs"]
-mod check_plan_source;
-#[cfg(false)]
 #[path = "check_cmd/coverage.rs"]
 mod coverage_source;
 #[cfg(false)]
 #[path = "check_cmd/nextest_lane.rs"]
 mod nextest_lane_source;
-#[cfg(false)]
-#[path = "check_cmd/phase.rs"]
-mod phase_source;
 #[cfg(false)]
 #[path = "check_cmd/prepare.rs"]
 mod prepare_source;

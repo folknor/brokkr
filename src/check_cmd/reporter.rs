@@ -1,11 +1,13 @@
 //! How a sweep is presented to the operator: the output policy of the shared
 //! diagnostics pipeline (`Check { commands }` for `brokkr check`, `Clippy`
-//! for `brokkr clippy`), the phase-and-sweep tag, and the one-line shape a
-//! sweep is logged and reprinted under ([`describe_sweep`]).
+//! for `brokkr clippy`), the phase-and-sweep tag, the one-line shape a
+//! sweep is logged and reprinted under ([`describe_sweep`]), and the run-log
+//! note of the feature tokens a narrowed run drops, which `brokkr test` says
+//! directly and the planner says through its narrator.
 
 use super::phase_type::Phase;
 use super::report::announce_sweep;
-use super::selection::Selection;
+use super::selection::{PhaseSelection, Selection, feature_drop_lines};
 use crate::output::{self, ConsoleSession};
 use crate::profile::PlannedSweep;
 
@@ -263,6 +265,22 @@ pub(crate) fn describe_sweep(
     }
 
     parts.join(", ")
+}
+
+/// Say once per lane which configured feature tokens a narrowed run does not
+/// carry, and which members route them - a `-p` run, a package-mode
+/// resolution or a support build compiles fewer features than the sweep
+/// declares. Run log only: a drop is the expected consequence of narrowing,
+/// so on the console it repeated on every `-p` run; the log and
+/// `check --audit` keep it, and the shape line and a failing command render
+/// the projected features anyway. Silent when nothing was dropped.
+pub(crate) fn announce_feature_drops(
+    console: &ConsoleSession,
+    phases: &[(&[PlannedSweep], &PhaseSelection)],
+) {
+    for line in feature_drop_lines(phases) {
+        console.detail(&line);
+    }
 }
 
 #[cfg(test)]

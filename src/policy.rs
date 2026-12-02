@@ -48,7 +48,7 @@ const CATALOGUES: &[&[Policy]] = &[
     crate::test_runner::PLAN_POLICIES,
     crate::check_cmd::BINARY_TIMINGS_POLICIES,
     crate::check_cmd::PARALLEL_POLICIES,
-    crate::check_cmd::PHASE_POLICIES,
+    crate::check_cmd::CHECK_PLAN_POLICIES,
     crate::check_cmd::CHECK_VERDICT_POLICIES,
     crate::output::console::CONSOLE_POLICIES,
     crate::check_cmd::JOURNAL_POLICIES,

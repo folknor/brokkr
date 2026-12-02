@@ -1629,8 +1629,8 @@ caps, and script budgets at call sites covered by the index.
 | Per-name test timing retention | 2592000s | Fixed | `src/check_cmd/binary_timings.rs` |
 | Test timing file size cap | 16777216 bytes | Fixed | `src/check_cmd/binary_timings.rs` |
 | Signal crash stderr tail | 40 lines | Fixed | `src/check_cmd/parallel.rs` |
-| Diagnostic argument preview count | 8 | Fixed | `src/check_cmd/phase.rs` |
-| Diagnostic argument preview width | 80 chars | Fixed | `src/check_cmd/phase.rs` |
+| Diagnostic argument preview count | 8 | Fixed | `src/check_cmd/check_plan.rs` |
+| Diagnostic argument preview width | 80 chars | Fixed | `src/check_cmd/check_plan.rs` |
 | Partial check result preview count | 6 | Fixed | `src/check_cmd/verdict.rs` |
 | Console status width | 100 chars | Fixed | `src/output/console.rs` |
 | Check plan byte cap | 67108864 bytes | Fixed | `src/check_cmd/accounting/journal.rs` |

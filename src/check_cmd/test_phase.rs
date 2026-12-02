@@ -309,6 +309,104 @@ fn fail_fast_casualties(
     (failed + 1..lanes).filter(|&l| attempted(l)).collect()
 }
 
+/// The ordinary (non-parallel, non-isolated) test lane: one `cargo test` per
+/// cargo RESOLUTION.
+///
+/// A package-mode sweep tests each of its packages alone, because a batched
+/// multi-`-p` run resolves a graph none of them install under. Every other mode
+/// yields a single unscoped resolution, so this is one iteration and the argv
+/// is what it always was.
+///
+/// `prepared` is the lane's plan: each resolution's harnesses attribute to it,
+/// and under a complete profile are held to it through the strict shim.
+/// `gated` is set when the lane's builds are verified at their gate rather
+/// than by a rebuild before the lane: the support executables each
+/// resolution's build is held to beside its own artifacts ([`GateCheck`]).
+#[allow(clippy::too_many_arguments)]
+fn run_sequential_resolutions(
+    console: &ConsoleSession,
+    project_root: &Path,
+    state_root: &Path,
+    sweep: &PlannedSweep,
+    attempt: &Attempt,
+    extra_args: &[String],
+    env: &LaneEnv,
+    owners: &OwnerIndex,
+    // (doctests, multi, commands, certifying)
+    flags: (bool, bool, bool, bool),
+    mut timings: Option<&mut Vec<TestTiming>>,
+    prepared: Option<&PreparedLane>,
+    gated: Option<&[SupportArtifact]>,
+    shim: &SerialShim,
+    tap: &LaneTap,
+) -> Result<bool, DevError> {
+    let mut all_passed = true;
+    for run in attempt.runs() {
+        let resolution = run.resolution.clone();
+        // A derived carrier runs exactly the resolutions that owe doctests: a
+        // package-mode lane's bin-only package has no library for `--doc`,
+        // and cargo refuses one before any rustdoc could be declined.
+        if sweep.origin.is_derived_carrier()
+            && prepared.is_some_and(|p| {
+                !p.doc_required
+                    .contains(&Resolution::from_option(resolution.as_deref()))
+            })
+        {
+            continue;
+        }
+        let plan = prepared.map(|p| SerialPlan {
+            resolution: resolution.clone(),
+            units: p.units_by_path(&resolution),
+            hashes: p.hashes_by_path(&resolution),
+            rustdoc: lane_runs_doctests(sweep, flags.0),
+            rustdoc_admission: p.rustdoc_admission.clone(),
+            strict: flags.3,
+            expected: p
+                .resolutions
+                .iter()
+                .filter(|r| r.resolution == resolution)
+                .flat_map(|r| r.binaries.iter())
+                .filter(|b| b.executed(p.include_ignored).next().is_some())
+                .map(|b| (b.binary.executable.clone(), b.unit.clone()))
+                .collect(),
+            gate: gated.map(|support| GateCheck {
+                artifacts: p
+                    .artifacts()
+                    .into_iter()
+                    .filter(|a| a.resolution == Resolution::from_option(resolution.as_deref()))
+                    .collect(),
+                target_filters: p.target_filters.clone(),
+                runtime_fingerprint: p.resolution_fingerprints.get(&resolution).cloned(),
+                support_fingerprint: p.support_fingerprint.clone(),
+                support: support.to_vec(),
+            }),
+        });
+        let passed = run_one_test_sweep(
+            console,
+            project_root,
+            state_root,
+            sweep,
+            run,
+            extra_args,
+            &env.env,
+            owners,
+            &env.config_args,
+            flags.0,
+            flags.1,
+            flags.2,
+            timings.as_deref_mut(),
+            &SerialObserve { tap, plan },
+            shim,
+        )?;
+        // Keep going rather than returning on the first red package: the phase
+        // reports every failure it can reach in one run, and stopping here
+        // would hide a second package's failures behind the first, exactly as
+        // `--no-fail-fast` exists to prevent one binary hiding another.
+        all_passed &= passed;
+    }
+    Ok(all_passed)
+}
+
 #[cfg(test)]
 mod fail_fast_tests {
     use super::fail_fast_casualties;
