@@ -8,6 +8,99 @@ brokkr becomes a Cargo workspace. The `brokkr` binary and its helper bins stay i
 
 1. **A sidecar FIFO codec.** Runtime dependency for producers (pbfhogg, elivagar, ratatoskr). Owns framing, names, limits, single-write emission and a producer-reported clock identity. This is what the sidecar FIFO hygiene finding asks for: today pbfhogg's reader and writer, elivagar and ratatoskr each port the grammar by hand and have drifted (separate 64-byte call id, 400-byte sealing name, 512-byte atomic write limit, terminal strings, drop counts; elivagar uses `write_all` with per-OS `O_NONBLOCK` numbers, ratatoskr `writeln!` with no line budget; three different clock origins). Producer sides are filed as pbfhogg#85, elivagar#14 and ratatoskr#5.
 2. **A test-scratch crate.** Dev-dependency only. Owns per-test scratch directories, the brokkr test-environment contract (`BROKKR_TEST_BIN_DIR` and the scratch location), and small generic test utilities. Three sibling projects have each built their own; see the survey below.
+3. **Untangling brokkr's own `include!` splices.** The split is also the moment to replace textual inclusion with real modules, library crates or both. See below.
+
+### Internal untangling
+
+brokkr pulls source in with `include!` for two unrelated reasons, and the workspace split addresses both.
+
+**Shared source between compilation units.** brokkr is one package with no library target, so its other compilation units cannot `use` the main bin's modules. Each recompiles the files it needs from `src/`, by `#[path]` module declarations or by `include!`. Every such unit compiles its own copy, so a shared file must build in every context that includes it, with that context's dependencies.
+
+- **`brokkr-rustc-guard`** (`src/bin/rustc_guard.rs`): child env, the rustc-guard and declaration policies, rustc args, `exec_fd`, output paths, and its own `decision_probe` by `#[path]`; the lock probe, lock record, user-dirs paths and lock layout by `include!`. The main crate splices the same lock files through `src/lock/mod.rs` (record, codec, probe, tokens), and the lock protocol through both `src/lock_probe.rs` and `src/user_dirs/paths.rs`.
+- **`brokkr-results-server`** (`src/bin/results_server/main.rs`): the whole bench store (`bench/store/mod.rs` and everything it declares), output paths, `elf_section`, `fs_regular`, and the server-deploy, server-limits and declaration policies, all by `#[path]`.
+- **`brokkr-fstrim`** (`src/bin/fstrim_helper.rs`): `fstrim_wire.rs` by `#[path]`. The helper is meant to be self-contained, so this one shared file is its whole wire contract with the main bin.
+- **`build.rs`**: civil date, git provenance, pipe reading, the launch protocol, companion targets, the helper lint, and `launch/helper_main.rs` by `#[path]`. `launch/protocol.rs` in turn declares `sha256.rs` by `#[path]`. The launch helper itself is compiled by `build.rs`, not as a cargo target.
+
+`src/policy/declaration.rs` and `src/output/paths.rs` are each compiled into three units. In a workspace, the shared clusters become internal library crates the units depend on: a lock crate (record, codec, probe, protocol, tokens, layout, user-dirs paths), the bench store for the results server, and small leaf crates or one shared util crate for paths, policies and the rest. A build script cannot depend on a workspace library without making it a build-dependency, so `build.rs`'s set is its own question. Crates the guard depends on must stay small and dependency-light, since it runs as a rustc wrapper on every compile, and `brokkr-fstrim` must stay self-contained.
+
+**Module splitting inside one crate.** `src/check_cmd.rs` and `src/config.rs` split one large module across many files with `include!`, so the files share one namespace: any file sees every other file's items and imports, dependencies between them are invisible, names collide (`nextest_disposition` exists to dodge `coverage`'s `classify`), and rustfmt reaches them only through never-compiled `#[cfg(false)] #[path]` aliases. `check_cmd` already converted `accounting`, `nextest` and `binary_timings` to real submodules; its head doc states the rule: a file becomes a module when it owns its invariants behind a small interface, and stays spliced when it is one implementation spread across files. The plan is to audit every remaining fragment in both files against that rule, convert those that pass, and for those that fail decide whether the fragment set should be redesigned into real modules rather than left spliced. The end state is no `include!` used for module splitting; each conversion deletes its rustfmt alias, which the `fmt_cmd` guard test enforces.
+
+Open questions for this part:
+
+- Which internal crates the shared bin source becomes (all workspace-private, `publish = false`; see the candidate shape).
+- Whether `check_cmd` and `config` stay modules of the `brokkr` package or become crates of their own, which would also enforce their boundaries through Cargo.
+
+Order, decided: the module conversions land before the workspace split, so the split moves already-bounded modules. The bin-shared source is not untangled separately first; extracting it into crates is the split itself.
+
+### Plan: first ten steps
+
+Each step is one or more commits on master, `brokkr check` green after each. Steps 1 to 7 stand alone even if the split stalls.
+
+1. **Audit `check_cmd`'s fragments.** Classify every `include!`d file in `src/check_cmd.rs` against its head-doc rule: convert to a module, keep as one implementation spread across files, or redesign. Record the classification in this note under the step. No code change.
+
+   **Result (done).** Sparred to consensus with a codex reviewer. `scripts/splice_graph.py src/check_cmd.rs --prod` prints the cross-fragment item graph it rests on (text matching over top-level items, so it has false edges: `continuation`'s `Prepared` is `Inventory::Prepared`, and `console.report_errors` is a method, not `member_check`'s fn).
+
+   Ground rules the audit found:
+   - The head doc overstates the cost of conversion. A child module sees every private item and field of its ancestors, so a converted file reads the spliced remainder through `super::` with no widening; visibility is needed only where the parent or siblings use the child's items. The flip side: a conversion that compiles proves nothing about ownership. The head doc's wording should be fixed when step 7 rewrites it.
+   - No fragment is "keep spliced" as an end state. Each is either convert as-is (its job is sound; named imports, visibility and moving its tests to it are part of the conversion) or redesign first (the file boundary itself is wrong).
+
+   | Fragment | Verdict | Why, and the boundary it should get |
+   |---|---|---|
+   | `phase_type` | Convert | Pure leaf: phase identity, ceilings, `PhaseFailure`. |
+   | `clippy_cmd` | Convert | Command adapter over the diagnostics pipeline. |
+   | `diagnostics` | Convert | Coherent clippy/rustdoc pipeline. Make `TestAllowPlacement` (built by `prepare`) an explicit input. |
+   | `concurrency` | Convert | Target-dir scheduling and background scripts. Have `resolve_serial_builds` return the decision and reason instead of taking a `Narrator`. |
+   | `member_check` | Convert | Owns its phase; `report_errors` is private to it. Better after `run_check_cargo` moves out of `phase`. |
+   | `isolate` | Convert | One entry (`run_isolated_sweep`). Its final narrow input waits on the prepared-lane contract. Its `BTreeMap` import carries a stale comment (`binary_timings` is a module with its own import); the import actually feeds `prepare`, `coverage` and `nextest_lane` through the shared namespace. |
+   | `parallel` | Convert | One entry (`run_parallel_sweep`); same input caveat as `isolate`. |
+   | `direct_runtime` | Convert | Owns the launch envelope. Move `binaries`' `binary_list` beside it in the same step, which breaks the `binaries` to `DirectRuntime` back edge. |
+   | `check_plan` | Redesign | The planner is split: about 19 planning helpers (`announce_*`, `profile_claim`, `resolve_gate_profile`, `prose_only_skips`, `verify_doc_only_rules`, `reject_*_complete`, `active_sweeps_resolved`) live in `phase.rs` and are used only here. Absorb them. `announce_feature_drops` is also used by `test_cmd`, so feature-drop narration needs an explicit home. |
+   | `phase` | Redesign | Becomes command orchestration only. Planner helpers go to the planner, `run_check_cargo` (used by `binaries`, `nextest_lane`, `member_check`, `test_execution`) to a shared cargo-invocation home with its phase attribution and runtime-budget recording, `run_sequential_resolutions` to the test driver. |
+   | `test_phase` | Redesign | The test driver: lane dispatch, fail-fast accounting, run/refuse/supersede a prepared lane. Takes `run_sequential_resolutions`, which must keep running remaining package resolutions after a red package while the phase stops at a red lane. |
+   | `test_execution` | Redesign | Four things: selection argv (`cargo_selection_args`, `CargoSelectionPurpose`) and doctest/explicit-target predicates, which belong with the selection contract; `describe_sweep` presentation; `build_packages` support builds and fingerprint (also used by `test_cmd`); the serial lane, which keeps `BuildVerifier` (it decides stream completion and supersession before releasing the gate). |
+   | `test_execution_tests` | Redesign | Not `test_execution`'s tests: its big `mod tests` covers activation, selection's forwarded args, diagnostics, `build_purpose::environment` and `describe_sweep`. Distribute to owners as each module lands; the serial shim, stdout, observe and build-gate suites follow the serial lane. Step 3 below is wrong as written. |
+   | `prepare` | Redesign | 2900 production lines mixing lane env and target resolution (also used by `test_cmd`), `DocFacts` (used by the planner), snapshot/`Digests`/`DriftCheck`, the policy universe, the prepared-lane types, listing and the profile builder. Extract target/env resolution and doc facts. Keep build, snapshot, listing and acceptance under one sequencing owner (snapshot before listing, recheck before accepting, hash after all resolutions build). Make the prepared-lane contract concrete before further splits: today `PreparedLane` is read and written by preparation, every lane and coverage. |
+   | `nextest_lane` | Redesign | `prepare` calls its build and `assemble_nextest_lane`, which writes into the generic lane record that execution reads back. The adapter should return its engine test list, binary-ID map and inventory evidence; preparation accepts it; the driver hands the accepted payload back for execution. |
+   | `coverage` | Redesign | Cycle with `prepare` (`prepare_policy_universes` calls back through `Preparer::universe`; `build_universe` calls `shape_enumeration_args`). Universe enumeration goes to preparation; coverage keeps the evidence ledger and the post-run classifier over the persisted plan. Unjudged lanes must stay unknown. |
+   | `binaries` | Redesign | Separate cargo artifact facts (one decoder for test binaries and the build-script runtime index, shared by nextest, the serial gate and `test_cmd`) from launching a listing (goes beside `direct_runtime`). `is_feature_unification_refusal` has callers here and in `member_check`; it belongs with shared cargo failure interpretation. |
+   | `watchdog` | Redesign | Not a leaf. `CheckRun` is the per-run context: phase clock, `RunJournal`, grouped report, rustdoc notice dedupe. `phase.rs` has its own `impl CheckRun` over private clock methods, and the converted `accounting/journal.rs`, `report` and `continuation` reach into it. Extract the clock as one state machine (the single atomic ordering of phase changes, expiry and verdict sealing is the invariant) and give the active run operations for phase entry and exit, sealing and journal open/close/append. Keep arming, worker lifetime, kill and backstop together; the marker writer stays independent of blocked console output. |
+   | `report` | Redesign | Owns grouped report state, its poison handling and `RunScope` behind its own operations; rustdoc notice tracking goes to the run context; sweep announcements and cargo command lines do not need the grouped report. |
+   | `continuation` | Redesign | Report construction and rendering move under `accounting`; `reconcile_run` becomes accounting's replay entry; `close_run_journal` goes to the run lifecycle. |
+
+   Prerequisites, settled before what depends on them: the run lifecycle (before `report`, `continuation`, `watchdog`) and the prepared-lane contract (before `nextest_lane`, `coverage`, `test_phase`, and the final inputs of `isolate` and `parallel`). Moving selection predicates to the selection contract also frees `accounting/plan.rs`, which today imports `lane_kind`, `lane_selects_only_doctests`, `TestBinary`, `selector_kind_of` and `serial_has_explicit_targets` from the splice. Other edges the graph misses: `conventions` calls the grouped report, `reporter` imports `phase_sweep_tag`, and `src/policy.rs` reads macro-generated policy tables from five splices.
+
+   Consequences for the steps below: step 2's leaves are `phase_type`, `clippy_cmd`, `diagnostics`, `concurrency`, `member_check`, `isolate`, `parallel` and `direct_runtime` (with `binary_list`); `watchdog` and `continuation` are not leaves. Step 3 becomes "move tests to their owners as modules land". Step 4's cluster gains `test_execution`, `binaries`, `watchdog`, `report`, `continuation` and `coverage`. The crate question stays after this work: `test_cmd` already consumes deadlines, target resolution, artifact decoding, support fingerprints, direct runtime and accounting through `check_cmd`.
+2. **Convert the easy leaves.** The fragments step 1 marks as clean leaves (likely candidates: `watchdog`, `concurrency`, `diagnostics`, `isolate`, `continuation`), one commit each, each deleting its `#[cfg(false)]` rustfmt alias.
+3. **Fold `test_execution_tests.rs`** into a `#[cfg(test)] mod tests` under whatever `test_execution` becomes.
+4. **The core cluster** (`phase_type`, `check_plan`, `phase`, `prepare`, `parallel`, `report`): convert, or redesign into a few real modules if it is one pipeline. The hard part; step 1 sizes it.
+5. **The test-lane fragments** (`test_phase`, `nextest_lane`, `direct_runtime`, `binaries`, `member_check`, `coverage`). Once `coverage` is a module, rename `nextest_disposition` back if that reads better.
+6. **`config`'s five fragments** (`schema`, `parser`, `compose`, `user`, `tests` under `src/config_parts/`): same audit and conversion.
+7. **Retire the alias mechanism.** With no module-splitting splices left in `check_cmd` or `config`, delete the alias blocks, simplify or retire the `fmt_cmd` guard test so a module-splitting `include!` cannot come back, and update `reference/check-internals.md` and module docs.
+8. **Bin-shared source self-containment.** For each cluster the guard, results server or `build.rs` recompiles by `#[path]` or `include!`, confirm it does not lean on `crate::` paths that resolve only in one unit, and fix the boundaries for the internal crates (lock; bench store; paths and policies). Record them here.
+9. **Workspace of one.** A root `[workspace]` with the existing package as its only member; adjust `brokkr.toml` and the check pipeline if needed; fix AGENTS.md's "No workspace". Nothing moves.
+10. **Extract the lock crate** (`publish = false`): move the lock cluster, make the guard and main bin depend on it, delete their `#[path]` and `include!` copies. Keep the guard's dependency tree small.
+
+After that: the bench store crate for the results server, the shared util crate or crates, then the two published sibling crates (FIFO codec first, since the producer drift is live; test scratch after its open decisions settle).
+
+### Candidate shape (undecided)
+
+Publish only what siblings depend on, as two small crates that version independently:
+
+- **The FIFO codec** (name open): the runtime dependency for producers. Its wire format is versioned separately from crate semver and changes rarely.
+- **Test scratch** (name open): dev-dependency only. Scratch directories and the test-environment contract (`BROKKR_TEST_BIN_DIR`, the scratch location). Run-boundary cleanup is brokkr's job and stays in the binary; the crate carries only the contract it cleans against. It will churn while the open decisions below settle, and separate crates keep that churn out of the codec's releases. Splitting them also removes any feature-unification question.
+
+The lock is not published. Its record and protocol stay internal, free to change without semver obligations, until a sibling actually needs to take or inspect the machine lock.
+
+Everything else stays unpublished: the `brokkr` package (binary and helper bins) and internal machinery such as the lock cluster. The internal clusters are `publish = false` workspace crates sized as the code wants, rather than modules forced into a few published packages.
+
+Stance for now: the binary is not published. Publishing it may be wanted later (`cargo install brokkr` on a fresh host without a clone). Keeping that door open costs little, since folding or publishing crates later is easier than unpicking published ones. What publishing it would take:
+
+- A published crate can depend only on published crates (`cargo publish` refuses version-less path dependencies), so every internal crate the binary uses must either be published (under names nobody else is meant to depend on) or folded into the binary's package as modules.
+- `build.rs` stamps git provenance, and a crates.io tarball has no `.git`; it needs a fallback, and whatever keys on the commit must accept it.
+- A release cadence for a tool that otherwise tracks master.
+- Host setup `cargo install` does not do stays manual: the root-owned `brokkr-fstrim` helper and the rustc guard.
+
+Exceptions to "no shared source by path": `brokkr-fstrim` keeps its single `#[path]` wire file (or a tiny crate of its own) so the root-owned helper stays small enough to audit, and `build.rs` keeps `#[path]` for its shared files.
 
 ### Packaging facts
 
