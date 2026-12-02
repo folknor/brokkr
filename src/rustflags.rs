@@ -2440,7 +2440,8 @@ mod tests {
 
     #[test]
     fn config_snapshot_includes_cargo_documents_in_precedence_order() {
-        let root = brokkr_test_scratch::scratch("rustflags", "cargo_config_includes")
+        let root = crate::test_scratch::SCRATCH
+            .dir("rustflags", "cargo_config_includes")
             .canonicalize()
             .unwrap();
         let cargo_dir = root.join(".cargo");
@@ -2465,23 +2466,23 @@ mod tests {
     /// it exists, a directory at either spelling included.
     #[test]
     fn config_selection_follows_cargos_probe() {
-        let both = brokkr_test_scratch::scratch("rustflags", "select_both");
+        let both = crate::test_scratch::SCRATCH.dir("rustflags", "select_both");
         std::fs::write(both.join("config"), "").unwrap();
         std::fs::write(both.join("config.toml"), "").unwrap();
         assert_eq!(selected_config_file(&both), Some(both.join("config")));
 
-        let modern = brokkr_test_scratch::scratch("rustflags", "select_modern");
+        let modern = crate::test_scratch::SCRATCH.dir("rustflags", "select_modern");
         std::fs::write(modern.join("config.toml"), "").unwrap();
         assert_eq!(
             selected_config_file(&modern),
             Some(modern.join("config.toml"))
         );
 
-        let neither = brokkr_test_scratch::scratch("rustflags", "select_neither");
+        let neither = crate::test_scratch::SCRATCH.dir("rustflags", "select_neither");
         assert_eq!(selected_config_file(&neither), None);
 
         // A directory is selected and then fails to read, as cargo fails.
-        let root = brokkr_test_scratch::scratch("rustflags", "select_directory");
+        let root = crate::test_scratch::SCRATCH.dir("rustflags", "select_directory");
         std::fs::create_dir_all(root.join(".cargo/config.toml")).unwrap();
         assert_eq!(
             selected_config_file(&root.join(".cargo")),
@@ -2496,7 +2497,7 @@ mod tests {
     /// file that supplied it; a string meeting a table refuses.
     #[test]
     fn config_env_merges_per_key_as_cargo_merges() {
-        let root = brokkr_test_scratch::scratch("rustflags", "env_merge");
+        let root = crate::test_scratch::SCRATCH.dir("rustflags", "env_merge");
         let inner = root.join("inner");
         std::fs::create_dir_all(inner.join(".cargo")).unwrap();
         std::fs::create_dir_all(root.join(".cargo")).unwrap();
@@ -2654,7 +2655,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn symlinked_includes_resolve_children_against_the_reached_path() {
-        let root = brokkr_test_scratch::scratch("rustflags", "symlinked_includes")
+        let root = crate::test_scratch::SCRATCH
+            .dir("rustflags", "symlinked_includes")
             .canonicalize()
             .unwrap();
         let cargo_dir = root.join(".cargo");
@@ -2708,7 +2710,8 @@ mod tests {
     /// read once per root.
     #[test]
     fn include_repeats_refuse_within_a_root_and_repeat_across_roots() {
-        let root = brokkr_test_scratch::scratch("rustflags", "include_repeats")
+        let root = crate::test_scratch::SCRATCH
+            .dir("rustflags", "include_repeats")
             .canonicalize()
             .unwrap();
         let inner = root.join("inner");

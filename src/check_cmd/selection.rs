@@ -2547,7 +2547,7 @@ mod tests {
     fn a_host_arch_target_plans_to_the_compiler_hosts_triple() {
         let console = &crate::output::ConsoleSession::new();
         use std::os::unix::fs::PermissionsExt;
-        let root = brokkr_test_scratch::scratch("selection", "host_arch_target");
+        let root = crate::test_scratch::SCRATCH.dir("selection", "host_arch_target");
         let rustc = root.join("fake-rustc");
         std::fs::write(
             &rustc,

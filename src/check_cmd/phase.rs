@@ -1465,7 +1465,7 @@ mod continuation_gate_tests {
     /// A prepared run whose lane expects two tests and whose journal holds
     /// `records`.
     fn prepared(name: &str, ran: bool, records: &[JournalRecord]) -> Prepared {
-        let dir = brokkr_test_scratch::scratch("phase", name);
+        let dir = crate::test_scratch::SCRATCH.dir("phase", name);
         let journal = dir.join("journal.jsonl");
         let body: String = records
             .iter()

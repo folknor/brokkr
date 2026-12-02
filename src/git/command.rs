@@ -434,7 +434,7 @@ mod tests {
     #[test]
     fn missing_git_is_a_spawn_failure_with_the_operation() {
         let console = &crate::output::ConsoleSession::new();
-        let root = brokkr_test_scratch::scratch("git_command", "missing_git");
+        let root = crate::test_scratch::SCRATCH.dir("git_command", "missing_git");
         let mut command = ChildPolicy::plain_command(root.join("missing-git"));
         command.current_dir(&root).args(["status", "-z"]);
         let result = capture(

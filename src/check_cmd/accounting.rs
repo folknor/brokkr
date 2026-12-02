@@ -674,7 +674,7 @@ mod accounting_tests {
             }),
         ];
         // No closing line: the journal file is read back exactly as written.
-        let dir = brokkr_test_scratch::scratch("accounting", "watchdog_journal");
+        let dir = crate::test_scratch::SCRATCH.dir("accounting", "watchdog_journal");
         let path = dir.join("journal.jsonl");
         let body: String = records
             .iter()
@@ -750,7 +750,7 @@ mod accounting_tests {
     /// text that happens to be valid JSON.
     #[test]
     fn a_partial_trailing_record_is_reported_not_parsed() {
-        let dir = brokkr_test_scratch::scratch("accounting", "partial_tail");
+        let dir = crate::test_scratch::SCRATCH.dir("accounting", "partial_tail");
         let path = dir.join("journal.jsonl");
         let opened = serde_json::to_string(&JournalRecord::Opened { run_id: "t".into() }).unwrap();
         let closed = serde_json::to_string(&JournalRecord::Closed).unwrap();
@@ -778,7 +778,7 @@ mod accounting_tests {
     #[test]
     fn the_lock_free_write_is_whole_or_an_error() {
         use std::os::fd::AsRawFd as _;
-        let dir = brokkr_test_scratch::scratch("accounting", "write_whole");
+        let dir = crate::test_scratch::SCRATCH.dir("accounting", "write_whole");
         let path = dir.join("out");
         let file = std::fs::File::create(&path).unwrap();
         let body = vec![b'x'; 256 * 1024];
@@ -823,7 +823,7 @@ mod accounting_tests {
 
     #[test]
     fn a_file_hash_tracks_content_not_path() {
-        let dir = brokkr_test_scratch::scratch("accounting", "file_hash");
+        let dir = crate::test_scratch::SCRATCH.dir("accounting", "file_hash");
         let a = dir.join("a");
         std::fs::write(&a, b"one").unwrap();
         let first = hash_file(&a).unwrap();
@@ -1266,7 +1266,7 @@ mod accounting_tests {
         if unsafe { libc::geteuid() } == 0 {
             return;
         }
-        let dir = brokkr_test_scratch::scratch("accounting", "prune_failure");
+        let dir = crate::test_scratch::SCRATCH.dir("accounting", "prune_failure");
         let base = accounting_base(&dir);
         let stuck = base.join("1000000000000-1");
         let locked = stuck.join("locked");
@@ -1288,7 +1288,7 @@ mod accounting_tests {
     fn opening_a_run_prunes_old_records_and_journals() {
         let console = &crate::output::ConsoleSession::new();
         let journal = RunJournal::default();
-        let dir = brokkr_test_scratch::scratch("accounting", "open_prunes");
+        let dir = crate::test_scratch::SCRATCH.dir("accounting", "open_prunes");
         let u = unit("core", "lib", "core");
         let base = accounting_base(&dir);
         for i in 0..20_u32 {

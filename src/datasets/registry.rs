@@ -257,7 +257,7 @@ mod tests {
     #[test]
     fn cleanup_includes_each_snapshot_and_the_retired_primary_osc_fallback() {
         let console = &crate::output::ConsoleSession::new();
-        let root = brokkr_test_scratch::scratch("dataset_registry", "compatibility");
+        let root = crate::test_scratch::SCRATCH.dir("dataset_registry", "compatibility");
         std::fs::write(
             root.join("brokkr.toml"),
             include_str!("fixtures/registry.toml"),

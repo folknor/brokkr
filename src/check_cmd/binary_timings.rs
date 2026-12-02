@@ -490,7 +490,7 @@ mod binary_timings_tests {
     }
 
     fn state(scratch: &str) -> std::path::PathBuf {
-        brokkr_test_scratch::scratch("binary_timings", scratch)
+        crate::test_scratch::SCRATCH.dir("binary_timings", scratch)
     }
 
     // A run merges per name: what it did not complete keeps its record, what

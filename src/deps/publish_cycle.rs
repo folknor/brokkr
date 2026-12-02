@@ -523,7 +523,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn symlinked_dependency_with_inline_workspace_version_closes_the_cycle() {
-        let root = brokkr_test_scratch::scratch("publish_cycle", "inline_workspace_symlink");
+        let root = crate::test_scratch::SCRATCH.dir("publish_cycle", "inline_workspace_symlink");
         for member in ["a", "b"] {
             std::fs::create_dir_all(root.join(member)).expect("member directory");
         }

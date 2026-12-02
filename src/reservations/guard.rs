@@ -452,7 +452,7 @@ mod tests {
     fn a_claim_excludes_aliases_without_holding_the_store_lock() {
         let console = &crate::output::ConsoleSession::new();
         let _process = crate::test_scratch::process_global_lock();
-        let root = brokkr_test_scratch::scratch("reservations", "claim-alias");
+        let root = crate::test_scratch::SCRATCH.dir("reservations", "claim-alias");
         let file = root.join("input");
         let alias = root.join("alias");
         let other = root.join("other");
@@ -471,7 +471,7 @@ mod tests {
     fn a_mutation_uses_the_admitted_parent_after_rename() {
         let console = &crate::output::ConsoleSession::new();
         let _process = crate::test_scratch::process_global_lock();
-        let root = brokkr_test_scratch::scratch("reservations", "claim-parent");
+        let root = crate::test_scratch::SCRATCH.dir("reservations", "claim-parent");
         let parent = root.join("parent");
         let moved = root.join("moved");
         let file = parent.join("input");
@@ -490,7 +490,7 @@ mod tests {
 
     #[test]
     fn a_reservation_blocks_its_paths_their_ancestors_and_their_contents() {
-        let root = brokkr_test_scratch::scratch("reservations", "guard-check");
+        let root = crate::test_scratch::SCRATCH.dir("reservations", "guard-check");
         let input = root.join("data/in.pbf");
         let scan = Scan {
             reservations: vec![Reservation {
@@ -535,7 +535,7 @@ mod tests {
     #[test]
     fn a_tree_holding_a_backup_is_never_removed() {
         let console = &crate::output::ConsoleSession::new();
-        let root = brokkr_test_scratch::scratch("reservations", "guard-backup");
+        let root = crate::test_scratch::SCRATCH.dir("reservations", "guard-backup");
         let tree = root.join("multi-extract");
         std::fs::create_dir_all(tree.join("a")).unwrap();
         std::fs::write(
@@ -556,7 +556,7 @@ mod tests {
     fn a_backup_with_a_non_utf8_name_is_still_a_backup() {
         let console = &crate::output::ConsoleSession::new();
         use std::os::unix::ffi::OsStrExt as _;
-        let root = brokkr_test_scratch::scratch("reservations", "guard-backup-bytes");
+        let root = crate::test_scratch::SCRATCH.dir("reservations", "guard-backup-bytes");
         let mut name = BACKUP_PREFIX.as_bytes().to_vec();
         name.extend_from_slice(b"1-0.\xff.pbf");
         let tree = root.join("t");

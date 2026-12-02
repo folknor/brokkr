@@ -9,7 +9,7 @@ use super::store_tests::document;
 use crate::{Mark, MarkRequest, Marked, Revision, RunFilter, Store, StoreError};
 
 fn store(name: &str) -> Store {
-    let dir = brokkr_test_scratch::scratch("bench_marks", name);
+    let dir = crate::SCRATCH.dir("bench_marks", name);
     Store::open(&dir.join("bench.db")).unwrap()
 }
 

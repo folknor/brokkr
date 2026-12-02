@@ -460,7 +460,7 @@ fn lock_home() -> Result<Option<PathBuf>, DevError> {
     {
         static HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
         Ok(Some(
-            HOME.get_or_init(|| brokkr_test_scratch::scratch("lockfile", "process-home"))
+            HOME.get_or_init(|| crate::test_scratch::SCRATCH.dir("lockfile", "process-home"))
                 .clone(),
         ))
     }
@@ -813,7 +813,9 @@ mod tests {
     /// nor wait in one admission order through the queue beside the lock
     /// and none of them ever touch the real global lock.
     fn tmp_lock(name: &str) -> PathBuf {
-        brokkr_test_scratch::scratch("lockfile", &format!("{name}.d")).join("lock")
+        crate::test_scratch::SCRATCH
+            .dir("lockfile", &format!("{name}.d"))
+            .join("lock")
     }
 
     /// A holder on `path` publishing `auth`, as a second descriptor of this
@@ -907,7 +909,7 @@ mod tests {
     fn lock_layout_pins_its_directory_and_rejects_redirected_files() -> std::io::Result<()> {
         use std::os::unix::fs::{MetadataExt as _, symlink};
 
-        let root = brokkr_test_scratch::scratch("lockfile", "pinned-layout");
+        let root = crate::test_scratch::SCRATCH.dir("lockfile", "pinned-layout");
         let layout = LockLayout::at(&root.join("state").join("hold"));
         let directory = layout.directory(true)?;
         let lease = layout.compile(&directory)?;
@@ -936,7 +938,7 @@ mod tests {
     fn a_waiter_is_queued_and_a_cancel_ends_its_wait() {
         let console = &crate::output::ConsoleSession::new();
         let path = tmp_lock("cancelled_wait");
-        let dir = brokkr_test_scratch::scratch("lockfile", "cancelled-wait-queue");
+        let dir = crate::test_scratch::SCRATCH.dir("lockfile", "cancelled-wait-queue");
         let _holder = foreign_holder(&path, None);
         let me = waiter(&path);
         let queue_dir = dir.clone();
@@ -982,7 +984,7 @@ mod tests {
         let _holder = foreign_holder(&path, Some(&auth));
         let me = waiter(&path);
         let started = std::time::Instant::now();
-        let dir = brokkr_test_scratch::scratch("lockfile", "nested-queue");
+        let dir = crate::test_scratch::SCRATCH.dir("lockfile", "nested-queue");
         let err = wait(console, &me, Some(&auth), &dir)
             .map(|_| ())
             .unwrap_err()
@@ -1012,7 +1014,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(250));
             drop(holder);
         });
-        let dir = brokkr_test_scratch::scratch("lockfile", "unrelated-queue");
+        let dir = crate::test_scratch::SCRATCH.dir("lockfile", "unrelated-queue");
         let (_ticket, waited) = wait(console, &me, Some(&my_auth), &dir).unwrap();
         assert!(waited, "a waiter that waited says so");
         release.join().unwrap();
@@ -1031,7 +1033,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(150));
             drop(holder);
         });
-        let dir = brokkr_test_scratch::scratch("lockfile", "empty-auth-queue");
+        let dir = crate::test_scratch::SCRATCH.dir("lockfile", "empty-auth-queue");
         wait(console, &me, Some(&inherited), &dir).unwrap();
         release.join().unwrap();
         drop(me);

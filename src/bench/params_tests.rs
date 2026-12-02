@@ -13,7 +13,7 @@ struct Fixture {
 }
 
 fn fixture(console: &ConsoleSession, test_name: &str, body: &str) -> Fixture {
-    let dir = brokkr_test_scratch::scratch("bench_params", test_name);
+    let dir = crate::test_scratch::SCRATCH.dir("bench_params", test_name);
     std::fs::write(dir.join("brokkr.toml"), format!("project = \"p\"\n{body}")).unwrap();
     let (_, config, _, sources) = crate::config::load_with_sources(console, &dir).unwrap();
     let view = view::build(sources.composed(), "box", &dir);
@@ -889,7 +889,7 @@ params.osc = { from = "data.sets.{dataset}", default_only = true }
         "{err}"
     );
 
-    let dir = brokkr_test_scratch::scratch("bench_params", "default-only-load");
+    let dir = crate::test_scratch::SCRATCH.dir("bench_params", "default-only-load");
     for (decl, needle) in [
         ("{ free = true, default_only = true }", "has no from"),
         (

@@ -820,7 +820,7 @@ mod nextest_lane_tests {
     /// and verification then never looked past the test executables.
     #[test]
     fn the_engine_lane_captures_its_runtime_fingerprint() {
-        let dir = brokkr_test_scratch::scratch("nextest_lane", "runtime_fingerprint");
+        let dir = crate::test_scratch::SCRATCH.dir("nextest_lane", "runtime_fingerprint");
         let support = dir.join("servebin");
         std::fs::write(&support, b"planned server").unwrap();
         let exe = dir.join("suite-1");
@@ -945,7 +945,7 @@ mod nextest_lane_tests {
     #[allow(clippy::too_many_lines)]
     fn a_real_engine_run_reports_its_timeout() {
         let console = &crate::output::ConsoleSession::new();
-        let root = brokkr_test_scratch::scratch("nextest_lane", "real_engine");
+        let root = crate::test_scratch::SCRATCH.dir("nextest_lane", "real_engine");
         let (metadata, stream) = engine_fixture(&root);
         let owners = crate::diagnostic::OwnerIndex::from_metadata_at(
             &root,
@@ -1063,7 +1063,7 @@ mod nextest_lane_tests {
     #[test]
     fn an_exclusion_reaches_the_engine_filter() {
         let console = &crate::output::ConsoleSession::new();
-        let root = brokkr_test_scratch::scratch("nextest_lane", "exclusion");
+        let root = crate::test_scratch::SCRATCH.dir("nextest_lane", "exclusion");
         let (metadata, stream) = engine_fixture(&root);
         let owners = crate::diagnostic::OwnerIndex::from_metadata_at(
             &root,

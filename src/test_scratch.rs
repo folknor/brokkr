@@ -1,6 +1,6 @@
-//! The brokkr binary's test fixtures on top of the shared allocator
-//! (`brokkr_test_scratch`, which tests call directly for plain scratch):
-//! `cargo_fixture` for a project a test builds with cargo, which
+//! The brokkr binary's test scratch: its owner in the shared allocator
+//! (`SCRATCH`, which tests call directly for plain scratch), `cargo_fixture`
+//! for a project a test builds with cargo, which
 //! `worktree::isolated_target_dir` pins to the fixture's own `target` under
 //! `cfg(test)`, and the lock for tests that mutate process-global state.
 
@@ -8,11 +8,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+// The root package sits at the checkout root.
+brokkr_test_scratch::declare!(pub(crate) SCRATCH, root = ".");
+
 /// The module every cargo fixture's directory is allocated under.
 const CARGO_FIXTURES: &str = "cargo-fixtures";
 
 /// A fresh, empty directory for a project a test builds with cargo, named
-/// like `brokkr_test_scratch::scratch`. A build root inside one builds in its
+/// like `SCRATCH.dir`. A build root inside one builds in its
 /// own `target` ([`cargo_fixture_target`]).
 ///
 /// No reaper targets a fixture build its test left running, by design. Its
@@ -29,7 +32,7 @@ const CARGO_FIXTURES: &str = "cargo-fixtures";
 /// rejected, because registering one would write to the real `~/.brokkr` from
 /// unit tests.
 pub(crate) fn cargo_fixture(name: &str) -> PathBuf {
-    brokkr_test_scratch::scratch(CARGO_FIXTURES, name)
+    crate::test_scratch::SCRATCH.dir(CARGO_FIXTURES, name)
 }
 
 /// The target directory a build root under the cargo fixtures builds in, its
@@ -40,7 +43,7 @@ pub(crate) fn cargo_fixture(name: &str) -> PathBuf {
 /// test build's target or waits on its lock. Not created here, and a process
 /// that has claimed no scratch has no fixtures.
 pub(crate) fn cargo_fixture_target(build_root: &Path) -> Option<PathBuf> {
-    let root = brokkr_test_scratch::run_root()?.join(CARGO_FIXTURES);
+    let root = SCRATCH.run_root()?.join(CARGO_FIXTURES);
     let canonical = |path: &Path| fs::canonicalize(path).ok();
     let inside = build_root.starts_with(&root)
         || canonical(build_root)

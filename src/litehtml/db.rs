@@ -185,7 +185,7 @@ mod tests {
     /// Project state under a fresh scratch root, its directory made so a
     /// test can write a store there by hand.
     fn state(name: &str) -> ProjectState {
-        let state = ProjectState::new(&brokkr_test_scratch::scratch("litehtml_db", name));
+        let state = ProjectState::new(&crate::test_scratch::SCRATCH.dir("litehtml_db", name));
         std::fs::create_dir_all(state.root()).unwrap();
         state
     }

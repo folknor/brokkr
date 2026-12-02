@@ -12,7 +12,7 @@ fn write(root: &Path, relative: &str, value: &str) {
 
 #[test]
 fn multisocket_sparse_affinity_and_reused_core_ids_under_a_quota() {
-    let root = brokkr_test_scratch::scratch("cpu_topology", "multisocket");
+    let root = crate::test_scratch::SCRATCH.dir("cpu_topology", "multisocket");
     write(&root, "online", "0-1,4-5,100-101,104-105\n");
     write(
         &root,
@@ -60,7 +60,7 @@ fn multisocket_sparse_affinity_and_reused_core_ids_under_a_quota() {
 
 #[test]
 fn missing_and_conflicting_masks_preserve_the_two_libtest_fallbacks() {
-    let root = brokkr_test_scratch::scratch("cpu_topology", "fallbacks");
+    let root = crate::test_scratch::SCRATCH.dir("cpu_topology", "fallbacks");
     let status = root.join("status");
     write(&root, "online", "0-2");
     write(&root, "status", "Cpus_allowed_list:\t0-2\n");

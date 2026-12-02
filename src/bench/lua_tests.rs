@@ -278,7 +278,7 @@ fn mapped_lines() -> crate::bench::script_lines::LineMap {
 
 /// A library of `modules` (name with `/`, source) in its own directory.
 fn library(name: &str, modules: &[(&str, &str)]) -> Arc<crate::bench::library::Library> {
-    let dir = brokkr_test_scratch::scratch("bench_lua_lib", name);
+    let dir = crate::test_scratch::SCRATCH.dir("bench_lua_lib", name);
     for (module, source) in modules {
         let path = dir.join(format!("{module}.lua"));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

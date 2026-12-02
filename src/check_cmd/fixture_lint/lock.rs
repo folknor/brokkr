@@ -565,7 +565,7 @@ mod tests {
     #[test]
     fn fixture_findings_restore_absence_or_original_file() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = brokkr_test_scratch::scratch("fixture_lint", "seed_rollback");
+        let dir = crate::test_scratch::SCRATCH.dir("fixture_lint", "seed_rollback");
         let journal = SeedJournal::for_checkout(&dir).unwrap();
         let path = dir.join("Cargo.lock");
         let other = dir.join("unrelated.lock");
@@ -616,7 +616,7 @@ mod tests {
 
     #[test]
     fn interrupted_fixture_restores_original_link_and_leaves_its_target_alone() {
-        let dir = brokkr_test_scratch::scratch("fixture_lint", "seed_symlink_rollback");
+        let dir = crate::test_scratch::SCRATCH.dir("fixture_lint", "seed_symlink_rollback");
         let journal = SeedJournal::for_checkout(&dir).unwrap();
         let fixture = dir.join("fixture");
         std::fs::create_dir(&fixture).unwrap();
@@ -645,7 +645,7 @@ mod tests {
     #[test]
     fn passing_fixture_keeps_the_local_resolved_lock() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = brokkr_test_scratch::scratch("fixture_lint", "seed_commit");
+        let dir = crate::test_scratch::SCRATCH.dir("fixture_lint", "seed_commit");
         let journal = SeedJournal::for_checkout(&dir).unwrap();
         let path = dir.join("Cargo.lock");
         let other = dir.join("original.lock");
@@ -665,7 +665,7 @@ mod tests {
 
     #[test]
     fn unreadable_seed_path_is_not_a_missing_lock() {
-        let dir = brokkr_test_scratch::scratch("fixture_lint", "seed_read_failure");
+        let dir = crate::test_scratch::SCRATCH.dir("fixture_lint", "seed_read_failure");
         let path = dir.join("Cargo.lock");
         assert_eq!(
             read_lock(&path).unwrap_err().kind(),
@@ -681,7 +681,7 @@ mod tests {
 
     #[test]
     fn lock_stability_requires_matching_readable_bytes() {
-        let dir = brokkr_test_scratch::scratch("fixture_lint", "lock_stability");
+        let dir = crate::test_scratch::SCRATCH.dir("fixture_lint", "lock_stability");
         let path = dir.join("Cargo.lock");
         std::fs::write(&path, "before").unwrap();
         let before = LockSnapshot::capture(&path).unwrap();

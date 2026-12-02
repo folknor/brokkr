@@ -742,7 +742,7 @@ mod compose_tests {
 
     /// A scratch dir for one test, populated with `(relative path, contents)`.
     fn tree(test_name: &str, files: &[(&str, &str)]) -> PathBuf {
-        let dir = brokkr_test_scratch::scratch("config_compose", test_name);
+        let dir = crate::test_scratch::SCRATCH.dir("config_compose", test_name);
         for (rel, text) in files {
             let path = dir.join(rel);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1017,7 +1017,7 @@ mod compose_tests {
     fn a_long_include_chain_loads_without_recursing() {
         // Deep enough to overflow a recursive walk on a test thread's stack.
         const DEPTH: usize = 20_000;
-        let dir = brokkr_test_scratch::scratch("config_compose", "long_chain");
+        let dir = crate::test_scratch::SCRATCH.dir("config_compose", "long_chain");
         std::fs::write(
             dir.join("brokkr.toml"),
             "project = \"p\"\ninclude = [\"0.toml\"]\n",

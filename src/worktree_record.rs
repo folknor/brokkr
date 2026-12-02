@@ -490,7 +490,7 @@ mod tests {
 
     #[test]
     fn pruning_keeps_live_records_under_both_keys_and_ignores_other_keys() {
-        let dir = brokkr_test_scratch::scratch("worktree_record", "prune_both_keys");
+        let dir = crate::test_scratch::SCRATCH.dir("worktree_record", "prune_both_keys");
         let current = "foo-0000000000000000000000000a1b2c3d";
         let earlier = "foo-0a1b2c3d";
         let current_live = format!("{current}/{}", "b".repeat(40));
@@ -536,7 +536,7 @@ mod tests {
 
     #[test]
     fn an_unparseable_store_is_an_error_not_an_empty_store() {
-        let dir = brokkr_test_scratch::scratch("worktree_record", "unparseable");
+        let dir = crate::test_scratch::SCRATCH.dir("worktree_record", "unparseable");
         let state = crate::clean::layout::ProjectState::new(&dir);
         std::fs::create_dir_all(state.root()).expect("mkdir");
         std::fs::write(state.worktrees_file(), "[\"unterminated\n").expect("write");
@@ -551,7 +551,7 @@ mod tests {
     #[test]
     fn a_link_at_the_store_is_replaced_and_its_target_kept() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = brokkr_test_scratch::scratch("worktree_record", "leaf_link");
+        let dir = crate::test_scratch::SCRATCH.dir("worktree_record", "leaf_link");
         let state = crate::clean::layout::ProjectState::new(&dir);
         std::fs::create_dir_all(state.root()).expect("mkdir");
         let target = dir.join("elsewhere.toml");
@@ -573,7 +573,7 @@ mod tests {
     #[test]
     fn a_linked_state_root_refuses_the_save() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = brokkr_test_scratch::scratch("worktree_record", "linked_root");
+        let dir = crate::test_scratch::SCRATCH.dir("worktree_record", "linked_root");
         let state = crate::clean::layout::ProjectState::new(&dir);
         let elsewhere = dir.join("elsewhere");
         std::fs::create_dir(&elsewhere).expect("elsewhere");
@@ -587,7 +587,7 @@ mod tests {
 
     #[test]
     fn a_missing_store_is_empty() {
-        let dir = brokkr_test_scratch::scratch("worktree_record", "missing");
+        let dir = crate::test_scratch::SCRATCH.dir("worktree_record", "missing");
         let store = Store::load(&dir).expect("missing file is not an error");
         assert!(store.entries.is_empty());
     }

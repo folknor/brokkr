@@ -184,7 +184,7 @@ mod tests {
         let console = &crate::output::ConsoleSession::new();
         use std::os::unix::fs::{PermissionsExt, symlink};
 
-        let base = brokkr_test_scratch::scratch("launch", "helper");
+        let base = crate::test_scratch::SCRATCH.dir("launch", "helper");
         let first = install_at(console, &base, b"helper bytes").unwrap();
         assert_eq!(first.file_name().unwrap(), HELPER_NAME);
         assert_eq!(install_at(console, &base, b"helper bytes").unwrap(), first);
@@ -214,7 +214,7 @@ mod tests {
         let console = &crate::output::ConsoleSession::new();
         use std::os::unix::fs::symlink;
 
-        let base = brokkr_test_scratch::scratch("launch", "helper-staging");
+        let base = crate::test_scratch::SCRATCH.dir("launch", "helper-staging");
         let old = install_at(console, &base, b"old helper").unwrap();
         let current = install_at(console, &base, b"current helper").unwrap();
         let old_dir = old.parent().unwrap();
@@ -257,7 +257,7 @@ mod tests {
     #[test]
     fn an_unavailable_publication_lock_allows_reuse_but_requires_it_for_repair() {
         let console = &crate::output::ConsoleSession::new();
-        let base = brokkr_test_scratch::scratch("launch", "helper-lock-unavailable");
+        let base = crate::test_scratch::SCRATCH.dir("launch", "helper-lock-unavailable");
         let first = install_at(console, &base, b"helper bytes").unwrap();
         let lock = base.join("helper/.publish.lock");
         std::fs::remove_file(&lock).unwrap();

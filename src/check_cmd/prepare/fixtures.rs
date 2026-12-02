@@ -70,7 +70,7 @@ pub(super) fn marker_harness(
     DirectRuntime,
 ) {
     use std::os::unix::fs::PermissionsExt as _;
-    let dir = brokkr_test_scratch::scratch("prepare", scratch);
+    let dir = crate::test_scratch::SCRATCH.dir("prepare", scratch);
     std::fs::write(
         dir.join("Cargo.toml"),
         "[package]\nname = \"core\"\nversion = \"0.1.0\"\n\n[[test]]\nname = \"custom\"\nharness = false\n",

@@ -12,7 +12,7 @@ pub(crate) use tree::TreeSnapshot;
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::panic)]
 pub(crate) fn test_git_tree(console: &ConsoleSession, module: &str, name: &str) -> PathBuf {
-    let root = brokkr_test_scratch::scratch(module, name);
+    let root = crate::test_scratch::SCRATCH.dir(module, name);
     let status = crate::output::child::command_status(
         console,
         crate::process::spawn::ChildPolicy::plain_command("git")
@@ -301,7 +301,7 @@ mod tests {
     fn repair_follows_a_stable_link_and_preserves_hard_links() {
         let console = &crate::output::ConsoleSession::new();
         let root = test_git_tree(console, "scope", "stable_repair_link");
-        let outside = brokkr_test_scratch::scratch("scope", "stable_repair_target");
+        let outside = crate::test_scratch::SCRATCH.dir("scope", "stable_repair_target");
         let target = outside.join("target");
         let alias = outside.join("alias");
         let selected = Path::new("selected.md");

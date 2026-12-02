@@ -426,7 +426,7 @@ mod tests {
     use super::*;
 
     fn scratch(name: &str) -> Dir {
-        Dir::open(&brokkr_test_scratch::scratch("install_step_tree", name)).unwrap()
+        Dir::open(&crate::test_scratch::SCRATCH.dir("install_step_tree", name)).unwrap()
     }
 
     fn tree_of(dir: &Dir, name: &str) -> String {

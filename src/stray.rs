@@ -970,7 +970,8 @@ mod tests {
         use std::io::{BufRead, BufReader};
         use std::process::Stdio;
 
-        let scratch = brokkr_test_scratch::scratch("stray", "target_scope")
+        let scratch = crate::test_scratch::SCRATCH
+            .dir("stray", "target_scope")
             .canonicalize()
             .unwrap();
         let dirs = [scratch.join("target")];

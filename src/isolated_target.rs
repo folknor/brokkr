@@ -501,7 +501,7 @@ mod tests {
     #[test]
     fn a_claimed_leaf_is_marked_tagged_and_reclaimable() {
         let console = &crate::output::ConsoleSession::new();
-        let base = brokkr_test_scratch::scratch("isolated_target", "claim");
+        let base = crate::test_scratch::SCRATCH.dir("isolated_target", "claim");
         let dir = leaf(&base, ".unify-package");
         claim(console, &dir).unwrap();
         claim(console, &dir).unwrap();
@@ -518,7 +518,7 @@ mod tests {
     #[test]
     fn a_live_iteration_keeps_a_marked_target_cache() {
         let console = &crate::output::ConsoleSession::new();
-        let base = brokkr_test_scratch::scratch("isolated_target", "leased");
+        let base = crate::test_scratch::SCRATCH.dir("isolated_target", "leased");
         let dir = leaf(&base, ".unify-package");
         claim(console, &dir).unwrap();
         let iteration = crate::reservations::Iteration::admit(console, &dir, &[]).unwrap();
@@ -533,7 +533,7 @@ mod tests {
     #[test]
     fn an_unmarked_leaf_is_refused_and_kept() {
         let console = &crate::output::ConsoleSession::new();
-        let base = brokkr_test_scratch::scratch("isolated_target", "unmarked");
+        let base = crate::test_scratch::SCRATCH.dir("isolated_target", "unmarked");
         let dir = leaf(&base, ".fixture-a");
         std::fs::create_dir_all(dir.join("debug")).unwrap();
         assert!(matches!(claim(console, &dir), Err(DevError::Refused(_))));
@@ -550,7 +550,7 @@ mod tests {
     #[test]
     fn links_and_foreign_names_are_kept() {
         let console = &crate::output::ConsoleSession::new();
-        let base = brokkr_test_scratch::scratch("isolated_target", "links");
+        let base = crate::test_scratch::SCRATCH.dir("isolated_target", "links");
         let elsewhere = base.join("elsewhere");
         claim(console, &leaf(&elsewhere, ".unify-package")).unwrap();
         let container = base.join(CONTAINER);
@@ -579,7 +579,7 @@ mod tests {
     #[test]
     fn staging_leftovers_go_and_an_interrupted_removal_resumes() {
         let console = &crate::output::ConsoleSession::new();
-        let base = brokkr_test_scratch::scratch("isolated_target", "leftovers");
+        let base = crate::test_scratch::SCRATCH.dir("isolated_target", "leftovers");
         let container = base.join(CONTAINER);
         std::fs::create_dir_all(container.join(".claim-empty")).unwrap();
         let retired = container.join(".retire-half");
@@ -597,7 +597,7 @@ mod tests {
     #[test]
     fn a_path_outside_the_container_is_not_claimed() {
         let console = &crate::output::ConsoleSession::new();
-        let base = brokkr_test_scratch::scratch("isolated_target", "outside");
+        let base = crate::test_scratch::SCRATCH.dir("isolated_target", "outside");
         assert!(matches!(
             claim(console, &base.join("unify-package")),
             Err(DevError::Internal(_))

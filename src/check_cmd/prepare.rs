@@ -2188,7 +2188,7 @@ mod prepare_tests {
                 .any(|l| l.contains("./custom --list"))
         );
 
-        let dir = brokkr_test_scratch::scratch("prepare", "no_retry_after_failed_preparation");
+        let dir = crate::test_scratch::SCRATCH.dir("prepare", "no_retry_after_failed_preparation");
         let tap = LaneTap::new(0);
         let err = run_test_lane(
             console,
@@ -2243,7 +2243,7 @@ mod prepare_tests {
     #[test]
     fn support_executables_are_planned_and_verified() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = brokkr_test_scratch::scratch("prepare", "support_verified");
+        let dir = crate::test_scratch::SCRATCH.dir("prepare", "support_verified");
         let server = dir.join("server");
         std::fs::write(&server, b"planned server").unwrap();
         let support = vec![SupportArtifact {

@@ -1161,7 +1161,9 @@ mod tests {
     // An old file stays readable through its upgraded snapshot.
     #[test]
     fn read_only_open_migrates_only_a_snapshot() {
-        let path = brokkr_test_scratch::scratch("db-sidecar", "ro_older").join("s.db");
+        let path = crate::test_scratch::SCRATCH
+            .dir("db-sidecar", "ro_older")
+            .join("s.db");
         let db = SidecarDb::open(&path).unwrap();
         insert_session(&db, "old111", "M");
         drop(db);
@@ -1240,7 +1242,9 @@ mod tests {
     // included.
     #[test]
     fn the_v11_scan_marks_only_settled_clock_outliers_and_captures_store_their_check() {
-        let path = brokkr_test_scratch::scratch("db-sidecar", "clock_v11").join("s.db");
+        let path = crate::test_scratch::SCRATCH
+            .dir("db-sidecar", "clock_v11")
+            .join("s.db");
         let db = SidecarDb::open(&path).unwrap();
         insert_session(&db, "epoch1", "SYNC_START");
         db.conn
@@ -1385,7 +1389,9 @@ mod tests {
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn readers_refuse_indexes_outside_sqlite_range() {
-        let path = brokkr_test_scratch::scratch("db-sidecar", "run_index_overflow").join("s.db");
+        let path = crate::test_scratch::SCRATCH
+            .dir("db-sidecar", "run_index_overflow")
+            .join("s.db");
         let db = SidecarDb::open(&path).unwrap();
         let id = super::super::RunId::new("overflow".to_owned());
         let run = Some(usize::MAX);
@@ -1421,7 +1427,9 @@ mod tests {
 
     #[test]
     fn malformed_sink_records_and_call_drops_are_refused() {
-        let path = brokkr_test_scratch::scratch("db-sidecar", "malformed_sink").join("s.db");
+        let path = crate::test_scratch::SCRATCH
+            .dir("db-sidecar", "malformed_sink")
+            .join("s.db");
         let db = SidecarDb::open(&path).unwrap();
         for (kind, name, value, end, drops) in [
             ("sealing", None, Some(0), None, None),
@@ -1458,7 +1466,9 @@ mod tests {
 
     #[test]
     fn unknown_ending_uses_recorded_legacy_exit_status() {
-        let path = brokkr_test_scratch::scratch("db-sidecar", "unknown_ending").join("s.db");
+        let path = crate::test_scratch::SCRATCH
+            .dir("db-sidecar", "unknown_ending")
+            .join("s.db");
         let db = SidecarDb::open(&path).unwrap();
         db.conn
             .execute(
@@ -1489,7 +1499,9 @@ mod tests {
     // though it carried sink ends.
     #[test]
     fn a_call_tagged_session_stores_sink_ends_boundaries_and_arrival_order() {
-        let path = brokkr_test_scratch::scratch("db-sidecar", "library").join("s.db");
+        let path = crate::test_scratch::SCRATCH
+            .dir("db-sidecar", "library")
+            .join("s.db");
         let db = SidecarDb::open(&path).unwrap();
         let first = library_capture();
         let second = library_capture();
@@ -1565,7 +1577,9 @@ mod tests {
     // under an id nothing announced.
     #[test]
     fn unstored_sessions_outlive_the_alias_and_store_whole_or_not_at_all() {
-        let path = brokkr_test_scratch::scratch("db-sidecar", "unstored").join("s.db");
+        let path = crate::test_scratch::SCRATCH
+            .dir("db-sidecar", "unstored")
+            .join("s.db");
         let db = SidecarDb::open(&path).unwrap();
         let data = library_capture();
         let meta = |total_runs| SessionMeta {
@@ -1606,7 +1620,9 @@ mod tests {
     // left exactly as found.
     #[test]
     fn read_only_open_refuses_a_newer_store() {
-        let path = brokkr_test_scratch::scratch("db-sidecar", "ro_newer").join("s.db");
+        let path = crate::test_scratch::SCRATCH
+            .dir("db-sidecar", "ro_newer")
+            .join("s.db");
         drop(SidecarDb::open(&path).unwrap());
         let raw = rusqlite::Connection::open(&path).unwrap();
         raw.pragma_update(None, "user_version", SIDECAR_VERSION + 1)
@@ -1626,7 +1642,9 @@ mod tests {
     // cannot accidentally combine two timelines.
     #[test]
     fn ambiguous_prefix_is_reported_not_merged() {
-        let path = brokkr_test_scratch::scratch("db-sidecar", "ambiguous").join("s.db");
+        let path = crate::test_scratch::SCRATCH
+            .dir("db-sidecar", "ambiguous")
+            .join("s.db");
         let db = SidecarDb::open(&path).unwrap();
         insert_session(&db, "abc111", "A");
         insert_session(&db, "abc222", "B");
@@ -1658,7 +1676,9 @@ mod tests {
 
     #[test]
     fn empty_and_wildcard_prefixes_match_nothing_extra() {
-        let path = brokkr_test_scratch::scratch("db-sidecar", "empty_wildcard").join("s.db");
+        let path = crate::test_scratch::SCRATCH
+            .dir("db-sidecar", "empty_wildcard")
+            .join("s.db");
         let db = SidecarDb::open(&path).unwrap();
         insert_session(&db, "abc111", "A");
 

@@ -735,7 +735,7 @@ mod tests {
     fn effective_policies_use_the_named_hosts_and_composed_project_values()
     -> Result<(), Box<dyn std::error::Error>> {
         let console = &crate::output::ConsoleSession::new();
-        let root = brokkr_test_scratch::scratch("env", "effective_policies");
+        let root = crate::test_scratch::SCRATCH.dir("env", "effective_policies");
         std::fs::write(
             root.join("brokkr.toml"),
             r#"
@@ -940,7 +940,7 @@ expected = "pass"
     #[test]
     fn a_host_target_skips_cargo_and_an_unset_target_uses_it() {
         let console = &crate::output::ConsoleSession::new();
-        let root = brokkr_test_scratch::scratch("env", "host-target-dir");
+        let root = crate::test_scratch::SCRATCH.dir("env", "host-target-dir");
         std::fs::write(
             root.join("brokkr.toml"),
             "project = \"brokkr\"\n[buildhost]\ntarget = \"fast/target\"\n",

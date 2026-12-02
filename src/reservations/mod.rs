@@ -204,7 +204,7 @@ fn store() -> Option<&'static store::Store> {
 fn invocation_store() -> Option<store::Store> {
     #[cfg(test)]
     {
-        let root = brokkr_test_scratch::scratch("reservations", "process-store");
+        let root = crate::test_scratch::SCRATCH.dir("reservations", "process-store");
         Some(store::Store::at(root.clone(), root))
     }
     #[cfg(not(test))]

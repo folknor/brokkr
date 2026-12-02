@@ -669,7 +669,7 @@ fn the_protocol_refuses_what_it_does_not_define() {
 
 /// A fresh store in the shared test scratch.
 fn store(name: &str) -> Store {
-    let dir = brokkr_test_scratch::scratch("bench_wire", name);
+    let dir = crate::SCRATCH.dir("bench_wire", name);
     Store::open(&dir.join("bench.db")).unwrap()
 }
 

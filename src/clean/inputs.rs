@@ -201,7 +201,7 @@ mod tests {
 
     #[test]
     fn an_input_reached_through_an_alias_is_spared() {
-        let root = brokkr_test_scratch::scratch("clean_inputs", "alias");
+        let root = crate::test_scratch::SCRATCH.dir("clean_inputs", "alias");
         let scratch = root.join("scratch");
         let cache = scratch.join("multi-extract");
         std::fs::create_dir_all(&cache).unwrap();
@@ -216,7 +216,7 @@ mod tests {
 
     #[test]
     fn a_candidate_inside_a_directory_input_is_spared() {
-        let root = brokkr_test_scratch::scratch("clean_inputs", "inside");
+        let root = crate::test_scratch::SCRATCH.dir("clean_inputs", "inside");
         let delivery = root.join("delivery");
         std::fs::create_dir_all(delivery.join("part")).unwrap();
         std::os::unix::fs::symlink(&delivery, root.join("linked")).unwrap();
@@ -228,7 +228,7 @@ mod tests {
 
     #[test]
     fn a_missing_input_is_spared_by_its_spelling() {
-        let root = brokkr_test_scratch::scratch("clean_inputs", "missing");
+        let root = crate::test_scratch::SCRATCH.dir("clean_inputs", "missing");
         let cache = root.join("geocode-x");
         std::fs::create_dir_all(&cache).unwrap();
         let spared = inputs(&[cache.join("absent.pbf")]);

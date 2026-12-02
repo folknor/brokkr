@@ -601,7 +601,7 @@ mod tests {
     /// nested benchmark never arrives under the outer one's alias.
     #[test]
     fn projection_copies_each_result_alone() {
-        let base = brokkr_test_scratch::scratch("crit_store", "nested");
+        let base = crate::test_scratch::SCRATCH.dir("crit_store", "nested");
         let root = base.join("src");
         result(&root, "g", "l", "outer");
         result(&root, "g/l", "l", "inner");
@@ -631,7 +631,7 @@ mod tests {
     /// before anything is copied.
     #[test]
     fn a_file_against_a_directory_refuses_the_plan() {
-        let base = brokkr_test_scratch::scratch("crit_store", "clash");
+        let base = crate::test_scratch::SCRATCH.dir("crit_store", "clash");
         let a = base.join("a");
         let b = base.join("b");
         result(&a, "g", "x", "a");
@@ -646,7 +646,7 @@ mod tests {
 
     #[test]
     fn a_link_in_a_projected_tree_refuses() {
-        let base = brokkr_test_scratch::scratch("crit_store", "link");
+        let base = crate::test_scratch::SCRATCH.dir("crit_store", "link");
         let root = base.join("src");
         result(&root, "g", "l", "x");
         std::os::unix::fs::symlink(&base, root.join("g/away")).unwrap();
@@ -657,7 +657,7 @@ mod tests {
     /// result with no scratch is the seed, and a stale saved sample refuses.
     #[test]
     fn only_results_saved_from_this_runs_scratch_count() {
-        let stage = brokkr_test_scratch::scratch("crit_store", "saved");
+        let stage = crate::test_scratch::SCRATCH.dir("crit_store", "saved");
         let root = Store::criterion_of(&stage);
         result(&root, "seeded", "l", "old");
         assert_eq!(saved_results(&stage, "l").unwrap(), 0);
@@ -686,7 +686,7 @@ mod tests {
     /// A criterion tree the child replaced with a link refuses the publish.
     #[test]
     fn a_linked_staged_tree_refuses() {
-        let base = brokkr_test_scratch::scratch("crit_store", "linked_stage");
+        let base = crate::test_scratch::SCRATCH.dir("crit_store", "linked_stage");
         let stage = base.join("stage");
         std::fs::create_dir_all(&stage).unwrap();
         let elsewhere = base.join("elsewhere");
@@ -703,7 +703,7 @@ mod tests {
     /// name is a benchmark path, not a result.
     #[test]
     fn an_incomplete_result_refuses_projection() {
-        let root = brokkr_test_scratch::scratch("crit_store", "incomplete");
+        let root = crate::test_scratch::SCRATCH.dir("crit_store", "incomplete");
         std::fs::create_dir_all(root.join("g/l/deeper")).unwrap();
         assert!(project(&root, "l").unwrap().is_empty());
         std::fs::write(root.join("g/l/estimates.json"), "{}").unwrap();
@@ -722,7 +722,7 @@ mod tests {
     /// A linked label home refuses rather than falling back.
     #[test]
     fn a_linked_label_home_refuses() {
-        let state = brokkr_test_scratch::scratch("crit_store", "linked_home");
+        let state = crate::test_scratch::SCRATCH.dir("crit_store", "linked_home");
         let home = state.join("bench");
         std::fs::create_dir_all(home.join("labels")).unwrap();
         std::fs::create_dir_all(home.join("stamps")).unwrap();
@@ -736,7 +736,7 @@ mod tests {
     #[test]
     fn publishing_swaps_the_whole_home() {
         let console = &crate::output::ConsoleSession::new();
-        let state = brokkr_test_scratch::scratch("crit_store", "publish");
+        let state = crate::test_scratch::SCRATCH.dir("crit_store", "publish");
         let store = Store::new(state.join("bench"));
         let stage = store.fresh_stage(console).unwrap();
         std::fs::write(Store::stamp_of(&stage), "k=1\n").unwrap();
@@ -769,7 +769,7 @@ mod tests {
     fn a_linked_directory_on_the_chain_refuses_the_stage() {
         let console = &crate::output::ConsoleSession::new();
         for (case, linked) in [("bench", "bench"), ("labels", "bench/labels")] {
-            let base = brokkr_test_scratch::scratch("crit_store", &format!("linked_{case}"));
+            let base = crate::test_scratch::SCRATCH.dir("crit_store", &format!("linked_{case}"));
             let state = base.join("state");
             let elsewhere = base.join("elsewhere");
             std::fs::create_dir_all(&elsewhere).unwrap();
@@ -785,7 +785,7 @@ mod tests {
     /// A current-layout label owns its name over the older layout.
     #[test]
     fn the_current_layout_owns_a_name() {
-        let state = brokkr_test_scratch::scratch("crit_store", "precedence");
+        let state = crate::test_scratch::SCRATCH.dir("crit_store", "precedence");
         let home = state.join("bench");
         std::fs::create_dir_all(home.join("stamps")).unwrap();
         std::fs::write(home.join("stamps/x.txt"), "k=1\n").unwrap();

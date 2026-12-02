@@ -1131,7 +1131,7 @@ mod tests {
 
     fn world(name: &str) -> World {
         let root =
-            std::fs::canonicalize(brokkr_test_scratch::scratch("install_step", name)).unwrap();
+            std::fs::canonicalize(crate::test_scratch::SCRATCH.dir("install_step", name)).unwrap();
         let project = root.join("project");
         std::fs::create_dir_all(project.join("mod")).unwrap();
         std::fs::write(project.join("mod/SKILL.md"), "v1").unwrap();
@@ -1266,7 +1266,7 @@ mod tests {
 
     #[test]
     fn a_tilde_destination_resolves_through_a_symlinked_parent() {
-        let root = brokkr_test_scratch::scratch("install_step", "resolve_symlink");
+        let root = crate::test_scratch::SCRATCH.dir("install_step", "resolve_symlink");
         let real = root.join("dotfiles/claude");
         std::fs::create_dir_all(&real).unwrap();
         std::os::unix::fs::symlink(&real, root.join(".claude")).unwrap();

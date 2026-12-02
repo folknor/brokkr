@@ -12,7 +12,7 @@ fn target(path: &std::path::Path, mode: CacheMode) -> Target {
 
 #[test]
 fn warm_reads_a_file_whole_and_cold_advises_it_out() {
-    let dir = brokkr_test_scratch::scratch("bench-cache", "modes");
+    let dir = crate::test_scratch::SCRATCH.dir("bench-cache", "modes");
     let file = dir.join("input");
     std::fs::write(&file, vec![7u8; 3 * 4096 + 17]).unwrap();
     let never = || false;
@@ -31,7 +31,7 @@ fn warm_reads_a_file_whole_and_cold_advises_it_out() {
 
 #[test]
 fn an_empty_file_is_both_cold_and_warm() {
-    let dir = brokkr_test_scratch::scratch("bench-cache", "empty");
+    let dir = crate::test_scratch::SCRATCH.dir("bench-cache", "empty");
     let file = dir.join("empty");
     std::fs::write(&file, b"").unwrap();
     let never = || false;
@@ -44,7 +44,7 @@ fn an_empty_file_is_both_cold_and_warm() {
 
 #[test]
 fn a_stop_ends_a_preparation_and_a_failure_accounts_for_every_file() {
-    let dir = brokkr_test_scratch::scratch("bench-cache", "stop");
+    let dir = crate::test_scratch::SCRATCH.dir("bench-cache", "stop");
     let file = dir.join("input");
     std::fs::write(&file, vec![1u8; 4096]).unwrap();
     let stopped = || true;

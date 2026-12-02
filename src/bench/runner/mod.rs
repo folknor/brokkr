@@ -2384,7 +2384,7 @@ mod intent_tests {
     #[allow(clippy::too_many_lines)] // One table of CLI inputs, outcomes and side effects.
     fn bench_intent_controls_the_lock_and_log() -> Result<(), Box<dyn std::error::Error>> {
         let console = &crate::output::ConsoleSession::new();
-        let root = brokkr_test_scratch::scratch("bench_intent", "cli");
+        let root = crate::test_scratch::SCRATCH.dir("bench_intent", "cli");
         std::fs::write(
             root.join("brokkr.toml"),
             r#"project = "p"
@@ -2523,7 +2523,7 @@ script = "function bench() end"
     fn scratch_placement_refuses_a_state_subdirectory_without_creating_it() -> Result<(), DevError>
     {
         let console = &crate::output::ConsoleSession::new();
-        let root = brokkr_test_scratch::scratch("bench_intent", "placement");
+        let root = crate::test_scratch::SCRATCH.dir("bench_intent", "placement");
         let state = crate::clean::layout::PROJECT_STATE_DIR;
         std::fs::write(
             root.join("brokkr.toml"),
@@ -2550,7 +2550,7 @@ script = "function bench() end"
 
     #[test]
     fn script_file_accepts_a_link_to_lua_and_refuses_a_directory() -> Result<(), DevError> {
-        let root = brokkr_test_scratch::scratch("bench_intent", "script_file");
+        let root = crate::test_scratch::SCRATCH.dir("bench_intent", "script_file");
         let declared_in = root.join("brokkr.toml");
         let lua = b"function bench() end\n";
         std::fs::write(root.join("source.lua"), lua)?;

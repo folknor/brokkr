@@ -1263,3 +1263,44 @@ unset, as under plain `cargo test` outside brokkr. The `cfg!` heuristic is
 unreliable because a `[profile.test]` override can set
 `debug-assertions = false` in the test binary even though the rebuilt binary
 lives under `debug/`.
+
+## Test scratch
+
+brokkr's repository holds `brokkr-test-scratch`, a test scratch allocator
+your project's tests can use. Take it as a dev-dependency by path or git. It
+needs Linux and Rust 1.89 or later. In each crate whose tests need scratch,
+declare one owner, naming your project root relative to that crate's
+directory:
+
+```rust
+#[cfg(test)]
+brokkr_test_scratch::declare!(pub(crate) SCRATCH, root = "../..");
+```
+
+That declaration serves the library's unit tests. An integration test
+target declares its own owner, or compiles a module that does. Then
+`SCRATCH.dir("MODULE", "NAME")` returns a fresh, empty directory, and
+`SCRATCH.path("MODULE", "NAME")` a vacant file path in an existing
+directory. A `MODULE` and `NAME` pair can be used once per scratch location
+per test process; reusing one panics. The root is `"."` for a package at the
+project root.
+The declaration fixes the location at build time, so it doesn't depend on
+the current directory, `CARGO_TARGET_DIR` or where cargo checked the
+allocator out. A root that holds no `Cargo.toml` is refused.
+
+Scratch lives in `.brokkr/test-scratch/` under the root, in brokkr's project
+state directory. Nothing moves it, and `.brokkr` and `test-scratch` must be
+real directories, not symlinks. Each test process gets one private (mode
+0700) run directory there:
+
+- **Ordinary exit**: the process tries to remove its run directory, passing
+  or failing, and ignores a failure. Nothing is kept for inspection.
+- **Killed process**: its run directory stays until the next test process
+  claims one in the same base. That claim tries to remove every
+  well-formed run directory whose owner is gone; anything else under
+  `test-scratch` is left alone.
+- **Subprocesses and threads**: anything using a test's scratch must
+  finish before that test process exits.
+
+brokkr doesn't set a variable for the location, and doesn't clear it
+between runs: the allocator itself decides what is safe to remove.

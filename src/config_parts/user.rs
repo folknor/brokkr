@@ -243,7 +243,7 @@ pub(super) fn read_user_table(
 #[cfg(test)]
 #[test]
 fn user_config_warns_only_for_an_explicit_missing_file() {
-    let path = brokkr_test_scratch::scratch_path("user-config", "missing.toml");
+    let path = crate::test_scratch::SCRATCH.path("user-config", "missing.toml");
     let mut warnings = Vec::new();
     let mut check = |path, explicit| {
         assert!(matches!(

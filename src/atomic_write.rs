@@ -849,7 +849,7 @@ mod tests {
     #[test]
     fn replaces_contents_and_leaves_no_temp_behind() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = brokkr_test_scratch::scratch("atomic_write", "replace");
+        let dir = crate::test_scratch::SCRATCH.dir("atomic_write", "replace");
         let path = dir.join("pins.toml");
         std::fs::write(&path, "old = 1\n").unwrap();
 
@@ -867,7 +867,7 @@ mod tests {
     #[test]
     fn creates_a_missing_file() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = brokkr_test_scratch::scratch("atomic_write", "create");
+        let dir = crate::test_scratch::SCRATCH.dir("atomic_write", "create");
         let path = dir.join("new.toml");
         replace(console, &path, b"a = 1\n").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "a = 1\n");
@@ -876,7 +876,7 @@ mod tests {
     #[test]
     fn a_symlink_survives_and_its_target_is_replaced() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = brokkr_test_scratch::scratch("atomic_write", "symlink");
+        let dir = crate::test_scratch::SCRATCH.dir("atomic_write", "symlink");
         let real = dir.join("real.toml");
         let link = dir.join("brokkr.toml");
         std::fs::write(&real, "old\n").unwrap();
@@ -897,7 +897,7 @@ mod tests {
     fn a_logged_no_follow_replacement_replaces_a_link_and_keeps_a_files_mode() {
         let console = &crate::output::ConsoleSession::new();
         use std::os::unix::fs::PermissionsExt;
-        let dir = brokkr_test_scratch::scratch("atomic_write", "logged_no_follow");
+        let dir = crate::test_scratch::SCRATCH.dir("atomic_write", "logged_no_follow");
         let real = dir.join("elsewhere.txt");
         let link = dir.join("stamp.txt");
         std::fs::write(&real, "theirs\n").unwrap();
@@ -920,7 +920,7 @@ mod tests {
     fn permissions_carry_over() {
         let console = &crate::output::ConsoleSession::new();
         use std::os::unix::fs::PermissionsExt;
-        let dir = brokkr_test_scratch::scratch("atomic_write", "permissions");
+        let dir = crate::test_scratch::SCRATCH.dir("atomic_write", "permissions");
         let path = dir.join("run.sh");
         std::fs::write(&path, "old").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o750)).unwrap();
@@ -935,7 +935,7 @@ mod tests {
     #[test]
     fn a_link_at_the_temp_name_never_receives_the_bytes() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = brokkr_test_scratch::scratch("atomic_write", "temp_alias");
+        let dir = crate::test_scratch::SCRATCH.dir("atomic_write", "temp_alias");
         let path = dir.join("pins.toml");
         let other = dir.join("other.toml");
         std::fs::write(&path, "old").unwrap();
@@ -958,7 +958,7 @@ mod tests {
     #[test]
     fn a_live_stage_excludes_competitors_until_cleanup_or_publication() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = brokkr_test_scratch::scratch("atomic_write", "stage_claim");
+        let dir = crate::test_scratch::SCRATCH.dir("atomic_write", "stage_claim");
         let real = dir.join("real");
         let alias = dir.join("alias");
         std::fs::create_dir(&real).unwrap();
@@ -988,7 +988,7 @@ mod tests {
     #[test]
     fn commit_refuses_a_hard_link_to_the_stage() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = brokkr_test_scratch::scratch("atomic_write", "stream_alias");
+        let dir = crate::test_scratch::SCRATCH.dir("atomic_write", "stream_alias");
         let path = dir.join("tool.jar");
         let mut staged = Staged::stable(console, &path, Leaf::Replace).unwrap();
         staged.file().write_all(b"ours").unwrap();
@@ -1004,7 +1004,7 @@ mod tests {
     #[test]
     fn a_substituted_stage_is_neither_published_nor_removed() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = brokkr_test_scratch::scratch("atomic_write", "foreign_stage");
+        let dir = crate::test_scratch::SCRATCH.dir("atomic_write", "foreign_stage");
         let path = dir.join("target");
         let mut staged = Staged::stable(console, &path, Leaf::Replace).unwrap();
         let tmp = staged.path();
@@ -1022,7 +1022,7 @@ mod tests {
     #[test]
     fn directory_rename_keeps_publication_and_cleanup_on_the_opened_directory() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = brokkr_test_scratch::scratch("atomic_write", "pinned_parent");
+        let dir = crate::test_scratch::SCRATCH.dir("atomic_write", "pinned_parent");
         let original = dir.join("original");
         let moved = dir.join("moved");
         std::fs::create_dir(&original).unwrap();
@@ -1053,7 +1053,7 @@ mod tests {
     #[test]
     fn new_files_stage_privately_and_publish_with_ordinary_creation_mode() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = brokkr_test_scratch::scratch("atomic_write", "new_mode");
+        let dir = crate::test_scratch::SCRATCH.dir("atomic_write", "new_mode");
         let path = dir.join("target");
         let control = dir.join("control");
         std::fs::write(&control, "").unwrap();
@@ -1070,7 +1070,7 @@ mod tests {
     #[test]
     fn a_dangling_final_symlink_is_replaced_as_an_entry() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = brokkr_test_scratch::scratch("atomic_write", "dangling");
+        let dir = crate::test_scratch::SCRATCH.dir("atomic_write", "dangling");
         let path = dir.join("target");
         let missing = dir.join("missing");
         symlink(&missing, &path).unwrap();
@@ -1085,7 +1085,7 @@ mod tests {
     #[test]
     fn a_missing_directory_publishes_nothing() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = brokkr_test_scratch::scratch("atomic_write", "no_dir");
+        let dir = crate::test_scratch::SCRATCH.dir("atomic_write", "no_dir");
         let err = replace(console, &dir.join("gone/x.toml"), b"a").unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
         assert!(!dir.join("gone").exists());
@@ -1094,7 +1094,7 @@ mod tests {
     #[test]
     fn an_uncommitted_stage_leaves_the_target_and_no_temp() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = brokkr_test_scratch::scratch("atomic_write", "uncommitted");
+        let dir = crate::test_scratch::SCRATCH.dir("atomic_write", "uncommitted");
         let path = dir.join("planet.osm.pbf");
         std::fs::write(&path, "old").unwrap();
         {
@@ -1114,7 +1114,7 @@ mod tests {
     #[test]
     fn a_committed_stage_replaces_the_target() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = brokkr_test_scratch::scratch("atomic_write", "committed");
+        let dir = crate::test_scratch::SCRATCH.dir("atomic_write", "committed");
         let path = dir.join("tool.jar");
         let mut staged = Staged::stable(console, &path, Leaf::Replace).unwrap();
         staged.file().write_all(b"whole").unwrap();
@@ -1126,7 +1126,7 @@ mod tests {
     #[test]
     fn a_durable_replacement_writes_and_refuses_a_symlink() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = brokkr_test_scratch::scratch("atomic_write", "durable");
+        let dir = crate::test_scratch::SCRATCH.dir("atomic_write", "durable");
         let path = dir.join("record.json");
         replace_durable(console, &path, b"{}").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
@@ -1144,7 +1144,7 @@ mod tests {
 
     #[test]
     fn a_durable_chain_is_created_through_a_symlink_and_rewalked() {
-        let anchor = brokkr_test_scratch::scratch("atomic_write", "chain");
+        let anchor = crate::test_scratch::SCRATCH.dir("atomic_write", "chain");
         std::fs::create_dir(anchor.join("real")).unwrap();
         std::os::unix::fs::symlink(anchor.join("real"), anchor.join("link")).unwrap();
         let dir = anchor.join("link/a/b");
@@ -1157,7 +1157,7 @@ mod tests {
 
     #[test]
     fn a_durable_chain_refuses_an_escape_or_a_file() {
-        let anchor = brokkr_test_scratch::scratch("atomic_write", "chain_refusals");
+        let anchor = crate::test_scratch::SCRATCH.dir("atomic_write", "chain_refusals");
         assert!(create_dir_all_durable(&anchor, &anchor.join("a/../b")).is_err());
         assert!(create_dir_all_durable(&anchor.join("x"), &anchor).is_err());
         std::fs::write(anchor.join("file"), "").unwrap();

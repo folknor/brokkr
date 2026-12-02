@@ -318,7 +318,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
 
         let console = &crate::output::ConsoleSession::new();
-        let root = brokkr_test_scratch::scratch("disk_gate", "clippy_guard");
+        let root = crate::test_scratch::SCRATCH.dir("disk_gate", "clippy_guard");
         let guard = root.join("brokkr-rustc-guard");
         std::fs::write(
             &guard,
@@ -401,7 +401,7 @@ mod tests {
 
     #[test]
     fn install_metadata_requires_the_same_discovery_and_launch_directory() {
-        let cwd = brokkr_test_scratch::scratch("disk_gate", "install");
+        let cwd = crate::test_scratch::SCRATCH.dir("disk_gate", "install");
         let alias = cwd.join("alias");
         std::os::unix::fs::symlink(&cwd, &alias).unwrap();
         let mut metadata = vec!["metadata"];

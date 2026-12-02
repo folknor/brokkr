@@ -561,7 +561,7 @@ fn hash_file(path: &Path) -> Result<Xxh128, DevError> {
 #[cfg(test)]
 #[test]
 fn missing_digest_input_keeps_its_path_and_os_error() {
-    let root = brokkr_test_scratch::scratch("preflight", "missing_digest_input");
+    let root = crate::test_scratch::SCRATCH.dir("preflight", "missing_digest_input");
     let missing = root.join("missing");
     assert!(matches!(
         compute_file_digest(&missing),
@@ -733,7 +733,7 @@ mod inventory_tests {
 
     #[test]
     fn inventory_shares_aliases_and_bounds_both_tree_codecs() {
-        let root = brokkr_test_scratch::scratch("preflight", "inventory_budget");
+        let root = crate::test_scratch::SCRATCH.dir("preflight", "inventory_budget");
         let file = root.join("input");
         let tree = root.join("tree");
         std::fs::write(&file, b"content").unwrap();
@@ -778,7 +778,7 @@ mod historical_digest_tests {
 
     #[test]
     fn historical_file_must_be_absolute_and_regular() {
-        let root = brokkr_test_scratch::scratch("preflight", "historical_file_type");
+        let root = crate::test_scratch::SCRATCH.dir("preflight", "historical_file_type");
         let fifo = root.join("fifo");
         let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
         // SAFETY: the path is a live NUL-terminated string.
@@ -799,7 +799,7 @@ mod historical_digest_tests {
 
     #[test]
     fn historical_file_reports_missing_files_and_expired_checks() {
-        let root = brokkr_test_scratch::scratch("preflight", "historical_file_missing");
+        let root = crate::test_scratch::SCRATCH.dir("preflight", "historical_file_missing");
         let missing = root.join("missing");
         assert!(matches!(
             read_historical_file_digest(&missing, 64, || false),
@@ -814,7 +814,7 @@ mod historical_digest_tests {
 
     #[test]
     fn historical_digest_matches_file_digest_and_enforces_byte_limit() {
-        let root = brokkr_test_scratch::scratch("preflight", "historical_file_limit");
+        let root = crate::test_scratch::SCRATCH.dir("preflight", "historical_file_limit");
         let file = root.join("binary");
         std::fs::write(&file, b"abc").unwrap();
         let link = root.join("binary-link");
@@ -843,7 +843,7 @@ mod historical_digest_tests {
 
     #[test]
     fn historical_digest_refuses_a_replacement_after_open() {
-        let root = brokkr_test_scratch::scratch("preflight", "historical_file_replaced");
+        let root = crate::test_scratch::SCRATCH.dir("preflight", "historical_file_replaced");
         let file = root.join("binary");
         let replacement = root.join("replacement");
         std::fs::write(&file, b"abc").unwrap();
@@ -1048,7 +1048,7 @@ mod hash_cache_tests {
     #[test]
     fn read_only_digest_matches_file_and_tree_without_creating_cache_state() {
         let console = &crate::output::ConsoleSession::new();
-        let root = brokkr_test_scratch::scratch("preflight", "read_only");
+        let root = crate::test_scratch::SCRATCH.dir("preflight", "read_only");
         let tree = root.join("tree");
         std::fs::create_dir(&tree).unwrap();
         let file = tree.join("input");
@@ -1074,7 +1074,7 @@ mod hash_cache_tests {
     #[test]
     fn a_just_written_file_is_not_cached() {
         let console = &crate::output::ConsoleSession::new();
-        let root = brokkr_test_scratch::scratch("preflight", "fresh_not_cached");
+        let root = crate::test_scratch::SCRATCH.dir("preflight", "fresh_not_cached");
         let file = root.join("f.bin");
         std::fs::write(&file, b"fresh").unwrap();
         backdate(&file);
@@ -1101,7 +1101,7 @@ mod tree_hash_tests {
     /// reuse - a pid-and-time-stamped name never repeats, so it is never
     /// cleared, and every run used to leave six more dirs in `target/`.
     fn tmpdir(name: &str) -> PathBuf {
-        brokkr_test_scratch::scratch("preflight-tree", name)
+        crate::test_scratch::SCRATCH.dir("preflight-tree", name)
     }
 
     /// Build a delivery-shaped tree: two archives beside their descriptors.

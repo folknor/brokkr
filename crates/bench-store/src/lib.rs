@@ -38,6 +38,9 @@ pub mod wire;
 mod wire_tests;
 mod write;
 
+#[cfg(test)]
+brokkr_test_scratch::declare!(SCRATCH, root = "../..");
+
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};

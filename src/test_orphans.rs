@@ -607,7 +607,7 @@ mod tests {
 
     #[test]
     fn registration_retries_after_failure_and_then_keeps_the_live_token() {
-        let dir = brokkr_test_scratch::scratch("test_orphans", "registration_retry");
+        let dir = crate::test_scratch::SCRATCH.dir("test_orphans", "registration_retry");
         let slot = RegistrationSlot::new();
         let unavailable = || Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
         assert!(matches!(
@@ -625,7 +625,7 @@ mod tests {
 
     #[test]
     fn publishing_a_colliding_token_keeps_the_existing_registration() {
-        let dir = brokkr_test_scratch::scratch("test_orphans", "registration_collision");
+        let dir = crate::test_scratch::SCRATCH.dir("test_orphans", "registration_collision");
         let live = dir.join(format!("{LIVE}.{LIVE_EXT}"));
         std::fs::write(&live, b"existing liveness file").unwrap();
         let token = RunToken::parse(LIVE).unwrap();
@@ -652,7 +652,7 @@ mod tests {
 
     #[test]
     fn the_marker_is_read_from_a_raw_environ_block() {
-        let dir = brokkr_test_scratch::scratch("test_orphans", "environ_marker");
+        let dir = crate::test_scratch::SCRATCH.dir("test_orphans", "environ_marker");
         let path = dir.join("environ");
         let read = |block: &[u8]| {
             std::fs::write(&path, block).unwrap();
@@ -717,7 +717,7 @@ mod tests {
 
     #[test]
     fn a_live_registration_is_not_claimed_and_a_dead_one_is() {
-        let dir = brokkr_test_scratch::scratch("test_orphans", "claim");
+        let dir = crate::test_scratch::SCRATCH.dir("test_orphans", "claim");
         let live = register_in(&dir).unwrap();
         let gone = register_in(&dir).unwrap();
         let gone_token = gone.token.clone();
@@ -751,7 +751,7 @@ mod tests {
 
     #[test]
     fn failed_scan_keeps_registration_until_a_successful_empty_scan() {
-        let dir = brokkr_test_scratch::scratch("test_orphans", "failed_scan");
+        let dir = crate::test_scratch::SCRATCH.dir("test_orphans", "failed_scan");
         let path = dir.join(format!("{DEAD}.{LIVE_EXT}"));
         std::fs::write(&path, "").unwrap();
 
@@ -768,7 +768,7 @@ mod tests {
 
     #[test]
     fn a_partial_stat_snapshot_keeps_all_claimed_registrations() {
-        let dir = brokkr_test_scratch::scratch("test_orphans", "partial_scan");
+        let dir = crate::test_scratch::SCRATCH.dir("test_orphans", "partial_scan");
         let procfs = dir.join("proc");
         let known = procfs.join("101");
         let broken = procfs.join("102");
@@ -814,7 +814,7 @@ mod tests {
 
     #[test]
     fn failed_rescan_keeps_registration_after_a_carrier_disappears() {
-        let dir = brokkr_test_scratch::scratch("test_orphans", "failed_rescan");
+        let dir = crate::test_scratch::SCRATCH.dir("test_orphans", "failed_rescan");
         let path = dir.join(format!("{DEAD}.{LIVE_EXT}"));
         std::fs::write(&path, "").unwrap();
 
@@ -836,7 +836,7 @@ mod tests {
 
     #[test]
     fn a_fresh_pending_file_survives_and_foreign_names_are_ignored() {
-        let dir = brokkr_test_scratch::scratch("test_orphans", "pending");
+        let dir = crate::test_scratch::SCRATCH.dir("test_orphans", "pending");
         let pending = dir.join(format!("{DEAD}.{PENDING_EXT}"));
         std::fs::write(&pending, "").unwrap();
         let foreign = dir.join("notes.lock");
@@ -857,7 +857,7 @@ mod tests {
     fn a_carrier_of_a_dead_registration_is_killed_and_the_file_removed() {
         use std::process::{Command, Stdio};
 
-        let dir = brokkr_test_scratch::scratch("test_orphans", "reap");
+        let dir = crate::test_scratch::SCRATCH.dir("test_orphans", "reap");
         let reg = register_in(&dir).unwrap();
         let token = reg.token.clone();
         let mut child = Command::new("sleep")

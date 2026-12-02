@@ -1202,7 +1202,7 @@ mod tests {
 
     #[test]
     fn version_1_queries_still_redact_legacy_project_dirs() {
-        let path = brokkr_test_scratch::scratch_path("history", "v1_query");
+        let path = crate::test_scratch::SCRATCH.path("history", "v1_query");
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
             "CREATE TABLE history (
@@ -1230,7 +1230,7 @@ mod tests {
 
     #[test]
     fn version_2_queries_upgrade_a_copy_and_writes_upgrade_the_source() {
-        let path = brokkr_test_scratch::scratch_path("history", "v2_query");
+        let path = crate::test_scratch::SCRATCH.path("history", "v2_query");
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
             "CREATE TABLE history (

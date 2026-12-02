@@ -1,6 +1,7 @@
-# The one test scratch allocator for every workspace member's tests: the
-# brokkr binary, brokkr-results-server and the internal crates. A
-# dev-dependency only; std and libc.
+# The test scratch allocator for every workspace member's tests, and for
+# sibling projects, which take it by path or git: each consumer crate declares
+# its own owner, so the location follows the consumer, never this checkout.
+# A dev-dependency only; std and libc.
 [package]
 name = "brokkr-test-scratch"
 version = "0.1.0"

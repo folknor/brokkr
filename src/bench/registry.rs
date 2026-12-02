@@ -458,7 +458,8 @@ mod tests {
     #[allow(clippy::too_many_lines)] // One tree, every way an entry is judged.
     fn every_unnamed_lua_entry_is_a_finding_and_nothing_else_is() {
         let scratch =
-            std::fs::canonicalize(brokkr_test_scratch::scratch("bench_registry", "walk")).unwrap();
+            std::fs::canonicalize(crate::test_scratch::SCRATCH.dir("bench_registry", "walk"))
+                .unwrap();
         let root = scratch.join("benches");
         std::fs::create_dir_all(scratch.join("outside")).unwrap();
         std::fs::write(scratch.join("outside/hidden.lua"), b"").unwrap();
@@ -584,7 +585,7 @@ mod tests {
     #[test]
     fn every_bench_script_is_a_script_file_under_bench_scripts() {
         let scratch =
-            std::fs::canonicalize(brokkr_test_scratch::scratch("bench_registry", "placement"))
+            std::fs::canonicalize(crate::test_scratch::SCRATCH.dir("bench_registry", "placement"))
                 .unwrap();
         let root = scratch.join("benches");
         std::fs::create_dir_all(root.join("fam")).unwrap();

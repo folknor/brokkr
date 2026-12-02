@@ -1127,7 +1127,7 @@ mod tests {
             "run".into(),
             "x y".into(),
         );
-        let root = brokkr_test_scratch::scratch("lock-service", "socket");
+        let root = crate::test_scratch::SCRATCH.dir("lock-service", "socket");
         let long = root.join("a".repeat(150));
         let state = PrivateDir::create(&long).unwrap();
         let service = Service::start(&id, identity, &state, || {

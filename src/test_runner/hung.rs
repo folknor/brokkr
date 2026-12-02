@@ -844,7 +844,7 @@ mod retention_tests {
     #[test]
     fn retention_keeps_the_new_snapshot_and_the_newest_older_ones() {
         let console = &crate::output::ConsoleSession::new();
-        let root = brokkr_test_scratch::scratch("test_runner_hung", "retention");
+        let root = crate::test_scratch::SCRATCH.dir("test_runner_hung", "retention");
         let previous_count = TEST_HUNG_SNAPSHOTS_KEPT + 3;
         let first = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
         for n in 0..previous_count {
@@ -883,7 +883,7 @@ mod retention_tests {
     #[test]
     fn a_snapshot_collision_keeps_the_existing_evidence() {
         let console = &crate::output::ConsoleSession::new();
-        let root = brokkr_test_scratch::scratch("test_runner_hung", "snapshot_collision");
+        let root = crate::test_scratch::SCRATCH.dir("test_runner_hung", "snapshot_collision");
         let dir = write_snapshot(console, &root, "123-42-a_test", "first").unwrap();
         let err = write_snapshot(console, &root, "123-42-a_test", "second").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);

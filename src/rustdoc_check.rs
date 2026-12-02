@@ -469,7 +469,7 @@ mod tests {
     #[test]
     fn a_stamp_creates_a_missing_page_and_preserves_an_existing_page() {
         let console = &crate::output::ConsoleSession::new();
-        let root = brokkr_test_scratch::scratch("rustdoc_check", "stamp_page");
+        let root = crate::test_scratch::SCRATCH.dir("rustdoc_check", "stamp_page");
         let target = root.join("target");
         std::os::unix::fs::symlink(&root, &target).expect("link to configured target root");
         let triple = "x86_64-unknown-linux-gnu";
@@ -500,7 +500,7 @@ mod tests {
     #[test]
     fn a_stamp_keeps_writes_below_the_pinned_doc_directory() {
         let console = &crate::output::ConsoleSession::new();
-        let root = brokkr_test_scratch::scratch("rustdoc_check", "stamp_directory");
+        let root = crate::test_scratch::SCRATCH.dir("rustdoc_check", "stamp_directory");
         let foreign = root.join("foreign");
         fs::create_dir(&foreign).expect("foreign directory");
         std::os::unix::fs::symlink(&foreign, root.join("doc")).expect("link at doc directory");
@@ -532,7 +532,7 @@ mod tests {
     #[test]
     fn a_stamp_preserves_link_targets_and_their_mtimes() {
         let console = &crate::output::ConsoleSession::new();
-        let root = brokkr_test_scratch::scratch("rustdoc_check", "stamp_link");
+        let root = crate::test_scratch::SCRATCH.dir("rustdoc_check", "stamp_link");
         let dir = root.join("doc/sample_doc");
         fs::create_dir_all(&dir).expect("crate doc directory");
         let outside = root.join("outside.html");

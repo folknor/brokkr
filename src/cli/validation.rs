@@ -202,7 +202,7 @@ mod tests {
         let console = &crate::output::ConsoleSession::new();
         use crate::bench::runner::{BenchArgs, Request};
         use crate::cli::{CommandId, LockPolicy};
-        let dir = brokkr_test_scratch::scratch("cli_validation", "bench_reads_only");
+        let dir = crate::test_scratch::SCRATCH.dir("cli_validation", "bench_reads_only");
         std::fs::write(
             dir.join("brokkr.toml"),
             "project = \"p\"\n[bench.cat]\nscript = \"function bench() end\"\n\

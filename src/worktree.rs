@@ -1719,7 +1719,7 @@ mod tests {
         let console = &crate::output::ConsoleSession::new();
         use crate::worktree_lock::{ROOT_LOCKFILE, Source};
 
-        let slot = brokkr_test_scratch::scratch("worktree", "seed_slot");
+        let slot = crate::test_scratch::SCRATCH.dir("worktree", "seed_slot");
         let checkout = slot.join("checkout");
         let live = slot.join("live");
         for root in [&live, &checkout] {
@@ -1796,7 +1796,7 @@ mod tests {
 
     #[test]
     fn existing_sibling_entries_must_link_to_the_live_sibling() {
-        let root = brokkr_test_scratch::scratch("worktree", "sibling_links");
+        let root = crate::test_scratch::SCRATCH.dir("worktree", "sibling_links");
         let slot = root.join("slot");
         let destination = root.join("sibling");
         std::fs::create_dir(&slot).expect("slot directory");
@@ -1855,7 +1855,7 @@ mod tests {
 
     #[test]
     fn same_place_resolves_parents_but_never_the_leaf() {
-        let dir = brokkr_test_scratch::scratch("worktree", "same_place");
+        let dir = crate::test_scratch::SCRATCH.dir("worktree", "same_place");
         let real = dir.join("real");
         std::fs::create_dir_all(&real).expect("real");
         std::os::unix::fs::symlink(&real, dir.join("alias")).expect("alias");
@@ -1901,14 +1901,14 @@ mod tests {
 
     #[test]
     fn checkout_keys_require_a_canonical_path() {
-        let missing = brokkr_test_scratch::scratch_path("worktree", "missing_checkout");
+        let missing = crate::test_scratch::SCRATCH.path("worktree", "missing_checkout");
         assert!(checkout_dirs_at(Path::new("/slots"), &missing).is_err());
     }
 
     #[test]
     fn current_and_earlier_keys_are_both_listed_without_moving_slots() {
         let console = &crate::output::ConsoleSession::new();
-        let scratch = brokkr_test_scratch::scratch("worktree", "list_both_keys");
+        let scratch = crate::test_scratch::SCRATCH.dir("worktree", "list_both_keys");
         let git_root = scratch.join("checkout");
         std::fs::create_dir(&git_root).expect("checkout directory");
         let slots = scratch.join("slots");
@@ -1947,7 +1947,7 @@ mod tests {
     #[test]
     fn a_colliding_legacy_slot_of_another_repo_is_skipped_even_at_the_same_commit() {
         let console = &crate::output::ConsoleSession::new();
-        let scratch = brokkr_test_scratch::scratch("worktree", "colliding_legacy_key");
+        let scratch = crate::test_scratch::SCRATCH.dir("worktree", "colliding_legacy_key");
         let git_root = scratch.join("mine/checkout");
         std::fs::create_dir_all(&git_root).expect("checkout directory");
         crate::git::run(
@@ -2035,7 +2035,7 @@ mod tests {
 
     #[test]
     fn target_ownership_checks_the_root_and_rejects_redirected_components() {
-        let scratch = brokkr_test_scratch::scratch("worktree", "target_ownership");
+        let scratch = crate::test_scratch::SCRATCH.dir("worktree", "target_ownership");
         let base = scratch.join("target");
         let slot = Path::new("/slots/checkout/012345678");
         let relative = Path::new(super::TARGET_SUBDIR).join("checkout/012345678");
@@ -2066,7 +2066,7 @@ mod tests {
 
     #[test]
     fn a_cold_origin_needs_the_backlink_the_key_and_the_name() {
-        let scratch = brokkr_test_scratch::scratch("worktree", "cold_origin");
+        let scratch = crate::test_scratch::SCRATCH.dir("worktree", "cold_origin");
         let origin = scratch.join("live");
         let registration = origin.join(".git/worktrees/x");
         std::fs::create_dir_all(&registration).expect("registration");

@@ -247,7 +247,7 @@ mod tests {
     #[test]
     fn the_oldest_boundary_a_commit_lacks_picks_its_recipe() {
         let console = &ConsoleSession::new();
-        let root = brokkr_test_scratch::scratch("bench_recipe", "pick");
+        let root = crate::test_scratch::SCRATCH.dir("bench_recipe", "pick");
         git(
             console,
             &root,

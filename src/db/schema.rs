@@ -325,7 +325,7 @@ mod tests {
     #[test]
     fn preview_preserves_embedded_sidecar_rows_and_force_refuses_to_drop_them() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = brokkr_test_scratch::scratch("db-results", "embedded_sidecar");
+        let dir = crate::test_scratch::SCRATCH.dir("db-results", "embedded_sidecar");
         let results_path = dir.join("results.db");
         let sidecar_path = dir.join("sidecar.db");
         let db = ResultsDb::open(&results_path).unwrap();
@@ -366,7 +366,7 @@ mod tests {
 
     #[test]
     fn force_keeps_embedded_summary_when_the_samples_table_is_missing() {
-        let path = brokkr_test_scratch::scratch_path("db-results", "embedded_summary_only");
+        let path = crate::test_scratch::SCRATCH.path("db-results", "embedded_summary_only");
         let db = ResultsDb::open(&path).unwrap();
         db.conn
             .execute_batch(
@@ -396,7 +396,7 @@ mod tests {
 
     #[test]
     fn typed_opens_do_not_create_missing_files() {
-        let dir = brokkr_test_scratch::scratch("db-results", "missing_typed_store");
+        let dir = crate::test_scratch::SCRATCH.dir("db-results", "missing_typed_store");
         let path = dir.join("results.db");
         assert!(ResultsDb::open_read_only(&path).is_err());
         assert!(ResultsDb::open_for_delete(&path).is_err());

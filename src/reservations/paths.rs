@@ -370,7 +370,7 @@ mod tests {
 
     #[test]
     fn resolution_resumes_after_a_missing_suffix_is_popped() {
-        let root = brokkr_test_scratch::scratch("reservations", "resume-walk");
+        let root = crate::test_scratch::SCRATCH.dir("reservations", "resume-walk");
         std::fs::create_dir(root.join("real")).unwrap();
         std::os::unix::fs::symlink("real", root.join("link")).unwrap();
 
@@ -384,7 +384,7 @@ mod tests {
     /// that does not exist yet, and a `..` after the link pops its target.
     #[test]
     fn symlinks_are_followed_before_parent_components_pop() {
-        let root = brokkr_test_scratch::scratch("reservations", "symlink");
+        let root = crate::test_scratch::SCRATCH.dir("reservations", "symlink");
         let real = root.join("data").join("sub");
         std::fs::create_dir_all(&real).unwrap();
         let work = root.join("work");
@@ -409,7 +409,7 @@ mod tests {
     /// holding an intermediate link, though neither end is inside it.
     #[test]
     fn removing_an_intermediate_link_overlaps_the_path_through_it() {
-        let root = brokkr_test_scratch::scratch("reservations", "symlink-chain");
+        let root = crate::test_scratch::SCRATCH.dir("reservations", "symlink-chain");
         let data = root.join("data").join("sub");
         std::fs::create_dir_all(&data).unwrap();
         let aliases = root.join("aliases");
@@ -440,7 +440,7 @@ mod tests {
     /// `work/link -> parents/parent/sub`, `parents/parent -> data`.
     #[test]
     fn a_link_in_a_targets_parent_is_part_of_the_path() {
-        let root = brokkr_test_scratch::scratch("reservations", "symlink-parent");
+        let root = crate::test_scratch::SCRATCH.dir("reservations", "symlink-parent");
         let data = root.join("data").join("sub");
         std::fs::create_dir_all(&data).unwrap();
         let parents = root.join("parents");

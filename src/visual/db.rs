@@ -1105,7 +1105,7 @@ mod tests {
 
     #[test]
     fn old_visual_store_upgrades_and_imports_on_a_query_only_copy() -> Result<(), DevError> {
-        let dir = brokkr_test_scratch::scratch("visual-db", "old_store_query");
+        let dir = crate::test_scratch::SCRATCH.dir("visual-db", "old_store_query");
         let state = ProjectState::new(&dir);
         std::fs::create_dir_all(state.root())?;
         let legacy_path = state.results_db();
@@ -1138,7 +1138,7 @@ mod tests {
     {
         let subject = DbSubject::Litehtml;
         for (name, current) in [("first_query_import", false), ("resume_query_import", true)] {
-            let dir = brokkr_test_scratch::scratch("visual-db", name);
+            let dir = crate::test_scratch::SCRATCH.dir("visual-db", name);
             let state = ProjectState::new(&dir);
             std::fs::create_dir_all(state.root())?;
             drop(seed_litehtml_run(&state.results_db(), "legacy")?);
@@ -1174,7 +1174,7 @@ mod tests {
             ("wal", "-wal"),
             ("shm", "-shm"),
         ] {
-            let dir = brokkr_test_scratch::scratch("visual-db", &format!("linked_{case}"));
+            let dir = crate::test_scratch::SCRATCH.dir("visual-db", &format!("linked_{case}"));
             let state = ProjectState::new(&dir);
             std::fs::create_dir_all(state.root())?;
             let target = dir.join("elsewhere");

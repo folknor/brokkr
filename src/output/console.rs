@@ -1012,7 +1012,7 @@ mod channel_tests {
     fn sessions_have_independent_logs_and_stream_reservations() {
         let first = ConsoleSession::new();
         let second = ConsoleSession::new();
-        let path = brokkr_test_scratch::scratch_path("output", "session-log");
+        let path = crate::test_scratch::SCRATCH.path("output", "session-log");
         first.reserve_stdout();
         first.open_run_log(std::fs::File::create(&path).unwrap());
         second.detail("belongs to the second session");
@@ -1185,7 +1185,7 @@ mod channel_tests {
             console.detail_or_console("visible after closing the log");
             return;
         }
-        let path = brokkr_test_scratch::scratch_path("output", "channel-log");
+        let path = crate::test_scratch::SCRATCH.path("output", "channel-log");
         let captured = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -1249,7 +1249,7 @@ mod channel_tests {
             console.close_run_log();
             return;
         }
-        let path = brokkr_test_scratch::scratch_path("output", "tee-order");
+        let path = crate::test_scratch::SCRATCH.path("output", "tee-order");
         let captured = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",

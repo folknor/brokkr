@@ -391,7 +391,7 @@ mod tests {
 
     #[test]
     fn a_failed_delete_rolls_back_both_files_and_the_entire_selection() -> Result<(), DevError> {
-        let root = brokkr_test_scratch::scratch("run-store", "atomic_delete");
+        let root = crate::test_scratch::SCRATCH.dir("run-store", "atomic_delete");
         let results_path = root.join("results.db");
         let sidecar_path = root.join("profile #?.db");
         let results = ResultsDb::open(&results_path)?;
@@ -450,7 +450,7 @@ mod tests {
 
     #[test]
     fn a_plausible_version_does_not_authorize_a_foreign_file() -> Result<(), DevError> {
-        let root = brokkr_test_scratch::scratch("run-store", "foreign_file");
+        let root = crate::test_scratch::SCRATCH.dir("run-store", "foreign_file");
         let results_path = root.join("results.db");
         let sidecar_path = root.join("sidecar.db");
         let conn = Connection::open(&results_path)?;

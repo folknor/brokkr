@@ -48,7 +48,7 @@ pub(super) fn dir() -> Option<PathBuf> {
     {
         static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
         Some(
-            DIR.get_or_init(|| brokkr_test_scratch::scratch("serve", "registry"))
+            DIR.get_or_init(|| crate::test_scratch::SCRATCH.dir("serve", "registry"))
                 .clone(),
         )
     }
@@ -858,7 +858,7 @@ mod tests {
         let console = &ConsoleSession::new();
         use std::os::unix::fs::symlink;
 
-        let dir = brokkr_test_scratch::scratch("serve", "state_publication");
+        let dir = crate::test_scratch::SCRATCH.dir("serve", "state_publication");
         let i = intent(&dir);
         let _owner = publish(console, &dir, &i, None).unwrap();
         let path = state_path(&dir, &i.token);
@@ -942,7 +942,7 @@ mod tests {
     #[test]
     fn retiring_a_generation_removes_its_environment_and_peer_plan() {
         let console = &ConsoleSession::new();
-        let dir = brokkr_test_scratch::scratch("serve", "retire-launch-files");
+        let dir = crate::test_scratch::SCRATCH.dir("serve", "retire-launch-files");
         let i = intent(&dir);
         let generation = i.generation();
         let launch = generation
@@ -965,7 +965,7 @@ mod tests {
     #[test]
     fn publication_refuses_grace_the_reader_cannot_decode() {
         let console = &ConsoleSession::new();
-        let dir = brokkr_test_scratch::scratch("serve", "grace_range");
+        let dir = crate::test_scratch::SCRATCH.dir("serve", "grace_range");
         let mut i = intent(&dir);
         i.grace = Duration::from_secs(crate::serve::MAX_GRACE_SECS + 1);
         assert_eq!(
@@ -982,7 +982,7 @@ mod tests {
     #[test]
     fn ownership_publication_and_retirement_are_independent_of_readers() {
         let console = &ConsoleSession::new();
-        let dir = brokkr_test_scratch::scratch("serve", "entries");
+        let dir = crate::test_scratch::SCRATCH.dir("serve", "entries");
         let i = intent(&dir);
         let stage = token_path(&dir, &i.token, PENDING_EXT);
         fs::write(&stage, b"partial intent").unwrap();

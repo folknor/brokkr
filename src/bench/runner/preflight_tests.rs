@@ -16,7 +16,7 @@ fn run(console: &ConsoleSession, source: &str, params: &lua::Args) -> lua::HookO
     // A scratch name is one test's alone: each run takes the next.
     static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let root = brokkr_test_scratch::scratch("bench_preflight", &format!("run-{n}"));
+    let root = crate::test_scratch::SCRATCH.dir("bench_preflight", &format!("run-{n}"));
     let host = PreflightHost {
         console: console.clone(),
         config: Arc::new(lua::Value::Table(Vec::new())),
@@ -35,7 +35,7 @@ fn run(console: &ConsoleSession, source: &str, params: &lua::Args) -> lua::HookO
 #[test]
 fn page_cache_checks_a_bound_input_and_refuses_any_other_path() {
     let console = &ConsoleSession::new();
-    let root = brokkr_test_scratch::scratch("bench_preflight", "page-cache");
+    let root = crate::test_scratch::SCRATCH.dir("bench_preflight", "page-cache");
     let (input, gone) = (root.join("in.pbf"), root.join("gone.pbf"));
     std::fs::write(&input, b"data").unwrap();
     let host = || PreflightHost {
@@ -181,7 +181,7 @@ fn a_program_that_cannot_start_is_a_result_the_script_reads() {
 fn an_exec_failure_is_the_programs_only_when_the_program_is_at_fault() {
     let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
-    let dir = brokkr_test_scratch::scratch("bench_preflight", "exec");
+    let dir = crate::test_scratch::SCRATCH.dir("bench_preflight", "exec");
     let junk = dir.join("junk");
     std::fs::write(&junk, b"\x7fnot an executable format\n").unwrap();
     {

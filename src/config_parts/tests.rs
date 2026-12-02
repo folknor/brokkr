@@ -151,7 +151,7 @@ fn surviving_user_entries_match_the_composed_array() {
 #[test]
 fn loading_refuses_an_included_gate_script_without_a_complete_profile() {
     let console = &crate::output::ConsoleSession::new();
-    let dir = brokkr_test_scratch::scratch("config", "included_gate_script");
+    let dir = crate::test_scratch::SCRATCH.dir("config", "included_gate_script");
     std::fs::write(
         dir.join("shared.toml"),
         "[[script_check]]\nname = \"miri\"\ncommand = \"m\"\nexpect = \"ok\"\nwhen = \"gate\"\n",
@@ -269,7 +269,8 @@ fn host_data_paths_conformance() {
         toml::from_str(include_str!("../host/fixtures/data-paths.toml")).unwrap();
     for case in fixtures.case {
         let name = &case.name;
-        let root = brokkr_test_scratch::scratch("host-data-paths", name)
+        let root = crate::test_scratch::SCRATCH
+            .dir("host-data-paths", name)
             .canonicalize()
             .unwrap();
         if let Some(fs) = &case.filesystem {
@@ -431,7 +432,7 @@ fn composition_conformance() {
         toml::from_str(include_str!("../host/fixtures/composition.toml")).unwrap();
     for case in fixtures.case {
         let name = &case.name;
-        let dir = brokkr_test_scratch::scratch("config-composition", name);
+        let dir = crate::test_scratch::SCRATCH.dir("config-composition", name);
         for (rel, text) in &case.files {
             let path = dir.join(rel);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -953,7 +954,7 @@ fn compose_with_user(
     user: &str,
     files: &[(&str, &str)],
 ) -> Result<(toml::Table, ConfigSources), DevError> {
-    let dir = brokkr_test_scratch::scratch("config_results_server", name);
+    let dir = crate::test_scratch::SCRATCH.dir("config_results_server", name);
     for (rel, text) in files {
         std::fs::write(dir.join(rel), text).unwrap();
     }

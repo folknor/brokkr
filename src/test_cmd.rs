@@ -1387,7 +1387,7 @@ include_ignored = false
     #[test]
     fn a_sweep_is_held_to_its_prepared_record_before_it_runs() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = brokkr_test_scratch::scratch("test_cmd", "sweep_drift");
+        let dir = crate::test_scratch::SCRATCH.dir("test_cmd", "sweep_drift");
         let server = dir.join("server");
         std::fs::write(&server, b"first sweep's server").unwrap();
         let harness_path = dir.join("suite-1");
@@ -1498,7 +1498,7 @@ include_ignored = false
     #[test]
     fn a_drifted_sweep_is_rebuilt_before_it_runs() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = brokkr_test_scratch::scratch("test_cmd", "run_ready_recheck");
+        let dir = crate::test_scratch::SCRATCH.dir("test_cmd", "run_ready_recheck");
         let server = dir.join("server");
         std::fs::write(&server, b"the planned server").unwrap();
         let support = vec![check_cmd::SupportArtifact {

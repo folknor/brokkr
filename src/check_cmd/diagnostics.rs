@@ -1727,7 +1727,7 @@ warning: desktop: Exported component 'B' doesn't inherit Window
         .to_owned();
         let r = attributed(r, &info);
 
-        let root = brokkr_test_scratch::scratch("check-output", "failed_build_script_run");
+        let root = crate::test_scratch::SCRATCH.dir("check-output", "failed_build_script_run");
         let out = format_clippy_multi(
             console,
             "cargo clippy",
@@ -1793,7 +1793,7 @@ error: could not compile `core`
         .to_owned();
         let r = attributed(r, &info);
         let root =
-            brokkr_test_scratch::scratch("check-output", "text_after_a_listed_manifest_lint");
+            crate::test_scratch::SCRATCH.dir("check-output", "text_after_a_listed_manifest_lint");
         let out = format_clippy_multi(
             console,
             "cargo clippy",
@@ -1828,7 +1828,7 @@ warning: unused dependency `anyhow`
     fn a_build_script_panic_beside_a_listed_error_is_shown() {
         let console = &crate::output::ConsoleSession::new();
         let error = r#"{"reason":"compiler-message","package_id":"id-core","message":{"level":"error","code":{"code":"E0425"},"message":"cannot find value `x`","spans":[{"file_name":"core/src/a.rs","line_start":1,"column_start":1,"line_end":1,"column_end":2,"is_primary":true}],"children":[],"rendered":"RENDERED-E0425"}}"#;
-        let root = brokkr_test_scratch::scratch("check-output", "a_build_script_panic_beside");
+        let root = crate::test_scratch::SCRATCH.dir("check-output", "a_build_script_panic_beside");
 
         let mut r = run("default", None);
         r.success = false;
@@ -1876,7 +1876,7 @@ error: could not compile `core` (lib) due to 1 previous error
         r.diagnostics = cargo_json::parse_cargo_diagnostics(console, &r.stdout);
         r.stderr = "error: failed to run custom build command for `x-sys v1.0.0`\n".to_owned();
 
-        let root = brokkr_test_scratch::scratch("check-output", "deep_macro_diagnostic");
+        let root = crate::test_scratch::SCRATCH.dir("check-output", "deep_macro_diagnostic");
         let out = format_clippy_multi(console, "cargo clippy", &[r], None, &root, 1, &|_| true);
         assert!(out.contains("malformed cargo JSON on stdout line 1: recursion limit exceeded"));
         assert!(!out.contains(&deep));
@@ -1921,7 +1921,7 @@ error: could not compile `core` (lib) due to 1 previous error
         ]
         .join("\n");
         r.diagnostics = cargo_json::parse_cargo_diagnostics(console, &r.stdout);
-        let root = brokkr_test_scratch::scratch("check-output", "a_filtered_error");
+        let root = crate::test_scratch::SCRATCH.dir("check-output", "a_filtered_error");
         let out = format_clippy_multi(console, "cargo clippy", &[r], None, &root, 1, &|_| false);
         assert!(out.contains("error[E0425] cannot find value `x`"), "{out}");
         assert!(!out.contains("compiler-artifact"), "{out}");
@@ -1942,7 +1942,7 @@ warning: plain one-liner
 "
         .to_owned();
         let root =
-            brokkr_test_scratch::scratch("check-output", "a_warning_block_with_foreign_text");
+            crate::test_scratch::SCRATCH.dir("check-output", "a_warning_block_with_foreign_text");
         let out = format_clippy_multi(console, "cargo clippy", &[r], None, &root, 1, &|_| true);
         assert!(out.contains("TOOL CRASHED: out of disk"), "{out}");
         assert!(out.contains("error: could not compile"), "{out}");
@@ -1968,7 +1968,7 @@ warning: `b` (manifest) generated 1 warning
 "
         .to_owned();
         let r = attributed(r, &two_member_info());
-        let root = brokkr_test_scratch::scratch("check-output", "a_filtered_manifest_error");
+        let root = crate::test_scratch::SCRATCH.dir("check-output", "a_filtered_manifest_error");
         let out = format_clippy_multi(console, "cargo clippy", &[r], None, &root, 1, &|_| false);
         assert!(out.contains("error: unused dependency `anyhow`"), "{out}");
         assert!(out.contains("TOOL CRASHED: out of disk"), "{out}");

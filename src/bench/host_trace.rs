@@ -612,7 +612,7 @@ mod tests {
     #[test]
     fn cursor_updates_with_an_obstruction_at_the_old_stage_name() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = brokkr_test_scratch::scratch("host_trace", "cursor_publication");
+        let dir = crate::test_scratch::SCRATCH.dir("host_trace", "cursor_publication");
         let path = dir.join("bench-cell.json");
         let legacy_stage = path.with_extension("json.tmp");
         std::fs::create_dir(&legacy_stage).unwrap();

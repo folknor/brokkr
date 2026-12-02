@@ -1804,7 +1804,7 @@ sweeps = ["b"]
     #[test]
     fn audit_inventory_failure_leaves_independent_findings_available() {
         let console = &crate::output::ConsoleSession::new();
-        let root = brokkr_test_scratch::scratch("check_plan", "audit_walk_failure");
+        let root = crate::test_scratch::SCRATCH.dir("check_plan", "audit_walk_failure");
         let absent_root = root.join("absent");
         let tree = LazyTree::new(&absent_root);
         let paths = AuditPaths(&tree);

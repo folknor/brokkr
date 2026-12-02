@@ -712,7 +712,7 @@ mod tests {
 
     #[test]
     fn a_joined_waiter_is_listed_and_leaves_on_drop() {
-        let dir = brokkr_test_scratch::scratch("lock_queue", "join");
+        let dir = crate::test_scratch::SCRATCH.dir("lock_queue", "join");
         let ticket = join(&dir, "p");
         let listed = list(&dir).unwrap();
         assert_eq!(listed.len(), 1);
@@ -738,7 +738,7 @@ mod tests {
     /// claim fail, and is confirmed once the waiter lets go.
     #[test]
     fn a_committed_cancel_wins_over_the_claim() {
-        let dir = brokkr_test_scratch::scratch("lock_queue", "cancel");
+        let dir = crate::test_scratch::SCRATCH.dir("lock_queue", "cancel");
         let ticket = join(&dir, "p");
         let token = list(&dir).unwrap().remove(0).token;
         let Cancel::Committed(committed) = cancel(&dir, &token).unwrap() else {
@@ -765,7 +765,7 @@ mod tests {
     /// The other order: a claim that won leaves nothing to cancel.
     #[test]
     fn a_claim_wins_over_a_later_cancel() {
-        let dir = brokkr_test_scratch::scratch("lock_queue", "claim");
+        let dir = crate::test_scratch::SCRATCH.dir("lock_queue", "claim");
         let ticket = join(&dir, "p");
         let token = list(&dir).unwrap().remove(0).token;
         assert!(ticket.claim().unwrap());
@@ -934,14 +934,14 @@ mod tests {
     }
 
     fn scratch(name: &str) -> PathBuf {
-        brokkr_test_scratch::scratch("lock_queue", name)
+        crate::test_scratch::SCRATCH.dir("lock_queue", name)
     }
 
     /// A dead waiter's record (its flock gone) is not listed and is swept by
     /// the next join; a live one is never swept.
     #[test]
     fn a_dead_waiters_record_is_ignored_and_swept() {
-        let dir = brokkr_test_scratch::scratch("lock_queue", "sweep");
+        let dir = crate::test_scratch::SCRATCH.dir("lock_queue", "sweep");
         let token = RunToken::mint().unwrap();
         let dead = entry_path(&dir, &token, QUEUED_EXT);
         std::fs::write(&dead, record("gone").encode().unwrap()).unwrap();

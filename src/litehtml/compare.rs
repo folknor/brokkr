@@ -747,7 +747,7 @@ mod tests {
 
     #[test]
     fn layout_requires_all_coordinates_and_unique_paths() {
-        let dir = brokkr_test_scratch::scratch("litehtml_compare", "layout_validation");
+        let dir = crate::test_scratch::SCRATCH.dir("litehtml_compare", "layout_validation");
         let path = dir.join("layout.json");
         for json in [
             r#"[{"path":"html","y":0,"w":1,"h":1}]"#,
@@ -761,7 +761,7 @@ mod tests {
 
     #[test]
     fn no_scorable_boxes_is_an_error() {
-        let dir = brokkr_test_scratch::scratch("litehtml_compare", "empty_layout");
+        let dir = crate::test_scratch::SCRATCH.dir("litehtml_compare", "empty_layout");
         let path = dir.join("layout.json");
         std::fs::write(&path, r#"[{"path":"html","x":0,"y":0,"w":1,"h":0}]"#).unwrap();
         let error = compare_elements(&path, &path, DEFAULT_ELEMENT_POLICY)

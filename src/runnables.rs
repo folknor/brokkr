@@ -1509,7 +1509,7 @@ mod tests {
         let _serial = crate::test_scratch::process_global_lock();
         let (project, build) = crate::project::detect_roots().unwrap();
         let lock = &crate::lockfile::test_hold(console, &project, &build);
-        let root = brokkr_test_scratch::scratch("runnables", "snapshot");
+        let root = crate::test_scratch::SCRATCH.dir("runnables", "snapshot");
         let exe = root.join("target/release/tool");
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         let store = crate::clean::layout::ProjectState::new(&root).artifacts_dir();
@@ -1589,7 +1589,7 @@ mod tests {
     #[allow(clippy::unwrap_used)]
     fn concurrent_staging_files_have_distinct_names() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = brokkr_test_scratch::scratch("runnables", "staging");
+        let dir = crate::test_scratch::SCRATCH.dir("runnables", "staging");
         let (first, _first_file) = Staging::create(console, &dir).unwrap();
         let (second, _second_file) = Staging::create(console, &dir).unwrap();
         assert_ne!(first.path, second.path);

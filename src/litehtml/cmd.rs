@@ -1732,7 +1732,7 @@ mod tests {
         let console = &crate::output::ConsoleSession::new();
         const VALID_LAYOUT: &str = r#"[{"path":"html","x":0,"y":0,"w":1,"h":1}]"#;
 
-        let project_root = brokkr_test_scratch::scratch("litehtml_cmd", "scoring_errors");
+        let project_root = crate::test_scratch::SCRATCH.dir("litehtml_cmd", "scoring_errors");
         let cfg = config(vec![fixture("sample")]);
         let fixture = &cfg.fixtures[0];
         let fixture_dir = project_root.join("fixtures").join(&fixture.id);

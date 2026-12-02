@@ -278,7 +278,7 @@ mod tests {
     use super::*;
 
     fn tree(name: &str, manifest: &str) -> std::path::PathBuf {
-        let dir = brokkr_test_scratch::scratch("worktree_lock", name);
+        let dir = crate::test_scratch::SCRATCH.dir("worktree_lock", name);
         std::fs::write(dir.join("Cargo.toml"), manifest).expect("manifest");
         dir
     }
@@ -303,7 +303,7 @@ mod tests {
             !conventional(&inner),
             "an implicit member is not its own root"
         );
-        let empty = brokkr_test_scratch::scratch("worktree_lock", "missing");
+        let empty = crate::test_scratch::SCRATCH.dir("worktree_lock", "missing");
         assert!(!conventional(&empty));
     }
 

@@ -116,7 +116,7 @@ fn record(iteration: &store::Iteration) -> serde_json::Map<String, serde_json::V
 fn children_write_relative_files_beside_their_leased_marker_fifo() {
     let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
-    let root = brokkr_test_scratch::scratch("bench_runner", "child-work");
+    let root = crate::test_scratch::SCRATCH.dir("bench_runner", "child-work");
     let container = root.join("iterations");
     let scratch = root.join("scratch");
     std::fs::create_dir(&scratch).unwrap();
@@ -155,7 +155,7 @@ fn children_write_relative_files_beside_their_leased_marker_fifo() {
 fn an_input_in_writes_is_refused_at_the_call() {
     let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
-    let root = brokkr_test_scratch::scratch("bench_runner", "input-writes");
+    let root = crate::test_scratch::SCRATCH.dir("bench_runner", "input-writes");
     let container = root.join("iterations");
     let input = root.join("in.txt");
     std::fs::write(&input, b"payload").unwrap();
@@ -183,7 +183,7 @@ fn an_input_in_writes_is_refused_at_the_call() {
 fn a_substituted_output_never_lets_write_reach_an_input() {
     let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
-    let root = brokkr_test_scratch::scratch("bench_runner", "substituted");
+    let root = crate::test_scratch::SCRATCH.dir("bench_runner", "substituted");
     let container = root.join("iterations");
     let input = root.join("in.txt");
     std::fs::write(&input, b"payload").unwrap();
@@ -219,7 +219,7 @@ fn a_substituted_output_never_lets_write_reach_an_input() {
 fn spools_feed_onward_and_a_replaced_one_is_refused() {
     let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
-    let root = brokkr_test_scratch::scratch("bench_runner", "spools");
+    let root = crate::test_scratch::SCRATCH.dir("bench_runner", "spools");
     let container = root.join("iterations");
     let feeding = script(
         "function bench()\n\
@@ -286,7 +286,7 @@ fn spools_feed_onward_and_a_replaced_one_is_refused() {
 fn a_child_runs_on_its_borrow_and_reaches_the_script() {
     let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
-    let root = brokkr_test_scratch::scratch("bench_runner", "child");
+    let root = crate::test_scratch::SCRATCH.dir("bench_runner", "child");
     let container = root.join("iterations");
     let script = script(
         "function bench()\n\
@@ -327,7 +327,7 @@ fn a_child_runs_on_its_borrow_and_reaches_the_script() {
 fn a_long_stderr_is_spooled_and_its_end_kept() {
     let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
-    let root = brokkr_test_scratch::scratch("bench_runner", "long-stderr");
+    let root = crate::test_scratch::SCRATCH.dir("bench_runner", "long-stderr");
     let container = root.join("iterations");
     // 1.5 MiB of filler lines, then the failing line.
     let child = "binary('-c', 'head -c 1572864 /dev/zero | tr \"\\\\0\" x | fold -w 63 >&2; \
@@ -379,7 +379,7 @@ fn a_long_stderr_is_spooled_and_its_end_kept() {
 fn a_stderr_tail_past_the_runs_budget_is_not_kept() {
     let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
-    let root = brokkr_test_scratch::scratch("bench_runner", "stderr-budget");
+    let root = crate::test_scratch::SCRATCH.dir("bench_runner", "stderr-budget");
     let container = root.join("iterations");
     let script = script(
         "function bench()\n\
@@ -413,7 +413,7 @@ fn a_stderr_tail_past_the_runs_budget_is_not_kept() {
 fn a_program_call_runs_the_external_program_and_stores_its_identity() {
     let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
-    let root = brokkr_test_scratch::scratch("bench_runner", "program");
+    let root = crate::test_scratch::SCRATCH.dir("bench_runner", "program");
     let container = root.join("iterations");
     let bin = root.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -474,7 +474,7 @@ const REPORT: &str = r#"{"functions_timing":{"data":[{"name":"decode","calls":12
 fn a_stop_marker_ends_the_child_and_is_its_ending() {
     let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
-    let root = brokkr_test_scratch::scratch("bench_runner", "stop-at");
+    let root = crate::test_scratch::SCRATCH.dir("bench_runner", "stop-at");
     let container = root.join("iterations");
     let script = script(
         "function bench()\n\
@@ -511,7 +511,7 @@ fn a_stop_marker_ends_the_child_and_is_its_ending() {
 fn a_stop_that_never_fires_fails_the_iteration() {
     let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
-    let root = brokkr_test_scratch::scratch("bench_runner", "stop-unreached");
+    let root = crate::test_scratch::SCRATCH.dir("bench_runner", "stop-unreached");
     let container = root.join("iterations");
     let script = script(
         "function bench()\n\
@@ -538,7 +538,7 @@ fn a_stop_that_never_fires_fails_the_iteration() {
 fn a_child_past_its_deadline_fails_the_iteration() {
     let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
-    let root = brokkr_test_scratch::scratch("bench_runner", "deadline");
+    let root = crate::test_scratch::SCRATCH.dir("bench_runner", "deadline");
     let container = root.join("iterations");
     let script = script(
         "function bench()\n\
@@ -579,7 +579,7 @@ fn an_iteration_deadline_stops_a_spinning_script() {
             "while true do end\nfunction bench() record.after = true end",
         ),
     ] {
-        let root = brokkr_test_scratch::scratch("bench_runner", name);
+        let root = crate::test_scratch::SCRATCH.dir("bench_runner", name);
         let container = root.join("iterations");
         let script = script(source);
         let mut with = setup(&script, &root, &container);
@@ -605,7 +605,7 @@ fn an_iteration_deadline_stops_a_spinning_script() {
 fn an_iteration_deadline_bounds_its_children() {
     let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
-    let root = brokkr_test_scratch::scratch("bench_runner", "deadline-child");
+    let root = crate::test_scratch::SCRATCH.dir("bench_runner", "deadline-child");
     let container = root.join("iterations");
     let script = script(
         "function bench()\n\
@@ -637,7 +637,7 @@ fn an_iteration_deadline_bounds_its_children() {
 fn a_deadline_cuts_a_stops_grace_short() {
     let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
-    let root = brokkr_test_scratch::scratch("bench_runner", "deadline-grace");
+    let root = crate::test_scratch::SCRATCH.dir("bench_runner", "deadline-grace");
     let container = root.join("iterations");
     let script = script(
         "function bench()\n\
@@ -670,7 +670,7 @@ fn a_deadline_cuts_a_stops_grace_short() {
 fn a_measured_call_marks_its_child_and_a_second_fails() {
     let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
-    let root = brokkr_test_scratch::scratch("bench_runner", "measured");
+    let root = crate::test_scratch::SCRATCH.dir("bench_runner", "measured");
     let container = root.join("iterations");
     let once = script(
         "function bench()\n\
@@ -721,7 +721,7 @@ fn capture(child: &store::Child) -> &store::HotpathCapture {
 fn a_marked_call_stores_its_report_on_the_child() {
     let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
-    let root = brokkr_test_scratch::scratch("bench_runner", "hotpath");
+    let root = crate::test_scratch::SCRATCH.dir("bench_runner", "hotpath");
     let container = root.join("iterations");
     let script = script(&format!(
         "function bench()\n\
@@ -760,7 +760,7 @@ fn a_marked_call_stores_its_report_on_the_child() {
 fn a_marked_call_stopped_at_a_marker_writes_its_report() {
     let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
-    let root = brokkr_test_scratch::scratch("bench_runner", "hotpath-stop-at");
+    let root = crate::test_scratch::SCRATCH.dir("bench_runner", "hotpath-stop-at");
     let container = root.join("iterations");
     let script = script(&format!(
         "function bench()\n\
@@ -796,7 +796,7 @@ fn a_marked_call_stopped_at_a_marker_writes_its_report() {
 fn capture_failures_are_latched_for_hotpath_and_evidence_for_timing() {
     let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
-    let root = brokkr_test_scratch::scratch("bench_runner", "hotpath-latched");
+    let root = crate::test_scratch::SCRATCH.dir("bench_runner", "hotpath-latched");
     let container = root.join("iterations");
     let source = format!(
         "function bench()\n\
@@ -853,7 +853,7 @@ fn capture_failures_are_latched_for_hotpath_and_evidence_for_timing() {
 fn a_report_past_the_budget_is_over_budget() {
     let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
-    let root = brokkr_test_scratch::scratch("bench_runner", "hotpath-budget");
+    let root = crate::test_scratch::SCRATCH.dir("bench_runner", "hotpath-budget");
     let container = root.join("iterations");
     let script = script(&format!(
         "function bench()\n\
@@ -877,7 +877,7 @@ fn a_report_past_the_budget_is_over_budget() {
 fn a_descendants_late_markers_land_in_its_childs_evidence() {
     let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
-    let root = brokkr_test_scratch::scratch("bench_runner", "late-marker");
+    let root = crate::test_scratch::SCRATCH.dir("bench_runner", "late-marker");
     let container = root.join("iterations");
     let script = script(
         "function bench()\n\
@@ -916,7 +916,7 @@ fn a_descendants_late_markers_land_in_its_childs_evidence() {
 fn an_input_handle_reaches_the_child() {
     let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
-    let root = brokkr_test_scratch::scratch("bench_runner", "input");
+    let root = crate::test_scratch::SCRATCH.dir("bench_runner", "input");
     let container = root.join("iterations");
     let input = root.join("in.txt");
     std::fs::write(&input, b"payload").unwrap();
@@ -962,7 +962,7 @@ fn an_input_handle_reaches_the_child() {
 fn a_call_prepares_its_inputs_and_stores_the_account() {
     let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
-    let root = brokkr_test_scratch::scratch("bench_runner", "cache");
+    let root = crate::test_scratch::SCRATCH.dir("bench_runner", "cache");
     let container = root.join("iterations");
     let (a, b) = (root.join("a.txt"), root.join("b.txt"));
     std::fs::write(&a, vec![3u8; 9000]).unwrap();
@@ -1042,7 +1042,7 @@ fn a_call_prepares_its_inputs_and_stores_the_account() {
 fn a_failed_iteration_keeps_its_children_and_never_extracts_record() {
     let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
-    let root = brokkr_test_scratch::scratch("bench_runner", "failed");
+    let root = crate::test_scratch::SCRATCH.dir("bench_runner", "failed");
     let container = root.join("iterations");
     let script = script("function bench() record.x = 1; binary('-c', 'exit 1'):ok() end");
     let (iteration, _, _, _) = run_iteration(console, setup(&script, &root, &container));

@@ -595,7 +595,7 @@ impl RunJournal {
 fn accounting_keeps_legacy_ids_and_refuses_to_overwrite_a_run() {
     let console = &ConsoleSession::new();
     let journal = RunJournal::default();
-    let root = brokkr_test_scratch::scratch("accounting", "exclusive_run");
+    let root = crate::test_scratch::SCRATCH.dir("accounting", "exclusive_run");
     let token = RunToken::parse("0123456789abcdef0123456789abcdef").unwrap();
     let current = run_id_at(Some(123), 42, Some(&token));
     let legacy = run_id_at(Some(123), 42, None);
@@ -1391,7 +1391,7 @@ mod journal_tests {
     fn watchdog_uses_its_own_file_and_replays_once_even_after_close() {
         let console = &crate::output::ConsoleSession::new();
         let journal = RunJournal::default();
-        let dir = brokkr_test_scratch::scratch("accounting", "separate_watchdog");
+        let dir = crate::test_scratch::SCRATCH.dir("accounting", "separate_watchdog");
         let plan = plan("100-2");
         let paths = journal.open(console, &dir, &plan).unwrap();
         let before = std::fs::read(&paths.journal).unwrap();
@@ -1420,7 +1420,7 @@ mod journal_tests {
         let console = &crate::output::ConsoleSession::new();
         let journal = RunJournal::default();
         journal.write_watchdog_marker(console);
-        let dir = brokkr_test_scratch::scratch("accounting", "pending_watchdog");
+        let dir = crate::test_scratch::SCRATCH.dir("accounting", "pending_watchdog");
         let paths = journal.open(console, &dir, &plan("100-1")).unwrap();
 
         assert_eq!(
@@ -1435,7 +1435,7 @@ mod journal_tests {
     #[test]
     fn a_tap_and_watchdog_keep_their_own_run() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = brokkr_test_scratch::scratch("accounting", "stale_tap");
+        let dir = crate::test_scratch::SCRATCH.dir("accounting", "stale_tap");
         let first = Arc::new(CheckRun::new(None));
         let first_paths = first.journal().open(console, &dir, &plan("100-1")).unwrap();
         let old = LaneTap::for_run(0, Some(&first));
@@ -1476,7 +1476,7 @@ mod journal_tests {
 
     #[test]
     fn replay_rejects_the_wrong_run_or_records_outside_its_frame() {
-        let dir = brokkr_test_scratch::scratch("accounting", "validate_frame");
+        let dir = crate::test_scratch::SCRATCH.dir("accounting", "validate_frame");
         let path = dir.join("journal.jsonl");
         let plan = plan("100-3");
         let opened = JournalRecord::Opened {
@@ -1506,7 +1506,7 @@ mod journal_tests {
 
     #[test]
     fn replay_checks_lane_lifetime_and_accepts_the_legacy_shape() {
-        let dir = brokkr_test_scratch::scratch("accounting", "validate_lanes");
+        let dir = crate::test_scratch::SCRATCH.dir("accounting", "validate_lanes");
         let path = dir.join("journal.jsonl");
         let marker = dir.join(WATCHDOG_FILE);
         let plan = plan("100-3");
@@ -1551,7 +1551,7 @@ mod journal_tests {
 
     #[test]
     fn quota_rejects_a_whole_record_and_keeps_the_first_error() {
-        let dir = brokkr_test_scratch::scratch("accounting", "journal_quota");
+        let dir = crate::test_scratch::SCRATCH.dir("accounting", "journal_quota");
         let path = dir.join("journal.jsonl");
         let opened = JournalRecord::Opened {
             run_id: "100-3".into(),

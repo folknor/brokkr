@@ -30,6 +30,9 @@ mod worker;
 mod deploy_tests;
 #[cfg(test)]
 mod tests;
+// The server is a bin of the root package, at the checkout root.
+#[cfg(test)]
+brokkr_test_scratch::declare!(SCRATCH, root = ".");
 
 use std::io;
 use std::net::SocketAddr;

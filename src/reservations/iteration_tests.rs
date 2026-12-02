@@ -37,7 +37,7 @@ fn spawn(console: &ConsoleSession, call: Call, script: &str, args: &[&Path]) -> 
 }
 
 fn fixture(name: &str) -> (PathBuf, PathBuf) {
-    let root = brokkr_test_scratch::scratch("reservations", name);
+    let root = crate::test_scratch::SCRATCH.dir("reservations", name);
     let input = root.join("in.txt");
     std::fs::write(&input, b"input\n").unwrap();
     (root, input)
@@ -178,7 +178,7 @@ fn scratch_creation_respects_a_sibling_borrow() {
 fn the_veto_follows_an_input_spelling_retargeted_since_admission() {
     let console = &ConsoleSession::new();
     let _lock = crate::test_scratch::process_global_lock();
-    let root = brokkr_test_scratch::scratch("reservations", "iteration-retarget");
+    let root = crate::test_scratch::SCRATCH.dir("reservations", "iteration-retarget");
     std::fs::create_dir_all(root.join("a/b")).unwrap();
     std::fs::write(root.join("a/in.txt"), b"x").unwrap();
     let link = root.join("link");

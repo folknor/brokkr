@@ -245,7 +245,7 @@ mod tests {
 
     #[test]
     fn missing_leaf_uses_its_mount_and_a_dangling_symlink_is_unknown() {
-        let root = brokkr_test_scratch::scratch("storage", "ancestor");
+        let root = crate::test_scratch::SCRATCH.dir("storage", "ancestor");
         let missing = root.join("missing");
         let dangling = root.join("dangling");
         std::os::unix::fs::symlink(&missing, &dangling).unwrap();

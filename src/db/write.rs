@@ -435,7 +435,7 @@ mod tests {
     #[test]
     fn db_open_and_insert_roundtrip() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = brokkr_test_scratch::scratch("db-write", "db_open_insert_roundtrip");
+        let dir = crate::test_scratch::SCRATCH.dir("db-write", "db_open_insert_roundtrip");
         let db_path = dir.join("test.db");
         // Clean up from previous runs.
         drop(std::fs::remove_file(&db_path));
@@ -500,7 +500,7 @@ mod tests {
     #[test]
     fn a_row_qualifier_is_folded_into_the_stored_arm_key() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = brokkr_test_scratch::scratch("db-write", "arm_qualifier_folded");
+        let dir = crate::test_scratch::SCRATCH.dir("db-write", "arm_qualifier_folded");
         let db_path = dir.join("test.db");
         drop(std::fs::remove_file(&db_path));
         let db = ResultsDb::open(&db_path).expect("open db");
@@ -558,7 +558,7 @@ mod tests {
 
     #[test]
     fn db_migrations_are_idempotent() {
-        let dir = brokkr_test_scratch::scratch("db-write", "db_migrations_idempotent");
+        let dir = crate::test_scratch::SCRATCH.dir("db-write", "db_migrations_idempotent");
         let db_path = dir.join("test.db");
         drop(std::fs::remove_file(&db_path));
 
@@ -619,7 +619,9 @@ mod tests {
     #[test]
     fn later_kv_pair_wins_a_key_collision() {
         let console = &crate::output::ConsoleSession::new();
-        let db_path = brokkr_test_scratch::scratch("db-write", "kv_last_wins").join("t.db");
+        let db_path = crate::test_scratch::SCRATCH
+            .dir("db-write", "kv_last_wins")
+            .join("t.db");
         let db = ResultsDb::open(&db_path).expect("open");
         let row = kv_row(
             vec![
@@ -635,7 +637,9 @@ mod tests {
     #[test]
     fn thread_summary_yields_to_row_kv() {
         let console = &crate::output::ConsoleSession::new();
-        let db_path = brokkr_test_scratch::scratch("db-write", "kv_thread_summary").join("t.db");
+        let db_path = crate::test_scratch::SCRATCH
+            .dir("db-write", "kv_thread_summary")
+            .join("t.db");
         let db = ResultsDb::open(&db_path).expect("open");
         let hp = HotpathData {
             functions: Vec::new(),
@@ -652,7 +656,9 @@ mod tests {
     #[test]
     fn mixed_precision_iteration_walls_round_trip() {
         let console = &crate::output::ConsoleSession::new();
-        let db_path = brokkr_test_scratch::scratch("db-write", "mixed_iter_walls").join("t.db");
+        let db_path = crate::test_scratch::SCRATCH
+            .dir("db-write", "mixed_iter_walls")
+            .join("t.db");
         let db = ResultsDb::open(&db_path).expect("open");
         let mut row = kv_row(Vec::new(), None);
         row.iterations = vec![Wall::LegacyMillis(1), Wall::from_micros(1_200)];
@@ -670,7 +676,9 @@ mod tests {
     #[test]
     fn delete_by_uuid_removes_exactly_one_run() {
         let console = &crate::output::ConsoleSession::new();
-        let db_path = brokkr_test_scratch::scratch("db-write", "delete_exact").join("t.db");
+        let db_path = crate::test_scratch::SCRATCH
+            .dir("db-write", "delete_exact")
+            .join("t.db");
         let db = ResultsDb::open(&db_path).expect("open");
         let (full, short) = db.insert(&kv_row(Vec::new(), None)).expect("insert");
         let (other, _) = db.insert(&kv_row(Vec::new(), None)).expect("insert");
@@ -696,8 +704,9 @@ mod tests {
     // table with no reference at all would keep orphans.
     #[test]
     fn delete_by_uuid_handles_legacy_child_tables_without_cascade() {
-        let db_path =
-            brokkr_test_scratch::scratch("db-write", "delete_legacy_children").join("t.db");
+        let db_path = crate::test_scratch::SCRATCH
+            .dir("db-write", "delete_legacy_children")
+            .join("t.db");
         let db = ResultsDb::open(&db_path).expect("open");
         db.conn
             .execute_batch(
@@ -741,7 +750,7 @@ mod tests {
     #[test]
     fn current_result_children_are_covered_by_the_cascade_graph()
     -> Result<(), crate::error::DevError> {
-        let path = brokkr_test_scratch::scratch_path("db-write", "cascade_graph");
+        let path = crate::test_scratch::SCRATCH.path("db-write", "cascade_graph");
         let db = ResultsDb::open(&path)?;
         let mut graph = db.conn.prepare(
             "WITH RECURSIVE cascade(name) AS (
@@ -770,7 +779,9 @@ mod tests {
 
     #[test]
     fn fresh_db_has_uuid_index() {
-        let db_path = brokkr_test_scratch::scratch("db-write", "uuid_index").join("t.db");
+        let db_path = crate::test_scratch::SCRATCH
+            .dir("db-write", "uuid_index")
+            .join("t.db");
         let db = ResultsDb::open(&db_path).expect("open");
         let count: i64 = db
             .conn

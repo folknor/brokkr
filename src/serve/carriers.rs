@@ -217,7 +217,7 @@ mod tests {
 
     #[test]
     fn an_unreadable_visible_process_does_not_retire_a_serve() {
-        let procfs = brokkr_test_scratch::scratch("serve_carriers", "incomplete_scan");
+        let procfs = crate::test_scratch::SCRATCH.dir("serve_carriers", "incomplete_scan");
         let process = procfs.join("101");
         std::fs::create_dir(&process).unwrap();
         let stat = process.join("stat");

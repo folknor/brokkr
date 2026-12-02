@@ -638,7 +638,7 @@ mod tests {
             return;
         }
 
-        let root = brokkr_test_scratch::scratch("results-cmd", "sidecar-only");
+        let root = crate::test_scratch::SCRATCH.dir("results-cmd", "sidecar-only");
         let path = sidecar_db_path(&root);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let sidecar = db::sidecar::SidecarDb::open(&path).unwrap();
@@ -677,7 +677,7 @@ mod tests {
     #[test]
     fn archived_library_and_cli_rows_use_the_median_of_paired_ratios() {
         let console = &crate::output::ConsoleSession::new();
-        let path = brokkr_test_scratch::scratch_path("results-cmd", "library.db");
+        let path = crate::test_scratch::SCRATCH.path("results-cmd", "library.db");
         let results = db::ResultsDb::open(&path).unwrap();
         let store = |command: &str, us: [i64; 3], kv: Vec<db::KvPair>| {
             let row = db::RunRowBuilder::new()

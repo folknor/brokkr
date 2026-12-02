@@ -36,7 +36,9 @@ fn a_minted_request_is_valid_and_carries_the_action() {
 #[test]
 fn a_missing_store_is_an_error_and_is_not_created() {
     let console = &ConsoleSession::new();
-    let path = brokkr_test_scratch::scratch("bench_marking", "missing").join("bench.db");
+    let path = crate::test_scratch::SCRATCH
+        .dir("bench_marking", "missing")
+        .join("bench.db");
     let request = mint(&MarkAction::Unretire { name: "cat".into() }, "pbfhogg").unwrap();
     let error = local(console, &path, &request, &subject()).unwrap_err();
     assert!(error.to_string().contains("no bench store"), "{error}");
@@ -46,7 +48,9 @@ fn a_missing_store_is_an_error_and_is_not_created() {
 #[test]
 fn retire_lands_once_replays_as_already_applied_and_refusals_are_final() {
     let console = &ConsoleSession::new();
-    let path = brokkr_test_scratch::scratch("bench_marking", "retire").join("bench.db");
+    let path = crate::test_scratch::SCRATCH
+        .dir("bench_marking", "retire")
+        .join("bench.db");
     Store::open(&path)
         .unwrap()
         .publish(&run(1, "cat", 'a', 1_000, 500))
@@ -83,7 +87,9 @@ fn retire_lands_once_replays_as_already_applied_and_refusals_are_final() {
 #[test]
 fn a_run_prefix_resolves_to_one_full_uuid_or_is_refused() {
     let console = &ConsoleSession::new();
-    let path = brokkr_test_scratch::scratch("bench_marking", "resolve").join("bench.db");
+    let path = crate::test_scratch::SCRATCH
+        .dir("bench_marking", "resolve")
+        .join("bench.db");
     let mut store = Store::open(&path).unwrap();
     let one = run(1, "cat", 'a', 1_000, 500);
     store.publish(&one).unwrap();

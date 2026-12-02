@@ -1906,7 +1906,7 @@ mod tests {
     fn fifo_parses_pbfhogg_golden_lines() {
         let console = &crate::output::ConsoleSession::new();
         use std::io::Write;
-        let dir = brokkr_test_scratch::scratch("sidecar", "pbfhogg_goldens");
+        let dir = crate::test_scratch::SCRATCH.dir("sidecar", "pbfhogg_goldens");
         let mut fifo = SidecarFifo::create(
             console,
             &dir,
@@ -1944,7 +1944,7 @@ mod tests {
     fn a_capture_keeps_one_arrival_order_and_counts_every_call_it_saw() {
         let console = &crate::output::ConsoleSession::new();
         use std::io::Write;
-        let dir = brokkr_test_scratch::scratch("sidecar", "fifo_arrival");
+        let dir = crate::test_scratch::SCRATCH.dir("sidecar", "fifo_arrival");
         let mut fifo = SidecarFifo::create(
             console,
             &dir,
@@ -2005,7 +2005,7 @@ mod tests {
     #[test]
     fn a_fifo_read_error_marks_the_capture_incomplete() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = brokkr_test_scratch::scratch("sidecar", "fifo_read_error");
+        let dir = crate::test_scratch::SCRATCH.dir("sidecar", "fifo_read_error");
         let mut fifo = SidecarFifo::create(
             console,
             &dir,
@@ -2025,7 +2025,7 @@ mod tests {
     fn fifo_discards_a_fragment_left_at_writer_close() {
         let console = &crate::output::ConsoleSession::new();
         use std::io::Write;
-        let dir = brokkr_test_scratch::scratch("sidecar", "fifo_fragment");
+        let dir = crate::test_scratch::SCRATCH.dir("sidecar", "fifo_fragment");
         let mut fifo = SidecarFifo::create(
             console,
             &dir,
@@ -2080,7 +2080,7 @@ mod tests {
     fn the_last_drain_is_bounded_and_marks_what_it_left_unread() {
         let console = &crate::output::ConsoleSession::new();
         use std::io::Write;
-        let dir = brokkr_test_scratch::scratch("sidecar", "fifo_final_budget");
+        let dir = crate::test_scratch::SCRATCH.dir("sidecar", "fifo_final_budget");
         let mut fifo = SidecarFifo::create(
             console,
             &dir,
@@ -2124,7 +2124,7 @@ mod tests {
     fn a_drain_stops_at_its_byte_budget_and_resumes_the_cut_line() {
         let console = &crate::output::ConsoleSession::new();
         use std::io::Write;
-        let dir = brokkr_test_scratch::scratch("sidecar", "fifo_budget");
+        let dir = crate::test_scratch::SCRATCH.dir("sidecar", "fifo_budget");
         let mut fifo = SidecarFifo::create(
             console,
             &dir,
@@ -2196,7 +2196,7 @@ mod tests {
     #[test]
     fn each_fifo_gets_a_fresh_name_the_sweep_leaves_while_it_lives() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = brokkr_test_scratch::scratch("sidecar", "fresh_names");
+        let dir = crate::test_scratch::SCRATCH.dir("sidecar", "fresh_names");
         let a = SidecarFifo::create(
             console,
             &dir,

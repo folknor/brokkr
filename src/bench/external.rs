@@ -129,7 +129,7 @@ mod tests {
 
     #[test]
     fn a_name_is_looked_up_on_the_childs_path_and_a_path_is_taken_as_given() {
-        let root = brokkr_test_scratch::scratch("bench_external", "resolve");
+        let root = crate::test_scratch::SCRATCH.dir("bench_external", "resolve");
         let first = root.join("first");
         let second = root.join("second");
         std::fs::create_dir_all(&first).unwrap();
@@ -172,7 +172,7 @@ mod tests {
 
     #[test]
     fn an_observation_digests_a_regular_file_and_never_reads_a_fifo() {
-        let root = brokkr_test_scratch::scratch("bench_external", "observe");
+        let root = crate::test_scratch::SCRATCH.dir("bench_external", "observe");
         let file = root.join("tool");
         script(&file, 0o755);
         let ExecutableIdentity::Digest { digest } = observe(&file) else {

@@ -368,7 +368,7 @@ mod tests {
 
     #[test]
     fn a_reference_is_usable_only_complete_at_the_requested_width() {
-        let dir = brokkr_test_scratch::scratch("litehtml_reference", "inspect");
+        let dir = crate::test_scratch::SCRATCH.dir("litehtml_reference", "inspect");
         write_reference(&dir, META_800);
         assert_eq!(inspect(&dir, 800).unwrap(), Inspection::Unidentified);
         match inspect(&dir, 720).unwrap() {
@@ -407,7 +407,7 @@ mod tests {
     #[test]
     fn adopting_assigns_an_id_and_keeps_the_capture_fields() {
         let console = &crate::output::ConsoleSession::new();
-        let root = brokkr_test_scratch::scratch("litehtml_reference", "adopt");
+        let root = crate::test_scratch::SCRATCH.dir("litehtml_reference", "adopt");
         let source = root.join("legacy");
         let dir = root.join("managed");
         std::fs::create_dir(&source).unwrap();
@@ -432,7 +432,7 @@ mod tests {
     #[test]
     fn publishing_replaces_the_reference_with_a_new_identity() {
         let console = &crate::output::ConsoleSession::new();
-        let root = brokkr_test_scratch::scratch("litehtml_reference", "publish");
+        let root = crate::test_scratch::SCRATCH.dir("litehtml_reference", "publish");
         let dir = root.join("fixture");
         let staging = root.join("staging");
         let old = seed_published(console, &root, &dir);
@@ -453,7 +453,7 @@ mod tests {
     #[test]
     fn an_incomplete_or_wrong_width_capture_leaves_the_published_reference_alone() {
         let console = &crate::output::ConsoleSession::new();
-        let root = brokkr_test_scratch::scratch("litehtml_reference", "refuse");
+        let root = crate::test_scratch::SCRATCH.dir("litehtml_reference", "refuse");
         let dir = root.join("fixture");
         let staging = root.join("staging");
         let old = seed_published(console, &root, &dir);
@@ -471,7 +471,7 @@ mod tests {
     #[test]
     fn corrupt_staged_artifacts_leave_the_published_reference_usable() {
         let console = &crate::output::ConsoleSession::new();
-        let root = brokkr_test_scratch::scratch("litehtml_reference", "corrupt");
+        let root = crate::test_scratch::SCRATCH.dir("litehtml_reference", "corrupt");
         let dir = root.join("fixture");
         let staging = root.join("staging");
         let id = seed_published(console, &root, &dir);
@@ -491,7 +491,7 @@ mod tests {
     #[test]
     fn an_artifact_edit_invalidates_the_same_reference_id() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = brokkr_test_scratch::scratch("litehtml_reference", "edit");
+        let dir = crate::test_scratch::SCRATCH.dir("litehtml_reference", "edit");
         seed_published(console, &dir, &dir);
         std::fs::write(
             dir.join(JSON),
@@ -507,7 +507,7 @@ mod tests {
     #[test]
     fn an_interrupted_publish_leaves_no_usable_reference() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = brokkr_test_scratch::scratch("litehtml_reference", "interrupted");
+        let dir = crate::test_scratch::SCRATCH.dir("litehtml_reference", "interrupted");
         seed_published(console, &dir, &dir);
         // The state publish leaves between retiring the sidecar and moving the
         // new one in: artifacts of either generation, no marker.

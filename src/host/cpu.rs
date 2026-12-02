@@ -132,7 +132,7 @@ mod tests {
 
     #[test]
     fn frequency_limits_follow_the_candidate_cpus() {
-        let root = brokkr_test_scratch::scratch("host_cpu", "frequency_limits");
+        let root = crate::test_scratch::SCRATCH.dir("host_cpu", "frequency_limits");
         for (cpu, min, max) in [
             (0, "800000", "3000000"),
             (7, "4000000", "3000000"),

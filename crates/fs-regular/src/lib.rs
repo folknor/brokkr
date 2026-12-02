@@ -350,6 +350,9 @@ pub fn is_over_limit(error: &io::Error) -> bool {
 }
 
 #[cfg(test)]
+brokkr_test_scratch::declare!(SCRATCH, root = "../..");
+
+#[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
@@ -358,7 +361,7 @@ mod tests {
 
     #[test]
     fn a_regular_open_refuses_special_files_before_opening_them() {
-        let root = brokkr_test_scratch::scratch("fs_regular", "open_regular");
+        let root = crate::SCRATCH.dir("fs_regular", "open_regular");
         let socket = root.join("socket");
         // The scratch path can exceed SUN_LEN, so bind through a short
         // procfs name for the directory.
@@ -405,7 +408,7 @@ mod tests {
 
     #[test]
     fn a_bounded_regular_read_refuses_fifos_and_oversize() {
-        let root = brokkr_test_scratch::scratch("fs_regular", "read_regular");
+        let root = crate::SCRATCH.dir("fs_regular", "read_regular");
         let fifo = root.join("fifo");
         let c_path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
         // SAFETY: the path is a live NUL-terminated string.
@@ -458,7 +461,7 @@ mod tests {
 
     #[test]
     fn the_reopen_runs_only_under_a_procfs_root() {
-        let root = brokkr_test_scratch::scratch("fs_regular", "proc_root");
+        let root = crate::SCRATCH.dir("fs_regular", "proc_root");
         // A plain directory, as in a chroot without procfs, fails the type.
         assert!(
             ProcCandidate::open_path(&root)

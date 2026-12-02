@@ -381,7 +381,7 @@ mod verify_tests {
     #[test]
     fn snapshot_drift_names_changed_and_missing_files() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = brokkr_test_scratch::scratch("prepare", "snapshot_drift");
+        let dir = crate::test_scratch::SCRATCH.dir("prepare", "snapshot_drift");
         let (same, changed, gone) = (dir.join("same"), dir.join("changed"), dir.join("gone"));
         for p in [&same, &changed, &gone] {
             std::fs::write(p, b"before").unwrap();
@@ -419,7 +419,7 @@ mod verify_tests {
     /// certified the file the next build then replaced.
     #[test]
     fn verification_hashes_after_every_resolution_is_built() {
-        let dir = brokkr_test_scratch::scratch("prepare", "verify_after_all_builds");
+        let dir = crate::test_scratch::SCRATCH.dir("prepare", "verify_after_all_builds");
         let p = prepared_from(
             &dir,
             &[("a", b"a planned"), ("b", b"b planned")],
@@ -448,7 +448,7 @@ mod verify_tests {
         assert!(err.contains("different content"), "{err}");
 
         // Untouched, the same plan verifies.
-        let dir = brokkr_test_scratch::scratch("prepare", "verify_untouched");
+        let dir = crate::test_scratch::SCRATCH.dir("prepare", "verify_untouched");
         let p = prepared_from(&dir, &[("a", b"a planned")], &[None]);
         verify_lane_with(
             &s,
@@ -469,7 +469,7 @@ mod verify_tests {
     /// is drift, though every test executable is unchanged.
     #[test]
     fn verification_covers_the_runtime_index() {
-        let dir = brokkr_test_scratch::scratch("prepare", "verify_runtime_index");
+        let dir = crate::test_scratch::SCRATCH.dir("prepare", "verify_runtime_index");
         let mut p = prepared_from(&dir, &[("a", b"a planned")], &[None]);
         let support = dir.join("server");
         std::fs::write(&support, b"planned server").unwrap();
@@ -499,7 +499,7 @@ mod verify_tests {
 
     #[test]
     fn re_verification_holds_out_excluded_binaries() {
-        let root = brokkr_test_scratch::scratch("binaries", "drift_exclusion");
+        let root = crate::test_scratch::SCRATCH.dir("binaries", "drift_exclusion");
         let kept_exe = root.join("kept");
         let slow_exe = root.join("slow_parse");
         std::fs::write(&kept_exe, b"kept").unwrap();

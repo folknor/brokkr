@@ -416,7 +416,7 @@ mod tests {
     #[test]
     fn a_record_round_trips_and_an_empty_one_is_removed() {
         let console = &crate::output::ConsoleSession::new();
-        let state = brokkr_test_scratch::scratch("install_step_registry", "round_trip");
+        let state = crate::test_scratch::SCRATCH.dir("install_step_registry", "round_trip");
         let registry = Registry::at(state.clone(), state.join("install"));
         let owner = Owner {
             project: "p".into(),
@@ -442,7 +442,7 @@ mod tests {
     #[test]
     fn a_record_for_another_destination_is_refused() {
         let console = &crate::output::ConsoleSession::new();
-        let state = brokkr_test_scratch::scratch("install_step_registry", "mismatch");
+        let state = crate::test_scratch::SCRATCH.dir("install_step_registry", "mismatch");
         let registry = Registry::at(state.clone(), state.join("install"));
         registry
             .store(
@@ -513,7 +513,7 @@ mod tests {
         relative.destination = "/x/../y".into();
         assert!(relative.validate().is_err());
 
-        let state = brokkr_test_scratch::scratch("install_step_registry", "invalid");
+        let state = crate::test_scratch::SCRATCH.dir("install_step_registry", "invalid");
         let registry = Registry::at(state.clone(), state.join("install"));
         std::fs::create_dir_all(state.join("install")).unwrap();
         let text = serde_json::to_string(&journaled("../escape")).unwrap();

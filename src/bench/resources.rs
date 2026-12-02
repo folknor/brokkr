@@ -438,7 +438,7 @@ mod tests {
     fn handles_drive_an_iteration() {
         let console = &crate::output::ConsoleSession::new();
         let _lock = crate::test_scratch::process_global_lock();
-        let root = brokkr_test_scratch::scratch("bench_resources", "drive");
+        let root = crate::test_scratch::SCRATCH.dir("bench_resources", "drive");
         let input = root.join("in.txt");
         std::fs::write(&input, b"x").unwrap();
         let mut resources =

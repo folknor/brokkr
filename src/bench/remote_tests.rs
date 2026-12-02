@@ -172,7 +172,9 @@ fn client(server: &ResultsServer) -> Client {
 
 /// A real store behind the wire, as the server runs it.
 fn backed_by(name: &str) -> impl FnMut(&Seen) -> Reply + Send + 'static {
-    let path = brokkr_test_scratch::scratch("bench_remote", name).join("bench.db");
+    let path = crate::test_scratch::SCRATCH
+        .dir("bench_remote", name)
+        .join("bench.db");
     let mut store = super::super::evidence::open_store(&path).unwrap();
     move |seen| {
         if seen.method == "GET" {
@@ -543,8 +545,9 @@ fn the_probe_refuses_another_protocol_and_a_run_answer_must_load_what_was_asked(
             ),
             wire::Request::Run { .. } => {
                 let run = stored.get_or_insert_with(|| {
-                    let path =
-                        brokkr_test_scratch::scratch("bench_remote", "summary").join("bench.db");
+                    let path = crate::test_scratch::SCRATCH
+                        .dir("bench_remote", "summary")
+                        .join("bench.db");
                     let mut store = super::super::evidence::open_store(&path).unwrap();
                     store.publish(&run(7, "cat", 'a', 1, 2)).unwrap();
                     store

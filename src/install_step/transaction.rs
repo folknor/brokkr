@@ -901,10 +901,9 @@ mod tests {
     }
 
     fn fixture(name: &str) -> Fixture {
-        let root = std::fs::canonicalize(brokkr_test_scratch::scratch(
-            "install_step_transaction",
-            name,
-        ))
+        let root = std::fs::canonicalize(
+            crate::test_scratch::SCRATCH.dir("install_step_transaction", name),
+        )
         .unwrap();
         let source = root.join("src");
         std::fs::create_dir_all(&source).unwrap();

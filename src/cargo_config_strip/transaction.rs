@@ -598,7 +598,7 @@ mod tests {
     use super::*;
 
     fn cargo_dir(test: &str) -> PathBuf {
-        let root = brokkr_test_scratch::scratch("cargo_config_strip", test);
+        let root = crate::test_scratch::SCRATCH.dir("cargo_config_strip", test);
         let dir = root.join(".cargo");
         std::fs::create_dir_all(&dir).unwrap();
         dir

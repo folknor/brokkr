@@ -661,7 +661,8 @@ mod tests {
     #[cfg(launch_helper)]
     #[test]
     fn the_embedded_helper_writes_a_decodable_probe_record() {
-        let root = brokkr_test_scratch::scratch("launch", "probe-round-trip")
+        let root = crate::test_scratch::SCRATCH
+            .dir("launch", "probe-round-trip")
             .canonicalize()
             .unwrap();
         let helper = root.join("brokkr-launch");
@@ -713,7 +714,7 @@ mod tests {
 
     #[test]
     fn same_file_and_same_snapshot_bytes_are_both_required() {
-        let dir = brokkr_test_scratch::scratch("launch", "probe-executable");
+        let dir = crate::test_scratch::SCRATCH.dir("launch", "probe-executable");
         let built = dir.join("built");
         let alias = dir.join("alias");
         let snapshot = dir.join("snapshot");
@@ -744,7 +745,7 @@ mod tests {
     #[test]
     fn a_missing_or_malformed_probe_names_the_record_even_when_cargo_reports_fresh() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = brokkr_test_scratch::scratch("launch", "missing-probe");
+        let dir = crate::test_scratch::SCRATCH.dir("launch", "missing-probe");
         let probe = Probe {
             console: console.clone(),
             record: dir.join("unwritten"),
@@ -873,7 +874,7 @@ mod tests {
     #[test]
     fn the_peer_launcher_applies_the_callers_changes_over_the_record() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = brokkr_test_scratch::scratch("launch", "peer-merge");
+        let dir = crate::test_scratch::SCRATCH.dir("launch", "peer-merge");
         let pairs = |list: &[(&str, &str)]| -> FullEnv {
             list.iter()
                 .map(|(k, v)| ((*k).into(), (*v).into()))
