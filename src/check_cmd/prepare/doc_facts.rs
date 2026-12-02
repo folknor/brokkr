@@ -214,3 +214,70 @@ pub(crate) fn sweep_doc_facts(
         .collect();
     workspace_doc_facts(console, project_root, &env_refs)
 }
+
+#[cfg(test)]
+mod doc_facts_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::super::fixtures::{planned, selected};
+    use super::*;
+    use crate::check_cmd::LaneIdx;
+
+    /// The doctest obligation comes from the selected targets' metadata. A
+    /// library with `test = true, doctest = false` has a harness and no
+    /// doctests - requiring a rustdoc stream there failed a healthy carrier;
+    /// one with `test = false, doctest = true` has doctests and no harness -
+    /// a carrier presenting no rustdoc stream there counted as completed.
+    #[test]
+    fn the_doctest_obligation_follows_cargo_metadata_not_harnesses() {
+        let console = &crate::output::ConsoleSession::new();
+        let lib = |name: &str, test: bool, doctest: bool| {
+            serde_json::json!({
+                "id": format!("path+file:///x/{name}#{name}@0.1.0"),
+                "name": name,
+                "targets": [{
+                    "name": name, "kind": ["lib"], "crate_types": ["lib"],
+                    "test": test, "doctest": doctest,
+                }],
+            })
+        };
+        let meta = serde_json::json!({
+            "packages": [
+                lib("harness_only", true, false),
+                lib("doc_only", false, true),
+                {
+                    "id": "path+file:///x/cdy#cdy@0.1.0", "name": "cdy",
+                    "targets": [{ "name": "cdy", "kind": ["cdylib"], "crate_types": ["cdylib"], "doctest": true }],
+                },
+            ],
+            "workspace_members": [
+                "path+file:///x/harness_only#harness_only@0.1.0",
+                "path+file:///x/doc_only#doc_only@0.1.0",
+                "path+file:///x/cdy#cdy@0.1.0",
+            ],
+            "workspace_default_members": ["path+file:///x/harness_only#harness_only@0.1.0"],
+        });
+        let meta: crate::cargo::metadata::CargoMetadata = serde_json::from_value(meta).unwrap();
+        let facts = DocFacts::from_metadata(&meta);
+        let only = |pkg: &str| Selection::Explicit(vec![pkg.into()]);
+        assert!(
+            !facts.obliges(&only("harness_only")),
+            "a library harness without doctests obliges nothing"
+        );
+        assert!(
+            facts.obliges(&only("doc_only")),
+            "doctests without a library harness oblige a stream"
+        );
+        assert!(!facts.obliges(&only("cdy")), "rustdoc tests no cdylib");
+        // The default selection is the default members; an exclusion list is
+        // the whole workspace less it; an override replaces both.
+        assert!(!facts.obliges(&Selection::Bare));
+        assert!(facts.obliges(&Selection::WorkspaceExcluding(vec!["cdy".into()])));
+        let narrowed = selected(
+            console,
+            &[planned(crate::profile::SweepDecl::default())],
+            &["doc_only"],
+        );
+        assert!(facts.obliges(narrowed.attempt(LaneIdx::new(0)).unwrap().selection()));
+    }
+}

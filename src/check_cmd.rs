@@ -47,8 +47,6 @@ impl Benches<'_> {
     }
 }
 
-#[cfg(test)]
-use crate::test_runner::hash_file;
 use verdict::{FinishInput, finish_check, run_stop};
 pub(crate) use verdict::{TestTiming, emit_timings};
 

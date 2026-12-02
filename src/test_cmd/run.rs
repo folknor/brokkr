@@ -703,18 +703,21 @@ pub(super) fn launch_drift(
 #[cfg(test)]
 pub(super) fn sweep_drift(
     prepared: &ReadySweep<'_>,
-    build: impl FnMut(
+    mut build: impl FnMut(
         usize,
-    )
-        -> Result<(Vec<check_cmd::TestBinary>, check_cmd::BuildRuntimeIndex), DevError>,
+    ) -> Result<
+        (Vec<check_cmd::TestBinary>, check_cmd::BuildRuntimeIndex),
+        DevError,
+    >,
     support: &[check_cmd::SupportArtifact],
 ) -> Result<Vec<String>, DevError> {
-    let resolutions = if prepared.focused.is_some() {
-        &[None][..]
+    let (rebuilt, index) = if prepared.focused.is_some() {
+        let (binaries, index) = build(0)?;
+        (vec![(None, binaries)], index)
     } else {
-        &[]
+        (Vec::new(), check_cmd::BuildRuntimeIndex::default())
     };
-    sweep_drift_check(prepared).run(resolutions, build, support)
+    sweep_drift_check(prepared).compare_built(&rebuilt, &index, support)
 }
 
 fn sweep_drift_check<'a>(prepared: &'a ReadySweep<'_>) -> check_cmd::DriftCheck<'a> {

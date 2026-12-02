@@ -348,13 +348,12 @@ mod universe_tests {
 
     use super::super::super::selection::{PhaseSelection, SelectionPhase};
     use super::super::super::{FeatureOracle, LaneIdx, features};
-    use super::{ResolutionRun, shape_enumeration_args};
+    use super::super::fixtures::{listing_harness, planned};
+    use super::{
+        ResolutionRun, shape_enumeration_args, universe_from_binaries, universe_selectors,
+    };
     use crate::config::FeatureUnification;
     use crate::profile::{PlannedSweep, SweepDecl};
-
-    fn planned(declaration: SweepDecl) -> PlannedSweep {
-        PlannedSweep::resolve(declaration, false)
-    }
 
     #[test]
     fn enumeration_selection_carries_the_lint_allows() {
@@ -443,5 +442,49 @@ mod universe_tests {
             "--features".to_owned(),
             "piners-vm/opcode-counts,piners-strategy/hotpath".to_owned()
         ]));
+    }
+
+    /// Two lanes of one build shape that select different targets: the
+    /// shape's universe enumerates both lanes' selectors, so a `test = false`
+    /// target either one names is in it. A doc-only lane contributes nothing.
+    #[test]
+    fn a_shapes_universe_enumerates_every_lanes_selectors() {
+        let lane = |label: &str, targets: Vec<crate::profile::TargetSelector>| {
+            planned(crate::profile::SweepDecl {
+                label: label.into(),
+                filters: crate::profile::LaneFilters {
+                    targets,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+        };
+        let manual =
+            crate::profile::TargetSelector::Test(crate::profile::TargetName::new("manual"));
+        let sweeps = [
+            lane("libs", vec![crate::profile::TargetSelector::Lib]),
+            lane(
+                "manual",
+                vec![manual.clone(), crate::profile::TargetSelector::Lib],
+            ),
+            lane("plain", Vec::new()),
+        ];
+        let union = universe_selectors(&sweeps);
+        assert_eq!(union.len(), 1, "one build shape");
+        assert_eq!(
+            union.values().next().unwrap(),
+            &vec![crate::profile::TargetSelector::Lib, manual]
+        );
+    }
+
+    /// The certifying universe lists every binary of the shape, a custom
+    /// harness included.
+    #[test]
+    fn the_universe_lists_a_harness_false_target() {
+        let console = &crate::output::ConsoleSession::new();
+        let (_dir, _calls, target, runtime) = listing_harness("universe_harness_listing");
+        let u =
+            universe_from_binaries(console, std::slice::from_ref(&target), &[], &runtime).unwrap();
+        assert_eq!(u.binaries[0].1, vec!["alpha".to_owned()]);
     }
 }
