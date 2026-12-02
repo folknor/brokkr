@@ -1,0 +1,19 @@
+# The `.brokkr.build_info` ELF stamp reader, shared by the brokkr CLI and
+# brokkr-results-server.
+[package]
+name = "brokkr-build-stamp"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+libc.workspace = true
+brokkr-paths = { path = "../paths" }
+brokkr-provenance = { path = "../provenance" }
+
+[lints]
+workspace = true

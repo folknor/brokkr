@@ -4,8 +4,8 @@
 # lint policy below.
 [workspace]
 resolver = "3"
-members = ["crates/bench-store", "crates/cargo-flags", "crates/lock", "crates/policy", "crates/results-client", "crates/sqlite"]
-default-members = [".", "crates/bench-store", "crates/cargo-flags", "crates/lock", "crates/policy", "crates/results-client", "crates/sqlite"]
+members = ["crates/bench-store", "crates/build-stamp", "crates/cargo-flags", "crates/fs-regular", "crates/lock", "crates/paths", "crates/policy", "crates/provenance", "crates/results-client", "crates/server-policy", "crates/sqlite"]
+default-members = [".", "crates/bench-store", "crates/build-stamp", "crates/cargo-flags", "crates/fs-regular", "crates/lock", "crates/paths", "crates/policy", "crates/provenance", "crates/results-client", "crates/server-policy", "crates/sqlite"]
 
 [workspace.package]
 edition = "2024"
@@ -71,6 +71,14 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 libc.workspace = true
 brokkr-policy = { path = "crates/policy" }
+# Small shared leaves (each crate's manifest says who shares it): operator
+# path display, Git provenance, the ELF build stamp, pinned regular-file
+# opens and the results server's policy catalogues.
+brokkr-paths = { path = "crates/paths" }
+brokkr-provenance = { path = "crates/provenance" }
+brokkr-build-stamp = { path = "crates/build-stamp" }
+brokkr-fs-regular = { path = "crates/fs-regular" }
+brokkr-server-policy = { path = "crates/server-policy" }
 # The bench store, shared with brokkr-results-server (crates/bench-store).
 brokkr-bench-store = { path = "crates/bench-store" }
 # The SQLite lifecycle and the flag codec, shared by the bench store and the
@@ -167,6 +175,9 @@ ureq.workspace = true
 [build-dependencies]
 # The build script reads the shipped companion names from the bin targets above.
 toml.workspace = true
+# Git object IDs and cleanliness for the version string, shared with the
+# runtime (crates/provenance).
+brokkr-provenance = { path = "crates/provenance" }
 
 [target.'cfg(unix)'.build-dependencies]
 # The build script shares the runtime's pipe poll and bounds Git group cleanup.

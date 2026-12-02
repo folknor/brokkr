@@ -30,8 +30,9 @@
 //! refusal breaks someone's build, a wrong pass costs one reap cycle.
 //!
 //! Self-contained: no clap, no history row, no brokkr modules beyond the
-//! small `brokkr_lock` and `brokkr_policy` crates and the few files mounted
-//! by path below. It reads nothing from `/proc`: process ancestry plays no
+//! small `brokkr_lock`, `brokkr_policy` and std-only `brokkr_paths` crates
+//! (diagnostics render paths without a project anchor) and the few files
+//! mounted by path below. It reads nothing from `/proc`: process ancestry plays no
 //! part in the decision (see the note above [`probe_hold`]).
 
 use std::ffi::{OsStr, OsString};
@@ -64,11 +65,6 @@ mod decision_probe;
 #[allow(dead_code)] // The guard clears a flag; the launcher's duplication goes unused here.
 #[path = "../process/exec_fd.rs"]
 mod exec_fd;
-
-// Guard diagnostics have no project anchor.
-#[allow(dead_code)]
-#[path = "../output/paths.rs"]
-mod output;
 
 // The lock protocol crate keeps the guard and the holder on the same wire
 // literals, tokens, HOME rules and lock layout.
@@ -210,7 +206,7 @@ fn exec_compiler(mut cmd: Command) -> ! {
     let err = cmd.exec();
     diagnostic(format_args!(
         "exec {} failed: {err}",
-        output::path(Path::new(cmd.get_program()))
+        brokkr_paths::path(Path::new(cmd.get_program()))
     ));
     std::process::exit(127);
 }

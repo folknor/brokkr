@@ -62,8 +62,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use crate::elf_section::{SECTION, read_stamp_file};
 use crate::error::DevError;
+use brokkr_build_stamp::{SECTION, read_stamp_file};
 
 /// The namespace every stage and retired stage is named in.
 const PREFIX: &str = ".brokkr-stamp-";

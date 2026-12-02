@@ -4,7 +4,7 @@ Things brokkr might do one day. Each would make the project claim something it d
 
 ## Terminal width and escaping policy
 
-Status lines use a fixed 100-character cap and an ANSI clear whenever stdout is a TTY, with no width or display-cell calculation. Persistent output has no line-length or control-character policy, table widths count bytes or scalars rather than display cells, lock indentation has no width bound, and byte formatting differs between the lock report and the console. A policy would separate operator text, lossless data and private evidence in the types and give the renderer width and escaping rules. Sites: `src/output/console.rs`, `src/output/paths.rs`, `src/bench/results/table.rs`, `src/db/format/table.rs`, `src/lock/report.rs`.
+Status lines use a fixed 100-character cap and an ANSI clear whenever stdout is a TTY, with no width or display-cell calculation. Persistent output has no line-length or control-character policy, table widths count bytes or scalars rather than display cells, lock indentation has no width bound, and byte formatting differs between the lock report and the console. A policy would separate operator text, lossless data and private evidence in the types and give the renderer width and escaping rules. Sites: `src/output/console.rs`, `crates/paths/src/lib.rs`, `src/bench/results/table.rs`, `src/db/format/table.rs`, `src/lock/report.rs`.
 
 ## Kernel capability probing at startup
 

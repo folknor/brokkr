@@ -30,7 +30,6 @@ mod dependency_rules;
 mod deps;
 mod diagnostic;
 mod disk_gate;
-mod elf_section;
 mod env;
 mod error;
 mod executable_artifact;

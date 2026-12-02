@@ -8,28 +8,26 @@ use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
-// The results server decodes the install stamp and sends the full ID.
-#[allow(dead_code)]
-#[path = "git/provenance.rs"]
-pub(crate) mod provenance;
+use brokkr_paths::path as shown_path;
+use brokkr_provenance as provenance;
 
 /// The on-disk section name, also used in the installer's objcopy command.
-pub(crate) const SECTION: &str = ".brokkr.build_info";
+pub const SECTION: &str = ".brokkr.build_info";
 /// Opening this path keeps the running inode readable after replacement.
-pub(crate) const RUNNING_EXE: &str = "/proc/self/exe";
+pub const RUNNING_EXE: &str = "/proc/self/exe";
 
 const MAX_STAMP_LEN: usize = b"sha ".len() + 64 + b" clean y\n".len();
 
 /// Install-time provenance for one checkout. The ELF and server formats
 /// describe a completed observation as a full ID and a known clean bit.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct BuildStamp {
+pub struct BuildStamp {
     commit: String,
     clean: bool,
 }
 
 impl BuildStamp {
-    pub(crate) fn from_commit(commit: &[u8], clean: bool) -> Option<Self> {
+    pub fn from_commit(commit: &[u8], clean: bool) -> Option<Self> {
         if !provenance::valid_object_id(commit) {
             return None;
         }
@@ -41,7 +39,7 @@ impl BuildStamp {
 
     /// Decode the section payload or the identity route's line. The section
     /// has a final LF, which the wire representation omits.
-    pub(crate) fn parse(bytes: &[u8]) -> Result<Self, &'static str> {
+    pub fn parse(bytes: &[u8]) -> Result<Self, &'static str> {
         let line = std::str::from_utf8(bytes).map_err(|_| "stamp is not UTF-8")?;
         let line = line.strip_suffix('\n').unwrap_or(line);
         let (commit, clean) = line
@@ -57,11 +55,11 @@ impl BuildStamp {
             .ok_or("stamp commit must be 40 or 64 hex digits")
     }
 
-    pub(crate) fn commit(&self) -> &str {
+    pub fn commit(&self) -> &str {
         &self.commit
     }
 
-    pub(crate) fn is_clean(&self) -> bool {
+    pub fn is_clean(&self) -> bool {
         self.clean
     }
 }
@@ -76,46 +74,41 @@ impl fmt::Display for BuildStamp {
 
 /// The stamp of this running inode. Reopening current_exe's pathname can
 /// pick up a replacement rather than the executable serving this request.
-pub(crate) fn own_stamp() -> Result<Option<BuildStamp>, String> {
+pub fn own_stamp() -> Result<Option<BuildStamp>, String> {
     file_stamp(Path::new(RUNNING_EXE))
 }
 
 /// Decode a stamp from a file without executing it.
-pub(crate) fn file_stamp(path: &Path) -> Result<Option<BuildStamp>, String> {
+pub fn file_stamp(path: &Path) -> Result<Option<BuildStamp>, String> {
     read_stamp_section(path)?
         .as_deref()
         .map(BuildStamp::parse)
         .transpose()
-        .map_err(|e| format!("{}: {SECTION}: {e}", crate::output::path(path)))
+        .map_err(|e| format!("{}: {SECTION}: {e}", shown_path(path)))
 }
 
-/// Read the unique stamp's raw bytes so install can verify them exactly.
-pub(crate) fn read_stamp_section(path: &Path) -> Result<Option<Vec<u8>>, String> {
+/// Read the unique stamp's raw bytes from a path, opening it without
+/// blocking on a FIFO.
+fn read_stamp_section(path: &Path) -> Result<Option<Vec<u8>>, String> {
     // A FIFO at a companion path must not block before we inspect the inode.
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(path)
-        .map_err(|e| format!("cannot open {}: {e}", crate::output::path(path)))?;
+        .map_err(|e| format!("cannot open {}: {e}", shown_path(path)))?;
     read_stamp_file(&mut file, path)
 }
 
-/// [`read_stamp_section`] of a file already open, read from its start;
-/// `shown` names it in errors.
-pub(crate) fn read_stamp_file(
-    file: &mut std::fs::File,
-    shown: &Path,
-) -> Result<Option<Vec<u8>>, String> {
+/// Read the unique stamp's raw bytes from a file already open, from its
+/// start, so install can verify them exactly; `shown` names it in errors.
+pub fn read_stamp_file(file: &mut std::fs::File, shown: &Path) -> Result<Option<Vec<u8>>, String> {
     let metadata = file
         .metadata()
-        .map_err(|e| format!("cannot stat {}: {e}", crate::output::path(shown)))?;
+        .map_err(|e| format!("cannot stat {}: {e}", shown_path(shown)))?;
     if !metadata.is_file() {
-        return Err(format!(
-            "{} is not a regular file",
-            crate::output::path(shown)
-        ));
+        return Err(format!("{} is not a regular file", shown_path(shown)));
     }
-    read_stamp(file, metadata.len()).map_err(|e| format!("{}: {e}", crate::output::path(shown)))
+    read_stamp(file, metadata.len()).map_err(|e| format!("{}: {e}", shown_path(shown)))
 }
 
 fn read_stamp(reader: &mut (impl Read + Seek), len: u64) -> Result<Option<Vec<u8>>, String> {

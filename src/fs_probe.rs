@@ -1,17 +1,14 @@
 //! Descriptor-level filesystem and I/O probes.
 //!
-//! The regular-file opens live in `fs_regular.rs`, shared by path with the
-//! results-server bin, and are re-exported here; their tests stay here.
+//! The regular-file opens live in the `brokkr-fs-regular` crate, shared with
+//! the results-server bin, and are re-exported here; their tests stay here.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::{FileTypeExt as _, OpenOptionsExt as _};
 use std::path::Path;
 
-#[path = "fs_regular.rs"]
-mod regular;
-
-pub(crate) use regular::{
+pub(crate) use brokkr_fs_regular::{
     LeafSymlinks, PathPin, Pinned, ProcCandidate, ProcRoot, is_not_pinned, is_over_limit,
     open_regular, read_regular,
 };
@@ -238,7 +235,7 @@ mod tests {
         else {
             panic!("a regular file pins as regular");
         };
-        let proc_root = regular::ProcRoot::acquire().unwrap();
+        let proc_root = ProcRoot::acquire().unwrap();
         let (mut opened, meta) = pin.reopen(&proc_root).unwrap().verify().unwrap();
         assert_eq!(meta.len(), 3);
         let mut text = String::new();

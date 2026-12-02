@@ -20,10 +20,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use crate::cargo::metadata::CargoPackage;
-use crate::elf_section::BuildStamp;
 use crate::error::{DevError, ProcessEnding};
 use crate::git::{ReadDeadline, TreeState};
 use crate::rustflags::{self, EffectiveEnv};
+use brokkr_build_stamp::BuildStamp;
 
 /// The serialized stamp the installer verifies and logs.
 #[derive(Debug, Clone, PartialEq, Eq)]

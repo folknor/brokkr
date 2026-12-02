@@ -12,14 +12,15 @@
 //!
 //! The console owns `[result]` framing and supports log-only detail lines.
 //! Data printers keep their exact streams and bytes with function-scoped
-//! Clippy exceptions. `paths` renders a project path for an operator line
-//! (`output::path`), relative to the invocation directory. See
-//! `reference/output.md` for the channel contract.
+//! Clippy exceptions. `output::path`, from the `brokkr-paths` crate, renders a
+//! project path for an operator line relative to the invocation directory.
+//! See `reference/output.md` for the channel contract.
 
 pub(crate) mod child;
 mod command;
 pub(crate) mod console;
-pub(crate) mod paths;
+
+pub(crate) use brokkr_paths as paths;
 
 pub(crate) use child::{
     CapturedOutput, Ending, SpawnProfile, run_captured, run_captured_with_env_and_deadline,

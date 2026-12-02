@@ -12,17 +12,19 @@ Deploy covers the deploy subcommand.
 The server is a bin target of the root `brokkr` package, beside `brokkr`
 and `brokkr-rustc-guard`, and like the guard it's self-contained. The store
 is the `brokkr-bench-store` crate (`reference/bench-store.md`, The seam),
-which the server depends on. It includes `src/elf_section.rs`,
-`src/output/paths.rs`, `src/fs_regular.rs` (the regular-file opens
-brokkr's `fs_probe` re-exports) and its two policy files by path. Of
-brokkr's workspace crates it uses the store and what the store uses:
-`brokkr-policy`, the declaration macro the store and the server's policy
-files call, and `brokkr-sqlite` and `brokkr-cargo-flags`. Deploy also uses
+which the server depends on. It mounts no source file of brokkr's by path;
+the brokkr code it shares comes from workspace crates: the store and what the store uses (`brokkr-policy`,
+`brokkr-sqlite` and `brokkr-cargo-flags`); `brokkr-paths`, the path
+renderer its diagnostics share with brokkr; `brokkr-build-stamp` (with
+`brokkr-provenance`), the ELF stamp reader; `brokkr-fs-regular`, the
+regular-file opens brokkr's `fs_probe` re-exports; and
+`brokkr-server-policy`, the catalogues of the values it enforces, which
+brokkr's policy index also renders. Deploy also uses
 `brokkr-results-client`, the URL rules and identity GET construction it
 shares with brokkr's client, built on the store's wire contract so the
-store takes no HTTP client. It uses nothing else of brokkr. The included copies have parts only brokkr uses (the
-unbounded regular open, path rendering the server doesn't need), so they
-take a dead-code allowance on their own modules alone.
+store takes no HTTP client. Each shared crate is a small leaf rather than
+one shared utility crate, because the rustc guard also takes
+`brokkr-paths` and its dependency tree must stay small.
 
 It isn't a brokkr subcommand. A server is a long-running process with its
 own lifecycle, run by whoever hosts one, and brokkr's global lock, project
@@ -123,7 +125,8 @@ is served.
 ## Admission and bounds
 
 `Limits::DEFAULT` assembles the HTTP and admission defaults from
-`src/policy/server_limits.rs` and the shared store wire declarations.
+`brokkr-server-policy`'s limits catalogue and the shared store wire
+declarations.
 Startup validates the limits and prints their effective values. The server
 has no tuning flags.
 
@@ -197,7 +200,7 @@ retries, which is idempotent by the run uuid.
 The HTTP handler answers `GET /bench` from the immutable startup identity
 held in `http::Shared`. Each answer can echo its request's probe (Deploy,
 below). Before binding, `identity::for_serve` reads `.brokkr.build_info`
-once through the injected reader from `src/elf_section.rs`. It reads
+once through the injected reader from `brokkr-build-stamp`. It reads
 `/proc/self/exe` and sends the validated stamp line without its final
 newline. The server omits `stamp` when the section is absent or unreadable.
 Every answer has `Cache-Control: no-store`, since a replayed identity could

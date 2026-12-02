@@ -35,9 +35,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[path = "src/civil_date.rs"]
 mod civil_date;
 
-#[path = "src/git/provenance.rs"]
-mod provenance;
-
 #[cfg(unix)]
 #[path = "src/process/pipe_read.rs"]
 mod pipe_read;
@@ -61,8 +58,8 @@ mod helper_lint;
 #[path = "src/launch/helper_main.rs"]
 mod launch_helper_source;
 
+use brokkr_provenance::{Cleanliness, short_commit, valid_object_id};
 use civil_date::{SECONDS_PER_DAY, unix_date_parts};
-use provenance::{Cleanliness, short_commit, valid_object_id};
 
 const GIT_BUDGET: Duration = Duration::from_secs(5);
 const GIT_VALUE_BYTES: usize = 64 * 1024;

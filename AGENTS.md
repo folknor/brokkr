@@ -41,7 +41,7 @@ The `docs/` files are also compiled into the binary as `brokkr man <topic>` (bar
 
 ## Architecture
 
-A workspace rooted at the `brokkr` package: the `brokkr` binary, plus the `brokkr-rustc-guard` and `brokkr-results-server` bins, which mount shared sources by `#[path]`, and the self-contained `brokkr-fstrim` helper. Internal `publish = false` crates live under `crates/`, each a default member that inherits `[workspace.package]` and `[workspace.lints]` and declares its `[lib]` explicitly. No source file uses `include!`. Each file's `//!` module doc says what it owns; read it before changing the file. The landmarks:
+A workspace rooted at the `brokkr` package: the `brokkr` binary, plus the `brokkr-rustc-guard` bin, which still mounts a few shared sources by `#[path]`, the `brokkr-results-server` bin, which mounts nothing and reaches shared brokkr code only through workspace crates, and the self-contained `brokkr-fstrim` helper. Internal `publish = false` crates live under `crates/`, each a default member that inherits `[workspace.package]` and `[workspace.lints]` and declares its `[lib]` explicitly. No source file uses `include!`. Each file's `//!` module doc says what it owns; read it before changing the file. The landmarks:
 
 - `src/main.rs`, `src/main_parts/` - startup and dispatch. `src/cli/` - clap schema, and `visibility.rs`'s `CommandSpec` catalogue, which drives the project gate, help visibility, lock policy, worktree selection and man topics.
 - `src/check_cmd/`, `src/test_runner/`, `src/test_cmd/`, `src/build_purpose/` - the check/test/clippy pipeline.
@@ -52,6 +52,7 @@ A workspace rooted at the `brokkr` package: the `brokkr` binary, plus the `brokk
 - `crates/policy/` (`brokkr_policy`) - the `declare!` macro and the `Policy` and `Value` types every policy catalogue uses; `src/policy.rs` is the CLI's index over the catalogues.
 - `crates/sqlite/` (`brokkr_sqlite`) - the SQLite lifecycle every store shares: connection policy, ownership stamps, journal modes, transactions, and the literal search predicates and `LIKE` patterns. `crates/cargo-flags/` (`brokkr_cargo_flags`) - Cargo's flags-value codec, shared by `src/rustflags.rs` and the bench store.
 - `src/db/`, `src/sidecar.rs` - the sidecar profiler and the read-only typed result stores. `crates/bench-store/` (`brokkr_bench_store`) is the per-user store of script-bench runs and its wire contract, served over HTTP by `src/bin/results_server/` and reached by `src/bench/remote.rs`. `crates/results-client/` (`brokkr_results_client`) is the results server's URL rules and GET construction, shared by that client and the server's deploy probe; it carries ureq so the store does not.
+- Small shared leaves: `crates/paths/` (`brokkr_paths`, the operator path renderer `output::path` re-exports, std only so the guard can take it), `crates/provenance/` (Git object IDs and cleanliness, also a build-dependency of `build.rs`), `crates/build-stamp/` (the ELF build stamp reader), `crates/fs-regular/` (the pinned regular-file opens `fs_probe` re-exports) and `crates/server-policy/` (the results server's policy catalogues).
 - `src/bench/` - script benches: `runner/` runs `brokkr bench NAME`, `lua.rs` is the only seam to the dellingr VM.
 - `src/<project>/` - project-specific commands (only the visual projects have one).
 

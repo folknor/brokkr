@@ -1,8 +1,8 @@
 //! Regular-file opens that type-check before any readable open.
 //!
-//! Std and libc only, because the results-server bin includes this file by
-//! path as well as `fs_probe.rs` re-exporting it; its tests live in
-//! `fs_probe.rs`. Every open here resolves the path with `O_PATH`, which pins
+//! Shared by brokkr, whose `fs_probe` re-exports it and holds its tests
+//! (they draw on brokkr's test scratch), and the results server's deploy
+//! loader. Every open here resolves the path with `O_PATH`, which pins
 //! the inode without opening a FIFO or invoking a device driver or socket,
 //! and reopens only a regular inode through procfs, so reading an accepted
 //! file needs procfs. The reopen walks `thread-self/fd/N` from a `/proc`
@@ -22,7 +22,7 @@ use std::path::Path;
 
 /// How to open a symlink at the final path component.
 #[derive(Clone, Copy)]
-pub(crate) enum LeafSymlinks {
+pub enum LeafSymlinks {
     Follow,
     Reject,
 }
@@ -32,13 +32,10 @@ pub(crate) enum LeafSymlinks {
 /// FIFO cannot block and a device driver or socket is never invoked.
 ///
 /// The path is resolved once with `O_PATH`, and only a regular inode is
-/// reopened through `/proc/self/fd`; the returned metadata is the readable
+/// reopened through `thread-self/fd` under a verified procfs root; the returned metadata is the readable
 /// descriptor's. `NotFound` means only the path lookup missed; a failed
 /// reopen is an `Other` error naming the reopen.
-pub(crate) fn open_regular(
-    path: &Path,
-    symlinks: LeafSymlinks,
-) -> io::Result<Option<(File, Metadata)>> {
+pub fn open_regular(path: &Path, symlinks: LeafSymlinks) -> io::Result<Option<(File, Metadata)>> {
     let Some(pin) = pin_regular(path, symlinks)? else {
         return Ok(None);
     };
@@ -89,10 +86,10 @@ impl std::error::Error for ReopenError {
 // regular file.
 
 /// A path resolved with `O_PATH`: one `open` syscall, no I/O open.
-pub(crate) struct PathPin(File);
+pub struct PathPin(File);
 
 /// What a `PathPin` turned out to be.
-pub(crate) enum Pinned {
+pub enum Pinned {
     Regular(RegularPin),
     /// A directory, device, FIFO, socket or (with `Reject`) leaf symlink,
     /// never opened for I/O.
@@ -100,14 +97,14 @@ pub(crate) enum Pinned {
 }
 
 /// A pinned regular inode, the only thing that can be reopened for reading.
-pub(crate) struct RegularPin {
+pub struct RegularPin {
     anchor: File,
     meta: Metadata,
 }
 
 /// A readable descriptor opened from a `RegularPin`, not yet checked to be
 /// the pinned inode.
-pub(crate) struct PendingReopen {
+pub struct PendingReopen {
     file: File,
     dev: u64,
     ino: u64,
@@ -115,11 +112,11 @@ pub(crate) struct PendingReopen {
 
 impl PathPin {
     /// Take an O_PATH descriptor resolved under a caller's traversal policy.
-    pub(crate) fn from_file(file: File) -> Self {
+    pub fn from_file(file: File) -> Self {
         Self(file)
     }
 
-    pub(crate) fn open(path: &Path, symlinks: LeafSymlinks) -> io::Result<Self> {
+    pub fn open(path: &Path, symlinks: LeafSymlinks) -> io::Result<Self> {
         let flags = libc::O_PATH
             | match symlinks {
                 LeafSymlinks::Follow => 0,
@@ -133,7 +130,7 @@ impl PathPin {
     }
 
     /// One `fstat` on the pin.
-    pub(crate) fn inspect(self) -> io::Result<Pinned> {
+    pub fn inspect(self) -> io::Result<Pinned> {
         let meta = self.0.metadata()?;
         Ok(if meta.is_file() {
             Pinned::Regular(RegularPin {
@@ -148,12 +145,12 @@ impl PathPin {
 
 impl RegularPin {
     /// The pinned inode's metadata, from the `O_PATH` descriptor.
-    pub(crate) fn meta(&self) -> &Metadata {
+    pub fn meta(&self) -> &Metadata {
         &self.meta
     }
 
     /// Reopen through a verified procfs root and check the resulting inode.
-    pub(crate) fn reopen_verified(&self, root: &ProcRoot) -> io::Result<(File, Metadata)> {
+    pub fn reopen_verified(&self, root: &ProcRoot) -> io::Result<(File, Metadata)> {
         self.reopen(root)?.verify()
     }
 
@@ -162,7 +159,7 @@ impl RegularPin {
     /// itself, so a rename or replacement at the path cannot redirect it;
     /// `PendingReopen::verify` checks that. `thread-self` rather than `self`,
     /// so a thread with a private descriptor table reads its own `N`.
-    pub(crate) fn reopen(&self, root: &ProcRoot) -> io::Result<PendingReopen> {
+    pub fn reopen(&self, root: &ProcRoot) -> io::Result<PendingReopen> {
         use std::os::unix::fs::MetadataExt as _;
         let name = CString::new(format!("thread-self/fd/{}", self.anchor.as_raw_fd()))
             .map_err(io::Error::other)?;
@@ -191,7 +188,7 @@ impl PendingReopen {
     /// One `fstat` on the readable descriptor, refusing anything but the
     /// pinned regular inode with an error `is_not_pinned` identifies. Under a
     /// verified procfs root this is a backstop, not the only defence.
-    pub(crate) fn verify(self) -> io::Result<(File, Metadata)> {
+    pub fn verify(self) -> io::Result<(File, Metadata)> {
         use std::os::unix::fs::MetadataExt as _;
         let meta = self.file.metadata()?;
         if !meta.is_file() || meta.dev() != self.dev || meta.ino() != self.ino {
@@ -215,7 +212,7 @@ impl std::error::Error for NotPinned {}
 
 /// Whether `error` is `PendingReopen::verify` refusing a descriptor that is
 /// not the pinned inode, rather than a failed `fstat`.
-pub(crate) fn is_not_pinned(error: &io::Error) -> bool {
+pub fn is_not_pinned(error: &io::Error) -> bool {
     error
         .get_ref()
         .is_some_and(|inner| inner.downcast_ref::<NotPinned>().is_some())
@@ -226,23 +223,23 @@ pub(crate) fn is_not_pinned(error: &io::Error) -> bool {
 const PROCFS_ROOT_INO: u64 = 1;
 
 /// `/proc` pinned with `O_PATH`, not yet checked: one `openat`.
-pub(crate) struct ProcCandidate(File);
+pub struct ProcCandidate(File);
 
 /// A pinned `/proc` whose filesystem is procfs, not yet checked to be the
 /// root of that procfs.
-pub(crate) struct ProcTyped(File);
+pub struct ProcTyped(File);
 
 /// A `/proc` descriptor verified to be a procfs root, so a lookup of
 /// `thread-self` under it is the kernel's own, not a planted link.
-pub(crate) struct ProcRoot(File);
+pub struct ProcRoot(File);
 
 impl ProcCandidate {
-    pub(crate) fn open() -> io::Result<Self> {
+    pub fn open() -> io::Result<Self> {
         Self::open_path(Path::new("/proc"))
     }
 
     /// `open` at another path, so a test can offer a substitute `/proc`.
-    pub(crate) fn open_path(path: &Path) -> io::Result<Self> {
+    pub fn open_path(path: &Path) -> io::Result<Self> {
         OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_PATH | libc::O_DIRECTORY)
@@ -251,7 +248,7 @@ impl ProcCandidate {
     }
 
     /// One `fstatfs`: the descriptor must be on procfs.
-    pub(crate) fn check_type(self) -> io::Result<ProcTyped> {
+    pub fn check_type(self) -> io::Result<ProcTyped> {
         // SAFETY: a plain-data out-parameter, fully written on success.
         let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
         // SAFETY: a live descriptor and a valid out-parameter.
@@ -270,7 +267,7 @@ impl ProcCandidate {
 impl ProcTyped {
     /// One `fstat`: the descriptor must be the procfs root directory, not a
     /// subdirectory such as another process's entry.
-    pub(crate) fn check_root(self) -> io::Result<ProcRoot> {
+    pub fn check_root(self) -> io::Result<ProcRoot> {
         use std::os::unix::fs::MetadataExt as _;
         let meta = self.0.metadata()?;
         if !meta.is_dir() || meta.ino() != PROCFS_ROOT_INO {
@@ -282,7 +279,7 @@ impl ProcTyped {
 
 impl ProcRoot {
     /// All three `/proc` stages, for a caller without a deadline.
-    pub(crate) fn acquire() -> io::Result<Self> {
+    pub fn acquire() -> io::Result<Self> {
         ProcCandidate::open()?.check_type()?.check_root()
     }
 }
@@ -297,7 +294,7 @@ impl ProcRoot {
 /// size even when it could not be read. Only a read that fills `limit`
 /// probes one byte further. `NotFound` means only the path lookup missed, so
 /// a caller cannot mistake an existing file for an absent one.
-pub(crate) fn read_regular(
+pub fn read_regular(
     path: &Path,
     symlinks: LeafSymlinks,
     limit: u64,
@@ -347,7 +344,7 @@ fn over_limit(limit: u64) -> io::Error {
 
 /// Whether `error` is `read_regular` refusing a file over its limit, rather
 /// than any other `InvalidData` an I/O layer could report.
-pub(crate) fn is_over_limit(error: &io::Error) -> bool {
+pub fn is_over_limit(error: &io::Error) -> bool {
     error
         .get_ref()
         .is_some_and(|inner| inner.downcast_ref::<OverLimit>().is_some())

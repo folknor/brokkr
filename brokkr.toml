@@ -244,7 +244,7 @@ message = "read the procfs tick rate through process::clock_ticks_per_second"
 [[textlint]]
 name = "operator-prefixes-use-output"
 pattern = '(?:e?print(?:ln)?!|plain(?:_stderr)?)\s*\(\s*(?:&format!\s*\(\s*)?"\[(?:build|run|result|bench|verify|hotpath|download|lock|strays|guard|sidecar|error|warn|test|ratatoskr|corpus|lint|litehtml|sluggrs|install|serve|deps|wc|dry-run)\]'
-paths = ["src/**/*.rs"]
+paths = ["src/**/*.rs", "crates/**/*.rs"]
 exclude = ["src/output/console.rs"]
 message = "send operator messages through the matching output printer"
 
@@ -253,7 +253,7 @@ message = "send operator messages through the matching output printer"
 [[textlint]]
 name = "padded-operator-prefixes-use-output"
 pattern = '\[(?:build|run|result|bench|verify|hotpath|download|lock|strays|guard|sidecar|error|warn|test|ratatoskr|corpus|lint|litehtml|sluggrs|install|serve|deps|wc|dry-run)\] {2,}'
-paths = ["src/**/*.rs"]
+paths = ["src/**/*.rs", "crates/**/*.rs"]
 exclude = ["src/output/console.rs"]
 region = "string"
 test_code = "skip"
@@ -271,12 +271,13 @@ test_code = "skip"
 allow_marker = "display-contract"
 message = "render diagnostic paths through output::path"
 
-# Standard stream handles belong to the console and standalone adapters.
+# Standard stream handles belong to the console and standalone adapters;
+# the internal crates have no console and return their diagnostics.
 # Methods on child captures are separate from opening the process streams.
 [[textlint]]
 name = "standard-streams-use-output"
 pattern = '(?:^|[^.\w])(?:stdout|stderr)\s*\(\s*\)'
-paths = ["src/**/*.rs"]
+paths = ["src/**/*.rs", "crates/**/*.rs"]
 exclude = ["src/output/console.rs", "src/bin/fstrim_helper.rs", "src/bin/results_server/main.rs", "src/bin/rustc_guard.rs"]
 region = "code"
 multiline = true
@@ -285,7 +286,7 @@ message = "write operator messages, captured child lines and stdout data through
 [[textlint]]
 name = "warnings-use-output-levels"
 pattern = '\[warn\]|WARNING:'
-paths = ["src/**/*.rs"]
+paths = ["src/**/*.rs", "crates/**/*.rs"]
 exclude = ["src/output/console.rs"]
 region = "string"
 message = "use the console session's warn method for a warning"
@@ -294,6 +295,7 @@ message = "use the console session's warn method for a warning"
 name = "preserve-io-error-causes"
 pattern = '\bio::Error::new\s*\(\s*\w+\.kind\(\),\s*(?:format!\s*\(|\w+\.to_string\(\))'
 paths = [
+    "crates/fs-regular/src/lib.rs",
     "src/boot_clock.rs",
     "src/build.rs",
     "src/cargo/metadata.rs",
@@ -310,7 +312,6 @@ paths = [
     "src/crit_cmd/stamp.rs",
     "src/crit_cmd/store.rs",
     "src/error.rs",
-    "src/fs_regular.rs",
     "src/history.rs",
     "src/launch/helper.rs",
     "src/launch/probed.rs",
@@ -333,6 +334,8 @@ pattern = '\bDuration\s*::\s*(?:new|from_\w+)\s*\(\s*[0-9]'
 paths = [
     "crates/bench-store/src/schema.rs",
     "crates/bench-store/src/wire.rs",
+    "crates/server-policy/src/deploy.rs",
+    "crates/server-policy/src/limits.rs",
     "src/bench/lua.rs",
     "src/bench/publication.rs",
     "src/bench/remote.rs",
@@ -354,8 +357,6 @@ paths = [
     "src/lock_cmd.rs",
     "src/output/child.rs",
     "src/pending_lock.rs",
-    "src/policy/server_deploy.rs",
-    "src/policy/server_limits.rs",
     "src/process/reap.rs",
     "src/reservations/store.rs",
     "src/serve.rs",

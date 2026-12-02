@@ -11,33 +11,14 @@
 //! declares and confirms it runs this build, by the executable digest its
 //! identity route reports (`identity.rs`).
 //!
-//! Self-contained like the rustc guard: the store is the `brokkr-bench-store`
-//! crate, the policy macro comes from the small `brokkr-policy` crate, and
-//! nothing of the brokkr binary's modules is linked beyond the few files
-//! mounted below. `reference/results-server.md` is how it is built;
+//! Self-contained: it links none of the brokkr binary's modules, and the
+//! brokkr code it shares comes from workspace crates. The store is `brokkr-bench-store`; diagnostics render
+//! paths through `brokkr-paths` without a project anchor; the identity route
+//! reads the build stamp through `brokkr-build-stamp`; deploy reads its
+//! declaration through `brokkr-fs-regular`; and the values it enforces are
+//! `brokkr-server-policy`'s catalogues, which the CLI's policy index also
+//! renders. `reference/results-server.md` is how it is built;
 //! `docs/results-server.md` how to run it.
-
-// Standalone diagnostics share the path renderer without a project anchor.
-#[allow(dead_code)]
-#[path = "../../output/paths.rs"]
-mod output;
-
-#[path = "../../elf_section.rs"]
-mod elf_section;
-
-// Deploy reads its declaration through the regular-file opens brokkr's
-// `fs_probe` re-exports; the server uses only the bounded read.
-#[allow(dead_code)]
-#[path = "../../fs_regular.rs"]
-mod fs_regular;
-
-// The standalone binary enforces these values, and the CLI renders their metadata.
-#[allow(dead_code)]
-#[path = "../../policy/server_deploy.rs"]
-mod deploy_policy;
-#[allow(dead_code)]
-#[path = "../../policy/server_limits.rs"]
-mod limits_policy;
 
 mod deploy;
 mod http;
@@ -62,6 +43,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 
 use brokkr_bench_store::wire;
+use brokkr_server_policy::limits;
 
 /// The bench store over HTTP.
 #[derive(Debug, Parser)]
@@ -133,18 +115,18 @@ pub(crate) struct Limits {
 
 impl Limits {
     pub(crate) const DEFAULT: Self = Self {
-        connections: limits_policy::DEFAULT_CONNECTIONS,
-        in_flight: limits_policy::DEFAULT_IN_FLIGHT,
-        budget_bytes: limits_policy::DEFAULT_BUDGET_BYTES,
+        connections: limits::DEFAULT_CONNECTIONS,
+        in_flight: limits::DEFAULT_IN_FLIGHT,
+        budget_bytes: limits::DEFAULT_BUDGET_BYTES,
         max_request_bytes: wire::MAX_REQUEST_BYTES,
-        queue: limits_policy::DEFAULT_QUEUE,
-        head: limits_policy::DEFAULT_HEAD,
-        head_buffer_bytes: limits_policy::DEFAULT_HEAD_BUFFER_BYTES,
-        reservation_unit: limits_policy::DEFAULT_RESERVATION_UNIT,
-        accept_retry: limits_policy::DEFAULT_ACCEPT_RETRY,
-        body: limits_policy::DEFAULT_BODY,
-        wait: limits_policy::DEFAULT_WAIT,
-        egress: limits_policy::DEFAULT_EGRESS,
+        queue: limits::DEFAULT_QUEUE,
+        head: limits::DEFAULT_HEAD,
+        head_buffer_bytes: limits::DEFAULT_HEAD_BUFFER_BYTES,
+        reservation_unit: limits::DEFAULT_RESERVATION_UNIT,
+        accept_retry: limits::DEFAULT_ACCEPT_RETRY,
+        body: limits::DEFAULT_BODY,
+        wait: limits::DEFAULT_WAIT,
+        egress: limits::DEFAULT_EGRESS,
         connection: wire::CONNECTION_DEADLINE,
     };
 
@@ -243,7 +225,7 @@ fn serve(args: &ServeArgs) -> Result<(), String> {
     let limits = Limits::DEFAULT;
     let budget = limits.validate()?;
     start_log()?;
-    let identity = identity::for_serve(elf_section::own_stamp);
+    let identity = identity::for_serve(brokkr_build_stamp::own_stamp);
     // Tokio sizes its I/O pool. The store runs on one dedicated worker.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -260,7 +242,7 @@ fn serve(args: &ServeArgs) -> Result<(), String> {
         // A bind failure must leave the database, its directory and lock
         // untouched. Start answering only after the store is ready.
         let owned = owner::own(&args.db)?;
-        let path = crate::output::path(&owned.path).to_string();
+        let path = brokkr_paths::path(&owned.path).to_string();
         let (queue, worker_gone) = worker::start(owned, limits.queue)?;
         log(&format!(
             "serving {path} on {bound}, protocol {}",

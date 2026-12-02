@@ -13,8 +13,8 @@ use std::io;
 
 use xxhash_rust::xxh3::Xxh3;
 
-use crate::elf_section::{BuildStamp, RUNNING_EXE};
 use brokkr_bench_store::wire;
+use brokkr_build_stamp::{BuildStamp, RUNNING_EXE};
 
 /// The longest probe the route echoes.
 const PROBE_MAX: usize = 64;

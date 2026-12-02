@@ -5,13 +5,9 @@ use std::io::{self, Write};
 
 use brokkr_policy::{Policy, Value};
 
-// The standalone binaries use these constants for enforcement.
+// The standalone guard uses these constants for enforcement.
 #[allow(dead_code)]
 mod rustc_guard;
-#[allow(dead_code)]
-mod server_deploy;
-#[allow(dead_code)]
-mod server_limits;
 
 /// This table also supplies the generated part of the developer index.
 pub(crate) fn write_index(out: &mut impl Write) -> io::Result<()> {
@@ -118,8 +114,8 @@ const CATALOGUES: &[&[Policy]] = &[
     crate::config::bench::BENCH_POLICIES,
     crate::check_cmd::NEXTEST_LANE_POLICIES,
     rustc_guard::RUSTC_GUARD_POLICIES,
-    server_limits::SERVER_LIMITS_POLICIES,
-    server_deploy::SERVER_DEPLOY_POLICIES,
+    brokkr_server_policy::limits::SERVER_LIMITS_POLICIES,
+    brokkr_server_policy::deploy::SERVER_DEPLOY_POLICIES,
 ];
 
 fn write_row(

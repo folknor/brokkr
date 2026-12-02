@@ -24,12 +24,13 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use ureq::http::Uri;
 
-use crate::{deploy_notice, fs_regular, identity};
+use crate::{deploy_notice, identity};
 use brokkr_bench_store::wire;
+use brokkr_fs_regular as fs_regular;
 use brokkr_results_client as endpoint;
 
-pub(crate) use super::deploy_policy::DECLARATION_LIMIT;
-use super::deploy_policy::{
+pub(crate) use brokkr_server_policy::deploy::DECLARATION_LIMIT;
+use brokkr_server_policy::deploy::{
     ANSWER_LIMIT, BACKOFF_FIRST, BACKOFF_MAX, DECLARATION_TIMEOUT, DEFAULT_TIMEOUT_SECS, GRACE,
     PROBE_TIMEOUT, RESTART_POLL,
 };
@@ -78,16 +79,16 @@ pub(crate) fn run() -> Result<(), String> {
             match error {
                 WatchError::TimedOut => format!(
                     "reading {} exceeded {} s",
-                    crate::output::path(&path),
+                    brokkr_paths::path(&path),
                     DECLARATION_TIMEOUT.as_secs()
                 ),
-                error => format!("cannot load {}: {error}", crate::output::path(&path)),
+                error => format!("cannot load {}: {error}", brokkr_paths::path(&path)),
             }
         })??;
     let Some(declaration) = declaration else {
         deploy_notice(&format!(
             "no {} here: this host serves no results server; nothing to deploy",
-            crate::output::path(&path)
+            brokkr_paths::path(&path)
         ));
         return Ok(());
     };
@@ -165,7 +166,7 @@ pub(crate) fn load(path: &Path) -> Result<Option<Declaration>, String> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("cannot inspect {}: {e}", crate::output::path(path))),
+        Err(e) => return Err(format!("cannot inspect {}: {e}", brokkr_paths::path(path))),
     }
     // The type check precedes any readable open, so a FIFO, device or socket
     // here, or behind a link here, is refused without being opened for I/O. Past the
@@ -176,19 +177,19 @@ pub(crate) fn load(path: &Path) -> Result<Option<Declaration>, String> {
             Ok(None) => {
                 return Err(format!(
                     "{}: the deploy declaration must be a regular file",
-                    crate::output::path(path)
+                    brokkr_paths::path(path)
                 ));
             }
             Err(e) if fs_regular::is_over_limit(&e) => {
                 return Err(format!(
                     "{}: the deploy declaration exceeds {DECLARATION_LIMIT} bytes",
-                    crate::output::path(path)
+                    brokkr_paths::path(path)
                 ));
             }
-            Err(e) => return Err(format!("cannot read {}: {e}", crate::output::path(path))),
+            Err(e) => return Err(format!("cannot read {}: {e}", brokkr_paths::path(path))),
         };
     let text = std::str::from_utf8(&bytes)
-        .map_err(|e| format!("cannot read {}: {e}", crate::output::path(path)))?;
+        .map_err(|e| format!("cannot read {}: {e}", brokkr_paths::path(path)))?;
     let declaration: DeclarationFile = toml::from_str(text).map_err(|e| {
         // The source excerpt and the decoder's message can expose values or keys.
         let location = e
@@ -200,13 +201,13 @@ pub(crate) fn load(path: &Path) -> Result<Option<Declaration>, String> {
             });
         format!(
             "{}: invalid deploy declaration{location}",
-            crate::output::path(path)
+            brokkr_paths::path(path)
         )
     })?;
     declaration
         .check()
         .map(Some)
-        .map_err(|e| format!("{}: {e}", crate::output::path(path)))
+        .map_err(|e| format!("{}: {e}", brokkr_paths::path(path)))
 }
 
 impl DeclarationFile {

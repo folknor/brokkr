@@ -4,10 +4,10 @@
 //! Always exits 0 and reports unreadable stamps and unreachable servers.
 
 use crate::build_info::companions;
-use crate::elf_section::provenance::{Cleanliness, short_commit};
-use crate::elf_section::{self, BuildStamp};
 use crate::output::ConsoleSession;
 use brokkr_bench_store::wire;
+use brokkr_build_stamp::{self as elf_section, BuildStamp};
+use brokkr_provenance::{Cleanliness, short_commit};
 
 pub(crate) fn print_version(console: &ConsoleSession) {
     console.data_stdout(&format!("brokkr {}", crate::cli::LONG_VERSION));

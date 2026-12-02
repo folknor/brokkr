@@ -7,9 +7,9 @@ use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
 
-pub(crate) use crate::elf_section::provenance::{Cleanliness, SHORT_HASH_LEN};
-use crate::elf_section::provenance::{short_commit, valid_object_id};
 use crate::error::DevError;
+pub(crate) use brokkr_provenance::{Cleanliness, SHORT_HASH_LEN};
+use brokkr_provenance::{short_commit, valid_object_id};
 
 mod command;
 mod tree_state;

@@ -217,10 +217,15 @@ name = "brokkr"
 version = "0.1.0"
 dependencies = [
  "brokkr-bench-store",
+ "brokkr-build-stamp",
  "brokkr-cargo-flags",
+ "brokkr-fs-regular",
  "brokkr-lock",
+ "brokkr-paths",
  "brokkr-policy",
+ "brokkr-provenance",
  "brokkr-results-client",
+ "brokkr-server-policy",
  "brokkr-sqlite",
  "camino",
  "clap",
@@ -269,8 +274,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "brokkr-build-stamp"
+version = "0.1.0"
+dependencies = [
+ "brokkr-paths",
+ "brokkr-provenance",
+ "libc",
+]
+
+[[package]]
 name = "brokkr-cargo-flags"
 version = "0.1.0"
+
+[[package]]
+name = "brokkr-fs-regular"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "brokkr-lock"
@@ -281,6 +302,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "brokkr-paths"
+version = "0.1.0"
+
+[[package]]
 name = "brokkr-policy"
 version = "0.1.0"
 dependencies = [
@@ -288,11 +313,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "brokkr-provenance"
+version = "0.1.0"
+
+[[package]]
 name = "brokkr-results-client"
 version = "0.1.0"
 dependencies = [
  "brokkr-bench-store",
  "ureq",
+]
+
+[[package]]
+name = "brokkr-server-policy"
+version = "0.1.0"
+dependencies = [
+ "brokkr-policy",
 ]
 
 [[package]]

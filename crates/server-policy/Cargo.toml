@@ -1,0 +1,17 @@
+# brokkr-results-server's policy catalogues: the server enforces the values,
+# the brokkr CLI lists them in its policy index.
+[package]
+name = "brokkr-server-policy"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+brokkr-policy = { path = "../policy" }
+
+[lints]
+workspace = true
