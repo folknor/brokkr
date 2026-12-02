@@ -474,7 +474,7 @@ mod tests {
             rgba: vec![0; rgba_size(width, height).expect("individual image fits")],
             text: Vec::new(),
         };
-        let path = crate::test_scratch::scratch_path("visual_compare", "crossed_diff.png");
+        let path = brokkr_test_scratch::scratch_path("visual_compare", "crossed_diff.png");
         let result = compare_decoded(console, &image(8192, 1), &image(1, 8192), &path, 5);
         let Err(error) = result else {
             panic!("crossed dimensions exceeded the canvas limit");
@@ -498,7 +498,7 @@ mod tests {
             rgba: vec![0, 0, 0, 255, 241, 255, 255, 255],
             text: Vec::new(),
         };
-        let dir = crate::test_scratch::scratch("visual_compare", "stream");
+        let dir = brokkr_test_scratch::scratch("visual_compare", "stream");
         let path = dir.join("diff.png");
         let diff =
             compare_decoded(console, &pipeline, &reference, &path, 5).expect("compare pixels");

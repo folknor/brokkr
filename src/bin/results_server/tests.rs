@@ -15,12 +15,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::Limits;
-use crate::test_scratch::scratch;
 use crate::worker;
 use brokkr_bench_store::wire::{self, Failure, Kind};
 use brokkr_bench_store::{
     Build, Conditions, DOCUMENT_FORMAT, Measurement, RunDocument, RunOutcome, Store,
 };
+use brokkr_test_scratch::scratch;
 
 fn document(uuid: &str, project: &str) -> RunDocument {
     RunDocument {
@@ -87,7 +87,7 @@ impl Drop for Server {
 }
 
 pub(crate) fn server(name: &str, limits: Limits) -> Server {
-    let dir = scratch(name);
+    let dir = scratch("server_tests", name);
     let owned = crate::owner::own(&dir.join("bench.db")).unwrap();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -546,7 +546,7 @@ fn every_failure_keeps_its_http_status_and_wire_evidence() {
 }
 
 fn store(name: &str) -> Store {
-    Store::open(&scratch(name).join("bench.db")).unwrap()
+    Store::open(&scratch("server_tests", name).join("bench.db")).unwrap()
 }
 
 /// A submission on the real handler path against a queue the test drains by
@@ -721,7 +721,7 @@ fn a_withdrawal_frees_a_full_queue_before_the_worker_claims() {
 
 #[test]
 fn the_worker_owns_the_file_until_it_closes_the_store() {
-    let db = scratch("worker-owner").join("bench.db");
+    let db = scratch("server_tests", "worker-owner").join("bench.db");
     let owned = crate::owner::own(&db).unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
@@ -737,7 +737,7 @@ fn the_worker_owns_the_file_until_it_closes_the_store() {
 
 #[test]
 fn one_file_has_one_server_whatever_it_is_called() {
-    let dir = scratch("owner");
+    let dir = scratch("server_tests", "owner");
     let db = dir.join("bench.db");
     let held = crate::owner::own(&db).unwrap();
     let again = crate::owner::own(&db).err().unwrap();
@@ -759,7 +759,7 @@ fn one_file_has_one_server_whatever_it_is_called() {
 
 #[test]
 fn a_lock_fifo_fails_without_a_reader_and_still_locks_with_one() {
-    let dir = scratch("lock-fifo");
+    let dir = scratch("server_tests", "lock-fifo");
     let db = dir.join("bench.db");
     let fifo = dir.join("bench.db.lock");
     let path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
@@ -793,7 +793,7 @@ fn a_lock_fifo_fails_without_a_reader_and_still_locks_with_one() {
 
 #[test]
 fn a_foreign_database_keeps_its_journal_mode_after_startup_refuses_it() {
-    let db = scratch("foreign-owner").join("bench.db");
+    let db = scratch("server_tests", "foreign-owner").join("bench.db");
     let foreign = rusqlite::Connection::open(&db).unwrap();
     foreign
         .execute_batch("PRAGMA journal_mode = DELETE; CREATE TABLE foreign_data (id INTEGER)")

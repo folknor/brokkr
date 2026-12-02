@@ -1154,7 +1154,7 @@ mod tests {
 
     #[test]
     fn encoded_png_limit_refuses_an_oversized_file_before_buffering() -> Result<(), DevError> {
-        let path = crate::test_scratch::scratch_path("sluggrs_cmd", "oversized.png");
+        let path = brokkr_test_scratch::scratch_path("sluggrs_cmd", "oversized.png");
         std::fs::File::create(&path)?.set_len(compare::MAX_ENCODED_PNG_BYTES + 1)?;
         assert!(matches!(
             read_image(&path),
@@ -1167,7 +1167,7 @@ mod tests {
 
     #[test]
     fn approved_png_carries_its_record_without_the_local_store() {
-        let dir = crate::test_scratch::scratch("sluggrs_cmd", "portable_approval");
+        let dir = brokkr_test_scratch::scratch("sluggrs_cmd", "portable_approval");
         let db = open_db_read_only(&dir).unwrap();
         let path = dir.join("approved.png");
         let image = one_pixel_image();
@@ -1190,7 +1190,7 @@ mod tests {
     #[test]
     fn visual_run_remembers_valid_embedded_approvals() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = crate::test_scratch::scratch("sluggrs_cmd", "observe_publication");
+        let dir = brokkr_test_scratch::scratch("sluggrs_cmd", "observe_publication");
         let db = open_db(&dir).unwrap();
         db.stage_approval("pending", None).unwrap();
         let path = dir.join("approved.png");
@@ -1225,7 +1225,7 @@ mod tests {
         use crate::clean::layout::ProjectState;
         use crate::visual::db::{DbSubject, VisualDb};
 
-        let dir = crate::test_scratch::scratch("sluggrs_cmd", "legacy_approval");
+        let dir = brokkr_test_scratch::scratch("sluggrs_cmd", "legacy_approval");
         let legacy = VisualDb::open(&ProjectState::new(&dir), DbSubject::Sluggrs).unwrap();
         legacy
             .set_approval("snapshot", "commit", 1.5, None, None)

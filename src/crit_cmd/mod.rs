@@ -979,7 +979,7 @@ mod tests {
             Err(DevError::Refused(_))
         ));
 
-        let state = crate::test_scratch::scratch("crit_cmd", "long_label");
+        let state = brokkr_test_scratch::scratch("crit_cmd", "long_label");
         let home = state.join("bench").join("labels").join(&long);
         std::fs::create_dir_all(&home).unwrap();
         stamp::write_file(
@@ -1010,7 +1010,7 @@ mod tests {
     /// unless replaced; a readable one merges.
     #[test]
     fn extension_refuses_what_a_stamp_cannot_cover() {
-        let state = crate::test_scratch::scratch("crit_cmd", "extension");
+        let state = brokkr_test_scratch::scratch("crit_cmd", "extension");
         let home = state.join("bench");
         let store = Store::new(home.clone());
         assert!(matches!(

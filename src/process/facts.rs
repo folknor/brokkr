@@ -151,7 +151,7 @@ mod tests {
     #[test]
     fn a_kernel_without_time_namespaces_reads_a_zero_boot_offset() {
         #![allow(clippy::unwrap_used)]
-        let procfs = crate::test_scratch::scratch("facts", "timens_offsets");
+        let procfs = brokkr_test_scratch::scratch("facts", "timens_offsets");
         assert_eq!(boot_clock_offset_at(&procfs), None);
         let thread = procfs.join("thread-self");
         std::fs::create_dir_all(&thread).unwrap();

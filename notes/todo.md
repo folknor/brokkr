@@ -150,16 +150,23 @@ would churn every litehtml/sluggrs invocation in CI and docs.
 
 ## Backlog
 
-### The bench-store crate's wire test leaves its scratch behind (2026-12-02)
+### Store-only cases in store_tests could move to the store crate (2026-12-02)
 
-`crates/bench-store/src/wire_tests.rs` gives its end-to-end serve test a
-fresh store under the crate's own `target/test-tmp/bench-wire/`, named by
-pid. It clears the directory before use but never after, and nothing
-sweeps it the way `src/test_scratch.rs` sweeps brokkr's
-`target/test-tmp/run-<id>/`, so each run leaves one directory. Small, but
-it is a second scratch scheme in one workspace; the test-scratch crate's
-open decisions in notes/shared-crates.md (location, residue policy) should
-cover it.
+`src/bench/store_tests.rs` lives in the `brokkr` crate because some of its
+cases reach the evidence adapter, the sidecar and output modules. The other
+reason it gave, brokkr's scratch allocator, is gone: `brokkr-test-scratch`
+is a dev-dependency of the store crate now. Cases that touch only
+`brokkr_bench_store` could move into the crate beside `wire_tests.rs`; the
+file was not audited case by case.
+
+### A cargo profile named test-tmp would share the test scratch base (2026-12-02)
+
+`brokkr-test-scratch` writes `target/test-tmp/` at the checkout root, and
+`src/target_namespace.rs` does not reserve `test-tmp`, so a profile of that
+name would build into the scratch base. Its sweep only removes unleased
+`run-<32 hex>` directories, so the build is not deleted, but the two share
+a directory. Reserving the name can refuse a config that loads today and
+needs the user's approval.
 
 ### The parallel-lane timing store is never pruned (2026-11-21)
 

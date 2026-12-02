@@ -1162,7 +1162,7 @@ fn recon_passes_cargo_json_and_stray_output_through() {
 /// A fresh scratch dir for one test. `name` must be unique within this
 /// module - see `crate::test_scratch`.
 fn test_root(name: &str) -> PathBuf {
-    crate::test_scratch::scratch("test-runner", name)
+    brokkr_test_scratch::scratch("test-runner", name)
 }
 
 fn wait_for_direct_children(parent: u32) -> Vec<u32> {

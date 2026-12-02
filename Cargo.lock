@@ -231,6 +231,7 @@ dependencies = [
  "brokkr-rustc-args",
  "brokkr-server-policy",
  "brokkr-sqlite",
+ "brokkr-test-scratch",
  "camino",
  "clap",
  "dellingr",
@@ -270,6 +271,7 @@ dependencies = [
  "brokkr-cargo-flags",
  "brokkr-policy",
  "brokkr-sqlite",
+ "brokkr-test-scratch",
  "rusqlite",
  "serde",
  "serde_json",
@@ -305,6 +307,7 @@ dependencies = [
 name = "brokkr-fs-regular"
 version = "0.1.0"
 dependencies = [
+ "brokkr-test-scratch",
  "libc",
 ]
 
@@ -361,6 +364,13 @@ version = "0.1.0"
 dependencies = [
  "brokkr-policy",
  "rusqlite",
+]
+
+[[package]]
+name = "brokkr-test-scratch"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

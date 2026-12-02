@@ -985,7 +985,7 @@ mod tests {
     #[test]
     fn a_value_is_one_trimmed_line() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = crate::test_scratch::scratch("cargo_env", "value");
+        let dir = brokkr_test_scratch::scratch("cargo_env", "value");
         assert_eq!(
             evaluate(console, "printf '  abc123 \\n'", &dir, &[], &[], &[])
                 .ok()
@@ -1004,7 +1004,7 @@ mod tests {
 
     #[test]
     fn an_if_exists_entry_applies_only_where_its_path_exists() {
-        let dir = crate::test_scratch::scratch("cargo_env", "if_exists");
+        let dir = brokkr_test_scratch::scratch("cargo_env", "if_exists");
         let guarded = |path: &str| Entry {
             command: "true".into(),
             if_exists: Some(PathBuf::from(path)),
@@ -1027,7 +1027,7 @@ mod tests {
     #[test]
     fn the_evaluator_never_sees_a_configured_name() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = crate::test_scratch::scratch("cargo_env", "names");
+        let dir = brokkr_test_scratch::scratch("cargo_env", "names");
         let got = evaluate(
             console,
             "printf '%s' \"${FX_ID:-unset}\"",
@@ -1042,7 +1042,7 @@ mod tests {
     #[test]
     fn the_evaluator_observes_caller_removals() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = crate::test_scratch::scratch("cargo_env", "caller_removals");
+        let dir = brokkr_test_scratch::scratch("cargo_env", "caller_removals");
         let got = evaluate(
             console,
             "printf '%s' \"${FX_INPUT-unset}\"",
@@ -1061,7 +1061,7 @@ mod tests {
 
     #[test]
     fn a_cargo_config_env_entry_conflicts() {
-        let dir = crate::test_scratch::scratch("cargo_env", "conflict");
+        let dir = brokkr_test_scratch::scratch("cargo_env", "conflict");
         let check = |args: &[&str]| {
             config_conflict(
                 &["FX_ID"],
@@ -1080,7 +1080,7 @@ mod tests {
 
     #[test]
     fn forwarded_run_arguments_cannot_supply_cargo_config() {
-        let dir = crate::test_scratch::scratch("cargo_env", "run_forwarded_config");
+        let dir = brokkr_test_scratch::scratch("cargo_env", "run_forwarded_config");
         let name = "BROKKR_TEST_RUN_FORWARD_ONLY";
         let inline = "env.BROKKR_TEST_RUN_FORWARD_ONLY=\"x\"";
         let joined = "--config=env.BROKKR_TEST_RUN_FORWARD_ONLY=\"x\"";
@@ -1121,7 +1121,7 @@ mod tests {
 
     #[test]
     fn a_changed_cargo_directory_controls_the_config_walk_and_relative_paths() {
-        let dir = crate::test_scratch::scratch("cargo_env", "changed_directory");
+        let dir = brokkr_test_scratch::scratch("cargo_env", "changed_directory");
         let project = dir.join("project");
         std::fs::create_dir_all(project.join(".cargo")).unwrap();
         std::fs::create_dir_all(project.join("cargo-home")).unwrap();
@@ -1150,7 +1150,7 @@ mod tests {
     #[test]
     fn cargo_config_load_error_records_the_first_failure_and_phase() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = crate::test_scratch::scratch("cargo_env", "config_load_failure");
+        let dir = brokkr_test_scratch::scratch("cargo_env", "config_load_failure");
         std::fs::create_dir(dir.join(".cargo")).unwrap();
         let config = dir.join(".cargo/config.toml");
         std::fs::write(&config, "[env\n").unwrap();
@@ -1207,7 +1207,7 @@ mod tests {
 
     #[test]
     fn an_install_package_config_conflicts() {
-        let dir = crate::test_scratch::scratch("cargo_env", "install_config");
+        let dir = brokkr_test_scratch::scratch("cargo_env", "install_config");
         std::fs::create_dir_all(dir.join("package/.cargo")).unwrap();
         std::fs::write(
             dir.join("package/.cargo/config.toml"),

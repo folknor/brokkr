@@ -874,7 +874,7 @@ mod tests {
     #[test]
     fn queries_and_previews_skip_project_state_setup() -> Result<(), clap::Error> {
         let console = &crate::output::ConsoleSession::new();
-        let root = crate::test_scratch::scratch("dispatch", "project_state_setup");
+        let root = brokkr_test_scratch::scratch("dispatch", "project_state_setup");
         let state = crate::clean::layout::ProjectState::new(&root);
         for (id, args) in [
             (cli::CommandId::Wc, &["wc"][..]),
@@ -965,7 +965,7 @@ mod tests {
         use crate::tree_policy::TreePolicy;
         use std::fs;
 
-        let dir = crate::test_scratch::scratch("dispatch", "cargo_tree_lock");
+        let dir = brokkr_test_scratch::scratch("dispatch", "cargo_tree_lock");
         let cargo_dir = dir.join(".cargo");
         let config = cargo_dir.join("config.toml");
         fs::create_dir(&cargo_dir)?;

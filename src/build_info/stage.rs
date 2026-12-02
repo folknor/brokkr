@@ -587,7 +587,7 @@ mod tests {
     use super::*;
 
     fn bin(label: &str) -> PathBuf {
-        let dir = crate::test_scratch::scratch("stamp_stage", label);
+        let dir = brokkr_test_scratch::scratch("stamp_stage", label);
         std::fs::create_dir_all(dir.join("bin")).unwrap();
         dir.join("bin")
     }

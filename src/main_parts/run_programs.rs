@@ -186,7 +186,7 @@ mod tests {
     /// and its harness peer, under a `[bin] debug` default that would
     /// otherwise build dev.
     fn corpus_project(name: &str) -> Detection {
-        let root = crate::test_scratch::scratch("run_programs", name);
+        let root = brokkr_test_scratch::scratch("run_programs", name);
         std::fs::write(
             root.join("brokkr.toml"),
             "project = \"corpus\"\n\

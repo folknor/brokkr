@@ -1318,7 +1318,7 @@ mod tests {
 
     /// A scratch tree for one test, populated with `(relative path, contents)`.
     fn tree(test_name: &str, files: &[(&str, &str)]) -> PathBuf {
-        let dir = crate::test_scratch::scratch("config_bench", test_name);
+        let dir = brokkr_test_scratch::scratch("config_bench", test_name);
         for (rel, text) in files {
             let path = dir.join(rel);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();

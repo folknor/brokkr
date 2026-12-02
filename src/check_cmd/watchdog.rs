@@ -957,7 +957,7 @@ mod watchdog_tests {
         .enumerate()
         {
             let run = CheckRun::new(phase.is_none().then_some(limit));
-            let root = crate::test_scratch::scratch("watchdog", &format!("late_{index}"));
+            let root = brokkr_test_scratch::scratch("watchdog", &format!("late_{index}"));
             let plan = AccountingPlan {
                 run_id: new_run_id(console),
                 ..AccountingPlan::default()
@@ -1011,7 +1011,7 @@ mod watchdog_tests {
     fn watchdog_records_its_deadline_without_the_journal_lock() {
         let console = &crate::output::ConsoleSession::new();
         let run = Arc::new(CheckRun::new(None));
-        let root = crate::test_scratch::scratch("watchdog", "firing_journal");
+        let root = brokkr_test_scratch::scratch("watchdog", "firing_journal");
         let unit = BinaryUnit::of(&test_binary_for_tests("core", "lib", "core"));
         let pair = PairId {
             shape: "s".into(),

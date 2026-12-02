@@ -1185,7 +1185,7 @@ mod scope_order_tests {
         let violations = vec![PathBuf::from("a.rs"), PathBuf::from("b.rs")];
         // A test-owned directory: whatever git can or cannot say about it,
         // ordering never drops an error.
-        let root = crate::test_scratch::scratch("check_cmd_conventions", "not_a_repo");
+        let root = brokkr_test_scratch::scratch("check_cmd_conventions", "not_a_repo");
         let displayed = scope_order(console, violations, &root, PathBuf::as_path);
         assert_eq!(displayed.len(), 2);
     }

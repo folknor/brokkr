@@ -901,7 +901,7 @@ mod tests {
     }
 
     fn fixture(name: &str) -> Fixture {
-        let root = std::fs::canonicalize(crate::test_scratch::scratch(
+        let root = std::fs::canonicalize(brokkr_test_scratch::scratch(
             "install_step_transaction",
             name,
         ))

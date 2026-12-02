@@ -153,7 +153,7 @@ mod tests {
 
     #[test]
     fn typed_write_paths_refuse_links_to_another_store() -> std::io::Result<()> {
-        let root = crate::test_scratch::scratch("invalidate", "linked_databases");
+        let root = brokkr_test_scratch::scratch("invalidate", "linked_databases");
         let state = ProjectState::new(&root);
         std::fs::create_dir(state.root())?;
         let results = state.results_db();

@@ -1309,7 +1309,7 @@ mod exact_tests {
     #[test]
     fn the_exec_carries_the_commands_environment_and_argv() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = crate::test_scratch::scratch("spawn_exact", "env");
+        let dir = brokkr_test_scratch::scratch("spawn_exact", "env");
         let mut command = exact(
             console,
             "/bin/sh",
@@ -1416,7 +1416,7 @@ mod exact_tests {
     fn a_closed_launch_gate_refuses_the_child_before_its_exec() {
         let console = &crate::output::ConsoleSession::new();
         if std::env::var_os(GATE_CHILD).is_some() {
-            let dir = crate::test_scratch::scratch("spawn_gate", "child");
+            let dir = brokkr_test_scratch::scratch("spawn_gate", "child");
             let ran = dir.join("ran");
             let args = ["-c", "touch \"$1\"", "sh", ran.to_str().unwrap()];
 
@@ -1505,7 +1505,7 @@ mod exact_tests {
     fn the_exec_stage_is_told_from_the_setup_before_it() {
         let console = &crate::output::ConsoleSession::new();
         use std::os::unix::fs::PermissionsExt as _;
-        let dir = crate::test_scratch::scratch("spawn_exact", "stages");
+        let dir = brokkr_test_scratch::scratch("spawn_exact", "stages");
         let junk = dir.join("junk");
         std::fs::write(&junk, b"echo through a shell\n").unwrap();
         std::fs::set_permissions(&junk, std::fs::Permissions::from_mode(0o755)).unwrap();

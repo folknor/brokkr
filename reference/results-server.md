@@ -46,7 +46,6 @@ The source files:
 - **`deploy.rs`**: the deploy
 - **`tests.rs`**: the server against its contract over real loopback HTTP
 - **`deploy_tests.rs`**: deploy against such a server
-- **`test_scratch.rs`**: the private test process's scratch directory
 
 The serve log hands messages to one stderr writer through a queue of 256
 lines. Producers drop a message when the queue is full or the receiver is
@@ -360,9 +359,5 @@ HTTP responses, and an injected clock and launcher.
 The wire without HTTP is tested in the store crate
 (`crates/bench-store/src/wire_tests.rs`).
 
-The loopback and deploy tests share `test_scratch.rs`. Each process flocks
-its own `run-TOKEN` directory under `target/test-tmp/results-server/` for
-its lifetime. The allocator flocks the parent during sweeps and creation so
-another allocator can't sweep a root before its owner locks it. An ordinary
-exit cleans that process's root, and later allocations sweep unlocked run
-directories left by abrupt exits.
+The loopback and deploy tests take their directories from the workspace's
+test scratch allocator (`crates/test-scratch`), as every member's tests do.

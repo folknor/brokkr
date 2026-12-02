@@ -445,7 +445,7 @@ mod support_artifact_tests {
     /// follows content.
     #[test]
     fn a_pre_build_reports_its_executables() {
-        let dir = crate::test_scratch::scratch("output", "support_artifacts");
+        let dir = brokkr_test_scratch::scratch("output", "support_artifacts");
         let exe = dir.join("server");
         std::fs::write(&exe, b"v1").unwrap();
         let stdout = format!(

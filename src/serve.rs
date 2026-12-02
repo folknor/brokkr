@@ -1453,7 +1453,7 @@ mod tests {
     #[test]
     fn reconcile_retires_only_what_it_can_judge_gone() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = crate::test_scratch::scratch("serve", "reconcile");
+        let dir = brokkr_test_scratch::scratch("serve", "reconcile");
         let earlier = Intent {
             host: crate::lockfile::schema::ProcessScope {
                 boot: crate::process::BootId::new("00000000-0000-0000-0000-000000000000"),
@@ -1508,7 +1508,7 @@ mod tests {
     #[test]
     fn committed_corruption_stays_outstanding_and_keeps_its_files() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = crate::test_scratch::scratch("serve", "corrupt");
+        let dir = brokkr_test_scratch::scratch("serve", "corrupt");
         let intent = fixture(&dir);
         std::fs::write(registry::lock_path(&dir, &intent.token), b"{\"token\":").unwrap();
         let generation = intent.generation();
@@ -1531,7 +1531,7 @@ mod tests {
     #[test]
     fn a_recorded_worktree_is_pinned_while_its_generation_is_outstanding() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = crate::test_scratch::scratch("serve", "pinning");
+        let dir = brokkr_test_scratch::scratch("serve", "pinning");
         let slot = dir.join("slot");
         let other = dir.join("other");
         std::fs::create_dir_all(&slot).unwrap();

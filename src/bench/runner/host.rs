@@ -453,7 +453,7 @@ pub(super) fn container_obstacle(container: &Path) -> Option<String> {
 
 #[test]
 fn a_container_check_observes_obstacles_without_preparing_scratch() -> Result<(), DevError> {
-    let root = crate::test_scratch::scratch("bench_host", "container_obstacle");
+    let root = brokkr_test_scratch::scratch("bench_host", "container_obstacle");
     let scratch = root.join("scratch");
     let container = scratch.join("bench-iterations");
     assert_eq!(container_obstacle(&container), None);

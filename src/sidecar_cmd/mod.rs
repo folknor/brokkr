@@ -500,7 +500,7 @@ mod tests {
         const UUID: &str = "0123456789abcdef";
         const MISSING_META: &str = "fedcba9876543210";
         if std::env::var_os(CHILD).is_some() {
-            let root = crate::test_scratch::scratch("sidecar-cmd", "stored-capture");
+            let root = brokkr_test_scratch::scratch("sidecar-cmd", "stored-capture");
             let path = root.join("sidecar.db");
             let sidecar = db::sidecar::SidecarDb::open(&path).unwrap();
             let clean = crate::sidecar::SidecarData::for_test(Vec::new());

@@ -310,7 +310,7 @@ mod tests {
     fn generated_configs_are_private_complete_and_owner_only() {
         let console = &crate::output::ConsoleSession::new();
         use std::os::unix::fs::PermissionsExt as _;
-        let root = crate::test_scratch::scratch("nextest_lane", "atomic_config");
+        let root = brokkr_test_scratch::scratch("nextest_lane", "atomic_config");
         let path = root.join("config.toml");
         let first = GeneratedEngineConfig::write(console, &path, b"old = true\n").unwrap();
         let second = GeneratedEngineConfig::write(console, &path, b"new = true\n").unwrap();

@@ -856,7 +856,7 @@ mod tests {
     #[test]
     fn preview_works_without_cargo_and_leaves_project_state_alone() {
         let console = &crate::output::ConsoleSession::new();
-        let root = crate::test_scratch::scratch("clean", "lockless_preview");
+        let root = brokkr_test_scratch::scratch("clean", "lockless_preview");
         std::fs::write(root.join("brokkr.toml"), "project = \"preview\"\n").unwrap();
         std::fs::write(root.join("Cargo.toml"), "[invalid toml\n").unwrap();
         let detected =

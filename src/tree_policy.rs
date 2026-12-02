@@ -441,7 +441,7 @@ mod tests {
     #[test]
     fn an_edit_applies_under_the_hold_and_restores_on_drop() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = crate::test_scratch::scratch("tree_policy", "edit_roundtrip");
+        let dir = brokkr_test_scratch::scratch("tree_policy", "edit_roundtrip");
         let pin = dir.join("rust-toolchain.toml");
         std::fs::write(&pin, "pinned").unwrap();
         let lock = hold(console);
@@ -456,7 +456,7 @@ mod tests {
     #[test]
     fn inactive_policy_restores_an_abandoned_pin() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = crate::test_scratch::scratch("tree_policy", "inactive_recovery");
+        let dir = brokkr_test_scratch::scratch("tree_policy", "inactive_recovery");
         let orig = dir.join("rust-toolchain.toml");
         let aside = dir.join(format!("rust-toolchain.toml{}", toolchain::SUFFIX));
         std::fs::write(&aside, "saved").unwrap();
@@ -471,7 +471,7 @@ mod tests {
     #[test]
     fn a_second_edit_of_a_held_directory_is_refused_and_undoes_nothing() {
         let console = &crate::output::ConsoleSession::new();
-        let root = crate::test_scratch::scratch("tree_policy", "overlap");
+        let root = brokkr_test_scratch::scratch("tree_policy", "overlap");
         let first = root.join("first");
         let second = root.join("second");
         std::fs::create_dir_all(first.join(".cargo")).unwrap();
@@ -497,7 +497,7 @@ mod tests {
 
     #[test]
     fn audit_detects_pin_and_recovery_without_moving_either_file() -> Result<(), DevError> {
-        let root = crate::test_scratch::scratch("tree_policy", "audit_pin");
+        let root = brokkr_test_scratch::scratch("tree_policy", "audit_pin");
         let policy = TreePolicy {
             disable_toolchain: true,
             ..TreePolicy::default()
@@ -528,7 +528,7 @@ mod tests {
 
     #[test]
     fn audit_distinguishes_a_no_op_strip_from_a_config_edit() -> Result<(), DevError> {
-        let root = crate::test_scratch::scratch("tree_policy", "audit_strip");
+        let root = brokkr_test_scratch::scratch("tree_policy", "audit_strip");
         let cargo_dir = root.join(".cargo");
         std::fs::create_dir(&cargo_dir)?;
         let path = cargo_dir.join("config.toml");

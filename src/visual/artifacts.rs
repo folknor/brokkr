@@ -135,7 +135,7 @@ mod tests {
 
     #[test]
     fn a_replaced_directory_name_cannot_redirect_artifacts() -> io::Result<()> {
-        let root = crate::test_scratch::scratch("visual_artifacts", "directory_replaced");
+        let root = brokkr_test_scratch::scratch("visual_artifacts", "directory_replaced");
         let original = root.join("original");
         let moved = root.join("moved");
         let outside = root.join("outside");

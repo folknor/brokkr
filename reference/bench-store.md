@@ -65,8 +65,9 @@ errors keep that spelling without using brokkr's project-aware renderer.
 The caller also redacts credentials before a document leaves the process
 that made it. The crate holds its own frozen-step check, the wire's tests
 (`wire_tests.rs`: the frozen encoding, strict decoding, `serve` and the
-failure envelope) and the legacy schedule decoder's test. The store's tests
-that need brokkr's scratch allocator or evidence adapter are in the
+failure envelope) and the legacy schedule decoder's test, which take their
+store from the shared test scratch (`brokkr-test-scratch`). The store's
+tests that need brokkr's evidence adapter, sidecar or output modules are in the
 `brokkr` crate (`src/bench/store_tests.rs`); they read and edit the file
 through a second connection, since the store exposes no raw one.
 

@@ -591,7 +591,7 @@ mod tests {
     #[test]
     fn a_capture_reads_the_launch_environment() {
         let console = &crate::output::ConsoleSession::new();
-        let root = crate::test_scratch::scratch("crit_stamp", "launch_env");
+        let root = brokkr_test_scratch::scratch("crit_stamp", "launch_env");
         let stamp = Stamp::capture(
             console,
             &root,
@@ -605,7 +605,7 @@ mod tests {
     #[test]
     fn a_forced_criterion_home_refuses() -> std::io::Result<()> {
         let console = &crate::output::ConsoleSession::new();
-        let root = crate::test_scratch::scratch("crit_stamp", "forced_home");
+        let root = brokkr_test_scratch::scratch("crit_stamp", "forced_home");
         std::fs::create_dir_all(root.join(".cargo"))?;
         std::fs::write(
             root.join(".cargo/config.toml"),
@@ -659,7 +659,7 @@ mod tests {
     #[test]
     fn a_capture_records_absence_explicitly() {
         let console = &crate::output::ConsoleSession::new();
-        let root = crate::test_scratch::scratch("crit_stamp", "absence");
+        let root = brokkr_test_scratch::scratch("crit_stamp", "absence");
         let stamp = Stamp::capture(
             console,
             &root,
@@ -683,7 +683,7 @@ mod tests {
     #[test]
     fn cargo_config_stamp_uses_the_childs_physical_cwd() -> Result<(), crate::error::DevError> {
         let console = &crate::output::ConsoleSession::new();
-        let root = crate::test_scratch::scratch("crit_stamp", "physical_config_cwd");
+        let root = brokkr_test_scratch::scratch("crit_stamp", "physical_config_cwd");
         let cwd = root.join("physical/build");
         let spelled = root.join("spelled");
         let user_config = cwd.join("user/.cargo");
@@ -721,7 +721,7 @@ mod tests {
     #[test]
     fn included_edits_and_optional_appearance_change_the_stamp() -> std::io::Result<()> {
         let console = &crate::output::ConsoleSession::new();
-        let root = crate::test_scratch::scratch("crit_stamp", "include_tree");
+        let root = brokkr_test_scratch::scratch("crit_stamp", "include_tree");
         let dir = root.join(".cargo");
         let shared = dir.join("shared");
         std::fs::create_dir_all(&shared)?;
@@ -768,7 +768,7 @@ mod tests {
             ".",
             "..",
             "../escape",
-            "/tmp/absolute",
+            "/absolute/label",
             "a/b",
             "a\\b",
             ".hidden",
@@ -793,7 +793,7 @@ mod tests {
     #[test]
     fn a_written_stamp_reads_back() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = crate::test_scratch::scratch("crit_stamp", "round_trip");
+        let dir = brokkr_test_scratch::scratch("crit_stamp", "round_trip");
         let path = dir.join("stamp.txt");
         let stamp = parse("cpu=Ryzen\nrustc=1.90.0\n");
         super::write_file(console, &path, &stamp).expect("write");
@@ -808,7 +808,7 @@ mod tests {
     #[test]
     fn a_link_at_the_stamp_path_is_replaced_and_its_target_kept() {
         let console = &crate::output::ConsoleSession::new();
-        let state = crate::test_scratch::scratch("crit_stamp", "leaf_link");
+        let state = brokkr_test_scratch::scratch("crit_stamp", "leaf_link");
         let target = state.join("target.txt");
         std::fs::write(&target, "outside\n").expect("target");
         let path = state.join("abc.txt");
@@ -830,7 +830,7 @@ mod tests {
     #[test]
     fn a_stamp_at_the_size_limit_round_trips_and_one_byte_over_refuses() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = crate::test_scratch::scratch("crit_stamp", "size_limit");
+        let dir = brokkr_test_scratch::scratch("crit_stamp", "size_limit");
         let path = dir.join("edge.txt");
         let limit = usize::try_from(super::STAMP_LIMIT).expect("limit");
         // `k=` plus the value plus a newline renders to exactly the limit.
@@ -859,7 +859,7 @@ mod tests {
 
     #[test]
     fn a_missing_stamp_is_none_and_an_unreadable_one_is_an_error() {
-        let stamps = crate::test_scratch::scratch("crit_stamp", "read_cases");
+        let stamps = brokkr_test_scratch::scratch("crit_stamp", "read_cases");
         assert!(
             super::read_file(&stamps.join("absent.txt"))
                 .expect("missing")

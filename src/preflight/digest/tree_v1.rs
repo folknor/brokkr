@@ -182,7 +182,7 @@ mod tests {
     #[test]
     fn v1_frames_raw_path_bytes_and_empty_directories() {
         let console = &crate::output::ConsoleSession::new();
-        let base = crate::test_scratch::scratch("preflight-tree", "v1-bytes");
+        let base = brokkr_test_scratch::scratch("preflight-tree", "v1-bytes");
         let tree = base.join("tree");
         std::fs::create_dir(&tree).unwrap();
         let digest = || {
@@ -212,7 +212,7 @@ mod tests {
     #[test]
     fn v1_follows_the_configured_root_but_refuses_links_inside() {
         let console = &crate::output::ConsoleSession::new();
-        let base = crate::test_scratch::scratch("preflight-tree", "v1-links");
+        let base = brokkr_test_scratch::scratch("preflight-tree", "v1-links");
         let tree = base.join("tree");
         let alias = base.join("alias");
         std::fs::create_dir(&tree).unwrap();

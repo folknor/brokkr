@@ -25,5 +25,8 @@ serde_json = { workspace = true, features = ["float_roundtrip"] }
 toml.workspace = true
 xxhash-rust = { workspace = true, features = ["xxh3"] }
 
+[dev-dependencies]
+brokkr-test-scratch = { path = "../test-scratch" }
+
 [lints]
 workspace = true

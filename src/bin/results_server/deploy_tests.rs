@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use crate::Limits;
 use crate::deploy::{self, Clock, Declaration, RestartChild, RestartPlan, WatchError};
-use crate::test_scratch::scratch;
 use crate::tests::{BUILD, server};
+use brokkr_test_scratch::scratch;
 
 fn declared(url: &str, restart: &[&str], timeout_secs: u64) -> Declaration {
     Declaration {
@@ -69,7 +69,7 @@ fn observe_response(answer: Vec<u8>) -> Result<String, String> {
 #[test]
 fn a_server_answering_with_this_build_confirms_the_deploy() {
     let server = server("deploy-ok", Limits::DEFAULT);
-    let cwd = scratch("deploy-ok-home");
+    let cwd = scratch("deploy_tests", "deploy-ok-home");
     let declaration = declared(
         &format!("http://{}/bench", server.addr),
         &["touch", "ran"],
@@ -336,7 +336,7 @@ fn only_an_answer_made_for_the_probe_by_this_protocol_counts() {
 
 #[test]
 fn a_missing_declaration_is_no_server_and_a_bad_one_is_refused() {
-    let dir = scratch("deploy-declaration");
+    let dir = scratch("deploy_tests", "deploy-declaration");
     let path = dir.join("deploy.toml");
     assert!(deploy::load(&path).unwrap().is_none());
 
@@ -394,7 +394,7 @@ fn a_missing_declaration_is_no_server_and_a_bad_one_is_refused() {
 
 #[test]
 fn declaration_decode_errors_omit_source_and_custom_field_names() {
-    let dir = scratch("deploy-decode-errors");
+    let dir = scratch("deploy_tests", "deploy-decode-errors");
     let path = dir.join("deploy.toml");
     for (text, line) in [
         (
@@ -419,7 +419,7 @@ fn declaration_decode_errors_omit_source_and_custom_field_names() {
 
 #[test]
 fn the_declaration_allows_regular_symlinks_and_refuses_fifos_and_oversized_files() {
-    let dir = scratch("deploy-file-bounds");
+    let dir = scratch("deploy_tests", "deploy-file-bounds");
     let regular = dir.join("regular.toml");
     let link = dir.join("linked.toml");
     let fifo = dir.join("fifo.toml");
@@ -455,7 +455,7 @@ fn the_declaration_allows_regular_symlinks_and_refuses_fifos_and_oversized_files
 
 #[test]
 fn restart_nul_bytes_are_refused_without_echoing_the_argv() {
-    let dir = scratch("deploy-invalid-argv");
+    let dir = scratch("deploy_tests", "deploy-invalid-argv");
     let path = dir.join("deploy.toml");
     std::fs::write(
         &path,

@@ -487,7 +487,7 @@ mod tests {
     /// module's file under `bench_lib`, not a bench; a clean one adds none.
     #[test]
     fn the_library_check_names_each_modules_file() {
-        let dir = crate::test_scratch::scratch("bench_check", "library");
+        let dir = brokkr_test_scratch::scratch("bench_check", "library");
         std::fs::write(dir.join("ok.lua"), "local M = {}\nreturn M\n").unwrap();
         std::fs::write(dir.join("leaky.lua"), "helper = 1\nreturn {}\n").unwrap();
         std::fs::write(dir.join("broken.lua"), "return (\n").unwrap();
@@ -518,7 +518,7 @@ mod tests {
     /// The finding names the line in the config text that supplied the script.
     #[test]
     fn an_inline_failure_names_the_config_files_line_when_it_can() {
-        let dir = crate::test_scratch::scratch("bench_check", "mapped");
+        let dir = brokkr_test_scratch::scratch("bench_check", "mapped");
         let file = dir.join("brokkr.toml");
         let source = "x = 1\nfunction bench(\n";
         let text = format!("project = \"x\"\n\n[bench.cat]\nscript = \"\"\"\n{source}\"\"\"\n");
@@ -542,7 +542,7 @@ mod tests {
 
     #[test]
     fn a_missing_script_file_is_a_finding_naming_where_it_was_set() {
-        let dir = crate::test_scratch::scratch("bench_check", "missing");
+        let dir = brokkr_test_scratch::scratch("bench_check", "missing");
         let finding = only(check_script(&bench(BenchScript::File {
             path: dir.join("cat.lua"),
             declared_in: dir.join("benches.toml"),

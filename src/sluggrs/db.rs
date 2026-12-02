@@ -150,7 +150,7 @@ mod tests {
 
     #[test]
     fn partial_snapshot_runs_do_not_replace_completed_results() {
-        let dir = crate::test_scratch::scratch("sluggrs_db", "snapshot_completion");
+        let dir = brokkr_test_scratch::scratch("sluggrs_db", "snapshot_completion");
         let db = SnapshotDb::open(&ProjectState::new(&dir)).unwrap();
         for run in ["finished", "partial"] {
             db.insert_run(run, "commit", false, None).unwrap();
@@ -177,7 +177,7 @@ mod tests {
 
     #[test]
     fn render_identity_and_device_are_per_snapshot() {
-        let dir = crate::test_scratch::scratch("sluggrs_db", "render_identity");
+        let dir = brokkr_test_scratch::scratch("sluggrs_db", "render_identity");
         let db = SnapshotDb::open(&ProjectState::new(&dir)).unwrap();
         db.insert_run("run", "commit", false, None).unwrap();
         for (id, adapter, backend) in [("a", "GPU A", "Vulkan"), ("b", "GPU B", "Gl")] {
@@ -204,7 +204,7 @@ mod tests {
 
     #[test]
     fn first_publication_tracks_absence_only_after_confirmation() {
-        let dir = crate::test_scratch::scratch("sluggrs_db", "snapshot_publication");
+        let dir = brokkr_test_scratch::scratch("sluggrs_db", "snapshot_publication");
         let db = SnapshotDb::open(&ProjectState::new(&dir)).unwrap();
         db.stage_approval("snapshot", None).unwrap();
         assert_eq!(
@@ -225,7 +225,7 @@ mod tests {
 
     #[test]
     fn visual_stores_coexist_with_the_main_results_database() {
-        let dir = crate::test_scratch::scratch("sluggrs_db", "separate_visual_stores");
+        let dir = brokkr_test_scratch::scratch("sluggrs_db", "separate_visual_stores");
         let state = ProjectState::new(&dir);
 
         let snapshots = SnapshotDb::open(&state).unwrap();

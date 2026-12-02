@@ -1515,7 +1515,7 @@ mod tests {
     {
         use std::io::Write as _;
 
-        let dir = crate::test_scratch::scratch("accounting", "replay_supersession");
+        let dir = brokkr_test_scratch::scratch("accounting", "replay_supersession");
         let path = dir.join("journal.jsonl");
         let plan = AccountingPlan {
             run_id: "100-2".into(),

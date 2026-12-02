@@ -296,7 +296,7 @@ mod tests {
     /// A fresh, empty scratch dir for one test. `test_name` must be unique
     /// within this module - the allocator enforces that.
     fn tmpdir(test_name: &str) -> PathBuf {
-        crate::test_scratch::scratch("toolchain", test_name)
+        brokkr_test_scratch::scratch("toolchain", test_name)
     }
 
     fn open(dir: &Path) -> Arc<Directory> {

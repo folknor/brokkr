@@ -1,8 +1,7 @@
 //! Regular-file opens that type-check before any readable open.
 //!
-//! Shared by brokkr, whose `fs_probe` re-exports it and holds its tests
-//! (they draw on brokkr's test scratch), and the results server's deploy
-//! loader. Every open here resolves the path with `O_PATH`, which pins
+//! Shared by brokkr, whose `fs_probe` re-exports it, and the results
+//! server's deploy loader. Every open here resolves the path with `O_PATH`, which pins
 //! the inode without opening a FIFO or invoking a device driver or socket,
 //! and reopens only a regular inode through procfs, so reading an accepted
 //! file needs procfs. The reopen walks `thread-self/fd/N` from a `/proc`
@@ -348,4 +347,147 @@ pub fn is_over_limit(error: &io::Error) -> bool {
     error
         .get_ref()
         .is_some_and(|inner| inner.downcast_ref::<OverLimit>().is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::FileTypeExt as _;
+
+    #[test]
+    fn a_regular_open_refuses_special_files_before_opening_them() {
+        let root = brokkr_test_scratch::scratch("fs_regular", "open_regular");
+        let socket = root.join("socket");
+        // The scratch path can exceed SUN_LEN, so bind through a short
+        // procfs name for the directory.
+        let dir = File::open(&root).unwrap();
+        let short = format!("/proc/self/fd/{}/socket", dir.as_raw_fd());
+        let _listener = std::os::unix::net::UnixListener::bind(short).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&socket)
+                .unwrap()
+                .file_type()
+                .is_socket()
+        );
+        // An open for I/O of a socket fails with ENXIO; the pin must not.
+        assert!(
+            open_regular(&socket, LeafSymlinks::Follow)
+                .unwrap()
+                .is_none()
+        );
+        let device = root.join("null");
+        std::os::unix::fs::symlink("/dev/null", &device).unwrap();
+        assert!(
+            open_regular(&device, LeafSymlinks::Follow)
+                .unwrap()
+                .is_none()
+        );
+        let fifo = root.join("fifo");
+        let c_path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the path is a live NUL-terminated string.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        assert!(open_regular(&fifo, LeafSymlinks::Follow).unwrap().is_none());
+        let file = root.join("file");
+        std::fs::write(&file, b"1234").unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(open_regular(&link, LeafSymlinks::Reject).unwrap().is_none());
+        let (mut opened, meta) = open_regular(&link, LeafSymlinks::Follow).unwrap().unwrap();
+        assert_eq!(meta.len(), 4);
+        let mut text = String::new();
+        opened.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "1234");
+        let missing = open_regular(&root.join("missing"), LeafSymlinks::Follow).unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn a_bounded_regular_read_refuses_fifos_and_oversize() {
+        let root = brokkr_test_scratch::scratch("fs_regular", "read_regular");
+        let fifo = root.join("fifo");
+        let c_path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the path is a live NUL-terminated string.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        assert!(
+            read_regular(&fifo, LeafSymlinks::Follow, 8)
+                .unwrap()
+                .is_none()
+        );
+        let file = root.join("file");
+        std::fs::write(&file, b"12345678").unwrap();
+        assert_eq!(
+            read_regular(&file, LeafSymlinks::Follow, 8)
+                .unwrap()
+                .unwrap(),
+            b"12345678"
+        );
+        assert_eq!(
+            read_regular(&file, LeafSymlinks::Follow, 9)
+                .unwrap()
+                .unwrap(),
+            b"12345678"
+        );
+        let error = read_regular(&file, LeafSymlinks::Follow, 7).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(is_over_limit(&error));
+        assert!(!is_over_limit(&io::Error::new(
+            io::ErrorKind::InvalidData,
+            "other"
+        )));
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(
+            read_regular(&link, LeafSymlinks::Reject, 8)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            read_regular(&link, LeafSymlinks::Follow, 8)
+                .unwrap()
+                .unwrap(),
+            b"12345678"
+        );
+        assert!(
+            read_regular(&root, LeafSymlinks::Follow, 8)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_reopen_runs_only_under_a_procfs_root() {
+        let root = brokkr_test_scratch::scratch("fs_regular", "proc_root");
+        // A plain directory, as in a chroot without procfs, fails the type.
+        assert!(
+            ProcCandidate::open_path(&root)
+                .unwrap()
+                .check_type()
+                .is_err()
+        );
+        // A procfs entry that is not the root, as a planted link to another
+        // process's directory would be, fails the root check.
+        let typed = ProcCandidate::open_path(Path::new("/proc/self"))
+            .unwrap()
+            .check_type()
+            .unwrap();
+        assert!(typed.check_root().is_err());
+        let file = root.join("file");
+        std::fs::write(&file, b"abc").unwrap();
+        let Pinned::Regular(pin) = PathPin::open(&file, LeafSymlinks::Follow)
+            .unwrap()
+            .inspect()
+            .unwrap()
+        else {
+            panic!("a regular file pins as regular");
+        };
+        let proc_root = ProcRoot::acquire().unwrap();
+        let (mut opened, meta) = pin.reopen(&proc_root).unwrap().verify().unwrap();
+        assert_eq!(meta.len(), 3);
+        let mut text = String::new();
+        opened.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "abc");
+        assert!(!is_not_pinned(&io::Error::other("other")));
+    }
 }

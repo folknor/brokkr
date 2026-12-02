@@ -569,7 +569,7 @@ struct LogCapture<'a> {
 
 impl<'a> LogCapture<'a> {
     fn open(console: &'a ConsoleSession, name: &str) -> Self {
-        let path = crate::test_scratch::scratch_path("bench_runner_e2e", &format!("{name}.log"));
+        let path = brokkr_test_scratch::scratch_path("bench_runner_e2e", &format!("{name}.log"));
         console.open_run_log(std::fs::File::create(&path).unwrap());
         Self { console, path }
     }
@@ -607,7 +607,7 @@ struct Loopback {
 
 impl Loopback {
     fn serve(name: &str, on_publish: OnPublish) -> Self {
-        let store = crate::test_scratch::scratch("bench_runner_e2e_server", name).join("bench.db");
+        let store = brokkr_test_scratch::scratch("bench_runner_e2e_server", name).join("bench.db");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let publishes = Arc::new(AtomicUsize::new(0));

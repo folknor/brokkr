@@ -1691,7 +1691,7 @@ mod tests {
     #[test]
     fn a_held_lease_is_a_reservation_and_a_released_one_is_reclaimed() {
         let console = &crate::output::ConsoleSession::new();
-        let root = crate::test_scratch::scratch("reservations", "store-cycle");
+        let root = brokkr_test_scratch::scratch("reservations", "store-cycle");
         let store = Store::at(root.clone(), root.join("leases"));
         let dir = root.join("out").join(".brokkr-pbfhogg-x");
         std::fs::create_dir_all(&dir).unwrap();
@@ -1725,7 +1725,7 @@ mod tests {
     #[test]
     fn a_dead_lease_is_reclaimed_unless_its_directory_was_replaced() {
         let console = &crate::output::ConsoleSession::new();
-        let root = crate::test_scratch::scratch("reservations", "store-dead");
+        let root = brokkr_test_scratch::scratch("reservations", "store-dead");
         let store = Store::at(root.clone(), root.join("leases"));
         let dir = root.join(".brokkr-pbfhogg-y");
         std::fs::create_dir_all(&dir).unwrap();
@@ -1762,7 +1762,7 @@ mod tests {
     #[test]
     fn an_unreadable_record_is_unknown_and_a_missing_one_is_unpublished() {
         let console = &crate::output::ConsoleSession::new();
-        let root = crate::test_scratch::scratch("reservations", "store-unknown");
+        let root = brokkr_test_scratch::scratch("reservations", "store-unknown");
         let store = Store::at(root.clone(), root.join("leases"));
         let lease = store.create(console, Vec::new()).unwrap();
         let id = lease.id().to_owned();
@@ -1822,7 +1822,7 @@ mod tests {
     #[test]
     fn a_held_borrow_pins_its_free_owner_in_any_listing_order() {
         let console = &crate::output::ConsoleSession::new();
-        let root = crate::test_scratch::scratch("reservations", "store-pin");
+        let root = brokkr_test_scratch::scratch("reservations", "store-pin");
         let store = Store::at(root.clone(), root.join("leases"));
         let pairs: Vec<(PathBuf, File)> = (0..8)
             .map(|n| abandoned_pair(console, &store, &root, n))
@@ -1857,7 +1857,7 @@ mod tests {
     #[test]
     fn a_crash_after_the_child_exited_is_reclaimed_by_one_scan() {
         let console = &crate::output::ConsoleSession::new();
-        let root = crate::test_scratch::scratch("reservations", "store-exited");
+        let root = brokkr_test_scratch::scratch("reservations", "store-exited");
         let store = Store::at(root.clone(), root.join("leases"));
         let (dir, child) = abandoned_pair(console, &store, &root, 0);
         drop(child);
@@ -1875,7 +1875,7 @@ mod tests {
     #[test]
     fn an_owner_release_under_a_held_borrow_keeps_the_iteration() {
         let console = &crate::output::ConsoleSession::new();
-        let root = crate::test_scratch::scratch("reservations", "store-owner-release");
+        let root = brokkr_test_scratch::scratch("reservations", "store-owner-release");
         let store = Store::at(root.clone(), root.join("leases"));
         let dir = root.join("iteration");
         std::fs::create_dir_all(&dir).unwrap();
@@ -1909,7 +1909,7 @@ mod tests {
     #[test]
     fn an_unknown_lease_keeps_free_owners_but_not_plain_leases() {
         let console = &crate::output::ConsoleSession::new();
-        let root = crate::test_scratch::scratch("reservations", "store-unknown-owner");
+        let root = brokkr_test_scratch::scratch("reservations", "store-unknown-owner");
         let store = Store::at(root.clone(), root.join("leases"));
         let owned = root.join("owned");
         let plain = root.join("plain");
@@ -1947,7 +1947,7 @@ mod tests {
     #[test]
     fn a_version_one_record_reads_untied_and_a_bad_tie_is_unknown() {
         let console = &crate::output::ConsoleSession::new();
-        let root = crate::test_scratch::scratch("reservations", "store-versions");
+        let root = brokkr_test_scratch::scratch("reservations", "store-versions");
         let store = Store::at(root.clone(), root.join("leases"));
         let dir = root.join("old");
         std::fs::create_dir_all(&dir).unwrap();
@@ -1992,7 +1992,7 @@ mod tests {
     #[test]
     fn a_free_borrows_residue_is_cleared_and_never_blocks() {
         let console = &crate::output::ConsoleSession::new();
-        let root = crate::test_scratch::scratch("reservations", "store-borrow-residue");
+        let root = brokkr_test_scratch::scratch("reservations", "store-borrow-residue");
         let store = Store::at(root.clone(), root.join("leases"));
         let dir = root.join("iteration");
         std::fs::create_dir_all(&dir).unwrap();
@@ -2033,7 +2033,7 @@ mod tests {
     #[test]
     fn unremovable_borrow_residue_blocks_nothing() {
         let console = &crate::output::ConsoleSession::new();
-        let root = crate::test_scratch::scratch("reservations", "store-borrow-stuck");
+        let root = brokkr_test_scratch::scratch("reservations", "store-borrow-stuck");
         let store = Store::at(root.clone(), root.join("leases"));
         std::fs::create_dir_all(store.root()).unwrap();
         let stray = brokkr_lock::RunToken::mint().unwrap().as_str().to_owned();
@@ -2053,7 +2053,7 @@ mod tests {
     #[test]
     fn a_held_borrow_needs_a_borrow_record_and_a_legacy_one_still_pins() {
         let console = &crate::output::ConsoleSession::new();
-        let root = crate::test_scratch::scratch("reservations", "store-borrow-kinds");
+        let root = brokkr_test_scratch::scratch("reservations", "store-borrow-kinds");
         let store = Store::at(root.clone(), root.join("leases"));
         let borrow = store
             .create_tied(
@@ -2110,7 +2110,7 @@ mod tests {
     #[test]
     fn an_inherited_description_keeps_the_lease_held() {
         let console = &crate::output::ConsoleSession::new();
-        let root = crate::test_scratch::scratch("reservations", "store-inherit");
+        let root = brokkr_test_scratch::scratch("reservations", "store-inherit");
         let store = Store::at(root.clone(), root.join("leases"));
         let lease = store.create(console, Vec::new()).unwrap();
         let dup = lease.file.as_ref().unwrap().try_clone().unwrap();

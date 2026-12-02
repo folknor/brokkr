@@ -267,7 +267,7 @@ mod tests {
 
     #[test]
     fn every_lua_file_with_a_module_name_is_a_module_and_nothing_else_is() {
-        let root = crate::test_scratch::scratch("bench_library", "read");
+        let root = brokkr_test_scratch::scratch("bench_library", "read");
         std::fs::create_dir_all(root.join("io")).unwrap();
         std::fs::create_dir_all(root.join("bad-dir")).unwrap();
         std::fs::create_dir_all(root.join("a.b")).unwrap();

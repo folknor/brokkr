@@ -48,7 +48,7 @@ end
 /// A project with one bench and a test file `source`, and every finding its
 /// run of the test file makes.
 fn findings(console: &ConsoleSession, name: &str, source: &str) -> Vec<String> {
-    let dir = std::fs::canonicalize(crate::test_scratch::scratch("bench_contract", name)).unwrap();
+    let dir = std::fs::canonicalize(brokkr_test_scratch::scratch("bench_contract", name)).unwrap();
     std::fs::write(dir.join("brokkr.toml"), CONFIG).unwrap();
     std::fs::write(dir.join("cat.lua"), SCRIPT).unwrap();
     std::fs::create_dir_all(dir.join("tests")).unwrap();

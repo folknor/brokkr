@@ -252,7 +252,7 @@ mod tests {
     use super::*;
 
     fn tree(name: &str, files: &[(&str, &str)]) -> PathBuf {
-        let dir = crate::test_scratch::scratch(module_path!(), name);
+        let dir = brokkr_test_scratch::scratch(module_path!(), name);
         for (rel, body) in files {
             let p = dir.join(rel);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();

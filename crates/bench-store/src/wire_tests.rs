@@ -667,19 +667,9 @@ fn the_protocol_refuses_what_it_does_not_define() {
     refuses::<Answer>(r#"{"has_runs": true, "extra": 1}"#);
 }
 
-/// A fresh store under this crate's gitignored `target/test-tmp/`, one
-/// directory per process and test name, removed first if an earlier run of
-/// the same process id left it behind.
+/// A fresh store in the shared test scratch.
 fn store(name: &str) -> Store {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target/test-tmp/bench-wire")
-        .join(format!("{}-{name}", std::process::id()));
-    match std::fs::remove_dir_all(&dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => panic!("cannot clear {dir:?}: {e}"),
-    }
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = brokkr_test_scratch::scratch("bench_wire", name);
     Store::open(&dir.join("bench.db")).unwrap()
 }
 

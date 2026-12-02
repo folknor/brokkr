@@ -478,7 +478,7 @@ mod tests {
 
     #[test]
     fn non_files_leave_the_retention_slots_to_regular_logs() {
-        let dir = crate::test_scratch::scratch("run_log", "non_file_entries");
+        let dir = brokkr_test_scratch::scratch("run_log", "non_file_entries");
         let old = dir.join("check-1.log");
         let latest = dir.join("check-2.log");
         std::fs::write(&old, b"older").unwrap();
@@ -526,7 +526,7 @@ mod tests {
 
     #[test]
     fn collision_retry_crosses_u128_max_without_overwriting() {
-        let dir = crate::test_scratch::scratch("run_log", "collision_past_u128_max");
+        let dir = brokkr_test_scratch::scratch("run_log", "collision_past_u128_max");
         let kind = RunLogKind::Check;
         let stamp = u128::MAX.to_string();
         let occupied = dir.join(format!("{}-{stamp}.log", kind.prefix()));

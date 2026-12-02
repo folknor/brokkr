@@ -329,7 +329,7 @@ mod tests {
 
     #[test]
     fn cargo_home_preserves_symlink_sensitive_parent_components() -> std::io::Result<()> {
-        let cwd = crate::test_scratch::scratch("user_dirs", "cargo_home_symlink");
+        let cwd = brokkr_test_scratch::scratch("user_dirs", "cargo_home_symlink");
         std::fs::create_dir_all(cwd.join("storage/nested"))?;
         std::fs::create_dir(cwd.join("storage/registry"))?;
         std::os::unix::fs::symlink("storage/nested", cwd.join("linked"))?;

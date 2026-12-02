@@ -470,7 +470,7 @@ mod tests {
     #[test]
     fn a_launch_plan_never_reuses_an_existing_plan_or_receipt() {
         let console = &crate::output::ConsoleSession::new();
-        let root = crate::test_scratch::scratch("launch", "exclusive_plan");
+        let root = brokkr_test_scratch::scratch("launch", "exclusive_plan");
         let plan = root.join("id.plan");
         let receipt = root.join("id.plan.receipt");
         write_plan(console, &plan, &receipt, b"existing plan").unwrap();
@@ -489,7 +489,7 @@ mod tests {
     #[test]
     fn a_receipt_distinguishes_arrival_exec_failure_and_partial_records() {
         let console = &crate::output::ConsoleSession::new();
-        let root = crate::test_scratch::scratch("launch", "receipt-record");
+        let root = brokkr_test_scratch::scratch("launch", "receipt-record");
         let prepared = Prepared {
             console: console.clone(),
             plan: root.join("id.plan"),
@@ -544,7 +544,7 @@ mod tests {
     #[test]
     fn the_helper_distinguishes_setup_failure_exec_failure_and_program_exit() {
         let console = &crate::output::ConsoleSession::new();
-        let root = crate::test_scratch::scratch("launch", "plan-round-trip");
+        let root = brokkr_test_scratch::scratch("launch", "plan-round-trip");
         let cwd = root.join("live directory");
         std::fs::create_dir(&cwd).unwrap();
         std::fs::write(cwd.join("marker"), "present").unwrap();
@@ -604,7 +604,7 @@ mod tests {
     fn the_helper_searches_a_bare_runner_as_execvp_does() {
         let console = &crate::output::ConsoleSession::new();
         use std::os::unix::fs::PermissionsExt as _;
-        let root = crate::test_scratch::scratch("launch", "runner-search");
+        let root = brokkr_test_scratch::scratch("launch", "runner-search");
         // The helper and the shell report directories as getcwd does.
         let root = root.canonicalize().unwrap();
         let live = root.join("live");
@@ -659,7 +659,7 @@ mod tests {
     #[cfg(launch_helper)]
     #[test]
     fn the_helper_rejects_duplicate_scalar_fields_and_relative_peer_paths() {
-        let root = crate::test_scratch::scratch("launch", "invalid-wire-plan");
+        let root = brokkr_test_scratch::scratch("launch", "invalid-wire-plan");
         let helper = root.join("brokkr-launch");
         write_test_helper(&helper).unwrap();
         for (tag, repeated) in [

@@ -1384,7 +1384,7 @@ mod tests {
 
     /// Create a temp directory and db path with a unique name per test.
     fn test_db(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-        let dir = crate::test_scratch::scratch("db-migrate", name);
+        let dir = brokkr_test_scratch::scratch("db-migrate", name);
         let db_path = dir.join("test.db");
         (dir, db_path)
     }
@@ -1511,7 +1511,7 @@ mod tests {
         // results.db. A pre-uuid `runs` table under that stamp must still get
         // the column and the backfill - trusting the stamp skipped it, and
         // SCHEMA's `idx_runs_uuid` then failed on the missing column.
-        let dir = crate::test_scratch::scratch("db-migrate", "litehtml_stamped_v1");
+        let dir = brokkr_test_scratch::scratch("db-migrate", "litehtml_stamped_v1");
         let db_path = dir.join("results.db");
         {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
@@ -2475,7 +2475,7 @@ mod tests {
     #[test]
     fn migrate_v18_to_v19_keeps_old_distributions_readable() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = crate::test_scratch::scratch("db-migrate", "v18_to_v19");
+        let dir = brokkr_test_scratch::scratch("db-migrate", "v18_to_v19");
         let db_path = dir.join("results.db");
         {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
@@ -2555,7 +2555,7 @@ mod tests {
     /// `stop_marker_requested` and leaves the event column empty.
     #[test]
     fn migrate_v19_to_v20_preserves_requests_without_claiming_a_stop() {
-        let dir = crate::test_scratch::scratch("db-migrate", "v19_to_v20");
+        let dir = brokkr_test_scratch::scratch("db-migrate", "v19_to_v20");
         let db_path = dir.join("results.db");
         {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
@@ -2610,7 +2610,7 @@ mod tests {
     /// qualified stay exactly as they were, argv columns included.
     #[test]
     fn migrate_v26_to_v27_qualifies_only_the_cells_their_argv_proves() {
-        let dir = crate::test_scratch::scratch("db-migrate", "v26_to_v27");
+        let dir = brokkr_test_scratch::scratch("db-migrate", "v26_to_v27");
         let db = ResultsDb::open(&dir.join("results.db")).unwrap();
         let insert = |uuid: &str,
                       command: &str,

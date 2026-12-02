@@ -639,7 +639,7 @@ mod tests {
     /// written by brokkr or by hand, is never rewritten.
     #[test]
     fn the_state_directory_ignores_itself_once() {
-        let root = crate::test_scratch::scratch("layout", "self_ignore");
+        let root = brokkr_test_scratch::scratch("layout", "self_ignore");
         let state = ProjectState::new(&root);
         state.ensure_self_ignored().unwrap();
         let ignore = state.self_ignore_file();
@@ -654,7 +654,7 @@ mod tests {
 
     #[test]
     fn marker_publication_preserves_a_destination_that_appeared_first() {
-        let root = crate::test_scratch::scratch("layout", "self_ignore_collision");
+        let root = brokkr_test_scratch::scratch("layout", "self_ignore_collision");
         let marker = root.join(SELF_IGNORE_NAME);
         let staging = root.join("staged");
         let missing = root.join("missing");
@@ -667,7 +667,7 @@ mod tests {
 
     #[test]
     fn marker_setup_leaves_a_symlinked_state_directory_alone() {
-        let root = crate::test_scratch::scratch("layout", "self_ignore_symlink");
+        let root = brokkr_test_scratch::scratch("layout", "self_ignore_symlink");
         let state = ProjectState::new(&root);
         let elsewhere = root.join("elsewhere");
         fs::create_dir(&elsewhere).unwrap();
@@ -680,7 +680,7 @@ mod tests {
 
     #[test]
     fn a_store_directory_chain_is_created_real_and_never_through_a_link() {
-        let root = crate::test_scratch::scratch("layout", "store_dir");
+        let root = brokkr_test_scratch::scratch("layout", "store_dir");
         let state = ProjectState::new(&root);
         let stamps = state.crit_dir().join("stamps");
         assert!(!state.existing_store_dir(&stamps).unwrap());
@@ -715,7 +715,7 @@ mod tests {
 
     #[test]
     fn a_store_directory_outside_the_root_or_climbing_out_is_refused() {
-        let root = crate::test_scratch::scratch("layout", "store_dir_outside");
+        let root = brokkr_test_scratch::scratch("layout", "store_dir_outside");
         let state = ProjectState::new(&root);
         for dir in [root.join("other"), state.root().join("..").join("other")] {
             assert_eq!(
@@ -728,7 +728,7 @@ mod tests {
 
     #[test]
     fn failed_marker_publication_removes_its_staging_file() {
-        let root = crate::test_scratch::scratch("layout", "self_ignore_publish_failure");
+        let root = brokkr_test_scratch::scratch("layout", "self_ignore_publish_failure");
         let staging = root.join("staged");
         let marker = root.join("missing").join(SELF_IGNORE_NAME);
         let err = publish_self_ignore(&staging, &marker).unwrap_err();

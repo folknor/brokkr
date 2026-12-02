@@ -497,7 +497,7 @@ mod tests {
     /// Only the named leftovers are found; a user's file beside them is not.
     #[test]
     fn leftovers_are_found_by_name_in_their_stores_only() {
-        let root = crate::test_scratch::scratch("maintenance", "leftovers");
+        let root = brokkr_test_scratch::scratch("maintenance", "leftovers");
         let state = ProjectState::new(&root);
         std::fs::create_dir_all(state.artifacts_dir()).unwrap();
         std::fs::write(state.artifacts_dir().join(".staging-9-tool"), b"x").unwrap();
@@ -515,7 +515,7 @@ mod tests {
 
     #[test]
     fn the_candidate_scan_leaves_session_and_launch_entries_in_place() {
-        let root = crate::test_scratch::scratch("maintenance", "candidate_scan");
+        let root = brokkr_test_scratch::scratch("maintenance", "candidate_scan");
         let harness = root.join("harness");
         let session = harness.join("4242-1730000000000000000-0");
         let launch = root.join("launch");
@@ -535,7 +535,7 @@ mod tests {
 
     #[test]
     fn an_unopenable_store_keeps_its_path_and_cause() {
-        let root = crate::test_scratch::scratch("maintenance", "unopenable_store");
+        let root = brokkr_test_scratch::scratch("maintenance", "unopenable_store");
         let harness = root.join("harness");
         std::fs::write(&harness, b"not a directory").unwrap();
 

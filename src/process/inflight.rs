@@ -303,7 +303,7 @@ mod tests {
 
     #[test]
     fn known_wait_keeps_its_path_when_the_grant_has_no_process_owner() {
-        let procfs = crate::test_scratch::scratch("inflight", "ofd_wait");
+        let procfs = brokkr_test_scratch::scratch("inflight", "ofd_wait");
         write_process(&procfs, 40, 1, 10, b"root\0");
         write_process(&procfs, 41, 1, 11, b"holder\0--arg\0");
         write_process(&procfs, 42, 40, 12, b"waiter\0");
@@ -349,7 +349,7 @@ mod tests {
 
     #[test]
     fn process_directory_stays_bound_to_the_verified_generation() {
-        let procfs = crate::test_scratch::scratch("inflight", "process_directory");
+        let procfs = brokkr_test_scratch::scratch("inflight", "process_directory");
         let old = write_process(&procfs, 42, 40, 12, b"old\0");
         let opened = ProcDirectory::open_at(&procfs, old).unwrap();
         fs::rename(procfs.join("42"), procfs.join("previous")).unwrap();
@@ -382,7 +382,7 @@ mod tests {
     #[test]
     fn a_child_blocked_on_a_flock_is_reported_with_path_and_holder() {
         use std::os::fd::AsRawFd;
-        let dir = crate::test_scratch::scratch("inflight", "flock_wait");
+        let dir = brokkr_test_scratch::scratch("inflight", "flock_wait");
         let path = dir.join("held.lock");
         let file = std::fs::File::create(&path).unwrap();
         // SAFETY: an owned open descriptor.

@@ -443,7 +443,7 @@ mod tests {
         use std::io::Read as _;
         let console = &crate::output::ConsoleSession::new();
         let _process = crate::test_scratch::process_global_lock();
-        let root = crate::test_scratch::scratch("reservations", "pinned-input");
+        let root = brokkr_test_scratch::scratch("reservations", "pinned-input");
         let input = root.join("input");
         std::fs::write(root.join("before"), b"before").unwrap();
         std::fs::write(root.join("after"), b"after").unwrap();
@@ -484,7 +484,7 @@ mod tests {
     fn a_launch_lends_its_lease_to_the_child_and_releases_after_it() {
         let console = &crate::output::ConsoleSession::new();
         let _serial = crate::test_scratch::process_global_lock();
-        let root = crate::test_scratch::scratch("reservations", "launch-cycle");
+        let root = brokkr_test_scratch::scratch("reservations", "launch-cycle");
         let out = root.join("out.pbf");
         let spec = LaunchSpec::new(
             root.clone(),
@@ -535,7 +535,7 @@ mod tests {
     fn disposable_files_are_reserved_then_removed_with_the_launch() {
         let console = &crate::output::ConsoleSession::new();
         let _serial = crate::test_scratch::process_global_lock();
-        let root = crate::test_scratch::scratch("reservations", "launch-extra");
+        let root = brokkr_test_scratch::scratch("reservations", "launch-extra");
         let report = root.join("report.json");
         let spec = LaunchSpec::new(root.clone(), Vec::new(), Vec::new(), None);
         let launched = spec

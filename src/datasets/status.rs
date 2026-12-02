@@ -152,7 +152,7 @@ mod tests {
 
     #[test]
     fn names_distinguish_entry_kinds_and_literal_separators() {
-        let root = crate::test_scratch::scratch("dataset_status", "inventory_labels");
+        let root = brokkr_test_scratch::scratch("dataset_status", "inventory_labels");
         let paths = paths(
             &root,
             r#"
@@ -186,7 +186,7 @@ mod tests {
 
     #[test]
     fn inventory_distinguishes_missing_paths_and_preserves_digest_errors() {
-        let root = crate::test_scratch::scratch("dataset_status", "errors");
+        let root = brokkr_test_scratch::scratch("dataset_status", "errors");
         std::fs::create_dir_all(root.join("data/empty")).unwrap();
         std::os::unix::fs::symlink("loop", root.join("data/loop")).unwrap();
         let paths = paths(
@@ -212,7 +212,7 @@ mod tests {
 
     #[test]
     fn inventory_uses_the_selected_tree_codec_only_for_plain_paths() {
-        let root = crate::test_scratch::scratch("dataset_status", "file_and_tree");
+        let root = brokkr_test_scratch::scratch("dataset_status", "file_and_tree");
         let delivery = root.join("data/delivery");
         std::fs::create_dir_all(&delivery).unwrap();
         std::fs::write(delivery.join("input"), b"contents").unwrap();

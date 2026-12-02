@@ -1384,7 +1384,7 @@ mod tests {
     fn differing_host_compares_the_execution_keys_only() {
         let console = &crate::output::ConsoleSession::new();
         use std::os::unix::fs::PermissionsExt;
-        let root = crate::test_scratch::scratch("target_platform", "differing_host");
+        let root = brokkr_test_scratch::scratch("target_platform", "differing_host");
         let rustc = root.join("fake-rustc");
         std::fs::write(
             &rustc,
@@ -1432,7 +1432,7 @@ mod tests {
     fn target_facts_refuse_nothing_the_preflight_refuses() {
         let console = &crate::output::ConsoleSession::new();
         use std::os::unix::fs::PermissionsExt;
-        let root = crate::test_scratch::scratch("target_platform", "facts_without_std");
+        let root = brokkr_test_scratch::scratch("target_platform", "facts_without_std");
         let sysroot = root.join("sysroot");
         std::fs::create_dir_all(&sysroot).unwrap();
         let rustc = root.join("fake-rustc");
@@ -1475,7 +1475,7 @@ mod tests {
     fn a_wrapper_that_changes_the_answer_changes_every_cfg_and_host_answer() {
         let console = &crate::output::ConsoleSession::new();
         use std::os::unix::fs::PermissionsExt;
-        let root = crate::test_scratch::scratch("target_platform", "wrapper_answers");
+        let root = brokkr_test_scratch::scratch("target_platform", "wrapper_answers");
         let script = |name: &str, body: &str| {
             let path = root.join(name);
             std::fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();

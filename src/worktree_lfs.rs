@@ -319,7 +319,7 @@ mod tests {
     #[test]
     fn inspect_finds_pointer_content_in_tracked_files() {
         let console = &crate::output::ConsoleSession::new();
-        let root = crate::test_scratch::scratch("worktree_lfs", "inspect");
+        let root = brokkr_test_scratch::scratch("worktree_lfs", "inspect");
         git(console, &root, &["init", "-q"]);
         let pointer = format!("version https://git-lfs.github.com/spec/v1\noid {OID}\nsize 9\n");
         std::fs::create_dir_all(root.join("data")).expect("mkdir");

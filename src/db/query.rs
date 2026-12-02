@@ -1025,7 +1025,7 @@ mod tests {
     }
 
     fn test_db(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-        let dir = crate::test_scratch::scratch("db-query", name);
+        let dir = brokkr_test_scratch::scratch("db-query", name);
         let db_path = dir.join("test.db");
         (dir, db_path)
     }
@@ -2074,7 +2074,7 @@ mod tests {
     #[test]
     fn meta_and_env_filters_match_numeric_values() {
         let console = &crate::output::ConsoleSession::new();
-        let db_path = crate::test_scratch::scratch("db-query", "meta_filter_numeric").join("t.db");
+        let db_path = brokkr_test_scratch::scratch("db-query", "meta_filter_numeric").join("t.db");
         let db = ResultsDb::open(&db_path).expect("open");
         db.insert(&plain_row("read", vec![KvPair::int("meta.threads", 8)]))
             .unwrap();
@@ -2119,7 +2119,7 @@ mod tests {
     #[test]
     fn listing_limits_runs_before_joining_captured_env() {
         let console = &crate::output::ConsoleSession::new();
-        let path = crate::test_scratch::scratch_path("db-query", "listing-env.db");
+        let path = brokkr_test_scratch::scratch_path("db-query", "listing-env.db");
         let db = ResultsDb::open(&path).unwrap();
         db.insert(&plain_row("older", vec![KvPair::text("env.FLAG", "old")]))
             .unwrap();
@@ -2161,7 +2161,7 @@ mod tests {
     #[test]
     fn command_filter_underscore_is_literal() {
         let console = &crate::output::ConsoleSession::new();
-        let db_path = crate::test_scratch::scratch("db-query", "underscore_literal").join("t.db");
+        let db_path = brokkr_test_scratch::scratch("db-query", "underscore_literal").join("t.db");
         let db = ResultsDb::open(&db_path).expect("open");
         db.insert(&plain_row("tags-filter", vec![])).unwrap();
         db.insert(&plain_row("tags_filter", vec![])).unwrap();
@@ -2182,7 +2182,7 @@ mod tests {
 
     #[test]
     fn uuid_prefix_enumeration_refuses_empty_prefix() {
-        let db_path = crate::test_scratch::scratch("db-query", "uuid_empty").join("t.db");
+        let db_path = brokkr_test_scratch::scratch("db-query", "uuid_empty").join("t.db");
         let db = ResultsDb::open(&db_path).expect("open");
         db.insert(&plain_row("read", vec![])).unwrap();
         assert!(

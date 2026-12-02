@@ -451,7 +451,7 @@ mod tests {
     /// empty directory still occupies its own blocks.
     #[test]
     fn usage_counts_each_inode_once_and_absence_as_none() {
-        let root = crate::test_scratch::scratch("health", "usage");
+        let root = brokkr_test_scratch::scratch("health", "usage");
         let data = vec![7u8; 64 * 1024];
         std::fs::write(root.join("a"), &data).unwrap();
         let found = |measured| match measured {

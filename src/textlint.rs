@@ -1435,6 +1435,8 @@ mod tests {
                 ("src/atomic_write.rs", "fs::remove_file(path)")
             }
             "procfs-clock-tick-source" => (rust, "libc::_SC_CLK_TCK"),
+            "no-system-temp" => ("crates/example/src/lib.rs", "std::env::temp_dir()"),
+            "no-system-temp-literal" => (rust, concat!("let _ = \"/t", "mp/x\";")),
             "operator-prefixes-use-output" => (rust, concat!("println!", r#"("[run] hello")"#)),
             "padded-operator-prefixes-use-output" => {
                 (rust, concat!("let _ = \"[", "run]  hello\";"))

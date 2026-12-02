@@ -7,7 +7,7 @@ Proposal and survey. Nothing here is decided or verified; the survey sections ar
 brokkr becomes a Cargo workspace. The `brokkr` binary and its helper bins stay in the main package. Two small library crates join it, for sibling projects to depend on:
 
 1. **A sidecar FIFO codec.** Landed as `brokkr-marker-fifo` (`crates/marker-fifo/`, `publish = false`, std only): wire version 1 frozen by a fingerprinted corpus, the legacy decoder brokkr's sidecar now calls, a canonical encoder, single-write `emit`, and `%!` reserved as the only extension channel. Residue: publishing (name and release once a sibling depends on it); a producer-reported clock identity, which needs an extension-line design and a reader that consumes it (which clock and zero, fallbacks, which records it covers, descendants sharing the FIFO); and producer transport (environment lookup, nonblocking FIFO open with a type check, a boot-clock origin), which stays each producer's. Producer adoption is pbfhogg#85, elivagar#14 and ratatoskr#5; nidhogg rides pbfhogg's writer.
-2. **A test-scratch crate.** Dev-dependency only. Owns per-test scratch directories, the brokkr test-environment contract (`BROKKR_TEST_BIN_DIR` and the scratch location), and small generic test utilities. Three sibling projects have each built their own; see the survey below.
+2. **A test-scratch crate.** Landed internal only, as `brokkr-test-scratch` (`crates/test-scratch/`, `publish = false`, std and libc, a dev-dependency of the root package, bench-store and fs-regular): one allocator replacing brokkr's three (the binary's `run-TOKEN` plus lock file, the results server's own, the bench-store wire test's unswept pid directories). Sparred with a codex reviewer over four shapes: the sibling-facing crate of "Recommended shape" below (rejected: pbfhogg's unwind retention, broadarrow's age sweep and durable-disk rule and piners' drop cleanup are each that project's ruling, so one published allocator would override two of them, and no sibling asked to depend on it); the internal allocator (landed); it plus brokkr#152's exported scratch root cleared at run start (rejected: the brokkr lock bounds brokkr invocations, not direct test binaries or fixture subprocesses, so a run-start clear cannot know they are done; brokkr#152 stays closed on that reason); fixing only the wire test (rejected: crash reclamation stays split three ways). The open decisions, settled for brokkr: the allocator owns the location (`target/test-tmp` at the checkout root, from the crate's own manifest directory; no variable, no `brokkr.toml` key); a 0700 `run-TOKEN` root per test process whose only liveness record is a flock on the directory itself, removed at ordinary exit while still leased, and after an abrupt exit swept by the next claim under a base flock that spans sweep, create and lease, which touches only well-formed unleased run directories; no borrower lease for subprocesses (a scratch path is its test's, and a dead owner's fixture has no test left to pass); 0700 mandatory, no durable-disk rule; `HangBound` not taken (the runner's fixed per-test watchdog owns hangs); system temp directories banned by the `no-system-temp` textlints over `src/`, `crates/` and `build.rs`. Residue: sharing with siblings, which waits on a sibling asking for this allocator's policy; `BROKKR_TEST_BIN_DIR` keeps its brokkr owner in `brokkr-child-env`, while broadarrow spells its own.
 3. **Untangling brokkr's own `include!` splices.** The split is also the moment to replace textual inclusion with real modules, library crates or both. See below.
 
 ### Internal untangling
@@ -199,7 +199,7 @@ Each step is one or more commits on master, `brokkr check` green after each. Ste
    - `brokkr-paths` (std only): the operator path renderer. `src/output.rs` re-exports it as `output::paths`, so the CLI's one process-wide anchor and per-thread absolute mode also govern what the build stamp renders. The guard also takes it, so its `output/paths.rs` mount went too.
    - `brokkr-provenance` (std only): Git object IDs and cleanliness, named directly by `git.rs`, `version_cmd.rs` and bench results, and a build-dependency of `build.rs`, whose mount of it went.
    - `brokkr-build-stamp` (libc, paths, provenance): the ELF stamp reader, formerly `src/elf_section.rs`; its tests run once, in the crate.
-   - `brokkr-fs-regular` (libc): the pinned regular-file opens `fs_probe` re-exports; their tests stay in `fs_probe.rs` because they use brokkr's test scratch.
+   - `brokkr-fs-regular` (libc): the pinned regular-file opens `fs_probe` re-exports; their tests now live in the crate, on `brokkr-test-scratch`.
    - `brokkr-server-policy` (policy): the limits and deploy catalogues, `pub`, indexed by `src/policy.rs`; owner strings still name the server files that enforce them.
    - The dead-code allowances the mounts needed are gone. The `preserve-io-error-causes` and `catalogued-time-budgets-have-one-owner` textlints list the new files. The four console rules (`operator-prefixes-use-output`, `padded-operator-prefixes-use-output`, `standard-streams-use-output`, `warnings-use-output-levels`) now cover `crates/**/*.rs`, since no internal crate has a console; the other `src/**/*.rs` rules name main-binary owners (Cargo config names, child env, startup snapshot, the rustc probe, the dellingr seam) that no moved file touches.
 
@@ -212,14 +212,12 @@ Each step is one or more commits on master, `brokkr check` green after each. Ste
    - `child-environment-keys-use-catalogue` covers `crates/**/*.rs` now that its catalogue lives there.
    - Cross-unit `#[path]` mounts remain only in `build.rs` and the fstrim wire file. Intra-crate `#[path]` declarations (config parts, lock service, test modules, the launch protocol's `sha256.rs`) are module layout, not shared source.
 
-After that: the test-scratch crate, after its open decisions settle.
-
 ### Candidate shape (undecided)
 
 Publish only what siblings depend on, as two small crates that version independently:
 
 - **The FIFO codec** (`brokkr-marker-fifo`, not yet published): the runtime dependency for producers. Its wire format is versioned separately from crate semver and changes rarely.
-- **Test scratch** (name open): dev-dependency only. Scratch directories and the test-environment contract (`BROKKR_TEST_BIN_DIR`, the scratch location). Run-boundary cleanup is brokkr's job and stays in the binary; the crate carries only the contract it cleans against. It will churn while the open decisions below settle, and separate crates keep that churn out of the codec's releases. Splitting them also removes any feature-unification question.
+- **Test scratch**: landed internal (`brokkr-test-scratch`, point 2 of the proposal), not a sibling dependency. Should a sibling ask for it, it stays a crate separate from the codec, so its churn never reaches the codec's releases and no feature-unification question arises.
 
 The lock is not published. Its record and protocol stay internal, free to change without semver obligations, until a sibling actually needs to take or inspect the machine lock.
 
@@ -240,22 +238,13 @@ Exceptions to "no shared source by path": `brokkr-fstrim` keeps its single `#[pa
 - Siblings can start on `path` or `git` dependencies; publish once the formats settle. A git dependency on a moving brokkr master is fragile.
 - The FIFO wire format has its own version (`WIRE_VERSION`), separate from crate semver, since brokkr reads old producers indefinitely. The codec has no dependencies and no cfg; it is small enough that a no-op build when measurement is off buys nothing.
 
-### Recommended shape of the test-scratch crate
+### Sibling-facing shape (not built)
 
-- Core guard from pbfhogg (`TestScratch` with `child`, `cell`, `deny_write`, `keep`), plus `HangBound`, `Bell`, and the `refused` / `unwound` assertions.
-- Privacy (0700) and per-call naming from broadarrow; `command_in_scratch`, `socket_route` and `workspace_test_binary` as generic helpers. The loopback HTTP mock and doc-contract parsers are generic too.
-- The scratch location comes from brokkr through an environment variable brokkr sets for test runs, and cleanup becomes brokkr's job at the run boundary, for `check` and `test` alike. That removes pbfhogg's `script_check` workaround, which `brokkr test` skips.
-- `BROKKR_TEST_BIN_DIR` gets one owner. Today brokkr's `brokkr-child-env` crate (`TEST_BIN_DIR_ENV`) and broadarrow each spell it, with no shared definition.
+What a shared crate would hold if a sibling asks for one. Point 2 says why none was built and what brokkr settled for itself.
+
+- Generic helpers a sibling might share: pbfhogg's guard (`TestScratch` with `child`, `cell`, `deny_write`, `keep`), `Bell` and the `refused` / `unwound` assertions; broadarrow's per-call naming, `command_in_scratch`, `socket_route`, `workspace_test_binary`, loopback HTTP mock and doc-contract parsers. `HangBound` relies on libtest thread names and may read `<unnamed test thread>` under nextest or a custom runner.
+- Each sibling's location and residue policy stay its own; a brokkr-exported scratch root cleared at run start was refused (point 2), so pbfhogg's `script_check` workaround, which `brokkr test` skips, stays pbfhogg's.
 - Domain fixtures stay in each project.
-
-### Open decisions
-
-- Crate names (they become what other projects depend on).
-- Whether brokkr owns the scratch location, or each project's `brokkr.toml` names it.
-- Residue policy: delete at the next run boundary, keep for inspection and age-sweep, or both.
-- Whether 0700 and the durable-filesystem rule are mandatory or opt-in.
-- Whether `HangBound`'s abort-the-whole-binary behaviour belongs in a shared crate; it relies on libtest thread names and may read `<unnamed test thread>` under nextest or a custom runner.
-- Whether a source rule banning system temp directories (piners has one) ships with the crate as a brokkr textlint.
 
 ### Comparison
 
@@ -268,7 +257,7 @@ Exceptions to "no shared source by path": `brokkr-fstrim` keeps its single `#[pa
 | Privacy / durability | none | 0700; refuses tmpfs, ramfs, overlayfs | none |
 | Repo root | `CARGO_MANIFEST_DIR/../..`, asserts `[workspace]` | walk up to a `[workspace]` `Cargo.toml` | `CARGO_MANIFEST_DIR` two levels up |
 
-brokkr's own tests use a fourth scheme, `target/test-tmp/run-<id>/`.
+brokkr's own tests use a fourth scheme, `brokkr-test-scratch`'s leased `target/test-tmp/run-<token>/` (point 2).
 
 ## Survey: pbfhogg `crates/test-scratch`
 

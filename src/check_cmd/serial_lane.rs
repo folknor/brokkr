@@ -1235,7 +1235,7 @@ mod serial_shim_tests {
     fn forwarded_target_and_config_force_first_failure_mode() {
         let console = &crate::output::ConsoleSession::new();
         // Discovery resolves the physical cwd, so the root must exist.
-        let root = crate::test_scratch::scratch("serial_shim", "forwarded");
+        let root = brokkr_test_scratch::scratch("serial_shim", "forwarded");
         for arg in [
             "--target",
             "--target=other",
@@ -1258,7 +1258,7 @@ mod serial_shim_tests {
     #[test]
     fn explicit_target_env_forces_first_failure_mode() {
         let console = &crate::output::ConsoleSession::new();
-        let root = crate::test_scratch::scratch("serial_shim", "target_env");
+        let root = brokkr_test_scratch::scratch("serial_shim", "target_env");
         let reason = serial_shim_fallback(
             console,
             &root,
@@ -1817,7 +1817,7 @@ mod serial_record_tests {
     #[test]
     fn green_summary_before_cancelled_drain_is_incomplete() {
         let console = &crate::output::ConsoleSession::new();
-        let root = crate::test_scratch::scratch("serial_record", "cancelled_drain");
+        let root = brokkr_test_scratch::scratch("serial_record", "cancelled_drain");
         std::fs::write(
             root.join("harness.sh"),
             r#"printf '%s\n' \
@@ -1938,7 +1938,7 @@ mod build_gate_tests {
     /// A planned test executable on disk, the plan's record of it, and the
     /// cargo artifact line that names it.
     fn planned(name: &str) -> (String, PlannedArtifact, String) {
-        let dir = crate::test_scratch::scratch("build_gate", name);
+        let dir = brokkr_test_scratch::scratch("build_gate", name);
         let path = dir.join("suite-1");
         std::fs::write(&path, b"the planned build").expect("write");
         let exe = path.to_string_lossy().into_owned();

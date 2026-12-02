@@ -137,7 +137,7 @@ mod tests {
 
     #[test]
     fn only_a_reserved_fifo_without_a_reader_is_abandoned() {
-        let dir = crate::test_scratch::scratch("sidecar_namespace", "abandoned");
+        let dir = brokkr_test_scratch::scratch("sidecar_namespace", "abandoned");
         let dead = dir.join(fifo_name("dead"));
         let live = dir.join(fifo_name("live"));
         let foreign = dir.join("other.fifo");
@@ -161,7 +161,7 @@ mod tests {
     #[test]
     fn a_probe_leaves_a_live_reader_its_records() {
         use std::io::{Read as _, Write as _};
-        let dir = crate::test_scratch::scratch("sidecar_namespace", "probe_inert");
+        let dir = brokkr_test_scratch::scratch("sidecar_namespace", "probe_inert");
         let path = dir.join(fifo_name("t"));
         mkfifo(&path);
         let mut reader = open_reader(&path);

@@ -65,7 +65,7 @@ impl std::ops::DerefMut for Scratch {
 }
 
 fn store(name: &str) -> Scratch {
-    let dir = crate::test_scratch::scratch("bench_store", name);
+    let dir = brokkr_test_scratch::scratch("bench_store", name);
     let path = dir.join("brokkr").join("bench.db");
     Scratch {
         store: evidence::open_store(&path).unwrap(),
@@ -1183,7 +1183,7 @@ fn a_profiled_run_must_capture_every_marked_call() {
 /// back as timing runs whose children captured nothing.
 #[test]
 fn a_version_one_store_upgrades_and_its_runs_read_as_timing() {
-    let dir = crate::test_scratch::scratch("bench_store", "upgrade");
+    let dir = brokkr_test_scratch::scratch("bench_store", "upgrade");
     let path = dir.join("bench.db");
     let mut doc = document("0000000000000000000000000000000f");
     // A version one store held no stderr, no LFS pointers and no lockfile.
@@ -1402,7 +1402,7 @@ fn a_cache_preparation_reads_back_and_an_unestablished_one_is_refused() {
 
 #[test]
 fn a_newer_schema_and_a_foreign_file_are_refused() {
-    let dir = crate::test_scratch::scratch("bench_store", "guards");
+    let dir = brokkr_test_scratch::scratch("bench_store", "guards");
     let newer = dir.join("newer.db");
     {
         let conn = rusqlite::Connection::open(&newer).unwrap();

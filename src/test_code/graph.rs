@@ -871,7 +871,7 @@ mod tests {
     fn tree(name: &str, files: &[(&str, &str)]) -> PathBuf {
         // Match the source resolver's canonical paths even when the test
         // scratch base is reached through a symlink.
-        let dir = crate::test_scratch::scratch("test_code_graph", name)
+        let dir = brokkr_test_scratch::scratch("test_code_graph", name)
             .canonicalize()
             .unwrap();
         for (rel, body) in files {

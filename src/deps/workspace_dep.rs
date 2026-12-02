@@ -212,7 +212,7 @@ libc = { workspace = true }\n";
     fn unparseable_member_is_an_error_not_a_false_finding() {
         // Before: the member's `serde = { workspace = true }` was lost with
         // the parse failure, and `serde` came back as "unused".
-        let dir = crate::test_scratch::scratch("workspace_dep", "bad_member");
+        let dir = brokkr_test_scratch::scratch("workspace_dep", "bad_member");
         std::fs::write(
             dir.join("Cargo.toml"),
             "[workspace.dependencies]\nserde = \"1\"\n",
@@ -228,7 +228,7 @@ libc = { workspace = true }\n";
 
     #[test]
     fn unreadable_root_is_an_error_not_an_all_clear() {
-        let dir = crate::test_scratch::scratch("workspace_dep", "missing_root");
+        let dir = brokkr_test_scratch::scratch("workspace_dep", "missing_root");
         let member = dir.join("member.toml");
         std::fs::write(&member, "[dependencies]\n").unwrap();
         assert!(run(&metadata_for(&dir, &member), &[]).is_err());

@@ -1907,7 +1907,7 @@ mod tests {
 
     #[test]
     fn a_session_collision_leaves_the_existing_directory_alone() {
-        let dir = crate::test_scratch::scratch("harness_shim", "session_collision");
+        let dir = brokkr_test_scratch::scratch("harness_shim", "session_collision");
         let owned = dir.join(RUSTDOC_LINK);
         fs::write(&owned, b"existing file").expect("write existing entry");
         let err = bind_session(&dir).expect_err("cannot adopt existing directory");
@@ -1921,7 +1921,7 @@ mod tests {
 
     #[test]
     fn a_session_with_a_long_path_uses_a_short_socket_name() {
-        let root = crate::test_scratch::scratch("harness_shim", "session_bind_failure");
+        let root = brokkr_test_scratch::scratch("harness_shim", "session_bind_failure");
         let dir = root.join("s".repeat(108));
         let (paths, listener) = bind_session(&dir).expect("bind through the procfs alias");
         assert!(UnixStream::connect(&paths.socket).is_ok());
@@ -1936,7 +1936,7 @@ mod tests {
         let console = &crate::output::ConsoleSession::new();
         let stdout = Arc::new(Mutex::new(Vec::new()));
         let context = RunContext::new(super::super::StopSignal::new(|| false), |_| {});
-        let root = crate::test_scratch::scratch("harness_shim", "session_paths");
+        let root = brokkr_test_scratch::scratch("harness_shim", "session_paths");
         let first = Session::new_in(
             console,
             &root,
@@ -2050,7 +2050,7 @@ mod tests {
 
     /// A planned "harness" on disk: its path and the hash the plan holds.
     fn planned_file(name: &str, body: &[u8]) -> (String, String) {
-        let dir = crate::test_scratch::scratch("harness_shim", name);
+        let dir = brokkr_test_scratch::scratch("harness_shim", name);
         let path = dir.join("harness");
         fs::write(&path, body).expect("write harness");
         let hash = hash_file(&path).expect("hash");
@@ -2063,7 +2063,7 @@ mod tests {
         name: &str,
         sink: ObservationSink,
     ) -> (Arc<SessionState>, std::path::PathBuf) {
-        let root = crate::test_scratch::scratch("harness_shim", name);
+        let root = brokkr_test_scratch::scratch("harness_shim", name);
         for pkg in ["lib", "cli"] {
             fs::create_dir_all(root.join(pkg)).expect("package dir");
         }
@@ -2155,7 +2155,7 @@ mod tests {
     /// unreadable one is treated as a doctest run rather than waved through.
     #[test]
     fn a_rustdoc_argfile_is_read_for_the_doctest_flag() {
-        let dir = crate::test_scratch::scratch("harness_shim", "argfile");
+        let dir = brokkr_test_scratch::scratch("harness_shim", "argfile");
         let with = dir.join("with");
         let without = dir.join("without");
         fs::write(&with, "--crate-name\nlib\n--test\nsrc/lib.rs\n").expect("write");

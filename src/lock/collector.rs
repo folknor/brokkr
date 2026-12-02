@@ -692,7 +692,7 @@ mod tests {
 
     #[test]
     fn the_collector_requires_a_complete_first_marker() {
-        let dir = crate::test_scratch::scratch("lock_collector", "environ_cap");
+        let dir = brokkr_test_scratch::scratch("lock_collector", "environ_cap");
         let path = dir.join("environ");
         let tail = b"\0BROKKR_EXEC=hold.7";
         let mut block = vec![b'x'; usize::try_from(MAX_ENVIRON).unwrap() - tail.len()];

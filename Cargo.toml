@@ -4,8 +4,8 @@
 # lint policy below.
 [workspace]
 resolver = "3"
-members = ["crates/bench-store", "crates/build-stamp", "crates/cargo-flags", "crates/child-env", "crates/exec-fd", "crates/fs-regular", "crates/lock", "crates/marker-fifo", "crates/paths", "crates/policy", "crates/provenance", "crates/results-client", "crates/rustc-args", "crates/server-policy", "crates/sqlite"]
-default-members = [".", "crates/bench-store", "crates/build-stamp", "crates/cargo-flags", "crates/child-env", "crates/exec-fd", "crates/fs-regular", "crates/lock", "crates/marker-fifo", "crates/paths", "crates/policy", "crates/provenance", "crates/results-client", "crates/rustc-args", "crates/server-policy", "crates/sqlite"]
+members = ["crates/bench-store", "crates/build-stamp", "crates/cargo-flags", "crates/child-env", "crates/exec-fd", "crates/fs-regular", "crates/lock", "crates/marker-fifo", "crates/paths", "crates/policy", "crates/provenance", "crates/results-client", "crates/rustc-args", "crates/server-policy", "crates/sqlite", "crates/test-scratch"]
+default-members = [".", "crates/bench-store", "crates/build-stamp", "crates/cargo-flags", "crates/child-env", "crates/exec-fd", "crates/fs-regular", "crates/lock", "crates/marker-fifo", "crates/paths", "crates/policy", "crates/provenance", "crates/results-client", "crates/rustc-args", "crates/server-policy", "crates/sqlite", "crates/test-scratch"]
 
 [workspace.package]
 edition = "2024"
@@ -192,6 +192,8 @@ brokkr-provenance = { path = "crates/provenance" }
 libc.workspace = true
 
 [dev-dependencies]
+# The test scratch allocator every member's tests share (crates/test-scratch).
+brokkr-test-scratch = { path = "crates/test-scratch" }
 # The results server's job-race tests run the handler on a paused clock, so
 # its wait expires when the test says, not when the scheduler does.
 tokio = { version = "1.54.1", features = ["test-util"] }

@@ -200,7 +200,7 @@ mod tests {
     /// A fresh scratch dir for one test. `test_name` must be unique within
     /// this module - the allocator asserts it.
     fn tmpdir(test_name: &str) -> PathBuf {
-        crate::test_scratch::scratch("process", test_name)
+        brokkr_test_scratch::scratch("process", test_name)
     }
 
     /// Spawn `sleep <seconds>` and return its PID. Caller is

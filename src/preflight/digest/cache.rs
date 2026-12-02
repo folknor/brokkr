@@ -272,7 +272,7 @@ mod tests {
     #[test]
     fn a_hit_requires_the_same_boot_mount_device_and_stamp() {
         let console = &crate::output::ConsoleSession::new();
-        let root = crate::test_scratch::scratch("preflight-cache", "identity");
+        let root = brokkr_test_scratch::scratch("preflight-cache", "identity");
         let boot = BootId::new("test-boot");
         let file = file(10);
         let digest = super::super::bytes_digest(b"data").value();
@@ -297,7 +297,7 @@ mod tests {
 
     #[test]
     fn bounded_reads_ignore_old_formats_oversized_files_and_symlinks() {
-        let root = crate::test_scratch::scratch("preflight-cache", "bounded-read");
+        let root = brokkr_test_scratch::scratch("preflight-cache", "bounded-read");
         let boot = BootId::new("test-boot").unwrap();
         let path = root.join("cache");
         let digest = super::super::bytes_digest(b"data").value();
@@ -325,7 +325,7 @@ mod tests {
     #[test]
     fn saves_merge_new_records_evict_oldest_and_skip_contention() {
         let console = &crate::output::ConsoleSession::new();
-        let root = crate::test_scratch::scratch("preflight-cache", "merge");
+        let root = brokkr_test_scratch::scratch("preflight-cache", "merge");
         let boot = BootId::new("test-boot");
         let mut first = HashCache::load_for_boot(&root, boot.clone());
         let mut second = HashCache::load_for_boot(&root, boot.clone());

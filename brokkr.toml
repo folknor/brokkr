@@ -113,6 +113,22 @@ paths = ["src/**/*.rs", "crates/**/*.rs"]
 region = "comment"
 message = "notes/ is transient; a code comment must carry its own context"
 
+# Tests write scratch through brokkr-test-scratch, under the checkout; no code,
+# test code included, reaches for the system temp directory.
+[[textlint]]
+name = "no-system-temp"
+pattern = '\btemp_dir\(|\btempfile\b|\bTempDir\b'
+paths = ["src/**/*.rs", "crates/**/*.rs", "build.rs"]
+region = "code"
+message = "use brokkr_test_scratch (tests) or a project layout; never the system temp directory"
+
+[[textlint]]
+name = "no-system-temp-literal"
+pattern = '"/tmp(?:/|")'
+paths = ["src/**/*.rs", "crates/**/*.rs", "build.rs"]
+region = "string"
+message = "use brokkr_test_scratch (tests) or a project layout; never the system temp directory"
+
 # Project and per-user state paths belong to the typed layout owners.
 [[textlint]]
 name = "brokkr-state-paths-use-layouts"
@@ -219,7 +235,20 @@ message = "reach the dellingr crate through src/bench/lua.rs"
 [[dependency_rule]]
 name = "bench-store-is-a-leaf"
 from = "brokkr-bench-store"
-allow = ["brokkr-policy", "brokkr-sqlite", "brokkr-cargo-flags", "rusqlite", "serde", "serde_json", "toml", "xxhash-rust"]
+allow = ["brokkr-policy", "brokkr-sqlite", "brokkr-cargo-flags", "rusqlite", "serde", "serde_json", "toml", "xxhash-rust", "brokkr-test-scratch"]
+
+# The test scratch allocator is a dev-only std and libc leaf: nothing ships
+# it, and it reaches no other member.
+[[dependency_rule]]
+name = "test-scratch-is-a-leaf"
+from = "brokkr-test-scratch"
+allow = ["libc"]
+
+[[dependency_rule]]
+name = "test-scratch-never-ships"
+from = "*"
+forbid = "brokkr-test-scratch"
+kinds = ["normal", "build"]
 
 # The probe builds this tree's guard in the checkout's
 # `.brokkr/guard-decision-probe/` cache and exercises Rust-encoded records in a

@@ -29,8 +29,6 @@ mod worker;
 #[cfg(test)]
 mod deploy_tests;
 #[cfg(test)]
-mod test_scratch;
-#[cfg(test)]
 mod tests;
 
 use std::io;

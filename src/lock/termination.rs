@@ -166,7 +166,7 @@ mod tests {
 
     #[test]
     fn retirement_waits_for_the_direct_stop_and_revokes_stale_descriptors() {
-        let root = crate::test_scratch::scratch("lock-termination", "retirement");
+        let root = brokkr_test_scratch::scratch("lock-termination", "retirement");
         let dir = PrivateDir::create(&root).unwrap();
         let id = AcqId::mint().unwrap();
         let owner = Owner::start(&dir, &id).unwrap();
@@ -204,7 +204,7 @@ mod tests {
 
     #[test]
     fn closed_owner_descriptions_cannot_authorize_a_stop() {
-        let root = crate::test_scratch::scratch("lock-termination", "owner-exit");
+        let root = brokkr_test_scratch::scratch("lock-termination", "owner-exit");
         let dir = PrivateDir::create(&root).unwrap();
         let id = AcqId::mint().unwrap();
         let owner = Owner::start(&dir, &id).unwrap();

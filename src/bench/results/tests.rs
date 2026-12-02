@@ -15,7 +15,7 @@ use brokkr_bench_store::{
 };
 
 fn scratch(name: &str) -> PathBuf {
-    crate::test_scratch::scratch("bench_results", name)
+    brokkr_test_scratch::scratch("bench_results", name)
         .join("brokkr")
         .join("bench.db")
 }

@@ -764,7 +764,7 @@ mod tests {
     #[test]
     fn remove_unsets_inline_wrapper_and_preserves_other_settings() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = crate::test_scratch::scratch("guard", "remove_inline");
+        let dir = brokkr_test_scratch::scratch("guard", "remove_inline");
         let path = dir.join("config.toml");
         std::fs::write(
             &path,
@@ -783,7 +783,7 @@ mod tests {
     #[test]
     fn save_refuses_modified_or_newly_created_config() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = crate::test_scratch::scratch("guard", "concurrent_edit");
+        let dir = brokkr_test_scratch::scratch("guard", "concurrent_edit");
         let path = dir.join("config.toml");
         let edited = "[build]\nrustc-wrapper = '/bin/brokkr-rustc-guard'\n"
             .parse()
@@ -812,7 +812,7 @@ mod tests {
 
     #[test]
     fn a_routed_guard_is_recognised_by_its_name_or_its_target() {
-        let dir = crate::test_scratch::scratch("guard", "routed_recognition");
+        let dir = brokkr_test_scratch::scratch("guard", "routed_recognition");
         let guard = dir.join(GUARD);
         std::fs::write(&guard, "").unwrap();
         let alias = dir.join("rustc-fence");
@@ -830,7 +830,7 @@ mod tests {
         use crate::target_platform::ToolSource;
         use std::ffi::OsString;
         use std::os::unix::fs::PermissionsExt;
-        let dir = crate::test_scratch::scratch("guard", "routed_lookup");
+        let dir = brokkr_test_scratch::scratch("guard", "routed_lookup");
         let tool = dir.join("tool");
         std::fs::write(&tool, "").unwrap();
         std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();

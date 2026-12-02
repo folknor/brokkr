@@ -29,7 +29,7 @@ pub(crate) fn store_path() -> Result<PathBuf, DevError> {
     {
         static STORE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
         Ok(STORE
-            .get_or_init(|| crate::test_scratch::scratch("bench_evidence", "process-store"))
+            .get_or_init(|| brokkr_test_scratch::scratch("bench_evidence", "process-store"))
             .join("bench.db"))
     }
     #[cfg(not(test))]
