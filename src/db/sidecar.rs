@@ -997,8 +997,8 @@ impl SidecarDb {
                 "terminal" => {
                     let end: String = row.get(7)?;
                     let end = match end.as_str() {
-                        "sealed" => crate::sidecar::SinkEnd::Sealed,
-                        "failed" => crate::sidecar::SinkEnd::Failed,
+                        "sealed" => brokkr_marker_fifo::SinkEnd::Sealed,
+                        "failed" => brokkr_marker_fifo::SinkEnd::Failed,
                         _ => return Err(invalid_stored_text(7, "unknown sidecar terminal state")),
                     };
                     crate::sidecar::SinkEndKind::Terminal {
@@ -1334,7 +1334,8 @@ mod tests {
     /// A library run's trajectory: a call's counters out of time order, its
     /// sealing emission and terminal record, and its boundaries.
     fn library_capture() -> crate::sidecar::SidecarData {
-        use crate::sidecar::{Counter, Record, Sealing, SinkEnd, Terminal};
+        use crate::sidecar::{Counter, Record, Sealing, Terminal};
+        use brokkr_marker_fifo::SinkEnd;
         let counter = |ts: i64, name: &str| {
             Record::Counter(Counter {
                 timestamp_us: ts,
@@ -1518,7 +1519,7 @@ mod tests {
         assert_eq!(
             ends[1].kind,
             crate::sidecar::SinkEndKind::Terminal {
-                end: crate::sidecar::SinkEnd::Sealed,
+                end: brokkr_marker_fifo::SinkEnd::Sealed,
                 drops: u64::MAX
             }
         );

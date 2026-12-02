@@ -4,8 +4,8 @@
 # lint policy below.
 [workspace]
 resolver = "3"
-members = ["crates/bench-store", "crates/build-stamp", "crates/cargo-flags", "crates/child-env", "crates/exec-fd", "crates/fs-regular", "crates/lock", "crates/paths", "crates/policy", "crates/provenance", "crates/results-client", "crates/rustc-args", "crates/server-policy", "crates/sqlite"]
-default-members = [".", "crates/bench-store", "crates/build-stamp", "crates/cargo-flags", "crates/child-env", "crates/exec-fd", "crates/fs-regular", "crates/lock", "crates/paths", "crates/policy", "crates/provenance", "crates/results-client", "crates/rustc-args", "crates/server-policy", "crates/sqlite"]
+members = ["crates/bench-store", "crates/build-stamp", "crates/cargo-flags", "crates/child-env", "crates/exec-fd", "crates/fs-regular", "crates/lock", "crates/marker-fifo", "crates/paths", "crates/policy", "crates/provenance", "crates/results-client", "crates/rustc-args", "crates/server-policy", "crates/sqlite"]
+default-members = [".", "crates/bench-store", "crates/build-stamp", "crates/cargo-flags", "crates/child-env", "crates/exec-fd", "crates/fs-regular", "crates/lock", "crates/marker-fifo", "crates/paths", "crates/policy", "crates/provenance", "crates/results-client", "crates/rustc-args", "crates/server-policy", "crates/sqlite"]
 
 [workspace.package]
 edition = "2024"
@@ -95,6 +95,9 @@ brokkr-lock = { path = "crates/lock" }
 brokkr-child-env = { path = "crates/child-env" }
 brokkr-exec-fd = { path = "crates/exec-fd" }
 brokkr-rustc-args = { path = "crates/rustc-args" }
+# The marker FIFO wire codec, shared with the producers in sibling projects
+# (crates/marker-fifo).
+brokkr-marker-fifo = { path = "crates/marker-fifo" }
 png = "0.18"
 regex = "1"
 # The engine under `regex`, named directly for textlint's `multiline` rules:

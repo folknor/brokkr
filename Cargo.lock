@@ -223,6 +223,7 @@ dependencies = [
  "brokkr-exec-fd",
  "brokkr-fs-regular",
  "brokkr-lock",
+ "brokkr-marker-fifo",
  "brokkr-paths",
  "brokkr-policy",
  "brokkr-provenance",
@@ -315,6 +316,10 @@ dependencies = [
  "libc",
  "xxhash-rust",
 ]
+
+[[package]]
+name = "brokkr-marker-fifo"
+version = "0.1.0"
 
 [[package]]
 name = "brokkr-paths"

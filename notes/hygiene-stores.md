@@ -23,11 +23,11 @@ Findings from the hygiene hunt: values with more than one owner, and assumptions
 
 ## Sidecar capture
 
-## STORE-030 - The FIFO grammar and clock origin are ported by hand
+## STORE-030 - Producers have not adopted the codec, and no stamp reports its clock
 
-Sites: `src/sidecar.rs`, `../pbfhogg/crates/library/src/sidecar.rs`, `../pbfhogg/crates/lib/src/debug.rs`, `../elivagar/crates/lib/src/telemetry/fifo.rs`, `../ratatoskr/crates/app/src/harness/mod.rs`, `docs/commands/measure.md`, `src/db/sidecar.rs`.
-Pbfhogg's reader and brokkr each implement the 64-byte call id, 400-byte sealing name, terminal strings, drop count and record grammar. Pbfhogg's writer has its own copy of the limits, including the 512-byte atomic write. Elivagar uses `write_all` with per-OS `O_NONBLOCK` numbers. Ratatoskr uses `writeln!` with no line budget. Brokkr samples against boot time from before spawn, while elivagar stamps `Instant` since its first successful open and ratatoskr since harness start, so startup delay and suspend shift markers, and an early shift can sit wholly inside the legal range. The 10^15 us historical heuristic is an implicit migration assumption. The tag-channel defect is in `bugs.md`.
-Enforcement: a small shared codec owning framing, names and single-write emission, shared byte fixtures, and a producer-reported clock identity. Producer sides filed as pbfhogg#85, elivagar#14 and ratatoskr#5.
+Sites: `crates/marker-fifo/src/lib.rs`, `../pbfhogg/crates/library/src/sidecar.rs`, `../pbfhogg/crates/lib/src/debug.rs`, `../elivagar/crates/lib/src/telemetry/fifo.rs`, `../ratatoskr/crates/app/src/harness/mod.rs`, `docs/commands/measure.md`.
+The grammar now has one owner, `brokkr-marker-fifo` (wire version 1, frozen corpus, canonical encoder, single-write emit), which brokkr's reader uses. Producers still port it: pbfhogg's library reader and writer keep their own copies of the limits and grammar, elivagar tests its own bytes, and ratatoskr writes with `writeln!` on a blocking handle with no line budget and lets a marker name start `%`. Clocks still differ: elivagar stamps the boot clock since its procfs start, pbfhogg adds a monotonic `Instant` to a procfs age taken at open (so a suspend after open shifts it), ratatoskr counts `Instant` from main. An early shift can sit wholly inside the legal range, and nothing on the wire says which clock a stamp counts on.
+Enforcement: producers depend on the codec or run its corpus (pbfhogg#85, ratatoskr#5). A producer-reported clock identity is a `%!` extension line plus a reader that consumes it; it needs its semantics settled first (which clock and zero, fallbacks, which records it covers, descendants sharing the FIFO).
 Reported by: results-server-and-stores.
 
 ## Visual projects

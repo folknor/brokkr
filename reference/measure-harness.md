@@ -14,6 +14,7 @@ The plumbing is spread over these modules:
 - `src/output/child.rs`: the shared child supervisor.
 - `src/sidecar.rs`: the `/proc` sampler, `SidecarFifo` and
   `MeasurementTunables`.
+- `crates/marker-fifo/`: the FIFO record codec and its frozen corpora.
 - `src/process/directory.rs`: the pinned procfs directory used for sidecar
   sampling and lock-wait snapshots.
 - `src/sidecar/namespace.rs`: FIFO naming and the legacy project-state sweep.
@@ -157,11 +158,22 @@ while the leader is still unreaped.
 
 ## Sidecar FIFO
 
-`SidecarFifo::drain` parses the FIFO's line types: markers, counters, call
-streams and sink ends. Its per-line limit, `max_fifo_line_bytes` in
-`MeasurementTunables`, is a defence; the producer's 512-byte single-write
-rule is the contract. `drain_after_exit` and `drain_final` run the
-post-exit drains under their byte budgets.
+The record grammar belongs to the `brokkr-marker-fifo` crate
+(`crates/marker-fifo/`), the dependency-free codec producers share:
+`WIRE_VERSION`, the limits (`LINE_MAX`, `CALL_ID_MAX`, `SEALING_NAME_MAX`),
+`decode` for one framed line body, the canonical `encode`, single-write
+`emit` and the frozen per-version corpora in `corpus`, whose fingerprints
+its tests pin. `decode` keeps the legacy grammar verbatim; `encode` writes a
+stricter subset and refuses any record that would not decode back. Only
+`%!` extension lines may gain meaning in a later version (`brokkr man
+measure`, "Wire version"). Clock and transport stay each producer's own.
+
+`SidecarFifo::drain` frames lines and hands each body to `decode`: brokkr
+keeps the framing, budgets, loss accounting and stop markers. Its per-line
+limit, `max_fifo_line_bytes` in `MeasurementTunables`, is a defence in body
+bytes; the codec's `LINE_MAX`, newline included, is the producer contract.
+`drain_after_exit` and `drain_final` run the post-exit drains under their
+byte budgets.
 
 The FIFO getter returns a native path. The runner sends its filesystem
 bytes in the child environment, including any non-UTF-8 bytes.

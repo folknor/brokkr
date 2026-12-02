@@ -360,6 +360,29 @@ its v10, a terminal's drops as exact decimal text), and the default summary
 reads them. A run stored before v10 had no place for them and was stored as
 incomplete, which it stays.
 
+### Wire version
+
+The grammar on this page is wire version 1. No line carries a version: it
+is the grammar every producer wrote before the format had one, and brokkr
+reads it as it always did, including spellings no producer should write (a
+`+` sign or leading zeros on a stamp, a negative stamp, which the clock check
+counts, or a space opening a marker name).
+
+An extension line is one whose payload starts `%!`, as in `US %!KIND ...`:
+after the line is trimmed, its first space must follow a stamp that parses,
+and `%!` must come right after that space. Version 1 rejects it, since `!`
+is never a call id. A later version gives meaning only to extension lines: every
+other rejected line stays malformed, and no accepted line is ever read
+differently. A producer writing a newer extension to an older brokkr costs
+one rejected line.
+
+A producer should write the canonical subset: a stamp of 0 or more; names
+that aren't empty, hold no ASCII control character and have no whitespace at either
+end; no counter name starting `@` or holding `=`; and the prefix rules above.
+brokkr's repository holds the codec as a dependency-free Rust library, with
+the frozen version 1 corpus of line bodies and their outcomes, for producers
+to depend on by path or git, or to test their own writer against.
+
 ### The clock
 
 Every timestamp on the FIFO is a non-negative integer count of microseconds

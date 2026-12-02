@@ -141,10 +141,10 @@ impl Source<'_> {
         let Some(call) = call else {
             return Ok(());
         };
-        if !crate::sidecar::is_valid_call_id(call) {
+        if !brokkr_marker_fifo::is_valid_call_id(call) {
             return Err(DevError::Usage(format!(
                 "--call: '{call}' is not a call id (1 to {} bytes of A-Z a-z 0-9 _ . -)",
-                crate::sidecar::MAX_CALL_ID_BYTES
+                brokkr_marker_fifo::CALL_ID_MAX
             )));
         }
         if let Self::Bench(bench) = self {

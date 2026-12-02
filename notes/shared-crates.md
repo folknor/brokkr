@@ -6,7 +6,7 @@ Proposal and survey. Nothing here is decided or verified; the survey sections ar
 
 brokkr becomes a Cargo workspace. The `brokkr` binary and its helper bins stay in the main package. Two small library crates join it, for sibling projects to depend on:
 
-1. **A sidecar FIFO codec.** Runtime dependency for producers (pbfhogg, elivagar, ratatoskr). Owns framing, names, limits, single-write emission and a producer-reported clock identity. This is what the sidecar FIFO hygiene finding asks for: today pbfhogg's reader and writer, elivagar and ratatoskr each port the grammar by hand and have drifted (separate 64-byte call id, 400-byte sealing name, 512-byte atomic write limit, terminal strings, drop counts; elivagar uses `write_all` with per-OS `O_NONBLOCK` numbers, ratatoskr `writeln!` with no line budget; three different clock origins). Producer sides are filed as pbfhogg#85, elivagar#14 and ratatoskr#5.
+1. **A sidecar FIFO codec.** Landed as `brokkr-marker-fifo` (`crates/marker-fifo/`, `publish = false`, std only): wire version 1 frozen by a fingerprinted corpus, the legacy decoder brokkr's sidecar now calls, a canonical encoder, single-write `emit`, and `%!` reserved as the only extension channel. Residue: publishing (name and release once a sibling depends on it); a producer-reported clock identity, which needs an extension-line design and a reader that consumes it (which clock and zero, fallbacks, which records it covers, descendants sharing the FIFO); and producer transport (environment lookup, nonblocking FIFO open with a type check, a boot-clock origin), which stays each producer's. Producer adoption is pbfhogg#85 and ratatoskr#5; nidhogg rides pbfhogg's writer.
 2. **A test-scratch crate.** Dev-dependency only. Owns per-test scratch directories, the brokkr test-environment contract (`BROKKR_TEST_BIN_DIR` and the scratch location), and small generic test utilities. Three sibling projects have each built their own; see the survey below.
 3. **Untangling brokkr's own `include!` splices.** The split is also the moment to replace textual inclusion with real modules, library crates or both. See below.
 
@@ -215,13 +215,13 @@ Each step is one or more commits on master, `brokkr check` green after each. Ste
    - `child-environment-keys-use-catalogue` covers `crates/**/*.rs` now that its catalogue lives there.
    - Cross-unit `#[path]` mounts remain only in `build.rs` and the fstrim wire file. Intra-crate `#[path]` declarations (config parts, lock service, test modules, the launch protocol's `sha256.rs`) are module layout, not shared source.
 
-After that: the two published sibling crates (FIFO codec first, since the producer drift is live; test scratch after its open decisions settle).
+After that: the test-scratch crate, after its open decisions settle.
 
 ### Candidate shape (undecided)
 
 Publish only what siblings depend on, as two small crates that version independently:
 
-- **The FIFO codec** (name open): the runtime dependency for producers. Its wire format is versioned separately from crate semver and changes rarely.
+- **The FIFO codec** (`brokkr-marker-fifo`, not yet published): the runtime dependency for producers. Its wire format is versioned separately from crate semver and changes rarely.
 - **Test scratch** (name open): dev-dependency only. Scratch directories and the test-environment contract (`BROKKR_TEST_BIN_DIR`, the scratch location). Run-boundary cleanup is brokkr's job and stays in the binary; the crate carries only the contract it cleans against. It will churn while the open decisions below settle, and separate crates keep that churn out of the codec's releases. Splitting them also removes any feature-unification question.
 
 The lock is not published. Its record and protocol stay internal, free to change without semver obligations, until a sibling actually needs to take or inspect the machine lock.
@@ -241,8 +241,7 @@ Exceptions to "no shared source by path": `brokkr-fstrim` keeps its single `#[pa
 
 - The crates.io name is `[package] name`; the executable name is `[[bin]] name`. `cargo install <package>` installs the bin under its own name (ripgrep installs `rg`). Each bin target keeps its name through its own `[[bin]]` table.
 - Siblings can start on `path` or `git` dependencies; publish once the formats settle. A git dependency on a moving brokkr master is fragile.
-- The FIFO wire format needs its own version, separate from crate semver, since brokkr reads old producers indefinitely.
-- The codec should have zero or near-zero dependencies and be cfg-light, possibly with a no-op build when measurement is off.
+- The FIFO wire format has its own version (`WIRE_VERSION`), separate from crate semver, since brokkr reads old producers indefinitely. The codec has no dependencies and no cfg; it is small enough that a no-op build when measurement is off buys nothing.
 
 ### Recommended shape of the test-scratch crate
 

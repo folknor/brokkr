@@ -1486,7 +1486,7 @@ fn a_capture_converts_without_loss() {
         crate::sidecar::Record::Terminal(Terminal {
             timestamp_us: 8,
             call: "k".into(),
-            end: crate::sidecar::SinkEnd::Sealed,
+            end: brokkr_marker_fifo::SinkEnd::Sealed,
             drops: 3,
         }),
     ]);

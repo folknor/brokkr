@@ -1,0 +1,16 @@
+# The marker FIFO wire codec: the record grammar brokkr's sidecar reads, the
+# canonical encoder and single-write emission producers use, and the frozen
+# per-version corpora both sides test against. Std only and dependency-free,
+# so a sibling project can take it by path or git without pulling brokkr.
+[package]
+name = "brokkr-marker-fifo"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[lints]
+workspace = true

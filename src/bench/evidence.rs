@@ -11,8 +11,9 @@ use std::path::{Path, PathBuf};
 
 use crate::error::DevError;
 use crate::output::Ending;
-use crate::sidecar::{Record, SidecarData, SinkEnd};
+use crate::sidecar::{Record, SidecarData};
 use brokkr_bench_store as store;
+use brokkr_marker_fifo::SinkEnd;
 
 impl From<store::StoreError> for DevError {
     fn from(error: store::StoreError) -> Self {
