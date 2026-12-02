@@ -1,4 +1,6 @@
-//! Connection setup, ownership stamps and transactions shared by SQLite stores.
+//! Connection setup, ownership stamps, checked journal modes and transactions
+//! shared by brokkr's SQLite stores: the bench store (and so the results
+//! server) and the CLI's typed history. `rusqlite` types cross this API.
 
 use std::fmt;
 use std::io;
@@ -7,14 +9,14 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OpenFlags};
 
 brokkr_policy::declare! {
-    pub(crate) SQLITE_POLICIES in "src/sqlite.rs" {
+    pub SQLITE_POLICIES in "crates/sqlite/src/lib.rs" {
         const BUSY_TIMEOUT: Seconds = 5;
         "SQLite busy wait";
     }
 }
 
 #[derive(Debug)]
-pub(crate) enum Error {
+pub enum Error {
     Inaccessible(PathBuf, io::Error),
     Foreign(String),
     Invalid(String),
@@ -47,17 +49,17 @@ impl fmt::Display for Error {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Schema {
-    pub(crate) name: &'static str,
-    pub(crate) application_id: i32,
-    pub(crate) version: i64,
-    pub(crate) legacy_version_zero: bool,
+pub struct Schema {
+    pub name: &'static str,
+    pub application_id: i32,
+    pub version: i64,
+    pub legacy_version_zero: bool,
     // Historical layouts that can identify this store before it was stamped.
-    pub(crate) legacy: &'static [(&'static str, &'static [&'static str])],
+    pub legacy: &'static [(&'static str, &'static [&'static str])],
 }
 
 impl Schema {
-    pub(crate) fn inspect(self, conn: &Connection) -> Result<Stamp, Error> {
+    pub fn inspect(self, conn: &Connection) -> Result<Stamp, Error> {
         let owner: i32 = conn.pragma_query_value(None, "application_id", |row| row.get(0))?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if owner != 0 && owner != self.application_id {
@@ -121,12 +123,12 @@ impl Schema {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Stamp {
-    pub(crate) version: i64,
+pub struct Stamp {
+    pub version: i64,
     unstamped: bool,
 }
 
-pub(crate) fn table_exists(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
+pub fn table_exists(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name=?1)",
         [table],
@@ -134,11 +136,7 @@ pub(crate) fn table_exists(conn: &Connection, table: &str) -> rusqlite::Result<b
     )
 }
 
-pub(crate) fn column_exists(
-    conn: &Connection,
-    table: &str,
-    column: &str,
-) -> rusqlite::Result<bool> {
+pub fn column_exists(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_xinfo(?1, 'main') WHERE name=?2)",
         [table, column],
@@ -162,13 +160,13 @@ fn open_existing(path: &Path, access: OpenFlags) -> Result<Option<Connection>, E
     }
 }
 
-pub(crate) fn read_existing(path: &Path) -> Result<Option<Connection>, Error> {
+pub fn read_existing(path: &Path) -> Result<Option<Connection>, Error> {
     open_existing(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?
         .map(query_only)
         .transpose()
 }
 
-pub(crate) fn query_only(conn: Connection) -> Result<Connection, Error> {
+pub fn query_only(conn: Connection) -> Result<Connection, Error> {
     conn.pragma_update(None, "query_only", true)?;
     Ok(conn)
 }
@@ -181,41 +179,39 @@ fn configure(conn: Connection) -> Result<Connection, Error> {
 
 /// An explicit write capability for a disk store or an isolated memory copy.
 /// Only the create constructor can create a disk file.
-pub(crate) struct Writable(Connection);
+pub struct Writable(Connection);
 
 impl Writable {
-    pub(crate) fn create(path: &Path) -> Result<Self, Error> {
+    pub fn create(path: &Path) -> Result<Self, Error> {
         Ok(Self(configure(Connection::open(path)?)?))
     }
 
-    pub(crate) fn existing(path: &Path) -> Result<Option<Self>, Error> {
+    pub fn existing(path: &Path) -> Result<Option<Self>, Error> {
         Ok(open_existing(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?.map(Self))
     }
 
-    #[allow(dead_code)] // in-memory typed history is only used by the CLI
-    pub(crate) fn memory() -> Result<Self, Error> {
+    pub fn memory() -> Result<Self, Error> {
         Ok(Self(configure(Connection::open_in_memory()?)?))
     }
 
-    #[allow(dead_code)] // the CLI owns measurement snapshots
-    pub(crate) fn from_backup(conn: Connection) -> Result<Self, Error> {
+    pub fn from_backup(conn: Connection) -> Result<Self, Error> {
         Ok(Self(configure(conn)?))
     }
 
-    pub(crate) fn connection(&self) -> &Connection {
+    pub fn connection(&self) -> &Connection {
         &self.0
     }
 
-    pub(crate) fn into_connection(self) -> Connection {
+    pub fn into_connection(self) -> Connection {
         self.0
     }
 
-    pub(crate) fn prepare(&self, schema: Schema, mode: &str) -> Result<(), Error> {
+    pub fn prepare(&self, schema: Schema, mode: &str) -> Result<(), Error> {
         transaction(&self.0, "BEGIN", |conn| schema.inspect(conn))?;
         set_journal_mode(&self.0, None, mode)
     }
 
-    pub(crate) fn migrate<E: From<Error> + fmt::Display>(
+    pub fn migrate<E: From<Error> + fmt::Display>(
         &self,
         schema: Schema,
         apply: impl FnOnce(&Connection, i64) -> Result<(), E>,
@@ -240,7 +236,7 @@ impl Writable {
     }
 }
 
-pub(crate) fn set_journal_mode(
+pub fn set_journal_mode(
     conn: &Connection,
     database: Option<&str>,
     mode: &str,
@@ -257,7 +253,7 @@ pub(crate) fn set_journal_mode(
 
 /// A transaction whose error reports a failed rollback along with the first
 /// failure. Callers drop the connection on failure.
-pub(crate) fn transaction<T, E: From<Error> + fmt::Display>(
+pub fn transaction<T, E: From<Error> + fmt::Display>(
     conn: &Connection,
     begin: &str,
     apply: impl FnOnce(&Connection) -> Result<T, E>,

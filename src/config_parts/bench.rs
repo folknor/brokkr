@@ -972,12 +972,10 @@ fn parse_rustflags(
 ) -> Result<Vec<FlagPart>, String> {
     list.iter()
         .map(|item| match item {
-            toml::Value::String(token) => {
-                match crate::bench::store::cargo_flags::token_problem(token) {
-                    Some(problem) => Err(format!("rustflags token {token:?} {problem}")),
-                    None => Ok(FlagPart::Literal(token.clone())),
-                }
-            }
+            toml::Value::String(token) => match brokkr_cargo_flags::token_problem(token) {
+                Some(problem) => Err(format!("rustflags token {token:?} {problem}")),
+                None => Ok(FlagPart::Literal(token.clone())),
+            },
             toml::Value::Table(table) => {
                 let name = match (table.len(), table.get("from_param")) {
                     (1, Some(toml::Value::String(name))) => name,

@@ -94,8 +94,9 @@ readers use the digests on the runs and leave any stored documents intact.
 
 ## SQLite store lifecycle
 
-`src/sqlite.rs` owns the connection policy, checked journal modes and
-migration transactions for the CLI and results server. The existing-file
+The `brokkr-sqlite` crate (`crates/sqlite/`) owns the connection policy,
+checked journal modes and migration transactions for the CLI and results
+server. The existing-file
 open returns absence only when the path is missing. Inspection and SQLite
 errors propagate to the caller. Each store has an application ID and
 recognizes its historical schema by table and column signatures.

@@ -207,10 +207,12 @@ exclude = ["src/bench/lua.rs"]
 region = "code"
 message = "reach the dellingr crate through src/bench/lua.rs"
 
-# The bench store is self-contained (std, rusqlite, serde, serde_json,
-# xxhash-rust and brokkr-policy only), so brokkr-results-server includes it by path and serves
+# The bench store is self-contained (its direct dependencies are std,
+# rusqlite, serde, serde_json, xxhash-rust, brokkr-policy, brokkr-sqlite and
+# brokkr-cargo-flags), so brokkr-results-server includes it by path and serves
 # the same document, validation, migration chain, transaction and wire. The
-# rule holds it off brokkr's own modules and off both HTTP stacks, the
+# rule checks only for `crate::` and the HTTP namespaces below, not that
+# dependency list: it holds the store off brokkr's own modules and off both HTTP stacks, the
 # server's and brokkr's client, which the wire must not need; anything
 # brokkr-specific belongs in src/bench/evidence.rs, server HTTP in
 # src/bin/results_server/, client HTTP in src/bench/remote.rs.
@@ -263,7 +265,7 @@ message = "leave operator tag padding to crate::output"
 [[textlint]]
 name = "diagnostic-paths-use-output"
 pattern = '\.\s*display\s*\('
-paths = ["src/**/*.rs"]
+paths = ["src/**/*.rs", "crates/**/*.rs"]
 region = "code"
 multiline = true
 test_code = "skip"

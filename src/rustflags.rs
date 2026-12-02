@@ -308,7 +308,7 @@ impl RustflagsEnv {
     }
 }
 
-use crate::bench::store::cargo_flags::{self, decode_encoded_flags, decode_plain_flags};
+use brokkr_cargo_flags::{self as cargo_flags, decode_encoded_flags, decode_plain_flags};
 
 /// Whether one argument comes back unchanged from cargo's decoding of a plain
 /// `RUSTFLAGS` / `RUSTDOCFLAGS` value: split on spaces, each piece trimmed,

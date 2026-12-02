@@ -1147,7 +1147,7 @@ impl Bound {
                         ));
                     };
                     for token in items {
-                        if let Some(problem) = store::cargo_flags::token_problem(token) {
+                        if let Some(problem) = brokkr_cargo_flags::token_problem(token) {
                             return Err(format!(
                                 "rustflags splices --{name}: token {token:?} in {shown}.{} \
                                  {problem}",

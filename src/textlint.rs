@@ -1440,7 +1440,8 @@ mod tests {
             "padded-operator-prefixes-use-output" => {
                 (rust, concat!("let _ = \"[", "run]  hello\";"))
             }
-            "diagnostic-paths-use-output" => (rust, "path\n    .display()"),
+            // A crate path, so the fixture proves the rule reaches crates/.
+            "diagnostic-paths-use-output" => ("crates/example/src/lib.rs", "path\n    .display()"),
             "standard-streams-use-output" => (rust, "std::io::stdout()"),
             "warnings-use-output-levels" => (rust, concat!("let _ = \"WARN", "ING: example\";")),
             "preserve-io-error-causes" => {

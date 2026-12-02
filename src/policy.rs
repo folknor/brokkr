@@ -89,7 +89,7 @@ const CATALOGUES: &[&[Policy]] = &[
     crate::bench::JSON_POLICIES,
     crate::bench::store::STORE_POLICIES,
     crate::bench::cache::CACHE_POLICIES,
-    crate::bench::store::SQLITE_POLICIES,
+    brokkr_sqlite::SQLITE_POLICIES,
     crate::bench::results::RESULT_TABLE_POLICIES,
     crate::bench::results::CONFIG_DIFF_POLICIES,
     crate::bench::evidence::EVIDENCE_POLICIES,

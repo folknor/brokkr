@@ -4,8 +4,8 @@
 # lint policy below.
 [workspace]
 resolver = "3"
-members = ["crates/lock", "crates/policy"]
-default-members = [".", "crates/lock", "crates/policy"]
+members = ["crates/cargo-flags", "crates/lock", "crates/policy", "crates/sqlite"]
+default-members = [".", "crates/cargo-flags", "crates/lock", "crates/policy", "crates/sqlite"]
 
 [workspace.package]
 edition = "2024"
@@ -14,6 +14,7 @@ license = "Apache-2.0"
 # Shared by more than one member; each use site adds its own features.
 [workspace.dependencies]
 libc = "0.2.191"
+rusqlite = "0.43.0"
 serde = "1"
 xxhash-rust = "0.8.16"
 
@@ -65,7 +66,12 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { version = "1.0.150", features = ["float_roundtrip"] }
 libc.workspace = true
 brokkr-policy = { path = "crates/policy" }
-rusqlite = { version = "0.43.0", features = ["bundled", "backup"] }
+# The SQLite lifecycle and the flag codec, shared by the bench store and the
+# rest of brokkr (crates/sqlite, crates/cargo-flags).
+brokkr-sqlite = { path = "crates/sqlite" }
+brokkr-cargo-flags = { path = "crates/cargo-flags" }
+# backup: db::store copies a live store with SQLite's backup API.
+rusqlite = { workspace = true, features = ["bundled", "backup"] }
 xxhash-rust = { workspace = true, features = ["std", "xxh3"] }
 # The lock protocol shared with brokkr-rustc-guard (crates/lock).
 brokkr-lock = { path = "crates/lock" }

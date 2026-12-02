@@ -38,15 +38,22 @@ message and source excerpt, which can quote credentials.
 
 ## The seam
 
-`src/bench/store/` reaches only std, rusqlite, serde, serde_json and
-xxhash-rust and the `brokkr-policy` crate. The
-`bench-store-self-contained` textlint rule enforces that boundary. The
-store calls `brokkr_policy::declare!` to declare its defaults for
-enforcement and `brokkr env --policies`; each catalogue states its own
-visibility, so one the CLI's index must reach from another crate is `pub`. The store also shares the
-`src/cargo_flags.rs`, Cargo's decoding of a flags value: the store
-includes it by path and `src/rustflags.rs` uses the store's copy, so a
-build's composition and the store's judgment of it read one rule. A second binary in this crate includes the
+The direct dependencies of `src/bench/store/` are these:
+
+- std, rusqlite, serde, serde_json and xxhash-rust
+- `brokkr-policy`, whose `declare!` the store calls to declare its defaults
+  for enforcement and `brokkr env --policies`
+- `brokkr-sqlite`, the connection policy, ownership stamps and transactions
+  every brokkr SQLite store shares
+- `brokkr-cargo-flags`, Cargo's decoding of a flags value, which
+  `src/rustflags.rs` also uses, so a build's composition and the store's
+  judgment of it read one rule
+
+The `bench-store-self-contained` textlint rule checks a narrower thing: no
+`crate::` path and no HTTP crate namespace in the store's files. It does not
+check the dependency list above. Each catalogue states its own visibility,
+so one the CLI's index must reach from another crate is `pub`. A second
+binary in this crate includes the
 module by path, as the rustc guard includes the lock probe, and gets the
 same document, validation, migration chain and transaction. A results
 server is that module with a network layer in front, never a second schema.

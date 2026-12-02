@@ -1,0 +1,20 @@
+# The SQLite lifecycle brokkr's stores share: connection policy, ownership
+# stamps, checked journal modes and rollback-reporting transactions. Used by
+# the bench store (and so brokkr-results-server) and by the CLI's typed
+# history.
+[package]
+name = "brokkr-sqlite"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+brokkr-policy = { path = "../policy" }
+rusqlite = { workspace = true, features = ["bundled"] }
+
+[lints]
+workspace = true

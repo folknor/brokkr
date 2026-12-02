@@ -216,8 +216,10 @@ dependencies = [
 name = "brokkr"
 version = "0.1.0"
 dependencies = [
+ "brokkr-cargo-flags",
  "brokkr-lock",
  "brokkr-policy",
+ "brokkr-sqlite",
  "camino",
  "clap",
  "dellingr",
@@ -251,6 +253,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "brokkr-cargo-flags"
+version = "0.1.0"
+
+[[package]]
 name = "brokkr-lock"
 version = "0.1.0"
 dependencies = [
@@ -263,6 +269,14 @@ name = "brokkr-policy"
 version = "0.1.0"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "brokkr-sqlite"
+version = "0.1.0"
+dependencies = [
+ "brokkr-policy",
+ "rusqlite",
 ]
 
 [[package]]

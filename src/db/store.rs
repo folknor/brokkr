@@ -4,12 +4,12 @@ use std::path::Path;
 
 use rusqlite::Connection;
 
-use crate::bench::store::sqlite::Error;
-pub(crate) use crate::bench::store::sqlite::{
+use crate::error::DevError;
+use brokkr_sqlite::Error;
+pub(crate) use brokkr_sqlite::{
     Schema, Writable, column_exists, query_only, read_existing, set_journal_mode, table_exists,
     transaction,
 };
-use crate::error::DevError;
 
 impl From<Error> for DevError {
     fn from(error: Error) -> Self {

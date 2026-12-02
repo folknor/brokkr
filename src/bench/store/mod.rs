@@ -1,10 +1,10 @@
 //! The bench store: every attempted script-bench run, with its iterations,
 //! their children and each child's full sidecar evidence, in one SQLite file.
 //!
-//! This module reaches only std, rusqlite, serde, serde_json and xxhash-rust.
-//! It includes the shared flag codec and SQLite lifecycle by path so the
-//! results server can serve the same document, validation, migration chain
-//! and transaction. Path resolution, directory creation and credential
+//! This module reaches only std, rusqlite, serde, serde_json, xxhash-rust and
+//! the brokkr-policy, brokkr-sqlite and brokkr-cargo-flags crates, so the
+//! results server can include it and serve the same document, validation,
+//! migration chain and transaction. Path resolution, directory creation and credential
 //! redaction stay with the caller.
 //!
 //! Two write kinds, each in one `BEGIN IMMEDIATE` transaction whose request
@@ -18,10 +18,6 @@
 //! [`RunFilter`]. A results server answers the same calls over HTTP through
 //! [`wire`]. `reference/bench-store.md` is the contract.
 
-// The one copy in the crate (Clippy refuses a file loaded twice):
-// `src/rustflags.rs` reaches it through here.
-#[path = "../../cargo_flags.rs"]
-pub(crate) mod cargo_flags;
 mod document;
 pub(crate) use document::{DOCUMENT_POLICIES, REPORT_BYTES, RUN_REPORT_BYTES, report_len};
 mod error;
@@ -31,9 +27,6 @@ mod pairing;
 mod read;
 pub(crate) mod schedule;
 mod schema;
-#[path = "../../sqlite.rs"]
-pub(crate) mod sqlite;
-pub(crate) use sqlite::SQLITE_POLICIES;
 pub(crate) mod search;
 mod sql_codec;
 pub mod wire;

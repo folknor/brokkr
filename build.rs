@@ -552,6 +552,7 @@ fn main() {
     }
     for input in [
         "src",
+        "crates",
         "docs",
         "scripts",
         "build.rs",

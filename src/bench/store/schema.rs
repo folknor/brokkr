@@ -9,7 +9,7 @@ use std::path::Path;
 
 use rusqlite::Connection;
 
-use super::sqlite::{self, Schema, Writable};
+use brokkr_sqlite::{self as sqlite, Schema, Writable};
 
 use super::StoreError;
 

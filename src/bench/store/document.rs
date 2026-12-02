@@ -9,7 +9,7 @@
 //! a newer writer extended is refused rather than stored without its new
 //! fields.
 
-use super::cargo_flags;
+use brokkr_cargo_flags as cargo_flags;
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 

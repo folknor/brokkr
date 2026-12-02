@@ -15,8 +15,10 @@ The server is a third bin target of this crate, beside `brokkr` and
 store;`, which keeps the store's own submodules beside its `mod.rs`), and
 likewise `src/elf_section.rs` and `src/fs_regular.rs` (the
 regular-file opens brokkr's `fs_probe` re-exports). Of brokkr's
-workspace crates it links only `brokkr-policy`, the declaration macro the
-store and the server's policy files call, and nothing else of brokkr. The included copies have parts only brokkr uses (the store's
+workspace crates it uses only the store's: `brokkr-policy`, the declaration
+macro the store and the server's policy files call, and `brokkr-sqlite` and
+`brokkr-cargo-flags`, which the store depends on. It uses nothing else of
+brokkr. The included copies have parts only brokkr uses (the store's
 read-only open and local loader, the unbounded regular open), so they take a
 dead-code allowance on their own modules alone.
 

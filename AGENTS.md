@@ -50,6 +50,7 @@ A workspace rooted at the `brokkr` package: the `brokkr` binary, plus the `brokk
 - `src/launch/` - how `run` launches a program: cargo runs it through the embedded static `brokkr-launch` helper (`helper_main.rs`, compiled by `build.rs`, not a cargo target).
 - `src/lock/`, `src/hold.rs`, `src/guard.rs`, `src/stray.rs`, `src/test_orphans.rs` - the global lock, compile capability, rustc guard and reapers. `crates/lock/` (`brokkr_lock`) is the protocol the holder and the guard share: wire literals, tokens, the flock probe, the lock layout and the HOME rules.
 - `crates/policy/` (`brokkr_policy`) - the `declare!` macro and the `Policy` and `Value` types every policy catalogue uses; `src/policy.rs` is the CLI's index over the catalogues.
+- `crates/sqlite/` (`brokkr_sqlite`) - the SQLite lifecycle every store shares: connection policy, ownership stamps, journal modes, transactions. `crates/cargo-flags/` (`brokkr_cargo_flags`) - Cargo's flags-value codec, shared by `src/rustflags.rs` and the bench store.
 - `src/db/`, `src/sidecar.rs` - the sidecar profiler and the read-only typed result stores; `src/bench/store/` is the per-user store of script-bench runs, served over HTTP by `src/bin/results_server/` and reached by `src/bench/remote.rs`.
 - `src/bench/` - script benches: `runner/` runs `brokkr bench NAME`, `lua.rs` is the only seam to the dellingr VM.
 - `src/<project>/` - project-specific commands (only the visual projects have one).
