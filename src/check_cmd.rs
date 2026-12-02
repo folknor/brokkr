@@ -58,8 +58,6 @@ use reporter::Reporter;
 #[cfg(test)]
 use crate::test_runner::hash_file;
 use crate::test_runner::{HashSite, hash_file_at};
-#[cfg(test)]
-use verdict::verdict_context;
 use verdict::{FinishInput, finish_check, run_stop};
 pub(crate) use verdict::{TestTiming, emit_timings};
 
@@ -69,21 +67,11 @@ use phase_type::PhaseFailure;
 include!("check_cmd/check_plan.rs");
 include!("check_cmd/phase.rs");
 mod diagnostics;
-use diagnostics::{
-    owned_build_diagnostics, render_build_diagnostics, run_clippy_phase, run_rustdoc_phase,
-    stderr_without_manifest_lints,
-};
-// The argv contract tests hold every compiling path's builder together.
-#[cfg(test)]
-use crate::build_purpose::environment::sweep_cargo_env;
-#[cfg(test)]
-use diagnostics::{clippy_args, doc_args};
+use diagnostics::{run_clippy_phase, run_rustdoc_phase};
 mod clippy_cmd;
 pub(crate) use clippy_cmd::cmd_clippy;
 include!("check_cmd/test_phase.rs");
 mod concurrency;
-#[cfg(test)]
-pub(crate) use crate::build_purpose::environment::build_test_env;
 pub(crate) use crate::build_purpose::environment::{merged_env, sweep_runtime_env};
 #[cfg(test)]
 use crate::build_purpose::features;
@@ -95,16 +83,45 @@ use concurrency::{
     BackgroundScripts, resolve_serial_builds, run_grouped, target_dir_key, target_dir_key_with_env,
 };
 pub(crate) use selection::{
-    AdmissionNote, AdmissionRule, Attempt, CheckSelections, DeclaredShape, Excluded,
-    ExclusionCause, ForwardedArgs, GatedPhases, LaneEntry, MemberSelection, PhaseSelection,
-    ReachLedger, Resolution, ResolutionRun, RunSweeps, Selection, SelectionPhase, ShapeId,
-    TestPackageSource, derive_doctest_carriers, feature_drop_lines, join_notes, plan_sweep,
+    AdmissionNote, AdmissionRule, Attempt, CheckSelections, Excluded, ExclusionCause,
+    ForwardedArgs, GatedPhases, LaneEntry, MemberSelection, PhaseSelection, ReachLedger,
+    Resolution, ResolutionRun, RunSweeps, Selection, SelectionPhase, ShapeId, TestPackageSource,
+    derive_doctest_carriers, feature_drop_lines, join_notes, plan_sweep,
     reject_direct_execution_args, reject_forwarded_package_selectors, resolve_invocation_sweeps,
+};
+pub(crate) use selection::{
+    CargoSelectionPurpose, CargoTargetSelector, cargo_selection_args, lane_kind,
+    lane_selects_only_doctests, serial_target_args, support_selection_args,
 };
 #[cfg(test)]
 pub(crate) use selection::{package_args, resolve_planned_sweep, resolve_unification};
-include!("check_cmd/test_execution.rs");
-include!("check_cmd/test_execution_tests.rs");
+mod artifacts;
+#[cfg(test)]
+pub(crate) use artifacts::test_binary_for_tests;
+use artifacts::{ArtifactStream, filter_binaries, parse_test_binaries};
+pub(crate) use artifacts::{
+    BuildRuntimeIndex, CargoRecord, TestBinary, drop_excluded, prebuilt_harnesses,
+    refuse_stale_exclusions,
+};
+mod cargo_call;
+use cargo_call::run_check_cargo;
+pub(crate) use cargo_call::{
+    cargo_build_status, is_feature_unification_refusal, test_binaries_as_selected,
+};
+mod support;
+use reporter::describe_sweep;
+pub(crate) use support::{
+    SupportArtifact, checked_support_artifacts, support_fingerprint, support_fingerprint_with,
+};
+use support::{run_sweep_pre_build, verify_support_paths};
+mod serial_lane;
+pub(crate) use serial_lane::BUILD_VERIFIER_POLICIES;
+use serial_lane::{
+    GateCheck, SerialObserve, SerialPlan, SerialShim, run_one_test_sweep,
+    serial_shim_fallback_with_config,
+};
+#[cfg(test)]
+mod argv_contract_tests;
 mod isolate;
 use isolate::run_isolated_sweep;
 mod binary_timings;
@@ -122,7 +139,6 @@ mod member_check;
 use member_check::{TargetClass, run_member_check_phase};
 mod fixture_lint;
 use fixture_lint::run_fixture_lint_phase;
-include!("check_cmd/binaries.rs");
 mod direct_runtime;
 use direct_runtime::binary_list;
 pub(crate) use direct_runtime::{DirectRuntime, refuse_configured_runner_with_config};
@@ -130,25 +146,22 @@ mod nextest;
 use nextest::{Disposition, nextest_disposition};
 include!("check_cmd/nextest_lane.rs");
 mod watchdog;
-use watchdog::{CheckRun, active_check_run, phase_elapsed, phase_time_left};
 pub(crate) use watchdog::{
     CHECK_CEILING, CheckWatchdog, WATCHDOG_EXIT_CODE, WATCHDOG_POLICIES, WatchdogDeadline,
     close_run_journal, current_phase, enter_phase, first_cfg_reading_notice,
     first_rustdoc_guess_notice, watchdog_fired,
 };
+use watchdog::{CheckRun, active_check_run, phase_elapsed, phase_time_left};
 mod report;
 use report::{
     RunScope, announce_sweep, cargo_line, conventions_close, conventions_open, flush_warnings,
-    note_empty_unit, note_parallel_slowest, note_pkg_skipped, note_tests, note_warning, phase_inert,
-    phase_ok, print_test_line,
+    note_empty_unit, note_parallel_slowest, note_pkg_skipped, note_tests, phase_inert, phase_ok,
+    print_test_line,
 };
 
 // Never compiled: rustfmt does not follow `include!`, but it follows module
 // declarations whatever their cfg, so these put every file included above in
 // the walk of `brokkr fmt`. A new `include!` here needs its declaration too.
-#[cfg(false)]
-#[path = "check_cmd/binaries.rs"]
-mod binaries_source;
 #[cfg(false)]
 #[path = "check_cmd/check_plan.rs"]
 mod check_plan_source;
@@ -164,12 +177,6 @@ mod phase_source;
 #[cfg(false)]
 #[path = "check_cmd/prepare.rs"]
 mod prepare_source;
-#[cfg(false)]
-#[path = "check_cmd/test_execution.rs"]
-mod test_execution_source;
-#[cfg(false)]
-#[path = "check_cmd/test_execution_tests.rs"]
-mod test_execution_tests_source;
 #[cfg(false)]
 #[path = "check_cmd/test_phase.rs"]
 mod test_phase_source;

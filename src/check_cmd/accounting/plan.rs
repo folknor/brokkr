@@ -4,9 +4,10 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Display, Formatter};
 
-use super::super::{
-    DeclaredShape, ForwardedArgs, Resolution, ShapeId, TestBinary, lane_kind,
-    lane_selects_only_doctests, selector_kind_of, serial_has_explicit_targets,
+use super::super::artifacts::TestBinary;
+use super::super::selection::{
+    DeclaredShape, ForwardedArgs, Resolution, ShapeId, lane_kind, lane_selects_only_doctests,
+    serial_has_explicit_targets,
 };
 use crate::profile::PlannedSweep;
 
@@ -283,9 +284,9 @@ pub(crate) struct BinaryUnit {
 impl BinaryUnit {
     pub(crate) fn of(binary: &TestBinary) -> Self {
         Self {
-            package_id: binary.package_id.clone(),
+            package_id: binary.package_id().to_owned(),
             package: binary.package.clone(),
-            kind: selector_kind_of(&binary.kind).to_owned().into(),
+            kind: binary.selector_kind().to_owned().into(),
             target: binary.target.clone(),
         }
     }
@@ -919,5 +920,54 @@ mod wire_tests {
         expected["doc_required"] = serde_json::json!([]);
         assert_eq!(serde_json::to_value(lane)?, expected);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod doctest_selection_tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::too_many_lines,
+        clippy::useless_vec
+    )]
+    use super::super::super::*;
+    use super::*;
+
+    #[test]
+    fn doctest_accounting_follows_serial_cargo_selection() {
+        let sweep = PlannedSweep::from(crate::profile::SweepDecl::default());
+        for (args, inline, runs, only) in [
+            (&[][..], false, false, false),
+            (&[][..], true, true, false),
+            (&["--test", "integration"][..], true, false, false),
+            (&["--test=integration"][..], true, false, false),
+            (&["matching_test"][..], true, true, false),
+            (&["--features", "serde"][..], true, true, false),
+            (
+                &["--config", "build.jobs=2", "matching_test"][..],
+                true,
+                true,
+                false,
+            ),
+            (&["--", "matching_test"][..], true, true, false),
+            (&["--doc"][..], false, true, true),
+            (&["--doc", "matching_test"][..], false, true, true),
+            (&["--no-run"][..], true, false, false),
+        ] {
+            let args: Vec<_> = args.iter().map(|arg| (*arg).to_owned()).collect();
+            let forwarded = ForwardedArgs::parse(&args);
+            assert_eq!(
+                lane_runs_doctests_with_args(&sweep, inline, &forwarded),
+                runs,
+                "{args:?}"
+            );
+            assert_eq!(
+                lane_selects_only_doctests(&sweep, &forwarded),
+                only,
+                "{args:?}"
+            );
+        }
     }
 }

@@ -1,19 +1,31 @@
-// Per-binary test attribution: which package owns each test.
-//
-// Package-qualified skips and package-qualified coverage pairs need to
-// know which package owns each test. Cargo-mediated listing cannot
-// provide that: cargo prints per-binary attribution on stderr while the
-// listing arrives on stdout - separately captured streams with no
-// reliable correlation. Instead, `cargo test --no-run
-// --message-format=json` yields every test executable with its owning
-// package, and each binary then runs `--list` *directly* (from the
-// owning package's root, since a custom harness can observe cwd while
-// listing). The parallel lane's *execution* is direct too, under the
-// full cargo launch envelope - see direct_runtime.rs, which also runs the
-// listings - and so is the process-isolated lane's; the sequential lane still
-// executes through cargo.
+//! Cargo artifact facts: the one decoder of a build's `--message-format=json`
+//! stream into test binaries with their owning package and the runtime index
+//! a direct launch rebuilds cargo's environment from, and the matching of
+//! those binaries against a lane's target selectors.
+//!
+//! Package-qualified skips and package-qualified coverage pairs need to
+//! know which package owns each test. Cargo-mediated listing cannot
+//! provide that: cargo prints per-binary attribution on stderr while the
+//! listing arrives on stdout - separately captured streams with no
+//! reliable correlation. Instead, `cargo test --no-run
+//! --message-format=json` yields every test executable with its owning
+//! package, and each binary then runs `--list` *directly* (from the
+//! owning package's root, since a custom harness can observe cwd while
+//! listing). The parallel lane's *execution* is direct too, under the
+//! full cargo launch envelope - see `direct_runtime`, which also runs the
+//! listings - and so is the process-isolated lane's; the sequential lane still
+//! executes through cargo.
+//!
+//! Decoding is pure. Launching the build that produces a stream is
+//! `cargo_call`'s; where a stream ends is the reader's decision (see
+//! [`ArtifactStream::completed`]).
 
+use std::path::{Path, PathBuf};
+
+use super::selection::CargoTargetSelector;
+use crate::cargo_json;
 pub(crate) use crate::cargo_json::CargoRecord;
+use crate::error::DevError;
 use crate::executable_artifact::package_name_from_id;
 
 /// One test executable and its owning package, from the build's artifact
@@ -114,7 +126,7 @@ pub(crate) struct BuildRuntimeIndex {
 impl BuildRuntimeIndex {
     /// Fold another prebuild's stream in (package mode runs one prebuild per
     /// package; their indexes union and identical facts are deduplicated).
-    fn merge(&mut self, other: BuildRuntimeIndex) {
+    pub(super) fn merge(&mut self, other: BuildRuntimeIndex) {
         for (k, runs) in other.build_scripts {
             let slot = self.build_scripts.entry(k).or_default();
             for run in runs {
@@ -187,13 +199,22 @@ impl BuildRuntimeIndex {
 
     /// Human-readable details of a fingerprint line. The final field of a
     /// build-script line is its private env hash, used only for comparison.
-    fn fingerprint_label(line: &str) -> &str {
+    pub(super) fn fingerprint_label(line: &str) -> &str {
         if line.starts_with("build-script ")
             && let Some((label, _)) = line.rsplit_once(" env=")
         {
             return label;
         }
         line
+    }
+
+    /// Record one non-test bin, as an artifact record would.
+    #[cfg(test)]
+    pub(super) fn insert_bin_exe_for_tests(&mut self, package_id: &str, name: &str, exe: &str) {
+        self.bin_exes
+            .entry(package_id.to_owned())
+            .or_default()
+            .push((name.to_owned(), exe.to_owned()));
     }
 
     /// The executables behind runtime `CARGO_BIN_EXE_<name>`, by path.
@@ -208,7 +229,7 @@ impl BuildRuntimeIndex {
     /// The `rustc-env` pairs of every distinct run of one package's build
     /// script, one entry per run, empty when it has none. Runs are kept
     /// apart so the launch envelope can refuse when they disagree.
-    fn build_script_envs(&self, package_id: &str) -> Vec<&[(String, String)]> {
+    pub(super) fn build_script_envs(&self, package_id: &str) -> Vec<&[(String, String)]> {
         self.build_scripts
             .get(package_id)
             .map(|runs| runs.iter().map(|run| run.env.as_slice()).collect())
@@ -217,14 +238,14 @@ impl BuildRuntimeIndex {
 
     /// One package's non-test bins as `(target name, executable)`, in
     /// stream order, a name repeated when the stream gave it two paths.
-    fn bin_exes_of(&self, package_id: &str) -> &[(String, String)] {
+    pub(super) fn bin_exes_of(&self, package_id: &str) -> &[(String, String)] {
         self.bin_exes.get(package_id).map_or(&[], Vec::as_slice)
     }
 
     /// Every `rustc-link-search` directory any build script emitted, sorted
     /// and deduplicated - cargo keeps these in a `BTreeSet`, so its loader
     /// path is ordered by path, not by which build script ran first.
-    fn all_linked_paths(&self) -> Vec<String> {
+    pub(super) fn all_linked_paths(&self) -> Vec<String> {
         let set: std::collections::BTreeSet<&String> = self
             .build_scripts
             .values()
@@ -235,86 +256,12 @@ impl BuildRuntimeIndex {
     }
 }
 
-/// Build the selection's test binaries with package attribution and the
-/// [`BuildRuntimeIndex`] used to launch them. The caller supplies the complete
-/// target selection because appending `--tests` here could broaden it.
-pub(crate) fn test_binaries_as_selected(
-    console: &ConsoleSession,
-    project_root: &Path,
-    selection: &[String],
-    env_refs: &[(&str, &str)],
-    commands: bool,
-) -> Result<(Vec<TestBinary>, BuildRuntimeIndex), DevError> {
-    let mut args: Vec<String> = vec![
-        "test".into(),
-        "--no-run".into(),
-        "--message-format=json".into(),
-    ];
-    args.extend(selection.iter().cloned());
-
-    let command = output::CommandLine::cargo(project_root, &args)
-        .with_environment(env_refs.iter().map(|&(key, _)| key), &[]);
-    cargo_line(console, commands, &command);
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let captured = run_check_cargo(console, &arg_refs, project_root, env_refs)?;
-
-    if !captured.success() {
-        // JSON mode puts the compiler's errors on stdout. Keep them with
-        // the failing command and Cargo's own stderr.
-        let stderr = String::from_utf8_lossy(&captured.stderr);
-        let mut report = vec![format!("failing command: {command}")];
-        report.extend(crate::build::compiler_errors(console, &captured.stdout));
-        report.push(stderr.to_string());
-        // A deliberate hard stop, not a fallback: running the fan-out
-        // without the unification pin recreates the mismatched-graph run it
-        // exists to prevent (see parallel.rs's module header). Scoped to
-        // rejections that name the flag so an ordinary compile error is not
-        // decorated with an irrelevant remedy.
-        if selection.iter().any(|a| a == "-Zfeature-unification")
-            && is_feature_unification_refusal(
-                &stderr,
-                cargo_json::parse_cargo_diagnostics(
-                    console,
-                    &String::from_utf8_lossy(&captured.stdout),
-                )
-                .iter()
-                .any(crate::diagnostic::Diagnostic::is_error),
-            )
-        {
-            report.push(
-                "this cargo does not support -Zfeature-unification, which the \
-                 selected build shape requires to keep execution on the \
-                 prebuild's feature graph. Update the nightly toolchain to one \
-                 supporting the selected feature-unification mode."
-                    .into(),
-            );
-        }
-        return Err(DevError::ReportedDiagnostic(console.report_errors(report)));
-    }
-    let (binaries, index, recognised) =
-        parse_test_binaries(&String::from_utf8_lossy(&captured.stdout));
-    // Cargo exited 0 but said nothing this parser recognised. Handing back an
-    // empty set would make "no artifact facts were parsed" indistinguishable
-    // from "this selection has no test binaries", and the coverage audit
-    // certifies over that set - so an unparsed stream became an empty universe
-    // and a green audit attesting to nothing.
-    if !recognised {
-        return Err(DevError::ContractViolation(format!(
-            "cargo exited successfully but produced no recognisable artifact stream \
-             (expected valid artifacts and a successful build-finished record) for: {command}. brokkr cannot tell an empty \
-             selection from an unparsed one, and the coverage audit certifies over \
-             this set, so this is a hard stop rather than an empty universe."
-        )));
-    }
-    Ok((binaries, index))
-}
-
 /// Parse the artifact stream: test-profile executables become
 /// [`TestBinary`]s, while `build-script-executed` messages and non-test bin
 /// executables land in the [`BuildRuntimeIndex`] the direct-execution lane
 /// reconstructs cargo's runtime env from.
 /// The final flag requires a successful terminal record and valid artifact facts.
-fn parse_test_binaries(stdout: &str) -> (Vec<TestBinary>, BuildRuntimeIndex, bool) {
+pub(super) fn parse_test_binaries(stdout: &str) -> (Vec<TestBinary>, BuildRuntimeIndex, bool) {
     let Ok((stream, finished)) =
         ArtifactStream::completed(stdout, |_| Ok::<(), std::convert::Infallible>(()));
     let complete = finished == Some(Ok(true)) && !stream.malformed;
@@ -326,10 +273,11 @@ fn parse_test_binaries(stdout: &str) -> (Vec<TestBinary>, BuildRuntimeIndex, boo
 /// record; the caller decides which one is cargo's. The inventory
 /// validates its own required fields before it can certify a build.
 #[derive(Default)]
-struct ArtifactStream {
-    binaries: Vec<TestBinary>,
-    index: BuildRuntimeIndex,
-    malformed: bool,
+pub(super) struct ArtifactStream {
+    pub(super) binaries: Vec<TestBinary>,
+    pub(super) index: BuildRuntimeIndex,
+    /// An artifact record whose reason decoded but whose facts did not.
+    pub(super) malformed: bool,
 }
 
 impl ArtifactStream {
@@ -361,7 +309,7 @@ impl ArtifactStream {
     }
 
     /// Return the build status, or a malformed-record error, at the terminator.
-    fn line(&mut self, line: &str) -> Option<Result<bool, ()>> {
+    pub(super) fn line(&mut self, line: &str) -> Option<Result<bool, ()>> {
         // Only apply inventory rules after decoding a reason. Guessing from
         // a broken line could reject a build over unrelated stdout.
         match CargoRecord::parse(line)? {
@@ -509,72 +457,6 @@ pub(crate) fn prebuilt_harnesses(stdout: &str) -> Option<(Vec<TestBinary>, Build
     Some((binaries, index))
 }
 
-/// Did cargo reject the unification flags themselves, rather than fail to
-/// compile something? Shared by binary enumeration and the member-check
-/// phase, where it aborts the whole phase.
-///
-/// It has to be a POSITIVE identification of cargo's own option rejection.
-/// Testing `stderr.contains("nightly")` matches any rustc diagnostic about an
-/// unstable API, and `error: failed to select a version for \`nightly-helper\``.
-/// Absence of rustc diagnostics is necessary (a real compile failure always
-/// has them) and nowhere near sufficient: cargo fails before rustc for
-/// manifest, resolution and config reasons unrelated to these flags.
-///
-/// Cargo writes option rejections to stderr before there is a structured
-/// build result. Keep the known spellings until Cargo exposes a stable code
-/// for the feature-unification rejection.
-///
-/// Wrong in the safe direction by construction: an unrecognised rejection
-/// reads as an ordinary build failure.
-pub(crate) fn is_feature_unification_refusal(stderr: &str, has_rustc_errors: bool) -> bool {
-    if has_rustc_errors {
-        return false;
-    }
-    const REJECTIONS: [&str; 6] = [
-        "flag is only accepted on the nightly channel",
-        "unknown `-Z` flag",
-        "unexpected argument '-Zfeature-unification'",
-        "unexpected argument `-Zfeature-unification`",
-        "feature-unification is unstable",
-        "`feature-unification` is unstable",
-    ];
-    REJECTIONS
-        .iter()
-        .any(|rejection| stderr.contains(rejection))
-        || (stderr.contains("feature-unification") && stderr.contains("requires -Z"))
-}
-
-/// One classified Cargo target selector, as [`filter_binaries`] evaluates it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum CargoTargetSelector {
-    /// `--test NAME` / `--bin NAME` / `--example NAME` / `--bench NAME`, or
-    /// the `=`-attached spelling: the named targets of that kind. `NAME` may
-    /// be a glob, as cargo allows.
-    Named { kind: &'static str, name: String },
-    /// `--lib` / `--bins` / `--examples` / `--benches`.
-    Kind(&'static str),
-    /// `--tests` / `--all-targets`: everything the enumeration built. `--tests`
-    /// depends on per-target `test = true` manifest flags this struct does not
-    /// carry, so it is read as "whatever cargo built", which is exact whenever
-    /// the enumeration saw the flag.
-    Everything,
-    /// `--doc` (and the `--doctests` spelling): the doctest pseudo-target,
-    /// which has no binary to select.
-    Nothing,
-}
-
-impl From<&crate::profile::TargetSelector> for CargoTargetSelector {
-    fn from(selector: &crate::profile::TargetSelector) -> Self {
-        match selector {
-            crate::profile::TargetSelector::Lib => Self::Kind("lib"),
-            crate::profile::TargetSelector::Test(name) => Self::Named {
-                kind: "test",
-                name: name.as_str().to_owned(),
-            },
-        }
-    }
-}
-
 /// [`selector_kind_of`] for an enumerated binary.
 fn selector_kind(binary: &TestBinary) -> &str {
     selector_kind_of(&binary.kind)
@@ -602,7 +484,7 @@ fn target_name_matches(name: &str, target: &str) -> bool {
 /// the selectors its package has (cargo refuses a target a package lacks),
 /// and a package with none builds its default set, so this is where they
 /// narrow.
-fn filter_binaries<'a>(
+pub(super) fn filter_binaries<'a>(
     binaries: &'a [TestBinary],
     selectors: &[CargoTargetSelector],
 ) -> Vec<&'a TestBinary> {
@@ -676,28 +558,11 @@ pub(crate) fn refuse_stale_exclusions<'a>(
 }
 
 #[cfg(test)]
-mod binaries_tests {
+mod artifacts_tests {
     #![allow(clippy::unwrap_used)]
 
-    use super::{
-        ForwardedArgs, TestBinary, filter_binaries, package_name_from_id, parse_test_binaries,
-    };
-
-    #[test]
-    fn only_cargo_option_rejections_identify_unsupported_unification() {
-        assert!(super::is_feature_unification_refusal(
-            "error: unknown `-Z` flag",
-            false
-        ));
-        assert!(!super::is_feature_unification_refusal(
-            "failed to compile nightly-helper",
-            false
-        ));
-        assert!(!super::is_feature_unification_refusal(
-            "feature-unification is unstable",
-            true
-        ));
-    }
+    use super::super::selection::ForwardedArgs;
+    use super::{TestBinary, filter_binaries, package_name_from_id, parse_test_binaries};
 
     #[test]
     fn package_id_formats_all_parse() {
@@ -955,11 +820,11 @@ mod binaries_tests {
             ..Default::default()
         });
         assert_eq!(
-            super::package_selectors(&sweep, &meta.packages[0]),
+            super::super::package_selectors(&sweep, &meta.packages[0]),
             ["--lib", "--test", "st*"]
         );
         assert_eq!(
-            super::package_selectors(&sweep, &meta.packages[1]),
+            super::super::package_selectors(&sweep, &meta.packages[1]),
             ["--test", "cli"]
         );
     }
@@ -975,15 +840,15 @@ mod binaries_tests {
         std::fs::write(&slow_exe, b"slow").unwrap();
         let kept = bin("a", "kept", "test", &kept_exe.display().to_string());
         let slow = bin("a", "slow_parse", "test", &slow_exe.display().to_string());
-        let planned = vec![super::PlannedArtifact::new(
+        let planned = vec![super::super::PlannedArtifact::new(
             None,
-            super::BinaryUnit::of(&kept),
+            super::super::BinaryUnit::of(&kept),
             kept.executable.clone(),
-            super::hash_file(&kept_exe).unwrap(),
+            super::super::hash_file(&kept_exe).unwrap(),
         )];
         let excluded = [crate::profile::TargetName::new("slow_*")];
         let check = |exclusions: &[crate::profile::TargetName]| {
-            super::DriftCheck {
+            super::super::DriftCheck {
                 artifacts: planned.clone(),
                 target_filters: &[],
                 target_exclusions: exclusions,

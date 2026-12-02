@@ -1619,7 +1619,7 @@ caps, and script budgets at call sites covered by the index.
 | Check watchdog backstop budget for tree restoration and history | 5s | Fixed | `src/check_cmd/watchdog.rs` |
 | Direct harness listing exit poll interval | 10 ms | Fixed | `src/test_runner/run.rs` |
 | Test stream presentation queue per stream | 4096 | Fixed | `src/test_runner/run.rs` |
-| Serial build verifier result poll interval | 10 ms | Fixed | `src/check_cmd/test_execution.rs` |
+| Serial build verifier result poll interval | 10 ms | Fixed | `src/check_cmd/serial_lane.rs` |
 | Cargo environment wall ceiling per evaluation | 30s | Fixed | `src/cargo_env.rs` |
 | Maximum stdout per Cargo environment evaluation | 4096 bytes | Fixed | `src/cargo_env.rs` |
 | Maximum stderr retained per Cargo environment evaluation | 16384 bytes | Fixed | `src/cargo_env.rs` |

@@ -514,3 +514,399 @@ mod clippy_sweep_tests {
         assert_eq!(s.env.get("HP").map(String::as_str), Some("0"));
     }
 }
+
+#[cfg(test)]
+mod decide_active_sweeps_tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::too_many_lines,
+        clippy::useless_vec
+    )]
+    use super::*;
+
+    #[test]
+    fn decide_active_sweeps_legacy_default_when_nothing_configured() {
+        let sweeps = decide_active_sweeps(&[], None, None, &[], false).unwrap();
+        assert_eq!(sweeps.len(), 1);
+        // The legacy-fallback label tracks the cargo flag so callers
+        // that need to recognize this branch don't have to compare
+        // feature-arg vectors. Don't change without updating
+        // `brokkr test` (it relied on this distinction pre-fix).
+        assert_eq!(sweeps[0].label, "all-features");
+        assert_eq!(sweeps[0].features.configured_key(), vec!["--all-features"]);
+        assert!(sweeps[0].build_packages.is_empty());
+        assert!(sweeps[0].filters.libtest_args().is_empty());
+    }
+
+    #[test]
+    fn decide_active_sweeps_cli_features_create_ad_hoc() {
+        // --features commands → single ad-hoc sweep, taking no `[[check]]`
+        // entry. (It still inherits profile run shaping when a `[test]`
+        // section exists - see the ad_hoc_inherits_* tests below.)
+        let entries = vec![CheckEntry {
+            name: "all".into(),
+            features: vec!["a".into()],
+            no_default_features: false,
+            build_packages: vec!["pbfhogg-cli".into()],
+            ..Default::default()
+        }];
+        let sweeps =
+            decide_active_sweeps(&entries, None, None, &["commands".to_owned()], false).unwrap();
+        assert_eq!(sweeps.len(), 1);
+        assert_eq!(sweeps[0].label, "default");
+        assert_eq!(
+            sweeps[0].features.configured_key(),
+            vec!["--features", "commands"]
+        );
+        // The invocation named them: never projected onto a `-p` selection.
+        assert!(sweeps[0].features.invocation_explicit);
+        // No build_packages on ad-hoc - the user is spot-checking.
+        assert!(sweeps[0].build_packages.is_empty());
+    }
+
+    #[test]
+    fn decide_active_sweeps_no_default_features_alone_is_ad_hoc() {
+        let entries = vec![CheckEntry {
+            name: "all".into(),
+            features: vec!["a".into()],
+            no_default_features: false,
+            build_packages: Vec::new(),
+            ..Default::default()
+        }];
+        let sweeps = decide_active_sweeps(&entries, None, None, &[], true).unwrap();
+        assert_eq!(sweeps.len(), 1);
+        assert_eq!(sweeps[0].label, "default");
+        assert_eq!(
+            sweeps[0].features.configured_key(),
+            vec!["--no-default-features"]
+        );
+    }
+
+    #[test]
+    fn decide_active_sweeps_check_entries_no_profile() {
+        let entries = vec![
+            CheckEntry {
+                name: "all".into(),
+                features: vec!["a".into(), "b".into()],
+                no_default_features: false,
+                build_packages: vec!["pbfhogg-cli".into()],
+                ..Default::default()
+            },
+            CheckEntry {
+                name: "consumer".into(),
+                features: vec!["commands".into()],
+                no_default_features: true,
+                build_packages: vec!["pbfhogg-cli".into()],
+                ..Default::default()
+            },
+        ];
+        let sweeps = decide_active_sweeps(&entries, None, None, &[], false).unwrap();
+        assert_eq!(sweeps.len(), 2);
+        assert_eq!(sweeps[0].label, "all");
+        assert_eq!(
+            sweeps[0].features.configured_key(),
+            vec!["--features", "a,b"]
+        );
+        assert_eq!(sweeps[0].build_packages, vec!["pbfhogg-cli"]);
+        assert!(sweeps[0].filters.libtest_args().is_empty());
+        assert_eq!(sweeps[1].label, "consumer");
+    }
+
+    #[test]
+    fn decide_active_sweeps_default_profile_when_no_explicit() {
+        let toml_text = r#"
+default_profile = "tier1"
+
+[profiles.tier1]
+sweeps = ["all"]
+skip = ["tier2::"]
+include_ignored = false
+"#;
+        let test_cfg: TestConfig = toml::from_str(toml_text).unwrap();
+        let entries = vec![CheckEntry {
+            name: "all".into(),
+            features: vec!["a".into()],
+            no_default_features: false,
+            build_packages: vec!["pbfhogg-cli".into()],
+            ..Default::default()
+        }];
+        let sweeps = decide_active_sweeps(&entries, Some(&test_cfg), None, &[], false).unwrap();
+        assert_eq!(sweeps.len(), 1);
+        assert_eq!(sweeps[0].label, "all");
+        assert_eq!(sweeps[0].filters.libtest_args(), vec!["--skip", "tier2::"]);
+    }
+
+    #[test]
+    fn decide_active_sweeps_explicit_profile_overrides_default() {
+        let toml_text = r#"
+default_profile = "tier1"
+
+[profiles.tier1]
+sweeps = ["all"]
+
+[profiles.full]
+sweeps = ["all"]
+include_ignored = true
+"#;
+        let test_cfg: TestConfig = toml::from_str(toml_text).unwrap();
+        let entries = vec![CheckEntry {
+            name: "all".into(),
+            features: vec!["a".into()],
+            no_default_features: false,
+            build_packages: Vec::new(),
+            ..Default::default()
+        }];
+        let sweeps =
+            decide_active_sweeps(&entries, Some(&test_cfg), Some("full"), &[], false).unwrap();
+        assert_eq!(sweeps.len(), 1);
+        assert!(
+            sweeps[0]
+                .filters
+                .libtest_args()
+                .contains(&"--include-ignored".into())
+        );
+    }
+
+    /// The regression this whole split exists for: `check -p <pkg>
+    /// --features x` used to issue a bare `cargo test` with no `--skip` at
+    /// all, because the ad-hoc branch dropped the profile's run shaping
+    /// along with its sweep selection. It then failed on tests the default
+    /// profile had always excluded (nautilus: 8 `serial_tests::` + 2
+    /// `logging::macros::`, deterministic), reporting a red that reads as a
+    /// code failure.
+    #[test]
+    fn ad_hoc_inherits_default_profile_run_shaping() {
+        let toml_text = r#"
+default_profile = "tier1"
+
+[profiles.tier1]
+sweeps = ["all"]
+skip = ["serial_tests::", "logging::macros::"]
+test_threads = 0
+"#;
+        let test_cfg: TestConfig = toml::from_str(toml_text).unwrap();
+        let entries = vec![CheckEntry {
+            name: "all".into(),
+            features: vec!["a".into()],
+            no_default_features: false,
+            build_packages: vec!["ignored".into()],
+            ..Default::default()
+        }];
+        let sweeps =
+            decide_active_sweeps(&entries, Some(&test_cfg), None, &["defi".to_owned()], false)
+                .unwrap();
+        assert_eq!(sweeps.len(), 1);
+        // Sweep selection IS overridden: the ad-hoc feature set, and no
+        // `[[check]]` entry (hence no build_packages).
+        assert_eq!(sweeps[0].label, "default");
+        assert_eq!(
+            sweeps[0].features.configured_key(),
+            vec!["--features", "defi"]
+        );
+        assert!(sweeps[0].build_packages.is_empty());
+        // Run shaping is NOT: the profile's filters and thread policy ride along.
+        assert_eq!(
+            sweeps[0].filters.libtest_args(),
+            vec!["--skip", "serial_tests::", "--skip", "logging::macros::"]
+        );
+        assert_eq!(
+            sweeps[0].lane_exec,
+            crate::profile::LaneExec::Serial {
+                threads: crate::profile::Threads::CargoDefault
+            }
+        );
+    }
+
+    /// The quiet half of the same defect: entry-level `env` is a
+    /// build-affecting invariant (the `HIGH_PRECISION` class), and an ad-hoc
+    /// run dropping it went green having compiled a different width than the
+    /// gate. `brokkr clippy`'s ad-hoc path already unioned it; `check` now
+    /// takes the same union from the same function, so the two commands can't
+    /// resolve different widths from one config.
+    #[test]
+    fn ad_hoc_inherits_unioned_check_entry_env() {
+        let entries = vec![
+            CheckEntry {
+                name: "default".into(),
+                env: [("HIGH_PRECISION".to_owned(), "1".to_owned())]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            },
+            CheckEntry {
+                name: "cli".into(),
+                env: [("HIGH_PRECISION".to_owned(), "1".to_owned())]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            },
+        ];
+        let sweeps =
+            decide_active_sweeps(&entries, None, None, &["defi".to_owned()], false).unwrap();
+        assert_eq!(
+            sweeps[0].env.get("HIGH_PRECISION").map(String::as_str),
+            Some("1")
+        );
+    }
+
+    /// Disagreement is a hard error naming the key, never a coin flip - the
+    /// property that makes the union safe to take implicitly.
+    #[test]
+    fn ad_hoc_env_conflict_across_entries_errors() {
+        let entries = vec![
+            CheckEntry {
+                name: "high".into(),
+                env: [("HIGH_PRECISION".to_owned(), "1".to_owned())]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            },
+            CheckEntry {
+                name: "std".into(),
+                env: [("HIGH_PRECISION".to_owned(), "0".to_owned())]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            },
+        ];
+        let err = decide_active_sweeps(&entries, None, None, &["defi".to_owned()], false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("HIGH_PRECISION"), "got: {err}");
+        // The remedy must name flags `check` actually has - not clippy's
+        // `--env` / `--sweep`.
+        assert!(err.contains("run a profile"), "got: {err}");
+    }
+
+    /// Entry env overlays profile env on a key collision, matching
+    /// `build_resolved_sweep`'s precedence for non-ad-hoc sweeps.
+    #[test]
+    fn ad_hoc_entry_env_overlays_profile_env() {
+        let toml_text = r#"
+default_profile = "tier1"
+
+[profiles.tier1]
+sweeps = ["all"]
+env = { HIGH_PRECISION = "0", ONLY_PROFILE = "p" }
+"#;
+        let test_cfg: TestConfig = toml::from_str(toml_text).unwrap();
+        let entries = vec![CheckEntry {
+            name: "all".into(),
+            env: [("HIGH_PRECISION".to_owned(), "1".to_owned())]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        }];
+        let sweeps =
+            decide_active_sweeps(&entries, Some(&test_cfg), None, &["defi".to_owned()], false)
+                .unwrap();
+        assert_eq!(
+            sweeps[0].env.get("HIGH_PRECISION").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            sweeps[0].env.get("ONLY_PROFILE").map(String::as_str),
+            Some("p")
+        );
+    }
+
+    /// `test_exclude_packages` stays out of the union: a selection
+    /// workaround, not an invariant, so inheriting it would narrow what a
+    /// scoped run tests while the rest of the run claims to be wider.
+    #[test]
+    fn ad_hoc_does_not_inherit_test_exclude_packages() {
+        let entries = vec![CheckEntry {
+            name: "default".into(),
+            test_exclude_packages: vec!["nautilus-pyo3".into()],
+            ..Default::default()
+        }];
+        let sweeps =
+            decide_active_sweeps(&entries, None, None, &["defi".to_owned()], false).unwrap();
+        assert!(sweeps[0].test_exclude_packages.is_empty());
+    }
+
+    /// A `lanes` profile shapes nothing of its own, so an ad-hoc run under
+    /// one inherits no filters rather than silently borrowing one lane's.
+    #[test]
+    fn ad_hoc_under_lanes_profile_inherits_nothing() {
+        let toml_text = r#"
+default_profile = "gate"
+
+[profiles.gate]
+lanes = ["tier1"]
+
+[profiles.tier1]
+sweeps = ["all"]
+skip = ["serial_tests::"]
+"#;
+        let test_cfg: TestConfig = toml::from_str(toml_text).unwrap();
+        let entries = vec![CheckEntry {
+            name: "all".into(),
+            ..Default::default()
+        }];
+        let sweeps =
+            decide_active_sweeps(&entries, Some(&test_cfg), None, &["defi".to_owned()], false)
+                .unwrap();
+        assert_eq!(sweeps.len(), 1);
+        assert!(sweeps[0].filters.libtest_args().is_empty());
+    }
+
+    /// `--profile` still selects which shaping an ad-hoc run inherits.
+    #[test]
+    fn ad_hoc_honours_explicit_profile_for_shaping() {
+        let toml_text = r#"
+default_profile = "tier1"
+
+[profiles.tier1]
+sweeps = ["all"]
+skip = ["tier1_only::"]
+
+[profiles.edit]
+sweeps = ["all"]
+skip = ["edit_only::"]
+"#;
+        let test_cfg: TestConfig = toml::from_str(toml_text).unwrap();
+        let entries = vec![CheckEntry {
+            name: "all".into(),
+            ..Default::default()
+        }];
+        let sweeps = decide_active_sweeps(
+            &entries,
+            Some(&test_cfg),
+            Some("edit"),
+            &["defi".to_owned()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            sweeps[0].filters.libtest_args(),
+            vec!["--skip", "edit_only::"]
+        );
+    }
+
+    /// No `[test]` section at all: nothing to inherit, and the ad-hoc sweep
+    /// stays exactly as it was.
+    #[test]
+    fn ad_hoc_without_test_config_is_unshaped() {
+        let sweeps = decide_active_sweeps(&[], None, None, &["defi".to_owned()], false).unwrap();
+        assert!(sweeps[0].filters.libtest_args().is_empty());
+        assert_eq!(sweeps[0].lane_exec, crate::profile::LaneExec::default());
+    }
+
+    #[test]
+    fn decide_active_sweeps_profile_without_test_section_errors() {
+        let entries = vec![CheckEntry {
+            name: "all".into(),
+            features: vec!["a".into()],
+            no_default_features: false,
+            build_packages: Vec::new(),
+            ..Default::default()
+        }];
+        let err = decide_active_sweeps(&entries, None, Some("tier1"), &[], false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--profile tier1"), "got: {err}");
+    }
+}

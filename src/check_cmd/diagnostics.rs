@@ -2608,3 +2608,54 @@ mod sited_summary_tests {
         assert_eq!(out, "deprecated (70 files)");
     }
 }
+
+#[cfg(test)]
+mod lint_allow_argv_tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::too_many_lines,
+        clippy::useless_vec
+    )]
+    use super::super::*;
+    use super::*;
+
+    /// The one request a sweep's own selection runs as in `phase`.
+    fn only_run(
+        console: &crate::output::ConsoleSession,
+        sweep: &PlannedSweep,
+        phase: SelectionPhase,
+    ) -> ResolutionRun {
+        let sel = PhaseSelection::for_check(
+            console,
+            phase,
+            std::slice::from_ref(sweep),
+            &[],
+            &FeatureOracle::unavailable(),
+        )
+        .unwrap();
+        sel.attempt(LaneIdx::new(0)).unwrap().runs()[0].clone()
+    }
+
+    /// rustc knows no `cargo` lint tool: a `cargo::` allow is applied at
+    /// ingestion, never passed to clippy as `-A`.
+    #[test]
+    fn clippy_args_leave_cargo_lints_out_of_the_allow_flags() {
+        let console = &crate::output::ConsoleSession::new();
+        let allow = crate::config::LintsConfig {
+            allow: ["clippy::unused_async", "cargo::unused_dependencies"]
+                .map(crate::config::check::LintName::parse)
+                .to_vec(),
+            allow_exact: Vec::new(),
+        };
+        let plain = crate::profile::PlannedSweep::from(crate::profile::SweepDecl::default());
+        let args = clippy_args(
+            &plain,
+            &only_run(console, &plain, SelectionPhase::Clippy),
+            &allow,
+        );
+        assert!(args.iter().any(|a| a == "clippy::unused_async"), "{args:?}");
+        assert!(!args.iter().any(|a| a.starts_with("cargo::")), "{args:?}");
+    }
+}

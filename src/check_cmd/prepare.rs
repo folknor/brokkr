@@ -423,17 +423,6 @@ pub(crate) fn refuse_target_sweep_args(
     )))
 }
 
-/// How a sweep's tests execute.
-pub(crate) fn lane_kind(sweep: &PlannedSweep) -> LaneKind {
-    match sweep.lane_exec() {
-        crate::profile::LaneExec::Serial { .. } => LaneKind::Serial,
-        crate::profile::LaneExec::Parallel { .. } => LaneKind::Parallel,
-        crate::profile::LaneExec::Isolated => LaneKind::Isolated,
-        crate::profile::LaneExec::Nextest { .. } => LaneKind::Nextest,
-        crate::profile::LaneExec::DocOnly { .. } => LaneKind::DocOnly,
-    }
-}
-
 /// One test binary as a lane will run it.
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedBinary {
@@ -3433,11 +3422,9 @@ mod prepare_tests {
         let exe = dir.join("custom-1");
         std::fs::write(&exe, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let target = TestBinary {
-            executable: exe.to_string_lossy().into_owned(),
-            manifest_dir: dir.clone(),
-            ..test_binary_for_tests("core", "test", "custom")
-        };
+        let mut target = test_binary_for_tests("core", "test", "custom");
+        target.executable = exe.to_string_lossy().into_owned();
+        target.manifest_dir = dir.clone();
         let runtime = DirectRuntime::for_tests(&dir, BuildRuntimeIndex::default());
         let inputs = LaneInputs {
             project: None,
@@ -3498,11 +3485,9 @@ mod prepare_tests {
         let exe = dir.join("custom-1");
         std::fs::write(&exe, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let target = TestBinary {
-            executable: exe.to_string_lossy().into_owned(),
-            manifest_dir: dir.clone(),
-            ..test_binary_for_tests("core", "test", "custom")
-        };
+        let mut target = test_binary_for_tests("core", "test", "custom");
+        target.executable = exe.to_string_lossy().into_owned();
+        target.manifest_dir = dir.clone();
         let runtime = DirectRuntime::for_tests(&dir, BuildRuntimeIndex::default());
         (dir, marker, target, runtime)
     }
@@ -3863,10 +3848,9 @@ mod prepare_tests {
     fn written(dir: &Path, name: &str, body: &[u8]) -> TestBinary {
         let path = dir.join(name);
         std::fs::write(&path, body).unwrap();
-        TestBinary {
-            executable: path.to_string_lossy().into_owned(),
-            ..test_binary_for_tests("core", "test", name)
-        }
+        let mut binary = test_binary_for_tests("core", "test", name);
+        binary.executable = path.to_string_lossy().into_owned();
+        binary
     }
 
     fn prepared_from(
@@ -4014,10 +3998,7 @@ mod prepare_tests {
         std::fs::write(&support, b"planned server").unwrap();
         let index = || {
             let mut i = BuildRuntimeIndex::default();
-            i.bin_exes.insert(
-                "pkg-id".into(),
-                vec![("server".into(), support.to_string_lossy().into_owned())],
-            );
+            i.insert_bin_exe_for_tests("pkg-id", "server", &support.to_string_lossy());
             i
         };
         p.runtime_fingerprint = Some(index().fingerprint().unwrap());

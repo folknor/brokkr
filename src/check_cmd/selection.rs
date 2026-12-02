@@ -12,11 +12,10 @@ use crate::output::ConsoleSession;
 use std::fmt::{self, Display, Formatter};
 use std::path::Path;
 
-use super::CargoTargetSelector;
 use crate::build_purpose::ProfileConflict;
 use crate::build_purpose::features::{DroppedToken, FeatureOracle};
 use crate::build_purpose::requests::SupportRequest;
-use crate::check_cmd::{LaneIdx, Lanes, Phase};
+use crate::check_cmd::{LaneIdx, LaneKind, Lanes, Phase};
 use crate::config::check::{CargoUnification, EffectiveUnification};
 use crate::config::{Certifies, FeatureUnification, SweepProfile};
 use crate::error::DevError;
@@ -82,6 +81,39 @@ impl Selection {
                 provenance: *provenance,
             },
             _ => Self::Explicit(vec![pkg.to_owned()]),
+        }
+    }
+}
+
+/// One classified Cargo target selector: the vocabulary forwarded argv and
+/// configured target filters share, which `artifacts::filter_binaries`
+/// evaluates against a build's binaries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CargoTargetSelector {
+    /// `--test NAME` / `--bin NAME` / `--example NAME` / `--bench NAME`, or
+    /// the `=`-attached spelling: the named targets of that kind. `NAME` may
+    /// be a glob, as cargo allows.
+    Named { kind: &'static str, name: String },
+    /// `--lib` / `--bins` / `--examples` / `--benches`.
+    Kind(&'static str),
+    /// `--tests` / `--all-targets`: everything the enumeration built. `--tests`
+    /// depends on per-target `test = true` manifest flags this struct does not
+    /// carry, so it is read as "whatever cargo built", which is exact whenever
+    /// the enumeration saw the flag.
+    Everything,
+    /// `--doc` (and the `--doctests` spelling): the doctest pseudo-target,
+    /// which has no binary to select.
+    Nothing,
+}
+
+impl From<&crate::profile::TargetSelector> for CargoTargetSelector {
+    fn from(selector: &crate::profile::TargetSelector) -> Self {
+        match selector {
+            crate::profile::TargetSelector::Lib => Self::Kind("lib"),
+            crate::profile::TargetSelector::Test(name) => Self::Named {
+                kind: "test",
+                name: name.as_str().to_owned(),
+            },
         }
     }
 }
@@ -705,6 +737,107 @@ pub(crate) fn cargo_target_selector(kind: &str, target: &str) -> Vec<String> {
     }
 }
 
+/// The target-kind args a serial or doc-only lane's `cargo test` carries. A
+/// doc-only sweep runs doctests and nothing else - `--doc` is cargo's
+/// exclusive doctest pseudo-target, and forwarded or configured selectors were
+/// refused up front, so nothing can widen it. Otherwise doctests are excluded
+/// unless the project opted in (`[test] doctests = true`): rustdoc's separate
+/// doctest pass is too costly for the edit loop, and a complete claim runs
+/// them in its derived carriers instead. `--tests` selects lib + bins +
+/// integration but not doctests. A sweep that already carries an explicit
+/// target selector (a profile's `--test <name>`, a forwarded one) decides its
+/// targets itself, and `--tests` would wrongly broaden it. The serial lane's
+/// preparation builds with exactly these (`prepare`'s `build_serial`).
+pub(crate) fn serial_target_args(
+    sweep: &PlannedSweep,
+    doctests: bool,
+    forwarded: &ForwardedArgs,
+) -> Vec<String> {
+    if sweep.lane_exec().is_doc_only() {
+        vec!["--doc".into()]
+    } else if !doctests && !serial_has_explicit_targets(sweep, forwarded) {
+        vec!["--tests".into()]
+    } else {
+        Vec::new()
+    }
+}
+
+pub(crate) fn serial_has_explicit_targets(sweep: &PlannedSweep, forwarded: &ForwardedArgs) -> bool {
+    !sweep.lane_filters().targets.is_empty() || forwarded.has_target_selector()
+}
+
+pub(crate) fn lane_selects_only_doctests(sweep: &PlannedSweep, forwarded: &ForwardedArgs) -> bool {
+    match lane_kind(sweep) {
+        LaneKind::DocOnly => true,
+        LaneKind::Serial => forwarded.selects_doctests(),
+        LaneKind::Parallel | LaneKind::Isolated | LaneKind::Nextest => false,
+    }
+}
+
+/// Whether a cargo request carries the sweep's target selectors or only its
+/// build shape. The latter leaves lane filters to the per-binary inventory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CargoSelectionPurpose {
+    TestLane,
+    Shape,
+}
+
+/// The cargo selection for one already planned resolution. This is the one
+/// builder for profile, unification, package and projected feature flags; only
+/// a test-lane request additionally carries the sweep's cargo target filters.
+///
+/// Every cargo run that compiles a sweep (clippy, rustdoc, the pre-build, the
+/// test run, the per-binary reproduction and the coverage enumeration) goes
+/// through here, because a profile or unification mismatch between any two
+/// of them is a silent rebuild at best and lint results for a build that
+/// never ran at worst.
+pub(crate) fn cargo_selection_args(
+    sweep: &PlannedSweep,
+    run: &ResolutionRun,
+    profile: crate::config::SweepProfile,
+    purpose: CargoSelectionPurpose,
+) -> Vec<String> {
+    crate::build_purpose::sweep_args(
+        sweep,
+        run.package_args(),
+        run.feature_args(),
+        profile,
+        if purpose == CargoSelectionPurpose::TestLane {
+            sweep.lane_filters().cargo_args()
+        } else {
+            Vec::new()
+        },
+    )
+}
+
+/// The profile, unification pin, and projected package request for one
+/// `build_packages` support build. Both `check` and `brokkr test` use this
+/// fragment so the support executable is built under the sweep's graph.
+pub(crate) fn support_selection_args(
+    sweep: &PlannedSweep,
+    request: &SupportRequest,
+    profile: crate::config::SweepProfile,
+) -> Vec<String> {
+    crate::build_purpose::sweep_args(
+        sweep,
+        request.package_args(),
+        request.feature_args(),
+        profile,
+        Vec::new(),
+    )
+}
+
+/// How a sweep's tests execute.
+pub(crate) fn lane_kind(sweep: &PlannedSweep) -> LaneKind {
+    match sweep.lane_exec() {
+        crate::profile::LaneExec::Serial { .. } => LaneKind::Serial,
+        crate::profile::LaneExec::Parallel { .. } => LaneKind::Parallel,
+        crate::profile::LaneExec::Isolated => LaneKind::Isolated,
+        crate::profile::LaneExec::Nextest { .. } => LaneKind::Nextest,
+        crate::profile::LaneExec::DocOnly { .. } => LaneKind::DocOnly,
+    }
+}
+
 /// The consistent, copy-pasteable cargo command rendered from a planned
 /// request and one binary's target. Forwarded target selectors are already
 /// reflected in the planned binary list and do not broaden the command.
@@ -712,9 +845,13 @@ pub(crate) fn cargo_target_selector(kind: &str, target: &str) -> Vec<String> {
 pub(crate) struct ReproLine(String);
 
 impl ReproLine {
+    /// The command for one binary of a parallel lane, named by its selector
+    /// kind (`lib` for every library flavour) and target.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn parallel_binary(
         sweep: &PlannedSweep,
-        binary: &crate::check_cmd::TestBinary,
+        kind: &str,
+        target: &str,
         request: &ResolutionRun,
         cwd: &Path,
         config_args: &[String],
@@ -725,16 +862,13 @@ impl ReproLine {
         args.extend(config_args.iter().cloned());
         // The resolution keeps its package and feature selection. The
         // binary narrows the target selector.
-        args.extend(crate::check_cmd::cargo_selection_args(
+        args.extend(cargo_selection_args(
             sweep,
             request,
             sweep.cargo_profile(),
-            crate::check_cmd::CargoSelectionPurpose::Shape,
+            CargoSelectionPurpose::Shape,
         ));
-        args.extend(cargo_target_selector(
-            binary.selector_kind(),
-            &binary.target,
-        ));
+        args.extend(cargo_target_selector(kind, target));
         args.extend(forwarded_cargo.iter().cloned());
         if !libtest.is_empty() {
             args.push("--".into());
@@ -3634,10 +3768,6 @@ mod forwarded_args_tests {
 
     use super::*;
 
-    fn binary(package: &str, kind: &str, target: &str) -> crate::check_cmd::TestBinary {
-        crate::check_cmd::test_binary_for_tests(package, kind, target)
-    }
-
     fn bare_decl() -> crate::profile::SweepDecl {
         crate::profile::sweep_from_check_entry(&crate::config::CheckEntry {
             name: "default".into(),
@@ -3656,7 +3786,6 @@ mod forwarded_args_tests {
     #[test]
     fn the_repro_line_is_cargo_shaped_and_carries_the_pin() {
         let console = &crate::output::ConsoleSession::new();
-        let b = binary("pkg", "test", "t");
         let request_for = |sweep: &crate::profile::PlannedSweep| {
             let selection = PhaseSelection::for_check(
                 console,
@@ -3674,8 +3803,16 @@ mod forwarded_args_tests {
             ..bare_decl()
         });
         let request = request_for(&owner);
-        let line =
-            ReproLine::parallel_binary(&owner, &b, &request, Path::new("/ws"), &[], &[], &[]);
+        let line = ReproLine::parallel_binary(
+            &owner,
+            "test",
+            "t",
+            &request,
+            Path::new("/ws"),
+            &[],
+            &[],
+            &[],
+        );
         let line = line.as_str();
         assert!(
             line.starts_with("failing command: (cd -- /ws && cargo test"),
@@ -3685,8 +3822,16 @@ mod forwarded_args_tests {
         assert!(line.contains("-p pkg --test t"), "{line}");
         let bare = bare_sweep();
         let request = request_for(&bare);
-        let plain =
-            ReproLine::parallel_binary(&bare, &b, &request, Path::new("/ws"), &[], &[], &[]);
+        let plain = ReproLine::parallel_binary(
+            &bare,
+            "test",
+            "t",
+            &request,
+            Path::new("/ws"),
+            &[],
+            &[],
+            &[],
+        );
         assert!(
             !plain.as_str().contains("-Zfeature-unification"),
             "{}",
@@ -3716,7 +3861,8 @@ mod forwarded_args_tests {
         let request = selection.attempt(LaneIdx::new(0)).unwrap().runs()[0].clone();
         let line = ReproLine::parallel_binary(
             &sweep,
-            &binary("a", "test", "t"),
+            "test",
+            "t",
             &request,
             Path::new("/ws"),
             &[],
@@ -3727,7 +3873,8 @@ mod forwarded_args_tests {
         assert!(line.as_str().contains("--test t"), "{}", line.as_str());
         let lib = ReproLine::parallel_binary(
             &sweep,
-            &binary("a", "lib", "a"),
+            "lib",
+            "a",
             &request,
             Path::new("/ws"),
             &[],
@@ -3940,5 +4087,304 @@ mod forwarded_args_tests {
         let (sel, rest) = ForwardedArgs::parse(&v(&["--test"])).partition_targets();
         assert_eq!(sel, v(&["--test"]));
         assert!(rest.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod invocation_selection_tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::too_many_lines,
+        clippy::useless_vec
+    )]
+    use super::super::*;
+    use super::*;
+
+    fn s(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    fn sweep(label: &str) -> PlannedSweep {
+        crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
+            label: label.into(),
+            ..crate::profile::SweepDecl::default()
+        })
+    }
+
+    fn override_of(packages: &[&str]) -> Selection {
+        Selection::Override {
+            packages: s(packages),
+            provenance: crate::check_cmd::selection::Provenance::Cli,
+        }
+    }
+
+    #[test]
+    fn forwarded_args_split_no_separator_all_cargo_level() {
+        // `brokkr check -- --test read_paths` (clap consumed the leading
+        // `--`, leaving us with the two tokens). Cargo gets `--test
+        // read_paths`; nothing crosses to libtest.
+        let extra = s(&["--test", "read_paths"]);
+        let forwarded = ForwardedArgs::parse(&extra);
+        let (cargo, libtest) = (forwarded.cargo(), forwarded.libtest());
+        assert_eq!(cargo, &["--test", "read_paths"]);
+        assert!(libtest.is_empty());
+    }
+
+    #[test]
+    fn forwarded_args_split_double_dash_routes_to_libtest() {
+        // `brokkr check -- -- --ignored`: clap consumed the first `--`,
+        // we see `["--", "--ignored"]`. The literal `--` we observe is
+        // the *cargo/libtest* boundary - everything after it is libtest.
+        let extra = s(&["--", "--ignored"]);
+        let forwarded = ForwardedArgs::parse(&extra);
+        let (cargo, libtest) = (forwarded.cargo(), forwarded.libtest());
+        assert!(cargo.is_empty());
+        assert_eq!(libtest, &["--ignored"]);
+    }
+
+    #[test]
+    fn forwarded_args_split_mixed_form_routes_each_side() {
+        // `brokkr check -- --test cli -- --ignored --nocapture`: cargo
+        // gets the test filter, libtest gets the runtime flags.
+        let extra = s(&["--test", "cli", "--", "--ignored", "--nocapture"]);
+        let forwarded = ForwardedArgs::parse(&extra);
+        let (cargo, libtest) = (forwarded.cargo(), forwarded.libtest());
+        assert_eq!(cargo, &["--test", "cli"]);
+        assert_eq!(libtest, &["--ignored", "--nocapture"]);
+    }
+
+    #[test]
+    fn forwarded_args_split_empty_input() {
+        let extra: Vec<String> = Vec::new();
+        let forwarded = ForwardedArgs::parse(&extra);
+        let (cargo, libtest) = (forwarded.cargo(), forwarded.libtest());
+        assert!(cargo.is_empty());
+        assert!(libtest.is_empty());
+    }
+
+    #[test]
+    fn forwarded_target_selector_detects_explicit_targets() {
+        // A profile's `--test <name>` scope, or any user-supplied target
+        // flag, means doctests are already off and `--tests` must not be
+        // appended on top.
+        assert!(ForwardedArgs::parse(&s(&["test", "--test", "cli_sort"])).has_target_selector());
+        assert!(ForwardedArgs::parse(&s(&["test", "--tests"])).has_target_selector());
+        assert!(ForwardedArgs::parse(&s(&["test", "--lib"])).has_target_selector());
+        assert!(ForwardedArgs::parse(&s(&["test", "--bins"])).has_target_selector());
+        assert!(ForwardedArgs::parse(&s(&["test", "--bin=foo"])).has_target_selector());
+        assert!(ForwardedArgs::parse(&s(&["test", "--doc"])).has_target_selector());
+        assert!(ForwardedArgs::parse(&s(&["test", "--all-targets"])).has_target_selector());
+        assert!(ForwardedArgs::parse(&s(&["test", "--example", "e"])).has_target_selector());
+        assert!(ForwardedArgs::parse(&s(&["test", "--bench", "b"])).has_target_selector());
+    }
+
+    #[test]
+    fn forwarded_target_selector_ignores_non_target_flags() {
+        // The default sweep shape: feature scoping + package, no target
+        // selector - so `--tests` is what suppresses doctests here.
+        assert!(
+            !ForwardedArgs::parse(&s(&[
+                "test",
+                "-p",
+                "pkg",
+                "--features",
+                "a,b",
+                "--message-format=json",
+            ]))
+            .has_target_selector()
+        );
+        assert!(
+            !ForwardedArgs::parse(&s(&["test", "--workspace", "--exclude", "slow",]))
+                .has_target_selector()
+        );
+    }
+
+    #[test]
+    fn forwarded_args_split_only_dashes_separator() {
+        // Just `-- --` after the brokkr `--`. First `--` is consumed by
+        // clap, the second is our split point: both sides empty.
+        let extra = s(&["--"]);
+        let forwarded = ForwardedArgs::parse(&extra);
+        let (cargo, libtest) = (forwarded.cargo(), forwarded.libtest());
+        assert!(cargo.is_empty());
+        assert!(libtest.is_empty());
+    }
+
+    /// One sweep's entry in one `check` phase under a CLI `-p` set.
+    fn entry(
+        console: &crate::output::ConsoleSession,
+        sweep: &PlannedSweep,
+        phase: SelectionPhase,
+        cli: &[&str],
+    ) -> LaneEntry {
+        let sel = PhaseSelection::for_check(
+            console,
+            phase,
+            std::slice::from_ref(sweep),
+            &s(cli),
+            &FeatureOracle::unavailable(),
+        )
+        .unwrap();
+        sel.entry(LaneIdx::new(0)).unwrap().clone()
+    }
+
+    #[test]
+    fn cli_package_replaces_sweep_selection_or_skips() {
+        let console = &crate::output::ConsoleSession::new();
+        // Default-selection sweep: `-p` applies; without `-p` the sweep stands.
+        let plain = sweep("default");
+        assert_eq!(
+            entry(console, &plain, SelectionPhase::Test, &["x"])
+                .attempt()
+                .unwrap()
+                .selection(),
+            &override_of(&["x"])
+        );
+        assert_eq!(
+            entry(console, &plain, SelectionPhase::Test, &[])
+                .attempt()
+                .unwrap()
+                .selection(),
+            &Selection::Bare
+        );
+
+        // The exclusion list rules the package out - but only for the test
+        // phase; clippy ignores test_exclude_packages by design.
+        let excluded = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
+            test_exclude_packages: s(&["x"]),
+            ..sweep("default").declaration().clone()
+        });
+        assert!(matches!(
+            entry(console, &excluded, SelectionPhase::Test, &["x"]),
+            LaneEntry::Excluded(_)
+        ));
+        assert_eq!(
+            entry(console, &excluded, SelectionPhase::Clippy, &["x"])
+                .attempt()
+                .unwrap()
+                .selection(),
+            &override_of(&["x"])
+        );
+
+        // A `packages` list admits members and skips everything else.
+        let scoped = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
+            packages: s(&["a", "b"]),
+            ..sweep("ffi").declaration().clone()
+        });
+        assert_eq!(
+            entry(console, &scoped, SelectionPhase::Test, &["a"])
+                .attempt()
+                .unwrap()
+                .selection(),
+            &override_of(&["a"])
+        );
+        assert!(matches!(
+            entry(console, &scoped, SelectionPhase::Clippy, &["x"]),
+            LaneEntry::Excluded(_)
+        ));
+    }
+
+    #[test]
+    fn cli_package_set_intersects_per_sweep() {
+        let console = &crate::output::ConsoleSession::new();
+        // A multi `-p` set runs the in-scope subset with a note per dropped
+        // package; the sweep is excluded only when nothing survives.
+        let scoped = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
+            packages: s(&["a", "b"]),
+            ..sweep("ffi").declaration().clone()
+        });
+        let mixed = entry(console, &scoped, SelectionPhase::Test, &["a", "x"]);
+        assert_eq!(mixed.attempt().unwrap().selection(), &override_of(&["a"]));
+        assert_eq!(mixed.notes().len(), 1);
+        assert!(mixed.notes()[0].to_string().contains("-p x"));
+        assert!(matches!(
+            entry(console, &scoped, SelectionPhase::Test, &["x", "y"]),
+            LaneEntry::Excluded(_)
+        ));
+
+        // Test-phase exclusion drops per package too.
+        let excluded = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
+            test_exclude_packages: s(&["x"]),
+            ..sweep("default").declaration().clone()
+        });
+        let mixed = entry(console, &excluded, SelectionPhase::Test, &["a", "x"]);
+        assert_eq!(mixed.attempt().unwrap().selection(), &override_of(&["a"]));
+        assert_eq!(mixed.notes().len(), 1);
+    }
+
+    #[test]
+    fn cli_package_excluded_from_doc_only_sweep_skips_the_lane() {
+        let console = &crate::output::ConsoleSession::new();
+        // A documented contract, not an accident: downstream configs close a
+        // bin-only crate's doctest failure with `test_exclude_packages` on a
+        // `doc_only` sweep, and `check -p <that crate>` must then skip the
+        // doctest lane rather than run `cargo test --doc -p <crate>`.
+        let doctests = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
+            lane_exec: crate::profile::LaneExec::doc_only(),
+            test_exclude_packages: s(&["bin-only"]),
+            ..sweep("doctests").declaration().clone()
+        });
+        assert!(matches!(
+            entry(console, &doctests, SelectionPhase::Test, &["bin-only"]),
+            LaneEntry::Excluded(_)
+        ));
+        let mixed = entry(
+            console,
+            &doctests,
+            SelectionPhase::Test,
+            &["bin-only", "lib"],
+        );
+        assert_eq!(mixed.attempt().unwrap().selection(), &override_of(&["lib"]));
+        assert_eq!(mixed.notes().len(), 1);
+    }
+
+    /// The serial lane's target args are the one spelling its preparation
+    /// and its run share.
+    #[test]
+    fn serial_target_args_follow_doctests_and_selectors() {
+        let plain = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
+            label: "default".into(),
+            ..crate::profile::SweepDecl::default()
+        });
+        let none = ForwardedArgs::parse(&[]);
+        assert_eq!(
+            serial_target_args(&plain, false, &none),
+            vec!["--tests".to_owned()]
+        );
+        assert!(serial_target_args(&plain, true, &none).is_empty());
+        let selected = ForwardedArgs::parse(&["--test".to_owned(), "x".to_owned()]);
+        assert!(serial_target_args(&plain, false, &selected).is_empty());
+    }
+
+    #[test]
+    fn carrier_derivation_checks_each_sweeps_doctest_facts() {
+        let console = &crate::output::ConsoleSession::new();
+        let sweep = |label: &str| {
+            PlannedSweep::from(crate::profile::SweepDecl {
+                label: label.into(),
+                packages: vec!["lib".into()],
+                env: [("RUSTUP_TOOLCHAIN".into(), label.into())]
+                    .into_iter()
+                    .collect(),
+                ..crate::profile::SweepDecl::default()
+            })
+        };
+        let sweeps = [sweep("without-docs"), sweep("with-docs")];
+        let carriers = derive_doctest_carriers(
+            console,
+            &sweeps,
+            &[],
+            |source, attempt| {
+                let facts = DocFacts::for_members(&[("lib", source.label == "with-docs")]);
+                Ok(!facts.obliged_resolutions(attempt).is_empty())
+            },
+            &FeatureOracle::unavailable(),
+        )
+        .expect("derive from the lane's facts");
+        assert_eq!(carriers.len(), 1);
+        assert_eq!(carriers[0].label, "with-docs (doctests)");
+        assert_eq!(carriers[0].env, sweeps[1].env);
     }
 }

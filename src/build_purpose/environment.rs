@@ -520,3 +520,231 @@ pub(crate) fn merged_env(
     }
     out
 }
+
+#[cfg(test)]
+mod sweep_env_tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::too_many_lines,
+        clippy::useless_vec
+    )]
+    use super::*;
+    use crate::error::DevError;
+    use crate::profile::PlannedSweep;
+    use crate::project::Project;
+    use std::path::Path;
+
+    #[test]
+    fn build_test_env_emits_absolute_paths() {
+        // B8: CARGO_TARGET_TMPDIR used to be the literal string
+        // "target/tmp", which only resolves correctly when the cargo
+        // subprocess inherits cwd=project_root. Make sure the helper
+        // emits an absolute path joined onto the cargo-resolved
+        // target_dir.
+        let target = Path::new("/home/u/proj/target");
+        let env = build_test_env(Some(&Project::Nidhogg), target, "debug");
+        let tmp = env
+            .iter()
+            .find(|(k, _)| k == "CARGO_TARGET_TMPDIR")
+            .map(|(_, v)| v.as_str())
+            .expect("CARGO_TARGET_TMPDIR set for nidhogg");
+        assert_eq!(tmp, "/home/u/proj/target/tmp");
+        let bin = env
+            .iter()
+            .find(|(k, _)| k == "BROKKR_TEST_BIN_DIR")
+            .map(|(_, v)| v.as_str())
+            .expect("BROKKR_TEST_BIN_DIR set");
+        assert_eq!(bin, "/home/u/proj/target/debug");
+    }
+
+    #[test]
+    fn build_test_env_no_tmpdir_for_non_nidhogg() {
+        let env = build_test_env(Some(&Project::Pbfhogg), Path::new("/x/target"), "release");
+        assert!(env.iter().all(|(k, _)| k != "CARGO_TARGET_TMPDIR"));
+        assert_eq!(
+            env.iter()
+                .find(|(k, _)| k == "BROKKR_TEST_BIN_DIR")
+                .map(|(_, v)| v.as_str()),
+            Some("/x/target/release"),
+        );
+    }
+
+    fn rustflags_sweep() -> PlannedSweep {
+        crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
+            rustflags: vec!["--cfg".into(), "madsim".into()],
+            ..crate::profile::SweepDecl::default()
+        })
+    }
+
+    fn get<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
+        env.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+
+    fn rustflags_value(env: &[(String, String)]) -> Option<&str> {
+        get(env, "RUSTFLAGS").or_else(|| get(env, "CARGO_ENCODED_RUSTFLAGS"))
+    }
+
+    #[test]
+    fn sweep_runtime_env_isolates_target_dir_for_rustflags() {
+        let sweep = rustflags_sweep();
+        let key = crate::config::check::rustflags_target_key(&sweep.rustflags).unwrap();
+        let env = sweep_runtime_env(
+            &sweep,
+            Some(&Project::Pbfhogg),
+            Path::new("/meta/target"),
+            "debug",
+            &[],
+        )
+        .unwrap();
+        // S3-20: the isolated dir sits under cargo's resolved target dir, not
+        // under an assumed `<project_root>/target`.
+        let dir = format!("/meta/target/.brokkr-targets/.rustflags-{key}");
+        assert_eq!(get(&env, "CARGO_TARGET_DIR"), Some(dir.as_str()));
+        // BROKKR_TEST_BIN_DIR tracks the isolated dir, not the plain one.
+        assert_eq!(
+            get(&env, "BROKKR_TEST_BIN_DIR"),
+            Some(format!("{dir}/debug").as_str())
+        );
+        // RUSTFLAGS carries the sweep's flags (composed with any inherited).
+        let rf = rustflags_value(&env).expect("rustflags env set");
+        assert!(rf.contains("--cfg") && rf.contains("madsim"), "got: {rf}");
+    }
+
+    #[test]
+    fn sweep_runtime_env_isolated_dir_follows_offroot_target() {
+        // S3-20 regression: a workspace `.cargo/config.toml` can put the target
+        // dir on another drive. The isolated dir must land there, not on the
+        // project root's drive (where `brokkr clean` never reclaims it).
+        let sweep = rustflags_sweep();
+        let key = crate::config::check::rustflags_target_key(&sweep.rustflags).unwrap();
+        let env = sweep_runtime_env(
+            &sweep,
+            Some(&Project::Pbfhogg),
+            Path::new("/media/folk/Banan/cargo"),
+            "debug",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            get(&env, "CARGO_TARGET_DIR"),
+            Some(format!("/media/folk/Banan/cargo/.brokkr-targets/.rustflags-{key}").as_str())
+        );
+    }
+
+    #[test]
+    fn sweep_runtime_env_plain_sweep_uses_metadata_target() {
+        let env = sweep_runtime_env(
+            &crate::profile::PlannedSweep::from(crate::profile::SweepDecl::default()),
+            Some(&Project::Pbfhogg),
+            Path::new("/meta/target"),
+            "debug",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(get(&env, "BROKKR_TEST_BIN_DIR"), Some("/meta/target/debug"));
+        assert!(get(&env, "CARGO_TARGET_DIR").is_none());
+        assert!(rustflags_value(&env).is_none());
+    }
+
+    #[test]
+    fn sweep_cargo_env_omits_bin_dir() {
+        let key = crate::config::check::rustflags_target_key(&rustflags_sweep().rustflags).unwrap();
+        let env = sweep_cargo_env(&rustflags_sweep(), Path::new("/meta/target"), &[]).unwrap();
+        // Clippy shares the same isolated dir the test phase builds into.
+        assert_eq!(
+            get(&env, "CARGO_TARGET_DIR"),
+            Some(format!("/meta/target/.brokkr-targets/.rustflags-{key}").as_str())
+        );
+        assert!(rustflags_value(&env).is_some());
+        // Clippy has no test binary to spawn.
+        assert!(get(&env, "BROKKR_TEST_BIN_DIR").is_none());
+        // A plain sweep contributes nothing.
+        assert!(
+            sweep_cargo_env(
+                &crate::profile::PlannedSweep::from(crate::profile::SweepDecl::default()),
+                Path::new("/meta/target"),
+                &[]
+            )
+            .unwrap()
+            .is_empty()
+        );
+        // A plain sweep with env-sink lint allows carries them and nothing else.
+        let allows = vec!["-Aclippy::assert_is_empty".to_owned()];
+        let env = sweep_cargo_env(
+            &crate::profile::PlannedSweep::from(crate::profile::SweepDecl::default()),
+            Path::new("/meta/target"),
+            &allows,
+        )
+        .unwrap();
+        assert!(get(&env, "CARGO_TARGET_DIR").is_none());
+        assert!(
+            rustflags_value(&env)
+                .expect("allow flags reach the env")
+                .contains("-Aclippy::assert_is_empty")
+        );
+    }
+
+    #[test]
+    fn a_sweeps_cfg_rustflags_reach_its_own_rustdocflags() {
+        let console = &crate::output::ConsoleSession::new();
+        // brokkr#172: the sweep's own RUSTDOCFLAGS is the live source, so the
+        // cfg is appended to it and the composed pair replaces the key - the
+        // rustdoc phase and every test-lane cargo run take this env as is.
+        let sweep = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
+            label: "hooks".into(),
+            rustflags: vec!["--cfg".into(), "hooks".into(), "-Dwarnings".into()],
+            ..crate::profile::SweepDecl::default()
+        });
+        let mut env = vec![
+            ("RUSTDOCFLAGS".to_owned(), "--cfg docsrs".to_owned()),
+            ("OTHER".to_owned(), "1".to_owned()),
+        ];
+        let mut args = vec![
+            "--config".to_owned(),
+            "build.rustflags=[\"-Ax\"]".to_owned(),
+        ];
+        let placed = crate::build_purpose::environment::place_sweep_rustdocflags(
+            console,
+            Path::new("."),
+            &sweep,
+            || Ok(None),
+            &["--check"],
+            &mut env,
+            &mut args,
+            None,
+        )
+        .unwrap();
+        let want = (
+            "RUSTDOCFLAGS".to_owned(),
+            "--cfg docsrs --cfg hooks --check".to_owned(),
+        );
+        assert_eq!(placed, Some(want.clone()));
+        assert_eq!(env.iter().filter(|(k, _)| k == "RUSTDOCFLAGS").count(), 1);
+        assert!(env.contains(&want));
+        assert_eq!(args.len(), 2, "an env placement adds no --config: {args:?}");
+
+        // A sweep with no cfg rustflags and no extras places nothing, and
+        // queries no target facts: the target supplier is never called.
+        let plain = crate::profile::PlannedSweep::from(crate::profile::SweepDecl::default());
+        let before = env.clone();
+        assert_eq!(
+            crate::build_purpose::environment::place_sweep_rustdocflags(
+                console,
+                Path::new("."),
+                &plain,
+                || Err(DevError::Internal(
+                    "target facts asked for with nothing to place".into()
+                )),
+                &[],
+                &mut env,
+                &mut args,
+                None,
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(env, before);
+    }
+}

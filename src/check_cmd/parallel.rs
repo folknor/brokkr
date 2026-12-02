@@ -323,7 +323,8 @@ fn run_one_binary(
         // name, so a diagnostic cannot safely serialize the launch envelope.
         command: ReproLine::parallel_binary(
             sweep,
-            binary,
+            binary.selector_kind(),
+            &binary.target,
             run.request,
             extras.project_root,
             extras.config_args,

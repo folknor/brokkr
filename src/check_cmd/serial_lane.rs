@@ -1,290 +1,44 @@
-// The serial `cargo test` lane and what surrounds it: sweep shape
-// descriptions, `build_packages` support builds and their fingerprint, the
-// harness-shim fallback, and the `BuildVerifier` that holds the run's own
-// artifact stream to the plan and settles the shim's build gate.
-// `test_execution_tests.rs` has the check command's extracted tests.
+//! The serial `cargo test` lane: one sweep run through cargo with the
+//! harness-shim fallback, its stdout split into cargo's records and the tests'
+//! output, and the `BuildVerifier` that holds the run's own artifact stream to
+//! the plan and settles the shim's build gate before any test starts. The
+//! verifier reads the LAST build terminator at a shim drain boundary or a
+//! valid end of stream; `cargo_call::cargo_build_status` reads the first, for
+//! failure reporting only.
 
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use super::accounting::{BinaryUnit, JournalRecord, LaneTap, PlannedArtifact, StreamOrigin};
+use super::artifacts::ArtifactStream;
+use super::cargo_call::cargo_build_status;
+use super::diagnostics::{
+    owned_build_diagnostics, render_build_diagnostics, stderr_without_manifest_lints,
+};
+use super::phase_type::Phase;
+use super::report::{announce_sweep, note_empty_unit, note_tests, note_warning};
+use super::reporter::describe_sweep;
+use super::runtime_budget;
+use super::selection::{
+    CargoSelectionPurpose, CargoTargetSelector, ForwardedArgs, Resolution, ResolutionRun,
+    Selection, cargo_selection_args, serial_target_args,
+};
+use super::support::SupportArtifact;
+use super::{DriftCheck, TestTiming};
+#[cfg(test)]
+use crate::build_purpose::environment::merged_env;
+use crate::cargo_json::CargoRecord;
+use crate::error::DevError;
+use crate::output::{self, ConsoleSession};
+use crate::profile::PlannedSweep;
+use crate::test_runner;
+
 crate::policy::declare! {
-    BUILD_VERIFIER_POLICIES in "src/check_cmd/test_execution.rs" {
+    BUILD_VERIFIER_POLICIES in "src/check_cmd/serial_lane.rs" {
         const BUILD_VERIFIER_POLL: Milliseconds = 10;
             "Serial build verifier result poll interval";
     }
-}
-
-/// The feature-shape fragment of [`describe_sweep`], read back out of the
-/// feature argv a request hands cargo (its projection, not the configured
-/// list) so it can never drift from what cargo is actually handed.
-fn describe_features(args: &[String]) -> Option<String> {
-    let mut parts: Vec<String> = Vec::new();
-    let mut it = args.iter();
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "--all-features" => parts.push("all-features".into()),
-            "--no-default-features" => parts.push("no-default".into()),
-            "--features" => {
-                if let Some(list) = it.next() {
-                    parts.push(format!("+{list}"));
-                }
-            }
-            other => {
-                if let Some(list) = other.strip_prefix("--features=") {
-                    parts.push(format!("+{list}"));
-                }
-            }
-        }
-    }
-    (!parts.is_empty()).then(|| parts.join(" "))
-}
-
-/// One-line human shape of a sweep: what distinguishes it from its siblings -
-/// package scope, feature shape, rustflags - plus the test-phase-only bits
-/// (libtest filters, thread policy) when `for_test`.
-///
-/// A green run never prints it: the shape is config plus invocation,
-/// identical run to run. It goes to the run log and the status line, and a
-/// failing sweep prints it beside its failing command. The full cargo command
-/// is ~90% profile boilerplate repeated identically across every sweep (a
-/// 14-entry `--skip` list dwarfs the `-p`/`--features` part that actually
-/// varies), so the shape is the readable form of it. `rustflags` is always
-/// surfaced here even though it is a single config field: it silently
-/// redirects the sweep to an isolated target dir, and the log is where an
-/// unexplained full recompile gets explained.
-///
-/// `selection` is what this run of the sweep selects (the phase's selection,
-/// or one resolution of it), so the shape says what actually runs, not what
-/// the config declares: an override names its packages, a one-package
-/// selection names its package, a bare selection is cargo's default one - not
-/// a claim about the workspace. `features` is the matching feature argv: one
-/// request's projection, or for a lane-level line the tokens some run of the
-/// lane carries ([`Attempt::described_features`]).
-pub(crate) fn describe_sweep(
-    sweep: &PlannedSweep,
-    for_test: bool,
-    selection: &Selection,
-    features: &[String],
-) -> String {
-    let mut parts: Vec<String> = vec![match selection {
-        Selection::Override { packages, .. } => packages
-            .iter()
-            .map(|pkg| format!("-p {pkg}"))
-            .collect::<Vec<_>>()
-            .join(" "),
-        Selection::Explicit(packages) => match packages.as_slice() {
-            [one] => format!("-p {one}"),
-            _ => output::count(packages.len(), "pkg"),
-        },
-        Selection::WorkspaceExcluding(excluded) => {
-            format!("workspace -{}", output::count(excluded.len(), "pkg"))
-        }
-        Selection::Bare => "default selection".into(),
-    }];
-
-    // Suppress a feature fragment that just restates the label: the legacy
-    // no-`[[check]]` path synthesizes a sweep literally named `all-features`,
-    // and `clippy all-features: default selection, all-features` is noise.
-    parts.extend(describe_features(features).filter(|feat| *feat != sweep.label));
-
-    if !sweep.rustflags.is_empty() {
-        parts.push(format!(
-            "rustflags {} (isolated target)",
-            sweep.rustflags.join(" ")
-        ));
-    }
-
-    // Surfaced for the same reason as `rustflags` below it: a pinned
-    // resolution changes which features are on, so it compiles different code
-    // - and package mode also sends the sweep to its own target dir. An
-    // unexplained full rebuild is exactly what a collapsed log must not hide,
-    // and the mode is the single most load-bearing fact about such a lane.
-    // `auto` prints nothing: it is the status quo, and naming it on every
-    // line of every ordinary run would be noise.
-    if let Some(mode) = sweep.effective_unification().describe() {
-        let isolated = if sweep.effective_unification().is_per_package() {
-            " (isolated target)"
-        } else {
-            ""
-        };
-        parts.push(format!("unification {mode}{isolated}"));
-    }
-
-    // Surfaced for the same reason as `rustflags`: a non-default profile
-    // sends the sweep to a different `target/` subdirectory and compiles it
-    // from scratch there, and an unexplained full rebuild is exactly what a
-    // collapsed log must not hide. Only when set - an unset profile is the
-    // command's default and says nothing.
-    if let Some(p) = sweep.profile() {
-        parts.push(format!("profile {}", p.target_subdir()));
-    }
-    // Same reason: a target sweep compiles everything again under
-    // `target/<triple>/`.
-    if let Some(triple) = sweep.target() {
-        parts.push(format!("target {triple}"));
-    }
-
-    if for_test {
-        let filters = sweep.lane_filters();
-        let execution = sweep.lane_exec();
-        let skips = filters.skips().filter(|f| f.package.is_none()).count();
-        if skips > 0 {
-            parts.push(format!("{skips} skips"));
-        }
-        if filters.include_ignored {
-            parts.push("include-ignored".into());
-        }
-        for target in &filters.targets {
-            parts.push(target.describe());
-        }
-        for excluded in &filters.exclude {
-            parts.push(format!("exclude {}", excluded.as_str()));
-        }
-        for filter in filters.only() {
-            parts.push(format!("filter {}", filter.pattern));
-        }
-        parts.push(
-            if matches!(execution, crate::profile::LaneExec::DocOnly { .. }) {
-                // Serial by construction, and the lane's whole identity: an
-                // unexplained `--doc` invocation is the one thing a collapsed
-                // log must not hide.
-                "doc-only"
-            } else if matches!(execution, crate::profile::LaneExec::Parallel { .. })
-                || matches!(
-                    execution,
-                    crate::profile::LaneExec::Serial { threads } if threads.is_cargo_mediated()
-                )
-                || matches!(
-                    execution,
-                    crate::profile::LaneExec::Nextest { threads } if threads != Some(1)
-                )
-            {
-                "parallel"
-            } else {
-                "serial"
-            }
-            .into(),
-        );
-
-        if matches!(execution, crate::profile::LaneExec::Isolated) {
-            parts.push("process-isolated".into());
-        }
-
-        let package_skips = filters.skips().filter(|f| f.package.is_some()).count();
-        if package_skips > 0 {
-            parts.push(format!("{package_skips} pkg-skips"));
-        }
-    }
-
-    parts.join(", ")
-}
-
-/// The `cargo build` argv for one `build_packages` pre-build.
-///
-/// The pre-build is one of the sweep's compiling paths, so it carries the
-/// sweep's pinned unification like every other: the binaries the tests spawn
-/// must come from the same feature graph as the tests themselves, or a
-/// package-mode lane runs its tests against a binary built under ambient
-/// resolution.
-fn pre_build_args(
-    sweep: &PlannedSweep,
-    req: &SupportRequest,
-    config_args: &[String],
-) -> Vec<String> {
-    // One JSON stream carries both the support executables and typed compiler
-    // diagnostics. The message format does not enter cargo's fingerprint.
-    let mut args: Vec<String> = vec!["build".into(), "--message-format=json".into()];
-    args.extend(config_args.iter().cloned());
-    // The profile must match BROKKR_TEST_BIN_DIR, and the support request
-    // carries only features its package can resolve.
-    args.extend(support_selection_args(sweep, req, sweep.cargo_profile()));
-    args
-}
-
-/// One executable a `build_packages` pre-build produced: what a test reaches
-/// through `BROKKR_TEST_BIN_DIR`, which no test build's artifact stream names
-/// when the package sits outside the test selection.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct SupportArtifact {
-    /// Full cargo package id from the artifact stream.
-    pub(crate) package: String,
-    pub(crate) target: String,
-    pub(crate) executable: String,
-}
-
-fn collect_support_artifacts<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<SupportArtifact> {
-    #[derive(serde::Deserialize)]
-    struct Artifact {
-        reason: String,
-        package_id: String,
-        #[serde(default)]
-        target: Option<Target>,
-        #[serde(default)]
-        executable: Option<String>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Target {
-        name: String,
-        #[serde(default)]
-        kind: Vec<String>,
-    }
-    let mut out: Vec<SupportArtifact> = Vec::new();
-    for line in lines {
-        let Ok(a) = serde_json::from_str::<Artifact>(line) else {
-            continue;
-        };
-        if a.reason != "compiler-artifact" {
-            continue;
-        }
-        let (Some(target), Some(executable)) = (a.target, a.executable) else {
-            continue;
-        };
-        // A dependency's build script is the build's machinery, not a
-        // support executable anything at test time reads.
-        if target.kind.iter().any(|k| k == "custom-build") {
-            continue;
-        }
-        let art = SupportArtifact {
-            package: a.package_id,
-            target: target.name,
-            executable,
-        };
-        if !out.contains(&art) {
-            out.push(art);
-        }
-    }
-    out
-}
-
-/// Require an authoritative build stream before using any support artifacts.
-pub(crate) fn checked_support_artifacts(
-    stdout: &str,
-    package: &str,
-) -> Result<Vec<SupportArtifact>, DevError> {
-    let Ok((stream, finished)) =
-        ArtifactStream::completed(stdout, |_| Ok::<(), std::convert::Infallible>(()));
-    if finished == Some(Ok(true)) && !stream.malformed {
-        return Ok(collect_support_artifacts(stdout.lines()));
-    }
-    Err(DevError::Build(format!(
-        "incomplete support artifact stream for package '{package}': \
-         expected valid artifact records and a successful build-finished record"
-    )))
-}
-
-/// The first Cargo build status on stdout is taken as cargo's. Output after
-/// it can come from a test and must not replace it. On a stream test binaries
-/// share, nothing tells cargo's terminator from a proc macro's earlier copy,
-/// so this only classifies a failure for reporting and the journal; cargo's
-/// exit and the typed test record still decide the run.
-pub(crate) fn cargo_build_status<'a>(
-    lines: impl IntoIterator<Item = &'a str>,
-) -> Option<Result<bool, ()>> {
-    lines
-        .into_iter()
-        .find_map(|line| match CargoRecord::parse(line) {
-            Some(CargoRecord::BuildFinished(status)) => Some(status),
-            _ => None,
-        })
 }
 
 /// A serial `cargo test --message-format=json` stdout, cut at its first
@@ -479,161 +233,6 @@ fn serial_sweep_end(
     SerialSweepEnd::Failed { errors, result }
 }
 
-/// A shared uplift path can hold only one support executable at launch.
-fn verify_support_paths(artifacts: &[SupportArtifact]) -> Result<(), DevError> {
-    let mut by_path = std::collections::HashMap::new();
-    for artifact in artifacts {
-        if let Some(first) = by_path.insert(&artifact.executable, artifact)
-            && first != artifact
-        {
-            return Err(DevError::Build(format!(
-                "support executables {} ({}) and {} ({}) share the path {}",
-                first.target, first.package, artifact.target, artifact.package, artifact.executable
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// The support executables' identities as fingerprint lines: package,
-/// target, path and content hash, sorted. Hashed when called - after the
-/// lane's own builds, which can re-uplift a support bin over the pre-build's,
-/// so the file hashed is the one the lane's tests will read.
-pub(crate) fn support_fingerprint(artifacts: &[SupportArtifact]) -> Result<Vec<String>, DevError> {
-    support_fingerprint_with(artifacts, &mut |exe| {
-        crate::test_runner::hash_file_at(crate::test_runner::HashSite::Support, Path::new(exe))
-            .map_err(|e| DevError::io_at("cannot hash a support executable", Path::new(exe), e))
-    })
-}
-
-/// [`support_fingerprint`] with each executable's digest from `digest`: the
-/// lane's snapshot on the checked route, so the plan's support identities are
-/// the observation the post-listing check accepted, not a later read.
-pub(crate) fn support_fingerprint_with(
-    artifacts: &[SupportArtifact],
-    digest: &mut dyn FnMut(&str) -> Result<String, DevError>,
-) -> Result<Vec<String>, DevError> {
-    // Cargo reports link-search directories separately from executable paths.
-    // Hashing their contents would include unrelated files and still miss
-    // libraries resolved through inherited loader paths.
-    verify_support_paths(artifacts)?;
-    let mut out = Vec::with_capacity(artifacts.len());
-    for a in artifacts {
-        let hash = digest(&a.executable)?;
-        out.push(format!(
-            "support {} {} {} {hash}",
-            a.package, a.target, a.executable
-        ));
-    }
-    out.sort();
-    out.dedup();
-    Ok(out)
-}
-
-/// Build one binary package with the sweep's feature flags, returning the
-/// executables it produced. Compiler messages and manifest lints use the same
-/// structured diagnostic path as clippy and rustdoc.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "The build uses both the support request and its enclosing sweep."
-)]
-fn run_sweep_pre_build(
-    console: &ConsoleSession,
-    project_root: &Path,
-    sweep: &PlannedSweep,
-    req: &SupportRequest,
-    env: &[(String, String)],
-    config_args: &[String],
-    owners: &crate::diagnostic::OwnerIndex,
-    commands: bool,
-) -> Result<Vec<SupportArtifact>, DevError> {
-    let package = req.package();
-    let args = pre_build_args(sweep, req, config_args);
-
-    // A pre-build is part of its sweep's shape: logged, shown as the status,
-    // printed only under `--commands`.
-    let shape = format!("build {package} (sweep: {})", sweep.label);
-    console.status(&shape);
-    console.detail(&shape);
-    let command = output::CommandLine {
-        program: "cargo".as_ref(),
-        args: &args,
-        cwd: project_root,
-    };
-    cargo_line(
-        console,
-        commands,
-        &format!("{command} # sweep build {:?}", sweep.label),
-    );
-
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let env_refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let captured = run_check_cargo(console, &arg_refs, project_root, &env_refs)?;
-
-    let stdout = String::from_utf8_lossy(&captured.stdout);
-    let stderr = String::from_utf8_lossy(&captured.stderr);
-    if captured.success() {
-        let diagnostics = owned_build_diagnostics(console, &stdout, &stderr, owners);
-        if let Some(warnings) = render_build_diagnostics("cargo build", &diagnostics, true) {
-            note_warning(console, &warnings, &sweep.label);
-        }
-        return checked_support_artifacts(&stdout, package);
-    }
-
-    // Printed even under `--commands`: the streamed line is neither adjacent
-    // to this failure nor attributable among several runs.
-    let report = pre_build_failure_report(
-        console,
-        package,
-        &sweep.label,
-        &command,
-        &stdout,
-        &stderr,
-        owners,
-    );
-    let messages = std::iter::once(report.headline).chain(report.body);
-    Err(DevError::ReportedDiagnostic(
-        console.report_errors(messages),
-    ))
-}
-
-/// What a support pre-build cargo exited nonzero on reports, in print order.
-#[derive(Debug)]
-struct PreBuildFailure {
-    /// The package and sweep lead the report and identify the failed build.
-    headline: String,
-    /// One `output::error` message each, possibly multi-line: the failing
-    /// command, the typed diagnostics when one is visible, the rest of stderr
-    /// with its manifest lints taken out, then the non-record stdout.
-    body: Vec<String>,
-}
-
-fn pre_build_failure_report(
-    console: &ConsoleSession,
-    package: &str,
-    sweep_label: &str,
-    command: &output::CommandLine<'_>,
-    stdout: &str,
-    stderr: &str,
-    owners: &crate::diagnostic::OwnerIndex,
-) -> PreBuildFailure {
-    let headline = format!("build failed for package '{package}' in sweep '{sweep_label}'");
-    let mut body = vec![format!("failing command: {command}")];
-    let diagnostics = owned_build_diagnostics(console, stdout, stderr, owners);
-    if let Some(rendered) = render_build_diagnostics("cargo build", &diagnostics, false) {
-        body.push(rendered);
-    }
-    let remaining_stderr = stderr_without_manifest_lints(stderr);
-    if !remaining_stderr.trim().is_empty() {
-        body.push(remaining_stderr.trim().to_owned());
-    }
-    let tool_stdout = crate::cargo_json::non_record_lines(stdout);
-    if !tool_stdout.trim().is_empty() {
-        body.push(tool_stdout.trim_end().to_owned());
-    }
-    PreBuildFailure { headline, body }
-}
-
 /// Whether a serial lane's `cargo test` runs its harnesses through the shim.
 /// Decided once per lane, before it runs: the lane's route (whether its own
 /// build can be verified at the shim, see `run_test_lane`) and every one of
@@ -647,43 +246,6 @@ pub(crate) enum SerialShim {
     CargoThreaded,
     /// The shim cannot be installed, for this reason.
     Unavailable(String),
-}
-
-/// The target-kind args a serial or doc-only lane's `cargo test` carries. A
-/// doc-only sweep runs doctests and nothing else - `--doc` is cargo's
-/// exclusive doctest pseudo-target, and forwarded or configured selectors were
-/// refused up front, so nothing can widen it. Otherwise doctests are excluded
-/// unless the project opted in (`[test] doctests = true`): rustdoc's separate
-/// doctest pass is too costly for the edit loop, and a complete claim runs
-/// them in its derived carriers instead. `--tests` selects lib + bins +
-/// integration but not doctests. A sweep that already carries an explicit
-/// target selector (a profile's `--test <name>`, a forwarded one) decides its
-/// targets itself, and `--tests` would wrongly broaden it. The serial lane's
-/// preparation builds with exactly these ([`build_serial`]).
-pub(crate) fn serial_target_args(
-    sweep: &PlannedSweep,
-    doctests: bool,
-    forwarded: &ForwardedArgs,
-) -> Vec<String> {
-    if sweep.lane_exec().is_doc_only() {
-        vec!["--doc".into()]
-    } else if !doctests && !serial_has_explicit_targets(sweep, forwarded) {
-        vec!["--tests".into()]
-    } else {
-        Vec::new()
-    }
-}
-
-pub(crate) fn serial_has_explicit_targets(sweep: &PlannedSweep, forwarded: &ForwardedArgs) -> bool {
-    !sweep.lane_filters().targets.is_empty() || forwarded.has_target_selector()
-}
-
-pub(crate) fn lane_selects_only_doctests(sweep: &PlannedSweep, forwarded: &ForwardedArgs) -> bool {
-    match lane_kind(sweep) {
-        LaneKind::DocOnly => true,
-        LaneKind::Serial => forwarded.selects_doctests(),
-        LaneKind::Parallel | LaneKind::Isolated | LaneKind::Nextest => false,
-    }
 }
 
 /// Why a serial sweep cannot isolate its harnesses, or `None` when it can.
@@ -776,59 +338,6 @@ pub(crate) fn serial_shim_fallback_with_config(
     None
 }
 
-/// Whether a cargo request carries the sweep's target selectors or only its
-/// build shape. The latter leaves lane filters to the per-binary inventory.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CargoSelectionPurpose {
-    TestLane,
-    Shape,
-}
-
-/// The cargo selection for one already planned resolution. This is the one
-/// builder for profile, unification, package and projected feature flags; only
-/// a test-lane request additionally carries the sweep's cargo target filters.
-///
-/// Every cargo run that compiles a sweep (clippy, rustdoc, the pre-build, the
-/// test run, the per-binary reproduction and the coverage enumeration) goes
-/// through here, because a profile or unification mismatch between any two
-/// of them is a silent rebuild at best and lint results for a build that
-/// never ran at worst.
-pub(crate) fn cargo_selection_args(
-    sweep: &PlannedSweep,
-    run: &ResolutionRun,
-    profile: crate::config::SweepProfile,
-    purpose: CargoSelectionPurpose,
-) -> Vec<String> {
-    crate::build_purpose::sweep_args(
-        sweep,
-        run.package_args(),
-        run.feature_args(),
-        profile,
-        if purpose == CargoSelectionPurpose::TestLane {
-            sweep.lane_filters().cargo_args()
-        } else {
-            Vec::new()
-        },
-    )
-}
-
-/// The profile, unification pin, and projected package request for one
-/// `build_packages` support build. Both `check` and `brokkr test` use this
-/// fragment so the support executable is built under the sweep's graph.
-pub(crate) fn support_selection_args(
-    sweep: &PlannedSweep,
-    request: &SupportRequest,
-    profile: crate::config::SweepProfile,
-) -> Vec<String> {
-    crate::build_purpose::sweep_args(
-        sweep,
-        request.package_args(),
-        request.feature_args(),
-        profile,
-        Vec::new(),
-    )
-}
-
 /// One serial resolution's share of the plan: the executables its harnesses
 /// may present, and the ones that must.
 pub(crate) struct SerialPlan {
@@ -843,7 +352,7 @@ pub(crate) struct SerialPlan {
     /// The planned binaries that hold expected executions: each must connect.
     pub(crate) expected: Vec<(String, BinaryUnit)>,
     /// Rustdoc admission for a complete claim. These claims refuse forwarded
-    /// arguments, so the sweep alone determines it ([`lane_runs_doctests`]).
+    /// arguments, so the sweep alone determines it ([`super::lane_runs_doctests`]).
     pub(crate) rustdoc: bool,
     /// A derived carrier's per-library rustdoc admission
     /// ([`crate::test_runner::StrictPlan::rustdoc_admission`]).
@@ -1260,7 +769,7 @@ fn first_isolation_notice(label: &str) -> bool {
     clippy::too_many_arguments,
     clippy::cognitive_complexity
 )]
-fn run_one_test_sweep(
+pub(super) fn run_one_test_sweep(
     console: &ConsoleSession,
     project_root: &Path,
     state_root: &Path,
@@ -1716,4 +1225,912 @@ fn built_line(console: &ConsoleSession, unit: &str, elapsed: std::time::Duration
     );
     console.detail(&msg);
     console.status(&msg);
+}
+
+#[cfg(test)]
+mod serial_shim_tests {
+    use super::{ForwardedArgs, serial_shim_fallback};
+
+    #[test]
+    fn forwarded_target_and_config_force_first_failure_mode() {
+        let console = &crate::output::ConsoleSession::new();
+        // Discovery resolves the physical cwd, so the root must exist.
+        let root = crate::test_scratch::scratch("serial_shim", "forwarded");
+        for arg in [
+            "--target",
+            "--target=other",
+            "--config",
+            "--config=target.x.runner=tool",
+        ] {
+            let reason = serial_shim_fallback(
+                console,
+                &root,
+                &ForwardedArgs::parse(&[arg.into()]),
+                &[],
+                &Default::default(),
+                false,
+            )
+            .expect("forwarded override must disable shim");
+            assert!(reason.contains("forwarded"));
+        }
+    }
+
+    #[test]
+    fn explicit_target_env_forces_first_failure_mode() {
+        let console = &crate::output::ConsoleSession::new();
+        let root = crate::test_scratch::scratch("serial_shim", "target_env");
+        let reason = serial_shim_fallback(
+            console,
+            &root,
+            &ForwardedArgs::parse(&[]),
+            &[("CARGO_BUILD_TARGET".into(), "other".into())],
+            &Default::default(),
+            false,
+        )
+        .expect("target env must disable shim");
+        assert!(reason.contains("CARGO_BUILD_TARGET"));
+    }
+
+    #[test]
+    fn a_target_sweeps_own_triple_overrides_an_ambient_build_target() {
+        let console = &crate::output::ConsoleSession::new();
+        // The sweep's `--target` wins over CARGO_BUILD_TARGET, so the ambient
+        // value is no reason to give up the shim.
+        let reason = serial_shim_fallback(
+            console,
+            std::path::Path::new("/nonexistent"),
+            &ForwardedArgs::parse(&[]),
+            &[("CARGO_BUILD_TARGET".into(), "other".into())],
+            &Default::default(),
+            true,
+        );
+        assert!(!reason.is_some_and(|r| r.contains("CARGO_BUILD_TARGET")));
+    }
+}
+
+/// The serial sweep's end as `run_one_test_sweep` reaches it: what cargo's
+/// exit and the typed record decide, and the ordered error calls, with the
+/// production diagnostic assembly behind the report.
+#[cfg(test)]
+mod serial_sweep_end_tests {
+    use super::{SerialSweepEnd, serial_sweep_end};
+    use crate::error::DevError;
+    use crate::test_runner::{
+        ExecutionOutcome, LaneVerdict, ObsEvent, StreamEnd, StreamSource, TestResult, lane_verdict,
+    };
+
+    const CMD: &str = "cargo test --workspace";
+    const ERROR: &str = r#"{"reason":"compiler-message","package_id":"id-core","message":{"level":"error","code":{"code":"E0425"},"message":"cannot find value `x`","spans":[{"file_name":"core/src/a.rs","line_start":1,"column_start":1,"line_end":1,"column_end":2,"is_primary":true}],"children":[],"rendered":"RENDERED-E0425"}}"#;
+    const MEMBER_WARNING: &str = r#"{"reason":"compiler-message","package_id":"id-core","message":{"level":"warning","code":{"code":"unused_variables"},"message":"unused variable `member_w`","spans":[{"file_name":"core/src/b.rs","line_start":2,"column_start":1,"line_end":2,"column_end":2,"is_primary":true}],"children":[],"rendered":"RENDERED-MEMBER"}}"#;
+    const DEP_WARNING: &str = r#"{"reason":"compiler-message","package_id":"registry+https://github.com/rust-lang/crates.io-index#regex@1.13.1","message":{"level":"warning","code":{"code":"unused_variables"},"message":"unused variable `dep_w`","spans":[{"file_name":"/registry/regex/src/c.rs","line_start":3,"column_start":1,"line_end":3,"column_end":2,"is_primary":true}],"children":[],"rendered":"RENDERED-DEP"}}"#;
+    const FINISHED: &str = r#"{"reason":"build-finished","success":true}"#;
+    const FAILED_BUILD: &str = r#"{"reason":"build-finished","success":false}"#;
+    const MANIFEST_LINT: &str = "\
+warning: unused dependency `anyhow`
+  --> core/Cargo.toml:25:1
+   |
+25 | anyhow = { workspace = true }
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_dependencies` is set to `warn` by default
+help: consider removing the dependency on `anyhow`
+";
+
+    fn owners() -> crate::diagnostic::OwnerIndex {
+        crate::diagnostic::OwnerIndex::from_metadata_at(
+            std::path::Path::new("/ws"),
+            std::path::Path::new("/ws"),
+            &[("id-core".to_owned(), "core".to_owned())].into(),
+            &[(
+                std::path::PathBuf::from("/ws/core/Cargo.toml"),
+                "id-core".to_owned(),
+            )]
+            .into(),
+        )
+    }
+
+    fn harness() -> StreamSource {
+        StreamSource::Harness {
+            executable: "core".into(),
+        }
+    }
+
+    /// One harness that ran a single test to `result`, its stream at EOF.
+    /// Cargo's own stream records a clean exit; `cargo_ended` also closes
+    /// it, and without that the record is incomplete.
+    fn outcome(result: TestResult, cargo_ended: bool) -> ExecutionOutcome {
+        let mut outcome = ExecutionOutcome::default();
+        let failed = u64::from(result != TestResult::Ok);
+        for event in [
+            ObsEvent::SuiteStarted { test_count: 1 },
+            ObsEvent::Started { name: "t".into() },
+            ObsEvent::Finished {
+                name: "t".into(),
+                result,
+            },
+            ObsEvent::SuiteFinished {
+                passed: 1 - failed,
+                failed,
+                ignored: 0,
+            },
+            ObsEvent::StreamEnded {
+                end: StreamEnd::Eof,
+            },
+        ] {
+            outcome.observe_event(2, harness(), &event);
+        }
+        if cargo_ended {
+            outcome.observe_event(
+                1,
+                StreamSource::Cargo,
+                &ObsEvent::StreamEnded {
+                    end: StreamEnd::Eof,
+                },
+            );
+        }
+        outcome.observe_event(
+            1,
+            StreamSource::Cargo,
+            &ObsEvent::Exited {
+                code: Some(0),
+                signal: None,
+            },
+        );
+        outcome
+    }
+
+    fn failed(end: SerialSweepEnd) -> (Vec<String>, Result<bool, DevError>) {
+        match end {
+            SerialSweepEnd::Failed { errors, result } => (errors, result),
+            _ => panic!("expected an ordinary sweep failure"),
+        }
+    }
+
+    #[test]
+    fn a_failed_build_reports_owned_diagnostics_then_the_record() {
+        let console = &crate::output::ConsoleSession::new();
+        // Cargo never reached a test: an empty record, a failed terminator.
+        let stdout = format!(
+            "{ERROR}\n{ERROR}\n{MEMBER_WARNING}\n{DEP_WARNING}\ntool print\n{FAILED_BUILD}\n"
+        );
+        let stderr = format!("{MANIFEST_LINT}error: could not compile `core`\n");
+        let empty = ExecutionOutcome::default();
+        assert_eq!(lane_verdict(&empty), LaneVerdict::Incomplete);
+        let (errors, result) = failed(serial_sweep_end(
+            console,
+            false,
+            &empty,
+            &stdout,
+            &stderr,
+            &owners(),
+            CMD,
+            "default",
+            Ok(()),
+        ));
+        assert!(matches!(result, Ok(false)));
+        assert_eq!(errors[0], CMD);
+        let typed = &errors[1];
+        // Duplicate records collapse; the member's warning stays and the
+        // dependency's goes; the stderr-only manifest lint is typed in.
+        assert_eq!(typed.matches("cannot find value").count(), 1, "{typed}");
+        assert!(typed.contains("member_w"), "{typed}");
+        assert!(!typed.contains("dep_w"), "{typed}");
+        assert!(typed.contains("core/Cargo.toml:25:1"), "{typed}");
+        // The rest of stderr, the listed lint taken out of it.
+        assert!(errors[2].contains("could not compile"), "{errors:?}");
+        assert!(!errors[2].contains("consider removing"), "{errors:?}");
+        assert_eq!(errors[3], "tool print");
+        assert_eq!(
+            errors[4],
+            "test record: no libtest suite or terminal test record was observed"
+        );
+        assert_eq!(errors.len(), 5, "{errors:?}");
+    }
+
+    #[test]
+    fn a_serial_link_failure_keeps_each_targets_linker_output_and_its_hint() {
+        let console = &crate::output::ConsoleSession::new();
+        let link = |target: &str, note: &str| {
+            format!(
+                r#"{{"reason":"compiler-message","package_id":"path+file:///x/core#core@0.1.0","target":{{"name":"{target}","kind":["test"]}},"message":{{"level":"error","code":null,"message":"linking with `cc` failed: exit status: 1","spans":[],"children":[{{"level":"note","message":"{note}","spans":[]}}],"rendered":"rendered"}}}}"#
+            )
+        };
+        let native = link(
+            "core",
+            "/usr/bin/ld: main.o: undefined reference to `sqlite3_open'",
+        );
+        let stale = link(
+            "suite",
+            "wild: error: Undefined symbol suite::x, referenced by /t/suite-1.a.rcgu.o",
+        );
+        let stdout = format!("{native}\n{stale}\n{FAILED_BUILD}\n");
+        let empty = ExecutionOutcome::default();
+        let (errors, _) = failed(serial_sweep_end(
+            console,
+            false,
+            &empty,
+            &stdout,
+            "error: could not compile `core`\n",
+            &owners(),
+            CMD,
+            "default",
+            Ok(()),
+        ));
+        let typed = &errors[1];
+        assert!(typed.contains("sqlite3_open"), "{typed}");
+        assert!(typed.contains("suite::x"), "{typed}");
+        assert_eq!(
+            typed.matches("brokkr clean --cargo core").count(),
+            1,
+            "{typed}"
+        );
+    }
+
+    #[test]
+    fn a_failed_exit_fails_a_typed_pass() {
+        let console = &crate::output::ConsoleSession::new();
+        let record = outcome(TestResult::Ok, true);
+        assert_eq!(lane_verdict(&record), LaneVerdict::Pass);
+        let stdout =
+            format!("{FINISHED}\nrunning 1 test\ntest t ... ok\ntest result: ok. 1 passed\n");
+        let (errors, result) = failed(serial_sweep_end(
+            console,
+            false,
+            &record,
+            &stdout,
+            "",
+            &owners(),
+            CMD,
+            "u",
+            Ok(()),
+        ));
+        assert!(matches!(result, Ok(false)));
+        assert_eq!(errors[0], CMD);
+        assert!(errors.len() >= 2, "{errors:?}");
+        assert!(
+            !errors.iter().any(|e| e.starts_with("test record:")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn a_clean_exit_with_an_incomplete_record_fails_after_its_structural_reasons() {
+        let console = &crate::output::ConsoleSession::new();
+        let record = outcome(TestResult::Ok, false);
+        assert_eq!(lane_verdict(&record), LaneVerdict::Incomplete);
+        let stdout = format!("{FINISHED}\ntest result: ok. 1 passed\n");
+        let (errors, result) = failed(serial_sweep_end(
+            console,
+            true,
+            &record,
+            &stdout,
+            "",
+            &owners(),
+            CMD,
+            "u",
+            Ok(()),
+        ));
+        assert!(matches!(result, Ok(false)));
+        assert_eq!(
+            errors.last().map(String::as_str),
+            Some("test record: a test observation stream never recorded how it ended")
+        );
+    }
+
+    #[test]
+    fn a_blown_budget_ends_the_run_after_the_report() {
+        let console = &crate::output::ConsoleSession::new();
+        let record = outcome(TestResult::TimedOut, true);
+        assert_eq!(lane_verdict(&record), LaneVerdict::BudgetBlown);
+        let stdout =
+            format!("{FINISHED}\ntest t ... FAILED\ntest result: FAILED. 0 passed; 1 failed\n");
+        let SerialSweepEnd::BudgetBlown(errors) = serial_sweep_end(
+            console,
+            false,
+            &record,
+            &stdout,
+            "",
+            &owners(),
+            CMD,
+            "u",
+            Ok(()),
+        ) else {
+            panic!("expected a deadline report");
+        };
+        let message = "a test execution exceeded its deadline in sweep 'u'";
+        assert_eq!(errors[0], CMD);
+        assert_eq!(errors.last().map(String::as_str), Some(message));
+    }
+
+    #[test]
+    fn a_green_sweep_keeps_its_owned_warnings() {
+        let console = &crate::output::ConsoleSession::new();
+        let record = outcome(TestResult::Ok, true);
+        let stdout =
+            format!("{MEMBER_WARNING}\n{DEP_WARNING}\n{FINISHED}\ntest result: ok. 1 passed\n");
+        let SerialSweepEnd::Green(diagnostics) = serial_sweep_end(
+            console,
+            true,
+            &record,
+            &stdout,
+            MANIFEST_LINT,
+            &owners(),
+            CMD,
+            "u",
+            Ok(()),
+        ) else {
+            panic!("a passing sweep must be green");
+        };
+        // The member's compiler warning and manifest lint; the dependency's
+        // warning is dropped with the owner filter.
+        assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+        assert!(
+            !diagnostics.iter().any(|d| d.message.contains("dep_w")),
+            "{diagnostics:?}"
+        );
+    }
+
+    /// A site-less warning a dependency emits first and a member emits
+    /// second with the same text: the key holds no owner, so the dependency
+    /// copy must go before the dedupe or the member's never prints.
+    #[test]
+    fn a_dependency_copy_seen_first_does_not_hide_a_members_warning() {
+        let console = &crate::output::ConsoleSession::new();
+        let siteless = |package: &str| {
+            format!(
+                r#"{{"reason":"compiler-message","package_id":"{package}","message":{{"level":"warning","code":null,"message":"shared site-less warning","spans":[],"children":[],"rendered":"r"}}}}"#
+            )
+        };
+        let dep = siteless("registry+https://github.com/rust-lang/crates.io-index#regex@1.13.1");
+        let member = siteless("id-core");
+        let record = outcome(TestResult::Ok, true);
+        let stdout = format!("{dep}\n{member}\n{FINISHED}\ntest result: ok. 1 passed\n");
+        let SerialSweepEnd::Green(diagnostics) = serial_sweep_end(
+            console,
+            true,
+            &record,
+            &stdout,
+            "",
+            &owners(),
+            CMD,
+            "u",
+            Ok(()),
+        ) else {
+            panic!("a passing sweep must be green");
+        };
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].package_id.as_deref(), Some("id-core"));
+        let rendered = super::render_build_diagnostics("cargo test", &diagnostics, true)
+            .expect("the member's warning prints");
+        assert!(rendered.contains("shared site-less warning"), "{rendered}");
+    }
+
+    #[test]
+    fn a_failed_gate_ends_the_run_after_the_report() {
+        let console = &crate::output::ConsoleSession::new();
+        // A typed pass and a clean exit, but the build could not be verified:
+        // the command and what cargo printed lead, then the gate's error ends
+        // the run.
+        let record = outcome(TestResult::Ok, true);
+        let stdout = format!("{ERROR}\ntool print\n{FINISHED}\ntest result: ok. 1 passed\n");
+        let gate = Err(DevError::Build("unverified".into()));
+        let (errors, result) = failed(serial_sweep_end(
+            console,
+            true,
+            &record,
+            &stdout,
+            "",
+            &owners(),
+            CMD,
+            "u",
+            gate,
+        ));
+        assert!(matches!(result, Err(DevError::Build(ref m)) if m == "unverified"));
+        assert_eq!(errors[0], CMD);
+        assert!(
+            errors.iter().any(|e| e.contains("cannot find value")),
+            "{errors:?}"
+        );
+        assert!(errors.iter().any(|e| e == "tool print"), "{errors:?}");
+        // The tail replays raw; the renderer's summary never appears.
+        assert_eq!(
+            errors.last().map(String::as_str),
+            Some("test result: ok. 1 passed")
+        );
+        assert!(
+            !errors.iter().any(|e| e.contains("cargo test: 1 passed")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn a_blown_budget_outranks_a_failed_gate() {
+        let console = &crate::output::ConsoleSession::new();
+        let record = outcome(TestResult::TimedOut, true);
+        let gate = Err(DevError::Build("unverified".into()));
+        assert!(matches!(
+            serial_sweep_end(console, false, &record, "", "", &owners(), CMD, "u", gate),
+            SerialSweepEnd::BudgetBlown(_)
+        ));
+    }
+}
+
+#[cfg(test)]
+mod serial_stdout_tests {
+    use super::{SerialStdout, serial_failure_report};
+
+    const ARTIFACT: &str = r#"{"reason":"compiler-artifact","target":{"name":"FAILED_crate"}}"#;
+    const BROKEN: &str = r#"{"reason":"compiler-message","message":{"rendered":"secret FAILED"#;
+    const FINISHED: &str = r#"{"reason":"build-finished","success":true}"#;
+    const FAILED_BUILD: &str = r#"{"reason":"build-finished","success":false}"#;
+
+    fn report(console: &crate::output::ConsoleSession, stdout: &str, stderr: &str) -> String {
+        report_gated(console, stdout, stderr, true)
+    }
+
+    fn report_gated(
+        console: &crate::output::ConsoleSession,
+        stdout: &str,
+        stderr: &str,
+        gate_accepted: bool,
+    ) -> String {
+        let streams = SerialStdout::split(stdout);
+        let owners = crate::diagnostic::OwnerIndex::from_metadata_at(
+            std::path::Path::new("/ws"),
+            std::path::Path::new("/ws"),
+            &Default::default(),
+            &Default::default(),
+        );
+        let diagnostics = super::owned_build_diagnostics(console, streams.build, stderr, &owners);
+        serial_failure_report(&streams, &diagnostics, stderr, gate_accepted).join("\n")
+    }
+
+    #[test]
+    fn a_refused_build_replays_its_output_without_a_test_headline() {
+        let console = &crate::output::ConsoleSession::new();
+        // A confirmed terminator and a summary-shaped tail, but the gate
+        // refused the build: nothing proves a harness ran, so the tail and
+        // stderr replay raw and the build tool's stdout is kept.
+        let stdout = format!("tool print\n{FINISHED}\ntest result: ok. 1 passed\n");
+        let stderr = "error: test failed, to rerun pass `--lib`\n";
+        let text = report_gated(console, &stdout, stderr, false);
+        assert!(text.contains("tool print"), "{text}");
+        assert!(text.contains("error: test failed"), "{text}");
+        assert!(text.contains("test result: ok. 1 passed"), "{text}");
+        assert!(!text.contains("exited non-zero"), "{text}");
+        assert!(!text.contains("cargo test:"), "{text}");
+    }
+
+    #[test]
+    fn cargo_records_never_reach_the_test_renderer() {
+        let console = &crate::output::ConsoleSession::new();
+        let stdout = format!("{ARTIFACT}\n{BROKEN}\ntool print\n{FINISHED}\nrunning 1 test\n");
+        let streams = SerialStdout::split(&stdout);
+        assert!(streams.build.ends_with(&format!("{FINISHED}\n")));
+        assert_eq!(streams.tests, "running 1 test\n");
+        assert!(streams.build_confirmed());
+        let rendered = report(console, &stdout, "");
+        assert!(!rendered.contains("secret"), "{rendered}");
+        assert!(!rendered.contains("compiler-artifact"), "{rendered}");
+        // The undecodable record is a build error, so the tool's line is
+        // evidence and prints once.
+        assert_eq!(rendered.matches("tool print").count(), 1, "{rendered}");
+    }
+
+    #[test]
+    fn a_tests_own_cargo_shaped_line_stays_test_output() {
+        let own = r#"{"reason":"fixture check FAILED"}"#;
+        let stdout = format!("{FINISHED}\n{own}\n");
+        let streams = SerialStdout::split(&stdout);
+        assert_eq!(streams.tests, format!("{own}\n"));
+    }
+
+    #[test]
+    fn no_terminator_keeps_everything_build_side() {
+        let stdout = format!("{ARTIFACT}\n{BROKEN}\n");
+        let streams = SerialStdout::split(&stdout);
+        assert_eq!(streams.build, stdout);
+        assert_eq!(streams.tests, "");
+        assert_eq!(streams.status, None);
+        assert!(!streams.build_confirmed());
+    }
+
+    #[test]
+    fn an_undecodable_success_is_flagged() {
+        let console = &crate::output::ConsoleSession::new();
+        let stdout = "{\"reason\":\"build-finished\",\"success\":\"true\"}\nrunning 1 test\n";
+        let streams = SerialStdout::split(stdout);
+        assert_eq!(streams.status, Some(Err(())));
+        assert!(!streams.build_confirmed());
+        assert_eq!(streams.tests, "running 1 test\n");
+        assert!(report(console, stdout, "").contains("malformed build-finished"));
+        let tail = format!("{stdout}fixture FAILED\n");
+        assert!(report(console, &tail, "").contains("fixture FAILED"));
+    }
+
+    #[test]
+    fn a_build_error_without_a_summary_keeps_the_tools_stdout() {
+        let console = &crate::output::ConsoleSession::new();
+        let stdout = format!("{BROKEN}\nproc macro says why\n{FAILED_BUILD}\n");
+        let rendered = report(console, &stdout, "error: could not compile `x`\n");
+        assert!(rendered.contains("proc macro says why"), "{rendered}");
+        assert!(rendered.contains("could not compile"), "{rendered}");
+        assert!(!rendered.contains("secret"), "{rendered}");
+    }
+
+    #[test]
+    fn a_stderr_only_build_failure_keeps_the_tools_stdout() {
+        let console = &crate::output::ConsoleSession::new();
+        let stdout = format!("wrapper note\n{FAILED_BUILD}\n");
+        let rendered = report(
+            console,
+            &stdout,
+            "error: failed to run custom build command\n",
+        );
+        assert_eq!(rendered.matches("wrapper note").count(), 1, "{rendered}");
+        assert!(
+            rendered.contains("failed to run custom build command"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn a_failed_build_never_headlines_zero_failures() {
+        let console = &crate::output::ConsoleSession::new();
+        let rendered = report(console, &format!("wrapper note\n{FAILED_BUILD}\n"), "");
+        assert!(!rendered.contains("0 failures"), "{rendered}");
+        assert!(rendered.contains("wrapper note"), "{rendered}");
+    }
+
+    #[test]
+    fn a_confirmed_build_keeps_tool_text_out_of_a_test_failure() {
+        let console = &crate::output::ConsoleSession::new();
+        let stdout = format!("tool FAILED print\n{FINISHED}\nrunning 1 test\ntest t ... FAILED\n");
+        let rendered = report(console, &stdout, "");
+        assert!(!rendered.contains("tool FAILED print"), "{rendered}");
+    }
+
+    #[test]
+    fn a_stderr_error_block_after_a_confirmed_build_keeps_the_test_part() {
+        let console = &crate::output::ConsoleSession::new();
+        let stdout = format!("{FINISHED}\nrunning 1 test\ntest src/lib.rs - a (line 1) ... ok\n");
+        let stderr = "error[E0425]: cannot find value `x` in this scope\n --> src/lib.rs:3:13\n\nerror: doctest failed, to rerun pass `--doc`\n";
+        let rendered = report(console, &stdout, stderr);
+        assert!(rendered.contains("no test summary"), "{rendered}");
+        assert!(
+            rendered.contains("test src/lib.rs - a (line 1) ... ok"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("error[E0425]"), "{rendered}");
+    }
+}
+
+#[cfg(test)]
+mod serial_record_tests {
+    #![allow(clippy::expect_used)]
+
+    use crate::test_runner::{
+        Ceilings, LaneVerdict, Launch, LibtestArgs, LibtestInvocation, Observe, RunContext,
+        StopSignal, lane_verdict, parse_test_output, run_libtest,
+    };
+
+    #[test]
+    fn green_summary_before_cancelled_drain_is_incomplete() {
+        let console = &crate::output::ConsoleSession::new();
+        let root = crate::test_scratch::scratch("serial_record", "cancelled_drain");
+        std::fs::write(
+            root.join("harness.sh"),
+            r#"printf '%s\n' \
+  '{"type":"suite","event":"started","test_count":1}' \
+  '{"type":"test","event":"started","name":"example"}' \
+  '{"type":"test","event":"ok","name":"example"}' \
+  '{"type":"suite","event":"ok","passed":1,"failed":0,"ignored":0,"measured":0,"filtered_out":0}'
+sleep 10 </dev/null 2>/dev/null &
+exit 0
+"#,
+        )
+        .expect("write harness fixture");
+        let launch = Launch::Direct { program: "/bin/sh" };
+        let run = run_libtest(
+            console,
+            launch,
+            LibtestInvocation {
+                args: LibtestArgs::from_argv(launch, &["harness.sh"]).expect("fixture argv"),
+                cwd: &root,
+                state_root: &root,
+                env: crate::test_runner::LibtestEnv::Direct(&[]),
+                context: RunContext::new(StopSignal::new(|| false), |_| {}),
+                abort: None,
+            },
+            Ceilings::shared_harness(),
+            &Observe::default(),
+            |_| {},
+            |_| {},
+            |_| {},
+        )
+        .expect("run harness fixture");
+        assert!(run.captured.success());
+        assert!(run.hung.is_none());
+        let stdout = String::from_utf8_lossy(&run.captured.stdout);
+        let parsed = parse_test_output(&stdout.lines().collect::<Vec<_>>());
+        assert!(parsed.is_complete());
+        assert_eq!(parsed.passed, 1);
+        assert_eq!(run.outcome.summary_counts(), (1, 0));
+        assert_eq!(lane_verdict(&run.outcome), LaneVerdict::Incomplete);
+        assert!(
+            run.outcome
+                .incomplete_reason()
+                .contains("before it reached EOF")
+        );
+    }
+}
+
+#[cfg(test)]
+mod serial_observe_tests {
+    use super::super::*;
+    use super::*;
+    use crate::test_runner::{ObsEvent, Observation, StreamSource};
+
+    fn plan(strict: bool) -> (SerialPlan, BinaryUnit) {
+        let b = test_binary_for_tests("core", "test", "suite");
+        let unit = BinaryUnit::of(&b);
+        let plan = SerialPlan {
+            resolution: None,
+            units: HashMap::from([(b.executable.clone(), unit.clone())]),
+            hashes: HashMap::new(),
+            expected: Vec::new(),
+            rustdoc: false,
+            rustdoc_admission: None,
+            strict,
+            gate: None,
+        };
+        (plan, unit)
+    }
+
+    fn hear(observe: &SerialObserve<'_>, executable: &str) {
+        (observe.sink())(Observation {
+            stream: 1,
+            source: StreamSource::Harness {
+                executable: executable.into(),
+            },
+            event: ObsEvent::Started { name: "t".into() },
+        });
+    }
+
+    /// A lane with an inventory attributes its harness streams to the planned
+    /// binaries whether or not the run is certifying: the plan attributes, and
+    /// only a strict plan also refuses. A harness the plan does not hold is an
+    /// unattributed stream, not an attribution to the wrong binary.
+    #[test]
+    fn a_plan_attributes_harness_streams_without_being_strict() {
+        let tap = LaneTap::new(41_001);
+        let (p, unit) = plan(false);
+        let observe = SerialObserve {
+            tap: &tap,
+            plan: Some(p),
+        };
+        hear(&observe, "/t/debug/deps/suite-1");
+        assert!(
+            tap.seen_units().contains(&unit),
+            "the planned harness is attributed to its binary"
+        );
+        let other = LaneTap::new(41_002);
+        let (p, _) = plan(false);
+        let observe = SerialObserve {
+            tap: &other,
+            plan: Some(p),
+        };
+        hear(&observe, "/t/debug/deps/unknown-9");
+        assert!(
+            other.seen_units().is_empty(),
+            "an unplanned harness is not attributed"
+        );
+    }
+}
+
+#[cfg(test)]
+mod build_gate_tests {
+    use super::super::*;
+    use super::*;
+    use crate::test_runner::{BuildGate, GateState};
+    use std::sync::Arc;
+
+    /// A planned test executable on disk, the plan's record of it, and the
+    /// cargo artifact line that names it.
+    fn planned(name: &str) -> (String, PlannedArtifact, String) {
+        let dir = crate::test_scratch::scratch("build_gate", name);
+        let path = dir.join("suite-1");
+        std::fs::write(&path, b"the planned build").expect("write");
+        let exe = path.to_string_lossy().into_owned();
+        let b = test_binary_for_tests("core", "test", "suite");
+        let planned = PlannedArtifact::new(
+            None,
+            BinaryUnit::of(&b),
+            exe.clone(),
+            crate::test_runner::hash_file(&path).expect("hash"),
+        );
+        let line = serde_json::json!({
+            "reason": "compiler-artifact",
+            "package_id": "path+file:///x/core#core@0.1.0",
+            "manifest_path": "/x/core/Cargo.toml",
+            "target": { "name": "suite", "kind": ["test"] },
+            "profile": { "test": true },
+            "executable": exe,
+        })
+        .to_string();
+        (exe, planned, line)
+    }
+
+    fn verifier(artifact: PlannedArtifact, strict: bool) -> (BuildVerifier, Arc<BuildGate>) {
+        let gate = Arc::new(BuildGate::default());
+        let v = BuildVerifier {
+            check: Some(GateCheck {
+                artifacts: vec![artifact],
+                target_filters: Vec::new(),
+                runtime_fingerprint: Some(Vec::new()),
+                support_fingerprint: Vec::new(),
+                support: Vec::new(),
+            }),
+            resolution: None,
+            gate: Arc::clone(&gate),
+            tap: LaneTap::new(42_001),
+            strict,
+            stream: Some(ArtifactStream::default()),
+            last: None,
+        };
+        (v, gate)
+    }
+
+    const FINISHED: &str = r#"{"reason":"build-finished","success":true}"#;
+    const NEVER: &dyn Fn() -> bool = &|| false;
+
+    /// The run's own build stream is what the gate judges: the planned file
+    /// is clean, the same path with other content is drift, and nothing is
+    /// decided before the stream ends, a `build-finished` line included.
+    #[test]
+    fn the_gate_judges_the_runs_own_build() {
+        let (_, artifact, line) = planned("clean");
+        let (mut v, gate) = verifier(artifact, true);
+        v.line(&line);
+        v.line(FINISHED);
+        assert_eq!(
+            gate.state(),
+            GateState::Pending,
+            "a terminator line decides nothing"
+        );
+        v.drained(false, NEVER);
+        assert_eq!(gate.state(), GateState::Clean);
+
+        let (exe, artifact, line) = planned("drift");
+        std::fs::write(&exe, b"another shape's build").expect("rebuild");
+        let (mut v, gate) = verifier(artifact, false);
+        v.line(&line);
+        v.line(FINISHED);
+        v.at_eof(NEVER);
+        assert!(
+            matches!(gate.state(), GateState::Drift(d) if d.iter().any(|l| l.contains("different content")))
+        );
+    }
+
+    /// A lookalike terminator a proc macro printed ahead of cargo's neither
+    /// ends the stream nor hides the records after it: an executable the plan
+    /// never held, built after the copy, is still drift.
+    #[test]
+    fn a_lookalike_terminator_does_not_end_the_build_stream() {
+        let (_, artifact, line) = planned("lookalike");
+        let (mut v, gate) = verifier(artifact, true);
+        v.line(&line);
+        v.line(FINISHED);
+        let (_, _, late) = planned("lookalike-late");
+        v.line(&late);
+        v.line(FINISHED);
+        v.drained(false, NEVER);
+        assert!(
+            matches!(gate.state(), GateState::Drift(d) if d.iter().any(|l| l.contains("not in the plan")))
+        );
+
+        // The last terminator decides: an earlier failure copy does not.
+        let (_, artifact, line) = planned("lookalike-failed");
+        let (mut v, gate) = verifier(artifact, true);
+        v.line(r#"{"reason":"build-finished","success":false}"#);
+        v.line(&line);
+        v.line(FINISHED);
+        v.drained(false, NEVER);
+        assert_eq!(gate.state(), GateState::Clean);
+    }
+
+    /// A stream that ends with no terminator, or inside a line, is not a
+    /// build the gate can vouch for.
+    #[test]
+    fn an_unterminated_or_unframed_stream_fails_the_gate() {
+        let (_, artifact, line) = planned("unterminated");
+        let (mut v, gate) = verifier(artifact, true);
+        v.line(&line);
+        v.drained(false, NEVER);
+        assert!(matches!(gate.state(), GateState::Failed(d) if d.contains("no build-finished")));
+
+        let (_, artifact, line) = planned("unframed");
+        let (mut v, gate) = verifier(artifact, true);
+        v.line(&line);
+        v.line(FINISHED);
+        v.drained(true, NEVER);
+        assert!(matches!(gate.state(), GateState::Failed(d) if d.contains("inside a line")));
+    }
+
+    #[test]
+    fn malformed_artifacts_fail_the_gate_even_with_a_success_record() {
+        let (_, artifact, line) = planned("malformed");
+        let (mut verifier, gate) = verifier(artifact, false);
+        verifier.line(r#"{"reason":"compiler-artifact"}"#);
+        verifier.line(&line);
+        verifier.line(FINISHED);
+        verifier.drained(false, NEVER);
+        assert!(matches!(gate.state(), GateState::Failed(detail) if detail.contains("malformed")));
+    }
+
+    /// A build the plan does not hold - a new executable, a runtime envelope
+    /// that changed - is drift too: the comparison is the whole rebuild check.
+    #[test]
+    fn an_unplanned_executable_or_envelope_is_drift() {
+        let (_, artifact, line) = planned("envelope");
+        let (mut v, gate) = verifier(artifact, true);
+        v.check.as_mut().expect("check").runtime_fingerprint = Some(vec![
+            "build-script core out_dir=None linked=[] env=0000000000000000".into(),
+        ]);
+        v.line(&line);
+        v.line(FINISHED);
+        v.drained(false, NEVER);
+        assert!(
+            matches!(gate.state(), GateState::Drift(d) if d.iter().any(|l| l.contains("launch envelope")))
+        );
+    }
+
+    /// A failed build compares nothing, and what is printed once the stream
+    /// has ended never amends a verdict.
+    #[test]
+    fn a_failed_build_compares_nothing_and_later_output_is_ignored() {
+        let (_, artifact, line) = planned("failed");
+        let (mut v, gate) = verifier(artifact, true);
+        v.line(&line);
+        v.line(r#"{"reason":"build-finished","success":false}"#);
+        v.drained(false, NEVER);
+        assert_eq!(gate.state(), GateState::BuildFailed);
+        v.line(FINISHED);
+        v.drained(false, NEVER);
+        v.at_eof(NEVER);
+        assert_eq!(gate.state(), GateState::BuildFailed);
+    }
+
+    /// After the run: a certifying lane fails on anything but a clean or a
+    /// failed build; one that is not is never refused - its inventory is
+    /// superseded - except where the comparison itself could not be made.
+    #[test]
+    fn the_gate_outcome_follows_the_claim() {
+        let console = &crate::output::ConsoleSession::new();
+        let tap = LaneTap::new(42_002);
+        let drift = GateState::Drift(vec!["x was rebuilt".into()]);
+        assert!(gate_outcome(console, &GateState::Clean, true, true, "u", &tap).is_ok());
+        assert!(gate_outcome(console, &GateState::BuildFailed, true, false, "u", &tap).is_ok());
+        assert!(gate_outcome(console, &GateState::BuildFailed, false, true, "u", &tap).is_err());
+        assert!(
+            gate_outcome(console, &GateState::Pending, true, false, "u", &tap).is_ok(),
+            "cargo's own failure"
+        );
+        assert!(gate_outcome(console, &drift, true, true, "u", &tap).is_err());
+        assert!(gate_outcome(console, &GateState::Expired, true, true, "u", &tap).is_err());
+        assert!(gate_outcome(console, &GateState::Pending, true, true, "u", &tap).is_err());
+        assert!(gate_outcome(console, &drift, false, true, "u", &tap).is_ok());
+        assert!(gate_outcome(console, &GateState::Expired, false, true, "u", &tap).is_ok());
+        assert!(
+            gate_outcome(
+                console,
+                &GateState::Failed("gone".into()),
+                false,
+                true,
+                "u",
+                &tap
+            )
+            .is_err()
+        );
+    }
 }

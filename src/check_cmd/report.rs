@@ -151,7 +151,11 @@ pub(super) fn conventions_open(console: &ConsoleSession) {
 /// Close the conventions group and print its one line. Silent when no
 /// convention phase ran (all skipped or inert), and on a failing group - the
 /// failing phase already printed its own detail, and the verdict names it.
-pub(super) fn conventions_close(console: &ConsoleSession, passed: bool, elapsed: std::time::Duration) {
+pub(super) fn conventions_close(
+    console: &ConsoleSession,
+    passed: bool,
+    elapsed: std::time::Duration,
+) {
     let Some(passes) = with_report(console, |r| r.conventions.take()).flatten() else {
         return;
     };
@@ -172,7 +176,12 @@ pub(super) fn conventions_close(console: &ConsoleSession, passed: bool, elapsed:
     ));
 }
 
-pub(super) fn note_tests(console: &ConsoleSession, passed: usize, ignored: usize, filtered_out: usize) {
+pub(super) fn note_tests(
+    console: &ConsoleSession,
+    passed: usize,
+    ignored: usize,
+    filtered_out: usize,
+) {
     with_report(console, |r| {
         r.test.passed += passed;
         r.test.ignored += ignored;
@@ -242,7 +251,11 @@ pub(super) fn flush_warnings(console: &ConsoleSession, sweeps_run: usize) {
 }
 
 /// The test phase's grouped green line.
-pub(super) fn print_test_line(console: &ConsoleSession, sweeps_run: usize, elapsed: std::time::Duration) {
+pub(super) fn print_test_line(
+    console: &ConsoleSession,
+    sweeps_run: usize,
+    elapsed: std::time::Duration,
+) {
     let Some(t) = with_report(console, |r| std::mem::take(&mut r.test)) else {
         return;
     };

@@ -1439,7 +1439,10 @@ mod journal_tests {
         let first_paths = first.journal().open(console, &dir, &plan("100-1")).unwrap();
         let old = LaneTap::for_run(0, Some(&first));
         let second = Arc::new(CheckRun::new(None));
-        let second_paths = second.journal().open(console, &dir, &plan("100-2")).unwrap();
+        let second_paths = second
+            .journal()
+            .open(console, &dir, &plan("100-2"))
+            .unwrap();
         let live = LaneTap::for_run(0, Some(&second));
 
         old.record(JournalRecord::LaneStarted { lane: 0 });

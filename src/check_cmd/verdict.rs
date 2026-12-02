@@ -887,3 +887,47 @@ mod failure_exit_tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod verdict_line_tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::too_many_lines,
+        clippy::useless_vec
+    )]
+    use super::*;
+
+    /// A `cargo::` `allow_exact` entry never reaches a build, so the verdict
+    /// line does not claim it widens there - not even beside entries that do.
+    #[test]
+    fn the_verdict_line_calls_cargo_allow_exact_entries_sited() {
+        let sited = |s: &str| SitedAllow::parse(s).unwrap();
+        let lints = |exact: Vec<SitedAllow>| crate::config::LintsConfig {
+            allow: Vec::new(),
+            allow_exact: exact,
+        };
+        let cargo_only = verdict_context(
+            &None,
+            1,
+            &lints(vec![sited("cargo::unused_dependencies@a/Cargo.toml")]),
+        );
+        assert!(
+            cargo_only.contains("allow_exact: cargo::unused_dependencies (sited)"),
+            "{cargo_only}"
+        );
+        let mixed = verdict_context(
+            &None,
+            1,
+            &lints(vec![
+                sited("cargo::unused_dependencies@a/Cargo.toml"),
+                sited("dead_code@src/a.rs"),
+            ]),
+        );
+        assert!(
+            mixed.contains("allow_exact: dead_code, cargo::unused_dependencies (sited)"),
+            "{mixed}"
+        );
+    }
+}

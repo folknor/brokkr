@@ -18,7 +18,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::build;
-use crate::cargo_json;
 use crate::config::{
     Cadence, Certifies, CheckEntry, Claim, DependencyRule, GremlinsConfig, HeaderConfig, LintSweep,
     LintsConfig, ManifestConfig, QuarantineEntry, RustdocConfig, ScriptCheck, SitedAllow, Stage,
@@ -941,21 +940,6 @@ fn prose_only_skips(
         &format!("markdown-only tree: running {kept} (--force-rust to check the build too)"),
     );
     Ok(skipped)
-}
-
-/// A captured `cargo` launched by `check`/`test`/`clippy`: the cargo spawn
-/// profile, naming the phase in flight so a `[cargo_env]` failure is
-/// attributed to it.
-fn run_check_cargo(
-    console: &ConsoleSession,
-    args: &[&str],
-    cwd: &Path,
-    env: &[(&str, &str)],
-) -> Result<output::CapturedOutput, DevError> {
-    let phase = current_phase();
-    let captured = output::run_cargo(console, args, cwd, env, phase)?;
-    runtime_budget::cargo(&captured, phase, Some(captured.elapsed), false);
-    Ok(captured)
 }
 
 /// A foreground error keeps its own phase after the live clock closes.
