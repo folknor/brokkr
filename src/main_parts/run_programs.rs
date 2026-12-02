@@ -171,3 +171,88 @@ pub(super) fn program_features(program: &ProgramArgs) -> FeatureArgs<'_> {
         no_default: program.no_default_features,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::RunRequest;
+    use crate::build::RustProfile;
+    use crate::cli::{ProgramArgs, RunCmd};
+    use crate::error::DevError;
+    use crate::output::ConsoleSession;
+    use crate::project::Detection;
+
+    /// A project whose corpus program owns the `corpus` profile for `run`
+    /// and its harness peer, under a `[bin] debug` default that would
+    /// otherwise build dev.
+    fn corpus_project(name: &str) -> Detection {
+        let root = crate::test_scratch::scratch("run_programs", name);
+        std::fs::write(
+            root.join("brokkr.toml"),
+            "project = \"corpus\"\n\
+             [bin]\ndebug = true\n\
+             [program.corpus]\nbin = \"corpus\"\nargs = [\"run\"]\n\
+             [program.corpus.command.run]\nprofile = \"corpus\"\nwith = [\"corpus-harness\"]\n",
+        )
+        .unwrap();
+        Detection::load(&ConsoleSession::new(), root.clone(), root).unwrap()
+    }
+
+    fn run_cmd(program: ProgramArgs) -> RunCmd {
+        RunCmd {
+            name: Some("corpus".into()),
+            bin: None,
+            program,
+            args: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_program_fixes_its_profile_for_itself_and_its_peers() {
+        let detection = corpus_project("fixed_profile");
+        let console = &ConsoleSession::new();
+        let corpus = RustProfile::parse("corpus").unwrap();
+        for program in [
+            ProgramArgs::default(),
+            ProgramArgs {
+                profile: Some(corpus.clone()),
+                ..ProgramArgs::default()
+            },
+        ] {
+            let run = run_cmd(program);
+            let Ok(RunRequest::Cargo(cargo)) = RunRequest::resolve(console, &run, Some(&detection))
+            else {
+                panic!("the corpus program resolves to a Cargo run");
+            };
+            assert_eq!(cargo.profile.as_ref(), Some(&corpus));
+            let peers: Vec<_> = cargo.peers.iter().map(|peer| peer.name).collect();
+            assert_eq!(peers, ["corpus-harness"]);
+        }
+    }
+
+    #[test]
+    fn a_program_refuses_a_conflicting_profile_selection() {
+        let detection = corpus_project("conflicting_profile");
+        let console = &ConsoleSession::new();
+        for program in [
+            ProgramArgs {
+                debug: true,
+                ..ProgramArgs::default()
+            },
+            ProgramArgs {
+                release: true,
+                ..ProgramArgs::default()
+            },
+            ProgramArgs {
+                profile: Some(RustProfile::parse("dev").unwrap()),
+                ..ProgramArgs::default()
+            },
+        ] {
+            let run = run_cmd(program);
+            assert!(matches!(
+                RunRequest::resolve(console, &run, Some(&detection)),
+                Err(DevError::Refused(_))
+            ));
+        }
+    }
+}

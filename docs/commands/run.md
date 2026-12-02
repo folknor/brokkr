@@ -355,7 +355,12 @@ worktree, so the commit's own manifests, tracked lockfile and `.cargo`
 config decide what is compiled. The program runs in the live tree, so
 relative paths in its arguments, and any cache or data it reads relative to
 its working directory, resolve against the same directory as the plain
-`run` it is compared against. That doesn't guarantee identical inputs. A
+`run` it is compared against. A historical build uses the configuration
+resolved at startup: the user-wide layer, the live `brokkr.toml` and its
+includes. brokkr never loads the commit's `brokkr.toml`, so one this brokkr
+would reject doesn't block the build. The live `[cargo_env]` entries are
+evaluated in the worktree, where an entry the old checkout can't satisfy
+still fails. That doesn't guarantee identical inputs. A
 default can change between the two builds, and a path the build embeds, one
 rooted on `CARGO_MANIFEST_DIR`, points into the worktree. A program that
 asks git about its working directory sees the live checkout, not `REF`.
