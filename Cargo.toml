@@ -1,8 +1,18 @@
+# The root package is the workspace's only member today; the internal crates
+# split out of it join as members beside it. Members inherit the edition,
+# license and lint policy below.
+[workspace]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0"
+
 [package]
 name = "brokkr"
 version = "0.1.0"
-edition = "2024"
-license = "Apache-2.0"
+edition.workspace = true
+license.workspace = true
 description = "Shared development tooling for multiple Rust and data projects"
 # Every bin is declared explicitly below; without this, target
 # auto-discovery would also pick up the files under src/bin/ under their
@@ -140,7 +150,11 @@ libc = "0.2.191"
 # its wait expires when the test says, not when the scheduler does.
 tokio = { version = "1.54.1", features = ["test-util"] }
 
-[lints.clippy]
+[lints]
+workspace = true
+
+# build.rs lints the launch helper with this table too (src/build_info/helper_lint.rs).
+[workspace.lints.clippy]
 print_stdout = "deny"
 print_stderr = "deny"
 uninlined_format_args = "deny"

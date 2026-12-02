@@ -36,7 +36,11 @@ FILES = {
     # construction drift from the engine's (pkg::rlib/target vs plain pkg)
     # and orphan every lib pair only the engine lane covered. With this in
     # the fixture, that exact regression turns the gate scenario red.
+    # Its own `[workspace]`: it sits inside this checkout, whose root is a
+    # workspace that does not list it, and cargo refuses such a package.
     "Cargo.toml": """\
+[workspace]
+
 [package]
 name = "nsmoke"
 version = "0.1.0"

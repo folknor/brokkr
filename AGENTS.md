@@ -41,7 +41,7 @@ The `docs/` files are also compiled into the binary as `brokkr man <topic>` (bar
 
 ## Architecture
 
-Single crate: the `brokkr` binary, plus the `brokkr-rustc-guard` and `brokkr-results-server` bins, which include shared sources by path, and the self-contained `brokkr-fstrim` helper. No workspace. Each file's `//!` module doc (a `//` head comment in an `include!`d file) says what it owns; read it before changing the file. The landmarks:
+Single crate: the `brokkr` binary, plus the `brokkr-rustc-guard` and `brokkr-results-server` bins, which include shared sources by path, and the self-contained `brokkr-fstrim` helper. The root `Cargo.toml` is also the workspace root; the package is its only member, and future members inherit `[workspace.package]` and `[workspace.lints]`. Each file's `//!` module doc (a `//` head comment in an `include!`d file) says what it owns; read it before changing the file. The landmarks:
 
 - `src/main.rs`, `src/main_parts/` - startup and dispatch. `src/cli/` - clap schema, and `visibility.rs`'s `CommandSpec` catalogue, which drives the project gate, help visibility, lock policy, worktree selection and man topics.
 - `src/check_cmd/`, `src/test_runner/`, `src/test_cmd/`, `src/build_purpose/` - the check/test/clippy pipeline.

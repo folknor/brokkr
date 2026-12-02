@@ -4,7 +4,8 @@
 //! not by Cargo, so `cargo clippy` never sees it as a crate. Under `cargo
 //! clippy` the build script runs one extra metadata-only compile of it through
 //! the `clippy-driver` Cargo hands build scripts as `RUSTC_WORKSPACE_WRAPPER`,
-//! with these flags: the manifest's `[lints.clippy]` table first, as Cargo
+//! with these flags: the manifest's Clippy lints first (its own or, through
+//! `[lints] workspace = true`, `[workspace.lints.clippy]`), as Cargo
 //! renders it for every other unit, then the lint-level controls the caller
 //! passed after `--`.
 //!
@@ -29,16 +30,35 @@ pub(crate) fn is_clippy_driver(wrapper: &std::path::Path) -> bool {
         .is_some_and(|stem| stem == "clippy-driver")
 }
 
-/// The manifest's `[lints.clippy]` entries as rustc flags, in Cargo's order:
-/// ascending priority, then name. A value is a level string or a table with
-/// `level` and an optional `priority`.
+/// The manifest's Clippy lints as rustc flags, in Cargo's order: ascending
+/// priority, then name. A value is a level string or a table with `level` and
+/// an optional `priority`.
+///
+/// `[lints] workspace = true` inherits `[workspace.lints.clippy]`. The package
+/// is its own workspace root, so the table is read from the same manifest; an
+/// inheriting manifest without `[workspace.lints]` is refused rather than
+/// linting the helper with no policy at all.
 pub(crate) fn manifest_lint_flags(manifest: &toml::Table) -> Result<Vec<String>, String> {
-    let Some(table) = manifest.get("lints").and_then(|lints| lints.get("clippy")) else {
+    let Some(lints) = manifest.get("lints") else {
+        return Ok(Vec::new());
+    };
+    let (table, origin) = if lints.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
+        let inherited = manifest
+            .get("workspace")
+            .and_then(|workspace| workspace.get("lints"))
+            .ok_or_else(|| {
+                "Cargo.toml inherits workspace lints but has no [workspace.lints]".to_owned()
+            })?;
+        (inherited.get("clippy"), "[workspace.lints.clippy]")
+    } else {
+        (lints.get("clippy"), "[lints.clippy]")
+    };
+    let Some(table) = table else {
         return Ok(Vec::new());
     };
     let table = table
         .as_table()
-        .ok_or_else(|| "Cargo.toml [lints.clippy] is not a table".to_owned())?;
+        .ok_or_else(|| format!("Cargo.toml {origin} is not a table"))?;
     let mut entries = Vec::with_capacity(table.len());
     for (name, value) in table {
         let (level, priority) = match value {
@@ -146,6 +166,30 @@ mod tests {
         let bad: toml::Table = toml::from_str("[lints.clippy]\nx = \"loud\"\n").unwrap();
         assert!(manifest_lint_flags(&bad).is_err());
         assert!(manifest_lint_flags(&toml::Table::new()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn inherited_lints_render_like_the_package_table() {
+        let own: toml::Table = toml::from_str(
+            "[lints.clippy]\n\
+             zeta = \"deny\"\n\
+             pedantic = { level = \"allow\", priority = -1 }\n",
+        )
+        .unwrap();
+        let inherited: toml::Table = toml::from_str(
+            "[workspace.lints.clippy]\n\
+             zeta = \"deny\"\n\
+             pedantic = { level = \"allow\", priority = -1 }\n\
+             [lints]\n\
+             workspace = true\n",
+        )
+        .unwrap();
+        assert_eq!(
+            manifest_lint_flags(&inherited).unwrap(),
+            manifest_lint_flags(&own).unwrap()
+        );
+        let orphan: toml::Table = toml::from_str("[lints]\nworkspace = true\n").unwrap();
+        assert!(manifest_lint_flags(&orphan).is_err());
     }
 
     #[test]

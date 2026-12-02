@@ -16,6 +16,14 @@ end"""
 [test]
 debug = true
 default_package = "brokkr"
+
+# Every workspace member inherits the root's lint policy. The phase parses
+# every selected manifest, but the inheritance rule applies only to one with
+# an authored [lib] or [[bin]] table, so a member declares its targets
+# explicitly.
+[manifest]
+lints_workspace_required = true
+
 # Rustdoc is the one compiler pass clippy and the tests never run, so a broken
 # intra-doc link in a module header rots unseen. brokkr is a binary crate whose
 # doc comments are written for its own developers, so private items are

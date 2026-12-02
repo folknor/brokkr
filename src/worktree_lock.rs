@@ -58,17 +58,23 @@ pub fn conventional(root: &Path) -> bool {
     let Ok(manifest) = text.parse::<toml::Table>() else {
         return false;
     };
-    if manifest.contains_key("workspace") {
-        return true;
-    }
     // A package naming no workspace may still be an implicit member of one
     // above it. Scan above the slot container too. An uncertain ancestor
     // makes seeding unsafe, so leave that layout to Cargo.
+    own_root(&manifest, || root.ancestors().skip(1).any(may_declare_workspace))
+}
+
+/// Whether a manifest is its own workspace root: it declares `[workspace]`,
+/// or it is a package naming no workspace with none possible above it.
+fn own_root(manifest: &toml::Table, ancestor_may_declare: impl FnOnce() -> bool) -> bool {
+    if manifest.contains_key("workspace") {
+        return true;
+    }
     manifest
         .get("package")
         .and_then(toml::Value::as_table)
         .is_some_and(|package| !package.contains_key("workspace"))
-        && !root.ancestors().skip(1).any(may_declare_workspace)
+        && !ancestor_may_declare()
 }
 
 /// A manifest we cannot inspect cannot establish standalone layout. A
@@ -278,11 +284,14 @@ mod tests {
     #[test]
     fn a_root_workspace_or_standalone_package_is_conventional() {
         assert!(conventional(&tree("ws", "[workspace]\nmembers = []\n")));
-        assert!(conventional(&tree("pkg", "[package]\nname = \"a\"\n")));
-        assert!(!conventional(&tree(
-            "member",
-            "[package]\nname = \"a\"\nworkspace = \"..\"\n"
-        )));
+        // The scratch sits inside this checkout, whose root is a workspace,
+        // so the package rules are judged apart from the host's ancestors.
+        let package: toml::Table = toml::from_str("[package]\nname = \"a\"\n").expect("toml");
+        assert!(own_root(&package, || false));
+        assert!(!own_root(&package, || true));
+        let member: toml::Table =
+            toml::from_str("[package]\nname = \"a\"\nworkspace = \"..\"\n").expect("toml");
+        assert!(!own_root(&member, || false));
         assert!(!conventional(&tree("none", "[dependencies]\n")));
         let outer = tree("outer", "[workspace]\nmembers = [\"inner\"]\n");
         let inner = outer.join("inner");
