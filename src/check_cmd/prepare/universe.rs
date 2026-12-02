@@ -5,10 +5,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::super::accounting::{BinaryUnit, LaneIdx, LaneKind, Lanes};
+use super::super::accounting::BinaryUnit;
 use super::super::artifacts::{BuildRuntimeIndex, TestBinary};
 use super::super::cargo_call::test_binaries_as_selected;
 use super::super::direct_runtime::{DirectRuntime, binary_list};
+use super::super::lanes::{LaneIdx, LaneKind, Lanes};
 use super::super::selection::{
     CargoSelectionPurpose, PhaseSelection, Resolution, ResolutionRun, ShapeId,
     cargo_selection_args, lane_kind,

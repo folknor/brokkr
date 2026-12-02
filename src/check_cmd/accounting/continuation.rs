@@ -22,8 +22,9 @@
 use std::collections::BTreeSet;
 
 use super::super::Resolution;
+use super::super::lanes::{LaneIdx, LaneKind};
 use super::journal::{JournalRecord, TerminationCause};
-use super::plan::{AccountingPlan, BinaryUnit, ExecutionId, Inventory, LaneIdx, LaneKind};
+use super::plan::{AccountingPlan, BinaryUnit, ExecutionId, Inventory};
 use super::reconcile::{Accounted, Detail, Outcome, Reconciliation};
 use crate::output;
 

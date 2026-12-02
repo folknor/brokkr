@@ -135,15 +135,43 @@ pub(crate) struct CheckPlan<'a> {
     /// The `[[script_check]]` entries the claim owes.
     pub(super) owed_scripts: Vec<ScriptCheck>,
     pub(super) sweeps: RunSweeps,
-    pub(super) doc_only_rules: Result<(), DevError>,
-    /// The ambient planning snapshot the audit uses for Cargo's bare
-    /// selection when workspace doctests are owed. The run checks the live tree.
-    pub(super) workspace_doctests: Option<std::sync::Arc<crate::cargo::metadata::CargoMetadata>>,
+    /// The doc-only lane rules' refusal, raised at the build boundary by
+    /// [`CheckPlan::doc_refusal`].
+    doc_only_refusal: Option<String>,
+    /// The ambient planning snapshot, present exactly when workspace
+    /// doctests are owed. The audit reads Cargo's bare selection from it; the
+    /// run asks the live tree.
+    workspace_doctests: Option<std::sync::Arc<crate::cargo::metadata::CargoMetadata>>,
     /// Serial lanes run doctests inline.
     pub(super) doctests: bool,
     pub(super) serial_builds: bool,
     pub(super) diagnostic_serial_builds: bool,
     pub(super) selections: CheckSelections,
+}
+
+// The fields `phase` runs from stay `pub(super)`: `plan_check` is the one
+// constructor, `cmd_check` reads the plan whole, and accessors would add a hop
+// with no rule behind it. Only the doc refusal is an operation, because the
+// run and the audit apply it from two sources.
+impl CheckPlan<'_> {
+    /// The doc refusals raised at the build-phase boundary, after the
+    /// convention phases: a doc-only lane rule first, then, when workspace
+    /// doctests are owed, the workspace-shaped carrier rule. `whole` answers
+    /// whether Cargo's bare selection is the whole workspace. The audit
+    /// answers from the planning snapshot, the run from the live tree,
+    /// because a script stage can change workspace defaults in between.
+    pub(super) fn doc_refusal(
+        &self,
+        whole: impl FnOnce(&crate::cargo::metadata::CargoMetadata) -> Result<bool, DevError>,
+    ) -> Result<(), DevError> {
+        if let Some(message) = &self.doc_only_refusal {
+            return Err(DevError::Config(message.clone()));
+        }
+        let Some(snapshot) = &self.workspace_doctests else {
+            return Ok(());
+        };
+        verify_workspace_doc_carrier(self.sweeps.tested(), self.doctests, whole(snapshot)?)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -390,8 +418,8 @@ pub(super) fn plan_check<'a>(
         schedule.skips[Phase::Prepare as usize] = Some(PhaseSkip::TestRefused);
     }
     // Keep the refusal for the existing boundary after the convention phases.
-    let doc_only_rules =
-        verify_doc_only_rules(sweeps.tested(), &selections.test, i.extra_args, claim);
+    let doc_only_refusal =
+        verify_doc_only_rules(sweeps.tested(), &selections.test, i.extra_args, claim).err();
     announce_package_rules(console, sweeps.linted(), &selections, narrate);
     // The host note is advisory. Lane preflight observes Cargo inputs after
     // script stages that can write them. Support and harness evidence comes
@@ -423,7 +451,7 @@ pub(super) fn plan_check<'a>(
         schedule,
         owed_scripts,
         sweeps,
-        doc_only_rules,
+        doc_only_refusal,
         workspace_doctests,
         doctests,
         serial_builds,
@@ -486,18 +514,9 @@ pub(crate) fn cmd_check_audit(
             for line in narration.iter().chain(&plan_lines(&plan, plan_inputs, a)) {
                 console.run_msg(&format!("  {line}"));
             }
-            let doctests = match (&plan.doc_only_rules, &plan.workspace_doctests) {
-                (Err(error), _) => Some(error.to_string()),
-                (Ok(()), Some(metadata)) => verify_workspace_doc_carrier(
-                    plan.sweeps.tested(),
-                    plan.doctests,
-                    metadata.members_are_all_default(),
-                )
-                .err()
-                .map(|error| error.to_string()),
-                (Ok(()), None) => None,
-            };
-            if let Some(error) = doctests {
+            // The audit judges the planning snapshot.
+            if let Err(error) = plan.doc_refusal(|snapshot| Ok(snapshot.members_are_all_default()))
+            {
                 findings.push(format!("check refuses before the build phases: {error}"));
             }
         }
@@ -1482,7 +1501,7 @@ fn verify_doc_only_rules(
     test: &PhaseSelection,
     extra_args: &[String],
     claim: Claim,
-) -> Result<(), DevError> {
+) -> Result<(), String> {
     let is_doc_only = |s: &PlannedSweep| matches!(s.lane_exec(), LaneExec::DocOnly { .. });
     // The execution-compatibility rules judge only the doc-only lanes this
     // invocation will attempt: a lane the Test selection excludes (an
@@ -1497,13 +1516,13 @@ fn verify_doc_only_rules(
     if let Some(first) = attempted.peek() {
         let (selectors, _) = ForwardedArgs::parse(extra_args).partition_targets();
         if !selectors.is_empty() {
-            return Err(DevError::Config(format!(
+            return Err(format!(
                 "sweep '{}' is doc-only (`cargo test --doc`, an exclusive selector), and the \
                  forwarded args carry the target selector(s) {}. Drop them, or run a profile \
                  without the doc-only sweep.",
                 first.label,
                 selectors.join(" ")
-            )));
+            ));
         }
         for s in attempted {
             // Isolation cannot reach a doc-only lane at all (`LaneExec`
@@ -1512,12 +1531,12 @@ fn verify_doc_only_rules(
                 .threads()
                 .is_some_and(Threads::is_cargo_mediated)
             {
-                return Err(DevError::Config(format!(
+                return Err(format!(
                     "sweep '{}' is doc-only but its profile sets `isolation = \"process\"` or \
                      `test_threads`; a doc-only sweep runs serially through cargo's own `--doc` \
                      invocation. Put the doc twin in its own lane without run shaping.",
                     s.label
-                )));
+                ));
             }
         }
     }
@@ -1531,13 +1550,13 @@ fn verify_doc_only_rules(
             || !filters.exclude.is_empty()
             || filters.include_ignored
         {
-            return Err(DevError::Config(format!(
+            return Err(format!(
                 "sweep '{}' is doc-only and inherits `skip`/`only`/`tests` filters from its \
                  profile, under a \"complete\" claim. Doctests cannot be enumerated, so those \
                  filters could never be audited for liveness. Compose the doc twin as its own \
                  lane without filters.",
                 s.label
-            )));
+            ));
         }
     }
     Ok(())
@@ -1553,7 +1572,7 @@ fn verify_doc_only_rules(
 /// member no lane selects is in none of them: without a workspace-shaped
 /// carrier its doctests would stop running unseen - the audit cannot see
 /// doctests, so this structural rule is the only guard.
-pub(super) fn verify_workspace_doc_carrier(
+fn verify_workspace_doc_carrier(
     sweeps: &[PlannedSweep],
     doctests: bool,
     whole: bool,

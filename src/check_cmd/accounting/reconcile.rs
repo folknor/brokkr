@@ -5,10 +5,11 @@ use std::fmt::{self, Display, Formatter};
 use std::path::Path;
 
 use super::super::Resolution;
+use super::super::lanes::LaneIdx;
 use super::journal::{
     JournalReader, JournalRecord, StreamOrigin, Termination, TerminationCause, TerminationScope,
 };
-use super::plan::{AccountingPlan, BinaryUnit, ExecutionId, Inventory, LaneIdx, PairId};
+use super::plan::{AccountingPlan, BinaryUnit, ExecutionId, Inventory, PairId};
 use crate::test_runner::{
     ExecutionFailure, ExecutionOutcome, KillCause, LaneVerdict, ObsEvent, ProtocolIssue,
     StderrCaptureLoss, StreamEnd, StreamOutcome, StreamSource, TestResult, lane_verdict,
@@ -1505,7 +1506,8 @@ fn reconcile_records(
 
 #[cfg(test)]
 mod tests {
-    use super::super::plan::{LaneKind, LaneRecord};
+    use super::super::super::lanes::LaneKind;
+    use super::super::plan::LaneRecord;
     use super::*;
 
     #[test]

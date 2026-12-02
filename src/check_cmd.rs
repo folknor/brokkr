@@ -58,7 +58,6 @@ use phase_type::PhaseFailure;
 mod check_plan;
 pub(crate) use check_plan::{AuditInputs, CHECK_PLAN_POLICIES, PlanInputs, cmd_check_audit};
 mod phase;
-use phase::RunReport;
 pub(crate) use phase::{cmd_check, cmd_check_selected};
 mod diagnostics;
 use diagnostics::{run_clippy_phase, run_rustdoc_phase};
@@ -83,6 +82,9 @@ pub(crate) use selection::{
     plan_sweep,
 };
 pub(crate) use selection::{CargoSelectionPurpose, cargo_selection_args, support_selection_args};
+use selection::{lane_runs_doctests, lane_runs_doctests_with_args};
+mod lanes;
+pub(crate) use lanes::{LaneIdx, LaneKind, Lanes};
 #[cfg(test)]
 pub(crate) use selection::{package_args, resolve_planned_sweep, resolve_unification};
 mod artifacts;

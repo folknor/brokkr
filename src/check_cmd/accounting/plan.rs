@@ -1,102 +1,18 @@
-// Plan types, the persisted lane wire form, and plan-domain predicates.
+//! The accounting plan: its types, the persisted lane wire form, and the
+//! artifact drift check against it.
+//!
+//! The plan records what selection decided, so it reads `selection`'s
+//! identities and never the reverse. Lane addressing and `LaneKind` are
+//! `lanes`'s; the doctest predicates are `selection`'s.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Display, Formatter};
 
 use super::super::artifacts::TestBinary;
-use super::super::selection::{
-    DeclaredShape, ForwardedArgs, Resolution, ShapeId, lane_kind, lane_selects_only_doctests,
-    serial_has_explicit_targets,
-};
+use super::super::lanes::{LaneIdx, LaneKind};
+use super::super::selection::{DeclaredShape, Resolution, ShapeId};
 use crate::profile::PlannedSweep;
-
-/// Index of one lane in the invocation's ordered plan.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
-)]
-#[serde(transparent)]
-pub(crate) struct LaneIdx(usize);
-
-impl LaneIdx {
-    pub(crate) fn new(value: usize) -> Self {
-        Self(value)
-    }
-
-    pub(crate) fn get(self) -> usize {
-        self.0
-    }
-}
-
-impl From<LaneIdx> for usize {
-    fn from(value: LaneIdx) -> Self {
-        value.get()
-    }
-}
-
-/// Values whose identity is their position in the invocation's sweep list.
-/// Construction always walks that source list, and callers address entries
-/// with `LaneIdx` rather than a raw integer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Lanes<T> {
-    entries: Vec<T>,
-}
-
-impl<T> Lanes<T> {
-    pub(crate) fn from_sweeps<S>(sweeps: &[S], mut make: impl FnMut(LaneIdx, &S) -> T) -> Self {
-        Self {
-            entries: sweeps
-                .iter()
-                .enumerate()
-                .map(|(index, sweep)| make(LaneIdx::new(index), sweep))
-                .collect(),
-        }
-    }
-
-    pub(crate) fn try_from_sweeps<S, E>(
-        sweeps: &[S],
-        mut make: impl FnMut(LaneIdx, &S) -> Result<T, E>,
-    ) -> Result<Self, E> {
-        let mut entries = Vec::with_capacity(sweeps.len());
-        for (index, sweep) in sweeps.iter().enumerate() {
-            entries.push(make(LaneIdx::new(index), sweep)?);
-        }
-        Ok(Self { entries })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub(crate) fn get(&self, lane: LaneIdx) -> Option<&T> {
-        self.entries.get(lane.get())
-    }
-
-    pub(crate) fn get_mut(&mut self, lane: LaneIdx) -> Option<&mut T> {
-        self.entries.get_mut(lane.get())
-    }
-
-    pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
-        self.entries.iter()
-    }
-
-    pub(crate) fn iter_with<'a, 'b: 'a, S>(
-        &'a self,
-        sweeps: &'b [S],
-    ) -> impl Iterator<Item = (LaneIdx, &'b S, &'a T)> + 'a {
-        assert_eq!(
-            self.entries.len(),
-            sweeps.len(),
-            "lane data must match its sweep list"
-        );
-        sweeps
-            .iter()
-            .zip(&self.entries)
-            .enumerate()
-            .map(|(i, (sweep, entry))| (LaneIdx::new(i), sweep, entry))
-    }
-}
 
 /// xxh3-64 content fingerprint. Its serde form remains the same hexadecimal
 /// string used by the existing plan record.
@@ -343,22 +259,6 @@ pub(crate) struct ExecutionId {
     pub(crate) lane: LaneIdx,
     pub(crate) attempt: u32,
     pub(crate) pair: PairId,
-}
-
-/// How a lane executes its tests.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum LaneKind {
-    /// `cargo test`, every harness isolated by the shim.
-    Serial,
-    /// Prebuilt binaries executed concurrently.
-    Parallel,
-    /// One process per test.
-    Isolated,
-    /// The nextest engine.
-    Nextest,
-    /// `cargo test --doc`: doctests only, no binary executions.
-    DocOnly,
 }
 
 /// One planned test executable: where it is and what it was, so a lane can
@@ -823,26 +723,6 @@ impl AccountingPlan {
     }
 }
 
-/// Doctest policy for complete claims, which refuse forwarded arguments.
-pub(crate) fn lane_runs_doctests(sweep: &PlannedSweep, doctests: bool) -> bool {
-    lane_runs_doctests_with_args(sweep, doctests, &ForwardedArgs::parse(&[]))
-}
-
-/// Cargo's default doctest pass is absent for an explicit target selector.
-/// A positional TESTNAME only filters it: rustdoc still runs. An explicit
-/// `--doc` selects only doctests.
-pub(crate) fn lane_runs_doctests_with_args(
-    sweep: &PlannedSweep,
-    doctests: bool,
-    forwarded: &ForwardedArgs,
-) -> bool {
-    !forwarded.no_run()
-        && (lane_selects_only_doctests(sweep, forwarded)
-            || (lane_kind(sweep) == LaneKind::Serial
-                && doctests
-                && !serial_has_explicit_targets(sweep, forwarded)))
-}
-
 /// Every way the artifacts a lane is about to run differ from the ones the
 /// plan enumerated: a planned executable missing or rebuilt with other
 /// content, or an executable the plan never saw. Path AND content, because a
@@ -920,53 +800,5 @@ mod wire_tests {
         expected["doc_required"] = serde_json::json!([]);
         assert_eq!(serde_json::to_value(lane)?, expected);
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod doctest_selection_tests {
-    #![allow(
-        clippy::unwrap_used,
-        clippy::expect_used,
-        clippy::panic,
-        clippy::too_many_lines,
-        clippy::useless_vec
-    )]
-    use super::*;
-
-    #[test]
-    fn doctest_accounting_follows_serial_cargo_selection() {
-        let sweep = PlannedSweep::from(crate::profile::SweepDecl::default());
-        for (args, inline, runs, only) in [
-            (&[][..], false, false, false),
-            (&[][..], true, true, false),
-            (&["--test", "integration"][..], true, false, false),
-            (&["--test=integration"][..], true, false, false),
-            (&["matching_test"][..], true, true, false),
-            (&["--features", "serde"][..], true, true, false),
-            (
-                &["--config", "build.jobs=2", "matching_test"][..],
-                true,
-                true,
-                false,
-            ),
-            (&["--", "matching_test"][..], true, true, false),
-            (&["--doc"][..], false, true, true),
-            (&["--doc", "matching_test"][..], false, true, true),
-            (&["--no-run"][..], true, false, false),
-        ] {
-            let args: Vec<_> = args.iter().map(|arg| (*arg).to_owned()).collect();
-            let forwarded = ForwardedArgs::parse(&args);
-            assert_eq!(
-                lane_runs_doctests_with_args(&sweep, inline, &forwarded),
-                runs,
-                "{args:?}"
-            );
-            assert_eq!(
-                lane_selects_only_doctests(&sweep, &forwarded),
-                only,
-                "{args:?}"
-            );
-        }
     }
 }

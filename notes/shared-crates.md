@@ -95,8 +95,6 @@ Each step is one or more commits on master, `brokkr check` green after each. Ste
    Left over:
    - `check_cmd.rs`'s head doc still states the splice rule step 1 found overstated; step 7 rewrites it.
    - `prepare.rs` is still about 3900 lines, most of it the one `prepare_tests` module; its lane-environment and doc-facts cases were not split out to the children.
-   - Visibility the conversion needed and a redesign could narrow: `CheckPlan`'s fields are `pub(super)` (`phase` destructures the plan), `TestAllowPlacement`'s fields `pub(crate)` (read by `test_phase`), `RunReport`'s fields `pub(super)` (read by `verdict`).
-   - `selection` and `accounting::plan` depend on each other (`LaneIdx`, `Lanes` one way, `lane_kind` and the doctest predicates the other). `LaneKind` is persisted in the plan, so it stays there.
    - Step 6's leftover is untouched: `check_cmd` still names `LintName`, `LintTool`, `is_cargo_lint`, `reaches_test_build` and `test_phase_allow_flags` through `config::check`. Pointing the `check_cmd` paths at `config::lints` is now unblocked; deleting the re-export is a `config` edit.
    - `notes/hygiene-process.md` lists `src/check_cmd/binaries.rs` among its sites; the file is now `artifacts.rs`.
 5. **The test-lane fragments** (`test_phase`, `nextest_lane`, `direct_runtime`, `binaries`, `member_check`, `coverage`). Once `coverage` is a module, rename `nextest_disposition` back if that reads better.

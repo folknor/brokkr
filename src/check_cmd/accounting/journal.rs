@@ -1365,7 +1365,8 @@ mod journal_tests {
     use super::*;
 
     fn plan(run_id: &str) -> AccountingPlan {
-        use super::super::plan::{LaneIdx, LaneKind, LaneRecord};
+        use super::super::super::lanes::{LaneIdx, LaneKind};
+        use super::super::plan::LaneRecord;
         AccountingPlan {
             run_id: run_id.into(),
             lanes: vec![LaneRecord::empty(

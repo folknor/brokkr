@@ -10,9 +10,9 @@ brokkr_policy::declare! {
 }
 
 use super::{
-    ContinuationReport, DoctestAccounting, ExecutionAccounting, Phase, PolicyCoverage, RunReport,
-    SummaryScope, TerminationCause, TerminationSummary, WATCHDOG_EXIT_CODE, WatchdogDeadline,
-    fmt_wall, render_continuation,
+    AccountingBlocks, ContinuationReport, DoctestAccounting, ExecutionAccounting, Phase,
+    PolicyCoverage, SummaryScope, TerminationCause, TerminationSummary, WATCHDOG_EXIT_CODE,
+    WatchdogDeadline, fmt_wall, render_continuation,
 };
 #[cfg(test)]
 use super::{DoctestObserved, PhaseFailure};
@@ -22,6 +22,75 @@ use crate::output;
 
 /// A successful partial certification must still fail a shell gate.
 const PARTIAL_CHECK_EXIT_CODE: i32 = 10;
+
+/// What a run reports beyond its verdict, for the `--json` trailer.
+///
+/// The phases record evidence through the operations below and the verdict
+/// finalizes it, so the precedence rules live here once: the first
+/// termination recorded wins over a later one (the test phase's decisive stop
+/// over the coverage audit's account), a stop sampled at the verdict boundary
+/// outranks both, and the continuation survives only a failure the runtime
+/// budget did not decide.
+#[derive(Default)]
+pub(super) struct RunReport {
+    runtime_budget_failed: bool,
+    /// How the run stopped, when something stopped it.
+    termination: Option<TerminationSummary>,
+    /// Under a complete claim: the policy, execution-accounting and doctest
+    /// blocks, present even when the run failed.
+    accounting: Option<AccountingBlocks>,
+    /// What the run left unresolved. Built from the plan and journal of ANY
+    /// run that has an inventory; reported when the run failed.
+    continuation: Option<ContinuationReport>,
+}
+
+impl RunReport {
+    /// Record a termination unless an earlier one is already recorded.
+    pub(super) fn note_termination(&mut self, termination: Option<TerminationSummary>) {
+        if self.termination.is_none() {
+            self.termination = termination;
+        }
+    }
+
+    pub(super) fn record_accounting(&mut self, blocks: AccountingBlocks) {
+        self.accounting = Some(blocks);
+    }
+
+    pub(super) fn record_continuation(&mut self, continuation: Option<ContinuationReport>) {
+        self.continuation = continuation;
+    }
+
+    /// Apply the verdict boundary: a sampled stop replaces the recorded
+    /// termination, and a run that did not fail, or that the runtime budget
+    /// failed, has nothing to continue.
+    fn finalize(
+        &mut self,
+        stop: Option<RunStop>,
+        failing_phase: Option<Phase>,
+        failed: bool,
+        runtime_budget_failed: bool,
+    ) {
+        match stop {
+            Some(RunStop::Watchdog(_)) => {
+                self.termination = Some(TerminationSummary {
+                    kind: TerminationCause::PhaseDeadline,
+                    scope: failing_phase.map_or(SummaryScope::Run, SummaryScope::Phase),
+                });
+            }
+            Some(RunStop::Interrupt) => {
+                self.termination = Some(TerminationSummary {
+                    kind: TerminationCause::Interrupt,
+                    scope: SummaryScope::Run,
+                });
+            }
+            None => {}
+        }
+        if !failed || runtime_budget_failed {
+            self.continuation = None;
+        }
+        self.runtime_budget_failed = runtime_budget_failed;
+    }
+}
 
 /// How the RUN was stopped, when something stopped it - decided from the
 /// stop flags, independently of what the phases returned.
@@ -157,6 +226,8 @@ pub(super) struct FinishInput<'a> {
     pub(super) package: Option<&'a str>,
     pub(super) failing_phase: Option<Phase>,
     pub(super) report: RunReport,
+    /// The runtime budget failed a run its phases passed.
+    pub(super) runtime_budget_failed: bool,
     pub(super) json: bool,
     pub(super) elapsed: std::time::Duration,
 }
@@ -181,27 +252,13 @@ pub(super) fn finish_check(
         package,
         failing_phase,
         mut report,
+        runtime_budget_failed,
         json,
         elapsed,
     } = input;
 
     // A stop sampled at the verdict boundary outranks the lane-level account.
     let failing_phase = reported_failure_phase(stop, failing_phase);
-    match stop {
-        Some(RunStop::Watchdog(_)) => {
-            report.termination = Some(TerminationSummary {
-                kind: TerminationCause::PhaseDeadline,
-                scope: failing_phase.map_or(SummaryScope::Run, SummaryScope::Phase),
-            });
-        }
-        Some(RunStop::Interrupt) => {
-            report.termination = Some(TerminationSummary {
-                kind: TerminationCause::Interrupt,
-                scope: SummaryScope::Run,
-            });
-        }
-        None => {}
-    }
     let context = verdict_context(profile_label, sweep_labels.len(), lints);
     // A stopped run is a failed run whatever its phases returned (see
     // [`run_stop`]): the stop takes the failure path even from `Ok(())`.
@@ -211,6 +268,12 @@ pub(super) fn finish_check(
         (Ok(()), Some(_)) => Some(&stopped_ok),
         (Err(error), _) => Some(error),
     };
+    report.finalize(
+        stop,
+        failing_phase,
+        failure.is_some(),
+        runtime_budget_failed,
+    );
     let failure_kind = failure.map(|_| match stop {
         Some(RunStop::Watchdog(_)) => FailureKind::Deadline,
         Some(RunStop::Interrupt) => FailureKind::Interrupt,
@@ -220,8 +283,6 @@ pub(super) fn finish_check(
 
     match (&verdict, failure) {
         (Verdict::Passed { prose_only }, None) => {
-            // A run that passed has nothing to continue.
-            report.continuation = None;
             let scope = if *prose_only {
                 " (markdown only - build phases skipped)"
             } else {
@@ -249,7 +310,6 @@ pub(super) fn finish_check(
             verdict.exit()
         }
         (Verdict::Complete, None) => {
-            report.continuation = None;
             console.result_msg(&format!(
                 "check {} in {}{context}",
                 verdict.word(),
@@ -272,7 +332,6 @@ pub(super) fn finish_check(
             verdict.exit()
         }
         (Verdict::Partial { .. }, None) => {
-            report.continuation = None;
             console.result_msg(&format!(
                 "check {} in {}{}{context}",
                 verdict.word(),
@@ -683,44 +742,41 @@ mod json_summary_tests {
     #[test]
     fn schema_two_keeps_policy_and_execution_apart() {
         let verdict = Verdict::Failed(FailureKind::Error);
-        let report = RunReport {
-            runtime_budget_failed: false,
-            termination: Some(TerminationSummary {
-                kind: TerminationCause::PerTestDeadline,
-                scope: SummaryScope::Lane("serial".into()),
-            }),
-            accounting: Some(AccountingBlocks {
-                policy_coverage: PolicyCoverage {
-                    status: "passed",
-                    plan_complete: true,
-                    pairs: 10,
-                    selected: 9,
-                    ignored: 1,
-                    quarantined: 0,
-                    curated: 0,
-                    orphaned: 0,
-                    dead_filters: 0,
-                },
-                execution_accounting: ExecutionAccounting {
-                    scope: "binary_tests",
-                    status: "incomplete",
-                    expected_executions: 9,
-                    passed: 4,
-                    failed: 0,
-                    timed_out: 1,
-                    interrupted: 1,
-                    ignored: 0,
-                    unobserved: 3,
-                    anomalies: 0,
-                },
-                doctests: DoctestAccounting {
-                    inventory: "unavailable",
-                    accounting: "unknown",
-                    observed: DoctestObserved::default(),
-                },
-            }),
-            continuation: None,
-        };
+        let mut report = RunReport::default();
+        report.note_termination(Some(TerminationSummary {
+            kind: TerminationCause::PerTestDeadline,
+            scope: SummaryScope::Lane("serial".into()),
+        }));
+        report.record_accounting(AccountingBlocks {
+            policy_coverage: PolicyCoverage {
+                status: "passed",
+                plan_complete: true,
+                pairs: 10,
+                selected: 9,
+                ignored: 1,
+                quarantined: 0,
+                curated: 0,
+                orphaned: 0,
+                dead_filters: 0,
+            },
+            execution_accounting: ExecutionAccounting {
+                scope: "binary_tests",
+                status: "incomplete",
+                expected_executions: 9,
+                passed: 4,
+                failed: 0,
+                timed_out: 1,
+                interrupted: 1,
+                ignored: 0,
+                unobserved: 3,
+                anomalies: 0,
+            },
+            doctests: DoctestAccounting {
+                inventory: "unavailable",
+                accounting: "unknown",
+                observed: DoctestObserved::default(),
+            },
+        });
         let s = check_summary(
             &verdict,
             Some(Certifies::Complete),
@@ -787,6 +843,7 @@ mod failure_exit_tests {
                 package: None,
                 failing_phase: Some(Phase::Test),
                 report: RunReport::default(),
+                runtime_budget_failed: false,
                 json: false,
                 elapsed: std::time::Duration::ZERO,
             },

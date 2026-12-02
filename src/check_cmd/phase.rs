@@ -22,18 +22,17 @@ use crate::project::Project;
 
 use super::accounting::{
     AccountingBlocks, AccountingPaths, AccountingPlan, ContinuationReport, DoctestAccounting,
-    ExecutionAccounting, JournalRecord, LaneIdx, Outcome, Reconciliation, TerminationSummary,
+    ExecutionAccounting, JournalRecord, Outcome, Reconciliation, TerminationSummary,
     build_continuation, reconcile_run,
 };
-use super::check_plan::{
-    CheckPlan, Narrator, PhaseSchedule, PhaseSkip, PlanInputs, plan_check,
-    verify_workspace_doc_carrier,
-};
+use super::check_plan::{CheckPlan, Narrator, PhaseSchedule, PhaseSkip, PlanInputs, plan_check};
 use super::fixture_lint::run_fixture_lint_phase;
+use super::lanes::LaneIdx;
 use super::phase_type::{Phase, PhaseFailure};
 use super::report::{RunScope, conventions_close, conventions_open};
 use super::reporter::Reporter;
 use super::selection::{CheckSelections, ForwardedArgs, GatedPhases, ReachLedger, RunSweeps};
+use super::verdict::RunReport;
 use super::watchdog::{CheckRun, WATCHDOG_EXIT_CODE, active_check_run, phase_elapsed};
 use super::{
     BackgroundScripts, Benches, CargoPreparer, FinishInput, LaneInputs, LazyTree, ProfilePrep,
@@ -121,6 +120,7 @@ pub(crate) fn cmd_check(
             return Err(error);
         }
     };
+    // Borrowed, so the build boundary can apply the plan's doc refusal.
     let CheckPlan {
         profile_label,
         certifies,
@@ -129,13 +129,15 @@ pub(crate) fn cmd_check(
         schedule,
         owed_scripts,
         sweeps,
-        doc_only_rules,
-        workspace_doctests,
         doctests,
         serial_builds,
         diagnostic_serial_builds,
         selections,
-    } = plan;
+        ..
+    } = &plan;
+    let (certifies, claim, skip_phases) = (*certifies, *claim, *skip_phases);
+    let (doctests, serial_builds, diagnostic_serial_builds) =
+        (*doctests, *serial_builds, *diagnostic_serial_builds);
     let script_checks = owed_scripts.as_slice();
 
     let mut collected_timings: Vec<TestTiming> = Vec::new();
@@ -175,20 +177,17 @@ pub(crate) fn cmd_check(
                 fix_gremlins,
                 commands,
             },
-            &schedule,
+            schedule,
             run,
         )?;
 
         // Keep these refusals at the build-phase boundary, after conventions.
-        doc_only_rules?;
-        if workspace_doctests.is_some() {
-            // The audit judges the planning snapshot. A pre-clippy script
-            // can change workspace defaults, so ask again here through the
-            // usual metadata cache and its input invalidation.
-            let whole =
-                build::project_info(console, project_root)?.bare_selection_is_whole_workspace;
-            verify_workspace_doc_carrier(sweeps.tested(), doctests, whole)?;
-        }
+        // The audit judges the planning snapshot. A pre-clippy script can
+        // change workspace defaults, so ask again here through the usual
+        // metadata cache and its input invalidation.
+        plan.doc_refusal(|_| {
+            Ok(build::project_info(console, project_root)?.bare_selection_is_whole_workspace)
+        })?;
         run_build_phases(
             console,
             &BuildPhaseArgs {
@@ -196,8 +195,8 @@ pub(crate) fn cmd_check(
                 project_root,
                 script_checks,
                 state_root,
-                sweeps: &sweeps,
-                selections: &selections,
+                sweeps,
+                selections,
                 lints,
                 serial_builds,
                 diagnostic_serial_builds,
@@ -209,7 +208,7 @@ pub(crate) fn cmd_check(
                 extra_args,
                 background: &background,
             },
-            &schedule,
+            schedule,
             run,
             &mut ledger,
             timings.then_some(&mut collected_timings),
@@ -280,8 +279,6 @@ pub(crate) fn cmd_check(
         },
     );
     let outcome = if budget_failed {
-        run_report.continuation = None;
-        run_report.runtime_budget_failed = true;
         Err(DevError::ExitCode(crate::error::EXIT_FAILURE))
     } else {
         outcome
@@ -292,7 +289,7 @@ pub(crate) fn cmd_check(
             outcome: &outcome,
             stop,
             certifies,
-            profile_label: &profile_label,
+            profile_label,
             sweep_labels: &ran_labels,
             lints,
             skip_phases,
@@ -300,6 +297,7 @@ pub(crate) fn cmd_check(
             package: package_label.as_deref(),
             failing_phase,
             report: run_report,
+            runtime_budget_failed: budget_failed,
             json,
             elapsed,
         },
@@ -647,20 +645,6 @@ impl BuildPhaseArgs<'_> {
     }
 }
 
-/// What a run reports beyond its verdict, for the `--json` trailer.
-#[derive(Default)]
-pub(super) struct RunReport {
-    pub(super) runtime_budget_failed: bool,
-    /// How the run stopped, when something stopped it.
-    pub(super) termination: Option<TerminationSummary>,
-    /// Under a complete claim: the policy, execution-accounting and doctest
-    /// blocks, present even when the run failed.
-    pub(super) accounting: Option<AccountingBlocks>,
-    /// What the run left unresolved. Built from the plan and journal of ANY
-    /// run that has an inventory; reported when the run failed.
-    pub(super) continuation: Option<ContinuationReport>,
-}
-
 /// The prepared profile and where its record lives on disk.
 pub(super) struct Prepared {
     prep: ProfilePrep,
@@ -723,6 +707,7 @@ fn run_build_phases(
         };
         if proceed {
             p.test_phase_ran = true;
+            let mut termination = None;
             let outcome = in_phase(run, console, Phase::Test, || {
                 let outcome = run_test_phase(
                     console,
@@ -741,7 +726,7 @@ fn run_build_phases(
                     Some(&p.prep.lanes),
                     collected_timings,
                     ledger,
-                    &mut run_report.termination,
+                    &mut termination,
                 );
                 // Lane-entry rechecks, rebuild comparisons and shim handshakes.
                 for line in crate::test_runner::hash_report("test") {
@@ -752,6 +737,7 @@ fn run_build_phases(
                     TestPhaseFailure::Error(other) => other.into(),
                 })
             });
+            run_report.note_termination(termination);
             test_failure = outcome.err();
         } else {
             test_failure = Some(CheckFailure::at(
@@ -983,11 +969,9 @@ fn finish_build_phases(
                 let audit =
                     audit_coverage(console, &prepared, a.tested(), a.quarantine, tests_green);
                 // Keep the counts even when the audit supplies the verdict.
-                if run_report.termination.is_none() {
-                    run_report.termination = audit.termination;
-                }
-                run_report.accounting = Some(audit.blocks);
-                run_report.continuation = audit.continuation;
+                run_report.note_termination(audit.termination);
+                run_report.record_accounting(audit.blocks);
+                run_report.record_continuation(audit.continuation);
                 audit.result
             };
             if tests_green {
@@ -1003,7 +987,7 @@ fn finish_build_phases(
         } else {
             // No claim to audit, but the inventory and the journal are as real:
             // what a stop left unresolved is read from them the same way.
-            run_report.continuation = continuation_of(&prepared);
+            run_report.record_continuation(continuation_of(&prepared));
             // A dead filter is a finding on every profile: a renamed test a
             // `skip` no longer excludes resurfaces elsewhere looking like a
             // hang or an unrelated failure. Reported on any outcome, failing

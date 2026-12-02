@@ -52,9 +52,8 @@ pub(crate) use report_json::*;
 mod accounting_tests {
     #![allow(clippy::unwrap_used)]
 
-    use super::super::{Resolution, test_binary_for_tests};
+    use super::super::{LaneIdx, LaneKind, Resolution, test_binary_for_tests};
     use super::*;
-    use crate::profile::{PlannedSweep, SweepDecl};
     use crate::test_runner::{ObsEvent, StreamEnd, TestResult, hash_file};
 
     fn unit(package: &str, kind: &str, target: &str) -> BinaryUnit {
@@ -1146,48 +1145,6 @@ mod accounting_tests {
             JournalRecord::Closed,
         ];
         assert!(!reconcile(&p, &only, true, Vec::new()).doctests.carriers[0].completed);
-    }
-
-    /// The carrier flag says whether the lane will actually run doctests: a
-    /// serial lane under `doctests = true` does, unless a target selector
-    /// switches cargo's doctest pass off; a direct lane never does.
-    #[test]
-    fn only_lanes_that_run_doctests_are_carriers() {
-        let planned = |declaration| PlannedSweep::resolve(declaration, false);
-        let serial = planned(SweepDecl {
-            label: "serial".into(),
-            ..SweepDecl::default()
-        });
-        assert!(lane_runs_doctests(&serial, true));
-        assert!(!lane_runs_doctests(&serial, false));
-        let narrowed = planned(SweepDecl {
-            label: "narrowed".into(),
-            filters: crate::profile::LaneFilters {
-                targets: vec![crate::profile::TargetSelector::Test(
-                    crate::profile::TargetName::new("cli"),
-                )],
-                ..Default::default()
-            },
-            ..SweepDecl::default()
-        });
-        assert!(
-            !lane_runs_doctests(&narrowed, true),
-            "a target selector turns doctests off"
-        );
-        let doc = planned(SweepDecl {
-            label: "doc".into(),
-            lane_exec: crate::profile::LaneExec::doc_only(),
-            ..SweepDecl::default()
-        });
-        assert!(lane_runs_doctests(&doc, false));
-        let parallel = planned(SweepDecl {
-            label: "p".into(),
-            lane_exec: crate::profile::LaneExec::Parallel {
-                budget: crate::profile::LaneBudget::fixed(4),
-            },
-            ..SweepDecl::default()
-        });
-        assert!(!lane_runs_doctests(&parallel, true));
     }
 
     /// A termination recorded after a carrier's lane finished - a later

@@ -12,10 +12,11 @@ use crate::output::ConsoleSession;
 use std::fmt::{self, Display, Formatter};
 use std::path::Path;
 
+use super::lanes::{LaneIdx, LaneKind, Lanes};
 use crate::build_purpose::ProfileConflict;
 use crate::build_purpose::features::{DroppedToken, FeatureOracle};
 use crate::build_purpose::requests::SupportRequest;
-use crate::check_cmd::{LaneIdx, LaneKind, Lanes, Phase};
+use crate::check_cmd::Phase;
 use crate::config::check::{CargoUnification, EffectiveUnification};
 use crate::config::{Certifies, FeatureUnification, SweepProfile};
 use crate::error::DevError;
@@ -772,6 +773,26 @@ pub(crate) fn lane_selects_only_doctests(sweep: &PlannedSweep, forwarded: &Forwa
         LaneKind::Serial => forwarded.selects_doctests(),
         LaneKind::Parallel | LaneKind::Isolated | LaneKind::Nextest => false,
     }
+}
+
+/// Doctest policy for complete claims, which refuse forwarded arguments.
+pub(crate) fn lane_runs_doctests(sweep: &PlannedSweep, doctests: bool) -> bool {
+    lane_runs_doctests_with_args(sweep, doctests, &ForwardedArgs::parse(&[]))
+}
+
+/// Cargo's default doctest pass is absent for an explicit target selector.
+/// A positional TESTNAME only filters it: rustdoc still runs. An explicit
+/// `--doc` selects only doctests.
+pub(crate) fn lane_runs_doctests_with_args(
+    sweep: &PlannedSweep,
+    doctests: bool,
+    forwarded: &ForwardedArgs,
+) -> bool {
+    !forwarded.no_run()
+        && (lane_selects_only_doctests(sweep, forwarded)
+            || (lane_kind(sweep) == LaneKind::Serial
+                && doctests
+                && !serial_has_explicit_targets(sweep, forwarded)))
 }
 
 /// Whether a cargo request carries the sweep's target selectors or only its
@@ -4386,5 +4407,95 @@ mod invocation_selection_tests {
         assert_eq!(carriers.len(), 1);
         assert_eq!(carriers[0].label, "with-docs (doctests)");
         assert_eq!(carriers[0].env, sweeps[1].env);
+    }
+}
+
+#[cfg(test)]
+mod doctest_selection_tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::too_many_lines,
+        clippy::useless_vec
+    )]
+    use super::*;
+
+    #[test]
+    fn doctest_accounting_follows_serial_cargo_selection() {
+        let sweep = PlannedSweep::from(crate::profile::SweepDecl::default());
+        for (args, inline, runs, only) in [
+            (&[][..], false, false, false),
+            (&[][..], true, true, false),
+            (&["--test", "integration"][..], true, false, false),
+            (&["--test=integration"][..], true, false, false),
+            (&["matching_test"][..], true, true, false),
+            (&["--features", "serde"][..], true, true, false),
+            (
+                &["--config", "build.jobs=2", "matching_test"][..],
+                true,
+                true,
+                false,
+            ),
+            (&["--", "matching_test"][..], true, true, false),
+            (&["--doc"][..], false, true, true),
+            (&["--doc", "matching_test"][..], false, true, true),
+            (&["--no-run"][..], true, false, false),
+        ] {
+            let args: Vec<_> = args.iter().map(|arg| (*arg).to_owned()).collect();
+            let forwarded = ForwardedArgs::parse(&args);
+            assert_eq!(
+                lane_runs_doctests_with_args(&sweep, inline, &forwarded),
+                runs,
+                "{args:?}"
+            );
+            assert_eq!(
+                lane_selects_only_doctests(&sweep, &forwarded),
+                only,
+                "{args:?}"
+            );
+        }
+    }
+
+    /// The carrier flag says whether the lane will actually run doctests: a
+    /// serial lane under `doctests = true` does, unless a target selector
+    /// switches cargo's doctest pass off; a direct lane never does.
+    #[test]
+    fn only_lanes_that_run_doctests_are_carriers() {
+        let planned = |declaration| PlannedSweep::resolve(declaration, false);
+        let serial = planned(SweepDecl {
+            label: "serial".into(),
+            ..SweepDecl::default()
+        });
+        assert!(lane_runs_doctests(&serial, true));
+        assert!(!lane_runs_doctests(&serial, false));
+        let narrowed = planned(SweepDecl {
+            label: "narrowed".into(),
+            filters: crate::profile::LaneFilters {
+                targets: vec![crate::profile::TargetSelector::Test(
+                    crate::profile::TargetName::new("cli"),
+                )],
+                ..Default::default()
+            },
+            ..SweepDecl::default()
+        });
+        assert!(
+            !lane_runs_doctests(&narrowed, true),
+            "a target selector turns doctests off"
+        );
+        let doc = planned(SweepDecl {
+            label: "doc".into(),
+            lane_exec: crate::profile::LaneExec::doc_only(),
+            ..SweepDecl::default()
+        });
+        assert!(lane_runs_doctests(&doc, false));
+        let parallel = planned(SweepDecl {
+            label: "p".into(),
+            lane_exec: crate::profile::LaneExec::Parallel {
+                budget: crate::profile::LaneBudget::fixed(4),
+            },
+            ..SweepDecl::default()
+        });
+        assert!(!lane_runs_doctests(&parallel, true));
     }
 }

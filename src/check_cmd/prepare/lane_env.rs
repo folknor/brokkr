@@ -71,6 +71,13 @@ impl LaneEnv {
 
 /// The lint destination chosen while constructing a lane's Cargo inputs,
 /// from the same `lint_allow_plumbing` answer the lane's cargo runs carry.
+///
+/// A plain record with readable fields: `lane_env` is its only producer and
+/// `test_phase` reads it through a borrowed `LaneEnv`. Private fields behind a
+/// constructor taking these two values would enforce nothing; the real
+/// invariant, that the destination names where the flags in this `LaneEnv`
+/// went, holds by building both in one function. `prepare` is a private module,
+/// so `pub(crate)` here already reaches no further than `check_cmd`.
 #[derive(Debug, Clone)]
 pub(crate) struct TestAllowPlacement {
     pub(crate) destination: String,

@@ -42,9 +42,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::accounting::{
-    AccountingPlan, BinaryUnit, DeadFilterRecord, LaneIdx, LaneKind, LaneRecord, Lanes,
-    PolicyCoverage, ShapeRecord, UnavailableReason,
+    AccountingPlan, BinaryUnit, DeadFilterRecord, LaneRecord, PolicyCoverage, ShapeRecord,
+    UnavailableReason,
 };
+use super::lanes::{LaneIdx, LaneKind, Lanes};
 use super::prepare::{LaneUniverse, PreparedLane, Universe, UniverseEnumeration};
 use super::selection::{LaneEntry, PhaseSelection, Resolution, ShapeId, lane_kind};
 use super::shape_id;
