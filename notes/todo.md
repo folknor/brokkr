@@ -150,6 +150,17 @@ would churn every litehtml/sluggrs invocation in CI and docs.
 
 ## Backlog
 
+### The bench-store crate's wire test leaves its scratch behind (2026-12-02)
+
+`crates/bench-store/src/wire_tests.rs` gives its end-to-end serve test a
+fresh store under the crate's own `target/test-tmp/bench-wire/`, named by
+pid. It clears the directory before use but never after, and nothing
+sweeps it the way `src/test_scratch.rs` sweeps brokkr's
+`target/test-tmp/run-<id>/`, so each run leaves one directory. Small, but
+it is a second scratch scheme in one workspace; the test-scratch crate's
+open decisions in notes/shared-crates.md (location, residue policy) should
+cover it.
+
 ### The parallel-lane timing store is never pruned (2026-11-21)
 
 `.brokkr/parallel-timings.toml` keeps every binary key and entry it has

@@ -20,7 +20,7 @@ use crate::tests::{BUILD, server};
 
 fn declared(url: &str, restart: &[&str], timeout_secs: u64) -> Declaration {
     Declaration {
-        url: crate::endpoint::from_identity_url(url).unwrap(),
+        url: brokkr_results_client::from_identity_url(url).unwrap(),
         restart: restart.iter().map(|&s| s.to_owned()).collect(),
         timeout_secs,
     }
@@ -58,7 +58,7 @@ fn observe_response(answer: Vec<u8>) -> Result<String, String> {
     });
     let answer = deploy::observe(
         &deploy::probe_agent(),
-        &crate::endpoint::from_identity_url(&format!("http://{addr}/bench")).unwrap(),
+        &brokkr_results_client::from_identity_url(&format!("http://{addr}/bench")).unwrap(),
         Duration::from_secs(5),
     );
     finished.recv_timeout(Duration::from_secs(5)).unwrap();

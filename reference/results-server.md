@@ -17,8 +17,10 @@ which the server depends on. It includes `src/elf_section.rs`,
 brokkr's `fs_probe` re-exports) and its two policy files by path. Of
 brokkr's workspace crates it uses the store and what the store uses:
 `brokkr-policy`, the declaration macro the store and the server's policy
-files call, and `brokkr-sqlite` and `brokkr-cargo-flags`. It uses nothing
-else of brokkr. The included copies have parts only brokkr uses (the
+files call, and `brokkr-sqlite` and `brokkr-cargo-flags`. Deploy also uses
+`brokkr-results-client`, the URL rules and identity GET construction it
+shares with brokkr's client, built on the store's wire contract so the
+store takes no HTTP client. It uses nothing else of brokkr. The included copies have parts only brokkr uses (the
 unbounded regular open, path rendering the server doesn't need), so they
 take a dead-code allowance on their own modules alone.
 
@@ -39,7 +41,6 @@ The source files:
 - **`worker.rs`**: the single worker and the job state machine
 - **`http.rs`**: the HTTP layer
 - **`identity.rs`**: startup identity, the executable digest and probe handling
-- **`endpoint.rs`**: shared URL validation and identity GET construction
 - **`deploy.rs`**: the deploy
 - **`tests.rs`**: the server against its contract over real loopback HTTP
 - **`deploy_tests.rs`**: deploy against such a server

@@ -101,7 +101,7 @@ pub struct ResultsServer {
 impl ResultsServer {
     /// Validate a configured URL; the error says what is wrong with it.
     pub fn parse(value: &str) -> Result<Self, String> {
-        let (shown, endpoint) = crate::bench::remote::endpoint::from_base(value)?;
+        let (shown, endpoint) = brokkr_results_client::from_base(value)?;
         Ok(Self { shown, endpoint })
     }
 }

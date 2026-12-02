@@ -40,7 +40,6 @@ mod deploy_policy;
 mod limits_policy;
 
 mod deploy;
-mod endpoint;
 mod http;
 mod identity;
 mod owner;

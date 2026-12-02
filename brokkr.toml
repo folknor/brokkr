@@ -213,7 +213,8 @@ message = "reach the dellingr crate through src/bench/lua.rs"
 # stack, the server's or brokkr's client, which the wire must not need, and
 # no brokkr package beyond the three shared crates; anything brokkr-specific
 # belongs in src/bench/evidence.rs, server HTTP in src/bin/results_server/,
-# client HTTP in src/bench/remote.rs. The rule judges direct edges by
+# client HTTP in src/bench/remote.rs and the URL rules and GET construction
+# brokkr and deploy share in crates/results-client. The rule judges direct edges by
 # package name only.
 [[dependency_rule]]
 name = "bench-store-is-a-leaf"

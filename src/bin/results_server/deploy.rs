@@ -24,8 +24,9 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use ureq::http::Uri;
 
-use crate::{deploy_notice, endpoint, fs_regular, identity};
+use crate::{deploy_notice, fs_regular, identity};
 use brokkr_bench_store::wire;
+use brokkr_results_client as endpoint;
 
 pub(crate) use super::deploy_policy::DECLARATION_LIMIT;
 use super::deploy_policy::{

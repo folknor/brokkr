@@ -220,6 +220,7 @@ dependencies = [
  "brokkr-cargo-flags",
  "brokkr-lock",
  "brokkr-policy",
+ "brokkr-results-client",
  "brokkr-sqlite",
  "camino",
  "clap",
@@ -284,6 +285,14 @@ name = "brokkr-policy"
 version = "0.1.0"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "brokkr-results-client"
+version = "0.1.0"
+dependencies = [
+ "brokkr-bench-store",
+ "ureq",
 ]
 
 [[package]]

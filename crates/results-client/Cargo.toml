@@ -1,0 +1,19 @@
+# A results server's URL rules and GET construction, shared by brokkr's
+# client (src/bench/remote.rs) and the results server's deploy probe. It
+# depends on the store's wire contract, so the store never takes ureq.
+[package]
+name = "brokkr-results-client"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+brokkr-bench-store = { path = "../bench-store" }
+ureq.workspace = true
+
+[lints]
+workspace = true

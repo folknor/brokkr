@@ -13,9 +13,7 @@ use super::publication::{self, Admission, Application, Failure, Policy};
 use crate::config::ResultsServer;
 use crate::error::DevError;
 use brokkr_bench_store::wire;
-
-#[path = "../bin/results_server/endpoint.rs"]
-pub(crate) mod endpoint;
+use brokkr_results_client as endpoint;
 
 brokkr_policy::declare! {
     pub(crate) REMOTE_POLICIES in "src/bench/remote.rs" {

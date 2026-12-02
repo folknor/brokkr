@@ -1,4 +1,6 @@
-//! URL and GET construction shared by the bench client and the deploy probe.
+//! A results server's URL rules and GET construction, shared by brokkr's
+//! bench client and the results server's deploy probe. The two URL rules
+//! accept different inputs on purpose; each caller builds its own agent.
 
 use ureq::http::Uri;
 use ureq::http::uri::{Authority, InvalidUri, PathAndQuery};
@@ -40,8 +42,11 @@ fn http_uri(value: &str, allow_credentials: bool) -> Result<Uri, UrlError> {
 }
 
 /// The name shown to the user and the endpoint built from a configured base.
-#[allow(dead_code, reason = "brokkr's user-wide config supplies a base URL")]
-pub(crate) fn from_base(value: &str) -> Result<(String, Uri), String> {
+///
+/// # Errors
+///
+/// A message naming what is wrong, without the URL.
+pub fn from_base(value: &str) -> Result<(String, Uri), String> {
     let base = http_uri(value, false).map_err(|error| match error {
         UrlError::Parse(error) => format!("not a URL: {error}"),
         UrlError::Scheme => "must be an http:// or https:// URL".to_owned(),
@@ -67,8 +72,11 @@ pub(crate) fn from_base(value: &str) -> Result<(String, Uri), String> {
 }
 
 /// Parse deploy's complete identity URL before any restart can run.
-#[allow(dead_code, reason = "the results server's deploy takes a full URL")]
-pub(crate) fn from_identity_url(value: &str) -> Result<Uri, String> {
+///
+/// # Errors
+///
+/// A message naming what is wrong, without the URL.
+pub fn from_identity_url(value: &str) -> Result<Uri, String> {
     // The original value can contain userinfo even when parsing fails.
     if value.contains(['?', '#']) {
         return Err("url has a query or fragment; deploy adds its own probe".to_owned());
@@ -93,16 +101,19 @@ fn with_path_and_query(uri: Uri, value: String) -> Result<Uri, String> {
     Uri::from_parts(parts).map_err(|e| format!("invalid endpoint: {e}"))
 }
 
-#[allow(dead_code, reason = "the results server's deploy sends the nonce")]
-pub(crate) fn with_probe(uri: &Uri, probe: &str) -> Result<Uri, String> {
+/// The identity URL with deploy's probe nonce as its query.
+///
+/// # Errors
+///
+/// The nonce makes no valid path and query.
+pub fn with_probe(uri: &Uri, probe: &str) -> Result<Uri, String> {
     let path_and_query = format!("{}?{}{probe}", uri.path(), wire::PROBE_QUERY_PREFIX);
     with_path_and_query(uri.clone(), path_and_query)
 }
 
-pub(crate) fn get(
-    agent: &ureq::Agent,
-    uri: Uri,
-) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
+/// A GET carrying the wire protocol header.
+#[must_use]
+pub fn get(agent: &ureq::Agent, uri: Uri) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
     agent
         .get(uri)
         .header(wire::PROTOCOL_HEADER, wire::PROTOCOL_VERSION.to_string())
