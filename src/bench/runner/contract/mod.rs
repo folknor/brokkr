@@ -92,10 +92,24 @@ impl Sources {
 /// build found by cargo's runnable discovery, which a test, running no
 /// process, does not do: its spec names the file.
 fn program(spec: &spec::Spec, bench: &Bench) -> Result<String, String> {
-    match (&spec.program, &bench.target) {
-        (Some(given), Some(target)) if given != target => Err(format!(
-            "the spec's program {given:?} is not [bench.{}]'s target {target:?}",
-            bench.name
+    // A fixture may stand for an older commit, so the target of any
+    // `before` entry is one a spec may name too.
+    let declared = || {
+        bench
+            .before
+            .iter()
+            .filter_map(|b| b.recipe.target.as_ref())
+            .chain(bench.recipe.target.as_ref())
+    };
+    match (&spec.program, &bench.recipe.target) {
+        (Some(given), Some(target)) if !declared().any(|t| t == given) => Err(format!(
+            "the spec's program {given:?} is not [bench.{}]'s target {target:?}{}",
+            bench.name,
+            if bench.before.is_empty() {
+                ""
+            } else {
+                " nor a before entry's"
+            }
         )),
         (Some(given), _) => Ok(given.clone()),
         (None, Some(target)) => Ok(target.clone()),

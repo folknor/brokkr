@@ -27,6 +27,7 @@ pub(crate) mod contract;
 mod host;
 pub(crate) use host::BENCH_HOST_POLICIES;
 mod preflight;
+mod recipe;
 mod rounds;
 pub(crate) use rounds::BENCH_ROUND_POLICIES;
 #[cfg(test)]
@@ -44,7 +45,7 @@ use super::lua;
 use super::params;
 use super::store;
 use super::view;
-use crate::config::bench::{Bench, BenchScript, Domain};
+use crate::config::bench::{Bench, BenchScript, BuildRecipe, Domain};
 use crate::error::DevError;
 use crate::output;
 use crate::project::Detection;
@@ -335,6 +336,7 @@ fn run_arms(
     let container = iteration_container(console, detection, &hostname)?;
     let revisions = Revisions::resolve(console, args, detection)?;
     let commit = &revisions.commits[0];
+    let selected = recipe::select(console, bench, &revisions, 0, measurement)?;
     if args.dry_run {
         digest_inputs(
             console,
@@ -342,7 +344,15 @@ fn run_arms(
             detection,
             params::Depth::PinsOnly,
         )?;
-        return dry_run(console, args, measurement, &entry, detection, commit);
+        return dry_run(
+            console,
+            args,
+            measurement,
+            &entry,
+            selected,
+            detection,
+            commit,
+        );
     }
     let hold = require_bench_hold(hold)?;
     let trims = entry.trims.clone();
@@ -400,6 +410,7 @@ fn run_arms(
             hold,
             detection,
             bench,
+            selected,
             frozen: &frozen,
             bound,
             args: bound.args(),
@@ -631,9 +642,11 @@ fn find<'a>(benches: &'a BTreeMap<String, Bench>, name: &str) -> Result<&'a Benc
 }
 
 /// What the invocation measures: `--hotpath` (`--alloc`) only for a bench
-/// that names the features instrumenting its build for it.
+/// that names the features instrumenting its build for it, in its table or
+/// in a `before` entry. Which recipe a commit builds is judged once the
+/// commits resolve (`recipe::select`), before preflight.
 ///
-/// That is the only up-front refusal of a profiled run. The mode is never
+/// Those are the only up-front refusals of a profiled run. The mode is never
 /// shown to a script, not even to `validate()`: a profile and a timing must
 /// describe the same workload, and whether a bench's workload is profilable
 /// is usually known only to the built program (pbfhogg's library harness
@@ -650,7 +663,10 @@ fn check_measurement(bench: &Bench, measurement: store::Measurement) -> Result<(
         store::Measurement::Hotpath => "hotpath_features",
         store::Measurement::Alloc => "alloc_features",
     };
-    if profile_features(bench, measurement).is_empty() {
+    if std::iter::once(&bench.recipe)
+        .chain(bench.before.iter().map(|b| &b.recipe))
+        .all(|recipe| profile_features(recipe, measurement).is_empty())
+    {
         return Err(DevError::Refused(format!(
             "bench {0} cannot be profiled with {1}: [bench.{0}] sets no {key}, the features \
              that instrument its build",
@@ -661,24 +677,24 @@ fn check_measurement(bench: &Bench, measurement: store::Measurement) -> Result<(
     Ok(())
 }
 
-/// The features `measurement` adds to the bench's build: none for timing.
-fn profile_features(bench: &Bench, measurement: store::Measurement) -> &[String] {
+/// The features `measurement` adds to a recipe's build: none for timing.
+fn profile_features(recipe: &BuildRecipe, measurement: store::Measurement) -> &[String] {
     match measurement {
         store::Measurement::Timing => &[],
-        store::Measurement::Hotpath => &bench.hotpath_features,
-        store::Measurement::Alloc => &bench.alloc_features,
+        store::Measurement::Hotpath => &recipe.hotpath_features,
+        store::Measurement::Alloc => &recipe.alloc_features,
     }
 }
 
-/// The features a `measurement` build of `bench` asks cargo for: the
-/// bench's, then the ones `measurement` adds.
+/// The features a `measurement` build of `recipe` asks cargo for: the
+/// host's and the recipe's, then the ones `measurement` adds.
 fn build_features(
     config: &crate::config::DevConfig,
-    bench: &Bench,
+    recipe: &BuildRecipe,
     measurement: store::Measurement,
 ) -> Vec<String> {
-    let mut features = crate::command_args::resolve_features(config, &bench.features);
-    for feature in profile_features(bench, measurement) {
+    let mut features = crate::command_args::resolve_features(config, &recipe.features);
+    for feature in profile_features(recipe, measurement) {
         if !features.contains(feature) {
             features.push(feature.clone());
         }
@@ -751,6 +767,25 @@ impl Revisions {
             repo: repo.to_path_buf(),
             resolved,
         })
+    }
+
+    /// The commit `spelling` names for this invocation: resolved the first
+    /// time anything asks, `since()` included, and that answer from then on.
+    fn freeze(
+        &self,
+        console: &ConsoleSession,
+        spelling: &str,
+    ) -> Result<crate::git::Commit, DevError> {
+        let mut resolved = self
+            .resolved
+            .lock()
+            .map_err(|_| DevError::Internal("the invocation's revision map is poisoned".into()))?;
+        if let Some(commit) = resolved.get(spelling) {
+            return Ok(commit.clone());
+        }
+        let commit = crate::git::resolve_commit(console, &self.repo, spelling)?;
+        resolved.insert(spelling.to_owned(), commit.clone());
+        Ok(commit)
     }
 
     fn since(&self, index: usize) -> host::Since {
@@ -1091,6 +1126,7 @@ fn dry_run(
     args: &BenchArgs,
     measurement: store::Measurement,
     entry: &PreparedBench<'_>,
+    selected: recipe::Selected<'_>,
     detection: &Detection,
     commit: &crate::git::Commit,
 ) -> Result<(), DevError> {
@@ -1103,14 +1139,18 @@ fn dry_run(
         ..
     } = entry;
     let name = &bench.name;
-    let profile = bench.profile.clone().unwrap_or_else(|| {
-        crate::runnables::build_profile(console, detection.config.bin.as_ref(), None)
-    });
-    let features = build_features(&detection.config, bench, measurement);
+    let profile = profile_of(console, detection, selected.recipe);
+    let features = build_features(&detection.config, selected.recipe, measurement);
     console.dry_run_msg(&format!(
-        "bench {name}: would build {} ({profile}, features [{}]) at {}{}, {} of {}",
-        bench.target.as_deref().unwrap_or("[bin] default"),
+        "bench {name}: would build {} ({profile}, features [{}]{}){} at {}{}, {} of {}",
+        selected.recipe.target.as_deref().unwrap_or("[bin] default"),
         features.join(", "),
+        if selected.recipe.default_features {
+            ""
+        } else {
+            ", no default features"
+        },
+        selected.origin(),
         crate::db::short_uuid(commit.as_str()),
         if args.commit().is_some() {
             " in a worktree"
@@ -1281,9 +1321,13 @@ fn list(console: &ConsoleSession, benches: &BTreeMap<String, Bench>) {
             format!(": {}", crate::config::bench_annotations::first_line(d))
         });
         lines.push(format!(
-            "  {}{version} (target {}, {}){description}",
+            "  {}{version} (target {}{}, {}){description}",
             bench.name,
-            bench.target.as_deref().unwrap_or("[bin] default"),
+            bench.recipe.target.as_deref().unwrap_or("[bin] default"),
+            match bench.before.len() {
+                0 => String::new(),
+                n => format!(" and {}", output::count(n, "older recipe")),
+            },
             script_origin(bench)
         ));
     }
@@ -1303,38 +1347,16 @@ fn describe(
     given: &params::Given,
     view: &view::View,
 ) {
-    let mut lines = vec![
-        format!("bench {}: {}", bench.name, script_origin(bench)),
-        format!(
-            "  target {}, profile {}, features [{}]{}",
-            bench.target.as_deref().unwrap_or("[bin] default"),
-            bench.profile.as_ref().map_or_else(
-                || crate::runnables::build_profile(console, detection.config.bin.as_ref(), None)
-                    .to_string(),
-                ToString::to_string
-            ),
-            crate::command_args::resolve_features(&detection.config, &bench.features).join(", "),
-            if bench.default_features {
-                ""
-            } else {
-                ", no default features"
-            }
-        ),
-    ];
+    let mut lines = vec![format!("bench {}: {}", bench.name, script_origin(bench))];
     // The devs' notes under the bench's name, before its build settings.
-    let notes = bench.annotations.help_lines();
-    lines.splice(1..1, notes);
-    if !bench.hotpath_features.is_empty() {
+    lines.extend(bench.annotations.help_lines());
+    describe_recipe(console, detection, "  ", &bench.recipe, &mut lines);
+    for before in &bench.before {
         lines.push(format!(
-            "  profiled with --hotpath: features [{}] added",
-            bench.hotpath_features.join(", ")
+            "  a commit without {} builds instead:",
+            before.commit
         ));
-    }
-    if !bench.alloc_features.is_empty() {
-        lines.push(format!(
-            "  profiled with --alloc: features [{}] added",
-            bench.alloc_features.join(", ")
-        ));
+        describe_recipe(console, detection, "    ", &before.recipe, &mut lines);
     }
     if bench.params.is_empty() {
         lines.push("  no params".into());
@@ -1401,6 +1423,39 @@ fn describe(
         }
     }
     console.bench_msg(&lines.join("\n"));
+}
+
+/// One recipe's lines in `--help`, each led by `indent`.
+fn describe_recipe(
+    console: &ConsoleSession,
+    detection: &Detection,
+    indent: &str,
+    recipe: &BuildRecipe,
+    lines: &mut Vec<String>,
+) {
+    lines.push(format!(
+        "{indent}target {}, profile {}, features [{}]{}",
+        recipe.target.as_deref().unwrap_or("[bin] default"),
+        profile_of(console, detection, recipe),
+        crate::command_args::resolve_features(&detection.config, &recipe.features).join(", "),
+        if recipe.default_features {
+            ""
+        } else {
+            ", no default features"
+        }
+    ));
+    if !recipe.hotpath_features.is_empty() {
+        lines.push(format!(
+            "{indent}profiled with --hotpath: features [{}] added",
+            recipe.hotpath_features.join(", ")
+        ));
+    }
+    if !recipe.alloc_features.is_empty() {
+        lines.push(format!(
+            "{indent}profiled with --alloc: features [{}] added",
+            recipe.alloc_features.join(", ")
+        ));
+    }
 }
 
 fn script_origin(bench: &Bench) -> String {
@@ -1517,13 +1572,13 @@ fn unix_ms() -> i64 {
     i64::try_from(ms).unwrap_or(if ms < 0 { i64::MIN } else { i64::MAX })
 }
 
-/// The profile `bench` builds with: its own, else the project's default.
+/// The profile `recipe` builds with: its own, else the project's default.
 fn profile_of(
     console: &ConsoleSession,
     detection: &Detection,
-    bench: &Bench,
+    recipe: &BuildRecipe,
 ) -> crate::build::RustProfile {
-    bench.profile.clone().unwrap_or_else(|| {
+    recipe.profile.clone().unwrap_or_else(|| {
         crate::runnables::build_profile(console, detection.config.bin.as_ref(), None)
     })
 }
@@ -1553,6 +1608,8 @@ struct Attempt<'a> {
     hold: &'a LockGuard,
     detection: &'a Detection,
     bench: &'a Bench,
+    /// The recipe the bench builds at this attempt's commit.
+    selected: recipe::Selected<'a>,
     frozen: &'a Frozen,
     bound: &'a params::Bound,
     /// `bench()`'s arguments, the inputs their handles index, `config()`.
@@ -1675,7 +1732,8 @@ impl Attempt<'_> {
         let dirty = false;
         let config = &self.detection.config;
         let profile = self.profile(console);
-        let features = build_features(config, self.bench, self.measurement);
+        let recipe = self.selected.recipe;
+        let features = build_features(config, recipe, self.measurement);
         let captured_env = config_env(config);
         // Results display this label. Rounds compare the label only
         // within one invocation, where every build shares the root.
@@ -1716,10 +1774,10 @@ impl Attempt<'_> {
                 fstrim_timer_unix_ms: crate::bench::host_trace::fstrim_timer_unix_ms(),
             },
             build: store::Build {
-                target: self.bench.target.clone(),
+                target: recipe.target.clone(),
                 profile: profile.to_string(),
                 features: features.clone(),
-                default_features: self.bench.default_features,
+                default_features: recipe.default_features,
                 resolved: None,
                 artifact: None,
                 lfs_pointers: None,
@@ -1788,7 +1846,7 @@ impl Attempt<'_> {
                             _ => reason_of(&error),
                         };
                         store::RunOutcome::Failed {
-                            reason: format!("build: {reason}"),
+                            reason: format!("build{}: {reason}", self.chosen(document)),
                         }
                     };
                 return None;
@@ -1902,8 +1960,26 @@ impl Attempt<'_> {
         .is_some_and(|state| !state.for_measurement(console))
     }
 
+    /// How a build failure names a recipe a `before` entry chose, so the
+    /// operator sees which entry to correct: empty for the table's own,
+    /// whose target and features the stored build already names.
+    fn chosen(&self, document: &store::RunDocument) -> String {
+        match self.selected.boundary {
+            None => String::new(),
+            Some(boundary) => format!(
+                " of {} (features [{}]) from the before entry {boundary:?}",
+                self.selected
+                    .recipe
+                    .target
+                    .as_deref()
+                    .unwrap_or("[bin] default"),
+                document.build.features.join(", ")
+            ),
+        }
+    }
+
     fn profile(&self, console: &ConsoleSession) -> crate::build::RustProfile {
-        profile_of(console, self.detection, self.bench)
+        profile_of(console, self.detection, self.selected.recipe)
     }
 
     /// Resolve and build the target, snapshot it, and fill in the document's
@@ -1918,18 +1994,19 @@ impl Attempt<'_> {
         document: &mut store::RunDocument,
     ) -> Result<crate::launch::probed::Program, DevError> {
         let config = &self.detection.config;
+        let recipe = self.selected.recipe;
         let (package, target, example) = crate::runnables::resolve_build_target(
             console,
             build_root,
             config.bin.as_ref(),
-            self.bench.target.as_deref(),
+            recipe.target.as_deref(),
         )?;
         let build = crate::build::BuildConfig {
             package: Some(package),
             bin: (!example).then(|| target.clone()),
             example: example.then(|| target.clone()),
             features: features.to_vec(),
-            default_features: self.bench.default_features,
+            default_features: recipe.default_features,
             all_features: false,
             profile: profile.clone(),
         };
@@ -1974,17 +2051,15 @@ impl Attempt<'_> {
         // not share, judged on what cargo resolved in the tree built: a
         // default or another feature that enables one is caught here.
         let barred: Vec<&String> = match self.measurement {
-            store::Measurement::Timing => self
-                .bench
+            store::Measurement::Timing => recipe
                 .hotpath_features
                 .iter()
-                .chain(&self.bench.alloc_features)
+                .chain(&recipe.alloc_features)
                 .collect(),
-            store::Measurement::Hotpath => self
-                .bench
+            store::Measurement::Hotpath => recipe
                 .alloc_features
                 .iter()
-                .filter(|f| !self.bench.hotpath_features.contains(f))
+                .filter(|f| !recipe.hotpath_features.contains(f))
                 .collect(),
             store::Measurement::Alloc => Vec::new(),
         };

@@ -18,8 +18,9 @@
 // - array of tables + array of tables (`[[check]]`, `[[textlint]]`, ...):
 //   joined, lower-precedence entries first, and an entry whose `name` the
 //   higher-precedence side reuses is dropped - a higher layer can redefine
-//   a shared entry to replace it. A bench's `changelog` is the exception: the
-//   layer that sets it replaces it whole, so two histories never interleave.
+//   a shared entry to replace it. A bench's `changelog` and `before` are the
+//   exceptions: the layer that sets one replaces it whole, so two histories
+//   never interleave.
 // - anything else: the higher-precedence value replaces the lower one.
 //
 // The composition is resolved here, before any section parser runs, so every
@@ -28,7 +29,7 @@
 // which files define every table, so composition can drop an unreferenced
 // `textlint_preset` table that only the user layer defines. It also records
 // which file supplied every other value (an array of tables aside, whose
-// entries join across files, unless it is a bench's `changelog`), so a
+// entries join across files, unless it is a bench's `changelog` or `before`), so a
 // bench's script is located and named by the file that set it.
 //
 // Paths *inside* an included file (dataset files, script commands, globs) mean
@@ -580,9 +581,11 @@ fn is_atomic(path: &[String]) -> bool {
 }
 
 /// An array of tables one layer replaces whole rather than joining: a
-/// bench's `changelog`, exactly, so a param named `changelog` is untouched.
+/// bench's `changelog` or `before`, exactly, so a param of either name is
+/// untouched. Joined, two layers' `before` entries would describe one
+/// history neither file states.
 fn is_whole_value(path: &[String]) -> bool {
-    matches!(path, [table, _, key] if table == "bench" && key == "changelog")
+    matches!(path, [table, _, key] if table == "bench" && (key == "changelog" || key == "before"))
 }
 
 /// An array whose every element is a table - a TOML `[[array]]`. An empty

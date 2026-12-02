@@ -48,7 +48,8 @@ collide with a param. brokkr's options are:
 - **`--commit REF`**: build REF in a persistent worktree, as `brokkr build
   --commit` does, and run it. The benches are always the working tree's:
   HEAD's scripts serve every commit, and branch on `since()` (see
-  Builtins). The run's `build.lfs_pointers` records the path and object ID
+  Builtins). A bench's `before` entries pick the target and features an
+  older commit builds (`brokkr man bench-config before`). The run's `build.lfs_pointers` records the path and object ID
   of each Git LFS pointer brokkr finds in the checkout. The path is text,
   each invalid UTF-8 sequence replaced, so it labels the file rather than
   naming it exactly. brokkr seeds an
@@ -102,7 +103,8 @@ A real run takes the lock before binding param values and checking the
 resulting schedule.
 
 `NAME --help` shows the bench's annotations under its name, with multi-line
-text indented under its field, then its build settings. It then lists each
+text indented under its field, then its build settings and each `before`
+entry's, under the boundary that picks it. It then lists each
 param with its `from` path and its default or `(required)`. For a `from`
 param it also lists the keys the param takes on this host, in key order.
 The parents it depends on are the values chosen on the same command line,
@@ -129,6 +131,8 @@ brokkr refuses the invocation and stores nothing for any of these reasons.
 - a live `brokkr serve` server, since a serving process perturbs the
   measurement (`brokkr man serve`)
 - a `--commit` that names no commit
+- `before` entries brokkr can't order, or a picked recipe that names no
+  features for `--hotpath` or `--alloc` (`brokkr man bench-config before`)
 - a preflight that refuses any arm (see Preflight)
 
 From there on brokkr stores every attempt, a worktree that couldn't be set
@@ -414,8 +418,10 @@ prints what it would do. brokkr makes these checks before printing the plan.
 - Checks where brokkr would put the iteration directory (see Iteration
   directory).
 
-brokkr prints what each arm would build, each arm's params and any resolved
-`rustflags` tokens, then prints `ok`.
+brokkr prints what each arm would build, with the `before` entry that chose
+the recipe if one did, each arm's params and any resolved `rustflags`
+tokens, then prints `ok`. Picking the recipe reads git, so a dry run refuses
+what the run would (`brokkr man bench-config before`).
 
 It opens no results store, reserves no input, builds and stores nothing,
 and takes no lock, so you can check a queue while a bench runs. It can use
@@ -493,7 +499,8 @@ so a misspelt one fails the case rather than test less:
   runs one, and a fan-out fails the case.
 - **`program`**: the build's file name, as a `binary()` result names it.
   Needed only for a bench without a `target` whose script calls the build,
-  since a test runs no cargo to find it. Beside a `target` it must equal it.
+  since a test runs no cargo to find it. Beside a `target` it must equal it
+  or a `before` entry's `target`.
 - **`host`**: the selected host's section, a table as the TOML would hold it
   (`datasets`, `data`, ...), held to the schema a config load holds a host
   section to. A number with an integral value within 2^53 is a TOML
@@ -692,8 +699,10 @@ Before anything is built, brokkr prepares everything once, as for arms:
 
 Then brokkr makes each distinct build once, in the order the cells first
 need them, workload by workload and competitors in order. A build is
-distinct by commit, target, profile, features, the bench's barred profiling
-features and its resolved `rustflags`. Competitors that differ only in a
+distinct by commit, target, profile, features, default features, the
+recipe's barred profiling features and its resolved `rustflags`. Which
+`before` entry picked the recipe isn't part of it, so benches asking cargo
+the same at one commit share a build. Competitors that differ only in a
 param share one build, and a workload param spliced into `rustflags` gives
 each workload its own builds: `--commit A --commit B --layout all` makes
 two builds per layout.
@@ -715,19 +724,26 @@ for `brokkr results --invocation ID`.
 
 `--dry-run` prints the plan and stops as for arms (see Dry run). The plan
 shows each competitor, each workload, with its builds when they differ by
-workload, and each build with its `rustflags` tokens.
+workload, each build with its `rustflags` tokens, and each bench and commit
+whose recipe a `before` entry picked.
 
 ## Build
 
-brokkr resolves the bench's `target` (else `[bin] default`, else the
+brokkr builds the recipe the commit picks: the bench table's build keys, or
+a `before` entry's for a commit older than its boundary (`brokkr man
+bench-config before`). The `target`, `profile`, `features`,
+`default_features`, `hotpath_features` and `alloc_features` below are the
+picked recipe's; `rustflags` is always the table's.
+
+brokkr resolves the recipe's `target` (else `[bin] default`, else the
 workspace's only runnable) by cargo metadata in the tree being built, the
 worktree under `--commit`. A target that moved between crates is found by
 name on both sides. Each arm resolves afresh, so a failed resolution fails
 only its arm, and every arm resolves against the tree as it then stands.
 
-The profile is the bench's `profile`, else `[bin] profile` or `[bin]
+The profile is the recipe's `profile`, else `[bin] profile` or `[bin]
 debug`, else release. The features are the host section's `features`
-(`brokkr man config`) followed by the bench's, plus its `hotpath_features`
+(`brokkr man config`) followed by the recipe's, plus its `hotpath_features`
 under `--hotpath` or its `alloc_features` under `--alloc`. `default_features
 = false` drops the package's defaults.
 

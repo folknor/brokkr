@@ -40,28 +40,19 @@ pub const RESERVED_PARAM_NAMES: &[&str] = &["help"];
 pub struct Bench {
     pub name: String,
     pub script: BenchScript,
-    /// The bin target to build; `None` means `[bin] default`.
-    pub target: Option<String>,
+    /// The table's own build recipe: what a commit containing every
+    /// `before` boundary builds, the live tree's usually.
+    pub recipe: BuildRecipe,
+    /// `[[bench.NAME.before]]`: the recipes of older commits, each chosen
+    /// for a commit that does not contain its boundary. Unordered as
+    /// written; a run orders them by ancestry (`brokkr man bench-config`).
+    pub before: Vec<Before>,
     /// Default iteration count when the command line gives none.
     pub iterations: u32,
     /// `deadline = SECONDS`: the most one iteration may take, from its Lua
     /// state's setup through `bench()`'s return. `None` is unbounded;
     /// `--deadline` overrides it.
     pub deadline: Option<std::time::Duration>,
-    pub profile: Option<RustProfile>,
-    pub features: Vec<String>,
-    /// Whether cargo builds the package's default features; `true` unless the
-    /// table sets `default_features = false`.
-    pub default_features: bool,
-    /// The package's own features that instrument it for hotpath: added to
-    /// the build under `brokkr bench --hotpath`, and refused in a timing
-    /// run's resolved features. Empty means the bench cannot be profiled.
-    pub hotpath_features: Vec<String>,
-    /// The package's own features that instrument it for hotpath's
-    /// allocation tracking: added to the build under `brokkr bench --alloc`,
-    /// and refused in a timing run's resolved features. Empty means the bench
-    /// cannot be alloc-profiled.
-    pub alloc_features: Vec<String>,
     /// `rustflags = [...]`: rustc flags added to the build at the live cargo
     /// layer, literal tokens and param splices in order. `None` when the key
     /// is absent: the build is the plain one, in cargo's own target dir. Set,
@@ -78,6 +69,38 @@ pub struct Bench {
     /// The devs' notes on the bench: description, version, date and
     /// changelog, every one valid when the config loaded.
     pub annotations: super::bench_annotations::Annotations,
+}
+
+/// What a bench asks cargo to build: the part of a bench table that can
+/// change with the commit built.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildRecipe {
+    /// The bin or example target to build; `None` means `[bin] default`.
+    pub target: Option<String>,
+    pub profile: Option<RustProfile>,
+    pub features: Vec<String>,
+    /// Whether cargo builds the package's default features; `true` unless the
+    /// table sets `default_features = false`.
+    pub default_features: bool,
+    /// The package's own features that instrument it for hotpath: added to
+    /// the build under `brokkr bench --hotpath`, and refused in a timing
+    /// run's resolved features. Empty means the build cannot be profiled.
+    pub hotpath_features: Vec<String>,
+    /// The package's own features that instrument it for hotpath's
+    /// allocation tracking: added to the build under `brokkr bench --alloc`,
+    /// and refused in a timing run's resolved features. Empty means the
+    /// build cannot be alloc-profiled.
+    pub alloc_features: Vec<String>,
+}
+
+/// One `[[bench.NAME.before]]` entry: the recipe a commit builds when it
+/// does not contain `commit`, its keys absent from the entry taken from the
+/// table's own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Before {
+    /// The boundary as written: any revision git resolves.
+    pub commit: String,
+    pub recipe: BuildRecipe,
 }
 
 /// One entry of a bench's `rustflags`.
@@ -402,9 +425,116 @@ struct RawBench {
     alloc_features: Vec<String>,
     rustflags: Option<Vec<toml::Value>>,
     #[serde(default)]
+    before: Vec<RawBefore>,
+    #[serde(default)]
     uses: Vec<String>,
     #[serde(default)]
     params: BTreeMap<String, toml::Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBefore {
+    commit: String,
+    target: Option<String>,
+    profile: Option<RustProfile>,
+    features: Option<Vec<String>>,
+    default_features: Option<bool>,
+    hotpath_features: Option<Vec<String>>,
+    alloc_features: Option<Vec<String>>,
+}
+
+impl RawBefore {
+    /// Whether the entry sets anything a recipe holds.
+    fn sets_a_recipe_key(&self) -> bool {
+        self.target.is_some()
+            || self.profile.is_some()
+            || self.features.is_some()
+            || self.default_features.is_some()
+            || self.hotpath_features.is_some()
+            || self.alloc_features.is_some()
+    }
+
+    /// The entry over the table's recipe: each key it sets replaces the
+    /// table's whole, so `features = []` clears the table's list.
+    fn over(self, table: &BuildRecipe) -> BuildRecipe {
+        BuildRecipe {
+            target: self.target.or_else(|| table.target.clone()),
+            profile: self.profile.or_else(|| table.profile.clone()),
+            features: self.features.unwrap_or_else(|| table.features.clone()),
+            default_features: self.default_features.unwrap_or(table.default_features),
+            hotpath_features: self
+                .hotpath_features
+                .unwrap_or_else(|| table.hotpath_features.clone()),
+            alloc_features: self
+                .alloc_features
+                .unwrap_or_else(|| table.alloc_features.clone()),
+        }
+    }
+}
+
+/// The rules every recipe is held to, the table's and each `before`
+/// entry's as composed over it.
+fn check_recipe(recipe: &BuildRecipe) -> Result<(), String> {
+    if recipe
+        .target
+        .as_deref()
+        .is_some_and(|t| t.trim().is_empty())
+    {
+        return Err("target is blank - name a bin target or remove the key".into());
+    }
+    if recipe.features.iter().any(|f| f.trim().is_empty()) {
+        return Err("features has a blank entry".into());
+    }
+    // The package's own feature names, as cargo reports the package's
+    // resolved features: a dependency's (`dep/feat`) or an optional
+    // dependency (`dep:name`) is not one brokkr can find in that list.
+    for (key, list) in [
+        ("hotpath_features", &recipe.hotpath_features),
+        ("alloc_features", &recipe.alloc_features),
+    ] {
+        if let Some(bad) = list.iter().find(|f| {
+            f.trim().is_empty() || f.contains(['/', ':']) || f.contains(char::is_whitespace)
+        }) {
+            return Err(format!(
+                "{key} entry {bad:?} is not one of the package's own feature names"
+            ));
+        }
+        if let Some(both) = list.iter().find(|f| recipe.features.contains(f)) {
+            return Err(format!(
+                "{both:?} is in both features and {key}: a timing run would be instrumented"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The `before` entries over `table`, each held to the recipe rules and
+/// to naming a boundary and something to change; a boundary spelled twice
+/// is refused here, one reached by two spellings when a run resolves them.
+fn parse_before(raw: Vec<RawBefore>, table: &BuildRecipe) -> Result<Vec<Before>, String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let commit = entry.commit.clone();
+        let at = format!("before entry {commit:?}");
+        if commit.trim().is_empty() {
+            return Err("a before entry's commit is blank - name the boundary revision".into());
+        }
+        if !seen.insert(commit.clone()) {
+            return Err(format!("before lists commit {commit:?} twice"));
+        }
+        if !entry.sets_a_recipe_key() {
+            return Err(format!(
+                "{at} sets none of target, profile, features, default_features, \
+                 hotpath_features or alloc_features, so it builds what the table does"
+            ));
+        }
+        let recipe = entry.over(table);
+        check_recipe(&recipe).map_err(|why| format!("{at}: {why}"))?;
+        out.push(Before { commit, recipe });
+    }
+    Ok(out)
 }
 
 /// Parse the benches and their shared library from the composed table.
@@ -780,34 +910,16 @@ fn parse_bench(
         .try_into()
         .map_err(|e: toml::de::Error| err(e.to_string()))?;
     let script = bench_script(name, raw.script, raw.script_file, sources).map_err(err)?;
-    if raw.target.as_deref().is_some_and(|t| t.trim().is_empty()) {
-        return Err(err(
-            "target is blank - name a bin target or remove the key".into()
-        ));
-    }
-    if raw.features.iter().any(|f| f.trim().is_empty()) {
-        return Err(err("features has a blank entry".into()));
-    }
-    // The package's own feature names, as cargo reports the package's
-    // resolved features: a dependency's (`dep/feat`) or an optional
-    // dependency (`dep:name`) is not one brokkr can find in that list.
-    for (key, list) in [
-        ("hotpath_features", &raw.hotpath_features),
-        ("alloc_features", &raw.alloc_features),
-    ] {
-        if let Some(bad) = list.iter().find(|f| {
-            f.trim().is_empty() || f.contains(['/', ':']) || f.contains(char::is_whitespace)
-        }) {
-            return Err(err(format!(
-                "{key} entry {bad:?} is not one of the package's own feature names"
-            )));
-        }
-        if let Some(both) = list.iter().find(|f| raw.features.contains(f)) {
-            return Err(err(format!(
-                "{both:?} is in both features and {key}: a timing run would be instrumented"
-            )));
-        }
-    }
+    let recipe = BuildRecipe {
+        target: raw.target,
+        profile: raw.profile,
+        features: raw.features,
+        default_features: raw.default_features.unwrap_or(true),
+        hotpath_features: raw.hotpath_features,
+        alloc_features: raw.alloc_features,
+    };
+    check_recipe(&recipe).map_err(err)?;
+    let before = parse_before(raw.before, &recipe).map_err(err)?;
     let deadline = match &raw.deadline {
         None => None,
         Some(toml::Value::Float(seconds)) => Some(deadline(*seconds)),
@@ -827,16 +939,12 @@ fn parse_bench(
     Ok(Bench {
         name: name.to_owned(),
         script,
-        target: raw.target,
+        recipe,
+        before,
         iterations: raw
             .iterations
             .map_or(DEFAULT_ITERATIONS, std::num::NonZeroU32::get),
         deadline,
-        profile: raw.profile,
-        features: raw.features,
-        default_features: raw.default_features.unwrap_or(true),
-        hotpath_features: raw.hotpath_features,
-        alloc_features: raw.alloc_features,
         rustflags,
         uses: raw.uses,
         params,
@@ -1338,11 +1446,12 @@ mod tests {
             BenchScript::Inline { source, declared_in, .. }
                 if source == "function bench() end" && declared_in.ends_with("brokkr.toml")
         ));
-        assert_eq!(cat.target.as_deref(), Some("pbfhogg"));
-        assert_eq!(cat.profile, Some(RustProfile::Release));
-        assert_eq!(cat.features, ["zlib-ng"]);
+        assert_eq!(cat.recipe.target.as_deref(), Some("pbfhogg"));
+        assert_eq!(cat.recipe.profile, Some(RustProfile::Release));
+        assert_eq!(cat.recipe.features, ["zlib-ng"]);
+        assert!(cat.before.is_empty());
         assert!(
-            cat.default_features,
+            cat.recipe.default_features,
             "default features unless the table says otherwise"
         );
     }
@@ -1356,7 +1465,7 @@ mod tests {
             "[bench.cat]\nscript = \"x = 1\"\nhotpath_features = [\"hotpath\"]\n",
         )
         .unwrap();
-        assert_eq!(benches["cat"].hotpath_features, ["hotpath"]);
+        assert_eq!(benches["cat"].recipe.hotpath_features, ["hotpath"]);
         assert!(
             single(
                 console,
@@ -1364,6 +1473,7 @@ mod tests {
                 "[bench.cat]\nscript = \"x = 1\"\n"
             )
             .unwrap()["cat"]
+                .recipe
                 .hotpath_features
                 .is_empty()
         );
@@ -1459,8 +1569,8 @@ mod tests {
             "[bench.cat]\nscript = \"x = 1\"\nalloc_features = [\"hotpath-alloc\"]\n",
         )
         .unwrap();
-        assert_eq!(benches["cat"].alloc_features, ["hotpath-alloc"]);
-        assert!(benches["cat"].hotpath_features.is_empty());
+        assert_eq!(benches["cat"].recipe.alloc_features, ["hotpath-alloc"]);
+        assert!(benches["cat"].recipe.hotpath_features.is_empty());
         let err = err_of(
             console,
             "alloc_dep",
@@ -1473,6 +1583,95 @@ mod tests {
             "[bench.cat]\nscript = \"x = 1\"\nfeatures = [\"a\"]\nalloc_features = [\"a\"]\n",
         );
         assert!(err.contains("both features and alloc_features"), "{err}");
+    }
+
+    #[test]
+    fn a_before_entry_overrides_the_keys_it_sets_over_the_table() {
+        let console = &crate::output::ConsoleSession::new();
+        let benches = single(
+            console,
+            "before",
+            "[bench.cat]\nscript = \"x = 1\"\ntarget = \"harness\"\nprofile = \"release\"\n\
+             features = [\"bench-harness\"]\nhotpath_features = [\"hotpath\"]\n\
+             [[bench.cat.before]]\ncommit = \"b585548\"\ntarget = \"hotpath\"\nfeatures = []\n",
+        )
+        .unwrap();
+        let cat = &benches["cat"];
+        assert_eq!(cat.before.len(), 1);
+        let old = &cat.before[0];
+        assert_eq!(old.commit, "b585548");
+        assert_eq!(old.recipe.target.as_deref(), Some("hotpath"));
+        assert!(
+            old.recipe.features.is_empty(),
+            "features = [] clears the table's"
+        );
+        assert_eq!(old.recipe.profile, Some(RustProfile::Release));
+        assert_eq!(old.recipe.hotpath_features, ["hotpath"]);
+        assert!(old.recipe.default_features);
+        assert_eq!(cat.recipe.target.as_deref(), Some("harness"));
+        for (name, entry, want) in [
+            (
+                "before_blank",
+                "commit = \" \"\ntarget = \"t\"",
+                "commit is blank",
+            ),
+            ("before_nothing", "commit = \"abc\"", "sets none of"),
+            (
+                "before_unknown",
+                "commit = \"abc\"\nrustflags = []",
+                "unknown field",
+            ),
+            (
+                "before_blank_target",
+                "commit = \"abc\"\ntarget = \"\"",
+                "target is blank",
+            ),
+            (
+                "before_overlap",
+                "commit = \"abc\"\nhotpath_features = [\"f\"]",
+                "both features and hotpath_features",
+            ),
+        ] {
+            let err = err_of(
+                console,
+                name,
+                &format!(
+                    "[bench.cat]\nscript = \"x = 1\"\nfeatures = [\"f\"]\n\
+                     [[bench.cat.before]]\n{entry}\n"
+                ),
+            );
+            assert!(err.contains(want), "{name}: {err}");
+        }
+        let err = err_of(
+            console,
+            "before_twice",
+            "[bench.cat]\nscript = \"x = 1\"\n[[bench.cat.before]]\ncommit = \"a\"\n\
+             target = \"t\"\n[[bench.cat.before]]\ncommit = \"a\"\ntarget = \"u\"\n",
+        );
+        assert!(err.contains("twice"), "{err}");
+    }
+
+    #[test]
+    fn the_layer_that_sets_before_replaces_it_whole() {
+        let console = &crate::output::ConsoleSession::new();
+        let dir = tree(
+            "before_layers",
+            &[
+                (
+                    "brokkr.toml",
+                    "project = \"p\"\ninclude = [\"a.toml\"]\n[[bench.cat.before]]\n\
+                     commit = \"new\"\ntarget = \"n\"\n",
+                ),
+                (
+                    "a.toml",
+                    "[bench.cat]\nscript = \"x = 1\"\n[[bench.cat.before]]\ncommit = \"old\"\n\
+                     target = \"o\"\n",
+                ),
+            ],
+        );
+        let cat = &benches_of(console, &dir).unwrap()["cat"];
+        let commits: Vec<&str> = cat.before.iter().map(|b| b.commit.as_str()).collect();
+        assert_eq!(commits, ["new"]);
     }
 
     #[test]
@@ -1666,7 +1865,7 @@ mod tests {
         );
         let cat = &benches_of(console, &dir).unwrap()["cat"];
         assert!(matches!(cat.script, BenchScript::File { .. }));
-        assert_eq!(cat.target.as_deref(), Some("t"));
+        assert_eq!(cat.recipe.target.as_deref(), Some("t"));
 
         // One file giving both is refused, whatever the layers beneath hold.
         let both = tree(

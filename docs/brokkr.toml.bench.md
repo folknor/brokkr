@@ -142,8 +142,8 @@ file. Lua source errors are reported when brokkr checks or runs the code.
 Under `include`, `script` and `script_file` are one setting: a layer giving
 either replaces whichever a layer beneath it gave, so an including file can
 swap an included inline script for a file. Every other bench field merges
-key by key like any table, so a bench's script and its build settings may
-come from different files.
+key by key like any table, `changelog` and `before` aside, so a bench's
+script and its build settings may come from different files.
 
 The build keys:
 
@@ -170,6 +170,8 @@ The build keys:
   be alloc-profiled. The same rules apply, and a timing run that resolves one
   fails its arm too.
 - **`rustflags`**: rustc flags added to the bench's build, described below.
+- **`before`**: the build keys an older commit takes instead, an array of
+  tables (before).
 - **`iterations`**: the default for `brokkr bench --iterations`, a positive
   integer up to 4294967295. Absent is 3. Use 1 when the child samples
   internally and records its own summary. The command line overrides it,
@@ -228,6 +230,66 @@ Any other bench key is refused. A bench name is letters, digits, `_` and
 takes. It names the bench, not the subcommand it drives: `[bench.cat]` is a
 fine name for a bench of pbfhogg's `cat`.
 
+## before
+
+The `[[bench.NAME.before]]` array lets a bench build older commits whose
+harness had another target or feature list. Each entry names a boundary
+`commit` and the build keys a commit without it takes instead. This example
+builds the `hotpath` example, with no bench features, for every commit that
+predates `b585548`:
+
+```toml
+[bench.wall]
+script_file = "bench.lua"
+target = "dellingr-bench"
+features = ["bench-harness"]
+
+[[bench.wall.before]]
+commit = "b585548"
+target = "hotpath"
+features = []
+```
+
+An entry sets `commit`, any revision git resolves, and at least one of
+`target`, `profile`, `features`, `default_features`, `hotpath_features` and
+`alloc_features`. Each key it sets replaces the table's whole, so
+`features = []` drops the table's features; the host section's `features`
+still apply. A key it leaves out is the table's. brokkr holds the entry's
+keys, as composed over the table's, to the rules the table's own follow, and
+refuses at load:
+
+- a blank `commit`, or one spelled in two entries
+- an entry setting no build key
+- any other key, `rustflags` included
+
+`brokkr bench` picks each arm's recipe from the commit it builds, the
+`--commit` one or the live HEAD. A commit containing every boundary builds
+the table's own keys. Otherwise it builds the entry of the oldest boundary it
+doesn't contain, so with boundaries at `A` and a later `B`, a commit between
+them takes `B`'s entry and one before `A` takes `A`'s. The order the entries
+are written in doesn't matter: brokkr orders them by ancestry.
+
+The pick is by ancestry alone, as `since()` answers it (`brokkr man bench`,
+Builtins). A branch that cherry-picks the harness change without its commit
+counts as lacking it, and a revert after a boundary isn't seen. The pick
+happens before preflight and before anything is built, and brokkr refuses
+the invocation when:
+
+- two boundaries are on different lines of history, neither an ancestor of
+  the other
+- two entries' spellings resolve to one commit
+- `--hotpath` or `--alloc` asks for features the picked recipe doesn't name
+
+A build that fails stays failed: brokkr never retries with another recipe,
+and the failure names the entry that chose it. A run stores the target and
+features it asked for, so `brokkr results --compare` names a recipe change
+between two runs as it names any build difference. Which entry chose them
+isn't stored, and never splits a pairing key.
+
+Under `include`, the layer that sets `before` replaces it whole, as for
+`changelog`: two layers' boundaries never mix into a history neither file
+states.
+
 ## Annotations
 
 Annotations are notes devs keep for each other about a bench, every one
@@ -257,8 +319,8 @@ with a changelog, and no date is checked against another. The keys:
   a non-blank `note`, and optionally a `version` and a `date` taking the same
   values as above; any other key in an entry is refused. `changelog = []` is
   allowed and isn't the same as no changelog. Under `include`, the layer that
-  sets `changelog` replaces it whole, unlike other arrays of tables, which
-  join: two histories never interleave.
+  sets `changelog` replaces it whole, as for `before` and unlike other arrays
+  of tables, which join: two histories never interleave.
 
 brokkr refuses a wrong type or a blank text when the config loads, like any
 bench key. `brokkr bench` lists each bench's version and the first non-blank

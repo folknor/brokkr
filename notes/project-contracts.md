@@ -129,9 +129,10 @@ named would change meaning, and it moves to `[host.NAME]`.
   crate split (ed5f0365) needs nothing: the bin is `pbfhogg` on both sides.
   `binary()` runs the content-keyed artifact `brokkr build` makes
   (`.brokkr/artifacts/<xxh128>/<name>`), whose digest the row records.
-  Ancestry-keyed overrides are added only for what discovery cannot see, a
-  renamed bin target or a profile an older commit lacks (ratatoskr's
-  `harness`), when a real case needs one. `brokkr run` deliberately keeps
+  Ancestry-keyed overrides cover what discovery cannot see, a renamed
+  target, a changed feature list or a profile an older commit lacks: a
+  bench's `[[bench.NAME.before]]` entries, which dellingr's harness move
+  from an example to a feature-gated bin first needed. `brokkr run` deliberately keeps
   no feature default in config, so the invocation shows what was built; a
   bench's `features` reverse that, made good by recording the resolved
   features on the row.

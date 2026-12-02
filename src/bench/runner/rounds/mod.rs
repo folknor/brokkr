@@ -80,6 +80,8 @@ struct Planned<'a> {
     revisions: Revisions,
     grid: Grid,
     builds: Vec<BuildKey>,
+    /// The recipe each planned bench (index) builds at each commit (index).
+    selections: BTreeMap<(usize, usize), super::recipe::Selected<'a>>,
     plan: store::Plan,
     iterations: u32,
     /// `--deadline`, which overrides every bench's own.
@@ -262,19 +264,36 @@ fn plan_invocation<'a>(
     // first need them, workload by workload.
     let mut builds: Vec<BuildKey> = Vec::new();
     let mut build_of: Vec<Vec<u32>> = Vec::with_capacity(grid.recipes.len());
+    // Each planned bench and commit's recipe, chosen once before preflight;
+    // the plan's build keys and the attempts that make them read this one.
+    let mut selections = BTreeMap::new();
     for row in &grid.recipes {
         let mut indices = Vec::with_capacity(row.len());
         for recipe in row {
             let entry = &entries[recipe.bench];
-            let bench = entry.bench;
+            let selected = match selections.entry((recipe.bench, recipe.commit)) {
+                std::collections::btree_map::Entry::Occupied(found) => *found.get(),
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    *slot.insert(super::recipe::select(
+                        console,
+                        entry.bench,
+                        &revisions,
+                        recipe.commit,
+                        measurement,
+                    )?)
+                }
+            };
+            let chosen = selected.recipe;
+            // The boundary that chose a recipe stays out of the key: one
+            // build serves every bench and commit asking cargo the same.
             let key = BuildKey {
                 commit: recipe.commit,
-                target: bench.target.clone(),
-                profile: super::profile_of(console, detection, bench).to_string(),
-                features: super::build_features(&detection.config, bench, measurement),
-                default_features: bench.default_features,
-                hotpath_features: bench.hotpath_features.clone(),
-                alloc_features: bench.alloc_features.clone(),
+                target: chosen.target.clone(),
+                profile: super::profile_of(console, detection, chosen).to_string(),
+                features: super::build_features(&detection.config, chosen, measurement),
+                default_features: chosen.default_features,
+                hotpath_features: chosen.hotpath_features.clone(),
+                alloc_features: chosen.alloc_features.clone(),
                 rustflags: entry.arms[recipe.arm].resolved_flags.clone(),
             };
             indices.push(u32::try_from(plan::intern(&mut builds, key)).unwrap_or(u32::MAX));
@@ -298,6 +317,7 @@ fn plan_invocation<'a>(
         revisions,
         grid,
         builds,
+        selections,
         plan,
         // A round is the repetition: a cell runs once unless asked.
         iterations: args
@@ -410,9 +430,13 @@ fn dry_run(
         }
     }
     for (index, build) in planned.builds.iter().enumerate() {
-        let flags = build.rustflags.as_ref().map_or_else(String::new, |flags| {
-            format!(", rustflags [{}]", flags.join(" "))
-        });
+        let mut flags = String::new();
+        if !build.default_features {
+            flags.push_str(", no default features");
+        }
+        if let Some(tokens) = &build.rustflags {
+            flags.push_str(&format!(", rustflags [{}]", tokens.join(" ")));
+        }
         console.dry_run_msg(&format!(
             "build {}/{}: {} ({}, features [{}]{flags}) at {}{}",
             index + 1,
@@ -427,6 +451,17 @@ fn dry_run(
                 " in a worktree"
             }
         ));
+    }
+    // Which `before` entry chose a recipe is not part of a build, which
+    // several selections can share, so it is named per bench and commit.
+    for (&(bench, commit), selected) in &planned.selections {
+        if let Some(boundary) = selected.boundary {
+            console.dry_run_msg(&format!(
+                "bench {} at {}: the recipe of its before entry {boundary:?}",
+                planned.entries[bench].bench.name,
+                crate::db::short_uuid(planned.revisions.commits[commit].as_str()),
+            ));
+        }
     }
     console.dry_run_msg("ok");
     Ok(())
@@ -460,6 +495,9 @@ impl Run<'_, '_> {
             hold: self.hold,
             detection: self.detection,
             bench: entry.bench,
+            // Every planned (bench, commit) was selected when the plan was
+            // made, as its preflight modules were.
+            selected: self.planned.selections[&(recipe.bench, recipe.commit)],
             frozen: &entry.frozen,
             bound,
             args: bound.args(),
@@ -627,6 +665,18 @@ fn build_all(
             }));
             continue;
         }
+        // The first cell's attempt named its own `before` entry, if any;
+        // every other selection this shared build served is named too, so
+        // a blocked bench's entry is never lost to the order of the cells.
+        let others = shared_origins(planned, index, &recipe);
+        if let (store::RunOutcome::Failed { reason }, false) =
+            (&mut document.outcome, others.is_empty())
+        {
+            reason.push_str(&format!(
+                "; it was also the recipe of {}",
+                others.join(", ")
+            ));
+        }
         // Stored once, as the build it was: every slot of it is blocked.
         document.schedule = Some(run.schedule(
             run.slot(workload, competitor, 0),
@@ -643,6 +693,28 @@ fn build_all(
         made.push(None);
     }
     Ok(made)
+}
+
+/// The `before` entries, other than `first`'s own, whose recipe is build
+/// `index`: each as `bench NAME's before entry "REV"`, once.
+fn shared_origins(planned: &Planned<'_>, index: usize, first: &Recipe) -> Vec<String> {
+    let first_key = (first.bench, first.commit);
+    let mut seen = BTreeSet::new();
+    for (w, row) in planned.grid.recipes.iter().enumerate() {
+        for (c, cell) in row.iter().enumerate() {
+            let key = (cell.bench, cell.commit);
+            if planned.plan.builds[w][c] as usize != index || key == first_key {
+                continue;
+            }
+            if let Some(boundary) = planned.selections[&key].boundary {
+                seen.insert(format!(
+                    "bench {}'s before entry {boundary:?}",
+                    planned.entries[cell.bench].bench.name
+                ));
+            }
+        }
+    }
+    seen.into_iter().collect()
 }
 
 /// Every cell, workload by workload, round by round, each round's order

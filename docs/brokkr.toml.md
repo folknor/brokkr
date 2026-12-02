@@ -206,7 +206,7 @@ later include overrides an earlier one. Merging is key by key:
 | Both sides hold | Result |
 |---|---|
 | a table | merged recursively, so a host section may be split across files |
-| an array of tables (`[[check]]`, `[[textlint]]`, `[[script_check]]`, ...) | joined, included entries first; an included entry whose `name` the including side reuses is dropped (the user layer's shadowing rule) |
+| an array of tables (`[[check]]`, `[[textlint]]`, `[[script_check]]`, ...) | joined, included entries first; an included entry whose `name` the including side reuses is dropped (the user layer's shadowing rule). A bench's `changelog` and `before` are replaced whole instead |
 | anything else | the including side's value replaces the included one |
 
 **Paths.** `include` paths resolve against the directory of the file naming
