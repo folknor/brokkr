@@ -53,8 +53,11 @@ pub(crate) use lane_env::{
     LaneEnv, TestAllowPlacement, announce_target_hosts, lane_env, refuse_target_runner,
     refuse_target_sweep_args, resolve_sweep_target, sweep_target_facts,
 };
-pub(crate) use universe::{NO_UNIVERSE_SELECTORS, Universe, UniverseSelectors, universe_selectors};
-use universe::{build_universe, list_universe};
+pub(crate) use universe::{
+    LaneUniverse, NO_UNIVERSE_SELECTORS, Universe, UniverseEnumeration, UniverseSelectors,
+    universe_selectors,
+};
+use universe::{build_universe, enumerate_universes, list_universe};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -83,7 +86,7 @@ use super::{
     AccountingPlan, ArtifactFingerprint, BinaryId, BinaryUnit, DeadFilterRecord, Inventory,
     LaneIdx, LaneKind, LaneRecord, Lanes, NextestBuilt, NextestPrepared, PairId, PlannedArtifact,
     UnavailableReason, advisory_dead_filters, artifact_drift, assemble_nextest_lane, build_nextest,
-    lane_runs_doctests_with_args, new_run_id, prepare_nextest, prepare_policy_universes,
+    judge_policy_universes, lane_runs_doctests_with_args, new_run_id, prepare_nextest,
     report_certifying_failure, shape_id,
 };
 use crate::error::DevError;
@@ -2262,9 +2265,11 @@ pub(crate) fn prepare_profile(
     // phase once it ends, so a rename is caught where it happens.
     let mut dead_filters = Vec::new();
     if certifying {
-        prepare_policy_universes(
-            console, sweeps, selection, &mut plan, &lanes, preparer, &mut error,
-        );
+        let enumeration =
+            enumerate_universes(console, sweeps, selection, &lanes, preparer, &mut error);
+        plan.incomplete
+            .extend(enumeration.incomplete.iter().cloned().map(Into::into));
+        judge_policy_universes(sweeps, &mut plan, &lanes, enumeration);
     } else {
         dead_filters = advisory_dead_filters(console, sweeps, selection, &lanes, runs_doctests);
     }
@@ -2285,6 +2290,7 @@ mod prepare_tests {
     use super::super::*;
     use super::universe::universe_from_binaries;
     use super::*;
+    use crate::profile::{DeclaredFilter, FilterKind};
 
     /// A snapshot names exactly the files whose content moved.
     #[test]

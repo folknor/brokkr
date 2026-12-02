@@ -1,38 +1,55 @@
-// Policy coverage - the half of the `coverage` phase that makes
-// `certifies = "complete"` mean every test the profile could run is either
-// selected by some lane or legitimately excluded. Runs only under a complete
-// profile, after the test phase, and reads nothing but the plan the `prepare`
-// phase wrote (see accounting.rs for the other half, and prepare.rs for where
-// the plan comes from).
-//
-// The unit of coverage is the pair - (build shape, resolution, binary, test) -
-// not the test name: a pass under one feature graph is not evidence about
-// another (feature unification changes with the package set), and two binaries of one package defining the
-// same test path are two tests. Enumeration is ground truth, not
-// reimplementation: the universe is each binary's `--list --include-ignored`
-// with no filters, each lane's selection is `--list` under the lane's real
-// filter argv, and libtest itself decides what each argv admits.
-//
-// The selection is what the profile CONFIGURES, from the plan - never what the
-// test phase happened to reach. A lane a fail-fast never got to still selects
-// its pairs; its unrun executions are unobserved in the execution accounting,
-// not orphaned pairs here.
-//
-// Every non-selected pair must be one of:
-//  - ignored:     `#[ignore]` at the source, lane runs without
-//                 include_ignored - counted and reported, not fatal
-//                 (lane policy, visible in the diff that adds the
-//                 attribute);
-//  - quarantined: matches a `[[quarantine]]` pattern, counted per entry;
-//  - curated:     its shape's every lane is a `curated = true` entry;
-//  - orphaned:    anything else - the check fails.
-//
-// Staleness is mechanical in both directions: a pattern entry justifying
-// zero pairs fails the check (delete it when the bug closes), and the
-// per-entry pair counts are printed so an entry silently growing (a new
-// test riding an old substring) is visible in the trailer.
+//! Policy coverage - the half of the `coverage` phase that makes
+//! `certifies = "complete"` mean every test the profile could run is either
+//! selected by some lane or legitimately excluded. Runs only under a complete
+//! profile, after the test phase, and reads nothing but the plan the `prepare`
+//! phase wrote (see accounting.rs for the other half, and prepare.rs for where
+//! the plan comes from).
+//!
+//! The unit of coverage is the pair - (build shape, resolution, binary, test) -
+//! not the test name: a pass under one feature graph is not evidence about
+//! another (feature unification changes with the package set), and two binaries of one package defining the
+//! same test path are two tests. Enumeration is ground truth, not
+//! reimplementation: the universe is each binary's `--list --include-ignored`
+//! with no filters, each lane's selection is `--list` under the lane's real
+//! filter argv, and libtest itself decides what each argv admits.
+//!
+//! The selection is what the profile CONFIGURES, from the plan - never what the
+//! test phase happened to reach. A lane a fail-fast never got to still selects
+//! its pairs; its unrun executions are unobserved in the execution accounting,
+//! not orphaned pairs here.
+//!
+//! Every non-selected pair must be one of:
+//! - ignored: `#[ignore]` at the source, lane runs without include_ignored -
+//!   counted and reported, not fatal (lane policy, visible in the diff that
+//!   adds the attribute);
+//! - quarantined: matches a `[[quarantine]]` pattern, counted per entry;
+//! - curated: its shape's every lane is a `curated = true` entry;
+//! - orphaned: anything else - the check fails.
+//!
+//! Staleness is mechanical in both directions: a pattern entry justifying
+//! zero pairs fails the check (delete it when the bug closes), and the
+//! per-entry pair counts are printed so an entry silently growing (a new
+//! test riding an old substring) is visible in the trailer.
+//!
+//! Coverage owns the evidence ledger and the classifier. Enumerating the
+//! universes is preparation's (`prepare::universe`); [`judge_policy_universes`]
+//! turns what enumeration observed into the plan's shape records and dead
+//! filters, and a non-certifying run's filters are judged from the lanes' own
+//! listings ([`advisory_dead_filters`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::accounting::{
+    AccountingPlan, BinaryUnit, DeadFilterRecord, LaneIdx, LaneKind, LaneRecord, Lanes,
+    PolicyCoverage, ShapeRecord, UnavailableReason,
+};
+use super::prepare::{LaneUniverse, PreparedLane, Universe, UniverseEnumeration};
+use super::selection::{LaneEntry, PhaseSelection, Resolution, ShapeId, lane_kind};
+use super::shape_id;
+use crate::config::QuarantineEntry;
+use crate::error::DevError;
+use crate::output::{self, ConsoleSession};
+use crate::profile::{DeclaredFilter, FilterKind, PlannedSweep};
 
 /// Aggregate pair counts from classification.
 #[derive(Clone, Copy, Default, Debug)]
@@ -224,7 +241,7 @@ fn shapes_from_plan(plan: &AccountingPlan) -> Vec<ShapeCoverage> {
 /// matching nothing in the classified shapes may be matching in a shape that
 /// could not be prepared.
 #[allow(clippy::too_many_lines)]
-pub(crate) fn report_policy(
+pub(super) fn report_policy(
     console: &ConsoleSession,
     plan: &AccountingPlan,
     sweeps: &[PlannedSweep],
@@ -352,7 +369,7 @@ pub(crate) fn report_policy(
 
 /// Print each dead filter and the rollup that says why it fails the run.
 /// Shared by the certifying audit and a non-certifying run's judgement.
-pub(crate) fn report_dead_filters(console: &ConsoleSession, dead: &[DeadFilterRecord]) {
+pub(super) fn report_dead_filters(console: &ConsoleSession, dead: &[DeadFilterRecord]) {
     for d in dead {
         console.error(&format!(
             "dead filter: {} in {} - matches no test in any sweep it applies \
@@ -587,7 +604,7 @@ fn lane_candidates(
 }
 
 /// A non-certifying run's filter liveness, from each lane's own unfiltered
-/// listings ([`PreparedBinary::existence`]) rather than a policy universe.
+/// listings ([`super::prepare::PreparedBinary::existence`]) rather than a policy universe.
 ///
 /// The result fails a green test phase, as a certifying audit's dead filters
 /// do; it is not written to the plan, whose policy universe stays empty.
@@ -599,7 +616,7 @@ fn lane_candidates(
 /// that also carries doctests (its filters reach doctests nobody listed), a
 /// lane run with forwarded libtest args, and any binary without an
 /// unfiltered listing. `prepare`'s `wants_existence` decides where the listing is taken.
-pub(crate) fn advisory_dead_filters(
+pub(super) fn advisory_dead_filters(
     console: &ConsoleSession,
     sweeps: &[PlannedSweep],
     selection: &PhaseSelection,
@@ -802,116 +819,45 @@ fn push_shape_records(
     }
 }
 
-/// Second prepare pass: enumerate policy universes by shape, then judge
-/// filter liveness from the per-lane inventories. The first pass has already
-/// fixed every lane's executable selection and artifact record.
-#[allow(clippy::too_many_lines)]
-fn prepare_policy_universes(
-    console: &ConsoleSession,
+/// Second prepare pass, coverage's half: turn what universe enumeration
+/// observed into the plan's shape records and dead filters. A lane whose
+/// filters enumeration could not establish evidence for makes them unknown,
+/// never dead; a doc-only lane has no filters to judge here.
+pub(super) fn judge_policy_universes(
     sweeps: &[PlannedSweep],
-    selection: &PhaseSelection,
     plan: &mut AccountingPlan,
     lanes: &Lanes<Option<PreparedLane>>,
-    preparer: &mut dyn Preparer,
-    error: &mut Option<DevError>,
+    enumeration: UniverseEnumeration,
 ) {
-    let mut universes: BTreeMap<(ShapeId, Resolution), Option<Universe>> = BTreeMap::new();
-    let mut shape_order: Vec<(ShapeId, Resolution, LaneIdx)> = Vec::new();
     let mut ledger = FilterLedger::default();
-    let mut stopped = false;
-
-    for (lane_idx, sweep) in sweeps
+    for ((lane_idx, sweep), observed) in sweeps
         .iter()
         .enumerate()
         .map(|(i, sweep)| (LaneIdx::new(i), sweep))
+        .zip(&enumeration.lanes)
     {
-        let kind = lane_kind(sweep);
-        if kind == LaneKind::DocOnly {
-            continue;
-        }
-        let prepared = lanes
-            .get(lane_idx)
-            .and_then(Option::as_ref)
-            .filter(|p| p.unavailable.is_none());
-        let attempt = selection.attempt(lane_idx);
-        let (Some(prepared), Some(attempt)) = (prepared, attempt) else {
-            ledger.record_all_unknown(sweep);
-            continue;
-        };
-        if stopped || crate::shutdown::should_unwind() {
-            ledger.record_all_unknown(sweep);
-            continue;
-        }
-
-        let shape = shape_id(sweep);
-        let mut lane_ok = true;
-        for resolution in &prepared.resolutions {
-            let resolution_id = Resolution::from_option(resolution.resolution.as_deref());
-            let key = (shape.clone(), resolution_id.clone());
-            if !universes.contains_key(&key) {
-                shape_order.push((shape.clone(), resolution_id.clone(), lane_idx));
-                let planned = attempt
-                    .run_for(resolution.resolution.as_deref())
-                    .ok_or_else(|| {
-                        DevError::Build(format!(
-                            "sweep '{}': no planned request for resolution {:?}",
-                            sweep.label, resolution.resolution
-                        ))
-                    });
-                let universe = match planned
-                    .and_then(|run| preparer.universe(console, sweep, run, &prepared.env))
-                {
-                    Ok(universe) => Some(universe),
-                    Err(e) => {
-                        let reason = if matches!(e.original(), DevError::ReportedDiagnostic(_)) {
-                            "could not enumerate the universe".to_owned()
-                        } else {
-                            format!("universe: {e}")
-                        };
-                        plan.incomplete
-                            .push(format!("sweep '{}': {reason}", sweep.label).into());
-                        if matches!(e, DevError::Interrupted) || crate::shutdown::should_unwind() {
-                            stopped = true;
-                        }
-                        if error.is_none() {
-                            *error = Some(e);
-                        }
-                        None
-                    }
-                };
-                universes.insert(key.clone(), universe);
-            }
-            let Some(Some(universe)) = universes.get(&key) else {
-                lane_ok = false;
-                continue;
-            };
-            for binary in &resolution.binaries {
-                if !universe
-                    .binaries
-                    .iter()
-                    .any(|(unit, _, _)| *unit == binary.unit)
-                {
-                    lane_ok = false;
-                    plan.incomplete.push(
-                        format!(
-                            "sweep '{}': {} is not in its shape's universe",
-                            sweep.label,
-                            binary.unit.id()
-                        )
-                        .into(),
-                    );
+        match observed {
+            LaneUniverse::NotApplicable => {}
+            LaneUniverse::Unjudged => ledger.record_all_unknown(sweep),
+            LaneUniverse::Judgeable => {
+                let prepared = lanes.get(lane_idx).and_then(Option::as_ref);
+                match prepared {
+                    Some(prepared) => ledger.judge_lane(
+                        sweep,
+                        lane_candidates(prepared, &shape_id(sweep), &enumeration.universes),
+                    ),
+                    None => ledger.record_all_unknown(sweep),
                 }
             }
         }
-
-        if lane_ok {
-            ledger.judge_lane(sweep, lane_candidates(prepared, &shape, &universes));
-        } else {
-            ledger.record_all_unknown(sweep);
-        }
     }
 
-    push_shape_records(sweeps, plan, shape_order, &universes);
+    push_shape_records(
+        sweeps,
+        plan,
+        enumeration.shape_order,
+        &enumeration.universes,
+    );
 
     plan.dead_filters = ledger
         .dead()
@@ -1007,13 +953,9 @@ fn classify(shapes: &[ShapeCoverage], quarantine: &[QuarantineEntry]) -> Coverag
 mod coverage_tests {
     #![allow(clippy::unwrap_used)]
 
-    use super::{
-        BinaryUnit, CoverageStats, DeclaredFilter, FeatureOracle, FilterKind, FilterLedger,
-        LaneIdx, PhaseSelection, PlannedSweep, QuarantineEntry, SelectionPhase, ShapeCoverage,
-        classify, filter_liveness,
-    };
+    use super::super::*;
+    use super::*;
     use crate::profile::{FilterOrigin, LaneFilters, SweepDecl};
-    use std::collections::BTreeSet;
 
     fn planned(declaration: SweepDecl) -> PlannedSweep {
         PlannedSweep::resolve(declaration, false)
@@ -1096,14 +1038,14 @@ mod coverage_tests {
         sweep: &PlannedSweep,
         existence: Option<&[&str]>,
         libtest_extra: &[&str],
-    ) -> super::Lanes<Option<super::PreparedLane>> {
-        let b = super::test_binary_for_tests("core", "test", "suite");
-        let mut p = super::PreparedLane::bare(super::LaneEnv::default());
+    ) -> super::Lanes<Option<super::super::PreparedLane>> {
+        let b = super::super::test_binary_for_tests("core", "test", "suite");
+        let mut p = super::super::PreparedLane::bare(super::super::LaneEnv::default());
         p.libtest_extra = libtest_extra.iter().map(|a| (*a).to_owned()).collect();
-        p.resolutions.push(super::PreparedResolution {
+        p.resolutions.push(super::super::PreparedResolution {
             resolution: None,
             selection: Vec::new(),
-            binaries: vec![super::PreparedBinary {
+            binaries: vec![super::super::PreparedBinary {
                 unit: BinaryUnit::of(&b),
                 binary: b,
                 hash: "h".into(),
@@ -1112,7 +1054,7 @@ mod coverage_tests {
                 ignored: BTreeSet::new(),
                 benchmarks: Vec::new(),
                 existence: existence.map(|all| {
-                    Ok(super::Existence {
+                    Ok(super::super::Existence {
                         all: all.iter().map(|n| (*n).to_owned()).collect(),
                         ignored: BTreeSet::new(),
                     })
@@ -1127,7 +1069,7 @@ mod coverage_tests {
     fn advisory(
         console: &crate::output::ConsoleSession,
         sweep: &PlannedSweep,
-        lanes: &super::Lanes<Option<super::PreparedLane>>,
+        lanes: &super::Lanes<Option<super::super::PreparedLane>>,
         doctests: bool,
     ) -> Vec<String> {
         let sel = PhaseSelection::for_check(
@@ -1139,7 +1081,7 @@ mod coverage_tests {
         )
         .unwrap();
         super::advisory_dead_filters(console, std::slice::from_ref(sweep), &sel, lanes, |s| {
-            super::lane_runs_doctests(s, doctests)
+            super::super::lane_runs_doctests(s, doctests)
         })
         .into_iter()
         .map(|d| d.label.to_string())

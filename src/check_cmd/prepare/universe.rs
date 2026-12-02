@@ -5,18 +5,162 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::super::accounting::{BinaryUnit, LaneKind};
+use super::super::accounting::{BinaryUnit, LaneIdx, LaneKind, Lanes};
 use super::super::artifacts::{BuildRuntimeIndex, TestBinary};
 use super::super::cargo_call::test_binaries_as_selected;
 use super::super::direct_runtime::{DirectRuntime, binary_list};
 use super::super::selection::{
-    CargoSelectionPurpose, ResolutionRun, ShapeId, cargo_selection_args, lane_kind,
+    CargoSelectionPurpose, PhaseSelection, Resolution, ResolutionRun, ShapeId,
+    cargo_selection_args, lane_kind,
 };
 use super::super::shape_id;
-use super::{LaneEnv, LaneInputs};
+use super::{LaneEnv, LaneInputs, PreparedLane, Preparer};
 use crate::error::DevError;
 use crate::output::ConsoleSession;
 use crate::profile::PlannedSweep;
+
+/// What universe enumeration established about one lane's filters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaneUniverse {
+    /// A doc-only lane: no binaries, no universe, nothing judged here.
+    NotApplicable,
+    /// No sound evidence: the lane was not attempted, did not prepare or has
+    /// no inventory, enumeration had stopped, a resolution's universe is
+    /// missing, or a selected binary is absent from it. Its filters are
+    /// unknown, never dead.
+    Unjudged,
+    /// Every resolution's universe is known and holds every selected binary.
+    Judgeable,
+}
+
+/// The policy universes of a certifying run's shapes, as enumeration
+/// observed them, for coverage to judge.
+pub(crate) struct UniverseEnumeration {
+    /// Each shape resolution enumerated, `None` when its enumeration failed.
+    /// Enumerated once, by the first lane that needs it.
+    pub(crate) universes: BTreeMap<(ShapeId, Resolution), Option<Universe>>,
+    /// The shape resolutions in first-seen order, with the lane that first
+    /// needed each.
+    pub(crate) shape_order: Vec<(ShapeId, Resolution, LaneIdx)>,
+    /// One disposition per lane, aligned with the sweeps.
+    pub(crate) lanes: Vec<LaneUniverse>,
+    /// Why the plan's universe is incomplete, in the order it was found.
+    pub(crate) incomplete: Vec<String>,
+}
+
+/// Second prepare pass, preparation's half: enumerate the policy universe of
+/// every shape resolution a prepared lane runs, in lane order, and say per
+/// lane whether its filters can be judged. The first pass has already fixed
+/// every lane's executable selection and artifact record.
+///
+/// A stop (an interrupt, the shutdown flag) ends enumeration for the lanes
+/// after the one it happened in; that lane's remaining resolutions are still
+/// attempted. The first error is kept in `error`.
+pub(crate) fn enumerate_universes(
+    console: &ConsoleSession,
+    sweeps: &[PlannedSweep],
+    selection: &PhaseSelection,
+    lanes: &Lanes<Option<PreparedLane>>,
+    preparer: &mut dyn Preparer,
+    error: &mut Option<DevError>,
+) -> UniverseEnumeration {
+    let mut out = UniverseEnumeration {
+        universes: BTreeMap::new(),
+        shape_order: Vec::new(),
+        lanes: Vec::with_capacity(sweeps.len()),
+        incomplete: Vec::new(),
+    };
+    let mut stopped = false;
+
+    for (lane_idx, sweep) in sweeps
+        .iter()
+        .enumerate()
+        .map(|(i, sweep)| (LaneIdx::new(i), sweep))
+    {
+        if lane_kind(sweep) == LaneKind::DocOnly {
+            out.lanes.push(LaneUniverse::NotApplicable);
+            continue;
+        }
+        let prepared = lanes
+            .get(lane_idx)
+            .and_then(Option::as_ref)
+            .filter(|p| p.unavailable.is_none());
+        let attempt = selection.attempt(lane_idx);
+        let (Some(prepared), Some(attempt)) = (prepared, attempt) else {
+            out.lanes.push(LaneUniverse::Unjudged);
+            continue;
+        };
+        if stopped || crate::shutdown::should_unwind() {
+            out.lanes.push(LaneUniverse::Unjudged);
+            continue;
+        }
+
+        let shape = shape_id(sweep);
+        let mut lane_ok = true;
+        for resolution in &prepared.resolutions {
+            let resolution_id = Resolution::from_option(resolution.resolution.as_deref());
+            let key = (shape.clone(), resolution_id.clone());
+            if !out.universes.contains_key(&key) {
+                out.shape_order
+                    .push((shape.clone(), resolution_id.clone(), lane_idx));
+                let planned = attempt
+                    .run_for(resolution.resolution.as_deref())
+                    .ok_or_else(|| {
+                        DevError::Build(format!(
+                            "sweep '{}': no planned request for resolution {:?}",
+                            sweep.label, resolution.resolution
+                        ))
+                    });
+                let universe = match planned
+                    .and_then(|run| preparer.universe(console, sweep, run, &prepared.env))
+                {
+                    Ok(universe) => Some(universe),
+                    Err(e) => {
+                        let reason = if matches!(e.original(), DevError::ReportedDiagnostic(_)) {
+                            "could not enumerate the universe".to_owned()
+                        } else {
+                            format!("universe: {e}")
+                        };
+                        out.incomplete
+                            .push(format!("sweep '{}': {reason}", sweep.label));
+                        if matches!(e, DevError::Interrupted) || crate::shutdown::should_unwind() {
+                            stopped = true;
+                        }
+                        if error.is_none() {
+                            *error = Some(e);
+                        }
+                        None
+                    }
+                };
+                out.universes.insert(key.clone(), universe);
+            }
+            let Some(Some(universe)) = out.universes.get(&key) else {
+                lane_ok = false;
+                continue;
+            };
+            for binary in &resolution.binaries {
+                if !universe
+                    .binaries
+                    .iter()
+                    .any(|(unit, _, _)| *unit == binary.unit)
+                {
+                    lane_ok = false;
+                    out.incomplete.push(format!(
+                        "sweep '{}': {} is not in its shape's universe",
+                        sweep.label,
+                        binary.unit.id()
+                    ));
+                }
+            }
+        }
+        out.lanes.push(if lane_ok {
+            LaneUniverse::Judgeable
+        } else {
+            LaneUniverse::Unjudged
+        });
+    }
+    out
+}
 
 /// The explicit target selectors of each build shape's lanes, unioned.
 pub(crate) type UniverseSelectors = BTreeMap<ShapeId, Vec<crate::profile::TargetSelector>>;

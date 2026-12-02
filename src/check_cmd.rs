@@ -67,16 +67,16 @@ pub(crate) use check_plan::{AuditInputs, CHECK_PLAN_POLICIES, PlanInputs, cmd_ch
 mod phase;
 use phase::RunReport;
 pub(crate) use phase::{cmd_check, cmd_check_selected};
-// What the fragments still spliced below (prepare, coverage, test_phase and
-// nextest_lane) read through the shared namespace.
-use crate::config::{LintsConfig, QuarantineEntry, SitedAllow};
+// What the fragments still spliced below (test_phase and nextest_lane) read
+// through the shared namespace.
+use crate::config::{LintsConfig, SitedAllow};
 use crate::diagnostic::OwnerIndex;
 use crate::error::DevError;
 use crate::output;
-use crate::profile::{DeclaredFilter, FilterKind, LaneExec, PlannedSweep};
+use crate::profile::{LaneExec, PlannedSweep};
 use crate::project::Project;
 use crate::{build, test_runner};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 mod diagnostics;
 use diagnostics::{run_clippy_phase, run_rustdoc_phase};
@@ -97,7 +97,7 @@ use selection::RunSweeps;
 pub(crate) use selection::{
     AdmissionNote, AdmissionRule, Attempt, Excluded, ExclusionCause, ForwardedArgs, GatedPhases,
     LaneEntry, PhaseSelection, ReachLedger, Resolution, ResolutionRun, Selection, SelectionPhase,
-    ShapeId, TestPackageSource, plan_sweep, reject_direct_execution_args,
+    TestPackageSource, plan_sweep, reject_direct_execution_args,
 };
 pub(crate) use selection::{
     CargoSelectionPurpose, cargo_selection_args, lane_kind, support_selection_args,
@@ -139,10 +139,9 @@ use parallel::run_parallel_sweep;
 mod prepare;
 use prepare::{
     CargoPreparer, Digests, DocFacts, LaneEnv, LaneInputs, NO_UNIVERSE_SELECTORS, PreparedBinary,
-    PreparedLane, PreparedResolution, Preparer, ProfilePrep, TestAllowPlacement, Universe,
-    build_profile, drift_error, lane_drift_of, lane_env, prepare_lane, prepare_profile,
-    refuse_target_sweep_args, snapshot_drift, sweep_doc_facts, universe_selectors,
-    workspace_doc_metadata,
+    PreparedLane, PreparedResolution, ProfilePrep, TestAllowPlacement, build_profile, drift_error,
+    lane_drift_of, lane_env, prepare_lane, prepare_profile, refuse_target_sweep_args,
+    snapshot_drift, sweep_doc_facts, universe_selectors, workspace_doc_metadata,
 };
 pub(crate) use prepare::{
     DriftCheck, announce_target_hosts, refuse_target_runner, resolve_sweep_target,
@@ -153,7 +152,8 @@ use prepare::{Existence, verify_lane_with};
 mod accounting;
 use crate::test_runner::{ObsEvent, TestResult};
 pub(crate) use accounting::*;
-include!("check_cmd/coverage.rs");
+mod coverage;
+use coverage::{advisory_dead_filters, judge_policy_universes, report_dead_filters, report_policy};
 mod member_check;
 use member_check::{TargetClass, run_member_check_phase};
 mod direct_runtime;
@@ -178,9 +178,6 @@ use report::{
 // Never compiled: rustfmt does not follow `include!`, but it follows module
 // declarations whatever their cfg, so these put every file included above in
 // the walk of `brokkr fmt`. A new `include!` here needs its declaration too.
-#[cfg(false)]
-#[path = "check_cmd/coverage.rs"]
-mod coverage_source;
 #[cfg(false)]
 #[path = "check_cmd/nextest_lane.rs"]
 mod nextest_lane_source;
