@@ -18,19 +18,17 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::build;
-use crate::cargo_filter;
 use crate::cargo_json;
 use crate::config::{
     Cadence, Certifies, CheckEntry, Claim, DependencyRule, GremlinsConfig, HeaderConfig, LintSweep,
     LintsConfig, ManifestConfig, QuarantineEntry, RustdocConfig, ScriptCheck, SitedAllow, Stage,
     TestConfig, TextlintRule,
 };
-use crate::diagnostic::{Diagnostic, Owner, OwnerIndex};
+use crate::diagnostic::OwnerIndex;
 use crate::error::DevError;
 use crate::output;
 use crate::profile::{self, DeclaredFilter, FilterKind, LaneExec, PlannedSweep, Threads};
 use crate::project::Project;
-use crate::rustc_text::{self, BlockKind, Level};
 use crate::rustflags;
 use crate::scope;
 use crate::test_runner;
@@ -2559,12 +2557,5 @@ mod continuation_gate_tests {
         let mut p = prepared("gate_no_plan", true, &[]);
         p.paths = None;
         assert!(continuation_of(&p).is_none());
-    }
-
-    /// A sweep labelled after its phase names the phase once.
-    #[test]
-    fn a_sweep_labelled_after_its_phase_does_not_stutter() {
-        assert_eq!(phase_sweep_tag(Phase::Clippy, "clippy"), "clippy");
-        assert_eq!(phase_sweep_tag(Phase::Clippy, "default"), "clippy default");
     }
 }

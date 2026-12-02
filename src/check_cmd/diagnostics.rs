@@ -1,6 +1,27 @@
-// The clippy and rustdoc cargo runs: their arguments, diagnostic
-// attribution, merging, rendering and failure excerpts. `check` and
-// `brokkr clippy` both run through here.
+//! The clippy and rustdoc cargo runs: their arguments, diagnostic
+//! attribution, merging, rendering and failure excerpts. `check` and
+//! `brokkr clippy` both run through here.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use super::concurrency::{run_grouped, target_dir_key, target_dir_key_with_env};
+use super::conventions::scope_order;
+use super::reporter::{Reporter, phase_sweep_tag};
+use super::selection::{LaneEntry, PhaseSelection, ResolutionRun};
+use super::{
+    CargoSelectionPurpose, LaneIdx, Phase, PhaseFailure, cargo_selection_args, describe_sweep,
+    phase_elapsed, phase_inert, runtime_budget, sweep_target_facts,
+};
+use crate::build_purpose::environment::{merged_env, sweep_cargo_env};
+use crate::config::{LintsConfig, RustdocConfig, SitedAllow};
+use crate::diagnostic::{Diagnostic, Owner, OwnerIndex};
+use crate::error::DevError;
+use crate::output::format_duration as fmt_wall;
+use crate::output::{self, ConsoleSession};
+use crate::profile::PlannedSweep;
+use crate::rustc_text::{self, BlockKind, Level};
+use crate::{build, cargo_filter, cargo_json};
 
 /// Assemble the `cargo clippy` argv for one sweep. Always
 /// `--message-format=json` so the lint code is populated on every diagnostic
@@ -11,7 +32,11 @@
 /// surfaced diagnostic as a hard failure at the call site. `allow` is the
 /// `[lints] allow` list, emitted as `-A <lint>` so the suppressed lints
 /// never reach the diagnostic stream (no carve-outs in the fail decision).
-fn clippy_args(sweep: &PlannedSweep, run: &ResolutionRun, lints: &LintsConfig) -> Vec<String> {
+pub(super) fn clippy_args(
+    sweep: &PlannedSweep,
+    run: &ResolutionRun,
+    lints: &LintsConfig,
+) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "clippy".into(),
         "--keep-going".into(),
@@ -109,7 +134,11 @@ fn run_one_clippy(
 /// rustdocflags, added in [`run_one_diagnostic_cargo`]: the sweep's
 /// `--cfg` / `--check-cfg` rustflags, without which rustdoc would resolve `cfg`
 /// unlike the build, and the lint-only `--check` flags (`crate::rustdoc_check`).
-fn doc_args(sweep: &PlannedSweep, run: &ResolutionRun, cfg: &RustdocConfig) -> Vec<String> {
+pub(super) fn doc_args(
+    sweep: &PlannedSweep,
+    run: &ResolutionRun,
+    cfg: &RustdocConfig,
+) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "doc".into(),
         "--no-deps".into(),
@@ -270,7 +299,7 @@ fn run_one_diagnostic_cargo(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_clippy_phase(
+pub(super) fn run_clippy_phase(
     console: &ConsoleSession,
     project_root: &Path,
     sweeps: &[PlannedSweep],
@@ -399,7 +428,7 @@ fn attribute_manifest_lints(
 /// in silence, which is the defect class the phase exists for. `[lints] allow`
 /// removes a lint by code, `allow_exact` by site.
 #[allow(clippy::too_many_arguments)]
-fn run_rustdoc_phase(
+pub(super) fn run_rustdoc_phase(
     console: &ConsoleSession,
     project_root: &Path,
     cfg: Option<&RustdocConfig>,
@@ -518,17 +547,6 @@ fn clippy_keeps(
         && !sited_allowed(diagnostic, allow_exact)
         && !(diagnostic_lint(diagnostic).is_some_and(crate::config::check::is_cargo_lint)
             && code_allowed(diagnostic, allow))
-}
-
-/// `phase sweep-label`, or just `phase` when the sweep is labelled after it:
-/// `brokkr clippy`'s ad-hoc sweep is labelled "clippy", and `clippy clippy:`
-/// says the one fact twice.
-fn phase_sweep_tag(phase: Phase, label: &str) -> String {
-    if label == phase.as_str() {
-        phase.as_str().to_owned()
-    } else {
-        format!("{} {label}", phase.as_str())
-    }
 }
 
 /// Decide and report a diagnostic phase from its cargo runs: any failed run
@@ -800,90 +818,6 @@ impl PhaseRuns {
     }
 }
 
-/// The lint destination chosen while constructing a lane's Cargo inputs.
-#[derive(Debug, Clone)]
-struct TestAllowPlacement {
-    destination: String,
-    may_be_inert: bool,
-}
-
-/// Report the placements of lanes the test phase reaches. The actual
-/// placement decides the notice, including for a serial fallback that had
-/// no prepared inventory. Each destination is logged once and the inert
-/// fallback gets at most one console warning.
-struct TestAllowNotes<'a> {
-    flags: &'a [String],
-    widened: &'static str,
-    destinations: Vec<String>,
-    warned: bool,
-}
-
-impl<'a> TestAllowNotes<'a> {
-    fn new(flags: &'a [String], allow_exact: &[SitedAllow]) -> Self {
-        let widened = if allow_exact
-            .iter()
-            .any(|s| crate::config::check::reaches_test_build(&s.lint))
-        {
-            "; allow_exact applies build-wide here"
-        } else {
-            ""
-        };
-        Self {
-            flags,
-            widened,
-            destinations: Vec::new(),
-            warned: false,
-        }
-    }
-
-    fn report(
-        &mut self,
-        console: &ConsoleSession,
-        sweep: &PlannedSweep,
-        placement: Option<&TestAllowPlacement>,
-    ) {
-        let Some(placement) = placement else { return };
-        if !self.destinations.contains(&placement.destination) {
-            let lints = self
-                .flags
-                .iter()
-                .filter(|f| *f != "-A")
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join(", ");
-            let destination = Ok(Some(placement.destination.as_str()));
-            if let Some(note) = test_allow_destination_note(&destination, &lints, self.widened) {
-                console.detail(&note);
-            }
-            self.destinations.push(placement.destination.clone());
-        }
-        if placement.may_be_inert && !self.warned {
-            self.warned = true;
-            console.warn(&format!(
-                "[lints] allows ride `{}` for sweep '{}', but Cargo may use a matching \
-                 `target.*.rustflags` table instead. If it does, those allows have no effect.",
-                placement.destination, sweep.label
-            ));
-        }
-    }
-}
-
-fn test_allow_destination_note(
-    destination: &Result<Option<&str>, DevError>,
-    lints: &str,
-    widened: &str,
-) -> Option<String> {
-    match destination {
-        Ok(Some(destination)) => Some(format!(
-            "test: allowing {lints} via {destination} ([lints]{widened})"
-        )),
-        Ok(None) => None,
-        Err(error) => Some(format!(
-            "test: could not place [lints] allows for a plain sweep ({lints}): {error}"
-        )),
-    }
-}
-
 /// Announce the clippy phase's suppressions in one line.
 ///
 /// A narrowed gate must not read as a full one, so the allowed lints are named
@@ -1003,12 +937,6 @@ fn gated_diags(
     let mut events = cargo_json::parse_cargo_diagnostics(console, stdout);
     events.retain(|d| clippy_keeps(d, &[], allow_exact));
     events
-}
-
-/// Investigative single-phase clippy runner (`brokkr clippy`). Builds one
-/// `PlannedSweep` from the CLI shape and runs the shared clippy pipeline.
-fn probe_is_narrowed(sweep: &PlannedSweep) -> bool {
-    !sweep.packages.is_empty() || sweep.lib_only || !sweep.features.all_features
 }
 
 struct SweepResult {
@@ -1561,7 +1489,7 @@ fn clippy_sort_key(d: &crate::diagnostic::Diagnostic) -> (String, PathBuf, u64, 
 /// Cargo JSON diagnostics plus cargo's stderr-only manifest lints, classified
 /// through the same owner index. Duplicate messages from the two channels are
 /// collapsed by their typed identity.
-fn owned_build_diagnostics(
+pub(super) fn owned_build_diagnostics(
     console: &ConsoleSession,
     stdout: &str,
     stderr: &str,
@@ -1602,7 +1530,7 @@ fn owned_build_diagnostics(
 /// represents. The rest stays verbatim for cargo errors and build-script
 /// output, including text that followed a lint with no header between
 /// ([`cargo_json::stderr_blocks`] cuts it off the lint).
-fn stderr_without_manifest_lints(stderr: &str) -> String {
+pub(super) fn stderr_without_manifest_lints(stderr: &str) -> String {
     let blocks = cargo_json::stderr_blocks(stderr);
     let listed: std::collections::HashSet<usize> = cargo_json::manifest_lints_by_block(&blocks)
         .into_iter()
@@ -1620,7 +1548,7 @@ fn stderr_without_manifest_lints(stderr: &str) -> String {
 /// Render cargo diagnostics with the shared one-line formatter and typed sort
 /// order. The input is an [`owned_build_diagnostics`] list, which has already
 /// dropped dependency warnings, so everything in it prints.
-fn render_build_diagnostics(
+pub(super) fn render_build_diagnostics(
     tool: &str,
     diagnostics: &[crate::diagnostic::Diagnostic],
     warnings_only: bool,
@@ -1681,21 +1609,947 @@ fn render_build_diagnostics(
 }
 
 #[cfg(test)]
-mod test_allow_destination_tests {
-    use super::{DevError, test_allow_destination_note};
+mod tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::too_many_lines,
+        clippy::useless_vec
+    )]
+    use super::*;
+    #[test]
+    fn sweep_tag_formats() {
+        assert_eq!(sweep_tag(&[], 1), None);
+        assert_eq!(
+            sweep_tag(&["consumer".into()], 2),
+            Some("[consumer]".into())
+        );
+        // Hit in both of two active sweeps -> `[both]` is honest.
+        assert_eq!(
+            sweep_tag(&["all-features".into(), "consumer".into()], 2),
+            Some("[both]".into())
+        );
+    }
 
     #[test]
-    fn a_refused_destination_logs_the_reason_and_affected_lints() {
-        let destination = Err(DevError::Refused(
-            "cannot merge an array into a string at build.rustflags".into(),
-        ));
-        let note = test_allow_destination_note(&destination, "deprecated, unused", "")
-            .expect("a refused destination has a log line");
-        assert!(note.contains("plain sweep (deprecated, unused)"), "{note}");
-        assert!(
-            note.contains("cannot merge an array into a string at build.rustflags"),
-            "{note}"
+    fn sweep_tag_avoids_both_when_more_than_two_sweeps_active() {
+        // B5: `[both]` with three active sweeps would hide which two
+        // actually triggered the hit. Fall through to the explicit
+        // joined form so the reader sees the real pair.
+        assert_eq!(
+            sweep_tag(&["a".into(), "b".into()], 3),
+            Some("[a+b]".into())
         );
+    }
+
+    fn run(label: &str, selected: Option<&[&str]>) -> SweepResult {
+        SweepResult {
+            label: label.into(),
+            shape: String::new(),
+            command: String::new(),
+            stdout: String::new(),
+            stderr: String::new(),
+            success: true,
+            selected: selected.map(|s| s.iter().map(|p| (*p).to_owned()).collect()),
+            diagnostics: Vec::new(),
+            suppressed_manifest_blocks: Vec::new(),
+            listed_manifest_errors: Vec::new(),
+        }
+    }
+
+    /// `r` with its manifest lints attributed, as the clippy phase does.
+    fn attributed(mut r: SweepResult, info: &crate::build::ProjectInfo) -> SweepResult {
+        let owners = crate::diagnostic::OwnerIndex::from_metadata_at(
+            &info.workspace_root,
+            &info.workspace_root,
+            &info.workspace_members,
+            &info.member_manifests,
+        );
+        r.suppressed_manifest_blocks =
+            cargo_json::manifest_lints_by_block(&cargo_json::stderr_blocks(&r.stderr))
+                .into_iter()
+                .filter_map(|(block, diagnostic)| diagnostic.is_warning().then_some(block))
+                .collect();
+        for (block, diagnostic) in attribute_manifest_lints(&r, info, &owners) {
+            if diagnostic.is_error() {
+                r.listed_manifest_errors.push((block, diagnostic.clone()));
+            }
+            r.diagnostics.push(diagnostic);
+        }
+        r
+    }
+
+    /// A clippy run that failed in a build script, as cargo reports it: stdout
+    /// is JSON records only, stderr carries a manifest lint, its tally, a
+    /// build-script error, cargo's status line and a build script's own
+    /// warnings. The report lists the manifest lint as a diagnostic, keeps the
+    /// error block minus the build script's directives, drops every JSON
+    /// record, and counts only the warnings it really withheld.
+    #[test]
+    fn failed_build_script_run_reports_manifest_lints_and_the_error() {
+        let console = &crate::output::ConsoleSession::new();
+        let info = two_member_info();
+        let mut r = run("default", None);
+        r.success = false;
+        r.stdout = [
+            r#"{"reason":"compiler-artifact","package_id":"registry+https://github.com/rust-lang/crates.io-index#regex@1.13.1","filenames":["a"]}"#,
+            r#"{"reason":"build-script-executed","package_id":"registry+https://github.com/rust-lang/crates.io-index#libm@0.2.15"}"#,
+            r#"{"reason":"build-finished","success":false}"#,
+        ]
+        .join("\n");
+        r.stderr = "\
+warning: unused dependency `anyhow`
+  --> core/Cargo.toml:25:1
+   |
+25 | anyhow = { workspace = true }
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_dependencies` is set to `warn` by default
+help: consider removing the dependency on `anyhow`
+warning: `core` (manifest) generated 1 warning
+   Compiling fontconfig-sys v6.0.1
+error: failed to run custom build command for `fontconfig-sys v6.0.1`
+
+Caused by:
+  process didn't exit successfully: `build_script_build` (exit status: 101)
+  --- stdout
+  cargo:rerun-if-env-changed=PKG_CONFIG
+  cargo:rerun-if-env-changed=PKG_CONFIG_PATH
+  cargo:warning=probing fontconfig
+
+  --- stderr
+  The system library `fontconfig` required by crate `fontconfig-sys` was not found.
+warning: build failed, waiting for other jobs to finish...
+warning: desktop: Exported component 'A' doesn't inherit Window
+warning: desktop: Exported component 'B' doesn't inherit Window
+"
+        .to_owned();
+        let r = attributed(r, &info);
+
+        let root = crate::test_scratch::scratch("check-output", "failed_build_script_run");
+        let out = format_clippy_multi(
+            console,
+            "cargo clippy",
+            &[r],
+            Some(&info),
+            &root,
+            1,
+            &|_| true,
+        );
+
+        assert!(out.starts_with("cargo clippy: 1 error\n"), "{out}");
+        assert!(
+            out.contains(
+                "error[cargo::unused_dependencies] core/Cargo.toml:25:1 unused dependency `anyhow`"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("error: failed to run custom build command"),
+            "{out}"
+        );
+        assert!(out.contains("`fontconfig` required by crate"), "{out}");
+        assert!(!out.contains("\"reason\""), "{out}");
+        // The listed lint is not repeated from the stream: its excerpt's
+        // column-zero line number (`25 | ...`) is part of the diagnostic, not
+        // foreign text that would force the block to print.
+        assert!(!out.contains("consider removing"), "{out}");
+        // A build script's directives go; its messages stay.
+        assert!(!out.contains("rerun-if-env-changed"), "{out}");
+        assert!(out.contains("cargo:warning=probing fontconfig"), "{out}");
+        assert!(
+            out.contains("(2 build-script directives not shown)"),
+            "{out}"
+        );
+        // Withheld: the two build-script warnings. Not the listed manifest
+        // lint, not the tally, not cargo's `build failed` status.
+        assert!(out.contains("2 warnings not shown"), "{out}");
+        assert!(!out.contains("Exported component"), "{out}");
+    }
+
+    /// Text that follows a listed manifest lint with no header between is not
+    /// the lint's: a build script's indented line prints, and cargo's own
+    /// `Compiling` line alone would not.
+    #[test]
+    fn text_after_a_listed_manifest_lint_is_not_dropped_with_it() {
+        let console = &crate::output::ConsoleSession::new();
+        let info = two_member_info();
+        let mut r = run("default", None);
+        r.success = false;
+        r.stderr = "\
+warning: unused dependency `anyhow`
+  --> core/Cargo.toml:25:1
+   |
+25 | anyhow = { workspace = true }
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::unused_dependencies` is set to `warn` by default
+help: consider removing the dependency on `anyhow`
+   Compiling core v0.1.0
+  probe: libfoo not found
+error: could not compile `core`
+"
+        .to_owned();
+        let r = attributed(r, &info);
+        let root =
+            crate::test_scratch::scratch("check-output", "text_after_a_listed_manifest_lint");
+        let out = format_clippy_multi(
+            console,
+            "cargo clippy",
+            &[r],
+            Some(&info),
+            &root,
+            1,
+            &|_| true,
+        );
+        assert!(out.contains("probe: libfoo not found"), "{out}");
+        assert!(!out.contains("consider removing"), "{out}");
+
+        let mut progress = run("default", None);
+        progress.success = false;
+        progress.stderr = "\
+warning: unused dependency `anyhow`
+  --> core/Cargo.toml:25:1
+   |
+   = note: `cargo::unused_dependencies` is set to `warn` by default
+   Compiling core v0.1.0
+"
+        .to_owned();
+        let progress = attributed(progress, &info);
+        assert!(!has_unlisted_stderr_error(&progress, &|_| true));
+    }
+
+    /// Under `--keep-going` one run can carry a rustc error the list shows and
+    /// a build-script panic it cannot: the panic prints too, and the listed
+    /// error is not repeated. A run whose only stderr error is cargo's
+    /// `could not compile` summary prints nothing beyond the list.
+    #[test]
+    fn a_build_script_panic_beside_a_listed_error_is_shown() {
+        let console = &crate::output::ConsoleSession::new();
+        let error = r#"{"reason":"compiler-message","package_id":"id-core","message":{"level":"error","code":{"code":"E0425"},"message":"cannot find value `x`","spans":[{"file_name":"core/src/a.rs","line_start":1,"column_start":1,"line_end":1,"column_end":2,"is_primary":true}],"children":[],"rendered":"RENDERED-E0425"}}"#;
+        let root = crate::test_scratch::scratch("check-output", "a_build_script_panic_beside");
+
+        let mut r = run("default", None);
+        r.success = false;
+        r.stdout = error.to_owned();
+        r.diagnostics = cargo_json::parse_cargo_diagnostics(console, &r.stdout);
+        r.stderr = "\
+error: failed to run custom build command for `x-sys v1.0.0`
+
+Caused by:
+  boom
+error: could not compile `core` (lib) due to 1 previous error
+"
+        .to_owned();
+        let out = format_clippy_multi(console, "cargo clippy", &[r], None, &root, 1, &|_| true);
+        assert!(
+            out.contains("error[E0425] core/src/a.rs:1:1 cannot find value `x`"),
+            "{out}"
+        );
+        assert!(
+            out.contains("failed to run custom build command for `x-sys"),
+            "{out}"
+        );
+        assert!(!out.contains("RENDERED-E0425"), "{out}");
+
+        let mut r = run("default", None);
+        r.success = false;
+        r.stdout = error.to_owned();
+        r.diagnostics = cargo_json::parse_cargo_diagnostics(console, &r.stdout);
+        r.stderr = "error: could not compile `core` (lib) due to 1 previous error\n".to_owned();
+        let out = format_clippy_multi(console, "cargo clippy", &[r], None, &root, 1, &|_| true);
+        assert!(!out.contains("could not compile"), "{out}");
+    }
+
+    #[test]
+    fn a_deep_macro_diagnostic_survives_the_cargo_json_limit() {
+        let console = &crate::output::ConsoleSession::new();
+        let backtrace = format!("{}null{}", r#"{"expansion": "#.repeat(160), "}".repeat(160));
+        let deep = format!(
+            r#"{{"reason":"compiler-message","message":{{"level":"error","message":"recursion limit reached while expanding json_internal","spans":[{backtrace}]}}}}"#
+        );
+        let next = r#"{"reason":"compiler-message","message":{"level":"error","message":"another compiler error"}}"#;
+        let mut r = run("default", None);
+        r.success = false;
+        r.stdout = format!("{deep}\n{next}\n");
+        r.diagnostics = cargo_json::parse_cargo_diagnostics(console, &r.stdout);
+        r.stderr = "error: failed to run custom build command for `x-sys v1.0.0`\n".to_owned();
+
+        let root = crate::test_scratch::scratch("check-output", "deep_macro_diagnostic");
+        let out = format_clippy_multi(console, "cargo clippy", &[r], None, &root, 1, &|_| true);
+        assert!(out.contains("malformed cargo JSON on stdout line 1: recursion limit exceeded"));
+        assert!(!out.contains(&deep));
+        assert!(out.contains("error another compiler error"));
+        assert!(out.contains("failed to run custom build command for `x-sys"));
+    }
+
+    #[test]
+    fn cargo_status_lines_are_not_warnings() {
+        for status in [
+            "warning: `a` (lib) generated 3 warnings",
+            "warning: `a` (lib) generated 1 warning",
+            "warning: `a` (lib) generated 3 warnings (1 duplicate)",
+            "warning: `a` (lib test) generated 2 warnings (run `cargo clippy --fix --lib -p a --tests` to apply 2 suggestions)",
+            "warning: `a` (manifest) generated 2 warnings",
+            "warning: build failed, waiting for other jobs to finish...",
+        ] {
+            assert!(is_cargo_status(status), "{status}");
+        }
+        for warning in [
+            "warning: unused dependency `a`",
+            "warning: desktop: the build (x) generated output",
+        ] {
+            assert!(!is_cargo_status(warning), "{warning}");
+        }
+
+        fn is_cargo_status(line: &str) -> bool {
+            crate::rustc_text::classify_line(line) == crate::rustc_text::BlockKind::CargoStatus
+        }
+    }
+
+    /// An error an allow filtered from the list is still why cargo failed: the
+    /// report renders its typed fields rather than cargo's rendered duplicate.
+    #[test]
+    fn a_filtered_error_still_explains_the_failure() {
+        let console = &crate::output::ConsoleSession::new();
+        let mut r = run("default", None);
+        r.success = false;
+        r.stdout = [
+            r#"{"reason":"compiler-message","package_id":"p","message":{"level":"error","code":{"code":"E0425"},"message":"cannot find value `x`","spans":[],"children":[],"rendered":"error[E0425]: cannot find value `x` in this scope\n --> src/a.rs:1:1\n"}}"#,
+            r#"{"reason":"compiler-artifact","package_id":"q","filenames":["a"]}"#,
+        ]
+        .join("\n");
+        r.diagnostics = cargo_json::parse_cargo_diagnostics(console, &r.stdout);
+        let root = crate::test_scratch::scratch("check-output", "a_filtered_error");
+        let out = format_clippy_multi(console, "cargo clippy", &[r], None, &root, 1, &|_| false);
+        assert!(out.contains("error[E0425] cannot find value `x`"), "{out}");
+        assert!(!out.contains("compiler-artifact"), "{out}");
+    }
+
+    /// Text a warning header swallowed only because no header followed it is
+    /// printed, not withheld with the warning.
+    #[test]
+    fn a_warning_block_with_foreign_text_is_printed() {
+        let console = &crate::output::ConsoleSession::new();
+        let mut r = run("default", None);
+        r.success = false;
+        r.stderr = "\
+warning: relaying tool output
+TOOL CRASHED: out of disk
+error: could not compile `a`
+warning: plain one-liner
+"
+        .to_owned();
+        let root =
+            crate::test_scratch::scratch("check-output", "a_warning_block_with_foreign_text");
+        let out = format_clippy_multi(console, "cargo clippy", &[r], None, &root, 1, &|_| true);
+        assert!(out.contains("TOOL CRASHED: out of disk"), "{out}");
+        assert!(out.contains("error: could not compile"), "{out}");
+        assert!(!out.contains("plain one-liner"), "{out}");
+        assert!(out.contains("1 warning not shown"), "{out}");
+    }
+
+    /// A denied cargo lint an allow filtered is cargo's reason for failing: its
+    /// error block prints. And a tally that swallowed foreign text prints
+    /// whole, like any other warning block.
+    #[test]
+    fn a_filtered_manifest_error_and_a_swallowing_tally_both_print() {
+        let console = &crate::output::ConsoleSession::new();
+        let mut r = run("default", None);
+        r.success = false;
+        r.stderr = "\
+error: unused dependency `anyhow`
+  --> a/Cargo.toml:25:1
+   = note: `cargo::unused_dependencies` is set to `deny` in `[lints]`
+warning: `a` (manifest) generated 1 warning
+TOOL CRASHED: out of disk
+warning: `b` (manifest) generated 1 warning
+"
+        .to_owned();
+        let r = attributed(r, &two_member_info());
+        let root = crate::test_scratch::scratch("check-output", "a_filtered_manifest_error");
+        let out = format_clippy_multi(console, "cargo clippy", &[r], None, &root, 1, &|_| false);
+        assert!(out.contains("error: unused dependency `anyhow`"), "{out}");
+        assert!(out.contains("TOOL CRASHED: out of disk"), "{out}");
+        // The self-contained tally is dropped, and never counted.
+        assert!(!out.contains("`b` (manifest)"), "{out}");
+        assert!(!out.contains("not shown"), "{out}");
+    }
+
+    /// A manifest lint is attributed by the `Cargo.toml` it names, resolved
+    /// against the workspace root: a member's follows the run's selection,
+    /// the root manifest's is every run's, and any other manifest - outside
+    /// the tree or inside it but not a member - is a dependency's, whose
+    /// warning does not fail the gate.
+    #[test]
+    fn manifest_lints_are_attributed_by_manifest() {
+        let info = two_member_info();
+        let lint = |file: &str| {
+            format!(
+                "warning: unused dependency `x`\n  --> {file}:1:1\n   = note: `cargo::unused_dependencies` is set to `warn` by default\n"
+            )
+        };
+        let stderr = [
+            "core/Cargo.toml",
+            "./daemon/../core/Cargo.toml",
+            "Cargo.toml",
+            "../sibling/Cargo.toml",
+            "vendor/x/Cargo.toml",
+        ]
+        .map(lint)
+        .concat();
+        let owners = |selected: Option<&[&str]>| -> Vec<(String, crate::diagnostic::Owner)> {
+            let mut r = run("r", selected);
+            r.stderr.clone_from(&stderr);
+            let owner_index = crate::diagnostic::OwnerIndex::from_metadata_at(
+                &info.workspace_root,
+                &info.workspace_root,
+                &info.workspace_members,
+                &info.member_manifests,
+            );
+            attribute_manifest_lints(&r, &info, &owner_index)
+                .into_iter()
+                .map(|(_, e)| {
+                    (
+                        e.site
+                            .as_ref()
+                            .map_or_else(String::new, |site| site.file.display().to_string()),
+                        e.owner,
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(
+            owners(None),
+            [
+                (
+                    "core/Cargo.toml".to_owned(),
+                    crate::diagnostic::Owner::Member("id-core".into())
+                ),
+                (
+                    "./daemon/../core/Cargo.toml".to_owned(),
+                    crate::diagnostic::Owner::Member("id-core".into())
+                ),
+                (
+                    "Cargo.toml".to_owned(),
+                    crate::diagnostic::Owner::WorkspaceRoot
+                ),
+                (
+                    "../sibling/Cargo.toml".to_owned(),
+                    crate::diagnostic::Owner::NonMember(crate::diagnostic::NonMemberOwner::Path(
+                        "/sibling/Cargo.toml".into(),
+                    )),
+                ),
+                (
+                    "vendor/x/Cargo.toml".to_owned(),
+                    crate::diagnostic::Owner::NonMember(crate::diagnostic::NonMemberOwner::Path(
+                        "/ws/vendor/x/Cargo.toml".into(),
+                    )),
+                ),
+            ]
+        );
+        // `-p daemon`: core's manifest is not this run's; the root's still is.
+        let narrowed: Vec<String> = owners(Some(&["daemon"]))
+            .into_iter()
+            .map(|(f, _)| f)
+            .collect();
+        assert_eq!(
+            narrowed,
+            ["Cargo.toml", "../sibling/Cargo.toml", "vendor/x/Cargo.toml"]
+        );
+
+        let dependency = |file: &str| {
+            let r = attributed(
+                SweepResult {
+                    stderr: lint(file),
+                    ..run("r", None)
+                },
+                &info,
+            );
+            r.diagnostics[0].is_dependency_warning()
+        };
+        assert!(!dependency("core/Cargo.toml"));
+        assert!(!dependency("Cargo.toml"));
+        assert!(dependency("../sibling/Cargo.toml"));
+        assert!(dependency("vendor/x/Cargo.toml"));
+        let external = attributed(
+            SweepResult {
+                stderr: lint("../sibling/Cargo.toml"),
+                ..run("r", None)
+            },
+            &info,
+        );
+        assert!(external.diagnostics[0].package_id.is_none());
+    }
+
+    /// Two members, both default: `core` and `daemon`.
+    fn two_member_info() -> crate::build::ProjectInfo {
+        crate::build::ProjectInfo {
+            target_dir: std::path::PathBuf::from("target"),
+            bare_selection_is_whole_workspace: true,
+            workspace_members: [
+                ("id-core".to_owned(), "core".to_owned()),
+                ("id-daemon".to_owned(), "daemon".to_owned()),
+            ]
+            .into(),
+            default_members: ["id-core".to_owned(), "id-daemon".to_owned()].into(),
+            workspace_root: std::path::PathBuf::from("/ws"),
+            member_manifests: [
+                (
+                    std::path::PathBuf::from("/ws/core/Cargo.toml"),
+                    "id-core".to_owned(),
+                ),
+                (
+                    std::path::PathBuf::from("/ws/daemon/Cargo.toml"),
+                    "id-daemon".to_owned(),
+                ),
+            ]
+            .into(),
+        }
+    }
+
+    /// Shape of the reporting run: a workspace sweep plus a sweep of one
+    /// package. A daemon diagnostic both report is the code's, not a shape's.
+    #[test]
+    fn no_tag_when_every_covering_sweep_reported_it() {
+        let info = two_member_info();
+        let results = [run("default", None), run("daemon-shape", Some(&["daemon"]))];
+        let both = ["default".to_owned(), "daemon-shape".to_owned()];
+        assert_eq!(
+            coverage_tag(&both, Some("id-daemon"), &results, Some(&info), 2),
+            None
+        );
+        // A core diagnostic from the workspace sweep alone: the daemon sweep
+        // never selected core, so nothing covering it stayed silent.
+        let default_only = ["default".to_owned()];
+        assert_eq!(
+            coverage_tag(&default_only, Some("id-core"), &results, Some(&info), 2),
+            None
+        );
+    }
+
+    /// The case the tag exists for: a shape-specific diagnostic, here one the
+    /// package's own sweep found and the workspace sweep did not.
+    #[test]
+    fn tag_when_a_covering_sweep_did_not_report_it() {
+        let info = two_member_info();
+        let results = [run("default", None), run("daemon-shape", Some(&["daemon"]))];
+        let shape_only = ["daemon-shape".to_owned()];
+        assert_eq!(
+            coverage_tag(&shape_only, Some("id-daemon"), &results, Some(&info), 2),
+            Some("[daemon-shape]".into())
+        );
+    }
+
+    /// Without a package id, every run counts as covering.
+    #[test]
+    fn unknown_package_falls_back_to_every_run() {
+        let info = two_member_info();
+        let results = [run("default", None), run("daemon-shape", Some(&["daemon"]))];
+        let default_only = ["default".to_owned()];
+        assert_eq!(
+            coverage_tag(&default_only, None, &results, Some(&info), 2),
+            Some("[default]".into())
+        );
+    }
+
+    #[test]
+    fn merge_clippy_dedups_and_combines_sweeps() {
+        let console = &crate::output::ConsoleSession::new();
+        let json_a = [
+            json_compiler_message("warning", Some("unused_variables"), "x", "src/foo.rs", 1, 1),
+            json_compiler_message(
+                "warning",
+                Some("needless_pass_by_value"),
+                "y",
+                "src/bar.rs",
+                2,
+                1,
+            ),
+        ]
+        .join("\n");
+        let json_b = [
+            json_compiler_message("warning", Some("unused_variables"), "x", "src/foo.rs", 1, 1),
+            json_compiler_message("warning", Some("too_many_lines"), "z", "src/baz.rs", 3, 1),
+        ]
+        .join("\n");
+        let parses = vec![
+            (
+                "all-features".to_owned(),
+                parse_clippy_from_json(console, &json_a, false, &[]),
+            ),
+            (
+                "consumer".to_owned(),
+                parse_clippy_from_json(console, &json_b, false, &[]),
+            ),
+        ];
+        let merged = merge_clippy(&parses);
+        // 3 unique diagnostics: foo (both), bar (a), baz (b).
+        assert_eq!(merged.len(), 3);
+        let foo = merged
+            .iter()
+            .find(|m| m.diag.path().unwrap().to_string_lossy().contains("foo.rs"))
+            .unwrap();
+        assert_eq!(foo.sweeps, vec!["all-features", "consumer"]);
+        let bar = merged
+            .iter()
+            .find(|m| m.diag.path().unwrap().to_string_lossy().contains("bar.rs"))
+            .unwrap();
+        assert_eq!(bar.sweeps, vec!["all-features"]);
+        let baz = merged
+            .iter()
+            .find(|m| m.diag.path().unwrap().to_string_lossy().contains("baz.rs"))
+            .unwrap();
+        assert_eq!(baz.sweeps, vec!["consumer"]);
+    }
+
+    fn json_compiler_message(
+        level: &str,
+        code: Option<&str>,
+        message: &str,
+        file: &str,
+        line: u64,
+        col: u64,
+    ) -> String {
+        let code_field = match code {
+            Some(c) => format!(r#""code":{{"code":"{c}"}},"#),
+            None => "\"code\":null,".to_string(),
+        };
+        format!(
+            r#"{{"reason":"compiler-message","message":{{{code_field}"level":"{level}","message":"{message}","spans":[{{"file_name":"{file}","line_start":{line},"column_start":{col},"line_end":{line},"column_end":{col},"is_primary":true}}],"children":[],"rendered":"rendered"}}}}"#
+        )
+    }
+
+    #[test]
+    fn json_to_clippy_uses_code_for_every_occurrence() {
+        let console = &crate::output::ConsoleSession::new();
+        // Regression: in cargo's pretty-printed text, only the first
+        // occurrence of each lint per crate carries a `= note: #[warn(rule)]`
+        // line, so the old text scraper left subsequent warnings as bare
+        // `warning`. With JSON ingestion every diagnostic carries
+        // `message.code.code`, so they all keep the rule in the header.
+        let mut input = json_compiler_message(
+            "warning",
+            Some("clippy::collapsible_if"),
+            "this `if` statement can be collapsed",
+            "src/compose.rs",
+            219,
+            9,
+        );
+        input.push('\n');
+        input.push_str(&json_compiler_message(
+            "warning",
+            Some("clippy::collapsible_if"),
+            "this `if` statement can be collapsed",
+            "src/compose.rs",
+            228,
+            9,
+        ));
+
+        let parsed = parse_clippy_from_json(console, &input, false, &[]);
+        assert!(!parsed.parse_failed);
+        assert_eq!(parsed.diagnostics.len(), 2);
+        for d in &parsed.diagnostics {
+            assert!(
+                d.format_as(crate::rustc_text::Level::Error)
+                    .starts_with("error[clippy::collapsible_if] src/compose.rs:")
+            );
+        }
+    }
+
+    #[test]
+    fn json_to_clippy_uses_primary_label_for_detail() {
+        let console = &crate::output::ConsoleSession::new();
+        let input = r#"{"reason":"compiler-message","message":{"level":"error","code":{"code":"E0308"},"message":"mismatched types","spans":[{"file_name":"src/foo.rs","line_start":20,"column_start":5,"line_end":20,"column_end":10,"is_primary":true,"label":"expected `i32`, found `&str`"}],"children":[],"rendered":"rendered"}}"#;
+        let parsed = parse_clippy_from_json(console, input, false, &[]);
+        assert_eq!(parsed.diagnostics.len(), 1);
+        let d = &parsed.diagnostics[0];
+        assert_eq!(
+            d.format_as(crate::rustc_text::Level::Error)
+                .split(' ')
+                .next(),
+            Some("error[E0308]")
+        );
+        assert_eq!(
+            d.format_as(crate::rustc_text::Level::Error),
+            "error[E0308] src/foo.rs:20:5 mismatched types - expected `i32`, found `&str`"
+        );
+    }
+
+    #[test]
+    fn json_to_clippy_falls_back_to_child_note_for_detail() {
+        let console = &crate::output::ConsoleSession::new();
+        let input = r#"{"reason":"compiler-message","message":{"level":"error","code":{"code":"E0308"},"message":"mismatched types","spans":[{"file_name":"src/lib.rs","line_start":42,"column_start":12,"line_end":42,"column_end":15,"is_primary":true,"label":"arguments to this function are incorrect"}],"children":[{"level":"note","message":"expected reference `&Vec<u8>`\n   found reference `&Vec<i32>`","spans":[]}],"rendered":"rendered"}}"#;
+        let parsed = parse_clippy_from_json(console, input, false, &[]);
+        assert_eq!(parsed.diagnostics.len(), 1);
+        let d = &parsed.diagnostics[0];
+        assert!(
+            d.format_one()
+                .contains("- expected reference `&Vec<u8>`, found reference `&Vec<i32>`"),
+            "got: {}",
+            d.format_one()
+        );
+    }
+
+    #[test]
+    fn json_to_clippy_no_code_falls_back_to_bare_level() {
+        let console = &crate::output::ConsoleSession::new();
+        // Some diagnostics lack a code (e.g. cargo-emitted notes). The
+        // header degrades gracefully to a bare `error`.
+        let input =
+            json_compiler_message("warning", None, "something happened", "src/foo.rs", 10, 5);
+        let parsed = parse_clippy_from_json(console, &input, false, &[]);
+        assert_eq!(parsed.diagnostics.len(), 1);
+        assert_eq!(
+            parsed.diagnostics[0]
+                .format_as(crate::rustc_text::Level::Error)
+                .split(' ')
+                .next(),
+            Some("error")
+        );
+    }
+
+    /// Only a warning from outside the workspace is exempt. The same warning
+    /// from a member, one with no package id, and a dependency's error all
+    /// count - and with no member list nothing is a dependency.
+    #[test]
+    fn only_a_dependency_warning_is_not_an_error() {
+        let console = &crate::output::ConsoleSession::new();
+        let event = |level: &str, package: Option<&str>| {
+            let mut json =
+                json_compiler_message(level, Some("unused_imports"), "unused", "src/a.rs", 1, 1);
+            if let Some(id) = package {
+                json = json.replacen(
+                    "{\"reason\"",
+                    &format!("{{\"package_id\":\"{id}\",\"reason\""),
+                    1,
+                );
+            }
+            cargo_json::parse_cargo_diagnostics(console, &json).remove(0)
+        };
+        let members: HashMap<String, String> =
+            [("member#a@1.0.0".to_owned(), "a".to_owned())].into();
+        let dep = "path+file:///elsewhere#b@1.0.0";
+
+        // The warning with no package id sits at `src/a.rs`, which only the
+        // member's manifest directory makes the workspace's own.
+        let manifests: HashMap<std::path::PathBuf, String> = [(
+            std::path::PathBuf::from("/ws/Cargo.toml"),
+            "member#a@1.0.0".to_owned(),
+        )]
+        .into();
+        let owners = crate::diagnostic::OwnerIndex::from_metadata_at(
+            Path::new("/ws"),
+            Path::new("/ws"),
+            &members,
+            &manifests,
+        );
+        let is_dependency_warning = |mut diagnostic: crate::diagnostic::Diagnostic| {
+            diagnostic.classify_owner(&owners);
+            diagnostic.is_dependency_warning()
+        };
+        assert!(is_dependency_warning(event("warning", Some(dep))));
+        assert!(!is_dependency_warning(event(
+            "warning",
+            Some("member#a@1.0.0")
+        )));
+        assert!(!is_dependency_warning(event("warning", None)));
+        assert!(!is_dependency_warning(event("error", Some(dep))));
+    }
+
+    #[test]
+    fn a_capped_lint_is_reported_as_an_error() {
+        let console = &crate::output::ConsoleSession::new();
+        // Under `--cap-lints=warn` a deny lint arrives at `warning` level; it is
+        // an error all the same, in the flag and the header.
+        let input = json_compiler_message(
+            "warning",
+            Some("clippy::manual_string_new"),
+            "empty String is being created manually",
+            "src/a.rs",
+            3,
+            5,
+        );
+        let parsed = parse_clippy_from_json(console, &input, false, &[]);
+        assert_eq!(parsed.diagnostics.len(), 1);
+        assert_eq!(
+            parsed.diagnostics[0].level,
+            crate::rustc_text::Level::Warning
+        );
+        assert_eq!(
+            parsed.diagnostics[0]
+                .format_as(crate::rustc_text::Level::Error)
+                .split(' ')
+                .next(),
+            Some("error[clippy::manual_string_new]")
+        );
+    }
+
+    #[test]
+    fn allow_exact_drops_matching_diagnostic_at_ingestion() {
+        let console = &crate::output::ConsoleSession::new();
+        // The sited allow acts after clippy has spoken: even an error-level
+        // diagnostic (the `#[expect]`-sibling shape that defeats `-A`) is
+        // filtered when lint and file both match. A bare lint name in config
+        // matches the `clippy::`-qualified code cargo emits.
+        let input = json_compiler_message(
+            "error",
+            Some("clippy::unused_async_trait_impl"),
+            "unused `async` for async trait impl function",
+            "crates/system/src/kernel.rs",
+            747,
+            5,
+        );
+        let sited =
+            [SitedAllow::parse("unused_async_trait_impl@crates/system/src/kernel.rs").unwrap()];
+        let parsed = parse_clippy_from_json(console, &input, false, &sited);
+        assert!(parsed.diagnostics.is_empty());
+        assert!(!parsed.parse_failed);
+    }
+
+    #[test]
+    fn allow_exact_is_file_scoped_not_workspace_wide() {
+        let console = &crate::output::ConsoleSession::new();
+        // Same lint in a different file must survive - the whole point of the
+        // sited form over `allow`.
+        let mut input = json_compiler_message(
+            "warning",
+            Some("clippy::unused_async"),
+            "unused `async`",
+            "src/a.rs",
+            1,
+            1,
+        );
+        input.push('\n');
+        input.push_str(&json_compiler_message(
+            "warning",
+            Some("clippy::unused_async"),
+            "unused `async`",
+            "src/b.rs",
+            2,
+            2,
+        ));
+        let sited = [SitedAllow::parse("clippy::unused_async@src/a.rs").unwrap()];
+        let parsed = parse_clippy_from_json(console, &input, false, &sited);
+        assert_eq!(parsed.diagnostics.len(), 1);
+        assert_eq!(
+            parsed.diagnostics[0].location().as_deref(),
+            Some("src/b.rs:2:2")
+        );
+    }
+
+    #[test]
+    fn allow_exact_does_not_touch_other_lints_in_the_file() {
+        let console = &crate::output::ConsoleSession::new();
+        let input = json_compiler_message(
+            "warning",
+            Some("clippy::needless_return"),
+            "unneeded return statement",
+            "src/a.rs",
+            3,
+            5,
+        );
+        let sited = [SitedAllow::parse("clippy::unused_async@src/a.rs").unwrap()];
+        let parsed = parse_clippy_from_json(console, &input, false, &sited);
+        assert_eq!(parsed.diagnostics.len(), 1);
+    }
+
+    #[test]
+    fn json_to_clippy_sets_parse_failed_when_sweep_failed_with_no_events() {
+        let console = &crate::output::ConsoleSession::new();
+        // cargo crashed before producing any compiler-message events.
+        let parsed = parse_clippy_from_json(console, "", true, &[]);
+        assert!(parsed.parse_failed);
+        assert!(parsed.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn json_to_clippy_no_parse_failed_when_sweep_succeeded() {
+        let console = &crate::output::ConsoleSession::new();
+        // Empty stdout but successful exit (clean compile). Not a parse
+        // failure - just nothing to report.
+        let parsed = parse_clippy_from_json(console, "", false, &[]);
+        assert!(!parsed.parse_failed);
+        assert!(parsed.diagnostics.is_empty());
+    }
+
+    fn diag(header: &str, location: &str) -> crate::diagnostic::Diagnostic {
+        let level = if header.starts_with("error") {
+            crate::rustc_text::Level::Error
+        } else {
+            crate::rustc_text::Level::Warning
+        };
+        let code = header.find('[').and_then(|start| {
+            header[start + 1..]
+                .find(']')
+                .map(|end| header[start + 1..start + 1 + end].to_owned())
+        });
+        let mut diagnostic = crate::diagnostic::Diagnostic::new(level, code, "msg".into());
+        let mut parts = location.rsplitn(3, ':');
+        let column = parts.next().and_then(|part| part.parse().ok());
+        let line = parts.next().and_then(|part| part.parse().ok());
+        let file = parts.next().unwrap_or(location);
+        diagnostic.site = Some(crate::diagnostic::Site {
+            file: file.into(),
+            line,
+            column,
+        });
+        diagnostic
+    }
+
+    #[test]
+    fn clippy_sort_key_orders_errors_before_warnings() {
+        let warn = diag("warning[clippy::aaaa]", "src/a.rs:1:1");
+        let err = diag("error[E0308]", "src/z.rs:99:99");
+        assert!(clippy_sort_key(&err) < clippy_sort_key(&warn));
+    }
+
+    #[test]
+    fn clippy_sort_key_groups_same_lint_together() {
+        // Three warnings - two with the same lint code on different files,
+        // one with a different code in between alphabetically. After sort,
+        // the same-lint pair should be adjacent.
+        let mut diags = vec![
+            diag("warning[clippy::collapsible_if]", "src/b.rs:1:1"),
+            diag("warning[clippy::needless_return]", "src/a.rs:1:1"),
+            diag("warning[clippy::collapsible_if]", "src/a.rs:1:1"),
+        ];
+        diags.sort_by_cached_key(clippy_sort_key);
+        assert_eq!(diags[0].code.as_deref(), Some("clippy::collapsible_if"));
+        assert_eq!(diags[1].code.as_deref(), Some("clippy::collapsible_if"));
+        assert_eq!(diags[2].code.as_deref(), Some("clippy::needless_return"));
+        // Within the same lint, file order kicks in: a.rs before b.rs.
+        assert_eq!(diags[0].location().as_deref(), Some("src/a.rs:1:1"));
+        assert_eq!(diags[1].location().as_deref(), Some("src/b.rs:1:1"));
+    }
+
+    #[test]
+    fn clippy_sort_key_orders_lines_numerically() {
+        // Same lint, same file: line 9 before line 100 (lexical sort
+        // would put 100 first - check we're parsing the integer).
+        let mut diags = vec![
+            diag("warning[clippy::xxx]", "src/a.rs:100:1"),
+            diag("warning[clippy::xxx]", "src/a.rs:9:1"),
+        ];
+        diags.sort_by_cached_key(clippy_sort_key);
+        assert_eq!(diags[0].location().as_deref(), Some("src/a.rs:9:1"));
+        assert_eq!(diags[1].location().as_deref(), Some("src/a.rs:100:1"));
+    }
+
+    #[test]
+    fn clippy_sort_key_pushes_bare_level_to_end() {
+        // A bare `warning` (no code) should sort after every coded
+        // warning, since there's no useful key to group it with.
+        let mut diags = vec![
+            diag("warning", "src/a.rs:1:1"),
+            diag("warning[clippy::zzz]", "src/b.rs:1:1"),
+            diag("warning[clippy::aaa]", "src/c.rs:1:1"),
+        ];
+        diags.sort_by_cached_key(clippy_sort_key);
+        assert_eq!(diags[0].code.as_deref(), Some("clippy::aaa"));
+        assert_eq!(diags[1].code.as_deref(), Some("clippy::zzz"));
+        assert_eq!(diags[2].code, None);
     }
 }
 

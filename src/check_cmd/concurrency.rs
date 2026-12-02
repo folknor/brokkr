@@ -1,40 +1,80 @@
-// What `brokkr check` runs concurrently, and the boundaries that keep it sound.
-//
-// Two kinds of concurrency, both bounded by one rule: no compilation overlaps
-// the execution of a test binary (a listing included). The per-test hard cap
-// and the listing deadline are wall-clock limits, so a compile running beside
-// them would turn a timing limit into a load-dependent verdict.
-//
-// - Background script checks (`stage = "background"`): started with the
-//   convention phases, joined before the prepare phase lists anything (or at
-//   the end of the run when nothing is listed). Opt-in per entry, because an
-//   opaque command's independence from what the run reads and writes cannot be
-//   inferred.
-// - Target-dir groups: the cargo invocations of clippy, rustdoc and the
-//   prepare phase's builds, grouped by the directory they write. Inside a group
-//   the work stays serial in configured order - cargo would serialise on the
-//   build-dir lock anyway, and the order decides which in-place uplift lands
-//   last. Different groups run on their own threads. The guarantees cover
-//   managed, awaited work: a detached descendant of a build script or listing
-//   is outside them.
+//! What `brokkr check` runs concurrently, and the boundaries that keep it sound.
+//!
+//! Two kinds of concurrency, both bounded by one rule: no compilation overlaps
+//! the execution of a test binary (a listing included). The per-test hard cap
+//! and the listing deadline are wall-clock limits, so a compile running beside
+//! them would turn a timing limit into a load-dependent verdict.
+//!
+//! - Background script checks (`stage = "background"`): started with the
+//!   convention phases, joined before the prepare phase lists anything (or at
+//!   the end of the run when nothing is listed). Opt-in per entry, because an
+//!   opaque command's independence from what the run reads and writes cannot be
+//!   inferred.
+//! - Target-dir groups: the cargo invocations of clippy, rustdoc and the
+//!   prepare phase's builds, grouped by the directory they write. Inside a group
+//!   the work stays serial in configured order - cargo would serialise on the
+//!   build-dir lock anyway, and the order decides which in-place uplift lands
+//!   last. Different groups run on their own threads. The guarantees cover
+//!   managed, awaited work: a detached descendant of a build script or listing
+//!   is outside them.
+
+use std::path::{Path, PathBuf};
+
+use super::Phase;
+use super::conventions::{print_script_notes, report_script_stage, run_script_entry};
+use super::runtime_budget;
+use crate::build_purpose::environment::isolated_target_dir;
+use crate::config::{ScriptCheck, Stage};
+use crate::error::DevError;
+use crate::output::{self, ConsoleSession};
+use crate::profile::PlannedSweep;
+
+/// Whether a run's build phases collapse every target-dir group into one
+/// chain, and why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SerialBuilds {
+    /// Groups by target dir run on their own threads.
+    Parallel,
+    /// `[test] serial_builds`: serial on request, so nothing to explain.
+    Configured,
+    /// A cargo build dir is configured, which holds intermediate artifacts
+    /// that target dirs do not separate.
+    BuildDir,
+    /// The cargo config could not be fully read, so a build dir cannot be
+    /// ruled out.
+    ConfigUnreadable,
+}
+
+impl SerialBuilds {
+    pub(super) const fn serial(self) -> bool {
+        !matches!(self, Self::Parallel)
+    }
+
+    /// Why the run is serial when nobody asked it to be, for the log line
+    /// `{phases}: one cargo chain ({reason})`.
+    pub(super) const fn reason(self) -> Option<&'static str> {
+        match self {
+            Self::Parallel | Self::Configured => None,
+            Self::BuildDir => Some("a cargo build dir is configured"),
+            Self::ConfigUnreadable => Some("Cargo config could not be fully inspected"),
+        }
+    }
+}
 
 /// Decide, for this run, whether the build phases collapse every target-dir
 /// group into one chain: `[test] serial_builds`, or a configured build dir
 /// (`CARGO_BUILD_BUILD_DIR` - inherited or in a sweep's own `env` - or
-/// `build.build-dir` anywhere in the config chain), which holds intermediate
-/// artifacts that target dirs do not separate. Resolved once per run for the
-/// lanes of the phases it schedules - `check` asks once for clippy and rustdoc
-/// over every lane and once for preparation over the tested lanes, so a lint
-/// lane's env never reschedules a test build - and passed to every
-/// [`run_grouped`] call of those phases. `phases` names them in the log line.
-fn resolve_serial_builds(
+/// `build.build-dir` anywhere in the config chain). Resolved once per run for
+/// the lanes of the phases it schedules - `check` asks once for clippy and
+/// rustdoc over every lane and once for preparation over the tested lanes, so
+/// a lint lane's env never reschedules a test build - and passed to every
+/// [`run_grouped`] call of those phases. The caller narrates the reason.
+pub(super) fn resolve_serial_builds(
     console: &ConsoleSession,
     project_root: &Path,
     configured: bool,
     sweeps: &[PlannedSweep],
-    phases: &str,
-    narrate: &Narrator,
-) -> bool {
+) -> SerialBuilds {
     // Use the configured environment here. Shared lanes and explicit
     // overrides can still share intermediates, and a lane can fall back to
     // Cargo's choice if the automatic directory pin is unrepresentable.
@@ -64,16 +104,15 @@ fn resolve_serial_builds(
     let config_unreadable = sweep_probes.iter().any(|(_, unreadable)| *unreadable)
         || default_probe.is_some_and(|(_, unreadable)| unreadable);
     let default_build_dir = default_probe.is_some_and(|(configured, _)| configured);
-    let serial = configured || sweep_build_dir || default_build_dir;
-    if serial && !configured {
-        let reason = if config_unreadable {
-            "Cargo config could not be fully inspected"
-        } else {
-            "a cargo build dir is configured"
-        };
-        narrate.detail(console, &format!("{phases}: one cargo chain ({reason})"));
+    if configured {
+        SerialBuilds::Configured
+    } else if !(sweep_build_dir || default_build_dir) {
+        SerialBuilds::Parallel
+    } else if config_unreadable {
+        SerialBuilds::ConfigUnreadable
+    } else {
+        SerialBuilds::BuildDir
     }
-    serial
 }
 
 fn build_dir_configured(
@@ -92,14 +131,14 @@ fn build_dir_configured(
 }
 
 /// The directory a sweep writes when scheduled under the workspace answer.
-fn target_dir_key(sweep: &PlannedSweep, meta_target_dir: &Path) -> PathBuf {
+pub(super) fn target_dir_key(sweep: &PlannedSweep, meta_target_dir: &Path) -> PathBuf {
     isolated_target_dir(sweep, meta_target_dir).unwrap_or_else(|| meta_target_dir.to_path_buf())
 }
 
 /// Resolve the lane's Cargo environment before assigning a concurrent chain.
 /// An unavailable metadata answer leaves an empty key, making the phase one
 /// chain while the original Cargo command retains its own diagnostics.
-fn target_dir_key_with_env(
+pub(super) fn target_dir_key_with_env(
     console: &ConsoleSession,
     project_root: &Path,
     sweep: &PlannedSweep,
@@ -148,7 +187,7 @@ fn canonical_build_key(dir: &Path) -> Option<PathBuf> {
 /// of that chain is `None`. Results come back in the order of `items`.
 /// The run's `serial` policy or an unknown directory identity makes every
 /// item one chain.
-fn run_grouped<T: Send>(
+pub(super) fn run_grouped<T: Send>(
     console: &ConsoleSession,
     items: &[(usize, PathBuf)],
     serial: bool,
@@ -236,7 +275,7 @@ fn run_grouped<T: Send>(
 }
 
 /// The background script checks of one run.
-struct BackgroundScripts {
+pub(super) struct BackgroundScripts {
     // Both joins and teardown are on the foreground thread. Workers own
     // their entries and have no access to this state.
     state: std::cell::RefCell<BackgroundState>,
@@ -255,7 +294,7 @@ enum BackgroundState {
 impl BackgroundScripts {
     /// Start every `stage = "background"` entry, each on its own thread, each
     /// with the script_check phase ceiling measured from its own start.
-    fn start(
+    pub(super) fn start(
         console: &ConsoleSession,
         project_root: &Path,
         checks: &[ScriptCheck],
@@ -283,7 +322,7 @@ impl BackgroundScripts {
                         Phase::ScriptCheck,
                         &owned.name,
                     );
-                    conventions::run_script_entry(&console, &owned, &root)
+                    run_script_entry(&console, &owned, &root)
                 });
                 (check.clone(), handle)
             })
@@ -302,7 +341,7 @@ impl BackgroundScripts {
     /// Wait for every entry and report the stage once: its green line, or its
     /// failure block. Later calls return the same verdict without printing.
     /// The caller uses this result for both failure selection and attribution.
-    fn join(&self, console: &ConsoleSession) -> Result<(), DevError> {
+    pub(super) fn join(&self, console: &ConsoleSession) -> Result<(), DevError> {
         let verdict = match self.state.replace(BackgroundState::Inert) {
             BackgroundState::Inert => return Ok(()),
             BackgroundState::Joined(verdict) => verdict,
@@ -408,7 +447,7 @@ impl Drop for BackgroundScripts {
 }
 
 #[cfg(test)]
-mod concurrency_tests {
+mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
@@ -488,41 +527,5 @@ mod concurrency_tests {
             if report.message().trim_end() == "script-check: gate: could not start its runner: injected start failure")
         );
         assert!(std::ptr::eq(first.original(), second.original()));
-    }
-
-    /// A snapshot names exactly the files whose content moved.
-    #[test]
-    fn snapshot_drift_names_changed_and_missing_files() {
-        let console = &crate::output::ConsoleSession::new();
-        let dir = crate::test_scratch::scratch("concurrency", "snapshot_drift");
-        let (same, changed, gone) = (dir.join("same"), dir.join("changed"), dir.join("gone"));
-        for p in [&same, &changed, &gone] {
-            std::fs::write(p, b"before").unwrap();
-        }
-        let snap = take_snapshot(
-            console,
-            [&same, &changed, &gone].map(|p| p.display().to_string()),
-        )
-        .unwrap();
-        assert!(snapshot_drift(console, &snap).unwrap().is_empty());
-        std::fs::write(&changed, b"after").unwrap();
-        std::fs::remove_file(&gone).unwrap();
-        let drift = snapshot_drift(console, &snap).unwrap();
-        assert_eq!(drift.len(), 2, "{drift:?}");
-        // In path order whatever order the parallel reads finished in.
-        assert!(
-            drift[0].contains("changed") && drift[1].contains("gone"),
-            "{drift:?}"
-        );
-        assert!(
-            drift
-                .iter()
-                .any(|l| l.contains("changed") && l.contains("other content"))
-        );
-        assert!(
-            drift
-                .iter()
-                .any(|l| l.contains("gone") && l.contains("could not be read"))
-        );
     }
 }

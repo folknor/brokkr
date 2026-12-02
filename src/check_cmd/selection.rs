@@ -3624,3 +3624,321 @@ mod tests {
         assert_eq!(ledger.reached_labels(&sweeps), vec!["a", "b", "c"]);
     }
 }
+
+/// Forwarded cargo args, workspace promotion and the reproduction line of a
+/// directly executed binary: the selection contract the parallel and
+/// process-isolated lanes run on.
+#[cfg(test)]
+mod forwarded_args_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    fn binary(package: &str, kind: &str, target: &str) -> crate::check_cmd::TestBinary {
+        crate::check_cmd::test_binary_for_tests(package, kind, target)
+    }
+
+    fn bare_decl() -> crate::profile::SweepDecl {
+        crate::profile::sweep_from_check_entry(&crate::config::CheckEntry {
+            name: "default".into(),
+            ..Default::default()
+        })
+        .expect("sweep resolves")
+    }
+
+    fn bare_sweep() -> PlannedSweep {
+        crate::profile::PlannedSweep::from(bare_decl())
+    }
+
+    // The failure reprint stays cargo-shaped (rebuilds and supplies env when
+    // pasted), and carries the sweep's pin so it resolves the same graph the
+    // prebuild did.
+    #[test]
+    fn the_repro_line_is_cargo_shaped_and_carries_the_pin() {
+        let console = &crate::output::ConsoleSession::new();
+        let b = binary("pkg", "test", "t");
+        let request_for = |sweep: &crate::profile::PlannedSweep| {
+            let selection = PhaseSelection::for_check(
+                console,
+                SelectionPhase::Test,
+                std::slice::from_ref(sweep),
+                &[],
+                &FeatureOracle::unavailable(),
+            )
+            .unwrap();
+            selection.attempt(LaneIdx::new(0)).unwrap().runs()[0].clone()
+        };
+        let owner = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
+            feature_unification: crate::config::FeatureUnification::Workspace,
+            packages: vec!["pkg".into()],
+            ..bare_decl()
+        });
+        let request = request_for(&owner);
+        let line =
+            ReproLine::parallel_binary(&owner, &b, &request, Path::new("/ws"), &[], &[], &[]);
+        let line = line.as_str();
+        assert!(
+            line.starts_with("failing command: (cd -- /ws && cargo test"),
+            "{line}"
+        );
+        assert!(line.contains("-Zfeature-unification"), "{line}");
+        assert!(line.contains("-p pkg --test t"), "{line}");
+        let bare = bare_sweep();
+        let request = request_for(&bare);
+        let plain =
+            ReproLine::parallel_binary(&bare, &b, &request, Path::new("/ws"), &[], &[], &[]);
+        assert!(
+            !plain.as_str().contains("-Zfeature-unification"),
+            "{}",
+            plain.as_str()
+        );
+    }
+
+    // The repro keeps the building request whole: a combined resolution
+    // over `a` and `b` reproduces as that selection with its features, the
+    // binary narrowing only the target - `-p a` alone would re-unify the
+    // graph.
+    #[test]
+    fn the_repro_line_keeps_the_planned_requests_selection() {
+        let console = &crate::output::ConsoleSession::new();
+        let sweep = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
+            packages: vec!["a".into(), "b".into()],
+            ..bare_sweep().declaration().clone()
+        });
+        let selection = PhaseSelection::for_check(
+            console,
+            SelectionPhase::Test,
+            std::slice::from_ref(&sweep),
+            &[],
+            &FeatureOracle::unavailable(),
+        )
+        .unwrap();
+        let request = selection.attempt(LaneIdx::new(0)).unwrap().runs()[0].clone();
+        let line = ReproLine::parallel_binary(
+            &sweep,
+            &binary("a", "test", "t"),
+            &request,
+            Path::new("/ws"),
+            &[],
+            &[],
+            &[],
+        );
+        assert!(line.as_str().contains("-p a -p b"), "{}", line.as_str());
+        assert!(line.as_str().contains("--test t"), "{}", line.as_str());
+        let lib = ReproLine::parallel_binary(
+            &sweep,
+            &binary("a", "lib", "a"),
+            &request,
+            Path::new("/ws"),
+            &[],
+            &[],
+            &[],
+        );
+        assert!(lib.as_str().contains("-p a -p b"), "{}", lib.as_str());
+        assert!(lib.as_str().ends_with("--lib)"), "{}", lib.as_str());
+    }
+
+    // Forwarded cargo args only cargo-mediated execution can honour are
+    // refused: `--no-run` contradicts running, and `--target` / `--config` /
+    // `--manifest-path` / `--target-dir` move the platform, env, or artifact
+    // paths out from under the direct launch envelope.
+    #[test]
+    fn unsupported_forwarded_cargo_args_are_refused() {
+        let sweep = bare_sweep();
+        for extra in [
+            v(&["--no-run"]),
+            v(&["--target", "aarch64-unknown-linux-gnu"]),
+            v(&["--target=wasm32-wasip1"]),
+            v(&["--config", "target.x.runner=\"qemu\""]),
+            v(&["--manifest-path", "../other/Cargo.toml"]),
+            v(&["--target-dir=/elsewhere"]),
+        ] {
+            assert!(
+                reject_direct_execution_args(&sweep, &ForwardedArgs::parse(&extra)).is_err(),
+                "{extra:?}"
+            );
+        }
+        for extra in [v(&["--release"]), v(&["--offline"]), v(&["-j", "4"])] {
+            assert!(
+                reject_direct_execution_args(&sweep, &ForwardedArgs::parse(&extra)).is_ok(),
+                "{extra:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn package_mode_refuses_forwarded_package_selectors() {
+        let pkg = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
+            feature_unification: crate::config::FeatureUnification::Package,
+            ..bare_sweep().declaration().clone()
+        });
+        // Every spelling cargo accepts, including the attached short form:
+        // one that slipped through would union a second package into a
+        // resolution promised to hold exactly one.
+        for extra in [
+            vec!["-p".to_owned(), "other".to_owned()],
+            vec!["-pother".to_owned()],
+            vec!["--package=other".to_owned()],
+            vec!["--workspace".to_owned()],
+            vec!["--exclude=x".to_owned()],
+        ] {
+            assert!(
+                reject_forwarded_package_selectors(&pkg, &ForwardedArgs::parse(&extra)).is_err(),
+                "{extra:?} must be refused"
+            );
+        }
+        // Non-selection args are none of this rule's business.
+        assert!(
+            reject_forwarded_package_selectors(
+                &pkg,
+                &ForwardedArgs::parse(&["--release".to_owned()])
+            )
+            .is_ok()
+        );
+        // And the rule applies to package mode alone.
+        assert!(
+            reject_forwarded_package_selectors(
+                &bare_sweep(),
+                &ForwardedArgs::parse(&["-p".to_owned(), "o".to_owned()]),
+            )
+            .is_ok()
+        );
+    }
+
+    // A selector forwarded after `--` narrows the selection the same way
+    // brokkr's own `-p` does, so it rules workspace promotion out
+    // (`resolve_invocation_sweeps`). Every spelling cargo accepts has to
+    // count: the attached short form is the one a hand-written scan misses,
+    // and missing it means a one-package run resolving against the whole
+    // workspace's features. (The sweep-side conditions - its own `packages`
+    // and `test_exclude_packages`, a CLI `-p`, a default-members subset - are
+    // the same resolver's, read before it asks cargo.)
+    #[test]
+    fn a_forwarded_package_selector_rules_promotion_out() {
+        for extra in [
+            vec!["-p".to_owned(), "one".to_owned()],
+            vec!["-p=one".to_owned()],
+            vec!["-pone".to_owned()],
+            vec!["--package".to_owned(), "one".to_owned()],
+            vec!["--package=one".to_owned()],
+            vec!["--exclude".to_owned(), "bad".to_owned()],
+            vec!["--exclude=bad".to_owned()],
+            // Incomplete, and cargo will reject it - but brokkr does not
+            // get to guess what it meant, so it reads as narrowing.
+            vec!["-p".to_owned()],
+        ] {
+            assert!(
+                ForwardedArgs::parse(&extra).narrows_package_selection(),
+                "{extra:?} must rule promotion out"
+            );
+        }
+
+        // Non-selection args leave the whole-workspace reading intact.
+        for extra in [
+            vec!["--no-fail-fast".to_owned()],
+            vec!["--release".to_owned()],
+            vec!["--profile=release".to_owned()],
+            vec!["--workspace".to_owned()],
+        ] {
+            assert!(
+                !ForwardedArgs::parse(&extra).narrows_package_selection(),
+                "{extra:?} must not rule promotion out"
+            );
+        }
+    }
+
+    // Promotion turns an `auto` parallel sweep's unification into the
+    // workspace pin; without eligibility it stays ambient.
+    #[test]
+    fn promotion_pins_auto_to_the_workspace() {
+        let mut parallel = bare_decl();
+        parallel.lane_exec = crate::profile::LaneExec::Parallel {
+            budget: crate::profile::LaneBudget::fixed(4),
+        };
+        let promoted = resolve_planned_sweep(parallel.clone(), true, None);
+        assert!(
+            promoted
+                .unification_args()
+                .iter()
+                .any(|a| a.contains("feature-unification"))
+        );
+        let ambient = resolve_planned_sweep(parallel, false, None);
+        assert!(ambient.unification_args().is_empty());
+    }
+
+    // `--test <name>` does not select a package's unit tests at all - those
+    // live in the lib/bin harness - so a selector that assumed `--test` would
+    // silently run nothing for every unit-test binary in the fan-out.
+    #[test]
+    fn each_target_kind_gets_the_selector_that_actually_selects_it() {
+        use crate::check_cmd::selection::cargo_target_selector;
+        assert_eq!(
+            cargo_target_selector("test", "integration"),
+            vec!["--test", "integration"]
+        );
+        assert_eq!(cargo_target_selector("bin", "cli"), vec!["--bin", "cli"]);
+        assert_eq!(cargo_target_selector("lib", "pkg"), vec!["--lib"]);
+        assert_eq!(
+            cargo_target_selector("something-cargo-added-later", "t"),
+            vec!["--lib"]
+        );
+    }
+
+    fn v(args: &[&str]) -> Vec<String> {
+        args.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    // THE OTHER REGRESSION. Each per-binary command already carries its own
+    // selector and cargo UNIONS selection flags, so a `--test cli` copied
+    // onto all of them ran `cli` once per planned binary and dragged in
+    // binaries the caller meant to exclude. Selectors shape the plan instead.
+    #[test]
+    fn target_selectors_are_split_out_of_the_per_binary_args() {
+        let (sel, rest) = ForwardedArgs::parse(&v(&["--test", "read_paths"])).partition_targets();
+        assert_eq!(sel, v(&["--test", "read_paths"]));
+        assert!(rest.is_empty());
+    }
+
+    // A value-taking selector must carry its value across with it; leaving
+    // the name behind would make the plan select nothing and the per-binary
+    // command inherit a stray positional.
+    #[test]
+    fn a_selectors_value_travels_with_it_in_both_spellings() {
+        let (sel, rest) =
+            ForwardedArgs::parse(&v(&["--bin", "cli", "--release"])).partition_targets();
+        assert_eq!(sel, v(&["--bin", "cli"]));
+        assert_eq!(rest, v(&["--release"]));
+
+        let (sel, rest) =
+            ForwardedArgs::parse(&v(&["--test=cli", "--release"])).partition_targets();
+        assert_eq!(sel, v(&["--test=cli"]));
+        assert_eq!(rest, v(&["--release"]));
+    }
+
+    #[test]
+    fn bare_selectors_need_no_value_and_non_selectors_are_untouched() {
+        let (sel, rest) =
+            ForwardedArgs::parse(&v(&["--lib", "--no-fail-fast", "--tests"])).partition_targets();
+        assert_eq!(sel, v(&["--lib", "--tests"]));
+        assert_eq!(rest, v(&["--no-fail-fast"]));
+    }
+
+    // An unknown flag stays in `rest`: treating it as a selector would
+    // silently change which binaries the sweep plans, which is the worse
+    // direction to be wrong in.
+    #[test]
+    fn an_unknown_flag_is_left_for_the_cargo_build() {
+        let (sel, rest) = ForwardedArgs::parse(&v(&["--offline", "-j", "4"])).partition_targets();
+        assert!(sel.is_empty());
+        assert_eq!(rest, v(&["--offline", "-j", "4"]));
+    }
+
+    // A trailing value-taking selector with nothing after it must not index
+    // past the end.
+    #[test]
+    fn a_dangling_selector_does_not_panic() {
+        let (sel, rest) = ForwardedArgs::parse(&v(&["--test"])).partition_targets();
+        assert_eq!(sel, v(&["--test"]));
+        assert!(rest.is_empty());
+    }
+}

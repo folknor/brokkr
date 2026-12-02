@@ -1,5 +1,22 @@
-// `brokkr clippy`, the investigative entry point over the diagnostics
-// pipeline `check`'s clippy phase uses.
+//! `brokkr clippy`, the investigative entry point over the diagnostics
+//! pipeline `check`'s clippy phase uses.
+
+use std::path::Path;
+
+use super::activation::build_clippy_sweep;
+use super::concurrency::resolve_serial_builds;
+use super::reporter::Reporter;
+use super::selection::{ForwardedArgs, PhaseSelection, SelectionPhase, resolve_invocation_sweeps};
+use super::{
+    CheckWatchdog, Phase, PhaseFailure, WATCHDOG_EXIT_CODE, enter_phase, run_clippy_phase,
+    watchdog_fired,
+};
+use crate::build_purpose::features::FeatureOracle;
+use crate::config::{CheckEntry, LintSweep, LintsConfig};
+use crate::error::DevError;
+use crate::output::ConsoleSession;
+use crate::output::format_duration as fmt_wall;
+use crate::profile::PlannedSweep;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_clippy(
@@ -59,14 +76,11 @@ pub(crate) fn cmd_clippy(
     .ok_or_else(|| DevError::Internal("one declaration plans one sweep".to_owned()))?;
     // The same serial-builds rule `check` resolves: a configured cargo build
     // dir makes one chain of the probe's runs too.
-    let serial_builds = resolve_serial_builds(
-        console,
-        project_root,
-        false,
-        std::slice::from_ref(&sweep),
-        "clippy",
-        &Narrator::live(),
-    );
+    let serial_builds =
+        resolve_serial_builds(console, project_root, false, std::slice::from_ref(&sweep));
+    if let Some(reason) = serial_builds.reason() {
+        console.detail(&format!("clippy: one cargo chain ({reason})"));
+    }
 
     // One sweep -> run_clippy_phase runs `multi = false`, so output carries no
     // sweep-label tags. The selection has no CLI override: ad-hoc `-p` is
@@ -95,7 +109,7 @@ pub(crate) fn cmd_clippy(
         Reporter::Clippy,
         &mut |_| {},
         probe_is_narrowed(&sweep),
-        serial_builds,
+        serial_builds.serial(),
     );
     // The watchdog already said why it killed the run; whatever the kill
     // surfaced as is its echo. Checked whatever the outcome: a ceiling that
@@ -128,4 +142,11 @@ pub(crate) fn cmd_clippy(
         // masking it behind "clippy failed".
         Err(other) => Err(other.into_dev_error()),
     }
+}
+
+/// Whether the probe's shape is narrower than `check`'s sweeps together could
+/// be: named packages, library targets only, or less than every feature. A
+/// narrowed probe cannot testify that a sited allow is stale.
+fn probe_is_narrowed(sweep: &PlannedSweep) -> bool {
+    !sweep.packages.is_empty() || sweep.lib_only || !sweep.features.all_features
 }

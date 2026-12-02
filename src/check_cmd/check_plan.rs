@@ -302,22 +302,21 @@ fn plan_check<'a>(
     // Two answers: a lint lane's env can configure a build dir for the
     // diagnostic phases that run it, and must not reschedule preparation.
     let serial_configured = i.test_cfg.is_some_and(|c| c.serial_builds);
-    let diagnostic_serial_builds = resolve_serial_builds(
-        console,
-        i.project_root,
-        serial_configured,
-        sweeps.linted(),
-        "clippy and rustdoc",
-        narrate,
-    );
-    let serial_builds = resolve_serial_builds(
-        console,
-        i.project_root,
-        serial_configured,
-        sweeps.tested(),
-        "prepare",
-        narrate,
-    );
+    let diagnostic_serial_builds =
+        resolve_serial_builds(console, i.project_root, serial_configured, sweeps.linted());
+    if let Some(reason) = diagnostic_serial_builds.reason() {
+        narrate.detail(
+            console,
+            &format!("clippy and rustdoc: one cargo chain ({reason})"),
+        );
+    }
+    let diagnostic_serial_builds = diagnostic_serial_builds.serial();
+    let serial_builds =
+        resolve_serial_builds(console, i.project_root, serial_configured, sweeps.tested());
+    if let Some(reason) = serial_builds.reason() {
+        narrate.detail(console, &format!("prepare: one cargo chain ({reason})"));
+    }
+    let serial_builds = serial_builds.serial();
 
     // A partial profile may skip phases (validated against Phase::ALL at
     // load time). Announce the omission up front - a narrowed run must

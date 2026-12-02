@@ -32,6 +32,67 @@ impl From<DevError> for TestPhaseFailure {
     }
 }
 
+/// Report the placements of lanes the test phase reaches. The actual
+/// placement decides the notice, including for a serial fallback that had
+/// no prepared inventory. Each destination is logged once and the inert
+/// fallback gets at most one console warning.
+struct TestAllowNotes<'a> {
+    flags: &'a [String],
+    widened: &'static str,
+    destinations: Vec<String>,
+    warned: bool,
+}
+
+impl<'a> TestAllowNotes<'a> {
+    fn new(flags: &'a [String], allow_exact: &[SitedAllow]) -> Self {
+        let widened = if allow_exact
+            .iter()
+            .any(|s| crate::config::check::reaches_test_build(&s.lint))
+        {
+            "; allow_exact applies build-wide here"
+        } else {
+            ""
+        };
+        Self {
+            flags,
+            widened,
+            destinations: Vec::new(),
+            warned: false,
+        }
+    }
+
+    fn report(
+        &mut self,
+        console: &ConsoleSession,
+        sweep: &PlannedSweep,
+        placement: Option<&TestAllowPlacement>,
+    ) {
+        let Some(placement) = placement else { return };
+        if !self.destinations.contains(&placement.destination) {
+            let lints = self
+                .flags
+                .iter()
+                .filter(|f| *f != "-A")
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            console.detail(&format!(
+                "test: allowing {lints} via {} ([lints]{})",
+                placement.destination, self.widened
+            ));
+            self.destinations.push(placement.destination.clone());
+        }
+        if placement.may_be_inert && !self.warned {
+            self.warned = true;
+            console.warn(&format!(
+                "[lints] allows ride `{}` for sweep '{}', but Cargo may use a matching \
+                 `target.*.rustflags` table instead. If it does, those allows have no effect.",
+                placement.destination, sweep.label
+            ));
+        }
+    }
+}
+
 /// Iterate the lanes the test selection attempts, pre-building each sweep's
 /// `build_packages` and then running `cargo test` for it. Fails fast on the
 /// first sweep that fails (build or test), mirroring how the clippy phase

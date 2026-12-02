@@ -1,53 +1,62 @@
-// The launch envelope for executing prebuilt test binaries directly.
-//
-// The parallel and process-isolated lanes do not re-enter cargo (see
-// parallel.rs's module header for why cargo re-entry is unsound): after
-// the prebuild, each test binary is executed directly. Cargo does more
-// than exec a test binary, though - it launches it with a contract of cwd and
-// environment that real tests depend on. `cargo test --no-run` reports the
-// artifacts and build-script outputs but omits the per-test launch record.
-// A second cargo invocation can rebuild the artifacts, or resolve another
-// root unit set. Keep the reconstruction tied to the prebuild that supplied
-// the executables:
-//
-// - cwd = the owning package's root (a fixture test opening
-//   `tests/fixtures/x.json` passes under cargo, fails from the workspace root)
-// - the dynamic-loader path, in cargo's own order (`Compilation::fill_env`):
-//   the build-script link-search dirs that lie inside the output dir, sorted;
-//   the output dir (`target/<profile>`); the deps dirs; the toolchain libdir;
-//   then the inherited value. Ordering decides which same-named .so loads, and
-//   a link-search dir outside the output tree is left out, as cargo leaves it
-//   out, because it is likely to shadow a system library (cargo issue 3366)
-// - `[env]` from the cargo config chain, with cargo's `force` and `relative`
-//   semantics
-// - `CARGO_PKG_*` / `CARGO_MANIFEST_DIR` / `CARGO_MANIFEST_PATH` from cargo
-//   metadata (unset manifest fields are EMPTY strings, not absent vars -
-//   cargo's documented behaviour)
-// - `cargo::rustc-env` values from the prebuild's `build-script-executed`
-//   messages, keyed by full package id
-// - runtime `CARGO_BIN_EXE_<name>` for the package's own bins (cargo 1.94+
-//   exposes these to the test process at runtime, not only via `env!`)
-// - `CARGO` = the cargo executable itself, resolved through rustup when rustup
-//   is the `cargo` on PATH: cargo exports its own resolved path, not the proxy
-//
-// The order is caller and sweep environment, Cargo config `[env]`, package
-// and Cargo variables, build-script values, bin paths, then the loader path.
-// A build script can replace a package variable. Changing that order would
-// change the values tests already see on a collision. The envelope returns
-// the effective result, one entry per key and sorted, so artifact-stream
-// order (bins finishing in either order) never reaches a comparison.
-//
-// What is deliberately NOT reproduced:
-// - Generated `OUT_DIR` and `CARGO_TARGET_TMPDIR` are compile-time inputs
-//   for a test. Values from the caller, config or build-script assignments
-//   still reach the test.
-// - Target runners (`[target.<triple>].runner`): a configured runner means
-//   direct execution would silently bypass a wrapper (qemu, wine, valgrind),
-//   so the direct-execution lanes REFUSE at resolution time instead - see
-//   [`refuse_configured_runner_with_config`].
+//! The launch envelope for executing prebuilt test binaries directly.
+//!
+//! The parallel and process-isolated lanes do not re-enter cargo (see
+//! parallel.rs's module header for why cargo re-entry is unsound): after
+//! the prebuild, each test binary is executed directly. Cargo does more
+//! than exec a test binary, though - it launches it with a contract of cwd and
+//! environment that real tests depend on. `cargo test --no-run` reports the
+//! artifacts and build-script outputs but omits the per-test launch record.
+//! A second cargo invocation can rebuild the artifacts, or resolve another
+//! root unit set. Keep the reconstruction tied to the prebuild that supplied
+//! the executables:
+//!
+//! - cwd = the owning package's root (a fixture test opening
+//!   `tests/fixtures/x.json` passes under cargo, fails from the workspace root)
+//! - the dynamic-loader path, in cargo's own order (`Compilation::fill_env`):
+//!   the build-script link-search dirs that lie inside the output dir, sorted;
+//!   the output dir (`target/<profile>`); the deps dirs; the toolchain libdir;
+//!   then the inherited value. Ordering decides which same-named .so loads, and
+//!   a link-search dir outside the output tree is left out, as cargo leaves it
+//!   out, because it is likely to shadow a system library (cargo issue 3366)
+//! - `[env]` from the cargo config chain, with cargo's `force` and `relative`
+//!   semantics
+//! - `CARGO_PKG_*` / `CARGO_MANIFEST_DIR` / `CARGO_MANIFEST_PATH` from cargo
+//!   metadata (unset manifest fields are EMPTY strings, not absent vars -
+//!   cargo's documented behaviour)
+//! - `cargo::rustc-env` values from the prebuild's `build-script-executed`
+//!   messages, keyed by full package id
+//! - runtime `CARGO_BIN_EXE_<name>` for the package's own bins (cargo 1.94+
+//!   exposes these to the test process at runtime, not only via `env!`)
+//! - `CARGO` = the cargo executable itself, resolved through rustup when rustup
+//!   is the `cargo` on PATH: cargo exports its own resolved path, not the proxy
+//!
+//! The order is caller and sweep environment, Cargo config `[env]`, package
+//! and Cargo variables, build-script values, bin paths, then the loader path.
+//! A build script can replace a package variable. Changing that order would
+//! change the values tests already see on a collision. The envelope returns
+//! the effective result, one entry per key and sorted, so artifact-stream
+//! order (bins finishing in either order) never reaches a comparison.
+//!
+//! What is deliberately NOT reproduced:
+//! - Generated `OUT_DIR` and `CARGO_TARGET_TMPDIR` are compile-time inputs
+//!   for a test. Values from the caller, config or build-script assignments
+//!   still reach the test.
+//! - Target runners (`[target.<triple>].runner`): a configured runner means
+//!   direct execution would silently bypass a wrapper (qemu, wine, valgrind),
+//!   so the direct-execution lanes REFUSE at resolution time instead - see
+//!   [`refuse_configured_runner_with_config`].
 
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+use std::path::{Path, PathBuf};
+
+use super::{BuildRuntimeIndex, TestBinary, current_phase};
+use crate::error::DevError;
+use crate::output::{self, ConsoleSession};
+use crate::rustflags;
+use crate::test_runner;
+use crate::test_runner::ceilings::LISTING_WALL_TIMEOUT;
 
 /// One workspace package's manifest facts, the source for the `CARGO_PKG_*`
 /// family. Parsed from `cargo metadata --no-deps`.
@@ -204,6 +213,23 @@ impl DirectRuntime {
         })
     }
 
+    /// A host runtime over `index` with no package metadata, a fixed
+    /// toolchain libdir and an empty cargo config: fixture input for the
+    /// lanes' own tests.
+    #[cfg(test)]
+    pub(super) fn for_tests(project_root: &Path, index: BuildRuntimeIndex) -> Self {
+        Self {
+            project_root: project_root.to_path_buf(),
+            packages: HashMap::new(),
+            linked_paths: index.all_linked_paths(),
+            index,
+            libdir: "/toolchain/lib".into(),
+            target: None,
+            cargo: "cargo".into(),
+            launch_config: rustflags::CargoLaunchConfig::default(),
+        }
+    }
+
     /// The cwd and explicit environment overlay for one test binary,
     /// including `env_refs` (the sweep/project env). The child still inherits
     /// brokkr's process environment.
@@ -233,16 +259,16 @@ impl DirectRuntime {
         // assignments follow them, preserving the direct lane's precedence.
         env.push(("CARGO".into(), self.cargo.clone()));
         env.push(("CARGO_MANIFEST_DIR".into(), cwd.as_os_str().to_owned()));
-        if let Some(meta) = self.packages.get(&binary.package_id) {
+        if let Some(meta) = self.packages.get(binary.package_id()) {
             env.push((
                 "CARGO_MANIFEST_PATH".into(),
                 meta.manifest_path.as_str().into(),
             ));
             env.extend(meta.pkg_env().into_iter().map(|(k, v)| (k, v.into())));
         }
-        if let Some(runs) = self.index.build_scripts.get(&binary.package_id) {
-            let first = runs.first().map(|r| &r.env);
-            if runs.iter().any(|r| Some(&r.env) != first) {
+        let runs = self.index.build_script_envs(binary.package_id());
+        if let Some(first) = runs.first() {
+            if runs.iter().any(|env| env != first) {
                 return Err(DevError::Config(format!(
                     "package `{}` ran its build script {} times in this build with different \
                      `rustc-env` output, and cargo's artifact stream does not say which run `{}` \
@@ -252,25 +278,23 @@ impl DirectRuntime {
                     binary.label()
                 )));
             }
-            for (k, v) in first.into_iter().flatten() {
+            for (k, v) in *first {
                 env.push((k.clone(), v.as_str().into()));
             }
         }
-        if let Some(bins) = self.index.bin_exes.get(&binary.package_id) {
-            // Artifact order does not identify which path Cargo would use
-            // for a target emitted more than once in this package.
-            let mut paths = HashMap::new();
-            for (name, exe) in bins {
-                match paths.insert(name, exe) {
-                    Some(first) if first != exe => {
-                        return Err(DevError::Build(format!(
-                            "package `{}` has two paths for CARGO_BIN_EXE_{name}: {first} and {exe}",
-                            binary.package
-                        )));
-                    }
-                    Some(_) => {}
-                    None => env.push((format!("CARGO_BIN_EXE_{name}"), exe.as_str().into())),
+        // Artifact order does not identify which path Cargo would use for a
+        // target emitted more than once in this package.
+        let mut bin_paths = HashMap::new();
+        for (name, exe) in self.index.bin_exes_of(binary.package_id()) {
+            match bin_paths.insert(name, exe) {
+                Some(first) if first != exe => {
+                    return Err(DevError::Build(format!(
+                        "package `{}` has two paths for CARGO_BIN_EXE_{name}: {first} and {exe}",
+                        binary.package
+                    )));
                 }
+                Some(_) => {}
+                None => env.push((format!("CARGO_BIN_EXE_{name}"), exe.as_str().into())),
             }
         }
 
@@ -521,10 +545,156 @@ pub(crate) fn refuse_configured_runner_with_config(
     Ok(())
 }
 
+/// Run one built test binary with `--list` plus the given libtest args.
+///
+/// Listed under the SAME launch envelope its execution gets
+/// ([`DirectRuntime::envelope`]: cwd, loader path, `[env]`, `CARGO_PKG_*`,
+/// build-script env), not a smaller listing-only one. The listing is the
+/// binary's own code - static constructors run before `main`, and a custom
+/// harness may compute its test set from the environment - so a list taken
+/// under a different env is a list of a different run. The envelope also
+/// carries the loader path a `proc-macro = true` crate's test binary needs
+/// (it links libstd dynamically, and `--list` dies on a missing `libstd-*.so`
+/// without it).
+///
+/// The listing gets its own wall limit, [`LISTING_WALL_TIMEOUT`], measured
+/// from process launch. Failed listings return a report with that command
+/// and the evidence available from the run.
+pub(super) fn binary_list(
+    console: &ConsoleSession,
+    binary: &TestBinary,
+    libtest_args: &[&str],
+    env_refs: &[(&str, &str)],
+    runtime: &DirectRuntime,
+) -> Result<Listing, DevError> {
+    use test_runner::discovery::{Format, Kind};
+
+    let (cwd, env_owned) = runtime.envelope(binary, env_refs)?;
+    let env: Vec<_> = env_owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_os_str()))
+        .collect();
+    let command = |args: &[&str]| {
+        let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        output::CommandLine {
+            program: binary.executable.as_ref(),
+            args: &args,
+            cwd: &cwd,
+        }
+        .with_environment(env.iter().map(|&(key, _)| key), &[])
+    };
+    let launch = |args: &[&str]| {
+        test_runner::run_listing(
+            console,
+            &binary.executable,
+            args,
+            &cwd,
+            &env,
+            LISTING_WALL_TIMEOUT,
+            &test_runner::RunContext::process(console),
+        )
+        .inspect_err(|error| {
+            if !matches!(error, DevError::Interrupted) {
+                console.error(&format!("failing command: {}", command(args)));
+            }
+        })
+    };
+    let mut args = test_runner::LibtestArgs::listing_args(libtest_args, true);
+    let mut run = launch(&args)?;
+    if run.refused_json() {
+        args = test_runner::LibtestArgs::listing_args(libtest_args, false);
+        run = launch(&args)?;
+    }
+    let entries = run.decode(Format::JsonOrText).map_err(|reason| {
+        DevError::ReportedDiagnostic(console.report_errors([
+            format!("failing command: {}", command(&args)),
+            format!(
+                "{} did not produce a complete libtest listing: {reason}",
+                output::path(Path::new(&binary.executable))
+            ),
+            String::from_utf8_lossy(&run.stderr).into_owned(),
+        ]))
+    })?;
+    let mut listing = Listing::default();
+    for entry in entries {
+        match entry.kind {
+            Kind::Test => listing.tests.push(entry.name),
+            Kind::Benchmark => listing.benchmarks.push(entry.name),
+        }
+    }
+    for names in [&mut listing.tests, &mut listing.benchmarks] {
+        names.sort();
+        names.dedup();
+    }
+    Ok(listing)
+}
+
+/// One binary's `--list` answer: its tests and its benchmark functions.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Listing {
+    pub(super) tests: Vec<String>,
+    pub(super) benchmarks: Vec<String>,
+}
+
+/// The toolchain's target-libdir, for the dynamic-loader path when
+/// running test binaries directly: proc-macro test binaries link libstd
+/// dynamically (rustc dlopens proc-macro crates; they have no choice),
+/// and cargo supplies this path itself when it runs test binaries. Found
+/// the hard way on nautilus's only `proc-macro = true` crate. Asked of the
+/// compiler cargo itself runs (`RUSTC`, `CARGO_BUILD_RUSTC`, `build.rustc`,
+/// then `rustc` under rustup in the project root), under the lane's env and
+/// the config read the lane's launch config came from.
+fn toolchain_libdir(
+    console: &ConsoleSession,
+    project_root: &Path,
+    env_refs: &[(&str, &str)],
+    files: &[(PathBuf, toml::Table)],
+) -> Result<PathBuf, DevError> {
+    crate::target_platform::host_libdir_for(
+        console,
+        project_root,
+        rustflags::EffectiveEnv::new(env_refs),
+        files,
+    )
+}
+
 #[cfg(test)]
-mod direct_runtime_tests {
+mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    /// The package every fixture binary belongs to.
+    const PKG_ID: &str = "path+file:///x/pkg-a#pkg-a@0.1.0";
+
+    /// A runtime index decoded from artifact records, the way a prebuild
+    /// fills one.
+    fn index_from(records: &[serde_json::Value]) -> BuildRuntimeIndex {
+        let stream: Vec<String> = records.iter().map(ToString::to_string).collect();
+        crate::check_cmd::parse_test_binaries(&stream.join("\n")).1
+    }
+
+    /// One `build-script-executed` record of `PKG_ID`.
+    fn script_run(out_dir: &str, env: &[(&str, &str)], linked: &[&str]) -> serde_json::Value {
+        serde_json::json!({
+            "reason": "build-script-executed",
+            "package_id": PKG_ID,
+            "out_dir": out_dir,
+            "env": env,
+            "linked_paths": linked,
+        })
+    }
+
+    /// One non-test bin artifact of `PKG_ID`.
+    fn bin_exe(name: &str, exe: &str) -> serde_json::Value {
+        serde_json::json!({
+            "reason": "compiler-artifact",
+            "package_id": PKG_ID,
+            "manifest_path": "/x/pkg-a/Cargo.toml",
+            "target": {"name": name, "kind": ["bin"]},
+            "profile": {"test": false},
+            "executable": exe,
+        })
+    }
 
     #[test]
     fn semver_splits_including_pre_and_build_metadata() {
@@ -630,28 +800,32 @@ mod direct_runtime_tests {
         );
     }
 
+    /// `cli_sort` of `PKG_ID`, rooted at `/x/pkg-a`.
     fn test_binary() -> TestBinary {
-        TestBinary {
-            package: "pkg-a".into(),
-            package_id: "path+file:///x/a#pkg-a@0.1.0".into(),
-            target: "cli_sort".into(),
-            kind: "test".into(),
-            executable: "/t/debug/deps/cli_sort-1".into(),
-            manifest_dir: PathBuf::from("/x/a"),
-        }
+        let binary = crate::check_cmd::test_binary_for_tests("pkg-a", "test", "cli_sort");
+        assert_eq!(binary.package_id(), PKG_ID);
+        binary
+    }
+
+    fn pkg_a_meta() -> HashMap<String, PkgRuntimeMeta> {
+        HashMap::from([(
+            PKG_ID.to_owned(),
+            PkgRuntimeMeta {
+                name: "pkg-a".into(),
+                version: "0.1.0".into(),
+                manifest_path: "/x/pkg-a/Cargo.toml".into(),
+                ..Default::default()
+            },
+        )])
     }
 
     #[test]
     fn an_envelope_refuses_conflicting_paths_for_one_bin_target() {
         let binary = test_binary();
-        let mut index = BuildRuntimeIndex::default();
-        index.bin_exes.insert(
-            binary.package_id.clone(),
-            vec![
-                ("server".into(), "/t/one/server".into()),
-                ("server".into(), "/t/two/server".into()),
-            ],
-        );
+        let index = index_from(&[
+            bin_exe("server", "/t/one/server"),
+            bin_exe("server", "/t/two/server"),
+        ]);
         let runtime = runtime_with(index, HashMap::new());
         let error = runtime.envelope(&binary, &[]).unwrap_err().to_string();
         assert!(
@@ -665,38 +839,22 @@ mod direct_runtime_tests {
     // first and libdir before the inherited tail.
     #[test]
     fn envelope_reconstructs_cargos_launch_contract() {
-        let mut index = BuildRuntimeIndex::default();
-        index.build_scripts.insert(
-            "path+file:///x/a#pkg-a@0.1.0".into(),
-            vec![BuildScriptOut {
-                out_dir: Some("/t/debug/build/a/out".into()),
-                env: vec![("GENERATED_ENDPOINT".into(), "svc".into())],
+        let index = index_from(&[
+            script_run(
+                "/t/debug/build/a/out",
+                &[("GENERATED_ENDPOINT", "svc")],
                 // One inside the output tree, one outside it: cargo keeps only
                 // the first on the loader path.
-                linked_paths: vec!["/t/debug/build/a/out".into(), "/usr/lib/elsewhere".into()],
-            }],
-        );
-        index
-            .bin_exes
-            .entry("path+file:///x/a#pkg-a@0.1.0".into())
-            .or_default()
-            .push(("serve-bin".into(), "/t/debug/serve-bin".into()));
-        let mut packages = HashMap::new();
-        packages.insert(
-            "path+file:///x/a#pkg-a@0.1.0".into(),
-            PkgRuntimeMeta {
-                name: "pkg-a".into(),
-                version: "0.1.0".into(),
-                manifest_path: "/x/a/Cargo.toml".into(),
-                ..Default::default()
-            },
-        );
-        let rt = runtime_with(index, packages);
+                &["/t/debug/build/a/out", "/usr/lib/elsewhere"],
+            ),
+            bin_exe("serve-bin", "/t/debug/serve-bin"),
+        ]);
+        let rt = runtime_with(index, pkg_a_meta());
 
         let (cwd, env) = rt
             .envelope(&test_binary(), &[("BROKKR_TEST_BIN_DIR", "/t/debug")])
             .unwrap();
-        assert_eq!(cwd, PathBuf::from("/x/a"));
+        assert_eq!(cwd, PathBuf::from("/x/pkg-a"));
         let get = |k: &str| {
             env.iter()
                 .rev()
@@ -705,8 +863,8 @@ mod direct_runtime_tests {
         };
         assert_eq!(get("BROKKR_TEST_BIN_DIR"), Some("/t/debug"));
         assert_eq!(get("CARGO"), Some("/usr/bin/cargo"));
-        assert_eq!(get("CARGO_MANIFEST_DIR"), Some("/x/a"));
-        assert_eq!(get("CARGO_MANIFEST_PATH"), Some("/x/a/Cargo.toml"));
+        assert_eq!(get("CARGO_MANIFEST_DIR"), Some("/x/pkg-a"));
+        assert_eq!(get("CARGO_MANIFEST_PATH"), Some("/x/pkg-a/Cargo.toml"));
         assert_eq!(get("CARGO_PKG_NAME"), Some("pkg-a"));
         // Cargo exports OUT_DIR to build scripts and rustdoc, never to a test.
         assert_eq!(get("OUT_DIR"), None);
@@ -764,16 +922,8 @@ mod direct_runtime_tests {
     // letting whichever run was parsed last win.
     #[test]
     fn disagreeing_build_script_runs_refuse_the_envelope() {
-        let mut index = BuildRuntimeIndex::default();
-        let run = |v: &str| BuildScriptOut {
-            out_dir: Some(format!("/t/debug/build/a-{v}/out")),
-            env: vec![("MODE".into(), v.into())],
-            linked_paths: Vec::new(),
-        };
-        index.build_scripts.insert(
-            "path+file:///x/a#pkg-a@0.1.0".into(),
-            vec![run("host"), run("target")],
-        );
+        let run = |v: &str| script_run(&format!("/t/debug/build/a-{v}/out"), &[("MODE", v)], &[]);
+        let index = index_from(&[run("host"), run("target")]);
         let rt = runtime_with(index, HashMap::new());
         let err = rt.envelope(&test_binary(), &[]).unwrap_err().to_string();
         assert!(err.contains("ran its build script 2 times"), "{err}");
@@ -783,17 +933,7 @@ mod direct_runtime_tests {
     // applies its per-package env over the caller's, so brokkr does too.
     #[test]
     fn sweep_env_cannot_forge_cargo_owned_values() {
-        let mut packages = HashMap::new();
-        packages.insert(
-            "path+file:///x/a#pkg-a@0.1.0".into(),
-            PkgRuntimeMeta {
-                name: "pkg-a".into(),
-                version: "0.1.0".into(),
-                manifest_path: "/x/a/Cargo.toml".into(),
-                ..Default::default()
-            },
-        );
-        let rt = runtime_with(BuildRuntimeIndex::default(), packages);
+        let rt = runtime_with(BuildRuntimeIndex::default(), pkg_a_meta());
         let (_, env) = rt
             .envelope(&test_binary(), &[("CARGO_PKG_NAME", "forged")])
             .unwrap();
@@ -848,17 +988,15 @@ mod direct_runtime_tests {
     #[test]
     fn bin_order_in_the_artifact_stream_does_not_change_the_envelope() {
         let binary = test_binary();
-        let envelope_for = |bins: Vec<(String, String)>| {
-            let mut index = BuildRuntimeIndex::default();
-            index.bin_exes.insert(binary.package_id.clone(), bins);
-            runtime_with(index, HashMap::new())
+        let envelope_for = |bins: &[serde_json::Value]| {
+            runtime_with(index_from(bins), HashMap::new())
                 .envelope(&binary, &[])
                 .unwrap()
         };
-        let cli = ("cli".to_owned(), "/t/debug/cli".to_owned());
-        let bench = ("cli-bench".to_owned(), "/t/debug/cli-bench".to_owned());
-        let one = envelope_for(vec![cli.clone(), bench.clone()]);
-        let other = envelope_for(vec![bench, cli]);
+        let cli = bin_exe("cli", "/t/debug/cli");
+        let bench = bin_exe("cli-bench", "/t/debug/cli-bench");
+        let one = envelope_for(&[cli.clone(), bench.clone()]);
+        let other = envelope_for(&[bench, cli]);
         assert_eq!(one, other);
         // One entry per key, in key order.
         assert!(one.1.windows(2).all(|w| w[0].0 < w[1].0));

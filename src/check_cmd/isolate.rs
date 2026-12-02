@@ -1,27 +1,36 @@
-// `isolation = "process"` execution.
-//
-// `--test-threads=1` serializes tests inside one process per test binary;
-// it does not isolate them. Tests that touch process-global state (a
-// global logger) pass under CI's nextest - which runs process-per-test -
-// and fail in any shared-process libtest lane, because the first test's
-// init is still resident for the ninth. This path provides the guarantee
-// the tests actually need: the prepared plan holds each binary of the
-// sweep's prebuilt selection and the names its filters select
-// (`prepare_direct`), and the lane runs that exact binary once per selected
-// test. Re-entering cargo with -p changes the feature graph; re-entering
-// with the whole selection runs same-named tests in other binaries under one
-// wall cap. DirectRuntime supplies cargo's launch environment for the
-// prebuilt binary.
+//! `isolation = "process"` execution.
+//!
+//! `--test-threads=1` serializes tests inside one process per test binary;
+//! it does not isolate them. Tests that touch process-global state (a
+//! global logger) pass under CI's nextest - which runs process-per-test -
+//! and fail in any shared-process libtest lane, because the first test's
+//! init is still resident for the ninth. This path provides the guarantee
+//! the tests actually need: the prepared plan holds each binary of the
+//! sweep's prebuilt selection and the names its filters select
+//! (`prepare_direct`), and the lane runs that exact binary once per selected
+//! test. Re-entering cargo with -p changes the feature graph; re-entering
+//! with the whole selection runs same-named tests in other binaries under one
+//! wall cap. DirectRuntime supplies cargo's launch environment for the
+//! prebuilt binary.
 
-// Not used here any more, but every check_cmd/*.rs shares one module
-// (include!'d into check_cmd.rs), and binary_timings.rs reads this import.
-use std::collections::BTreeMap;
+use std::path::Path;
+
+use super::selection::Attempt;
+use super::{
+    BinaryUnit, ChargedTo, DirectRuntime, JournalRecord, LaneTap, PreparedLane, StreamOrigin,
+    Termination, TerminationCause, TerminationScope, TestBinary, TestTiming, announce_sweep,
+    cargo_line, describe_sweep, note_pkg_skipped, note_tests,
+};
+use crate::error::DevError;
+use crate::output::{self, ConsoleSession};
+use crate::profile::PlannedSweep;
+use crate::test_runner;
 
 /// Run one prepared process-isolated sweep. Runs every test even after
 /// failures (the per-test failure list is the point of the mode), returns
 /// Ok(false) when any failed.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn run_isolated_sweep(
+pub(super) fn run_isolated_sweep(
     console: &ConsoleSession,
     project_root: &Path,
     state_root: &Path,
@@ -432,21 +441,14 @@ fn run_one_isolated_test(
 }
 
 #[cfg(test)]
-mod isolate_tests {
+mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use super::{BinaryUnit, IsolatedCase, IsolatedPlan, TestBinary, isolated_args, plan_runnable};
-    use std::path::PathBuf;
+    use super::{BinaryUnit, IsolatedCase, IsolatedPlan, isolated_args, plan_runnable};
 
     fn case(package: &str, executable: &str, ignored: bool) -> IsolatedCase {
-        let binary = TestBinary {
-            package: package.into(),
-            package_id: package.into(),
-            target: "suite".into(),
-            kind: "test".into(),
-            executable: executable.into(),
-            manifest_dir: PathBuf::from("/workspace"),
-        };
+        let mut binary = crate::check_cmd::test_binary_for_tests(package, "test", "suite");
+        binary.executable = executable.into();
         IsolatedCase {
             unit: BinaryUnit::of(&binary),
             binary,
@@ -479,10 +481,10 @@ mod isolate_tests {
     /// out too; it is a sibling's timeout, unobserved.
     #[test]
     fn an_isolated_timeout_is_charged_to_its_binary_not_to_a_same_named_test() {
-        use super::{
+        use super::isolated_timeout_records;
+        use crate::check_cmd::{
             AccountingPlan, Detail, Inventory, JournalRecord, LaneIdx, LaneKind, LaneRecord,
-            ObsEvent, Outcome, PairId, Resolution, StreamOrigin, isolated_timeout_records,
-            reconcile,
+            ObsEvent, Outcome, PairId, Resolution, StreamOrigin, reconcile,
         };
         let a = case("a", "/a/suite", false);
         let b = case("b", "/b/suite", false);

@@ -25,11 +25,10 @@ mod verdict;
 pub(crate) use verdict::CHECK_VERDICT_POLICIES;
 
 pub(crate) use activation::decide_active_sweeps;
-use activation::{build_clippy_sweep, effective_profile_name};
+use activation::effective_profile_name;
 use conventions::{
-    LazyTree, print_script_notes, report_script_stage, run_bench, run_dependency_rules,
-    run_gremlins, run_header, run_manifest, run_publish_cycle, run_script_checks, run_textlint,
-    scope_order,
+    LazyTree, run_bench, run_dependency_rules, run_gremlins, run_header, run_manifest,
+    run_publish_cycle, run_script_checks, run_textlint,
 };
 /// What the `bench` phase checks: every `[bench.*]` by name, as config
 /// loading leaves them, the `bench_scripts` registry when set, and the
@@ -64,52 +63,70 @@ use verdict::verdict_context;
 use verdict::{FinishInput, finish_check, run_stop};
 pub(crate) use verdict::{TestTiming, emit_timings};
 
-include!("check_cmd/phase_type.rs");
+mod phase_type;
+pub use phase_type::Phase;
+use phase_type::PhaseFailure;
 include!("check_cmd/check_plan.rs");
 include!("check_cmd/phase.rs");
-include!("check_cmd/diagnostics.rs");
-include!("check_cmd/clippy_cmd.rs");
+mod diagnostics;
+use diagnostics::{
+    owned_build_diagnostics, render_build_diagnostics, run_clippy_phase, run_rustdoc_phase,
+    stderr_without_manifest_lints,
+};
+// The argv contract tests hold every compiling path's builder together.
+#[cfg(test)]
+use crate::build_purpose::environment::sweep_cargo_env;
+#[cfg(test)]
+use diagnostics::{clippy_args, doc_args};
+mod clippy_cmd;
+pub(crate) use clippy_cmd::cmd_clippy;
 include!("check_cmd/test_phase.rs");
-include!("check_cmd/concurrency.rs");
+mod concurrency;
 #[cfg(test)]
 pub(crate) use crate::build_purpose::environment::build_test_env;
-pub(crate) use crate::build_purpose::environment::{
-    isolated_target_dir, merged_env, sweep_cargo_env, sweep_runtime_env,
-};
+pub(crate) use crate::build_purpose::environment::{merged_env, sweep_runtime_env};
 #[cfg(test)]
 use crate::build_purpose::features;
 pub(crate) use crate::build_purpose::features::FeatureOracle;
 #[cfg(test)]
 pub(crate) use crate::build_purpose::features::feature_fixture;
 pub(crate) use crate::build_purpose::requests::SupportRequest;
+use concurrency::{
+    BackgroundScripts, resolve_serial_builds, run_grouped, target_dir_key, target_dir_key_with_env,
+};
 pub(crate) use selection::{
     AdmissionNote, AdmissionRule, Attempt, CheckSelections, DeclaredShape, Excluded,
     ExclusionCause, ForwardedArgs, GatedPhases, LaneEntry, MemberSelection, PhaseSelection,
-    ReachLedger, ReproLine, Resolution, ResolutionRun, RunSweeps, Selection, SelectionPhase,
-    ShapeId, TestPackageSource, derive_doctest_carriers, feature_drop_lines, join_notes,
-    plan_sweep, reject_direct_execution_args, reject_forwarded_package_selectors,
-    resolve_invocation_sweeps,
+    ReachLedger, Resolution, ResolutionRun, RunSweeps, Selection, SelectionPhase, ShapeId,
+    TestPackageSource, derive_doctest_carriers, feature_drop_lines, join_notes, plan_sweep,
+    reject_direct_execution_args, reject_forwarded_package_selectors, resolve_invocation_sweeps,
 };
 #[cfg(test)]
 pub(crate) use selection::{package_args, resolve_planned_sweep, resolve_unification};
 include!("check_cmd/test_execution.rs");
 include!("check_cmd/test_execution_tests.rs");
-include!("check_cmd/isolate.rs");
+mod isolate;
+use isolate::run_isolated_sweep;
 mod binary_timings;
 pub(crate) use binary_timings::BINARY_TIMINGS_POLICIES;
 use binary_timings::{AllocInput, Observed, allocate, timings_load, timings_record_now};
-include!("check_cmd/parallel.rs");
+mod parallel;
+pub(crate) use parallel::PARALLEL_POLICIES;
+use parallel::run_parallel_sweep;
 include!("check_cmd/prepare.rs");
 mod accounting;
 use crate::test_runner::{ObsEvent, TestResult};
 pub(crate) use accounting::*;
 include!("check_cmd/continuation.rs");
 include!("check_cmd/coverage.rs");
-include!("check_cmd/member_check.rs");
+mod member_check;
+use member_check::{TargetClass, run_member_check_phase};
 mod fixture_lint;
 use fixture_lint::run_fixture_lint_phase;
 include!("check_cmd/binaries.rs");
-include!("check_cmd/direct_runtime.rs");
+mod direct_runtime;
+use direct_runtime::binary_list;
+pub(crate) use direct_runtime::{DirectRuntime, refuse_configured_runner_with_config};
 mod nextest;
 use nextest::{Disposition, nextest_disposition};
 include!("check_cmd/nextest_lane.rs");
@@ -126,41 +143,17 @@ mod binaries_source;
 #[path = "check_cmd/check_plan.rs"]
 mod check_plan_source;
 #[cfg(false)]
-#[path = "check_cmd/clippy_cmd.rs"]
-mod clippy_cmd_source;
-#[cfg(false)]
-#[path = "check_cmd/concurrency.rs"]
-mod concurrency_source;
-#[cfg(false)]
 #[path = "check_cmd/continuation.rs"]
 mod continuation_source;
 #[cfg(false)]
 #[path = "check_cmd/coverage.rs"]
 mod coverage_source;
 #[cfg(false)]
-#[path = "check_cmd/diagnostics.rs"]
-mod diagnostics_source;
-#[cfg(false)]
-#[path = "check_cmd/direct_runtime.rs"]
-mod direct_runtime_source;
-#[cfg(false)]
-#[path = "check_cmd/isolate.rs"]
-mod isolate_source;
-#[cfg(false)]
-#[path = "check_cmd/member_check.rs"]
-mod member_check_source;
-#[cfg(false)]
 #[path = "check_cmd/nextest_lane.rs"]
 mod nextest_lane_source;
 #[cfg(false)]
-#[path = "check_cmd/parallel.rs"]
-mod parallel_source;
-#[cfg(false)]
 #[path = "check_cmd/phase.rs"]
 mod phase_source;
-#[cfg(false)]
-#[path = "check_cmd/phase_type.rs"]
-mod phase_type_source;
 #[cfg(false)]
 #[path = "check_cmd/prepare.rs"]
 mod prepare_source;

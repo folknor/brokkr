@@ -52,7 +52,8 @@ use crate::test_runner::ceilings::UNWIND_GRACE;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 crate::policy::declare! {
     WATCHDOG_POLICIES in "src/check_cmd/watchdog.rs" {

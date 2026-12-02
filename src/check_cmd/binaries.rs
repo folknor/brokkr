@@ -9,12 +9,12 @@
 // package, and each binary then runs `--list` *directly* (from the
 // owning package's root, since a custom harness can observe cwd while
 // listing). The parallel lane's *execution* is direct too, under the
-// full cargo launch envelope - see direct_runtime.rs - and so is the
-// process-isolated lane's; the sequential lane still executes through cargo.
+// full cargo launch envelope - see direct_runtime.rs, which also runs the
+// listings - and so is the process-isolated lane's; the sequential lane still
+// executes through cargo.
 
 pub(crate) use crate::cargo_json::CargoRecord;
 use crate::executable_artifact::package_name_from_id;
-use crate::test_runner::ceilings::LISTING_WALL_TIMEOUT;
 
 /// One test executable and its owning package, from the build's artifact
 /// stream.
@@ -56,6 +56,11 @@ impl TestBinary {
     /// flavour (`rlib`, `proc-macro`, ...), else the kind itself.
     pub(crate) fn selector_kind(&self) -> &str {
         selector_kind_of(&self.kind)
+    }
+
+    /// The full cargo package id the runtime index files this binary under.
+    pub(crate) fn package_id(&self) -> &str {
+        &self.package_id
     }
 
     /// `kind:target`, how a failure names the harness it came from.
@@ -198,6 +203,22 @@ impl BuildRuntimeIndex {
             .flatten()
             .map(|(_, exe)| exe.clone())
             .collect()
+    }
+
+    /// The `rustc-env` pairs of every distinct run of one package's build
+    /// script, one entry per run, empty when it has none. Runs are kept
+    /// apart so the launch envelope can refuse when they disagree.
+    fn build_script_envs(&self, package_id: &str) -> Vec<&[(String, String)]> {
+        self.build_scripts
+            .get(package_id)
+            .map(|runs| runs.iter().map(|run| run.env.as_slice()).collect())
+            .unwrap_or_default()
+    }
+
+    /// One package's non-test bins as `(target name, executable)`, in
+    /// stream order, a name repeated when the stream gave it two paths.
+    fn bin_exes_of(&self, package_id: &str) -> &[(String, String)] {
+        self.bin_exes.get(package_id).map_or(&[], Vec::as_slice)
     }
 
     /// Every `rustc-link-search` directory any build script emitted, sorted
@@ -488,28 +509,6 @@ pub(crate) fn prebuilt_harnesses(stdout: &str) -> Option<(Vec<TestBinary>, Build
     Some((binaries, index))
 }
 
-/// The toolchain's target-libdir, for the dynamic-loader path when
-/// running test binaries directly: proc-macro test binaries link libstd
-/// dynamically (rustc dlopens proc-macro crates; they have no choice),
-/// and cargo supplies this path itself when it runs test binaries. Found
-/// the hard way on nautilus's only `proc-macro = true` crate. Asked of the
-/// compiler cargo itself runs (`RUSTC`, `CARGO_BUILD_RUSTC`, `build.rustc`,
-/// then `rustc` under rustup in the project root), under the lane's env and
-/// the config read the lane's launch config came from.
-fn toolchain_libdir(
-    console: &ConsoleSession,
-    project_root: &Path,
-    env_refs: &[(&str, &str)],
-    files: &[(PathBuf, toml::Table)],
-) -> Result<PathBuf, DevError> {
-    crate::target_platform::host_libdir_for(
-        console,
-        project_root,
-        crate::rustflags::EffectiveEnv::new(env_refs),
-        files,
-    )
-}
-
 /// Did cargo reject the unification flags themselves, rather than fail to
 /// compile something? Shared by binary enumeration and the member-check
 /// phase, where it aborts the whole phase.
@@ -543,97 +542,6 @@ pub(crate) fn is_feature_unification_refusal(stderr: &str, has_rustc_errors: boo
         .iter()
         .any(|rejection| stderr.contains(rejection))
         || (stderr.contains("feature-unification") && stderr.contains("requires -Z"))
-}
-
-/// Run one built test binary with `--list` plus the given libtest args.
-///
-/// Listed under the SAME launch envelope its execution gets
-/// ([`DirectRuntime::envelope`]: cwd, loader path, `[env]`, `CARGO_PKG_*`,
-/// build-script env), not a smaller listing-only one. The listing is the
-/// binary's own code - static constructors run before `main`, and a custom
-/// harness may compute its test set from the environment - so a list taken
-/// under a different env is a list of a different run. The envelope also
-/// carries the loader path a `proc-macro = true` crate's test binary needs
-/// (it links libstd dynamically, and `--list` dies on a missing `libstd-*.so`
-/// without it).
-///
-/// The listing gets its own wall limit, [`LISTING_WALL_TIMEOUT`], measured
-/// from process launch. Failed listings return a report with that command
-/// and the evidence available from the run.
-fn binary_list(
-    console: &ConsoleSession,
-    binary: &TestBinary,
-    libtest_args: &[&str],
-    env_refs: &[(&str, &str)],
-    runtime: &DirectRuntime,
-) -> Result<Listing, DevError> {
-    use test_runner::discovery::{Format, Kind};
-
-    let (cwd, env_owned) = runtime.envelope(binary, env_refs)?;
-    let env: Vec<_> = env_owned
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_os_str()))
-        .collect();
-    let command = |args: &[&str]| {
-        let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
-        output::CommandLine {
-            program: binary.executable.as_ref(),
-            args: &args,
-            cwd: &cwd,
-        }
-        .with_environment(env.iter().map(|&(key, _)| key), &[])
-    };
-    let launch = |args: &[&str]| {
-        test_runner::run_listing(
-            console,
-            &binary.executable,
-            args,
-            &cwd,
-            &env,
-            LISTING_WALL_TIMEOUT,
-            &test_runner::RunContext::process(console),
-        )
-        .inspect_err(|error| {
-            if !matches!(error, DevError::Interrupted) {
-                console.error(&format!("failing command: {}", command(args)));
-            }
-        })
-    };
-    let mut args = test_runner::LibtestArgs::listing_args(libtest_args, true);
-    let mut run = launch(&args)?;
-    if run.refused_json() {
-        args = test_runner::LibtestArgs::listing_args(libtest_args, false);
-        run = launch(&args)?;
-    }
-    let entries = run.decode(Format::JsonOrText).map_err(|reason| {
-        DevError::ReportedDiagnostic(console.report_errors([
-            format!("failing command: {}", command(&args)),
-            format!(
-                "{} did not produce a complete libtest listing: {reason}",
-                output::path(Path::new(&binary.executable))
-            ),
-            String::from_utf8_lossy(&run.stderr).into_owned(),
-        ]))
-    })?;
-    let mut listing = Listing::default();
-    for entry in entries {
-        match entry.kind {
-            Kind::Test => listing.tests.push(entry.name),
-            Kind::Benchmark => listing.benchmarks.push(entry.name),
-        }
-    }
-    for names in [&mut listing.tests, &mut listing.benchmarks] {
-        names.sort();
-        names.dedup();
-    }
-    Ok(listing)
-}
-
-/// One binary's `--list` answer: its tests and its benchmark functions.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Listing {
-    pub(crate) tests: Vec<String>,
-    pub(crate) benchmarks: Vec<String>,
 }
 
 /// One classified Cargo target selector, as [`filter_binaries`] evaluates it.

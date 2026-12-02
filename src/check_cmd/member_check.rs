@@ -1,62 +1,73 @@
-// The member-check phase: compile every workspace member's production
-// targets the way `cargo install -p <member>` will resolve them.
-//
-// WHY THE WORKSPACE'S GREEN DOES NOT COVER THIS. Every other compiling phase
-// resolves features over a selection that includes sibling workspace members,
-// so the feature set of a shared dependency is the UNION of what all members
-// ask for. A member resolved alone loses what its siblings donated. A call
-// site that only compiles because a sibling enables a third-party feature
-// (tokio's, hyper's, a nautilus crate's) is green under every
-// workspace-selected sweep and fails at install time - on the deploy path,
-// which is the worst place to learn about it. The first production run of
-// this phase (then install-only) caught exactly that: a web bridge relying
-// on hyper-util features reqwest contributed - and the reliance had its
-// rationale written directly above the dependency line ("pulled through the
-// network stack... the features are additive"), a comment load-bearing in
-// the wrong direction. Prose that explains why a resolve is fine cannot be
-// trusted in either direction; only the isolated resolve could falsify it,
-// which is also why this header records MEASUREMENTS (below) rather than
-// reasoning - so the next reader cannot argue their way back into the batch
-// from first principles, the same move that comment made.
-//
-// PRODUCTION TARGETS ONLY. `targets` spells lib and bins, nothing else.
-// Selecting tests, benches or examples pulls the member's dev-dependencies
-// into the same resolve, and a dev-dependency can donate a feature to a
-// dependency the production targets also use - package unification isolates
-// members from each other, not a member's targets from each other. A dev
-// target in this phase would reintroduce, inside one member, the masking the
-// phase exists to remove across members.
-//
-// ONE INVOCATION PER MEMBER, deliberately. RFC 3692 describes multi-`-p`
-// package mode as equivalent to N separate builds, and measured against a
-// real workspace that is false: cargo still DEDUPES UNITS across the batched
-// graph. With two variants of a shared dep in the batch (one member's
-// resolve wants `arrow`, another's does not), a path dependency whose own
-// features do not vary dedupes onto one variant while a crate between them
-// compiles against both - and types with exactly one definition become
-// "expected `AccountId`, found `AccountId`" errors in code no isolated
-// resolve would ever produce. Five such phantoms shipped in the first
-// report. `cargo install` resolves one package at a time, so one invocation
-// per member IS the advertised boundary - and it attributes every error to
-// the member whose resolve produced it for free.
-//
-// WHAT A GREEN RUN CLAIMS, PRECISELY: each checked member's selected
-// production targets compile under that member's own package-mode resolve,
-// at the named profile, against the workspace lockfile (`--locked`). It does
-// NOT claim the members will `cargo install`: `cargo check` performs no
-// codegen or linking, and the profile checked is the one named, not
-// necessarily install's.
-//
-// THE ZERO-TARGET REFUSAL is not optional. `--bins` silently skips a bin
-// whose `required-features` are unsatisfied, so a member could be "checked"
-// with none of its targets compiled - a gate-shaped no-op. The artifact
-// stream is compared against the member's expected targets, keyed by
-// (package id, class, name) and crediting only non-test compiles. A missing
-// bin is put to cargo by name and waived only on cargo's own refusal - see
-// `probe_missing_bin` for why brokkr never decides eligibility itself.
-// Waiving every target of a member is still the no-op, and still fails.
+//! The member-check phase: compile every workspace member's production
+//! targets the way `cargo install -p <member>` will resolve them.
+//!
+//! WHY THE WORKSPACE'S GREEN DOES NOT COVER THIS. Every other compiling phase
+//! resolves features over a selection that includes sibling workspace members,
+//! so the feature set of a shared dependency is the UNION of what all members
+//! ask for. A member resolved alone loses what its siblings donated. A call
+//! site that only compiles because a sibling enables a third-party feature
+//! (tokio's, hyper's, a nautilus crate's) is green under every
+//! workspace-selected sweep and fails at install time - on the deploy path,
+//! which is the worst place to learn about it. The first production run of
+//! this phase (then install-only) caught exactly that: a web bridge relying
+//! on hyper-util features reqwest contributed - and the reliance had its
+//! rationale written directly above the dependency line ("pulled through the
+//! network stack... the features are additive"), a comment load-bearing in
+//! the wrong direction. Prose that explains why a resolve is fine cannot be
+//! trusted in either direction; only the isolated resolve could falsify it,
+//! which is also why this header records MEASUREMENTS (below) rather than
+//! reasoning - so the next reader cannot argue their way back into the batch
+//! from first principles, the same move that comment made.
+//!
+//! PRODUCTION TARGETS ONLY. `targets` spells lib and bins, nothing else.
+//! Selecting tests, benches or examples pulls the member's dev-dependencies
+//! into the same resolve, and a dev-dependency can donate a feature to a
+//! dependency the production targets also use - package unification isolates
+//! members from each other, not a member's targets from each other. A dev
+//! target in this phase would reintroduce, inside one member, the masking the
+//! phase exists to remove across members.
+//!
+//! ONE INVOCATION PER MEMBER, deliberately. RFC 3692 describes multi-`-p`
+//! package mode as equivalent to N separate builds, and measured against a
+//! real workspace that is false: cargo still DEDUPES UNITS across the batched
+//! graph. With two variants of a shared dep in the batch (one member's
+//! resolve wants `arrow`, another's does not), a path dependency whose own
+//! features do not vary dedupes onto one variant while a crate between them
+//! compiles against both - and types with exactly one definition become
+//! "expected `AccountId`, found `AccountId`" errors in code no isolated
+//! resolve would ever produce. Five such phantoms shipped in the first
+//! report. `cargo install` resolves one package at a time, so one invocation
+//! per member IS the advertised boundary - and it attributes every error to
+//! the member whose resolve produced it for free.
+//!
+//! WHAT A GREEN RUN CLAIMS, PRECISELY: each checked member's selected
+//! production targets compile under that member's own package-mode resolve,
+//! at the named profile, against the workspace lockfile (`--locked`). It does
+//! NOT claim the members will `cargo install`: `cargo check` performs no
+//! codegen or linking, and the profile checked is the one named, not
+//! necessarily install's.
+//!
+//! THE ZERO-TARGET REFUSAL is not optional. `--bins` silently skips a bin
+//! whose `required-features` are unsatisfied, so a member could be "checked"
+//! with none of its targets compiled - a gate-shaped no-op. The artifact
+//! stream is compared against the member's expected targets, keyed by
+//! (package id, class, name) and crediting only non-test compiles. A missing
+//! bin is put to cargo by name and waived only on cargo's own refusal - see
+//! `probe_missing_bin` for why brokkr never decides eligibility itself.
+//! Waiving every target of a member is still the no-op, and still fails.
 
+use std::path::Path;
+
+use super::selection::MemberSelection;
+use super::{
+    Phase, PhaseFailure, cargo_line, is_feature_unification_refusal, phase_elapsed, run_check_cargo,
+};
 use crate::config::{MemberCheckConfig, MemberProfile, MemberSkip, MemberTarget};
+use crate::diagnostic::Diagnostic;
+use crate::error::DevError;
+use crate::executable_artifact::package_name_from_id;
+use crate::output::{self, ConsoleSession, format_duration as fmt_wall};
+use crate::{build, cargo_json, rustflags};
 
 /// Cargo args pinning package-mode feature resolution - the resolution
 /// boundary `cargo install` uses. CLI `--config` outranks a repo's committed
@@ -136,13 +147,13 @@ fn admit_members(
 /// family (`lib`, `rlib`, `dylib`, `cdylib`, `staticlib`, `proc-macro`) -
 /// cargo spells the one library target by its crate types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum TargetClass {
+pub(super) enum TargetClass {
     Lib,
     Bin,
 }
 
 impl TargetClass {
-    fn of(kinds: &[String]) -> Option<Self> {
+    pub(super) fn of(kinds: &[String]) -> Option<Self> {
         const LIB_KINDS: [&str; 6] = ["lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"];
         if kinds.iter().any(|k| k == "bin") {
             Some(Self::Bin)
@@ -686,7 +697,7 @@ fn check_one_member(
 /// One cargo invocation per member - the batched multi-`-p` form is NOT
 /// equivalent (see the module header) - so every member is checked and
 /// reported even when an earlier one fails.
-fn run_member_check_phase(
+pub(super) fn run_member_check_phase(
     console: &ConsoleSession,
     project_root: &Path,
     selection: &MemberSelection,
@@ -824,7 +835,7 @@ fn member_counts(plans: &[MemberPlan], configured: usize, profile: MemberProfile
 }
 
 #[cfg(test)]
-mod member_check_tests {
+mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 

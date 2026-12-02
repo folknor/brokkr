@@ -35,6 +35,10 @@
 // execute (parallel, isolated, nextest) prepare their own just before they
 // run, through the same code.
 
+// Spliced into check_cmd.rs, so `coverage` and `nextest_lane` read this
+// import too.
+use std::collections::BTreeMap;
+
 /// The env a lane builds and runs under, and the `--config` flags its cargo
 /// invocations carry. One observation serves each build boundary. Listing
 /// and execution share the observation after the authoritative build.
@@ -88,6 +92,14 @@ impl LaneEnv {
             && self.launch_config == other.launch_config
             && same_target
     }
+}
+
+/// The lint destination chosen while constructing a lane's Cargo inputs,
+/// from the same `lint_allow_plumbing` answer the lane's cargo runs carry.
+#[derive(Debug, Clone)]
+struct TestAllowPlacement {
+    destination: String,
+    may_be_inert: bool,
 }
 
 /// The run-wide inputs a lane needs to be prepared or executed.
@@ -2911,6 +2923,42 @@ mod prepare_tests {
 
     use super::*;
 
+    /// A snapshot names exactly the files whose content moved.
+    #[test]
+    fn snapshot_drift_names_changed_and_missing_files() {
+        let console = &crate::output::ConsoleSession::new();
+        let dir = crate::test_scratch::scratch("prepare", "snapshot_drift");
+        let (same, changed, gone) = (dir.join("same"), dir.join("changed"), dir.join("gone"));
+        for p in [&same, &changed, &gone] {
+            std::fs::write(p, b"before").unwrap();
+        }
+        let snap = take_snapshot(
+            console,
+            [&same, &changed, &gone].map(|p| p.display().to_string()),
+        )
+        .unwrap();
+        assert!(snapshot_drift(console, &snap).unwrap().is_empty());
+        std::fs::write(&changed, b"after").unwrap();
+        std::fs::remove_file(&gone).unwrap();
+        let drift = snapshot_drift(console, &snap).unwrap();
+        assert_eq!(drift.len(), 2, "{drift:?}");
+        // In path order whatever order the parallel reads finished in.
+        assert!(
+            drift[0].contains("changed") && drift[1].contains("gone"),
+            "{drift:?}"
+        );
+        assert!(
+            drift
+                .iter()
+                .any(|l| l.contains("changed") && l.contains("other content"))
+        );
+        assert!(
+            drift
+                .iter()
+                .any(|l| l.contains("gone") && l.contains("could not be read"))
+        );
+    }
+
     fn planned(declaration: crate::profile::SweepDecl) -> PlannedSweep {
         PlannedSweep::resolve(declaration, false)
     }
@@ -3390,16 +3438,7 @@ mod prepare_tests {
             manifest_dir: dir.clone(),
             ..test_binary_for_tests("core", "test", "custom")
         };
-        let runtime = DirectRuntime {
-            project_root: dir.clone(),
-            packages: HashMap::new(),
-            linked_paths: Vec::new(),
-            index: BuildRuntimeIndex::default(),
-            libdir: "/toolchain/lib".into(),
-            target: None,
-            cargo: "cargo".into(),
-            launch_config: crate::rustflags::CargoLaunchConfig::default(),
-        };
+        let runtime = DirectRuntime::for_tests(&dir, BuildRuntimeIndex::default());
         let inputs = LaneInputs {
             project: None,
             project_root: &dir,
@@ -3464,16 +3503,7 @@ mod prepare_tests {
             manifest_dir: dir.clone(),
             ..test_binary_for_tests("core", "test", "custom")
         };
-        let runtime = DirectRuntime {
-            project_root: dir.clone(),
-            packages: HashMap::new(),
-            linked_paths: Vec::new(),
-            index: BuildRuntimeIndex::default(),
-            libdir: "/toolchain/lib".into(),
-            target: None,
-            cargo: "cargo".into(),
-            launch_config: crate::rustflags::CargoLaunchConfig::default(),
-        };
+        let runtime = DirectRuntime::for_tests(&dir, BuildRuntimeIndex::default());
         (dir, marker, target, runtime)
     }
 

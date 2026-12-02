@@ -1,7 +1,7 @@
-// `Phase`, the check phases, and the facts each one has: its name and label,
-// whether a profile may skip it, whether it runs on a prose-only tree, its
-// time ceiling, its cargo verb and which lints it judges. `PhaseFailure`
-// tags an error with the phase it failed in.
+//! `Phase`, the check phases, and the facts each one has: its name and label,
+//! whether a profile may skip it, whether it runs on a prose-only tree, its
+//! time ceiling, its cargo verb and which lints it judges. `PhaseFailure`
+//! tags an error with the phase it failed in.
 
 /// A check phase. Cargo environment failures may be tagged with one, but the
 /// phase identity and its policy belong to the check command.
@@ -50,7 +50,7 @@ impl Phase {
 /// it. Findings have already printed their report; operational errors have
 /// not, while a stop has its own exit path.
 #[derive(Debug)]
-enum PhaseFailure {
+pub(super) enum PhaseFailure {
     Findings(Phase),
     Printed(crate::error::DevError),
     Error(crate::error::DevError),
@@ -58,7 +58,7 @@ enum PhaseFailure {
 }
 
 impl PhaseFailure {
-    fn into_dev_error(self) -> crate::error::DevError {
+    pub(super) fn into_dev_error(self) -> crate::error::DevError {
         match self {
             // Findings phases render individual results as work completes,
             // including output streamed by test runners. The check verdict
@@ -83,7 +83,7 @@ impl From<crate::error::DevError> for PhaseFailure {
 }
 
 impl Phase {
-    pub(super) const ALL: [Self; 15] = [
+    pub(crate) const ALL: [Self; 15] = [
         Self::Gremlins,
         Self::Header,
         Self::Textlint,
@@ -101,7 +101,7 @@ impl Phase {
         Self::FixtureLint,
     ];
 
-    pub(super) const fn label(self) -> &'static str {
+    pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::ScriptCheck => "script-check",
             Self::DependencyRules => "dependency rules",
@@ -112,7 +112,7 @@ impl Phase {
         }
     }
 
-    pub(super) const fn skippable(self) -> bool {
+    pub(crate) const fn skippable(self) -> bool {
         !matches!(self, Self::Prepare | Self::Coverage)
     }
 
@@ -120,18 +120,18 @@ impl Phase {
     /// prose, and `bench`, whose scripts may live outside the checkout (a
     /// `script_file` beside an included config file) where the tree's dirt
     /// cannot vouch for them.
-    pub(super) const fn runs_on_prose_only_tree(self) -> bool {
+    pub(crate) const fn runs_on_prose_only_tree(self) -> bool {
         matches!(
             self,
             Self::Gremlins | Self::Textlint | Self::Bench | Self::ScriptCheck
         )
     }
 
-    pub(super) const fn ceiling(self) -> std::time::Duration {
+    pub(crate) const fn ceiling(self) -> std::time::Duration {
         crate::test_runner::ceilings::phase_ceiling(self)
     }
 
-    pub(super) const fn cargo_verb(self) -> Option<&'static str> {
+    pub(crate) const fn cargo_verb(self) -> Option<&'static str> {
         match self {
             Self::Clippy => Some("clippy"),
             Self::Rustdoc => Some("doc"),
@@ -139,7 +139,7 @@ impl Phase {
         }
     }
 
-    pub(super) fn judges_lint(self, lint: &crate::config::check::LintName) -> bool {
+    pub(crate) fn judges_lint(self, lint: &crate::config::check::LintName) -> bool {
         match self {
             Self::Rustdoc => lint.tool() == crate::config::check::LintTool::Rustdoc,
             Self::Clippy => lint.tool() != crate::config::check::LintTool::Rustdoc,
