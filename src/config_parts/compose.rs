@@ -24,12 +24,12 @@
 //
 // The composition is resolved here, before any section parser runs, so every
 // section supports inclusion without knowing it exists. The price is that a
-// parser's error names the section, not the file. [`ConfigSources`] records
-// which files define every table, so the one place brokkr *writes* its config
-// (dataset registration) can edit the file that actually holds the entry, and
+// parser's error names the section, not the file. [`ConfigSources`] tracks
+// which files define every table, so composition can drop an unreferenced
+// `textlint_preset` table that only the user layer defines. It also records
 // which file supplied every other value (an array of tables aside, whose
-// entries join across files, unless it is a bench's `changelog`), so a bench's script is located and
-// named by the file that set it.
+// entries join across files, unless it is a bench's `changelog`), so a
+// bench's script is located and named by the file that set it.
 //
 // Paths *inside* an included file (dataset files, script commands, globs) mean
 // what they mean in `brokkr.toml`: relative to the project root. Only `include`

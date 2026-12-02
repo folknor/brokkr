@@ -125,10 +125,13 @@ pub struct DevConfig {
     /// `bench` phase and `brokkr bench --test` run, resolved beside the file
     /// that set it; `None` when unset.
     pub bench_tests: Option<std::path::PathBuf>,
-    /// Absolute paths of the files this config's `include` graph pulled in
-    /// (composition provenance, not a TOML key). Measurement provenance
-    /// exempts them from the dirty-tree policy exactly as `brokkr.toml`
-    /// itself is, since brokkr writes dataset registrations into them. Set by
+    /// Absolute paths of the project files this config's `include` graph
+    /// pulled in (composition provenance, not a TOML key; the user-wide layer
+    /// is not among them). They are pieces of the project config, so the
+    /// measurement dirty-tree check exempts in-checkout paths it classifies as
+    /// included config, just as it exempts the checkout-root `brokkr.toml`,
+    /// whoever edits them (a project's dataset tool registering a dataset,
+    /// say; brokkr itself never writes config). Set by
     /// [`load_with_sources`]; empty for a config parsed without composition.
     pub included_config_files: Vec<std::path::PathBuf>,
     /// The results server the user-wide `results_server` names, where
