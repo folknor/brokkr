@@ -210,9 +210,15 @@ claim for each candidate. The isolated target sweep claims the container
 through the renames to retired names and deletion. `--cargo` resolves the
 target and build directories, and with no package named the workspace
 members, with metadata under the prepared environment, then claims both
-roots and lends the claim to Cargo. Cargo chooses the selected packages'
-individual artifacts internally, so brokkr claims the whole roots. A
-preview runs no Cargo, so it names the workspace scope without listing it.
+roots and lends the one claim to every Cargo pass, one per profile and
+target, run serially. Cargo chooses the selected packages' individual
+artifacts internally, so brokkr claims the whole roots. Brokkr only
+nominates profiles, the custom `[profile]` table names of the manifest and
+config chain; Cargo merges and validates them, so a nominated profile Cargo
+rejects fails its pass rather than being judged by brokkr. Explicit targets
+run one per invocation, because Cargo probes every requested target and
+opens every layout before removing anything. A preview runs no Cargo, so it
+names the workspace scope without listing it.
 
 ## Worktree purge
 

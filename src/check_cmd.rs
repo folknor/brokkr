@@ -83,7 +83,7 @@ use selection::RunSweeps;
 pub(crate) use selection::{
     AdmissionNote, AdmissionRule, Attempt, Excluded, ExclusionCause, GatedPhases, LaneEntry,
     PhaseSelection, Resolution, ResolutionRun, Selection, SelectionPhase, TestPackageSource,
-    plan_sweep,
+    plan_sweep, resolve_declared_target,
 };
 pub(crate) use selection::{CargoSelectionPurpose, cargo_selection_args, support_selection_args};
 use selection::{lane_runs_doctests, lane_runs_doctests_with_args};

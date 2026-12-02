@@ -526,8 +526,12 @@ impl CargoCleanScope {
     /// is described rather than listed.
     pub(crate) fn preview(&self) -> String {
         match self {
-            Self::Workspace => "would run cargo clean -p for every workspace member".to_owned(),
-            Self::Package(pkg) => format!("would run cargo clean -p {pkg}"),
+            Self::Workspace => "would run cargo clean -p for every workspace member, \
+                 per current Cargo profile and configured sweep target"
+                .to_owned(),
+            Self::Package(pkg) => format!(
+                "would run cargo clean -p {pkg}, per current Cargo profile and configured sweep target"
+            ),
         }
     }
 }
@@ -556,44 +560,223 @@ fn member_specs(members: &[String]) -> Result<Vec<&str>, DevError> {
         .collect()
 }
 
+/// Profiles whose layout `dev` or `release` already reaches (`test` and the
+/// internal `debug` share `debug/`, `bench` shares `release/`; the pinned
+/// Cargo refuses a custom `dir-name`), or which Cargo refuses as a selector
+/// (`doc`). A discovered table with one of these names is an override, not a
+/// new layout.
+const BUILTIN_PROFILES: [&str; 6] = ["dev", "release", "test", "bench", "debug", "doc"];
+
+/// One `cargo clean -p` invocation: a profile and an optional explicit
+/// target. `profile: None` passes no profile flag, so Cargo's own selection
+/// (`build.profile` from config or `CARGO_BUILD_PROFILE`, else `dev`) is kept;
+/// `target: None` passes no `--target`, so Cargo's default selection
+/// (`build.target`, else the native layout) is kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CleanPass {
+    profile: Option<String>,
+    target: Option<String>,
+}
+
+impl CleanPass {
+    /// Joined `--flag=value` forms: Cargo accepts a profile name starting
+    /// with `-`, which as a separate token would parse as an option.
+    fn args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if let Some(profile) = &self.profile {
+            args.push(format!("--profile={profile}"));
+        }
+        if let Some(target) = &self.target {
+            args.push(format!("--target={target}"));
+        }
+        args
+    }
+
+    fn describe(&self) -> String {
+        format!(
+            "profile {}, target {}",
+            self.profile.as_deref().unwrap_or("selected"),
+            self.target.as_deref().unwrap_or("default")
+        )
+    }
+}
+
+/// The profile names a `[profile]` table declares beyond the built-ins.
+/// Cargo merges and validates them; brokkr only nominates candidates.
+fn declared_profiles(doc: &toml::Table) -> impl Iterator<Item = &str> {
+    doc.get("profile")
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flat_map(|profiles| profiles.keys())
+        .map(String::as_str)
+        .filter(|name| !BUILTIN_PROFILES.contains(name))
+}
+
+/// Every pass the sweep runs: each profile (Cargo's selection, `dev`,
+/// `release`, then the discovered custom ones) once with Cargo's default
+/// target selection and once per explicit sweep target. One target per
+/// invocation, because Cargo probes every requested target and opens every
+/// layout before removing anything, so one bad triple would stop the rest.
+fn clean_passes(custom: &[String], targets: &[String]) -> Vec<CleanPass> {
+    let profiles = [None, Some("dev".to_owned()), Some("release".to_owned())]
+        .into_iter()
+        .chain(custom.iter().cloned().map(Some));
+    let mut passes = Vec::new();
+    for profile in profiles {
+        for target in std::iter::once(None).chain(targets.iter().cloned().map(Some)) {
+            passes.push(CleanPass {
+                profile: profile.clone(),
+                target,
+            });
+        }
+    }
+    passes
+}
+
+/// The custom profiles and explicit sweep targets the passes cover, sorted
+/// and deduplicated. A read or resolution failure goes to `fail` and drops
+/// only what it would have nominated; only an interrupt is returned.
+fn discover_layouts(
+    console: &ConsoleSession,
+    dev_config: &config::DevConfig,
+    build_root: &Path,
+    env: &crate::process::spawn::FullEnv,
+    workspace_root: &Path,
+    fail: &mut dyn FnMut(&str, &dyn std::fmt::Display),
+) -> Result<(Vec<String>, Vec<String>), DevError> {
+    let effective = crate::rustflags::EffectiveEnv::full(env);
+    let mut custom = std::collections::BTreeSet::new();
+    let manifest_path = workspace_root.join("Cargo.toml");
+    match std::fs::read_to_string(&manifest_path)
+        .map_err(|e| e.to_string())
+        .and_then(|text| toml::from_str::<toml::Table>(&text).map_err(|e| e.to_string()))
+    {
+        Ok(manifest) => custom.extend(declared_profiles(&manifest).map(str::to_owned)),
+        Err(error) => fail(
+            &format!("reading profiles from {}", output::path(&manifest_path)),
+            &error,
+        ),
+    }
+    match crate::rustflags::read_config_files_under(build_root, effective) {
+        Ok(files) => {
+            for (_, doc) in &files {
+                custom.extend(declared_profiles(doc).map(str::to_owned));
+            }
+        }
+        Err(error) => fail("reading the cargo config chain", &error),
+    }
+    // A template resolves under the sweep's own env, as planning does, not
+    // the clean child's: a sweep `RUSTC` or wrapper decides the triple.
+    let mut targets = std::collections::BTreeSet::new();
+    for (spec, sweep_env) in sweep_targets(dev_config, fail) {
+        let spelling = spec.configured();
+        match crate::check_cmd::resolve_declared_target(console, build_root, &spec, &sweep_env) {
+            Ok(triple) => {
+                targets.insert(triple);
+            }
+            Err(DevError::Interrupted) => return Err(DevError::Interrupted),
+            Err(error) => fail(&format!("resolving sweep target {spelling}"), &error),
+        }
+    }
+    Ok((custom.into_iter().collect(), targets.into_iter().collect()))
+}
+
+/// Every declared sweep target with the env planning resolves it under: each
+/// `[[check]]` entry bare and through every `[test.profiles]` profile that
+/// selects it (a profile's env can carry the `RUSTC` that decides a
+/// `{host_arch}` template), and each `[[lint_sweep]]`. Deduplicated.
+fn sweep_targets(
+    dev_config: &config::DevConfig,
+    fail: &mut dyn FnMut(&str, &dyn std::fmt::Display),
+) -> Vec<(
+    crate::target_platform::TargetSpec,
+    std::collections::BTreeMap<String, String>,
+)> {
+    let mut decls = Vec::new();
+    let entries = dev_config.check.iter().cloned().chain(
+        dev_config
+            .lint_sweeps
+            .iter()
+            .map(config::LintSweep::as_check_entry),
+    );
+    for entry in entries {
+        match crate::profile::sweep_from_check_entry(&entry) {
+            Ok(decl) => decls.push(decl),
+            Err(error) => fail(&format!("planning sweep {}", entry.name), &error),
+        }
+    }
+    if let Some(test) = &dev_config.test {
+        match crate::profile::resolve_profiles_for_validation(test, &dev_config.check) {
+            Ok(profiles) => decls.extend(profiles.into_values().flatten()),
+            Err(error) => fail("resolving test profiles", &error),
+        }
+    }
+    let mut out = Vec::new();
+    for decl in decls {
+        if let Some(spec) = decl.target_spec {
+            let pair = (spec, decl.env);
+            if !out.contains(&pair) {
+                out.push(pair);
+            }
+        }
+    }
+    out
+}
+
 /// `brokkr clean --cargo [PKG]`: wipe the selected packages' build
 /// artifacts while keeping dependency artifacts cached - the fix for stale
 /// incremental-build state (e.g. phantom undefined-symbol linker errors).
-/// Cargo cleans one profile per invocation, the selected one (`build.profile`
-/// or `dev`), and removes by package and target name, so a dependency that
-/// shares a member's name loses its artifacts too.
+///
+/// Cargo cleans one profile layout per invocation, so this runs one per
+/// profile Cargo defines here and per target: the selected profile, `dev`,
+/// `release`, and each custom `[profile]` table of the workspace manifest or
+/// the Cargo config chain; Cargo's default target selection and each
+/// `target` a `[[check]]` or `[[lint_sweep]]` names. A layout none of these
+/// selectors names stays: a profile removed since the build, one defined only
+/// through `CARGO_PROFILE_*` variables and not selected (their names cannot
+/// be recovered from the normalised keys), a triple neither a sweep nor
+/// `build.target` names, and the native layout while `build.target` selects
+/// another. Cargo removes by package and target name,
+/// so a dependency that shares a member's name loses its artifacts too.
+///
+/// Every pass runs under one claim of both roots. A failed pass is reported
+/// and the rest still run; any failure, including a discovery failure,
+/// is returned at the end. A custom profile Cargo cannot resolve in this
+/// workspace fails its pass too: telling that apart from a failed removal
+/// would mean parsing Cargo's diagnostics.
 pub(crate) fn cargo_clean_package(
     console: &ConsoleSession,
+    dev_config: &config::DevConfig,
     build_root: &Path,
     scope: &CargoCleanScope,
 ) -> Result<(), DevError> {
     use crate::process::spawn::{ChildPolicy, FullEnv};
 
-    let mut command = ChildPolicy::cargo(None).command(
-        console,
-        "cargo",
-        &["clean", "--color", "never"],
-        Some(build_root),
-        &[],
-        crate::shutdown::ChildIsolation::Inherit,
-    )?;
+    let base = || {
+        ChildPolicy::cargo(None).command(
+            console,
+            "cargo",
+            &["clean", "--color", "never"],
+            Some(build_root),
+            &[],
+            crate::shutdown::ChildIsolation::Inherit,
+        )
+    };
+    let env = FullEnv::from_snapshot_command(&*base()?);
     let query = crate::cargo::metadata::Query::workspace().cargo_args();
     let metadata = crate::disk_gate::cargo_metadata_for_env(
         console,
         &query.iter().map(String::as_str).collect::<Vec<_>>(),
         build_root,
-        &FullEnv::from_snapshot_command(&command),
+        &env,
     )?;
     let member_ids: Vec<String> = metadata
         .workspace_members
         .iter()
         .map(ToString::to_string)
         .collect();
-    let shown = match scope {
-        CargoCleanScope::Package(pkg) => {
-            command.arg("-p").arg(pkg);
-            pkg.clone()
-        }
+    let (selectors, shown): (Vec<&str>, String) = match scope {
+        CargoCleanScope::Package(pkg) => (vec![pkg.as_str()], pkg.clone()),
         CargoCleanScope::Workspace => {
             let specs = member_specs(&member_ids)?;
             if specs.is_empty() {
@@ -601,39 +784,84 @@ pub(crate) fn cargo_clean_package(
                 console.run_msg("cargo clean skipped: the workspace has no members");
                 return Ok(());
             }
-            for spec in specs {
-                command.arg("-p").arg(spec);
-            }
             let mut names: Vec<&str> = metadata
                 .workspace_members
                 .iter()
                 .filter_map(|id| metadata.name(id))
                 .collect();
             names.sort_unstable();
-            names.join(" ")
+            (specs, names.join(" "))
         }
     };
     let target = Path::new(&metadata.target_directory);
     let mut destinations = vec![target];
-    command.env("CARGO_TARGET_DIR", target);
-    if let Some(build) = metadata.build_directory.as_deref().map(Path::new) {
+    let build = metadata.build_directory.as_deref().map(Path::new);
+    if let Some(build) = build {
         if !build.is_absolute() {
             return Err(DevError::ContractViolation(
                 "cargo metadata did not report an absolute build directory".to_owned(),
             ));
         }
-        command.env("CARGO_BUILD_BUILD_DIR", build);
         if build != target {
             destinations.push(build);
         }
     }
+
+    let mut failures = 0_usize;
+    let mut fail = |what: &str, error: &dyn std::fmt::Display| {
+        console.warn(&format!("cargo clean: {what}: {error}"));
+        failures += 1;
+    };
+    let (custom, targets) = discover_layouts(
+        console,
+        dev_config,
+        build_root,
+        &env,
+        Path::new(&metadata.workspace_root),
+        &mut fail,
+    )?;
+
     let claim = crate::reservations::Mutation::claim(console, &destinations, &[])?;
     console.run_msg(&format!("cargo clean -p {shown}"));
-    let captured = output::child::capture_reserved_cargo_clean(console, command, &claim)?;
+    let passes = clean_passes(&custom, &targets);
+    for pass in &passes {
+        let mut command = base()?;
+        for selector in &selectors {
+            command.arg("-p").arg(selector);
+        }
+        command.args(pass.args());
+        command.env("CARGO_TARGET_DIR", target);
+        if let Some(build) = build {
+            command.env("CARGO_BUILD_BUILD_DIR", build);
+        }
+        match run_pass(console, command, &claim, pass) {
+            Ok(()) => {}
+            Err(DevError::Interrupted) => return Err(DevError::Interrupted),
+            Err(error) => fail(&pass.describe(), &error),
+        }
+    }
+    if failures > 0 {
+        return Err(DevError::Build(format!(
+            "cargo clean: {failures} step(s) failed out of {} passes and their discovery; \
+             the rest ran",
+            passes.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Run one pass under the sweep's claim and print Cargo's removal summary.
+fn run_pass(
+    console: &ConsoleSession,
+    command: crate::process::spawn::PreparedCommand,
+    claim: &crate::reservations::Mutation,
+    pass: &CleanPass,
+) -> Result<(), DevError> {
+    let captured = output::child::capture_reserved_cargo_clean(console, command, claim)?;
     captured.check_success("cargo clean")?;
     let stderr = String::from_utf8_lossy(&captured.stderr);
     if let Some(summary) = cargo_clean_summary(&stderr) {
-        console.run_msg(summary);
+        console.run_msg(&format!("{}: {summary}", pass.describe()));
     }
     Ok(())
 }
@@ -1001,13 +1229,44 @@ mod tests {
         assert_eq!(CargoCleanScope::from_flag(None), CargoCleanScope::Workspace);
         assert_eq!(
             CargoCleanScope::Package("x".to_owned()).preview(),
-            "would run cargo clean -p x"
+            "would run cargo clean -p x, per current Cargo profile and configured sweep target"
         );
         assert!(
             CargoCleanScope::Workspace
                 .preview()
                 .contains("every workspace member")
         );
+    }
+
+    #[test]
+    fn passes_cover_every_profile_per_target_one_target_each() {
+        let manifest: toml::Table = toml::from_str(
+            "[profile.release]\ndebug = true\n[profile.test]\nopt-level = 1\n\
+             [profile.doc]\n[profile.fast]\ninherits = \"release\"\n",
+        )
+        .expect("manifest");
+        let custom: Vec<String> = super::declared_profiles(&manifest)
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(custom, ["fast"]);
+        let passes = super::clean_passes(&custom, &["aarch64-unknown-linux-gnu".to_owned()]);
+        let shown: Vec<Vec<String>> = passes.iter().map(super::CleanPass::args).collect();
+        let t = "--target=aarch64-unknown-linux-gnu";
+        assert_eq!(
+            shown,
+            [
+                vec![],
+                vec![t],
+                vec!["--profile=dev"],
+                vec!["--profile=dev", t],
+                vec!["--profile=release"],
+                vec!["--profile=release", t],
+                vec!["--profile=fast"],
+                vec!["--profile=fast", t],
+            ]
+        );
+        let dash = super::clean_passes(&["-odd".to_owned()], &[]);
+        assert_eq!(dash[3].args(), ["--profile=-odd"]);
     }
 
     #[test]

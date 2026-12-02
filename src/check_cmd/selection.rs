@@ -637,14 +637,7 @@ fn resolve_target(
     let Some(spec) = &declaration.target_spec else {
         return Ok(None);
     };
-    if !spec.is_template() {
-        return Ok(Some(spec.configured().to_owned()));
-    }
-    let env = super::merged_env(&declaration.env, &[]);
-    let env_refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let effective = crate::rustflags::EffectiveEnv::new(&env_refs);
-    let files = crate::rustflags::read_config_files_under(project_root, effective)?;
-    spec.resolve(console, project_root, effective, &files)
+    resolve_declared_target(console, project_root, spec, &declaration.env)
         .map(Some)
         .map_err(|e| match e {
             DevError::Interrupted => DevError::Interrupted,
@@ -654,6 +647,24 @@ fn resolve_target(
                 spec.configured()
             )),
         })
+}
+
+/// A declared `target` resolved under the sweep's own env, the one rule
+/// planning and `clean --cargo` share so both name the same triple.
+pub(crate) fn resolve_declared_target(
+    console: &ConsoleSession,
+    project_root: &Path,
+    spec: &crate::target_platform::TargetSpec,
+    sweep_env: &std::collections::BTreeMap<String, String>,
+) -> Result<String, DevError> {
+    if !spec.is_template() {
+        return Ok(spec.configured().to_owned());
+    }
+    let env = super::merged_env(sweep_env, &[]);
+    let env_refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let effective = crate::rustflags::EffectiveEnv::new(&env_refs);
+    let files = crate::rustflags::read_config_files_under(project_root, effective)?;
+    spec.resolve(console, project_root, effective, &files)
 }
 
 /// Resolve the configured unification policy using the invocation's one

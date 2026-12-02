@@ -1467,8 +1467,9 @@ pub(crate) struct CleanCmd {
     pub(crate) worktrees: bool,
 
     /// Also run `cargo clean -p` - wipe first-party build artifacts in
-    /// Cargo's selected profile (`build.profile`, else dev) while keeping
-    /// dependency artifacts cached. The fix for stale-incremental linker
+    /// Cargo's selected profile, dev, release and each custom profile table,
+    /// for the default target and each configured sweep target, while
+    /// keeping dependency artifacts cached. The fix for stale-incremental linker
     /// failures. With no PKG, every workspace member is cleaned; pass a
     /// value to clean just that package (e.g. `--cargo pbfhogg-cli`).
     #[arg(long, num_args = 0..=1, value_name = "PKG")]

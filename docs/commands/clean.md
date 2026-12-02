@@ -291,17 +291,31 @@ history entry, and every retained diagnostic above.
 
 `--cargo [PKG]` also runs `cargo clean -p`, wiping first-party build
 artifacts while keeping dependency caches. With no `PKG` it selects every
-workspace member from `cargo metadata`, by full package ID, in one
-invocation; with `PKG` it cleans just that package. A workspace with no
-members skips the sweep. Selecting members needs Cargo 1.77 or newer, whose
-metadata reports package ID specs; older IDs are refused.
+workspace member from `cargo metadata`, by full package ID; with `PKG` it
+cleans just that package. A workspace with no members skips the sweep.
+Selecting members needs Cargo 1.77 or newer, whose metadata reports package
+ID specs; older IDs are refused.
 
-Cargo cleans only its selected profile, `build.profile` or `dev`, so
-release and custom-profile artifacts survive. It removes files by package
-and target name, so a dependency sharing a member's name loses its
-artifacts too and rebuilds. A failed `cargo clean` doesn't stop the rest of the clean: it is
-reported, the routine clean runs, and the command exits with the cargo
-failure.
+Cargo cleans one profile layout per invocation, so brokkr runs one pass per
+profile and target, all in Cargo's resolved target and build directories.
+The profiles are Cargo's selected one (`build.profile` or
+`CARGO_BUILD_PROFILE`, else `dev`), `dev`, `release`, and each custom
+`[profile.NAME]` table in the workspace manifest or the Cargo config chain;
+`test` and `bench` share the `dev` and `release` layouts. Each runs once with
+Cargo's default target selection and once per `target` a `[[check]]` or
+`[[lint_sweep]]` entry names, resolved as the sweep resolves it, under its
+own `env` and that of each `[test.profiles]` profile running it. Those are
+the only selectors brokkr passes, so a layout none of them names survives:
+a profile removed since the build, or defined only through `CARGO_PROFILE_*`
+variables and not selected, a triple neither a sweep nor `build.target` names, or the
+native layout while `build.target` selects another.
+
+Cargo removes files by package and target name, so a dependency sharing a
+member's name loses its artifacts too and rebuilds. A failed pass doesn't
+stop the others or the rest of the clean: each is reported, the routine
+clean runs, and brokkr exits nonzero. A custom profile table Cargo cannot
+resolve in this workspace, such as a user-wide one inheriting from a profile
+defined elsewhere, fails its pass the same way.
 
 Brokkr claims Cargo's resolved target and intermediate build directories
 for the duration of `cargo clean`. It skips the Cargo sweep if either

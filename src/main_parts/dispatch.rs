@@ -701,7 +701,7 @@ fn run_project(
                 if dry_run {
                     console.run_msg(&scope.preview());
                 } else {
-                    cargo_result = cargo_clean_package(console, build_root, &scope);
+                    cargo_result = cargo_clean_package(console, dev_config, build_root, &scope);
                 }
             }
             if let Err(DevError::Interrupted) = cargo_result {
