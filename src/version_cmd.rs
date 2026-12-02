@@ -3,11 +3,11 @@
 //! helper, and the identity of the results server named by user-wide config.
 //! Always exits 0 and reports unreadable stamps and unreachable servers.
 
-use crate::bench::store::wire;
 use crate::build_info::companions;
 use crate::elf_section::provenance::{Cleanliness, short_commit};
 use crate::elf_section::{self, BuildStamp};
 use crate::output::ConsoleSession;
+use brokkr_bench_store::wire;
 
 pub(crate) fn print_version(console: &ConsoleSession) {
     console.data_stdout(&format!("brokkr {}", crate::cli::LONG_VERSION));

@@ -1,7 +1,8 @@
 //! Hotpath capture after a child is reaped. A real report file and a fixture
 //! supply the same read observation and spend the same serialized-byte budget.
 
-use crate::bench::{json, lua, store};
+use crate::bench::{json, lua};
+use brokkr_bench_store as store;
 use store::CaptureOutcome;
 
 type Report = CaptureOutcome<(serde_json::Value, lua::Value)>;

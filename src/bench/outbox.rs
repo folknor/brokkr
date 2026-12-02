@@ -4,10 +4,11 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use super::{document_budget, remote::Client, store};
+use super::{document_budget, remote::Client};
 use crate::atomic_write::Staged;
 use crate::error::DevError;
 use crate::output::{self, ConsoleSession};
+use brokkr_bench_store as store;
 
 const FORMAT: &str = "brokkr-bench-outbox-v1";
 

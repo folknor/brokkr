@@ -32,7 +32,6 @@ use crate::bench::host_trace;
 use crate::bench::lua::{self, Abort, CallOptions, CallOutcome, HandleRef, Word};
 use crate::bench::policy::{Calls, Declared};
 use crate::bench::resources::{self, Handle, Resources};
-use crate::bench::store;
 use crate::child_env::{
     HOTPATH_METRICS_SERVER_OFF_ENV, HOTPATH_OUTPUT_FORMAT_ENV, HOTPATH_OUTPUT_PATH_ENV,
     MARKER_FIFO_ENV,
@@ -40,6 +39,7 @@ use crate::child_env::{
 use crate::error::DevError;
 use crate::launch::probed::Program;
 use crate::process::spawn::{ChildPolicy, ReservedChild};
+use brokkr_bench_store as store;
 
 /// The first resolution of each revision spelling in one invocation.
 pub(super) type ResolvedRevisions = Arc<std::sync::Mutex<BTreeMap<String, crate::git::Commit>>>;

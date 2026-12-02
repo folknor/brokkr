@@ -20,15 +20,6 @@ pub enum StoreError {
     CommitUncertain(String),
 }
 
-impl StoreError {
-    /// Whether the write's outcome is unknown; every other error is known
-    /// unapplied.
-    #[cfg(test)]
-    pub fn outcome_uncertain(&self) -> bool {
-        matches!(self, Self::CommitUncertain(_))
-    }
-}
-
 impl std::fmt::Display for StoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

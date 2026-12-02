@@ -1,10 +1,10 @@
 //! The bench store: every attempted script-bench run, with its iterations,
 //! their children and each child's full sidecar evidence, in one SQLite file.
 //!
-//! This module reaches only std, rusqlite, serde, serde_json, xxhash-rust and
-//! the brokkr-policy, brokkr-sqlite and brokkr-cargo-flags crates, so the
-//! results server can include it and serve the same document, validation,
-//! migration chain and transaction. Path resolution, directory creation and credential
+//! This crate depends only on rusqlite, serde, serde_json, xxhash-rust and
+//! the brokkr-policy, brokkr-sqlite and brokkr-cargo-flags crates, so brokkr
+//! and the results server share the same document, validation, migration
+//! chain and transaction. Path resolution, directory creation and credential
 //! redaction stay with the caller.
 //!
 //! Two write kinds, each in one `BEGIN IMMEDIATE` transaction whose request
@@ -19,17 +19,19 @@
 //! [`wire`]. `reference/bench-store.md` is the contract.
 
 mod document;
-pub(crate) use document::{DOCUMENT_POLICIES, REPORT_BYTES, RUN_REPORT_BYTES, report_len};
+pub use document::{CaptureStatus, DOCUMENT_POLICIES, REPORT_BYTES, RUN_REPORT_BYTES, report_len};
 mod error;
 mod list;
 mod marks;
 mod pairing;
 mod read;
-pub(crate) mod schedule;
+mod schedule;
+pub use schedule::SCHEDULE_POLICIES;
 mod schema;
-pub(crate) mod search;
 mod sql_codec;
 pub mod wire;
+#[cfg(test)]
+mod wire_tests;
 mod write;
 
 use std::path::Path;
@@ -51,16 +53,16 @@ pub use marks::{Mark, MarkOrigin, MarkRequest, MarkView, Marked, Revision};
 pub use schedule::{Axis, MAX_ROUNDS, MAX_SLOTS, Phase, Plan, Schedule, Slot, position};
 
 brokkr_policy::declare! {
-    pub(crate) STORE_POLICIES in "src/bench/store/mod.rs" {
+    pub STORE_POLICIES in "crates/bench-store/src/lib.rs" {
         /// The depth allowed for records and hotpath reports. This leaves room for
         /// document nesting within the reader's JSON parser depth limit of 128.
-        pub(crate) const MAX_RECORD_DEPTH: Count(usize) = 64;
+        pub const MAX_RECORD_DEPTH: Count(usize) = 64;
         "Stored bench record depth cap";
     }
 }
 
 /// Test a full lowercase run/request UUID before using it as an identifier.
-pub(crate) fn valid_uuid(uuid: &str) -> bool {
+pub fn valid_uuid(uuid: &str) -> bool {
     document::is_lower_hex(uuid, &[32])
 }
 
@@ -136,12 +138,6 @@ impl Store {
         Ok(schema::open_read_only(path)?.map(|conn| Self { conn }))
     }
 
-    /// The run stored under `uuid`, as it was published.
-    #[cfg(test)]
-    pub fn load(&self, uuid: &str) -> Result<Option<RunDocument>, StoreError> {
-        read::load(&self.conn, uuid)
-    }
-
     /// The run stored under `uuid` with what the store derived from it,
     /// its children read only when `children` is set.
     pub fn run(&self, uuid: &str, children: bool) -> Result<Option<StoredRun>, StoreError> {
@@ -165,10 +161,6 @@ impl Store {
     }
 
     /// Every mark request of `project`, in the order they applied.
-    #[allow(
-        dead_code,
-        reason = "the results server exposes the mark log over the wire"
-    )]
     pub fn marks(&self, project: &str) -> Result<Vec<MarkRequest>, StoreError> {
         marks::log(&self.conn, project, i64::MAX)
     }
@@ -191,15 +183,8 @@ impl Store {
     /// Whether the connection is inside a transaction. A long-lived owner
     /// checks this after every operation: one left open by a failed
     /// rollback would poison every later request.
-    #[allow(dead_code, reason = "the results server worker checks its connection")]
     pub fn in_transaction(&self) -> bool {
         !self.conn.is_autocommit()
-    }
-
-    /// The connection, for tests that inspect the schema itself.
-    #[cfg(test)]
-    pub(crate) fn conn(&self) -> &Connection {
-        &self.conn
     }
 }
 

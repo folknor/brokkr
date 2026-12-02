@@ -1,8 +1,8 @@
 # The bench store
 
 This page covers how brokkr stores script-bench runs, and the contract a
-writer, a reader and a results server share. The code is
-`src/bench/store/`. brokkr's side of it is `src/bench/evidence.rs`: where
+writer, a reader and a results server share. The code is the
+`brokkr-bench-store` crate (`crates/bench-store/`). brokkr's side of it is `src/bench/evidence.rs`: where
 the file lives, turning a sidecar capture into evidence, and credential
 redaction. Typed-command history isn't here: it stays in each project's
 `.brokkr/results.db` and `.brokkr/sidecar.db`. The run document, Derived,
@@ -38,38 +38,42 @@ message and source excerpt, which can quote credentials.
 
 ## The seam
 
-The direct dependencies of `src/bench/store/` are these:
+The store crate's direct dependencies are these:
 
-- std, rusqlite, serde, serde_json and xxhash-rust
+- rusqlite, serde, serde_json, toml (a recorded `--config` rustflags
+  placement is a TOML list) and xxhash-rust
 - `brokkr-policy`, whose `declare!` the store calls to declare its defaults
   for enforcement and `brokkr env --policies`
 - `brokkr-sqlite`, the connection policy, ownership stamps and transactions
-  every brokkr SQLite store shares
+  every brokkr SQLite store shares, and the literal search predicates its
+  listing builds
 - `brokkr-cargo-flags`, Cargo's decoding of a flags value, which
   `src/rustflags.rs` also uses, so a build's composition and the store's
   judgment of it read one rule
 
-The `bench-store-self-contained` textlint rule checks a narrower thing: no
-`crate::` path and no HTTP crate namespace in the store's files. It does not
-check the dependency list above. Each catalogue states its own visibility,
-so one the CLI's index must reach from another crate is `pub`. A second
-binary in this crate includes the
-module by path, as the rustc guard includes the lock probe, and gets the
+The `bench-store-is-a-leaf` dependency rule in brokkr's `brokkr.toml` holds
+the crate to that list, for every dependency kind. It judges direct edges by
+package name: no HTTP stack and no brokkr package beyond the three shared
+crates. It doesn't see features, versions or what an allowed crate itself
+depends on. Each catalogue is `pub`, so the CLI's index reaches it. The
+`brokkr` binary and the results server both depend on the crate and get the
 same document, validation, migration chain and transaction. A results
-server is that module with a network layer in front, never a second schema.
+server is the store with a network layer in front, never a second schema.
 
 The caller resolves the path and creates its directory. Open and migration
 errors keep that spelling without using brokkr's project-aware renderer.
 The caller also redacts credentials before a document leaves the process
-that made it. The store's tests live outside the module
-(`src/bench/store_tests.rs`, and `src/bench/wire_tests.rs` for the wire).
-The exception is the frozen-step check, which needs nothing else.
+that made it. The crate holds its own frozen-step check, the wire's tests
+(`wire_tests.rs`: the frozen encoding, strict decoding, `serve` and the
+failure envelope) and the legacy schedule decoder's test. The store's tests
+that need brokkr's scratch allocator or evidence adapter are in the
+`brokkr` crate (`src/bench/store_tests.rs`); they read and edit the file
+through a second connection, since the store exposes no raw one.
 
-That second binary is `brokkr-results-server` (`src/bin/results_server/`,
-`reference/results-server.md`). It includes the module with a `#[path]`
-attribute and serves its wire contract (On the wire, below). The client and
-server share types in `wire.rs`. The request dispatcher and reply encoder
-are in `wire/server.rs`.
+The results server is `brokkr-results-server` (`src/bin/results_server/`,
+`reference/results-server.md`), which serves the crate's wire contract (On
+the wire, below). The client and server share types in `wire.rs`. The
+request dispatcher and reply encoder are in `wire/server.rs`.
 
 The server takes its side lock before it opens and migrates its database.
 Local opens coordinate through SQLite, including migrations from local

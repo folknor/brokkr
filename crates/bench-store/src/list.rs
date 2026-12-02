@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::StoreError;
 use super::document::RunDocument;
 use super::marks::{self, MarkView, Revision};
-use super::search::{CommitPrefix, Substring};
+use brokkr_sqlite::search::{CommitPrefix, Substring};
 
 /// The exact shape and ordered keys of a bound param.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

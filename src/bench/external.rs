@@ -21,9 +21,9 @@ use std::io::Read as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
-use super::store::ExecutableIdentity;
 use crate::preflight::digest::{FILE_HASH_BUFFER_BYTES, hash_stream};
 use crate::process::spawn::{AbsoluteExecutable, FullEnv, lookup_executable};
+use brokkr_bench_store::ExecutableIdentity;
 
 /// Why an external program could not be started: what was being done, and
 /// what went wrong.

@@ -1,10 +1,10 @@
 //! The script-bench table: one line per run, newest first.
 
-use super::super::store::{MarkView, RunOutcome, StoredRun};
 use super::{
     bench_name, hidden_by, ms, params_summary, result_verdict, result_wall, short_commit,
     stored_as, timestamp, verdict,
 };
+use brokkr_bench_store::{MarkView, RunOutcome, StoredRun};
 
 brokkr_policy::declare! {
     pub(crate) RESULT_TABLE_POLICIES in "src/bench/results/table.rs" {

@@ -15,10 +15,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::config_snapshot::Snapshot;
-use super::super::store::{Build, CaptureOutcome, MarkView, StoredRun};
 use super::{
     bench_name, config_diff, ms, params_summary, result_verdict, result_wall, stored_as, verdict,
 };
+use brokkr_bench_store::{Build, CaptureOutcome, MarkView, StoredRun};
 
 /// The order "latest" means everywhere: start time, then uuid.
 fn order(run: &StoredRun) -> (i64, &str) {
@@ -107,14 +107,14 @@ fn rustflags_line(a: &StoredRun, b: &StoredRun) -> Option<String> {
     if x == y {
         return None;
     }
-    let shown = |flags: Option<&crate::bench::store::Rustflags>| match flags {
+    let shown = |flags: Option<&brokkr_bench_store::Rustflags>| match flags {
         None => "none (plain build)".to_owned(),
         Some(f) => format!(
             "[{}] {}",
             f.additions.join(" "),
             f.placement.as_ref().map_or_else(
                 || "(not placed)".to_owned(),
-                crate::bench::store::Placement::describe
+                brokkr_bench_store::Placement::describe
             )
         ),
     };
@@ -400,7 +400,7 @@ fn preparations(run: &StoredRun) -> BTreeSet<Vec<ChildPreparation>> {
 /// directly published document got its strings; nothing here claims more.
 type ChildPreparation = (
     bool,
-    Option<Vec<(crate::bench::store::CacheMode, Vec<String>)>>,
+    Option<Vec<(brokkr_bench_store::CacheMode, Vec<String>)>>,
 );
 
 /// A sequence as shown: each child by launch position.
@@ -585,7 +585,7 @@ fn unpaired_line(
         .keys()
         .chain(latest.doc.params.keys())
         .collect();
-    let values = |p: &super::super::store::BoundParam| {
+    let values = |p: &brokkr_bench_store::BoundParam| {
         p.values
             .iter()
             .map(|v| match &v.digest {

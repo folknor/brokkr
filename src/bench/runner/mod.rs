@@ -43,12 +43,12 @@ use std::time::Instant;
 use super::document_budget::{self, Budget as DocumentBudget};
 use super::lua;
 use super::params;
-use super::store;
 use super::view;
 use crate::config::bench::{Bench, BenchScript, BuildRecipe, Domain};
 use crate::error::DevError;
 use crate::output;
 use crate::project::Detection;
+use brokkr_bench_store as store;
 
 /// The CLI flags and unparsed params of a `brokkr bench` invocation.
 pub(crate) struct BenchArgs {

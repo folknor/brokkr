@@ -1431,7 +1431,6 @@ mod tests {
             "startup-working-directory-use-snapshot" => ("src/project.rs", "env::current_dir()"),
             "rustc-version-probe-has-one-owner" => (rust, concat!(r#"cmd.arg("-v"#, r#"V")"#)),
             "dellingr-crate-through-the-seam" => (rust, "use ::dellingr::Vm;"),
-            "bench-store-self-contained" => ("src/bench/store/example.rs", "use crate::project;"),
             "reserved-mutations-through-the-gate" => {
                 ("src/atomic_write.rs", "fs::remove_file(path)")
             }

@@ -1,14 +1,16 @@
 //! The bench store against its contract: a document reads back as published,
 //! a replay is answered and a conflicting one refused, every refusal the
-//! evidence model owes, and the schema's own guards. Outside the store
-//! module, which stays includable without brokkr's test helpers.
+//! evidence model owes, and the schema's own guards. In the brokkr crate,
+//! since these tests reach brokkr's scratch allocator and evidence adapter;
+//! the wire's own tests are the store crate's.
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use super::evidence;
-use super::store::{
+use brokkr_bench_store::{
     BoundParam, Build, CacheFile, CacheMode, CachePreparation, CaptureOutcome, Child, ChildEnding,
     Clock, Conditions, DOCUMENT_FORMAT, Evidence, Executable, ExecutableIdentity, HotpathCapture,
     Iteration, IterationOutcome, Loss, Measurement, ParamValue, Published, Record, ResolvedBuild,
@@ -16,9 +18,59 @@ use super::store::{
     StderrTail, Store, StoreError,
 };
 
-fn store(name: &str) -> Store {
+/// The whole stored document under `uuid`, as published.
+pub(crate) trait LoadDocument {
+    fn load(&self, uuid: &str) -> Result<Option<RunDocument>, StoreError>;
+}
+
+impl LoadDocument for Store {
+    fn load(&self, uuid: &str) -> Result<Option<RunDocument>, StoreError> {
+        Ok(self.run(uuid, true)?.map(|run| run.doc))
+    }
+}
+
+/// A second read-write connection to the store file at `path`, for a test
+/// that inspects or edits the schema itself, opened with the store's own
+/// connection policy. Drop it before the next store call.
+pub(crate) fn sql(path: &Path) -> rusqlite::Connection {
+    brokkr_sqlite::Writable::existing(path)
+        .unwrap()
+        .unwrap()
+        .into_connection()
+}
+
+/// A scratch store with the path of its file.
+struct Scratch {
+    store: Store,
+    path: PathBuf,
+}
+
+impl Scratch {
+    fn conn(&self) -> rusqlite::Connection {
+        sql(&self.path)
+    }
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = Store;
+    fn deref(&self) -> &Store {
+        &self.store
+    }
+}
+
+impl std::ops::DerefMut for Scratch {
+    fn deref_mut(&mut self) -> &mut Store {
+        &mut self.store
+    }
+}
+
+fn store(name: &str) -> Scratch {
     let dir = crate::test_scratch::scratch("bench_store", name);
-    evidence::open_store(&dir.join("brokkr").join("bench.db")).unwrap()
+    let path = dir.join("brokkr").join("bench.db");
+    Scratch {
+        store: evidence::open_store(&path).unwrap(),
+        path,
+    }
 }
 
 /// The store sits beside history.db under the data home, whatever this
@@ -138,7 +190,7 @@ fn child(offset: i64, ending: ChildEnding) -> Child {
         }),
         measured: false,
         cache: None,
-        boot: Some(crate::bench::store::ChildBootInterval {
+        boot: Some(brokkr_bench_store::ChildBootInterval {
             launch_us: 9_000_000,
             interval_us: Some(1_200),
         }),
@@ -189,8 +241,8 @@ fn completed(wall_us: i64, verdict: Option<&str>) -> Iteration {
 
 /// A host trace with every shape: a device, an ended predecessor, readings
 /// with and without each part.
-pub(super) fn host_trace() -> super::store::HostTrace {
-    use super::store::{Cell, Cursor, Device, DeviceCounters, DeviceLayer, Reading};
+pub(super) fn host_trace() -> brokkr_bench_store::HostTrace {
+    use brokkr_bench_store::{Cell, Cursor, Device, DeviceCounters, DeviceLayer, Reading};
     let counters = |written: i64| DeviceCounters {
         sectors_written: written,
         writes_completed: written / 8,
@@ -211,7 +263,7 @@ pub(super) fn host_trace() -> super::store::HostTrace {
         layer: DeviceLayer::Disk,
         diskseq: Some(1),
     };
-    super::store::HostTrace {
+    brokkr_bench_store::HostTrace {
         boot_id: Some("5e1f".into()),
         device: Some(device.clone()),
         previous: Some(Cursor::Ended {
@@ -283,7 +335,7 @@ pub(super) fn document(uuid: &str) -> RunDocument {
             cpu_governor: None,
             avail_memory_mb: Some(64_000),
             captured_env: BTreeMap::from([("MALLOC_ARENA_MAX".into(), "2".into())]),
-            previous_command: Some(super::store::PreviousCommand {
+            previous_command: Some(brokkr_bench_store::PreviousCommand {
                 command: "[\"brokkr\",\"bench\",\"altw\"]".into(),
                 ended_unix_s: 1_761_999_990,
                 elapsed_ms: Some(51_000),
@@ -300,17 +352,17 @@ pub(super) fn document(uuid: &str) -> RunDocument {
                 features: vec!["default".into(), "hotpath".into()],
             }),
             artifact: Some("00112233445566778899aabbccddeeff".into()),
-            lfs_pointers: Some(vec![super::store::LfsPointer {
+            lfs_pointers: Some(vec![brokkr_bench_store::LfsPointer {
                 path: "data/feed.csv".into(),
                 oid: format!("sha256:{}", "ab".repeat(32)),
             }]),
-            lockfile: Some(super::store::Lockfile {
-                source: super::store::LockSource::Seeded,
+            lockfile: Some(brokkr_bench_store::Lockfile {
+                source: brokkr_bench_store::LockSource::Seeded,
                 digest: Some("ffeeddccbbaa99887766554433221100".into()),
             }),
-            rustflags: Some(super::store::Rustflags {
+            rustflags: Some(brokkr_bench_store::Rustflags {
                 additions: vec!["-Cllvm-args=-align-all-functions=6".into()],
-                placement: Some(super::store::Placement::Env {
+                placement: Some(brokkr_bench_store::Placement::Env {
                     key: "RUSTFLAGS".into(),
                     value: "-Ctarget-cpu=native -Cllvm-args=-align-all-functions=6".into(),
                 }),
@@ -346,11 +398,11 @@ pub(super) fn document(uuid: &str) -> RunDocument {
 }
 
 /// A `--rounds` cell's schedule: slot `competitor` of two in round `round`.
-fn schedule(invocation: &str, competitor: u32, round: u32) -> super::store::Schedule {
-    super::store::Schedule {
+fn schedule(invocation: &str, competitor: u32, round: u32) -> brokkr_bench_store::Schedule {
+    brokkr_bench_store::Schedule {
         invocation: invocation.to_owned(),
-        plan: super::store::Plan {
-            axis: super::store::Axis::Param {
+        plan: brokkr_bench_store::Plan {
+            axis: brokkr_bench_store::Axis::Param {
                 name: "tool".to_owned(),
             },
             competitors: vec!["a".to_owned(), "b".to_owned()],
@@ -358,13 +410,13 @@ fn schedule(invocation: &str, competitor: u32, round: u32) -> super::store::Sche
             rounds: 2,
             builds: vec![vec![0, 0]],
         },
-        slot: super::store::Slot {
+        slot: brokkr_bench_store::Slot {
             workload: 0,
             competitor,
             round,
-            position: super::store::position(competitor, 2, round),
+            position: brokkr_bench_store::position(competitor, 2, round),
         },
-        phase: super::store::Phase::Measure,
+        phase: brokkr_bench_store::Phase::Measure,
     }
 }
 
@@ -373,11 +425,11 @@ fn schedule(invocation: &str, competitor: u32, round: u32) -> super::store::Sche
 /// placed is refused.
 #[test]
 fn a_rustflags_record_must_carry_its_additions() {
-    use super::store::Placement;
+    use brokkr_bench_store::Placement;
     let base = document("0123456789abcdef0123456789abcdef");
     let with = |placement: Option<Placement>, additions: &[&str]| {
         let mut doc = base.clone();
-        doc.build.rustflags = Some(super::store::Rustflags {
+        doc.build.rustflags = Some(brokkr_bench_store::Rustflags {
             additions: additions.iter().map(|a| (*a).to_owned()).collect(),
             placement,
         });
@@ -437,29 +489,6 @@ fn a_rustflags_record_must_carry_its_additions() {
     );
 }
 
-/// A plan stored before builds were per cell, one build per competitor,
-/// reads back as that row in every workload; a list that does not match the
-/// competitors is unreadable rather than guessed at.
-#[test]
-fn a_legacy_per_competitor_plan_reads_as_the_matrix() {
-    let mut legacy = schedule("fedcba9876543210fedcba9876543210", 0, 0);
-    legacy.plan.workloads = vec!["w=a".into(), "w=b".into()];
-    legacy.plan.builds = vec![vec![0, 1], vec![0, 1]];
-    let mut text = serde_json::to_value(&legacy).unwrap();
-    text["plan"]["builds"] = serde_json::json!([0, 1]);
-    let read = super::store::schedule::from_stored(&text.to_string()).unwrap();
-    assert_eq!(read, legacy);
-    text["plan"]["builds"] = serde_json::json!([0]);
-    assert!(
-        super::store::schedule::from_stored(&text.to_string())
-            .unwrap_err()
-            .contains("1 builds named for 2 competitors")
-    );
-    // The wire takes only the matrix.
-    text["plan"]["builds"] = serde_json::json!([0, 1]);
-    assert!(serde_json::from_value::<super::store::Schedule>(text).is_err());
-}
-
 /// Builds that differ by workload: a failed build is attributed to the first
 /// cell it serves, which may lie past workload 0.
 #[test]
@@ -467,7 +496,7 @@ fn a_per_cell_plan_attributes_a_build_to_its_first_cell() {
     let mut s = schedule("fedcba9876543210fedcba9876543210", 0, 0);
     s.plan.workloads = vec!["layout=a".into(), "layout=b".into()];
     s.plan.builds = vec![vec![0, 1], vec![2, 3]];
-    s.phase = super::store::Phase::Build { build: 2 };
+    s.phase = brokkr_bench_store::Phase::Build { build: 2 };
     assert!(s.validate().is_err());
     s.slot.workload = 1;
     s.validate().unwrap();
@@ -490,10 +519,10 @@ fn a_scheduled_run_reads_back_whole_and_its_invocation_selects_it() {
     assert_eq!(store.load(&doc.uuid).unwrap(), Some(doc.clone()));
     let selected = store
         .select(
-            &super::store::RunFilter {
+            &brokkr_bench_store::RunFilter {
                 project: doc.project.clone(),
                 invocation_prefix: Some("FEDCBA".to_owned()),
-                ..super::store::RunFilter::default()
+                ..brokkr_bench_store::RunFilter::default()
             },
             None,
         )
@@ -511,7 +540,7 @@ fn a_schedule_out_of_its_plan_is_refused() {
     doc.schedule = Some(bad);
     assert!(matches!(store.publish(&doc), Err(StoreError::Refused(_))));
     let mut build = schedule("fedcba9876543210fedcba9876543210", 0, 0);
-    build.phase = super::store::Phase::Build { build: 0 };
+    build.phase = brokkr_bench_store::Phase::Build { build: 0 };
     doc.schedule = Some(build);
     // A build-phase run never completed: it records a build that did not.
     assert!(matches!(store.publish(&doc), Err(StoreError::Refused(_))));
@@ -550,7 +579,6 @@ fn a_replay_is_answered_and_a_different_document_under_its_uuid_refused() {
             uuid: doc.uuid.clone()
         }
     );
-    assert!(!refused.outcome_uncertain());
     let runs: i64 = store
         .conn()
         .query_row("SELECT COUNT(*) FROM runs", [], |row| row.get(0))
@@ -897,15 +925,17 @@ fn captures_and_the_measurement_read_back_as_published() {
         )
         .unwrap();
     assert_eq!(columns, ("hotpath".to_owned(), true));
+    let refused = store
+        .conn()
+        .execute(
+            "UPDATE runs SET measurement = 'timing' WHERE uuid = ?1",
+            [&alloc.uuid],
+        )
+        .unwrap_err()
+        .to_string();
     assert!(
-        store
-            .conn()
-            .execute(
-                "UPDATE runs SET measurement = 'timing' WHERE uuid = ?1",
-                [&alloc.uuid]
-            )
-            .is_err(),
-        "an alloc timing run is refused"
+        refused.contains("CHECK constraint failed"),
+        "an alloc timing run is refused by the schema: {refused}"
     );
 }
 
@@ -1003,15 +1033,15 @@ fn a_measured_child_must_be_one_and_agreed_on() {
 }
 
 /// A completed `trim-v1` reset as the runner records one.
-fn trimmed_reset() -> super::store::Reset {
-    super::store::Reset {
-        procedure: super::store::RESET_TRIM_V1.to_owned(),
+fn trimmed_reset() -> brokkr_bench_store::Reset {
+    brokkr_bench_store::Reset {
+        procedure: brokkr_bench_store::RESET_TRIM_V1.to_owned(),
         path: "/scratch/bench-iterations/.brokkr-iteration-x".to_owned(),
         target: Some("259:2".to_owned()),
         fsid: Some("0123456789abcdef".to_owned()),
         lock_seen: true,
-        sync: super::store::ResetStage::Ok { ns: 1_500 },
-        trim: super::store::ResetStage::Ok { ns: 90_000_000_000 },
+        sync: brokkr_bench_store::ResetStage::Ok { ns: 1_500 },
+        trim: brokkr_bench_store::ResetStage::Ok { ns: 90_000_000_000 },
         reported_bytes: Some(518 * 1024 * 1024 * 1024),
         refused: None,
         malformed: None,
@@ -1064,7 +1094,7 @@ fn a_reset_must_complete_agree_and_be_known() {
 
     let mut unknown = document("0000000000000000000000000000002d");
     for iteration in &mut unknown.iterations {
-        iteration.reset = Some(super::store::Reset {
+        iteration.reset = Some(brokkr_bench_store::Reset {
             procedure: "trim-v9".to_owned(),
             ..trimmed_reset()
         });
@@ -1073,8 +1103,8 @@ fn a_reset_must_complete_agree_and_be_known() {
 
     // A claim the evidence contradicts: a failed stage, a cut capture, an
     // unconfirmed reap, each under completed = true.
-    let claims: [fn(&mut super::store::Reset); 5] = [
-        |r| r.trim = super::store::ResetStage::Failed { errno: 5 },
+    let claims: [fn(&mut brokkr_bench_store::Reset); 5] = [
+        |r| r.trim = brokkr_bench_store::ResetStage::Failed { errno: 5 },
         |r| r.output_cut = true,
         |r| r.reap_unconfirmed = true,
         |r| r.target = Some("bogus".to_owned()),
@@ -1097,7 +1127,7 @@ fn a_reset_must_complete_agree_and_be_known() {
     };
     stopped.iterations[0].wall_us = None;
     stopped.iterations[0].record = None;
-    stopped.iterations[0].reset = Some(super::store::Reset {
+    stopped.iterations[0].reset = Some(brokkr_bench_store::Reset {
         completed: false,
         ..trimmed_reset()
     });
@@ -1173,10 +1203,11 @@ fn a_version_one_store_upgrades_and_its_runs_read_as_timing() {
     {
         let mut store = Store::open(&path).unwrap();
         store.publish(&doc).unwrap();
+    }
+    {
         // Back to version 1 as it shipped: none of the later tables or the
         // column.
-        store
-            .conn()
+        sql(&path)
             .execute_batch(
                 "ALTER TABLE iterations DROP COLUMN reset;
                  ALTER TABLE children DROP COLUMN cpu_tick_hz;
@@ -1207,8 +1238,7 @@ fn a_version_one_store_upgrades_and_its_runs_read_as_timing() {
             .unwrap();
     }
     let store = Store::open(&path).unwrap();
-    let version: i64 = store
-        .conn()
+    let version: i64 = sql(&path)
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
     assert_eq!(version, 16);
@@ -1221,7 +1251,7 @@ fn a_version_one_store_upgrades_and_its_runs_read_as_timing() {
 /// a negative reading is refused.
 #[test]
 fn a_child_boot_interval_reads_back_in_each_shape_and_a_negative_one_is_refused() {
-    use crate::bench::store::ChildBootInterval;
+    use brokkr_bench_store::ChildBootInterval;
     let mut store = store("boot_interval");
     let mut doc = document("00000000000000000000000000000020");
     doc.iterations[0].children[0].boot = Some(ChildBootInterval {
@@ -1402,9 +1432,8 @@ fn a_newer_schema_and_a_foreign_file_are_refused() {
     // Opening twice is a no-op the second time.
     let fresh = dir.join("fresh.db");
     drop(Store::open(&fresh).unwrap());
-    let store = Store::open(&fresh).unwrap();
-    let mode: String = store
-        .conn()
+    drop(Store::open(&fresh).unwrap());
+    let mode: String = sql(&fresh)
         .query_row("PRAGMA journal_mode", [], |row| row.get(0))
         .unwrap();
     assert_eq!(mode, "wal");
@@ -1415,8 +1444,8 @@ fn a_newer_schema_and_a_foreign_file_are_refused() {
 #[test]
 fn sample_columns_match_the_schema_and_the_sidecar() {
     let store = store("columns");
-    let mut stmt = store
-        .conn()
+    let conn = store.conn();
+    let mut stmt = conn
         .prepare("SELECT name FROM pragma_table_info('samples') ORDER BY cid")
         .unwrap();
     let columns: Vec<String> = stmt

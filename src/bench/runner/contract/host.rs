@@ -241,7 +241,7 @@ impl VirtualIteration {
             program,
             calls: Calls::new(handles),
             names: Names::default(),
-            report_bytes_left: crate::bench::store::RUN_REPORT_BYTES,
+            report_bytes_left: brokkr_bench_store::RUN_REPORT_BYTES,
             responses,
             files: files
                 .into_iter()
@@ -312,7 +312,7 @@ impl VirtualIteration {
             ("writes".into(), paths(&declared.writes)),
             ("measured".into(), Value::Bool(declared.measured)),
         ];
-        let cache = |mode: crate::bench::store::CacheMode| {
+        let cache = |mode: brokkr_bench_store::CacheMode| {
             let listed: Vec<Handle> = declared
                 .cache
                 .iter()
@@ -321,8 +321,8 @@ impl VirtualIteration {
                 .collect();
             paths(&listed)
         };
-        fields.push(("cold".into(), cache(crate::bench::store::CacheMode::Cold)));
-        fields.push(("warm".into(), cache(crate::bench::store::CacheMode::Warm)));
+        fields.push(("cold".into(), cache(brokkr_bench_store::CacheMode::Cold)));
+        fields.push(("warm".into(), cache(brokkr_bench_store::CacheMode::Warm)));
         if let Some(deadline) = declared.deadline {
             fields.push(("deadline".into(), Value::Number(deadline.as_secs_f64())));
         }

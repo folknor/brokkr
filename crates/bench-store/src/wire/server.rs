@@ -7,7 +7,7 @@ use super::{Acknowledgement, Answer, Envelope, Failure, Kind, PROTOCOL_VERSION, 
 pub const PATH: &str = "/bench";
 
 brokkr_policy::declare! {
-    pub(crate) WIRE_SERVER_POLICIES in "src/bench/store/wire/server.rs" {
+    pub WIRE_SERVER_POLICIES in "crates/bench-store/src/wire/server.rs" {
         /// The largest request body the server reads. A larger document is
         /// publishable to a local store but refused remotely as `too_large`.
         pub const MAX_REQUEST_BYTES: Bytes(u64) = 256 << 20;

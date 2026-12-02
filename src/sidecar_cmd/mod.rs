@@ -20,7 +20,6 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use crate::bench::results::{BenchReader, Resolved as BenchResolved};
-use crate::bench::store::StoredRun;
 use crate::config::DevConfig;
 use crate::db;
 use crate::db::paths::{results_db_path, sidecar_db_path};
@@ -28,6 +27,7 @@ use crate::error::DevError;
 use crate::output;
 use crate::request::{CompareOperand, SidecarQuery, SidecarView};
 use crate::sidecar_fmt::{CompareSide, Process, print_compare_timeline};
+use brokkr_bench_store::StoredRun;
 use source::Source;
 
 /// A compact, current list of sidecar view selectors for results output.

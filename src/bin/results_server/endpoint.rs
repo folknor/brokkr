@@ -3,7 +3,7 @@
 use ureq::http::Uri;
 use ureq::http::uri::{Authority, InvalidUri, PathAndQuery};
 
-use super::wire;
+use brokkr_bench_store::wire;
 
 enum UrlError {
     Parse(InvalidUri),

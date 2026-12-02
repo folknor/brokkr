@@ -9,10 +9,10 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use super::store;
 use crate::error::DevError;
 use crate::output::Ending;
 use crate::sidecar::{Record, SidecarData, SinkEnd};
+use brokkr_bench_store as store;
 
 impl From<store::StoreError> for DevError {
     fn from(error: store::StoreError) -> Self {

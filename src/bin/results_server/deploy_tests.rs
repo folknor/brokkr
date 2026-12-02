@@ -302,7 +302,7 @@ fn the_watchdog_distinguishes_a_timeout_from_a_worker_that_stopped() {
 
 #[test]
 fn only_an_answer_made_for_the_probe_by_this_protocol_counts() {
-    let current = crate::store::wire::PROTOCOL_VERSION;
+    let current = brokkr_bench_store::wire::PROTOCOL_VERSION;
     let next = current + 1;
     let good = format!(
         r#"{{"server":"brokkr-results-server","protocol":{current},"probe":"ab","build":"{BUILD}"}}"#

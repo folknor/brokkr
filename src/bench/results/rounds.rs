@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 
 use super::{Listing, StoredRun, ms, result_wall, short_commit, timestamp};
-use crate::bench::store;
+use brokkr_bench_store as store;
 
 /// The summary of the invocation `prefix` names, or why there is none.
 pub(crate) fn format_rounds(prefix: &str, listing: &Listing) -> String {

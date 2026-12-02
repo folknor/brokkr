@@ -1,5 +1,5 @@
 //! brokkr's client of a results server: the store's wire contract
-//! (`store::wire`, `reference/bench-store.md`, On the wire) over blocking
+//! (`brokkr_bench_store::wire`, `reference/bench-store.md`, On the wire) over blocking
 //! HTTP, for a user whose user-wide config names one (`results_server`).
 //!
 //! An exchange contributes proof only through a current protocol reply or
@@ -10,9 +10,9 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use super::publication::{self, Admission, Application, Failure, Policy};
-use super::store::wire;
 use crate::config::ResultsServer;
 use crate::error::DevError;
+use brokkr_bench_store::wire;
 
 #[path = "../bin/results_server/endpoint.rs"]
 pub(crate) mod endpoint;
@@ -231,7 +231,7 @@ impl Client {
     pub(crate) fn publish(
         &self,
         console: &ConsoleSession,
-        document: &super::store::RunDocument,
+        document: &brokkr_bench_store::RunDocument,
     ) -> Result<(), DevError> {
         let body = super::document_budget::encode(document)?;
         self.publish_bytes(console, &document.uuid, &body)
@@ -241,9 +241,9 @@ impl Client {
     pub(crate) fn mark(
         &self,
         console: &ConsoleSession,
-        request: &super::store::MarkRequest,
+        request: &brokkr_bench_store::MarkRequest,
         subject: &publication::Subject<'_>,
-    ) -> Result<super::store::Marked, DevError> {
+    ) -> Result<brokkr_bench_store::Marked, DevError> {
         let body = serde_json::to_vec(&wire::Request::Mark {
             request: request.clone(),
         })

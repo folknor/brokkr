@@ -1,6 +1,6 @@
 //! Parse-time validation of command-line values.
 
-use crate::bench::store::ParamMatch;
+use brokkr_bench_store::ParamMatch;
 
 /// Validate `--meta key=value`: must contain exactly one `=`. Both sides may
 /// be empty (the empty-value case is legitimate for filtering rows where the

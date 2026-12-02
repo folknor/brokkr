@@ -7,8 +7,8 @@
 use serde_json::{Value, json};
 
 use super::{BenchFilter, BenchReader, bench_name, hidden_by, result_verdict};
-use crate::bench::store::{self, ChildEnding, StoredRun};
 use crate::error::DevError;
+use brokkr_bench_store::{self as store, ChildEnding, StoredRun};
 
 /// The wrapper's schema name and version. A change a reader could misread
 /// bumps the version; a field added beside the others does not.

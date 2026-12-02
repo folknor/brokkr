@@ -3,10 +3,10 @@
 #![allow(clippy::unwrap_used)]
 
 use super::super::results::tests::run;
-use super::super::store::{Mark, Marked, Store};
 use super::{MarkAction, Subject, local, mint};
 use crate::bench::results::BenchReader;
 use crate::output::ConsoleSession;
+use brokkr_bench_store::{Mark, Marked, Store};
 
 fn subject() -> Subject<'static> {
     Subject {

@@ -23,9 +23,9 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::bench::store::{Cell, Cursor, Device, DeviceCounters, DeviceLayer, Reading};
 use crate::host::memory::ProcMeminfo;
 use crate::host::storage::{BlockDevice, block_device, block_device_numbers};
+use brokkr_bench_store::{Cell, Cursor, Device, DeviceCounters, DeviceLayer, Reading};
 
 /// How often the sampler reads, as the sidecar samples a child.
 const INTERVAL: Duration = crate::sidecar::DEFAULT_MEASUREMENT_TUNABLES.sample_interval;
@@ -466,7 +466,7 @@ pub(crate) struct Window {
 
 /// Every reading of `trace` stamped within `[from_us, to_us]`, boundary
 /// readings included, summarized.
-pub(crate) fn window(trace: &crate::bench::store::HostTrace, from_us: i64, to_us: i64) -> Window {
+pub(crate) fn window(trace: &brokkr_bench_store::HostTrace, from_us: i64, to_us: i64) -> Window {
     let all = trace
         .start
         .iter()
@@ -556,7 +556,7 @@ pub(crate) enum Gap {
     },
 }
 
-pub(crate) fn gap(trace: &crate::bench::store::HostTrace) -> Gap {
+pub(crate) fn gap(trace: &brokkr_bench_store::HostTrace) -> Gap {
     let Some(previous) = &trace.previous else {
         return Gap::None;
     };

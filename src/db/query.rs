@@ -1,17 +1,18 @@
 //! Query operations for the results database.
 
 use super::ResultsDb;
-use super::like::{ESCAPE, contains_pattern, prefix_pattern, require_prefix};
+use super::like::require_prefix;
 use super::schema::SELECT_COLS;
 use super::types::{DEFAULT_PROJECT, KvClass, KvKey, Wall, canonical_cargo_features};
 use super::{
     Distribution, HotpathData, HotpathFunction, HotpathThread, KvPair, KvValue, Percentile,
     Quantity, QueryFilter, RunId, StoredRow,
 };
-use crate::bench::store::search::{CommitPrefix, Substring};
 use crate::error::DevError;
 use crate::git::ShortCommit;
 use crate::output::ConsoleSession;
+use brokkr_sqlite::search::{CommitPrefix, Substring};
+use brokkr_sqlite::search::{LIKE_ESCAPE as ESCAPE, contains_pattern, prefix_pattern};
 use rusqlite::OptionalExtension;
 
 // ---------------------------------------------------------------------------

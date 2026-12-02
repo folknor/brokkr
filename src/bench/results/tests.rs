@@ -7,12 +7,12 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use super::super::evidence;
-use super::super::store::{
+use super::{BenchFilter, BenchReader, format_compare, format_single, format_table};
+use brokkr_bench_store::{
     BoundParam, Build, CaptureOutcome, Child, ChildEnding, Clock, Conditions, DOCUMENT_FORMAT,
     Evidence, HotpathCapture, Iteration, IterationOutcome, Loss, Measurement, ParamValue,
     ResolvedBuild, RunDocument, RunOutcome, Store,
 };
-use super::{BenchFilter, BenchReader, format_compare, format_single, format_table};
 
 fn scratch(name: &str) -> PathBuf {
     crate::test_scratch::scratch("bench_results", name)
@@ -191,9 +191,9 @@ fn a_read_only_open_creates_nothing_and_refuses_what_a_writer_refuses() {
     assert!(BenchReader::at(&newer, "pbfhogg").is_err());
 
     // A version stamp alone cannot identify a bench store.
-    let current: i64 = Store::open(&path.with_file_name("current.db"))
-        .unwrap()
-        .conn()
+    let current_path = path.with_file_name("current.db");
+    drop(Store::open(&current_path).unwrap());
+    let current: i64 = crate::bench::store_tests::sql(&current_path)
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
     let stamped = path.with_file_name("stamped.db");
@@ -289,8 +289,8 @@ fn a_remote_selection_must_honor_the_literal_uuid_prefix() {
     use std::net::TcpListener;
 
     use crate::bench::remote::{Client, tests::read_request};
-    use crate::bench::store::{Selection, wire};
     use crate::config::ResultsServer;
+    use brokkr_bench_store::{Selection, wire};
 
     let matching = "abcd0123456789abcdef0123456789ab";
     let other = "abc00123456789abcdef0123456789ab";
@@ -440,7 +440,7 @@ fn env_param_and_grep_filters_reach_every_invocation_source() {
         }),
         vec![("cat".into(), 1_000)]
     );
-    use super::store::ParamMatch::{Collection, Scalar};
+    use brokkr_bench_store::ParamMatch::{Collection, Scalar};
     let param = |name: &str, value| BenchFilter {
         params: vec![(name.into(), value)],
         ..filter()
@@ -593,13 +593,13 @@ fn compare_pairs_the_latest_result_per_key_and_names_what_the_key_leaves_out() {
     let a_old = run(1, "cat", 'a', 1_000, 1_000);
     let mut a_new = run(2, "cat", 'a', 2_000, 1_000);
     a_new.iterations[0] = iteration(1_000, None, &serde_json::json!({"nodes": 10}));
-    a_new.build.lockfile = Some(crate::bench::store::Lockfile {
-        source: crate::bench::store::LockSource::Seeded,
+    a_new.build.lockfile = Some(brokkr_bench_store::Lockfile {
+        source: brokkr_bench_store::LockSource::Seeded,
         digest: Some("11111111aaaaaaaaaaaaaaaaaaaaaaaa".into()),
     });
     let mut b = run(3, "cat", 'b', 3_000, 900);
-    b.build.lockfile = Some(crate::bench::store::Lockfile {
-        source: crate::bench::store::LockSource::Live,
+    b.build.lockfile = Some(brokkr_bench_store::Lockfile {
+        source: brokkr_bench_store::LockSource::Live,
         digest: Some("22222222aaaaaaaaaaaaaaaaaaaaaaaa".into()),
     });
     b.config = "[datasets.denmark]\nbbox = \"1,2,3,5\"\n".into();
@@ -788,7 +788,7 @@ fn a_collapsed_arm_is_disclosed_and_an_equal_context_pair_pointed_at() {
 /// chain's end, each view disclosing the name it was stored as.
 #[test]
 fn a_renamed_bench_lists_filters_and_pairs_as_its_new_name() {
-    use super::super::store::{Mark, MarkRequest};
+    use brokkr_bench_store::{Mark, MarkRequest};
     // Renaming onto a name with runs is refused, so `concat`'s run is
     // published after the rename, joining the renamed history.
     let path = scratch("renamed");
@@ -845,7 +845,7 @@ fn a_renamed_bench_lists_filters_and_pairs_as_its_new_name() {
 /// marked under `--hidden`, and a uuid lookup shows one marked regardless.
 #[test]
 fn a_retired_bench_is_hidden_until_asked_for_and_marked_when_shown() {
-    use super::super::store::{Mark, MarkRequest};
+    use brokkr_bench_store::{Mark, MarkRequest};
     let path = scratch("retired");
     let old = run(1, "old", 'a', 1_000, 100);
     publish(
@@ -910,7 +910,7 @@ fn a_retired_bench_is_hidden_until_asked_for_and_marked_when_shown() {
 /// asks for more digits.
 #[test]
 fn an_invocation_summary_pairs_rounds_and_names_what_is_missing() {
-    use super::super::store::{Axis, Phase, Plan, Schedule, Slot, position};
+    use brokkr_bench_store::{Axis, Phase, Plan, Schedule, Slot, position};
     let path = scratch("rounds");
     let plan = Plan {
         axis: Axis::Param {
@@ -983,12 +983,11 @@ fn the_json_view_names_the_result_iteration_and_each_childs_peaks() {
     doc.iterations_requested = 2;
     let mut fast = iteration(200, None, &serde_json::json!({"nodes": 10}));
     let sample = |rss_kb, vm_hwm_kb| {
-        let zeros: serde_json::Map<String, serde_json::Value> =
-            crate::bench::store::Sample::COLUMNS
-                .iter()
-                .map(|c| ((*c).to_owned(), serde_json::json!(0)))
-                .collect();
-        let mut s: crate::bench::store::Sample = serde_json::from_value(zeros.into()).unwrap();
+        let zeros: serde_json::Map<String, serde_json::Value> = brokkr_bench_store::Sample::COLUMNS
+            .iter()
+            .map(|c| ((*c).to_owned(), serde_json::json!(0)))
+            .collect();
+        let mut s: brokkr_bench_store::Sample = serde_json::from_value(zeros.into()).unwrap();
         s.rss_kb = rss_kb;
         s.vm_hwm_kb = vm_hwm_kb;
         s

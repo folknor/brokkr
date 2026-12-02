@@ -310,9 +310,11 @@ pub(crate) fn write<T>(
 
 /// A local store error as an attempt, by the kind it travels as on the
 /// wire: the same latch serves both backends.
-pub(crate) fn local_attempt<T>(result: Result<T, &super::store::StoreError>) -> Result<T, Failure> {
+pub(crate) fn local_attempt<T>(
+    result: Result<T, &brokkr_bench_store::StoreError>,
+) -> Result<T, Failure> {
     result.map_err(|error| {
-        let kind = super::store::wire::Kind::of(error);
+        let kind = brokkr_bench_store::wire::Kind::of(error);
         Failure {
             application: if kind.unapplied() {
                 Application::ProvedUnapplied
@@ -455,7 +457,7 @@ mod tests {
 
     #[test]
     fn a_local_store_error_travels_as_its_wire_kind() {
-        use super::super::store::StoreError;
+        use brokkr_bench_store::StoreError;
         assert_eq!(local_attempt(Ok(())), Ok(()));
         assert_eq!(
             local_attempt::<()>(Err(&StoreError::CommitUncertain("x".into()))),

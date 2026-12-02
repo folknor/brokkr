@@ -3,13 +3,14 @@
 //! The schema is read at load (`crate::config::bench`). Here: the static check
 //! `brokkr check`'s `bench` phase runs (every bench's script read and
 //! compiled, nothing executed), the runner `brokkr bench NAME` drives
-//! (`runner`), the dellingr seam its scripts run through (`lua`), the bench
-//! store with brokkr's adapter to it (`store`, `evidence`), `brokkr results`'
+//! (`runner`), the dellingr seam its scripts run through (`lua`), brokkr's
+//! adapter to the bench store (`evidence`; the store itself is the
+//! `brokkr-bench-store` crate), `brokkr results`'
 //! reading of that store (`results`), the resolved config a script sees
 //! (`view`), the params bound against it (`params`), and the handles a
 //! script's paths reach its children through (`resources`), and the external
 //! programs a call may run in place of the built one (`external`). The store's wire contract
-//! (`store::wire`) is served by the `brokkr-results-server` binary, and
+//! (`brokkr_bench_store::wire`) is served by the `brokkr-results-server` binary, and
 //! `remote` is brokkr's client of it, used in place of the local store when
 //! the user-wide config names a server; `publication` is the retry and
 //! uncertainty latch both share, and `marking` appends the marks `brokkr
@@ -40,12 +41,9 @@ mod resources;
 pub(crate) mod results;
 pub(crate) mod runner;
 pub(crate) mod script_lines;
-pub(crate) mod store;
 #[cfg(test)]
 mod store_tests;
 mod view;
-#[cfg(test)]
-mod wire_tests;
 
 use crate::config::bench::{Bench, BenchScript};
 use std::cell::OnceCell;

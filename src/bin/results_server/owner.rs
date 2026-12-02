@@ -15,7 +15,7 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use crate::store::Store;
+use brokkr_bench_store::Store;
 
 /// The open store with the lock that makes this process its only server.
 pub(crate) struct Owned {

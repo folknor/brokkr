@@ -39,11 +39,12 @@ use super::{
     admit_build, check_measurement, digest_inputs, find, host, iteration_container, not_run,
     prepare, prepare_bench, publish_arm,
 };
-use crate::bench::{lua, params, store, view};
+use crate::bench::{lua, params, view};
 use crate::config::bench::Bench;
 use crate::error::DevError;
 use crate::output;
 use crate::project::Detection;
+use brokkr_bench_store as store;
 use plan::{Grid, Recipe};
 
 /// What makes two builds one: the tree, everything cargo is asked, and the

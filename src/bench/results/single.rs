@@ -6,13 +6,13 @@
 use std::fmt::Write;
 
 use super::super::evidence::{STDERR_DISPLAY_CHARS, stderr_diagnostic_line};
-use super::super::store::{
-    CaptureOutcome, Child, ChildEnding, ExecutableIdentity, IterationOutcome, MarkView,
-    Measurement, RunDocument, RunOutcome, StderrCapture, StderrTail, StoredRun,
-};
 use super::{
     bench_name, hidden_by, hidden_detail, hotpath_report, ms, short_commit, stored_as, timestamp,
     verdict,
+};
+use brokkr_bench_store::{
+    CaptureOutcome, Child, ChildEnding, ExecutableIdentity, IterationOutcome, MarkView,
+    Measurement, RunDocument, RunOutcome, StderrCapture, StderrTail, StoredRun,
 };
 
 type Record = serde_json::Map<String, serde_json::Value>;
@@ -236,7 +236,7 @@ fn context(out: &mut String, run: &StoredRun) {
                 flags.additions.join(" "),
                 flags.placement.as_ref().map_or_else(
                     || "not placed (the build stopped first)".to_owned(),
-                    crate::bench::store::Placement::describe
+                    brokkr_bench_store::Placement::describe
                 )
             ),
         );

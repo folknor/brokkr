@@ -2,7 +2,7 @@
 //! cell before it, and what differs between two result iterations.
 
 use crate::bench::host_trace::{self, Gap, Window};
-use crate::bench::store::{Conditions, HostTrace, Iteration, Reading};
+use brokkr_bench_store::{Conditions, HostTrace, Iteration, Reading};
 
 fn mb(kb: i64) -> String {
     #[allow(clippy::cast_precision_loss)] // a display figure
@@ -40,7 +40,7 @@ fn device_part(w: &Window) -> Option<String> {
     Some(text)
 }
 
-fn cell_name(cell: &crate::bench::store::Cell) -> String {
+fn cell_name(cell: &brokkr_bench_store::Cell) -> String {
     format!(
         "{} {} iteration {} ({})",
         cell.project,
@@ -91,8 +91,8 @@ pub(crate) fn gap_line(trace: &HostTrace) -> String {
 
 /// An iteration's managed reset as one line: what each stage did and what
 /// `FITRIM` reported, which is not what the device discarded.
-pub(crate) fn reset_line(reset: &crate::bench::store::Reset) -> String {
-    use crate::bench::store::ResetStage;
+pub(crate) fn reset_line(reset: &brokkr_bench_store::Reset) -> String {
+    use brokkr_bench_store::ResetStage;
     let stage = |name: &str, s: &ResetStage| match s {
         ResetStage::Ok { ns } => format!(
             "{name} {}",
@@ -252,7 +252,7 @@ pub(crate) fn compare_parts(a: &Iteration, b: &Iteration) -> Vec<String> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use crate::bench::store::{Cell, Cursor, Device, DeviceCounters, DeviceLayer};
+    use brokkr_bench_store::{Cell, Cursor, Device, DeviceCounters, DeviceLayer};
 
     fn counters(written: i64, writes: i64, ticks: i64, discarded: i64) -> DeviceCounters {
         DeviceCounters {
@@ -318,7 +318,7 @@ mod tests {
             reading(19_500_000, counters(8192, 20, 300, 2048)),
         ];
         let iteration = Iteration {
-            outcome: crate::bench::store::IterationOutcome::Completed { verdict: None },
+            outcome: brokkr_bench_store::IterationOutcome::Completed { verdict: None },
             wall_us: Some(1_000_000),
             record: None,
             children: Vec::new(),

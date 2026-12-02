@@ -4,11 +4,11 @@
 //! the stream's run. The whole selection is judged before anything renders.
 
 use crate::bench::evidence::{ChildEvidence, capture_loss, child_evidence};
-use crate::bench::store::{IterationOutcome, RunOutcome, StoredRun};
 use crate::error::DevError;
 use crate::output;
 use crate::output::ConsoleSession;
 use crate::sidecar_fmt::Process;
+use brokkr_bench_store::{IterationOutcome, RunOutcome, StoredRun};
 
 /// One selected child of each selected iteration, its evidence converted.
 pub(super) struct BenchRun {
@@ -176,7 +176,7 @@ impl BenchRun {
         }
     }
 
-    fn child_of(&self, iteration: usize) -> Option<&crate::bench::store::Child> {
+    fn child_of(&self, iteration: usize) -> Option<&brokkr_bench_store::Child> {
         self.run.doc.iterations[iteration].children.get(self.child?)
     }
 
@@ -240,7 +240,7 @@ impl BenchRun {
         ));
         if !matches!(
             child.ending,
-            crate::bench::store::ChildEnding::Exited { code: 0 }
+            brokkr_bench_store::ChildEnding::Exited { code: 0 }
         ) {
             console.sidecar_error(&crate::bench::results::child_ending(&child.ending));
         }

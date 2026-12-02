@@ -2,7 +2,7 @@
 //!
 //! `serve`: one process owns one SQLite file (`--db`). It binds `--listen`,
 //! takes an exclusive lock beside the file, opens and migrates it through
-//! the store's own open, and serves `store::wire` over HTTP/1.1. Store
+//! the store's own open, and serves `brokkr_bench_store::wire` over HTTP/1.1. Store
 //! requests run on one worker thread that alone holds the
 //! connection, so every write is serial under `BEGIN IMMEDIATE`. Nothing
 //! deployment-specific is compiled in: the file and the address are always
@@ -11,16 +11,11 @@
 //! declares and confirms it runs this build, by the executable digest its
 //! identity route reports (`identity.rs`).
 //!
-//! Self-contained like the rustc guard: the store is included by path, the
-//! policy macro comes from the small `brokkr-policy` crate, and nothing else
-//! of the brokkr crate is linked. `reference/results-server.md`
-//! is how it is built; `docs/results-server.md` how to run it.
-
-// The store is shared with the brokkr binary, which uses parts of it this
-// server does not (the read-only open, the local loader).
-#[allow(dead_code, unused_imports)]
-#[path = "../../bench/store/mod.rs"]
-mod store;
+//! Self-contained like the rustc guard: the store is the `brokkr-bench-store`
+//! crate, the policy macro comes from the small `brokkr-policy` crate, and
+//! nothing of the brokkr binary's modules is linked beyond the few files
+//! mounted below. `reference/results-server.md` is how it is built;
+//! `docs/results-server.md` how to run it.
 
 // Standalone diagnostics share the path renderer without a project anchor.
 #[allow(dead_code)]
@@ -67,7 +62,7 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
-use crate::store::wire;
+use brokkr_bench_store::wire;
 
 /// The bench store over HTTP.
 #[derive(Debug, Parser)]
@@ -105,7 +100,7 @@ struct ServeArgs {
 }
 
 /// The HTTP and admission bounds. A client attempt outlasts
-/// `connection` (`store::wire::CONNECTION_DEADLINE`, which brokkr's client
+/// `connection` (`wire::CONNECTION_DEADLINE`, which brokkr's client
 /// reads too) so it sees the server's own answer.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Limits {
@@ -142,7 +137,7 @@ impl Limits {
         connections: limits_policy::DEFAULT_CONNECTIONS,
         in_flight: limits_policy::DEFAULT_IN_FLIGHT,
         budget_bytes: limits_policy::DEFAULT_BUDGET_BYTES,
-        max_request_bytes: store::wire::MAX_REQUEST_BYTES,
+        max_request_bytes: wire::MAX_REQUEST_BYTES,
         queue: limits_policy::DEFAULT_QUEUE,
         head: limits_policy::DEFAULT_HEAD,
         head_buffer_bytes: limits_policy::DEFAULT_HEAD_BUFFER_BYTES,
@@ -151,7 +146,7 @@ impl Limits {
         body: limits_policy::DEFAULT_BODY,
         wait: limits_policy::DEFAULT_WAIT,
         egress: limits_policy::DEFAULT_EGRESS,
-        connection: store::wire::CONNECTION_DEADLINE,
+        connection: wire::CONNECTION_DEADLINE,
     };
 
     const fn phases_fit_connection(self) -> bool {
@@ -270,7 +265,7 @@ fn serve(args: &ServeArgs) -> Result<(), String> {
         let (queue, worker_gone) = worker::start(owned, limits.queue)?;
         log(&format!(
             "serving {path} on {bound}, protocol {}",
-            store::wire::PROTOCOL_VERSION
+            wire::PROTOCOL_VERSION
         ));
         log(&format!(
             "serve limits: {limits:?}; byte reservation permits: {budget}; I/O workers: {io_workers}"

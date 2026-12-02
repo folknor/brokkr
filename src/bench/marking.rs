@@ -10,8 +10,8 @@ use crate::output::ConsoleSession;
 use std::time::SystemTime;
 
 use super::publication::{self, Subject};
-use super::store::{self, Mark, MarkRequest, Marked};
 use crate::error::DevError;
+use brokkr_bench_store::{self as store, Mark, MarkRequest, Marked};
 
 /// A mark as `brokkr results` was asked for it. A run is named as the user
 /// gave it, a uuid prefix, until [`MarkAction::resolved`] replaces it with

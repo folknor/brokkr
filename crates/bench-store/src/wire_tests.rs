@@ -1,15 +1,13 @@
-//! The store's wire contract (`store::wire`) without HTTP: the frozen
-//! encoding of the current protocol, the strictness of what it decodes, `serve`'s
-//! mapping of every store answer, and the failure envelope a client reads.
+//! The store's wire contract (`wire`) without HTTP: the frozen encoding of
+//! the current protocol, the strictness of what it decodes, `serve`'s
+//! mapping of the store's answers, and the failure envelope a client reads.
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::store::wire::{
-    self, Answer, Failure, Kind, PROTOCOL_VERSION, Request, SHIPPED_PROTOCOLS,
-};
-use super::store::{
+use crate::wire::{self, Answer, Failure, Kind, PROTOCOL_VERSION, Request, SHIPPED_PROTOCOLS};
+use crate::{
     BoundParam, Build, CacheFile, CacheMode, CachePreparation, CaptureOutcome, Child, ChildEnding,
     Clock, Conditions, DOCUMENT_FORMAT, Evidence, Executable, ExecutableIdentity, HotpathCapture,
     Iteration, IterationOutcome, Loss, Mark, MarkOrigin, MarkRequest, MarkView, Marked,
@@ -126,7 +124,7 @@ fn frozen_child() -> Child {
         }),
         measured: true,
         cache: Some(frozen_cache()),
-        boot: Some(crate::bench::store::ChildBootInterval {
+        boot: Some(crate::ChildBootInterval {
             launch_us: i64::MAX,
             interval_us: Some(1_700),
         }),
@@ -222,7 +220,7 @@ fn frozen_document() -> RunDocument {
             cpu_governor: None,
             avail_memory_mb: Some(64_000),
             captured_env: BTreeMap::from([("MALLOC_ARENA_MAX".into(), "2".into())]),
-            previous_command: Some(super::store::PreviousCommand {
+            previous_command: Some(crate::PreviousCommand {
                 command: "[\"brokkr\",\"check\"]".into(),
                 ended_unix_s: 1_761_999_990,
                 elapsed_ms: None,
@@ -239,12 +237,12 @@ fn frozen_document() -> RunDocument {
                 features: vec!["default".into(), "hotpath".into()],
             }),
             artifact: Some("00112233445566778899aabbccddeeff".into()),
-            lfs_pointers: Some(vec![super::store::LfsPointer {
+            lfs_pointers: Some(vec![crate::LfsPointer {
                 path: "data/feed.csv".into(),
                 oid: format!("sha256:{}", "ab".repeat(32)),
             }]),
-            lockfile: Some(super::store::Lockfile {
-                source: super::store::LockSource::Seeded,
+            lockfile: Some(crate::Lockfile {
+                source: crate::LockSource::Seeded,
                 digest: Some("ffeeddccbbaa99887766554433221100".into()),
             }),
             rustflags: Some(frozen_rustflags()),
@@ -278,10 +276,10 @@ fn frozen_document() -> RunDocument {
             host: Some(frozen_host()),
             reset: Some(frozen_reset()),
         }],
-        schedule: Some(super::store::Schedule {
+        schedule: Some(crate::Schedule {
             invocation: "fe".repeat(16),
-            plan: super::store::Plan {
-                axis: super::store::Axis::Param {
+            plan: crate::Plan {
+                axis: crate::Axis::Param {
                     name: "tool".into(),
                 },
                 competitors: vec!["pbfhogg".into(), "osmium".into()],
@@ -289,22 +287,22 @@ fn frozen_document() -> RunDocument {
                 rounds: 4,
                 builds: vec![vec![0, 0], vec![1, 1]],
             },
-            slot: super::store::Slot {
+            slot: crate::Slot {
                 workload: 1,
                 competitor: 0,
                 round: 3,
                 position: 1,
             },
-            phase: super::store::Phase::Measure,
+            phase: crate::Phase::Measure,
         }),
     }
 }
 
 /// The protocol's `rustflags` fixture, frozen with it.
-fn frozen_rustflags() -> super::store::Rustflags {
-    super::store::Rustflags {
+fn frozen_rustflags() -> crate::Rustflags {
+    crate::Rustflags {
         additions: vec!["-Cllvm-args=-align-loops=64".into()],
-        placement: Some(super::store::Placement::Config {
+        placement: Some(crate::Placement::Config {
             args: vec![
                 "--config".into(),
                 "build.rustflags=[\"-Cllvm-args=-align-loops=64\"]".into(),
@@ -317,15 +315,15 @@ fn frozen_rustflags() -> super::store::Rustflags {
 /// reading part present and absent. Frozen with the protocol.
 /// A completed `trim-v1` reset, every stage shape but `failed` (which the
 /// stage enum's encoding covers the same way).
-fn frozen_reset() -> super::store::Reset {
-    super::store::Reset {
-        procedure: super::store::RESET_TRIM_V1.to_owned(),
+fn frozen_reset() -> crate::Reset {
+    crate::Reset {
+        procedure: crate::RESET_TRIM_V1.to_owned(),
         path: "/scratch/bench-iterations/.brokkr-iteration-x".to_owned(),
         target: Some("259:2".to_owned()),
         fsid: Some("0123456789abcdef".to_owned()),
         lock_seen: true,
-        sync: super::store::ResetStage::Ok { ns: 1_500 },
-        trim: super::store::ResetStage::Ok { ns: 90_000 },
+        sync: crate::ResetStage::Ok { ns: 1_500 },
+        trim: crate::ResetStage::Ok { ns: 90_000 },
         reported_bytes: Some(4096),
         refused: None,
         malformed: None,
@@ -338,8 +336,8 @@ fn frozen_reset() -> super::store::Reset {
     }
 }
 
-fn frozen_host() -> super::store::HostTrace {
-    use super::store::{Cell, Cursor, Device, DeviceCounters, DeviceLayer, Reading};
+fn frozen_host() -> crate::HostTrace {
+    use crate::{Cell, Cursor, Device, DeviceCounters, DeviceLayer, Reading};
     let counters = DeviceCounters {
         sectors_written: 4_096,
         writes_completed: 10,
@@ -360,7 +358,7 @@ fn frozen_host() -> super::store::HostTrace {
         layer: DeviceLayer::Mapped,
         diskseq: Some(9),
     };
-    super::store::HostTrace {
+    crate::HostTrace {
         boot_id: Some("5e1f".into()),
         device: Some(device.clone()),
         previous: Some(Cursor::Ended {
@@ -446,11 +444,11 @@ fn frozen_filter() -> RunFilter {
         params: vec![
             (
                 "osc".into(),
-                super::store::ParamMatch::Collection(vec!["12".into(), "10".into()]),
+                crate::ParamMatch::Collection(vec!["12".into(), "10".into()]),
             ),
             (
                 "dataset".into(),
-                super::store::ParamMatch::Scalar("denmark".into()),
+                crate::ParamMatch::Scalar("denmark".into()),
             ),
         ],
         grep: vec!["--jobs".into()],
@@ -669,8 +667,19 @@ fn the_protocol_refuses_what_it_does_not_define() {
     refuses::<Answer>(r#"{"has_runs": true, "extra": 1}"#);
 }
 
+/// A fresh store under this crate's gitignored `target/test-tmp/`, one
+/// directory per process and test name, removed first if an earlier run of
+/// the same process id left it behind.
 fn store(name: &str) -> Store {
-    let dir = crate::test_scratch::scratch("bench_wire", name);
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target/test-tmp/bench-wire")
+        .join(format!("{}-{name}", std::process::id()));
+    match std::fs::remove_dir_all(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => panic!("cannot clear {dir:?}: {e}"),
+    }
+    std::fs::create_dir_all(&dir).unwrap();
     Store::open(&dir.join("bench.db")).unwrap()
 }
 
@@ -827,20 +836,24 @@ fn the_failure_envelope_is_tolerant_but_never_claims_more_than_it_proves() {
     );
     assert_eq!(envelope("<html>Bad Gateway</html>"), None);
 
-    for kind in [
-        Kind::Refused,
-        Kind::Conflict,
-        Kind::Failed,
-        Kind::CommitUncertain,
+    // Each store error's kind, and whether a client reading it may conclude
+    // the write did not apply: only a commit that errored is uncertain.
+    for (error, kind, unapplied) in [
+        (StoreError::Refused("m".into()), Kind::Refused, true),
+        (
+            StoreError::Conflict { uuid: "ab".into() },
+            Kind::Conflict,
+            true,
+        ),
+        (StoreError::Failed("m".into()), Kind::Failed, true),
+        (
+            StoreError::CommitUncertain("m".into()),
+            Kind::CommitUncertain,
+            false,
+        ),
     ] {
-        let error = match kind {
-            Kind::Refused => StoreError::Refused("m".into()),
-            Kind::Conflict => StoreError::Conflict { uuid: "ab".into() },
-            Kind::Failed => StoreError::Failed("m".into()),
-            _ => StoreError::CommitUncertain("m".into()),
-        };
-        let failure = Failure::new(Kind::of(&error), "m");
-        let read = failure.classify_attempt();
-        assert_eq!(read.unapplied, !error.outcome_uncertain(), "{kind:?}");
+        assert_eq!(Kind::of(&error), kind, "{error}");
+        let read = Failure::new(kind, "m").classify_attempt();
+        assert_eq!(read.unapplied, unapplied, "{kind:?}");
     }
 }

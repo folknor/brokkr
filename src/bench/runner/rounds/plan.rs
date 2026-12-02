@@ -5,9 +5,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::Entry;
-use crate::bench::{params, store};
+use crate::bench::params;
 use crate::config::bench::Bench;
 use crate::error::DevError;
+use brokkr_bench_store as store;
 
 /// One planned cell's recipe: which bench, which of its arms, which commit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

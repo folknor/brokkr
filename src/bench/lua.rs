@@ -55,7 +55,7 @@ use ::dellingr::{ArgCount, LuaType, RetCount, RustFnHandle, State};
 use super::evidence::{STDERR_DISPLAY_CHARS, stderr_diagnostic_line};
 use super::json;
 use super::script_lines::LineMap;
-pub(crate) use super::store::CacheMode;
+pub(crate) use brokkr_bench_store::CacheMode;
 
 brokkr_policy::declare! {
     pub(crate) LUA_POLICIES in "src/bench/lua.rs" {
@@ -476,7 +476,7 @@ pub(crate) struct StartFailure {
 /// What a marked call's result carries of its capture: `hotpath_status`
 /// always, `hotpath` the report as Lua values when captured, and
 /// `hotpath_error` the reason when invalid or unreadable.
-pub(crate) type Capture = super::store::CaptureOutcome<Value>;
+pub(crate) type Capture = brokkr_bench_store::CaptureOutcome<Value>;
 
 /// Why a builtin ended the sample.
 #[derive(Debug, Clone, PartialEq, Eq)]

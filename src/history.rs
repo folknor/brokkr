@@ -9,10 +9,11 @@ use std::sync::LazyLock;
 use regex::Regex;
 use rusqlite::{Connection, OptionalExtension};
 
-use crate::bench::store::{PreviousCommand, search::Substring};
-use crate::db::{like, store};
+use crate::db::store;
 use crate::error::DevError;
 use crate::git::ShortCommit;
+use brokkr_bench_store::PreviousCommand;
+use brokkr_sqlite::search::{Substring, contains_pattern};
 
 // ---------------------------------------------------------------------------
 // Schema
@@ -278,7 +279,7 @@ impl HistoryDb {
         let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
 
         if let Some(cmd) = filter.command.as_ref().filter(|cmd| !cmd.is_empty()) {
-            params.push(Box::new(like::contains_pattern(cmd)));
+            params.push(Box::new(contains_pattern(cmd)));
             clauses.push(Substring::AsciiInsensitive(params.len()).argv_or_joined("command"));
         }
         if let Some(ref project) = filter.project {

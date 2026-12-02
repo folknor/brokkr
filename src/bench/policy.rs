@@ -18,8 +18,8 @@ use std::time::Duration;
 
 use super::lua::{Abort, CallOptions, CallOutcome, HandleRef, Word};
 use super::resources::{self, Handle};
-use super::store::CacheMode;
 use crate::reservations::Access;
+use brokkr_bench_store::CacheMode;
 
 /// Every handle an iteration gave out, by the index the script's table
 /// carries: the inputs first, in the order the args number them.

@@ -28,7 +28,7 @@ The `docs/` files are also compiled into the binary as `brokkr man <topic>` (bar
 - `docs/commands/bench.md` - `brokkr bench NAME`: running a script bench, its builtins, what a run stores.
 - `docs/commands/measure.md` - the sidecar profiler, the marker FIFO, `brokkr sidecar`, and the read-only typed history.
 - `docs/commands/output-channels.md` - where a run's output goes.
-- `reference/bench-store.md` - the store of script-bench runs and the results server wire contract. Read before changing `src/bench/store/`.
+- `reference/bench-store.md` - the store of script-bench runs and the results server wire contract. Read before changing `crates/bench-store/`.
 - `reference/results-server.md` - how `brokkr-results-server` is built. Read before changing `src/bin/results_server/`. Running it: `docs/results-server.md`.
 - `reference/measure-harness.md` - the child supervisor, sidecar internals and the test-only writers of the typed history. Read before changing `src/sidecar.rs` or the writers in `src/db/`.
 - `reference/bench-resources.md` - what a script-bench iteration owns: leases, admission, handles, placement. Read before changing `src/reservations/iteration.rs` or `src/bench/resources.rs`.
@@ -50,8 +50,8 @@ A workspace rooted at the `brokkr` package: the `brokkr` binary, plus the `brokk
 - `src/launch/` - how `run` launches a program: cargo runs it through the embedded static `brokkr-launch` helper (`helper_main.rs`, compiled by `build.rs`, not a cargo target).
 - `src/lock/`, `src/hold.rs`, `src/guard.rs`, `src/stray.rs`, `src/test_orphans.rs` - the global lock, compile capability, rustc guard and reapers. `crates/lock/` (`brokkr_lock`) is the protocol the holder and the guard share: wire literals, tokens, the flock probe, the lock layout and the HOME rules.
 - `crates/policy/` (`brokkr_policy`) - the `declare!` macro and the `Policy` and `Value` types every policy catalogue uses; `src/policy.rs` is the CLI's index over the catalogues.
-- `crates/sqlite/` (`brokkr_sqlite`) - the SQLite lifecycle every store shares: connection policy, ownership stamps, journal modes, transactions. `crates/cargo-flags/` (`brokkr_cargo_flags`) - Cargo's flags-value codec, shared by `src/rustflags.rs` and the bench store.
-- `src/db/`, `src/sidecar.rs` - the sidecar profiler and the read-only typed result stores; `src/bench/store/` is the per-user store of script-bench runs, served over HTTP by `src/bin/results_server/` and reached by `src/bench/remote.rs`.
+- `crates/sqlite/` (`brokkr_sqlite`) - the SQLite lifecycle every store shares: connection policy, ownership stamps, journal modes, transactions, and the literal search predicates and `LIKE` patterns. `crates/cargo-flags/` (`brokkr_cargo_flags`) - Cargo's flags-value codec, shared by `src/rustflags.rs` and the bench store.
+- `src/db/`, `src/sidecar.rs` - the sidecar profiler and the read-only typed result stores. `crates/bench-store/` (`brokkr_bench_store`) is the per-user store of script-bench runs and its wire contract, served over HTTP by `src/bin/results_server/` and reached by `src/bench/remote.rs`.
 - `src/bench/` - script benches: `runner/` runs `brokkr bench NAME`, `lua.rs` is the only seam to the dellingr VM.
 - `src/<project>/` - project-specific commands (only the visual projects have one).
 

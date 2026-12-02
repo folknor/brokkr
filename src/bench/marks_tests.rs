@@ -5,8 +5,8 @@
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
-use super::store::{Mark, MarkRequest, Marked, Revision, RunFilter, Store, StoreError};
 use super::store_tests::document;
+use brokkr_bench_store::{Mark, MarkRequest, Marked, Revision, RunFilter, Store, StoreError};
 
 fn store(name: &str) -> Store {
     let dir = crate::test_scratch::scratch("bench_marks", name);

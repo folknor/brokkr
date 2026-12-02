@@ -26,9 +26,9 @@ use std::time::Duration;
 
 use super::BenchArgs;
 use crate::bench::remote::tests::{identity_body, read_request};
-use crate::bench::store::{self, wire};
 use crate::error::DevError;
 use crate::project::Detection;
+use brokkr_bench_store::{self as store, wire};
 
 const MAIN_RS: &str = r#"use std::process::Command;
 
@@ -493,7 +493,7 @@ fn documents(store: &store::Store, project: &str) -> Vec<store::RunDocument> {
         .unwrap()
         .uuids
         .iter()
-        .map(|uuid| store.load(uuid).unwrap().unwrap())
+        .map(|uuid| store.run(uuid, true).unwrap().unwrap().doc)
         .collect();
     runs.sort_by_key(|run| (run.bench.clone(), mode(run).to_owned()));
     runs

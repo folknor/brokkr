@@ -8,9 +8,10 @@
 use std::path::Path;
 
 use super::RunId;
-use super::like::{ESCAPE, prefix_pattern, require_prefix};
+use super::like::require_prefix;
 use crate::error::DevError;
 use crate::output::Ending;
+use brokkr_sqlite::search::{LIKE_ESCAPE as ESCAPE, prefix_pattern};
 use rusqlite::OptionalExtension;
 
 // ---------------------------------------------------------------------------

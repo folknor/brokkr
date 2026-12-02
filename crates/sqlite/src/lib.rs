@@ -1,6 +1,10 @@
 //! Connection setup, ownership stamps, checked journal modes and transactions
 //! shared by brokkr's SQLite stores: the bench store (and so the results
 //! server) and the CLI's typed history. `rusqlite` types cross this API.
+//! [`search`] holds the literal search predicates and `LIKE` patterns their
+//! queries build.
+
+pub mod search;
 
 use std::fmt;
 use std::io;

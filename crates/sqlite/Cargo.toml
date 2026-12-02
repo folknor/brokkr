@@ -1,5 +1,6 @@
 # The SQLite lifecycle brokkr's stores share: connection policy, ownership
-# stamps, checked journal modes and rollback-reporting transactions. Used by
+# stamps, checked journal modes and rollback-reporting transactions, and the
+# literal search predicates and LIKE patterns their queries build. Used by
 # the bench store (and so brokkr-results-server) and by the CLI's typed
 # history.
 [package]

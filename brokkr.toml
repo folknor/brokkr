@@ -207,20 +207,18 @@ exclude = ["src/bench/lua.rs"]
 region = "code"
 message = "reach the dellingr crate through src/bench/lua.rs"
 
-# The bench store is self-contained (its direct dependencies are std,
-# rusqlite, serde, serde_json, xxhash-rust, brokkr-policy, brokkr-sqlite and
-# brokkr-cargo-flags), so brokkr-results-server includes it by path and serves
-# the same document, validation, migration chain, transaction and wire. The
-# rule checks only for `crate::` and the HTTP namespaces below, not that
-# dependency list: it holds the store off brokkr's own modules and off both HTTP stacks, the
-# server's and brokkr's client, which the wire must not need; anything
-# brokkr-specific belongs in src/bench/evidence.rs, server HTTP in
-# src/bin/results_server/, client HTTP in src/bench/remote.rs.
-[[textlint]]
-name = "bench-store-self-contained"
-pattern = '\bcrate::|\b(?:tokio|hyper|hyper_util|http_body_util|ureq)::'
-paths = ["src/bench/store/**/*.rs"]
-message = "the bench store reaches no brokkr module and no HTTP crate; put brokkr-specific code in src/bench/evidence.rs, server HTTP in src/bin/results_server/ and client HTTP in src/bench/remote.rs"
+# The bench store crate is a leaf: brokkr and brokkr-results-server share
+# its document, validation, migration chain, transaction and wire, so its
+# direct dependencies are this list and nothing else, of every kind. No HTTP
+# stack, the server's or brokkr's client, which the wire must not need, and
+# no brokkr package beyond the three shared crates; anything brokkr-specific
+# belongs in src/bench/evidence.rs, server HTTP in src/bin/results_server/,
+# client HTTP in src/bench/remote.rs. The rule judges direct edges by
+# package name only.
+[[dependency_rule]]
+name = "bench-store-is-a-leaf"
+from = "brokkr-bench-store"
+allow = ["brokkr-policy", "brokkr-sqlite", "brokkr-cargo-flags", "rusqlite", "serde", "serde_json", "toml", "xxhash-rust"]
 
 # The probe builds this tree's guard in the checkout's
 # `.brokkr/guard-decision-probe/` cache and exercises Rust-encoded records in a
@@ -332,12 +330,12 @@ message = "keep the original I/O error as a source and attach context through De
 name = "catalogued-time-budgets-have-one-owner"
 pattern = '\bDuration\s*::\s*(?:new|from_\w+)\s*\(\s*[0-9]'
 paths = [
+    "crates/bench-store/src/schema.rs",
+    "crates/bench-store/src/wire.rs",
     "src/bench/lua.rs",
     "src/bench/publication.rs",
     "src/bench/remote.rs",
     "src/bench/runner/host.rs",
-    "src/bench/store/schema.rs",
-    "src/bench/store/wire.rs",
     "src/cargo_env.rs",
     "src/check_cmd/conventions.rs",
     "src/check_cmd/serial_lane.rs",

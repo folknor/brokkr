@@ -216,6 +216,7 @@ dependencies = [
 name = "brokkr"
 version = "0.1.0"
 dependencies = [
+ "brokkr-bench-store",
  "brokkr-cargo-flags",
  "brokkr-lock",
  "brokkr-policy",
@@ -249,6 +250,20 @@ dependencies = [
  "toml_edit",
  "unicode-ident",
  "ureq",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "brokkr-bench-store"
+version = "0.1.0"
+dependencies = [
+ "brokkr-cargo-flags",
+ "brokkr-policy",
+ "brokkr-sqlite",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "toml",
  "xxhash-rust",
 ]
 

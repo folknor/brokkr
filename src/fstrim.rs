@@ -24,11 +24,11 @@ use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
-use crate::bench::store::Reset;
 use crate::build_info::companions::{FSTRIM, FSTRIM_PATH};
 use crate::error::DevError;
 use crate::output::child::{ChildLimit, Ending};
 use crate::process::exec_fd::{clear_close_on_exec, duplicate_for_child};
+use brokkr_bench_store::Reset;
 
 #[path = "fstrim_wire.rs"]
 mod wire;
@@ -296,7 +296,7 @@ fn run_helper(
 }
 
 /// One stage the helper reported, as the bench store keeps it.
-pub(crate) use crate::bench::store::ResetStage as Stage;
+pub(crate) use brokkr_bench_store::ResetStage as Stage;
 
 /// What one trim of one filesystem did, as the helper reported it.
 #[derive(Debug, Clone)]
@@ -356,7 +356,7 @@ impl Trim {
         ended_us: Option<i64>,
     ) -> Reset {
         Reset {
-            procedure: crate::bench::store::RESET_TRIM_V1.to_owned(),
+            procedure: brokkr_bench_store::RESET_TRIM_V1.to_owned(),
             path: path.display().to_string(), // display-contract: stored reset path
             target: self.target.clone(),
             fsid: self.fsid.clone(),

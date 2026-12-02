@@ -5,12 +5,12 @@
 
 use super::select;
 use crate::bench::results::tests::run;
-use crate::bench::store::{
-    Child, IterationOutcome, Record, RunDocument, RunOutcome, SinkEnd, StoredRun,
-};
 use crate::output::ConsoleSession;
 use crate::sidecar::SinkEndKind;
 use crate::sidecar_fmt::Process;
+use brokkr_bench_store::{
+    Child, IterationOutcome, Record, RunDocument, RunOutcome, SinkEnd, StoredRun,
+};
 
 fn stored(doc: RunDocument) -> StoredRun {
     StoredRun {

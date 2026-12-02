@@ -66,7 +66,7 @@ impl Process {
 /// `child_zero` is the child's clock zero on the trace's boot clock.
 #[derive(Clone, Copy)]
 pub(crate) struct HostProjection<'a> {
-    pub trace: &'a crate::bench::store::HostTrace,
+    pub trace: &'a brokkr_bench_store::HostTrace,
     pub child_zero: crate::boot_clock::BootInstant,
 }
 

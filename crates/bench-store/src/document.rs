@@ -457,7 +457,7 @@ pub struct Reset {
 impl Reset {
     /// The success spelling in existing reset documents. Live trims use
     /// the supervisor's typed ending before serializing it to this field.
-    pub(crate) const EXIT_SUCCESS: &str = "exit 0";
+    pub const EXIT_SUCCESS: &str = "exit 0";
 
     /// Whether the record itself shows a completed procedure: both stages
     /// ok, a target, its fsid and the returned length, no refusal or
@@ -860,7 +860,7 @@ impl CachePreparation {
 }
 
 brokkr_policy::declare! {
-    pub(crate) DOCUMENT_POLICIES in "src/bench/store/document.rs" {
+    pub DOCUMENT_POLICIES in "crates/bench-store/src/document.rs" {
         /// The most raw stderr bytes one child's stored tail holds.
         pub const STDERR_TAIL_BYTES: Bytes(usize) = 64 * 1024;
         "Bench per-child stderr tail cap";
@@ -876,10 +876,10 @@ brokkr_policy::declare! {
         const RUN_COUNTERS: Count(usize) = 20_000;
         "Run-wide sidecar counter cap";
         /// Maximum raw or serialized bytes of one hotpath report.
-        pub(crate) const REPORT_BYTES: Bytes(usize) = 16 * 1024 * 1024;
+        pub const REPORT_BYTES: Bytes(usize) = 16 * 1024 * 1024;
         "Bench per-child report cap";
         /// Maximum serialized hotpath report bytes in one run.
-        pub(crate) const RUN_REPORT_BYTES: Bytes(usize) = 128 * 1024 * 1024;
+        pub const RUN_REPORT_BYTES: Bytes(usize) = 128 * 1024 * 1024;
         "Bench run-wide report cap";
     }
 }
@@ -967,7 +967,7 @@ pub enum CaptureOutcome<T = serde_json::Value> {
 /// The status names shared by the script result and the SQLite codec.
 /// Historical migration SQL keeps its original literal constraints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CaptureStatus {
+pub enum CaptureStatus {
     Captured,
     Missing,
     Invalid,
@@ -976,7 +976,7 @@ pub(crate) enum CaptureStatus {
 }
 
 impl CaptureStatus {
-    pub(crate) fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Captured => "captured",
             Self::Missing => "missing",
@@ -1000,7 +1000,7 @@ impl CaptureStatus {
 }
 
 impl<T> CaptureOutcome<T> {
-    pub(crate) fn status(&self) -> CaptureStatus {
+    pub fn status(&self) -> CaptureStatus {
         match self {
             Self::Captured { .. } => CaptureStatus::Captured,
             Self::Missing => CaptureStatus::Missing,
@@ -1010,7 +1010,7 @@ impl<T> CaptureOutcome<T> {
         }
     }
 
-    pub(crate) fn reason(&self) -> Option<&str> {
+    pub fn reason(&self) -> Option<&str> {
         match self {
             Self::Invalid { reason } | Self::Unreadable { reason } => Some(reason),
             _ => None,
@@ -1179,7 +1179,8 @@ macro_rules! define_sample {
         }
 
         impl Sample {
-            /// Every value column, in the order [`Self::values`] gives them.
+            /// Every value column, in the order the store writes and reads
+            /// them.
             pub const COLUMNS: &'static [&'static str] =
                 &["timestamp_us", $(stringify!($field)),+];
 
@@ -1640,7 +1641,7 @@ impl Iteration {
 }
 
 /// Compact serialized size, capped without allocating another report.
-pub(crate) fn report_len(report: &serde_json::Value, limit: usize) -> Option<usize> {
+pub fn report_len(report: &serde_json::Value, limit: usize) -> Option<usize> {
     struct Count(usize);
 
     impl std::io::Write for Count {

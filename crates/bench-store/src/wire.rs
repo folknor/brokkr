@@ -17,17 +17,8 @@ use super::list::{RunFilter, Selection, StoredRun};
 use super::marks::{MarkRequest, Marked, Revision};
 use super::{Published, StoreError};
 
-#[allow(
-    dead_code,
-    reason = "the wire server runs in brokkr-results-server and CLI tests"
-)]
 mod server;
-pub(crate) use server::WIRE_SERVER_POLICIES;
-#[allow(
-    unused_imports,
-    reason = "the results server imports these through the shared wire module"
-)]
-pub use server::{MAX_REQUEST_BYTES, PATH, Reply, serve};
+pub use server::{MAX_REQUEST_BYTES, PATH, Reply, WIRE_SERVER_POLICIES, serve};
 
 /// The protocol both sides speak. A request naming another is refused.
 pub const PROTOCOL_VERSION: u32 = 16;
@@ -65,7 +56,6 @@ pub struct Identity {
 }
 
 impl Identity {
-    #[allow(dead_code, reason = "the results server writes the identity")]
     pub fn for_server(version: &str, build: Option<String>, stamp: Option<String>) -> Self {
         Self {
             server: SERVER.to_owned(),
@@ -102,7 +92,6 @@ impl Identity {
             .transpose()
     }
 
-    #[allow(dead_code, reason = "deploy verifies the probe and executable digest")]
     pub fn build_for_probe(&self, probe: &str) -> Result<String, &'static str> {
         if self.probe.as_ref().and_then(serde_json::Value::as_str) != Some(probe) {
             return Err("its answer was not made for this probe");
@@ -115,7 +104,6 @@ impl Identity {
             .ok_or("it reports no build")
     }
 
-    #[allow(dead_code, reason = "the results server writes the identity")]
     pub fn encode(&self, probe: Option<String>) -> Result<Vec<u8>, serde_json::Error> {
         let mut answer = self.clone();
         answer.probe = probe.map(Into::into);
@@ -130,10 +118,9 @@ fn present_stamp<'de, D: serde::Deserializer<'de>>(
 }
 
 brokkr_policy::declare! {
-    pub(crate) WIRE_POLICIES in "src/bench/store/wire.rs" {
+    pub WIRE_POLICIES in "crates/bench-store/src/wire.rs" {
         /// How long the server keeps one connection, head to the last byte of its
         /// answer. The client has its own whole-operation deadline.
-        #[allow(dead_code, reason = "the HTTP server enforces the connection deadline")]
         pub const CONNECTION_DEADLINE: Seconds = 300;
         "Results server whole-connection deadline";
     }
@@ -167,7 +154,7 @@ pub enum Request {
 }
 
 /// Serialize the publish envelope from an existing document without cloning it.
-pub(crate) fn publication(document: &RunDocument) -> impl Serialize + '_ {
+pub fn publication(document: &RunDocument) -> impl Serialize + '_ {
     #[derive(Serialize)]
     #[serde(rename_all = "snake_case")]
     enum Borrowed<'a> {

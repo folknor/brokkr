@@ -1,0 +1,29 @@
+# The bench store: persistence, schema, the run document and the wire
+# contract, shared by brokkr and brokkr-results-server. Its direct
+# dependencies are an allow-list (`bench-store-is-a-leaf` in brokkr.toml):
+# no HTTP stack, no brokkr module.
+[package]
+name = "brokkr-bench-store"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+brokkr-policy = { path = "../policy" }
+brokkr-sqlite = { path = "../sqlite" }
+brokkr-cargo-flags = { path = "../cargo-flags" }
+rusqlite.workspace = true
+serde = { workspace = true, features = ["derive"] }
+# float_roundtrip: stored records and reports decode as the CLI decodes them,
+# whichever package the store is built for.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+# A recorded `--config` rustflags placement is a TOML list.
+toml.workspace = true
+xxhash-rust = { workspace = true, features = ["xxh3"] }
+
+[lints]
+workspace = true

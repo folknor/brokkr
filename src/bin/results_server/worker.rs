@@ -27,8 +27,8 @@ use tokio::sync::{OwnedSemaphorePermit, oneshot};
 use tokio::time::Instant;
 
 use crate::owner::Owned;
-use crate::store::Store;
-use crate::store::wire::{self, Kind, Reply};
+use brokkr_bench_store::Store;
+use brokkr_bench_store::wire::{self, Kind, Reply};
 
 pub(crate) struct Admission {
     pub(crate) _slot: OwnedSemaphorePermit,

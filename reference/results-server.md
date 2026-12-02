@@ -9,18 +9,18 @@ Deploy covers the deploy subcommand.
 
 ## Shape
 
-The server is a third bin target of this crate, beside `brokkr` and
-`brokkr-rustc-guard`, and like the guard it's self-contained. It includes
-`src/bench/store/` by path (`#[path = "../../bench/store/mod.rs"] mod
-store;`, which keeps the store's own submodules beside its `mod.rs`), and
-likewise `src/elf_section.rs` and `src/fs_regular.rs` (the
-regular-file opens brokkr's `fs_probe` re-exports). Of brokkr's
-workspace crates it uses only the store's: `brokkr-policy`, the declaration
-macro the store and the server's policy files call, and `brokkr-sqlite` and
-`brokkr-cargo-flags`, which the store depends on. It uses nothing else of
-brokkr. The included copies have parts only brokkr uses (the store's
-read-only open and local loader, the unbounded regular open), so they take a
-dead-code allowance on their own modules alone.
+The server is a bin target of the root `brokkr` package, beside `brokkr`
+and `brokkr-rustc-guard`, and like the guard it's self-contained. The store
+is the `brokkr-bench-store` crate (`reference/bench-store.md`, The seam),
+which the server depends on. It includes `src/elf_section.rs`,
+`src/output/paths.rs`, `src/fs_regular.rs` (the regular-file opens
+brokkr's `fs_probe` re-exports) and its two policy files by path. Of
+brokkr's workspace crates it uses the store and what the store uses:
+`brokkr-policy`, the declaration macro the store and the server's policy
+files call, and `brokkr-sqlite` and `brokkr-cargo-flags`. It uses nothing
+else of brokkr. The included copies have parts only brokkr uses (the
+unbounded regular open, path rendering the server doesn't need), so they
+take a dead-code allowance on their own modules alone.
 
 It isn't a brokkr subcommand. A server is a long-running process with its
 own lifecycle, run by whoever hosts one, and brokkr's global lock, project
@@ -353,8 +353,8 @@ HTTP responses, and an injected clock and launcher.
 - the answers that don't count
 - declaration bounds, symlinks, invalid fields and an unrepresentable deadline
 
-The wire without HTTP is tested in `src/bench/wire_tests.rs`, in the main
-crate.
+The wire without HTTP is tested in the store crate
+(`crates/bench-store/src/wire_tests.rs`).
 
 The loopback and deploy tests share `test_scratch.rs`. Each process flocks
 its own `run-TOKEN` directory under `target/test-tmp/results-server/` for

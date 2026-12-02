@@ -28,7 +28,7 @@ pub(crate) struct ResultsQuery {
     pub(crate) filter: QueryFilter,
     /// `--param NAME=VALUE`: script-bench runs only, so a non-empty list
     /// excludes every typed row.
-    pub(crate) params: Vec<(String, crate::bench::store::ParamMatch)>,
+    pub(crate) params: Vec<(String, brokkr_bench_store::ParamMatch)>,
     pub(crate) top: usize,
     /// `--hidden`: script-bench runs that marks hide are listed and compared
     /// too. Typed rows are not marked, so it leaves them as they are.

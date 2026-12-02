@@ -31,8 +31,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, oneshot};
 
 use crate::Limits;
-use crate::store::wire::{self, Kind, Reply};
 use crate::worker::{Admission, EnqueueError, Queue};
+use brokkr_bench_store::wire::{self, Kind, Reply};
 
 /// Validate the wire header name at compile time.
 const PROTOCOL_HEADER: HeaderName = HeaderName::from_static(wire::PROTOCOL_HEADER);

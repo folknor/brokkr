@@ -15,10 +15,10 @@
 //! recipe and the entry that chose it.
 
 use super::Revisions;
-use crate::bench::store;
 use crate::config::bench::{Bench, BuildRecipe};
 use crate::error::DevError;
 use crate::output::ConsoleSession;
+use brokkr_bench_store as store;
 
 /// The recipe one bench builds at one commit under test.
 #[derive(Debug, Clone, Copy)]

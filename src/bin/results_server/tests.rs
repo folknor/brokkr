@@ -15,12 +15,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::Limits;
-use crate::store::wire::{self, Failure, Kind};
-use crate::store::{
-    Build, Conditions, DOCUMENT_FORMAT, Measurement, RunDocument, RunOutcome, Store,
-};
 use crate::test_scratch::scratch;
 use crate::worker;
+use brokkr_bench_store::wire::{self, Failure, Kind};
+use brokkr_bench_store::{
+    Build, Conditions, DOCUMENT_FORMAT, Measurement, RunDocument, RunOutcome, Store,
+};
 
 fn document(uuid: &str, project: &str) -> RunDocument {
     RunDocument {
@@ -193,9 +193,9 @@ fn select_demo(addr: SocketAddr) -> serde_json::Value {
     post(
         addr,
         &wire::Request::Select {
-            filter: crate::store::RunFilter {
+            filter: brokkr_bench_store::RunFilter {
                 project: "demo".into(),
-                ..crate::store::RunFilter::default()
+                ..brokkr_bench_store::RunFilter::default()
             },
             at: None,
         },
@@ -213,12 +213,12 @@ fn marks_are_stored_replayed_and_served_over_http() {
         post(server.addr, &publish(&document(UUID, "demo"))).status,
         200
     );
-    let request = crate::store::MarkRequest {
+    let request = brokkr_bench_store::MarkRequest {
         uuid: "a".repeat(32),
         project: "demo".into(),
         at_unix_ms: 1,
         hostname: "bygg".into(),
-        mark: crate::store::Mark::Invalidate {
+        mark: brokkr_bench_store::Mark::Invalidate {
             run: UUID.into(),
             reason: "broken".into(),
         },

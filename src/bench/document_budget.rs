@@ -3,8 +3,8 @@
 
 use std::io::{self, Write};
 
-use super::store::{Iteration, RunDocument, RunOutcome, wire};
 use crate::error::DevError;
+use brokkr_bench_store::{Iteration, RunDocument, RunOutcome, wire};
 
 const LIMIT: u64 = wire::MAX_REQUEST_BYTES;
 pub(super) const REASON: &str = "the next evidence would exceed the document byte limit";

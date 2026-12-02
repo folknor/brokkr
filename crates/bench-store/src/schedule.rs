@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 
 brokkr_policy::declare! {
-    pub(crate) SCHEDULE_POLICIES in "src/bench/store/schedule.rs" {
+    pub SCHEDULE_POLICIES in "crates/bench-store/src/schedule.rs" {
         /// The most rounds a plan holds: far past any comparison, and small enough
         /// that a reader may walk every slot.
         pub const MAX_ROUNDS: Count(u32) = 10_000;
@@ -282,5 +282,50 @@ impl Schedule {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    /// A plan stored before builds were per cell, one build per competitor,
+    /// reads back as that row in every workload; a list that does not match
+    /// the competitors is unreadable rather than guessed at.
+    #[test]
+    fn a_legacy_per_competitor_plan_reads_as_the_matrix() {
+        let legacy = Schedule {
+            invocation: "fedcba9876543210fedcba9876543210".to_owned(),
+            plan: Plan {
+                axis: Axis::Param {
+                    name: "tool".to_owned(),
+                },
+                competitors: vec!["a".to_owned(), "b".to_owned()],
+                workloads: vec!["w=a".into(), "w=b".into()],
+                rounds: 2,
+                builds: vec![vec![0, 1], vec![0, 1]],
+            },
+            slot: Slot {
+                workload: 0,
+                competitor: 0,
+                round: 0,
+                position: position(0, 2, 0),
+            },
+            phase: Phase::Measure,
+        };
+        let mut text = serde_json::to_value(&legacy).unwrap();
+        text["plan"]["builds"] = serde_json::json!([0, 1]);
+        let read = from_stored(&text.to_string()).unwrap();
+        assert_eq!(read, legacy);
+        text["plan"]["builds"] = serde_json::json!([0]);
+        assert!(
+            from_stored(&text.to_string())
+                .unwrap_err()
+                .contains("1 builds named for 2 competitors")
+        );
+        // The wire takes only the matrix.
+        text["plan"]["builds"] = serde_json::json!([0, 1]);
+        assert!(serde_json::from_value::<Schedule>(text).is_err());
     }
 }

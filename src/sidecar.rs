@@ -69,7 +69,6 @@ use std::time::Duration;
 
 pub(crate) mod namespace;
 
-use crate::bench::store::SidecarCounts;
 use crate::boot_clock::{BootElapsed, BootInstant, ChildUs, RunStart};
 use crate::error::DevError;
 use crate::lockfile::activity::MarkerActivity;
@@ -77,6 +76,7 @@ use crate::output::child::{self, ChildLimit, Ending};
 #[cfg(test)]
 use crate::process::ProcStat;
 use crate::process::{Pid, ProcDirectory};
+use brokkr_bench_store::SidecarCounts;
 
 // ---------------------------------------------------------------------------
 // Constants

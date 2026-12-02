@@ -14,7 +14,7 @@
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 
 use super::lua::{MAX_STRING_BYTES, Value};
-pub(super) use super::store::MAX_RECORD_DEPTH as MAX_DEPTH;
+pub(super) use brokkr_bench_store::MAX_RECORD_DEPTH as MAX_DEPTH;
 
 brokkr_policy::declare! {
     pub(crate) JSON_POLICIES in "src/bench/json.rs" {

@@ -1737,31 +1737,31 @@ caps, and script budgets at call sites covered by the index.
 | Child Linux OOM score adjustment | 1000 | Fixed | `src/oom.rs` |
 | Bench result preview cap | 1048576 bytes | Fixed | `src/bench/runner/mod.rs` |
 | Bench round cell iteration count | 1 | `bench --iterations` | `src/bench/runner/rounds/mod.rs` |
-| Bench round plan round cap | 10000 | Fixed | `src/bench/store/schedule.rs` |
-| Bench round plan slot cap | 100000 | Fixed | `src/bench/store/schedule.rs` |
+| Bench round plan round cap | 10000 | Fixed | `crates/bench-store/src/schedule.rs` |
+| Bench round plan slot cap | 100000 | Fixed | `crates/bench-store/src/schedule.rs` |
 | Lua virtual machine string cap | 16777216 bytes | Fixed | `src/bench/lua.rs` |
 | Lua stop poll | 10 ms | Fixed | `src/bench/lua.rs` |
 | Bench host trace reading cap | 100000 | Fixed | `src/bench/host_trace.rs` |
 | Bench child report stop grace | 30s | Fixed | `src/bench/runner/host.rs` |
-| Bench per-child stderr tail cap | 65536 bytes | Fixed | `src/bench/store/document.rs` |
-| Bench run-wide stderr tail cap | 16777216 bytes | Fixed | `src/bench/store/document.rs` |
-| Run-wide sidecar call census cap | 4096 | Fixed | `src/bench/store/document.rs` |
-| Run-wide sidecar sample cap | 100000 | Fixed | `src/bench/store/document.rs` |
-| Run-wide sidecar marker cap | 10000 | Fixed | `src/bench/store/document.rs` |
-| Run-wide sidecar counter cap | 20000 | Fixed | `src/bench/store/document.rs` |
-| Bench per-child report cap | 16777216 bytes | Fixed | `src/bench/store/document.rs` |
-| Bench run-wide report cap | 134217728 bytes | Fixed | `src/bench/store/document.rs` |
+| Bench per-child stderr tail cap | 65536 bytes | Fixed | `crates/bench-store/src/document.rs` |
+| Bench run-wide stderr tail cap | 16777216 bytes | Fixed | `crates/bench-store/src/document.rs` |
+| Run-wide sidecar call census cap | 4096 | Fixed | `crates/bench-store/src/document.rs` |
+| Run-wide sidecar sample cap | 100000 | Fixed | `crates/bench-store/src/document.rs` |
+| Run-wide sidecar marker cap | 10000 | Fixed | `crates/bench-store/src/document.rs` |
+| Run-wide sidecar counter cap | 20000 | Fixed | `crates/bench-store/src/document.rs` |
+| Bench per-child report cap | 16777216 bytes | Fixed | `crates/bench-store/src/document.rs` |
+| Bench run-wide report cap | 134217728 bytes | Fixed | `crates/bench-store/src/document.rs` |
 | Encoded bench JSON byte cap | 16777216 bytes | Fixed | `src/bench/json.rs` |
 | Lua exact integer magnitude cap | 9007199254740992 | Fixed | `src/bench/json.rs` |
-| Stored bench record depth cap | 64 | Fixed | `src/bench/store/mod.rs` |
+| Stored bench record depth cap | 64 | Fixed | `crates/bench-store/src/lib.rs` |
 | Page residency scan window | 1073741824 bytes | Fixed | `src/bench/cache.rs` |
 | Page cache warm-read window | 8388608 bytes | Fixed | `src/bench/cache.rs` |
 | SQLite busy wait | 5s | Fixed | `crates/sqlite/src/lib.rs` |
 | Bench results cell width | 40 chars | Fixed | `src/bench/results/table.rs` |
 | Bench resolved config change preview count | 6 | Fixed | `src/bench/results/config_diff.rs` |
 | Bench stderr display excerpt | 2000 chars | Fixed | `src/bench/evidence.rs` |
-| Results server whole-connection deadline | 300s | Fixed | `src/bench/store/wire.rs` |
-| Results server wire request cap | 268435456 bytes | Fixed | `src/bench/store/wire/server.rs` |
+| Results server whole-connection deadline | 300s | Fixed | `crates/bench-store/src/wire.rs` |
+| Results server wire request cap | 268435456 bytes | Fixed | `crates/bench-store/src/wire/server.rs` |
 | Results client connect deadline | 10s | Fixed | `src/bench/remote.rs` |
 | Results identity client connect deadline | 3s | Fixed | `src/bench/remote.rs` |
 | Results identity client attempt deadline | 10s | Fixed | `src/bench/remote.rs` |

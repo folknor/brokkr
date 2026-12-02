@@ -31,9 +31,9 @@ pub(crate) use rounds::format_rounds;
 pub(crate) use single::{ending as child_ending, format_single};
 pub(crate) use table::format_table;
 
-use super::store::{self, RunFilter, StoredRun, wire};
 use crate::elf_section::provenance::SHORT_HASH_LEN;
 use crate::error::DevError;
+use brokkr_bench_store::{self as store, RunFilter, StoredRun, wire};
 
 /// `results`' row filters as they apply to bench runs.
 #[derive(Debug, Clone, Default)]

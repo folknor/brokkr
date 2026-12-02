@@ -27,7 +27,7 @@ use std::fs::File;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 
-use crate::bench::store::{CacheFile, CacheMode};
+use brokkr_bench_store::{CacheFile, CacheMode};
 
 brokkr_policy::declare! {
     pub(crate) CACHE_POLICIES in "src/bench/cache.rs" {

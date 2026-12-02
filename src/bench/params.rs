@@ -20,12 +20,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use super::lua;
-use super::store;
 use super::view::{self, FileNode, Segments, View};
 use crate::config::ConfigSources;
 use crate::config::bench::{Bench, Domain, FromSegment, Param};
 use crate::error::DevError;
 use crate::preflight::{self, PathDigest, TreeDigestVersion, Xxh128};
+use brokkr_bench_store as store;
 
 /// What the command line gave after NAME.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

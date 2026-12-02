@@ -14,9 +14,9 @@ use std::time::Duration;
 use super::super::publication::{Application, Policy};
 use super::super::results::BenchReader;
 use super::super::results::tests::{filter, run};
-use super::super::store::{self, wire};
 use super::{Client, classify_refusal};
 use crate::config::ResultsServer;
+use brokkr_bench_store::{self as store, wire};
 
 /// Retries without pauses, so a test never waits on a backoff.
 const QUICK: Policy = Policy {
@@ -216,12 +216,12 @@ fn a_run_publishes_and_reads_back_through_the_wire_with_the_protocol_on_every_re
 
     // A mark goes through the same wire, its replay answered already applied
     // and a refusal final, and the reader's marks then hide the bench.
-    let retire = crate::bench::store::MarkRequest {
+    let retire = brokkr_bench_store::MarkRequest {
         uuid: "d".repeat(32),
         project: "pbfhogg".into(),
         at_unix_ms: 1,
         hostname: "bygg".into(),
-        mark: crate::bench::store::Mark::Retire {
+        mark: brokkr_bench_store::Mark::Retire {
             name: "cat".into(),
             reason: "gone".into(),
         },
@@ -238,7 +238,7 @@ fn a_run_publishes_and_reads_back_through_the_wire_with_the_protocol_on_every_re
         client.mark(console, &retire, &subject).unwrap(),
         store::Marked::AlreadyApplied
     );
-    let again = crate::bench::store::MarkRequest {
+    let again = brokkr_bench_store::MarkRequest {
         uuid: "c".repeat(32),
         ..retire.clone()
     };
@@ -247,7 +247,7 @@ fn a_run_publishes_and_reads_back_through_the_wire_with_the_protocol_on_every_re
         .unwrap_err()
         .to_string();
     assert!(error.contains("already retired"), "{error}");
-    let conflict = crate::bench::store::MarkRequest {
+    let conflict = brokkr_bench_store::MarkRequest {
         at_unix_ms: 2,
         ..retire
     };

@@ -1164,7 +1164,7 @@ pub(crate) struct ResultsCmd {
     /// and comma-separated keys or a JSON array for an ordered collection.
     /// Typed rows carry no params, so this excludes all of them.
     #[arg(long, value_parser = parse_param_filter)]
-    pub(crate) param: Vec<(String, crate::bench::store::ParamMatch)>,
+    pub(crate) param: Vec<(String, brokkr_bench_store::ParamMatch)>,
 
     /// Substring match against the run's invocation: the subprocess
     /// invocation (`cli_args`), the brokkr invocation (`brokkr_args`), or a
