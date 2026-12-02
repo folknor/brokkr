@@ -619,6 +619,23 @@ pub(crate) fn reconcile(
     })
 }
 
+/// Read the persisted journal and reconcile it against the plan: the replay
+/// entry the audit and the continuation report both start from. The returned
+/// records are only the named terminations continuation can use.
+pub(crate) fn reconcile_run(
+    plan: &AccountingPlan,
+    journal: Option<&Path>,
+    journal_marker_unconfirmed: bool,
+) -> (Vec<JournalRecord>, Reconciliation) {
+    let (suspects, mut recon) = reconcile_journal(plan, journal);
+    if journal.is_some() && journal_marker_unconfirmed {
+        recon
+            .journal_errors
+            .push("the watchdog's stop marker was not confirmed before journal close".into());
+    }
+    (suspects, recon)
+}
+
 /// Replay the journal through reconciliation. The second pass excludes all
 /// observations from superseded lanes, even those recorded before the
 /// supersession. Continuation needs only terminations that name a test.

@@ -2,7 +2,7 @@
 //! from what it was supposed to cover. Every run that runs tests keeps one (the
 //! execution inventory and its journal); only a `certifies = "complete"` run is
 //! held to it as a gate, and every run's record is what the diagnostic
-//! continuation (continuation.rs) reads.
+//! continuation (the `continuation` submodule) reads.
 //!
 //! Two claims, which the coverage audit used to mix:
 //!
@@ -29,11 +29,13 @@
 //! refuses every new process - the audit that used to enumerate after the test
 //! phase could not run at all there.
 
+mod continuation;
 mod journal;
 mod plan;
 mod reconcile;
 mod report_json;
 
+pub(crate) use continuation::{ContinuationReport, build_continuation, render_continuation};
 pub(crate) use journal::{
     ACCOUNTING_BYTES_KEPT, ACCOUNTING_RUNS_KEPT, AccountingPaths, ChargedTo, JOURNAL_BYTES,
     JOURNAL_POLICIES, JournalRecord, LaneTap, PLAN_BYTES, RunJournal, StreamOrigin, Termination,

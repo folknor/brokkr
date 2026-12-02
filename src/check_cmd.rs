@@ -117,7 +117,6 @@ include!("check_cmd/prepare.rs");
 mod accounting;
 use crate::test_runner::{ObsEvent, TestResult};
 pub(crate) use accounting::*;
-include!("check_cmd/continuation.rs");
 include!("check_cmd/coverage.rs");
 mod member_check;
 use member_check::{TargetClass, run_member_check_phase};
@@ -130,8 +129,19 @@ pub(crate) use direct_runtime::{DirectRuntime, refuse_configured_runner_with_con
 mod nextest;
 use nextest::{Disposition, nextest_disposition};
 include!("check_cmd/nextest_lane.rs");
-include!("check_cmd/watchdog.rs");
-include!("check_cmd/report.rs");
+mod watchdog;
+use watchdog::{CheckRun, active_check_run, phase_elapsed, phase_time_left};
+pub(crate) use watchdog::{
+    CHECK_CEILING, CheckWatchdog, WATCHDOG_EXIT_CODE, WATCHDOG_POLICIES, WatchdogDeadline,
+    close_run_journal, current_phase, enter_phase, first_cfg_reading_notice,
+    first_rustdoc_guess_notice, watchdog_fired,
+};
+mod report;
+use report::{
+    RunScope, announce_sweep, cargo_line, conventions_close, conventions_open, flush_warnings,
+    note_empty_unit, note_parallel_slowest, note_pkg_skipped, note_tests, note_warning, phase_inert,
+    phase_ok, print_test_line,
+};
 
 // Never compiled: rustfmt does not follow `include!`, but it follows module
 // declarations whatever their cfg, so these put every file included above in
@@ -142,9 +152,6 @@ mod binaries_source;
 #[cfg(false)]
 #[path = "check_cmd/check_plan.rs"]
 mod check_plan_source;
-#[cfg(false)]
-#[path = "check_cmd/continuation.rs"]
-mod continuation_source;
 #[cfg(false)]
 #[path = "check_cmd/coverage.rs"]
 mod coverage_source;
@@ -158,9 +165,6 @@ mod phase_source;
 #[path = "check_cmd/prepare.rs"]
 mod prepare_source;
 #[cfg(false)]
-#[path = "check_cmd/report.rs"]
-mod report_source;
-#[cfg(false)]
 #[path = "check_cmd/test_execution.rs"]
 mod test_execution_source;
 #[cfg(false)]
@@ -169,6 +173,3 @@ mod test_execution_tests_source;
 #[cfg(false)]
 #[path = "check_cmd/test_phase.rs"]
 mod test_phase_source;
-#[cfg(false)]
-#[path = "check_cmd/watchdog.rs"]
-mod watchdog_source;

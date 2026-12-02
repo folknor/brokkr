@@ -1,32 +1,47 @@
-// The time ceilings on `brokkr check`, `brokkr test` and `brokkr clippy`: one on
-// the whole run (check only), one per phase.
-//
-// Every child `check` spawns already has a per-invocation deadline (the
-// 20s hung-test watchdog, the captured runner's deadline), but nothing
-// bounded a phase or the run as a whole: a clippy invocation that never
-// returns (observed: 1h15m on `clippy threaded/default`), a linker that
-// hangs, or a test binary that keeps forking could hold the global lock for
-// hours. These are the outer bounds - clocks armed after the lock is taken,
-// and a forceful `brokkr kill --hard` equivalent for the run's processes when
-// one fires.
-//
-// Forceful towards the processes, cooperative towards brokkr. The cooperative
-// kill (`SigtermGuard` + `Interrupted`) depends on whichever runner is
-// currently polling the flag, and a run that has overrun by this much is
-// exactly the one whose runner may not be polling - so the watchdog SIGKILLs
-// every descendant of brokkr found in `/proc` itself (children of `check` are
-// spawned into their own process groups, so a group signal at brokkr's PG
-// would miss them, and not all of them are published to the lockfile), each
-// identity-checked against its starttime.
-//
-// The watchdog raises the shutdown flag and keeps the subtree dead while
-// the main thread unwinds through its normal exit path, which exits 124.
-// Journal, report and console I/O run on workers. If unwind or diagnostic
-// writes stall past [`UNWIND_GRACE`], the backstop gives tree restoration and
-// history a bounded cleanup window, then exits directly. A console or journal
-// write still blocked at that point is abandoned, not awaited. Discovering and
-// verifying descendants needs `/proc`; a kill path without it would need the
-// hold cgroup to survive teardown.
+//! The time ceilings on `brokkr check`, `brokkr test` and `brokkr clippy`: one on
+//! the whole run (check only), one per phase.
+//!
+//! Every child `check` spawns already has a per-invocation deadline (the
+//! 20s hung-test watchdog, the captured runner's deadline), but nothing
+//! bounded a phase or the run as a whole: a clippy invocation that never
+//! returns (observed: 1h15m on `clippy threaded/default`), a linker that
+//! hangs, or a test binary that keeps forking could hold the global lock for
+//! hours. These are the outer bounds - clocks armed after the lock is taken,
+//! and a forceful `brokkr kill --hard` equivalent for the run's processes when
+//! one fires.
+//!
+//! Forceful towards the processes, cooperative towards brokkr. The cooperative
+//! kill (`SigtermGuard` + `Interrupted`) depends on whichever runner is
+//! currently polling the flag, and a run that has overrun by this much is
+//! exactly the one whose runner may not be polling - so the watchdog SIGKILLs
+//! every descendant of brokkr found in `/proc` itself (children of `check` are
+//! spawned into their own process groups, so a group signal at brokkr's PG
+//! would miss them, and not all of them are published to the lockfile), each
+//! identity-checked against its starttime.
+//!
+//! The watchdog raises the shutdown flag and keeps the subtree dead while
+//! the main thread unwinds through its normal exit path, which exits 124.
+//! Journal, report and console I/O run on workers. If unwind or diagnostic
+//! writes stall past [`UNWIND_GRACE`], the backstop gives tree restoration and
+//! history a bounded cleanup window, then exits directly. A console or journal
+//! write still blocked at that point is abandoned, not awaited. Discovering and
+//! verifying descendants needs `/proc`; a kill path without it would need the
+//! hold cgroup to survive teardown.
+//!
+//! [`CheckRun`] is also the per-run context the rest of the command reaches
+//! through [`active_check_run`]: the phase clock, the run journal, the grouped
+//! report state and the once-per-sweep notices. Its state changes only through
+//! its own operations, so the single atomic ordering of phase changes, expiry
+//! and verdict sealing stays in this file.
+
+use std::path::Path;
+
+use super::accounting::{AccountingPaths, AccountingPlan, JournalRecord, RunJournal};
+use super::phase_type::Phase;
+use super::report::ReportState;
+use super::runtime_budget;
+use crate::error::DevError;
+use crate::output::{self, ConsoleSession};
 
 /// How long a `brokkr check` run may hold the lock before the watchdog
 /// kills it. Measured from lock acquisition, so a wait behind another brokkr
@@ -101,8 +116,8 @@ impl WatchdogTiming for SystemWatchdogTiming {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct WatchdogDeadline {
     /// None for the whole-run ceiling.
-    phase: Option<Phase>,
-    at: Instant,
+    pub(super) phase: Option<Phase>,
+    pub(super) at: Instant,
 }
 
 #[derive(Clone, Copy)]
@@ -134,23 +149,24 @@ const STOP_MASK: u64 = PHASE_EXPIRED | RUN_EXPIRED;
 const CLOCK_SHIFT: u32 = 12;
 const _: () = assert!(Phase::ALL.len() <= u8::MAX as usize);
 
-struct CheckRun {
+pub(super) struct CheckRun {
     started: Instant,
     limit: Option<Duration>,
     clock: AtomicU64,
     disarm: AtomicBool,
     journal: RunJournal,
-    report: Mutex<Option<Report>>,
-    report_poison_reported: AtomicBool,
-    /// Rustdoc notices already given, by notice kind and sweep label.
-    rustdoc_guesses: Mutex<std::collections::HashSet<(&'static str, String)>>,
+    report: ReportState,
+    /// Once-per-sweep notices already given, by notice kind and sweep label.
+    /// A poisoned set recovers its contents: a repeated notice is noise, not
+    /// a wrong answer.
+    notices: Mutex<std::collections::HashSet<(&'static str, String)>>,
 }
 
 // Deep launch and reporting callers use a weak lookup for the CLI's one
 // active command. The watchdog owns an Arc and never takes this lookup lock.
 static ACTIVE_CHECK_RUN: Mutex<Weak<CheckRun>> = Mutex::new(Weak::new());
 
-fn active_check_run() -> Option<Arc<CheckRun>> {
+pub(super) fn active_check_run() -> Option<Arc<CheckRun>> {
     ACTIVE_CHECK_RUN
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -159,7 +175,7 @@ fn active_check_run() -> Option<Arc<CheckRun>> {
 
 impl CheckRun {
     #[cfg(test)]
-    fn new(limit: Option<Duration>) -> Self {
+    pub(super) fn new(limit: Option<Duration>) -> Self {
         Self::new_at(limit, Instant::now())
     }
 
@@ -170,10 +186,66 @@ impl CheckRun {
             clock: AtomicU64::new(0),
             disarm: AtomicBool::new(false),
             journal: RunJournal::default(),
-            report: Mutex::default(),
-            report_poison_reported: AtomicBool::new(false),
-            rustdoc_guesses: Mutex::default(),
+            report: ReportState::default(),
+            notices: Mutex::default(),
         }
+    }
+
+    /// The grouped report state the phases record into.
+    pub(super) fn report(&self) -> &ReportState {
+        &self.report
+    }
+
+    /// Whether `kind` has not yet been disclosed for sweep `label` in this run;
+    /// records it as disclosed either way.
+    fn first_notice(&self, kind: &'static str, label: &str) -> bool {
+        self.notices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((kind, label.to_owned()))
+    }
+
+    /// Persist the plan and open the run's journal, before the first test runs.
+    pub(super) fn open_journal(
+        &self,
+        console: &ConsoleSession,
+        state_root: &Path,
+        plan: &AccountingPlan,
+    ) -> Result<AccountingPaths, DevError> {
+        self.journal.open(console, state_root, plan)
+    }
+
+    /// Append one record to the run's journal; whether it was written.
+    pub(super) fn append_journal(&self, record: &JournalRecord) -> bool {
+        self.journal.append(record)
+    }
+
+    /// The run's journal itself, for the journal's own tests.
+    #[cfg(test)]
+    pub(super) fn journal(&self) -> &RunJournal {
+        &self.journal
+    }
+
+    /// Run `work` as `phase`: its runtime-budget timer, the phase clock and
+    /// the lock holder's activity, in that order, all closed on every exit.
+    pub(super) fn in_phase<T, E>(
+        &self,
+        console: &ConsoleSession,
+        phase: Phase,
+        work: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        let _timer = runtime_budget::measure(runtime_budget::Work::Phase, phase, "");
+        self.enter_phase(phase);
+        let _phase = PhaseGuard {
+            run: self,
+            _activity: crate::lockfile::activity::Activity::begin(format!(
+                "phase {}",
+                phase.as_str(),
+            )),
+        };
+        console.detail(&format!("phase {}: started", phase.as_str()));
+        console.status(phase.as_str());
+        work()
     }
 
     fn decode_clock(&self, state: u64) -> Option<PhaseClock> {
@@ -245,15 +317,17 @@ impl CheckRun {
         })
     }
 
-    fn fired(&self) -> Option<WatchdogDeadline> {
+    pub(super) fn fired(&self) -> Option<WatchdogDeadline> {
         self.watchdog_deadline(self.clock.load(Ordering::Acquire))
     }
 
-    fn close_journal(&self, console: &ConsoleSession) -> bool {
+    /// Close the run's journal; whether the watchdog's stop marker went
+    /// unconfirmed, which reconciliation reports.
+    pub(super) fn close_journal(&self, console: &ConsoleSession) -> bool {
         self.journal.close(console, || self.fired().is_some())
     }
 
-    fn seal_check_verdict(
+    pub(super) fn seal_check_verdict(
         &self,
         console: &ConsoleSession,
         now: Instant,
@@ -265,7 +339,7 @@ impl CheckRun {
         deadline
     }
 
-    fn seal_verdict(&self, now: Instant) -> Option<WatchdogDeadline> {
+    pub(super) fn seal_verdict(&self, now: Instant) -> Option<WatchdogDeadline> {
         // An expiry already published wins and keeps its unwind backstop.
         // Check the deadline here as well in case the worker is between polls.
         // Once sealed, the result can be exposed to readers of either stream.
@@ -318,6 +392,35 @@ impl CheckRun {
             }
         }
     }
+}
+
+/// Closes the live clock and holder activity on every exit from a phase.
+struct PhaseGuard<'a> {
+    run: &'a CheckRun,
+    _activity: crate::lockfile::activity::Activity,
+}
+
+impl Drop for PhaseGuard<'_> {
+    fn drop(&mut self) {
+        self.run.leave_phase();
+    }
+}
+
+/// Close the active run's journal and pass its marker result to
+/// reconciliation.
+pub(crate) fn close_run_journal(console: &ConsoleSession) -> bool {
+    active_check_run().is_some_and(|run| run.close_journal(console))
+}
+
+/// A placement guess is disclosed once per sweep in a watched command.
+pub(crate) fn first_rustdoc_guess_notice(label: &str) -> bool {
+    active_check_run().is_none_or(|run| run.first_notice("placement guess", label))
+}
+
+/// An inexact cfg reading of a sweep's rustflags is disclosed once per sweep
+/// in a watched command, apart from the placement guess.
+pub(crate) fn first_cfg_reading_notice(label: &str) -> bool {
+    active_check_run().is_none_or(|run| run.first_notice("cfg reading", label))
 }
 
 /// Why the current run's watchdog fired, if it has.
@@ -782,6 +885,7 @@ fn process_age_ms() -> Option<u64> {
 
 #[cfg(test)]
 mod watchdog_tests {
+    use super::super::*;
     use super::*;
 
     #[test]

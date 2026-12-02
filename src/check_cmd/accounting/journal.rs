@@ -470,7 +470,7 @@ pub(crate) fn accounting_open(
 ) -> Result<AccountingPaths, DevError> {
     let run = active_check_run()
         .ok_or_else(|| DevError::Internal("accounting started without a run watchdog".into()))?;
-    run.journal.open(console, state_root, plan)
+    run.open_journal(console, state_root, plan)
 }
 
 impl RunJournal {
@@ -742,7 +742,7 @@ pub(super) fn prune_accounting_runs(base: &Path, opening: &str, keep: usize) -> 
 /// Append a record to the open journal. Preserve the first error until close.
 pub(crate) fn journal_append(rec: &JournalRecord) {
     if let Some(run) = active_check_run() {
-        run.journal.append(rec);
+        run.append_journal(rec);
     }
 }
 
@@ -1118,7 +1118,7 @@ pub(crate) fn record_run_stop(
             charged: None,
         };
         if let Some(run) = &run {
-            run.journal.append(&JournalRecord::Terminated(t.clone()));
+            run.append_journal(&JournalRecord::Terminated(t.clone()));
         }
         t
     };
@@ -1198,7 +1198,7 @@ impl LaneTap {
         let appended = self
             .run
             .upgrade()
-            .is_some_and(|run| run.journal.append(&rec));
+            .is_some_and(|run| run.append_journal(&rec));
         if let Ok(mut s) = self.state.lock() {
             match rec {
                 JournalRecord::Terminated(t) if s.first_termination.is_none() => {
@@ -1436,19 +1436,19 @@ mod journal_tests {
         let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::scratch("accounting", "stale_tap");
         let first = Arc::new(CheckRun::new(None));
-        let first_paths = first.journal.open(console, &dir, &plan("100-1")).unwrap();
+        let first_paths = first.journal().open(console, &dir, &plan("100-1")).unwrap();
         let old = LaneTap::for_run(0, Some(&first));
         let second = Arc::new(CheckRun::new(None));
-        let second_paths = second.journal.open(console, &dir, &plan("100-2")).unwrap();
+        let second_paths = second.journal().open(console, &dir, &plan("100-2")).unwrap();
         let live = LaneTap::for_run(0, Some(&second));
 
         old.record(JournalRecord::LaneStarted { lane: 0 });
         live.record(JournalRecord::LaneStarted { lane: 0 });
-        first.journal.write_watchdog_marker(console);
+        first.journal().write_watchdog_marker(console);
         old.finish(false);
         first.close_journal(console);
         assert!(!old.record_acknowledged(JournalRecord::LaneStarted { lane: 0 }));
-        first.journal.write_watchdog_marker(console);
+        first.journal().write_watchdog_marker(console);
         live.finish(true);
         second.close_journal(console);
 

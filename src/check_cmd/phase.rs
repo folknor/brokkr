@@ -67,7 +67,7 @@ pub(crate) fn cmd_check(
     extra_args: &[String],
 ) -> Result<(), DevError> {
     let scope = RunScope::begin(console)?;
-    let run = &scope.run;
+    let run = scope.run();
     let recording = runtime_budget::Recording::begin(console, state_root, project_root);
     let started = std::time::Instant::now();
     let tree = LazyTree::new(project_root);
@@ -982,47 +982,25 @@ impl From<DevError> for CheckFailure {
     }
 }
 
-/// Close the live clock and holder activity on every exit from a check phase.
-struct CheckPhase<'a> {
-    run: &'a CheckRun,
-    _activity: crate::lockfile::activity::Activity,
+/// Run `work` as `phase` of `run`, its failure attributed to that phase.
+fn in_phase<T>(
+    run: &CheckRun,
+    console: &ConsoleSession,
+    phase: Phase,
+    work: impl FnOnce() -> Result<T, PhaseFailure>,
+) -> Result<T, CheckFailure> {
+    run.in_phase(console, phase, work)
+        .map_err(|error| CheckFailure::at(phase, error))
 }
 
-impl Drop for CheckPhase<'_> {
-    fn drop(&mut self) {
-        self.run.leave_phase();
-    }
-}
-
-impl CheckRun {
-    fn in_phase<T>(
-        &self,
-        console: &ConsoleSession,
-        phase: Phase,
-        work: impl FnOnce() -> Result<T, PhaseFailure>,
-    ) -> Result<T, CheckFailure> {
-        let _timer = runtime_budget::measure(runtime_budget::Work::Phase, phase, "");
-        self.enter_phase(phase);
-        let _phase = CheckPhase {
-            run: self,
-            _activity: crate::lockfile::activity::Activity::begin(format!(
-                "phase {}",
-                phase.as_str(),
-            )),
-        };
-        console.detail(&format!("phase {}: started", phase.as_str()));
-        console.status(phase.as_str());
-        work().map_err(|error| CheckFailure::at(phase, error))
-    }
-
-    fn convention(
-        &self,
-        console: &ConsoleSession,
-        phase: Phase,
-        work: impl FnOnce() -> Result<(), DevError>,
-    ) -> Result<(), CheckFailure> {
-        self.in_phase(console, phase, || work().map_err(Into::into))
-    }
+/// [`in_phase`] for a convention phase, whose work fails with a plain error.
+fn convention(
+    run: &CheckRun,
+    console: &ConsoleSession,
+    phase: Phase,
+    work: impl FnOnce() -> Result<(), DevError>,
+) -> Result<(), CheckFailure> {
+    in_phase(run, console, phase, || work().map_err(Into::into))
 }
 
 /// Everything the convention phases (gremlins through publish cycle) need,
@@ -1064,42 +1042,42 @@ fn run_convention_phases_inner(
     run: &CheckRun,
 ) -> Result<(), CheckFailure> {
     if !schedule.skips(Phase::Gremlins) {
-        run.convention(console, Phase::Gremlins, || {
+        convention(run, console, Phase::Gremlins, || {
             run_gremlins(console, a.tree, a.gremlins_cfg, a.fix_gremlins)
         })?;
     }
     if !schedule.skips(Phase::Header) {
-        run.convention(console, Phase::Header, || {
+        convention(run, console, Phase::Header, || {
             run_header(console, a.tree, a.header_cfg)
         })?;
     }
     if !schedule.skips(Phase::Textlint) {
-        run.convention(console, Phase::Textlint, || {
+        convention(run, console, Phase::Textlint, || {
             run_textlint(console, a.tree, a.textlint_rules)
         })?;
     }
     if !schedule.skips(Phase::Manifest) {
-        run.convention(console, Phase::Manifest, || {
+        convention(run, console, Phase::Manifest, || {
             run_manifest(console, a.tree, a.manifest_cfg)
         })?;
     }
     if !schedule.skips(Phase::Bench) {
-        run.convention(console, Phase::Bench, || run_bench(console, a.benches))?;
+        convention(run, console, Phase::Bench, || run_bench(console, a.benches))?;
     }
     if !schedule.skips(Phase::ScriptCheck) {
         // Pre-clippy, pre-test and post-test each get their own advertised
         // five minutes under the same public phase name.
-        run.convention(console, Phase::ScriptCheck, || {
+        convention(run, console, Phase::ScriptCheck, || {
             run_script_checks(console, a.project_root, a.script_checks, Stage::PreClippy)
         })?;
     }
     if !schedule.skips(Phase::DependencyRules) {
-        run.convention(console, Phase::DependencyRules, || {
+        convention(run, console, Phase::DependencyRules, || {
             run_dependency_rules(console, a.project_root, a.dependency_rules, a.commands)
         })?;
     }
     if !schedule.skips(Phase::PublishCycle) {
-        run.convention(console, Phase::PublishCycle, || {
+        convention(run, console, Phase::PublishCycle, || {
             run_publish_cycle(console, a.project_root, a.commands)
         })?;
     }
@@ -1197,7 +1175,7 @@ fn run_build_phases(
     run_diagnostic_phases(console, a, schedule, run, ledger)?;
 
     if !schedule.skips(Phase::ScriptCheck) {
-        run.in_phase(console, Phase::ScriptCheck, || {
+        in_phase(run, console, Phase::ScriptCheck, || {
             run_script_checks(console, a.project_root, a.script_checks, Stage::PreTest)
                 .map_err(Into::into)
         })?;
@@ -1212,12 +1190,12 @@ fn run_build_phases(
         schedule.skip_reason(Phase::Prepare),
         Some(PhaseSkip::TestRefused)
     ) {
-        run.in_phase(console, Phase::Test, || {
+        in_phase(run, console, Phase::Test, || {
             a.selections.test.check_refusal().map_err(Into::into)
         })?;
     }
     if !schedule.skips(Phase::Prepare) {
-        let mut p = run.in_phase(console, Phase::Prepare, || {
+        let mut p = in_phase(run, console, Phase::Prepare, || {
             run_prepare_phase(console, a, run, certifying).map_err(Into::into)
         })?;
         let proceed = if certifying {
@@ -1229,7 +1207,7 @@ fn run_build_phases(
         };
         if proceed {
             p.test_phase_ran = true;
-            let outcome = run.in_phase(console, Phase::Test, || {
+            let outcome = in_phase(run, console, Phase::Test, || {
                 let outcome = run_test_phase(
                     console,
                     &TestPhaseArgs {
@@ -1360,7 +1338,7 @@ fn run_prepare_phase(
             console.detail(&format!("prepare: {marker}"));
         }
     }
-    let paths = match run.journal.open(console, a.state_root, &prep.plan) {
+    let paths = match run.open_journal(console, a.state_root, &prep.plan) {
         Ok(p) => {
             console.detail(&format!(
                 "prepare: run {}, plan {}, journal {}",
@@ -1428,7 +1406,7 @@ fn run_diagnostic_phases(
     ledger: &mut ReachLedger,
 ) -> Result<(), CheckFailure> {
     if !schedule.skips(Phase::Clippy) {
-        run.in_phase(console, Phase::Clippy, || {
+        in_phase(run, console, Phase::Clippy, || {
             run_clippy_phase(
                 console,
                 a.project_root,
@@ -1446,7 +1424,7 @@ fn run_diagnostic_phases(
     }
 
     if !schedule.skips(Phase::Rustdoc) {
-        run.in_phase(console, Phase::Rustdoc, || {
+        in_phase(run, console, Phase::Rustdoc, || {
             run_rustdoc_phase(
                 console,
                 a.project_root,
@@ -1497,7 +1475,7 @@ fn finish_build_phases(
                 audit.result
             };
             if tests_green {
-                run.in_phase(console, Phase::Coverage, audit)?;
+                in_phase(run, console, Phase::Coverage, audit)?;
             } else {
                 // The audit after a test or preparation error adds evidence
                 // without starting a new phase or changing that error.
@@ -1517,7 +1495,7 @@ fn finish_build_phases(
             let dead = &prepared.prep.dead_filters;
             report_dead_filters(console, dead);
             if test_failure.is_none() && !dead.is_empty() {
-                return run.in_phase(console, Phase::Coverage, || {
+                return in_phase(run, console, Phase::Coverage, || {
                     Err(PhaseFailure::Findings(Phase::Coverage))
                 });
             }
@@ -1552,7 +1530,7 @@ fn finish_build_phases(
                 ));
             }
         } else {
-            run.in_phase(console, Phase::ScriptCheck, || {
+            in_phase(run, console, Phase::ScriptCheck, || {
                 run_script_checks(console, a.project_root, a.script_checks, Stage::PostTest)
                     .map_err(Into::into)
             })?;
@@ -1563,7 +1541,7 @@ fn finish_build_phases(
     // dependency build are the most expensive compiles on a cold store, and
     // the repo's ordering rule is cheap-fails-first.
     if !schedule.skips(Phase::MemberCheck) {
-        run.in_phase(console, Phase::MemberCheck, || {
+        in_phase(run, console, Phase::MemberCheck, || {
             run_member_check_phase(
                 console,
                 a.project_root,
@@ -1576,7 +1554,7 @@ fn finish_build_phases(
     if !schedule.skips(Phase::FixtureLint) {
         // Fixture preflight reads the live tree before its own Cargo work.
         // Keep it after the scripts that can prepare fixture inputs.
-        run.in_phase(console, Phase::FixtureLint, || {
+        in_phase(run, console, Phase::FixtureLint, || {
             run_fixture_lint_phase(console, a.project_root, &a.selections.fixtures, a.commands)
         })?;
     }

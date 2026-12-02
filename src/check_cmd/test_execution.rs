@@ -4,6 +4,8 @@
 // artifact stream to the plan and settles the shim's build gate.
 // `test_execution_tests.rs` has the check command's extracted tests.
 
+use std::time::Duration;
+
 crate::policy::declare! {
     BUILD_VERIFIER_POLICIES in "src/check_cmd/test_execution.rs" {
         const BUILD_VERIFIER_POLL: Milliseconds = 10;

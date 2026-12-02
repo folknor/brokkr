@@ -1,21 +1,30 @@
-// What a `brokkr check` run's grouped green lines are built from, and the
-// per-run log they are backed by.
-//
-// A passing run used to print one line per sweep per phase - the sweep's
-// shape before each cargo run, a count after it - and a caller that runs
-// `check` twenty times a session paid for all of it every time, while the
-// only line it acted on was the verdict. Phases now record facts here and
-// print one grouped line each when they complete. Streamed per phase rather
-// than rendered once at the end: a run the watchdog kills, or one that
-// panics, still shows which phases finished.
-//
-// Nothing is lost, only moved. The per-sweep narration (shapes, full cargo
-// argv, build and fan-out times, claims) goes to the run log through
-// `output::detail`, written as it happens so an incomplete run keeps
-// everything up to the point it stopped.
-//
-// Deep lane reporters look up the active command. The watchdog's run
-// handle owns their grouped output state.
+//! What a `brokkr check` run's grouped green lines are built from, and the
+//! per-run log they are backed by.
+//!
+//! A passing run used to print one line per sweep per phase - the sweep's
+//! shape before each cargo run, a count after it - and a caller that runs
+//! `check` twenty times a session paid for all of it every time, while the
+//! only line it acted on was the verdict. Phases now record facts here and
+//! print one grouped line each when they complete. Streamed per phase rather
+//! than rendered once at the end: a run the watchdog kills, or one that
+//! panics, still shows which phases finished.
+//!
+//! Nothing is lost, only moved. The per-sweep narration (shapes, full cargo
+//! argv, build and fan-out times, claims) goes to the run log through
+//! `output::detail`, written as it happens so an incomplete run keeps
+//! everything up to the point it stopped.
+//!
+//! Deep lane reporters look up the active command. The watchdog's run
+//! handle carries their grouped output state, a [`ReportState`] only this
+//! module reads or writes.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use super::phase_type::Phase;
+use super::watchdog::{CheckRun, active_check_run};
+use crate::error::DevError;
+use crate::output::{self, ConsoleSession, format_duration as fmt_wall};
 
 /// One convention phase's green result: its name and, where it has them,
 /// the counts that make the line falsifiable (a rule whose glob stopped
@@ -52,28 +61,69 @@ struct Report {
     warnings: Vec<(String, Vec<String>)>,
 }
 
-fn with_report<R>(console: &ConsoleSession, f: impl FnOnce(&mut Report) -> R) -> Option<R> {
-    let run = active_check_run()?;
-    let mut guard = match run.report.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => {
-            drop(poisoned.into_inner());
-            report_poisoned(console, &run);
-            return None;
-        }
-    };
-    guard.as_mut().map(f)
+/// A run's grouped report: `Some` between [`RunScope::begin`] and its drop.
+/// A poisoned report stops taking updates (what it holds may be half
+/// written) and says so once per run.
+#[derive(Default)]
+pub(super) struct ReportState {
+    report: Mutex<Option<Report>>,
+    poison_reported: AtomicBool,
 }
 
-fn report_poisoned(console: &ConsoleSession, run: &CheckRun) {
-    if !run.report_poison_reported.swap(true, Ordering::Relaxed) {
-        console.error("check report state is poisoned; check output may be incomplete");
+impl ReportState {
+    fn with<R>(&self, console: &ConsoleSession, f: impl FnOnce(&mut Report) -> R) -> Option<R> {
+        let mut guard = match self.report.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => {
+                // Release the lock before reporting: the console may block.
+                drop(poisoned.into_inner());
+                self.poisoned(console);
+                return None;
+            }
+        };
+        guard.as_mut().map(f)
     }
+
+    fn poisoned(&self, console: &ConsoleSession) {
+        if !self.poison_reported.swap(true, Ordering::Relaxed) {
+            console.error("check report state is poisoned; check output may be incomplete");
+        }
+    }
+
+    fn begin(&self) -> Result<(), DevError> {
+        let mut report = self
+            .report
+            .lock()
+            .map_err(|_| DevError::Build("check report state is poisoned".into()))?;
+        if report.is_some() {
+            return Err(DevError::Build(
+                "a check report is already active in this process".into(),
+            ));
+        }
+        *report = Some(Report::default());
+        Ok(())
+    }
+
+    fn end(&self, console: &ConsoleSession) {
+        match self.report.lock() {
+            Ok(mut report) => {
+                report.take();
+            }
+            Err(poisoned) => {
+                poisoned.into_inner().take();
+                self.poisoned(console);
+            }
+        }
+    }
+}
+
+fn with_report<R>(console: &ConsoleSession, f: impl FnOnce(&mut Report) -> R) -> Option<R> {
+    active_check_run()?.report().with(console, f)
 }
 
 /// Record a green phase. Collected into the conventions line while that
 /// group is open, else printed as `<name>: ok (<counts>)` on its own.
-fn phase_ok(console: &ConsoleSession, name: &'static str, counts: Option<String>) {
+pub(super) fn phase_ok(console: &ConsoleSession, name: &'static str, counts: Option<String>) {
     let mut pending = Some(Pass { name, counts });
     with_report(console, |r| {
         if let Some(passes) = r.conventions.as_mut() {
@@ -90,18 +140,18 @@ fn phase_ok(console: &ConsoleSession, name: &'static str, counts: Option<String>
 
 /// Log that `phase` had nothing to run, pairing its `started` line: without
 /// it an unconfigured phase reads in the log as one that checked something.
-fn phase_inert(console: &ConsoleSession, phase: Phase) {
+pub(super) fn phase_inert(console: &ConsoleSession, phase: Phase) {
     console.detail(&format!("phase {}: not configured", phase.as_str()));
 }
 
-fn conventions_open(console: &ConsoleSession) {
+pub(super) fn conventions_open(console: &ConsoleSession) {
     with_report(console, |r| r.conventions = Some(Vec::new()));
 }
 
 /// Close the conventions group and print its one line. Silent when no
 /// convention phase ran (all skipped or inert), and on a failing group - the
 /// failing phase already printed its own detail, and the verdict names it.
-fn conventions_close(console: &ConsoleSession, passed: bool, elapsed: std::time::Duration) {
+pub(super) fn conventions_close(console: &ConsoleSession, passed: bool, elapsed: std::time::Duration) {
     let Some(passes) = with_report(console, |r| r.conventions.take()).flatten() else {
         return;
     };
@@ -122,7 +172,7 @@ fn conventions_close(console: &ConsoleSession, passed: bool, elapsed: std::time:
     ));
 }
 
-fn note_tests(console: &ConsoleSession, passed: usize, ignored: usize, filtered_out: usize) {
+pub(super) fn note_tests(console: &ConsoleSession, passed: usize, ignored: usize, filtered_out: usize) {
     with_report(console, |r| {
         r.test.passed += passed;
         r.test.ignored += ignored;
@@ -130,15 +180,15 @@ fn note_tests(console: &ConsoleSession, passed: usize, ignored: usize, filtered_
     });
 }
 
-fn note_pkg_skipped(console: &ConsoleSession, n: usize) {
+pub(super) fn note_pkg_skipped(console: &ConsoleSession, n: usize) {
     with_report(console, |r| r.test.pkg_skipped += n);
 }
 
-fn note_empty_unit(console: &ConsoleSession, label: String) {
+pub(super) fn note_empty_unit(console: &ConsoleSession, label: String) {
     with_report(console, |r| r.test.empty_units.push(label));
 }
 
-fn note_parallel_slowest(
+pub(super) fn note_parallel_slowest(
     console: &ConsoleSession,
     sweep: &str,
     binary: &str,
@@ -157,7 +207,7 @@ fn note_parallel_slowest(
 
 /// Hold a warning block for the end of its phase, merged with any identical
 /// block another sweep produced. Printed at once when no report is active.
-fn note_warning(console: &ConsoleSession, block: &str, sweep: &str) {
+pub(super) fn note_warning(console: &ConsoleSession, block: &str, sweep: &str) {
     let held = with_report(console, |r| {
         match r.warnings.iter_mut().find(|(b, _)| b == block) {
             Some((_, sweeps)) => {
@@ -177,7 +227,7 @@ fn note_warning(console: &ConsoleSession, block: &str, sweep: &str) {
 /// Print every held warning once, with the sweeps that produced it when more
 /// than one sweep ran - `every sweep` when that is all of them, so a reader
 /// can tell a property of the code from a property of one build shape.
-fn flush_warnings(console: &ConsoleSession, sweeps_run: usize) {
+pub(super) fn flush_warnings(console: &ConsoleSession, sweeps_run: usize) {
     let held = with_report(console, |r| std::mem::take(&mut r.warnings)).unwrap_or_default();
     for (block, sweeps) in held {
         let from = if sweeps_run <= 1 {
@@ -192,7 +242,7 @@ fn flush_warnings(console: &ConsoleSession, sweeps_run: usize) {
 }
 
 /// The test phase's grouped green line.
-fn print_test_line(console: &ConsoleSession, sweeps_run: usize, elapsed: std::time::Duration) {
+pub(super) fn print_test_line(console: &ConsoleSession, sweeps_run: usize, elapsed: std::time::Duration) {
     let Some(t) = with_report(console, |r| std::mem::take(&mut r.test)) else {
         return;
     };
@@ -230,7 +280,7 @@ fn print_test_line(console: &ConsoleSession, sweeps_run: usize, elapsed: std::ti
 /// `--commands` the argv also prints, before the run, exactly as it always
 /// did; otherwise a green run prints nothing for it - the shape is config
 /// plus invocation, identical run to run, and a failing sweep reprints it.
-fn announce_sweep(
+pub(super) fn announce_sweep(
     console: &ConsoleSession,
     line_shape: &str,
     command: Option<&str>,
@@ -244,7 +294,7 @@ fn announce_sweep(
 }
 
 /// A cargo invocation about to run: printed under `--commands`, logged always.
-fn cargo_line(console: &ConsoleSession, commands: bool, line: &str) {
+pub(super) fn cargo_line(console: &ConsoleSession, commands: bool, line: &str) {
     if commands {
         console.run_msg(line);
     } else {
@@ -253,68 +303,32 @@ fn cargo_line(console: &ConsoleSession, commands: bool, line: &str) {
 }
 
 /// Holds a check's report and status line open. Dispatch owns the run log.
-struct RunScope {
+pub(super) struct RunScope {
     console: ConsoleSession,
     run: Arc<CheckRun>,
 }
 
 impl RunScope {
-    fn begin(console: &ConsoleSession) -> Result<Self, DevError> {
+    pub(super) fn begin(console: &ConsoleSession) -> Result<Self, DevError> {
         let run = active_check_run()
             .ok_or_else(|| DevError::Internal("check started without its watchdog".into()))?;
-        {
-            let mut report = run
-                .report
-                .lock()
-                .map_err(|_| DevError::Build("check report state is poisoned".into()))?;
-            if report.is_some() {
-                return Err(DevError::Build(
-                    "a check report is already active in this process".into(),
-                ));
-            }
-            *report = Some(Report::default());
-        }
+        run.report().begin()?;
         console.enable_status_line();
         Ok(Self {
             console: console.clone(),
             run,
         })
     }
+
+    /// The run this scope reports for.
+    pub(super) fn run(&self) -> &Arc<CheckRun> {
+        &self.run
+    }
 }
 
 impl Drop for RunScope {
     fn drop(&mut self) {
-        let console = &self.console;
-        console.disable_status_line();
-        match self.run.report.lock() {
-            Ok(mut report) => {
-                report.take();
-            }
-            Err(poisoned) => {
-                poisoned.into_inner().take();
-                report_poisoned(console, &self.run);
-            }
-        }
+        self.console.disable_status_line();
+        self.run.report().end(&self.console);
     }
-}
-
-/// A placement guess is disclosed once per sweep in a watched command.
-pub(crate) fn first_rustdoc_guess_notice(label: &str) -> bool {
-    active_check_run().is_none_or(|run| {
-        run.rustdoc_guesses
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(("placement guess", label.to_owned()))
-    })
-}
-
-/// An inexact cfg reading of a sweep's rustflags is disclosed once per sweep
-/// in a watched command, apart from the placement guess.
-pub(crate) fn first_cfg_reading_notice(label: &str) -> bool {
-    active_check_run().is_none_or(|run| {
-        run.rustdoc_guesses
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(("cfg reading", label.to_owned()))
-    })
 }

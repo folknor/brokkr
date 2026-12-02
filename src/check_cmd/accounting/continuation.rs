@@ -1,23 +1,31 @@
-// The diagnostic continuation report: what a run left unresolved.
-//
-// A run stopped early - a watchdog kill, a per-test timeout, an interrupt, a
-// fail-fast - leaves executions that never reached a verdict. The report names
-// every killed, hung, interrupted or otherwise unresolved one (no cap),
-// grouped lane -> resolution -> binary, with its outcome and why. The one
-// exception is the plain fail-fast casualty (never started because an earlier
-// failure stopped the run): the text counts those per binary, since listing
-// them buries the failure; `--json` still names each. It is built from the
-// plan and the journal alone, by the same reconciliation the audit uses.
-//
-// A DIAGNOSTIC and nothing else. It certifies nothing, it never reruns
-// anything, and a failed run never turns green because of it. The words it
-// uses mean exactly this and no more:
-//
-// timed_out means the execution exceeded its attributed budget, not that it
-// is proven to be the cause of a hang. Interrupted means a start was observed
-// without an acceptable terminal. Unobserved means no start and no terminal
-// were recorded: it may have run if records were lost, and missing evidence is
-// not proof of non-execution.
+//! The diagnostic continuation report: what a run left unresolved.
+//!
+//! A run stopped early - a watchdog kill, a per-test timeout, an interrupt, a
+//! fail-fast - leaves executions that never reached a verdict. The report names
+//! every killed, hung, interrupted or otherwise unresolved one (no cap),
+//! grouped lane -> resolution -> binary, with its outcome and why. The one
+//! exception is the plain fail-fast casualty (never started because an earlier
+//! failure stopped the run): the text counts those per binary, since listing
+//! them buries the failure; `--json` still names each. It is built from the
+//! plan and the journal alone, by the same reconciliation the audit uses.
+//!
+//! A DIAGNOSTIC and nothing else. It certifies nothing, it never reruns
+//! anything, and a failed run never turns green because of it. The words it
+//! uses mean exactly this and no more:
+//!
+//! timed_out means the execution exceeded its attributed budget, not that it
+//! is proven to be the cause of a hang. Interrupted means a start was observed
+//! without an acceptable terminal. Unobserved means no start and no terminal
+//! were recorded: it may have run if records were lost, and missing evidence is
+//! not proof of non-execution.
+
+use std::collections::BTreeSet;
+
+use super::super::Resolution;
+use super::journal::{JournalRecord, TerminationCause};
+use super::plan::{AccountingPlan, BinaryUnit, ExecutionId, Inventory, LaneIdx, LaneKind};
+use super::reconcile::{Accounted, Detail, Outcome, Reconciliation};
+use crate::output;
 
 /// The statement every report makes about itself, in the `--json` trailer
 /// and (in prose) in the text.
@@ -31,27 +39,6 @@ fn candidates_of(recon: &Reconciliation) -> impl Iterator<Item = &Accounted> {
         .accounted
         .iter()
         .filter(|a| matches!(a.outcome, Outcome::Interrupted | Outcome::Unobserved))
-}
-
-/// Close the focused test's journal and pass its marker result to reconciliation.
-pub(crate) fn close_run_journal(console: &ConsoleSession) -> bool {
-    active_check_run().is_some_and(|run| run.close_journal(console))
-}
-
-/// Read the persisted journal and reconcile it against the plan. The
-/// returned records are only the named terminations continuation can use.
-pub(crate) fn reconcile_run(
-    plan: &AccountingPlan,
-    journal: Option<&Path>,
-    journal_marker_unconfirmed: bool,
-) -> (Vec<JournalRecord>, Reconciliation) {
-    let (suspects, mut recon) = reconcile_journal(plan, journal);
-    if journal.is_some() && journal_marker_unconfirmed {
-        recon
-            .journal_errors
-            .push("the watchdog's stop marker was not confirmed before journal close".into());
-    }
-    (suspects, recon)
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -476,7 +463,9 @@ fn is_fail_fast_casualty(c: &CandidateOut) -> bool {
 mod continuation_tests {
     #![allow(clippy::unwrap_used)]
 
+    use super::super::*;
     use super::*;
+    use crate::test_runner::{ObsEvent, TestResult};
 
     fn unit(target: &str) -> BinaryUnit {
         BinaryUnit {
