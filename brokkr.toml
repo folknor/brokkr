@@ -129,12 +129,14 @@ paths = ["src/**/*.rs", "crates/**/*.rs", "build.rs"]
 region = "string"
 message = "use brokkr_test_scratch (tests) or a project layout; never the system temp directory"
 
-# Project and per-user state paths belong to the typed layout owners.
+# Project and per-user state paths belong to the typed layout owners. The
+# dev-only test scratch allocator is a leaf crate that owns its own
+# .brokkr/test-scratch child.
 [[textlint]]
 name = "brokkr-state-paths-use-layouts"
 pattern = '"(?:[^"]*[/"])?\.brokkr(?:/|")'
 paths = ["src/**/*.rs", "crates/**/*.rs"]
-exclude = ["src/clean/layout.rs", "src/user_dirs.rs", "crates/lock/src/protocol.rs"]
+exclude = ["src/clean/layout.rs", "src/user_dirs.rs", "crates/lock/src/protocol.rs", "crates/test-scratch/src/lib.rs"]
 region = "string"
 message = "construct .brokkr paths through ProjectState, a project layout, or user_dirs"
 

@@ -2,11 +2,18 @@
 //! for a directory, `scratch_path` for a file path, and `run_root` for the
 //! brokkr binary's cargo fixture pin.
 //!
-//! The location belongs to this allocator: `target/test-tmp/` at the root of
-//! the source checkout the crate was built from, read from this crate's own
+//! The location belongs to this allocator: `.brokkr/test-scratch/` at the root
+//! of the source checkout the crate was built from, read from this crate's own
 //! manifest directory, so every member's tests share one base wherever cargo
 //! puts their artifacts. Nothing configures it; no environment variable or
-//! `brokkr.toml` key moves it.
+//! `brokkr.toml` key moves it. It sits in brokkr's project state rather than
+//! under cargo's target directory, where a custom profile of the same name
+//! would build into it and a reserved profile name would be needed to keep
+//! them apart. `.brokkr` and the base must be real directories, as the state
+//! root's contract requires; a symlink at either is refused, not followed.
+//! Older builds used `target/test-tmp/`; that leftover is not swept, since a
+//! matching name there is no proof of ownership, and a whole-target
+//! `cargo clean` reclaims it.
 //!
 //! Each test process claims one `run-TOKEN` directory, mode 0700, and holds an
 //! exclusive flock on that directory for its whole life. The flock is the only
@@ -57,26 +64,60 @@ static RUN: OnceLock<Run> = OnceLock::new();
 /// Every `(module, name)` handed out so far this process.
 static TAKEN: Mutex<BTreeSet<(String, String)>> = Mutex::new(BTreeSet::new());
 
-/// The shared base: `target/test-tmp` at the checkout root.
-fn base() -> PathBuf {
+/// brokkr's project state directory at the checkout root.
+const STATE_DIR: &str = ".brokkr";
+/// This allocator's child of the state directory.
+const BASE_NAME: &str = "test-scratch";
+
+/// The checkout root this crate was built in.
+fn checkout_root() -> PathBuf {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let root = manifest.parent().and_then(Path::parent).unwrap_or_else(|| {
-        panic!("test scratch crate is not two levels below a checkout: {manifest:?}")
-    });
-    root.join("target/test-tmp")
+    manifest
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or_else(|| {
+            panic!("test scratch crate is not two levels below a checkout: {manifest:?}")
+        })
+        .to_path_buf()
+}
+
+/// Create `path` if absent and require a real directory there, never a
+/// symlink to one.
+fn real_dir(path: &Path) -> io::Result<()> {
+    match fs::create_dir(path) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    if fs::symlink_metadata(path)?.is_dir() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "{path:?} is not a real directory"
+        )))
+    }
+}
+
+/// The shared base, `.brokkr/test-scratch` at the checkout root, created as
+/// real directories.
+fn ensure_base(root: &Path) -> io::Result<PathBuf> {
+    let state = root.join(STATE_DIR);
+    real_dir(&state)?;
+    let base = state.join(BASE_NAME);
+    real_dir(&base)?;
+    Ok(base)
 }
 
 fn run_root_or_claim() -> &'static Path {
     &RUN.get_or_init(|| {
-        let base = base();
-        claim_run(&base)
-            .unwrap_or_else(|e| panic!("could not claim a test scratch root under {base:?}: {e}"))
+        let root = checkout_root();
+        ensure_base(&root)
+            .and_then(|base| claim_run(&base))
+            .unwrap_or_else(|e| panic!("could not claim a test scratch root in {root:?}: {e}"))
     })
     .path
 }
 
 fn claim_run(base: &Path) -> io::Result<Run> {
-    fs::create_dir_all(base)?;
     let namespace = open_dir(base)?;
     // Held from the sweep until the new root is leased, so no sweep ever sees
     // this root unowned. A process killed in between releases it.
@@ -305,6 +346,38 @@ mod tests {
         assert!(foreign.join("inner").is_dir());
         assert!(target.join("inner").is_dir());
         assert!(fs::symlink_metadata(&link).is_ok());
+    }
+
+    #[test]
+    fn the_base_is_the_state_directory_child() {
+        let root = scratch("test-scratch", "fresh_checkout");
+        let base = ensure_base(&root).unwrap();
+        assert_eq!(base, root.join(".brokkr/test-scratch"));
+        assert!(base.is_dir());
+        assert!(
+            run_root()
+                .unwrap()
+                .starts_with(checkout_root().join(".brokkr/test-scratch"))
+        );
+    }
+
+    // A symlinked state directory or base is refused, and nothing is created
+    // at the symlink's destination.
+    #[test]
+    fn a_symlinked_state_directory_or_base_is_refused() {
+        let root = scratch("test-scratch", "linked_state");
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join(STATE_DIR)).unwrap();
+        assert!(ensure_base(&root).is_err());
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+
+        let root = scratch("test-scratch", "linked_base");
+        fs::create_dir_all(root.join(STATE_DIR)).unwrap();
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join(STATE_DIR).join(BASE_NAME)).unwrap();
+        assert!(ensure_base(&root).is_err());
     }
 
     #[test]

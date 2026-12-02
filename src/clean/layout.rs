@@ -36,6 +36,9 @@ pub(crate) fn bench_iterations_container(scratch_dir: &Path) -> PathBuf {
 /// The project-local `.brokkr` root and its named stores. Constructing this
 /// layout does no I/O, so a query can name stores on a fresh checkout.
 /// Forced typed invalidation checks these names before opening them writable.
+/// The `test-scratch` child is taken: the dev-only `brokkr-test-scratch`
+/// allocator, a leaf crate that cannot name this layout, keeps every member's
+/// test scratch there, so no store may use that name.
 #[derive(Debug, Clone)]
 pub(crate) struct ProjectState {
     root: PathBuf,

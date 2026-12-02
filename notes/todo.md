@@ -150,14 +150,17 @@ would churn every litehtml/sluggrs invocation in CI and docs.
 
 ## Backlog
 
-### A cargo profile named test-tmp would share the test scratch base (2026-12-02)
+### Orphaned cargo fixture builds are outside every reaper's evidence (2026-12-02)
 
-`brokkr-test-scratch` writes `target/test-tmp/` at the checkout root, and
-`src/target_namespace.rs` does not reserve `test-tmp`, so a profile of that
-name would build into the scratch base. Its sweep only removes unleased
-`run-<32 hex>` directories, so the build is not deleted, but the two share
-a directory. Reserving the name can refuse a config that loads today and
-needs the user's approval.
+Test scratch moved from `target/test-tmp/` to `.brokkr/test-scratch/`, so a
+cargo fixture build left running by a killed test no longer sits under the
+checkout's `target/`, which `stray::reap_after_lock` scans for Cargo flocks
+and build-script inodes. That coverage was incidental. `test_orphans` covers
+a fixture only while it holds a dead runner's token, not a direct test run
+or a test that died under a live runner. Adding the scratch base to the
+target scan would give a build-dir heuristic authority over fixtures that
+run independently of the hold; a fix needs evidence tied to the fixture's
+owning test process.
 
 ### The parallel-lane timing store is never pruned (2026-11-21)
 
