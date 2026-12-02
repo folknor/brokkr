@@ -1661,7 +1661,7 @@ caps, and script budgets at call sites covered by the index.
 | Live hung test evidence deadline | 250 ms | Fixed | `src/test_runner/evidence.rs` |
 | Post-stop hung test evidence deadline | 500 ms | Fixed | `src/test_runner/evidence.rs` |
 | Whole-suite filter floor | 5 | Fixed | `src/test_cmd/plan.rs` |
-| Minimum config filter length | 4 bytes | Fixed | `src/config_parts/parser.rs` |
+| Minimum config filter length | 4 bytes | Fixed | `src/config_parts/check.rs` |
 | Serial script ceiling margin | 10s | Fixed | `src/check_cmd/conventions.rs` |
 | Serial script deadline floor | 1s | Fixed | `src/check_cmd/conventions.rs` |
 | Script check capture cap per stream | 1048576 bytes | Fixed | `src/script_check.rs` |

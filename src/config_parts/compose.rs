@@ -1,42 +1,57 @@
-// `include = [...]`: one project config composed from several files.
-//
-// A `brokkr.toml` (or any file it includes) may carry a top-level
-// `include = ["../shared/hosts.toml", ...]`. Each path is resolved against the
-// directory of the file naming it, and the included files are folded in
-// *beneath* it: a file's own keys override everything it includes, and a later
-// include overrides an earlier one. Flattened, that is a post-order walk of
-// the include graph, lowest precedence first, with the user-wide config first
-// and the project's `brokkr.toml` last - and folding the files in that order
-// is the whole algorithm.
-//
-// The merge rules, applied key by key:
-// - table + table: merged recursively (a host section split across files),
-//   except a `[cargo_env]` entry's inline table, which the higher layer
-//   replaces whole. In a `[bench.NAME]` table, `script` and `script_file`
-//   are one setting: a layer giving either removes both from the layers
-//   beneath it.
-// - array of tables + array of tables (`[[check]]`, `[[textlint]]`, ...):
-//   joined, lower-precedence entries first, and an entry whose `name` the
-//   higher-precedence side reuses is dropped - a higher layer can redefine
-//   a shared entry to replace it. A bench's `changelog` and `before` are the
-//   exceptions: the layer that sets one replaces it whole, so two histories
-//   never interleave.
-// - anything else: the higher-precedence value replaces the lower one.
-//
-// The composition is resolved here, before any section parser runs, so every
-// section supports inclusion without knowing it exists. The price is that a
-// parser's error names the section, not the file. [`ConfigSources`] tracks
-// which files define every table, so composition can drop an unreferenced
-// `textlint_preset` table that only the user layer defines. It also records
-// which file supplied every other value (an array of tables aside, whose
-// entries join across files, unless it is a bench's `changelog` or `before`), so a
-// bench's script is located and named by the file that set it.
-//
-// Paths *inside* an included file (dataset files, script commands, globs) mean
-// what they mean in `brokkr.toml`: relative to the project root. Only `include`
-// paths and a bench's `script_file` resolve against their own file's
-// directory, because they are the things whose meaning is the file layout: a
-// script file is config split out of the TOML that names it.
+//! `include = [...]`: one project config composed from several files.
+//!
+//! A `brokkr.toml` (or any file it includes) may carry a top-level
+//! `include = ["../shared/hosts.toml", ...]`. Each path is resolved against the
+//! directory of the file naming it, and the included files are folded in
+//! *beneath* it: a file's own keys override everything it includes, and a later
+//! include overrides an earlier one. Flattened, that is a post-order walk of
+//! the include graph, lowest precedence first, with the user-wide config first
+//! and the project's `brokkr.toml` last - and folding the files in that order
+//! is the whole algorithm.
+//!
+//! The merge rules, applied key by key:
+//! - table + table: merged recursively (a host section split across files),
+//!   except a `[cargo_env]` entry's inline table, which the higher layer
+//!   replaces whole. In a `[bench.NAME]` table, `script` and `script_file`
+//!   are one setting: a layer giving either removes both from the layers
+//!   beneath it.
+//! - array of tables + array of tables (`[[check]]`, `[[textlint]]`, ...):
+//!   joined, lower-precedence entries first, and an entry whose `name` the
+//!   higher-precedence side reuses is dropped - a higher layer can redefine
+//!   a shared entry to replace it. A bench's `changelog` and `before` are the
+//!   exceptions: the layer that sets one replaces it whole, so two histories
+//!   never interleave.
+//! - anything else: the higher-precedence value replaces the lower one.
+//!
+//! The composition is resolved here, before any section parser runs, so every
+//! section supports inclusion without knowing it exists. The price is that a
+//! parser's error names the section, not the file. [`ConfigSources`] tracks
+//! which files define every table, so composition can drop an unreferenced
+//! `textlint_preset` table that only the user layer defines. It also records
+//! which file supplied every other value (an array of tables aside, whose
+//! entries join across files, unless it is a bench's `changelog` or `before`), so a
+//! bench's script is located and named by the file that set it.
+//!
+//! Paths *inside* an included file (dataset files, script commands, globs) mean
+//! what they mean in `brokkr.toml`: relative to the project root. Only `include`
+//! paths and a bench's `script_file` resolve against their own file's
+//! directory, because they are the things whose meaning is the file layout: a
+//! script file is config split out of the TOML that names it.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
+
+use crate::error::DevError;
+use crate::output::ConsoleSession;
+
+#[path = "user.rs"]
+mod user;
+
+pub use user::ResultsServer;
+pub(crate) use user::UserConfigAbsence;
+#[cfg(not(test))]
+use user::{UserConfigRead, load_user_table};
+use user::{refuse_project_results_server, take_results_server};
 
 /// Where each part of a composed config came from.
 #[derive(Debug, Clone, Default)]
@@ -68,9 +83,8 @@ pub struct ConfigSources {
     /// The lookup outcome when no user file was read. Synthetic compositions
     /// leave it unset because they have no ambient user lookup.
     user_config_absence: Option<UserConfigAbsence>,
-    /// The composed table itself, as every section was parsed from it; set
-    /// by [`load_with_sources`], empty otherwise. A script-bench run stores
-    /// it as the configuration it ran under.
+    /// The composed table itself, as every section is decoded from it. A
+    /// script-bench run stores it as the configuration it ran under.
     composed: toml::Table,
 }
 
@@ -98,9 +112,19 @@ impl ConfigSources {
         &self.included_files
     }
 
-    /// The composed table every section was parsed from.
+    /// The composed table every section is decoded from.
     pub fn composed(&self) -> &toml::Table {
         &self.composed
+    }
+
+    /// A composition of `table` alone, with no file behind any value: for a
+    /// test that decodes a table it wrote.
+    #[cfg(test)]
+    pub(in crate::config) fn synthetic(table: toml::Table) -> Self {
+        Self {
+            composed: table,
+            ..Self::default()
+        }
     }
 
     /// The user-wide config's effective contribution, if its file was read.
@@ -124,7 +148,7 @@ impl ConfigSources {
         })
     }
 
-    fn inline_script_lines(
+    pub(in crate::config) fn inline_script_lines(
         &self,
         file: &Path,
         bench: &str,
@@ -160,18 +184,13 @@ pub struct ValueOrigin<'a> {
 /// include that is missing, unreadable, malformed, part of a cycle, or reached
 /// twice is an error - skipping it would silently drop whatever it configured,
 /// and a file folded in twice would duplicate its array entries.
-pub fn compose(
-    console: &ConsoleSession,
-    root: &Path,
-) -> Result<(toml::Table, ConfigSources), DevError> {
+pub fn compose(console: &ConsoleSession, root: &Path) -> Result<ConfigSources, DevError> {
     compose_layers(console, Some(root))
 }
 
 /// Compose only the user-wide config. Used when a caller needs a normal
 /// `DevConfig` in a tree with no project config.
-pub fn compose_user_only(
-    console: &ConsoleSession,
-) -> Result<(toml::Table, ConfigSources), DevError> {
+pub fn compose_user_only(console: &ConsoleSession) -> Result<ConfigSources, DevError> {
     compose_layers(console, None)
 }
 
@@ -179,13 +198,13 @@ pub fn compose_user_only(
 fn compose_layers(
     console: &ConsoleSession,
     root: Option<&Path>,
-) -> Result<(toml::Table, ConfigSources), DevError> {
+) -> Result<ConfigSources, DevError> {
     match load_user_table(console)? {
         UserConfigRead::Loaded(layer) => compose_layers_with(Some(layer), root),
         UserConfigRead::Absent(absence) => {
-            let (table, mut sources) = compose_layers_with(None, root)?;
+            let mut sources = compose_layers_with(None, root)?;
             sources.user_config_absence = Some(absence);
-            Ok((table, sources))
+            Ok(sources)
         }
     }
 }
@@ -196,7 +215,7 @@ fn compose_layers(
 fn compose_layers(
     _console: &ConsoleSession,
     root: Option<&Path>,
-) -> Result<(toml::Table, ConfigSources), DevError> {
+) -> Result<ConfigSources, DevError> {
     compose_layers_with(None, root)
 }
 
@@ -205,7 +224,7 @@ fn compose_layers(
 fn compose_layers_with(
     mut user_layer: Option<(PathBuf, toml::Table)>,
     root: Option<&Path>,
-) -> Result<(toml::Table, ConfigSources), DevError> {
+) -> Result<ConfigSources, DevError> {
     let results_server = match &mut user_layer {
         Some((path, table)) => take_results_server(table, path)?,
         None => None,
@@ -290,7 +309,51 @@ fn compose_layers_with(
     if has_user_layer {
         drop_orphaned_user_presets(&mut merged, &sources);
     }
-    Ok((merged, sources))
+    sources.composed = merged;
+    Ok(sources)
+}
+
+/// Test entry points for the config tests outside this module: composition
+/// with a user layer given rather than read, and the user layer's reader,
+/// parser and key sets. Production code composes only through [`compose`]
+/// and [`compose_user_only`], so a user table always passes the allow-list.
+#[cfg(test)]
+pub(in crate::config) mod fixture {
+    use std::path::{Path, PathBuf};
+
+    use super::{ConfigSources, user};
+    use crate::error::DevError;
+
+    pub(in crate::config) const RESULTS_SERVER_KEY: &str = user::RESULTS_SERVER_KEY;
+    pub(in crate::config) const USER_CONFIG_KEYS: [&str; 4] = user::USER_CONFIG_KEYS;
+
+    pub(in crate::config) fn compose_layers_with(
+        user_layer: Option<(PathBuf, toml::Table)>,
+        root: Option<&Path>,
+    ) -> Result<ConfigSources, DevError> {
+        super::compose_layers_with(user_layer, root)
+    }
+
+    pub(in crate::config) fn read_user_table(
+        path: Option<PathBuf>,
+        explicit: bool,
+        warn: impl FnOnce(&str),
+    ) -> Result<Option<(PathBuf, toml::Table)>, DevError> {
+        user::read_user_table(path, explicit, warn)
+    }
+
+    pub(in crate::config) fn parse_user_table(
+        text: &str,
+        path: &Path,
+    ) -> Result<toml::Table, DevError> {
+        user::parse_user_table(text, path)
+    }
+
+    pub(in crate::config) fn user_config_path_from_override(
+        override_path: Option<std::ffi::OsString>,
+    ) -> Option<PathBuf> {
+        user::user_config_path_from_override(override_path)
+    }
 }
 
 /// Silently remove `[textlint_preset.*]` tables that only the user layer
@@ -665,7 +728,17 @@ fn merge_entries(
 #[cfg(test)]
 mod compose_tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
+    use super::user::parse_user_table;
     use super::*;
+
+    /// [`super::compose`], with the composed table split out of its
+    /// provenance so a test can hold both.
+    fn compose(
+        console: &ConsoleSession,
+        root: &Path,
+    ) -> Result<(toml::Table, ConfigSources), DevError> {
+        super::compose(console, root).map(|sources| (sources.composed().clone(), sources))
+    }
 
     /// A scratch dir for one test, populated with `(relative path, contents)`.
     fn tree(test_name: &str, files: &[(&str, &str)]) -> PathBuf {
@@ -1076,19 +1149,20 @@ preset = ["used"]
         );
         let user_path = dir.join("user.toml");
         let user_layer = parse_user_table(user, &user_path).unwrap();
-        let (table, sources) = compose_layers_with(
+        let sources = compose_layers_with(
             Some((user_path, user_layer)),
             Some(&dir.join("brokkr.toml")),
         )
         .unwrap();
 
-        let kept: Vec<&String> = table
+        let kept: Vec<&String> = sources
+            .composed()
             .get("textlint_preset")
             .and_then(toml::Value::as_table)
             .map(|presets| presets.keys().collect())
             .unwrap_or_default();
         assert_eq!(kept, ["used"]);
-        let config = parse_dev_config(&table, &sources).unwrap();
+        let config = crate::config::parse_dev_config(&sources).unwrap();
         assert_eq!(config.textlint.len(), 1);
         assert_eq!(config.textlint[0].message, "from project");
         assert_eq!(config.textlint[0].paths, ["*.md"]);
@@ -1107,7 +1181,42 @@ preset = ["used"]
                 ("hosts.toml", "[h]\nport = 4000\n"),
             ],
         );
-        let (_, cfg, _) = load(console, &dir).unwrap();
+        let (_, cfg, _) = crate::config::load(console, &dir).unwrap();
         assert_eq!(cfg.hosts["h"].port, Some(4000));
+    }
+
+    #[test]
+    fn composed_user_and_project_rules_share_presets_and_project_shadows_names() {
+        let user: toml::Table = toml::from_str(
+            "[textlint_preset.user-scope]\npaths = [\"user/**/*.md\"]\n\n\
+             [[textlint]]\nname = \"personal\"\npattern = \"!!\"\n\
+             message = \"personal\"\npreset = \"project-scope\"\n\n\
+             [[textlint]]\nname = \"shared\"\npattern = \"?\"\n\
+             paths = [\"user/**/*.md\"]\nmessage = \"user\"\n",
+        )
+        .unwrap();
+        let project: toml::Table = toml::from_str(
+            "[textlint_preset.project-scope]\npaths = [\"project/**/*.md\"]\n\n\
+             [[textlint]]\nname = \"project-rule\"\npattern = \"##\"\n\
+             message = \"project\"\npreset = \"user-scope\"\n\n\
+             [[textlint]]\nname = \"shared\"\npattern = \"###\"\n\
+             paths = [\"project/**/*.md\"]\nmessage = \"project\"\n",
+        )
+        .unwrap();
+
+        let mut merged = toml::Table::new();
+        let mut sources = ConfigSources::default();
+        let mut path = Vec::new();
+        merge_into(&mut merged, user, 0, &mut path, &mut sources);
+        merge_into(&mut merged, project, 1, &mut path, &mut sources);
+
+        let rules = crate::config::parse_textlint(&merged).unwrap();
+        assert_eq!(
+            rules.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            ["personal", "project-rule", "shared",]
+        );
+        assert_eq!(rules[0].paths, vec!["project/**/*.md".to_owned()]);
+        assert_eq!(rules[1].paths, vec!["user/**/*.md".to_owned()]);
+        assert_eq!(rules[2].pattern, "###");
     }
 }

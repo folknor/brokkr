@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::path::{Component, Path, PathBuf};
 
-use crate::config::check::LintName;
+use crate::config::lints::LintName;
 use crate::rustc_text::Level;
 
 /// A compiler or cargo diagnostic before presentation.

@@ -1,0 +1,287 @@
+//! `[[dependency_rule]]`: Cargo dependency boundaries `brokkr check` enforces.
+
+use serde::de::{self, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+
+use crate::error::DevError;
+
+/// One `[[dependency_rule]]` entry: a direct Cargo dependency that must
+/// not exist.
+///
+/// A rule has one polarity: `forbid` (the listed crates are violations) or
+/// `allow` (every crate *not* listed is a violation). `allow` exists because a
+/// forbid-list leaf boundary fails open - a crate added later is permitted
+/// until someone remembers to extend every list.
+///
+/// `from` names one or more workspace packages, or the wildcard `"*"` for
+/// every workspace package. `forbid` names package dependencies that are
+/// illegal for those packages - typically an external crate you want to keep
+/// out of a boundary (e.g. `forbid = "tokio"` for sync core crates). `except`
+/// removes packages from the `from` set, which pairs with `from = "*"` to
+/// express "no crate may depend on X, except these". `from`, `forbid`, and
+/// `except` each accept a single string or an array of strings.
+///
+/// `kinds` and `optional` scope *which* occurrence of a forbidden dependency
+/// trips the rule - both filter the same present-dep match (absence is never a
+/// violation), so they express manifest conventions like "tokio is fine as a
+/// dev-dependency" or "tokio must be optional":
+///
+/// - `kinds` restricts the rule to specific dependency kinds (`normal` / `dev`
+///   / `build`). Unset = every kind (the historical behavior). `kinds =
+///   ["normal"]` means a forbidden crate is only a violation as a regular
+///   dependency - a `[dev-dependencies]` entry is allowed. Kept an explicit
+///   opt-in rather than a default so a rule never silently stops flagging a
+///   dev-dep it used to catch.
+/// - `optional` (when set) restricts the rule to deps whose `optional` flag
+///   equals it. `optional = false` matches only non-optional deps, i.e. "if
+///   this crate is present it must be `optional = true`, or it's a violation".
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DependencyRule {
+    /// Optional human label surfaced in violation output.
+    pub name: Option<String>,
+    /// Workspace package(s) whose direct dependency list is checked, or `"*"`
+    /// for all workspace packages.
+    #[serde(deserialize_with = "string_or_vec")]
+    pub from: Vec<String>,
+    /// Keep both authored fields so the parser can diagnose a missing or
+    /// duplicate polarity. The evaluator uses RulePolarity after validation.
+    ///
+    /// Package names that may not appear in `from`'s direct dependencies.
+    /// Exactly one of `forbid` / `allow` is set (enforced by the parser).
+    #[serde(default, deserialize_with = "opt_string_or_vec")]
+    pub forbid: Option<Vec<String>>,
+    /// The allow-list polarity: every in-scope direct dependency of `from`
+    /// whose real package name is not listed is a violation. May be empty
+    /// (`allow = []` - no in-scope dependencies at all). Unlisted-but-unused
+    /// entries are fine: the list states what is permitted, not required.
+    #[serde(default, deserialize_with = "opt_string_or_vec")]
+    pub allow: Option<Vec<String>>,
+    /// Workspace packages to drop from the `from` set (mainly for
+    /// `from = "*"`). Empty by default.
+    #[serde(default, deserialize_with = "string_or_vec")]
+    pub except: Vec<String>,
+    /// Dependency kinds the rule applies to (`normal` / `dev` / `build`). Empty
+    /// = all kinds. Parsed at load; a single string or an array.
+    #[serde(default, deserialize_with = "dependency_kinds")]
+    pub kinds: Vec<crate::deps::DependencyKind>,
+    /// When set, only match deps whose `optional` flag equals this. `false`
+    /// expresses "must be optional". Unset = match regardless.
+    #[serde(default)]
+    pub optional: Option<bool>,
+}
+
+/// `kinds`: one kind or a list, each parsed into a [`crate::deps::DependencyKind`]
+/// at load, so an unknown spelling fails the config rather than the phase.
+fn dependency_kinds<'de, D>(deserializer: D) -> Result<Vec<crate::deps::DependencyKind>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    string_or_vec(deserializer)?
+        .iter()
+        .map(|kind| {
+            crate::deps::DependencyKind::parse_config(kind).ok_or_else(|| {
+                serde::de::Error::custom(format!(
+                    "unknown kind {kind:?} in `kinds`; expected \"normal\", \"dev\" or \"build\""
+                ))
+            })
+        })
+        .collect()
+}
+
+fn opt_string_or_vec<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    string_or_vec(deserializer).map(Some)
+}
+
+fn string_or_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct StringOrVec;
+
+    impl<'de> Visitor<'de> for StringOrVec {
+        type Value = Vec<String>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a string or an array of strings")
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Ok(vec![value.to_owned()])
+        }
+
+        fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+        where
+            E: de::Error,
+        {
+            Ok(vec![value])
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let mut out = Vec::new();
+            while let Some(value) = seq.next_element::<String>()? {
+                out.push(value);
+            }
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_any(StringOrVec)
+}
+
+/// Parse the optional `[[dependency_rule]]` array of tables.
+pub(super) fn parse(
+    table: &toml::map::Map<String, toml::Value>,
+) -> Result<Vec<DependencyRule>, DevError> {
+    let Some(value) = table.get("dependency_rule") else {
+        return Ok(Vec::new());
+    };
+    if value.is_table() {
+        return Err(DevError::Config(
+            "[dependency_rule] (table form) is not supported. Use one or \
+             more `[[dependency_rule]]` array-of-table entries with `from` \
+             and `forbid` or `allow`."
+                .into(),
+        ));
+    }
+
+    let rules: Vec<DependencyRule> = value
+        .clone()
+        .try_into()
+        .map_err(|e: toml::de::Error| DevError::Config(format!("[[dependency_rule]]: {e}")))?;
+
+    for (idx, rule) in rules.iter().enumerate() {
+        let label = crate::dependency_rules::rule_label(rule, idx);
+        if rule
+            .name
+            .as_deref()
+            .is_some_and(|name| name.trim().is_empty())
+        {
+            return Err(DevError::Config(format!(
+                "[[dependency_rule]] {label} has empty `name`"
+            )));
+        }
+        if rule.from.is_empty() {
+            return Err(DevError::Config(format!(
+                "[[dependency_rule]] {label} has empty `from` list"
+            )));
+        }
+        if rule.from.iter().any(|value| value.trim().is_empty()) {
+            return Err(DevError::Config(format!(
+                "[[dependency_rule]] {label} has blank string in `from`"
+            )));
+        }
+        crate::dependency_rules::RulePolarity::from_config(rule, &label)?;
+    }
+
+    Ok(rules)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::unwrap_in_result,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::too_many_lines,
+        clippy::needless_pass_by_value,
+        clippy::useless_vec
+    )]
+    use super::*;
+    use crate::config::test_support::*;
+
+    #[test]
+    fn parse_dependency_rules_accepts_single_or_array_values() {
+        let table = root_table(
+            r#"
+project = "ratatoskr"
+
+[[dependency_rule]]
+name = "app-db"
+from = "app"
+forbid = ["db", "service-state"]
+"#,
+        );
+        let rules = parse(&table).unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].name.as_deref(), Some("app-db"));
+        assert_eq!(rules[0].from, vec!["app"]);
+        assert_eq!(
+            rules[0].forbid.as_deref(),
+            Some(&["db".to_owned(), "service-state".to_owned()][..])
+        );
+        assert!(rules[0].allow.is_none());
+    }
+
+    #[test]
+    fn parse_dependency_rules_accepts_allow_including_empty() {
+        let table = root_table(
+            r#"
+project = "ratatoskr"
+
+[[dependency_rule]]
+from = ["a", "b"]
+allow = "libc"
+
+[[dependency_rule]]
+from = "c"
+allow = []
+"#,
+        );
+        let rules = parse(&table).unwrap();
+        assert_eq!(rules[0].allow.as_deref(), Some(&["libc".to_owned()][..]));
+        assert_eq!(rules[1].allow.as_deref(), Some(&[][..]));
+    }
+
+    #[test]
+    fn parse_dependency_rules_requires_exactly_one_polarity() {
+        let both = root_table(
+            r#"
+project = "ratatoskr"
+
+[[dependency_rule]]
+from = "a"
+forbid = "db"
+allow = "libc"
+"#,
+        );
+        let err = parse(&both).unwrap_err().to_string();
+        assert!(err.contains("both `forbid` and `allow`"), "got: {err}");
+
+        let neither = root_table(
+            r#"
+project = "ratatoskr"
+
+[[dependency_rule]]
+from = "a"
+"#,
+        );
+        let err = parse(&neither).unwrap_err().to_string();
+        assert!(err.contains("`forbid` or `allow`"), "got: {err}");
+    }
+
+    #[test]
+    fn parse_dependency_rules_rejects_empty_lists() {
+        let table = root_table(
+            r#"
+project = "ratatoskr"
+
+[[dependency_rule]]
+from = []
+forbid = "db"
+"#,
+        );
+        let err = parse(&table).unwrap_err().to_string();
+        assert!(err.contains("empty `from`"), "got: {err}");
+    }
+}

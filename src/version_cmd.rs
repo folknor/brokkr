@@ -80,7 +80,7 @@ fn helper_lines(console: &ConsoleSession, local: Option<&BuildStamp>) {
 
 fn server_line(console: &ConsoleSession, local: Option<&BuildStamp>) {
     let server = match crate::config::compose_user_only(console) {
-        Ok((_, sources)) => sources.user_layer().and_then(|u| u.results_server.clone()),
+        Ok(sources) => sources.user_layer().and_then(|u| u.results_server.clone()),
         Err(e) => {
             console.data_stdout(&format!("server:  user-wide config unreadable: {e}"));
             return;

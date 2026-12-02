@@ -1125,7 +1125,7 @@ pub(super) fn lint_allow_flags(dev_config: &DevConfig) -> Vec<String> {
     dev_config
         .lints
         .as_ref()
-        .map_or_else(Vec::new, config::check::test_phase_allow_flags)
+        .map_or_else(Vec::new, config::lints::test_phase_allow_flags)
 }
 
 /// Resolve one sweep's cargo profile for `brokkr test` as its typed profile,

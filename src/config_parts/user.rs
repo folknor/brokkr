@@ -1,25 +1,33 @@
-// The user-wide `brokkr.toml`: an XDG-resolved config carrying conventions
-// that belong to the developer rather than to any one project.
-//
-// It is deliberately a *thin* layer. Only `[[textlint]]` (with its
-// `[textlint_preset.*]` blocks) and `[[script_check]]` are accepted, because
-// those are the two sections that express a personal convention - "never write
-// this phrase", "this script must keep passing" - rather than a fact about a
-// particular tree. Everything else in `brokkr.toml` describes the project
-// (its datasets, its sweeps, its bin targets) and has no meaning outside one.
-// Rejecting the rest at parse time keeps that boundary from eroding.
-//
-// One key is the opposite case: `results_server`, where this user's
-// script-bench runs are stored, belongs to the user and never to a project.
-// Composition takes it out of the user table before anything merges, so it
-// never reaches the composed config (nor a run's stored copy of it), and
-// refuses it in every project layer.
-//
-// Composition reads this table as the lowest-precedence layer before any
-// config section is parsed. Project loading and environment reporting both
-// use `compose`, so presets can resolve across the user and project layers.
-// Unit-test composition substitutes no user layer. The file reader is also
-// exercised directly with fixture paths and a warning sink.
+//! The user-wide `brokkr.toml`: an XDG-resolved config carrying conventions
+//! that belong to the developer rather than to any one project.
+//!
+//! It is deliberately a *thin* layer. Only `[[textlint]]` (with its
+//! `[textlint_preset.*]` blocks) and `[[script_check]]` are accepted, because
+//! those are the two sections that express a personal convention - "never write
+//! this phrase", "this script must keep passing" - rather than a fact about a
+//! particular tree. Everything else in `brokkr.toml` describes the project
+//! (its datasets, its sweeps, its bin targets) and has no meaning outside one.
+//! Rejecting the rest at parse time keeps that boundary from eroding.
+//!
+//! One key is the opposite case: `results_server`, where this user's
+//! script-bench runs are stored, belongs to the user and never to a project.
+//! Composition takes it out of the user table before anything merges, so it
+//! never reaches the composed config (nor a run's stored copy of it), and
+//! refuses it in every project layer.
+//!
+//! Composition reads this table as the lowest-precedence layer before any
+//! config section is parsed. Project loading and environment reporting both
+//! use `compose`, so presets can resolve across the user and project layers.
+//! Unit-test composition substitutes no user layer. The file reader is also
+//! exercised directly with fixture paths and a warning sink.
+
+use std::path::{Path, PathBuf};
+
+use crate::error::DevError;
+#[cfg(not(test))]
+use crate::output::ConsoleSession;
+
+use super::toml_syntax_error;
 
 /// Env override for the user-wide config path. A set-but-empty value disables
 /// the user-wide layer entirely, which is the documented opt-out for a shell
@@ -54,7 +62,9 @@ impl UserConfigAbsence {
 /// cwd like any path in an environment variable; it is read once at startup
 /// and brokkr never changes its cwd, so it has one meaning per invocation.
 /// Refusing either would break a setup that loads today.
-fn user_config_path_from_override(override_path: Option<std::ffi::OsString>) -> Option<PathBuf> {
+pub(super) fn user_config_path_from_override(
+    override_path: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
     if let Some(v) = override_path {
         if v.is_empty() {
             return None;
@@ -66,7 +76,7 @@ fn user_config_path_from_override(override_path: Option<std::ffi::OsString>) -> 
 }
 
 /// The only top-level keys a user-wide config may carry.
-const USER_CONFIG_KEYS: [&str; 4] = [
+pub(super) const USER_CONFIG_KEYS: [&str; 4] = [
     "textlint",
     "textlint_preset",
     "script_check",
@@ -74,7 +84,7 @@ const USER_CONFIG_KEYS: [&str; 4] = [
 ];
 
 /// The user-only key naming a results server.
-const RESULTS_SERVER_KEY: &str = "results_server";
+pub(super) const RESULTS_SERVER_KEY: &str = "results_server";
 
 /// A results server, as the user-wide `results_server` key names it,
 /// validated once: an `http` or `https` URL with a host, no credentials, no
@@ -117,7 +127,7 @@ fn results_server_url_errors_omit_credentials() {
 
 /// Take `results_server` out of the user table, validated, so it never
 /// merges with a project's config.
-fn take_results_server(
+pub(super) fn take_results_server(
     table: &mut toml::Table,
     path: &Path,
 ) -> Result<Option<ResultsServer>, DevError> {
@@ -139,7 +149,9 @@ fn take_results_server(
 /// Refuse `results_server` in a project layer (the project's `brokkr.toml`
 /// or a file it includes), naming that file. A table of that name is not the
 /// key: it stays the hostname section it always was.
-fn refuse_project_results_server(layers: &[(PathBuf, toml::Table)]) -> Result<(), DevError> {
+pub(super) fn refuse_project_results_server(
+    layers: &[(PathBuf, toml::Table)],
+) -> Result<(), DevError> {
     for (path, table) in layers {
         if table.get(RESULTS_SERVER_KEY).is_some_and(|v| !v.is_table()) {
             return Err(DevError::Config(format!(
@@ -157,7 +169,7 @@ fn refuse_project_results_server(layers: &[(PathBuf, toml::Table)]) -> Result<()
 /// project config. Keeping it raw lets presets and named entries resolve with
 /// the project layers that sit above it.
 #[cfg(not(test))]
-fn load_user_table(console: &ConsoleSession) -> Result<UserConfigRead, DevError> {
+pub(super) fn load_user_table(console: &ConsoleSession) -> Result<UserConfigRead, DevError> {
     // The version banner also reads this layer outside command startup.
     crate::user_dirs::checked_home()?;
     let override_path = crate::startup::var_os(USER_CONFIG_ENV);
@@ -184,12 +196,12 @@ fn load_user_table(console: &ConsoleSession) -> Result<UserConfigRead, DevError>
 }
 
 #[cfg(not(test))]
-enum UserConfigRead {
+pub(super) enum UserConfigRead {
     Loaded((PathBuf, toml::Table)),
     Absent(UserConfigAbsence),
 }
 
-fn read_user_table(
+pub(super) fn read_user_table(
     path: Option<PathBuf>,
     explicit: bool,
     warn: impl FnOnce(&str),
@@ -255,7 +267,7 @@ fn user_config_warns_only_for_an_explicit_missing_file() {
     );
 }
 
-fn parse_user_table(text: &str, path: &Path) -> Result<toml::Table, DevError> {
+pub(super) fn parse_user_table(text: &str, path: &Path) -> Result<toml::Table, DevError> {
     let at = |msg: String| DevError::Config(format!("{}: {msg}", crate::output::path(path)));
 
     // Both the source excerpt and the decoder's message can contain input.

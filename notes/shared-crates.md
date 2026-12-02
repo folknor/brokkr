@@ -82,6 +82,21 @@ Each step is one or more commits on master, `brokkr check` green after each. Ste
 4. **The core cluster** (`phase_type`, `check_plan`, `phase`, `prepare`, `parallel`, `report`): convert, or redesign into a few real modules if it is one pipeline. The hard part; step 1 sizes it.
 5. **The test-lane fragments** (`test_phase`, `nextest_lane`, `direct_runtime`, `binaries`, `member_check`, `coverage`). Once `coverage` is a module, rename `nextest_disposition` back if that reads better.
 6. **`config`'s five fragments** (`schema`, `parser`, `compose`, `user`, `tests` under `src/config_parts/`): same audit and conversion.
+
+   Done; `config` has no `include!` left. The audit:
+
+   | Fragment | Verdict | Became |
+   |---|---|---|
+   | `compose.rs` | convert: owns include traversal, merge rules and provenance behind `compose`, `compose_user_only` and `ConfigSources` | `config::compose`, which now returns `ConfigSources` owning the composed table (it used to be set later by `load_with_sources` and empty otherwise) |
+   | `user.rs` | convert, as composition's child: it only feeds the merge | `config::compose::user` |
+   | `schema.rs`, `parser.rs` | redesign: split by layer (every type, then every decoder), so no file owned an invariant | one module per section family, each holding its types, decoder, validators and tests: `check` (the `[[check]]`, `[test]`, `[[quarantine]]` and `[[lint_sweep]]` aggregate, `Claim`, `Cadence`, phase universes, the filter-floor policy), `lints` (the lint half of the old `check.rs`), `hosts`, `keys` (the top-level key grammar: `SECTIONS`, `VALUE_KEYS`, `is_host_key`), `textlint`, `script_check`, `gremlins`, `header`, `manifest`, `rustdoc`, `deps`, `dependency_rules`, `member_check`, `fixture_lint`, `programs`, `invocation` (`cargo_env`, `capture_env`, `strip_rustflags`, `disable_toolchain`) |
+   | `tests.rs` | convert and distribute | domain tests moved to their modules; `tests.rs` keeps whole-config, cross-layer and grammar tests as a real `#[cfg(test)]` module; `test_support.rs` holds the shared fixtures |
+
+   `config.rs` keeps `DevConfig`, the assembly order (which is also the order several invalid sections report in) and named re-exports, so `crate::config::X` paths still resolve.
+
+   Left over:
+   - `config::check` re-exports `LintName`, `LintTool`, `is_cargo_lint`, `reaches_test_build` and `test_phase_allow_flags` from `config::lints` because `check_cmd` names them through `config::check` and was off limits during this step. Point those `check_cmd` paths at `config::lints` and delete the re-export.
+   - Considered and deferred: make `DevConfig` hold one validated sweep aggregate in place of four separate fields (`check`, `test`, `lint_sweeps`, `quarantine`). No production caller bypasses load validation today, and the change would reshape what every `check_cmd` reader reads.
 7. **Retire the alias mechanism.** With no module-splitting splices left in `check_cmd` or `config`, delete the alias blocks, simplify or retire the `fmt_cmd` guard test so a module-splitting `include!` cannot come back, and update `reference/check-internals.md` and module docs.
 8. **Bin-shared source self-containment.** For each cluster the guard, results server or `build.rs` recompiles by `#[path]` or `include!`, confirm it does not lean on `crate::` paths that resolve only in one unit, and fix the boundaries for the internal crates (lock; bench store; paths and policies). Record them here.
 9. **Workspace of one.** A root `[workspace]` with the existing package as its only member; adjust `brokkr.toml` and the check pipeline if needed; fix AGENTS.md's "No workspace". Nothing moves.

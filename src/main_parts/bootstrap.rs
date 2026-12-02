@@ -388,9 +388,8 @@ pub(super) fn run_install(
     // the checkout after it: a checkout moved in between would pair a new
     // commit's stamp with the old commit's plan. Recompose and compare.
     if let Some(d) = detection {
-        let (now, _) =
-            crate::config::compose(console, &d.project_root.as_path().join("brokkr.toml"))?;
-        if &now != d.config_sources.composed() {
+        let now = crate::config::compose(console, &d.project_root.as_path().join("brokkr.toml"))?;
+        if now.composed() != d.config_sources.composed() {
             return Err(DevError::Refused(
                 "brokkr.toml or a file it includes changed while install waited for the \
                  lock - run install again"

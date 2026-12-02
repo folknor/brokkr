@@ -1,0 +1,404 @@
+//! What `brokkr run` and `brokkr install` launch and publish: `[bin]`,
+//! `[program.NAME]` and `[[install]]`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::Deserialize;
+
+use super::check::Cadence;
+use super::keys::is_host_key;
+use crate::error::DevError;
+use crate::output::ConsoleSession;
+
+/// `[bin]` section: shared defaults for `brokkr run` and `brokkr install`.
+///
+/// Both commands discover the workspace's runnables (bin targets, and for
+/// `run` also examples) from cargo metadata; this section exists to curate
+/// what discovery leaves ambiguous, not to enable the commands.
+///
+/// - `default` - the target name bare `brokkr run` launches. Without it, a
+///   sole runnable runs and several runnables list.
+/// - `install` - package names `brokkr install` installs (`cargo install
+///   --path <pkg dir>` each). Without it, the workspace's sole bin-carrying
+///   package installs; several is an error naming this key.
+/// - `debug` - default to the dev profile for `run` and `--debug` for
+///   `install`. Unset means release for both (matching `brokkr test`);
+///   `--debug`/`--release`/`--profile` on the CLI override either way.
+/// - `profile` - the cargo profile both commands default to, by name:
+///   `dev`, `release` or a custom `[profile.<name>]`. Wins over `debug`
+///   when both are set.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct BinConfig {
+    /// Target name bare `brokkr run` launches.
+    pub default: Option<String>,
+    /// Package names `brokkr install` installs.
+    pub install: Vec<String>,
+    /// Default both commands to the dev profile. An `Option` so a `profile`
+    /// beside it can tell a set `debug` from an absent one.
+    pub debug: Option<bool>,
+    /// Default both commands to this cargo profile.
+    pub profile: Option<crate::build::RustProfile>,
+    /// When `brokkr check` compiles the `install` packages' bins under
+    /// package-mode feature unification, the way `cargo install` resolves
+    /// them. Unset means `gate`. Only meaningful alongside `install`, and
+    /// only without a `[member_check]` table, which supersedes it.
+    pub install_feature_check: Option<Cadence>,
+}
+
+impl BinConfig {
+    /// The profile `run` and `install` default to: `profile`, else `debug`.
+    pub fn configured_profile(
+        &self,
+        console: &ConsoleSession,
+    ) -> Option<crate::build::RustProfile> {
+        crate::build::configured_profile(console, "[bin]", self.profile.as_ref(), self.debug)
+    }
+}
+
+/// A named run with fixed leading arguments.
+#[derive(Debug, Clone)]
+pub struct Program {
+    pub args: Vec<String>,
+    pub kind: ProgramKind,
+}
+
+#[derive(Debug, Clone)]
+pub enum ProgramKind {
+    Cargo {
+        bin: String,
+        build: ProgramBuild,
+        commands: BTreeMap<String, ProgramBuild>,
+    },
+    Command(Vec<String>),
+}
+
+/// Build settings supplied by a program or one of its argument keys.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProgramBuild {
+    pub profile: Option<crate::build::RustProfile>,
+    pub with: Option<Vec<String>>,
+}
+
+/// One `[[install]]` entry: a named post-install step. Exactly one action key
+/// per entry, each holding its own payload table, so a later kind adds a key
+/// without sharing field names with the others.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallStep {
+    /// Unique among the composed entries; names the step in announcements
+    /// and failures, and is the shadowing key across config layers.
+    pub name: String,
+    pub action: InstallAction,
+}
+
+/// What an [`InstallStep`] does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallAction {
+    /// `copy = { from, to }`: publish the file or directory `from` (relative
+    /// to the project root) at `to` (absolute, or `~/`-relative), as an
+    /// artifact brokkr owns exclusively.
+    Copy { from: String, to: String },
+    /// `run = { command }`: `sh -c command` from the build root.
+    Run { command: String },
+}
+
+/// Parse the optional `[bin]` section. Absent -> `None`.
+pub(super) fn parse_bin(
+    table: &toml::map::Map<String, toml::Value>,
+) -> Result<Option<BinConfig>, DevError> {
+    let Some(value) = table.get("bin") else {
+        return Ok(None);
+    };
+    let cfg: BinConfig = value
+        .clone()
+        .try_into()
+        .map_err(|e: toml::de::Error| DevError::Config(format!("[bin]: {e}")))?;
+    if cfg.default.as_deref().is_some_and(|d| d.trim().is_empty()) {
+        return Err(DevError::Config(
+            "[bin] default is blank - name a bin or example target.".into(),
+        ));
+    }
+    for pkg in &cfg.install {
+        if pkg.trim().is_empty() {
+            return Err(DevError::Config(
+                "[bin] install has a blank entry - list package names.".into(),
+            ));
+        }
+    }
+    // The gate checks the install set, so a knob with no set is a config
+    // that looks armed and can never fire - refused rather than ignored.
+    if cfg.install_feature_check.is_some() && cfg.install.is_empty() {
+        return Err(DevError::Config(
+            "[bin] install_feature_check without [bin] install - the gate \
+             compiles the install packages, so list them."
+                .into(),
+        ));
+    }
+    Ok(Some(cfg))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProgramRaw {
+    bin: Option<String>,
+    profile: Option<crate::build::RustProfile>,
+    with: Option<Vec<String>>,
+    command: Option<ProgramCommandRaw>,
+    #[serde(default)]
+    args: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ProgramCommandRaw {
+    Argv(Vec<String>),
+    Subcommands(BTreeMap<String, ProgramBuild>),
+}
+
+pub(super) fn parse_programs(table: &toml::Table) -> Result<BTreeMap<String, Program>, DevError> {
+    let Some(value) = table
+        .get("program")
+        .filter(|value| !is_host_key("program", value))
+    else {
+        return Ok(BTreeMap::new());
+    };
+    let entries = value.as_table().ok_or_else(|| {
+        DevError::Config("[program] must be a table keyed by program name".into())
+    })?;
+    entries
+        .iter()
+        .map(|(name, entry)| {
+            let at = format!("[program.{name}]");
+            if !program_word(name) || name.starts_with('-') {
+                return Err(DevError::Config(format!(
+                    "[program] name {name:?} must be a nonempty word without a leading hyphen"
+                )));
+            }
+            let raw: ProgramRaw = entry
+                .clone()
+                .try_into()
+                .map_err(|e: toml::de::Error| DevError::Config(format!("{at}: {e}")))?;
+            if raw.args.iter().any(|arg| arg.contains('\0')) {
+                return Err(DevError::Config(format!(
+                    "{at} args cannot contain NUL bytes"
+                )));
+            }
+            let kind = parse_program_kind(
+                &at,
+                raw.bin,
+                raw.command,
+                ProgramBuild {
+                    profile: raw.profile,
+                    with: raw.with,
+                },
+            )?;
+            Ok((
+                name.clone(),
+                Program {
+                    args: raw.args,
+                    kind,
+                },
+            ))
+        })
+        .collect()
+}
+
+fn parse_program_kind(
+    at: &str,
+    bin: Option<String>,
+    command: Option<ProgramCommandRaw>,
+    build: ProgramBuild,
+) -> Result<ProgramKind, DevError> {
+    match (bin, command) {
+        (None, Some(ProgramCommandRaw::Argv(argv))) => {
+            if build.profile.is_some() || build.with.is_some() {
+                return Err(DevError::Config(format!(
+                    "{at} profile and with require a bin"
+                )));
+            }
+            if argv.first().is_none_or(|exe| exe.trim().is_empty())
+                || argv.iter().any(|arg| arg.contains('\0'))
+            {
+                return Err(DevError::Config(format!(
+                    "{at} command must be an argv list with a nonblank executable and no NUL bytes"
+                )));
+            }
+            Ok(ProgramKind::Command(argv))
+        }
+        (Some(bin), command) => {
+            let commands = match command {
+                None => BTreeMap::new(),
+                Some(ProgramCommandRaw::Subcommands(commands)) => commands,
+                Some(ProgramCommandRaw::Argv(_)) => {
+                    return Err(DevError::Config(format!(
+                        "{at} set either bin or a command argv list"
+                    )));
+                }
+            };
+            if !program_word(&bin) || bin.starts_with('-') {
+                return Err(DevError::Config(format!("{at} invalid bin name {bin:?}")));
+            }
+            validate_program_peers(at, &build)?;
+            for (sub, settings) in &commands {
+                let at = format!("{at}.command.{sub}");
+                if sub.is_empty() || sub.contains('\0') {
+                    return Err(DevError::Config(format!(
+                        "{at} invalid command name {sub:?}"
+                    )));
+                }
+                validate_program_peers(&at, settings)?;
+            }
+            Ok(ProgramKind::Cargo {
+                bin,
+                build,
+                commands,
+            })
+        }
+        (None, _) => Err(DevError::Config(format!(
+            "{at} set bin or a command argv list"
+        ))),
+    }
+}
+
+fn program_word(name: &str) -> bool {
+    !name.is_empty() && !name.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn validate_program_peers(at: &str, build: &ProgramBuild) -> Result<(), DevError> {
+    let mut seen = std::collections::BTreeSet::new();
+    for peer in build.with.iter().flatten() {
+        if !program_word(peer) || peer.starts_with('-') || !seen.insert(peer) {
+            return Err(DevError::Config(format!(
+                "{at} invalid or repeated with target {peer:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The raw shape of one `[[install]]` entry, before the one-action rule.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawInstallStep {
+    name: String,
+    copy: Option<RawInstallCopy>,
+    run: Option<RawInstallRun>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawInstallCopy {
+    from: String,
+    to: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawInstallRun {
+    command: String,
+}
+
+/// Parse the optional `[[install]]` array. Absent -> empty, and so is an
+/// `[install]` table: like `lint_sweep`, the key is claimed only when its value
+/// is not a table ([`VALUE_KEYS`](super::keys::VALUE_KEYS)), so a hostname section of that name loads
+/// as it always did.
+///
+/// Refused: a blank or repeated name; an entry with no action key or more
+/// than one; a blank `command`; a `from` that is not a plain relative path
+/// inside the project root; and a `to` that is not absolute or `~/`-relative.
+/// Neither path may hold an empty, `.` or `..` component (a trailing slash
+/// included): the destination is a path brokkr may replace wholesale and
+/// must mean exactly one place, and the source must stay in the project.
+pub(super) fn parse_install_steps(
+    table: &toml::map::Map<String, toml::Value>,
+) -> Result<Vec<InstallStep>, DevError> {
+    let Some(value) = table.get("install").filter(|value| !value.is_table()) else {
+        return Ok(Vec::new());
+    };
+    let raw: Vec<RawInstallStep> = value
+        .clone()
+        .try_into()
+        .map_err(|e: toml::de::Error| DevError::Config(format!("[[install]]: {e}")))?;
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut steps = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let name = entry.name;
+        if name.trim().is_empty() {
+            return Err(DevError::Config("[[install]] has a blank name.".into()));
+        }
+        if !seen.insert(name.clone()) {
+            return Err(DevError::Config(format!(
+                "[[install]] has duplicate name '{name}' - each step must have a unique name."
+            )));
+        }
+        let action = match (entry.copy, entry.run) {
+            (Some(copy), None) => {
+                let plain = |path: &str| {
+                    path.split('/')
+                        .all(|c| !c.is_empty() && c != "." && c != "..")
+                };
+                if copy.from.trim().is_empty() || !plain(&copy.from) {
+                    return Err(DevError::Config(format!(
+                        "[[install]] '{name}': copy.from {:?} must name a file or directory inside \
+                         the project root, as a relative path with no empty, . or .. component.",
+                        copy.from
+                    )));
+                }
+                validate_install_destination(&name, &copy.to)?;
+                InstallAction::Copy {
+                    from: copy.from,
+                    to: copy.to,
+                }
+            }
+            (None, Some(run)) => {
+                if run.command.trim().is_empty() {
+                    return Err(DevError::Config(format!(
+                        "[[install]] '{name}': run.command is blank."
+                    )));
+                }
+                InstallAction::Run {
+                    command: run.command,
+                }
+            }
+            (None, None) => {
+                return Err(DevError::Config(format!(
+                    "[[install]] '{name}' has no action - give it copy = {{ from, to }} or \
+                     run = {{ command }}."
+                )));
+            }
+            (Some(_), Some(_)) => {
+                return Err(DevError::Config(format!(
+                    "[[install]] '{name}' has both copy and run - one action per step; \
+                     split it into two steps."
+                )));
+            }
+        };
+        steps.push(InstallStep { name, action });
+    }
+    Ok(steps)
+}
+
+/// The lexical rules for an `[[install]]` `copy.to`. Resolution against the
+/// filesystem happens at install time ([`crate::install_step`]).
+fn validate_install_destination(name: &str, to: &str) -> Result<(), DevError> {
+    let rest = if let Some(rest) = to.strip_prefix("~/") {
+        rest
+    } else if let Some(rest) = to.strip_prefix('/') {
+        rest
+    } else {
+        return Err(DevError::Config(format!(
+            "[[install]] '{name}': copy.to {to:?} must be an absolute path or start with ~/."
+        )));
+    };
+    if rest
+        .split('/')
+        .any(|c| c.is_empty() || c == "." || c == "..")
+    {
+        return Err(DevError::Config(format!(
+            "[[install]] '{name}': copy.to {to:?} has an empty, . or .. component - spell \
+             the destination as one plain path, with no trailing slash."
+        )));
+    }
+    Ok(())
+}
