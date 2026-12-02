@@ -150,6 +150,17 @@ would churn every litehtml/sluggrs invocation in CI and docs.
 
 ## Backlog
 
+### The rustc guard's tests write scratch under `target/` (2026-12-02)
+
+The guard's unit tests (`Scratch` in `src/bin/rustc_guard/main.rs`) make
+their directories at `target/rustc-guard-test-scratch/PID-SERIAL` instead
+of through `brokkr_test_scratch`, the one allocator every member's tests
+are meant to use. Each is removed on drop, but the parent stays, and its
+name sits in Cargo's target namespace, so `--profile rustc-guard-test-scratch` would
+build into it: the collision test scratch left `target/` to avoid. The
+guard is a bin of the root package, so the root package's owner is
+reachable from its tests.
+
 ### `clean --cargo` layouts no current selector reaches (2026-12-02)
 
 `clean --cargo` runs one `cargo clean -p` pass per profile (selected, dev,
