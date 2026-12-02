@@ -76,6 +76,14 @@ struct Discovered {
 
 /// Discover every bin and executable example target in the workspace via
 /// `cargo metadata --no-deps`.
+///
+/// Discovery covers the project root's workspace only, by decision. Extra
+/// nested workspaces for tool targets were proposed and refused: the one
+/// consumer that asked made its tool a root-workspace member fenced by a
+/// `dependency_rule` instead. A second workspace would also need its own
+/// cargo invocation root, output layout and lockfile seeding for `--commit`
+/// worktrees, so revisit only for a consumer that needs independent
+/// resolution and cannot settle for package selection.
 fn discover(
     console: &ConsoleSession,
     project_root: &Path,

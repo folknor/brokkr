@@ -37,10 +37,6 @@ These were the use cases when the redesign was proposed.
   `brokkr-results-server deploy` after installing, and bz needs `bz deploy`.
   `[[install]]` now supports ordered copy and run steps, including
   post-install commands.
-- **A program can live in a nested workspace** (brokkr#214), with `--with`
-  still resolving against the root workspace. In a declaration, that is a
-  manifest or workspace field per program. The two builds need to preserve
-  their own working directories, cargo config chains and target directories.
 
 ## Implemented shape
 
@@ -132,8 +128,8 @@ measurement. No general target graph where one step depends on another; once
 
 ## Open questions
 
-- How a program could select a nested workspace or package and declare
-  build features or rustflags. Those fields are still proposals.
+- How a program could select a package and declare build features or
+  rustflags. Those fields are still proposals.
 - How features enter provenance and any key that groups runs by build (piners'
   schedule estimates key on profile alone).
 - Whether to keep all install actions in the existing `[[install]]`
