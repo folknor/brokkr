@@ -23,12 +23,16 @@ pub use document::{CaptureStatus, DOCUMENT_POLICIES, REPORT_BYTES, RUN_REPORT_BY
 mod error;
 mod list;
 mod marks;
+#[cfg(test)]
+mod marks_tests;
 mod pairing;
 mod read;
 mod schedule;
 pub use schedule::SCHEDULE_POLICIES;
 mod schema;
 mod sql_codec;
+#[cfg(test)]
+mod store_tests;
 pub mod wire;
 #[cfg(test)]
 mod wire_tests;

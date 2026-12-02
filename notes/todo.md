@@ -150,15 +150,6 @@ would churn every litehtml/sluggrs invocation in CI and docs.
 
 ## Backlog
 
-### Store-only cases in store_tests could move to the store crate (2026-12-02)
-
-`src/bench/store_tests.rs` lives in the `brokkr` crate because some of its
-cases reach the evidence adapter, the sidecar and output modules. The other
-reason it gave, brokkr's scratch allocator, is gone: `brokkr-test-scratch`
-is a dev-dependency of the store crate now. Cases that touch only
-`brokkr_bench_store` could move into the crate beside `wire_tests.rs`; the
-file was not audited case by case.
-
 ### A cargo profile named test-tmp would share the test scratch base (2026-12-02)
 
 `brokkr-test-scratch` writes `target/test-tmp/` at the checkout root, and

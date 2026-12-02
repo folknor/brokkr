@@ -20,6 +20,8 @@ pub(crate) mod cache;
 mod config_snapshot;
 mod document_budget;
 pub(crate) mod evidence;
+#[cfg(test)]
+mod evidence_tests;
 mod external;
 pub(crate) mod host_trace;
 pub(crate) mod json;
@@ -28,8 +30,6 @@ mod library;
 mod lua;
 pub(crate) use lua::LUA_POLICIES;
 pub(crate) mod marking;
-#[cfg(test)]
-mod marks_tests;
 mod outbox;
 mod params;
 mod policy;
@@ -41,8 +41,6 @@ mod resources;
 pub(crate) mod results;
 pub(crate) mod runner;
 pub(crate) mod script_lines;
-#[cfg(test)]
-mod store_tests;
 mod view;
 
 use crate::config::bench::{Bench, BenchScript};

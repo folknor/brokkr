@@ -63,13 +63,16 @@ server is the store with a network layer in front, never a second schema.
 The caller resolves the path and creates its directory. Open and migration
 errors keep that spelling without using brokkr's project-aware renderer.
 The caller also redacts credentials before a document leaves the process
-that made it. The crate holds its own frozen-step check, the wire's tests
-(`wire_tests.rs`: the frozen encoding, strict decoding, `serve` and the
-failure envelope) and the legacy schedule decoder's test, which take their
-store from the shared test scratch (`brokkr-test-scratch`). The store's
-tests that need brokkr's evidence adapter, sidecar or output modules are in the
-`brokkr` crate (`src/bench/store_tests.rs`); they read and edit the file
-through a second connection, since the store exposes no raw one.
+that made it. The crate holds every test of the store itself: the
+frozen-step check, the store against its contract (`store_tests.rs`), the
+marks (`marks_tests.rs`), the wire's tests (`wire_tests.rs`: the frozen
+encoding, strict decoding, `serve` and the failure envelope) and the legacy
+schedule decoder's test, which take their store from the shared test scratch
+(`brokkr-test-scratch`). Tests that read or edit the schema open the file
+through a second connection, since the store exposes no raw one. Only the
+adapter's tests stay in the `brokkr` crate (`src/bench/evidence_tests.rs`):
+the store's location, the conversion of a capture, an ending and an
+environment, and that the store's sample fields are the sidecar's.
 
 The results server is `brokkr-results-server` (`src/bin/results_server/`,
 `reference/results-server.md`), which serves the crate's wire contract (On

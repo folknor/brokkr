@@ -6,11 +6,11 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use super::store_tests::document;
-use brokkr_bench_store::{Mark, MarkRequest, Marked, Revision, RunFilter, Store, StoreError};
+use crate::{Mark, MarkRequest, Marked, Revision, RunFilter, Store, StoreError};
 
 fn store(name: &str) -> Store {
     let dir = brokkr_test_scratch::scratch("bench_marks", name);
-    super::evidence::open_store(&dir.join("bench.db")).unwrap()
+    Store::open(&dir.join("bench.db")).unwrap()
 }
 
 fn uuid(n: u32) -> String {

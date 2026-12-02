@@ -193,7 +193,8 @@ fn a_read_only_open_creates_nothing_and_refuses_what_a_writer_refuses() {
     // A version stamp alone cannot identify a bench store.
     let current_path = path.with_file_name("current.db");
     drop(Store::open(&current_path).unwrap());
-    let current: i64 = crate::bench::store_tests::sql(&current_path)
+    let current: i64 = rusqlite::Connection::open(&current_path)
+        .unwrap()
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
     let stamped = path.with_file_name("stamped.db");

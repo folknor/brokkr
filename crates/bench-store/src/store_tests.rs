@@ -1,16 +1,15 @@
 //! The bench store against its contract: a document reads back as published,
 //! a replay is answered and a conflicting one refused, every refusal the
-//! evidence model owes, and the schema's own guards. In the brokkr crate,
-//! since these tests reach brokkr's scratch allocator and evidence adapter;
-//! the wire's own tests are the store crate's.
+//! evidence model owes, and the schema's own guards. How brokkr maps its
+//! own types into the store is tested beside that adapter, in
+//! `src/bench/evidence_tests.rs`.
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use super::evidence;
-use brokkr_bench_store::{
+use crate::{
     BoundParam, Build, CacheFile, CacheMode, CachePreparation, CaptureOutcome, Child, ChildEnding,
     Clock, Conditions, DOCUMENT_FORMAT, Evidence, Executable, ExecutableIdentity, HotpathCapture,
     Iteration, IterationOutcome, Loss, Measurement, ParamValue, Published, Record, ResolvedBuild,
@@ -19,7 +18,7 @@ use brokkr_bench_store::{
 };
 
 /// The whole stored document under `uuid`, as published.
-pub(crate) trait LoadDocument {
+trait LoadDocument {
     fn load(&self, uuid: &str) -> Result<Option<RunDocument>, StoreError>;
 }
 
@@ -32,7 +31,7 @@ impl LoadDocument for Store {
 /// A second read-write connection to the store file at `path`, for a test
 /// that inspects or edits the schema itself, opened with the store's own
 /// connection policy. Drop it before the next store call.
-pub(crate) fn sql(path: &Path) -> rusqlite::Connection {
+fn sql(path: &Path) -> rusqlite::Connection {
     brokkr_sqlite::Writable::existing(path)
         .unwrap()
         .unwrap()
@@ -66,30 +65,10 @@ impl std::ops::DerefMut for Scratch {
 
 fn store(name: &str) -> Scratch {
     let dir = brokkr_test_scratch::scratch("bench_store", name);
-    let path = dir.join("brokkr").join("bench.db");
+    let path = dir.join("bench.db");
     Scratch {
-        store: evidence::open_store(&path).unwrap(),
+        store: Store::open(&path).unwrap(),
         path,
-    }
-}
-
-/// The store sits beside history.db under the data home, whatever this
-/// host's data home is; the environment is read, never changed. A test
-/// publishes to a scratch store instead.
-#[test]
-fn the_store_lives_in_the_per_user_data_home() {
-    assert_ne!(
-        evidence::store_path().ok(),
-        evidence::user_store_path().ok(),
-        "a test must never reach the user's bench.db"
-    );
-    match (
-        evidence::user_store_path(),
-        crate::user_dirs::xdg_data_home(),
-    ) {
-        (Ok(path), Some(home)) => assert_eq!(path, home.join("brokkr").join("bench.db")),
-        (Err(_), None) => {}
-        (found, home) => panic!("store path {found:?} disagrees with data home {home:?}"),
     }
 }
 
@@ -190,7 +169,7 @@ fn child(offset: i64, ending: ChildEnding) -> Child {
         }),
         measured: false,
         cache: None,
-        boot: Some(brokkr_bench_store::ChildBootInterval {
+        boot: Some(crate::ChildBootInterval {
             launch_us: 9_000_000,
             interval_us: Some(1_200),
         }),
@@ -241,8 +220,8 @@ fn completed(wall_us: i64, verdict: Option<&str>) -> Iteration {
 
 /// A host trace with every shape: a device, an ended predecessor, readings
 /// with and without each part.
-pub(super) fn host_trace() -> brokkr_bench_store::HostTrace {
-    use brokkr_bench_store::{Cell, Cursor, Device, DeviceCounters, DeviceLayer, Reading};
+fn host_trace() -> crate::HostTrace {
+    use crate::{Cell, Cursor, Device, DeviceCounters, DeviceLayer, Reading};
     let counters = |written: i64| DeviceCounters {
         sectors_written: written,
         writes_completed: written / 8,
@@ -263,7 +242,7 @@ pub(super) fn host_trace() -> brokkr_bench_store::HostTrace {
         layer: DeviceLayer::Disk,
         diskseq: Some(1),
     };
-    brokkr_bench_store::HostTrace {
+    crate::HostTrace {
         boot_id: Some("5e1f".into()),
         device: Some(device.clone()),
         previous: Some(Cursor::Ended {
@@ -335,7 +314,7 @@ pub(super) fn document(uuid: &str) -> RunDocument {
             cpu_governor: None,
             avail_memory_mb: Some(64_000),
             captured_env: BTreeMap::from([("MALLOC_ARENA_MAX".into(), "2".into())]),
-            previous_command: Some(brokkr_bench_store::PreviousCommand {
+            previous_command: Some(crate::PreviousCommand {
                 command: "[\"brokkr\",\"bench\",\"altw\"]".into(),
                 ended_unix_s: 1_761_999_990,
                 elapsed_ms: Some(51_000),
@@ -352,17 +331,17 @@ pub(super) fn document(uuid: &str) -> RunDocument {
                 features: vec!["default".into(), "hotpath".into()],
             }),
             artifact: Some("00112233445566778899aabbccddeeff".into()),
-            lfs_pointers: Some(vec![brokkr_bench_store::LfsPointer {
+            lfs_pointers: Some(vec![crate::LfsPointer {
                 path: "data/feed.csv".into(),
                 oid: format!("sha256:{}", "ab".repeat(32)),
             }]),
-            lockfile: Some(brokkr_bench_store::Lockfile {
-                source: brokkr_bench_store::LockSource::Seeded,
+            lockfile: Some(crate::Lockfile {
+                source: crate::LockSource::Seeded,
                 digest: Some("ffeeddccbbaa99887766554433221100".into()),
             }),
-            rustflags: Some(brokkr_bench_store::Rustflags {
+            rustflags: Some(crate::Rustflags {
                 additions: vec!["-Cllvm-args=-align-all-functions=6".into()],
-                placement: Some(brokkr_bench_store::Placement::Env {
+                placement: Some(crate::Placement::Env {
                     key: "RUSTFLAGS".into(),
                     value: "-Ctarget-cpu=native -Cllvm-args=-align-all-functions=6".into(),
                 }),
@@ -398,11 +377,11 @@ pub(super) fn document(uuid: &str) -> RunDocument {
 }
 
 /// A `--rounds` cell's schedule: slot `competitor` of two in round `round`.
-fn schedule(invocation: &str, competitor: u32, round: u32) -> brokkr_bench_store::Schedule {
-    brokkr_bench_store::Schedule {
+fn schedule(invocation: &str, competitor: u32, round: u32) -> crate::Schedule {
+    crate::Schedule {
         invocation: invocation.to_owned(),
-        plan: brokkr_bench_store::Plan {
-            axis: brokkr_bench_store::Axis::Param {
+        plan: crate::Plan {
+            axis: crate::Axis::Param {
                 name: "tool".to_owned(),
             },
             competitors: vec!["a".to_owned(), "b".to_owned()],
@@ -410,13 +389,13 @@ fn schedule(invocation: &str, competitor: u32, round: u32) -> brokkr_bench_store
             rounds: 2,
             builds: vec![vec![0, 0]],
         },
-        slot: brokkr_bench_store::Slot {
+        slot: crate::Slot {
             workload: 0,
             competitor,
             round,
-            position: brokkr_bench_store::position(competitor, 2, round),
+            position: crate::position(competitor, 2, round),
         },
-        phase: brokkr_bench_store::Phase::Measure,
+        phase: crate::Phase::Measure,
     }
 }
 
@@ -425,11 +404,11 @@ fn schedule(invocation: &str, competitor: u32, round: u32) -> brokkr_bench_store
 /// placed is refused.
 #[test]
 fn a_rustflags_record_must_carry_its_additions() {
-    use brokkr_bench_store::Placement;
+    use crate::Placement;
     let base = document("0123456789abcdef0123456789abcdef");
     let with = |placement: Option<Placement>, additions: &[&str]| {
         let mut doc = base.clone();
-        doc.build.rustflags = Some(brokkr_bench_store::Rustflags {
+        doc.build.rustflags = Some(crate::Rustflags {
             additions: additions.iter().map(|a| (*a).to_owned()).collect(),
             placement,
         });
@@ -496,7 +475,7 @@ fn a_per_cell_plan_attributes_a_build_to_its_first_cell() {
     let mut s = schedule("fedcba9876543210fedcba9876543210", 0, 0);
     s.plan.workloads = vec!["layout=a".into(), "layout=b".into()];
     s.plan.builds = vec![vec![0, 1], vec![2, 3]];
-    s.phase = brokkr_bench_store::Phase::Build { build: 2 };
+    s.phase = crate::Phase::Build { build: 2 };
     assert!(s.validate().is_err());
     s.slot.workload = 1;
     s.validate().unwrap();
@@ -519,10 +498,10 @@ fn a_scheduled_run_reads_back_whole_and_its_invocation_selects_it() {
     assert_eq!(store.load(&doc.uuid).unwrap(), Some(doc.clone()));
     let selected = store
         .select(
-            &brokkr_bench_store::RunFilter {
+            &crate::RunFilter {
                 project: doc.project.clone(),
                 invocation_prefix: Some("FEDCBA".to_owned()),
-                ..brokkr_bench_store::RunFilter::default()
+                ..crate::RunFilter::default()
             },
             None,
         )
@@ -540,7 +519,7 @@ fn a_schedule_out_of_its_plan_is_refused() {
     doc.schedule = Some(bad);
     assert!(matches!(store.publish(&doc), Err(StoreError::Refused(_))));
     let mut build = schedule("fedcba9876543210fedcba9876543210", 0, 0);
-    build.phase = brokkr_bench_store::Phase::Build { build: 0 };
+    build.phase = crate::Phase::Build { build: 0 };
     doc.schedule = Some(build);
     // A build-phase run never completed: it records a build that did not.
     assert!(matches!(store.publish(&doc), Err(StoreError::Refused(_))));
@@ -1033,15 +1012,15 @@ fn a_measured_child_must_be_one_and_agreed_on() {
 }
 
 /// A completed `trim-v1` reset as the runner records one.
-fn trimmed_reset() -> brokkr_bench_store::Reset {
-    brokkr_bench_store::Reset {
-        procedure: brokkr_bench_store::RESET_TRIM_V1.to_owned(),
+fn trimmed_reset() -> crate::Reset {
+    crate::Reset {
+        procedure: crate::RESET_TRIM_V1.to_owned(),
         path: "/scratch/bench-iterations/.brokkr-iteration-x".to_owned(),
         target: Some("259:2".to_owned()),
         fsid: Some("0123456789abcdef".to_owned()),
         lock_seen: true,
-        sync: brokkr_bench_store::ResetStage::Ok { ns: 1_500 },
-        trim: brokkr_bench_store::ResetStage::Ok { ns: 90_000_000_000 },
+        sync: crate::ResetStage::Ok { ns: 1_500 },
+        trim: crate::ResetStage::Ok { ns: 90_000_000_000 },
         reported_bytes: Some(518 * 1024 * 1024 * 1024),
         refused: None,
         malformed: None,
@@ -1094,7 +1073,7 @@ fn a_reset_must_complete_agree_and_be_known() {
 
     let mut unknown = document("0000000000000000000000000000002d");
     for iteration in &mut unknown.iterations {
-        iteration.reset = Some(brokkr_bench_store::Reset {
+        iteration.reset = Some(crate::Reset {
             procedure: "trim-v9".to_owned(),
             ..trimmed_reset()
         });
@@ -1103,8 +1082,8 @@ fn a_reset_must_complete_agree_and_be_known() {
 
     // A claim the evidence contradicts: a failed stage, a cut capture, an
     // unconfirmed reap, each under completed = true.
-    let claims: [fn(&mut brokkr_bench_store::Reset); 5] = [
-        |r| r.trim = brokkr_bench_store::ResetStage::Failed { errno: 5 },
+    let claims: [fn(&mut crate::Reset); 5] = [
+        |r| r.trim = crate::ResetStage::Failed { errno: 5 },
         |r| r.output_cut = true,
         |r| r.reap_unconfirmed = true,
         |r| r.target = Some("bogus".to_owned()),
@@ -1127,7 +1106,7 @@ fn a_reset_must_complete_agree_and_be_known() {
     };
     stopped.iterations[0].wall_us = None;
     stopped.iterations[0].record = None;
-    stopped.iterations[0].reset = Some(brokkr_bench_store::Reset {
+    stopped.iterations[0].reset = Some(crate::Reset {
         completed: false,
         ..trimmed_reset()
     });
@@ -1251,7 +1230,7 @@ fn a_version_one_store_upgrades_and_its_runs_read_as_timing() {
 /// a negative reading is refused.
 #[test]
 fn a_child_boot_interval_reads_back_in_each_shape_and_a_negative_one_is_refused() {
-    use brokkr_bench_store::ChildBootInterval;
+    use crate::ChildBootInterval;
     let mut store = store("boot_interval");
     let mut doc = document("00000000000000000000000000000020");
     doc.iterations[0].children[0].boot = Some(ChildBootInterval {
@@ -1439,10 +1418,10 @@ fn a_newer_schema_and_a_foreign_file_are_refused() {
     assert_eq!(mode, "wal");
 }
 
-/// The frozen sample columns are the store's sample fields, and the store's
-/// sample fields are the sidecar's: a new `/proc` field has to reach both.
+/// The frozen sample columns are the store's sample fields, in order. That
+/// those are the sidecar's is held in brokkr, beside the adapter.
 #[test]
-fn sample_columns_match_the_schema_and_the_sidecar() {
+fn sample_columns_match_the_schema() {
     let store = store("columns");
     let conn = store.conn();
     let mut stmt = conn
@@ -1456,89 +1435,4 @@ fn sample_columns_match_the_schema_and_the_sidecar() {
     let mut expected = vec!["child_id".to_owned(), "sample_idx".to_owned()];
     expected.extend(Sample::COLUMNS.iter().map(|c| (*c).to_owned()));
     assert_eq!(columns, expected);
-
-    let sidecar: Vec<&str> = crate::sidecar::Sample::db_column_names()
-        .into_iter()
-        .filter(|c| *c != "sample_idx")
-        .collect();
-    assert_eq!(sidecar, Sample::COLUMNS);
-}
-
-#[test]
-fn a_capture_converts_without_loss() {
-    use crate::sidecar::{Counter, Marker, Terminal};
-
-    let mut data = crate::sidecar::SidecarData::for_test(vec![
-        crate::sidecar::Record::Marker(Marker {
-            marker_idx: 0,
-            timestamp_us: 5,
-            name: "m".into(),
-            run_idx: 0,
-            call: None,
-        }),
-        crate::sidecar::Record::Counter(Counter {
-            timestamp_us: 6,
-            name: "c".into(),
-            value: 7,
-            run_idx: 0,
-            call: Some("k".into()),
-        }),
-        crate::sidecar::Record::Terminal(Terminal {
-            timestamp_us: 8,
-            call: "k".into(),
-            end: brokkr_marker_fifo::SinkEnd::Sealed,
-            drops: 3,
-        }),
-    ]);
-    data.calls_seen.ids.insert("k".into());
-    data.cpu_tick_hz = std::num::NonZeroU32::new(250);
-    data.summary.loss.rejected_lines = 4;
-    let converted = evidence::evidence(&data);
-    assert_eq!(converted.cpu_tick_hz, data.cpu_tick_hz);
-    assert_eq!(
-        converted.records,
-        vec![
-            Record::Marker {
-                timestamp_us: 5,
-                call: None,
-                name: "m".into()
-            },
-            Record::Counter {
-                timestamp_us: 6,
-                call: Some("k".into()),
-                name: "c".into(),
-                value: 7
-            },
-            Record::Terminal {
-                timestamp_us: 8,
-                call: "k".into(),
-                end: SinkEnd::Sealed,
-                drops: 3
-            },
-        ]
-    );
-    assert_eq!(converted.loss.rejected_lines, 4);
-    assert_eq!(converted.calls_seen, BTreeSet::from(["k".to_owned()]));
-
-    let deadline = std::time::Duration::from_nanos(1_500_000_001);
-    assert_eq!(
-        evidence::child_ending(&crate::output::Ending::Deadline(deadline)),
-        ChildEnding::Deadline {
-            secs: 1,
-            nanos: 500_000_001
-        }
-    );
-    assert_eq!(
-        evidence::child_ending(&crate::output::Ending::Deadline(std::time::Duration::MAX)),
-        ChildEnding::Deadline {
-            secs: u64::MAX,
-            nanos: 999_999_999
-        }
-    );
-    let env = evidence::redacted_env(&BTreeMap::from([
-        ("API_TOKEN".into(), "hunter2".into()),
-        ("PLAIN".into(), "kept".into()),
-    ]));
-    assert_eq!(env["API_TOKEN"], "<redacted>");
-    assert_eq!(env["PLAIN"], "kept");
 }
