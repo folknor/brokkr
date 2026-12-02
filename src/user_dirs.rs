@@ -6,21 +6,18 @@
 //! `history.db` landed in `./brokkr/` under whatever directory brokkr happened
 //! to run in, and the sidecar backups became an untracked directory that
 //! dirtied the next run's tree. Cargo home resolution takes the caller's cwd
-//! and environment. The standalone guard includes the separate home and
-//! lock-path source in `paths.rs`.
+//! and environment. The HOME and state-root rules the standalone guard
+//! shares are `brokkr_lock::home`; this module feeds them the startup
+//! environment.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-mod lock_layout;
-mod paths;
-
-pub(crate) use lock_layout::{LockLayout, PrivateDir};
-pub(crate) use paths::brokkr_state_dir_at;
+pub(crate) use brokkr_lock::home::state_dir_at as brokkr_state_dir_at;
 
 /// Check the per-user home at command and config entry points.
 pub(crate) fn checked_home() -> Result<Option<PathBuf>, crate::error::DevError> {
-    paths::checked_home(crate::startup::var_os)
+    brokkr_lock::home::checked_home(crate::startup::var_os)
         .map_err(|error| crate::error::DevError::Config(error.into()))
 }
 
@@ -43,7 +40,7 @@ fn non_empty_var(name: &str) -> Option<OsString> {
 /// user's brokkr started or ended on this host, beside the lock that
 /// serialises the iterations writing it.
 pub(crate) fn cell_cursor_at(home: Option<&Path>) -> Option<PathBuf> {
-    paths::brokkr_state_dir_at(home).map(|dir| dir.join("bench-cell.json"))
+    brokkr_state_dir_at(home).map(|dir| dir.join("bench-cell.json"))
 }
 
 /// The launch helper's content-addressed copies and the per-launch plan and

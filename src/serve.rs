@@ -44,7 +44,7 @@ use std::time::{Duration, Instant};
 use crate::child_env::SERVE_ENV;
 use crate::error::DevError;
 use crate::launch::probed::{self, Program};
-use crate::lockfile::RunToken;
+use brokkr_lock::RunToken;
 use crate::lockfile::schema::Scope;
 use crate::output;
 use crate::process::HostScope;

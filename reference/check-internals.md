@@ -1020,8 +1020,8 @@ flock records live on the open file description, so the compiler itself holds
 the lease, and the kernel releases it when the last holder of that
 description exits. A crash leaves nothing to clean up.
 
-The holder and guard use the same `HOME` validation in
-`src/user_dirs/paths.rs`. An absolute `HOME` lets rustc resolve the lock
+The holder and guard use the same `HOME` validation in the lock crate
+(`crates/lock/src/home.rs`). An absolute `HOME` lets rustc resolve the lock
 files from its package directory. brokkr refuses commands with a relative
 `HOME` before config or history I/O. The guard reports a relative `HOME` as
 a lease setup failure and runs the compiler outside the exclusion guarantee.
@@ -1438,7 +1438,7 @@ by the state directory's device and inode. If that fails, it binds in
 `$HOME/.brokkr/lock`. Both bind and connect use descriptor-relative
 spellings that fit the Unix socket address even under a long home path.
 
-`lock_record_codec.rs` owns the versioned line schema for the holder,
+`src/lock/schema.rs` owns the versioned line schema for the holder,
 waiters and status replies. The three share one capture of the project
 scope, native root, process and available namespace tokens. The holder and
 status use a typed acquisition ID. Decoders reject malformed scope,

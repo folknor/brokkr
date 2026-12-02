@@ -1,12 +1,12 @@
-// Values shared by the lock holder and the standalone rustc guard. This file
-// is included by the lock primitives, path resolver and guard binary so the
-// no-lib-target boundary does not require a second spelling of the protocol.
+//! Literal values shared by the lock holder and the standalone rustc guard.
 
 pub const HOME_ENV: &str = "HOME";
 pub const STATE_DIRECTORY: &str = ".brokkr";
 pub const LOCK_FILE: &str = "brokkr.lock";
 pub const COMPILE_LOCK_FILE: &str = "compile.lock";
 
+/// The record key carrying the capability hash, also written on the
+/// permanent lock inode for the guard.
 pub const AUTH_KEY: &str = "auth";
 
 pub const GUARD_INFO_ARG: &str = "--brokkr-guard-info";

@@ -10,8 +10,8 @@ use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
-use crate::lockfile::AcqId;
-use crate::user_dirs::{LockLayout, PrivateDir};
+use brokkr_lock::AcqId;
+use brokkr_lock::{LockLayout, PrivateDir};
 
 const ACTIVE: libc::off_t = 0;
 const SIGNAL: libc::off_t = 1;

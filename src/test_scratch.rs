@@ -46,7 +46,7 @@ fn invocation_root() -> &'static Path {
                 panic!("could not create scratch base {}: {e}", base.display())
             });
             sweep_dead_runs(&base);
-            let token = crate::lockfile::RunToken::try_mint()
+            let token = brokkr_lock::RunToken::try_mint()
                 .unwrap_or_else(|e| panic!("could not mint a scratch directory name: {e}"));
             let name = format!("{RUN_PREFIX}{}", token.as_str());
             let path = base.join(&name);

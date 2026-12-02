@@ -290,7 +290,7 @@ pub(super) const CONTAINER_PREFIX: &str = ".brokkr-install-";
 /// Whether `name` is a container name brokkr mints.
 pub(super) fn is_container_name(name: &str) -> bool {
     name.strip_prefix(CONTAINER_PREFIX)
-        .is_some_and(|token| crate::lockfile::RunToken::parse(token).is_some())
+        .is_some_and(|token| brokkr_lock::RunToken::parse(token).is_some())
 }
 
 fn check_fingerprint(what: &str, fingerprint: &str) -> Result<(), String> {

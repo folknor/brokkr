@@ -263,8 +263,8 @@ mod tests {
     #[test]
     fn a_sweep_kills_the_carriers_of_its_token_only() {
         let console = &crate::output::ConsoleSession::new();
-        let token = crate::lockfile::RunToken::mint().unwrap();
-        let other = crate::lockfile::RunToken::mint().unwrap();
+        let token = brokkr_lock::RunToken::mint().unwrap();
+        let other = brokkr_lock::RunToken::mint().unwrap();
         let spawn = |t: &str| {
             let mut cmd = std::process::Command::new("sleep");
             cmd.arg("30")

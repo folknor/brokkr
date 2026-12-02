@@ -140,7 +140,7 @@ impl Prepared {
         })?;
         let base = launch.join(PLANS_DIR);
         std::fs::create_dir_all(&base)?;
-        let id = crate::lockfile::RunToken::try_mint()?;
+        let id = brokkr_lock::RunToken::try_mint()?;
         let stem = id.as_str();
         let plan_path = base.join(format!("{stem}.plan"));
         let receipt = with_suffix(&plan_path, protocol::RECEIPT_SUFFIX);

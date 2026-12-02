@@ -373,7 +373,7 @@ pub(crate) fn sweep(console: &ConsoleSession, bin: &Path) {
 /// `<token>` or `retire-<token>`.
 fn stage_tail(tail: &[u8]) -> bool {
     let tail = tail.strip_prefix(RETIRED.as_bytes()).unwrap_or(tail);
-    std::str::from_utf8(tail).is_ok_and(|t| crate::lockfile::RunToken::parse(t).is_some())
+    std::str::from_utf8(tail).is_ok_and(|t| brokkr_lock::RunToken::parse(t).is_some())
 }
 
 fn sweep_one(bin: &BinDir, name: &OsStr) -> io::Result<()> {
@@ -452,7 +452,7 @@ fn marked(stage: &File) -> io::Result<bool> {
 /// orphaned by a killed run must not find a later run's stage under the
 /// name it was given.
 fn unique() -> io::Result<String> {
-    crate::lockfile::RunToken::try_mint().map(|t| t.as_str().to_owned())
+    brokkr_lock::RunToken::try_mint().map(|t| t.as_str().to_owned())
 }
 
 fn list(dir: &File) -> io::Result<Vec<OsString>> {

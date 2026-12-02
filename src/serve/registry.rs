@@ -31,7 +31,8 @@ use std::time::Duration;
 use crate::clean::layout::ProjectState;
 use crate::fs_probe::{LeafSymlinks, open_regular};
 use crate::lockfile::schema::{Fields, ProcessScope, Scope as ProjectScope, decode_path};
-use crate::lockfile::{RunToken, unescape_value};
+use brokkr_lock::RunToken;
+use crate::lockfile::unescape_value;
 use crate::pending_lock::PENDING_EXT;
 use crate::process::{HostScope, Pid, ProcIdentity, StartTicks};
 

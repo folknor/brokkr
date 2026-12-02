@@ -10,9 +10,10 @@ use std::os::unix::fs::FileExt as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use super::{AuthHash, LockInfo, LockState};
+use super::{LockInfo, LockState};
+use brokkr_lock::AuthHash;
 use crate::pending_lock::{self, LockAccess, PublishError, open_lock, try_shared};
-use crate::user_dirs::{LockLayout, PrivateDir};
+use brokkr_lock::{LockLayout, PrivateDir};
 
 crate::policy::declare! {
     RECORD_POLICIES in "src/lock/record.rs" {

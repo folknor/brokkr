@@ -216,6 +216,7 @@ dependencies = [
 name = "brokkr"
 version = "0.1.0"
 dependencies = [
+ "brokkr-lock",
  "camino",
  "clap",
  "dellingr",
@@ -245,6 +246,14 @@ dependencies = [
  "toml_edit",
  "unicode-ident",
  "ureq",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "brokkr-lock"
+version = "0.1.0"
+dependencies = [
+ "libc",
  "xxhash-rust",
 ]
 

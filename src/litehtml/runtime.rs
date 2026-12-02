@@ -184,7 +184,7 @@ impl<'a> Runtime<'a> {
         // pnpm stores its operation locks under XDG_RUNTIME_DIR, separate
         // from the content store. Scope the two to the same cache owner.
         let locks = root.join("pnpm-runtime");
-        crate::user_dirs::PrivateDir::create(&locks)?;
+        brokkr_lock::PrivateDir::create(&locks)?;
         let pnpm_env = ("XDG_RUNTIME_DIR", locks.as_os_str());
         let identity = tools.identity(console, &bundle, pnpm_env)?;
         let key = digest(identity.as_bytes());

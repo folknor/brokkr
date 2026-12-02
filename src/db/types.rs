@@ -918,7 +918,7 @@ impl RunRowBuilder {
 
 /// Generate a UUIDv4 as 32 hex chars (no dashes).
 pub(crate) fn generate_uuid() -> Result<String, DevError> {
-    Ok(uuid_v4(crate::lockfile::RunToken::identity_bytes()?))
+    Ok(uuid_v4(brokkr_lock::identity_bytes()?))
 }
 
 fn uuid_v4(mut bytes: [u8; 16]) -> String {

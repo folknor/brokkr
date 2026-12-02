@@ -56,8 +56,9 @@ use crate::lockfile::report::Extension;
 use crate::lockfile::schema::{
     Fields, Identity, optional, parse_bool, write_acq, write_progress, write_version,
 };
-use crate::lockfile::{AcqId, LockInfo};
-use crate::user_dirs::{LockLayout, PrivateDir};
+use brokkr_lock::AcqId;
+use crate::lockfile::LockInfo;
+use brokkr_lock::{LockLayout, PrivateDir};
 
 use super::termination;
 

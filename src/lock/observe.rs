@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::Instant;
 
-use super::{AcqId, RunToken};
+use brokkr_lock::{AcqId, RunToken};
 
 crate::policy::declare! {
     OBSERVE_POLICIES in "src/lock/observe.rs" {

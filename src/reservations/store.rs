@@ -208,7 +208,7 @@ impl Resource {
                         name.strip_prefix(super::iteration::ITERATION_DIR_PREFIX)
                             .or_else(|| name.strip_prefix(super::launch::PRIVATE_DIR_PREFIX))
                     })
-                    .and_then(crate::lockfile::RunToken::parse)
+                    .and_then(brokkr_lock::RunToken::parse)
                     .is_some();
                 if !generated || self.resolved.file_name() != self.lexical.file_name() {
                     return Err(io::Error::other("a private directory has an invalid name"));
@@ -259,7 +259,7 @@ impl Record {
             (1 | RECORD_VERSION | DIRECTORY_RECORD_VERSION, false, None) => Tie::None,
             (RECORD_VERSION | DIRECTORY_RECORD_VERSION, true, None) => Tie::Owner,
             (RECORD_VERSION, false, Some(owner))
-                if owner != id && crate::lockfile::RunToken::parse(&owner).is_some() =>
+                if owner != id && brokkr_lock::RunToken::parse(&owner).is_some() =>
             {
                 Tie::Borrow(owner)
             }
@@ -616,7 +616,7 @@ impl Transaction<'_> {
             return Err(io::Error::other("a borrow cannot hold a private resource"));
         }
         if let Tie::Borrow(owner) = &tie
-            && crate::lockfile::RunToken::parse(owner).is_none()
+            && brokkr_lock::RunToken::parse(owner).is_none()
         {
             return Err(io::Error::other("a borrow must name an owner lease id"));
         }
@@ -624,7 +624,7 @@ impl Transaction<'_> {
         let kind = Kind::of(&tie);
         let root = self.store.pin_root()?;
         let pinned = descriptor_path(root);
-        let id = crate::lockfile::RunToken::mint()
+        let id = brokkr_lock::RunToken::mint()
             .ok_or_else(|| io::Error::other("no entropy for a lease id"))?
             .as_str()
             .to_owned();
@@ -857,7 +857,7 @@ impl Store {
             let Some((id, ext)) = name.split_once('.') else {
                 continue;
             };
-            if crate::lockfile::RunToken::parse(id).is_none() {
+            if brokkr_lock::RunToken::parse(id).is_none() {
                 continue;
             }
             match ext {
@@ -2013,7 +2013,7 @@ mod tests {
         borrow.close_own_for_test();
         drop(borrow);
         // Residue of other borrows: a record and a temporary without a lock.
-        let stray = crate::lockfile::RunToken::mint()
+        let stray = brokkr_lock::RunToken::mint()
             .unwrap()
             .as_str()
             .to_owned();
@@ -2039,7 +2039,7 @@ mod tests {
         let root = crate::test_scratch::scratch("reservations", "store-borrow-stuck");
         let store = Store::at(root.clone(), root.join("leases"));
         std::fs::create_dir_all(store.root()).unwrap();
-        let stray = crate::lockfile::RunToken::mint()
+        let stray = brokkr_lock::RunToken::mint()
             .unwrap()
             .as_str()
             .to_owned();
@@ -2066,7 +2066,7 @@ mod tests {
                 console,
                 Vec::new(),
                 Tie::Borrow(
-                    crate::lockfile::RunToken::mint()
+                    brokkr_lock::RunToken::mint()
                         .unwrap()
                         .as_str()
                         .to_owned(),

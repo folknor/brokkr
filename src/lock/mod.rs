@@ -5,9 +5,9 @@
 //! lock-file I/O in `record`, and holder uptime and hints in `presentation`.
 //! The control socket, `service.rs` here, is mounted as `crate::lock_service`.
 //! The holder report is built from
-//! `observe`, `activity`, `collector`, `cgroup` and `report`. The wire
-//! literals, probe and record format shared with the standalone rustc guard
-//! are the crate-root `lock_*.rs` files included below.
+//! `observe`, `activity`, `collector`, `cgroup` and `report`. The record
+//! codec is `schema`. The wire literals, tokens, probe and layout shared with
+//! the standalone rustc guard are the `brokkr_lock` crate.
 //!
 //! Under `cfg(test)` the lock and the compile lease live under one scratch
 //! home per test process ([`lock_home`]), so no test takes, reads or drains
@@ -15,13 +15,13 @@
 
 use crate::output::ConsoleSession;
 use std::fs::File;
-use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::io::{FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use crate::error::{DevError, LockError};
 use crate::process::Pid;
-use crate::user_dirs::{LockLayout, PrivateDir};
+use brokkr_lock::{AcqId, AuthHash, LockLayout, PrivateDir};
 
 pub(crate) mod activity;
 pub(crate) mod cgroup;
@@ -37,51 +37,14 @@ pub(crate) mod report;
 use self::hold_protocol::{HOST_EFFECTS, HOST_EFFECTS_WITHOUT_TREE, acquire_at};
 #[cfg(test)]
 use self::hold_protocol::{HoldEffects, INERT, LOCK_POLL, wait_for_flock};
-pub(crate) use self::lock_record as schema;
-pub use self::lock_record::Record as LockInfo;
+pub(crate) mod schema;
 pub use self::presentation::{same_agent_hint, verified_uptime_for};
 use self::record::{RecordPaths, RecordWriter, write_auth};
+pub use self::schema::Record as LockInfo;
 use self::schema::{Identity, RecordedProcess};
 
-pub(crate) mod lock_record {
-    include!("../lock_record.rs");
-    // The full codec, kept out of `lock_record.rs` because the standalone
-    // guard includes that file and only ever reads `auth`.
-    include!("../lock_record_codec.rs");
-}
-
-mod lock_probe {
-    include!("../lock_probe.rs");
-    // The minting side and the holder-only identities, kept out of
-    // `lock_probe.rs` because the standalone guard includes that file and
-    // only ever parses and hashes - it would carry them as dead code.
-    include!("../lock_tokens.rs");
-}
-
-// Never compiled: rustfmt does not follow `include!`, but it follows module
-// declarations whatever their cfg, so these put every file included above,
-// and the protocol `lock_probe.rs` includes, in the walk of `brokkr fmt`.
-// These are the only includes the crate allows; `fmt_cmd`'s test lists them.
-#[cfg(false)]
-#[path = "../lock_probe.rs"]
-mod lock_probe_source;
-#[cfg(false)]
-#[path = "../lock_protocol.rs"]
-mod lock_protocol_source;
-#[cfg(false)]
-#[path = "../lock_record_codec.rs"]
-mod lock_record_codec_source;
-#[cfg(false)]
-#[path = "../lock_record.rs"]
-mod lock_record_source;
-#[cfg(false)]
-#[path = "../lock_tokens.rs"]
-mod lock_tokens_source;
-
 pub(crate) use hold_protocol::shell_quote;
-pub(crate) use lock_probe::protocol::{GUARD_HANDSHAKE_PREFIX, GUARD_INFO_ARG, GUARD_PROTOCOL};
-pub(crate) use lock_probe::{AcqId, AuthHash, Nonce, RunToken};
-pub(crate) use lock_record::{escape_value, unescape_value};
+pub(crate) use schema::{escape_value, unescape_value};
 
 /// The current acquisition state, copied for publication outside its mutex.
 #[derive(Clone)]
@@ -798,12 +761,10 @@ pub fn status() -> Result<Option<LockInfo>, DevError> {
             ))));
         }
     };
-    let fd = file.as_raw_fd();
-
     // Shared probes conflict only with a real exclusive holder, so a status
     // query cannot briefly become the exclusive holder and make the rustc
     // guard refuse an otherwise idle compile.
-    match lock_probe::try_shared(fd) {
+    match brokkr_lock::probe::try_shared(std::os::fd::AsFd::as_fd(&file)) {
         Ok(true) => return Ok(None),
         Ok(false) => {}
         Err(err) => {
@@ -838,7 +799,7 @@ mod tests {
 
     use super::record::parse_lock_contents;
     use super::*;
-    use std::os::fd::{IntoRawFd as _, RawFd};
+    use std::os::fd::{AsRawFd as _, IntoRawFd as _, RawFd};
 
     fn open_lock_file(path: &Path) -> RawFd {
         let layout = LockLayout::at(path);

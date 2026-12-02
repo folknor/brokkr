@@ -184,11 +184,11 @@ pub(crate) struct LaunchContext {
 /// The observations owned by one open marker FIFO on the hold that made it.
 pub(crate) struct MarkerActivity {
     observed: Weak<Observed>,
-    token: super::RunToken,
+    token: brokkr_lock::RunToken,
 }
 
 impl MarkerActivity {
-    pub(crate) fn new(token: super::RunToken) -> Self {
+    pub(crate) fn new(token: brokkr_lock::RunToken) -> Self {
         let observed = super::current_observed()
             .as_ref()
             .map_or_else(Weak::new, Arc::downgrade);

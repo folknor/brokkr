@@ -121,7 +121,7 @@ def build_guard(cache, owner):
     # Match the script-check build budget. A private Cargo timeout or process
     # group would compete with brokkr's supervision of the command's tree.
     code, stdout, stderr = capture(
-        ["cargo", "build", "--locked", "--bin", GUARD_BIN,
+        ["cargo", "build", "--locked", "-p", "brokkr", "--bin", GUARD_BIN,
          "--message-format=json-render-diagnostics"],
         env, owner, timeout=None, stdout_cap=BUILD_JSON_CAP,
     )

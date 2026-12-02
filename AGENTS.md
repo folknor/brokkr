@@ -41,14 +41,14 @@ The `docs/` files are also compiled into the binary as `brokkr man <topic>` (bar
 
 ## Architecture
 
-Single crate: the `brokkr` binary, plus the `brokkr-rustc-guard` and `brokkr-results-server` bins, which include shared sources by path, and the self-contained `brokkr-fstrim` helper. The root `Cargo.toml` is also the workspace root; the package is its only member, and future members inherit `[workspace.package]` and `[workspace.lints]`. Each file's `//!` module doc (a `//` head comment in an `include!`d file) says what it owns; read it before changing the file. The landmarks:
+A workspace rooted at the `brokkr` package: the `brokkr` binary, plus the `brokkr-rustc-guard` and `brokkr-results-server` bins, which mount shared sources by `#[path]`, and the self-contained `brokkr-fstrim` helper. Internal `publish = false` crates live under `crates/`, each a default member that inherits `[workspace.package]` and `[workspace.lints]` and declares its `[lib]` explicitly. No source file uses `include!`. Each file's `//!` module doc says what it owns; read it before changing the file. The landmarks:
 
 - `src/main.rs`, `src/main_parts/` - startup and dispatch. `src/cli/` - clap schema, and `visibility.rs`'s `CommandSpec` catalogue, which drives the project gate, help visibility, lock policy, worktree selection and man topics.
 - `src/check_cmd/`, `src/test_runner/`, `src/test_cmd/`, `src/build_purpose/` - the check/test/clippy pipeline.
 - `src/config.rs`, `src/config_parts/` - config schema, composition, project sections.
 - `src/output/` - console and child-process runners; every spawn goes through `process/spawn.rs`'s `ChildPolicy`.
 - `src/launch/` - how `run` launches a program: cargo runs it through the embedded static `brokkr-launch` helper (`helper_main.rs`, compiled by `build.rs`, not a cargo target).
-- `src/lock/`, `src/hold.rs`, `src/guard.rs`, `src/stray.rs`, `src/test_orphans.rs` - the global lock, compile capability, rustc guard and reapers.
+- `src/lock/`, `src/hold.rs`, `src/guard.rs`, `src/stray.rs`, `src/test_orphans.rs` - the global lock, compile capability, rustc guard and reapers. `crates/lock/` (`brokkr_lock`) is the protocol the holder and the guard share: wire literals, tokens, the flock probe, the lock layout and the HOME rules.
 - `src/db/`, `src/sidecar.rs` - the sidecar profiler and the read-only typed result stores; `src/bench/store/` is the per-user store of script-bench runs, served over HTTP by `src/bin/results_server/` and reached by `src/bench/remote.rs`.
 - `src/bench/` - script benches: `runner/` runs `brokkr bench NAME`, `lua.rs` is the only seam to the dellingr VM.
 - `src/<project>/` - project-specific commands (only the visual projects have one).

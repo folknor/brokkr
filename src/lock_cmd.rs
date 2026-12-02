@@ -75,7 +75,7 @@ fn wait_duration(joined: u64, now: SystemTime) -> Option<Duration> {
     now.checked_sub(joined).map(Duration::from_secs)
 }
 
-fn unreadable_waiter(token: &lockfile::RunToken, why: &str) -> String {
+fn unreadable_waiter(token: &brokkr_lock::RunToken, why: &str) -> String {
     format!(
         "waiter {} whose record cannot be read ({why})",
         token.as_str()
@@ -242,7 +242,7 @@ fn print_observed_processes(
     info: &lockfile::LockInfo,
     holder: crate::process::ProcIdentity,
 ) {
-    let acq = info.acq_id.as_ref().map(lockfile::AcqId::as_str);
+    let acq = info.acq_id.as_ref().map(brokkr_lock::AcqId::as_str);
     // The holder's start: nothing carrying its token is older, so an
     // uninspectable process from before it is not counted as possibly its.
     let sample = lockfile::collector::sample(&lockfile::collector::SampleSpec {

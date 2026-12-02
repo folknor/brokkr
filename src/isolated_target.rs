@@ -114,7 +114,7 @@ pub(crate) fn claim(console: &ConsoleSession, dir: &Path) -> Result<(), DevError
 /// Stage a marked, tagged leaf and rename it in without replacing anything.
 /// `Ok(false)` when something took the name first.
 fn publish(console: &ConsoleSession, container: &File, leaf: &OsStr) -> io::Result<bool> {
-    let token = crate::lockfile::RunToken::try_mint()?;
+    let token = brokkr_lock::RunToken::try_mint()?;
     let staging = OsString::from(format!("{STAGING}{}", token.as_str()));
     mkdirat(container, &staging)?;
     let staged = (|| {
@@ -287,7 +287,7 @@ fn remove_marked(container: &File, name: &OsStr) -> io::Result<Option<&'static s
     let retired = if name.as_bytes().starts_with(RETIRED.as_bytes()) {
         name.to_owned()
     } else {
-        let token = crate::lockfile::RunToken::try_mint()?;
+        let token = brokkr_lock::RunToken::try_mint()?;
         let retired = OsString::from(format!("{RETIRED}{}", token.as_str()));
         renameat2(container, name, container, &retired, libc::RENAME_NOREPLACE)?;
         retired

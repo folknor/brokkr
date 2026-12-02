@@ -23,7 +23,7 @@
 //! with its own lifetime would add a service dependency to every hold.
 
 use crate::output::ConsoleSession;
-use crate::user_dirs::PrivateDir;
+use brokkr_lock::PrivateDir;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read as _, Seek as _, Write as _};
@@ -35,7 +35,7 @@ use crate::pending_lock::{
     self, LockAccess, PENDING_EXT, PublishError, open_lock, try_exclusive, try_shared,
 };
 
-use super::RunToken;
+use brokkr_lock::RunToken;
 use super::schema::{Fields, Identity, write_version};
 
 /// A published waiter.

@@ -8,9 +8,9 @@ use std::path::Path;
 use serde::Serialize;
 
 use super::{
-    NESTED_VERSION_ARGS, Nonce, ProtocolPaths, VERSION_PROBE_ARGS, child_env, lock_record::AUTH,
-    protocol,
+    NESTED_VERSION_ARGS, Nonce, ProtocolPaths, VERSION_PROBE_ARGS, child_env, protocol,
 };
+use brokkr_lock::protocol::AUTH_KEY as AUTH;
 
 pub(super) const ARG: &str = "--decision-probe";
 

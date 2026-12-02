@@ -88,7 +88,7 @@ impl ProjectState {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        let token = crate::lockfile::RunToken::try_mint()?;
+        let token = brokkr_lock::RunToken::try_mint()?;
         let staging = pinned.join(format!(
             "{SELF_IGNORE_NAME}.tmp-{}-{}",
             std::process::id(),

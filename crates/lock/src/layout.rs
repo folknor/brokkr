@@ -1,6 +1,11 @@
-// Lock locations and directory-relative file opens shared with rustc-guard.
-// Only the lock owner creates the state directory. The guard can create the
-// compile lease inside an existing, validated directory.
+//! Lock locations and directory-relative file opens shared with rustc-guard.
+//! Only the lock owner creates the state directory. The guard can create the
+//! compile lease inside an existing, validated directory.
+//!
+//! The directory a caller passes to [`LockLayout::lock`] and
+//! [`LockLayout::compile`] must be the one that layout's
+//! [`LockLayout::directory`] opened; its descriptor stays authoritative after
+//! the directory's pathname is replaced.
 
 use std::ffi::{CString, OsStr};
 use std::fs::{File, Permissions};
@@ -12,17 +17,17 @@ use std::os::unix::fs::{
 };
 use std::path::Path;
 
-use super::paths::protocol::{COMPILE_LOCK_FILE, LOCK_FILE, STATE_DIRECTORY};
+use crate::protocol::{COMPILE_LOCK_FILE, LOCK_FILE, STATE_DIRECTORY};
 
 #[derive(Debug)]
-pub(crate) struct PrivateDir(File);
+pub struct PrivateDir(File);
 
 impl PrivateDir {
-    pub(crate) fn open(path: &Path) -> io::Result<Self> {
+    pub fn open(path: &Path) -> io::Result<Self> {
         Self::open_validated(path, false)
     }
 
-    pub(crate) fn create(path: &Path) -> io::Result<Self> {
+    pub fn create(path: &Path) -> io::Result<Self> {
         match std::fs::DirBuilder::new().mode(0o700).create(path) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
@@ -59,7 +64,7 @@ impl PrivateDir {
     /// For APIs without a dirfd form, including Unix socket bind and the
     /// queue's shared publication helpers. Keep this directory open while
     /// using the path so replacement of its original name cannot redirect it.
-    pub(crate) fn fd_path(&self) -> std::path::PathBuf {
+    pub fn fd_path(&self) -> std::path::PathBuf {
         format!("/proc/self/fd/{}", self.0.as_raw_fd()).into()
     }
 
@@ -68,7 +73,7 @@ impl PrivateDir {
         Ok(format!("brokkr-lock-{:x}-{:x}", meta.dev(), meta.ino()))
     }
 
-    pub(crate) fn file(&self, name: &OsStr, create: bool) -> io::Result<File> {
+    pub fn file(&self, name: &OsStr, create: bool) -> io::Result<File> {
         if Path::new(name).file_name() != Some(name) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -103,26 +108,26 @@ impl PrivateDir {
 /// The names derived from a single global lock location. Scratch locks use
 /// their own filename to derive independent queue names.
 #[derive(Debug)]
-pub(crate) struct LockLayout {
+pub struct LockLayout {
     lock: std::path::PathBuf,
 }
 
 impl LockLayout {
-    pub(crate) fn home(home: &Path) -> Self {
+    pub fn home(home: &Path) -> Self {
         Self::at(&home.join(STATE_DIRECTORY).join(LOCK_FILE))
     }
 
-    pub(crate) fn at(lock: &Path) -> Self {
+    pub fn at(lock: &Path) -> Self {
         Self {
             lock: lock.to_owned(),
         }
     }
 
-    pub(crate) fn lock_path(&self) -> &Path {
+    pub fn lock_path(&self) -> &Path {
         &self.lock
     }
 
-    pub(crate) fn queue_name(&self) -> std::ffi::OsString {
+    pub fn queue_name(&self) -> std::ffi::OsString {
         if self.lock.file_name() == Some(OsStr::new(LOCK_FILE)) {
             return "queue".into();
         }
@@ -131,19 +136,19 @@ impl LockLayout {
         name
     }
 
-    pub(crate) fn lock(&self, dir: &PrivateDir, create: bool) -> io::Result<File> {
+    pub fn lock(&self, dir: &PrivateDir, create: bool) -> io::Result<File> {
         dir.file(self.lock.file_name().unwrap_or_default(), create)
     }
 
-    pub(crate) fn compile_path(&self) -> std::path::PathBuf {
+    pub fn compile_path(&self) -> std::path::PathBuf {
         self.lock.with_file_name(COMPILE_LOCK_FILE)
     }
 
-    pub(crate) fn compile(&self, dir: &PrivateDir) -> io::Result<File> {
+    pub fn compile(&self, dir: &PrivateDir) -> io::Result<File> {
         dir.file(OsStr::new(COMPILE_LOCK_FILE), true)
     }
 
-    pub(crate) fn directory(&self, create: bool) -> io::Result<PrivateDir> {
+    pub fn directory(&self, create: bool) -> io::Result<PrivateDir> {
         let path = self
             .lock
             .parent()
@@ -161,7 +166,7 @@ impl LockLayout {
         Path::new("/run/user").join(unsafe { libc::geteuid() }.to_string())
     }
 
-    pub(crate) fn runtime(state: &PrivateDir, create: bool) -> io::Result<PrivateDir> {
+    pub fn runtime(state: &PrivateDir, create: bool) -> io::Result<PrivateDir> {
         let base = PrivateDir::open(&Self::runtime_parent())?;
         let path = base.fd_path().join(state.key()?);
         if create {
@@ -171,7 +176,7 @@ impl LockLayout {
         }
     }
 
-    pub(crate) fn socket_fallback(state: &PrivateDir, create: bool) -> io::Result<PrivateDir> {
+    pub fn socket_fallback(state: &PrivateDir, create: bool) -> io::Result<PrivateDir> {
         let path = state.fd_path().join("lock");
         if create {
             PrivateDir::create(&path)

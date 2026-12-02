@@ -29,8 +29,8 @@
 //! guard is a benchmark-hygiene fence, not a security boundary - a wrong
 //! refusal breaks someone's build, a wrong pass costs one reap cycle.
 //!
-//! Self-contained: no clap, no history row, no brokkr crate (the package has
-//! no lib target). It reads nothing from `/proc`: process ancestry plays no
+//! Self-contained: no clap, no history row, no brokkr modules beyond the
+//! small `brokkr_lock` crate and the few files mounted by path below. It reads nothing from `/proc`: process ancestry plays no
 //! part in the decision (see the note above [`probe_hold`]).
 
 use std::ffi::{OsStr, OsString};
@@ -55,15 +55,6 @@ mod guard_policy;
 mod policy;
 use guard_policy::MAX_AUTH_PREFIX_BYTES;
 
-mod lock_probe {
-    include!("../lock_probe.rs");
-}
-
-#[allow(dead_code)] // The guard needs only the authorization key.
-mod lock_record {
-    include!("../lock_record.rs");
-}
-
 #[cfg(test)] // Only the tests hold the classifier's allowlists to rustc's arity.
 #[allow(dead_code)] // The walk serves the main crate.
 #[path = "../rustc_args.rs"]
@@ -81,21 +72,10 @@ mod exec_fd;
 #[path = "../output/paths.rs"]
 mod output;
 
-use lock_probe::protocol;
-use lock_probe::{AuthHash, Nonce};
-use user_dirs::layout::{LockLayout, PrivateDir};
-
-/// The shared path source keeps the standalone guard and main crate on the same
-/// per-user HOME and lock-path rules without linking the brokkr crate.
-#[allow(dead_code)]
-mod user_dirs {
-    pub(super) mod paths {
-        include!("../user_dirs/paths.rs");
-    }
-    pub(super) mod layout {
-        include!("../user_dirs/lock_layout.rs");
-    }
-}
+// The lock protocol crate keeps the guard and the holder on the same wire
+// literals, tokens, HOME rules and lock layout.
+use brokkr_lock::protocol;
+use brokkr_lock::{AuthHash, LockLayout, Nonce, PrivateDir};
 
 fn main() {
     let mut args = std::env::args_os();
@@ -265,7 +245,7 @@ fn read_auth(file: &File, path: &Path) -> Result<Option<AuthHash>, AuthReadError
         }
         let text = std::str::from_utf8(&line).map_err(|_| AuthReadError::Encoding)?;
         if let Some((key, value)) = text.lines().next().and_then(|line| line.split_once('='))
-            && key == lock_record::AUTH
+            && key == protocol::AUTH_KEY
         {
             return if value.is_empty() {
                 Ok(None)
@@ -712,7 +692,7 @@ impl fmt::Display for Refusal {
 fn decide() -> Decision {
     decide_with(
         || {
-            let home = user_dirs::paths::checked_home(|key| std::env::var_os(key))
+            let home = brokkr_lock::home::checked_home(|key| std::env::var_os(key))
                 .map_err(LeaseFailure::InvalidHome)?;
             ProtocolPaths::from_home(home.as_deref()).ok_or(LeaseFailure::NoHome)
         },
@@ -846,7 +826,7 @@ fn probe_hold(file: &File, path: &Path) -> Result<bool, ProtocolIo> {
     // The same shared probe as `lockfile::status`: a status query can hold a
     // compatible shared lock but can never make this guard mistake an idle
     // interval for a live brokkr hold.
-    lock_probe::try_shared(file.as_raw_fd())
+    brokkr_lock::probe::try_shared(std::os::fd::AsFd::as_fd(file))
         .map(|acquired| !acquired)
         .map_err(|source| ProtocolIo::at(Operation::ProbeHold, path, source))
 }

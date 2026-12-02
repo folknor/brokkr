@@ -75,7 +75,8 @@ use crate::process::{
     Delivery, Generation, MARKER_REAP_PASSES, MARKER_SETTLE_BUDGET, ProcIdentity,
     REAP_SAMPLE_LIMIT, ReapFailures, generation, kill_verified, settle_identified,
 };
-use crate::{lockfile::RunToken, output};
+use crate::output;
+use brokkr_lock::RunToken;
 
 /// A registered, flocked liveness file.
 const LIVE_EXT: &str = "lock";

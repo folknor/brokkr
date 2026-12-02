@@ -1,20 +1,16 @@
-// The per-user home, brokkr state root and lock paths, shared by
-// `user_dirs` and the standalone `brokkr-rustc-guard`, which `include!`s
-// this file (so no inner doc comment here). The explicit-home `_at` helpers
-// let the guard's decision run on injected paths.
+//! The per-user home and brokkr state root. The caller supplies the
+//! environment lookup, so the guard's decision can run on injected values
+//! and brokkr reads through its startup snapshot.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-#[allow(dead_code)]
-pub(super) mod protocol {
-    include!("../lock_protocol.rs");
-}
+use crate::protocol;
 
 /// Validate HOME before a command uses per-user state. A relative value would
 /// give invocations from different directories different locks and stores.
 /// An unset or empty HOME leaves the home unavailable.
-pub(crate) fn checked_home(
+pub fn checked_home(
     read: impl FnOnce(&str) -> Option<OsString>,
 ) -> Result<Option<PathBuf>, &'static str> {
     resolve_home(read(protocol::HOME_ENV))
@@ -31,9 +27,8 @@ fn resolve_home(value: Option<OsString>) -> Result<Option<PathBuf>, &'static str
     }
 }
 
-/// Resolve the state directory from an explicit home, for callers that need
-/// deterministic paths without reading the process environment.
-pub(crate) fn brokkr_state_dir_at(home: Option<&std::path::Path>) -> Option<PathBuf> {
+/// The state directory under an explicit home.
+pub fn state_dir_at(home: Option<&Path>) -> Option<PathBuf> {
     home.map(|home| home.join(protocol::STATE_DIRECTORY))
 }
 

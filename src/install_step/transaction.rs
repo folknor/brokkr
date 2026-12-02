@@ -78,7 +78,7 @@ pub(super) enum Installed {
 }
 
 fn random_name() -> std::io::Result<String> {
-    let id = crate::lockfile::RunToken::try_mint()?;
+    let id = brokkr_lock::RunToken::try_mint()?;
     Ok(format!("{CONTAINER_PREFIX}{}", id.as_str()))
 }
 

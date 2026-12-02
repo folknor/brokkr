@@ -29,11 +29,11 @@ use std::time::Instant;
 use super::record::{RecordPaths, RecordWriter, write_auth};
 use super::schema::{Identity, Scope};
 use super::{
-    AcqId, AuthHash, LockContext, LockGuard, LockInfo, LockInner, LockState, Nonce, held_at,
-    held_registry, same_agent_hint,
+    LockContext, LockGuard, LockInfo, LockInner, LockState, held_at, held_registry,
+    same_agent_hint,
 };
 use crate::error::{AcquireRefusal, DevError, EntropyPurpose, LockError, MetadataStage};
-use crate::user_dirs::{LockLayout, PrivateDir};
+use brokkr_lock::{AcqId, AuthHash, LockLayout, Nonce, PrivateDir};
 
 /// The control socket a fresh hold starts.
 type ServiceStart = fn(
@@ -755,7 +755,7 @@ fn exclusive_try(fd: RawFd) -> std::io::Result<bool> {
 /// looks again.
 fn ancestor_holder(fd: RawFd, records: &RecordPaths, mine: &AuthHash) -> Option<LockInfo> {
     let probe = std::fs::File::open(format!("/proc/self/fd/{fd}")).ok()?;
-    if super::lock_probe::try_shared(probe.as_raw_fd()).ok()? {
+    if brokkr_lock::probe::try_shared(std::os::fd::AsFd::as_fd(&probe)).ok()? {
         return None;
     }
     records

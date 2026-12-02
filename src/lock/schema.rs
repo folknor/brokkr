@@ -1,13 +1,34 @@
-// The shared line-oriented identity schema for holder, queue, status and
-// serve records. Included beside lock_record.rs, which the guard also uses
-// to locate the early compile-admission key.
+//! The shared line-oriented identity schema for holder, queue, status and
+//! serve records. The standalone guard reads only the `auth` line, with its
+//! own bounded reader over `brokkr_lock::protocol::AUTH_KEY`.
 
+use brokkr_lock::{AcqId, AuthHash};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use crate::process::{BootId, HostScope, NsInode, Pid, ProcIdentity, ProcNamespaces, StartTicks};
+
+/// The capability hash, also written on the permanent lock inode for the guard.
+pub const AUTH: &str = brokkr_lock::protocol::AUTH_KEY;
+
+/// Split a record into `key -> raw value`, first occurrence winning: a value
+/// is exactly what follows the first `=`, untrimmed. Every value a writer
+/// emits is unpadded, and a project key or a root may itself begin or end with
+/// whitespace, which `brokkr kill`'s scope compares as written. `None` when
+/// the bytes are not UTF-8.
+pub fn fields(bytes: &[u8]) -> Option<HashMap<&str, &str>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut out: HashMap<&str, &str> = HashMap::new();
+    for line in text.lines() {
+        if let Some((key, value)) = line.split_once('=') {
+            out.entry(key).or_insert(value);
+        }
+    }
+    Some(out)
+}
 
 const VERSION: &str = "schema";
 const PID: &str = "pid";
@@ -328,8 +349,8 @@ impl<'a> Fields<'a> {
             .map(PathBuf::from)
     }
 
-    pub(crate) fn acquisition(&self) -> Option<Option<super::AcqId>> {
-        optional(&self.required_text(ACQ)?, super::AcqId::parse)
+    pub(crate) fn acquisition(&self) -> Option<Option<AcqId>> {
+        optional(&self.required_text(ACQ)?, AcqId::parse)
     }
 
     pub(crate) fn progress(&self) -> Option<Option<(u32, u32)>> {
@@ -387,8 +408,8 @@ fn text(out: &mut impl Write, key: &str, value: &str) -> io::Result<()> {
     out.write_all(b"\n")
 }
 
-pub(crate) fn write_acq(out: &mut impl Write, id: Option<&super::AcqId>) -> io::Result<()> {
-    text(out, ACQ, id.map_or("", super::AcqId::as_str))
+pub(crate) fn write_acq(out: &mut impl Write, id: Option<&AcqId>) -> io::Result<()> {
+    text(out, ACQ, id.map_or("", AcqId::as_str))
 }
 
 pub(crate) fn write_path(out: &mut impl Write, key: &str, path: &Path) -> io::Result<()> {
@@ -425,8 +446,8 @@ pub(crate) fn decode_path(hex: &str) -> Option<PathBuf> {
 #[derive(Default)]
 pub struct Record {
     pub identity: Identity,
-    pub acq_id: Option<super::AcqId>,
-    pub auth: Option<super::AuthHash>,
+    pub acq_id: Option<AcqId>,
+    pub auth: Option<AuthHash>,
     pub draining: bool,
     pub(crate) children: Vec<RecordedProcess>,
     pub(crate) mocks: Vec<RecordedProcess>,
@@ -441,7 +462,7 @@ impl Record {
         text(
             out,
             AUTH,
-            self.auth.as_ref().map_or("", super::AuthHash::as_str),
+            self.auth.as_ref().map_or("", AuthHash::as_str),
         )?;
         writeln!(out, "{DRAINING}={}", u8::from(self.draining))?;
         number(
@@ -483,7 +504,7 @@ impl Record {
         Some(Self {
             identity,
             acq_id: fields.acquisition()?,
-            auth: optional(&fields.required_text(AUTH)?, super::AuthHash::parse)?,
+            auth: optional(&fields.required_text(AUTH)?, AuthHash::parse)?,
             draining: parse_bool(
                 fields
                     .raw(DRAINING)
@@ -504,7 +525,7 @@ impl Record {
     }
 
     pub fn acq(&self) -> &str {
-        self.acq_id.as_ref().map_or("", super::AcqId::as_str)
+        self.acq_id.as_ref().map_or("", AcqId::as_str)
     }
 }
 
@@ -593,7 +614,7 @@ mod tests {
             Some(" %0A \n"),
             Path::new(std::ffi::OsStr::from_bytes(b"/root/\xff%\n")),
         );
-        let id = super::super::AcqId::parse("0123456789abcdef0123456789abcdef").unwrap();
+        let id = brokkr_lock::AcqId::parse("0123456789abcdef0123456789abcdef").unwrap();
         let record = Record {
             identity: Identity {
                 scope,

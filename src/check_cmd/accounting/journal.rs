@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, Weak};
 use super::super::{CheckRun, Resolution, active_check_run};
 use super::plan::{AccountingPlan, BinaryUnit};
 use crate::error::DevError;
-use crate::lockfile::RunToken;
+use brokkr_lock::RunToken;
 use crate::output;
 use crate::test_runner::{KillCause, ObsEvent, Observation, ObservationSink, StreamSource};
 

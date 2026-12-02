@@ -130,7 +130,7 @@ impl LaunchSpec {
         let private = match &self.private_in {
             Some(location) => {
                 check_placement(location, &self.writes, &self.cwd)?;
-                let token = crate::lockfile::RunToken::mint().ok_or_else(|| {
+                let token = brokkr_lock::RunToken::mint().ok_or_else(|| {
                     DevError::Internal("no entropy for a private directory name".into())
                 })?;
                 let dir = location.join(format!("{PRIVATE_DIR_PREFIX}{}", token.as_str()));

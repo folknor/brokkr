@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 
 use crate::build_info::companions::{GUARD, sibling_bin_dir};
 use crate::error::DevError;
-use crate::lockfile::{GUARD_HANDSHAKE_PREFIX, GUARD_INFO_ARG, GUARD_PROTOCOL};
+use brokkr_lock::protocol::{GUARD_HANDSHAKE_PREFIX, GUARD_INFO_ARG, GUARD_PROTOCOL};
 use crate::output;
 use crate::target_platform::{RoutedWrapper, WrapperKind, WrapperSelection};
 
@@ -37,7 +37,7 @@ crate::policy::declare! {
 }
 
 // The version and wire fields are shared with the standalone guard through
-// `lock_protocol.rs`. Bump the version there when admission behavior changes
+// `brokkr_lock::protocol`. Bump the version there when admission behavior changes
 // in a way brokkr depends on.
 /// `brokkr guard [--install|--remove]`: bare shows status.
 pub fn cmd_guard(console: &ConsoleSession, install: bool, remove: bool) -> Result<(), DevError> {

@@ -44,7 +44,7 @@
 use crate::child_env::{
     CAPABILITY_ENV, HOLD_CWD_ENV, HOLD_HOME_ENV, LEASE_MARKER_ENV, RUSTC_INFO_CACHE_ENV,
 };
-use crate::lockfile::{AuthHash, Nonce};
+use brokkr_lock::{AuthHash, Nonce};
 
 /// One hold's compilation capability.
 #[derive(Clone, Debug, PartialEq, Eq)]

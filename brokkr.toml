@@ -109,7 +109,7 @@ message = "declare dataset and variant defaults in the bench parameter configura
 [[textlint]]
 name = "comments-never-cite-notes"
 pattern = '\bnotes/'
-paths = ["src/**/*.rs"]
+paths = ["src/**/*.rs", "crates/**/*.rs"]
 region = "comment"
 message = "notes/ is transient; a code comment must carry its own context"
 
@@ -117,8 +117,8 @@ message = "notes/ is transient; a code comment must carry its own context"
 [[textlint]]
 name = "brokkr-state-paths-use-layouts"
 pattern = '"(?:[^"]*[/"])?\.brokkr(?:/|")'
-paths = ["src/**/*.rs"]
-exclude = ["src/clean/layout.rs", "src/user_dirs.rs", "src/user_dirs/paths.rs", "src/lock_protocol.rs"]
+paths = ["src/**/*.rs", "crates/**/*.rs"]
+exclude = ["src/clean/layout.rs", "src/user_dirs.rs", "crates/lock/src/protocol.rs"]
 region = "string"
 message = "construct .brokkr paths through ProjectState, a project layout, or user_dirs"
 
@@ -127,7 +127,7 @@ message = "construct .brokkr paths through ProjectState, a project layout, or us
 [[textlint]]
 name = "cargo-home-has-one-resolver"
 pattern = '\b(?:(?:var(?:_os)?|get(?:_env)?(?:_os)?|contains(?:_key)?|source|non_empty_var|env)\s*(?:::\s*<[^>\r\n]{1,80}>)?\s*|(?:env|option_env)!\s*)\(\s*(?:OsStr::new\s*\(\s*)?(?:r#*)?"CARGO_HOME"'
-paths = ["src/**/*.rs", "build.rs"]
+paths = ["src/**/*.rs", "crates/**/*.rs", "build.rs"]
 exclude = ["src/user_dirs.rs"]
 multiline = true
 message = "resolve Cargo home through crate::user_dirs::cargo_home with the Cargo child's cwd and environment"
@@ -235,7 +235,7 @@ stage = "pre-test"
 [[textlint]]
 name = "procfs-clock-tick-source"
 pattern = '\b_SC_CLK_TCK\b'
-paths = ["src/**/*.rs"]
+paths = ["src/**/*.rs", "crates/**/*.rs"]
 exclude = ["src/process/facts.rs"]
 region = "code"
 message = "read the procfs tick rate through process::clock_ticks_per_second"

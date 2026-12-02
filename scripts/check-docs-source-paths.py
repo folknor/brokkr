@@ -13,9 +13,11 @@ refused. The module list comes from Git-visible files under brokkr's src/:
 - A deeper path under a GENERIC module (`src/output/console.rs`) is refused
   when that exact path exists in brokkr's tree; `src/main.rs` or
   `src/lib.rs` alone are not.
+- A `crates/...` path is refused when that exact path exists in brokkr's
+  tree (a workspace member or a file in one).
 - A backticked compound CamelCase word (`MechanicalDb`, `LaneExec::Parallel`)
   is refused when brokkr's src/ defines a struct, enum, trait or type of
-  that name. Compound only: a single capitalised word (`Running`) is as
+  that name, or a workspace member under crates/ does. Compound only: a single capitalised word (`Running`) is as
   likely cargo's output or plain English. Unquoted prose is not scanned; a
   config key or consumer name never takes this shape unless brokkr defines
   the same type.
@@ -43,6 +45,9 @@ GENERIC = {
 
 RUST_PATH = re.compile(r"\b(?:crate|DevError)::")
 SRC_PATH = re.compile(r"\bsrc/([A-Za-z0-9_]+)((?:/[A-Za-z0-9_.-]+)*)")
+# A workspace member's path, refused when that exact path exists in brokkr's
+# tree: consumer repos have `crates/` trees of their own.
+CRATES_PATH = re.compile(r"\bcrates/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_.-]+)*")
 # brokkr owns a Rust syntax view, but its standalone script checks have no
 # access to it. The type-name heuristic reads raw source until that view is
 # available. A second Rust lexer here would create a separate language policy.
@@ -69,14 +74,17 @@ def refused(top, rest, distinctive, entries):
 def main():
     paths = visible_paths()
     sources = [path for path in paths if path.parts[0] == "src"]
+    members = [path for path in paths if path.parts[0] == "crates"]
     entries = set(sources)
     entries.update(parent for path in sources for parent in path.parents if parent.parts)
+    member_entries = set(members)
+    member_entries.update(parent for path in members for parent in path.parents if parent.parts)
     distinctive = {
         path.parts[1] if len(path.parts) > 2 else path.stem
         for path in sources
         if len(path.parts) > 2 or path.suffix == ".rs"
     } - GENERIC
-    internal = types(sources)
+    internal = types(sources + members)
     hits = 0
     for path in paths:
         if path.parts[0] != "docs" or path.suffix != ".md":
@@ -87,6 +95,9 @@ def main():
             for m in SRC_PATH.finditer(line):
                 rest = m.group(2).rstrip(".")
                 if refused(m.group(1), rest, distinctive, entries):
+                    found.append(m.group(0).rstrip("."))
+            for m in CRATES_PATH.finditer(line):
+                if pathlib.Path(m.group(0).rstrip(".")) in member_entries:
                     found.append(m.group(0).rstrip("."))
             found += [m.group(0) for m in TICKED_TYPE.finditer(line) if m.group(1) in internal]
             for what in found:

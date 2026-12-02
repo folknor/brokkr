@@ -1315,7 +1315,7 @@ impl SidecarFifo {
     ) -> Result<Self, DevError> {
         use std::os::unix::fs::MetadataExt as _;
 
-        let token = crate::lockfile::RunToken::try_mint()?;
+        let token = brokkr_lock::RunToken::try_mint()?;
         let name = namespace::fifo_name(token.as_str());
         let path = dir.join(&name);
         let entry = pinned.join(&name);

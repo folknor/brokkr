@@ -377,7 +377,7 @@ impl Iteration {
             };
             resources.push(Resource::new(&spelled, Access::Read, Disposition::Reserve));
         }
-        let token = crate::lockfile::RunToken::mint()
+        let token = brokkr_lock::RunToken::mint()
             .ok_or_else(|| DevError::Internal("no entropy for an iteration name".into()))?;
         let dir = location.join(format!("{ITERATION_DIR_PREFIX}{}", token.as_str()));
         let proposal = spell(&dir)?;
@@ -1214,7 +1214,7 @@ fn verify_name(path: &Path, identity: (u64, u64), expected: &str) -> Result<(), 
 /// Independent of the destination's length so any supported output or
 /// scratch name can be published. Creation is exclusive at the staging name.
 fn staging_name(target: &str) -> io::Result<String> {
-    let id = crate::lockfile::RunToken::try_mint()?;
+    let id = brokkr_lock::RunToken::try_mint()?;
     let name = format!(".brokkr-stage-{}", id.as_str());
     Ok(if name == target {
         format!("{name}-")

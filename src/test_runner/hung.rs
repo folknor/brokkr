@@ -14,7 +14,7 @@ use super::evidence::{PassRecord, Root, TaskRow};
 use super::leader::SignalOutcome;
 use super::{Attribution, HungTest, Leader, TimeoutReason};
 use crate::clean::layout::TEST_HUNG_SNAPSHOTS_KEPT;
-use crate::lockfile::RunToken;
+use brokkr_lock::RunToken;
 
 const EVIDENCE_FILE: &str = "evidence.txt";
 const WRITING_MARKER: &str = ".writing";

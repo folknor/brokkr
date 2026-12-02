@@ -154,7 +154,7 @@ impl Probe {
             .map_err(|e| DevError::io_at("cannot create launch probe directory", &base, e))?;
         // A random name the helper creates exclusively. Drop unlinks it
         // unconditionally, so it must never name another probe's record.
-        let id = crate::lockfile::RunToken::try_mint()?;
+        let id = brokkr_lock::RunToken::try_mint()?;
         let record = base.join(format!("{}.probe", id.as_str()));
         // The runner setting is TOML text. runner_config checks the helper
         // and probe paths at that boundary. The receipt itself carries bytes.
@@ -522,7 +522,7 @@ pub(super) fn scan_leftovers(scan: &mut Scan<'_>, launch: &Location) {
     scan.matching(
         &launch.join(FOREGROUND_PEERS_DIR),
         Candidate::Leftover,
-        |name, kind| kind.is_dir() && crate::lockfile::RunToken::parse(name).is_some(),
+        |name, kind| kind.is_dir() && brokkr_lock::RunToken::parse(name).is_some(),
     );
 }
 
@@ -550,7 +550,7 @@ impl PeerLauncher {
         })?;
         let base = std::path::absolute(launch.join(FOREGROUND_PEERS_DIR))?;
         crate::runnables::ensure_cache_dir(&base)?;
-        let id = crate::lockfile::RunToken::try_mint()?;
+        let id = brokkr_lock::RunToken::try_mint()?;
         let dir = base.join(id.as_str());
         std::fs::create_dir(&dir)
             .map_err(|e| DevError::io_at("cannot create peer launch directory", &dir, e))?;

@@ -53,7 +53,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use super::AcqId;
+use brokkr_lock::AcqId;
 use crate::host::storage::mountinfo;
 
 const PREFIX: &str = "brokkr-";
