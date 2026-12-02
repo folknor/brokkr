@@ -436,7 +436,7 @@ fn prepare_nextest(
     attempt: &Attempt,
     extra_args: &[String],
     env: &LaneEnv,
-) -> Result<PreparedLane, DevError> {
+) -> Result<NextestAssembly, DevError> {
     let built = build_nextest(console, inputs, sweep, attempt, extra_args, env)?;
     assemble_nextest_lane(
         console,
@@ -713,7 +713,7 @@ pub(crate) fn assemble_nextest_lane(
     env: &LaneEnv,
     build: &NextestBuild<'_>,
     digests: crate::check_cmd::Digests<'_>,
-) -> Result<PreparedLane, DevError> {
+) -> Result<NextestAssembly, DevError> {
     let label = sweep.label.as_str();
     let env_refs = env.refs();
     let NextestBuild {
@@ -903,30 +903,44 @@ pub(crate) fn assemble_nextest_lane(
         });
     }
 
-    let mut prepared = PreparedLane::bare(env.clone());
-    prepared.runtime_fingerprint = artifacts.runtime_fingerprint;
-    // The prepared set left the excluded binaries out; the re-verification
-    // must too, or a rebuild reads them as artifacts the plan never held.
-    prepared.target_exclusions = sweep.filters.exclude.clone();
-    prepared.include_ignored = sweep.filters.include_ignored;
-    prepared.libtest_extra.extend(test_name.map(str::to_owned));
-    prepared.enumerated = lane_binaries.len();
-    prepared.resolutions.push(PreparedResolution {
-        resolution: None,
+    Ok(NextestAssembly {
+        engine: NextestPrepared {
+            test_list,
+            profile,
+            cargo_configs,
+            target_runner,
+            double_spawn,
+            version_env_vars,
+            per_test_timeout: ceiling,
+            by_id,
+        },
         selection,
         binaries,
-    });
-    prepared.nextest = Some(NextestPrepared {
-        test_list,
-        profile,
-        cargo_configs,
-        target_runner,
-        double_spawn,
-        version_env_vars,
-        per_test_timeout: ceiling,
-        by_id,
-    });
-    Ok(prepared)
+        enumerated: lane_binaries.len(),
+        runtime_fingerprint: artifacts.runtime_fingerprint,
+        test_name: test_name.map(str::to_owned),
+    })
+}
+
+/// What the engine lane's assembly hands preparation: the engine payload
+/// execution runs from, and the inventory evidence the plan records.
+/// Preparation alone turns it into a [`PreparedLane`]
+/// (`PreparedLane::from_nextest`), so the generic lane record has one
+/// constructor for every lane kind.
+pub(crate) struct NextestAssembly {
+    /// The retained engine selection; execution never lists again.
+    pub(crate) engine: NextestPrepared,
+    /// The lane's one cargo selection.
+    pub(crate) selection: Vec<String>,
+    /// Every binary the lane runs, excluded ones left out, with what the
+    /// engine selected and ignored in it.
+    pub(crate) binaries: Vec<PreparedBinary>,
+    /// Test binaries the build produced before any narrowing.
+    pub(crate) enumerated: usize,
+    /// The runtime index's fingerprint, for the lane's re-verification.
+    pub(crate) runtime_fingerprint: Option<Vec<String>>,
+    /// The Cargo TESTNAME the lane was listed with.
+    pub(crate) test_name: Option<String>,
 }
 
 /// The terminal verdict and, for a Unix abort classified as failed, its signal.
@@ -1796,14 +1810,11 @@ mod nextest_lane_tests {
             lane_exec: crate::profile::LaneExec::Nextest { threads: Some(1) },
             ..Default::default()
         });
-        let prepared = assemble(&sweep);
-        assert_eq!(
-            prepared.resolutions[0].binaries[0].selected,
-            ["fast", "slow"]
-        );
-        let np = prepared.nextest.as_ref().expect("an engine lane");
+        let assembled = assemble(&sweep);
+        assert_eq!(assembled.binaries[0].selected, ["fast", "slow"]);
         let tap = LaneTap::new(0);
-        let timed_out = run_nextest_engine(console, "engine", Some(1), np, &tap).unwrap_err();
+        let timed_out =
+            run_nextest_engine(console, "engine", Some(1), &assembled.engine, &tap).unwrap_err();
         assert!(matches!(timed_out, DevError::ReportedDiagnostic(_)));
         assert_eq!(
             tap.decisive_termination().map(|t| t.cause),
@@ -1825,14 +1836,9 @@ mod nextest_lane_tests {
             ..sweep.declaration().clone()
         });
         let quick = assemble(&fast);
-        let passed = run_nextest_engine(
-            console,
-            "engine",
-            Some(1),
-            quick.nextest.as_ref().unwrap(),
-            &LaneTap::new(0),
-        )
-        .unwrap();
+        let passed =
+            run_nextest_engine(console, "engine", Some(1), &quick.engine, &LaneTap::new(0))
+                .unwrap();
         assert!(passed);
     }
 

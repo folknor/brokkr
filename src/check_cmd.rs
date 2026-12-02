@@ -139,16 +139,16 @@ use parallel::run_parallel_sweep;
 mod prepare;
 use prepare::{
     CargoPreparer, Digests, DocFacts, LaneEnv, LaneInputs, NO_UNIVERSE_SELECTORS, PreparedBinary,
-    PreparedLane, PreparedResolution, ProfilePrep, TestAllowPlacement, build_profile, drift_error,
-    lane_drift_of, lane_env, prepare_lane, prepare_profile, refuse_target_sweep_args,
-    snapshot_drift, sweep_doc_facts, universe_selectors, workspace_doc_metadata,
+    PreparedLane, ProfilePrep, TestAllowPlacement, build_profile, drift_error, lane_drift_of,
+    lane_env, prepare_lane, prepare_profile, refuse_target_sweep_args, snapshot_drift,
+    sweep_doc_facts, universe_selectors, workspace_doc_metadata,
 };
 pub(crate) use prepare::{
     DriftCheck, announce_target_hosts, refuse_target_runner, resolve_sweep_target,
     sweep_target_facts,
 };
 #[cfg(test)]
-use prepare::{Existence, verify_lane_with};
+use prepare::{Existence, PreparedResolution, verify_lane_with};
 mod accounting;
 use crate::test_runner::{ObsEvent, TestResult};
 pub(crate) use accounting::*;

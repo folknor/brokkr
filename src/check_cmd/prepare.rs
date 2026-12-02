@@ -84,10 +84,10 @@ use super::support::{
 };
 use super::{
     AccountingPlan, ArtifactFingerprint, BinaryId, BinaryUnit, DeadFilterRecord, Inventory,
-    LaneIdx, LaneKind, LaneRecord, Lanes, NextestBuilt, NextestPrepared, PairId, PlannedArtifact,
-    UnavailableReason, advisory_dead_filters, artifact_drift, assemble_nextest_lane, build_nextest,
-    judge_policy_universes, lane_runs_doctests_with_args, new_run_id, prepare_nextest,
-    report_certifying_failure, shape_id,
+    LaneIdx, LaneKind, LaneRecord, Lanes, NextestAssembly, NextestBuilt, NextestPrepared, PairId,
+    PlannedArtifact, UnavailableReason, advisory_dead_filters, artifact_drift,
+    assemble_nextest_lane, build_nextest, judge_policy_universes, lane_runs_doctests_with_args,
+    new_run_id, prepare_nextest, report_certifying_failure, shape_id,
 };
 use crate::error::DevError;
 use crate::output::ConsoleSession;
@@ -293,6 +293,27 @@ impl PreparedLane {
             prepare_failed: Some(failure),
             ..Self::bare(LaneEnv::default())
         }
+    }
+
+    /// Accept an engine lane's assembly as the lane's record: its one
+    /// resolution and binaries, the engine payload execution runs from, and
+    /// what its re-verification holds the build to.
+    pub(crate) fn from_nextest(env: &LaneEnv, sweep: &PlannedSweep, lane: NextestAssembly) -> Self {
+        let mut prepared = Self::bare(env.clone());
+        prepared.runtime_fingerprint = lane.runtime_fingerprint;
+        // The prepared set left the excluded binaries out; the re-verification
+        // must too, or a rebuild reads them as artifacts the plan never held.
+        prepared.target_exclusions = sweep.filters.exclude.clone();
+        prepared.include_ignored = sweep.filters.include_ignored;
+        prepared.libtest_extra.extend(lane.test_name);
+        prepared.enumerated = lane.enumerated;
+        prepared.resolutions.push(PreparedResolution {
+            resolution: None,
+            selection: lane.selection,
+            binaries: lane.binaries,
+        });
+        prepared.nextest = Some(lane.engine);
+        prepared
     }
 
     pub(crate) fn bare(env: LaneEnv) -> Self {
@@ -743,19 +764,25 @@ fn prepare_lane_from(
         lane_kind(sweep)
     };
     let mut prepared = match (kind, prebuilt) {
-        (LaneKind::Nextest, Some(ShapeBuild::Nextest(built))) => assemble_nextest_lane(
-            console,
-            inputs,
-            sweep,
-            built.selection.clone(),
+        (LaneKind::Nextest, Some(ShapeBuild::Nextest(built))) => PreparedLane::from_nextest(
             env,
-            &built.as_build(),
-            digests,
-        )
-        .inspect_err(|e| report_certifying_failure(console, inputs, sweep, attempt, e))?,
-        (LaneKind::Nextest, _) => {
-            prepare_nextest(console, inputs, sweep, attempt, extra_args, env)?
-        }
+            sweep,
+            assemble_nextest_lane(
+                console,
+                inputs,
+                sweep,
+                built.selection.clone(),
+                env,
+                &built.as_build(),
+                digests,
+            )
+            .inspect_err(|e| report_certifying_failure(console, inputs, sweep, attempt, e))?,
+        ),
+        (LaneKind::Nextest, _) => PreparedLane::from_nextest(
+            env,
+            sweep,
+            prepare_nextest(console, inputs, sweep, attempt, extra_args, env)?,
+        ),
         (LaneKind::DocOnly, _) => {
             if inputs.certifying {
                 refuse_unattributable_serial(sweep, env, extra_args)?;
