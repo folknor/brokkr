@@ -928,7 +928,7 @@ in each manifest, including inline target entries. Targets Cargo discovers
 from source paths alone are outside their scope. The dependency-content
 checks, `sort_dependencies`,
 `cargo_machete_ignored_declared` and `version_align`, apply to every
-  manifest.
+manifest.
 
 A matched manifest that isn't valid UTF-8 or doesn't parse as TOML is one
 `unparseable` violation for that file. It isn't a skip, which would pass

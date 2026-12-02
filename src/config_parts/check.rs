@@ -930,7 +930,7 @@ fn parse_check(table: &toml::map::Map<String, toml::Value>) -> Result<Vec<CheckE
             "[check] (table form) is no longer supported. Migrate to \
              one or more `[[check]]` array-of-table entries with \
              `name`, `features`, optional `no_default_features`, and \
-             optional `build_packages`. See CLAUDE.md for examples."
+             optional `build_packages`. See `brokkr man sweeps` for examples."
                 .into(),
         ));
     }
@@ -1301,9 +1301,6 @@ fn parse_test(table: &toml::map::Map<String, toml::Value>) -> Result<Option<Test
     Ok(Some(config))
 }
 
-/// Cross-check that every sweep name referenced by a profile resolves
-/// to a `[[check]]` entry. Catches typos at parse time instead of at
-/// `brokkr check --profile` time.
 /// Parse the `[[quarantine]]` array (absent -> empty). Shape rules are
 /// enforced here so a malformed ledger never reaches the coverage phase:
 /// exactly one of `pattern`/`category`, non-empty `issue` and `reason`,
@@ -1404,6 +1401,9 @@ fn validate_skip_phases(profile_name: &str, def: &ProfileDef) -> Result<(), DevE
     Ok(())
 }
 
+/// Cross-check that every sweep name referenced by a profile resolves
+/// to a `[[check]]` entry. Catches typos at parse time instead of at
+/// `brokkr check --profile` time.
 #[allow(clippy::too_many_lines)]
 fn validate_check_against_test(
     check: &[CheckEntry],

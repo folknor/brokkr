@@ -261,11 +261,21 @@ fn render(r: &mut Renderer, stream: Stream, text: &[u8]) {
     out.flush().ok();
 }
 
+#[cfg(not(test))]
 fn render_stderr(text: &[u8]) {
     use std::io::Write;
     let mut err = std::io::stderr().lock();
     err.write_all(text).ok();
     err.flush().ok();
+}
+
+/// libtest captures only the print macros, not raw stream handles, so a unit
+/// test that provokes a warning would leak it into the suite's output. Under
+/// `--nocapture` the macro still reaches the real stderr.
+#[cfg(test)]
+#[allow(clippy::print_stderr)]
+fn render_stderr(text: &[u8]) {
+    eprint!("{}", String::from_utf8_lossy(text));
 }
 
 #[derive(Clone, Copy)]

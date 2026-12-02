@@ -198,7 +198,7 @@ pub(super) fn parse_capture_env(
         if s == "*" {
             return Err(DevError::Config(
                 "capture_env pattern '*' would capture every env var \
-                 (PATH, credentials, …) into results.db - refusing. \
+                 (PATH, credentials, ...) into results.db - refusing. \
                  List the specific prefixes you want."
                     .into(),
             ));
