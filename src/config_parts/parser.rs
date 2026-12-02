@@ -107,7 +107,6 @@ fn parse_dev_config(table: &toml::Table, sources: &ConfigSources) -> Result<DevC
     let fixture_lints = parse_fixture_lints(table)?;
     let disable_toolchain = parse_disable_toolchain(table)?;
     let strip_rustflags = parse_strip_rustflags(table)?;
-    let fmt_check = parse_fmt_check(table)?;
     let cargo_env = parse_cargo_env(table, &capture_env)?;
     let (benches, bench_lib) = bench::parse(table, sources)?;
     let bench_registry = bench::parse_registry(table, sources, bench_lib.as_deref())?;
@@ -139,7 +138,6 @@ fn parse_dev_config(table: &toml::Table, sources: &ConfigSources) -> Result<DevC
         fixture_lints,
         disable_toolchain,
         strip_rustflags,
-        fmt_check,
         cargo_env,
         benches,
         bench_lib,
@@ -1127,18 +1125,6 @@ fn parse_disable_toolchain(table: &toml::map::Map<String, toml::Value>) -> Resul
     }
 }
 
-/// Parse the optional top-level `fmt_check = true`, which adds check's `fmt`
-/// phase. Absent means off. A `[fmt_check]` *table* is not this key but a
-/// hostname section ([`VALUE_KEYS`]).
-fn parse_fmt_check(table: &toml::map::Map<String, toml::Value>) -> Result<bool, DevError> {
-    match table.get("fmt_check").filter(|value| !value.is_table()) {
-        None => Ok(false),
-        Some(value) => value
-            .as_bool()
-            .ok_or_else(|| DevError::Config("fmt_check must be a boolean".into())),
-    }
-}
-
 /// Parse the optional top-level `strip_rustflags = [...]`: flags removed from
 /// the tree's own cargo config for the locked window. Each entry is validated
 /// here, and two entries naming the same units (`-Cx` and `-C x`) are refused
@@ -1276,7 +1262,6 @@ pub(crate) const VALUE_KEYS: &[&str] = &[
     "bench_scripts",
     "bench_scripts_exempt",
     "bench_tests",
-    "fmt_check",
 ];
 
 /// Every other top-level table is a hostname section. The table shape is

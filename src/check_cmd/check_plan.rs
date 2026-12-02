@@ -773,7 +773,6 @@ fn phase_disposition(
         }
         Phase::DependencyRules if a.dependency_rules.is_empty() => "not configured".to_owned(),
         Phase::DependencyRules => planned(output::count(a.dependency_rules.len(), "rule")),
-        Phase::Fmt if !i.gated.fmt_check => "not configured".to_owned(),
         Phase::Clippy => selection(&plan.selections.clippy),
         Phase::Rustdoc if !plan.selections.rustdoc.is_enabled() => "not configured".to_owned(),
         Phase::Rustdoc => selection(&plan.selections.rustdoc),

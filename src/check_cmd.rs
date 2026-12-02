@@ -27,7 +27,7 @@ pub(crate) use verdict::CHECK_VERDICT_POLICIES;
 pub(crate) use activation::decide_active_sweeps;
 use activation::{build_clippy_sweep, effective_profile_name};
 use conventions::{
-    LazyTree, print_script_notes, report_script_stage, run_bench, run_dependency_rules, run_fmt,
+    LazyTree, print_script_notes, report_script_stage, run_bench, run_dependency_rules,
     run_gremlins, run_header, run_manifest, run_publish_cycle, run_script_checks, run_textlint,
     scope_order,
 };
@@ -118,8 +118,7 @@ include!("check_cmd/report.rs");
 
 // Never compiled: rustfmt does not follow `include!`, but it follows module
 // declarations whatever their cfg, so these put every file included above in
-// the walk of `brokkr fmt` and check's `fmt` phase. A new `include!` here
-// needs its declaration too.
+// the walk of `brokkr fmt`. A new `include!` here needs its declaration too.
 #[cfg(false)]
 #[path = "check_cmd/binaries.rs"]
 mod binaries_source;

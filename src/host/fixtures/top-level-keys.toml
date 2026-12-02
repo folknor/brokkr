@@ -161,10 +161,6 @@ name = "bench_tests"
 claim = "value"
 
 [[key]]
-name = "fmt_check"
-claim = "value"
-
-[[key]]
 name = "program"
 claim = "host_shaped"
 

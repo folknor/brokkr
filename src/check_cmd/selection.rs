@@ -2230,14 +2230,11 @@ impl CheckSelections {
     }
 }
 
-/// The config that arms the opt-in phases a check run may select: the
-/// gate-priced compiling ones, and `fmt`.
+/// The config of the gate-priced compiling phases a check run may select.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct GatedPhases<'a> {
     pub(crate) member_check: Option<&'a crate::config::MemberCheckConfig>,
     pub(crate) fixture_lints: &'a [crate::config::FixtureLint],
-    /// Top-level `fmt_check`.
-    pub(crate) fmt_check: bool,
 }
 
 /// Which sweeps a run actually worked on, for the `--json` trailer's

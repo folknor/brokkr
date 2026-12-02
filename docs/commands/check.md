@@ -9,7 +9,6 @@ phase, then "Exit codes", "Sweep log lines" and "Sweep selection".
 
 - gremlins, header, textlint, manifest and bench
 - script checks, dependency rules and publish cycle
-- fmt, when `fmt_check` is set
 - clippy and the optional rustdoc
 - prepare and the tests
 - coverage, under a complete claim
@@ -401,7 +400,7 @@ object. This is the result contract. Its fields:
 - **`failed_phase`**: `null` when no phase is attributed, including on
   success and whole-run deadlines. Otherwise one of `gremlins`, `header`,
   `textlint`, `manifest`, `bench`, `script_check`, `dependency_rules`,
-  `publish_cycle`, `fmt`, `clippy`, `rustdoc`, `prepare`, `test`, `coverage`,
+  `publish_cycle`, `clippy`, `rustdoc`, `prepare`, `test`, `coverage`,
   `member_check` or `fixture_lint`.
 - **`scope`**: `"prose_only"` when the markdown-only shortcut skipped the
   build phases, `null` on a full run. Without it a shortened `passed` reads as
@@ -1075,40 +1074,6 @@ why). Any cycle fails the check, so gating is unaffected. When you use the
 output to scope a fix, re-run after each one rather than trusting a single
 report as the complete inventory. The phase points at `brokkr deps` for that.
 A partial profile can skip the phase as `publish_cycle` in `skip_phases`.
-
-## fmt
-
-The fmt phase runs when the top-level `fmt_check = true` is set
-(`brokkr man config fmt_check`), and is not configured otherwise. It runs
-`cargo fmt --check` from the build root, the formatter `brokkr fmt` runs,
-under the same lock and tree policy, and fails when it would change a file:
-
-```text
-[error]   fmt: 1 file not formatted as `cargo fmt` would format them
-            crates/core/lib.rs
-            `brokkr fmt` rewrites them
-```
-
-A tree this phase passes is one `brokkr fmt` leaves unchanged. Without the
-gate, unformatted code lands, and the next `brokkr fmt` rewrites files the
-edit never touched, sometimes into a shape clippy then refuses.
-
-- **Placement.** It runs once, after the convention phases (pre-clippy script
-  checks included) and before clippy. It certifies the tree at that point. A
-  later writer, such as a pre-test script, isn't covered.
-- **Scope.** It ignores `-p`, features and lint sweeps: formatting belongs to
-  the source, not to a build shape. It passes no `--all`, which would reach
-  local path dependencies outside the workspace.
-- **Coverage.** rustfmt formats the files it reaches through `mod`
-  declarations, whatever their cfg. A file pulled in with `include!` is
-  outside that walk, so neither this phase nor `brokkr fmt` sees it unless a
-  module declaration also names it. A project brings such a file in with a
-  never-compiled `#[cfg(false)] #[path = "..."] mod` beside the `include!`.
-- **Prose-only trees.** The markdown-only shortcut skips it, like clippy.
-
-A rustfmt failure that isn't a formatting difference, such as a parse error,
-fails the phase with rustfmt's stderr. A partial profile can skip the phase
-as `fmt` in `skip_phases`.
 
 ## clippy
 

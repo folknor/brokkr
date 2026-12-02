@@ -15,7 +15,6 @@ pub enum Phase {
     ScriptCheck,
     DependencyRules,
     PublishCycle,
-    Fmt,
     Clippy,
     Rustdoc,
     Prepare,
@@ -36,7 +35,6 @@ impl Phase {
             Self::ScriptCheck => "script_check",
             Self::DependencyRules => "dependency_rules",
             Self::PublishCycle => "publish_cycle",
-            Self::Fmt => "fmt",
             Self::Clippy => "clippy",
             Self::Rustdoc => "rustdoc",
             Self::Prepare => "prepare",
@@ -85,7 +83,7 @@ impl From<crate::error::DevError> for PhaseFailure {
 }
 
 impl Phase {
-    pub(super) const ALL: [Self; 16] = [
+    pub(super) const ALL: [Self; 15] = [
         Self::Gremlins,
         Self::Header,
         Self::Textlint,
@@ -94,7 +92,6 @@ impl Phase {
         Self::ScriptCheck,
         Self::DependencyRules,
         Self::PublishCycle,
-        Self::Fmt,
         Self::Clippy,
         Self::Rustdoc,
         Self::Prepare,

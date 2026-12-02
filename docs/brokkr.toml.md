@@ -301,7 +301,6 @@ names is still read as a hostname section:
 - the `bench_lib = "dir"`, `bench_scripts = "dir"` and `bench_tests = "dir"`
   strings (`brokkr man bench-config`)
 - the `bench_scripts_exempt = [...]` list (`brokkr man bench-config`)
-- the `fmt_check = true` boolean (`brokkr man config fmt_check`)
 
 ## Host sections
 
@@ -465,19 +464,6 @@ earlier build used a separate build directory, expect a cold build the first
 time the slot uses this layout. Cargo's build-directory setting interprets
 braces as template syntax and requires UTF-8 paths. When brokkr can't pin
 the intermediate directory through that setting, Cargo chooses it.
-
-## fmt_check
-
-The top-level boolean `fmt_check` (default `false`) adds the `fmt` phase to
-`brokkr check`, which fails when `cargo fmt` would change the tree:
-
-```toml
-fmt_check = true
-```
-
-The phase is the gate for `brokkr fmt`: a tree that passes it is one
-`brokkr fmt` leaves unchanged. `brokkr man check fmt` describes the phase.
-Absent or `false`, the phase reports itself not configured and runs nothing.
 
 ## disable_toolchain
 

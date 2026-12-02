@@ -186,7 +186,6 @@ pub(crate) fn cmd_check(
                 project_root,
                 script_checks,
                 state_root,
-                fmt_check: gated.fmt_check,
                 sweeps: &sweeps,
                 selections: &selections,
                 lints,
@@ -1120,8 +1119,6 @@ struct BuildPhaseArgs<'a> {
     /// where cargo runs in `project_root` (the code tree) but hung-test
     /// snapshots must stay out of the foreign repo.
     state_root: &'a Path,
-    /// Top-level `fmt_check`: the `fmt` phase runs before clippy.
-    fmt_check: bool,
     /// Every lane of the run: the tested ones ([`Self::tested`]) for the
     /// test machinery, all of them for clippy and rustdoc.
     sweeps: &'a RunSweeps,
@@ -1421,13 +1418,10 @@ fn run_prepare_phase(
     })
 }
 
-/// The opt-in `fmt` phase, then the two per-build-shape diagnostic phases:
-/// clippy, then rustdoc. `fmt` runs once, after the pre-clippy script checks
-/// and outside any lane: formatting belongs to the source, not a build shape.
-/// Rustdoc comes after clippy because it reuses clippy's compiled
-/// dependencies, and before the tests because a doc link is cheaper to fail
-/// on than a test suite. Both run over every lane, the `[[lint_sweep]]` ones
-/// included.
+/// The two per-build-shape diagnostic phases: clippy, then rustdoc. Rustdoc
+/// comes second because it reuses clippy's compiled dependencies, and before
+/// the tests because a doc link is cheaper to fail on than a test suite.
+/// Both run over every lane, the `[[lint_sweep]]` ones included.
 fn run_diagnostic_phases(
     console: &ConsoleSession,
     a: &BuildPhaseArgs<'_>,
@@ -1435,15 +1429,6 @@ fn run_diagnostic_phases(
     run: &CheckRun,
     ledger: &mut ReachLedger,
 ) -> Result<(), CheckFailure> {
-    if !schedule.skips(Phase::Fmt) {
-        run.in_phase(console, Phase::Fmt, || {
-            if !a.fmt_check {
-                phase_inert(console, Phase::Fmt);
-                return Ok(());
-            }
-            run_fmt(console, a.project_root, a.commands).map_err(Into::into)
-        })?;
-    }
     if !schedule.skips(Phase::Clippy) {
         run.in_phase(console, Phase::Clippy, || {
             run_clippy_phase(

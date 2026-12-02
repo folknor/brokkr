@@ -60,8 +60,8 @@ mod lock_probe {
 
 // Never compiled: rustfmt does not follow `include!`, but it follows module
 // declarations whatever their cfg, so these put every file included above,
-// and the protocol `lock_probe.rs` includes, in the walk of `brokkr fmt` and
-// check's `fmt` phase. A new `include!` here needs its declaration too.
+// and the protocol `lock_probe.rs` includes, in the walk of `brokkr fmt`. A
+// new `include!` here needs its declaration too.
 #[cfg(false)]
 #[path = "../lock_probe.rs"]
 mod lock_probe_source;

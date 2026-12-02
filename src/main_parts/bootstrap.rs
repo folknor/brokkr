@@ -914,7 +914,6 @@ pub(super) fn run_check(
             check_cmd::GatedPhases {
                 member_check: d.config.member_check.as_ref(),
                 fixture_lints: d.config.fixture_lints.as_slice(),
-                fmt_check: d.config.fmt_check,
             },
             d.config.gremlins.as_ref(),
             d.config.header.as_ref(),

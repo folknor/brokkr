@@ -141,8 +141,8 @@ mod tests {
     }
 
     /// rustfmt walks module declarations and never follows `include!`, so a
-    /// spliced file is formatted, by `brokkr fmt` and check's `fmt` phase
-    /// alike, only when some declaration names it: an ordinary module
+    /// spliced file is formatted by `brokkr fmt` only when some declaration
+    /// names it: an ordinary module
     /// elsewhere, or a `#[cfg(false)] #[path]` alias, which rustfmt follows
     /// whatever its cfg. This checks that wiring from source; it does not
     /// run rustfmt, so it assumes the declaring files are themselves reached.
