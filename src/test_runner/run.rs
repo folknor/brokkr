@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::child_env::{HARNESS_GATED_ENV, HARNESS_SOCKET_ENV, HARNESS_STRICT_ENV, RUSTDOC_ENV};
+use brokkr_child_env::{HARNESS_GATED_ENV, HARNESS_SOCKET_ENV, HARNESS_STRICT_ENV, RUSTDOC_ENV};
 
 use super::harness_shim;
 use super::procgroup::{Drain, DrainEnd, settle_workers};

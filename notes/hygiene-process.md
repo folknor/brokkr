@@ -58,6 +58,11 @@ Reported by: process-and-reservations, lock.
 
 A shared home across machines can give the same flock to processes whose PIDs and sockets belong to different kernels.
 
+## PROC-066 - The holder record's process block is justified by a reader that no longer reads it
+
+Sites: `src/lock/schema.rs` (`write_process`), `crates/lock/src/auth.rs`.
+`write_process`'s comment says its block precedes the authorization key because invocation strings can exceed the guard's prefix cap. The guard reads only the one-line `auth` record on the permanent lock inode (`brokkr_lock::auth`), never the holder or snapshot records, so the ordering constraint and its comment may both be stale. Check whether any reader still depends on the order before relaxing it, and fix the comment either way.
+
 ## Reservations
 
 ## fstrim

@@ -111,7 +111,7 @@ pub(super) fn parse(
             // PATH and CARGO_HOME are also used to choose intentional variant
             // toolchains and wrappers. Only reserve brokkr's launch plumbing.
             if let Some(bad) = v.env.keys().chain(&v.unset).find(|n| {
-                n.starts_with(crate::child_env::BROKKR_PREFIX) || n.as_str() == "CARGO_TARGET_DIR"
+                n.starts_with(brokkr_child_env::BROKKR_PREFIX) || n.as_str() == "CARGO_TARGET_DIR"
             }) {
                 return Err(DevError::Config(format!(
                     "{at} variant {:?}: {bad} is brokkr's own plumbing and cannot be varied.",

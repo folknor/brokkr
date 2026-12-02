@@ -39,7 +39,7 @@ use self::hold_protocol::{HOST_EFFECTS, HOST_EFFECTS_WITHOUT_TREE, acquire_at};
 use self::hold_protocol::{HoldEffects, INERT, LOCK_POLL, wait_for_flock};
 pub(crate) mod schema;
 pub use self::presentation::{same_agent_hint, verified_uptime_for};
-use self::record::{RecordPaths, RecordWriter, write_auth};
+use self::record::{RecordPaths, RecordWriter};
 pub use self::schema::Record as LockInfo;
 use self::schema::{Identity, RecordedProcess};
 
@@ -183,7 +183,7 @@ impl LockInner {
 
 impl Drop for LockInner {
     fn drop(&mut self) {
-        if let Err(error) = write_auth(&self.fd, None) {
+        if let Err(error) = brokkr_lock::auth::write(&self.fd, None) {
             self.console.warn_forced(&format!(
                 "lock: failed to withdraw compile authorization: {error}"
             ));
@@ -266,7 +266,7 @@ impl LockGuard {
     /// lock held: only `crate::fstrim` hands one to a child, which it reaps
     /// before the hold can drop.
     pub(crate) fn duplicate_flock(&self) -> std::io::Result<OwnedFd> {
-        crate::process::exec_fd::duplicate_for_child(std::os::fd::AsFd::as_fd(&self.inner.fd))
+        brokkr_exec_fd::duplicate_for_child(std::os::fd::AsFd::as_fd(&self.inner.fd))
     }
 
     /// Take the phase from the fresh [`acquire_for_command`] guard once.

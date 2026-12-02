@@ -1,5 +1,6 @@
 # The lock protocol shared by the brokkr holder and brokkr-rustc-guard:
-# wire constants, tokens, the flock probe, the lock layout and the HOME rules.
+# wire constants, tokens, the auth line codec, the flock probe, the lock
+# layout and the HOME rules.
 # Kept small: the guard runs as a rustc wrapper on every compile.
 [package]
 name = "brokkr-lock"
@@ -13,6 +14,8 @@ path = "src/lib.rs"
 
 [dependencies]
 libc.workspace = true
+# The auth line's read budget is a typed policy; the guard links it anyway.
+brokkr-policy = { path = "../policy" }
 xxhash-rust = { workspace = true, features = ["xxh3"] }
 
 [lints]

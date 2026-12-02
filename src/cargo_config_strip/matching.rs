@@ -120,7 +120,7 @@ fn units(elements: &[&str]) -> Vec<Unit> {
     out
 }
 
-// rustc's arity is owned by `crate::rustc_args`; these two sets are the
+// rustc's arity is owned by `brokkr_rustc_args`; these two sets are the
 // `strip_rustflags` compatibility set and stay spelled here. Deriving them
 // from the inventory would let a newly declared operand-less option turn an
 // old refusal into a deletion, a change to what the key does, so a test pins
@@ -460,7 +460,7 @@ rustflags = [
     #[test]
     fn operandless_sets_are_rustcs_declared_flags() {
         let mut short: Vec<String> = OPERANDLESS_SHORT.iter().map(|s| (*s).to_owned()).collect();
-        let mut declared: Vec<String> = crate::rustc_args::SHORT_FLAGS
+        let mut declared: Vec<String> = brokkr_rustc_args::SHORT_FLAGS
             .iter()
             .map(|c| format!("-{c}"))
             .collect();
@@ -468,7 +468,7 @@ rustflags = [
         declared.sort();
         assert_eq!(short, declared);
         let mut long: Vec<String> = OPERANDLESS_LONG.iter().map(|s| (*s).to_owned()).collect();
-        let mut declared: Vec<String> = crate::rustc_args::LONG_FLAGS
+        let mut declared: Vec<String> = brokkr_rustc_args::LONG_FLAGS
             .iter()
             .map(|n| format!("--{n}"))
             .collect();

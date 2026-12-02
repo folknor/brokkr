@@ -41,12 +41,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use crate::child_env::SERVE_ENV;
 use crate::error::DevError;
 use crate::launch::probed::{self, Program};
 use crate::lockfile::schema::Scope;
 use crate::output;
 use crate::process::HostScope;
+use brokkr_child_env::SERVE_ENV;
 use brokkr_lock::RunToken;
 
 mod carriers;

@@ -26,7 +26,7 @@ use std::sync::TryLockError;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
-use super::record::{RecordPaths, RecordWriter, write_auth};
+use super::record::{RecordPaths, RecordWriter};
 use super::schema::{Identity, Scope};
 use super::{
     LockContext, LockGuard, LockInfo, LockInner, LockState, held_at, held_registry, same_agent_hint,
@@ -303,7 +303,7 @@ pub(super) fn acquire_at_with(
     if crate::hold::inside_admitted_compilation() {
         return Err(DevError::Lock(LockError::acquisition(
             AcquireRefusal::InsideCompilation {
-                marker: crate::child_env::LEASE_MARKER_ENV,
+                marker: brokkr_child_env::LEASE_MARKER_ENV,
             },
         )));
     }
@@ -399,7 +399,9 @@ impl Flocked {
                 source,
             }))
         };
-        write_auth(&self.fd, None).map_err(metadata_error)?;
+        // The empty line stops new foreign compiles while the compile lease
+        // drains; the guard reads it under its shared lease.
+        brokkr_lock::auth::write(&self.fd, None).map_err(metadata_error)?;
         self.service = start(&acq_id, &identity, &self.records.paths)?;
         let state = LockState {
             identity: Arc::new(identity),
@@ -507,7 +509,9 @@ impl Drained {
             .records
             .publish_owner(&self.state)
             .map_err(metadata_error)?;
-        write_auth(&self.flocked.fd, self.state.auth.as_ref()).map_err(metadata_error)?;
+        // Publishing the live hash requires the exclusive compile lease.
+        brokkr_lock::auth::write(&self.flocked.fd, self.state.auth.as_ref())
+            .map_err(metadata_error)?;
 
         drop(self.compile_lease.take());
         Ok(Authorized {
@@ -591,7 +595,7 @@ brokkr_policy::declare! {
         ///
         /// The first window is short on purpose. Compilers admitted while no hold
         /// existed (rust-analyzer's checks, a hand-typed `cargo build`) carry their
-        /// lease through exec too (`src/bin/rustc_guard.rs`, `Decision::Idle`), so any
+        /// lease through exec too (`src/bin/rustc_guard/main.rs`, `Decision::Idle`), so any
         /// IDE build in flight when a hold starts can block this drain. The reap
         /// looks for Cargo-family processes carrying those leases. The few seconds
         /// let a nearly-finished check end on its own before the reap runs.
@@ -828,7 +832,7 @@ fn nested_refusal(holder: &LockInfo) -> AcquireRefusal {
 /// remained at that instant. It proves this only for compilation that
 /// *participates* - that took a lease and retained it through execution.
 /// A compiler whose guard could not open this file at all fails open by design
-/// (see `src/bin/rustc_guard.rs`) and is outside the proof.
+/// (see `src/bin/rustc_guard/main.rs`) and is outside the proof.
 ///
 /// # Why it can fail
 ///

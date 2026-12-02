@@ -3,7 +3,7 @@
 //!
 //! # Why a capability rather than an inference
 //!
-//! The guard (`src/bin/rustc_guard.rs`) used to decide that a rustc was
+//! The guard (`src/bin/rustc_guard/main.rs`) used to decide that a rustc was
 //! brokkr's own by walking `/proc` for an ancestor whose `comm` was `brokkr`.
 //! Two things are wrong with that. It is spoofable - any executable *named*
 //! `brokkr` admits every compiler beneath it, and a shell copied to that name
@@ -41,7 +41,7 @@
 //! The holder and guard each require an absolute `HOME` to resolve lock
 //! paths independently of their working directories.
 
-use crate::child_env::{
+use brokkr_child_env::{
     CAPABILITY_ENV, HOLD_CWD_ENV, HOLD_HOME_ENV, LEASE_MARKER_ENV, RUSTC_INFO_CACHE_ENV,
 };
 use brokkr_lock::{AuthHash, Nonce};

@@ -1,6 +1,6 @@
 //! `brokkr guard`: enroll or retire the rustc-wrapper fence.
 //!
-//! The fence itself is `brokkr-rustc-guard` (`src/bin/rustc_guard.rs`), a
+//! The fence itself is `brokkr-rustc-guard` (`src/bin/rustc_guard/main.rs`), a
 //! second bin target installed next to `brokkr` by `cargo install`. This
 //! command manages `build.rustc-wrapper` in Cargo's user-wide config.
 //! When Cargo selects that setting, it routes rustc through the guard.

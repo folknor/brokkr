@@ -63,7 +63,7 @@ use crate::output::ConsoleSession;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::child_env::{RUNNER_ENV_PREFIX, RUNNER_ENV_SUFFIX, RUSTDOC_ENV};
+use brokkr_child_env::{RUNNER_ENV_PREFIX, RUNNER_ENV_SUFFIX, RUSTDOC_ENV};
 
 pub(crate) const BUILD_TARGET_ENV: &str = "CARGO_BUILD_TARGET";
 
@@ -336,7 +336,7 @@ pub(crate) struct CfgArgs {
 /// verbatim, both spellings (`--cfg x`, `--cfg=x`). These are what rustdoc must
 /// see to resolve `cfg` as the sweep's rustc build does; every other rustc flag
 /// stays rustc's. The list is walked by rustc's own option grammar
-/// ([`crate::rustc_args::items`]), so the operand of another option (`-C x`,
+/// ([`brokkr_rustc_args::items`]), so the operand of another option (`-C x`,
 /// `-gL x`, `-L --`) is never read as an option of its own, and nothing after
 /// a `--` rustc reads as the end of options is a cfg.
 ///
@@ -365,7 +365,7 @@ pub(crate) fn cfg_args(inherited: &[String], rustflags: &[String]) -> CfgArgs {
     let mut exact = !joined.iter().any(|arg| arg.starts_with('@'))
         && !rustflags.iter().any(|arg| arg.contains('\u{1f}'));
     let mut args = Vec::new();
-    for item in crate::rustc_args::items(&joined) {
+    for item in brokkr_rustc_args::items(&joined) {
         if !matches!(item.long, Some("cfg" | "check-cfg")) {
             continue;
         }

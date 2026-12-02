@@ -9,7 +9,7 @@
 //! operand boundary.
 //!
 //! Three consumers read rustc arguments, each under its own policy, and this
-//! module is the arity they agree on, not a policy:
+//! crate is the arity they agree on, not a policy:
 //!
 //! - `rustflags::cfg_args` walks a sweep's rustflags with [`items`] to find
 //!   the `--cfg` and `--check-cfg` rustc reads, walking the inherited
@@ -24,18 +24,18 @@
 //!   spellings (`--L=path`) the guard deliberately leaves gated. Its tests
 //!   assert that every option it lets carry a value is a value option here.
 //!
-//! Dependency-free so the guard binary can include it by path.
+//! Std only, so the guard's tests can take it without adding weight.
 
 /// Short options that take no operand.
-pub(crate) const SHORT_FLAGS: &[char] = &['g', 'h', 'O', 'v', 'V'];
+pub const SHORT_FLAGS: &[char] = &['g', 'h', 'O', 'v', 'V'];
 /// Short options that take an operand, attached (`-Lpath`) or as the next
 /// argument (`-L path`).
-pub(crate) const SHORT_VALUES: &[char] = &['A', 'C', 'D', 'F', 'L', 'l', 'o', 'W', 'j', 'Z'];
+pub const SHORT_VALUES: &[char] = &['A', 'C', 'D', 'F', 'L', 'l', 'o', 'W', 'j', 'Z'];
 /// Long options that take no operand, without the leading `--`.
-pub(crate) const LONG_FLAGS: &[&str] = &["help", "test", "verbose", "version"];
+pub const LONG_FLAGS: &[&str] = &["help", "test", "verbose", "version"];
 /// Long options that take an operand, attached (`--name=value`) or as the
 /// next argument, without the leading `--`.
-pub(crate) const LONG_VALUES: &[&str] = &[
+pub const LONG_VALUES: &[&str] = &[
     "allow",
     "cap-lints",
     "cfg",
@@ -69,7 +69,7 @@ pub(crate) const LONG_VALUES: &[&str] = &[
 
 /// One argument as getopts reads it: the elements `start..end` it spans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Item<'a> {
+pub struct Item<'a> {
     pub start: usize,
     pub end: usize,
     /// The declared long option name (no `--`), when the item is one.
@@ -87,7 +87,7 @@ pub(crate) struct Item<'a> {
 /// unknown option; here it is one element with no operand, so a following
 /// element is read afresh rather than by a grammar rustc never accepted. A
 /// value option at the end takes nothing, and the item is that one element.
-pub(crate) fn items<S: AsRef<str>>(args: &[S]) -> Vec<Item<'_>> {
+pub fn items<S: AsRef<str>>(args: &[S]) -> Vec<Item<'_>> {
     let mut out = Vec::new();
     let mut i = 0;
     let mut options = true;

@@ -35,8 +35,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::SystemTime;
 
-use crate::child_env::RUSTDOC_ENV;
 use crate::output::{self, CapturedOutput};
+use brokkr_child_env::RUSTDOC_ENV;
 
 const UNSTABLE_OPTIONS: &str = "-Zunstable-options";
 const CHECK: &str = "--check";

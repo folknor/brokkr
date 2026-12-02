@@ -22,7 +22,7 @@ struct InheritedEnvironment {
 const AUDIT_PROBE_ENV: [(&str, &str); 3] = [
     ("GIT_OPTIONAL_LOCKS", "0"),
     ("RUSTUP_AUTO_INSTALL", "0"),
-    (crate::child_env::RUSTC_INFO_CACHE_ENV, "0"),
+    (brokkr_child_env::RUSTC_INFO_CACHE_ENV, "0"),
 ];
 
 fn inputs() -> &'static Inputs {

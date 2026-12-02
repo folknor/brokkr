@@ -27,8 +27,8 @@ use std::path::{Path, PathBuf};
 use crate::build_info::companions::{FSTRIM, FSTRIM_PATH};
 use crate::error::DevError;
 use crate::output::child::{ChildLimit, Ending};
-use crate::process::exec_fd::{clear_close_on_exec, duplicate_for_child};
 use brokkr_bench_store::Reset;
+use brokkr_exec_fd::{clear_close_on_exec, duplicate_for_child};
 
 #[path = "fstrim_wire.rs"]
 mod wire;

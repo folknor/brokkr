@@ -282,12 +282,12 @@ pub(super) fn inherit_journal_lock(
     command: &mut Command,
     journal: &fs::File,
 ) -> io::Result<OwnedFd> {
-    let inherited = crate::process::exec_fd::duplicate_for_child(journal.as_fd())?;
+    let inherited = brokkr_exec_fd::duplicate_for_child(journal.as_fd())?;
     let fd = inherited.as_raw_fd();
     // SAFETY: the caller keeps the descriptor until spawn returns, and
     // clear_close_on_exec only uses fcntl on the child's descriptor table.
     unsafe {
-        command.pre_exec(move || crate::process::exec_fd::clear_close_on_exec(fd));
+        command.pre_exec(move || brokkr_exec_fd::clear_close_on_exec(fd));
     }
     Ok(inherited)
 }

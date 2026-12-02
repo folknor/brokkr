@@ -29,47 +29,29 @@
 //! guard is a benchmark-hygiene fence, not a security boundary - a wrong
 //! refusal breaks someone's build, a wrong pass costs one reap cycle.
 //!
-//! Self-contained: no clap, no history row, no brokkr modules beyond the
-//! small `brokkr_lock`, `brokkr_policy` and std-only `brokkr_paths` crates
-//! (diagnostics render paths without a project anchor) and the few files
-//! mounted by path below. It reads nothing from `/proc`: process ancestry plays no
+//! Self-contained: no clap, no history row, no brokkr modules. It takes
+//! only small workspace crates: `brokkr_lock` (which brings `brokkr_policy`),
+//! the std-only `brokkr_child_env` and `brokkr_paths` (diagnostics render
+//! paths without a project anchor), the libc-only `brokkr_exec_fd`, and
+//! `serde_json` for the decision-probe fixtures. It reads nothing from `/proc`: process ancestry plays no
 //! part in the decision (see the note above [`probe_hold`]).
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-#[allow(dead_code)] // The standalone guard only reads the compile-admission keys.
-#[path = "../child_env.rs"]
-mod child_env;
-
-// The standalone binary enforces these values, and the CLI renders their metadata.
-#[allow(dead_code)]
-#[path = "../policy/rustc_guard.rs"]
-mod guard_policy;
-use guard_policy::MAX_AUTH_PREFIX_BYTES;
-
-#[cfg(test)] // Only the tests hold the classifier's allowlists to rustc's arity.
-#[allow(dead_code)] // The walk serves the main crate.
-#[path = "../rustc_args.rs"]
-mod rustc_args;
-
-#[path = "rustc_guard/decision_probe.rs"]
 mod decision_probe;
 
-#[allow(dead_code)] // The guard clears a flag; the launcher's duplication goes unused here.
-#[path = "../process/exec_fd.rs"]
-mod exec_fd;
-
+use brokkr_child_env as child_env;
 // The lock protocol crate keeps the guard and the holder on the same wire
-// literals, tokens, HOME rules and lock layout.
-use brokkr_lock::protocol;
+// literals, tokens, auth line, HOME rules and lock layout.
 use brokkr_lock::{AuthHash, LockLayout, Nonce, PrivateDir};
+use brokkr_lock::{auth, protocol};
 
 fn main() {
     let mut args = std::env::args_os();
@@ -214,42 +196,22 @@ fn exec_compiler(mut cmd: Command) -> ! {
 /// The published capability hash, or `None` for an explicitly empty field.
 ///
 /// Read while holding the shared compile lease, which blocks publication of a
-/// new capability. Parse first-occurrence-wins, matching the writer's format.
-/// The holder writes this line to the flock inode and keeps it unchanged
-/// throughout the live hold.
+/// new capability. The holder writes this line to the flock inode and keeps
+/// it unchanged throughout the live hold; `brokkr_lock::auth` owns the format.
 fn read_auth(file: &File, path: &Path) -> Result<Option<AuthHash>, AuthReadError> {
-    let mut reader = BufReader::with_capacity(1024, file.take(MAX_AUTH_PREFIX_BYTES));
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        reader.read_until(b'\n', &mut line).map_err(|source| {
+    auth::read(file).map_err(|error| match error {
+        auth::ReadError::Io(source) => {
             AuthReadError::Io(ProtocolIo::at(Operation::ReadAuth, path, source))
-        })?;
-        if !line.ends_with(b"\n") && reader.get_ref().limit() == 0 {
-            let source =
-                io::Error::other("the brokkr lock authorization prefix exceeds its read limit");
-            return Err(AuthReadError::PrefixLimit(ProtocolIo::at(
-                Operation::ReadAuth,
-                path,
-                source,
-            )));
         }
-        if line.is_empty() {
-            return Err(AuthReadError::MissingField);
-        }
-        let text = std::str::from_utf8(&line).map_err(|_| AuthReadError::Encoding)?;
-        if let Some((key, value)) = text.lines().next().and_then(|line| line.split_once('='))
-            && key == protocol::AUTH_KEY
-        {
-            return if value.is_empty() {
-                Ok(None)
-            } else {
-                AuthHash::parse(value)
-                    .map(Some)
-                    .ok_or(AuthReadError::InvalidHash)
-            };
-        }
-    }
+        auth::ReadError::PrefixLimit => AuthReadError::PrefixLimit(ProtocolIo::at(
+            Operation::ReadAuth,
+            path,
+            io::Error::other("the brokkr lock authorization prefix exceeds its read limit"),
+        )),
+        auth::ReadError::Encoding => AuthReadError::Encoding,
+        auth::ReadError::MissingField => AuthReadError::MissingField,
+        auth::ReadError::InvalidHash => AuthReadError::InvalidHash,
+    })
 }
 
 /// The two paths the admission decision reads. Supplying them separately from
@@ -304,10 +266,10 @@ impl Lease {
         // compiler believing it leased when it did not, which is precisely the
         // overlap the lease exists to prevent. Release and let the caller fail
         // open explicitly instead.
-        exec_fd::clear_close_on_exec_with(fd, |step, source| {
+        brokkr_exec_fd::clear_close_on_exec_with(fd, |step, source| {
             let operation = match step {
-                exec_fd::FlagOperation::Read => Operation::GetLeaseFlags,
-                exec_fd::FlagOperation::Write => Operation::SetLeaseFlags,
+                brokkr_exec_fd::FlagOperation::Read => Operation::GetLeaseFlags,
+                brokkr_exec_fd::FlagOperation::Write => Operation::SetLeaseFlags,
             };
             ProtocolIo::at(operation, path, source)
         })?;
@@ -472,8 +434,8 @@ const VALUE_OPTS: &[&str] = &[
 
 /// Short options a probe may carry, value attached or separate. With
 /// [`VALUE_OPTS`] this is admission policy, not rustc's grammar: arity is
-/// `rustc_args`'s, and a test holds both lists to it. The classifier stays
-/// hand-written rather than walking `rustc_args::items`, because that walk
+/// `brokkr_rustc_args`'s, and a test holds both lists to it. The classifier
+/// stays hand-written rather than walking `brokkr_rustc_args::items`, because that walk
 /// accepts every spelling getopts does (`--L=path`), and an admission
 /// allowlist that fails closed must not widen with it.
 const VALUE_LETTERS: &[char] = &['W', 'A', 'D', 'F', 'C', 'Z', 'L', 'l'];
@@ -837,10 +799,10 @@ mod classify_tests {
     fn allowlisted_value_options_take_values_in_rustcs_grammar() {
         for long in super::VALUE_OPTS {
             let name = long.trim_start_matches("--");
-            assert!(super::rustc_args::LONG_VALUES.contains(&name), "{long}");
+            assert!(brokkr_rustc_args::LONG_VALUES.contains(&name), "{long}");
         }
         for letter in super::VALUE_LETTERS {
-            assert!(super::rustc_args::SHORT_VALUES.contains(letter), "{letter}");
+            assert!(brokkr_rustc_args::SHORT_VALUES.contains(letter), "{letter}");
         }
     }
 
@@ -1038,9 +1000,8 @@ mod decision_tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{
-        Decision, Nonce, PrivateDir, ProtocolPaths, Refusal, child_env, decide_with, protocol,
-    };
+    use super::{Decision, Nonce, PrivateDir, ProtocolPaths, Refusal, decide_with, protocol};
+    use brokkr_child_env as child_env;
 
     static NEXT_SCRATCH: AtomicU64 = AtomicU64::new(0);
     const NONCE: &str = "0123456789abcdef0123456789abcdef";

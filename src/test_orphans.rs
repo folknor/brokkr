@@ -69,13 +69,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
-use crate::child_env::TEST_RUN_ENV;
 use crate::output;
 use crate::pending_lock::{self, LockAccess::ReadOnly, PENDING_EXT, open_lock, try_exclusive};
 use crate::process::{
     Delivery, Generation, MARKER_REAP_PASSES, MARKER_SETTLE_BUDGET, ProcIdentity,
     REAP_SAMPLE_LIMIT, ReapFailures, generation, kill_verified, settle_identified,
 };
+use brokkr_child_env::TEST_RUN_ENV;
 use brokkr_lock::RunToken;
 
 /// A registered, flocked liveness file.

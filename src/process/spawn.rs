@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use crate::cargo_env::{self, Admission, Phase, SpawnProfile as CargoProfile};
-use crate::child_env::{CAPABILITY_ENV, EXEC_ENV, HOLD_CWD_ENV, HOLD_HOME_ENV, detached_keys};
+use brokkr_child_env::{CAPABILITY_ENV, EXEC_ENV, HOLD_CWD_ENV, HOLD_HOME_ENV, detached_keys};
 
 /// The capability's entries, replaced or removed as one unit.
 const CAPABILITY_KEYS: [&str; 3] = [CAPABILITY_ENV, HOLD_HOME_ENV, HOLD_CWD_ENV];
@@ -790,7 +790,7 @@ pub(crate) fn spawn_detached(
     let program = command.get_program().to_string_lossy().into_owned();
     // The supervisor outlives the make job whose tokens jobserver variables
     // name, so it gets none, like the server's saved map.
-    for name in detached_keys().chain(crate::child_env::JOBSERVER_KEYS) {
+    for name in detached_keys().chain(brokkr_child_env::JOBSERVER_KEYS) {
         command.env_remove(name);
     }
     let cgroup =
@@ -807,7 +807,7 @@ pub(crate) fn spawn_detached(
             if libc::setsid() < 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            super::exec_fd::clear_close_on_exec(keep)?;
+            brokkr_exec_fd::clear_close_on_exec(keep)?;
             if let Some(dir) = cgroup_fd {
                 let procs = libc::openat(
                     dir,
@@ -891,7 +891,7 @@ fn inherit_reservation(console: &ConsoleSession, command: &mut Command, fd: RawF
     // of the descriptor table. spawn_with_lease owns the lease until
     // the command's spawn returns.
     unsafe {
-        command.pre_exec(move || super::exec_fd::clear_close_on_exec(fd));
+        command.pre_exec(move || brokkr_exec_fd::clear_close_on_exec(fd));
     }
     crate::shutdown::die_with_parent(command);
     crate::test_orphans::stamp(console, command);
@@ -1346,7 +1346,7 @@ mod exact_tests {
     #[test]
     fn detached_spawn_drops_hold_and_harness_values() {
         let console = &crate::output::ConsoleSession::new();
-        use crate::child_env::{HARNESS_ARTEFACT_DIR_ENV, RUSTC_INFO_CACHE_ENV};
+        use brokkr_child_env::{HARNESS_ARTEFACT_DIR_ENV, RUSTC_INFO_CACHE_ENV};
 
         let mut cmd = ChildPolicy::plain_command("/usr/bin/env");
         cmd.env_clear()

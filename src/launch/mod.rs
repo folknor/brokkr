@@ -67,7 +67,7 @@ enum WirePlan<'a> {
 /// A peer launch merges: the peer's record (`sets`), overlaid with what its
 /// caller changed relative to `base`, the exact environment brokkr started
 /// the outer program with. The live jobserver keys are kept as the caller
-/// has them and [`crate::child_env::peer_pinned_keys`] as the record has them.
+/// has them and [`brokkr_child_env::peer_pinned_keys`] as the record has them.
 #[derive(Debug)]
 pub(crate) struct PeerPlan {
     /// The peer's absolute snapshot.
@@ -384,10 +384,10 @@ fn encode_wire(plan: WirePlan<'_>) -> Result<Vec<u8>, DevError> {
             // stamp writes or removes is pinned, so the peer takes the
             // record's value and the restamp never reads as a caller change.
             // The two processes can therefore carry different cohorts.
-            for key in crate::child_env::JOBSERVER_KEYS {
+            for key in brokkr_child_env::JOBSERVER_KEYS {
                 push(protocol::KEEP, OsStr::new(key))?;
             }
-            for key in crate::child_env::peer_pinned_keys() {
+            for key in brokkr_child_env::peer_pinned_keys() {
                 push(protocol::PIN, OsStr::new(key))?;
             }
             for (key, value) in &peer.base {

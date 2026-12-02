@@ -1,6 +1,6 @@
 //! The shared line-oriented identity schema for holder, queue, status and
-//! serve records. The standalone guard reads only the `auth` line, with its
-//! own bounded reader over `brokkr_lock::protocol::AUTH_KEY`.
+//! serve records. The standalone guard reads only the `auth` line on the
+//! lock inode, whose writer and bounded reader are `brokkr_lock::auth`.
 
 use brokkr_lock::{AcqId, AuthHash};
 use serde::{Deserialize, Serialize};

@@ -38,7 +38,7 @@ pub(super) fn parse_cargo_env(
             )));
         }
         // Install root selection relies on CARGO_INSTALL_ROOT remaining reserved.
-        let owned = [crate::child_env::BROKKR_PREFIX, "CARGO", "RUST", "LD_"]
+        let owned = [brokkr_child_env::BROKKR_PREFIX, "CARGO", "RUST", "LD_"]
             .iter()
             .any(|p| name.starts_with(p))
             || matches!(name.as_str(), "PATH" | "HOME");

@@ -149,12 +149,12 @@ message = "name Cargo config files through cargo_config_strip::transaction::LEGA
 [[textlint]]
 name = "child-environment-keys-use-catalogue"
 pattern = '"(?:BROKKR_[A-Z0-9_]*|HOTPATH_[A-Z0-9_]*|CARGO_CACHE_RUSTC_INFO|RUSTDOC|MAKEFLAGS|MFLAGS|CARGO_MAKEFLAGS)"'
-paths = ["src/**/*.rs"]
-exclude = ["src/child_env.rs"]
+paths = ["src/**/*.rs", "crates/**/*.rs"]
+exclude = ["crates/child-env/src/lib.rs"]
 except = ['env!\("BROKKR_(?:BIN_[A-Z_]+|LAUNCH_HELPER|LONG_VERSION)"\)', '^\s*\("src/bin/.*", "BROKKR_BIN_[A-Z_]+"\),$', '^\s*"BROKKR_BIN_[A-Z_]+",$', '^const USER_CONFIG_ENV: &str = "BROKKR_USER_CONFIG";$']
 region = "string"
 test_code = "skip"
-message = "use the shared child environment catalogue in src/child_env.rs"
+message = "use the shared child environment catalogue, brokkr_child_env"
 
 # These launch sites take native paths, or validate them where Cargo requires
 # a text argument. Keep display formatting out of those values.
@@ -190,7 +190,7 @@ message = "read the invocation working directory through crate::startup"
 name = "rustc-version-probe-has-one-owner"
 pattern = '-vV\b'
 paths = ["src/**/*.rs"]
-exclude = ["src/cargo/rustc.rs", "src/bin/rustc_guard.rs"]
+exclude = ["src/cargo/rustc.rs", "src/bin/rustc_guard/main.rs"]
 region = "string"
 message = "query the toolchain through crate::cargo::rustc (load_chain, or CargoProbe for the wrapped chain), not a fresh rustc -vV"
 
@@ -278,7 +278,7 @@ message = "render diagnostic paths through output::path"
 name = "standard-streams-use-output"
 pattern = '(?:^|[^.\w])(?:stdout|stderr)\s*\(\s*\)'
 paths = ["src/**/*.rs", "crates/**/*.rs"]
-exclude = ["src/output/console.rs", "src/bin/fstrim_helper.rs", "src/bin/results_server/main.rs", "src/bin/rustc_guard.rs"]
+exclude = ["src/output/console.rs", "src/bin/fstrim_helper.rs", "src/bin/results_server/main.rs", "src/bin/rustc_guard/main.rs"]
 region = "code"
 multiline = true
 message = "write operator messages, captured child lines and stdout data through crate::output"

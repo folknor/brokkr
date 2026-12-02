@@ -219,12 +219,15 @@ dependencies = [
  "brokkr-bench-store",
  "brokkr-build-stamp",
  "brokkr-cargo-flags",
+ "brokkr-child-env",
+ "brokkr-exec-fd",
  "brokkr-fs-regular",
  "brokkr-lock",
  "brokkr-paths",
  "brokkr-policy",
  "brokkr-provenance",
  "brokkr-results-client",
+ "brokkr-rustc-args",
  "brokkr-server-policy",
  "brokkr-sqlite",
  "camino",
@@ -287,6 +290,17 @@ name = "brokkr-cargo-flags"
 version = "0.1.0"
 
 [[package]]
+name = "brokkr-child-env"
+version = "0.1.0"
+
+[[package]]
+name = "brokkr-exec-fd"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "brokkr-fs-regular"
 version = "0.1.0"
 dependencies = [
@@ -297,6 +311,7 @@ dependencies = [
 name = "brokkr-lock"
 version = "0.1.0"
 dependencies = [
+ "brokkr-policy",
  "libc",
  "xxhash-rust",
 ]
@@ -323,6 +338,10 @@ dependencies = [
  "brokkr-bench-store",
  "ureq",
 ]
+
+[[package]]
+name = "brokkr-rustc-args"
+version = "0.1.0"
 
 [[package]]
 name = "brokkr-server-policy"

@@ -178,7 +178,7 @@ fn sweep_env_config_body(console: &ConsoleSession, env: &[(&str, &str)]) -> Stri
         // Some protocol keys are absent from ChildPolicy's rendering when
         // there is no active hold. Filtering even those keys prevents a
         // caller value from standing in for absent process policy.
-        if crate::child_env::NEXTEST_POLICY_ENV.contains(key) {
+        if brokkr_child_env::NEXTEST_POLICY_ENV.contains(key) {
             continue;
         }
         let mut entry = toml_edit::InlineTable::new();
@@ -346,7 +346,7 @@ mod tests {
     #[test]
     fn the_sweep_env_renders_as_a_forced_cargo_env_table() {
         let console = &crate::output::ConsoleSession::new();
-        use crate::child_env::{
+        use brokkr_child_env::{
             CAPABILITY_ENV, EXEC_ENV, LEASE_MARKER_ENV, RUSTC_INFO_CACHE_ENV, TEST_RUN_ENV,
         };
 

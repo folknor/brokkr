@@ -1,7 +1,7 @@
 //! The `brokkr` binary: module declarations and `main`. Startup lives in
-//! `main_parts::bootstrap`, dispatch in `main_parts::dispatch`. The
-//! `brokkr-rustc-guard` and `brokkr-results-server` bins beside it include
-//! the shared sources they need by path; there is no workspace.
+//! `main_parts::bootstrap`, dispatch in `main_parts::dispatch`. The other
+//! bins beside it reach the code they share with this one through the
+//! workspace crates under `crates/`.
 
 mod atomic_write;
 mod bench;
@@ -15,7 +15,6 @@ mod cargo_env;
 mod cargo_filter;
 mod cargo_json;
 mod check_cmd;
-mod child_env;
 mod civil_date;
 mod clean;
 mod cli;
@@ -75,7 +74,6 @@ mod results_cmd;
 mod run_invocation;
 mod run_log;
 mod runnables;
-mod rustc_args;
 mod rustc_text;
 mod rustdoc_check;
 mod rustflags;

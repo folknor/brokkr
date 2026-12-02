@@ -960,7 +960,7 @@ attributed by what it was exec'd with.
 ## The rustc guard
 
 The reap removes strays after the fact; the guard stops them compiling at
-all. `brokkr-rustc-guard` (`src/bin/rustc_guard.rs`) is a second bin target
+all. `brokkr-rustc-guard` (`src/bin/rustc_guard/main.rs`) is a second bin target
 installed next to `brokkr`. `brokkr guard --install` enrolls it user-wide as
 `build.rustc-wrapper` in `$CARGO_HOME/config.toml`. Cargo routes rustc
 through the guard when it selects that wrapper setting: PATH-resolved or
@@ -1069,7 +1069,8 @@ The guard decides in this order:
 1. A nonempty `BROKKR_CARGO` passes. The guard checks it before taking any
    lease so the hatch works when the lock infrastructure is unavailable.
 2. The guard takes the lease, opens `brokkr.lock` nonblocking, and reads
-   through the first `auth` field of a regular file, up to 8 MiB. It uses that
+   through the first `auth` field of a regular file, up to the authorization
+   prefix cap (`brokkr_lock::auth`, which also owns the writer). It uses that
    descriptor for the flock probe.
 3. A flock probe of `brokkr.lock` has the final word on whether a hold exists
    at all. A verified idle flock passes, whatever the file says, and so does
@@ -1119,7 +1120,7 @@ outside compile admission and stray cleanup.
 ### Query admission
 
 The guard admits compiler-information queries unconditionally, before asking
-any lease or lock question (`classify` in `src/bin/rustc_guard.rs`). Queries
+any lease or lock question (`classify` in `src/bin/rustc_guard/main.rs`). Queries
 are `rustc -vV` and the `--print` batteries cargo sends when probing a
 toolchain. Two reasons, and the second is the one that forced the rule:
 
@@ -1165,7 +1166,7 @@ correctly-stamped child, then healed with no external change.
 
 Query admission stops *new* poison at the source. Against *historical* and
 *racing* poison, the shared spawn policy stamps `CARGO_CACHE_RUSTC_INFO=0`
-(`child_env::RUSTC_INFO_CACHE_ENV`), and nextest's generated config passes it to
+(`brokkr_child_env::RUSTC_INFO_CACHE_ENV`), and nextest's generated config passes it to
 engine-owned children. You cure a poisoned entry met *outside* brokkr with
 this command, where `CARGO_ARGS` stands for the cargo command you were
 running:
@@ -1179,7 +1180,7 @@ admit the probe's compile siblings.
 
 ### Reserved environment variables
 
-`src/child_env.rs` defines the child transport names and the sets each
+The `brokkr-child-env` crate (`crates/child-env`) defines the child transport names and the sets each
 launch path filters or removes. The standalone guard reads the compile
 admission keys from that catalogue. A textlint rule checks for raw key
 spellings in production Rust.
@@ -1829,7 +1830,7 @@ caps, and script budgets at call sites covered by the index.
 | Nextest slow periods before termination | 1 | Fixed | `src/check_cmd/nextest_lane.rs` |
 | Nextest test ceiling termination grace | 0s | Fixed | `src/check_cmd/nextest_lane.rs` |
 | Nextest failures before the lane stops | 1 | Fixed | `src/check_cmd/nextest_lane.rs` |
-| Rustc guard authorization prefix cap | 8388608 bytes | Fixed | `src/bin/rustc_guard.rs` |
+| Rustc guard authorization prefix cap | 8388608 bytes | Fixed | `crates/lock/src/auth.rs` |
 | Results server connection cap | 256 | Fixed | `src/bin/results_server/main.rs` |
 | Results server admitted request cap | 64 | Fixed | `src/bin/results_server/main.rs` |
 | Results server in-flight request byte budget | 1073741824 bytes | Fixed | `src/bin/results_server/main.rs` |
@@ -2601,7 +2602,7 @@ compiled with it off against a library built with it on.
 So brokkr places the `--cfg` and `--check-cfg` entries in rustdocflags too
 (`build_purpose::environment::place_sweep_rustdocflags`).
 `rustflags::cfg_args` extracts them, walking the sweep's list by rustc's own
-option grammar (`rustc_args`, copied from rustc's option table at a named
+option grammar (`brokkr_rustc_args`, copied from rustc's option table at a named
 revision): short clusters end at their first value letter, a value option
 takes the next element even when it is `--`, and an option after a `--` that
 rustc reads as the end of options is no cfg. So another literal option's

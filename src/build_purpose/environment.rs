@@ -104,7 +104,7 @@ pub(crate) fn build_test_env(
     }
     let bin_dir = target_dir.join(profile_dir);
     out.push((
-        crate::child_env::TEST_BIN_DIR_ENV.into(),
+        brokkr_child_env::TEST_BIN_DIR_ENV.into(),
         bin_dir.to_string_lossy().into_owned(),
     ));
     out

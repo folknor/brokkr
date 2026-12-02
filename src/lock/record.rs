@@ -6,13 +6,11 @@
 
 use std::fs::{self, File};
 use std::io::{self, Read as _, Write};
-use std::os::unix::fs::FileExt as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::{LockInfo, LockState};
 use crate::pending_lock::{self, LockAccess, PublishError, open_lock, try_shared};
-use brokkr_lock::AuthHash;
 use brokkr_lock::{LockLayout, PrivateDir};
 
 brokkr_policy::declare! {
@@ -93,19 +91,6 @@ impl RecordWriter {
         self.snapshot = result?;
         Ok(())
     }
-}
-
-/// The compile guard only reads this short line, with its shared lease.
-/// Publishing the live hash requires the exclusive compile lease. The
-/// preceding empty line stops new foreign compiles while that lease drains.
-pub(super) fn write_auth(file: &File, auth: Option<&AuthHash>) -> io::Result<()> {
-    let line = format!(
-        "{}={}\n",
-        super::schema::AUTH,
-        auth.map_or("", AuthHash::as_str)
-    );
-    file.write_all_at(line.as_bytes(), 0)?;
-    file.set_len(line.len() as u64)
 }
 
 fn publish_record(path: &std::path::Path, record: &LockInfo) -> io::Result<File> {

@@ -5,7 +5,7 @@ use std::os::fd::{AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
 
 /// Duplicate above the spawn's own descriptors. Keep close-on-exec set in
 /// the parent so only the child explicitly given this fd can inherit it.
-pub(crate) fn duplicate_for_child(fd: BorrowedFd<'_>) -> io::Result<OwnedFd> {
+pub fn duplicate_for_child(fd: BorrowedFd<'_>) -> io::Result<OwnedFd> {
     const FIRST_CHILD_FD: RawFd = 10;
     // SAFETY: the borrowed descriptor is live for the call.
     let fd = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, FIRST_CHILD_FD) };
@@ -18,17 +18,17 @@ pub(crate) fn duplicate_for_child(fd: BorrowedFd<'_>) -> io::Result<OwnedFd> {
 
 /// Clear close-on-exec on a descriptor owned by the caller. Only calls
 /// fcntl, so a child can use it between fork and exec.
-pub(crate) fn clear_close_on_exec(fd: RawFd) -> io::Result<()> {
+pub fn clear_close_on_exec(fd: RawFd) -> io::Result<()> {
     clear_close_on_exec_with(fd, |_, error| error)
 }
 
 /// Which operation failed, for the guard's lease diagnostics.
-pub(crate) enum FlagOperation {
+pub enum FlagOperation {
     Read,
     Write,
 }
 
-pub(crate) fn clear_close_on_exec_with<E>(
+pub fn clear_close_on_exec_with<E>(
     fd: RawFd,
     map_error: impl FnOnce(FlagOperation, io::Error) -> E,
 ) -> Result<(), E> {

@@ -3,7 +3,7 @@
 use std::io::{self, Read as _};
 
 const COMPANIONS: [(&str, &str); 3] = [
-    ("src/bin/rustc_guard.rs", "BROKKR_BIN_GUARD"),
+    ("src/bin/rustc_guard/main.rs", "BROKKR_BIN_GUARD"),
     (
         "src/bin/results_server/main.rs",
         "BROKKR_BIN_RESULTS_SERVER",

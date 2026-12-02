@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 
 use super::observe::{Observed, parse_exec, sanitize};
 use super::report::{CgroupRow, Inventory, ProcRow, SampleCounts, SampleView};
-use crate::child_env::EXEC_ENV;
+use brokkr_child_env::EXEC_ENV;
 
 brokkr_policy::declare! {
     pub(crate) COLLECTOR_POLICIES in "src/lock/collector.rs" {

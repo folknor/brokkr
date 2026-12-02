@@ -245,7 +245,7 @@ fn spools_feed_onward_and_a_replaced_one_is_refused() {
     assert_eq!(found["env"], "hi");
     let env = &iteration.children[4].env;
     assert_eq!(env.get("GREETING").map(String::as_str), Some("hi"));
-    assert!(env.contains_key(crate::child_env::MARKER_FIFO_ENV));
+    assert!(env.contains_key(brokkr_child_env::MARKER_FIFO_ENV));
 
     let replacing = script(
         "function bench()\n\

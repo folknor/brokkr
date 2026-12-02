@@ -2000,7 +2000,7 @@ fn options_at(state: &mut State, idx: isize) -> Result<CallOptions, Error> {
         && let Some((name, _)) = options
             .env
             .iter()
-            .find(|(n, _)| n.starts_with(crate::child_env::HOTPATH_PREFIX))
+            .find(|(n, _)| n.starts_with(brokkr_child_env::HOTPATH_PREFIX))
     {
         let name = name.clone();
         return Err(raise_failed(
@@ -2166,7 +2166,7 @@ fn env_at(state: &mut State, table: isize) -> Result<Vec<(String, String)>, Erro
                 format!("binary_with(): env name {name:?} is not [A-Za-z_][A-Za-z0-9_]*"),
             ));
         }
-        if name.starts_with(crate::child_env::BROKKR_PREFIX) {
+        if name.starts_with(brokkr_child_env::BROKKR_PREFIX) {
             return Err(raise_failed(
                 state,
                 format!(

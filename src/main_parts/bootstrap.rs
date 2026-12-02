@@ -154,7 +154,7 @@ impl<'a> InvocationMode<'a> {
 /// The harness shim forwards its own environment to the program Cargo meant
 /// to run.
 fn shed_inherited_run_env() {
-    for name in crate::child_env::INVOCATION_ENV {
+    for name in brokkr_child_env::INVOCATION_ENV {
         // SAFETY: called from `main` before brokkr starts any thread, so no
         // other thread can read or write the environment concurrently.
         unsafe { std::env::remove_var(name) };

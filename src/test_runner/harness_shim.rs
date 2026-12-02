@@ -58,15 +58,15 @@ use super::{
     HungTest, JsonReconstructor, ObsEvent, ObservationSink, RunContext, StreamEnd, StreamSource,
     StreamTap, StrictPlan, TestTracker, WATCHDOG_POLL,
 };
-use crate::child_env::{
-    HARNESS_EXEC_UNSET, HARNESS_GATED_ENV, HARNESS_SOCKET_ENV, HARNESS_STRICT_ENV,
-    RUNNER_ENV_PREFIX, RUNNER_ENV_SUFFIX,
-};
 use crate::error::DevError;
 use crate::maintenance::{Candidate, Location, Scan};
 use crate::process::pidfd::{self, PidfdWait};
 use crate::process::pipe_capture::{self, PipeRead};
 use crate::process::{Pid, PidfdRefusal, ProcIdentity, ProcStat, VerifiedProcess};
+use brokkr_child_env::{
+    HARNESS_EXEC_UNSET, HARNESS_GATED_ENV, HARNESS_SOCKET_ENV, HARNESS_STRICT_ENV,
+    RUNNER_ENV_PREFIX, RUNNER_ENV_SUFFIX,
+};
 
 pub(super) struct Harness {
     pidfd: OwnedFd,
@@ -1842,7 +1842,7 @@ mod tests {
 
     #[test]
     fn shim_preserves_presence_based_strictness_and_scrubs_its_exec() {
-        use crate::child_env::{MARKER_FIFO_ENV, RUSTDOC_ENV};
+        use brokkr_child_env::{MARKER_FIFO_ENV, RUSTDOC_ENV};
 
         const FIXTURE: &str = "BROKKR_HARNESS_SHIM_EXEC_TEST_CHILD";
         if std::env::var_os(FIXTURE).is_some() {

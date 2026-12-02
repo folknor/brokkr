@@ -107,7 +107,7 @@ fn selected_stream_has(stream: Stream, stdout: bool, stderr: bool) -> bool {
 ///
 /// A script-check runs *inside* a brokkr command that already holds the lock,
 /// so a cargo it starts is brokkr's own work and must not be refused by the
-/// rustc guard (`src/bin/rustc_guard.rs`). It gets that admission the same way
+/// rustc guard (`src/bin/rustc_guard/main.rs`). It gets that admission the same way
 /// every other child of a hold does: the inherited capability, stamped by the
 /// spawn choke point (`crate::hold`). Nothing special is needed here any more.
 ///

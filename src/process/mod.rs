@@ -2,7 +2,6 @@
 
 pub(crate) mod child_wait;
 mod directory;
-pub(crate) mod exec_fd;
 mod facts;
 mod helpers;
 mod identity;

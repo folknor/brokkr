@@ -1016,7 +1016,7 @@ fn parse_lint_sweeps(
     Ok(entries)
 }
 
-/// Reject any [`crate::child_env::RESERVED_SWEEP_ENV`] key in an env map that feeds a
+/// Reject any [`brokkr_child_env::RESERVED_SWEEP_ENV`] key in an env map that feeds a
 /// sweep, **unconditionally** - not gated on `rustflags` being present, because
 /// the hazard is the hand-set key itself: it defeats the per-sweep isolation
 /// brokkr owns these keys for. cargo would build into one `CARGO_TARGET_DIR`
@@ -1024,7 +1024,7 @@ fn parse_lint_sweeps(
 /// or a set `RUSTFLAGS` would drop the composed `--cfg` and a sim gate would
 /// report green without its cfg. `at` labels the offending block.
 fn reject_reserved_sweep_env(env: &BTreeMap<String, String>, at: &str) -> Result<(), DevError> {
-    for &banned in crate::child_env::RESERVED_SWEEP_ENV {
+    for &banned in brokkr_child_env::RESERVED_SWEEP_ENV {
         if env.contains_key(banned) {
             return Err(DevError::Config(format!(
                 "{at} sets `env.{banned}`, a key brokkr composes itself (the \

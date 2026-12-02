@@ -4,8 +4,8 @@
 # lint policy below.
 [workspace]
 resolver = "3"
-members = ["crates/bench-store", "crates/build-stamp", "crates/cargo-flags", "crates/fs-regular", "crates/lock", "crates/paths", "crates/policy", "crates/provenance", "crates/results-client", "crates/server-policy", "crates/sqlite"]
-default-members = [".", "crates/bench-store", "crates/build-stamp", "crates/cargo-flags", "crates/fs-regular", "crates/lock", "crates/paths", "crates/policy", "crates/provenance", "crates/results-client", "crates/server-policy", "crates/sqlite"]
+members = ["crates/bench-store", "crates/build-stamp", "crates/cargo-flags", "crates/child-env", "crates/exec-fd", "crates/fs-regular", "crates/lock", "crates/paths", "crates/policy", "crates/provenance", "crates/results-client", "crates/rustc-args", "crates/server-policy", "crates/sqlite"]
+default-members = [".", "crates/bench-store", "crates/build-stamp", "crates/cargo-flags", "crates/child-env", "crates/exec-fd", "crates/fs-regular", "crates/lock", "crates/paths", "crates/policy", "crates/provenance", "crates/results-client", "crates/rustc-args", "crates/server-policy", "crates/sqlite"]
 
 [workspace.package]
 edition = "2024"
@@ -45,7 +45,7 @@ path = "src/main.rs"
 # `cargo install --path .`, which installs every bin target.
 [[bin]]
 name = "brokkr-rustc-guard"
-path = "src/bin/rustc_guard.rs"
+path = "src/bin/rustc_guard/main.rs"
 
 # The results server: the bench store (crates/bench-store) behind HTTP, run by whoever hosts one. Installed with the others, unused
 # until started.
@@ -90,6 +90,11 @@ rusqlite = { workspace = true, features = ["bundled", "backup"] }
 xxhash-rust = { workspace = true, features = ["std", "xxh3"] }
 # The lock protocol shared with brokkr-rustc-guard (crates/lock).
 brokkr-lock = { path = "crates/lock" }
+# Leaves the guard shares with the CLI: the child environment catalogue,
+# descriptor inheritance across exec, and rustc's option arity (crates/).
+brokkr-child-env = { path = "crates/child-env" }
+brokkr-exec-fd = { path = "crates/exec-fd" }
+brokkr-rustc-args = { path = "crates/rustc-args" }
 png = "0.18"
 regex = "1"
 # The engine under `regex`, named directly for textlint's `multiline` rules:

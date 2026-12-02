@@ -12,10 +12,10 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
-use crate::child_env::{JOBSERVER_KEYS, WITH_ARTIFACT_ENV, WITH_EXE_ENV, detached_keys};
 use crate::error::DevError;
 use crate::maintenance::{Candidate, Location, Scan};
 use crate::process::spawn::FullEnv;
+use brokkr_child_env::{JOBSERVER_KEYS, WITH_ARTIFACT_ENV, WITH_EXE_ENV, detached_keys};
 
 use super::{protocol, runner::Preflight};
 
@@ -768,7 +768,7 @@ mod tests {
     /// capability and cohort, which the probe recorded, must not reach it.
     #[test]
     fn a_detached_record_carries_nothing_of_the_hold() {
-        use crate::child_env::{
+        use brokkr_child_env::{
             CAPABILITY_ENV, EXEC_ENV, HARNESS_ARTEFACT_DIR_ENV, HOLD_CWD_ENV, HOLD_HOME_ENV,
             LEASE_MARKER_ENV, MARKER_FIFO_ENV, RUSTC_INFO_CACHE_ENV, TEST_RUN_ENV,
         };
