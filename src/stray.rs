@@ -965,6 +965,57 @@ mod tests {
     }
 
     #[test]
+    fn target_scope_requires_a_cargo_flock_inside_a_build_directory() {
+        use crate::process::spawn::{ChildPolicy, spawn};
+        use std::io::{BufRead, BufReader};
+        use std::process::Stdio;
+
+        let scratch = brokkr_test_scratch::scratch("stray", "target_scope")
+            .canonicalize()
+            .unwrap();
+        let dirs = [scratch.join("target")];
+        let sibling = scratch.join("target-other");
+        fs::create_dir(&dirs[0]).unwrap();
+        fs::create_dir(&sibling).unwrap();
+        let scope = ReapScope::TargetDirs(&dirs);
+        let console = ConsoleSession::new();
+        for (path, expected) in [
+            (dirs[0].join(".cargo-lock"), true),
+            (sibling.join(".cargo-lock"), false),
+            (dirs[0].join("other.lock"), false),
+        ] {
+            // The shell keeps the open file description after flock exits.
+            // Its stdin holds it in place until the parent has read fdinfo.
+            let mut command = ChildPolicy::plain_command("/bin/sh");
+            command
+                .args([
+                    "-c",
+                    r#"exec 9>"$1"; flock -xn 9 || exit 1; echo ready; read -r line"#,
+                    "stray-lock",
+                ])
+                .arg(&path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped());
+            let mut child = spawn(&console, command, None).unwrap();
+            let mut ready = String::new();
+            let readiness = BufReader::new(child.stdout.take().unwrap()).read_line(&mut ready);
+            let proc = PathBuf::from(format!("/proc/{}", child.id()));
+            // Establish the grant independently so a failed fixture cannot
+            // make the out-of-scope cases pass.
+            let info = fs::read_to_string(proc.join("fdinfo/9"));
+            let included = has_scoped_lock(&proc, scope);
+            drop(child.stdin.take());
+            child.wait().unwrap();
+
+            readiness.unwrap();
+            assert_eq!(ready, "ready\n", "{path:?}");
+            let id = FileId::from_path(&path).unwrap();
+            assert!(fdinfo_flocks(&info.unwrap()).any(|(_, granted)| granted == id));
+            assert_eq!(included, expected, "{path:?}");
+        }
+    }
+
+    #[test]
     fn cargo_fmt_is_never_a_stray() {
         assert_eq!(
             cargo_subcommand(b"cargo\0fmt\0--check\0"),

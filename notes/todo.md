@@ -150,16 +150,6 @@ would churn every litehtml/sluggrs invocation in CI and docs.
 
 ## Backlog
 
-### The stray reaper's build-directory scope has no test (2026-12-02)
-
-Every test in `src/stray.rs` uses `ReapScope::Host`. The fresh-hold scope
-`ReapScope::TargetDirs`, and `has_scoped_lock`, which checks the flock
-basename, the path prefix and the inode, run only in production. A
-regression in the build-directory evidence, for example a prefix check that
-admits a sibling directory, would not fail any check. A test would need a
-child that holds a `.cargo-lock` flock under a scratch target, and one that
-holds it elsewhere.
-
 ### The parallel-lane timing store is never pruned (2026-11-21)
 
 `.brokkr/parallel-timings.toml` keeps every binary key and entry it has
