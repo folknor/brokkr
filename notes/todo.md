@@ -150,18 +150,6 @@ would churn every litehtml/sluggrs invocation in CI and docs.
 
 ## Backlog
 
-### `check_cmd`'s shared namespace hides real module boundaries (2026-12-02)
-
-`src/check_cmd.rs` splices its fragments into one namespace, so rustc
-enforces no import or privacy boundary between them. Some already are a
-module in all but name: `src/check_cmd/accounting.rs` wraps an inline
-`mod accounting` with four child files and an explicit export surface, plus a
-parent-scope import other fragments read and a large inline test module.
-Converting such a fragment to an ordinary module lets the compiler enforce the
-boundary; a group that would need pervasive `pub(super)` and `use super::*`
-is one implementation and should stay spliced. Each conversion also deletes
-the fragment's `#[cfg(false)]` rustfmt declaration in the parent.
-
 ### The parallel-lane timing store is never pruned (2026-11-21)
 
 `.brokkr/parallel-timings.toml` keeps every binary key and entry it has

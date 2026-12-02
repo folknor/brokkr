@@ -1,12 +1,17 @@
 //! `brokkr check` and the investigative `brokkr clippy`.
 //!
-//! Only `activation`, `selection`, `conventions`, `reporter`, `verdict` and
-//! `fixture_lint` are real submodules. Every other `check_cmd/*.rs` file is
-//! `include!`d into this one module and shares its imports and private
-//! items, so a file in that set can't hide an item from the rest, and an
-//! import one file drops may still be read by another. The included files
-//! open with a plain `//` comment, since an inner doc comment is not allowed
-//! there.
+//! The files declared with `mod` below are real submodules. Every other
+//! `check_cmd/*.rs` file is `include!`d into this one module and shares its
+//! imports and private items, so a file in that set can't hide an item from
+//! the rest, and an import one file drops may still be read by another. The
+//! included files open with a plain `//` comment, since an inner doc comment
+//! is not allowed there.
+//!
+//! A file becomes a submodule when it owns its invariants behind a small
+//! interface, as the execution accounting, the nextest verdict classifier and
+//! the per-test timing store do. The spliced files are one implementation
+//! spread over files: splitting them would need `use super::*` and widened
+//! visibility on every side, which enforces nothing.
 
 use crate::output::ConsoleSession;
 mod activation;
@@ -90,10 +95,14 @@ pub(crate) use selection::{package_args, resolve_planned_sweep, resolve_unificat
 include!("check_cmd/test_execution.rs");
 include!("check_cmd/test_execution_tests.rs");
 include!("check_cmd/isolate.rs");
-include!("check_cmd/binary_timings.rs");
+mod binary_timings;
+pub(crate) use binary_timings::BINARY_TIMINGS_POLICIES;
+use binary_timings::{AllocInput, Observed, allocate, timings_load, timings_record_now};
 include!("check_cmd/parallel.rs");
 include!("check_cmd/prepare.rs");
-include!("check_cmd/accounting.rs");
+mod accounting;
+use crate::test_runner::{ObsEvent, TestResult};
+pub(crate) use accounting::*;
 include!("check_cmd/continuation.rs");
 include!("check_cmd/coverage.rs");
 include!("check_cmd/member_check.rs");
@@ -101,7 +110,8 @@ mod fixture_lint;
 use fixture_lint::run_fixture_lint_phase;
 include!("check_cmd/binaries.rs");
 include!("check_cmd/direct_runtime.rs");
-include!("check_cmd/nextest.rs");
+mod nextest;
+use nextest::{Disposition, nextest_disposition};
 include!("check_cmd/nextest_lane.rs");
 include!("check_cmd/watchdog.rs");
 include!("check_cmd/report.rs");
@@ -111,14 +121,8 @@ include!("check_cmd/report.rs");
 // the walk of `brokkr fmt` and check's `fmt` phase. A new `include!` here
 // needs its declaration too.
 #[cfg(false)]
-#[path = "check_cmd/accounting.rs"]
-mod accounting_source;
-#[cfg(false)]
 #[path = "check_cmd/binaries.rs"]
 mod binaries_source;
-#[cfg(false)]
-#[path = "check_cmd/binary_timings.rs"]
-mod binary_timings_source;
 #[cfg(false)]
 #[path = "check_cmd/check_plan.rs"]
 mod check_plan_source;
@@ -149,9 +153,6 @@ mod member_check_source;
 #[cfg(false)]
 #[path = "check_cmd/nextest_lane.rs"]
 mod nextest_lane_source;
-#[cfg(false)]
-#[path = "check_cmd/nextest.rs"]
-mod nextest_source;
 #[cfg(false)]
 #[path = "check_cmd/parallel.rs"]
 mod parallel_source;

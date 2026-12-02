@@ -1,68 +1,71 @@
-// Per-test costs carried between runs, so one pure allocator can hand out
-// threads in proportion to how long a binary will actually take THIS run.
-//
-// WHY COUNT IS THE WRONG WEIGHT. The allocation's derivation - minimise
-// `max(c_i / k_i)` by holding `c_i / k_i` equal - is right, but `c` has to be
-// the binary's COST. Using its test count silently assumes every test costs
-// the same, and a suite where that is false pays for the assumption in the
-// worst possible place: the binary that is the critical path.
-//
-// Measured on the tree this was built for. 2224 tests over 35 binaries at
-// budget 24, and the sweep's slowest binary held about ten latency-bound
-// integration tests - so its count-share computed to `24 * 10 / 2224`, floored
-// to ONE slot. Its eight slowest tests then ran end to end for 22.3s of a
-// 24.5s sweep, where overlapping them would have cost 10.1s. Meanwhile a fat
-// unit-test binary with hundreds of millisecond tests drew seven slots it had
-// no use for.
-//
-// WHY SERIAL COST AND NOT WALL TIME. The first version of this stored each
-// binary's measured WALL time, and that oscillated - because wall time is a
-// function of the slots the allocator granted. Grant a binary a generous
-// share, it finishes fast, it is weighted cheap, next run it is starved, and
-// it becomes the pole again. Measured as a clean two-cycle at a fixed budget
-// on a warm machine: the pole alternated between the same two binaries and the
-// sweep swung between 13.8s and 19.5s, while the claim spread collapsed run
-// over run instead of converging, and left running reached `1-1` and lost to
-// not fanning out at all. Serial cost - the sum of the tests' own durations -
-// has no direct dependence on the grant. (Contention between tests under a
-// wider grant can still move a test's own duration; that is a second-order
-// effect, and the store does not pretend to remove it.)
-//
-// WHY PER TEST AND NOT PER BINARY. A binary's cost depends on WHICH of its
-// tests a run executes. One store per binary was overwritten by whatever
-// selection ran last: a plain check that leaves a binary's `#[ignore]`d socket
-// tests out recorded it as cheap, and the next gate, which includes them,
-// scheduled its real pole from that figure and starved it (brokkr#224). The
-// same happened under any skip or only filter. So each test's duration is
-// recorded under its own name and merged, and a binary's cost for a run is the
-// sum over the names that run will execute. A run never overwrites a test it
-// did not execute, so no selection can corrupt another's estimate.
-//
-// NO USEFUL-SLOT CAP. An earlier allocator capped a claim at
-// `ceil(serial / slowest)`, read off `wall = max(serial / k, slowest)`. That
-// identity is a LOWER BOUND on the makespan, not its value, so the cap could
-// withhold a slot that would have helped (tests of 10, 6, 6, 6 seconds: the
-// cap says three, three take 12s, four take 10s). An exact list-scheduling
-// simulation is only valid when the dispatch order is known for every grant,
-// which a custom test runner behind a default-harness manifest can break, and
-// a single binary alone in a plan lost slots nobody else could use. The cap's
-// original reason was the collapse under wall-time feedback, which serial
-// cost already removed, so it is gone.
-//
-// WHAT "ADVISORY" MEANS HERE. History never decides which tests are selected
-// or how a test's result is judged. Missing, unreadable and invalid history
-// all fall back to empty, with the reason in the run log. A bad allocation can
-// lengthen the test phase, and the phase ceiling judges the lengthened phase,
-// so a stale estimate is a performance input that can still reach a timeout.
-//
-// The file is brokkr-owned state under `state_root/.brokkr/`. Each record
-// carries when it was last observed; a name unobserved for
-// `RETENTION_SECS` is dropped on the next write, so renamed and deleted tests
-// do not accumulate. That is retention only: an old sample is still a better
-// prior than the plan mean, so lookups do not age records out.
+//! Per-test costs carried between runs, so one pure allocator can hand out
+//! threads in proportion to how long a binary will actually take THIS run.
+//!
+//! WHY COUNT IS THE WRONG WEIGHT. The allocation's derivation - minimise
+//! `max(c_i / k_i)` by holding `c_i / k_i` equal - is right, but `c` has to be
+//! the binary's COST. Using its test count silently assumes every test costs
+//! the same, and a suite where that is false pays for the assumption in the
+//! worst possible place: the binary that is the critical path.
+//!
+//! Measured on the tree this was built for. 2224 tests over 35 binaries at
+//! budget 24, and the sweep's slowest binary held about ten latency-bound
+//! integration tests - so its count-share computed to `24 * 10 / 2224`, floored
+//! to ONE slot. Its eight slowest tests then ran end to end for 22.3s of a
+//! 24.5s sweep, where overlapping them would have cost 10.1s. Meanwhile a fat
+//! unit-test binary with hundreds of millisecond tests drew seven slots it had
+//! no use for.
+//!
+//! WHY SERIAL COST AND NOT WALL TIME. The first version of this stored each
+//! binary's measured WALL time, and that oscillated - because wall time is a
+//! function of the slots the allocator granted. Grant a binary a generous
+//! share, it finishes fast, it is weighted cheap, next run it is starved, and
+//! it becomes the pole again. Measured as a clean two-cycle at a fixed budget
+//! on a warm machine: the pole alternated between the same two binaries and the
+//! sweep swung between 13.8s and 19.5s, while the claim spread collapsed run
+//! over run instead of converging, and left running reached `1-1` and lost to
+//! not fanning out at all. Serial cost - the sum of the tests' own durations -
+//! has no direct dependence on the grant. (Contention between tests under a
+//! wider grant can still move a test's own duration; that is a second-order
+//! effect, and the store does not pretend to remove it.)
+//!
+//! WHY PER TEST AND NOT PER BINARY. A binary's cost depends on WHICH of its
+//! tests a run executes. One store per binary was overwritten by whatever
+//! selection ran last: a plain check that leaves a binary's `#[ignore]`d socket
+//! tests out recorded it as cheap, and the next gate, which includes them,
+//! scheduled its real pole from that figure and starved it (brokkr#224). The
+//! same happened under any skip or only filter. So each test's duration is
+//! recorded under its own name and merged, and a binary's cost for a run is the
+//! sum over the names that run will execute. A run never overwrites a test it
+//! did not execute, so no selection can corrupt another's estimate.
+//!
+//! NO USEFUL-SLOT CAP. An earlier allocator capped a claim at
+//! `ceil(serial / slowest)`, read off `wall = max(serial / k, slowest)`. That
+//! identity is a LOWER BOUND on the makespan, not its value, so the cap could
+//! withhold a slot that would have helped (tests of 10, 6, 6, 6 seconds: the
+//! cap says three, three take 12s, four take 10s). An exact list-scheduling
+//! simulation is only valid when the dispatch order is known for every grant,
+//! which a custom test runner behind a default-harness manifest can break, and
+//! a single binary alone in a plan lost slots nobody else could use. The cap's
+//! original reason was the collapse under wall-time feedback, which serial
+//! cost already removed, so it is gone.
+//!
+//! WHAT "ADVISORY" MEANS HERE. History never decides which tests are selected
+//! or how a test's result is judged. Missing, unreadable and invalid history
+//! all fall back to empty, with the reason in the run log. A bad allocation can
+//! lengthen the test phase, and the phase ceiling judges the lengthened phase,
+//! so a stale estimate is a performance input that can still reach a timeout.
+//!
+//! The file is brokkr-owned state under `state_root/.brokkr/`. Each record
+//! carries when it was last observed; a name unobserved for
+//! `RETENTION_SECS` is dropped on the next write, so renamed and deleted tests
+//! do not accumulate. That is retention only: an old sample is still a better
+//! prior than the plan mean, so lookups do not age records out.
 
-// `include!` puts every check_cmd file in one namespace, so BTreeMap, Path,
-// PathBuf and Duration are already imported by a sibling.
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Duration;
+
+use crate::output::{self, ConsoleSession};
 
 /// One test's last observed duration, and when it was observed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

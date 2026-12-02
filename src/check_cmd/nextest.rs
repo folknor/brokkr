@@ -1,47 +1,47 @@
-// The nextest lane's coverage accounting: what a listing means, and which
-// non-run pairs the ledger is allowed to accept.
-//
-// brokkr links nextest (see Cargo.toml) and reads `list::TestList` directly,
-// so nothing here parses JSON. What it does own is the mapping from nextest's
-// per-testcase verdict to the ledger buckets `coverage` already speaks in
-// (selected / ignored / quarantined / orphaned), and that mapping is a policy
-// decision rather than a transcription - see `Disposition`.
-//
-// The enumeration-is-ground-truth rule from `coverage` is unchanged and is the
-// reason this is a thin classifier: brokkr does not re-derive which tests a
-// lane selects, it asks nextest and reads the answer. The one predicate brokkr
-// evaluated itself (`QualifiedSkip`, because libtest has no package scoping)
-// becomes `package(X) & test(~Y)` and stops being ours.
-//
-// THE UNIVERSE MUST COME FROM ITS OWN LISTING, never from a lane's.
-//
-// It looks like it comes free: a listing under a test-only filterset carries
-// EVERY testcase, marking the unselected ones `mismatch/expression`, so one
-// listing per lane appears to yield both the lane's selection and the shape's
-// universe. It does, right up until a lane's expression scopes by package -
-// and `package(X) & test(~Y)` is precisely what `QualifiedSkip` ports into.
-//
-// Measured against cargo-nextest 0.9.143 on a two-package workspace:
-// `-E 'test(~shared_name)'` lists all 7 testcases (`test-count: 7`), while
-// `-E 'package(pkg-a) & test(~shared_name)'` reports pkg-b's suite as
-// `status: "skipped"` with an EMPTY testcase map and `test-count: 4`. The
-// universe silently shrinks by a whole binary, and every pair in it would read
-// as accounted-for rather than orphaned.
-//
-// So: one unfiltered per-binary listing per build shape resolution
-// establishes the universe (the `prepare` phase's `list_universe`), and
-// lane listings - the engine's included - are only ever read for their
-// selections.
-//
-// Default filters do not exist in this model. The engine runs under a
-// brokkr-synthesized config (see nextest_lane.rs) that declares none, and
-// every listing passes `FilterBound::All` - so a `default-filter` verdict
-// reaching the classifier means a foreign config got a vote it must not
-// have, and it is refused (`Unclassified`), never bucketed. An earlier
-// design honoured the checkout's `.config/nextest.toml` and grew a
-// pin/bless/drift apparatus to police it; that whole layer died when the
-// lane moved to the synthesized config, because brokkr.toml is the only
-// authority over what a gate runs and claims.
+//! The nextest lane's coverage accounting: what a listing means, and which
+//! non-run pairs the ledger is allowed to accept.
+//!
+//! brokkr links nextest (see Cargo.toml) and reads `list::TestList` directly,
+//! so nothing here parses JSON. What it does own is the mapping from nextest's
+//! per-testcase verdict to the ledger buckets `coverage` already speaks in
+//! (selected / ignored / quarantined / orphaned), and that mapping is a policy
+//! decision rather than a transcription - see `Disposition`.
+//!
+//! The enumeration-is-ground-truth rule from `coverage` is unchanged and is the
+//! reason this is a thin classifier: brokkr does not re-derive which tests a
+//! lane selects, it asks nextest and reads the answer. The one predicate brokkr
+//! evaluated itself (`QualifiedSkip`, because libtest has no package scoping)
+//! becomes `package(X) & test(~Y)` and stops being ours.
+//!
+//! THE UNIVERSE MUST COME FROM ITS OWN LISTING, never from a lane's.
+//!
+//! It looks like it comes free: a listing under a test-only filterset carries
+//! EVERY testcase, marking the unselected ones `mismatch/expression`, so one
+//! listing per lane appears to yield both the lane's selection and the shape's
+//! universe. It does, right up until a lane's expression scopes by package -
+//! and `package(X) & test(~Y)` is precisely what `QualifiedSkip` ports into.
+//!
+//! Measured against cargo-nextest 0.9.143 on a two-package workspace:
+//! `-E 'test(~shared_name)'` lists all 7 testcases (`test-count: 7`), while
+//! `-E 'package(pkg-a) & test(~shared_name)'` reports pkg-b's suite as
+//! `status: "skipped"` with an EMPTY testcase map and `test-count: 4`. The
+//! universe silently shrinks by a whole binary, and every pair in it would read
+//! as accounted-for rather than orphaned.
+//!
+//! So: one unfiltered per-binary listing per build shape resolution
+//! establishes the universe (the `prepare` phase's `list_universe`), and
+//! lane listings - the engine's included - are only ever read for their
+//! selections.
+//!
+//! Default filters do not exist in this model. The engine runs under a
+//! brokkr-synthesized config (see nextest_lane.rs) that declares none, and
+//! every listing passes `FilterBound::All` - so a `default-filter` verdict
+//! reaching the classifier means a foreign config got a vote it must not
+//! have, and it is refused (`Unclassified`), never bucketed. An earlier
+//! design honoured the checkout's `.config/nextest.toml` and grew a
+//! pin/bless/drift apparatus to police it; that whole layer died when the
+//! lane moved to the synthesized config, because brokkr.toml is the only
+//! authority over what a gate runs and claims.
 
 use nextest_metadata::{FilterMatch, MismatchReason};
 
@@ -81,7 +81,7 @@ impl Disposition {
     /// Does this disposition settle the pair without needing another lane or a
     /// quarantine entry? Read by the classifier's tests, which pin the policy.
     #[cfg(test)]
-    pub(crate) fn is_terminal(self) -> bool {
+    fn is_terminal(self) -> bool {
         matches!(self, Disposition::Selected | Disposition::Ignored)
     }
 }
@@ -125,9 +125,9 @@ impl Disposition {
 /// Feeds the nextest lane's preparation (`prepare_nextest`), whose selection
 /// `coverage`'s `classify` reads from the plan; this only says what one
 /// testcase's verdict means.
-// Named for the lane rather than the action: `include!` puts every check_cmd
-// file in one namespace, and `coverage`'s own `classify` is the pair-level
-// ledger classifier this feeds.
+// Named for the lane rather than the action: the spliced lane code that
+// imports it shares one namespace with `coverage`'s own `classify`, the
+// pair-level ledger classifier this feeds.
 pub(crate) fn nextest_disposition(filter_match: &FilterMatch) -> Disposition {
     match filter_match {
         FilterMatch::Matches => Disposition::Selected,
