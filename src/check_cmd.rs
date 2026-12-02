@@ -14,7 +14,7 @@
 //! outside the binary consumes it.
 
 mod activation;
-pub(crate) mod selection;
+mod selection;
 use crate::output::format_duration as fmt_wall;
 mod conventions;
 pub(crate) use conventions::CONVENTIONS_POLICIES;

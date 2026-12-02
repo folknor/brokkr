@@ -150,17 +150,6 @@ would churn every litehtml/sluggrs invocation in CI and docs.
 
 ## Backlog
 
-### `check_cmd::selection` is a crate-visible module nothing outside check_cmd names (2026-12-02)
-
-`src/check_cmd.rs` declares `pub(crate) mod selection;`, while its other
-children are private modules reached through the re-exports below them, which
-the module doc names as what the rest of the crate reads. No file outside
-`src/check_cmd/` names `check_cmd::selection` (the only path uses are
-selection's own tests and reporter's tests), unlike `runtime_budget`, the other
-`pub(crate) mod`, which `main_parts/dispatch.rs` calls. So the wider module
-lets the rest of the crate bypass the re-exports for no current reader.
-Surfaced while scouting the selection and accounting-plan cycle.
-
 ### The bench-store crate's wire test leaves its scratch behind (2026-12-02)
 
 `crates/bench-store/src/wire_tests.rs` gives its end-to-end serve test a
