@@ -670,7 +670,7 @@ mod tests {
     /// fills one.
     fn index_from(records: &[serde_json::Value]) -> BuildRuntimeIndex {
         let stream: Vec<String> = records.iter().map(ToString::to_string).collect();
-        crate::check_cmd::parse_test_binaries(&stream.join("\n")).1
+        crate::check_cmd::artifacts::parse_test_binaries(&stream.join("\n")).1
     }
 
     /// One `build-script-executed` record of `PKG_ID`.

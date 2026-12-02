@@ -354,7 +354,7 @@ pub(super) fn verdict_context(
     let allow: Vec<&str> = lints
         .allow
         .iter()
-        .map(crate::config::check::LintName::as_str)
+        .map(crate::config::lints::LintName::as_str)
         .collect();
     let mut parts: Vec<String> = Vec::new();
     let mut run = Vec::new();
@@ -376,7 +376,7 @@ pub(super) fn verdict_context(
         let mut widened: Vec<&str> = Vec::new();
         let mut sited: Vec<&str> = Vec::new();
         for s in allow_exact {
-            let group = if crate::config::check::reaches_test_build(&s.lint) {
+            let group = if crate::config::lints::reaches_test_build(&s.lint) {
                 &mut widened
             } else {
                 &mut sited

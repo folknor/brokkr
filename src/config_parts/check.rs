@@ -11,12 +11,6 @@ use serde::Deserialize;
 
 use crate::error::DevError;
 
-// The lint policy lives in `config::lints`; `check_cmd` still names these
-// items through this path.
-pub use super::lints::{
-    LintName, LintTool, is_cargo_lint, reaches_test_build, test_phase_allow_flags,
-};
-
 /// The sweep sections of one config, validated against each other.
 pub(super) struct Sweeps {
     pub(super) check: Vec<CheckEntry>,

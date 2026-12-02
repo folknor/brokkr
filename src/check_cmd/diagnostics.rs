@@ -71,7 +71,7 @@ pub(super) fn clippy_args(
     for lint in lints
         .allow
         .iter()
-        .filter(|l| !crate::config::check::is_cargo_lint(l))
+        .filter(|l| !crate::config::lints::is_cargo_lint(l))
     {
         args.push("-A".into());
         args.push(lint.as_str().to_owned());
@@ -521,12 +521,12 @@ pub(super) fn run_rustdoc_phase(
 /// since diagnostics carry the member lint's code. The ingestion-side allow
 /// for the lints no `-A` flag can reach: rustdoc's (no `-A` without changing
 /// the doc fingerprint) and cargo's own (no `-A` at all).
-fn code_allowed(d: &Diagnostic, allow: &[crate::config::check::LintName]) -> bool {
+fn code_allowed(d: &Diagnostic, allow: &[crate::config::lints::LintName]) -> bool {
     diagnostic_lint(d).is_some_and(|code| allow.iter().any(|allow| allow.matches(code)))
 }
 
 /// A diagnostic's lint identity, parsed when cargo's event enters `Diagnostic`.
-fn diagnostic_lint(d: &Diagnostic) -> Option<&crate::config::check::LintName> {
+fn diagnostic_lint(d: &Diagnostic) -> Option<&crate::config::lints::LintName> {
     d.code.as_ref()
 }
 
@@ -540,12 +540,12 @@ fn sited_allowed(d: &Diagnostic, allow_exact: &[SitedAllow]) -> bool {
 /// production phase and its JSON-focused parser tests both use this predicate.
 fn clippy_keeps(
     diagnostic: &Diagnostic,
-    allow: &[crate::config::check::LintName],
+    allow: &[crate::config::lints::LintName],
     allow_exact: &[SitedAllow],
 ) -> bool {
     !diagnostic.is_dependency_warning()
         && !sited_allowed(diagnostic, allow_exact)
-        && !(diagnostic_lint(diagnostic).is_some_and(crate::config::check::is_cargo_lint)
+        && !(diagnostic_lint(diagnostic).is_some_and(crate::config::lints::is_cargo_lint)
             && code_allowed(diagnostic, allow))
 }
 
@@ -2645,7 +2645,7 @@ mod lint_allow_argv_tests {
         let console = &crate::output::ConsoleSession::new();
         let allow = crate::config::LintsConfig {
             allow: ["clippy::unused_async", "cargo::unused_dependencies"]
-                .map(crate::config::check::LintName::parse)
+                .map(crate::config::lints::LintName::parse)
                 .to_vec(),
             allow_exact: Vec::new(),
         };

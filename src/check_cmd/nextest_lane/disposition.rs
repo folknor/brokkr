@@ -34,7 +34,7 @@
 //! selections.
 //!
 //! Default filters do not exist in this model. The engine runs under a
-//! brokkr-synthesized config (see nextest_lane.rs) that declares none, and
+//! brokkr-synthesized config (see the parent module and its `engine_config`) that declares none, and
 //! every listing passes `FilterBound::All` - so a `default-filter` verdict
 //! reaching the classifier means a foreign config got a vote it must not
 //! have, and it is refused (`Unclassified`), never bucketed. An earlier
@@ -59,7 +59,7 @@ use nextest_metadata::{FilterMatch, MismatchReason};
 /// their own; everything else has to be justified by another lane selecting
 /// the pair, or by a `[[quarantine]]` entry, or it orphans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Disposition {
+pub(super) enum Disposition {
     /// The lane runs this pair.
     Selected,
     /// `#[ignore]` at the source and the lane does not lift it. Counted and
@@ -125,10 +125,7 @@ impl Disposition {
 /// Feeds the nextest lane's preparation (`prepare_nextest`), whose selection
 /// `coverage`'s `classify` reads from the plan; this only says what one
 /// testcase's verdict means.
-// Named for the lane rather than the action: the spliced lane code that
-// imports it shares one namespace with `coverage`'s own `classify`, the
-// pair-level ledger classifier this feeds.
-pub(crate) fn nextest_disposition(filter_match: &FilterMatch) -> Disposition {
+pub(super) fn classify(filter_match: &FilterMatch) -> Disposition {
     match filter_match {
         FilterMatch::Matches => Disposition::Selected,
         FilterMatch::Mismatch { reason } => match reason {
@@ -161,17 +158,14 @@ mod nextest_classify_tests {
 
     #[test]
     fn matches_is_selected_and_terminal() {
-        assert_eq!(
-            nextest_disposition(&FilterMatch::Matches),
-            Disposition::Selected
-        );
+        assert_eq!(classify(&FilterMatch::Matches), Disposition::Selected);
         assert!(Disposition::Selected.is_terminal());
     }
 
     #[test]
     fn ignored_is_terminal_but_unmatched_is_not() {
         assert_eq!(
-            nextest_disposition(&mismatch(MismatchReason::Ignored)),
+            classify(&mismatch(MismatchReason::Ignored)),
             Disposition::Ignored
         );
         assert!(Disposition::Ignored.is_terminal());
@@ -180,10 +174,7 @@ mod nextest_classify_tests {
         // skips) report `Expression`, pattern filters (`skip`/`only`)
         // report `String`.
         for reason in [MismatchReason::Expression, MismatchReason::String] {
-            assert_eq!(
-                nextest_disposition(&mismatch(reason)),
-                Disposition::Unmatched
-            );
+            assert_eq!(classify(&mismatch(reason)), Disposition::Unmatched);
         }
         assert!(!Disposition::Unmatched.is_terminal());
     }
@@ -200,7 +191,7 @@ mod nextest_classify_tests {
             MismatchReason::Partition,
             MismatchReason::RerunAlreadyPassed,
         ] {
-            let d = nextest_disposition(&mismatch(reason));
+            let d = classify(&mismatch(reason));
             assert_eq!(d, Disposition::Unclassified, "reason {reason:?}");
             assert!(!d.is_terminal(), "reason {reason:?}");
         }

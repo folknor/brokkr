@@ -1,27 +1,61 @@
-// The test-phase driver: runs each prepared lane, keeps the fail-fast
-// accounting and writes each lane's stop record.
+//! The test-phase driver: runs each prepared lane, keeps the fail-fast
+//! accounting and writes each lane's stop record. A red lane stops the phase;
+//! within a serial lane, a red package resolution does not stop the rest.
+
+use std::path::Path;
+
+use super::isolate::run_isolated_sweep;
+use super::nextest_lane::run_nextest_sweep;
+use super::parallel::run_parallel_sweep;
+use super::prepare::{
+    LaneEnv, LaneInputs, NO_UNIVERSE_SELECTORS, PreparedLane, TestAllowPlacement, drift_error,
+    lane_drift_of, lane_env, prepare_lane, refuse_target_sweep_args, snapshot_drift,
+};
+use super::report::{flush_warnings, print_test_line};
+use super::reporter::describe_sweep;
+use super::selection::{
+    Attempt, ForwardedArgs, LaneEntry, PhaseSelection, ReachLedger, Resolution, lane_kind,
+};
+use super::serial_lane::{
+    GateCheck, SerialObserve, SerialPlan, SerialShim, run_one_test_sweep,
+    serial_shim_fallback_with_config,
+};
+use super::support::{SupportArtifact, run_sweep_pre_build};
+use super::watchdog::phase_elapsed;
+use super::{
+    JournalRecord, LaneIdx, LaneKind, LaneTap, Lanes, Phase, Termination, TerminationCause,
+    TerminationScope, TerminationSummary, TestTiming, journal_append, lane_runs_doctests,
+    record_run_stop, runtime_budget,
+};
+use crate::build;
+use crate::config::{LintsConfig, SitedAllow};
+use crate::diagnostic::OwnerIndex;
+use crate::error::DevError;
+use crate::output::ConsoleSession;
+use crate::profile::{LaneExec, PlannedSweep};
+use crate::project::Project;
 
 /// The run-wide inputs of the test phase.
-struct TestPhaseArgs<'a> {
-    project: Option<Project>,
-    project_root: &'a Path,
-    state_root: &'a Path,
-    sweeps: &'a [PlannedSweep],
+pub(super) struct TestPhaseArgs<'a> {
+    pub(super) project: Option<Project>,
+    pub(super) project_root: &'a Path,
+    pub(super) state_root: &'a Path,
+    pub(super) sweeps: &'a [PlannedSweep],
     /// The test phase's selection, aligned with `sweeps`.
-    selection: &'a PhaseSelection,
-    doctests: bool,
-    commands: bool,
-    extra_args: &'a [String],
-    lints: &'a LintsConfig,
+    pub(super) selection: &'a PhaseSelection,
+    pub(super) doctests: bool,
+    pub(super) commands: bool,
+    pub(super) extra_args: &'a [String],
+    pub(super) lints: &'a LintsConfig,
     /// The run is held to a `certifies = "complete"` claim.
-    certifying: bool,
+    pub(super) certifying: bool,
 }
 
 /// Preserve the distinction between a lane whose tests failed and an
 /// operational error. The phase uses that distinction for fail-fast journal
 /// records and the final verdict; matching a `DevError` message would make
 /// either behavior depend on user-visible text.
-enum TestPhaseFailure {
+pub(super) enum TestPhaseFailure {
     TestsFailed,
     Error(DevError),
 }
@@ -36,7 +70,7 @@ impl From<DevError> for TestPhaseFailure {
 /// placement decides the notice, including for a serial fallback that had
 /// no prepared inventory. Each destination is logged once and the inert
 /// fallback gets at most one console warning.
-struct TestAllowNotes<'a> {
+pub(super) struct TestAllowNotes<'a> {
     flags: &'a [String],
     widened: &'static str,
     destinations: Vec<String>,
@@ -44,10 +78,10 @@ struct TestAllowNotes<'a> {
 }
 
 impl<'a> TestAllowNotes<'a> {
-    fn new(flags: &'a [String], allow_exact: &[SitedAllow]) -> Self {
+    pub(super) fn new(flags: &'a [String], allow_exact: &[SitedAllow]) -> Self {
         let widened = if allow_exact
             .iter()
-            .any(|s| crate::config::check::reaches_test_build(&s.lint))
+            .any(|s| crate::config::lints::reaches_test_build(&s.lint))
         {
             "; allow_exact applies build-wide here"
         } else {
@@ -105,7 +139,7 @@ impl<'a> TestAllowNotes<'a> {
 /// unobserved for a stated reason. `stop` receives the termination that
 /// decided the phase, when one did.
 #[allow(clippy::too_many_lines)]
-fn run_test_phase(
+pub(super) fn run_test_phase(
     console: &ConsoleSession,
     t: &TestPhaseArgs<'_>,
     prepared: Option<&Lanes<Option<PreparedLane>>>,
@@ -127,7 +161,7 @@ fn run_test_phase(
     } = *t;
     let project = t.project.clone();
     let multi = sweeps.len() > 1;
-    let allow_flags = crate::config::check::test_phase_allow_flags(lints);
+    let allow_flags = crate::config::lints::test_phase_allow_flags(lints);
     let mut allow_notes = TestAllowNotes::new(&allow_flags, &lints.allow_exact);
     // `brokkr check`'s test phase runs `cargo test` in the dev profile
     // unless the sweep's `[[check]] profile` says otherwise, so each
@@ -407,37 +441,23 @@ fn run_sequential_resolutions(
     Ok(all_passed)
 }
 
-#[cfg(test)]
-mod fail_fast_tests {
-    use super::fail_fast_casualties;
-
-    /// An excluded lane between the failure and a later attempted one is
-    /// stopped by nothing; the attempted one is the stop's first casualty.
-    #[test]
-    fn fail_fast_spares_lanes_the_selection_excluded() {
-        assert_eq!(fail_fast_casualties(0, 4, |l| l != 1), vec![2, 3]);
-        assert!(fail_fast_casualties(0, 2, |l| l != 1).is_empty());
-        assert!(fail_fast_casualties(1, 2, |_| true).is_empty());
-    }
-}
-
 /// What one test lane needs from the phase, bundled so the lane body can be
 /// its own function - which is what lets the phase attach the sweep's shape
 /// to every way out of it.
-struct LaneArgs<'a> {
-    project: Option<Project>,
-    project_root: &'a Path,
-    state_root: &'a Path,
-    target_dir: &'a Path,
-    sweep: &'a PlannedSweep,
+pub(super) struct LaneArgs<'a> {
+    pub(super) project: Option<Project>,
+    pub(super) project_root: &'a Path,
+    pub(super) state_root: &'a Path,
+    pub(super) target_dir: &'a Path,
+    pub(super) sweep: &'a PlannedSweep,
     /// The lane's selection and resolutions: what it builds and runs.
-    attempt: &'a Attempt,
-    extra_args: &'a [String],
-    allow_flags: &'a [String],
-    doctests: bool,
-    multi: bool,
-    commands: bool,
-    certifying: bool,
+    pub(super) attempt: &'a Attempt,
+    pub(super) extra_args: &'a [String],
+    pub(super) allow_flags: &'a [String],
+    pub(super) doctests: bool,
+    pub(super) multi: bool,
+    pub(super) commands: bool,
+    pub(super) certifying: bool,
 }
 
 /// A lane's `build_packages` pre-builds, run again before a lane that builds.
@@ -477,7 +497,7 @@ fn build_lane_support(
 /// never prepared again. Only an inventory gone stale (artifacts replaced by
 /// another lane's build) re-prepares.
 #[allow(clippy::too_many_lines)]
-fn run_test_lane(
+pub(super) fn run_test_lane(
     console: &ConsoleSession,
     a: &LaneArgs<'_>,
     prepared: Option<&PreparedLane>,
@@ -699,5 +719,19 @@ fn run_test_lane(
             &shim.unwrap_or_else(decide_shim),
             tap,
         ),
+    }
+}
+
+#[cfg(test)]
+mod fail_fast_tests {
+    use super::fail_fast_casualties;
+
+    /// An excluded lane between the failure and a later attempted one is
+    /// stopped by nothing; the attempted one is the stop's first casualty.
+    #[test]
+    fn fail_fast_spares_lanes_the_selection_excluded() {
+        assert_eq!(fail_fast_casualties(0, 4, |l| l != 1), vec![2, 3]);
+        assert!(fail_fast_casualties(0, 2, |l| l != 1).is_empty());
+        assert!(fail_fast_casualties(1, 2, |_| true).is_empty());
     }
 }

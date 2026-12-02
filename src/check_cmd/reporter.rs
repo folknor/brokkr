@@ -55,13 +55,13 @@ impl Reporter {
     pub(super) fn allow_notice(
         self,
         console: &ConsoleSession,
-        blanket: &[crate::config::check::LintName],
+        blanket: &[crate::config::lints::LintName],
         exact_summary: Option<&str>,
     ) {
         if !blanket.is_empty() {
             let names: Vec<&str> = blanket
                 .iter()
-                .map(crate::config::check::LintName::as_str)
+                .map(crate::config::lints::LintName::as_str)
                 .collect();
             let line = format!("clippy: allowing {} ([lints] allow)", names.join(", "));
             match self {

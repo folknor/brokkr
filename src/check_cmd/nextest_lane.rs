@@ -1,51 +1,59 @@
-// The `harness = "nextest"` lane: the linked nextest engine as a fast
-// process-per-test EXECUTOR for a brokkr-configured sweep.
-//
-// An engine, not a policy source. Everything the lane runs and claims comes
-// from brokkr.toml - that is the entire point of brokkr standing over a
-// checkout it does not own - so the engine executes under a config brokkr
-// SYNTHESIZES per run: retries zero, no default-filter, no test groups, no
-// setup scripts, and `slow-timeout` + `terminate-after` set to brokkr's own
-// per-test watchdog ceiling, which gives every test the hang kill the other
-// lanes have, per process, for free. The project's `.config/nextest.toml` is
-// NEVER opened and `NEXTEST_PROFILE` is never read: a foreign config must
-// not get a vote in what a brokkr gate runs, and an earlier version of this
-// lane that honoured it had to grow a pin/bless/drift apparatus just to
-// police the vote it had granted.
-//
-// What the engine is FOR: dissolving per-test serialization. A sweep that
-// needs process isolation (the `isolation = "process"` semantics) is N
-// sequential `cargo test -- --exact` spawns on the libtest path; here it is
-// the same guarantee executed concurrently. The in-process libtest lanes
-// remain the default everywhere else - a shared-process lane is the only
-// detector for the process-global-state class, and this lane deliberately
-// does not replace it.
-//
-// The division of labour:
-// - Brokkr owns the COMPILE SHAPE. The build is brokkr's cargo invocation
-//   (selection, features, unification pin, cargo profile, [lints] allows,
-//   sweep env, rustflags plumbing), streamed into nextest's
-//   BinaryListBuilder - so a nextest lane and a libtest lane with equal
-//   compile inputs share the target dir and the clippy dedupe.
-// - Brokkr owns the FILTERS. The sweep's `only`/`skip` map onto nextest's
-//   own TestFilterPatterns (identical libtest substring semantics, no
-//   filterset string to escape); a package-qualified skip becomes the
-//   filterset `not (package(P) & test(~X))`, folding the one predicate
-//   brokkr used to evaluate itself back into the tool.
-// - Brokkr owns CONCURRENCY: the resolved nextest thread count maps onto the
-//   engine's in-flight count (unset or zero uses host logical parallelism).
-// - The engine owns execution and rendering: process-per-test scheduling
-//   and its reporter. Brokkr wraps it in the usual sweep lines, records the
-//   engine's own events (starts, finishes, cancellation) before the reporter
-//   sees them, and decides pass/fail from the run's outcome.
-//
-// One listing, kept: the `TestList` the preparation builds is the one the
-// lane executes. Building a second at run time would let the plan and the run
-// disagree about what the lane selects, which is the one thing a plan is for.
-//
-// The linked engine's version is brokkr's pin, not the host's. It is
-// recorded below and printed on the lane's header line, so a result says
-// which engine produced it.
+//! The `harness = "nextest"` lane: the linked nextest engine as a fast
+//! process-per-test EXECUTOR for a brokkr-configured sweep.
+//!
+//! An engine, not a policy source. Everything the lane runs and claims comes
+//! from brokkr.toml - that is the entire point of brokkr standing over a
+//! checkout it does not own - so the engine executes under a config brokkr
+//! SYNTHESIZES per run: retries zero, no default-filter, no test groups, no
+//! setup scripts, and `slow-timeout` + `terminate-after` set to brokkr's own
+//! per-test watchdog ceiling, which gives every test the hang kill the other
+//! lanes have, per process, for free. The project's `.config/nextest.toml` is
+//! NEVER opened and `NEXTEST_PROFILE` is never read: a foreign config must
+//! not get a vote in what a brokkr gate runs, and an earlier version of this
+//! lane that honoured it had to grow a pin/bless/drift apparatus just to
+//! police the vote it had granted.
+//!
+//! What the engine is FOR: dissolving per-test serialization. A sweep that
+//! needs process isolation (the `isolation = "process"` semantics) is N
+//! sequential `cargo test -- --exact` spawns on the libtest path; here it is
+//! the same guarantee executed concurrently. The in-process libtest lanes
+//! remain the default everywhere else - a shared-process lane is the only
+//! detector for the process-global-state class, and this lane deliberately
+//! does not replace it.
+//!
+//! The division of labour:
+//! - Brokkr owns the COMPILE SHAPE. The build is brokkr's cargo invocation
+//!   (selection, features, unification pin, cargo profile, `[lints]` allows,
+//!   sweep env, rustflags plumbing), streamed into nextest's
+//!   BinaryListBuilder - so a nextest lane and a libtest lane with equal
+//!   compile inputs share the target dir and the clippy dedupe.
+//! - Brokkr owns the FILTERS. The sweep's `only`/`skip` map onto nextest's
+//!   own TestFilterPatterns (identical libtest substring semantics, no
+//!   filterset string to escape); a package-qualified skip becomes the
+//!   filterset `not (package(P) & test(~X))`, folding the one predicate
+//!   brokkr used to evaluate itself back into the tool.
+//! - Brokkr owns CONCURRENCY: the resolved nextest thread count maps onto the
+//!   engine's in-flight count (unset or zero uses host logical parallelism).
+//! - The engine owns execution and rendering: process-per-test scheduling
+//!   and its reporter. Brokkr wraps it in the usual sweep lines, records the
+//!   engine's own events (starts, finishes, cancellation) before the reporter
+//!   sees them, and decides pass/fail from the run's outcome.
+//!
+//! One listing, kept: the `TestList` the preparation builds is the one the
+//! lane executes. Building a second at run time would let the plan and the run
+//! disagree about what the lane selects, which is the one thing a plan is for.
+//!
+//! The linked engine's version is brokkr's pin, not the host's. It is
+//! recorded below and printed on the lane's header line, so a result says
+//! which engine produced it.
+//!
+//! This module is the lane's adapter: it builds and assembles the lane for
+//! preparation and hands an accepted lane to execution. Its children each own
+//! one translation: `engine_config` the only engine profile the lane runs
+//! under and the private files it is read from, `filter` the sweep's filters
+//! as engine filters, `disposition` the engine's per-testcase verdicts as
+//! ledger evidence, and `run` an accepted lane's execution and the journal it
+//! records.
 
 crate::policy::declare! {
     NEXTEST_LANE_POLICIES in "src/check_cmd/nextest_lane.rs" {
@@ -60,34 +68,52 @@ crate::policy::declare! {
     }
 }
 
+mod disposition;
+mod engine_config;
+mod filter;
+mod run;
+
+pub(crate) use engine_config::is_generated_config_name;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
+
 use camino::Utf8PathBuf;
 use guppy::graph::PackageGraph;
-use nextest_filtering::{Filterset, FiltersetKind, ParseContext};
 use nextest_runner::{
     cargo_config::{CargoConfigs, EnvironmentMap},
-    config::core::{EvaluatableProfile, NextestConfig},
+    config::core::EvaluatableProfile,
     double_spawn::DoubleSpawnInfo,
     helpers::{ShowTerminalProgress, ThemeCharacters},
-    input::InputHandlerKind,
     list::{
         BinaryListBuilder, ListProgressOptions, RustTestArtifact, TestExecuteContext, TestList,
     },
     platform::{BuildPlatforms, HostPlatform, PlatformLibdir},
-    reporter::{
-        ReporterBuilder, ReporterOutput, ShowProgress,
-        events::{
-            AbortDescription, CancelReason, ExecutionResultDescription, FailureDescription,
-            ReporterEvent, RunFinishedStats, RunOutcome, RunStats, TestEventKind,
-        },
-        structured::StructuredReporter,
-    },
+    reporter::ShowProgress,
     reuse_build::PathMapper,
-    run_mode::NextestRunMode,
-    runner::{TestRunnerBuilder, VersionEnvVars, configure_handle_inheritance},
-    signal::SignalHandlerKind,
+    runner::VersionEnvVars,
     target_runner::TargetRunner,
-    test_filter::{FilterBound, RunIgnored, TestFilter, TestFilterPatterns},
+    test_filter::FilterBound,
 };
+
+use super::artifacts::{
+    ArtifactStream, TestBinary, drop_excluded, parse_test_binaries, refuse_stale_exclusions,
+};
+use super::cargo_call::run_check_cargo;
+use super::prepare::{Digests, LaneEnv, LaneInputs, PreparedBinary, PreparedLane};
+use super::report::{announce_sweep, cargo_line};
+use super::reporter::describe_sweep;
+use super::selection::{
+    Attempt, CargoSelectionPurpose, ForwardedArgs, cargo_selection_args,
+    reject_direct_execution_args,
+};
+use super::watchdog::current_phase;
+use super::{BinaryUnit, LaneTap};
+use crate::error::DevError;
+use crate::output::{self, ConsoleSession};
+use crate::profile::PlannedSweep;
+use crate::test_runner;
+use disposition::{Disposition, classify};
 
 /// The linked nextest-runner version from the embedded dependency resolution.
 /// The manifest requirement may admit updates, so only the lock identifies
@@ -111,248 +137,6 @@ fn nextest_engine_version() -> Result<String, DevError> {
             "Cargo.lock must identify exactly one nextest-runner".into(),
         )),
     }
-}
-
-/// The engine config brokkr synthesizes for one run. Written under the
-/// brokkr-owned state dir (never into the code tree) and handed to the
-/// engine as its ONLY config file, which is what replaces - not merely
-/// shadows - any `.config/nextest.toml` the checkout carries.
-fn write_synthesized_config(
-    console: &ConsoleSession,
-    state_root: &Path,
-    ceiling: std::time::Duration,
-) -> Result<GeneratedEngineConfig, DevError> {
-    let state = crate::clean::layout::ProjectState::new(state_root);
-    state.store_dir(state.root())?;
-    let path = state.nextest_synth_file();
-    let seconds = ceiling.as_secs();
-    let nanos = ceiling.subsec_nanos();
-    // `terminate-after = 1`: the first time a test crosses the ceiling it is
-    // terminated, the exact semantics of the libtest lanes' watchdog.
-    //
-    // `grace-period = "0s"`: the cap is terminal AT the ceiling. A grace period
-    // sends SIGTERM at the ceiling and only SIGKILLs afterwards, so a test that
-    // ignores or blocks SIGTERM outlives its budget by exactly that much - and the
-    // budget is a hard cap, not a request. The zero grace period also makes
-    // engine shutdown use SIGKILL, which engine_result relies on.
-    let body = format!(
-        "# Generated by brokkr on every nextest-lane run; do not edit.\n\
-         [profile.default]\n\
-         retries = {NEXTEST_RETRIES}\n\
-         slow-timeout = {{ period = \"{seconds}s {nanos}ns\", terminate-after = {NEXTEST_TIMEOUT_PERIODS}, grace-period = \"{NEXTEST_GRACE_SECS}s\" }}\n"
-    );
-    GeneratedEngineConfig::write(console, &path, body.as_bytes())
-}
-
-/// The cargo config set the engine reads, carrying every env var its test
-/// processes (and listing runs) must see.
-///
-/// The engine builds its own child commands, so neither the spawn choke point
-/// (`crate::hold::stamp`) nor a `Command::env` can reach them; what it does
-/// apply to every process it starts is cargo's `[env]` table. A private generated
-/// config file carries:
-///
-/// - the compilation capability, rustc-info cache switch, orphan-reap token
-///   and the lane's one `BROKKR_EXEC` launch cohort (the shared child
-///   policy), none of which a sweep value can displace;
-/// - the sweep env - `[[check]] env`, a profile's `env`, `BROKKR_TEST_BIN_DIR`,
-///   nidhogg's `CARGO_TARGET_TMPDIR`: the same pairs the libtest lanes set on
-///   `cargo test`. Before this file existed those pairs reached only
-///   `cargo metadata` and the `--no-run` build, and a profile's
-///   `env = { BROKKR_TEST_PLATFORM = "1" }` was a silent no-op on this lane.
-///
-/// Every sweep entry is `force = true`, matching the libtest lanes, where
-/// `Command::env` overrides whatever brokkr inherited. `relative = false` keeps
-/// Cargo from resolving values as paths. The hold variables and orphan-reap
-/// token come from the child policy after sweep values, matching the libtest
-/// lanes' final policy stamp.
-fn engine_cargo_configs(
-    console: &ConsoleSession,
-    project_root: &Path,
-    state_root: &Path,
-    env: &[(&str, &str)],
-) -> Result<CargoConfigs, DevError> {
-    let sweep_config = write_sweep_env_config(console, state_root, env)?;
-    let mut overrides = vec![sweep_config.path.as_str().to_owned()];
-    let effective = crate::rustflags::EffectiveEnv::new(env);
-    // Supply the files found under the sweep's CARGO_HOME and build root.
-    // The engine's ordinary constructor starts from brokkr's process cwd.
-    //
-    // Nextest canonicalizes each file, which changes the anchor of relative
-    // values in a symlinked config. It requires `value` in each `[env]` entry
-    // before merging files. A generated merged table still leaves the original
-    // files in the parser and changes their precedence. The isolated loader
-    // can also rediscover parents if the build root has no `.cargo` directory.
-    // TargetRunner reads the embedding process's runner env after CLI files.
-    // An API accepting the resolved environment and runners would let brokkr
-    // skip this discovery and preserve Cargo's launch semantics.
-    for path in crate::rustflags::config_paths_under(project_root, effective)? {
-        overrides.push(
-            path.to_str()
-                .ok_or_else(|| {
-                    DevError::Config(format!(
-                        "cargo config path is not UTF-8: {}",
-                        crate::output::path(&path)
-                    ))
-                })?
-                .to_owned(),
-        );
-    }
-    let root = Utf8PathBuf::from_path_buf(project_root.canonicalize()?).map_err(|p| {
-        DevError::Config(format!(
-            "build root is not UTF-8: {}",
-            crate::output::path(&p)
-        ))
-    })?;
-    let target_paths = effective
-        .get_os("RUST_TARGET_PATH")
-        .map(|value| {
-            std::env::split_paths(&value)
-                .map(|path| {
-                    Utf8PathBuf::from_path_buf(path).map_err(|p| {
-                        DevError::Config(format!(
-                            "target path is not UTF-8: {}",
-                            crate::output::path(&p)
-                        ))
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .transpose()?
-        .unwrap_or_default();
-    CargoConfigs::new_with_isolation(overrides, &root, &root, target_paths)
-        .map_err(|e| DevError::Config(format!("cargo config discovery failed: {e}")))
-}
-
-/// The sweep env as a cargo `[env]` config body. Split from the write so the
-/// rendering is testable without touching disk.
-fn sweep_env_config_body(console: &ConsoleSession, env: &[(&str, &str)]) -> String {
-    let mut table = toml_edit::Table::new();
-    for (key, value) in env {
-        // Some protocol keys are absent from ChildPolicy's rendering when
-        // there is no active hold. Filtering even those keys prevents a
-        // caller value from standing in for absent process policy.
-        if crate::child_env::NEXTEST_POLICY_ENV.contains(key) {
-            continue;
-        }
-        let mut entry = toml_edit::InlineTable::new();
-        entry.insert("value", (*value).into());
-        entry.insert("force", true.into());
-        entry.insert("relative", false.into());
-        table[*key] = toml_edit::value(entry);
-    }
-    // Match the spawn boundary: process policy, including the capability,
-    // wins over caller values and is captured in this reader's private file.
-    for (key, value) in
-        crate::process::spawn::ChildPolicy::test_process().render_env(console, "nextest lane")
-    {
-        let mut entry = toml_edit::InlineTable::new();
-        entry.insert("value", value.into());
-        entry.insert("force", true.into());
-        entry.insert("relative", false.into());
-        table[&key] = toml_edit::value(entry);
-    }
-    let mut doc = toml_edit::DocumentMut::new();
-    doc["env"] = toml_edit::Item::Table(table);
-    format!("# Generated by brokkr on every nextest-lane run; do not edit.\n{doc}")
-}
-
-/// Whether `name` is a private copy [`GeneratedEngineConfig::write`] makes of
-/// `base` (`nextest-synth.toml` gives `nextest-synth.PID-N.toml`): what a
-/// killed check leaves, which store maintenance removes
-/// (`crate::maintenance`).
-pub(crate) fn is_generated_config_name(base: &Path, name: &str) -> bool {
-    let Some(stem) = base.file_stem().and_then(|s| s.to_str()) else {
-        return false;
-    };
-    name.strip_prefix(stem)
-        .and_then(|rest| rest.strip_prefix('.'))
-        .and_then(|rest| rest.strip_suffix(".toml"))
-        .is_some_and(crate::maintenance::is_number_pair)
-}
-
-/// Each eager config read owns a private file, including callers that hold no
-/// command capability. Atomic replacement of a shared name cannot keep another
-/// writer's complete environment from being read between write and discovery.
-struct GeneratedEngineConfig {
-    console: ConsoleSession,
-    path: Utf8PathBuf,
-}
-
-impl GeneratedEngineConfig {
-    fn write(console: &ConsoleSession, base: &Path, body: &[u8]) -> Result<Self, DevError> {
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
-        static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        // Stale names can survive a killed process. Bound collisions under a
-        // reused PID so allocating a name cannot hold up preparation.
-        const MAX_NAME_ATTEMPTS: usize = 128;
-        for _ in 0..MAX_NAME_ATTEMPTS {
-            let sequence = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let path = base.with_extension(format!("{}-{sequence}.toml", std::process::id()));
-            let path = Utf8PathBuf::from_path_buf(path).map_err(|p| {
-                DevError::Config(format!(
-                    "state dir is not UTF-8: {}",
-                    crate::output::path(&p)
-                ))
-            })?;
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)
-            {
-                Ok(mut file) => {
-                    let config = Self {
-                        console: console.clone(),
-                        path,
-                    };
-                    file.write_all(body)?;
-                    // Nextest opens the pathname synchronously in this
-                    // process. The file has no durability requirement.
-                    return Ok(config);
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Err(DevError::Config(format!(
-            "could not create a private nextest config beside {} after {MAX_NAME_ATTEMPTS} name collisions",
-            output::path(base)
-        )))
-    }
-}
-
-impl Drop for GeneratedEngineConfig {
-    fn drop(&mut self) {
-        let console = &self.console;
-        if let Err(error) = std::fs::remove_file(&self.path)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            console.warn(&format!(
-                "could not remove private nextest config {}: {error}",
-                output::path(self.path.as_std_path())
-            ));
-        }
-    }
-}
-
-/// The engine reads this private file eagerly; its owner removes it after
-/// discovery succeeds or fails. Nextest requires a pathname and canonicalizes
-/// it before opening it, so a killed process can leave the owner-only file for
-/// store maintenance. Sweep values never share a writable pathname.
-fn write_sweep_env_config(
-    console: &ConsoleSession,
-    state_root: &Path,
-    env: &[(&str, &str)],
-) -> Result<GeneratedEngineConfig, DevError> {
-    let state = crate::clean::layout::ProjectState::new(state_root);
-    state.store_dir(state.root())?;
-    GeneratedEngineConfig::write(
-        console,
-        &state.nextest_sweep_env_file(),
-        sweep_env_config_body(console, env).as_bytes(),
-    )
 }
 
 /// The engine lane, prepared: the listing it will execute, and everything the
@@ -383,7 +167,7 @@ struct NextestArtifacts {
     binaries: Vec<TestBinary>,
     /// nextest binary id -> unit.
     by_id: HashMap<String, BinaryUnit>,
-    /// The runtime index's fingerprint ([`BuildRuntimeIndex::fingerprint`]):
+    /// The runtime index's fingerprint ([`super::artifacts::BuildRuntimeIndex::fingerprint`]):
     /// the build-script facts and support bins the engine's launch env is
     /// derived from, which the lane's re-verification compares against a
     /// fresh build. Without it a nextest lane's
@@ -398,7 +182,7 @@ struct NextestArtifacts {
 /// lane's snapshot on the checked route).
 fn nextest_lane_artifacts(
     stdout: &str,
-    digests: crate::check_cmd::Digests<'_>,
+    digests: Digests<'_>,
     mut engine_line: impl FnMut(&str) -> Result<(), DevError>,
 ) -> Result<NextestArtifacts, DevError> {
     let (stream, finished) = ArtifactStream::completed(stdout, &mut engine_line)?;
@@ -429,7 +213,7 @@ fn nextest_lane_artifacts(
 
 /// Prepare one `harness = "nextest"` sweep: build its shape, read the artifact
 /// stream into the engine, list under the sweep's filters, and keep the list.
-fn prepare_nextest(
+pub(super) fn prepare_nextest(
     console: &ConsoleSession,
     inputs: &LaneInputs<'_>,
     sweep: &PlannedSweep,
@@ -445,7 +229,7 @@ fn prepare_nextest(
         built.selection.clone(),
         env,
         &built.as_build(),
-        crate::check_cmd::Digests::READ,
+        Digests::READ,
     )
     .inspect_err(|e| report_certifying_failure(console, inputs, sweep, attempt, e))
 }
@@ -454,7 +238,7 @@ fn prepare_nextest(
 /// its usual failure shape. Non-certifying runs defer this to the lane's report
 /// in that phase. A stop is not a failure of this lane and gets no failure
 /// shape.
-fn report_certifying_failure(
+pub(super) fn report_certifying_failure(
     console: &ConsoleSession,
     inputs: &LaneInputs<'_>,
     sweep: &PlannedSweep,
@@ -705,14 +489,14 @@ pub(crate) struct NextestBuild<'a> {
 #[allow(clippy::too_many_lines)]
 // Preparation and execution share this assembly and its retained TestList;
 // execution must never set up or enumerate a second engine selection.
-fn assemble_nextest_lane(
+pub(super) fn assemble_nextest_lane(
     console: &ConsoleSession,
     inputs: &LaneInputs<'_>,
     sweep: &PlannedSweep,
     selection: Vec<String>,
     env: &LaneEnv,
     build: &NextestBuild<'_>,
-    digests: crate::check_cmd::Digests<'_>,
+    digests: Digests<'_>,
 ) -> Result<NextestAssembly, DevError> {
     let label = sweep.label.as_str();
     let env_refs = env.refs();
@@ -733,8 +517,12 @@ fn assemble_nextest_lane(
         })?,
     ));
     let workspace_root: Utf8PathBuf = graph.workspace().root().to_owned();
-    let cargo_configs =
-        engine_cargo_configs(console, inputs.project_root, inputs.state_root, &env_refs)?;
+    let cargo_configs = engine_config::engine_cargo_configs(
+        console,
+        inputs.project_root,
+        inputs.state_root,
+        &env_refs,
+    )?;
     let mut builder = BinaryListBuilder::new(graph, build_platforms.clone());
     // Use the typed artifact decoder's terminal record for both readers.
     let artifacts = nextest_lane_artifacts(stdout, digests, |line| {
@@ -746,33 +534,13 @@ fn assemble_nextest_lane(
     let lane_binaries = artifacts.binaries;
     let by_id = artifacts.by_id;
 
-    // The engine's config is brokkr's own synthesized file, passed as the
-    // explicit config source so the checkout's `.config/nextest.toml` (if
-    // any) is never consulted, and `NEXTEST_PROFILE` is never read: a
-    // foreign config gets no vote in what a brokkr sweep runs.
-    let synth = write_synthesized_config(console, inputs.state_root, ceiling)?;
-    let pcx = ParseContext::new(graph);
-    let config: &'static NextestConfig = Box::leak(Box::new(
-        NextestConfig::from_sources(
-            workspace_root.clone(),
-            &pcx,
-            Some(synth.path.as_path()),
-            std::iter::empty::<&nextest_runner::config::core::ToolConfigFile>(),
-            &std::collections::BTreeSet::new(),
-        )
-        .map_err(|e| DevError::Config(format!("nextest engine config: {e}")))?,
-    ));
-    drop(synth);
-    let early_profile = config
-        .profile(NextestConfig::DEFAULT_PROFILE)
-        .map_err(|e| DevError::Config(format!("nextest engine profile: {e}")))?;
-    let known_groups = early_profile.known_groups();
-    let profile = early_profile.apply_build_platforms(&build_platforms);
+    let (profile, known_groups) =
+        engine_config::fixed_profile(console, inputs.state_root, ceiling, graph, &build_platforms)?;
 
     // `only`, the Cargo TESTNAME and unqualified `skip` use nextest's
     // libtest-style substring matching. Package-qualified skips use a filterset.
     refuse_stale_exclusions(label, &sweep.filters, lane_binaries.iter())?;
-    let test_filter = sweep_engine_filter(sweep, test_name, &pcx, &known_groups)?;
+    let test_filter = filter::sweep_engine_filter(sweep, test_name, graph, &known_groups)?;
 
     // Double-spawn re-invokes the CURRENT executable with a `__double-spawn`
     // subcommand - a protocol cargo-nextest's own binary implements and
@@ -861,7 +629,7 @@ fn assemble_nextest_lane(
             )));
         };
         let slot = selected.entry(unit.clone()).or_default();
-        match nextest_disposition(&t.test_info.filter_match) {
+        match classify(&t.test_info.filter_match) {
             Disposition::Selected => slot.0.push(test),
             Disposition::Ignored => {
                 slot.0.push(test.clone());
@@ -927,70 +695,26 @@ fn assemble_nextest_lane(
 /// Preparation alone turns it into a [`PreparedLane`]
 /// (`PreparedLane::from_nextest`), so the generic lane record has one
 /// constructor for every lane kind.
-struct NextestAssembly {
+pub(super) struct NextestAssembly {
     /// The retained engine selection; execution never lists again.
-    engine: NextestPrepared,
+    pub(super) engine: NextestPrepared,
     /// The lane's one cargo selection.
-    selection: Vec<String>,
+    pub(super) selection: Vec<String>,
     /// Every binary the lane runs, excluded ones left out, with what the
     /// engine selected and ignored in it.
-    binaries: Vec<PreparedBinary>,
+    pub(super) binaries: Vec<PreparedBinary>,
     /// Test binaries the build produced before any narrowing.
-    enumerated: usize,
+    pub(super) enumerated: usize,
     /// The runtime index's fingerprint, for the lane's re-verification.
-    runtime_fingerprint: Option<Vec<String>>,
+    pub(super) runtime_fingerprint: Option<Vec<String>>,
     /// The Cargo TESTNAME the lane was listed with.
-    test_name: Option<String>,
-}
-
-/// The terminal verdict and, for a Unix abort classified as failed, its signal.
-fn engine_result(
-    result: &ExecutionResultDescription,
-    shutdown_requested: bool,
-) -> (TestResult, Option<i32>) {
-    use nextest_runner::config::elements::LeakTimeoutResult;
-    match result {
-        ExecutionResultDescription::Pass
-        | ExecutionResultDescription::Leak {
-            result: LeakTimeoutResult::Pass,
-        } => (TestResult::Ok, None),
-        ExecutionResultDescription::Timeout { .. } => (TestResult::TimedOut, None),
-        ExecutionResultDescription::Fail {
-            failure:
-                FailureDescription::Abort {
-                    abort: AbortDescription::UnixSignal { signal, .. },
-                },
-            ..
-        } => {
-            // Zero-grace shutdown sends SIGKILL. The finish event gives the
-            // wait status without the sender, so an independent SIGKILL
-            // reported after shutdown starts gets the same verdict.
-            if shutdown_requested && *signal == libc::SIGKILL {
-                (TestResult::Interrupted, None)
-            } else {
-                (TestResult::Failed, Some(*signal))
-            }
-        }
-        _ => (TestResult::Failed, None),
-    }
-}
-
-/// What an engine cancellation is, as a termination cause.
-fn cancel_cause(reason: Option<CancelReason>) -> TerminationCause {
-    match reason {
-        Some(CancelReason::ReportError) => TerminationCause::EngineError,
-        Some(CancelReason::GlobalTimeout) => TerminationCause::RunDeadline,
-        Some(CancelReason::Signal | CancelReason::Interrupt | CancelReason::SecondSignal) => {
-            stop_cause()
-        }
-        _ => TerminationCause::FailFast,
-    }
+    pub(super) test_name: Option<String>,
 }
 
 /// Run one prepared `harness = "nextest"` sweep. Returns `Ok(false)` for an
 /// ordinary failed test run. A per-test timeout is an `Err` so the phase
 /// records and reports the run-wide stop rather than an ordinary red sweep.
-fn run_nextest_sweep(
+pub(super) fn run_nextest_sweep(
     console: &ConsoleSession,
     sweep: &PlannedSweep,
     attempt: &Attempt,
@@ -1026,332 +750,7 @@ fn run_nextest_sweep(
             sweep.label, sweep.lane_exec
         )));
     };
-    run_nextest_engine(console, &sweep.label, threads, np, tap)
-}
-
-/// Execute a prepared engine lane under the lane's own policy, returning
-/// whether it passed.
-#[allow(clippy::too_many_lines)]
-fn run_nextest_engine(
-    console: &ConsoleSession,
-    label: &str,
-    threads: Option<u32>,
-    np: &NextestPrepared,
-    tap: &LaneTap,
-) -> Result<bool, DevError> {
-    let mut runner_builder = TestRunnerBuilder::default();
-    // Fail-fast, and this is a trade rather than a preference.
-    //
-    // Every other brokkr lane enumerates all failures in one run (the libtest
-    // lanes' `--no-fail-fast`). But in this engine a timeout is delivered as a
-    // failed test, and `MaxFail::All` means "run everything regardless of
-    // failures" - so it would run later tests after one exceeded its cap. The
-    // engine offers no way to cancel on a timeout without cancelling on an
-    // ordinary failure too.
-    //
-    // So this lane stops at the first failure of any kind. The cost is real: a
-    // nextest sweep no longer lists every failing test in one run. A timeout's
-    // typed terminal event is promoted to a run-stopping error below; the cap is
-    // not negotiable and the failure list is, so the cap wins.
-    // `Immediate`, not `Wait`: once the lane is stopping, tests still running are
-    // signalled rather than allowed to finish. Waiting would let a sibling keep
-    // burning wall time after brokkr has already decided the run is over.
-    runner_builder.set_max_fail(nextest_runner::config::elements::MaxFail::Count {
-        max_fail: NEXTEST_MAX_FAILURES,
-        terminate: nextest_runner::config::elements::TerminateMode::Immediate,
-    });
-    // Zero and unset keep the OS logical default used by existing sweeps.
-    // Use the same snapshot as listing so the engine skips its own probe.
-    let count = match threads.filter(|&n| n > 0) {
-        Some(n) => usize::try_from(n).map_err(|_| {
-            DevError::Config(format!(
-                "test_threads = {n} does not fit the engine's count"
-            ))
-        })?,
-        None => crate::cpu_topology::current().os_logical_parallelism(),
-    };
-    runner_builder.set_test_threads(nextest_runner::config::elements::TestThreads::Count(count));
-    console.detail(&format!(
-        "nextest sweep {label:?} uses {count} test threads"
-    ));
-    let run_id = nextest_runner::helpers::force_or_new_run_id();
-    let runner = runner_builder
-        .build(
-            run_id,
-            np.version_env_vars.clone(),
-            &np.test_list,
-            &np.profile,
-            crate::startup::cli_argv().unwrap_or_default().to_vec(),
-            // The engine's signal handling is process-global and permanent;
-            // a unit test that drives a real engine run must not leave it in
-            // the test binary.
-            if cfg!(test) {
-                SignalHandlerKind::Noop
-            } else {
-                SignalHandlerKind::Standard
-            },
-            InputHandlerKind::Noop,
-            np.double_spawn.clone(),
-            np.target_runner.clone(),
-        )
-        .map_err(|e| DevError::Build(format!("nextest runner: {e}")))?;
-
-    // The terminal reporter owns its live progress display and writes to
-    // stderr. Nextest's writer mode drops that display. brokkr records the
-    // typed events before forwarding them to the reporter.
-    let mut reporter = ReporterBuilder::default().build(
-        &np.test_list,
-        &np.profile,
-        ShowTerminalProgress::from_cargo_configs(&np.cargo_configs, false),
-        ReporterOutput::Terminal,
-        StructuredReporter::new(),
-    );
-
-    configure_handle_inheritance(false)
-        .map_err(|e| DevError::Build(format!("nextest handle setup: {e}")))?;
-    // Give each binary its own stream so repeated test names in different
-    // targets stay distinct in the shared outcome reduction.
-    let mut streams = std::collections::HashMap::<String, u64>::new();
-    let mut execution = crate::test_runner::ExecutionOutcome::default();
-    let mut observe = |unit_id: String, event: ObsEvent, signal: Option<i32>| {
-        let stream = *streams
-            .entry(unit_id.clone())
-            .or_insert_with(crate::test_runner::next_stream_id);
-        let origin = match np.by_id.get(&unit_id) {
-            Some(unit) => StreamOrigin::Engine {
-                resolution: None,
-                unit: unit.clone(),
-            },
-            None => StreamOrigin::Unattributed {
-                detail: format!("engine binary {unit_id}"),
-            },
-        };
-        execution.observe_event(stream, crate::test_runner::StreamSource::Engine, &event);
-        let lane = tap.lane();
-        tap.record(match signal {
-            Some(signal) => JournalRecord::ObservedWithSignal {
-                lane,
-                stream,
-                origin,
-                event,
-                signal,
-            },
-            None => JournalRecord::Observed {
-                lane,
-                stream,
-                origin,
-                event,
-            },
-        });
-    };
-    // The run's outcome carries no counts; they ride the engine's own
-    // `RunFinished` event, which every completed run emits once.
-    let mut finished: Option<RunStats> = None;
-    let mut shutdown_requested = false;
-    let mut lane_cancel_cause = None;
-    let mut timed_out_test = None;
-    let outcome = runner.try_execute(|event| {
-        // Recorded BEFORE the reporter sees it: a reporter that fails must not
-        // take the evidence with it.
-        if let ReporterEvent::Test(e) = &event {
-            match &e.kind {
-                TestEventKind::TestStarted { test_instance, .. }
-                | TestEventKind::TestRetryStarted { test_instance, .. } => observe(
-                    test_instance.binary_id.to_string(),
-                    ObsEvent::Started {
-                        name: test_instance.test_name.to_string(),
-                    },
-                    None,
-                ),
-                TestEventKind::TestFinished {
-                    test_instance,
-                    run_statuses,
-                    ..
-                } => {
-                    let (result, signal) =
-                        engine_result(&run_statuses.last_status().result, shutdown_requested);
-                    let unit_id = test_instance.binary_id.to_string();
-                    let test_name = test_instance.test_name.to_string();
-                    if result == TestResult::TimedOut {
-                        let unit = np.by_id.get(&unit_id).cloned();
-                        if timed_out_test.is_none() {
-                            let binary = unit.as_ref().map_or_else(
-                                || unit_id.clone(),
-                                |unit| format!("{} [{} {}]", unit.package, unit.kind, unit.target),
-                            );
-                            timed_out_test = Some(format!("{binary}::{test_name}"));
-                        }
-                        // Keep the timeout charge on its binary: test names
-                        // can repeat in another target in the same lane.
-                        tap.record(JournalRecord::Terminated(Termination {
-                            scope: TerminationScope::Lane,
-                            lane: Some(tap.lane()),
-                            stream: None,
-                            cause: TerminationCause::PerTestDeadline,
-                            test: Some(test_name.clone()),
-                            charged: unit.map(|unit| ChargedTo {
-                                resolution: None,
-                                unit,
-                            }),
-                        }));
-                    }
-                    observe(
-                        unit_id,
-                        ObsEvent::Finished {
-                            name: test_name,
-                            result,
-                        },
-                        signal,
-                    );
-                }
-                TestEventKind::RunBeginCancel { current_stats, .. }
-                | TestEventKind::RunBeginKill { current_stats, .. } => {
-                    let reason = current_stats.cancel_reason;
-                    lane_cancel_cause.get_or_insert_with(|| cancel_cause(reason));
-                    // A reporter error or a non-immediate cancellation leaves
-                    // running tests alone. A later escalation can signal them.
-                    shutdown_requested |= matches!(
-                        reason,
-                        Some(
-                            CancelReason::TestFailureImmediate
-                                | CancelReason::GlobalTimeout
-                                | CancelReason::Signal
-                                | CancelReason::Interrupt
-                                | CancelReason::SecondSignal
-                        )
-                    );
-                }
-                TestEventKind::RunFinished {
-                    run_stats: RunFinishedStats::Single(s),
-                    ..
-                } => {
-                    finished = Some(*s);
-                }
-                _ => {}
-            }
-        }
-        reporter.report_event(event)
-    });
-    // `Reporter::finish` is infallible and returns only `ReporterStats`, which
-    // this lane does not use.
-    let _ = reporter.finish();
-    let mut engine_error = None;
-    let succeeded = match outcome {
-        Ok(outcome) => matches!(outcome, RunOutcome::Success),
-        Err(error) => {
-            engine_error = Some(error.to_string());
-            false
-        }
-    };
-    if lane_cancel_cause == Some(TerminationCause::EngineError) {
-        engine_error.get_or_insert_with(|| "the engine reporter failed".into());
-    }
-    if !succeeded
-        && timed_out_test.is_none()
-        && execution.failed_tests().is_empty()
-        && lane_cancel_cause.is_none()
-    {
-        engine_error.get_or_insert_with(|| {
-            "the engine ended without a test failure or cancellation event".into()
-        });
-    }
-    if succeeded && finished.is_none() {
-        engine_error
-            .get_or_insert_with(|| "nextest reported success without a run-finished event".into());
-    }
-    if let Some(detail) = &engine_error {
-        let stream = crate::test_runner::next_stream_id();
-        let event = termination_event(TerminationCause::EngineError, None);
-        execution.observe_event(stream, crate::test_runner::StreamSource::Engine, &event);
-        tap.record(JournalRecord::Observed {
-            lane: tap.lane(),
-            stream,
-            origin: StreamOrigin::Unattributed {
-                detail: "the nextest engine run".into(),
-            },
-            event,
-        });
-        tap.terminate(TerminationScope::Lane, TerminationCause::EngineError, None);
-        console.error(&format!("nextest run failed to execute: {detail}"));
-    }
-
-    // A timeout's per-test termination is already on its test event and wins
-    // over the engine's ensuing fail-fast cancellation.
-    if timed_out_test.is_none()
-        && engine_error.is_none()
-        && let Some(cause) = lane_cancel_cause
-    {
-        tap.terminate(TerminationScope::Lane, cause, None);
-        let stream = crate::test_runner::next_stream_id();
-        let event = termination_event(cause, None);
-        execution.observe_event(stream, crate::test_runner::StreamSource::Engine, &event);
-        tap.record(JournalRecord::Observed {
-            lane: tap.lane(),
-            stream,
-            origin: StreamOrigin::Unattributed {
-                detail: "the nextest lane cancellation".into(),
-            },
-            event,
-        });
-    }
-
-    let end = if engine_error.is_some() {
-        crate::test_runner::StreamEnd::ReadError
-    } else {
-        crate::test_runner::StreamEnd::Eof
-    };
-    for (unit_id, stream) in &streams {
-        let origin = match np.by_id.get(unit_id) {
-            Some(unit) => StreamOrigin::Engine {
-                resolution: None,
-                unit: unit.clone(),
-            },
-            None => StreamOrigin::Unattributed {
-                detail: format!("engine binary {unit_id}"),
-            },
-        };
-        let event = ObsEvent::StreamEnded { end };
-        execution.observe_event(*stream, crate::test_runner::StreamSource::Engine, &event);
-        tap.record(JournalRecord::Observed {
-            lane: tap.lane(),
-            stream: *stream,
-            origin,
-            event,
-        });
-    }
-
-    let verdict = crate::test_runner::lane_verdict(&execution);
-    if verdict == crate::test_runner::LaneVerdict::BudgetBlown {
-        let message = match &timed_out_test {
-            Some(test) => format!(
-                "test `{test}` exceeded its {} budget in sweep '{label}' - stopping",
-                output::format_duration(np.per_test_timeout),
-            ),
-            None => format!("sweep '{label}' exceeded its run budget - stopping"),
-        };
-        return Err(DevError::ReportedDiagnostic(console.report_error(message)));
-    }
-    if verdict == crate::test_runner::LaneVerdict::Stopped {
-        return Err(DevError::Interrupted);
-    }
-
-    if verdict == crate::test_runner::LaneVerdict::Pass {
-        // A success with no `RunFinished` would be a run brokkr cannot count,
-        // so it is not passed off as one with zero tests. The missing event is
-        // already a typed engine failure above.
-        let Some(run_stats) = finished else {
-            return Ok(false);
-        };
-        // Into the grouped test line like every other lane. The engine's
-        // `skipped` folds filtered-out and ignored tests into one number, so
-        // it goes to the log rather than being passed off as either.
-        note_tests(console, run_stats.passed, 0, 0);
-        console.detail(&format!(
-            "test {label}: {} passed, {} skipped by the engine",
-            run_stats.passed, run_stats.skipped
-        ));
-    }
-    Ok(verdict == crate::test_runner::LaneVerdict::Pass)
+    run::run_nextest_engine(console, &sweep.label, threads, np, tap)
 }
 
 /// A successful cargo status alone cannot establish which binaries were built.
@@ -1367,149 +766,13 @@ fn require_build_finished(stdout: &[u8], command: &str) -> Result<(), DevError> 
     )))
 }
 
-/// The sweep's filters compiled onto the engine's own surfaces - the one
-/// place a sweep's selection is translated for the engine, so preparation and
-/// execution (which runs the prepared list) cannot disagree.
-fn sweep_engine_filter(
-    sweep: &PlannedSweep,
-    test_name: Option<&str>,
-    pcx: &ParseContext<'_>,
-    known_groups: &nextest_filtering::KnownGroups,
-) -> Result<TestFilter, DevError> {
-    let mut patterns = TestFilterPatterns::new(
-        sweep
-            .filters
-            .only()
-            .map(|filter| filter.pattern.clone())
-            .chain(test_name.map(str::to_owned))
-            .collect(),
-    );
-    let run_ignored = if sweep.filters.include_ignored {
-        RunIgnored::All
-    } else {
-        RunIgnored::default()
-    };
-    for filter in sweep
-        .filters
-        .skips()
-        .filter(|filter| filter.package.is_none())
-    {
-        patterns.add_skip_pattern(filter.pattern.clone());
-    }
-    // ONE filterset: the engine ORs the filtersets it is handed (a test runs if
-    // any of them admits it), so one filterset per skip made disjoint skips
-    // admit everything - `not A` admits what `not B` excludes. The skips are
-    // subtractions that must all hold, so they are one conjunction.
-    let mut filtersets: Vec<Filterset> = Vec::new();
-    // `exclude_tests` joins the same conjunction: each excluded target is one
-    // more subtraction every admitted test must clear. Explicit matcher
-    // prefixes (`=` equality, `#` glob), as nextest asks of generated
-    // expressions; the names were held to a filterset-safe charset when the
-    // config loaded, and to a live target before this filter is compiled -
-    // the engine refuses a `binary()` matcher no binary answers to.
-    let exclusions: Vec<String> = sweep
-        .filters
-        .exclude
-        .iter()
-        .map(|t| format!("not (kind(=test) & binary(#{}))", t.as_str()))
-        .collect();
-    let skips = qualified_skips_filterset(sweep.filters.skips())?;
-    let conjunction: Vec<String> = skips
-        .into_iter()
-        .chain(exclusions.into_iter().map(|e| format!("({e})")))
-        .collect();
-    if !conjunction.is_empty() {
-        let expr = conjunction.join(" & ");
-        let parsed = Filterset::parse(expr.clone(), pcx, FiltersetKind::Test, known_groups)
-            .map_err(|e| {
-                DevError::Config(format!(
-                    "qualified skips and test exclusions `{expr}` did not compile: {e:?}"
-                ))
-            })?;
-        filtersets.push(parsed);
-    }
-    TestFilter::new(NextestRunMode::Test, run_ignored, patterns, filtersets)
-        .map_err(|e| DevError::Config(format!("nextest test filter: {e}")))
-}
-
-/// Every package-qualified skip as one filterset: the conjunction of their
-/// negations, `None` when there are none.
-fn qualified_skips_filterset<'a>(
-    skips: impl IntoIterator<Item = &'a crate::profile::Filter>,
-) -> Result<Option<String>, DevError> {
-    let mut terms = Vec::new();
-    for skip in skips {
-        let Some(package) = skip.package.as_deref() else {
-            continue;
-        };
-        terms.push(format!(
-            "({})",
-            qualified_skip_filterset(package, &skip.pattern)?
-        ));
-    }
-    Ok((!terms.is_empty()).then(|| terms.join(" & ")))
-}
-
-/// The filterset for one package-qualified skip: exclude tests matching the
-/// pattern *within that package only*, exactly the semantics brokkr's own
-/// evaluator gives the libtest lanes.
-///
-/// Values are interpolated into filterset source text, so the charset is
-/// restricted to what a test path or package name can contain - anything
-/// else is refused rather than escaped, because a wrongly-escaped filter
-/// silently changes which tests run.
-fn qualified_skip_filterset(package: &str, pattern: &str) -> Result<String, DevError> {
-    let ok = |s: &str| {
-        !s.is_empty()
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '-'))
-    };
-    if !ok(package) || !ok(pattern) {
-        return Err(DevError::Config(format!(
-            "qualified skip {{ package = \"{package}\", pattern = \"{pattern}\" }} contains characters the \
-             nextest filterset translation does not interpolate; use a libtest entry for this \
-             shape."
-        )));
-    }
-    Ok(format!("not (package({package}) & test(~{pattern}))"))
-}
-
 #[cfg(test)]
 mod nextest_lane_tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-
-    #[test]
-    fn generated_configs_are_private_complete_and_owner_only() {
-        let console = &crate::output::ConsoleSession::new();
-        use std::os::unix::fs::PermissionsExt as _;
-        let root = crate::test_scratch::scratch("nextest_lane", "atomic_config");
-        let path = root.join("config.toml");
-        let first = GeneratedEngineConfig::write(console, &path, b"old = true\n").unwrap();
-        let second = GeneratedEngineConfig::write(console, &path, b"new = true\n").unwrap();
-        assert_ne!(first.path, second.path);
-        assert_eq!(
-            std::fs::read_to_string(&first.path).unwrap(),
-            "old = true\n"
-        );
-        assert_eq!(
-            std::fs::read_to_string(&second.path).unwrap(),
-            "new = true\n"
-        );
-        for config in [&first, &second] {
-            assert_eq!(
-                std::fs::metadata(&config.path)
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o600
-            );
-        }
-        drop(first);
-        drop(second);
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
-    }
+    use crate::check_cmd::TerminationCause;
+    use crate::check_cmd::prepare::{NO_UNIVERSE_SELECTORS, PreparedResolution, verify_lane_with};
+    use crate::test_runner::hash_file;
 
     fn planned(declaration: crate::profile::SweepDecl) -> PlannedSweep {
         PlannedSweep::resolve(declaration, false)
@@ -1520,7 +783,7 @@ mod nextest_lane_tests {
         let terminal = r#"{"reason":"build-finished","success":true}"#;
         let stdout = format!("cargo text\n{terminal}\nlater record\n{terminal}");
         let mut seen = Vec::new();
-        nextest_lane_artifacts(&stdout, crate::check_cmd::Digests::READ, |line| {
+        nextest_lane_artifacts(&stdout, Digests::READ, |line| {
             seen.push(line.to_owned());
             Ok(())
         })
@@ -1574,8 +837,7 @@ mod nextest_lane_tests {
             ),
             r#"{"reason":"build-finished","success":true}"#,
         );
-        let art =
-            nextest_lane_artifacts(&stdout, crate::check_cmd::Digests::READ, |_| Ok(())).unwrap();
+        let art = nextest_lane_artifacts(&stdout, Digests::READ, |_| Ok(())).unwrap();
         let fp = art.runtime_fingerprint.clone().unwrap();
         assert!(
             fp.iter()
@@ -1617,89 +879,6 @@ mod nextest_lane_tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("launch envelope"), "{err}");
-    }
-
-    // The sweep env must reach the engine's test processes, which only read
-    // cargo's `[env]` table. Every entry is forced (a sweep value beats an
-    // inherited one, as `Command::env` does on the libtest lanes), awkward
-    // keys and values survive quoting, and the hold variables and the
-    // orphan-reap token come from the final child policy.
-    #[test]
-    fn the_sweep_env_renders_as_a_forced_cargo_env_table() {
-        let console = &crate::output::ConsoleSession::new();
-        use crate::child_env::{
-            CAPABILITY_ENV, EXEC_ENV, LEASE_MARKER_ENV, RUSTC_INFO_CACHE_ENV, TEST_RUN_ENV,
-        };
-
-        let pairs = [
-            ("BROKKR_TEST_PLATFORM", "1"),
-            ("WEIRD.KEY", "a \"quoted\" value"),
-            (CAPABILITY_ENV, "stale"),
-            (TEST_RUN_ENV, "stale"),
-            (EXEC_ENV, ""),
-            (RUSTC_INFO_CACHE_ENV, "1"),
-            (LEASE_MARKER_ENV, "legacy"),
-        ];
-        let body = sweep_env_config_body(console, &pairs);
-        let parsed: toml::Table = toml::from_str(&body).unwrap();
-        let env = parsed["env"].as_table().unwrap();
-        let platform = env["BROKKR_TEST_PLATFORM"].as_table().unwrap();
-        assert_eq!(platform["value"].as_str(), Some("1"));
-        assert_eq!(platform["force"].as_bool(), Some(true));
-        assert_eq!(platform["relative"].as_bool(), Some(false));
-        assert_eq!(
-            env["WEIRD.KEY"]["value"].as_str(),
-            Some("a \"quoted\" value")
-        );
-        assert_eq!(env[LEASE_MARKER_ENV]["value"].as_str(), Some("legacy"));
-        let without_overrides: toml::Table =
-            toml::from_str(&sweep_env_config_body(console, &[])).unwrap();
-        let baseline = without_overrides["env"].as_table().unwrap();
-        for key in [CAPABILITY_ENV, TEST_RUN_ENV, RUSTC_INFO_CACHE_ENV] {
-            assert_eq!(env.get(key), baseline.get(key), "{key}: {body}");
-        }
-        // Each rendering allocates its own cohort if the test holds a lock.
-        assert_eq!(env.contains_key(EXEC_ENV), baseline.contains_key(EXEC_ENV));
-        assert_ne!(
-            env.get(EXEC_ENV).and_then(|entry| entry["value"].as_str()),
-            Some("")
-        );
-    }
-
-    /// The engine ORs the filtersets it is given (nextest-runner's
-    /// `BinaryFilter::check_match` folds them with `logic_or`), so disjoint
-    /// qualified skips given one filterset each admit everything: a test
-    /// excluded by one skip is admitted by the other's negation. They must be
-    /// ONE filterset, the conjunction of the negations.
-    #[test]
-    fn qualified_skips_are_one_conjunction_of_negations() {
-        use crate::profile::{Filter, FilterKind, FilterOrigin};
-        let skip = |package: &str, pattern: &str| Filter {
-            kind: FilterKind::Skip,
-            pattern: pattern.into(),
-            package: Some(package.into()),
-            origin: FilterOrigin::Entry("e".into()),
-        };
-        let empty: [Filter; 0] = [];
-        assert_eq!(qualified_skips_filterset(empty.iter()).unwrap(), None);
-        let one = [skip("a", "slow")];
-        assert_eq!(
-            qualified_skips_filterset(one.iter()).unwrap().as_deref(),
-            Some("(not (package(a) & test(~slow)))")
-        );
-        let both = [skip("a", "slow"), skip("b", "flaky")];
-        let both = qualified_skips_filterset(both.iter()).unwrap().unwrap();
-        assert_eq!(
-            both,
-            "(not (package(a) & test(~slow))) & (not (package(b) & test(~flaky)))"
-        );
-        assert!(
-            !both.contains('|'),
-            "no alternative: every skip must hold: {both}"
-        );
-        // The interpolation rule still holds for every entry.
-        let invalid = [skip("a", "slow"), skip("b", "has space")];
-        assert!(qualified_skips_filterset(invalid.iter()).is_err());
     }
 
     /// A one-package workspace laid out under `root`: its `cargo metadata`
@@ -1801,7 +980,7 @@ mod nextest_lane_tests {
                     // One second: the cap the synthesized config carries.
                     ceiling: std::time::Duration::from_secs(1),
                 },
-                crate::check_cmd::Digests::READ,
+                Digests::READ,
             )
             .unwrap()
         };
@@ -1827,7 +1006,7 @@ mod nextest_lane_tests {
         assert_eq!(prepared.enumerated, 1);
         let np = prepared.nextest.as_ref().expect("an engine lane");
         let tap = LaneTap::new(0);
-        let timed_out = run_nextest_engine(console, "engine", Some(1), np, &tap).unwrap_err();
+        let timed_out = run::run_nextest_engine(console, "engine", Some(1), np, &tap).unwrap_err();
         assert!(matches!(timed_out, DevError::ReportedDiagnostic(_)));
         assert_eq!(
             tap.decisive_termination().map(|t| t.cause),
@@ -1867,7 +1046,7 @@ mod nextest_lane_tests {
             quick.target_exclusions,
             [crate::profile::TargetName::new("held_out")]
         );
-        let passed = run_nextest_engine(
+        let passed = run::run_nextest_engine(
             console,
             "engine",
             Some(1),
@@ -1927,7 +1106,7 @@ mod nextest_lane_tests {
                     build_platforms: build_platforms(console, &root, &[], None).unwrap(),
                     ceiling: std::time::Duration::from_secs(1),
                 },
-                crate::check_cmd::Digests::READ,
+                Digests::READ,
             )
             .err()
             .map(|e| e.to_string())
@@ -1939,54 +1118,6 @@ mod nextest_lane_tests {
         assert!(
             stale.contains("matches no integration-test target"),
             "got: {stale}"
-        );
-    }
-
-    #[test]
-    fn only_sigkill_during_shutdown_can_be_an_interruption() {
-        use nextest_runner::config::elements::SlowTimeoutResult;
-        let aborted = |signal| ExecutionResultDescription::Fail {
-            failure: FailureDescription::Abort {
-                abort: AbortDescription::UnixSignal { signal, name: None },
-            },
-            leaked: false,
-        };
-        assert_eq!(
-            engine_result(&aborted(libc::SIGKILL), true),
-            (TestResult::Interrupted, None)
-        );
-        assert_eq!(
-            engine_result(&aborted(libc::SIGKILL), false),
-            (TestResult::Failed, Some(libc::SIGKILL)),
-        );
-        assert_eq!(
-            engine_result(&aborted(libc::SIGABRT), true),
-            (TestResult::Failed, Some(libc::SIGABRT)),
-        );
-        assert_eq!(
-            engine_result(&aborted(libc::SIGSEGV), true),
-            (TestResult::Failed, Some(libc::SIGSEGV)),
-        );
-        let exited = ExecutionResultDescription::Fail {
-            failure: FailureDescription::ExitCode { code: 101 },
-            leaked: false,
-        };
-        assert_eq!(engine_result(&exited, true), (TestResult::Failed, None));
-        let lenient = ExecutionResultDescription::Timeout {
-            result: SlowTimeoutResult::Pass,
-        };
-        assert_eq!(engine_result(&lenient, false), (TestResult::TimedOut, None));
-        assert_eq!(
-            engine_result(&ExecutionResultDescription::Pass, true),
-            (TestResult::Ok, None)
-        );
-        assert_eq!(
-            cancel_cause(Some(CancelReason::TestFailureImmediate)),
-            TerminationCause::FailFast
-        );
-        assert_eq!(
-            cancel_cause(Some(CancelReason::ReportError)),
-            TerminationCause::EngineError
         );
     }
 }

@@ -139,10 +139,10 @@ impl Phase {
         }
     }
 
-    pub(crate) fn judges_lint(self, lint: &crate::config::check::LintName) -> bool {
+    pub(crate) fn judges_lint(self, lint: &crate::config::lints::LintName) -> bool {
         match self {
-            Self::Rustdoc => lint.tool() == crate::config::check::LintTool::Rustdoc,
-            Self::Clippy => lint.tool() != crate::config::check::LintTool::Rustdoc,
+            Self::Rustdoc => lint.tool() == crate::config::lints::LintTool::Rustdoc,
+            Self::Clippy => lint.tool() != crate::config::lints::LintTool::Rustdoc,
             _ => false,
         }
     }

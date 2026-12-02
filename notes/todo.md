@@ -159,7 +159,7 @@ only cost is growth. Surfaced while working the parallel-lane tail.
 
 ### The nextest lane inherits nextest-runner's cargo config loader (2026-11-20)
 
-`src/check_cmd/nextest_lane.rs` hands the cargo config chain to nextest-runner
+`src/check_cmd/nextest_lane/engine_config.rs` hands the cargo config chain to nextest-runner
 as explicit files, and nextest-runner's own loader differs from cargo's: it
 canonicalizes every file, so a `relative = true` `[env]` value or a relative
 runner in a symlinked `.cargo/config.toml` anchors under the link's target, and

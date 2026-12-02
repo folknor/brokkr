@@ -7,8 +7,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::diagnostics::{clippy_args, doc_args};
+use super::selection::ForwardedArgs;
 use super::support::pre_build_args;
 use super::*;
+use crate::profile::PlannedSweep;
 
 /// The one request a sweep's own selection runs as in `phase`.
 fn only_run(

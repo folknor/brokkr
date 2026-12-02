@@ -1042,7 +1042,7 @@ mod coverage_tests {
         libtest_extra: &[&str],
     ) -> super::Lanes<Option<super::super::PreparedLane>> {
         let b = super::super::test_binary_for_tests("core", "test", "suite");
-        let mut p = super::super::PreparedLane::bare(super::super::LaneEnv::default());
+        let mut p = super::super::PreparedLane::bare(crate::check_cmd::prepare::LaneEnv::default());
         p.libtest_extra = libtest_extra.iter().map(|a| (*a).to_owned()).collect();
         p.resolutions.push(super::super::PreparedResolution {
             resolution: None,

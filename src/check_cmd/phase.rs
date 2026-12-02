@@ -800,7 +800,7 @@ fn run_prepare_phase(
         &info.member_manifests,
     );
     let target_dir = info.target_dir;
-    let allow_flags = crate::config::check::test_phase_allow_flags(a.lints);
+    let allow_flags = crate::config::lints::test_phase_allow_flags(a.lints);
     let universe_selectors = universe_selectors(a.tested());
     let inputs = LaneInputs {
         project: a.project.clone(),
@@ -1062,7 +1062,7 @@ fn finish_build_phases(
                 console,
                 a.project_root,
                 &a.selections.members,
-                &crate::config::check::test_phase_allow_flags(a.lints),
+                &crate::config::lints::test_phase_allow_flags(a.lints),
                 a.commands,
             )
         })?;

@@ -484,8 +484,9 @@ mod tests {
         use super::isolated_timeout_records;
         use crate::check_cmd::{
             AccountingPlan, Detail, Inventory, JournalRecord, LaneIdx, LaneKind, LaneRecord,
-            ObsEvent, Outcome, PairId, Resolution, StreamOrigin, reconcile,
+            Outcome, PairId, Resolution, StreamOrigin, reconcile,
         };
+        use crate::test_runner::ObsEvent;
         let a = case("a", "/a/suite", false);
         let b = case("b", "/b/suite", false);
         let pair = |c: &IsolatedCase| PairId {

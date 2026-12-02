@@ -1338,7 +1338,7 @@ fn list_direct_binaries(
 /// of link-search directories (dylibs a build script placed there), which no
 /// artifact stream names. A serial or doc-only lane comes here only when its
 /// harnesses cannot go through the shim; otherwise its own `cargo test` build
-/// is held to the plan when it finishes ([`super::GateCheck`]), the same comparison
+/// is held to the plan when it finishes ([`super::serial_lane::GateCheck`]), the same comparison
 /// over the build that actually executes, and nothing is rebuilt first.
 ///
 /// `support` is what the lane's `build_packages` pre-builds just produced
@@ -2318,6 +2318,7 @@ mod prepare_tests {
     use super::super::*;
     use super::universe::universe_from_binaries;
     use super::*;
+    use crate::check_cmd::test_phase::{LaneArgs, TestAllowNotes, run_test_lane};
     use crate::profile::{DeclaredFilter, FilterKind};
 
     /// A snapshot names exactly the files whose content moved.

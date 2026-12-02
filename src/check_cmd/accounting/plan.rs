@@ -932,7 +932,6 @@ mod doctest_selection_tests {
         clippy::too_many_lines,
         clippy::useless_vec
     )]
-    use super::super::super::*;
     use super::*;
 
     #[test]
