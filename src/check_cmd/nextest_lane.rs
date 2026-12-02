@@ -705,7 +705,7 @@ pub(crate) struct NextestBuild<'a> {
 #[allow(clippy::too_many_lines)]
 // Preparation and execution share this assembly and its retained TestList;
 // execution must never set up or enumerate a second engine selection.
-pub(crate) fn assemble_nextest_lane(
+fn assemble_nextest_lane(
     console: &ConsoleSession,
     inputs: &LaneInputs<'_>,
     sweep: &PlannedSweep,
@@ -927,20 +927,20 @@ pub(crate) fn assemble_nextest_lane(
 /// Preparation alone turns it into a [`PreparedLane`]
 /// (`PreparedLane::from_nextest`), so the generic lane record has one
 /// constructor for every lane kind.
-pub(crate) struct NextestAssembly {
+struct NextestAssembly {
     /// The retained engine selection; execution never lists again.
-    pub(crate) engine: NextestPrepared,
+    engine: NextestPrepared,
     /// The lane's one cargo selection.
-    pub(crate) selection: Vec<String>,
+    selection: Vec<String>,
     /// Every binary the lane runs, excluded ones left out, with what the
     /// engine selected and ignored in it.
-    pub(crate) binaries: Vec<PreparedBinary>,
+    binaries: Vec<PreparedBinary>,
     /// Test binaries the build produced before any narrowing.
-    pub(crate) enumerated: usize,
+    enumerated: usize,
     /// The runtime index's fingerprint, for the lane's re-verification.
-    pub(crate) runtime_fingerprint: Option<Vec<String>>,
+    runtime_fingerprint: Option<Vec<String>>,
     /// The Cargo TESTNAME the lane was listed with.
-    pub(crate) test_name: Option<String>,
+    test_name: Option<String>,
 }
 
 /// The terminal verdict and, for a Unix abort classified as failed, its signal.
@@ -1760,8 +1760,10 @@ mod nextest_lane_tests {
     /// a lane whose tests finish passes.
     ///
     /// Both selections use private generated config files, so concurrent
-    /// preparation cannot substitute another selection's environment.
+    /// preparation cannot substitute another selection's environment. Each
+    /// lane runs from the record preparation builds out of the assembly.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn a_real_engine_run_reports_its_timeout() {
         let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("nextest_lane", "real_engine");
@@ -1811,15 +1813,16 @@ mod nextest_lane_tests {
             ..Default::default()
         });
         // Preparation accepts the assembly as the lane record execution reads.
-        let prepared = PreparedLane::from_nextest(&LaneEnv::default(), &sweep, assemble(&sweep));
+        let assembled = assemble(&sweep);
+        let fingerprint = assembled.runtime_fingerprint.clone();
+        assert!(fingerprint.is_some());
+        let prepared = PreparedLane::from_nextest(&LaneEnv::default(), &sweep, assembled);
         assert_eq!(
             prepared.resolutions[0].binaries[0].selected,
             ["fast", "slow"]
         );
         assert_eq!(prepared.resolutions[0].selection, ["-p", "core"]);
-        assert!(prepared.runtime_fingerprint.is_some());
-        assert_eq!(prepared.target_exclusions, sweep.filters.exclude);
-        assert_eq!(prepared.include_ignored, sweep.filters.include_ignored);
+        assert_eq!(prepared.runtime_fingerprint, fingerprint);
         assert!(prepared.libtest_extra.is_empty(), "no Cargo TESTNAME given");
         assert_eq!(prepared.enumerated, 1);
         let np = prepared.nextest.as_ref().expect("an engine lane");
@@ -1845,7 +1848,25 @@ mod nextest_lane_tests {
             },
             ..sweep.declaration().clone()
         });
-        let quick = PreparedLane::from_nextest(&LaneEnv::default(), &fast, assemble(&fast));
+        // The record takes the TESTNAME from the assembly, and the ignored
+        // mode and the exclusions its re-verification holds out from the sweep.
+        let mut assembled = assemble(&fast);
+        assembled.test_name = Some("fast".into());
+        let recorded = planned(crate::profile::SweepDecl {
+            filters: crate::profile::LaneFilters {
+                include_ignored: true,
+                exclude: vec![crate::profile::TargetName::new("held_out")],
+                ..fast.filters.clone()
+            },
+            ..fast.declaration().clone()
+        });
+        let quick = PreparedLane::from_nextest(&LaneEnv::default(), &recorded, assembled);
+        assert_eq!(quick.libtest_extra, ["fast"]);
+        assert!(quick.include_ignored);
+        assert_eq!(
+            quick.target_exclusions,
+            [crate::profile::TargetName::new("held_out")]
+        );
         let passed = run_nextest_engine(
             console,
             "engine",

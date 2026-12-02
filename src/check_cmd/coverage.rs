@@ -1,8 +1,9 @@
 //! Policy coverage - the half of the `coverage` phase that makes
 //! `certifies = "complete"` mean every test the profile could run is either
 //! selected by some lane or legitimately excluded. The policy report
-//! ([`report_policy`]) runs only under a complete profile, after the test
-//! phase, and reads nothing but the plan the `prepare` phase wrote (see
+//! ([`report_policy`]) runs only under a complete profile, after preparation
+//! and any test execution (a run whose test phase never started still gets
+//! it), and reads nothing but the plan the `prepare` phase wrote (see
 //! `accounting` for the other half, and `prepare` for where the plan comes
 //! from). Filter liveness is judged earlier, during preparation: from the
 //! policy universes under a complete claim ([`judge_policy_universes`]), from

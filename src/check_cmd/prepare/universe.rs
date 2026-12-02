@@ -199,7 +199,7 @@ pub(crate) struct Universe {
 /// lanes, and are audited through their selections), listed
 /// `--include-ignored` with no filters, and `--ignored` for the ignored
 /// subset: built by [`build_universe`], listed by [`list_universe`].
-pub(crate) struct UniverseBuilt {
+pub(super) struct UniverseBuilt {
     binaries: Vec<TestBinary>,
     index: BuildRuntimeIndex,
 }
