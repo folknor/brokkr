@@ -91,7 +91,7 @@ dispatch.
 
 ### Speculative - wait for the trigger
 
-#### v12→v13 `DELETE FROM run_kv WHERE key IN (…)` list
+#### v12→v13 `DELETE FROM run_kv WHERE key IN (...)` list
 30 hardcoded meta key names. The TODO suggested generating from a
 code-level list, but historic migrations are frozen - changing code
 would not affect v12 databases, so the list has to stay literal.

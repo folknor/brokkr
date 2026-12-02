@@ -8,7 +8,7 @@ use super::{
 
 crate::policy::declare! {
     RESULT_TABLE_POLICIES in "src/bench/results/table.rs" {
-        /// Widest a params or env cell grows before it is cut with `…`.
+        /// Widest a params or env cell grows before it is cut with `...`.
         const CELL_MAX: Chars(usize) = 40;
         "Bench results cell width";
     }
@@ -18,8 +18,8 @@ fn cut(text: String) -> String {
     if text.chars().count() <= CELL_MAX {
         return text;
     }
-    let mut out: String = text.chars().take(CELL_MAX - 1).collect();
-    out.push('…');
+    let mut out: String = text.chars().take(CELL_MAX - 3).collect();
+    out.push_str("...");
     out
 }
 

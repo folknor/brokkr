@@ -18,7 +18,7 @@
 //! that runs everywhere.
 //!
 //! CLAUDE.md carries a parallel list of these files annotated "**read when**
-//! …". That list is prose and nothing verifies it; [`TOPICS`] is the executable
+//! ...". That list is prose and nothing verifies it; [`TOPICS`] is the executable
 //! version, and `include_str!` means a renamed or deleted doc breaks the build
 //! rather than rotting silently.
 

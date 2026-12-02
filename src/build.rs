@@ -993,7 +993,7 @@ fn build_selection(config: &BuildConfig, target: Target<'_>) -> Vec<String> {
 /// Extract compiler diagnostics from `--message-format=json` stdout and print
 /// the rendered messages.  With JSON message format, cargo sends the actual
 /// error details (file, line, message) as JSON to stdout - stderr only contains
-/// the "Compiling…" progress lines and the final summary.
+/// the "Compiling..." progress lines and the final summary.
 ///
 /// Warnings go through [`crate::output::ConsoleSession::warn`]. Keep rustc's original rendered text
 /// for every other level on the error channel, which participates in held

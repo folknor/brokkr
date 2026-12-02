@@ -49,7 +49,7 @@ struct TableWidths {
 }
 
 /// Max width for the `args` column - anything longer gets truncated
-/// with `…`. Picked to keep a full table row under ~120 columns on
+/// with `...`. Picked to keep a full table row under ~120 columns on
 /// typical command shapes.
 const ARGS_MAX_WIDTH: usize = 40;
 
@@ -83,8 +83,8 @@ fn format_env_summary(env: &std::collections::BTreeMap<String, String>) -> Strin
     if joined.chars().count() <= ENV_MAX_WIDTH {
         joined
     } else {
-        let mut out: String = joined.chars().take(ENV_MAX_WIDTH - 1).collect();
-        out.push('…');
+        let mut out: String = joined.chars().take(ENV_MAX_WIDTH - 3).collect();
+        out.push_str("...");
         out
     }
 }
@@ -110,7 +110,7 @@ fn common_uppercase_prefix<'a>(keys: impl IntoIterator<Item = &'a str>) -> Optio
 /// Show the captured brokkr argv as a compact argument list. New rows store
 /// JSON arrays, so each argument boundary survives spaces and punctuation;
 /// old rows keep their original joined string. Truncated to
-/// [`ARGS_MAX_WIDTH`] chars with a trailing `…`.
+/// [`ARGS_MAX_WIDTH`] chars with a trailing `...`.
 fn format_args_summary(row: &StoredRow) -> String {
     if !row.brokkr_args.is_empty() {
         return truncate_args(&format_brokkr_argv(&row.brokkr_args));
@@ -179,13 +179,13 @@ fn format_cli_args_summary(cli_args: &str) -> String {
 }
 
 /// Truncate a joined args string to [`ARGS_MAX_WIDTH`] chars, appending a
-/// trailing `…` marker when it overflows.
+/// trailing `...` marker when it overflows.
 fn truncate_args(joined: &str) -> String {
     if joined.chars().count() <= ARGS_MAX_WIDTH {
         joined.to_owned()
     } else {
-        let mut out: String = joined.chars().take(ARGS_MAX_WIDTH - 1).collect();
-        out.push('…');
+        let mut out: String = joined.chars().take(ARGS_MAX_WIDTH - 3).collect();
+        out.push_str("...");
         out
     }
 }
@@ -553,7 +553,7 @@ mod tests {
         let long = "a".repeat(ARGS_MAX_WIDTH + 5);
         let out = truncate_args(&long);
         assert_eq!(out.chars().count(), ARGS_MAX_WIDTH);
-        assert!(out.ends_with('…'));
+        assert!(out.ends_with("..."));
     }
 
     // -----------------------------------------------------------------------

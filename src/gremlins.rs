@@ -208,6 +208,8 @@ const GREMLINS: &[(char, &str, &str)] = &[
     // Em-dash / en-dash
     ('\u{2013}', "EN DASH", "-"),
     ('\u{2014}', "EM DASH", "-"),
+    // Ellipsis
+    ('\u{2026}', "HORIZONTAL ELLIPSIS", "..."),
     // Typographic single quotes
     ('\u{2018}', "LEFT SINGLE QUOTATION MARK", "'"),
     ('\u{2019}', "RIGHT SINGLE QUOTATION MARK", "'"),
@@ -946,6 +948,17 @@ mod tests {
             ("a-b  \r\nc \t\r\nd\r\ne\r\nf\r\n".to_owned(), 4)
         );
         assert_eq!(fix_str("a\r\nb\u{2028}c\n"), ("a\r\nb\nc\n".to_owned(), 1));
+    }
+
+    #[test]
+    fn ellipsis_is_banned_and_fixed_to_three_dots() {
+        let out = scan_str("// wait\u{2026}\n");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].codepoint, 0x2026);
+        assert_eq!(
+            fix_str("cut \u{2026} here\u{2026}\n"),
+            ("cut ... here...\n".to_owned(), 2)
+        );
     }
 
     #[test]

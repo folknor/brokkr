@@ -265,7 +265,7 @@ pub fn never_escalate() {
 }
 
 /// Put brokkr in its own process group at startup when it is safe to do so,
-/// so brokkr's internal `kill(-pgid, …)` sweeps can never escape *upward*
+/// so brokkr's internal `kill(-pgid, ...)` sweeps can never escape *upward*
 /// into the process group of whatever launched it.
 ///
 /// brokkr is full of group-kills: the deadline / cooperative-SIGTERM paths in
@@ -284,7 +284,7 @@ pub fn never_escalate() {
 ///     interactive-foreground job. `kill(-pgid)` already only reaches our
 ///     subtree, and `setpgid(0, 0)` would be a no-op regardless.
 ///   * Our group is the controlling terminal's foreground group (the
-///     `cmd | brokkr …` pipeline case). Detaching would cut us off from
+///     `cmd | brokkr ...` pipeline case). Detaching would cut us off from
 ///     terminal-delivered SIGINT - the exact mechanism [`SigtermGuard`]
 ///     relies on to forward Ctrl-C to tracked children - and risk SIGTTOU
 ///     on output.

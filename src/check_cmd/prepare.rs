@@ -1879,7 +1879,7 @@ fn build_lane(
 /// before listing it, over what the build step warmed ([`build_profile`]).
 pub(crate) struct CargoPreparer<'a> {
     pub(crate) inputs: LaneInputs<'a>,
-    /// The forwarded `-- …` args, which narrow what a lane selects and so
+    /// The forwarded `-- ...` args, which narrow what a lane selects and so
     /// what it is expected to execute. Empty under a certifying claim.
     pub(crate) extra_args: &'a [String],
     pub(crate) builds: ProfileBuilds,

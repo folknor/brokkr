@@ -537,7 +537,7 @@ pub struct QualifiedSkip {
 }
 
 /// How a profile's tests execute relative to process boundaries. The only
-/// mode is `process`: one `cargo test … -- --exact <name>` invocation per
+/// mode is `process`: one `cargo test ... -- --exact <name>` invocation per
 /// test, giving the fresh-process guarantee (fresh logger, fresh globals)
 /// that CI's nextest provides and a shared-process libtest run cannot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]

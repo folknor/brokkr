@@ -450,7 +450,7 @@ fn filter_liveness(
 /// THE REFERENCE SET IS THE FILTER'S SCOPE, NOT THE LANE'S. A `[[check]]`
 /// filter belongs to one entry and a profile-level filter is declared once
 /// against the profile's whole sweep list, so the author's claim differs:
-/// "this test should not run in this sweep" versus "…in this profile". The
+/// "this test should not run in this sweep" versus "...in this profile". The
 /// latter is satisfied by matching anywhere the profile runs.
 ///
 /// Judging a profile filter per sweep was a real defect, not a strictness

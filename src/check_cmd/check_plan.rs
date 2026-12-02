@@ -1657,7 +1657,7 @@ fn reject_scoped_complete(claim: Claim, packages: &[String]) -> Result<(), DevEr
     Ok(())
 }
 
-/// Trailing `brokkr check -- …` args can change the test invocation without
+/// Trailing `brokkr check -- ...` args can change the test invocation without
 /// becoming part of the declared selection. Libtest filters are reflected in
 /// the lane listing, but cargo-side selectors are not, so a complete claim
 /// rejects all forwarded args before its plan can disagree with execution.
@@ -1668,7 +1668,7 @@ fn reject_scoped_complete(claim: Claim, packages: &[String]) -> Result<(), DevEr
 fn reject_extra_args_complete(claim: Claim, extra_args: &[String]) -> Result<(), DevError> {
     if claim.refuses_trailing_args() && !extra_args.is_empty() {
         return Err(DevError::Config(
-            "trailing `-- …` test args are rejected under `certifies = \
+            "trailing `-- ...` test args are rejected under `certifies = \
              \"complete\"`: they narrow the test run (a libtest `--skip`, a \
              cargo `--lib`) but not the plan built from the sweeps' own \
              filters, so the plan would expect tests that never ran. Use a \

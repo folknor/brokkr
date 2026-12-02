@@ -10,7 +10,7 @@ dependency rules. Each `##` section is one table, addressable by its name:
 ## gremlins
 
 The `[gremlins]` section tunes the scan for banned Unicode (curly quotes,
-dashes, invisible characters) and the `--fix-gremlins` rewrite. Omit the
+dashes, the ellipsis, invisible characters) and the `--fix-gremlins` rewrite. Omit the
 section to scan every default file with the built-in banned set. This example
 sets every key:
 
