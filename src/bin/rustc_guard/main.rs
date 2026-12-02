@@ -997,52 +997,32 @@ mod decision_tests {
     use std::ffi::OsString;
     use std::fs::{self, File, OpenOptions};
     use std::os::fd::AsRawFd;
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::path::Path;
 
     use super::{Decision, Nonce, PrivateDir, ProtocolPaths, Refusal, decide_with, protocol};
     use brokkr_child_env as child_env;
 
-    static NEXT_SCRATCH: AtomicU64 = AtomicU64::new(0);
+    brokkr_test_scratch::declare!(SCRATCH, root = ".");
+
     const NONCE: &str = "0123456789abcdef0123456789abcdef";
     const OTHER_NONCE: &str = "fedcba9876543210fedcba9876543210";
 
-    struct Scratch(PathBuf);
+    fn lock_paths(name: &str, auth: Option<&str>) -> ProtocolPaths {
+        let scratch = SCRATCH.dir("decision_tests", name);
+        PrivateDir::create(&scratch).unwrap();
 
-    impl Scratch {
-        fn new() -> Self {
-            let serial = NEXT_SCRATCH.fetch_add(1, Ordering::Relaxed);
-            // Inside the checkout's gitignored `target/`, never the system
-            // temporary directory.
-            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("target")
-                .join("rustc-guard-test-scratch")
-                .join(format!("{}-{serial}", std::process::id()));
-            fs::create_dir_all(&path).unwrap();
-            PrivateDir::create(&path).unwrap();
-            Self(path)
-        }
+        let lock_file = scratch.join(protocol::LOCK_FILE);
+        fs::write(
+            &lock_file,
+            format!("pid=1\nauth={}\n", auth.unwrap_or_default()),
+        )
+        .unwrap();
 
-        fn paths(&self, auth: Option<&str>) -> ProtocolPaths {
-            let lock_file = self.0.join(protocol::LOCK_FILE);
-            fs::write(
-                &lock_file,
-                format!("pid=1\nauth={}\n", auth.unwrap_or_default()),
-            )
-            .unwrap();
-
-            let compile_lock = self.0.join(protocol::COMPILE_LOCK_FILE);
-            File::create(&compile_lock).unwrap();
-            ProtocolPaths {
-                lock_file,
-                compile_lock,
-            }
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            drop(fs::remove_dir_all(&self.0));
+        let compile_lock = scratch.join(protocol::COMPILE_LOCK_FILE);
+        File::create(&compile_lock).unwrap();
+        ProtocolPaths {
+            lock_file,
+            compile_lock,
         }
     }
 
@@ -1083,10 +1063,12 @@ mod decision_tests {
 
     #[test]
     fn missing_compile_lease_fails_open() {
-        let scratch = Scratch::new();
+        let missing = SCRATCH
+            .dir("decision_tests", "missing_compile_lease_fails_open")
+            .join("missing");
         let paths = ProtocolPaths {
-            lock_file: scratch.0.join("missing").join(protocol::LOCK_FILE),
-            compile_lock: scratch.0.join("missing").join(protocol::COMPILE_LOCK_FILE),
+            lock_file: missing.join(protocol::LOCK_FILE),
+            compile_lock: missing.join(protocol::COMPILE_LOCK_FILE),
         };
         let variables = HashMap::new();
         assert!(matches!(
@@ -1097,8 +1079,7 @@ mod decision_tests {
 
     #[test]
     fn an_unheld_lock_admits_with_a_lease() {
-        let scratch = Scratch::new();
-        let paths = scratch.paths(None);
+        let paths = lock_paths("an_unheld_lock_admits_with_a_lease", None);
         let variables = HashMap::new();
         match decide_with_vars(&paths, &variables) {
             Decision::Idle(lease) => drop(lease),
@@ -1108,8 +1089,7 @@ mod decision_tests {
 
     #[test]
     fn an_active_hold_without_a_published_hash_refuses() {
-        let scratch = Scratch::new();
-        let paths = scratch.paths(None);
+        let paths = lock_paths("an_active_hold_without_a_published_hash_refuses", None);
         let lock = hold_exclusive(&paths.lock_file);
         let variables = HashMap::new();
         match decide_with_vars(&paths, &variables) {
@@ -1125,8 +1105,10 @@ mod decision_tests {
     #[test]
     fn a_matching_capability_is_admitted_and_a_different_one_is_refused() {
         let auth = Nonce::parse(NONCE).unwrap().auth_hash();
-        let scratch = Scratch::new();
-        let paths = scratch.paths(Some(auth.as_str()));
+        let paths = lock_paths(
+            "a_matching_capability_is_admitted_and_a_different_one_is_refused",
+            Some(auth.as_str()),
+        );
         let lock = hold_exclusive(&paths.lock_file);
 
         let matching = vars(&[(child_env::CAPABILITY_ENV, NONCE)]);
@@ -1148,8 +1130,7 @@ mod decision_tests {
 
     #[test]
     fn empty_manual_override_does_not_bypass_a_live_hold() {
-        let scratch = Scratch::new();
-        let paths = scratch.paths(None);
+        let paths = lock_paths("empty_manual_override_does_not_bypass_a_live_hold", None);
         let lock = hold_exclusive(&paths.lock_file);
         let variables = vars(&[(child_env::CARGO_OVERRIDE_ENV, "")]);
         match decide_with_vars(&paths, &variables) {

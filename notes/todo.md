@@ -150,16 +150,20 @@ would churn every litehtml/sluggrs invocation in CI and docs.
 
 ## Backlog
 
-### The rustc guard's tests write scratch under `target/` (2026-12-02)
+### Bind `LockLayout` to its validated directory (2026-12-02)
 
-The guard's unit tests (`Scratch` in `src/bin/rustc_guard/main.rs`) make
-their directories at `target/rustc-guard-test-scratch/PID-SERIAL` instead
-of through `brokkr_test_scratch`, the one allocator every member's tests
-are meant to use. Each is removed on drop, but the parent stays, and its
-name sits in Cargo's target namespace, so `--profile rustc-guard-test-scratch` would
-build into it: the collision test scratch left `target/` to avoid. The
-guard is a bin of the root package, so the root package's owner is
-reachable from its tests.
+`brokkr_lock::layout` takes a `LockLayout` and a separately passed directory,
+documented as having to come from that layout. Binding them as one opened
+handle would make a mismatched directory unrepresentable. No caller mismatches
+them today; this is API hardening.
+
+### Publish the sibling-facing crates once a sibling depends on them (2026-12-02)
+
+`brokkr-marker-fifo` and `brokkr-test-scratch` are `publish = false`; siblings
+take them by path or git dependency, which is fragile against a moving master.
+Publishing needs crate names and a release cadence. A published crate can
+depend only on published crates, so each stays dependency-free of internal
+brokkr crates. The marker FIFO's wire version is separate from crate semver.
 
 ### `clean --cargo` layouts no current selector reaches (2026-12-02)
 
