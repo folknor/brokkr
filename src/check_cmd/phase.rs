@@ -20,19 +20,19 @@ use std::path::{Path, PathBuf};
 use crate::build;
 use crate::cargo_filter;
 use crate::cargo_json;
-use crate::diagnostic::{Diagnostic, Owner, OwnerIndex};
 use crate::config::{
-    Cadence, Certifies, CheckEntry, Claim, DependencyRule, GremlinsConfig, HeaderConfig, LintSweep, LintsConfig,
-    ManifestConfig, RustdocConfig, QuarantineEntry, ScriptCheck, SitedAllow,
-    Stage, TestConfig, TextlintRule,
+    Cadence, Certifies, CheckEntry, Claim, DependencyRule, GremlinsConfig, HeaderConfig, LintSweep,
+    LintsConfig, ManifestConfig, QuarantineEntry, RustdocConfig, ScriptCheck, SitedAllow, Stage,
+    TestConfig, TextlintRule,
 };
-use crate::rustflags;
+use crate::diagnostic::{Diagnostic, Owner, OwnerIndex};
 use crate::error::DevError;
 use crate::output;
 use crate::profile::{self, DeclaredFilter, FilterKind, LaneExec, PlannedSweep, Threads};
 use crate::project::Project;
-use crate::scope;
 use crate::rustc_text::{self, BlockKind, Level};
+use crate::rustflags;
+use crate::scope;
 use crate::test_runner;
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -98,13 +98,16 @@ pub(crate) fn cmd_check(
     let plan = match plan {
         Ok(plan) => plan,
         Err(error) => {
-            recording.finish(console, runtime_budget::Outcome {
-                profile: profile_name,
-                scope: runtime_budget::Scope::Planning,
-                passed: false,
-                elapsed: started.elapsed(),
-                policy: runtime_policy,
-            });
+            recording.finish(
+                console,
+                runtime_budget::Outcome {
+                    profile: profile_name,
+                    scope: runtime_budget::Scope::Planning,
+                    passed: false,
+                    elapsed: started.elapsed(),
+                    policy: runtime_policy,
+                },
+            );
             return Err(error);
         }
     };
@@ -247,20 +250,26 @@ pub(crate) fn cmd_check(
         runtime_budget::Scope::Prose
     } else if certifies == Some(Certifies::Partial) || !skip_phases.is_empty() {
         runtime_budget::Scope::Partial
-    } else if !features.is_empty() || no_default_features || !packages.is_empty()
-        || !extra_args.is_empty() || fix_gremlins
+    } else if !features.is_empty()
+        || no_default_features
+        || !packages.is_empty()
+        || !extra_args.is_empty()
+        || fix_gremlins
     {
         runtime_budget::Scope::Scoped
     } else {
         runtime_budget::Scope::Full
     };
-    let budget_failed = recording.finish(console, runtime_budget::Outcome {
-        profile: profile_label.as_deref(),
-        scope: runtime_scope,
-        passed: outcome.is_ok() && stop.is_none(),
-        elapsed,
-        policy: runtime_policy,
-    });
+    let budget_failed = recording.finish(
+        console,
+        runtime_budget::Outcome {
+            profile: profile_label.as_deref(),
+            scope: runtime_scope,
+            passed: outcome.is_ok() && stop.is_none(),
+            elapsed,
+            policy: runtime_policy,
+        },
+    );
     let outcome = if budget_failed {
         run_report.continuation = None;
         run_report.runtime_budget_failed = true;
@@ -341,14 +350,24 @@ pub(crate) fn cmd_check_selected(
 ) -> Result<(), DevError> {
     let recording = runtime_budget::Recording::begin(console, state_root, project_root);
     let started = std::time::Instant::now();
-    let result = run_selected_entries(console, project_root, textlint_rules, script_checks, textlint_names, script_names);
-    recording.finish(console, runtime_budget::Outcome {
-        profile: None,
-        scope: runtime_budget::Scope::Selection,
-        passed: result.is_ok(),
-        elapsed: started.elapsed(),
-        policy: crate::config::CheckRuntimeConfig::default(),
-    });
+    let result = run_selected_entries(
+        console,
+        project_root,
+        textlint_rules,
+        script_checks,
+        textlint_names,
+        script_names,
+    );
+    recording.finish(
+        console,
+        runtime_budget::Outcome {
+            profile: None,
+            scope: runtime_budget::Scope::Selection,
+            passed: result.is_ok(),
+            elapsed: started.elapsed(),
+            policy: crate::config::CheckRuntimeConfig::default(),
+        },
+    );
     result
 }
 
@@ -381,7 +400,10 @@ fn run_selected_entries(
         run_script_checks(console, project_root, &checks, Stage::PreClippy)
     };
     let elapsed = output::format_duration(started.elapsed());
-    if active_check_run().and_then(|run| run.seal_verdict(std::time::Instant::now())).is_some() {
+    if active_check_run()
+        .and_then(|run| run.seal_verdict(std::time::Instant::now()))
+        .is_some()
+    {
         return Err(DevError::ExitCode(WATCHDOG_EXIT_CODE));
     }
     if crate::shutdown::should_unwind()
@@ -392,7 +414,10 @@ fn run_selected_entries(
     }
     // Both halves always run, so every failure is accounted for - not whichever
     // came first, which would hide a script failure behind textlint's.
-    let failed: Vec<DevError> = [textlint, scripts].into_iter().filter_map(Result::err).collect();
+    let failed: Vec<DevError> = [textlint, scripts]
+        .into_iter()
+        .filter_map(Result::err)
+        .collect();
     if failed.is_empty() {
         console.run_msg(&format!("selection passed ({elapsed})"));
         return Ok(());
@@ -419,12 +444,25 @@ fn select_named<T: Clone>(
     name_of: impl Fn(&T) -> &String,
     section: &str,
 ) -> Result<Vec<T>, DevError> {
-    if let Some(missing) = names.iter().find(|n| !entries.iter().any(|e| name_of(e) == *n)) {
+    if let Some(missing) = names
+        .iter()
+        .find(|n| !entries.iter().any(|e| name_of(e) == *n))
+    {
         let known: Vec<&str> = entries.iter().map(|e| name_of(e).as_str()).collect();
-        let known = if known.is_empty() { "none defined".to_owned() } else { known.join(", ") };
-        return Err(DevError::Config(format!("no {section} entry named {missing:?} (known: {known})")));
+        let known = if known.is_empty() {
+            "none defined".to_owned()
+        } else {
+            known.join(", ")
+        };
+        return Err(DevError::Config(format!(
+            "no {section} entry named {missing:?} (known: {known})"
+        )));
     }
-    Ok(entries.iter().filter(|e| names.contains(name_of(e))).cloned().collect())
+    Ok(entries
+        .iter()
+        .filter(|e| names.contains(name_of(e)))
+        .cloned()
+        .collect())
 }
 
 /// The lanes the derived carriers came from.
@@ -621,11 +659,18 @@ fn package_rules_lines(sweeps: &[PlannedSweep], selections: &CheckSelections) ->
                 ExclusionCause::Packages => format!("excluded ({})", not(e.package_notes())),
                 ExclusionCause::Profile(conflict) => format!("excluded ({conflict})"),
             },
-            LaneEntry::Deduped(d) if d.notes().is_empty() => format!("deduped onto {}", label(d.onto())),
+            LaneEntry::Deduped(d) if d.notes().is_empty() => {
+                format!("deduped onto {}", label(d.onto()))
+            }
             LaneEntry::Deduped(d) => {
                 let kept = d.selection().packages().unwrap_or_default();
                 let flags: Vec<String> = kept.iter().map(|p| format!("-p {p}")).collect();
-                format!("deduped onto {} with {} ({})", label(d.onto()), flags.join(" "), not(d.notes()))
+                format!(
+                    "deduped onto {} with {} ({})",
+                    label(d.onto()),
+                    flags.join(" "),
+                    not(d.notes())
+                )
             }
             LaneEntry::NotApplicable(n) => format!("not applicable ({})", n.reason()),
         }
@@ -634,7 +679,13 @@ fn package_rules_lines(sweeps: &[PlannedSweep], selections: &CheckSelections) ->
     for (i, s) in sweeps.iter().enumerate() {
         let entries: Vec<(&str, &LaneEntry)> = phases
             .iter()
-            .filter_map(|p| if p.is_enabled() { p.entry(LaneIdx::new(i)).map(|e| (p.phase().name(), e)) } else { None })
+            .filter_map(|p| {
+                if p.is_enabled() {
+                    p.entry(LaneIdx::new(i)).map(|e| (p.phase().name(), e))
+                } else {
+                    None
+                }
+            })
             .collect();
         // Listed only where the rules actually narrowed something.
         if entries.iter().all(|(_, e)| e.notes().is_empty()) {
@@ -665,7 +716,11 @@ fn package_rules_lines(sweeps: &[PlannedSweep], selections: &CheckSelections) ->
 /// phases saying the same thing sharing one clause.
 fn join_phase_clauses(rendered: Vec<(&str, String)>) -> String {
     if rendered.windows(2).all(|w| w[0].1 == w[1].1) {
-        return rendered.into_iter().next().map(|(_, t)| t).unwrap_or_default();
+        return rendered
+            .into_iter()
+            .next()
+            .map(|(_, t)| t)
+            .unwrap_or_default();
     }
     let mut clauses: Vec<(Vec<&str>, String)> = Vec::new();
     for (name, t) in rendered {
@@ -677,7 +732,11 @@ fn join_phase_clauses(rendered: Vec<(&str, String)>) -> String {
         }
         clauses.push((vec![name], t));
     }
-    clauses.iter().map(|(n, t)| format!("{}: {t}", n.join(", "))).collect::<Vec<_>>().join(" | ")
+    clauses
+        .iter()
+        .map(|(n, t)| format!("{}: {t}", n.join(", ")))
+        .collect::<Vec<_>>()
+        .join(" | ")
 }
 
 /// Name what an ad-hoc CLI-features run inherited, and from where.
@@ -798,8 +857,11 @@ fn log_ruled_out(
     narrate: &Narrator,
 ) {
     for cadence in [Cadence::Gate, Cadence::Off] {
-        let names: Vec<&str> =
-            excluded.iter().filter(|(_, when)| *when == cadence).map(|(name, _)| *name).collect();
+        let names: Vec<&str> = excluded
+            .iter()
+            .filter(|(_, when)| *when == cadence)
+            .map(|(name, _)| *name)
+            .collect();
         if names.is_empty() {
             continue;
         }
@@ -1197,9 +1259,7 @@ fn run_build_phases(
                     console.detail(&line);
                 }
                 outcome.map_err(|error| match error {
-                    TestPhaseFailure::TestsFailed => {
-                        PhaseFailure::Findings(Phase::Test)
-                    }
+                    TestPhaseFailure::TestsFailed => PhaseFailure::Findings(Phase::Test),
                     TestPhaseFailure::Error(other) => other.into(),
                 })
             });
@@ -1236,6 +1296,7 @@ fn run_build_phases(
 /// the test phase does not run). Otherwise it is a lane without an inventory:
 /// the markers go to the run log, since a lane that is unavailable by design
 /// would otherwise warn on every run, and the lane still runs.
+#[allow(clippy::too_many_lines)]
 fn run_prepare_phase(
     console: &ConsoleSession,
     a: &BuildPhaseArgs<'_>,
@@ -1332,7 +1393,12 @@ fn run_prepare_phase(
     };
     runtime_budget::inventory(&prep.plan, paths.is_some());
     if prep.error.is_none() && prep.plan.complete {
-        let executions: usize = prep.plan.lanes.iter().map(|l| l.inventory.executions().len()).sum();
+        let executions: usize = prep
+            .plan
+            .lanes
+            .iter()
+            .map(|l| l.inventory.executions().len())
+            .sum();
         let line = format!(
             "prepare: {}, {} in {}",
             output::count(prep.plan.lanes.len(), "lane"),
@@ -1386,7 +1452,9 @@ fn run_diagnostic_phases(
                 a.sweeps.linted(),
                 &a.selections.clippy,
                 a.lints,
-                Reporter::Check { commands: a.commands },
+                Reporter::Check {
+                    commands: a.commands,
+                },
                 &mut |i| ledger.reach_diagnostics(LaneIdx::new(i)),
                 false,
                 a.diagnostic_serial_builds,
@@ -1403,7 +1471,9 @@ fn run_diagnostic_phases(
                 a.sweeps.linted(),
                 &a.selections.rustdoc,
                 a.lints,
-                Reporter::Check { commands: a.commands },
+                Reporter::Check {
+                    commands: a.commands,
+                },
                 &mut |i| ledger.reach_diagnostics(LaneIdx::new(i)),
                 a.diagnostic_serial_builds,
             )
@@ -1487,7 +1557,11 @@ fn finish_build_phases(
     // Named, not silent - a narrowed run must never look like a full one.
     if !schedule.skips(Phase::ScriptCheck) {
         if schedule.skips(Phase::Test) {
-            let held = a.script_checks.iter().filter(|c| c.stage == Stage::PostTest).count();
+            let held = a
+                .script_checks
+                .iter()
+                .filter(|c| c.stage == Stage::PostTest)
+                .count();
             if held > 0 {
                 console.run_msg(&format!(
                     "script-check: {} skipped (the test phase did not run)",
@@ -1573,7 +1647,10 @@ fn verify_doc_only_rules(
         for s in attempted {
             // Isolation cannot reach a doc-only lane at all (`LaneExec`
             // resolution refuses the combination); delegated threads can.
-            if s.lane_exec().threads().is_some_and(Threads::is_cargo_mediated) {
+            if s.lane_exec()
+                .threads()
+                .is_some_and(Threads::is_cargo_mediated)
+            {
                 return Err(DevError::Config(format!(
                     "sweep '{}' is doc-only but its profile sets `isolation = \"process\"` or \
                      `test_threads`; a doc-only sweep runs serially through cargo's own `--doc` \
@@ -1696,7 +1773,10 @@ fn audit_coverage(
     let (policy, policy_failed) = report_policy(console, plan, sweeps, quarantine);
     let accounting = ExecutionAccounting::of(&recon);
     let continuation = if prepared.test_phase_ran {
-        prepared.paths.as_ref().and_then(|_| build_continuation(plan, &recon, &records))
+        prepared
+            .paths
+            .as_ref()
+            .and_then(|_| build_continuation(plan, &recon, &records))
     } else {
         None
     };
@@ -1704,7 +1784,9 @@ fn audit_coverage(
     // the expected total; the counts line would restate them.
     let restated = !tests_green
         && recon.anomalies.is_empty()
-        && continuation.as_ref().is_some_and(|c| !c.candidates.is_empty());
+        && continuation
+            .as_ref()
+            .is_some_and(|c| !c.candidates.is_empty());
     if prepared.test_phase_ran {
         report_accounting(console, plan, &recon, &accounting, tests_green, restated);
     } else {
@@ -1719,7 +1801,10 @@ fn audit_coverage(
     }
 
     let label = |lane: usize| plan.lane(LaneIdx::new(lane)).map(|l| l.label.clone());
-    let termination = recon.first_termination.as_ref().map(|t| TerminationSummary::of(t, label));
+    let termination = recon
+        .first_termination
+        .as_ref()
+        .map(|t| TerminationSummary::of(t, label));
     let result = if !tests_green {
         Ok(())
     } else if policy_failed || !recon.green() {
@@ -1810,7 +1895,11 @@ fn report_accounting(
         ));
     }
     if tests_green {
-        for x in recon.accounted.iter().filter(|x| x.outcome != Outcome::Passed) {
+        for x in recon
+            .accounted
+            .iter()
+            .filter(|x| x.outcome != Outcome::Passed)
+        {
             let lane = plan.lane(x.id.lane).map_or("?", |l| l.label.as_str());
             let detail = x
                 .detail
@@ -1898,7 +1987,8 @@ fn run_sequential_resolutions(
         // and cargo refuses one before any rustdoc could be declined.
         if sweep.origin.is_derived_carrier()
             && prepared.is_some_and(|p| {
-                !p.doc_required.contains(&Resolution::from_option(resolution.as_deref()))
+                !p.doc_required
+                    .contains(&Resolution::from_option(resolution.as_deref()))
             })
         {
             continue;
@@ -1970,8 +2060,7 @@ fn active_sweeps_resolved(
     // (project root, CLI `-p` scope, forwarded args)
     invocation: (&Path, &[String], &[String]),
 ) -> Result<Vec<PlannedSweep>, DevError> {
-    let sweeps =
-        decide_active_sweeps(check_entries, test_cfg, profile_name, shaping.0, shaping.1)?;
+    let sweeps = decide_active_sweeps(check_entries, test_cfg, profile_name, shaping.0, shaping.1)?;
     // The selection module is the one resolution point for promotion,
     // unification and the forwarded-selector refusals (`selection.rs`).
     resolve_invocation_sweeps(
@@ -1987,10 +2076,7 @@ fn active_sweeps_resolved(
 /// build, and a scoped green is not comparable to the full green (feature
 /// unification changes with the package set), so a
 /// complete profile rejects it before anything compiles.
-fn reject_scoped_complete(
-    claim: Claim,
-    packages: &[String],
-) -> Result<(), DevError> {
+fn reject_scoped_complete(claim: Claim, packages: &[String]) -> Result<(), DevError> {
     if claim.refuses_scoping() && !packages.is_empty() {
         return Err(DevError::Config(
             "package scoping (`-p`) is rejected under `certifies = \"complete\"`: \
@@ -2010,10 +2096,7 @@ fn reject_scoped_complete(
 /// `-p`: this closes the hole for both `--gate` and a `complete`
 /// `default_profile`, and for the ordinary-lane profiles that
 /// `run_isolated_sweep`'s per-sweep guard never covers.
-fn reject_extra_args_complete(
-    claim: Claim,
-    extra_args: &[String],
-) -> Result<(), DevError> {
+fn reject_extra_args_complete(claim: Claim, extra_args: &[String]) -> Result<(), DevError> {
     if claim.refuses_trailing_args() && !extra_args.is_empty() {
         return Err(DevError::Config(
             "trailing `-- …` test args are rejected under `certifies = \
@@ -2051,7 +2134,9 @@ mod phase_outcome_tests {
                 )),
             )
         });
-        assert!(matches!(result, Err(DevError::ReportedDiagnostic(report)) if report.message() == "script-check failed"));
+        assert!(
+            matches!(result, Err(DevError::ReportedDiagnostic(report)) if report.message() == "script-check failed")
+        );
         assert_eq!(phase, Some(Phase::ScriptCheck));
         assert_eq!(diagnostics.len(), 2);
         assert!(diagnostics[1].contains("foreground build failed"));
@@ -2143,7 +2228,10 @@ mod select_named_tests {
         let (result, diagnostics) =
             console.capture_errors(|| selection_failure(console, &failures));
         assert!(matches!(result, Err(DevError::ExitCode(1))));
-        assert_eq!(diagnostics, ["script-check: failing command", "config: scan failed"]);
+        assert_eq!(
+            diagnostics,
+            ["script-check: failing command", "config: scan failed"]
+        );
     }
 
     #[test]
@@ -2214,16 +2302,19 @@ mod ran_labels_tests {
         // A failure in an early convention phase (e.g. gremlins) returns
         // before any sweep runs, so the trailer honestly lists none.
         let sweeps = [sweep("default"), sweep("ffi")];
-        assert!(ledger(&sweeps, &[false, false], &[false, false]).reached_labels(&sweeps).is_empty());
+        assert!(
+            ledger(&sweeps, &[false, false], &[false, false])
+                .reached_labels(&sweeps)
+                .is_empty()
+        );
     }
 }
-
 
 #[cfg(test)]
 mod package_rules_tests {
     #![allow(clippy::unwrap_used)]
 
-    use super::{package_rules_lines, CheckSelections, FeatureOracle};
+    use super::{CheckSelections, FeatureOracle, package_rules_lines};
     use crate::profile::{PlannedSweep, SweepDecl};
 
     fn sweep(label: &str, packages: &[&str], excluded: &[&str]) -> PlannedSweep {
@@ -2325,7 +2416,11 @@ mod complete_rejection_tests {
         // `--gate -- -- --skip expensive_` (or `-- --lib`) narrows the
         // real run but not the plan, so the skipped pairs would stay expected
         // with nothing running them. Rejected before anything compiles.
-        let args = vec!["--".to_owned(), "--skip".to_owned(), "expensive_".to_owned()];
+        let args = vec![
+            "--".to_owned(),
+            "--skip".to_owned(),
+            "expensive_".to_owned(),
+        ];
         let err = reject_extra_args_complete(Claim::new(Some(Certifies::Complete)), &args)
             .unwrap_err()
             .to_string();
@@ -2369,7 +2464,11 @@ mod complete_rejection_tests {
             when,
             note: None,
         };
-        let all = [entry("a", Cadence::Always), entry("g", Cadence::Gate), entry("o", Cadence::Off)];
+        let all = [
+            entry("a", Cadence::Always),
+            entry("g", Cadence::Gate),
+            entry("o", Cadence::Off),
+        ];
         let owed = |certifies| -> Vec<String> {
             super::scripts_for_claim(
                 console,
@@ -2387,7 +2486,6 @@ mod complete_rejection_tests {
     }
 }
 
-
 #[cfg(test)]
 mod continuation_gate_tests {
     #![allow(clippy::unwrap_used)]
@@ -2399,7 +2497,10 @@ mod continuation_gate_tests {
     fn prepared(name: &str, ran: bool, records: &[JournalRecord]) -> Prepared {
         let dir = crate::test_scratch::scratch("phase", name);
         let journal = dir.join("journal.jsonl");
-        let body: String = records.iter().map(|r| serde_json::to_string(r).unwrap() + "\n").collect();
+        let body: String = records
+            .iter()
+            .map(|r| serde_json::to_string(r).unwrap() + "\n")
+            .collect();
         std::fs::write(&journal, body).unwrap();
         let b = test_binary_for_tests("core", "test", "suite");
         let unit = BinaryUnit::of(&b);
@@ -2417,13 +2518,31 @@ mod continuation_gate_tests {
                 artifacts: Vec::new(),
                 unlisted: Vec::new(),
             },
-            ..LaneRecord::empty(LaneIdx::new(0), "default".into(), LaneKind::Serial, "s".into())
+            ..LaneRecord::empty(
+                LaneIdx::new(0),
+                "default".into(),
+                LaneKind::Serial,
+                "s".into(),
+            )
         };
-        let plan = AccountingPlan { run_id: "1700000000000-1".into(), complete: true, lanes: vec![lane], ..AccountingPlan::default() };
+        let plan = AccountingPlan {
+            run_id: "1700000000000-1".into(),
+            complete: true,
+            lanes: vec![lane],
+            ..AccountingPlan::default()
+        };
         let sweeps = [PlannedSweep::from(crate::profile::SweepDecl::default())];
         Prepared {
-            prep: ProfilePrep { plan, lanes: Lanes::from_sweeps(&sweeps, |_, _| None), error: None, dead_filters: Vec::new() },
-            paths: Some(AccountingPaths { plan: dir.join("plan.json"), journal }),
+            prep: ProfilePrep {
+                plan,
+                lanes: Lanes::from_sweeps(&sweeps, |_, _| None),
+                error: None,
+                dead_filters: Vec::new(),
+            },
+            paths: Some(AccountingPaths {
+                plan: dir.join("plan.json"),
+                journal,
+            }),
             test_phase_ran: ran,
             journal_marker_unconfirmed: false,
         }
@@ -2434,14 +2553,17 @@ mod continuation_gate_tests {
     /// test phase started and was killed does.
     #[test]
     fn only_a_run_whose_test_phase_started_has_a_continuation() {
-        let killed = [JournalRecord::LaneStarted { lane: 0 }, JournalRecord::Terminated(Termination {
-            scope: TerminationScope::Run,
-            lane: None,
-            stream: None,
-            cause: TerminationCause::PhaseDeadline,
-            test: None,
-            charged: None,
-        })];
+        let killed = [
+            JournalRecord::LaneStarted { lane: 0 },
+            JournalRecord::Terminated(Termination {
+                scope: TerminationScope::Run,
+                lane: None,
+                stream: None,
+                cause: TerminationCause::PhaseDeadline,
+                test: None,
+                charged: None,
+            }),
+        ];
         assert!(continuation_of(&prepared("gate_ran", true, &killed)).is_some());
         assert!(continuation_of(&prepared("gate_not_ran", false, &killed)).is_none());
     }
@@ -2461,4 +2583,3 @@ mod continuation_gate_tests {
         assert_eq!(phase_sweep_tag(Phase::Clippy, "default"), "clippy default");
     }
 }
-

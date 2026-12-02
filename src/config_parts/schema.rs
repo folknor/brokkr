@@ -10,10 +10,10 @@ use crate::preflight::{FileDigest, TreeDigestVersion, Xxh128};
 use serde::de::{self, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::datasets::registry::{RegisteredFile, SequenceKey};
+use crate::datasets::{Bbox, ElementIdList};
 use crate::error::DevError;
 use crate::project::Project;
-use crate::datasets::{Bbox, ElementIdList};
-use crate::datasets::registry::{RegisteredFile, SequenceKey};
 
 // ---------------------------------------------------------------------------
 // Data structures
@@ -308,7 +308,11 @@ impl MemberCheckConfig {
         Self {
             when: bin.install_feature_check.unwrap_or_default(),
             targets: vec![MemberTarget::Bins],
-            profile: if dev { MemberProfile::Dev } else { MemberProfile::Release },
+            profile: if dev {
+                MemberProfile::Dev
+            } else {
+                MemberProfile::Release
+            },
             skip: Vec::new(),
             only: Some(bin.install.clone()),
         }
@@ -1706,7 +1710,9 @@ pub enum Isolation {
 /// the skip predicate anyway). [`skippable_phase_names`] is that universe, so
 /// `skip_phases = ["coverage"]` cannot load clean and announce a no-op.
 pub fn phase_names() -> impl Iterator<Item = &'static str> {
-    crate::check_cmd::Phase::ALL.into_iter().map(crate::check_cmd::Phase::as_str)
+    crate::check_cmd::Phase::ALL
+        .into_iter()
+        .map(crate::check_cmd::Phase::as_str)
 }
 
 /// The phases a `skip_phases` list may name: every phase the check phase
@@ -1946,7 +1952,9 @@ pub struct DatasetExpect {
     pub diff_snapshots: BTreeMap<DigestPair, DiffVerdict>,
 }
 
-fn deserialize_pair_map<'de, D>(deserializer: D) -> Result<BTreeMap<DigestPair, DiffVerdict>, D::Error>
+fn deserialize_pair_map<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<DigestPair, DiffVerdict>, D::Error>
 where
     D: Deserializer<'de>,
 {
@@ -2190,7 +2198,6 @@ pub struct ResolvedPaths {
 // Loading
 // ---------------------------------------------------------------------------
 
-
 /// The `parallel` key on a `[[check]]` entry: run the sweep's test binaries
 /// concurrently instead of letting cargo run them one after another.
 ///
@@ -2276,14 +2283,18 @@ impl<'de> Deserialize<'de> for BudgetSpec {
                 f.write_str("a positive integer or \"cores\"")
             }
             fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<BudgetSpec, E> {
-                u32::try_from(v)
-                    .map(BudgetSpec::Count)
-                    .map_err(|_| E::custom(format!("budget {v} is out of range; expected a positive integer or \"cores\"")))
+                u32::try_from(v).map(BudgetSpec::Count).map_err(|_| {
+                    E::custom(format!(
+                        "budget {v} is out of range; expected a positive integer or \"cores\""
+                    ))
+                })
             }
             fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<BudgetSpec, E> {
-                u32::try_from(v)
-                    .map(BudgetSpec::Count)
-                    .map_err(|_| E::custom(format!("budget {v} is out of range; expected a positive integer or \"cores\"")))
+                u32::try_from(v).map(BudgetSpec::Count).map_err(|_| {
+                    E::custom(format!(
+                        "budget {v} is out of range; expected a positive integer or \"cores\""
+                    ))
+                })
             }
             fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<BudgetSpec, E> {
                 if v == "cores" {

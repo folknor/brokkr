@@ -124,7 +124,10 @@ impl Phase {
     /// `script_file` beside an included config file) where the tree's dirt
     /// cannot vouch for them.
     pub(super) const fn runs_on_prose_only_tree(self) -> bool {
-        matches!(self, Self::Gremlins | Self::Textlint | Self::Bench | Self::ScriptCheck)
+        matches!(
+            self,
+            Self::Gremlins | Self::Textlint | Self::Bench | Self::ScriptCheck
+        )
     }
 
     pub(super) const fn ceiling(self) -> std::time::Duration {

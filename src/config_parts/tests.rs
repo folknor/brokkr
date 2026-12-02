@@ -17,8 +17,8 @@ mod tests {
         clippy::let_underscore_must_use,
         clippy::useless_vec
     )]
-    use super::*;
     use super::check::{rustflags_target_key, test_phase_allow_flags};
+    use super::*;
 
     #[test]
     fn config_reference_lists_the_parser_section_universe() {
@@ -36,10 +36,21 @@ mod tests {
         let parser_set: std::collections::BTreeSet<_> = SECTIONS
             .iter()
             .copied()
-            .chain(project_config::PROJECT_SECTIONS.iter().map(|section| section.key))
+            .chain(
+                project_config::PROJECT_SECTIONS
+                    .iter()
+                    .map(|section| section.key),
+            )
             .collect();
-        assert_eq!(documented.len(), documented_set.len(), "duplicate documented key");
-        assert_eq!(documented_set, parser_set, "config reference key universe drifted");
+        assert_eq!(
+            documented.len(),
+            documented_set.len(),
+            "duplicate documented key"
+        );
+        assert_eq!(
+            documented_set, parser_set,
+            "config reference key universe drifted"
+        );
     }
 
     fn make_config(hosts: HashMap<String, HostConfig>) -> DevConfig {
@@ -104,13 +115,22 @@ mod tests {
             .collect();
         // `skip_test` is the legacy spelling of `test_code`, rewritten before
         // the rule deserializes, so the rule itself has no such field.
-        assert_eq!(textlint_preset_field("skip_test"), textlint_preset_field("test_code"));
+        assert_eq!(
+            textlint_preset_field("skip_test"),
+            textlint_preset_field("test_code")
+        );
         assert!(rule_fields.iter().all(|field| matches!(
             textlint_preset_field(field),
             Some(TextlintPresetField::List | TextlintPresetField::Scalar)
         )));
-        assert_eq!(textlint_preset_field("paths"), Some(TextlintPresetField::List));
-        assert_eq!(textlint_preset_field("must_scan"), Some(TextlintPresetField::Scalar));
+        assert_eq!(
+            textlint_preset_field("paths"),
+            Some(TextlintPresetField::List)
+        );
+        assert_eq!(
+            textlint_preset_field("must_scan"),
+            Some(TextlintPresetField::Scalar)
+        );
     }
 
     #[test]
@@ -177,7 +197,9 @@ skip_test = false
         assert!(unknown.is_err());
     }
 
-    fn cargo_env_of(src: &str) -> Result<std::collections::BTreeMap<String, crate::cargo_env::Entry>, DevError> {
+    fn cargo_env_of(
+        src: &str,
+    ) -> Result<std::collections::BTreeMap<String, crate::cargo_env::Entry>, DevError> {
         let table: toml::map::Map<String, toml::Value> = toml::from_str(src).unwrap();
         parse_cargo_env(&table, &[])
     }
@@ -189,7 +211,13 @@ skip_test = false
              C = { command = \"c\" }\n",
         )
         .unwrap();
-        assert_eq!(env["A"], crate::cargo_env::Entry { command: "python3 s.py".into(), if_exists: None });
+        assert_eq!(
+            env["A"],
+            crate::cargo_env::Entry {
+                command: "python3 s.py".into(),
+                if_exists: None
+            }
+        );
         assert_eq!(
             env["B"],
             crate::cargo_env::Entry {
@@ -223,7 +251,10 @@ skip_test = false
             toml::from_str("[clippy]\nallow = [\"clippy::unused_async\", \"dead_code\"]").unwrap();
         let cfg = parse_lints(&table).unwrap().unwrap();
         assert_eq!(
-            cfg.allow.iter().map(check::LintName::as_str).collect::<Vec<_>>(),
+            cfg.allow
+                .iter()
+                .map(check::LintName::as_str)
+                .collect::<Vec<_>>(),
             vec!["clippy::unused_async", "dead_code"]
         );
     }
@@ -232,7 +263,10 @@ skip_test = false
     fn clippy_allow_rejects_non_lint_entries() {
         // The list feeds `-A <lint>` argv slots: a leading dash or embedded
         // whitespace is flag smuggling, not a lint name.
-        for bad in ["[clippy]\nallow = [\"-W clippy::pedantic\"]", "[clippy]\nallow = [\" \"]"] {
+        for bad in [
+            "[clippy]\nallow = [\"-W clippy::pedantic\"]",
+            "[clippy]\nallow = [\" \"]",
+        ] {
             let table: toml::map::Map<String, toml::Value> = toml::from_str(bad).unwrap();
             assert!(parse_lints(&table).is_err(), "accepted: {bad}");
         }
@@ -289,7 +323,10 @@ skip_test = false
         .unwrap();
         let cfg = parse_lints(&table).unwrap().unwrap();
         assert_eq!(
-            cfg.allow.iter().map(check::LintName::as_str).collect::<Vec<_>>(),
+            cfg.allow
+                .iter()
+                .map(check::LintName::as_str)
+                .collect::<Vec<_>>(),
             vec!["deprecated", "dead_code"]
         );
         assert_eq!(cfg.allow_exact.len(), 1);
@@ -329,10 +366,7 @@ skip_test = false
         )
         .unwrap();
         let cfg = parse_lints(&table).unwrap().unwrap();
-        assert_eq!(
-            test_phase_allow_flags(&cfg),
-            vec!["-A", "deprecated"]
-        );
+        assert_eq!(test_phase_allow_flags(&cfg), vec!["-A", "deprecated"]);
     }
 
     /// A clippy or rustdoc lint is never raised by a rustc build, so its allow
@@ -394,7 +428,10 @@ stage = "post-test"
         )
         .unwrap();
         let stages: Vec<Stage> = checks.iter().map(|c| c.stage).collect();
-        assert_eq!(stages, vec![Stage::PreClippy, Stage::PreTest, Stage::PostTest]);
+        assert_eq!(
+            stages,
+            vec![Stage::PreClippy, Stage::PreTest, Stage::PostTest]
+        );
     }
 
     const GATE_AND_OFF_SCRIPTS: &str = r#"
@@ -493,14 +530,20 @@ when = "off"
             user,
             &[
                 ("base.toml", "script_check = []\n"),
-                ("brokkr.toml", "include = [\"base.toml\"]\n[[script_check]]\nname = \"fmt\"\n"),
+                (
+                    "brokkr.toml",
+                    "include = [\"base.toml\"]\n[[script_check]]\nname = \"fmt\"\n",
+                ),
             ],
             &[],
         );
         check(
             "replace_mixed_user",
             "script_check = [{ name = \"fmt\", user = true }, 1]\n",
-            &[("brokkr.toml", "[[script_check]]\nname = \"project-check\"\n")],
+            &[(
+                "brokkr.toml",
+                "[[script_check]]\nname = \"project-check\"\n",
+            )],
             &[],
         );
     }
@@ -681,10 +724,7 @@ preset = ["a", "b"]
         // ["b/**", "a/**"]).
         assert_eq!(rules[0].region.as_deref(), Some("code"));
         assert_eq!(rules[0].skip_after.as_deref(), Some("cfg\\(test"));
-        assert_eq!(
-            rules[0].paths,
-            vec!["a/**".to_owned(), "b/**".to_owned()]
-        );
+        assert_eq!(rules[0].paths, vec!["a/**".to_owned(), "b/**".to_owned()]);
     }
 
     #[test]
@@ -716,7 +756,8 @@ preset = ["a", "b"]
 
     #[test]
     fn textlint_keeps_array_precedence_over_malformed_preset_lists() {
-        let rules = textlint_of(r#"
+        let rules = textlint_of(
+            r#"
 [textlint_preset.array]
 paths = ["src/**"]
 
@@ -734,7 +775,9 @@ name = "array last"
 pattern = "p"
 message = "m"
 preset = ["scalar", "array"]
-"#).unwrap();
+"#,
+        )
+        .unwrap();
         assert_eq!(rules[0].paths, ["src/**"]);
         assert_eq!(rules[1].paths, ["src/**"]);
     }
@@ -743,60 +786,74 @@ preset = ["scalar", "array"]
     fn textlint_unreferenced_preset_rejected() {
         // A preset no rule draws on is dead config - reject it, whether
         // or not any rules exist.
-        assert!(textlint_of(
-            "[textlint_preset.unused]\npaths = [\"**\"]\n\n[[textlint]]\n\
+        assert!(
+            textlint_of(
+                "[textlint_preset.unused]\npaths = [\"**\"]\n\n[[textlint]]\n\
              name = \"r\"\npattern = \"p\"\nmessage = \"m\"\npaths = [\"src/**\"]\n"
-        )
-        .is_err());
+            )
+            .is_err()
+        );
         // A defined preset with no `[[textlint]]` at all is also unreferenced.
         assert!(textlint_of("[textlint_preset.lonely]\npaths = [\"**\"]\n").is_err());
         // A referenced preset stays fine.
-        assert!(textlint_of(
-            "[textlint_preset.used]\npaths = [\"**\"]\n\n[[textlint]]\n\
+        assert!(
+            textlint_of(
+                "[textlint_preset.used]\npaths = [\"**\"]\n\n[[textlint]]\n\
              name = \"r\"\npattern = \"p\"\nmessage = \"m\"\npreset = \"used\"\n"
-        )
-        .is_ok());
+            )
+            .is_ok()
+        );
     }
 
     #[test]
     fn textlint_preset_errors() {
         // Unknown preset name.
-        assert!(textlint_of(
-            "[[textlint]]\nname = \"r\"\npattern = \"p\"\nmessage = \"m\"\n\
+        assert!(
+            textlint_of(
+                "[[textlint]]\nname = \"r\"\npattern = \"p\"\nmessage = \"m\"\n\
              paths = [\"**\"]\npreset = \"nope\"\n"
-        )
-        .is_err());
+            )
+            .is_err()
+        );
 
         // A preset may not carry a rule's identity.
-        assert!(textlint_of(
-            "[textlint_preset.p]\npattern = \"x\"\n\n[[textlint]]\nname = \"r\"\n\
+        assert!(
+            textlint_of(
+                "[textlint_preset.p]\npattern = \"x\"\n\n[[textlint]]\nname = \"r\"\n\
              pattern = \"p\"\nmessage = \"m\"\npaths = [\"**\"]\npreset = \"p\"\n"
-        )
-        .is_err());
+            )
+            .is_err()
+        );
 
         // Typo in a preset field is caught even though the rule looks fine.
         assert!(textlint_of("[textlint_preset.p]\nexcludes = [\"x\"]\n").is_err());
 
         // `preset` must be a string or list of strings.
-        assert!(textlint_of(
-            "[textlint_preset.p]\npaths = [\"**\"]\n\n[[textlint]]\nname = \"r\"\n\
+        assert!(
+            textlint_of(
+                "[textlint_preset.p]\npaths = [\"**\"]\n\n[[textlint]]\nname = \"r\"\n\
              pattern = \"p\"\nmessage = \"m\"\npreset = 3\n"
-        )
-        .is_err());
+            )
+            .is_err()
+        );
 
         // A rule drawing no `paths` from anywhere is still rejected.
-        assert!(textlint_of(
-            "[textlint_preset.p]\nregion = \"code\"\n\n[[textlint]]\nname = \"r\"\n\
+        assert!(
+            textlint_of(
+                "[textlint_preset.p]\nregion = \"code\"\n\n[[textlint]]\nname = \"r\"\n\
              pattern = \"p\"\nmessage = \"m\"\npreset = \"p\"\n"
-        )
-        .is_err());
+            )
+            .is_err()
+        );
 
         // `preset` itself never reaches the rule struct's deny_unknown_fields.
-        assert!(textlint_of(
-            "[textlint_preset.p]\npaths = [\"**\"]\n\n[[textlint]]\nname = \"r\"\n\
+        assert!(
+            textlint_of(
+                "[textlint_preset.p]\npaths = [\"**\"]\n\n[[textlint]]\nname = \"r\"\n\
              pattern = \"p\"\nmessage = \"m\"\npreset = \"p\"\n"
-        )
-        .is_ok());
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -835,7 +892,10 @@ preset = ["scalar", "array"]
         let table: toml::map::Map<String, toml::Value> =
             toml::from_str("[gremlins]\ninclude = [\"LICENSE\", \"**/*.txt\"]\n").unwrap();
         let cfg = parse_gremlins(&table).unwrap().unwrap();
-        assert_eq!(cfg.include, vec!["LICENSE".to_owned(), "**/*.txt".to_owned()]);
+        assert_eq!(
+            cfg.include,
+            vec!["LICENSE".to_owned(), "**/*.txt".to_owned()]
+        );
         assert!(cfg.include_set.is_match("LICENSE"));
         assert!(cfg.include_set.is_match("docs/a.txt"));
         assert!(!cfg.include_set.is_match("NOTICE"));
@@ -889,10 +949,9 @@ preset = ["scalar", "array"]
         // A singleton in `allow` that falls inside a `ban` range is now VALID:
         // `allow` wins over `ban` at scan time, so config load must accept it
         // (this is the canonical "ban a block, allow-list exceptions" config).
-        let overlap: toml::map::Map<String, toml::Value> = toml::from_str(
-            "[gremlins]\nallow = [\"U+0450\"]\nban = [\"U+0400..U+04FF\"]\n",
-        )
-        .unwrap();
+        let overlap: toml::map::Map<String, toml::Value> =
+            toml::from_str("[gremlins]\nallow = [\"U+0450\"]\nban = [\"U+0400..U+04FF\"]\n")
+                .unwrap();
         let cfg = parse_gremlins(&overlap).unwrap().unwrap();
         assert!(cfg.allow.contains('\u{0450}'));
         assert!(cfg.ban.contains('\u{0450}'));
@@ -937,7 +996,12 @@ preset = ["scalar", "array"]
     fn target_selection_keys_compose_with_the_entry_rules() {
         // A lib selection is a filter `curated` accepts...
         assert!(parse_check(&check_table("lib_tests = true\ncurated = true\n")).is_ok());
-        assert!(parse_check(&check_table("exclude_tests = [\"slow_*\"]\ncurated = true\n")).is_ok());
+        assert!(
+            parse_check(&check_table(
+                "exclude_tests = [\"slow_*\"]\ncurated = true\n"
+            ))
+            .is_ok()
+        );
         // ...and `--doc` combines with neither selector nor exclusion.
         for body in ["lib_tests = true\n", "exclude_tests = [\"slow\"]\n"] {
             let err = parse_check(&check_table(&format!("doc_only = true\n{body}")))
@@ -977,10 +1041,9 @@ preset = ["scalar", "array"]
         // also what keeps this pin and the parallel lane's workspace promotion
         // from ever being live at once: promotion requires an empty
         // `packages`, so a non-empty one makes them exclusive by construction.
-        let table: toml::map::Map<String, toml::Value> = toml::from_str(
-            "[[check]]\nname = \"daemon\"\nfeature_unification = \"package\"\n",
-        )
-        .unwrap();
+        let table: toml::map::Map<String, toml::Value> =
+            toml::from_str("[[check]]\nname = \"daemon\"\nfeature_unification = \"package\"\n")
+                .unwrap();
         let err = parse_check(&table).unwrap_err().to_string();
         assert!(err.contains("no `packages`"), "got: {err}");
 
@@ -1009,17 +1072,30 @@ preset = ["scalar", "array"]
             parse_check(&table)
         };
         assert_eq!(
-            parse("target = \"x86_64-unknown-linux-musl\"\n").unwrap()[0].target.as_deref(),
+            parse("target = \"x86_64-unknown-linux-musl\"\n").unwrap()[0]
+                .target
+                .as_deref(),
             Some("x86_64-unknown-linux-musl")
         );
         assert!(parse("").unwrap()[0].target.is_none());
         // A host-arch template loads as spelled; planning resolves it.
         assert_eq!(
-            parse("target = \"{host_arch}-unknown-linux-musl\"\n").unwrap()[0].target.as_deref(),
+            parse("target = \"{host_arch}-unknown-linux-musl\"\n").unwrap()[0]
+                .target
+                .as_deref(),
             Some("{host_arch}-unknown-linux-musl")
         );
-        for bad in ["", "custom.json", "../x", "a b", "{host_arch}", "{arch}-unknown-linux-musl"] {
-            let err = parse(&format!("target = \"{bad}\"\n")).unwrap_err().to_string();
+        for bad in [
+            "",
+            "custom.json",
+            "../x",
+            "a b",
+            "{host_arch}",
+            "{arch}-unknown-linux-musl",
+        ] {
+            let err = parse(&format!("target = \"{bad}\"\n"))
+                .unwrap_err()
+                .to_string();
             assert!(err.contains("bare target triple"), "{bad}: {err}");
         }
         let err = parse(
@@ -1049,8 +1125,7 @@ preset = ["scalar", "array"]
         // something, so the coverage phase's alive-check can never see it.
         for field in ["skip", "only"] {
             let table: toml::map::Map<String, toml::Value> =
-                toml::from_str(&format!("[[check]]\nname = \"x\"\n{field} = [\"ser\"]\n"))
-                    .unwrap();
+                toml::from_str(&format!("[[check]]\nname = \"x\"\n{field} = [\"ser\"]\n")).unwrap();
             let err = parse_check(&table).unwrap_err().to_string();
             assert!(err.contains("shorter than 4"), "{field}: {err}");
             assert!(err.contains(field), "{field}: {err}");
@@ -1069,7 +1144,10 @@ preset = ["scalar", "array"]
         )
         .unwrap();
         let err = parse_check(&table).unwrap_err().to_string();
-        assert!(err.contains("rustflags") && err.contains("RUSTFLAGS"), "got: {err}");
+        assert!(
+            err.contains("rustflags") && err.contains("RUSTFLAGS"),
+            "got: {err}"
+        );
     }
 
     #[test]
@@ -1088,7 +1166,10 @@ preset = ["scalar", "array"]
         let table: toml::map::Map<String, toml::Value> =
             toml::from_str("[[check]]\nname = \"sim\"\nrustflags = [\"--cfg\", \"\"]\n").unwrap();
         let err = parse_check(&table).unwrap_err().to_string();
-        assert!(err.contains("blank") && err.contains("rustflags"), "got: {err}");
+        assert!(
+            err.contains("blank") && err.contains("rustflags"),
+            "got: {err}"
+        );
     }
 
     #[test]
@@ -1108,10 +1189,9 @@ preset = ["scalar", "array"]
     fn parse_check_rejects_env_encoded_rustflags() {
         // CARGO_ENCODED_RUSTFLAGS wins over a plain RUSTFLAGS, so a
         // hand-set one would silently defeat the composed flags too.
-        let table: toml::map::Map<String, toml::Value> = toml::from_str(
-            "[[check]]\nname = \"x\"\nenv = { CARGO_ENCODED_RUSTFLAGS = \"x\" }\n",
-        )
-        .unwrap();
+        let table: toml::map::Map<String, toml::Value> =
+            toml::from_str("[[check]]\nname = \"x\"\nenv = { CARGO_ENCODED_RUSTFLAGS = \"x\" }\n")
+                .unwrap();
         let err = parse_check(&table).unwrap_err().to_string();
         assert!(err.contains("CARGO_ENCODED_RUSTFLAGS"), "got: {err}");
     }
@@ -1162,11 +1242,13 @@ preset = ["scalar", "array"]
 
     #[test]
     fn skip_phases_real_phase_accepted_under_partial() {
-        assert!(validate_fragment(
-            "[[check]]\nname = \"all\"\n\n[test.profiles.p]\nsweeps = [\"all\"]\n\
+        assert!(
+            validate_fragment(
+                "[[check]]\nname = \"all\"\n\n[test.profiles.p]\nsweeps = [\"all\"]\n\
              certifies = \"partial\"\nskip_phases = [\"clippy\", \"test\"]\n",
-        )
-        .is_ok());
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -1389,7 +1471,10 @@ capture_env = ["  PBFHOGG*  ", "MALLOC_CONF"]
         let dk = resolved.datasets.get("dk").unwrap();
         assert_eq!(dk.pbf.get("indexed").unwrap().file, "dk-indexed.osm.pbf");
         assert_eq!(
-            dk.bbox.as_ref().map(crate::datasets::Bbox::to_string).as_deref(),
+            dk.bbox
+                .as_ref()
+                .map(crate::datasets::Bbox::to_string)
+                .as_deref(),
             Some("1,2,3,4")
         );
     }
@@ -1430,23 +1515,36 @@ capture_env = ["  PBFHOGG*  ", "MALLOC_CONF"]
         for case in fixtures.case {
             let name = &case.name;
             let hostname = &case.hostname;
-            let table = toml::from_str(&case.config).unwrap_or_else(|error| panic!("{name}: {error}"));
+            let table =
+                toml::from_str(&case.config).unwrap_or_else(|error| panic!("{name}: {error}"));
             let parsed = parse_dev_config(&table);
             if matches!(&case.expected, ExpectedHostSelection::Duplicate) {
                 let Err(DevError::Config(message)) = parsed else {
                     panic!("{name}: expected a duplicate host config error");
                 };
-                assert!(message.contains("is configured both as"), "{name}: {message}");
+                assert!(
+                    message.contains("is configured both as"),
+                    "{name}: {message}"
+                );
                 continue;
             }
 
             let config = parsed.unwrap_or_else(|error| panic!("{name}: {error}"));
             let (raw_section, raw) = raw_host_section(&table, hostname);
             match (case.expected, select_host(&config, hostname)) {
-                (ExpectedHostSelection::Matched { section, data }, HostSelection::Matched(host)) => {
+                (
+                    ExpectedHostSelection::Matched { section, data },
+                    HostSelection::Matched(host),
+                ) => {
                     assert_eq!(raw_section, section, "{name}: selected table");
-                    assert_eq!(host.data.as_deref(), Some(data.as_str()), "{name}: validated data");
-                    let raw_data = raw.and_then(|h| h.get("data")).and_then(toml::Value::as_str);
+                    assert_eq!(
+                        host.data.as_deref(),
+                        Some(data.as_str()),
+                        "{name}: validated data"
+                    );
+                    let raw_data = raw
+                        .and_then(|h| h.get("data"))
+                        .and_then(toml::Value::as_str);
                     assert_eq!(raw_data, Some(data.as_str()), "{name}: raw data");
                 }
                 (ExpectedHostSelection::NoSections, HostSelection::NoSections) => {
@@ -1501,14 +1599,19 @@ capture_env = ["  PBFHOGG*  ", "MALLOC_CONF"]
                 symlink(&fs.target, root.join(&fs.link)).unwrap();
             }
 
-            let table = toml::from_str(&case.config).unwrap_or_else(|error| panic!("{name}: {error}"));
+            let table =
+                toml::from_str(&case.config).unwrap_or_else(|error| panic!("{name}: {error}"));
             let config = parse_dev_config(&table).unwrap_or_else(|error| panic!("{name}: {error}"));
             let validated = resolve_paths(&config, &case.hostname, &root);
             let (_, raw_host) = raw_host_section(&table, &case.hostname);
             let raw = HostDataPaths::from_raw(raw_host);
             let data = raw.data_dir(&root);
             let scratch = raw.scratch_dir(&root);
-            assert_eq!(validated.data_dir.as_os_str(), data.as_os_str(), "{name}: validated data");
+            assert_eq!(
+                validated.data_dir.as_os_str(),
+                data.as_os_str(),
+                "{name}: validated data"
+            );
             assert_eq!(
                 validated.scratch_dir.as_os_str(),
                 scratch.as_os_str(),
@@ -1522,12 +1625,20 @@ capture_env = ["  PBFHOGG*  ", "MALLOC_CONF"]
             ];
             for (role, path) in actual {
                 let expected = root.join(&case.paths[role]);
-                assert_eq!(path.as_os_str(), expected.as_os_str(), "{name}: {role} spelling");
+                assert_eq!(
+                    path.as_os_str(),
+                    expected.as_os_str(),
+                    "{name}: {role} spelling"
+                );
                 if let Some(fs) = &case.filesystem {
                     let physical = path.canonicalize().unwrap_or_else(|error| {
                         panic!("{name}: resolving {role} at {path:?}: {error}")
                     });
-                    assert_eq!(physical, root.join(&fs.physical[role]), "{name}: {role} directory");
+                    assert_eq!(
+                        physical,
+                        root.join(&fs.physical[role]),
+                        "{name}: {role} directory"
+                    );
                 }
             }
         }
@@ -1566,21 +1677,40 @@ capture_env = ["  PBFHOGG*  ", "MALLOC_CONF"]
             .copied()
             .chain(project_config::PROJECT_SECTIONS.iter().map(|s| s.key))
         {
-            assert!(expected.insert(key, KeyClaim::Always).is_none(), "{key} twice");
+            assert!(
+                expected.insert(key, KeyClaim::Always).is_none(),
+                "{key} twice"
+            );
         }
         for &key in VALUE_KEYS {
-            assert!(expected.insert(key, KeyClaim::Value).is_none(), "{key} twice");
+            assert!(
+                expected.insert(key, KeyClaim::Value).is_none(),
+                "{key} twice"
+            );
         }
         assert!(expected.insert("program", KeyClaim::HostShaped).is_none());
-        assert!(expected.insert(RESULTS_SERVER_KEY, KeyClaim::UserOnly).is_none());
+        assert!(
+            expected
+                .insert(RESULTS_SERVER_KEY, KeyClaim::UserOnly)
+                .is_none()
+        );
         let mut listed = BTreeMap::new();
         for key in &fixture.key {
-            assert!(listed.insert(key.name.as_str(), key.claim).is_none(), "{} twice", key.name);
+            assert!(
+                listed.insert(key.name.as_str(), key.claim).is_none(),
+                "{} twice",
+                key.name
+            );
         }
-        assert_eq!(listed, expected, "top-level-keys.toml against brokkr's key sets");
+        assert_eq!(
+            listed, expected,
+            "top-level-keys.toml against brokkr's key sets"
+        );
         assert_eq!(fixture.user_keys, USER_CONFIG_KEYS, "user_keys");
 
-        let host_table: toml::Value = toml::from_str::<toml::Table>("data = \"d\"").unwrap().into();
+        let host_table: toml::Value = toml::from_str::<toml::Table>("data = \"d\"")
+            .unwrap()
+            .into();
         let other_table: toml::Value = toml::from_str::<toml::Table>("bogus = 1").unwrap().into();
         let scalar = toml::Value::Boolean(true);
         for (name, claim) in listed {
@@ -1643,8 +1773,8 @@ capture_env = ["  PBFHOGG*  ", "MALLOC_CONF"]
             })();
             match (case.expected, composed) {
                 (ExpectedComposition::Composed { composed }, Ok((table, _))) => {
-                    let expected: toml::Table = toml::from_str(&composed)
-                        .unwrap_or_else(|error| panic!("{name}: {error}"));
+                    let expected: toml::Table =
+                        toml::from_str(&composed).unwrap_or_else(|error| panic!("{name}: {error}"));
                     assert_eq!(table, expected, "{name}");
                 }
                 (ExpectedComposition::Refused { refusal }, Err(DevError::Config(message))) => {
@@ -1853,7 +1983,10 @@ xxhash = "cccccccccccccccccccccccccccccccc"
         assert_eq!(dk.origin.as_deref(), Some("Geofabrik"));
         assert_eq!(dk.download_date.as_deref(), Some("2026-02-20"));
         assert_eq!(
-            dk.bbox.as_ref().map(crate::datasets::Bbox::to_string).as_deref(),
+            dk.bbox
+                .as_ref()
+                .map(crate::datasets::Bbox::to_string)
+                .as_deref(),
             Some("8.0,54.5,13.0,58.0")
         );
         assert_eq!(dk.pbf.get("raw").unwrap().file, "dk-raw.osm.pbf");
@@ -1895,7 +2028,9 @@ diff = { "123" = "differs" }
             body.replace("check-refs =", "unknown-check ="),
             body.replace("check-refs = \"clean\"", "check-refs = \"maybe\""),
             body.replace("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bad-digest"),
-            format!("{body}\n\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" = \"same\"\n"),
+            format!(
+                "{body}\n\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" = \"same\"\n"
+            ),
         ] {
             assert!(parse(&bad).is_err(), "{bad}");
         }
@@ -1911,7 +2046,9 @@ diff = { "123" = "differs" }
         let hosts = parse(r#"getid_ids = ["n1", "w2", "r3"]"#).unwrap();
         let de = hosts.get("h").unwrap().datasets.get("de").unwrap();
         assert_eq!(
-            de.getid_ids.as_ref().map(crate::datasets::ElementIdList::args),
+            de.getid_ids
+                .as_ref()
+                .map(crate::datasets::ElementIdList::args),
             Some(vec!["n1".to_owned(), "w2".to_owned(), "r3".to_owned()])
         );
         for bad in [
@@ -1979,8 +2116,8 @@ xxhash = "000000000000000000000000feedface"
             features: Vec::new(),
             datasets: HashMap::new(),
             tilegen: toml::Table::new(),
-                worktree_keep: None,
-                verify_reference_budget: None,
+            worktree_keep: None,
+            verify_reference_budget: None,
         };
         let mut ds = Dataset {
             origin: None,
@@ -2013,7 +2150,10 @@ xxhash = "000000000000000000000000feedface"
         hosts.insert("myhost".into(), hc);
 
         let err = validate_datasets(&hosts).unwrap_err().to_string();
-        assert!(err.contains("'base' is a reserved snapshot name"), "got: {err}");
+        assert!(
+            err.contains("'base' is a reserved snapshot name"),
+            "got: {err}"
+        );
     }
 
     #[test]
@@ -2028,8 +2168,8 @@ xxhash = "000000000000000000000000feedface"
             features: Vec::new(),
             datasets: HashMap::new(),
             tilegen: toml::Table::new(),
-                worktree_keep: None,
-                verify_reference_budget: None,
+            worktree_keep: None,
+            verify_reference_budget: None,
         };
         let mut ds = Dataset {
             origin: None,
@@ -2077,14 +2217,21 @@ sha256 = "aaa"
         let root: toml::Value = toml::from_str(toml_str).unwrap();
         let table = root.as_table().unwrap();
         let err = refuse_retired_sha256(table).unwrap_err().to_string();
-        assert!(err.contains("myhost.datasets.dk.snapshot.s1.pbf.raw.sha256"), "{err}");
+        assert!(
+            err.contains("myhost.datasets.dk.snapshot.s1.pbf.raw.sha256"),
+            "{err}"
+        );
         assert!(err.contains("brokkr env"), "{err}");
 
         // The explicit host spelling gets the same named refusal.
         let explicit: toml::Table =
-            toml::from_str("[host.test.datasets.dk.pbf.raw]\nfile = \"f\"\nsha256 = \"aaa\"\n").unwrap();
+            toml::from_str("[host.test.datasets.dk.pbf.raw]\nfile = \"f\"\nsha256 = \"aaa\"\n")
+                .unwrap();
         let err = refuse_retired_sha256(&explicit).unwrap_err().to_string();
-        assert!(err.contains("host.test.datasets.dk.pbf.raw.sha256"), "{err}");
+        assert!(
+            err.contains("host.test.datasets.dk.pbf.raw.sha256"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -2095,7 +2242,10 @@ sha256 = "aaa"
                 "project = \"pbfhogg\"\n[myhost.datasets.dk.pbf.raw]\nfile = \"t.pbf\"\nxxhash = \"{value}\"\n"
             );
             let root: toml::Value = toml::from_str(&toml_str).unwrap();
-            assert!(parse_hosts(root.as_table().unwrap()).is_err(), "{value} accepted");
+            assert!(
+                parse_hosts(root.as_table().unwrap()).is_err(),
+                "{value} accepted"
+            );
         }
     }
 
@@ -2638,7 +2788,10 @@ sweeps = ["all"]
         .unwrap()
         .member_check
         .unwrap();
-        assert_eq!((cfg.profile, cfg.when), (MemberProfile::Dev, Cadence::Always));
+        assert_eq!(
+            (cfg.profile, cfg.when),
+            (MemberProfile::Dev, Cadence::Always)
+        );
 
         // An explicit table supersedes the install gate, all members.
         let cfg = parse_dev_config(&root_table(
@@ -2657,7 +2810,9 @@ sweeps = ["all"]
             ))
             .is_err()
         );
-        assert!(parse_dev_config(&root_table("[bin]\ninstall_feature_check = \"gate\"\n")).is_err());
+        assert!(
+            parse_dev_config(&root_table("[bin]\ninstall_feature_check = \"gate\"\n")).is_err()
+        );
     }
 
     #[test]
@@ -2723,7 +2878,9 @@ sweeps = ["all"]
              features = [\"simd\"]\n",
         ))
         .unwrap();
-        let [sweep] = cfg.lint_sweeps.as_slice() else { panic!("one lint sweep") };
+        let [sweep] = cfg.lint_sweeps.as_slice() else {
+            panic!("one lint sweep")
+        };
         assert_eq!(sweep.when, Cadence::Always);
         let entry = sweep.as_check_entry();
         assert_eq!(entry.target.as_deref(), Some("aarch64-unknown-linux-gnu"));
@@ -2744,13 +2901,24 @@ sweeps = ["all"]
              [[install]]\nname = \"done\"\n[install.run]\ncommand = \"echo ok\"\n",
         ))
         .unwrap();
-        assert_eq!(cfg.install_steps, vec![
-            InstallStep {
-                name: "mod".into(),
-                action: InstallAction::Copy { from: "mod/x".into(), to: "~/.claude/skills/x".into() },
-            },
-            InstallStep { name: "done".into(), action: InstallAction::Run { command: "echo ok".into() } },
-        ]);
+        assert_eq!(
+            cfg.install_steps,
+            vec![
+                InstallStep {
+                    name: "mod".into(),
+                    action: InstallAction::Copy {
+                        from: "mod/x".into(),
+                        to: "~/.claude/skills/x".into()
+                    },
+                },
+                InstallStep {
+                    name: "done".into(),
+                    action: InstallAction::Run {
+                        command: "echo ok".into()
+                    }
+                },
+            ]
+        );
 
         let cfg = parse_dev_config(&root_table("[install]\nport = 3034\n")).unwrap();
         assert!(cfg.install_steps.is_empty());
@@ -2759,13 +2927,17 @@ sweeps = ["all"]
 
     #[test]
     fn program_entries_preserve_the_legacy_program_host_shape() {
-        for host in ["[program]\nport = 3034\n", "[program.tilegen]\nport = 3034\n"] {
+        for host in [
+            "[program]\nport = 3034\n",
+            "[program.tilegen]\nport = 3034\n",
+        ] {
             let cfg = parse_dev_config(&root_table(host)).unwrap();
             assert!(cfg.programs.is_empty());
             assert!(cfg.hosts.contains_key("program"));
         }
 
-        let cfg = parse_dev_config(&root_table(r#"
+        let cfg = parse_dev_config(&root_table(
+            r#"
 [host.program]
 port = 3034
 
@@ -2780,10 +2952,17 @@ with = []
 
 [program.node]
 command = ["node", "test.mjs"]
-"#)).unwrap();
+"#,
+        ))
+        .unwrap();
         assert!(cfg.hosts.contains_key("program"));
         let corpus = &cfg.programs["corpus"];
-        let ProgramKind::Cargo { bin, build, commands } = &corpus.kind else {
+        let ProgramKind::Cargo {
+            bin,
+            build,
+            commands,
+        } = &corpus.kind
+        else {
             panic!("expected a Cargo program");
         };
         assert_eq!(bin, "corpus");
@@ -2791,7 +2970,9 @@ command = ["node", "test.mjs"]
         assert_eq!(build.with.as_ref().unwrap(), &["harness", "collector"]);
         assert_eq!(commands["run"].with, Some(Vec::new()));
         assert_eq!(commands["run"].profile.as_ref().unwrap().label(), "corpus");
-        assert!(matches!(&cfg.programs["node"].kind, ProgramKind::Command(argv) if argv == &["node", "test.mjs"]));
+        assert!(
+            matches!(&cfg.programs["node"].kind, ProgramKind::Command(argv) if argv == &["node", "test.mjs"])
+        );
     }
 
     #[test]
@@ -2804,7 +2985,9 @@ command = ["node", "test.mjs"]
             "bin = 'app'\nwith = ['peer', 'peer']",
         ] {
             let toml = format!("[program.app]\n{declaration}\n");
-            let error = parse_dev_config(&root_table(&toml)).unwrap_err().to_string();
+            let error = parse_dev_config(&root_table(&toml))
+                .unwrap_err()
+                .to_string();
             assert!(error.contains("[program.app]"), "{error}");
         }
     }
@@ -2814,17 +2997,30 @@ command = ["node", "test.mjs"]
         let err = |src: &str| parse_dev_config(&root_table(src)).unwrap_err().to_string();
         let step = |body: &str| format!("[[install]]\nname = \"s\"\n{body}\n");
         assert!(err(&step("")).contains("no action"));
-        assert!(err(&step("copy = { from = \"a\", to = \"/b\" }\nrun = { command = \"c\" }")).contains("both"));
+        assert!(
+            err(&step(
+                "copy = { from = \"a\", to = \"/b\" }\nrun = { command = \"c\" }"
+            ))
+            .contains("both")
+        );
         assert!(err(&step("run = { command = \"c\", cwd = \"x\" }")).contains("unknown field"));
         for from in ["/etc", "../elsewhere", ".", "a/./b", "a/"] {
-            let msg = err(&step(&format!("copy = {{ from = \"{from}\", to = \"/b\" }}")));
+            let msg = err(&step(&format!(
+                "copy = {{ from = \"{from}\", to = \"/b\" }}"
+            )));
             assert!(msg.contains("inside the project root"), "{from}: {msg}");
         }
-        for to in ["rel/path", "~", "~user/x", "/a/../b", "/a/./b", "/a//b", "/a/b/", "~/"] {
+        for to in [
+            "rel/path", "~", "~user/x", "/a/../b", "/a/./b", "/a//b", "/a/b/", "~/",
+        ] {
             let msg = err(&step(&format!("copy = {{ from = \"a\", to = \"{to}\" }}")));
             assert!(msg.contains("copy.to"), "{to}: {msg}");
         }
-        let twice = format!("{}{}", step("run = { command = \"c\" }"), step("run = { command = \"d\" }"));
+        let twice = format!(
+            "{}{}",
+            step("run = { command = \"c\" }"),
+            step("run = { command = \"d\" }")
+        );
         assert!(err(&twice).contains("duplicate"));
     }
 
@@ -2832,7 +3028,12 @@ command = ["node", "test.mjs"]
     fn lint_sweep_refuses_test_keys_names_it_cannot_own_and_bad_shapes() {
         let err = |src: &str| parse_dev_config(&root_table(src)).unwrap_err().to_string();
         // Every test-shaping key is an unknown field, not a refusal list.
-        for key in ["skip = [\"x\"]", "parallel = {}", "doc_only = true", "build_packages = [\"p\"]"] {
+        for key in [
+            "skip = [\"x\"]",
+            "parallel = {}",
+            "doc_only = true",
+            "build_packages = [\"p\"]",
+        ] {
             let msg = err(&format!("[[lint_sweep]]\nname = \"a\"\n{key}\n"));
             assert!(msg.contains("[[lint_sweep]]"), "{key}: {msg}");
         }
@@ -2863,18 +3064,24 @@ command = ["node", "test.mjs"]
             msg.contains("[[check]] entry 'a'") && msg.contains("no `profile`"),
             "{msg}"
         );
-        let cfg = parse("[[check]]\nname = \"a\"\nprofile = \"dev\"\nprofile_required = true\n")
-            .unwrap();
+        let cfg =
+            parse("[[check]]\nname = \"a\"\nprofile = \"dev\"\nprofile_required = true\n").unwrap();
         assert_eq!(
             cfg.check[0].profile_pin(),
             ProfilePin::Required(SweepProfile::Dev)
         );
         // Absent, and false, keep today's overridable pin.
         let cfg = parse("[[check]]\nname = \"a\"\nprofile = \"dev\"\n").unwrap();
-        assert_eq!(cfg.check[0].profile_pin(), ProfilePin::Pinned(SweepProfile::Dev));
+        assert_eq!(
+            cfg.check[0].profile_pin(),
+            ProfilePin::Pinned(SweepProfile::Dev)
+        );
         let cfg = parse("[[check]]\nname = \"a\"\nprofile_required = false\n").unwrap();
         assert_eq!(cfg.check[0].profile_pin(), ProfilePin::Unset);
-        assert!(parse("[[lint_sweep]]\nname = \"a\"\nprofile = \"dev\"\nprofile_required = true\n").is_err());
+        assert!(
+            parse("[[lint_sweep]]\nname = \"a\"\nprofile = \"dev\"\nprofile_required = true\n")
+                .is_err()
+        );
     }
 
     #[test]
@@ -2882,8 +3089,13 @@ command = ["node", "test.mjs"]
         const GATE: &str = "[[lint_sweep]]\nname = \"arm\"\nwhen = \"gate\"\n\n\
                             [[lint_sweep]]\nname = \"spare\"\nwhen = \"off\"\n";
         let msg = parse_dev_config(&root_table(GATE)).unwrap_err().to_string();
-        assert!(msg.contains("'arm'") && msg.contains("clippy only"), "{msg}");
-        let partial = format!("{GATE}\n[[check]]\nname = \"d\"\n\n[test.profiles.quick]\nsweeps = [\"d\"]\ncertifies = \"partial\"\n");
+        assert!(
+            msg.contains("'arm'") && msg.contains("clippy only"),
+            "{msg}"
+        );
+        let partial = format!(
+            "{GATE}\n[[check]]\nname = \"d\"\n\n[test.profiles.quick]\nsweeps = [\"d\"]\ncertifies = \"partial\"\n"
+        );
         assert!(parse_dev_config(&root_table(&partial)).is_err());
         let complete = partial.replace("\"partial\"", "\"complete\"");
         let cfg = parse_dev_config(&root_table(&complete)).unwrap();
@@ -2893,7 +3105,10 @@ command = ["node", "test.mjs"]
 
     #[test]
     fn member_check_defaults_to_production_targets_at_the_gate() {
-        let cfg = parse_dev_config(&root_table("[member_check]\n")).unwrap().member_check.unwrap();
+        let cfg = parse_dev_config(&root_table("[member_check]\n"))
+            .unwrap()
+            .member_check
+            .unwrap();
         assert_eq!(cfg.when, Cadence::Gate);
         assert_eq!(cfg.targets, vec![MemberTarget::Lib, MemberTarget::Bins]);
         assert_eq!(cfg.profile, MemberProfile::Dev);
@@ -2923,11 +3138,16 @@ unset = ["CLIPPY_CONF_DIR"]
     fn fixture_lint_parses_and_refuses_deny_levels_and_bad_variants() {
         let cfg = parse_dev_config(&root_table(FIXTURE)).unwrap();
         assert_eq!(cfg.fixture_lints.len(), 1);
-        assert_eq!(cfg.fixture_lints[0].variants[0].unset, vec!["CLIPPY_CONF_DIR".to_owned()]);
+        assert_eq!(
+            cfg.fixture_lints[0].variants[0].unset,
+            vec!["CLIPPY_CONF_DIR".to_owned()]
+        );
 
         // A deny level stops the compile that proves analysis completed.
         let deny = FIXTURE.replace("\"-W\"", "\"-D\"");
-        let err = parse_dev_config(&root_table(&deny)).unwrap_err().to_string();
+        let err = parse_dev_config(&root_table(&deny))
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("-W"), "got: {err}");
 
         // The name is a target-dir component; it may not walk out of it.
@@ -3542,11 +3762,10 @@ force_sorted = true
         merge_into(&mut merged, project, 1, &mut path, &mut sources);
 
         let rules = parse_textlint(&merged).unwrap();
-        assert_eq!(rules.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), [
-            "personal",
-            "project-rule",
-            "shared",
-        ]);
+        assert_eq!(
+            rules.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            ["personal", "project-rule", "shared",]
+        );
         assert_eq!(rules[0].paths, vec!["project/**/*.md".to_owned()]);
         assert_eq!(rules[1].paths, vec!["user/**/*.md".to_owned()]);
         assert_eq!(rules[2].pattern, "###");
@@ -3585,36 +3804,61 @@ force_sorted = true
         // The rest of the layer composes as before.
         assert_eq!(config.textlint.len(), 1);
 
-        let (_, sources) = compose_with_user("absent", USER_RULE, &[("brokkr.toml", "project = \"p\"\n")]).unwrap();
-        assert!(super::parse_dev_config(&toml::Table::new(), &sources).unwrap().results_server.is_none());
+        let (_, sources) =
+            compose_with_user("absent", USER_RULE, &[("brokkr.toml", "project = \"p\"\n")])
+                .unwrap();
+        assert!(
+            super::parse_dev_config(&toml::Table::new(), &sources)
+                .unwrap()
+                .results_server
+                .is_none()
+        );
     }
 
     #[test]
     fn a_project_layer_naming_the_results_server_is_refused_naming_its_file() {
         let server = "results_server = \"https://h\"\n";
-        let err = compose_with_user("root", "", &[("brokkr.toml", &format!("project = \"p\"\n{server}"))])
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("brokkr.toml") && err.contains("belongs to the user"), "{err}");
+        let err = compose_with_user(
+            "root",
+            "",
+            &[("brokkr.toml", &format!("project = \"p\"\n{server}"))],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("brokkr.toml") && err.contains("belongs to the user"),
+            "{err}"
+        );
 
         // In an include, even when a higher layer's table of the same name
         // would replace it in the merge.
-        let err = compose_with_user("include", "", &[
-            (
-                "brokkr.toml",
-                "project = \"p\"\ninclude = [\"a.toml\"]\n[results_server]\nport = 1\n",
-            ),
-            ("a.toml", server),
-        ])
+        let err = compose_with_user(
+            "include",
+            "",
+            &[
+                (
+                    "brokkr.toml",
+                    "project = \"p\"\ninclude = [\"a.toml\"]\n[results_server]\nport = 1\n",
+                ),
+                ("a.toml", server),
+            ],
+        )
         .unwrap_err()
         .to_string();
-        assert!(err.contains("a.toml") && err.contains("belongs to the user"), "{err}");
+        assert!(
+            err.contains("a.toml") && err.contains("belongs to the user"),
+            "{err}"
+        );
 
         // A table of that name is the hostname section it always was.
-        let (merged, sources) = compose_with_user("host", "", &[(
-            "brokkr.toml",
-            "project = \"p\"\n[results_server]\nport = 1\n",
-        )])
+        let (merged, sources) = compose_with_user(
+            "host",
+            "",
+            &[(
+                "brokkr.toml",
+                "project = \"p\"\n[results_server]\nport = 1\n",
+            )],
+        )
         .unwrap();
         let config = super::parse_dev_config(&merged, &sources).unwrap();
         assert_eq!(config.hosts["results_server"].port, Some(1));
@@ -3637,13 +3881,17 @@ force_sorted = true
         .into_iter()
         .enumerate()
         {
-            let err = compose_with_user(&format!("invalid_{case}"), &format!("results_server = {value}\n"), &[(
-                "brokkr.toml",
-                "project = \"p\"\n",
-            )])
+            let err = compose_with_user(
+                &format!("invalid_{case}"),
+                &format!("results_server = {value}\n"),
+                &[("brokkr.toml", "project = \"p\"\n")],
+            )
             .unwrap_err()
             .to_string();
-            assert!(err.contains("user.toml: results_server: ") && err.contains(expect), "{value}: {err}");
+            assert!(
+                err.contains("user.toml: results_server: ") && err.contains(expect),
+                "{value}: {err}"
+            );
         }
         for (value, endpoint) in [
             ("https://h", "https://h/bench"),
@@ -3653,7 +3901,11 @@ force_sorted = true
             ("http://[::1]", "http://[::1]/bench"),
             ("http://[::1]:8650", "http://[::1]:8650/bench"),
         ] {
-            assert_eq!(ResultsServer::parse(value).unwrap().endpoint, endpoint, "{value}");
+            assert_eq!(
+                ResultsServer::parse(value).unwrap().endpoint,
+                endpoint,
+                "{value}"
+            );
         }
     }
 

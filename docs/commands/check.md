@@ -1100,8 +1100,10 @@ edit never touched, sometimes into a shape clippy then refuses.
   the source, not to a build shape. It passes no `--all`, which would reach
   local path dependencies outside the workspace.
 - **Coverage.** rustfmt formats the files it reaches through `mod`
-  declarations. A file pulled in with `include!` is outside that walk, so
-  neither this phase nor `brokkr fmt` sees it.
+  declarations, whatever their cfg. A file pulled in with `include!` is
+  outside that walk, so neither this phase nor `brokkr fmt` sees it unless a
+  module declaration also names it. A project brings such a file in with a
+  never-compiled `#[cfg(false)] #[path = "..."] mod` beside the `include!`.
 - **Prose-only trees.** The markdown-only shortcut skips it, like clippy.
 
 A rustfmt failure that isn't a formatting difference, such as a parse error,

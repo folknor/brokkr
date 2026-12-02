@@ -17,7 +17,10 @@ pub(crate) struct TerminationSummary {
     pub(crate) scope: SummaryScope,
 }
 
-fn serialize_cause<S: serde::Serializer>(cause: &TerminationCause, serializer: S) -> Result<S::Ok, S::Error> {
+fn serialize_cause<S: serde::Serializer>(
+    cause: &TerminationCause,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(cause.as_str())
 }
 
@@ -55,7 +58,10 @@ impl TerminationSummary {
             (TerminationScope::Run, _) | (_, None) => SummaryScope::Run,
             (_, Some(l)) => SummaryScope::Lane(label(l).unwrap_or_else(|| format!("lane {l}"))),
         };
-        Self { kind: t.cause, scope }
+        Self {
+            kind: t.cause,
+            scope,
+        }
     }
 }
 
@@ -122,4 +128,3 @@ pub(crate) struct AccountingBlocks {
     pub(crate) execution_accounting: ExecutionAccounting,
     pub(crate) doctests: DoctestAccounting,
 }
-

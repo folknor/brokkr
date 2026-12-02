@@ -4,15 +4,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Display, Formatter};
 use std::path::Path;
 
-use crate::test_runner::{
-    ExecutionFailure, ExecutionOutcome, KillCause, LaneVerdict, ObsEvent, ProtocolIssue, StreamEnd,
-    StderrCaptureLoss, StreamOutcome, StreamSource, TestResult, lane_verdict,
-};
+use super::super::Resolution;
 use super::journal::{
     JournalReader, JournalRecord, StreamOrigin, Termination, TerminationCause, TerminationScope,
 };
 use super::plan::{AccountingPlan, BinaryUnit, ExecutionId, Inventory, LaneIdx, PairId};
-use super::super::Resolution;
+use crate::test_runner::{
+    ExecutionFailure, ExecutionOutcome, KillCause, LaneVerdict, ObsEvent, ProtocolIssue,
+    StderrCaptureLoss, StreamEnd, StreamOutcome, StreamSource, TestResult, lane_verdict,
+};
 
 // ----- outcomes -----
 
@@ -152,25 +152,64 @@ pub(crate) enum ExitDisposition {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AnomalyDetail {
     ExternalMessage(String),
-    UnattributedEvents { reason: String },
-    OverlappingSuite { unit: BinaryUnit },
-    StartAfterTerminal { unit: BinaryUnit, test: String },
-    DuplicateStart { unit: BinaryUnit, test: String },
-    DuplicateExecution { unit: BinaryUnit, test: String, stream: u64 },
-    UnplannedStart { unit: BinaryUnit, test: String },
-    RepeatedTerminal { unit: BinaryUnit, test: String },
-    TerminalWithoutStart { unit: BinaryUnit, test: String },
-    NameAcrossSlots { unit: BinaryUnit, test: String },
-    UnplannedTerminal { unit: BinaryUnit, test: String },
-    SlowWarning { unit: BinaryUnit, test: String },
-    SuiteSummaryWithoutOpen { unit: BinaryUnit },
+    UnattributedEvents {
+        reason: String,
+    },
+    OverlappingSuite {
+        unit: BinaryUnit,
+    },
+    StartAfterTerminal {
+        unit: BinaryUnit,
+        test: String,
+    },
+    DuplicateStart {
+        unit: BinaryUnit,
+        test: String,
+    },
+    DuplicateExecution {
+        unit: BinaryUnit,
+        test: String,
+        stream: u64,
+    },
+    UnplannedStart {
+        unit: BinaryUnit,
+        test: String,
+    },
+    RepeatedTerminal {
+        unit: BinaryUnit,
+        test: String,
+    },
+    TerminalWithoutStart {
+        unit: BinaryUnit,
+        test: String,
+    },
+    NameAcrossSlots {
+        unit: BinaryUnit,
+        test: String,
+    },
+    UnplannedTerminal {
+        unit: BinaryUnit,
+        test: String,
+    },
+    SlowWarning {
+        unit: BinaryUnit,
+        test: String,
+    },
+    SuiteSummaryWithoutOpen {
+        unit: BinaryUnit,
+    },
     SuiteTotalsMismatch {
         unit: BinaryUnit,
         reported: (u64, u64, u64),
         observed: (u64, u64, u64),
     },
-    MissingSuiteClosure { unit: BinaryUnit },
-    UncleanExit { unit: BinaryUnit, disposition: ExitDisposition },
+    MissingSuiteClosure {
+        unit: BinaryUnit,
+    },
+    UncleanExit {
+        unit: BinaryUnit,
+        disposition: ExitDisposition,
+    },
 }
 
 impl Display for AnomalyDetail {
@@ -178,11 +217,20 @@ impl Display for AnomalyDetail {
         match self {
             Self::ExternalMessage(message) => f.write_str(message),
             Self::UnattributedEvents { reason } => {
-                write!(f, "test records on a stream the plan cannot attribute ({reason})")
+                write!(
+                    f,
+                    "test records on a stream the plan cannot attribute ({reason})"
+                )
             }
-            Self::OverlappingSuite { unit } => write!(f, "{}: a suite started inside an open suite", unit.id()),
+            Self::OverlappingSuite { unit } => {
+                write!(f, "{}: a suite started inside an open suite", unit.id())
+            }
             Self::StartAfterTerminal { unit, test } => {
-                write!(f, "{}/{test} started again after its terminal record", unit.id())
+                write!(
+                    f,
+                    "{}/{test} started again after its terminal record",
+                    unit.id()
+                )
             }
             Self::DuplicateStart { unit, test } => write!(f, "{}/{test} started twice", unit.id()),
             Self::DuplicateExecution { unit, test, stream } => write!(
@@ -191,19 +239,35 @@ impl Display for AnomalyDetail {
                 unit.id()
             ),
             Self::UnplannedStart { unit, test } => {
-                write!(f, "{}/{test} started but the plan does not expect it", unit.id())
+                write!(
+                    f,
+                    "{}/{test} started but the plan does not expect it",
+                    unit.id()
+                )
             }
             Self::RepeatedTerminal { unit, test } => {
                 write!(f, "{}/{test} reported a second terminal record", unit.id())
             }
             Self::TerminalWithoutStart { unit, test } => {
-                write!(f, "{}/{test} reported a result it was never seen starting", unit.id())
+                write!(
+                    f,
+                    "{}/{test} reported a result it was never seen starting",
+                    unit.id()
+                )
             }
             Self::NameAcrossSlots { unit, test } => {
-                write!(f, "{}/{test} was reported again in a later suite", unit.id())
+                write!(
+                    f,
+                    "{}/{test} was reported again in a later suite",
+                    unit.id()
+                )
             }
             Self::UnplannedTerminal { unit, test } => {
-                write!(f, "{}/{test} reported a result the plan does not expect", unit.id())
+                write!(
+                    f,
+                    "{}/{test} reported a result the plan does not expect",
+                    unit.id()
+                )
             }
             Self::SlowWarning { unit, test } => {
                 write!(f, "{}/{test} ran past libtest's 60s warning", unit.id())
@@ -221,10 +285,18 @@ impl Display for AnomalyDetail {
                 unit.id()
             ),
             Self::MissingSuiteClosure { unit } => {
-                write!(f, "{}: the stream ended with its suite still open", unit.id())
+                write!(
+                    f,
+                    "{}: the stream ended with its suite still open",
+                    unit.id()
+                )
             }
             Self::UncleanExit { unit, disposition } => {
-                write!(f, "{}: the harness process {disposition} though every test it reported passed", unit.id())
+                write!(
+                    f,
+                    "{}: the harness process {disposition} though every test it reported passed",
+                    unit.id()
+                )
             }
         }
     }
@@ -345,7 +417,10 @@ pub(crate) struct Reconciliation {
 
 impl Reconciliation {
     pub(crate) fn count(&self, outcome: Outcome) -> usize {
-        self.accounted.iter().filter(|a| a.outcome == outcome).count()
+        self.accounted
+            .iter()
+            .filter(|a| a.outcome == outcome)
+            .count()
     }
 
     pub(crate) fn status(&self) -> AccountingStatus {
@@ -383,7 +458,10 @@ impl Reconciliation {
     pub(crate) fn green(&self) -> bool {
         self.status() == AccountingStatus::Complete
             && self.first_termination.is_none()
-            && self.lane_verdicts.values().all(|verdict| *verdict == LaneVerdict::Pass)
+            && self
+                .lane_verdicts
+                .values()
+                .all(|verdict| *verdict == LaneVerdict::Pass)
             && self.accounted.iter().all(|a| a.outcome == Outcome::Passed)
             && self.doctests.carriers.iter().all(|c| c.completed)
     }
@@ -457,15 +535,25 @@ impl ExecState {
 /// Reduce a termination the same way in live execution and journal replay.
 pub(crate) fn termination_event(cause: TerminationCause, test: Option<String>) -> ObsEvent {
     match cause {
-        TerminationCause::PerTestDeadline => ObsEvent::Killed { cause: KillCause::PerTest, test },
-        TerminationCause::RunDeadline => ObsEvent::Killed { cause: KillCause::Wall, test },
-        TerminationCause::PhaseDeadline | TerminationCause::Interrupt => {
-            ObsEvent::Killed { cause: KillCause::Stopped, test: None }
-        }
-        TerminationCause::SiblingTimeout | TerminationCause::FailFast => {
-            ObsEvent::Killed { cause: KillCause::Cancelled, test: None }
-        }
-        TerminationCause::EngineError => ObsEvent::RunFailed { reason: ExecutionFailure::EngineError },
+        TerminationCause::PerTestDeadline => ObsEvent::Killed {
+            cause: KillCause::PerTest,
+            test,
+        },
+        TerminationCause::RunDeadline => ObsEvent::Killed {
+            cause: KillCause::Wall,
+            test,
+        },
+        TerminationCause::PhaseDeadline | TerminationCause::Interrupt => ObsEvent::Killed {
+            cause: KillCause::Stopped,
+            test: None,
+        },
+        TerminationCause::SiblingTimeout | TerminationCause::FailFast => ObsEvent::Killed {
+            cause: KillCause::Cancelled,
+            test: None,
+        },
+        TerminationCause::EngineError => ObsEvent::RunFailed {
+            reason: ExecutionFailure::EngineError,
+        },
     }
 }
 
@@ -475,14 +563,18 @@ impl Termination {
     fn charges(&self, resolution: &Option<String>, unit: &BinaryUnit, test: &str) -> bool {
         self.cause == TerminationCause::PerTestDeadline
             && self.test.as_deref() == Some(test)
-            && self.charged.as_ref().is_none_or(|c| &c.resolution == resolution && &c.unit == unit)
+            && self
+                .charged
+                .as_ref()
+                .is_none_or(|c| &c.resolution == resolution && &c.unit == unit)
     }
 
     /// What this termination means for an execution it did not charge: a
     /// per-test deadline elsewhere is a sibling's timeout, anything else is its
     /// own cause.
     fn detail_for(&self, resolution: &Option<String>, unit: &BinaryUnit, test: &str) -> Detail {
-        if self.cause == TerminationCause::PerTestDeadline && !self.charges(resolution, unit, test) {
+        if self.cause == TerminationCause::PerTestDeadline && !self.charges(resolution, unit, test)
+        {
             Detail::SiblingTimeout
         } else {
             Detail::of_cause(self.cause)
@@ -534,16 +626,20 @@ pub(crate) fn reconcile_journal(
     plan: &AccountingPlan,
     path: Option<&Path>,
 ) -> (Vec<JournalRecord>, Reconciliation) {
-    let reader = path.ok_or_else(|| "the plan was never persisted, so no journal exists".to_owned())
-        .and_then(|path| JournalReader::open(path, Some(plan)).map_err(|e| {
-            format!("{} could not be read: {e}", crate::output::path(path))
-        }));
+    let reader = path
+        .ok_or_else(|| "the plan was never persisted, so no journal exists".to_owned())
+        .and_then(|path| {
+            JournalReader::open(path, Some(plan))
+                .map_err(|e| format!("{} could not be read: {e}", crate::output::path(path)))
+        });
     let mut reader = match reader {
         Ok(reader) => reader,
-        Err(error) => return (
-            Vec::new(),
-            reconcile_records(plan, BTreeMap::new(), |_| (false, vec![error])),
-        ),
+        Err(error) => {
+            return (
+                Vec::new(),
+                reconcile_records(plan, BTreeMap::new(), |_| (false, vec![error])),
+            );
+        }
     };
 
     let mut superseded = BTreeMap::new();
@@ -553,21 +649,27 @@ pub(crate) fn reconcile_journal(
         }
     });
     let mut suspects = Vec::new();
-    let reconciliation = reconcile_records(plan, superseded, |visit| reader.replay(|record| {
-        visit(&record);
-        if is_named_termination(&record) {
-            suspects.push(record);
-        }
-    }));
+    let reconciliation = reconcile_records(plan, superseded, |visit| {
+        reader.replay(|record| {
+            visit(&record);
+            if is_named_termination(&record) {
+                suspects.push(record);
+            }
+        })
+    });
     (suspects, reconciliation)
 }
 
 #[cfg(test)]
-fn superseded_lanes<'a>(records: impl Iterator<Item = &'a JournalRecord>) -> BTreeMap<usize, String> {
-    records.filter_map(|record| match record {
-        JournalRecord::LaneSuperseded { lane, reason } => Some((*lane, reason.clone())),
-        _ => None,
-    }).collect()
+fn superseded_lanes<'a>(
+    records: impl Iterator<Item = &'a JournalRecord>,
+) -> BTreeMap<usize, String> {
+    records
+        .filter_map(|record| match record {
+            JournalRecord::LaneSuperseded { lane, reason } => Some((*lane, reason.clone())),
+            _ => None,
+        })
+        .collect()
 }
 
 fn is_named_termination(record: &JournalRecord) -> bool {
@@ -586,9 +688,17 @@ fn reconcile_records(
     let mut ignored_selected: BTreeSet<ExecKey> = BTreeSet::new();
     let mut outside_claim: BTreeSet<ExecKey> = BTreeSet::new();
     // A superseded lane answers to a selection the plan does not hold.
-    for lane in plan.lanes.iter().filter(|l| !superseded.contains_key(&l.lane.get())) {
-        let Inventory::Prepared { executions, ignored_selected: ignored, outside_claim: outside, .. } =
-            &lane.inventory
+    for lane in plan
+        .lanes
+        .iter()
+        .filter(|l| !superseded.contains_key(&l.lane.get()))
+    {
+        let Inventory::Prepared {
+            executions,
+            ignored_selected: ignored,
+            outside_claim: outside,
+            ..
+        } = &lane.inventory
         else {
             continue;
         };
@@ -623,7 +733,11 @@ fn reconcile_records(
 
     let mut anomalies: Vec<Anomaly> = Vec::new();
     let mut anomaly = |kind: AnomalyKind, lane: Option<usize>, detail: AnomalyDetail| {
-        anomalies.push(Anomaly { kind, lane: lane.map(LaneIdx::new), detail });
+        anomalies.push(Anomaly {
+            kind,
+            lane: lane.map(LaneIdx::new),
+            detail,
+        });
     };
     let mut streams: BTreeMap<u64, StreamState> = BTreeMap::new();
     let mut lane_outcomes: BTreeMap<usize, ExecutionOutcome> = BTreeMap::new();
@@ -642,8 +756,10 @@ fn reconcile_records(
     // Per lane, the libraries a derived carrier declined for their manifest's
     // `doctest = false`.
     let mut declined: BTreeMap<usize, Vec<String>> = BTreeMap::new();
-    let duplicate =
-        |execs: &mut BTreeMap<ExecKey, ExecState>, key: &ExecKey, stream: u64| -> Option<AnomalyDetail> {
+    let duplicate = |execs: &mut BTreeMap<ExecKey, ExecState>,
+                     key: &ExecKey,
+                     stream: u64|
+     -> Option<AnomalyDetail> {
         let e = execs.entry(key.clone()).or_default();
         match e.claim(stream) {
             Ok(()) => None,
@@ -658,15 +774,27 @@ fn reconcile_records(
 
     let (journal_closed, journal_errors) = replay(&mut |rec| {
         match rec {
-            JournalRecord::Observed { lane, stream, origin, event }
-            | JournalRecord::ObservedWithSignal { lane, stream, origin, event, .. } => {
+            JournalRecord::Observed {
+                lane,
+                stream,
+                origin,
+                event,
+            }
+            | JournalRecord::ObservedWithSignal {
+                lane,
+                stream,
+                origin,
+                event,
+                ..
+            } => {
                 if superseded.contains_key(lane) {
                     return;
                 }
-                lane_outcomes
-                    .entry(*lane)
-                    .or_default()
-                    .observe_event(*stream, source_for(origin), event);
+                lane_outcomes.entry(*lane).or_default().observe_event(
+                    *stream,
+                    source_for(origin),
+                    event,
+                );
                 let st = streams.entry(*stream).or_default();
                 st.stream_id = *stream;
                 st.lane = *lane;
@@ -678,7 +806,9 @@ fn reconcile_records(
                     return;
                 }
                 let (resolution, unit) = match origin {
-                    StreamOrigin::Binary { resolution, unit, .. } => (resolution.clone(), unit.clone()),
+                    StreamOrigin::Binary {
+                        resolution, unit, ..
+                    } => (resolution.clone(), unit.clone()),
                     StreamOrigin::Engine { resolution, unit } => (resolution.clone(), unit.clone()),
                     StreamOrigin::Doctest { .. } => {
                         match event {
@@ -691,7 +821,9 @@ fn reconcile_records(
                                 anomaly(
                                     AnomalyKind::MalformedLibtestRecord,
                                     Some(*lane),
-                                    AnomalyDetail::ExternalMessage(format!("doctest stream: {issue}")),
+                                    AnomalyDetail::ExternalMessage(format!(
+                                        "doctest stream: {issue}"
+                                    )),
                                 );
                             }
                             // Policy evidence, not a stream: it presents nothing
@@ -734,7 +866,9 @@ fn reconcile_records(
                                 anomaly(
                                     AnomalyKind::UnattributedEvents,
                                     Some(*lane),
-                                    AnomalyDetail::UnattributedEvents { reason: detail.clone() },
+                                    AnomalyDetail::UnattributedEvents {
+                                        reason: detail.clone(),
+                                    },
                                 );
                             }
                             _ => {}
@@ -753,11 +887,15 @@ fn reconcile_records(
                             if e.started_on.is_none() && e.owner == Some(*stream) {
                                 e.started_on = Some(*stream);
                             }
-                        } else if !ignored_selected.contains(&key) && !outside_claim.contains(&key) {
+                        } else if !ignored_selected.contains(&key) && !outside_claim.contains(&key)
+                        {
                             anomaly(
                                 AnomalyKind::UnplannedTest,
                                 Some(*lane),
-                                AnomalyDetail::UnplannedStart { unit: unit.clone(), test: name.clone() },
+                                AnomalyDetail::UnplannedStart {
+                                    unit: unit.clone(),
+                                    test: name.clone(),
+                                },
                             );
                         }
                     }
@@ -782,20 +920,27 @@ fn reconcile_records(
                                     e.signal = Some(*signal);
                                 }
                             }
-                        } else if !(result == TestResult::Ignored && ignored_selected.contains(&key))
+                        } else if !(result == TestResult::Ignored
+                            && ignored_selected.contains(&key))
                             && !outside_claim.contains(&key)
                         {
                             anomaly(
                                 AnomalyKind::UnplannedTest,
                                 Some(*lane),
-                                AnomalyDetail::UnplannedTerminal { unit: unit.clone(), test: name.clone() },
+                                AnomalyDetail::UnplannedTerminal {
+                                    unit: unit.clone(),
+                                    test: name.clone(),
+                                },
                             );
                         }
                     }
                     ObsEvent::SlowWarning { name } => anomaly(
                         AnomalyKind::SlowWarning,
                         Some(*lane),
-                        AnomalyDetail::SlowWarning { unit: unit.clone(), test: name.clone() },
+                        AnomalyDetail::SlowWarning {
+                            unit: unit.clone(),
+                            test: name.clone(),
+                        },
                     ),
                     ObsEvent::SuiteStarted { .. }
                     | ObsEvent::SuiteFinished { .. }
@@ -816,25 +961,27 @@ fn reconcile_records(
                     }
                 }
             }
-            JournalRecord::ProcessExited { lane, stream, code, signal } => {
+            JournalRecord::ProcessExited {
+                lane,
+                stream,
+                code,
+                signal,
+            } => {
                 if superseded.contains_key(lane) {
                     return;
                 }
                 let st = streams.entry(*stream).or_default();
                 st.stream_id = *stream;
                 st.lane = *lane;
-                let source = st
-                    .origin
-                    .as_ref()
-                    .map_or(StreamSource::Process, source_for);
-                lane_outcomes
-                    .entry(*lane)
-                    .or_default()
-                    .observe_event(
-                        *stream,
-                        source,
-                        &ObsEvent::Exited { code: *code, signal: *signal },
-                    );
+                let source = st.origin.as_ref().map_or(StreamSource::Process, source_for);
+                lane_outcomes.entry(*lane).or_default().observe_event(
+                    *stream,
+                    source,
+                    &ObsEvent::Exited {
+                        code: *code,
+                        signal: *signal,
+                    },
+                );
             }
             JournalRecord::SpawnFailed { lane, origin, .. } if !superseded.contains_key(lane) => {
                 spawn_failures.push((*lane, origin.clone()));
@@ -846,10 +993,11 @@ fn reconcile_records(
                 }
                 if let Some(lane) = t.lane {
                     let event = termination_event(t.cause, t.test.clone());
-                    lane_outcomes
-                        .entry(lane)
-                        .or_default()
-                        .observe_event(t.stream.unwrap_or_default(), StreamSource::Process, &event);
+                    lane_outcomes.entry(lane).or_default().observe_event(
+                        t.stream.unwrap_or_default(),
+                        StreamSource::Process,
+                        &event,
+                    );
                 }
                 match (t.scope, t.stream, t.lane) {
                     (TerminationScope::Stream, Some(s), lane) => {
@@ -860,7 +1008,9 @@ fn reconcile_records(
                         }
                         st.kills.push(t.clone());
                     }
-                    (TerminationScope::Lane, _, Some(l)) => lane_terms.entry(l).or_default().push(t.clone()),
+                    (TerminationScope::Lane, _, Some(l)) => {
+                        lane_terms.entry(l).or_default().push(t.clone());
+                    }
                     _ => run_terms.push(t.clone()),
                 }
             }
@@ -872,7 +1022,9 @@ fn reconcile_records(
                 }
                 let stopped = lane_terms.contains_key(lane)
                     || !run_terms.is_empty()
-                    || streams.values().any(|s| s.lane == *lane && !s.kills.is_empty());
+                    || streams
+                        .values()
+                        .any(|s| s.lane == *lane && !s.kills.is_empty());
                 lane_finished_clean.insert(*lane, !stopped);
             }
             JournalRecord::LaneBuildFailed { lane, resolutions } => {
@@ -891,7 +1043,9 @@ fn reconcile_records(
     // into plan-aware accounting anomalies for the report.
     for st in streams.values() {
         let Some(unit) = (match &st.origin {
-            Some(StreamOrigin::Binary { unit, .. } | StreamOrigin::Engine { unit, .. }) => Some(unit),
+            Some(StreamOrigin::Binary { unit, .. } | StreamOrigin::Engine { unit, .. }) => {
+                Some(unit)
+            }
             _ => None,
         }) else {
             continue;
@@ -913,11 +1067,15 @@ fn reconcile_records(
                 ),
                 ProtocolIssue::OverlappingSuite => (
                     AnomalyKind::OverlappingSuite,
-                    AnomalyDetail::OverlappingSuite { unit: (*unit).clone() },
+                    AnomalyDetail::OverlappingSuite {
+                        unit: (*unit).clone(),
+                    },
                 ),
                 ProtocolIssue::SuiteSummaryWithoutOpen => (
                     AnomalyKind::SuiteTotalsMismatch,
-                    AnomalyDetail::SuiteSummaryWithoutOpen { unit: (*unit).clone() },
+                    AnomalyDetail::SuiteSummaryWithoutOpen {
+                        unit: (*unit).clone(),
+                    },
                 ),
                 ProtocolIssue::SuiteTotalsMismatch { reported, observed } => (
                     AnomalyKind::SuiteTotalsMismatch,
@@ -929,23 +1087,38 @@ fn reconcile_records(
                 ),
                 ProtocolIssue::DuplicateStart { name } => (
                     AnomalyKind::DuplicateStart,
-                    AnomalyDetail::DuplicateStart { unit: (*unit).clone(), test: name.clone() },
+                    AnomalyDetail::DuplicateStart {
+                        unit: (*unit).clone(),
+                        test: name.clone(),
+                    },
                 ),
                 ProtocolIssue::StartAfterTerminal { name } => (
                     AnomalyKind::StartAfterTerminal,
-                    AnomalyDetail::StartAfterTerminal { unit: (*unit).clone(), test: name.clone() },
+                    AnomalyDetail::StartAfterTerminal {
+                        unit: (*unit).clone(),
+                        test: name.clone(),
+                    },
                 ),
                 ProtocolIssue::RepeatedTerminal { name } => (
                     AnomalyKind::RepeatedTerminal,
-                    AnomalyDetail::RepeatedTerminal { unit: (*unit).clone(), test: name.clone() },
+                    AnomalyDetail::RepeatedTerminal {
+                        unit: (*unit).clone(),
+                        test: name.clone(),
+                    },
                 ),
                 ProtocolIssue::TerminalWithoutStart { name } => (
                     AnomalyKind::TerminalWithoutStart,
-                    AnomalyDetail::TerminalWithoutStart { unit: (*unit).clone(), test: name.clone() },
+                    AnomalyDetail::TerminalWithoutStart {
+                        unit: (*unit).clone(),
+                        test: name.clone(),
+                    },
                 ),
                 ProtocolIssue::NameAcrossSlots { name } => (
                     AnomalyKind::NameAcrossSlots,
-                    AnomalyDetail::NameAcrossSlots { unit: (*unit).clone(), test: name.clone() },
+                    AnomalyDetail::NameAcrossSlots {
+                        unit: (*unit).clone(),
+                        test: name.clone(),
+                    },
                 ),
             };
             anomaly(kind, Some(st.lane), detail);
@@ -961,15 +1134,16 @@ fn reconcile_records(
         let Some(StreamOrigin::Binary { unit, .. }) = &st.origin else {
             continue;
         };
-        let explained = !st.kills.is_empty()
-            || lane_terms.contains_key(&st.lane)
-            || !run_terms.is_empty();
+        let explained =
+            !st.kills.is_empty() || lane_terms.contains_key(&st.lane) || !run_terms.is_empty();
         let observed = reduced(st, &lane_outcomes);
-        if !explained && observed.is_some_and(|outcome| {
-            outcome.suite_open()
-                && outcome.issues().is_empty()
-                && outcome.end() == Some(StreamEnd::Eof)
-        }) {
+        if !explained
+            && observed.is_some_and(|outcome| {
+                outcome.suite_open()
+                    && outcome.issues().is_empty()
+                    && outcome.end() == Some(StreamEnd::Eof)
+            })
+        {
             anomaly(
                 AnomalyKind::MissingSuiteClosure,
                 Some(st.lane),
@@ -992,10 +1166,12 @@ fn reconcile_records(
         let Some(observed) = reduced(st, &lane_outcomes) else {
             continue;
         };
-        let explained = !st.kills.is_empty() || lane_terms.contains_key(&st.lane) || !run_terms.is_empty();
+        let explained =
+            !st.kills.is_empty() || lane_terms.contains_key(&st.lane) || !run_terms.is_empty();
         let unclean = signal.is_some() || code.is_some_and(|c| c != 0);
         let has_bad_terminal = observed.tests().any(|test| {
-            test.terminal.is_some_and(|result| !matches!(result, TestResult::Ok | TestResult::Ignored))
+            test.terminal
+                .is_some_and(|result| !matches!(result, TestResult::Ok | TestResult::Ignored))
         });
         if unclean
             && !explained
@@ -1011,7 +1187,10 @@ fn reconcile_records(
             anomaly(
                 AnomalyKind::UncleanExit,
                 Some(st.lane),
-                AnomalyDetail::UncleanExit { unit: unit.clone(), disposition },
+                AnomalyDetail::UncleanExit {
+                    unit: unit.clone(),
+                    disposition,
+                },
             );
         }
     }
@@ -1033,7 +1212,10 @@ fn reconcile_records(
             .lane(LaneIdx::new(st.lane))
             .map_or_else(|| format!("lane {}", st.lane), |l| l.label.clone());
         let observed = reduced(st, &lane_outcomes);
-        let suffix = || name.as_ref().map_or_else(String::new, |n| format!(" ({n})"));
+        let suffix = || {
+            name.as_ref()
+                .map_or_else(String::new, |n| format!(" ({n})"))
+        };
         if let Some(reason) = st.stderr_loss {
             truncated_streams.push(format!("{label}: stream {id}{} stderr {reason}", suffix()));
         }
@@ -1080,7 +1262,10 @@ fn reconcile_records(
         // Every stream that did present is held to a clean end, required or
         // not: a `--doc` run over a library the plan did not oblige is still
         // a run.
-        let completed = lane_finished_clean.get(&lane.lane.get()).copied().unwrap_or(false)
+        let completed = lane_finished_clean
+            .get(&lane.lane.get())
+            .copied()
+            .unwrap_or(false)
             && missing.is_empty()
             && doc_streams.iter().all(|(s, _)| {
                 reduced(s, &lane_outcomes)
@@ -1110,12 +1295,20 @@ fn reconcile_records(
             .and_then(|stream| stream.test(test))
             .and_then(|test| test.terminal);
         let mine = |s: &StreamState| match &s.origin {
-            Some(StreamOrigin::Binary { resolution: r, unit: u, one_test }) => {
-                s.lane == lane && r == &resolution && u == unit && one_test.as_ref().is_none_or(|t| t == test)
+            Some(StreamOrigin::Binary {
+                resolution: r,
+                unit: u,
+                one_test,
+            }) => {
+                s.lane == lane
+                    && r == &resolution
+                    && u == unit
+                    && one_test.as_ref().is_none_or(|t| t == test)
             }
-            Some(StreamOrigin::Engine { resolution: r, unit: u }) => {
-                s.lane == lane && r == &resolution && u == unit
-            }
+            Some(StreamOrigin::Engine {
+                resolution: r,
+                unit: u,
+            }) => s.lane == lane && r == &resolution && u == unit,
             _ => false,
         };
         let my_streams: Vec<&StreamState> = streams.values().filter(|s| mine(s)).collect();
@@ -1131,25 +1324,41 @@ fn reconcile_records(
             match result {
                 TestResult::Ok => (Outcome::Passed, None),
                 TestResult::Failed => {
-                    let detail = state.and_then(|e| e.signal).map(Detail::EngineSignal).or_else(|| {
-                        owner
-                            .is_some_and(|s| matches!(&s.origin, Some(StreamOrigin::Binary { .. })))
-                            .then_some(Detail::Assertion)
-                    });
+                    let detail = state
+                        .and_then(|e| e.signal)
+                        .map(Detail::EngineSignal)
+                        .or_else(|| {
+                            owner
+                                .is_some_and(|s| {
+                                    matches!(&s.origin, Some(StreamOrigin::Binary { .. }))
+                                })
+                                .then_some(Detail::Assertion)
+                        });
                     (Outcome::Failed, detail)
                 }
                 TestResult::Ignored => (Outcome::Ignored, None),
                 TestResult::TimedOut => (Outcome::TimedOut, Some(Detail::PerTestDeadline)),
-                TestResult::Interrupted => (Outcome::Interrupted, Some(wider().unwrap_or(Detail::FailFast))),
+                TestResult::Interrupted => (
+                    Outcome::Interrupted,
+                    Some(wider().unwrap_or(Detail::FailFast)),
+                ),
             }
-        } else if my_streams.iter().any(|s| s.kills.iter().any(|k| k.charges(&resolution, unit, test)))
-            || lane_terms.get(&lane).is_some_and(|v| v.iter().any(|t| t.charges(&resolution, unit, test)))
+        } else if my_streams
+            .iter()
+            .any(|s| s.kills.iter().any(|k| k.charges(&resolution, unit, test)))
+            || lane_terms
+                .get(&lane)
+                .is_some_and(|v| v.iter().any(|t| t.charges(&resolution, unit, test)))
         {
             (Outcome::TimedOut, Some(Detail::PerTestDeadline))
         } else if spawn_failures.iter().any(|(l, o)| {
             *l == lane
                 && match o {
-                    StreamOrigin::Binary { resolution: r, unit: u, one_test } => {
+                    StreamOrigin::Binary {
+                        resolution: r,
+                        unit: u,
+                        one_test,
+                    } => {
                         r == &resolution && u == unit && one_test.as_ref().is_none_or(|t| t == test)
                     }
                     _ => false,
@@ -1159,17 +1368,29 @@ fn reconcile_records(
         } else if let Some(started_on) = state.and_then(|s| s.started_on) {
             let s = streams.get(&started_on);
             let one_test = s.is_some_and(|s| {
-                matches!(&s.origin, Some(StreamOrigin::Binary { one_test: Some(_), .. }))
+                matches!(
+                    &s.origin,
+                    Some(StreamOrigin::Binary {
+                        one_test: Some(_),
+                        ..
+                    })
+                )
             });
-            let detail = s
-                .and_then(stream_kill)
-                .or_else(wider)
-                .or_else(|| match s.and_then(|s| reduced(s, &lane_outcomes)).and_then(StreamOutcome::end) {
+            let detail = s.and_then(stream_kill).or_else(wider).or_else(|| {
+                match s
+                    .and_then(|s| reduced(s, &lane_outcomes))
+                    .and_then(StreamOutcome::end)
+                {
                     Some(StreamEnd::Cancelled) => Some(Detail::StreamTruncated),
                     Some(StreamEnd::ReadError) => Some(Detail::ReadError),
                     _ => None,
-                });
-            match (detail, s.and_then(|s| reduced(s, &lane_outcomes)).and_then(StreamOutcome::exit)) {
+                }
+            });
+            match (
+                detail,
+                s.and_then(|s| reduced(s, &lane_outcomes))
+                    .and_then(StreamOutcome::exit),
+            ) {
                 (Some(d), _) => (Outcome::Interrupted, Some(d)),
                 // A crash of a process that ran this one test is that test's
                 // failure; in a shared process it is only a suspect's.
@@ -1178,16 +1399,27 @@ fn reconcile_records(
                 (None, _) => (Outcome::Interrupted, Some(Detail::MissingTerminal)),
             }
         } else {
-            let one_test_crash = my_streams.iter().find_map(|s| match (
-                &s.origin,
-                reduced(s, &lane_outcomes).and_then(StreamOutcome::exit),
-            ) {
-                (Some(StreamOrigin::Binary { one_test: Some(_), .. }), Some((code, signal)))
-                    if s.kills.is_empty() && (signal.is_some() || code.is_some_and(|c| c != 0)) =>
-                {
-                    Some(if signal.is_some() { Detail::Signal } else { Detail::MissingTerminal })
+            let one_test_crash = my_streams.iter().find_map(|s| {
+                match (
+                    &s.origin,
+                    reduced(s, &lane_outcomes).and_then(StreamOutcome::exit),
+                ) {
+                    (
+                        Some(StreamOrigin::Binary {
+                            one_test: Some(_), ..
+                        }),
+                        Some((code, signal)),
+                    ) if s.kills.is_empty()
+                        && (signal.is_some() || code.is_some_and(|c| c != 0)) =>
+                    {
+                        Some(if signal.is_some() {
+                            Detail::Signal
+                        } else {
+                            Detail::MissingTerminal
+                        })
+                    }
+                    _ => None,
                 }
-                _ => None,
             });
             match one_test_crash {
                 Some(d) => (Outcome::Failed, Some(d)),
@@ -1196,20 +1428,23 @@ fn reconcile_records(
                         .iter()
                         .find_map(|s| stream_kill(s))
                         .or_else(|| {
-                            build_failed.get(&lane).is_some_and(|resolutions| {
-                                resolutions.as_ref().is_none_or(|rs| {
-                                    rs.contains(&key.resolution)
+                            build_failed
+                                .get(&lane)
+                                .is_some_and(|resolutions| {
+                                    resolutions
+                                        .as_ref()
+                                        .is_none_or(|rs| rs.contains(&key.resolution))
                                 })
-                            }).then_some(Detail::BuildFailed)
+                                .then_some(Detail::BuildFailed)
                         })
                         .or_else(wider)
                         .or_else(|| {
-                            my_streams.iter().find_map(|s| match reduced(s, &lane_outcomes)
-                                .and_then(StreamOutcome::end)
-                            {
-                                Some(StreamEnd::Cancelled) => Some(Detail::StreamTruncated),
-                                Some(StreamEnd::ReadError) => Some(Detail::ReadError),
-                                _ => None,
+                            my_streams.iter().find_map(|s| {
+                                match reduced(s, &lane_outcomes).and_then(StreamOutcome::end) {
+                                    Some(StreamEnd::Cancelled) => Some(Detail::StreamTruncated),
+                                    Some(StreamEnd::ReadError) => Some(Detail::ReadError),
+                                    _ => None,
+                                }
                             })
                         });
                     (Outcome::Unobserved, detail)
@@ -1217,7 +1452,11 @@ fn reconcile_records(
             }
         };
         accounted.push(Accounted {
-            id: ExecutionId { lane: key.lane, attempt: 1, pair: pair.clone() },
+            id: ExecutionId {
+                lane: key.lane,
+                attempt: 1,
+                pair: pair.clone(),
+            },
             outcome,
             detail,
         });
@@ -1227,7 +1466,11 @@ fn reconcile_records(
         .iter()
         .map(|(lane, outcome)| (*lane, lane_verdict(outcome)))
         .collect();
-    lane_verdicts.extend(failed_lanes.into_iter().map(|lane| (lane, LaneVerdict::Fail)));
+    lane_verdicts.extend(
+        failed_lanes
+            .into_iter()
+            .map(|lane| (lane, LaneVerdict::Fail)),
+    );
 
     Reconciliation {
         accounted,
@@ -1245,11 +1488,12 @@ fn reconcile_records(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::plan::{LaneKind, LaneRecord};
+    use super::*;
 
     #[test]
-    fn replay_excludes_observations_before_supersession() -> Result<(), Box<dyn std::error::Error>> {
+    fn replay_excludes_observations_before_supersession() -> Result<(), Box<dyn std::error::Error>>
+    {
         use std::io::Write as _;
 
         let dir = crate::test_scratch::scratch("accounting", "replay_supersession");
@@ -1262,11 +1506,24 @@ mod tests {
         };
         let mut journal = std::fs::File::create_new(&path)?;
         for record in [
-            JournalRecord::Opened { run_id: plan.run_id.clone() },
+            JournalRecord::Opened {
+                run_id: plan.run_id.clone(),
+            },
             JournalRecord::LaneStarted { lane: 0 },
-            JournalRecord::ProcessExited { lane: 0, stream: 1, code: Some(3), signal: None },
-            JournalRecord::LaneSuperseded { lane: 0, reason: "build drift".into() },
-            JournalRecord::LaneFinished { lane: 0, passed: true },
+            JournalRecord::ProcessExited {
+                lane: 0,
+                stream: 1,
+                code: Some(3),
+                signal: None,
+            },
+            JournalRecord::LaneSuperseded {
+                lane: 0,
+                reason: "build drift".into(),
+            },
+            JournalRecord::LaneFinished {
+                lane: 0,
+                passed: true,
+            },
             JournalRecord::Closed,
         ] {
             serde_json::to_writer(&mut journal, &record)?;
@@ -1279,33 +1536,68 @@ mod tests {
         assert!(result.accounted.is_empty());
         assert!(!result.lane_verdicts.contains_key(&0));
         assert!(result.journal_closed && result.journal_errors.is_empty());
-        assert_eq!(result.superseded.get(&0).map(String::as_str), Some("build drift"));
+        assert_eq!(
+            result.superseded.get(&0).map(String::as_str),
+            Some("build drift")
+        );
         Ok(())
     }
 
     #[test]
     fn failed_lane_finish_vetoes_a_green_accounting_record() {
-        let plan = AccountingPlan { complete: true, ..AccountingPlan::default() };
-        let record = JournalRecord::LaneFinished { lane: 0, passed: false };
+        let plan = AccountingPlan {
+            complete: true,
+            ..AccountingPlan::default()
+        };
+        let record = JournalRecord::LaneFinished {
+            lane: 0,
+            passed: false,
+        };
         let reconciliation = reconcile(&plan, &[record], true, Vec::new());
         assert_eq!(reconciliation.status(), AccountingStatus::Complete);
-        assert_eq!(reconciliation.lane_verdicts.get(&0), Some(&LaneVerdict::Fail));
+        assert_eq!(
+            reconciliation.lane_verdicts.get(&0),
+            Some(&LaneVerdict::Fail)
+        );
         assert!(!reconciliation.green());
     }
 
     #[test]
     fn an_exit_without_an_end_is_truncated_unless_the_lane_was_superseded() {
-        let lane = LaneRecord::empty(LaneIdx::new(0), "doc".into(), LaneKind::DocOnly, "doc".into());
-        let plan = AccountingPlan { complete: true, lanes: vec![lane], ..AccountingPlan::default() };
+        let lane = LaneRecord::empty(
+            LaneIdx::new(0),
+            "doc".into(),
+            LaneKind::DocOnly,
+            "doc".into(),
+        );
+        let plan = AccountingPlan {
+            complete: true,
+            lanes: vec![lane],
+            ..AccountingPlan::default()
+        };
         let mut records = vec![
-            JournalRecord::ProcessExited { lane: 0, stream: 1, code: Some(0), signal: None },
+            JournalRecord::ProcessExited {
+                lane: 0,
+                stream: 1,
+                code: Some(0),
+                signal: None,
+            },
             JournalRecord::Closed,
         ];
         let report = reconcile(&plan, &records, true, Vec::new());
         assert_eq!(report.status(), AccountingStatus::Incomplete);
-        assert_eq!(report.truncated_streams, vec!["doc: stream 1 never recorded how it ended".to_owned()]);
+        assert_eq!(
+            report.truncated_streams,
+            vec!["doc: stream 1 never recorded how it ended".to_owned()]
+        );
 
-        records.insert(0, JournalRecord::LaneSuperseded { lane: 0, reason: "build drift".into() });
+        records.insert(
+            0,
+            JournalRecord::LaneSuperseded {
+                lane: 0,
+                reason: "build drift".into(),
+            },
+        );
         let report = reconcile(&plan, &records, true, Vec::new());
         assert_eq!(report.status(), AccountingStatus::Complete);
         assert!(report.truncated_streams.is_empty());
@@ -1326,7 +1618,12 @@ mod tests {
     }
 
     fn prepared_lane(index: usize, kind: LaneKind, executions: Vec<PairId>) -> LaneRecord {
-        let mut lane = LaneRecord::empty(LaneIdx::new(index), "default".into(), kind, "default".into());
+        let mut lane = LaneRecord::empty(
+            LaneIdx::new(index),
+            "default".into(),
+            kind,
+            "default".into(),
+        );
         lane.inventory = Inventory::Prepared {
             executions,
             ignored_selected: Vec::new(),
@@ -1338,7 +1635,8 @@ mod tests {
     }
 
     #[test]
-    fn a_recorded_build_failure_explains_only_its_own_unobserved_executions() -> serde_json::Result<()> {
+    fn a_recorded_build_failure_explains_only_its_own_unobserved_executions()
+    -> serde_json::Result<()> {
         let pair = example_pair("never_started");
         let plan = AccountingPlan {
             complete: true,
@@ -1348,7 +1646,10 @@ mod tests {
             ],
             ..AccountingPlan::default()
         };
-        let build = JournalRecord::LaneBuildFailed { lane: 0, resolutions: None };
+        let build = JournalRecord::LaneBuildFailed {
+            lane: 0,
+            resolutions: None,
+        };
         let mut records = vec![
             serde_json::from_str(&serde_json::to_string(&build)?)?,
             serde_json::from_str(r#"{"record":"lane_finished","lane":1,"passed":false}"#)?,
@@ -1368,14 +1669,17 @@ mod tests {
             (Outcome::Unobserved, None),
         );
 
-        records.insert(2, JournalRecord::Terminated(Termination {
-            scope: TerminationScope::Run,
-            lane: None,
-            stream: None,
-            cause: TerminationCause::Interrupt,
-            test: None,
-            charged: None,
-        }));
+        records.insert(
+            2,
+            JournalRecord::Terminated(Termination {
+                scope: TerminationScope::Run,
+                lane: None,
+                stream: None,
+                cause: TerminationCause::Interrupt,
+                test: None,
+                charged: None,
+            }),
+        );
         let report = reconcile(&plan, &records, true, Vec::new());
         assert_eq!(report.accounted[0].detail, Some(Detail::BuildFailed));
         assert_eq!(report.accounted[1].detail, Some(Detail::Interrupt));
@@ -1383,40 +1687,89 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn a_signal_marks_only_its_engine_failure_on_the_shared_stream() -> serde_json::Result<()> {
         let pair = example_pair("aborts");
         let sibling = example_pair("fails");
         let unit = pair.unit.clone();
-        let binary = StreamOrigin::Binary { resolution: None, unit: unit.clone(), one_test: None };
-        let engine = StreamOrigin::Engine { resolution: None, unit };
+        let binary = StreamOrigin::Binary {
+            resolution: None,
+            unit: unit.clone(),
+            one_test: None,
+        };
+        let engine = StreamOrigin::Engine {
+            resolution: None,
+            unit,
+        };
         for (kind, origin, signal, detail, other_detail) in [
-            (LaneKind::Parallel, binary, None, Some(Detail::Assertion), Some(Detail::Assertion)),
+            (
+                LaneKind::Parallel,
+                binary,
+                None,
+                Some(Detail::Assertion),
+                Some(Detail::Assertion),
+            ),
             (LaneKind::Nextest, engine.clone(), None, None, None),
-            (LaneKind::Nextest, engine, Some(libc::SIGABRT), Some(Detail::EngineSignal(libc::SIGABRT)), None),
+            (
+                LaneKind::Nextest,
+                engine,
+                Some(libc::SIGABRT),
+                Some(Detail::EngineSignal(libc::SIGABRT)),
+                None,
+            ),
         ] {
             let lane = prepared_lane(0, kind, vec![pair.clone(), sibling.clone()]);
-            let plan = AccountingPlan { complete: true, lanes: vec![lane], ..AccountingPlan::default() };
-            let observed = |event| JournalRecord::Observed { lane: 0, stream: 1, origin: origin.clone(), event };
+            let plan = AccountingPlan {
+                complete: true,
+                lanes: vec![lane],
+                ..AccountingPlan::default()
+            };
+            let observed = |event| JournalRecord::Observed {
+                lane: 0,
+                stream: 1,
+                origin: origin.clone(),
+                event,
+            };
             let mut records = Vec::new();
             if kind == LaneKind::Parallel {
                 records.push(observed(ObsEvent::SuiteStarted { test_count: 2 }));
             }
-            records.push(observed(ObsEvent::Started { name: "aborts".into() }));
-            let event = ObsEvent::Finished { name: "aborts".into(), result: TestResult::Failed };
+            records.push(observed(ObsEvent::Started {
+                name: "aborts".into(),
+            }));
+            let event = ObsEvent::Finished {
+                name: "aborts".into(),
+                result: TestResult::Failed,
+            };
             if let Some(signal) = signal {
                 let record = JournalRecord::ObservedWithSignal {
-                    lane: 0, stream: 1, origin: origin.clone(), event, signal,
+                    lane: 0,
+                    stream: 1,
+                    origin: origin.clone(),
+                    event,
+                    signal,
                 };
                 records.push(serde_json::from_str(&serde_json::to_string(&record)?)?);
             } else {
                 records.push(observed(event));
             }
-            records.push(observed(ObsEvent::Started { name: "fails".into() }));
-            records.push(observed(ObsEvent::Finished { name: "fails".into(), result: TestResult::Failed }));
+            records.push(observed(ObsEvent::Started {
+                name: "fails".into(),
+            }));
+            records.push(observed(ObsEvent::Finished {
+                name: "fails".into(),
+                result: TestResult::Failed,
+            }));
             if kind == LaneKind::Parallel {
-                records.push(observed(ObsEvent::SuiteFinished { passed: 0, failed: 2, ignored: 0 }));
+                records.push(observed(ObsEvent::SuiteFinished {
+                    passed: 0,
+                    failed: 2,
+                    ignored: 0,
+                }));
             }
-            records.push(observed(ObsEvent::StreamEnded { end: StreamEnd::Eof }));
+            records.push(observed(ObsEvent::StreamEnded {
+                end: StreamEnd::Eof,
+            }));
             records.push(JournalRecord::Closed);
 
             let report = reconcile(&plan, &records, true, Vec::new());
@@ -1425,21 +1778,38 @@ mod tests {
             assert!(!report.green());
             assert_eq!(report.accounted.len(), 2);
             let execution = &report.accounted[0];
-            assert_eq!((execution.outcome, execution.detail), (Outcome::Failed, detail));
+            assert_eq!(
+                (execution.outcome, execution.detail),
+                (Outcome::Failed, detail)
+            );
             let sibling = &report.accounted[1];
-            assert_eq!((sibling.outcome, sibling.detail), (Outcome::Failed, other_detail));
+            assert_eq!(
+                (sibling.outcome, sibling.detail),
+                (Outcome::Failed, other_detail)
+            );
 
             if kind == LaneKind::Nextest {
-                records.insert(records.len() - 2, JournalRecord::ObservedWithSignal {
-                    lane: 0,
-                    stream: 1,
-                    origin: origin.clone(),
-                    event: ObsEvent::Finished { name: "fails".into(), result: TestResult::Failed },
-                    signal: libc::SIGSEGV,
-                });
+                records.insert(
+                    records.len() - 2,
+                    JournalRecord::ObservedWithSignal {
+                        lane: 0,
+                        stream: 1,
+                        origin: origin.clone(),
+                        event: ObsEvent::Finished {
+                            name: "fails".into(),
+                            result: TestResult::Failed,
+                        },
+                        signal: libc::SIGSEGV,
+                    },
+                );
                 let report = reconcile(&plan, &records, true, Vec::new());
                 assert_eq!(report.status(), AccountingStatus::Violated);
-                assert!(report.anomalies.iter().any(|a| a.kind == AnomalyKind::RepeatedTerminal));
+                assert!(
+                    report
+                        .anomalies
+                        .iter()
+                        .any(|a| a.kind == AnomalyKind::RepeatedTerminal)
+                );
                 assert_eq!(report.accounted[1].detail, None);
             }
         }

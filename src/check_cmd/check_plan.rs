@@ -56,7 +56,9 @@ impl Narrator {
     }
 
     fn into_lines(self) -> Vec<String> {
-        self.collected.map(std::cell::RefCell::into_inner).unwrap_or_default()
+        self.collected
+            .map(std::cell::RefCell::into_inner)
+            .unwrap_or_default()
     }
 }
 
@@ -145,14 +147,19 @@ impl PhaseSchedule {
                 None
             };
         }
-        let test_skipped = skips[Phase::Test as usize].is_some().then_some(PhaseSkip::TestSkipped);
+        let test_skipped = skips[Phase::Test as usize]
+            .is_some()
+            .then_some(PhaseSkip::TestSkipped);
         skips[Phase::Prepare as usize] = test_skipped;
         skips[Phase::Coverage as usize] = if claim.enumerates_universe() {
             test_skipped
         } else {
             Some(PhaseSkip::NoCompleteClaim)
         };
-        Self { skips, prose_only: !prose.is_empty() }
+        Self {
+            skips,
+            prose_only: !prose.is_empty(),
+        }
     }
 
     fn skips(&self, phase: Phase) -> bool {
@@ -188,7 +195,11 @@ fn plan_check<'a>(
     // bypass profiles entirely (priority 1 in decide_active_sweeps), so an
     // ad-hoc run reports no profile even when [test].default_profile is set.
     let adhoc = !i.features.is_empty() || i.no_default_features;
-    let profile_label = if adhoc { None } else { effective_profile_name(i.test_cfg, profile_name)? };
+    let profile_label = if adhoc {
+        None
+    } else {
+        effective_profile_name(i.test_cfg, profile_name)?
+    };
     let (certifies, skip_phases) = profile_claim(&profile_label, i.test_cfg);
     let claim = Claim::new(certifies);
     reject_scoped_complete(claim, i.packages)?;
@@ -233,7 +244,10 @@ fn plan_check<'a>(
             &reserved,
             |sweep, attempt| {
                 let owes = |facts: &DocFacts| {
-                    attempt.runs().iter().any(|run| facts.obliges(&run.selection))
+                    attempt
+                        .runs()
+                        .iter()
+                        .any(|run| facts.obliges(&run.selection))
                 };
                 if sweep.env.is_empty() {
                     return Ok(owes(ambient_facts));
@@ -261,8 +275,9 @@ fn plan_check<'a>(
             active_sweeps.extend(derived);
         }
     }
-    let workspace_doctests = ambient_doc_metadata
-        .filter(|_| !doctests_quarantined && doc_facts.as_ref().is_some_and(DocFacts::any_doctestable));
+    let workspace_doctests = ambient_doc_metadata.filter(|_| {
+        !doctests_quarantined && doc_facts.as_ref().is_some_and(DocFacts::any_doctestable)
+    });
     let sweeps = RunSweeps::new(active_sweeps, lint_lanes)?;
 
     announce_profile_header(console, sweeps.tested(), &profile_label, narrate);
@@ -408,7 +423,10 @@ pub(crate) fn cmd_check_audit(
     let _interrupts = crate::shutdown::SigtermGuard::install(console);
     let root = plan_inputs.project_root;
     let mut findings: Vec<String> = Vec::new();
-    let policy_block = a.tree_policy.audit_probe_block(root).map_err(|error| error.to_string());
+    let policy_block = a
+        .tree_policy
+        .audit_probe_block(root)
+        .map_err(|error| error.to_string());
     let policy_block = match &policy_block {
         Ok(reason) => *reason,
         Err(reason) => Some(reason.as_str()),
@@ -431,15 +449,13 @@ pub(crate) fn cmd_check_audit(
             }
             let doctests = match (&plan.doc_only_rules, &plan.workspace_doctests) {
                 (Err(error), _) => Some(error.to_string()),
-                (Ok(()), Some(metadata)) => {
-                    verify_workspace_doc_carrier(
-                        plan.sweeps.tested(),
-                        plan.doctests,
-                        metadata.members_are_all_default(),
-                    )
-                        .err()
-                        .map(|error| error.to_string())
-                }
+                (Ok(()), Some(metadata)) => verify_workspace_doc_carrier(
+                    plan.sweeps.tested(),
+                    plan.doctests,
+                    metadata.members_are_all_default(),
+                )
+                .err()
+                .map(|error| error.to_string()),
                 (Ok(()), None) => None,
             };
             if let Some(error) = doctests {
@@ -461,7 +477,10 @@ pub(crate) fn cmd_check_audit(
     for line in textlint_count_lines(&textlint) {
         console.run_msg(&line);
     }
-    findings.extend(unreferenced_check_entries(plan_inputs.check_entries, plan_inputs.test_cfg));
+    findings.extend(unreferenced_check_entries(
+        plan_inputs.check_entries,
+        plan_inputs.test_cfg,
+    ));
     report_unreachable_gate_entries(plan_inputs, &mut findings);
     let packages = audit_branch(&mut findings, "package selectors", || {
         workspace_selector_findings(
@@ -558,7 +577,10 @@ fn audit_path_selectors(
     a: &AuditInputs<'_>,
     findings: &mut Vec<String>,
 ) -> Result<Vec<crate::textlint::Selection>, DevError> {
-    if let Some(config) = a.gremlins_cfg.filter(|c| !c.disable && (!c.include.is_empty() || !c.exclude.is_empty())) {
+    if let Some(config) = a
+        .gremlins_cfg
+        .filter(|c| !c.disable && (!c.include.is_empty() || !c.exclude.is_empty()))
+    {
         let branch = audit_branch(findings, "[gremlins] selectors", || {
             let present = if config.exclude.is_empty() {
                 paths.matching(console, &config.include_set)?
@@ -617,7 +639,9 @@ fn plan_header(plan: &CheckPlan<'_>, i: &PlanInputs<'_>) -> String {
     };
     match &plan.profile_label {
         Some(name) => format!("profile {name} ({claim})"),
-        None if !i.features.is_empty() || i.no_default_features => format!("ad-hoc features, no profile ({claim})"),
+        None if !i.features.is_empty() || i.no_default_features => {
+            format!("ad-hoc features, no profile ({claim})")
+        }
         None => format!("no profile ({claim})"),
     }
 }
@@ -629,10 +653,18 @@ fn plan_lines(plan: &CheckPlan<'_>, i: &PlanInputs<'_>, a: &AuditInputs<'_>) -> 
     let tested = plan.sweeps.tested().len();
     for (k, sweep) in plan.sweeps.linted().iter().enumerate() {
         let kind = if k < tested { "tested" } else { "lint only" };
-        lines.push(format!("lane {} ({kind}): {}", sweep.label, lane_shape(sweep)));
+        lines.push(format!(
+            "lane {} ({kind}): {}",
+            sweep.label,
+            lane_shape(sweep)
+        ));
     }
     for phase in Phase::ALL {
-        lines.push(format!("phase {}: {}", phase.as_str(), phase_disposition(phase, plan, i, a)));
+        lines.push(format!(
+            "phase {}: {}",
+            phase.as_str(),
+            phase_disposition(phase, plan, i, a)
+        ));
     }
     lines
 }
@@ -645,12 +677,19 @@ fn lane_shape(sweep: &PlannedSweep) -> String {
     parts.push(if !sweep.packages.is_empty() {
         format!("packages {}", sweep.packages.join(", "))
     } else if !sweep.test_exclude_packages.is_empty() {
-        format!("workspace less {} (test phase)", sweep.test_exclude_packages.join(", "))
+        format!(
+            "workspace less {} (test phase)",
+            sweep.test_exclude_packages.join(", ")
+        )
     } else {
         "default members".to_owned()
     });
     let features = sweep.features.configured_key();
-    parts.push(if features.is_empty() { "default features".to_owned() } else { features.join(" ") });
+    parts.push(if features.is_empty() {
+        "default features".to_owned()
+    } else {
+        features.join(" ")
+    });
     if let Some(target) = sweep.target() {
         parts.push(format!("target {target}"));
     }
@@ -665,20 +704,36 @@ fn lane_shape(sweep: &PlannedSweep) -> String {
 
 /// Render the phase's planned skip or selection. Convention hooks still
 /// run to report inert phases, which this view describes from their inputs.
-fn phase_disposition(phase: Phase, plan: &CheckPlan<'_>, i: &PlanInputs<'_>, a: &AuditInputs<'_>) -> String {
+fn phase_disposition(
+    phase: Phase,
+    plan: &CheckPlan<'_>,
+    i: &PlanInputs<'_>,
+    a: &AuditInputs<'_>,
+) -> String {
     if let Some(skip) = plan.schedule.skip_reason(phase) {
         return skip.description().to_owned();
     }
-    let planned = |what: String| if what.is_empty() { "planned".to_owned() } else { format!("planned ({what})") };
+    let planned = |what: String| {
+        if what.is_empty() {
+            "planned".to_owned()
+        } else {
+            format!("planned ({what})")
+        }
+    };
     let selection = |s: &PhaseSelection| match s.refusal() {
         Some(r) => format!("refuses: {r}"),
         None => planned(output::count(
-            s.entries().iter().filter(|entry| entry.attempt().is_some()).count(),
+            s.entries()
+                .iter()
+                .filter(|entry| entry.attempt().is_some())
+                .count(),
             "eligible lane",
         )),
     };
     match phase {
-        Phase::Gremlins if a.gremlins_cfg.is_some_and(|c| c.disable) => "disabled by config".to_owned(),
+        Phase::Gremlins if a.gremlins_cfg.is_some_and(|c| c.disable) => {
+            "disabled by config".to_owned()
+        }
         Phase::Header if a.header_cfg.is_none() => "not configured".to_owned(),
         Phase::Textlint if a.textlint_rules.is_empty() => "not configured".to_owned(),
         Phase::Textlint => planned(output::count(a.textlint_rules.len(), "rule")),
@@ -695,10 +750,16 @@ fn phase_disposition(phase: Phase, plan: &CheckPlan<'_>, i: &PlanInputs<'_>, a: 
             planned(what)
         }
         Phase::ScriptCheck if i.script_checks.is_empty() => "not configured".to_owned(),
-        Phase::ScriptCheck if plan.owed_scripts.is_empty() => "none owed (every entry ruled out by its when)".to_owned(),
+        Phase::ScriptCheck if plan.owed_scripts.is_empty() => {
+            "none owed (every entry ruled out by its when)".to_owned()
+        }
         Phase::ScriptCheck => {
             // Post-test checks judge a test phase; with none they are skipped.
-            let post_test = plan.owed_scripts.iter().filter(|c| c.stage == Stage::PostTest).count();
+            let post_test = plan
+                .owed_scripts
+                .iter()
+                .filter(|c| c.stage == Stage::PostTest)
+                .count();
             let skipped = if plan.schedule.skips(Phase::Test) && post_test > 0 {
                 format!(", {post_test} post-test skipped with the test phase")
             } else {
@@ -724,7 +785,9 @@ fn phase_disposition(phase: Phase, plan: &CheckPlan<'_>, i: &PlanInputs<'_>, a: 
             MemberSelection::Eligible { .. } => planned(String::new()),
         },
         Phase::FixtureLint if i.gated.fixture_lints.is_empty() => "not configured".to_owned(),
-        Phase::FixtureLint if plan.selections.fixtures.is_empty() => "none owed (every entry ruled out by its when)".to_owned(),
+        Phase::FixtureLint if plan.selections.fixtures.is_empty() => {
+            "none owed (every entry ruled out by its when)".to_owned()
+        }
         Phase::FixtureLint => planned(output::count(plan.selections.fixtures.len(), "entry")),
         _ => planned(String::new()),
     }
@@ -738,9 +801,16 @@ fn textlint_count_lines(selections: &[crate::textlint::Selection]) -> Vec<String
     if selections.is_empty() {
         return Vec::new();
     }
-    let mut lines = vec![format!("textlint: {} (files selected by path)", output::count(selections.len(), "rule"))];
+    let mut lines = vec![format!(
+        "textlint: {} (files selected by path)",
+        output::count(selections.len(), "rule")
+    )];
     for s in selections {
-        lines.push(format!("  {}: {}", s.rule, output::count(s.remaining, "file")));
+        lines.push(format!(
+            "  {}: {}",
+            s.rule,
+            output::count(s.remaining, "file")
+        ));
     }
     lines
 }
@@ -750,7 +820,10 @@ fn textlint_count_lines(selections: &[crate::textlint::Selection]) -> Vec<String
 /// a bare check and `brokkr test` still select every entry, and `brokkr
 /// clippy --sweep` replays any entry, so this names an entry no profile
 /// reaches, not one that runs nowhere.
-fn unreferenced_check_entries(entries: &[CheckEntry], test_cfg: Option<&TestConfig>) -> Vec<String> {
+fn unreferenced_check_entries(
+    entries: &[CheckEntry],
+    test_cfg: Option<&TestConfig>,
+) -> Vec<String> {
     let Some(cfg) = test_cfg.filter(|c| !c.profiles.is_empty()) else {
         return Vec::new();
     };
@@ -767,7 +840,12 @@ fn unreferenced_check_entries(entries: &[CheckEntry], test_cfg: Option<&TestConf
     entries
         .iter()
         .filter(|e| !referenced.contains(&e.name))
-        .map(|e| format!("[[check]] {:?} is referenced by no [test.profiles] entry; {bare}", e.name))
+        .map(|e| {
+            format!(
+                "[[check]] {:?} is referenced by no [test.profiles] entry; {bare}",
+                e.name
+            )
+        })
         .collect()
 }
 
@@ -778,7 +856,9 @@ fn report_unreachable_gate_entries(i: &PlanInputs<'_>, findings: &mut Vec<String
     use crate::config::Cadence;
 
     let complete = i.test_cfg.is_some_and(|test| {
-        test.profiles.values().any(|profile| Claim::new(profile.certifies).runs(Cadence::Gate))
+        test.profiles
+            .values()
+            .any(|profile| Claim::new(profile.certifies).runs(Cadence::Gate))
     });
     if complete {
         return;
@@ -786,7 +866,9 @@ fn report_unreachable_gate_entries(i: &PlanInputs<'_>, findings: &mut Vec<String
     let mut report = |key: &str, name: Option<&str>, when: Cadence| {
         if when == Cadence::Gate {
             let entry = name.map_or_else(|| key.to_owned(), |name| format!("{key} {name:?}"));
-            findings.push(format!("{entry}: no complete profile admits this gate-only entry"));
+            findings.push(format!(
+                "{entry}: no complete profile admits this gate-only entry"
+            ));
         }
     };
     for entry in i.gated.fixture_lints {
@@ -867,7 +949,9 @@ fn absent_allow_exact_paths(root: &Path, lints: &LintsConfig) -> Vec<String> {
             Ok(false) => {
                 out.push(format!("[lints] allow_exact {entry:?}: the path is absent"));
             }
-            Err(e) => out.push(format!("[lints] allow_exact {entry:?}: could not inspect the path: {e}")),
+            Err(e) => out.push(format!(
+                "[lints] allow_exact {entry:?}: could not inspect the path: {e}"
+            )),
         }
     }
     out
@@ -879,7 +963,10 @@ mod check_plan_tests {
     use super::*;
 
     fn entry(name: &str) -> CheckEntry {
-        CheckEntry { name: name.into(), ..Default::default() }
+        CheckEntry {
+            name: name.into(),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -932,7 +1019,13 @@ sweeps = ["b"]
         std::fs::write(root.join("present.rs"), b"").unwrap();
         std::os::unix::fs::symlink("loop.txt", root.join("loop.txt")).unwrap();
         std::fs::write(root.join("missing.rs"), b"").unwrap();
-        crate::git::run(console, &root, "add", ["add", "--force", "--", "missing.rs"]).unwrap();
+        crate::git::run(
+            console,
+            &root,
+            "add",
+            ["add", "--force", "--", "missing.rs"],
+        )
+        .unwrap();
         std::fs::remove_file(root.join("missing.rs")).unwrap();
         let tree = LazyTree::new(&root);
         let paths = AuditPaths(&tree);

@@ -67,12 +67,12 @@ use nextest_runner::{
     cargo_config::{CargoConfigs, EnvironmentMap},
     config::core::{EvaluatableProfile, NextestConfig},
     double_spawn::DoubleSpawnInfo,
+    helpers::{ShowTerminalProgress, ThemeCharacters},
     input::InputHandlerKind,
     list::{
         BinaryListBuilder, ListProgressOptions, RustTestArtifact, TestExecuteContext, TestList,
     },
     platform::{BuildPlatforms, HostPlatform, PlatformLibdir},
-    helpers::{ShowTerminalProgress, ThemeCharacters},
     reporter::{
         ReporterBuilder, ReporterOutput, ShowProgress,
         events::{
@@ -97,14 +97,19 @@ fn nextest_engine_version() -> Result<String, DevError> {
     // leave Cargo.toml unchanged. Never label a run from a hand-copied version.
     let lock: toml::Value = toml::from_str(include_str!("../../Cargo.lock"))
         .map_err(|e| DevError::Config(format!("embedded Cargo.lock: {e}")))?;
-    let versions: Vec<_> = lock.get("package").and_then(toml::Value::as_array)
-        .into_iter().flatten()
+    let versions: Vec<_> = lock
+        .get("package")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
         .filter(|p| p.get("name").and_then(toml::Value::as_str) == Some("nextest-runner"))
         .filter_map(|p| p.get("version").and_then(toml::Value::as_str))
         .collect();
     match versions.as_slice() {
         [version] => Ok((*version).to_owned()),
-        _ => Err(DevError::Config("Cargo.lock must identify exactly one nextest-runner".into())),
+        _ => Err(DevError::Config(
+            "Cargo.lock must identify exactly one nextest-runner".into(),
+        )),
     }
 }
 
@@ -182,15 +187,39 @@ fn engine_cargo_configs(
     // An API accepting the resolved environment and runners would let brokkr
     // skip this discovery and preserve Cargo's launch semantics.
     for path in crate::rustflags::config_paths_under(project_root, effective)? {
-        overrides.push(path.to_str().ok_or_else(||
-            DevError::Config(format!("cargo config path is not UTF-8: {}", crate::output::path(&path))))?.to_owned());
+        overrides.push(
+            path.to_str()
+                .ok_or_else(|| {
+                    DevError::Config(format!(
+                        "cargo config path is not UTF-8: {}",
+                        crate::output::path(&path)
+                    ))
+                })?
+                .to_owned(),
+        );
     }
-    let root = Utf8PathBuf::from_path_buf(project_root.canonicalize()?)
-        .map_err(|p| DevError::Config(format!("build root is not UTF-8: {}", crate::output::path(&p))))?;
-    let target_paths = effective.get_os("RUST_TARGET_PATH").map(|value|
-        std::env::split_paths(&value).map(|path| Utf8PathBuf::from_path_buf(path)
-            .map_err(|p| DevError::Config(format!("target path is not UTF-8: {}", crate::output::path(&p)))))
-            .collect::<Result<Vec<_>, _>>()).transpose()?.unwrap_or_default();
+    let root = Utf8PathBuf::from_path_buf(project_root.canonicalize()?).map_err(|p| {
+        DevError::Config(format!(
+            "build root is not UTF-8: {}",
+            crate::output::path(&p)
+        ))
+    })?;
+    let target_paths = effective
+        .get_os("RUST_TARGET_PATH")
+        .map(|value| {
+            std::env::split_paths(&value)
+                .map(|path| {
+                    Utf8PathBuf::from_path_buf(path).map_err(|p| {
+                        DevError::Config(format!(
+                            "target path is not UTF-8: {}",
+                            crate::output::path(&p)
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
     CargoConfigs::new_with_isolation(overrides, &root, &root, target_paths)
         .map_err(|e| DevError::Config(format!("cargo config discovery failed: {e}")))
 }
@@ -261,9 +290,18 @@ impl GeneratedEngineConfig {
         for _ in 0..MAX_NAME_ATTEMPTS {
             let sequence = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let path = base.with_extension(format!("{}-{sequence}.toml", std::process::id()));
-            let path = Utf8PathBuf::from_path_buf(path)
-                .map_err(|p| DevError::Config(format!("state dir is not UTF-8: {}", crate::output::path(&p))))?;
-            match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+            let path = Utf8PathBuf::from_path_buf(path).map_err(|p| {
+                DevError::Config(format!(
+                    "state dir is not UTF-8: {}",
+                    crate::output::path(&p)
+                ))
+            })?;
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
                 Ok(mut file) => {
                     let config = Self {
                         console: console.clone(),
@@ -365,9 +403,13 @@ fn nextest_lane_artifacts(
 ) -> Result<NextestArtifacts, DevError> {
     let (stream, finished) = ArtifactStream::completed(stdout, &mut engine_line)?;
     if finished != Some(Ok(true)) || stream.malformed {
-        return Err(DevError::Build("nextest needs valid cargo artifacts and a successful build-finished record".into()));
+        return Err(DevError::Build(
+            "nextest needs valid cargo artifacts and a successful build-finished record".into(),
+        ));
     }
-    let ArtifactStream { binaries, index, .. } = stream;
+    let ArtifactStream {
+        binaries, index, ..
+    } = stream;
     let by_id = binaries
         .iter()
         .map(|b| {
@@ -375,10 +417,14 @@ fn nextest_lane_artifacts(
             (u.id(), u)
         })
         .collect();
-    let runtime_fingerprint = Some(
-        index.fingerprint_with(&mut |exe| digests.of(exe, crate::test_runner::HashSite::RuntimeIndex))?,
-    );
-    Ok(NextestArtifacts { binaries, by_id, runtime_fingerprint })
+    let runtime_fingerprint = Some(index.fingerprint_with(&mut |exe| {
+        digests.of(exe, crate::test_runner::HashSite::RuntimeIndex)
+    })?);
+    Ok(NextestArtifacts {
+        binaries,
+        by_id,
+        runtime_fingerprint,
+    })
 }
 
 /// Prepare one `harness = "nextest"` sweep: build its shape, read the artifact
@@ -419,7 +465,12 @@ fn report_certifying_failure(
         console.error(&format!(
             "test {}: {}",
             sweep.label,
-            describe_sweep(sweep, true, attempt.selection(), attempt.described_features())
+            describe_sweep(
+                sweep,
+                true,
+                attempt.selection(),
+                attempt.described_features()
+            )
         ));
     }
 }
@@ -501,9 +552,13 @@ fn build_platforms(
         .map_err(|e| DevError::Build(format!("nextest host platform detection failed: {e}")))?;
     let target = target
         .map(|t| {
-            let triple = nextest_runner::cargo_config::TargetTriple::deserialize_str(Some(t.triple().to_owned()))
-                .map_err(|e| DevError::Build(format!("nextest cannot model target `{}`: {e}", t.triple())))?
-                .ok_or_else(|| DevError::Internal("a present triple deserialized to none".into()))?;
+            let triple = nextest_runner::cargo_config::TargetTriple::deserialize_str(Some(
+                t.triple().to_owned(),
+            ))
+            .map_err(|e| {
+                DevError::Build(format!("nextest cannot model target `{}`: {e}", t.triple()))
+            })?
+            .ok_or_else(|| DevError::Internal("a present triple deserialized to none".into()))?;
             Ok::<_, DevError>(nextest_runner::platform::TargetPlatform::new(
                 triple,
                 PlatformLibdir::from_rustc_stdout(Some(nextest_libdir_bytes(t.libdir()))),
@@ -599,7 +654,11 @@ fn build_nextest_shape(
     // The build is brokkr's: the same compile-shape argv every other lane
     // uses, streamed into nextest's builder so the artifact facts (binary
     // ids, build meta, dylib paths) are nextest's own reading of it.
-    let mut args: Vec<String> = vec!["test".into(), "--no-run".into(), "--message-format=json".into()];
+    let mut args: Vec<String> = vec![
+        "test".into(),
+        "--no-run".into(),
+        "--message-format=json".into(),
+    ];
     args.extend(selection.iter().cloned());
     let command = output::CommandLine::cargo(project_root, &args)
         .with_environment(env_refs.iter().map(|&(key, _)| key), &[]);
@@ -657,16 +716,21 @@ pub(crate) fn assemble_nextest_lane(
 ) -> Result<PreparedLane, DevError> {
     let label = sweep.label.as_str();
     let env_refs = env.refs();
-    let NextestBuild { metadata_json, stdout, test_name, build_platforms, ceiling } = build;
+    let NextestBuild {
+        metadata_json,
+        stdout,
+        test_name,
+        build_platforms,
+        ceiling,
+    } = build;
     let (stdout, test_name, ceiling) = (*stdout, *test_name, *ceiling);
     let build_platforms = build_platforms.clone();
     let graph: &'static PackageGraph = Box::leak(Box::new(
-        PackageGraph::from_json(metadata_json)
-            .map_err(|e| {
-                DevError::ContractViolation(format!(
-                    "nextest could not read the cargo metadata snapshot: {e}"
-                ))
-            })?,
+        PackageGraph::from_json(metadata_json).map_err(|e| {
+            DevError::ContractViolation(format!(
+                "nextest could not read the cargo metadata snapshot: {e}"
+            ))
+        })?,
     ));
     let workspace_root: Utf8PathBuf = graph.workspace().root().to_owned();
     let cargo_configs =
@@ -722,7 +786,8 @@ pub(crate) fn assemble_nextest_lane(
     let target_runner = TargetRunner::new(&cargo_configs, &build_platforms)
         .map_err(|e| DevError::Config(format!("nextest target runner resolution failed: {e}")))?;
     let version_env_vars = VersionEnvVars {
-        current_version: nextest_engine_version()?.parse()
+        current_version: nextest_engine_version()?
+            .parse()
             .map_err(|e| DevError::Config(format!("linked nextest version: {e}")))?,
         required_version: None,
         recommended_version: None,
@@ -846,7 +911,11 @@ pub(crate) fn assemble_nextest_lane(
     prepared.include_ignored = sweep.filters.include_ignored;
     prepared.libtest_extra.extend(test_name.map(str::to_owned));
     prepared.enumerated = lane_binaries.len();
-    prepared.resolutions.push(PreparedResolution { resolution: None, selection, binaries });
+    prepared.resolutions.push(PreparedResolution {
+        resolution: None,
+        selection,
+        binaries,
+    });
     prepared.nextest = Some(NextestPrepared {
         test_list,
         profile,
@@ -868,12 +937,15 @@ fn engine_result(
     use nextest_runner::config::elements::LeakTimeoutResult;
     match result {
         ExecutionResultDescription::Pass
-        | ExecutionResultDescription::Leak { result: LeakTimeoutResult::Pass } => (TestResult::Ok, None),
+        | ExecutionResultDescription::Leak {
+            result: LeakTimeoutResult::Pass,
+        } => (TestResult::Ok, None),
         ExecutionResultDescription::Timeout { .. } => (TestResult::TimedOut, None),
         ExecutionResultDescription::Fail {
-            failure: FailureDescription::Abort {
-                abort: AbortDescription::UnixSignal { signal, .. },
-            },
+            failure:
+                FailureDescription::Abort {
+                    abort: AbortDescription::UnixSignal { signal, .. },
+                },
             ..
         } => {
             // Zero-grace shutdown sends SIGKILL. The finish event gives the
@@ -894,7 +966,9 @@ fn cancel_cause(reason: Option<CancelReason>) -> TerminationCause {
     match reason {
         Some(CancelReason::ReportError) => TerminationCause::EngineError,
         Some(CancelReason::GlobalTimeout) => TerminationCause::RunDeadline,
-        Some(CancelReason::Signal | CancelReason::Interrupt | CancelReason::SecondSignal) => stop_cause(),
+        Some(CancelReason::Signal | CancelReason::Interrupt | CancelReason::SecondSignal) => {
+            stop_cause()
+        }
         _ => TerminationCause::FailFast,
     }
 }
@@ -911,14 +985,22 @@ fn run_nextest_sweep(
     commands: bool,
 ) -> Result<bool, DevError> {
     let Some(np) = &prepared.nextest else {
-        return Err(DevError::Build(format!("sweep '{}' reached the engine lane unprepared", sweep.label)));
+        return Err(DevError::Build(format!(
+            "sweep '{}' reached the engine lane unprepared",
+            sweep.label
+        )));
     };
     announce_sweep(
         console,
         &format!(
             "test {}: {}, nextest engine {}, process-per-test, brokkr-owned config",
             sweep.label,
-            describe_sweep(sweep, true, attempt.selection(), attempt.described_features()),
+            describe_sweep(
+                sweep,
+                true,
+                attempt.selection(),
+                attempt.described_features()
+            ),
             nextest_engine_version()?
         ),
         None,
@@ -968,7 +1050,9 @@ fn run_nextest_engine(
     // Use the same snapshot as listing so the engine skips its own probe.
     let count = match threads.filter(|&n| n > 0) {
         Some(n) => usize::try_from(n).map_err(|_| {
-            DevError::Config(format!("test_threads = {n} does not fit the engine's count"))
+            DevError::Config(format!(
+                "test_threads = {n} does not fit the engine's count"
+            ))
         })?,
         None => crate::cpu_topology::current().os_logical_parallelism(),
     };
@@ -987,7 +1071,11 @@ fn run_nextest_engine(
             // The engine's signal handling is process-global and permanent;
             // a unit test that drives a real engine run must not leave it in
             // the test binary.
-            if cfg!(test) { SignalHandlerKind::Noop } else { SignalHandlerKind::Standard },
+            if cfg!(test) {
+                SignalHandlerKind::Noop
+            } else {
+                SignalHandlerKind::Standard
+            },
             InputHandlerKind::Noop,
             np.double_spawn.clone(),
             np.target_runner.clone(),
@@ -1016,14 +1104,30 @@ fn run_nextest_engine(
             .entry(unit_id.clone())
             .or_insert_with(crate::test_runner::next_stream_id);
         let origin = match np.by_id.get(&unit_id) {
-            Some(unit) => StreamOrigin::Engine { resolution: None, unit: unit.clone() },
-            None => StreamOrigin::Unattributed { detail: format!("engine binary {unit_id}") },
+            Some(unit) => StreamOrigin::Engine {
+                resolution: None,
+                unit: unit.clone(),
+            },
+            None => StreamOrigin::Unattributed {
+                detail: format!("engine binary {unit_id}"),
+            },
         };
         execution.observe_event(stream, crate::test_runner::StreamSource::Engine, &event);
         let lane = tap.lane();
         tap.record(match signal {
-            Some(signal) => JournalRecord::ObservedWithSignal { lane, stream, origin, event, signal },
-            None => JournalRecord::Observed { lane, stream, origin, event },
+            Some(signal) => JournalRecord::ObservedWithSignal {
+                lane,
+                stream,
+                origin,
+                event,
+                signal,
+            },
+            None => JournalRecord::Observed {
+                lane,
+                stream,
+                origin,
+                event,
+            },
         });
     };
     // The run's outcome carries no counts; they ride the engine's own
@@ -1040,10 +1144,16 @@ fn run_nextest_engine(
                 TestEventKind::TestStarted { test_instance, .. }
                 | TestEventKind::TestRetryStarted { test_instance, .. } => observe(
                     test_instance.binary_id.to_string(),
-                    ObsEvent::Started { name: test_instance.test_name.to_string() },
+                    ObsEvent::Started {
+                        name: test_instance.test_name.to_string(),
+                    },
                     None,
                 ),
-                TestEventKind::TestFinished { test_instance, run_statuses, .. } => {
+                TestEventKind::TestFinished {
+                    test_instance,
+                    run_statuses,
+                    ..
+                } => {
                     let (result, signal) =
                         engine_result(&run_statuses.last_status().result, shutdown_requested);
                     let unit_id = test_instance.binary_id.to_string();
@@ -1065,12 +1175,18 @@ fn run_nextest_engine(
                             stream: None,
                             cause: TerminationCause::PerTestDeadline,
                             test: Some(test_name.clone()),
-                            charged: unit.map(|unit| ChargedTo { resolution: None, unit }),
+                            charged: unit.map(|unit| ChargedTo {
+                                resolution: None,
+                                unit,
+                            }),
                         }));
                     }
                     observe(
                         unit_id,
-                        ObsEvent::Finished { name: test_name, result },
+                        ObsEvent::Finished {
+                            name: test_name,
+                            result,
+                        },
                         signal,
                     );
                 }
@@ -1082,14 +1198,19 @@ fn run_nextest_engine(
                     // running tests alone. A later escalation can signal them.
                     shutdown_requested |= matches!(
                         reason,
-                        Some(CancelReason::TestFailureImmediate
-                            | CancelReason::GlobalTimeout
-                            | CancelReason::Signal
-                            | CancelReason::Interrupt
-                            | CancelReason::SecondSignal)
+                        Some(
+                            CancelReason::TestFailureImmediate
+                                | CancelReason::GlobalTimeout
+                                | CancelReason::Signal
+                                | CancelReason::Interrupt
+                                | CancelReason::SecondSignal
+                        )
                     );
                 }
-                TestEventKind::RunFinished { run_stats: RunFinishedStats::Single(s), .. } => {
+                TestEventKind::RunFinished {
+                    run_stats: RunFinishedStats::Single(s),
+                    ..
+                } => {
                     finished = Some(*s);
                 }
                 _ => {}
@@ -1121,9 +1242,8 @@ fn run_nextest_engine(
         });
     }
     if succeeded && finished.is_none() {
-        engine_error.get_or_insert_with(|| {
-            "nextest reported success without a run-finished event".into()
-        });
+        engine_error
+            .get_or_insert_with(|| "nextest reported success without a run-finished event".into());
     }
     if let Some(detail) = &engine_error {
         let stream = crate::test_runner::next_stream_id();
@@ -1168,12 +1288,22 @@ fn run_nextest_engine(
     };
     for (unit_id, stream) in &streams {
         let origin = match np.by_id.get(unit_id) {
-            Some(unit) => StreamOrigin::Engine { resolution: None, unit: unit.clone() },
-            None => StreamOrigin::Unattributed { detail: format!("engine binary {unit_id}") },
+            Some(unit) => StreamOrigin::Engine {
+                resolution: None,
+                unit: unit.clone(),
+            },
+            None => StreamOrigin::Unattributed {
+                detail: format!("engine binary {unit_id}"),
+            },
         };
         let event = ObsEvent::StreamEnded { end };
         execution.observe_event(*stream, crate::test_runner::StreamSource::Engine, &event);
-        tap.record(JournalRecord::Observed { lane: tap.lane(), stream: *stream, origin, event });
+        tap.record(JournalRecord::Observed {
+            lane: tap.lane(),
+            stream: *stream,
+            origin,
+            event,
+        });
     }
 
     let verdict = crate::test_runner::lane_verdict(&execution);
@@ -1195,7 +1325,9 @@ fn run_nextest_engine(
         // A success with no `RunFinished` would be a run brokkr cannot count,
         // so it is not passed off as one with zero tests. The missing event is
         // already a typed engine failure above.
-        let Some(run_stats) = finished else { return Ok(false) };
+        let Some(run_stats) = finished else {
+            return Ok(false);
+        };
         // Into the grouped test line like every other lane. The engine's
         // `skipped` folds filtered-out and ignored tests into one number, so
         // it goes to the log rather than being passed off as either.
@@ -1243,7 +1375,11 @@ fn sweep_engine_filter(
     } else {
         RunIgnored::default()
     };
-    for filter in sweep.filters.skips().filter(|filter| filter.package.is_none()) {
+    for filter in sweep
+        .filters
+        .skips()
+        .filter(|filter| filter.package.is_none())
+    {
         patterns.add_skip_pattern(filter.pattern.clone());
     }
     // ONE filterset: the engine ORs the filtersets it is handed (a test runs if
@@ -1270,11 +1406,12 @@ fn sweep_engine_filter(
         .collect();
     if !conjunction.is_empty() {
         let expr = conjunction.join(" & ");
-        let parsed = Filterset::parse(expr.clone(), pcx, FiltersetKind::Test, known_groups).map_err(|e| {
-            DevError::Config(format!(
-                "qualified skips and test exclusions `{expr}` did not compile: {e:?}"
-            ))
-        })?;
+        let parsed = Filterset::parse(expr.clone(), pcx, FiltersetKind::Test, known_groups)
+            .map_err(|e| {
+                DevError::Config(format!(
+                    "qualified skips and test exclusions `{expr}` did not compile: {e:?}"
+                ))
+            })?;
         filtersets.push(parsed);
     }
     TestFilter::new(NextestRunMode::Test, run_ignored, patterns, filtersets)
@@ -1291,7 +1428,10 @@ fn qualified_skips_filterset<'a>(
         let Some(package) = skip.package.as_deref() else {
             continue;
         };
-        terms.push(format!("({})", qualified_skip_filterset(package, &skip.pattern)?));
+        terms.push(format!(
+            "({})",
+            qualified_skip_filterset(package, &skip.pattern)?
+        ));
     }
     Ok((!terms.is_empty()).then(|| terms.join(" & ")))
 }
@@ -1334,10 +1474,23 @@ mod nextest_lane_tests {
         let first = GeneratedEngineConfig::write(console, &path, b"old = true\n").unwrap();
         let second = GeneratedEngineConfig::write(console, &path, b"new = true\n").unwrap();
         assert_ne!(first.path, second.path);
-        assert_eq!(std::fs::read_to_string(&first.path).unwrap(), "old = true\n");
-        assert_eq!(std::fs::read_to_string(&second.path).unwrap(), "new = true\n");
+        assert_eq!(
+            std::fs::read_to_string(&first.path).unwrap(),
+            "old = true\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&second.path).unwrap(),
+            "new = true\n"
+        );
         for config in [&first, &second] {
-            assert_eq!(std::fs::metadata(&config.path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                std::fs::metadata(&config.path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
         }
         drop(first);
         drop(second);
@@ -1373,7 +1526,10 @@ mod nextest_lane_tests {
         ] {
             let err = require_build_finished(invalid, command).unwrap_err();
             let message = err.to_string();
-            assert!(message.contains("successful build-finished record"), "{message}");
+            assert!(
+                message.contains("successful build-finished record"),
+                "{message}"
+            );
             assert!(message.contains(command), "{message}");
         }
         let complete = br#" { "success": true, "reason": "build-finished" } "#;
@@ -1404,9 +1560,14 @@ mod nextest_lane_tests {
             ),
             r#"{"reason":"build-finished","success":true}"#,
         );
-        let art = nextest_lane_artifacts(&stdout, crate::check_cmd::Digests::READ, |_| Ok(())).unwrap();
+        let art =
+            nextest_lane_artifacts(&stdout, crate::check_cmd::Digests::READ, |_| Ok(())).unwrap();
         let fp = art.runtime_fingerprint.clone().unwrap();
-        assert!(fp.iter().any(|l| l.starts_with("bin ") && l.contains("servebin")), "{fp:?}");
+        assert!(
+            fp.iter()
+                .any(|l| l.starts_with("bin ") && l.contains("servebin")),
+            "{fp:?}"
+        );
         assert_eq!(art.binaries.len(), 1);
 
         // Through the lane's verification: the same stream verifies, and the
@@ -1428,14 +1589,19 @@ mod nextest_lane_tests {
                 existence: None,
             }],
         });
-        let sweep = planned(crate::profile::SweepDecl { label: "engine".into(), ..Default::default() });
+        let sweep = planned(crate::profile::SweepDecl {
+            label: "engine".into(),
+            ..Default::default()
+        });
         let rebuild = |_: &PreparedResolution| {
             let (bins, index, _) = parse_test_binaries(&stdout);
             Ok((bins, index))
         };
         verify_lane_with(&sweep, &p, rebuild, &[]).unwrap();
         std::fs::write(&support, b"another lane's server").unwrap();
-        let err = verify_lane_with(&sweep, &p, rebuild, &[]).unwrap_err().to_string();
+        let err = verify_lane_with(&sweep, &p, rebuild, &[])
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("launch envelope"), "{err}");
     }
 
@@ -1467,7 +1633,10 @@ mod nextest_lane_tests {
         assert_eq!(platform["value"].as_str(), Some("1"));
         assert_eq!(platform["force"].as_bool(), Some(true));
         assert_eq!(platform["relative"].as_bool(), Some(false));
-        assert_eq!(env["WEIRD.KEY"]["value"].as_str(), Some("a \"quoted\" value"));
+        assert_eq!(
+            env["WEIRD.KEY"]["value"].as_str(),
+            Some("a \"quoted\" value")
+        );
         assert_eq!(env[LEASE_MARKER_ENV]["value"].as_str(), Some("legacy"));
         let without_overrides: toml::Table =
             toml::from_str(&sweep_env_config_body(console, &[])).unwrap();
@@ -1477,7 +1646,10 @@ mod nextest_lane_tests {
         }
         // Each rendering allocates its own cohort if the test holds a lock.
         assert_eq!(env.contains_key(EXEC_ENV), baseline.contains_key(EXEC_ENV));
-        assert_ne!(env.get(EXEC_ENV).and_then(|entry| entry["value"].as_str()), Some(""));
+        assert_ne!(
+            env.get(EXEC_ENV).and_then(|entry| entry["value"].as_str()),
+            Some("")
+        );
     }
 
     /// The engine ORs the filtersets it is given (nextest-runner's
@@ -1503,8 +1675,14 @@ mod nextest_lane_tests {
         );
         let both = [skip("a", "slow"), skip("b", "flaky")];
         let both = qualified_skips_filterset(both.iter()).unwrap().unwrap();
-        assert_eq!(both, "(not (package(a) & test(~slow))) & (not (package(b) & test(~flaky)))");
-        assert!(!both.contains('|'), "no alternative: every skip must hold: {both}");
+        assert_eq!(
+            both,
+            "(not (package(a) & test(~slow))) & (not (package(b) & test(~flaky)))"
+        );
+        assert!(
+            !both.contains('|'),
+            "no alternative: every skip must hold: {both}"
+        );
         // The interpolation rule still holds for every entry.
         let invalid = [skip("a", "slow"), skip("b", "has space")];
         assert!(qualified_skips_filterset(invalid.iter()).is_err());
@@ -1541,7 +1719,10 @@ mod nextest_lane_tests {
         )
         .unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let (root_s, id) = (root.display().to_string(), format!("path+file://{}/core#core@0.1.0", root.display()));
+        let (root_s, id) = (
+            root.display().to_string(),
+            format!("path+file://{}/core#core@0.1.0", root.display()),
+        );
         let target = format!(
             r#"{{"kind":["test"],"crate_types":["bin"],"name":"suite","src_path":"{root_s}/core/tests/suite.rs","edition":"2021","doc":false,"doctest":false,"test":true}}"#
         );
@@ -1616,7 +1797,10 @@ mod nextest_lane_tests {
             ..Default::default()
         });
         let prepared = assemble(&sweep);
-        assert_eq!(prepared.resolutions[0].binaries[0].selected, ["fast", "slow"]);
+        assert_eq!(
+            prepared.resolutions[0].binaries[0].selected,
+            ["fast", "slow"]
+        );
         let np = prepared.nextest.as_ref().expect("an engine lane");
         let tap = LaneTap::new(0);
         let timed_out = run_nextest_engine(console, "engine", Some(1), np, &tap).unwrap_err();
@@ -1710,7 +1894,10 @@ mod nextest_lane_tests {
         let excluded = assemble("sui*");
         assert!(excluded.contains("selected no tests"), "got: {excluded}");
         let stale = assemble("nope");
-        assert!(stale.contains("matches no integration-test target"), "got: {stale}");
+        assert!(
+            stale.contains("matches no integration-test target"),
+            "got: {stale}"
+        );
     }
 
     #[test]
@@ -1722,7 +1909,10 @@ mod nextest_lane_tests {
             },
             leaked: false,
         };
-        assert_eq!(engine_result(&aborted(libc::SIGKILL), true), (TestResult::Interrupted, None));
+        assert_eq!(
+            engine_result(&aborted(libc::SIGKILL), true),
+            (TestResult::Interrupted, None)
+        );
         assert_eq!(
             engine_result(&aborted(libc::SIGKILL), false),
             (TestResult::Failed, Some(libc::SIGKILL)),
@@ -1740,10 +1930,21 @@ mod nextest_lane_tests {
             leaked: false,
         };
         assert_eq!(engine_result(&exited, true), (TestResult::Failed, None));
-        let lenient = ExecutionResultDescription::Timeout { result: SlowTimeoutResult::Pass };
+        let lenient = ExecutionResultDescription::Timeout {
+            result: SlowTimeoutResult::Pass,
+        };
         assert_eq!(engine_result(&lenient, false), (TestResult::TimedOut, None));
-        assert_eq!(engine_result(&ExecutionResultDescription::Pass, true), (TestResult::Ok, None));
-        assert_eq!(cancel_cause(Some(CancelReason::TestFailureImmediate)), TerminationCause::FailFast);
-        assert_eq!(cancel_cause(Some(CancelReason::ReportError)), TerminationCause::EngineError);
+        assert_eq!(
+            engine_result(&ExecutionResultDescription::Pass, true),
+            (TestResult::Ok, None)
+        );
+        assert_eq!(
+            cancel_cause(Some(CancelReason::TestFailureImmediate)),
+            TerminationCause::FailFast
+        );
+        assert_eq!(
+            cancel_cause(Some(CancelReason::ReportError)),
+            TerminationCause::EngineError
+        );
     }
 }

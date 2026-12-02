@@ -47,7 +47,9 @@ pub(crate) fn reconcile_run(
 ) -> (Vec<JournalRecord>, Reconciliation) {
     let (suspects, mut recon) = reconcile_journal(plan, journal);
     if journal.is_some() && journal_marker_unconfirmed {
-        recon.journal_errors.push("the watchdog's stop marker was not confirmed before journal close".into());
+        recon
+            .journal_errors
+            .push("the watchdog's stop marker was not confirmed before journal close".into());
     }
     (suspects, recon)
 }
@@ -213,7 +215,11 @@ fn lane_inventory(plan: &AccountingPlan, recon: &Reconciliation) -> Vec<LaneInve
 /// contributes only uncharged terminations, since an attributed termination
 /// already belongs to an execution. Named with no binary, never turned into
 /// an execution.
-fn suspects(plan: &AccountingPlan, recon: &Reconciliation, records: &[JournalRecord]) -> Vec<SuspectOut> {
+fn suspects(
+    plan: &AccountingPlan,
+    recon: &Reconciliation,
+    records: &[JournalRecord],
+) -> Vec<SuspectOut> {
     let blind: BTreeSet<usize> = plan
         .lanes
         .iter()
@@ -223,18 +229,28 @@ fn suspects(plan: &AccountingPlan, recon: &Reconciliation, records: &[JournalRec
         .collect();
     let mut out: Vec<SuspectOut> = Vec::new();
     for r in records {
-        let JournalRecord::Terminated(t) = r else { continue };
-        let (Some(lane), Some(test)) = (t.lane, &t.test) else { continue };
+        let JournalRecord::Terminated(t) = r else {
+            continue;
+        };
+        let (Some(lane), Some(test)) = (t.lane, &t.test) else {
+            continue;
+        };
         let lane_idx = LaneIdx::new(lane);
         let partial_unattributed = t.charged.is_none()
-            && plan.lane(lane_idx).is_some_and(|l| !l.inventory.unlisted().is_empty());
+            && plan
+                .lane(lane_idx)
+                .is_some_and(|l| !l.inventory.unlisted().is_empty());
         if !blind.contains(&lane) && !partial_unattributed {
             continue;
         }
         let label = plan
             .lane(lane_idx)
             .map_or_else(|| format!("lane {lane}"), |l| l.label.clone());
-        let s = SuspectOut { lane: label, test: test.clone(), cause: t.cause };
+        let s = SuspectOut {
+            lane: label,
+            test: test.clone(),
+            cause: t.cause,
+        };
         if !out.iter().any(|o| o.lane == s.lane && o.test == s.test) {
             out.push(s);
         }
@@ -260,14 +276,21 @@ pub(crate) fn build_continuation(
         .filter(|l| {
             matches!(
                 l.availability,
-                LaneAvailability::Complete | LaneAvailability::Partial | LaneAvailability::Unavailable
+                LaneAvailability::Complete
+                    | LaneAvailability::Partial
+                    | LaneAvailability::Unavailable
             )
         })
         .collect();
-    let available = enumerable.iter().filter(|l| l.availability != LaneAvailability::Unavailable).count();
+    let available = enumerable
+        .iter()
+        .filter(|l| l.availability != LaneAvailability::Unavailable)
+        .count();
     let availability = if enumerable.is_empty() || available == 0 {
         InventoryAvailability::Unavailable
-    } else if enumerable.iter().all(|l| l.availability == LaneAvailability::Complete)
+    } else if enumerable
+        .iter()
+        .all(|l| l.availability == LaneAvailability::Complete)
         && plan.complete
         && recon.superseded.is_empty()
     {
@@ -277,7 +300,8 @@ pub(crate) fn build_continuation(
     };
 
     let label_of = |lane: usize| {
-        plan.lane(LaneIdx::new(lane)).map_or_else(|| format!("lane {lane}"), |l| l.label.clone())
+        plan.lane(LaneIdx::new(lane))
+            .map_or_else(|| format!("lane {lane}"), |l| l.label.clone())
     };
     // The diagnostic and JSON contracts include every unresolved identity.
     let candidates: Vec<CandidateOut> = unresolved
@@ -344,7 +368,11 @@ pub(crate) fn render_continuation(report: &ContinuationReport) -> Vec<String> {
     let mut groups: Vec<(String, Vec<&CandidateOut>)> = Vec::new();
     let mut keys = Vec::new();
     for c in &report.candidates {
-        let id = (c.execution.lane, &c.execution.pair.resolution, &c.execution.pair.unit);
+        let id = (
+            c.execution.lane,
+            &c.execution.pair.resolution,
+            &c.execution.pair.unit,
+        );
         match keys.iter().position(|k| *k == id) {
             Some(i) => groups[i].1.push(c),
             None => {
@@ -376,23 +404,36 @@ pub(crate) fn render_continuation(report: &ContinuationReport) -> Vec<String> {
         // (its failure stopped the run) keeps its heading, so the count reads
         // as the rest of that binary, not as a binary that never started.
         if named.is_empty() && !seen {
-            out.push(format!("{key}: not reached, {}", output::count(casualties.len(), "test")));
+            out.push(format!(
+                "{key}: not reached, {}",
+                output::count(casualties.len(), "test")
+            ));
             continue;
         }
-        out.push(if seen { key.clone() } else { format!("{key} (not reached)") });
+        out.push(if seen {
+            key.clone()
+        } else {
+            format!("{key} (not reached)")
+        });
         for c in named {
-            let detail = c
-                .detail
-                .map_or_else(String::new, |d| format!("  {}", d.as_str().replace('_', " ")));
+            let detail = c.detail.map_or_else(String::new, |d| {
+                format!("  {}", d.as_str().replace('_', " "))
+            });
             out.push(format!("  {:<11}  {}{detail}", c.outcome.as_str(), c.test));
         }
         if !casualties.is_empty() {
-            out.push(format!("  not reached: {}", output::count(casualties.len(), "test")));
+            out.push(format!(
+                "  not reached: {}",
+                output::count(casualties.len(), "test")
+            ));
         }
     }
 
     for lane in report.inventory.lanes.iter().filter(|l| {
-        matches!(l.availability, LaneAvailability::Unavailable | LaneAvailability::Partial)
+        matches!(
+            l.availability,
+            LaneAvailability::Unavailable | LaneAvailability::Partial
+        )
     }) {
         out.push(String::new());
         out.push(format!(
@@ -401,7 +442,12 @@ pub(crate) fn render_continuation(report: &ContinuationReport) -> Vec<String> {
             lane.label,
             lane.reason.as_deref().unwrap_or("not recorded")
         ));
-        for s in report.inventory.suspects.iter().filter(|s| s.lane == lane.label) {
+        for s in report
+            .inventory
+            .suspects
+            .iter()
+            .filter(|s| s.lane == lane.label)
+        {
             out.push(format!(
                 "  suspect      {}  {} (named by a shared stream; its binary is unknown)",
                 s.test,
@@ -454,7 +500,11 @@ mod continuation_tests {
         JournalRecord::Observed {
             lane,
             stream,
-            origin: StreamOrigin::Binary { resolution: None, unit: u.clone(), one_test: None },
+            origin: StreamOrigin::Binary {
+                resolution: None,
+                unit: u.clone(),
+                one_test: None,
+            },
             event,
         }
     }
@@ -506,11 +556,22 @@ mod continuation_tests {
             0,
             "default",
             LaneKind::Serial,
-            &[(&u, "detector::alpha"), (&u, "detector::beta"), (&u, "detector::gamma")],
+            &[
+                (&u, "detector::alpha"),
+                (&u, "detector::beta"),
+                (&u, "detector::gamma"),
+            ],
         )]);
         let records = vec![
             obs(0, 1, &u, ObsEvent::SuiteStarted { test_count: 3 }),
-            obs(0, 1, &u, ObsEvent::Started { name: "detector::alpha".into() }),
+            obs(
+                0,
+                1,
+                &u,
+                ObsEvent::Started {
+                    name: "detector::alpha".into(),
+                },
+            ),
             deadline(),
         ];
         let recon = reconcile(&p, &records, false, Vec::new());
@@ -520,13 +581,28 @@ mod continuation_tests {
         assert_eq!(report.candidates[0].detail, Some(Detail::PhaseDeadline));
         assert_eq!(report.candidates[1].outcome, Outcome::Unobserved);
         assert!(!report.certifies);
-        assert_eq!(report.inventory.availability, InventoryAvailability::Complete);
+        assert_eq!(
+            report.inventory.availability,
+            InventoryAvailability::Complete
+        );
 
         let text = render_continuation(&report).join("\n");
-        assert!(text.contains("diagnostic continuation: 3 unresolved executions"), "{text}");
-        assert!(text.contains("default / crate-a / test:integration\n"), "{text}");
-        assert!(text.contains("  interrupted  detector::alpha  phase deadline"), "{text}");
-        assert!(text.contains("  unobserved   detector::gamma  phase deadline"), "{text}");
+        assert!(
+            text.contains("diagnostic continuation: 3 unresolved executions"),
+            "{text}"
+        );
+        assert!(
+            text.contains("default / crate-a / test:integration\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  interrupted  detector::alpha  phase deadline"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  unobserved   detector::gamma  phase deadline"),
+            "{text}"
+        );
         assert!(text.contains("certifies nothing"), "{text}");
     }
 
@@ -548,8 +624,14 @@ mod continuation_tests {
         let report = build_continuation(&p, &recon, &records).unwrap();
         assert_eq!(report.candidates.len(), 2);
         let text = render_continuation(&report).join("\n");
-        assert!(text.contains("dup / crate-a / test:integration\n"), "{text}");
-        assert!(text.contains("dup / crate-a / test:integration (not reached)"), "{text}");
+        assert!(
+            text.contains("dup / crate-a / test:integration\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("dup / crate-a / test:integration (not reached)"),
+            "{text}"
+        );
     }
 
     /// Validation case: a lane with no attribution reports its inventory
@@ -557,7 +639,12 @@ mod continuation_tests {
     /// shared stream blamed is mentioned.
     #[test]
     fn a_lane_with_no_attribution_reports_unavailable_instead_of_inventing_names() {
-        let mut l = LaneRecord::empty(LaneIdx::new(0), "threaded".into(), LaneKind::Serial, "s".into());
+        let mut l = LaneRecord::empty(
+            LaneIdx::new(0),
+            "threaded".into(),
+            LaneKind::Serial,
+            "s".into(),
+        );
         l.inventory = Inventory::Unavailable(UnavailableReason::CargoThreaded);
         let p = plan_of(vec![l]);
         let records = vec![JournalRecord::Terminated(Termination {
@@ -571,21 +658,35 @@ mod continuation_tests {
         let recon = reconcile(&p, &records, false, Vec::new());
         let report = build_continuation(&p, &recon, &records).unwrap();
         assert!(report.candidates.is_empty());
-        assert_eq!(report.inventory.availability, InventoryAvailability::Unavailable);
+        assert_eq!(
+            report.inventory.availability,
+            InventoryAvailability::Unavailable
+        );
         assert_eq!(report.inventory.suspects.len(), 1);
         assert_eq!(report.inventory.suspects[0].test, "suite::hung");
         let text = render_continuation(&report).join("\n");
-        assert!(text.contains("inventory unavailable for threaded"), "{text}");
+        assert!(
+            text.contains("inventory unavailable for threaded"),
+            "{text}"
+        );
         assert!(text.contains("suspect"), "{text}");
         assert!(text.contains(CONTINUATION_STATEMENT), "{text}");
-        assert!(text.contains("missing evidence is not proof of non-execution"), "{text}");
+        assert!(
+            text.contains("missing evidence is not proof of non-execution"),
+            "{text}"
+        );
     }
 
     /// A partial lane can also stop in an unenumerable binary. Its shared
     /// stream names a suspect, but cannot identify a binary or an execution.
     #[test]
     fn a_partial_lane_reports_unattributed_termination_suspects() {
-        let mut l = LaneRecord::empty(LaneIdx::new(0), "default".into(), LaneKind::Serial, "s".into());
+        let mut l = LaneRecord::empty(
+            LaneIdx::new(0),
+            "default".into(),
+            LaneKind::Serial,
+            "s".into(),
+        );
         l.inventory = Inventory::Prepared {
             executions: Vec::new(),
             ignored_selected: Vec::new(),
@@ -605,7 +706,10 @@ mod continuation_tests {
         let recon = reconcile(&p, &records, false, Vec::new());
         let report = build_continuation(&p, &recon, &records).unwrap();
         assert!(report.candidates.is_empty());
-        assert_eq!(report.inventory.lanes[0].availability, LaneAvailability::Partial);
+        assert_eq!(
+            report.inventory.lanes[0].availability,
+            LaneAvailability::Partial
+        );
         assert_eq!(report.inventory.suspects.len(), 1);
         assert_eq!(report.inventory.suspects[0].test, "suite::hung");
         let text = render_continuation(&report).join("\n");
@@ -628,7 +732,10 @@ mod continuation_tests {
             stream: Some(7),
             cause: TerminationCause::PerTestDeadline,
             test: Some("suite::hung".into()),
-            charged: Some(ChargedTo { resolution: None, unit: u }),
+            charged: Some(ChargedTo {
+                resolution: None,
+                unit: u,
+            }),
         })];
         let recon = reconcile(&p, &records, false, Vec::new());
         assert!(suspects(&p, &recon, &records).is_empty());
@@ -646,7 +753,10 @@ mod continuation_tests {
         let recon = reconcile(&p, &records, false, Vec::new());
         let report = build_continuation(&p, &recon, &records).unwrap();
         assert_eq!(report.candidates.len(), 2);
-        assert_ne!(report.candidates[0].execution, report.candidates[1].execution);
+        assert_ne!(
+            report.candidates[0].execution,
+            report.candidates[1].execution
+        );
         assert_eq!(report.candidates[0].lane, "serial");
         assert_eq!(report.candidates[1].lane, "parallel");
     }
@@ -665,14 +775,32 @@ mod continuation_tests {
         let records = vec![
             obs(0, 1, &u, ObsEvent::SuiteStarted { test_count: 4 }),
             obs(0, 1, &u, ObsEvent::Started { name: "a".into() }),
-            obs(0, 1, &u, ObsEvent::Finished { name: "a".into(), result: TestResult::Ok }),
+            obs(
+                0,
+                1,
+                &u,
+                ObsEvent::Finished {
+                    name: "a".into(),
+                    result: TestResult::Ok,
+                },
+            ),
             obs(0, 1, &u, ObsEvent::Started { name: "b".into() }),
-            obs(0, 1, &u, ObsEvent::Finished { name: "b".into(), result: TestResult::Failed }),
+            obs(
+                0,
+                1,
+                &u,
+                ObsEvent::Finished {
+                    name: "b".into(),
+                    result: TestResult::Failed,
+                },
+            ),
             obs(0, 1, &u, ObsEvent::Started { name: "c".into() }),
             deadline(),
         ];
         let recon = reconcile(&p, &records, false, Vec::new());
-        let names: Vec<&str> = candidates_of(&recon).map(|c| c.id.pair.test.as_str()).collect();
+        let names: Vec<&str> = candidates_of(&recon)
+            .map(|c| c.id.pair.test.as_str())
+            .collect();
         assert_eq!(names, vec!["c", "d"]);
     }
 
@@ -684,7 +812,15 @@ mod continuation_tests {
         let records = vec![
             obs(0, 1, &u, ObsEvent::SuiteStarted { test_count: 1 }),
             obs(0, 1, &u, ObsEvent::Started { name: "a".into() }),
-            obs(0, 1, &u, ObsEvent::Finished { name: "a".into(), result: TestResult::Ok }),
+            obs(
+                0,
+                1,
+                &u,
+                ObsEvent::Finished {
+                    name: "a".into(),
+                    result: TestResult::Ok,
+                },
+            ),
         ];
         let recon = reconcile(&p, &records, true, Vec::new());
         assert!(build_continuation(&p, &recon, &records).is_none());
@@ -700,18 +836,46 @@ mod continuation_tests {
             lane(1, "second", LaneKind::Parallel, &[(&u, "b")]),
         ]);
         let records = vec![
-            JournalRecord::LaneSuperseded { lane: 1, reason: "artifacts changed since the plan".into() },
-            obs(1, 3, &u, ObsEvent::Started { name: "other".into() }),
+            JournalRecord::LaneSuperseded {
+                lane: 1,
+                reason: "artifacts changed since the plan".into(),
+            },
+            obs(
+                1,
+                3,
+                &u,
+                ObsEvent::Started {
+                    name: "other".into(),
+                },
+            ),
             deadline(),
         ];
         let recon = reconcile(&p, &records, false, Vec::new());
         assert!(recon.anomalies.is_empty(), "{:?}", recon.anomalies);
-        assert_eq!(recon.accounted.len(), 1, "the superseded lane expects nothing");
+        assert_eq!(
+            recon.accounted.len(),
+            1,
+            "the superseded lane expects nothing"
+        );
         let report = build_continuation(&p, &recon, &records).unwrap();
-        let second = report.inventory.lanes.iter().find(|l| l.label == "second").unwrap();
+        let second = report
+            .inventory
+            .lanes
+            .iter()
+            .find(|l| l.label == "second")
+            .unwrap();
         assert_eq!(second.availability, LaneAvailability::Unavailable);
-        assert!(second.reason.as_deref().unwrap().contains("artifacts changed"));
-        assert_eq!(report.inventory.availability, InventoryAvailability::Partial);
+        assert!(
+            second
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("artifacts changed")
+        );
+        assert_eq!(
+            report.inventory.availability,
+            InventoryAvailability::Partial
+        );
     }
 
     /// The `--json` shape: the source run id, an explicit statement that it
@@ -720,14 +884,27 @@ mod continuation_tests {
     #[test]
     fn the_report_serializes_the_documented_object() {
         let u = unit("integration");
-        let p = plan_of(vec![lane(0, "default", LaneKind::Serial, &[(&u, "a"), (&u, "b")])]);
-        let records = vec![obs(0, 1, &u, ObsEvent::Started { name: "a".into() }), deadline()];
+        let p = plan_of(vec![lane(
+            0,
+            "default",
+            LaneKind::Serial,
+            &[(&u, "a"), (&u, "b")],
+        )]);
+        let records = vec![
+            obs(0, 1, &u, ObsEvent::Started { name: "a".into() }),
+            deadline(),
+        ];
         let recon = reconcile(&p, &records, false, Vec::new());
         let report = build_continuation(&p, &recon, &records).unwrap();
         let v: serde_json::Value = serde_json::to_value(&report).unwrap();
         assert_eq!(v["source_run_id"], "123456-2");
         assert_eq!(v["certifies"], false);
-        assert!(v["statement"].as_str().unwrap().contains("certifies nothing"));
+        assert!(
+            v["statement"]
+                .as_str()
+                .unwrap()
+                .contains("certifies nothing")
+        );
         assert_eq!(v["inventory"]["scope"], "binary_tests");
         assert_eq!(v["inventory"]["availability"], "complete");
         assert_eq!(v["inventory"]["plan_complete"], true);
@@ -742,7 +919,10 @@ mod continuation_tests {
         assert_eq!(first["execution"]["attempt"], 1);
         assert_eq!(first["execution"]["pair"]["unit"]["target"], "integration");
         assert_eq!(v["candidates"][1]["outcome"], "unobserved");
-        assert!(v.get("reached").is_none(), "the rendering aid is not part of the trailer");
+        assert!(
+            v.get("reached").is_none(),
+            "the rendering aid is not part of the trailer"
+        );
     }
 
     /// A binary of a partial lane the listing could not enumerate is stated,
@@ -758,10 +938,16 @@ mod continuation_tests {
         let records = vec![deadline()];
         let recon = reconcile(&p, &records, false, Vec::new());
         let report = build_continuation(&p, &recon, &records).unwrap();
-        assert_eq!(report.inventory.availability, InventoryAvailability::Partial);
+        assert_eq!(
+            report.inventory.availability,
+            InventoryAvailability::Partial
+        );
         let text = render_continuation(&report).join("\n");
         assert!(text.contains("inventory partial for default"), "{text}");
-        assert!(text.contains("crate-a::custom (no libtest listing)"), "{text}");
+        assert!(
+            text.contains("crate-a::custom (no libtest listing)"),
+            "{text}"
+        );
     }
 
     /// Fail-fast casualties are counted, not listed; an execution a kill left
@@ -778,7 +964,15 @@ mod continuation_tests {
         )]);
         let records = vec![
             obs(0, 1, &first, ObsEvent::Started { name: "a".into() }),
-            obs(0, 1, &first, ObsEvent::Finished { name: "a".into(), result: TestResult::Failed }),
+            obs(
+                0,
+                1,
+                &first,
+                ObsEvent::Finished {
+                    name: "a".into(),
+                    result: TestResult::Failed,
+                },
+            ),
             JournalRecord::Terminated(Termination {
                 scope: TerminationScope::Lane,
                 lane: Some(0),
@@ -792,8 +986,14 @@ mod continuation_tests {
         let report = build_continuation(&p, &recon, &records).unwrap();
         assert_eq!(report.candidates.len(), 3, "--json still carries every one");
         let text = render_continuation(&report).join("\n");
-        assert!(text.contains("default / crate-a / test:first\n  not reached: 1 test"), "{text}");
-        assert!(text.contains("default / crate-a / test:second: not reached, 2 tests"), "{text}");
+        assert!(
+            text.contains("default / crate-a / test:first\n  not reached: 1 test"),
+            "{text}"
+        );
+        assert!(
+            text.contains("default / crate-a / test:second: not reached, 2 tests"),
+            "{text}"
+        );
         assert!(!text.contains("  unobserved"), "{text}");
         assert!(!text.contains(" c "), "{text}");
     }
@@ -804,11 +1004,23 @@ mod continuation_tests {
     fn later_binaries_are_distinguished_from_the_one_killed() {
         let killed = unit("first");
         let later = unit("second");
-        let p = plan_of(vec![lane(0, "default", LaneKind::Serial, &[(&killed, "a"), (&later, "b")])]);
-        let records = vec![obs(0, 1, &killed, ObsEvent::Started { name: "a".into() }), deadline()];
+        let p = plan_of(vec![lane(
+            0,
+            "default",
+            LaneKind::Serial,
+            &[(&killed, "a"), (&later, "b")],
+        )]);
+        let records = vec![
+            obs(0, 1, &killed, ObsEvent::Started { name: "a".into() }),
+            deadline(),
+        ];
         let recon = reconcile(&p, &records, false, Vec::new());
-        let text = render_continuation(&build_continuation(&p, &recon, &records).unwrap()).join("\n");
+        let text =
+            render_continuation(&build_continuation(&p, &recon, &records).unwrap()).join("\n");
         assert!(text.contains("default / crate-a / test:first\n"), "{text}");
-        assert!(text.contains("default / crate-a / test:second (not reached)"), "{text}");
+        assert!(
+            text.contains("default / crate-a / test:second (not reached)"),
+            "{text}"
+        );
     }
 }

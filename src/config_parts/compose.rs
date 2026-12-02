@@ -215,7 +215,12 @@ fn compose_layers_with(
     if let Some((path, _)) = &user_layer {
         let canonical = std::fs::canonicalize(path)
             .map_err(|e| DevError::Config(format!("{}: {e}", crate::output::path(path))))?;
-        user_base = Some(canonical.parent().map(Path::to_path_buf).unwrap_or_default());
+        user_base = Some(
+            canonical
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_default(),
+        );
         seen.insert(canonical);
     }
 
@@ -361,7 +366,10 @@ struct Walk<'a> {
 /// One step of [`Walk::visit`]'s work stack.
 enum Step {
     /// Read `path`, named by `from`'s `include` (`None` for the root).
-    Enter { path: PathBuf, from: Option<PathBuf> },
+    Enter {
+        path: PathBuf,
+        from: Option<PathBuf>,
+    },
     /// Every include of this file is collected; collect the file itself.
     Leave(Read),
 }
@@ -380,7 +388,10 @@ impl Walk<'_> {
     /// Walk the graph rooted at `root`: each file's includes, in order, then
     /// the file.
     fn visit(&mut self, root: &Path) -> Result<(), DevError> {
-        let mut steps = vec![Step::Enter { path: root.to_path_buf(), from: None }];
+        let mut steps = vec![Step::Enter {
+            path: root.to_path_buf(),
+            from: None,
+        }];
         while let Some(step) = steps.pop() {
             match step {
                 Step::Enter { path, from } => {
@@ -396,7 +407,12 @@ impl Walk<'_> {
                     // Popped first-to-last, so the first include is walked first.
                     steps.extend(children.into_iter().rev());
                 }
-                Step::Leave(Read { shown, table, text, dir }) => {
+                Step::Leave(Read {
+                    shown,
+                    table,
+                    text,
+                    dir,
+                }) => {
                     if let Some(canonical) = self.stack.pop() {
                         self.active.remove(&canonical);
                     }
@@ -432,8 +448,11 @@ impl Walk<'_> {
         // the one the identity and the include base came from.
         let canonical = std::fs::canonicalize(path).map_err(|e| named_by(e.to_string()))?;
         if self.active.contains(&canonical) {
-            let mut chain: Vec<String> =
-                self.stack.iter().map(|p| crate::output::path(p).to_string()).collect();
+            let mut chain: Vec<String> = self
+                .stack
+                .iter()
+                .map(|p| crate::output::path(p).to_string())
+                .collect();
             chain.push(crate::output::path(&canonical).to_string());
             return Err(named_by(format!("include cycle: {}", chain.join(" -> "))));
         }
@@ -454,7 +473,11 @@ impl Walk<'_> {
             .and_then(crate::fs_probe::read_toml_text)
             .map_err(|e| named_by(e.to_string()))?;
 
-        let shown = if from.is_none() { path.to_path_buf() } else { canonical.clone() };
+        let shown = if from.is_none() {
+            path.to_path_buf()
+        } else {
+            canonical.clone()
+        };
         let at = |msg: &str| DevError::Config(format!("{}: {msg}", crate::output::path(&shown)));
         let mut table: toml::Table =
             toml::from_str(&text).map_err(|e| at(&toml_syntax_error(&text, &e)))?;
@@ -476,10 +499,21 @@ impl Walk<'_> {
             Some(_) => return Err(at("'include' must be an array of paths")),
         };
 
-        let dir = canonical.parent().map(Path::to_path_buf).unwrap_or_default();
+        let dir = canonical
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
         self.active.insert(canonical.clone());
         self.stack.push(canonical);
-        Ok((Read { shown, table, text, dir }, includes))
+        Ok((
+            Read {
+                shown,
+                table,
+                text,
+                dir,
+            },
+            includes,
+        ))
     }
 }
 
@@ -708,10 +742,12 @@ mod compose_tests {
 
     #[test]
     fn array_entries_join_and_shadow_by_name() {
-        let dir = tree("arrays", &[
-            (
-                "brokkr.toml",
-                "project = \"p\"\ninclude = [\"a.toml\"]\n\
+        let dir = tree(
+            "arrays",
+            &[
+                (
+                    "brokkr.toml",
+                    "project = \"p\"\ninclude = [\"a.toml\"]\n\
                  [[check]]\nname = \"b\"\nfeatures = [\"local\"]\n\
                  [[check]]\nname = \"c\"\n",
                 ),
@@ -734,12 +770,21 @@ mod compose_tests {
 
     #[test]
     fn nested_includes_resolve_against_their_own_file_and_later_ones_win() {
-        let dir = tree("nested", &[
-            ("proj/brokkr.toml", "project = \"p\"\ninclude = [\"../shared/a.toml\", \"../shared/b.toml\"]\n"),
-            ("shared/a.toml", "include = [\"deep/c.toml\"]\n[h]\nport = 1\n"),
-            ("shared/b.toml", "[h]\nport = 2\n"),
-            ("shared/deep/c.toml", "[h]\nport = 0\ndata = \"c\"\n"),
-        ]);
+        let dir = tree(
+            "nested",
+            &[
+                (
+                    "proj/brokkr.toml",
+                    "project = \"p\"\ninclude = [\"../shared/a.toml\", \"../shared/b.toml\"]\n",
+                ),
+                (
+                    "shared/a.toml",
+                    "include = [\"deep/c.toml\"]\n[h]\nport = 1\n",
+                ),
+                ("shared/b.toml", "[h]\nport = 2\n"),
+                ("shared/deep/c.toml", "[h]\nport = 0\ndata = \"c\"\n"),
+            ],
+        );
         let root = dir.join("proj/brokkr.toml");
         let (t, sources) = compose(&crate::output::ConsoleSession::new(), &root).unwrap();
         assert_eq!(t["h"]["port"].as_integer(), Some(2));
@@ -754,10 +799,16 @@ mod compose_tests {
 
     #[test]
     fn every_value_knows_the_file_that_supplied_it() {
-        let dir = tree("values", &[
-            ("brokkr.toml", "project = \"p\"\ninclude = [\"sub/a.toml\"]\n[h]\nport = 2\n"),
-            ("sub/a.toml", "[h]\nport = 1\ndata = \"d\"\n[t]\nx = 1\n"),
-        ]);
+        let dir = tree(
+            "values",
+            &[
+                (
+                    "brokkr.toml",
+                    "project = \"p\"\ninclude = [\"sub/a.toml\"]\n[h]\nport = 2\n",
+                ),
+                ("sub/a.toml", "[h]\nport = 1\ndata = \"d\"\n[t]\nx = 1\n"),
+            ],
+        );
         let root = dir.join("brokkr.toml");
         let sub = std::fs::canonicalize(dir.join("sub")).unwrap();
         let (_, s) = compose(&crate::output::ConsoleSession::new(), &root).unwrap();
@@ -810,12 +861,17 @@ mod compose_tests {
 
     #[test]
     fn a_plain_array_origin_is_cleared_before_table_arrays_join() {
-        let dir = tree("plain_array_origin", &[
-            ("empty.toml", "empty = []\nplain = [1]\n"),
-            ("tables.toml", "[[empty]]\nname = \"lower\"\n[[plain]]\nname = \"lower\"\n"),
-            (
-                "brokkr.toml",
-                "include = [\"empty.toml\", \"tables.toml\"]\n\
+        let dir = tree(
+            "plain_array_origin",
+            &[
+                ("empty.toml", "empty = []\nplain = [1]\n"),
+                (
+                    "tables.toml",
+                    "[[empty]]\nname = \"lower\"\n[[plain]]\nname = \"lower\"\n",
+                ),
+                (
+                    "brokkr.toml",
+                    "include = [\"empty.toml\", \"tables.toml\"]\n\
                  [[empty]]\nname = \"upper\"\n[[plain]]\nname = \"upper\"\n",
                 ),
             ],
@@ -833,35 +889,54 @@ mod compose_tests {
 
     #[test]
     fn a_symlinked_root_resolves_beside_its_target() {
-        let dir = tree("symlinked_root", &[("shared/config.toml", "project = \"p\"\nx = 1\n")]);
+        let dir = tree(
+            "symlinked_root",
+            &[("shared/config.toml", "project = \"p\"\nx = 1\n")],
+        );
         std::fs::create_dir_all(dir.join("proj")).unwrap();
-        std::os::unix::fs::symlink(dir.join("shared/config.toml"), dir.join("proj/brokkr.toml")).unwrap();
+        std::os::unix::fs::symlink(dir.join("shared/config.toml"), dir.join("proj/brokkr.toml"))
+            .unwrap();
         let root = dir.join("proj/brokkr.toml");
         let (_, s) = compose(&crate::output::ConsoleSession::new(), &root).unwrap();
         let origin = s.value_origin(&["x"]).unwrap();
         // Shown as spelled, resolved where the file really is.
         assert_eq!(origin.file, root);
-        assert_eq!(origin.base, std::fs::canonicalize(dir.join("shared")).unwrap());
+        assert_eq!(
+            origin.base,
+            std::fs::canonicalize(dir.join("shared")).unwrap()
+        );
     }
 
     #[test]
     fn cycles_duplicates_and_project_are_refused() {
-        let cycle = tree("cycle", &[
-            ("brokkr.toml", "project = \"p\"\ninclude = [\"a.toml\"]\n"),
-            ("a.toml", "include = [\"brokkr.toml\"]\n"),
-        ]);
+        let cycle = tree(
+            "cycle",
+            &[
+                ("brokkr.toml", "project = \"p\"\ninclude = [\"a.toml\"]\n"),
+                ("a.toml", "include = [\"brokkr.toml\"]\n"),
+            ],
+        );
         assert!(err_of(&cycle).contains("include cycle"));
 
-        let twice = tree("twice", &[
-            ("brokkr.toml", "project = \"p\"\ninclude = [\"a.toml\", \"./a.toml\"]\n"),
-            ("a.toml", ""),
-        ]);
+        let twice = tree(
+            "twice",
+            &[
+                (
+                    "brokkr.toml",
+                    "project = \"p\"\ninclude = [\"a.toml\", \"./a.toml\"]\n",
+                ),
+                ("a.toml", ""),
+            ],
+        );
         assert!(err_of(&twice).contains("included more than once"));
 
-        let project = tree("project", &[
-            ("brokkr.toml", "project = \"p\"\ninclude = [\"a.toml\"]\n"),
-            ("a.toml", "project = \"q\"\n"),
-        ]);
+        let project = tree(
+            "project",
+            &[
+                ("brokkr.toml", "project = \"p\"\ninclude = [\"a.toml\"]\n"),
+                ("a.toml", "project = \"q\"\n"),
+            ],
+        );
         assert!(err_of(&project).contains("'project' belongs"));
     }
 
@@ -870,7 +945,11 @@ mod compose_tests {
         // Deep enough to overflow a recursive walk on a test thread's stack.
         const DEPTH: usize = 20_000;
         let dir = crate::test_scratch::scratch("config_compose", "long_chain");
-        std::fs::write(dir.join("brokkr.toml"), "project = \"p\"\ninclude = [\"0.toml\"]\n").unwrap();
+        std::fs::write(
+            dir.join("brokkr.toml"),
+            "project = \"p\"\ninclude = [\"0.toml\"]\n",
+        )
+        .unwrap();
         for n in 0..DEPTH {
             let text = if n + 1 == DEPTH {
                 "[h]\nport = 7\n".to_owned()
@@ -889,10 +968,13 @@ mod compose_tests {
 
     #[test]
     fn an_endless_device_include_refuses_and_dev_null_reads_empty() {
-        let dir = tree("devices", &[(
-            "brokkr.toml",
-            "project = \"p\"\ninclude = [\"null.toml\"]\n",
-        )]);
+        let dir = tree(
+            "devices",
+            &[(
+                "brokkr.toml",
+                "project = \"p\"\ninclude = [\"null.toml\"]\n",
+            )],
+        );
         std::os::unix::fs::symlink("/dev/null", dir.join("null.toml")).unwrap();
         assert!(
             compose(
@@ -902,22 +984,37 @@ mod compose_tests {
             .is_ok()
         );
 
-        let zero = tree("device_zero", &[(
-            "brokkr.toml",
-            "project = \"p\"\ninclude = [\"zero.toml\"]\n",
-        )]);
+        let zero = tree(
+            "device_zero",
+            &[(
+                "brokkr.toml",
+                "project = \"p\"\ninclude = [\"zero.toml\"]\n",
+            )],
+        );
         std::os::unix::fs::symlink("/dev/zero", zero.join("zero.toml")).unwrap();
         assert!(err_of(&zero).contains("NUL byte"));
     }
 
     #[test]
     fn a_missing_or_malformed_include_is_an_error_naming_the_includer() {
-        let missing = tree("missing", &[("brokkr.toml", "project = \"p\"\ninclude = [\"nope.toml\"]\n")]);
+        let missing = tree(
+            "missing",
+            &[(
+                "brokkr.toml",
+                "project = \"p\"\ninclude = [\"nope.toml\"]\n",
+            )],
+        );
         let err = err_of(&missing);
-        assert!(err.contains("include nope.toml") || err.contains("nope.toml"), "{err}");
+        assert!(
+            err.contains("include nope.toml") || err.contains("nope.toml"),
+            "{err}"
+        );
         assert!(err.contains("brokkr.toml"), "{err}");
 
-        let shape = tree("shape", &[("brokkr.toml", "project = \"p\"\ninclude = \"a.toml\"\n")]);
+        let shape = tree(
+            "shape",
+            &[("brokkr.toml", "project = \"p\"\ninclude = \"a.toml\"\n")],
+        );
         assert!(err_of(&shape).contains("must be an array"));
     }
 

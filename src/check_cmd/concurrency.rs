@@ -159,7 +159,10 @@ fn run_grouped<T: Send>(
     let keys: Option<Vec<_>> = if serial {
         None
     } else {
-        items.iter().map(|(_, dir)| canonical_build_key(dir)).collect()
+        items
+            .iter()
+            .map(|(_, dir)| canonical_build_key(dir))
+            .collect()
     };
     let mut chains: Vec<(Option<&PathBuf>, Vec<usize>)> = Vec::new();
     for (pos, _) in items.iter().enumerate() {
@@ -178,7 +181,8 @@ fn run_grouped<T: Send>(
             } else {
                 work(items[pos].0)
             };
-            let stopped = matches!(r, Err(DevError::Interrupted)) || crate::shutdown::should_unwind();
+            let stopped =
+                matches!(r, Err(DevError::Interrupted)) || crate::shutdown::should_unwind();
             out.push((pos, r));
             if stopped {
                 break;
@@ -262,7 +266,9 @@ impl BackgroundScripts {
             .filter(|c| c.stage == Stage::Background)
             .collect();
         if skipped || entries.is_empty() {
-            return Self { state: std::cell::RefCell::new(BackgroundState::Inert) };
+            return Self {
+                state: std::cell::RefCell::new(BackgroundState::Inert),
+            };
         }
         // Background entries may coordinate with one another. Queuing them
         // behind a concurrency cap can prevent a peer from ever starting.
@@ -272,7 +278,11 @@ impl BackgroundScripts {
                 let (owned, root) = (check.clone(), project_root.to_path_buf());
                 let console = console.clone();
                 let handle = std::thread::Builder::new().spawn(move || {
-                    let _timer = runtime_budget::measure(runtime_budget::Work::Script, Phase::ScriptCheck, &owned.name);
+                    let _timer = runtime_budget::measure(
+                        runtime_budget::Work::Script,
+                        Phase::ScriptCheck,
+                        &owned.name,
+                    );
                     conventions::run_script_entry(&console, &owned, &root)
                 });
                 (check.clone(), handle)
@@ -297,7 +307,11 @@ impl BackgroundScripts {
             BackgroundState::Inert => return Ok(()),
             BackgroundState::Joined(verdict) => verdict,
             BackgroundState::Running(running) => {
-                let _timer = runtime_budget::measure(runtime_budget::Work::Phase, Phase::ScriptCheck, "background join");
+                let _timer = runtime_budget::measure(
+                    runtime_budget::Work::Phase,
+                    Phase::ScriptCheck,
+                    "background join",
+                );
                 join_background(console, running).map_err(std::sync::Arc::new)
             }
         };
@@ -322,7 +336,10 @@ fn join_background(
         let handle = match handle {
             Ok(handle) => handle,
             Err(error) => {
-                unrun.push(format!("{}: could not start its runner: {error}", check.name));
+                unrun.push(format!(
+                    "{}: could not start its runner: {error}",
+                    check.name
+                ));
                 continue;
             }
         };
@@ -381,7 +398,8 @@ fn join_background(
 impl Drop for BackgroundScripts {
     fn drop(&mut self) {
         let state = self.state.get_mut();
-        if let BackgroundState::Running(running) = std::mem::replace(state, BackgroundState::Inert) {
+        if let BackgroundState::Running(running) = std::mem::replace(state, BackgroundState::Inert)
+        {
             for handle in running.into_iter().filter_map(|(_, handle)| handle.ok()) {
                 handle.join().ok();
             }
@@ -417,10 +435,20 @@ mod concurrency_tests {
                 _ => Ok(i * 10),
             }
         });
-        let got: Vec<(usize, Option<bool>)> = out.iter().map(|(i, r)| (*i, r.as_ref().map(Result::is_ok))).collect();
+        let got: Vec<(usize, Option<bool>)> = out
+            .iter()
+            .map(|(i, r)| (*i, r.as_ref().map(Result::is_ok)))
+            .collect();
         assert_eq!(
             got,
-            vec![(0, Some(true)), (1, Some(true)), (2, Some(false)), (3, Some(false)), (4, Some(true)), (5, None)]
+            vec![
+                (0, Some(true)),
+                (1, Some(true)),
+                (2, Some(false)),
+                (3, Some(false)),
+                (4, Some(true)),
+                (5, None)
+            ]
         );
         let order = order.into_inner().unwrap();
         let a: Vec<usize> = order.iter().copied().filter(|i| i % 2 == 0).collect();
@@ -482,8 +510,19 @@ mod concurrency_tests {
         let drift = snapshot_drift(console, &snap).unwrap();
         assert_eq!(drift.len(), 2, "{drift:?}");
         // In path order whatever order the parallel reads finished in.
-        assert!(drift[0].contains("changed") && drift[1].contains("gone"), "{drift:?}");
-        assert!(drift.iter().any(|l| l.contains("changed") && l.contains("other content")));
-        assert!(drift.iter().any(|l| l.contains("gone") && l.contains("could not be read")));
+        assert!(
+            drift[0].contains("changed") && drift[1].contains("gone"),
+            "{drift:?}"
+        );
+        assert!(
+            drift
+                .iter()
+                .any(|l| l.contains("changed") && l.contains("other content"))
+        );
+        assert!(
+            drift
+                .iter()
+                .any(|l| l.contains("gone") && l.contains("could not be read"))
+        );
     }
 }

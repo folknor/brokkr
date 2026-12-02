@@ -919,7 +919,8 @@ pub(super) fn run_publish_cycle(
 /// build shape. It certifies the tree at the point it runs, after the
 /// pre-clippy script checks; a later writer is not covered. Files reached
 /// only through `include!` are outside rustfmt's module walk, so neither this
-/// phase nor `brokkr fmt` sees them.
+/// phase nor `brokkr fmt` sees them unless a `#[cfg(false)] #[path]` module
+/// also names them, as this repository's include sites do.
 pub(super) fn run_fmt(
     console: &ConsoleSession,
     project_root: &Path,

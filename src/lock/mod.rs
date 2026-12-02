@@ -58,6 +58,26 @@ mod lock_probe {
     include!("../lock_tokens.rs");
 }
 
+// Never compiled: rustfmt does not follow `include!`, but it follows module
+// declarations whatever their cfg, so these put every file included above,
+// and the protocol `lock_probe.rs` includes, in the walk of `brokkr fmt` and
+// check's `fmt` phase. A new `include!` here needs its declaration too.
+#[cfg(false)]
+#[path = "../lock_probe.rs"]
+mod lock_probe_source;
+#[cfg(false)]
+#[path = "../lock_protocol.rs"]
+mod lock_protocol_source;
+#[cfg(false)]
+#[path = "../lock_record_codec.rs"]
+mod lock_record_codec_source;
+#[cfg(false)]
+#[path = "../lock_record.rs"]
+mod lock_record_source;
+#[cfg(false)]
+#[path = "../lock_tokens.rs"]
+mod lock_tokens_source;
+
 pub(crate) use hold_protocol::shell_quote;
 pub(crate) use lock_probe::protocol::{GUARD_HANDSHAKE_PREFIX, GUARD_INFO_ARG, GUARD_PROTOCOL};
 pub(crate) use lock_probe::{AcqId, AuthHash, Nonce, RunToken};

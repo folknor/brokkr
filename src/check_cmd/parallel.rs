@@ -92,7 +92,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::output::CapturedOutput;
-use crate::test_runner::{Budget, effective_test_threads, HungTest, LaneVerdict};
+use crate::test_runner::{Budget, HungTest, LaneVerdict, effective_test_threads};
 
 /// One binary's finished run, buffered so concurrent binaries cannot
 /// interleave their output into an unreadable braid.
@@ -256,11 +256,16 @@ fn run_one_binary(
     };
     let args = direct_libtest_args(sweep, slots, extras.libtest_extra)?;
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let launch = test_runner::Launch::Direct { program: &binary.executable };
+    let launch = test_runner::Launch::Direct {
+        program: &binary.executable,
+    };
     let libtest = test_runner::LibtestArgs::from_argv(launch, &arg_refs)?;
     let repro_args = libtest.render(launch);
     let (cwd, env) = runtime.envelope(binary, env_refs)?;
-    let env_pairs: Vec<_> = env.iter().map(|(k, v)| (k.as_str(), v.as_os_str())).collect();
+    let env_pairs: Vec<_> = env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_os_str()))
+        .collect();
     let sink_origin = origin.clone();
     let sink = tap.sink(move |_| sink_origin.clone(), false);
     let started = Instant::now();
@@ -290,7 +295,11 @@ fn run_one_binary(
         |_| {},
     );
     if let Err(DevError::Spawn { error, .. }) = &run_result {
-        tap.record(JournalRecord::SpawnFailed { lane: tap.lane(), origin, detail: error.to_string() });
+        tap.record(JournalRecord::SpawnFailed {
+            lane: tap.lane(),
+            origin,
+            detail: error.to_string(),
+        });
     }
     let finished = run_result?;
     let finished_at = Instant::now();
@@ -360,23 +369,33 @@ fn run_parallel_sweep(
         &format!(
             "test {}: {}",
             sweep.label,
-            describe_sweep(sweep, true, attempt.selection(), attempt.described_features())
+            describe_sweep(
+                sweep,
+                true,
+                attempt.selection(),
+                attempt.described_features()
+            )
         ),
         None,
         commands,
     );
     let Some(runtime) = prepared.runtime.as_ref() else {
-        return Err(DevError::Build(format!("sweep '{}' reached the parallel lane unprepared", sweep.label)));
+        return Err(DevError::Build(format!(
+            "sweep '{}' reached the parallel lane unprepared",
+            sweep.label
+        )));
     };
     let env_refs = prepared.env.refs();
     let mut binaries = Vec::new();
     for resolution in &prepared.resolutions {
-        let request = attempt.run_for(resolution.resolution.as_deref()).ok_or_else(|| {
-            DevError::Internal(format!(
-                "parallel sweep '{}' is missing the build request for resolution {:?}",
-                sweep.label, resolution.resolution
-            ))
-        })?;
+        let request = attempt
+            .run_for(resolution.resolution.as_deref())
+            .ok_or_else(|| {
+                DevError::Internal(format!(
+                    "parallel sweep '{}' is missing the build request for resolution {:?}",
+                    sweep.label, resolution.resolution
+                ))
+            })?;
         binaries.extend(resolution.binaries.iter().map(|planned| PlannedRun {
             resolution: &resolution.resolution,
             planned,
@@ -426,7 +445,8 @@ fn run_parallel_sweep(
         .collect();
     // By plan index, never by key: two runs sharing a measurement key are
     // still two runs to launch.
-    let mut by_index: Vec<Option<PlannedRun<'_>>> = counted.into_iter().map(|(run, _)| Some(run)).collect();
+    let mut by_index: Vec<Option<PlannedRun<'_>>> =
+        counted.into_iter().map(|(run, _)| Some(run)).collect();
     let planned: Vec<(PlannedRun<'_>, u32)> = allocate(&allocation_inputs, recorded, budget)
         .into_iter()
         .filter_map(|(index, slots)| by_index.get_mut(index)?.take().map(|run| (run, slots)))
@@ -449,7 +469,11 @@ fn run_parallel_sweep(
         "test {}: {} {}, budget {}{} in flight (claims {}-{})",
         sweep.label,
         planned.len(),
-        if planned.len() == 1 { "binary" } else { "binaries" },
+        if planned.len() == 1 {
+            "binary"
+        } else {
+            "binaries"
+        },
         budget,
         budget_provenance,
         planned.iter().map(|(_, c)| *c).min().unwrap_or(0),
@@ -497,8 +521,13 @@ fn run_parallel_sweep(
     lane_handle.progress(0, total);
     let work = || {
         loop {
-            let next = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).next();
-            let Some(((run, slots), result)) = next else { break };
+            let next = queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .next();
+            let Some(((run, slots), result)) = next else {
+                break;
+            };
             let permit = match pool.acquire_until(*slots, || {
                 crate::shutdown::should_unwind()
                     || aborted.load(std::sync::atomic::Ordering::SeqCst)
@@ -511,11 +540,17 @@ fn run_parallel_sweep(
                 Err(_) => None,
             };
             let out = if permit.is_none() || aborted.load(std::sync::atomic::Ordering::SeqCst) {
-                Ok(BinaryRun::skipped_after_abort(run.resolution, &run.planned.binary))
+                Ok(BinaryRun::skipped_after_abort(
+                    run.resolution,
+                    &run.planned.binary,
+                ))
             } else {
                 let _binary = crate::lockfile::activity::Activity::begin_under(
                     &lane_handle,
-                    format!("{}/{}", run.planned.binary.package, run.planned.binary.target),
+                    format!(
+                        "{}/{}",
+                        run.planned.binary.package, run.planned.binary.target
+                    ),
                 );
                 run_one_binary(
                     console, state_root, sweep, run, &extras, runtime, &env_refs, *slots, tap,
@@ -551,7 +586,10 @@ fn run_parallel_sweep(
         .iter()
         .filter_map(|r| r.as_ref().ok())
         .filter(|r| !r.skipped)
-        .map(|r| Observed { key: r.timing_key.clone(), completed: r.completed.clone() })
+        .map(|r| Observed {
+            key: r.timing_key.clone(),
+            completed: r.completed.clone(),
+        })
         .collect();
     timings_record_now(console, state_root, &sweep.entry_name, &observed);
 
@@ -566,7 +604,11 @@ fn run_parallel_sweep(
     // A blown budget stopped the queued binaries: theirs is a sibling's
     // timeout, recorded as such rather than left to look like a silence.
     if aborted.load(std::sync::atomic::Ordering::SeqCst) {
-        tap.terminate(TerminationScope::Lane, TerminationCause::SiblingTimeout, None);
+        tap.terminate(
+            TerminationScope::Lane,
+            TerminationCause::SiblingTimeout,
+            None,
+        );
     }
 
     report_runs(
@@ -581,23 +623,31 @@ fn run_parallel_sweep(
 }
 
 fn record_parallel_tail(label: &str, budget: u32, runs: &[Result<BinaryRun, DevError>]) {
-    let mut finishes: Vec<_> = runs.iter()
+    let mut finishes: Vec<_> = runs
+        .iter()
         .filter_map(|result| result.as_ref().ok())
         .filter_map(|run| run.finished_at.map(|finish| (finish, run)))
         .collect();
     finishes.sort_unstable_by_key(|&(finish, _)| finish);
-    let Some((finish, pole)) = finishes.pop() else { return };
+    let Some((finish, pole)) = finishes.pop() else {
+        return;
+    };
     let alone = finishes.last().map_or(pole.elapsed, |(previous, _)| {
-        finish.saturating_duration_since(*previous).min(pole.elapsed)
+        finish
+            .saturating_duration_since(*previous)
+            .min(pole.elapsed)
     });
-    runtime_budget::lane_tail(label, runtime_budget::Tail {
-        binary: pole.label.clone(),
-        binary_us: runtime_budget::micros(pole.elapsed),
-        alone_us: runtime_budget::micros(alone),
-        slots: pole.slots,
-        budget,
-        cores: crate::cpu_topology::current().all_cores.budget,
-    });
+    runtime_budget::lane_tail(
+        label,
+        runtime_budget::Tail {
+            binary: pole.label.clone(),
+            binary_us: runtime_budget::micros(pole.elapsed),
+            alone_us: runtime_budget::micros(alone),
+            slots: pole.slots,
+            budget,
+            cores: crate::cpu_topology::current().all_cores.budget,
+        },
+    );
 }
 
 /// Every worker drains the same queue, so a failed start leaves its work
@@ -626,7 +676,9 @@ fn run_parallel_workers(
             }
         }
         let mut errors = Vec::new();
-        if handles.is_empty() && std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).is_err() {
+        if handles.is_empty()
+            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).is_err()
+        {
             errors.push(panicked());
         }
         for handle in handles {
@@ -678,9 +730,10 @@ fn warn_serialized_claims(
 /// scope (`sweep 'x': build: ...`).
 fn error_detail(e: &DevError) -> String {
     match e {
-        DevError::Build(m) | DevError::Verify(m) | DevError::Config(m) | DevError::Diagnostic(m) => {
-            m.clone()
-        }
+        DevError::Build(m)
+        | DevError::Verify(m)
+        | DevError::Config(m)
+        | DevError::Diagnostic(m) => m.clone(),
         other => other.to_string(),
     }
 }
@@ -793,7 +846,8 @@ fn report_runs(
                 // the tail already.
                 if run.outcome.signalled()
                     && !report.replays_stderr
-                    && let Some(tail) = test_runner::signal_stderr_tail(&stderr, SIGNAL_STDERR_LINES)
+                    && let Some(tail) =
+                        test_runner::signal_stderr_tail(&stderr, SIGNAL_STDERR_LINES)
                 {
                     console.error(&tail);
                 }
@@ -865,7 +919,11 @@ fn report_runs(
         // Omitted for a single binary, where it would only restate the line's
         // own duration.
         let critical = if binaries > 1 {
-            format!(", slowest {} {}", slowest.0, output::format_duration(slowest.1))
+            format!(
+                ", slowest {} {}",
+                slowest.0,
+                output::format_duration(slowest.1)
+            )
         } else {
             String::new()
         };
@@ -914,8 +972,14 @@ mod parallel_lane_tests {
 
     #[test]
     fn error_detail_drops_the_variant_prefix() {
-        assert_eq!(error_detail(&DevError::Build("spawn failed".into())), "spawn failed");
-        assert_eq!(error_detail(&DevError::Diagnostic("stopping".into())), "stopping");
+        assert_eq!(
+            error_detail(&DevError::Build("spawn failed".into())),
+            "spawn failed"
+        );
+        assert_eq!(
+            error_detail(&DevError::Diagnostic("stopping".into())),
+            "stopping"
+        );
         assert!(error_detail(&DevError::Lock("held".into())).contains("held"));
     }
 
@@ -925,10 +989,16 @@ mod parallel_lane_tests {
     #[test]
     fn each_target_kind_gets_the_selector_that_actually_selects_it() {
         use crate::check_cmd::selection::cargo_target_selector;
-        assert_eq!(cargo_target_selector("test", "integration"), vec!["--test", "integration"]);
+        assert_eq!(
+            cargo_target_selector("test", "integration"),
+            vec!["--test", "integration"]
+        );
         assert_eq!(cargo_target_selector("bin", "cli"), vec!["--bin", "cli"]);
         assert_eq!(cargo_target_selector("lib", "pkg"), vec!["--lib"]);
-        assert_eq!(cargo_target_selector("something-cargo-added-later", "t"), vec!["--lib"]);
+        assert_eq!(
+            cargo_target_selector("something-cargo-added-later", "t"),
+            vec!["--lib"]
+        );
     }
 
     fn v(args: &[&str]) -> Vec<String> {
@@ -951,11 +1021,13 @@ mod parallel_lane_tests {
     // command inherit a stray positional.
     #[test]
     fn a_selectors_value_travels_with_it_in_both_spellings() {
-        let (sel, rest) = ForwardedArgs::parse(&v(&["--bin", "cli", "--release"])).partition_targets();
+        let (sel, rest) =
+            ForwardedArgs::parse(&v(&["--bin", "cli", "--release"])).partition_targets();
         assert_eq!(sel, v(&["--bin", "cli"]));
         assert_eq!(rest, v(&["--release"]));
 
-        let (sel, rest) = ForwardedArgs::parse(&v(&["--test=cli", "--release"])).partition_targets();
+        let (sel, rest) =
+            ForwardedArgs::parse(&v(&["--test=cli", "--release"])).partition_targets();
         assert_eq!(sel, v(&["--test=cli"]));
         assert_eq!(rest, v(&["--release"]));
     }
@@ -1046,9 +1118,16 @@ mod parallel_lane_tests {
     #[test]
     fn promotion_pins_auto_to_the_workspace() {
         let mut parallel = bare_decl();
-        parallel.lane_exec = crate::profile::LaneExec::Parallel { budget: crate::profile::LaneBudget::fixed(4) };
+        parallel.lane_exec = crate::profile::LaneExec::Parallel {
+            budget: crate::profile::LaneBudget::fixed(4),
+        };
         let promoted = resolve_planned_sweep(parallel.clone(), true, None);
-        assert!(promoted.unification_args().iter().any(|a| a.contains("feature-unification")));
+        assert!(
+            promoted
+                .unification_args()
+                .iter()
+                .any(|a| a.contains("feature-unification"))
+        );
         let ambient = resolve_planned_sweep(parallel, false, None);
         assert!(ambient.unification_args().is_empty());
     }
@@ -1058,7 +1137,9 @@ mod parallel_lane_tests {
     #[test]
     fn direct_argv_is_libtest_only_with_threads_and_json() {
         let mut sweep = bare_decl();
-        sweep.lane_exec = crate::profile::LaneExec::Parallel { budget: crate::profile::LaneBudget::fixed(4) };
+        sweep.lane_exec = crate::profile::LaneExec::Parallel {
+            budget: crate::profile::LaneBudget::fixed(4),
+        };
         sweep.filters = crate::profile::LaneFilters {
             filters: vec![
                 crate::profile::Filter {
@@ -1077,15 +1158,7 @@ mod parallel_lane_tests {
             ..Default::default()
         };
         let args = direct_libtest_args(&crate::profile::PlannedSweep::from(sweep), 3, &[]).unwrap();
-        assert_eq!(
-            args,
-            v(&[
-                "--skip",
-                "slow_io",
-                "fast_",
-                "--test-threads=3"
-            ])
-        );
+        assert_eq!(args, v(&["--skip", "slow_io", "fast_", "--test-threads=3"]));
     }
 
     // A `--test-threads` from anywhere else is a second in-flight count; the
@@ -1095,7 +1168,9 @@ mod parallel_lane_tests {
         // A sweep that is not on the parallel lane never reaches this runner.
         assert!(direct_libtest_args(&bare_sweep(), 3, &[]).is_err());
         let mut parallel = bare_decl();
-        parallel.lane_exec = crate::profile::LaneExec::Parallel { budget: crate::profile::LaneBudget::fixed(4) };
+        parallel.lane_exec = crate::profile::LaneExec::Parallel {
+            budget: crate::profile::LaneBudget::fixed(4),
+        };
         let parallel = crate::profile::PlannedSweep::from(parallel);
         assert!(direct_libtest_args(&parallel, 3, &v(&["--test-threads", "2"])).is_err());
     }
@@ -1124,15 +1199,24 @@ mod parallel_lane_tests {
             ..bare_decl()
         });
         let request = request_for(&owner);
-        let line = ReproLine::parallel_binary(&owner, &b, &request, Path::new("/ws"), &[], &[], &[]);
+        let line =
+            ReproLine::parallel_binary(&owner, &b, &request, Path::new("/ws"), &[], &[], &[]);
         let line = line.as_str();
-        assert!(line.starts_with("failing command: (cd -- /ws && cargo test"), "{line}");
+        assert!(
+            line.starts_with("failing command: (cd -- /ws && cargo test"),
+            "{line}"
+        );
         assert!(line.contains("-Zfeature-unification"), "{line}");
         assert!(line.contains("-p pkg --test t"), "{line}");
         let bare = bare_sweep();
         let request = request_for(&bare);
-        let plain = ReproLine::parallel_binary(&bare, &b, &request, Path::new("/ws"), &[], &[], &[]);
-        assert!(!plain.as_str().contains("-Zfeature-unification"), "{}", plain.as_str());
+        let plain =
+            ReproLine::parallel_binary(&bare, &b, &request, Path::new("/ws"), &[], &[], &[]);
+        assert!(
+            !plain.as_str().contains("-Zfeature-unification"),
+            "{}",
+            plain.as_str()
+        );
     }
 
     // The repro keeps the building request whole: a combined resolution
@@ -1155,10 +1239,26 @@ mod parallel_lane_tests {
         )
         .unwrap();
         let request = selection.attempt(LaneIdx::new(0)).unwrap().runs()[0].clone();
-        let line = ReproLine::parallel_binary(&sweep, &binary("a", "test", "t"), &request, Path::new("/ws"), &[], &[], &[]);
+        let line = ReproLine::parallel_binary(
+            &sweep,
+            &binary("a", "test", "t"),
+            &request,
+            Path::new("/ws"),
+            &[],
+            &[],
+            &[],
+        );
         assert!(line.as_str().contains("-p a -p b"), "{}", line.as_str());
         assert!(line.as_str().contains("--test t"), "{}", line.as_str());
-        let lib = ReproLine::parallel_binary(&sweep, &binary("a", "lib", "a"), &request, Path::new("/ws"), &[], &[], &[]);
+        let lib = ReproLine::parallel_binary(
+            &sweep,
+            &binary("a", "lib", "a"),
+            &request,
+            Path::new("/ws"),
+            &[],
+            &[],
+            &[],
+        );
         assert!(lib.as_str().contains("-p a -p b"), "{}", lib.as_str());
         assert!(lib.as_str().ends_with("--lib)"), "{}", lib.as_str());
     }
@@ -1178,10 +1278,16 @@ mod parallel_lane_tests {
             v(&["--manifest-path", "../other/Cargo.toml"]),
             v(&["--target-dir=/elsewhere"]),
         ] {
-            assert!(reject_direct_execution_args(&sweep, &ForwardedArgs::parse(&extra)).is_err(), "{extra:?}");
+            assert!(
+                reject_direct_execution_args(&sweep, &ForwardedArgs::parse(&extra)).is_err(),
+                "{extra:?}"
+            );
         }
         for extra in [v(&["--release"]), v(&["--offline"]), v(&["-j", "4"])] {
-            assert!(reject_direct_execution_args(&sweep, &ForwardedArgs::parse(&extra)).is_ok(), "{extra:?}");
+            assert!(
+                reject_direct_execution_args(&sweep, &ForwardedArgs::parse(&extra)).is_ok(),
+                "{extra:?}"
+            );
         }
     }
 
@@ -1207,7 +1313,13 @@ mod parallel_lane_tests {
             );
         }
         // Non-selection args are none of this rule's business.
-        assert!(reject_forwarded_package_selectors(&pkg, &ForwardedArgs::parse(&["--release".to_owned()])).is_ok());
+        assert!(
+            reject_forwarded_package_selectors(
+                &pkg,
+                &ForwardedArgs::parse(&["--release".to_owned()])
+            )
+            .is_ok()
+        );
         // And the rule applies to package mode alone.
         assert!(
             reject_forwarded_package_selectors(

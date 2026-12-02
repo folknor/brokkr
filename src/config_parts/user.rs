@@ -101,7 +101,10 @@ impl ResultsServer {
 fn results_server_url_errors_omit_credentials() {
     for (url, reason) in [
         ("https://user:secret@host", "carries credentials"),
-        ("ftp://user:secret@host", "must be an http:// or https:// URL"),
+        (
+            "ftp://user:secret@host",
+            "must be an http:// or https:// URL",
+        ),
         ("https://user:secret@host name", "not a URL"),
     ] {
         let Err(error) = ResultsServer::parse(url) else {
@@ -121,7 +124,12 @@ fn take_results_server(
     let Some(value) = table.remove(RESULTS_SERVER_KEY) else {
         return Ok(None);
     };
-    let at = |msg: String| DevError::Config(format!("{}: {RESULTS_SERVER_KEY}: {msg}", crate::output::path(path)));
+    let at = |msg: String| {
+        DevError::Config(format!(
+            "{}: {RESULTS_SERVER_KEY}: {msg}",
+            crate::output::path(path)
+        ))
+    };
     let text = value
         .as_str()
         .ok_or_else(|| at("must be a URL string".into()))?;
@@ -166,8 +174,12 @@ fn load_user_table(console: &ConsoleSession) -> Result<UserConfigRead, DevError>
         console.startup_warn(message);
     })? {
         Some(layer) => Ok(UserConfigRead::Loaded(layer)),
-        None if explicit => Ok(UserConfigRead::Absent(UserConfigAbsence::MissingOverride(path))),
-        None => Ok(UserConfigRead::Absent(UserConfigAbsence::MissingDefault(path))),
+        None if explicit => Ok(UserConfigRead::Absent(UserConfigAbsence::MissingOverride(
+            path,
+        ))),
+        None => Ok(UserConfigRead::Absent(UserConfigAbsence::MissingDefault(
+            path,
+        ))),
     }
 }
 
@@ -207,7 +219,10 @@ fn read_user_table(
             return Ok(None);
         }
         Err(e) => {
-            return Err(DevError::Config(format!("{}: {e}", crate::output::path(&path))));
+            return Err(DevError::Config(format!(
+                "{}: {e}",
+                crate::output::path(&path)
+            )));
         }
     };
     parse_user_table(&text, &path).map(|table| Some((path, table)))
@@ -224,7 +239,10 @@ fn user_config_warns_only_for_an_explicit_missing_file() {
             Ok(None)
         ));
     };
-    check(user_config_path_from_override(Some(std::ffi::OsString::new())), true);
+    check(
+        user_config_path_from_override(Some(std::ffi::OsString::new())),
+        true,
+    );
     check(Some(path.clone()), false);
     check(Some(path.clone()), true);
     assert_eq!(

@@ -171,17 +171,24 @@ fn parse_cargo_env(
     let Some(value) = table.get("cargo_env") else {
         return Ok(out);
     };
-    let entries = value
-        .as_table()
-        .ok_or_else(|| DevError::Config("[cargo_env] must be a table of NAME = \"command\"".into()))?;
+    let entries = value.as_table().ok_or_else(|| {
+        DevError::Config("[cargo_env] must be a table of NAME = \"command\"".into())
+    })?;
     for (name, value) in entries {
-        let valid = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        let valid = name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
             && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
         if !valid {
-            return Err(DevError::Config(format!("[cargo_env] {name:?} is not an environment variable name")));
+            return Err(DevError::Config(format!(
+                "[cargo_env] {name:?} is not an environment variable name"
+            )));
         }
         // Install root selection relies on CARGO_INSTALL_ROOT remaining reserved.
-        let owned = [crate::child_env::BROKKR_PREFIX, "CARGO", "RUST", "LD_"].iter().any(|p| name.starts_with(p))
+        let owned = [crate::child_env::BROKKR_PREFIX, "CARGO", "RUST", "LD_"]
+            .iter()
+            .any(|p| name.starts_with(p))
             || matches!(name.as_str(), "PATH" | "HOME");
         if owned {
             return Err(DevError::Config(format!(
@@ -189,7 +196,10 @@ fn parse_cargo_env(
             )));
         }
         let entry = parse_cargo_env_entry(name, value)?;
-        if let Some(pattern) = capture_env.iter().find(|p| matches_capture(name, std::slice::from_ref(*p))) {
+        if let Some(pattern) = capture_env
+            .iter()
+            .find(|p| matches_capture(name, std::slice::from_ref(*p)))
+        {
             return Err(DevError::Config(format!(
                 "[cargo_env] {name} is matched by capture_env {pattern:?}: capture reads brokkr's own environment, \
                  which never carries the value brokkr computes per cargo invocation"
@@ -201,9 +211,15 @@ fn parse_cargo_env(
 }
 
 /// One `[cargo_env]` value: a command string, or the inline table form.
-fn parse_cargo_env_entry(name: &str, value: &toml::Value) -> Result<crate::cargo_env::Entry, DevError> {
-    let blank_command =
-        || DevError::Config(format!("[cargo_env] {name}: the command must be a non-blank string"));
+fn parse_cargo_env_entry(
+    name: &str,
+    value: &toml::Value,
+) -> Result<crate::cargo_env::Entry, DevError> {
+    let blank_command = || {
+        DevError::Config(format!(
+            "[cargo_env] {name}: the command must be a non-blank string"
+        ))
+    };
     match value {
         toml::Value::String(command) if !command.trim().is_empty() => Ok(crate::cargo_env::Entry {
             command: command.clone(),
@@ -211,7 +227,10 @@ fn parse_cargo_env_entry(name: &str, value: &toml::Value) -> Result<crate::cargo
         }),
         toml::Value::String(_) => Err(blank_command()),
         toml::Value::Table(t) => {
-            if let Some(key) = t.keys().find(|k| !matches!(k.as_str(), "command" | "if_exists")) {
+            if let Some(key) = t
+                .keys()
+                .find(|k| !matches!(k.as_str(), "command" | "if_exists"))
+            {
                 return Err(DevError::Config(format!(
                     "[cargo_env] {name}: unknown key `{key}` (an entry takes `command` and `if_exists`)"
                 )));
@@ -225,7 +244,9 @@ fn parse_cargo_env_entry(name: &str, value: &toml::Value) -> Result<crate::cargo
                 None => None,
                 Some(v) => {
                     let path = v.as_str().filter(|p| !p.trim().is_empty()).ok_or_else(|| {
-                        DevError::Config(format!("[cargo_env] {name}: `if_exists` must be a non-blank path string"))
+                        DevError::Config(format!(
+                            "[cargo_env] {name}: `if_exists` must be a non-blank path string"
+                        ))
                     })?;
                     let path = std::path::PathBuf::from(path);
                     if path.is_absolute() {
@@ -249,9 +270,7 @@ fn parse_cargo_env_entry(name: &str, value: &toml::Value) -> Result<crate::cargo
 }
 
 /// Parse the optional `[bin]` section. Absent -> `None`.
-fn parse_bin(
-    table: &toml::map::Map<String, toml::Value>,
-) -> Result<Option<BinConfig>, DevError> {
+fn parse_bin(table: &toml::map::Map<String, toml::Value>) -> Result<Option<BinConfig>, DevError> {
     let Some(value) = table.get("bin") else {
         return Ok(None);
     };
@@ -458,13 +477,17 @@ fn parse_member_check(
     let mut seen = std::collections::BTreeSet::new();
     for t in &cfg.targets {
         if !seen.insert(*t) {
-            return Err(DevError::Config(format!("[member_check] targets lists {t:?} twice.")));
+            return Err(DevError::Config(format!(
+                "[member_check] targets lists {t:?} twice."
+            )));
         }
     }
     let mut skipped = std::collections::BTreeSet::new();
     for s in &cfg.skip {
         if s.package.trim().is_empty() {
-            return Err(DevError::Config("[member_check] skip has a blank package.".into()));
+            return Err(DevError::Config(
+                "[member_check] skip has a blank package.".into(),
+            ));
         }
         if s.reason.trim().is_empty() {
             return Err(DevError::Config(format!(
@@ -473,7 +496,10 @@ fn parse_member_check(
             )));
         }
         if !skipped.insert(s.package.as_str()) {
-            return Err(DevError::Config(format!("[member_check] skip names {} twice.", s.package)));
+            return Err(DevError::Config(format!(
+                "[member_check] skip names {} twice.",
+                s.package
+            )));
         }
     }
     Ok(Some(cfg))
@@ -503,7 +529,10 @@ fn parse_fixture_lints(
         // the leaf hashes a mixed-case name so the two never share a
         // directory on a case-folding store.
         if e.name.is_empty()
-            || !e.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            || !e
+                .name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
         {
             return Err(DevError::Config(format!(
                 "[[fixture_lint]] name {:?}: use letters, digits, `-` and `_` only.",
@@ -540,12 +569,9 @@ fn parse_fixture_lints(
             }
             // PATH and CARGO_HOME are also used to choose intentional variant
             // toolchains and wrappers. Only reserve brokkr's launch plumbing.
-            if let Some(bad) = v
-                .env
-                .keys()
-                .chain(&v.unset)
-                .find(|n| n.starts_with(crate::child_env::BROKKR_PREFIX) || n.as_str() == "CARGO_TARGET_DIR")
-            {
+            if let Some(bad) = v.env.keys().chain(&v.unset).find(|n| {
+                n.starts_with(crate::child_env::BROKKR_PREFIX) || n.as_str() == "CARGO_TARGET_DIR"
+            }) {
                 return Err(DevError::Config(format!(
                     "{at} variant {:?}: {bad} is brokkr's own plumbing and cannot be varied.",
                     v.name
@@ -553,7 +579,11 @@ fn parse_fixture_lints(
             }
         }
         for arg in &e.lint_args {
-            if arg.starts_with("-D") || arg.starts_with("--deny") || arg.starts_with("-F") || arg.starts_with("--forbid") {
+            if arg.starts_with("-D")
+                || arg.starts_with("--deny")
+                || arg.starts_with("-F")
+                || arg.starts_with("--forbid")
+            {
                 return Err(DevError::Config(format!(
                     "{at}: lint_args {arg:?} turns a lint into an error, but the phase requires the \
                      fixture to compile (a completed compile is its proof the whole crate was \
@@ -676,8 +706,7 @@ fn parse_manifest(
         for pkg in &ag.forbidden_in {
             if pkg.trim().is_empty() {
                 return Err(DevError::Config(
-                    "[manifest.adapter_group] has a blank string in `forbidden_in`."
-                        .into(),
+                    "[manifest.adapter_group] has a blank string in `forbidden_in`.".into(),
                 ));
             }
         }
@@ -686,9 +715,7 @@ fn parse_manifest(
 }
 
 /// Parse the optional `[deps]` section. Absent -> `None`.
-fn parse_deps(
-    table: &toml::map::Map<String, toml::Value>,
-) -> Result<Option<DepsConfig>, DevError> {
+fn parse_deps(table: &toml::map::Map<String, toml::Value>) -> Result<Option<DepsConfig>, DevError> {
     let Some(value) = table.get("deps") else {
         return Ok(None);
     };
@@ -717,7 +744,9 @@ fn parse_header(
         ));
     }
     if cfg.pattern.trim().is_empty() {
-        return Err(DevError::Config("[header] requires a non-empty `pattern`".into()));
+        return Err(DevError::Config(
+            "[header] requires a non-empty `pattern`".into(),
+        ));
     }
     crate::header::selection(&cfg)?;
     Ok(Some(cfg))
@@ -760,7 +789,10 @@ fn normalize_skip_test(body: &mut toml::value::Table, label: &str) -> Result<(),
         .as_bool()
         .ok_or_else(|| DevError::Config(format!("{label}: `skip_test` must be a boolean")))?;
     let scope = if skip { "skip" } else { "include" };
-    body.insert("test_code".to_owned(), toml::Value::String(scope.to_owned()));
+    body.insert(
+        "test_code".to_owned(),
+        toml::Value::String(scope.to_owned()),
+    );
     Ok(())
 }
 
@@ -784,9 +816,9 @@ fn parse_textlint_presets(
     })?;
     let mut out = HashMap::new();
     for (name, body) in map {
-        let body = body.as_table().ok_or_else(|| {
-            DevError::Config(format!("[textlint_preset.{name}] must be a table"))
-        })?;
+        let body = body
+            .as_table()
+            .ok_or_else(|| DevError::Config(format!("[textlint_preset.{name}] must be a table")))?;
         for key in body.keys() {
             if textlint_preset_field(key) == Some(TextlintPresetField::Identity) {
                 return Err(DevError::Config(format!(
@@ -926,9 +958,7 @@ pub(crate) fn parse_textlint(
         ));
     }
     let entries = value.as_array().ok_or_else(|| {
-        DevError::Config(
-            "[[textlint]] must be a sequence of array-of-table entries".into(),
-        )
+        DevError::Config("[[textlint]] must be a sequence of array-of-table entries".into())
     })?;
     let mut rules: Vec<AuthoredTextlintRule> = Vec::with_capacity(entries.len());
     for entry in entries {
@@ -959,9 +989,7 @@ pub(crate) fn parse_textlint(
         normalize_skip_test(&mut body, &format!("[[textlint]] {label}"))?;
         let rule: AuthoredTextlintRule = toml::Value::Table(body)
             .try_into()
-            .map_err(|e: toml::de::Error| {
-                DevError::Config(format!("[[textlint]] {label}: {e}"))
-            })?;
+            .map_err(|e: toml::de::Error| DevError::Config(format!("[[textlint]] {label}: {e}")))?;
         rules.push(rule);
     }
     for rule in &rules {
@@ -1059,7 +1087,9 @@ fn refuse_gate_scripts_without_gate(
     user_owned: Option<&BTreeSet<String>>,
 ) -> Result<(), DevError> {
     let complete_declared = config.test.as_ref().is_some_and(|t| {
-        t.profiles.values().any(|p| p.certifies == Some(Certifies::Complete))
+        t.profiles
+            .values()
+            .any(|p| p.certifies == Some(Certifies::Complete))
     });
     if complete_declared {
         return Ok(());
@@ -1088,14 +1118,12 @@ fn refuse_gate_scripts_without_gate(
 }
 
 /// Parse the optional top-level `disable_toolchain = true`. Absent is `false`.
-fn parse_disable_toolchain(
-    table: &toml::map::Map<String, toml::Value>,
-) -> Result<bool, DevError> {
+fn parse_disable_toolchain(table: &toml::map::Map<String, toml::Value>) -> Result<bool, DevError> {
     match table.get("disable_toolchain") {
         None => Ok(false),
-        Some(value) => value.as_bool().ok_or_else(|| {
-            DevError::Config("disable_toolchain must be a boolean".into())
-        }),
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| DevError::Config("disable_toolchain must be a boolean".into())),
     }
 }
 
@@ -1119,7 +1147,10 @@ fn parse_fmt_check(table: &toml::map::Map<String, toml::Value>) -> Result<bool, 
 fn parse_strip_rustflags(
     table: &toml::map::Map<String, toml::Value>,
 ) -> Result<Vec<crate::cargo_config_strip::StripSpec>, DevError> {
-    let Some(value) = table.get("strip_rustflags").filter(|value| !value.is_table()) else {
+    let Some(value) = table
+        .get("strip_rustflags")
+        .filter(|value| !value.is_table())
+    else {
         return Ok(Vec::new());
     };
     let entries = value
@@ -1150,21 +1181,17 @@ fn parse_strip_rustflags(
 /// the results DB); empty strings; and patterns with `*` anywhere
 /// other than the tail (like `"FOO*BAR"`, which today is treated as an
 /// exact name and silently matches nothing).
-fn parse_capture_env(
-    table: &toml::map::Map<String, toml::Value>,
-) -> Result<Vec<String>, DevError> {
+fn parse_capture_env(table: &toml::map::Map<String, toml::Value>) -> Result<Vec<String>, DevError> {
     let Some(value) = table.get("capture_env") else {
         return Ok(Vec::new());
     };
-    let arr = value.as_array().ok_or_else(|| {
-        DevError::Config("capture_env must be an array of strings".into())
-    })?;
+    let arr = value
+        .as_array()
+        .ok_or_else(|| DevError::Config("capture_env must be an array of strings".into()))?;
     let mut out = Vec::with_capacity(arr.len());
     for entry in arr {
         let raw = entry.as_str().ok_or_else(|| {
-            DevError::Config(format!(
-                "capture_env entries must be strings (got {entry})"
-            ))
+            DevError::Config(format!("capture_env entries must be strings (got {entry})"))
         })?;
         let s = raw.trim();
         if s.is_empty() {
@@ -1263,9 +1290,9 @@ fn parse_hosts(
     // The explicit namespace provides a spelling for hostnames that collide
     // with reserved section names such as `test`, `check` or `bin`.
     if let Some(value) = table.get("host") {
-        let hosts = value.as_table().ok_or_else(|| {
-            DevError::Config("[host] must be a table keyed by hostname".into())
-        })?;
+        let hosts = value
+            .as_table()
+            .ok_or_else(|| DevError::Config("[host] must be a table keyed by hostname".into()))?;
         if hosts.is_empty() {
             return Err(DevError::Config(
                 "[host] is empty; add a hostname table or remove it.".into(),
@@ -1519,14 +1546,12 @@ fn parse_codepoint(s: &str) -> Result<char, String> {
     let hex = t
         .strip_prefix("U+")
         .or_else(|| t.strip_prefix("u+"))
-        .ok_or_else(|| {
-            format!("{t:?} must be a codepoint in U+XXXX form, e.g. \"U+2011\"")
-        })?;
+        .ok_or_else(|| format!("{t:?} must be a codepoint in U+XXXX form, e.g. \"U+2011\""))?;
     if hex.is_empty() || hex.len() > 6 {
         return Err(format!("{t:?}: expected 1-6 hex digits after `U+`"));
     }
-    let cp = u32::from_str_radix(hex, 16)
-        .map_err(|_| format!("{t:?}: {hex:?} is not hexadecimal"))?;
+    let cp =
+        u32::from_str_radix(hex, 16).map_err(|_| format!("{t:?}: {hex:?} is not hexadecimal"))?;
     char::from_u32(cp)
         .ok_or_else(|| format!("{t:?}: U+{cp:04X} is not a valid Unicode scalar value"))
 }
@@ -1554,7 +1579,11 @@ fn parse_dependency_rules(
 
     for (idx, rule) in rules.iter().enumerate() {
         let label = crate::dependency_rules::rule_label(rule, idx);
-        if rule.name.as_deref().is_some_and(|name| name.trim().is_empty()) {
+        if rule
+            .name
+            .as_deref()
+            .is_some_and(|name| name.trim().is_empty())
+        {
             return Err(DevError::Config(format!(
                 "[[dependency_rule]] {label} has empty `name`"
             )));
@@ -1645,9 +1674,7 @@ fn validate_filter_floor(kind: &str, pattern: &str, at: &str) -> Result<(), DevE
 /// Returns an empty `Vec` when no `[[check]]` arrays are configured;
 /// callers fall back to today's single `--all-features` sweep in that
 /// case.
-fn parse_check(
-    table: &toml::map::Map<String, toml::Value>,
-) -> Result<Vec<CheckEntry>, DevError> {
+fn parse_check(table: &toml::map::Map<String, toml::Value>) -> Result<Vec<CheckEntry>, DevError> {
     let Some(value) = table.get("check") else {
         return Ok(Vec::new());
     };
@@ -1740,7 +1767,10 @@ fn parse_install_steps(
         }
         let action = match (entry.copy, entry.run) {
             (Some(copy), None) => {
-                let plain = |path: &str| path.split('/').all(|c| !c.is_empty() && c != "." && c != "..");
+                let plain = |path: &str| {
+                    path.split('/')
+                        .all(|c| !c.is_empty() && c != "." && c != "..")
+                };
                 if copy.from.trim().is_empty() || !plain(&copy.from) {
                     return Err(DevError::Config(format!(
                         "[[install]] '{name}': copy.from {:?} must name a file or directory inside \
@@ -1749,7 +1779,10 @@ fn parse_install_steps(
                     )));
                 }
                 validate_install_destination(&name, &copy.to)?;
-                InstallAction::Copy { from: copy.from, to: copy.to }
+                InstallAction::Copy {
+                    from: copy.from,
+                    to: copy.to,
+                }
             }
             (None, Some(run)) => {
                 if run.command.trim().is_empty() {
@@ -1757,7 +1790,9 @@ fn parse_install_steps(
                         "[[install]] '{name}': run.command is blank."
                     )));
                 }
-                InstallAction::Run { command: run.command }
+                InstallAction::Run {
+                    command: run.command,
+                }
             }
             (None, None) => {
                 return Err(DevError::Config(format!(
@@ -1789,7 +1824,10 @@ fn validate_install_destination(name: &str, to: &str) -> Result<(), DevError> {
             "[[install]] '{name}': copy.to {to:?} must be an absolute path or start with ~/."
         )));
     };
-    if rest.split('/').any(|c| c.is_empty() || c == "." || c == "..") {
+    if rest
+        .split('/')
+        .any(|c| c.is_empty() || c == "." || c == "..")
+    {
         return Err(DevError::Config(format!(
             "[[install]] '{name}': copy.to {to:?} has an empty, . or .. component - spell \
              the destination as one plain path, with no trailing slash."
@@ -1846,9 +1884,14 @@ fn parse_lint_sweeps(
         }
     }
     let complete_declared = test.is_some_and(|t| {
-        t.profiles.values().any(|p| p.certifies == Some(Certifies::Complete))
+        t.profiles
+            .values()
+            .any(|p| p.certifies == Some(Certifies::Complete))
     });
-    if let Some(stranded) = entries.iter().find(|e| e.when == Cadence::Gate && !complete_declared) {
+    if let Some(stranded) = entries
+        .iter()
+        .find(|e| e.when == Cadence::Gate && !complete_declared)
+    {
         return Err(DevError::Config(format!(
             "[[lint_sweep]] '{0}' has when = \"gate\", but no [test.profiles.*] declares \
              certifies = \"complete\", so it would never run. Add a complete profile, or set \
@@ -1867,10 +1910,7 @@ fn parse_lint_sweeps(
 /// while `BROKKR_TEST_BIN_DIR` still points at another (a silent wrong-binary),
 /// or a set `RUSTFLAGS` would drop the composed `--cfg` and a sim gate would
 /// report green without its cfg. `at` labels the offending block.
-fn reject_reserved_sweep_env(
-    env: &BTreeMap<String, String>,
-    at: &str,
-) -> Result<(), DevError> {
+fn reject_reserved_sweep_env(env: &BTreeMap<String, String>, at: &str) -> Result<(), DevError> {
     for &banned in crate::child_env::RESERVED_SWEEP_ENV {
         if env.contains_key(banned) {
             return Err(DevError::Config(format!(
@@ -2118,9 +2158,7 @@ fn validate_check_entry_harness(entry: &CheckEntry) -> Result<(), DevError> {
 ///
 /// Also detects the previous `[test.sweeps.*]` shape, now represented by
 /// `[[check]]` entries referenced from `[test.profiles.*].sweeps`.
-fn parse_test(
-    table: &toml::map::Map<String, toml::Value>,
-) -> Result<Option<TestConfig>, DevError> {
+fn parse_test(table: &toml::map::Map<String, toml::Value>) -> Result<Option<TestConfig>, DevError> {
     let Some(value) = table.get("test") else {
         return Ok(None);
     };
@@ -2440,9 +2478,17 @@ fn validate_complete_test_threads(
                  carries.",
                 configured_threads.unwrap_or_default(),
                 if serial.len() == 1 { "y" } else { "ies" },
-                serial.iter().map(|s| format!("'{s}'")).collect::<Vec<_>>().join(", "),
+                serial
+                    .iter()
+                    .map(|s| format!("'{s}'"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
                 if serial.len() == 1 { "it" } else { "them" },
-                if serial.len() == 1 { "the entry" } else { "each entry" },
+                if serial.len() == 1 {
+                    "the entry"
+                } else {
+                    "each entry"
+                },
             )));
         }
     }
@@ -2762,7 +2808,10 @@ mod retired_dataset_pin_tests {
                 .unwrap_err()
                 .to_string();
             assert!(error.contains(&format!("{section}.sha256")), "{error}");
-            assert!(error.contains(&format!("rename the key to `{pin}`")), "{error}");
+            assert!(
+                error.contains(&format!("rename the key to `{pin}`")),
+                "{error}"
+            );
         }
     }
 }
@@ -2779,7 +2828,10 @@ fn validate_datasets(hosts: &HashMap<String, HostConfig>) -> Result<(), DevError
             }
             for entry in ds.files() {
                 let at = || {
-                    format!("{host}.datasets.{ds_name}.{}", entry.key.segments().join("."))
+                    format!(
+                        "{host}.datasets.{ds_name}.{}",
+                        entry.key.segments().join(".")
+                    )
                 };
                 if entry.key.kind == FileKind::Polygon {
                     validate_polygon_name(entry.key.name)
@@ -3084,10 +3136,7 @@ sweeps = ["default", "ffi"]
             .to_string();
         assert!(err.contains("live"), "got: {err}");
         assert!(err.contains("sim"), "got: {err}");
-        assert!(
-            err.contains("referenced by no sweep or lane"),
-            "got: {err}"
-        );
+        assert!(err.contains("referenced by no sweep or lane"), "got: {err}");
     }
 
     #[test]
@@ -3106,7 +3155,10 @@ sweeps = ["default"]
             .unwrap_err()
             .to_string();
         assert!(err.contains("ffi"), "got: {err}");
-        assert!(err.contains("cannot back a \"complete\" claim"), "got: {err}");
+        assert!(
+            err.contains("cannot back a \"complete\" claim"),
+            "got: {err}"
+        );
     }
 
     #[test]
@@ -3198,7 +3250,9 @@ sweeps = ["doc-carrier"]
         )
         .unwrap();
         let mut check = check_entries(&["default", "telemetry", "replay", "doc-carrier"]);
-        check[0].parallel = Some(ParallelBinaries { budget: Some(BudgetSpec::Count(8)) });
+        check[0].parallel = Some(ParallelBinaries {
+            budget: Some(BudgetSpec::Count(8)),
+        });
         let err = validate_check_against_test(&check, Some(&cfg))
             .unwrap_err()
             .to_string();

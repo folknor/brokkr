@@ -150,18 +150,17 @@ would churn every litehtml/sluggrs invocation in CI and docs.
 
 ## Backlog
 
-### `include!` fragments are outside the formatter and the fmt gate (2026-12-02)
+### `check_cmd`'s shared namespace hides real module boundaries (2026-12-02)
 
-rustfmt formats what it reaches through `mod` declarations, so the files
-`src/check_cmd.rs` and `src/config.rs` pull in with `include!`
-(`src/check_cmd/phase.rs` among them) are never formatted by
-`brokkr fmt` and never judged by check's `fmt` phase. The two agree, so a
-checked tree is still a `brokkr fmt` fixed point, but those files drift
-freely, and many are visibly wider than rustfmt's defaults. Closing it means
-either converting the fragments to modules (they share the parent's scope on
-purpose) or having both `brokkr fmt` and the phase hand rustfmt the fragment
-files directly, which changes `brokkr fmt` from a raw forwarder. Formatting
-them once would also reflow them, with the clippy follow-up that brings.
+`src/check_cmd.rs` splices its fragments into one namespace, so rustc
+enforces no import or privacy boundary between them. Some already are a
+module in all but name: `src/check_cmd/accounting.rs` wraps an inline
+`mod accounting` with four child files and an explicit export surface, plus a
+parent-scope import other fragments read and a large inline test module.
+Converting such a fragment to an ordinary module lets the compiler enforce the
+boundary; a group that would need pervasive `pub(super)` and `use super::*`
+is one implementation and should stay spliced. Each conversion also deletes
+the fragment's `#[cfg(false)]` rustfmt declaration in the parent.
 
 ### The parallel-lane timing store is never pruned (2026-11-21)
 

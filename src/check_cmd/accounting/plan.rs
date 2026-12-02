@@ -4,14 +4,16 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Display, Formatter};
 
-use crate::profile::PlannedSweep;
 use super::super::{
-    lane_kind, lane_selects_only_doctests, selector_kind_of, serial_has_explicit_targets,
-    DeclaredShape, ForwardedArgs, Resolution, ShapeId, TestBinary,
+    DeclaredShape, ForwardedArgs, Resolution, ShapeId, TestBinary, lane_kind,
+    lane_selects_only_doctests, selector_kind_of, serial_has_explicit_targets,
 };
+use crate::profile::PlannedSweep;
 
 /// Index of one lane in the invocation's ordered plan.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 #[serde(transparent)]
 pub(crate) struct LaneIdx(usize);
 
@@ -82,7 +84,11 @@ impl<T> Lanes<T> {
         &'a self,
         sweeps: &'b [S],
     ) -> impl Iterator<Item = (LaneIdx, &'b S, &'a T)> + 'a {
-        assert_eq!(self.entries.len(), sweeps.len(), "lane data must match its sweep list");
+        assert_eq!(
+            self.entries.len(),
+            sweeps.len(),
+            "lane data must match its sweep list"
+        );
         sweeps
             .iter()
             .zip(&self.entries)
@@ -93,26 +99,36 @@ impl<T> Lanes<T> {
 
 /// xxh3-64 content fingerprint. Its serde form remains the same hexadecimal
 /// string used by the existing plan record.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 #[serde(transparent)]
 pub(crate) struct ContentHash(String);
 
 impl ContentHash {
     #[cfg(test)]
-    pub(crate) fn as_str(&self) -> &str { &self.0 }
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 /// Executable path, kept separate from its content fingerprint.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 #[serde(transparent)]
 pub(crate) struct ExecutablePath(String);
 
 impl Display for ExecutablePath {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result { f.write_str(&self.0) }
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 /// A libtest name carried in a plan pair.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 #[serde(transparent)]
 pub(crate) struct TestName(String);
 
@@ -123,7 +139,9 @@ impl From<String> for TestName {
 }
 
 impl From<&str> for TestName {
-    fn from(value: &str) -> Self { Self(value.to_owned()) }
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
 }
 
 impl TestName {
@@ -139,34 +157,48 @@ impl PartialEq<&str> for TestName {
 }
 
 impl Display for TestName {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result { f.write_str(&self.0) }
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 /// A binary's stable display id in inventory diagnostics.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 #[serde(transparent)]
 pub(crate) struct BinaryId(String);
 
 impl From<String> for BinaryId {
-    fn from(value: String) -> Self { Self(value) }
+    fn from(value: String) -> Self {
+        Self(value)
+    }
 }
 
 impl From<&str> for BinaryId {
-    fn from(value: &str) -> Self { Self(value.to_owned()) }
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
 }
 
 impl BinaryId {
     #[cfg(test)]
-    pub(crate) fn as_str(&self) -> &str { &self.0 }
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 impl Display for BinaryId {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result { f.write_str(&self.0) }
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 /// Cargo target kind after brokkr's selector normalization (`lib`, `bin`,
 /// `test`, and the other cargo target kinds).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 #[serde(transparent)]
 pub(crate) struct TargetKind(String);
 
@@ -238,7 +270,9 @@ impl PlannedArtifact {
 /// `rlib`/`cdylib`/`proc-macro` harnesses are the one library harness of
 /// their package, and an id built from the raw kind used to orphan every lib
 /// pair only the engine lane ran.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub(crate) struct BinaryUnit {
     pub(crate) package_id: String,
     pub(crate) package: String,
@@ -280,7 +314,9 @@ pub(crate) fn shape_id(sweep: &PlannedSweep) -> ShapeId {
 /// of one build shape. No conditional keying: the package-keyed and
 /// binary-id-keyed pairs of the old audit were the same thing at two
 /// granularities, and the coarse one merged two binaries' same-named tests.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub(crate) struct PairId {
     pub(crate) shape: ShapeId,
     pub(crate) resolution: Resolution,
@@ -299,7 +335,9 @@ pub(crate) struct PairId {
 /// reconciliation holds every execution to the first stream that reported it:
 /// a start or terminal for the same execution on a second stream is a
 /// `duplicate_execution` anomaly, never a second chance to pass or fail.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub(crate) struct ExecutionId {
     pub(crate) lane: LaneIdx,
     pub(crate) attempt: u32,
@@ -421,7 +459,10 @@ pub(crate) enum Inventory {
 
 impl Inventory {
     pub(crate) fn is_known(&self) -> bool {
-        matches!(self, Self::Prepared { .. } | Self::Skipped(_) | Self::DocTests)
+        matches!(
+            self,
+            Self::Prepared { .. } | Self::Skipped(_) | Self::DocTests
+        )
     }
 
     pub(crate) fn is_unavailable(&self) -> bool {
@@ -430,30 +471,50 @@ impl Inventory {
 
     #[cfg(test)]
     pub(crate) fn unavailable_reason(&self) -> Option<&UnavailableReason> {
-        match self { Self::Unavailable(reason) => Some(reason), _ => None }
+        match self {
+            Self::Unavailable(reason) => Some(reason),
+            _ => None,
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn skipped_reason(&self) -> Option<&str> {
-        match self { Self::Skipped(reason) => Some(reason), _ => None }
+        match self {
+            Self::Skipped(reason) => Some(reason),
+            _ => None,
+        }
     }
 
     pub(crate) fn unlisted(&self) -> &[(BinaryId, String)] {
-        match self { Self::Prepared { unlisted, .. } => unlisted, _ => &[] }
+        match self {
+            Self::Prepared { unlisted, .. } => unlisted,
+            _ => &[],
+        }
     }
 
     pub(crate) fn executions(&self) -> &[PairId] {
-        match self { Self::Prepared { executions, .. } => executions, _ => &[] }
+        match self {
+            Self::Prepared { executions, .. } => executions,
+            _ => &[],
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn ignored_selected(&self) -> &[PairId] {
-        match self { Self::Prepared { ignored_selected, .. } => ignored_selected, _ => &[] }
+        match self {
+            Self::Prepared {
+                ignored_selected, ..
+            } => ignored_selected,
+            _ => &[],
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn artifacts(&self) -> &[PlannedArtifact] {
-        match self { Self::Prepared { artifacts, .. } => artifacts, _ => &[] }
+        match self {
+            Self::Prepared { artifacts, .. } => artifacts,
+            _ => &[],
+        }
     }
 }
 
@@ -495,9 +556,11 @@ struct PairGroup<'a> {
 fn group_pairs(pairs: &[PairId]) -> Vec<PairGroup<'_>> {
     let mut out: Vec<PairGroup<'_>> = Vec::new();
     for p in pairs {
-        match out.iter_mut().rev().find(|g| {
-            g.resolution.as_ref() == &p.resolution && g.unit.as_ref() == &p.unit
-        }) {
+        match out
+            .iter_mut()
+            .rev()
+            .find(|g| g.resolution.as_ref() == &p.resolution && g.unit.as_ref() == &p.unit)
+        {
             Some(g) => g.tests.push(Cow::Borrowed(&p.test)),
             None => out.push(PairGroup {
                 resolution: Cow::Borrowed(&p.resolution),
@@ -513,7 +576,11 @@ fn ungroup_pairs(shape: &ShapeId, groups: Vec<PairGroup<'_>>) -> Vec<PairId> {
     groups
         .into_iter()
         .flat_map(|g| {
-            let PairGroup { resolution, unit, tests } = g;
+            let PairGroup {
+                resolution,
+                unit,
+                tests,
+            } = g;
             let resolution = resolution.into_owned();
             let unit = unit.into_owned();
             tests.into_iter().map(move |test| PairId {
@@ -546,7 +613,13 @@ enum InventoryWire<'a> {
 impl<'a> From<&'a Inventory> for InventoryWire<'a> {
     fn from(inventory: &'a Inventory) -> Self {
         match inventory {
-            Inventory::Prepared { executions, ignored_selected, outside_claim, artifacts, unlisted } => Self::Prepared {
+            Inventory::Prepared {
+                executions,
+                ignored_selected,
+                outside_claim,
+                artifacts,
+                unlisted,
+            } => Self::Prepared {
                 executions: group_pairs(executions),
                 ignored_selected: group_pairs(ignored_selected),
                 outside_claim: group_pairs(outside_claim),
@@ -563,7 +636,13 @@ impl<'a> From<&'a Inventory> for InventoryWire<'a> {
 impl InventoryWire<'_> {
     fn into_inventory(self, shape: &ShapeId) -> Inventory {
         match self {
-            Self::Prepared { executions, ignored_selected, outside_claim, artifacts, unlisted } => Inventory::Prepared {
+            Self::Prepared {
+                executions,
+                ignored_selected,
+                outside_claim,
+                artifacts,
+                unlisted,
+            } => Inventory::Prepared {
                 executions: ungroup_pairs(shape, executions),
                 ignored_selected: ungroup_pairs(shape, ignored_selected),
                 outside_claim: ungroup_pairs(shape, outside_claim),
@@ -640,22 +719,46 @@ pub(crate) struct DeadFilterRecord {
 #[serde(transparent)]
 pub(crate) struct SweepNames(String);
 
-impl From<String> for SweepNames { fn from(value: String) -> Self { Self(value) } }
-impl Display for SweepNames { fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result { f.write_str(&self.0) } }
+impl From<String> for SweepNames {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+impl Display for SweepNames {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
 pub(crate) struct FilterOriginName(String);
 
-impl From<String> for FilterOriginName { fn from(value: String) -> Self { Self(value) } }
-impl Display for FilterOriginName { fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result { f.write_str(&self.0) } }
+impl From<String> for FilterOriginName {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+impl Display for FilterOriginName {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
 pub(crate) struct FilterLabel(String);
 
-impl From<String> for FilterLabel { fn from(value: String) -> Self { Self(value) } }
-impl Display for FilterLabel { fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result { f.write_str(&self.0) } }
+impl From<String> for FilterLabel {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+impl Display for FilterLabel {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
 
 /// A diagnostic plan incompleteness reason. It retains its existing text on
 /// disk and in reports while staying distinct from arbitrary strings.
@@ -663,16 +766,28 @@ impl Display for FilterLabel { fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Resu
 #[serde(transparent)]
 pub(crate) struct PlanIssue(String);
 
-impl From<String> for PlanIssue { fn from(value: String) -> Self { Self(value) } }
-impl From<&str> for PlanIssue { fn from(value: &str) -> Self { Self(value.to_owned()) } }
+impl From<String> for PlanIssue {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+impl From<&str> for PlanIssue {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
 
 impl PlanIssue {
     #[cfg(test)]
-    pub(crate) fn as_str(&self) -> &str { &self.0 }
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
 impl Display for PlanIssue {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result { f.write_str(&self.0) }
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 /// The whole invocation, prepared: written to disk before the first test runs.
@@ -806,4 +921,3 @@ mod wire_tests {
         Ok(())
     }
 }
-

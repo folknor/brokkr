@@ -42,13 +42,21 @@ fn run_isolated_sweep(
         &format!(
             "test {}: {}",
             sweep.label,
-            describe_sweep(sweep, true, attempt.selection(), attempt.described_features())
+            describe_sweep(
+                sweep,
+                true,
+                attempt.selection(),
+                attempt.described_features()
+            )
         ),
         None,
         commands,
     );
     let Some(runtime) = prepared.runtime.as_ref() else {
-        return Err(DevError::Build(format!("sweep '{}' reached the isolated lane unprepared", sweep.label)));
+        return Err(DevError::Build(format!(
+            "sweep '{}' reached the isolated lane unprepared",
+            sweep.label
+        )));
     };
     let plan = IsolatedPlan {
         cases: prepared
@@ -175,7 +183,10 @@ fn isolated_timeout_records(lane: usize, case: &IsolatedCase) -> [JournalRecord;
             stream: None,
             cause: TerminationCause::PerTestDeadline,
             test: Some(case.name.clone()),
-            charged: Some(ChargedTo { resolution: case.resolution.clone(), unit: case.unit.clone() }),
+            charged: Some(ChargedTo {
+                resolution: case.resolution.clone(),
+                unit: case.unit.clone(),
+            }),
         }),
         JournalRecord::Terminated(Termination {
             scope: TerminationScope::Lane,
@@ -271,11 +282,7 @@ struct IsolatedPlan {
 
 /// One prebuilt binary with one exact test, under the standard per-test cap.
 fn isolated_args(name: &str, include_ignored: bool) -> Vec<&str> {
-    let mut args = vec![
-        "--exact",
-        name,
-        "--test-threads=1",
-    ];
+    let mut args = vec!["--exact", name, "--test-threads=1"];
     if include_ignored {
         args.push("--include-ignored");
     }
@@ -285,7 +292,10 @@ fn isolated_args(name: &str, include_ignored: bool) -> Vec<&str> {
 /// One process for one test. Its stream is attributed to exactly that test,
 /// which is what lets a kill or a crash be charged to it.
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_lines, reason = "Keep one isolated test launch and its verdict together.")]
+#[allow(
+    clippy::too_many_lines,
+    reason = "Keep one isolated test launch and its verdict together."
+)]
 fn run_one_isolated_test(
     console: &ConsoleSession,
     project_root: &Path,
@@ -303,7 +313,9 @@ fn run_one_isolated_test(
     let mut args = isolated_args(name, add_include_ignored);
     args.extend_from_slice(options);
 
-    let launch = test_runner::Launch::Direct { program: &case.binary.executable };
+    let launch = test_runner::Launch::Direct {
+        program: &case.binary.executable,
+    };
     let libtest = test_runner::LibtestArgs::from_argv(launch, &args)?;
     let (cwd, env) = runtime.envelope(&case.binary, env_refs)?;
     let env_pairs: Vec<_> = env
@@ -348,7 +360,11 @@ fn run_one_isolated_test(
         |_| {},
     );
     if let Err(DevError::Spawn { error, .. }) = &run {
-        tap.record(JournalRecord::SpawnFailed { lane: tap.lane(), origin, detail: error.to_string() });
+        tap.record(JournalRecord::SpawnFailed {
+            lane: tap.lane(),
+            origin,
+            detail: error.to_string(),
+        });
     }
     let run = run?;
 
@@ -419,9 +435,7 @@ fn run_one_isolated_test(
 mod isolate_tests {
     #![allow(clippy::unwrap_used)]
 
-    use super::{
-        BinaryUnit, IsolatedCase, IsolatedPlan, TestBinary, isolated_args, plan_runnable,
-    };
+    use super::{BinaryUnit, IsolatedCase, IsolatedPlan, TestBinary, isolated_args, plan_runnable};
     use std::path::PathBuf;
 
     fn case(package: &str, executable: &str, ignored: bool) -> IsolatedCase {
@@ -489,20 +503,35 @@ mod isolate_tests {
                     artifacts: Vec::new(),
                     unlisted: Vec::new(),
                 },
-                ..LaneRecord::empty(LaneIdx::new(0), "isolated".into(), LaneKind::Isolated, "s".into())
+                ..LaneRecord::empty(
+                    LaneIdx::new(0),
+                    "isolated".into(),
+                    LaneKind::Isolated,
+                    "s".into(),
+                )
             }],
             ..AccountingPlan::default()
         };
         let mut records = vec![JournalRecord::Observed {
             lane: 0,
             stream: 1,
-            origin: StreamOrigin::Binary { resolution: None, unit: a.unit.clone(), one_test: Some(a.name.clone()) },
-            event: ObsEvent::Started { name: a.name.clone() },
+            origin: StreamOrigin::Binary {
+                resolution: None,
+                unit: a.unit.clone(),
+                one_test: Some(a.name.clone()),
+            },
+            event: ObsEvent::Started {
+                name: a.name.clone(),
+            },
         }];
         records.extend(isolated_timeout_records(0, &a));
         let r = reconcile(&plan, &records, true, Vec::new());
         let of = |c: &IsolatedCase| {
-            let x = r.accounted.iter().find(|x| x.id.pair.unit == c.unit).expect("planned");
+            let x = r
+                .accounted
+                .iter()
+                .find(|x| x.id.pair.unit == c.unit)
+                .expect("planned");
             (x.outcome, x.detail)
         };
         assert_eq!(of(&a), (Outcome::TimedOut, Some(Detail::PerTestDeadline)));
@@ -513,11 +542,7 @@ mod isolate_tests {
     fn one_case_selects_exactly_one_test_in_its_binary() {
         assert_eq!(
             isolated_args("module::case", false),
-            [
-                "--exact",
-                "module::case",
-                "--test-threads=1"
-            ]
+            ["--exact", "module::case", "--test-threads=1"]
         );
         assert_eq!(
             isolated_args("module::case", true).last(),

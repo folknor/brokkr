@@ -112,14 +112,18 @@ impl TimingHistory {
     /// can supply, so the read is type-checked and bounded. Past the bound
     /// the allocator falls back to test counts, as for any unreadable file.
     fn read(path: &Path) -> Self {
-        let read = crate::fs_probe::read_regular(path, crate::fs_probe::LeafSymlinks::Follow, TIMING_FILE_BYTES)
-            .and_then(|bytes| {
-                let bytes = bytes.ok_or_else(|| {
-                    std::io::Error::new(std::io::ErrorKind::InvalidData, "not a regular file")
-                })?;
-                String::from_utf8(bytes)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-            });
+        let read = crate::fs_probe::read_regular(
+            path,
+            crate::fs_probe::LeafSymlinks::Follow,
+            TIMING_FILE_BYTES,
+        )
+        .and_then(|bytes| {
+            let bytes = bytes.ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "not a regular file")
+            })?;
+            String::from_utf8(bytes)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        });
         match read {
             Ok(text) => match toml::from_str(&text) {
                 Ok(store) => Self::Loaded(store),
@@ -181,8 +185,15 @@ pub(crate) fn allocate(
     };
     let (known_us, known_names) = inputs
         .iter()
-        .flat_map(|input| input.names.iter().filter_map(move |name| lookup(input, name)))
-        .fold((0_u128, 0_u128), |(us, n), cost| (us.saturating_add(cost), n + 1));
+        .flat_map(|input| {
+            input
+                .names
+                .iter()
+                .filter_map(move |name| lookup(input, name))
+        })
+        .fold((0_u128, 0_u128), |(us, n), cost| {
+            (us.saturating_add(cost), n + 1)
+        });
 
     let weights: Vec<u128> = inputs
         .iter()
@@ -192,12 +203,16 @@ pub(crate) fn allocate(
                 // No history at all: weight by count.
                 return count;
             }
-            let (recorded, unseen) = input.names.iter().fold((0_u128, 0_u128), |(sum, unseen), name| {
-                match lookup(input, name) {
-                    Some(us) => (sum.saturating_add(us), unseen),
-                    None => (sum, unseen + 1),
-                }
-            });
+            let (recorded, unseen) =
+                input
+                    .names
+                    .iter()
+                    .fold((0_u128, 0_u128), |(sum, unseen), name| {
+                        match lookup(input, name) {
+                            Some(us) => (sum.saturating_add(us), unseen),
+                            None => (sum, unseen + 1),
+                        }
+                    });
             // Unseen names at the plan mean, multiplied before dividing so
             // the mean is not rounded once per name. `max(1)` keeps a
             // zero-duration total off the zero-weight path.
@@ -217,7 +232,10 @@ pub(crate) fn allocate(
                 .checked_div(total_weight)
                 .unwrap_or(1);
             let count = u32::try_from(input.names.len()).unwrap_or(u32::MAX).max(1);
-            let slots = u32::try_from(share).unwrap_or(budget).clamp(1, budget).min(count);
+            let slots = u32::try_from(share)
+                .unwrap_or(budget)
+                .clamp(1, budget)
+                .min(count);
             (index, slots)
         })
         .collect();
@@ -328,7 +346,10 @@ mod binary_timings_tests {
     use super::*;
 
     fn input<'a>(key: &str, names: &[&'a str]) -> AllocInput<'a> {
-        AllocInput { key: key.into(), names: names.to_vec() }
+        AllocInput {
+            key: key.into(),
+            names: names.to_vec(),
+        }
     }
 
     fn history(rows: &[(&str, &[(&str, u64)])]) -> BTreeMap<String, BinaryHistory> {
@@ -336,7 +357,15 @@ mod binary_timings_tests {
             .map(|(key, tests)| {
                 let tests = tests
                     .iter()
-                    .map(|(name, ms)| ((*name).to_owned(), TestCost { us: *ms * 1_000, seen: 0 }))
+                    .map(|(name, ms)| {
+                        (
+                            (*name).to_owned(),
+                            TestCost {
+                                us: *ms * 1_000,
+                                seen: 0,
+                            },
+                        )
+                    })
                     .collect();
                 ((*key).to_owned(), tests)
             })
@@ -371,10 +400,18 @@ mod binary_timings_tests {
         let h = history(&[("cli", &cli_tests), ("rest", &rest_tests)]);
 
         // Gate: the ignored socket tests are executed, so `cli` is the pole.
-        let gate = allocate(&[input("cli", &all), input("rest", &rest_refs)], Some(&h), 24);
+        let gate = allocate(
+            &[input("cli", &all), input("rest", &rest_refs)],
+            Some(&h),
+            24,
+        );
         assert_eq!(gate[0], (0, 19), "{gate:?}");
         // Plain: only `unit` executes, and `cli` is cheap for THIS run only.
-        let plain = allocate(&[input("cli", &["unit"]), input("rest", &rest_refs)], Some(&h), 24);
+        let plain = allocate(
+            &[input("cli", &["unit"]), input("rest", &rest_refs)],
+            Some(&h),
+            24,
+        );
         assert_eq!(plain, vec![(1, 23), (0, 1)]);
     }
 
@@ -382,8 +419,14 @@ mod binary_timings_tests {
     // slots to reach their 10s floor, and a lone binary must get them all.
     #[test]
     fn a_lone_binary_is_not_capped_below_its_test_count() {
-        let h = history(&[("b", &[("a", 10_000), ("b", 6_000), ("c", 6_000), ("d", 6_000)])]);
-        assert_eq!(allocate(&[input("b", &["a", "b", "c", "d"])], Some(&h), 8), vec![(0, 4)]);
+        let h = history(&[(
+            "b",
+            &[("a", 10_000), ("b", 6_000), ("c", 6_000), ("d", 6_000)],
+        )]);
+        assert_eq!(
+            allocate(&[input("b", &["a", "b", "c", "d"])], Some(&h), 8),
+            vec![(0, 4)]
+        );
     }
 
     // An unrecorded name is priced at the plan-wide mean, not its binary's:
@@ -393,8 +436,15 @@ mod binary_timings_tests {
         let unseen = names("new", 40);
         let mut fresh: Vec<&str> = unseen.iter().map(String::as_str).collect();
         fresh.push("cheap");
-        let h = history(&[("old", &[("x", 1_000), ("y", 1_000)]), ("fresh", &[("cheap", 1)])]);
-        let got = allocate(&[input("old", &["x", "y"]), input("fresh", &fresh)], Some(&h), 24);
+        let h = history(&[
+            ("old", &[("x", 1_000), ("y", 1_000)]),
+            ("fresh", &[("cheap", 1)]),
+        ]);
+        let got = allocate(
+            &[input("old", &["x", "y"]), input("fresh", &fresh)],
+            Some(&h),
+            24,
+        );
         // fresh: 1 + 40 * 667 against old's 2000, so fresh takes the pool.
         assert_eq!(got, vec![(1, 22), (0, 1)]);
     }
@@ -554,10 +604,22 @@ mod binary_timings_tests {
             .or_default()
             .entry("pkg test:t".into())
             .or_default()
-            .insert("mod::case".into(), TestCost { us: 22_300, seen: 7 });
+            .insert(
+                "mod::case".into(),
+                TestCost {
+                    us: 22_300,
+                    seen: 7,
+                },
+            );
         let text = toml::to_string(&store).unwrap();
         let back: Store = toml::from_str(&text).unwrap();
-        assert_eq!(back["default"]["pkg test:t"]["mod::case"], TestCost { us: 22_300, seen: 7 });
+        assert_eq!(
+            back["default"]["pkg test:t"]["mod::case"],
+            TestCost {
+                us: 22_300,
+                seen: 7
+            }
+        );
     }
 
     // Sub-millisecond tests keep their relative costs: a thousand 0.9ms tests
@@ -567,8 +629,16 @@ mod binary_timings_tests {
         let many = names("m", 1_000);
         let refs: Vec<&str> = many.iter().map(String::as_str).collect();
         let mut h = BTreeMap::new();
-        h.insert("many".to_owned(), many.iter().map(|n| (n.clone(), TestCost { us: 900, seen: 0 })).collect());
-        h.insert("one".to_owned(), BTreeMap::from([("x".to_owned(), TestCost { us: 900, seen: 0 })]));
+        h.insert(
+            "many".to_owned(),
+            many.iter()
+                .map(|n| (n.clone(), TestCost { us: 900, seen: 0 }))
+                .collect(),
+        );
+        h.insert(
+            "one".to_owned(),
+            BTreeMap::from([("x".to_owned(), TestCost { us: 900, seen: 0 })]),
+        );
         let got = allocate(&[input("many", &refs), input("one", &["x"])], Some(&h), 8);
         assert_eq!(got, vec![(0, 7), (1, 1)]);
     }

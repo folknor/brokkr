@@ -43,7 +43,11 @@ fn clippy_args(sweep: &PlannedSweep, run: &ResolutionRun, lints: &LintsConfig) -
     args.push("--cap-lints=warn".into());
     // Cargo's own lints are allowed at ingestion instead (`code_allowed`):
     // rustc knows no `cargo` lint tool.
-    for lint in lints.allow.iter().filter(|l| !crate::config::check::is_cargo_lint(l)) {
+    for lint in lints
+        .allow
+        .iter()
+        .filter(|l| !crate::config::check::is_cargo_lint(l))
+    {
         args.push("-A".into());
         args.push(lint.as_str().to_owned());
     }
@@ -184,7 +188,11 @@ fn run_one_diagnostic_cargo(
     let doc_check = phase == Phase::Rustdoc
         && crate::rustdoc_check::supported(console, project_root, &env_owned);
     if phase == Phase::Rustdoc {
-        let extra: &[&str] = if doc_check { &crate::rustdoc_check::FLAGS } else { &[] };
+        let extra: &[&str] = if doc_check {
+            &crate::rustdoc_check::FLAGS
+        } else {
+            &[]
+        };
         crate::build_purpose::environment::place_sweep_rustdocflags(
             console,
             project_root,
@@ -225,7 +233,13 @@ fn run_one_diagnostic_cargo(
         };
         match target_dir {
             Ok(dir) => {
-                crate::rustdoc_check::stamp_outputs(console, &stdout, &dir, sweep.target(), started);
+                crate::rustdoc_check::stamp_outputs(
+                    console,
+                    &stdout,
+                    &dir,
+                    sweep.target(),
+                    started,
+                );
             }
             Err(error) => {
                 console.warn(&format!(
@@ -455,9 +469,7 @@ fn run_rustdoc_phase(
         }
     }
     let keep = |d: &Diagnostic| {
-        !d.is_dependency_warning()
-            && !code_allowed(d, allow)
-            && !sited_allowed(d, allow_exact)
+        !d.is_dependency_warning() && !code_allowed(d, allow) && !sited_allowed(d, allow_exact)
     };
     ran.verdict(|failed| {
         report_diagnostic_phase(
@@ -596,7 +608,8 @@ fn run_per_build_shape(
     selection: &PhaseSelection,
     reach: &mut dyn FnMut(usize),
     serial_builds: bool,
-    run_one: impl Fn(&PlannedSweep, &ResolutionRun, Option<&Path>) -> Result<SweepResult, DevError> + Sync,
+    run_one: impl Fn(&PlannedSweep, &ResolutionRun, Option<&Path>) -> Result<SweepResult, DevError>
+    + Sync,
 ) -> Result<PhaseRuns, DevError> {
     // cargo's resolved target dir, so a `rustflags` sweep clippy-checks in the
     // *same* isolated `<target>/.brokkr-targets/.rustflags-<hash>` its test phase builds into -
@@ -620,12 +633,18 @@ fn run_per_build_shape(
     // invocation, the same every run, so none of it is stdout news in `check`.
     let note = |line: &str| reporter.config_note(console, line);
     for (i, sweep) in sweeps.iter().enumerate() {
-        let Some(entry) = selection.entry(LaneIdx::new(i)) else { continue };
+        let Some(entry) = selection.entry(LaneIdx::new(i)) else {
+            continue;
+        };
         // A lane keeping some packages drops the rest with a note; a lane
         // keeping none says so once, as its skip reason.
         if matches!(entry, LaneEntry::Attempt(_) | LaneEntry::Deduped(_)) {
             for dropped_note in entry.notes() {
-                note(&format!("{} {}: {dropped_note} (dropped)", phase.as_str(), sweep.label));
+                note(&format!(
+                    "{} {}: {dropped_note} (dropped)",
+                    phase.as_str(),
+                    sweep.label
+                ));
             }
         }
         let attempt = match entry {
@@ -635,12 +654,20 @@ fn run_per_build_shape(
             // entry, or two sweeps a `-p` narrows to the same projection) are
             // linted or documented once.
             LaneEntry::Deduped(_) => {
-                note(&format!("{} {}: deduped (build shape already checked)", phase.as_str(), sweep.label));
+                note(&format!(
+                    "{} {}: deduped (build shape already checked)",
+                    phase.as_str(),
+                    sweep.label
+                ));
                 continue;
             }
             other => {
                 if let Some(reason) = other.skip_reason() {
-                    note(&format!("{} {}: skipped ({reason})", phase.as_str(), sweep.label));
+                    note(&format!(
+                        "{} {}: skipped ({reason})",
+                        phase.as_str(),
+                        sweep.label
+                    ));
                 }
                 continue;
             }
@@ -690,7 +717,10 @@ fn run_per_build_shape(
             reached[sweep_index] = true;
         }
     }
-    ran.active_sweep_count = reached.into_iter().filter(|was_reached| *was_reached).count();
+    ran.active_sweep_count = reached
+        .into_iter()
+        .filter(|was_reached| *was_reached)
+        .count();
     for (j, outcome) in outcomes {
         let Some(outcome) = outcome else { continue };
         match outcome {
@@ -790,12 +820,20 @@ struct TestAllowNotes<'a> {
 
 impl<'a> TestAllowNotes<'a> {
     fn new(flags: &'a [String], allow_exact: &[SitedAllow]) -> Self {
-        let widened = if allow_exact.iter().any(|s| crate::config::check::reaches_test_build(&s.lint)) {
+        let widened = if allow_exact
+            .iter()
+            .any(|s| crate::config::check::reaches_test_build(&s.lint))
+        {
             "; allow_exact applies build-wide here"
         } else {
             ""
         };
-        Self { flags, widened, destinations: Vec::new(), warned: false }
+        Self {
+            flags,
+            widened,
+            destinations: Vec::new(),
+            warned: false,
+        }
     }
 
     fn report(
@@ -806,7 +844,8 @@ impl<'a> TestAllowNotes<'a> {
     ) {
         let Some(placement) = placement else { return };
         if !self.destinations.contains(&placement.destination) {
-            let lints = self.flags
+            let lints = self
+                .flags
                 .iter()
                 .filter(|f| *f != "-A")
                 .map(String::as_str)
@@ -823,8 +862,7 @@ impl<'a> TestAllowNotes<'a> {
             console.warn(&format!(
                 "[lints] allows ride `{}` for sweep '{}', but Cargo may use a matching \
                  `target.*.rustflags` table instead. If it does, those allows have no effect.",
-                placement.destination,
-                sweep.label
+                placement.destination, sweep.label
             ));
         }
     }
@@ -970,9 +1008,7 @@ fn gated_diags(
 /// Investigative single-phase clippy runner (`brokkr clippy`). Builds one
 /// `PlannedSweep` from the CLI shape and runs the shared clippy pipeline.
 fn probe_is_narrowed(sweep: &PlannedSweep) -> bool {
-    !sweep.packages.is_empty()
-        || sweep.lib_only
-        || !sweep.features.all_features
+    !sweep.packages.is_empty() || sweep.lib_only || !sweep.features.all_features
 }
 
 struct SweepResult {
@@ -1010,7 +1046,10 @@ impl SweepResult {
     fn selects(&self, id: &str, info: &build::ProjectInfo) -> bool {
         match &self.selected {
             None => info.default_members.contains(id),
-            Some(names) => info.workspace_members.get(id).is_some_and(|n| names.contains(n)),
+            Some(names) => info
+                .workspace_members
+                .get(id)
+                .is_some_and(|n| names.contains(n)),
         }
     }
 }
@@ -1032,9 +1071,7 @@ fn merge_key(d: &crate::diagnostic::Diagnostic) -> crate::diagnostic::Diagnostic
 /// Merge clippy diagnostics across sweeps, deduplicating by [`merge_key`].
 /// `parses` is `(label, parse_result)` pairs from each sweep; sweep labels
 /// are owned strings since `[[check]]` entry names are user-defined.
-fn merge_clippy<'a>(
-    parses: &'a [(String, cargo_filter::ClippyParse)],
-) -> Vec<MergedDiag<'a>> {
+fn merge_clippy<'a>(parses: &'a [(String, cargo_filter::ClippyParse)]) -> Vec<MergedDiag<'a>> {
     let mut order: Vec<crate::diagnostic::DiagnosticKey> = Vec::new();
     let mut by_key: HashMap<crate::diagnostic::DiagnosticKey, MergedDiag<'a>> = HashMap::new();
 
@@ -1106,7 +1143,9 @@ fn coverage_tag(
         .map(|r| r.label.as_str())
         .collect();
     let reported_everywhere = !covering.is_empty()
-        && covering.iter().all(|label| reported_by.iter().any(|s| s == label));
+        && covering
+            .iter()
+            .all(|label| reported_by.iter().any(|s| s == label));
     if reported_everywhere {
         return None;
     }
@@ -1321,7 +1360,8 @@ fn failed_run_streams(
                     Level::Error => true,
                     Level::Warning => {
                         let contained = is_self_contained(&block.text, true);
-                        if contained && rustc_text::classify_block(block) != BlockKind::CargoStatus {
+                        if contained && rustc_text::classify_block(block) != BlockKind::CargoStatus
+                        {
                             withheld += 1;
                         }
                         !contained
@@ -1346,7 +1386,10 @@ fn failed_run_streams(
             }
         }
         if withheld > 0 {
-            out.push_str(&format!("{} not shown\n", output::count(withheld, "warning")));
+            out.push_str(&format!(
+                "{} not shown\n",
+                output::count(withheld, "warning")
+            ));
         }
     } else {
         let rest = stderr_without_manifest_lints(&r.stderr);
@@ -1505,7 +1548,11 @@ fn clippy_sort_key(d: &crate::diagnostic::Diagnostic) -> (String, PathBuf, u64, 
         .map(|code| code.as_str().to_owned())
         .unwrap_or_else(|| "\u{10FFFF}".to_owned());
     let (file, line, column) = match &d.site {
-        Some(site) => (site.file.clone(), site.line.unwrap_or(0), site.column.unwrap_or(0)),
+        Some(site) => (
+            site.file.clone(),
+            site.line.unwrap_or(0),
+            site.column.unwrap_or(0),
+        ),
         None => (PathBuf::new(), 0, 0),
     };
     (lint_key, file, line, column)
@@ -1557,8 +1604,10 @@ fn owned_build_diagnostics(
 /// ([`cargo_json::stderr_blocks`] cuts it off the lint).
 fn stderr_without_manifest_lints(stderr: &str) -> String {
     let blocks = cargo_json::stderr_blocks(stderr);
-    let listed: std::collections::HashSet<usize> =
-        cargo_json::manifest_lints_by_block(&blocks).into_iter().map(|(index, _)| index).collect();
+    let listed: std::collections::HashSet<usize> = cargo_json::manifest_lints_by_block(&blocks)
+        .into_iter()
+        .map(|(index, _)| index)
+        .collect();
     blocks
         .into_iter()
         .enumerate()
@@ -1586,7 +1635,13 @@ fn render_build_diagnostics(
     visible.sort_by_key(|diagnostic| {
         let (path, line, column) = diagnostic.site.as_ref().map_or_else(
             || (std::path::PathBuf::new(), 0, 0),
-            |site| (site.file.clone(), site.line.unwrap_or(0), site.column.unwrap_or(0)),
+            |site| {
+                (
+                    site.file.clone(),
+                    site.line.unwrap_or(0),
+                    site.column.unwrap_or(0),
+                )
+            },
         );
         let level = match diagnostic.level {
             Level::Error => 0,
@@ -1614,13 +1669,16 @@ fn render_build_diagnostics(
         rendered.push_str(&diagnostic.format_one());
     }
     // As in the stderr-text formatter, the hints follow the list.
-    for hint in visible.iter().filter(|d| d.is_error()).filter_map(|d| d.stale_hint.as_deref()) {
+    for hint in visible
+        .iter()
+        .filter(|d| d.is_error())
+        .filter_map(|d| d.stale_hint.as_deref())
+    {
         rendered.push('\n');
         rendered.push_str(hint);
     }
     Some(rendered)
 }
-
 
 #[cfg(test)]
 mod test_allow_destination_tests {
@@ -1634,7 +1692,10 @@ mod test_allow_destination_tests {
         let note = test_allow_destination_note(&destination, "deprecated, unused", "")
             .expect("a refused destination has a log line");
         assert!(note.contains("plain sweep (deprecated, unused)"), "{note}");
-        assert!(note.contains("cannot merge an array into a string at build.rustflags"), "{note}");
+        assert!(
+            note.contains("cannot merge an array into a string at build.rustflags"),
+            "{note}"
+        );
     }
 }
 
@@ -1645,7 +1706,10 @@ mod sited_summary_tests {
     use crate::config::SitedAllow;
 
     fn sited(entries: &[&str]) -> Vec<SitedAllow> {
-        entries.iter().map(|s| SitedAllow::parse(s).unwrap()).collect()
+        entries
+            .iter()
+            .map(|s| SitedAllow::parse(s).unwrap())
+            .collect()
     }
 
     #[test]
@@ -1690,5 +1754,3 @@ mod sited_summary_tests {
         assert_eq!(out, "deprecated (70 files)");
     }
 }
-
-

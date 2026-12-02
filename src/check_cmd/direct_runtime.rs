@@ -226,17 +226,18 @@ impl DirectRuntime {
         };
 
         let effective_env = rustflags::EffectiveEnv::new(env_refs);
-        let mut env = crate::target_platform::cargo_config_env(effective_env, &self.launch_config.env);
+        let mut env =
+            crate::target_platform::cargo_config_env(effective_env, &self.launch_config.env);
 
         // Package variables win over the caller and config. Build-script
         // assignments follow them, preserving the direct lane's precedence.
         env.push(("CARGO".into(), self.cargo.clone()));
-        env.push((
-            "CARGO_MANIFEST_DIR".into(),
-            cwd.as_os_str().to_owned(),
-        ));
+        env.push(("CARGO_MANIFEST_DIR".into(), cwd.as_os_str().to_owned()));
         if let Some(meta) = self.packages.get(&binary.package_id) {
-            env.push(("CARGO_MANIFEST_PATH".into(), meta.manifest_path.as_str().into()));
+            env.push((
+                "CARGO_MANIFEST_PATH".into(),
+                meta.manifest_path.as_str().into(),
+            ));
             env.extend(meta.pkg_env().into_iter().map(|(k, v)| (k, v.into())));
         }
         if let Some(runs) = self.index.build_scripts.get(&binary.package_id) {
@@ -280,7 +281,9 @@ impl DirectRuntime {
             .map(|(_, v)| v.as_os_str())
             .or_else(|| crate::startup::value("LD_LIBRARY_PATH"));
         let libdir = match &self.target {
-            Some(roots) => roots.libdir_for(&root_output(Path::new(&binary.executable)), &self.libdir)?,
+            Some(roots) => {
+                roots.libdir_for(&root_output(Path::new(&binary.executable)), &self.libdir)?
+            }
             None => &self.libdir,
         };
         let search = cargo_search_path(binary, &self.linked_paths, libdir);
@@ -312,7 +315,11 @@ fn target_roots(
         current_phase(),
     )?;
     let mut bases = vec![PathBuf::from(&metadata.target_directory)];
-    if let Some(build) = metadata.build_directory.as_deref().filter(|b| !b.is_empty()) {
+    if let Some(build) = metadata
+        .build_directory
+        .as_deref()
+        .filter(|b| !b.is_empty())
+    {
         bases.push(PathBuf::from(build));
     }
     Ok(TargetRoots {
@@ -335,7 +342,9 @@ fn root_output(executable: &Path) -> PathBuf {
             return parent.to_path_buf();
         }
     }
-    executable.parent().map_or_else(PathBuf::new, Path::to_path_buf)
+    executable
+        .parent()
+        .map_or_else(PathBuf::new, Path::to_path_buf)
 }
 
 /// The loader path before the inherited value. Cargo filters link-search
@@ -356,7 +365,11 @@ fn cargo_search_path(binary: &TestBinary, linked_paths: &[String], libdir: &Path
     if let Some(dir) = exe.parent() {
         deps.insert(dir.as_os_str().to_owned());
     }
-    search.extend(deps.into_iter().filter(|d| !search.contains(d)).collect::<Vec<_>>());
+    search.extend(
+        deps.into_iter()
+            .filter(|d| !search.contains(d))
+            .collect::<Vec<_>>(),
+    );
     search.push(libdir.as_os_str().to_owned());
     search
 }
@@ -555,7 +568,10 @@ mod direct_runtime_tests {
         assert_eq!(get("CARGO_PKG_NAME"), Some("pkg"));
     }
 
-    fn runtime_with(index: BuildRuntimeIndex, packages: HashMap<String, PkgRuntimeMeta>) -> DirectRuntime {
+    fn runtime_with(
+        index: BuildRuntimeIndex,
+        packages: HashMap<String, PkgRuntimeMeta>,
+    ) -> DirectRuntime {
         let linked_paths = index.all_linked_paths();
         DirectRuntime {
             project_root: PathBuf::from("/workspace"),
@@ -594,7 +610,11 @@ mod direct_runtime_tests {
                 .unwrap(),
             Path::new("/sysroot/musl/lib")
         );
-        assert!(roots.libdir_for(Path::new("/elsewhere/debug"), host).is_err());
+        assert!(
+            roots
+                .libdir_for(Path::new("/elsewhere/debug"), host)
+                .is_err()
+        );
         // A build dir nested so one root is both a host and a target root.
         let overlapping = TargetRoots {
             bases: vec![
@@ -625,13 +645,19 @@ mod direct_runtime_tests {
     fn an_envelope_refuses_conflicting_paths_for_one_bin_target() {
         let binary = test_binary();
         let mut index = BuildRuntimeIndex::default();
-        index.bin_exes.insert(binary.package_id.clone(), vec![
-            ("server".into(), "/t/one/server".into()),
-            ("server".into(), "/t/two/server".into()),
-        ]);
+        index.bin_exes.insert(
+            binary.package_id.clone(),
+            vec![
+                ("server".into(), "/t/one/server".into()),
+                ("server".into(), "/t/two/server".into()),
+            ],
+        );
         let runtime = runtime_with(index, HashMap::new());
         let error = runtime.envelope(&binary, &[]).unwrap_err().to_string();
-        assert!(error.contains("two paths for CARGO_BIN_EXE_server"), "{error}");
+        assert!(
+            error.contains("two paths for CARGO_BIN_EXE_server"),
+            "{error}"
+        );
     }
 
     // The launch contract in one assertion set: cwd is the package root, and
@@ -667,8 +693,9 @@ mod direct_runtime_tests {
         );
         let rt = runtime_with(index, packages);
 
-        let (cwd, env) =
-            rt.envelope(&test_binary(), &[("BROKKR_TEST_BIN_DIR", "/t/debug")]).unwrap();
+        let (cwd, env) = rt
+            .envelope(&test_binary(), &[("BROKKR_TEST_BIN_DIR", "/t/debug")])
+            .unwrap();
         assert_eq!(cwd, PathBuf::from("/x/a"));
         let get = |k: &str| {
             env.iter()
@@ -691,7 +718,12 @@ mod direct_runtime_tests {
         // dir, the toolchain libdir. The out-of-tree link dir is dropped.
         assert_eq!(
             &parts[..4],
-            &["/t/debug/build/a/out", "/t/debug", "/t/debug/deps", "/toolchain/lib"]
+            &[
+                "/t/debug/build/a/out",
+                "/t/debug",
+                "/t/debug/deps",
+                "/toolchain/lib"
+            ]
         );
         assert!(!parts.contains(&"/usr/lib/elsewhere"), "{ld}");
     }
@@ -701,7 +733,10 @@ mod direct_runtime_tests {
     // dir.
     #[test]
     fn the_output_dir_is_found_in_both_executable_layouts() {
-        assert_eq!(root_output(Path::new("/t/debug/deps/cli-1")), PathBuf::from("/t/debug"));
+        assert_eq!(
+            root_output(Path::new("/t/debug/deps/cli-1")),
+            PathBuf::from("/t/debug")
+        );
         assert_eq!(
             root_output(Path::new("/t/debug/build/pkg/abc123/out/cli-1")),
             PathBuf::from("/t/debug")
@@ -735,9 +770,10 @@ mod direct_runtime_tests {
             env: vec![("MODE".into(), v.into())],
             linked_paths: Vec::new(),
         };
-        index
-            .build_scripts
-            .insert("path+file:///x/a#pkg-a@0.1.0".into(), vec![run("host"), run("target")]);
+        index.build_scripts.insert(
+            "path+file:///x/a#pkg-a@0.1.0".into(),
+            vec![run("host"), run("target")],
+        );
         let rt = runtime_with(index, HashMap::new());
         let err = rt.envelope(&test_binary(), &[]).unwrap_err().to_string();
         assert!(err.contains("ran its build script 2 times"), "{err}");
@@ -758,7 +794,9 @@ mod direct_runtime_tests {
             },
         );
         let rt = runtime_with(BuildRuntimeIndex::default(), packages);
-        let (_, env) = rt.envelope(&test_binary(), &[("CARGO_PKG_NAME", "forged")]).unwrap();
+        let (_, env) = rt
+            .envelope(&test_binary(), &[("CARGO_PKG_NAME", "forged")])
+            .unwrap();
         // The package value is the one entry for the key.
         assert_eq!(env.iter().filter(|(k, _)| k == "CARGO_PKG_NAME").count(), 1);
         let last = env
@@ -787,7 +825,10 @@ mod direct_runtime_tests {
             },
         ];
         let (_, env) = rt
-            .envelope(&test_binary(), &[("FIXTURE_ROOT", "/sweep/fixtures"), ("FORCED", "sweep")])
+            .envelope(
+                &test_binary(),
+                &[("FIXTURE_ROOT", "/sweep/fixtures"), ("FORCED", "sweep")],
+            )
             .unwrap();
         let last = |k: &str| {
             env.iter()
@@ -810,7 +851,9 @@ mod direct_runtime_tests {
         let envelope_for = |bins: Vec<(String, String)>| {
             let mut index = BuildRuntimeIndex::default();
             index.bin_exes.insert(binary.package_id.clone(), bins);
-            runtime_with(index, HashMap::new()).envelope(&binary, &[]).unwrap()
+            runtime_with(index, HashMap::new())
+                .envelope(&binary, &[])
+                .unwrap()
         };
         let cli = ("cli".to_owned(), "/t/debug/cli".to_owned());
         let bench = ("cli-bench".to_owned(), "/t/debug/cli-bench".to_owned());

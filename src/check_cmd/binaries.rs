@@ -138,8 +138,11 @@ impl BuildRuntimeIndex {
     /// libraries resolved through the inherited loader path.
     pub(crate) fn fingerprint(&self) -> Result<Vec<String>, DevError> {
         self.fingerprint_with(&mut |exe| {
-            crate::test_runner::hash_file_at(crate::test_runner::HashSite::RuntimeIndex, Path::new(exe))
-                .map_err(|e| DevError::io_at("cannot hash a support executable", Path::new(exe), e))
+            crate::test_runner::hash_file_at(
+                crate::test_runner::HashSite::RuntimeIndex,
+                Path::new(exe),
+            )
+            .map_err(|e| DevError::io_at("cannot hash a support executable", Path::new(exe), e))
         })
     }
 
@@ -190,7 +193,11 @@ impl BuildRuntimeIndex {
 
     /// The executables behind runtime `CARGO_BIN_EXE_<name>`, by path.
     pub(crate) fn bin_exe_paths(&self) -> Vec<String> {
-        self.bin_exes.values().flatten().map(|(_, exe)| exe.clone()).collect()
+        self.bin_exes
+            .values()
+            .flatten()
+            .map(|(_, exe)| exe.clone())
+            .collect()
     }
 
     /// Every `rustc-link-search` directory any build script emitted, sorted
@@ -257,7 +264,8 @@ pub(crate) fn test_binaries_as_selected(
                 "this cargo does not support -Zfeature-unification, which the \
                  selected build shape requires to keep execution on the \
                  prebuild's feature graph. Update the nightly toolchain to one \
-                 supporting the selected feature-unification mode.".into(),
+                 supporting the selected feature-unification mode."
+                    .into(),
             );
         }
         return Err(DevError::ReportedDiagnostic(console.report_errors(report)));
@@ -338,8 +346,10 @@ impl ArtifactStream {
         match CargoRecord::parse(line)? {
             CargoRecord::BuildFinished(status) => Some(status),
             CargoRecord::Other(reason) => {
-                if matches!(reason.as_str(), "compiler-artifact" | "build-script-executed")
-                    && self.artifact(&reason, line).is_none()
+                if matches!(
+                    reason.as_str(),
+                    "compiler-artifact" | "build-script-executed"
+                ) && self.artifact(&reason, line).is_none()
                 {
                     self.malformed = true;
                 }
@@ -397,7 +407,11 @@ impl ArtifactStream {
                 linked_paths: a
                     .linked_paths
                     .iter()
-                    .map(|p| p.split_once('=').map_or(p.as_str(), |(_, path)| path).to_owned())
+                    .map(|p| {
+                        p.split_once('=')
+                            .map_or(p.as_str(), |(_, path)| path)
+                            .to_owned()
+                    })
                     .collect(),
             };
             let slot = self.index.build_scripts.entry(a.package_id).or_default();
@@ -409,7 +423,9 @@ impl ArtifactStream {
 
         let (target, profile) = (a.target?, a.profile?);
         let kind = target.kind.first()?.clone();
-        let Some(exe) = a.executable.0? else { return Some(()) };
+        let Some(exe) = a.executable.0? else {
+            return Some(());
+        };
         if !profile.test {
             if kind == "bin" {
                 let bins = self.index.bin_exes.entry(a.package_id).or_default();
@@ -512,7 +528,9 @@ fn toolchain_libdir(
 /// Wrong in the safe direction by construction: an unrecognised rejection
 /// reads as an ordinary build failure.
 pub(crate) fn is_feature_unification_refusal(stderr: &str, has_rustc_errors: bool) -> bool {
-    if has_rustc_errors { return false; }
+    if has_rustc_errors {
+        return false;
+    }
     const REJECTIONS: [&str; 6] = [
         "flag is only accepted on the nightly channel",
         "unknown `-Z` flag",
@@ -521,7 +539,9 @@ pub(crate) fn is_feature_unification_refusal(stderr: &str, has_rustc_errors: boo
         "feature-unification is unstable",
         "`feature-unification` is unstable",
     ];
-    REJECTIONS.iter().any(|rejection| stderr.contains(rejection))
+    REJECTIONS
+        .iter()
+        .any(|rejection| stderr.contains(rejection))
         || (stderr.contains("feature-unification") && stderr.contains("requires -Z"))
 }
 
@@ -731,7 +751,11 @@ pub(crate) fn refuse_stale_exclusions<'a>(
         .exclude
         .iter()
         .map(crate::profile::TargetName::as_str)
-        .filter(|pattern| !tests.iter().any(|b| target_name_matches(pattern, &b.target)))
+        .filter(|pattern| {
+            !tests
+                .iter()
+                .any(|b| target_name_matches(pattern, &b.target))
+        })
         .collect();
     if stale.is_empty() {
         return Ok(());
@@ -747,13 +771,24 @@ pub(crate) fn refuse_stale_exclusions<'a>(
 mod binaries_tests {
     #![allow(clippy::unwrap_used)]
 
-    use super::{ForwardedArgs, TestBinary, filter_binaries, package_name_from_id, parse_test_binaries};
+    use super::{
+        ForwardedArgs, TestBinary, filter_binaries, package_name_from_id, parse_test_binaries,
+    };
 
     #[test]
     fn only_cargo_option_rejections_identify_unsupported_unification() {
-        assert!(super::is_feature_unification_refusal("error: unknown `-Z` flag", false));
-        assert!(!super::is_feature_unification_refusal("failed to compile nightly-helper", false));
-        assert!(!super::is_feature_unification_refusal("feature-unification is unstable", true));
+        assert!(super::is_feature_unification_refusal(
+            "error: unknown `-Z` flag",
+            false
+        ));
+        assert!(!super::is_feature_unification_refusal(
+            "failed to compile nightly-helper",
+            false
+        ));
+        assert!(!super::is_feature_unification_refusal(
+            "feature-unification is unstable",
+            true
+        ));
     }
 
     #[test]
@@ -794,7 +829,10 @@ mod binaries_tests {
             "\n",
         );
         let (bins, _, recognised) = parse_test_binaries(stdout);
-        assert!(recognised, "the build-finished record makes this cargo's stream");
+        assert!(
+            recognised,
+            "the build-finished record makes this cargo's stream"
+        );
         assert_eq!(bins.len(), 2);
         assert_eq!(bins[0].package, "pkg-a");
         assert_eq!(bins[0].kind, "lib");
@@ -830,7 +868,8 @@ mod binaries_tests {
         // inventory nor overrides cargo's final one.
         let success = r#"{"reason":"build-finished","success":true}"#;
         let failure = r#"{"reason":"build-finished","success":false}"#;
-        let (bins, _, recognised) = parse_test_binaries(&format!("{success}\n{truncated}{success}\n"));
+        let (bins, _, recognised) =
+            parse_test_binaries(&format!("{success}\n{truncated}{success}\n"));
         assert_eq!(bins.len(), 1, "artifacts past the lookalike are kept");
         assert!(recognised);
         let (_, _, recognised) = parse_test_binaries(&format!("{success}\n{truncated}{failure}\n"));
@@ -861,11 +900,17 @@ mod binaries_tests {
         );
         let (bins, index, _) = parse_test_binaries(stdout);
         assert!(bins.is_empty());
-        let runs = index.build_scripts.get("path+file:///x/a#pkg-a@0.1.0").unwrap();
+        let runs = index
+            .build_scripts
+            .get("path+file:///x/a#pkg-a@0.1.0")
+            .unwrap();
         assert_eq!(runs.len(), 1);
         let bs = &runs[0];
         assert_eq!(bs.out_dir.as_deref(), Some("/t/build/pkg-a/out"));
-        assert_eq!(bs.env, vec![("GENERATED_ENDPOINT".to_owned(), "svc".to_owned())]);
+        assert_eq!(
+            bs.env,
+            vec![("GENERATED_ENDPOINT".to_owned(), "svc".to_owned())]
+        );
         // The `native=` prefix is stripped; a bare path passes through.
         assert_eq!(bs.linked_paths, vec!["/t/build/pkg-a/out", "/plain"]);
         assert_eq!(
@@ -906,14 +951,29 @@ mod binaries_tests {
         .join("\n");
         let (harnesses, _) = super::prebuilt_harnesses(&stdout).unwrap();
         let labels: Vec<String> = harnesses.iter().map(TestBinary::label).collect();
-        assert_eq!(labels, vec!["lib:a", "bin:tool", "test:alpha", "test:zeta", "example:demo"]);
+        assert_eq!(
+            labels,
+            vec![
+                "lib:a",
+                "bin:tool",
+                "test:alpha",
+                "test:zeta",
+                "example:demo"
+            ]
+        );
 
-        assert!(super::prebuilt_harnesses("").is_none(), "silence is not a stream");
+        assert!(
+            super::prebuilt_harnesses("").is_none(),
+            "silence is not a stream"
+        );
     }
 
     #[test]
     fn target_filters_follow_cargo_semantics() {
-        let bins = vec![bin("a", "a", "lib", "/1"), bin("a", "cli_sort", "test", "/2")];
+        let bins = vec![
+            bin("a", "a", "lib", "/1"),
+            bin("a", "cli_sort", "test", "/2"),
+        ];
         // No filter: everything.
         assert_eq!(filter_binaries(&bins, &[]).len(), 2);
         // `--test cli_sort`: only the named integration target; the lib
@@ -949,7 +1009,11 @@ mod binaries_tests {
             ..Default::default()
         };
         let err = super::refuse_stale_exclusions("s", &stale, bins.iter()).unwrap_err();
-        assert!(err.to_string().contains("matches no integration-test target"), "{err}");
+        assert!(
+            err.to_string()
+                .contains("matches no integration-test target"),
+            "{err}"
+        );
     }
 
     /// A package-mode prebuild carries the selectors its package has - a
@@ -969,10 +1033,15 @@ mod binaries_tests {
             "resolve": null
         }"#;
         let meta: crate::cargo::metadata::CargoMetadata = serde_json::from_str(json).unwrap();
-        let test = |n: &str| crate::profile::TargetSelector::Test(crate::profile::TargetName::new(n));
+        let test =
+            |n: &str| crate::profile::TargetSelector::Test(crate::profile::TargetName::new(n));
         let sweep = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
             filters: crate::profile::LaneFilters {
-                targets: vec![crate::profile::TargetSelector::Lib, test("st*"), test("cli")],
+                targets: vec![
+                    crate::profile::TargetSelector::Lib,
+                    test("st*"),
+                    test("cli"),
+                ],
                 ..Default::default()
             },
             ..Default::default()
@@ -981,7 +1050,10 @@ mod binaries_tests {
             super::package_selectors(&sweep, &meta.packages[0]),
             ["--lib", "--test", "st*"]
         );
-        assert_eq!(super::package_selectors(&sweep, &meta.packages[1]), ["--test", "cli"]);
+        assert_eq!(
+            super::package_selectors(&sweep, &meta.packages[1]),
+            ["--test", "cli"]
+        );
     }
 
     /// The re-verification holds out exactly the binaries the prepared lane
@@ -1012,12 +1084,20 @@ mod binaries_tests {
             }
             .run(
                 &[None],
-                |_| Ok((vec![kept.clone(), slow.clone()], super::BuildRuntimeIndex::default())),
+                |_| {
+                    Ok((
+                        vec![kept.clone(), slow.clone()],
+                        super::BuildRuntimeIndex::default(),
+                    ))
+                },
                 &[],
             )
             .unwrap()
         };
-        assert!(check(&excluded).is_empty(), "the excluded binary is not drift");
+        assert!(
+            check(&excluded).is_empty(),
+            "the excluded binary is not drift"
+        );
         assert!(!check(&[]).is_empty(), "without the exclusion it would be");
     }
 
@@ -1036,7 +1116,10 @@ mod binaries_tests {
             let sel: Vec<String> = sel.iter().map(|s| (*s).to_owned()).collect();
             let forwarded = ForwardedArgs::parse(&sel);
             let selectors: Vec<_> = forwarded.target_selectors().cloned().collect();
-            filter_binaries(&bins, &selectors).iter().map(|b| b.target.clone()).collect()
+            filter_binaries(&bins, &selectors)
+                .iter()
+                .map(|b| b.target.clone())
+                .collect()
         };
         assert_eq!(names(&["--lib"]), vec!["a", "m"]);
         assert_eq!(names(&["--test=cli"]), vec!["cli"]);

@@ -92,7 +92,11 @@ help: consider removing the dependency on `anyhow`
             std::path::Path::new("/ws"),
             std::path::Path::new("/ws"),
             &[("id-core".to_owned(), "core".to_owned())].into(),
-            &[(std::path::PathBuf::from("/ws/core/Cargo.toml"), "id-core".to_owned())].into(),
+            &[(
+                std::path::PathBuf::from("/ws/core/Cargo.toml"),
+                "id-core".to_owned(),
+            )]
+            .into(),
         )
     }
 
@@ -127,7 +131,13 @@ help: consider removing the dependency on `anyhow`
             outcome.observe_event(2, harness(), &event);
         }
         if cargo_ended {
-            outcome.observe_event(1, StreamSource::Cargo, &ObsEvent::StreamEnded { end: StreamEnd::Eof });
+            outcome.observe_event(
+                1,
+                StreamSource::Cargo,
+                &ObsEvent::StreamEnded {
+                    end: StreamEnd::Eof,
+                },
+            );
         }
         outcome.observe_event(
             1,
@@ -151,7 +161,9 @@ help: consider removing the dependency on `anyhow`
     fn a_failed_build_reports_owned_diagnostics_then_the_record() {
         let console = &crate::output::ConsoleSession::new();
         // Cargo never reached a test: an empty record, a failed terminator.
-        let stdout = format!("{ERROR}\n{ERROR}\n{MEMBER_WARNING}\n{DEP_WARNING}\ntool print\n{FAILED_BUILD}\n");
+        let stdout = format!(
+            "{ERROR}\n{ERROR}\n{MEMBER_WARNING}\n{DEP_WARNING}\ntool print\n{FAILED_BUILD}\n"
+        );
         let stderr = format!("{MANIFEST_LINT}error: could not compile `core`\n");
         let empty = ExecutionOutcome::default();
         assert_eq!(lane_verdict(&empty), LaneVerdict::Incomplete);
@@ -194,8 +206,14 @@ help: consider removing the dependency on `anyhow`
                 r#"{{"reason":"compiler-message","package_id":"path+file:///x/core#core@0.1.0","target":{{"name":"{target}","kind":["test"]}},"message":{{"level":"error","code":null,"message":"linking with `cc` failed: exit status: 1","spans":[],"children":[{{"level":"note","message":"{note}","spans":[]}}],"rendered":"rendered"}}}}"#
             )
         };
-        let native = link("core", "/usr/bin/ld: main.o: undefined reference to `sqlite3_open'");
-        let stale = link("suite", "wild: error: Undefined symbol suite::x, referenced by /t/suite-1.a.rcgu.o");
+        let native = link(
+            "core",
+            "/usr/bin/ld: main.o: undefined reference to `sqlite3_open'",
+        );
+        let stale = link(
+            "suite",
+            "wild: error: Undefined symbol suite::x, referenced by /t/suite-1.a.rcgu.o",
+        );
         let stdout = format!("{native}\n{stale}\n{FAILED_BUILD}\n");
         let empty = ExecutionOutcome::default();
         let (errors, _) = failed(serial_sweep_end(
@@ -212,7 +230,11 @@ help: consider removing the dependency on `anyhow`
         let typed = &errors[1];
         assert!(typed.contains("sqlite3_open"), "{typed}");
         assert!(typed.contains("suite::x"), "{typed}");
-        assert_eq!(typed.matches("brokkr clean --cargo core").count(), 1, "{typed}");
+        assert_eq!(
+            typed.matches("brokkr clean --cargo core").count(),
+            1,
+            "{typed}"
+        );
     }
 
     #[test]
@@ -236,7 +258,10 @@ help: consider removing the dependency on `anyhow`
         assert!(matches!(result, Ok(false)));
         assert_eq!(errors[0], CMD);
         assert!(errors.len() >= 2, "{errors:?}");
-        assert!(!errors.iter().any(|e| e.starts_with("test record:")), "{errors:?}");
+        assert!(
+            !errors.iter().any(|e| e.starts_with("test record:")),
+            "{errors:?}"
+        );
     }
 
     #[test]
@@ -310,7 +335,10 @@ help: consider removing the dependency on `anyhow`
         // The member's compiler warning and manifest lint; the dependency's
         // warning is dropped with the owner filter.
         assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
-        assert!(!diagnostics.iter().any(|d| d.message.contains("dep_w")), "{diagnostics:?}");
+        assert!(
+            !diagnostics.iter().any(|d| d.message.contains("dep_w")),
+            "{diagnostics:?}"
+        );
     }
 
     /// A site-less warning a dependency emits first and a member emits
@@ -370,11 +398,20 @@ help: consider removing the dependency on `anyhow`
         ));
         assert!(matches!(result, Err(DevError::Build(ref m)) if m == "unverified"));
         assert_eq!(errors[0], CMD);
-        assert!(errors.iter().any(|e| e.contains("cannot find value")), "{errors:?}");
+        assert!(
+            errors.iter().any(|e| e.contains("cannot find value")),
+            "{errors:?}"
+        );
         assert!(errors.iter().any(|e| e == "tool print"), "{errors:?}");
         // The tail replays raw; the renderer's summary never appears.
-        assert_eq!(errors.last().map(String::as_str), Some("test result: ok. 1 passed"));
-        assert!(!errors.iter().any(|e| e.contains("cargo test: 1 passed")), "{errors:?}");
+        assert_eq!(
+            errors.last().map(String::as_str),
+            Some("test result: ok. 1 passed")
+        );
+        assert!(
+            !errors.iter().any(|e| e.contains("cargo test: 1 passed")),
+            "{errors:?}"
+        );
     }
 
     #[test]
@@ -416,12 +453,21 @@ help: consider removing the dependency on `anyhow`
             std::path::Path::new("/ws"),
             std::path::Path::new("/ws"),
             &[("id-core".to_owned(), "core".to_owned())].into(),
-            &[(std::path::PathBuf::from("/ws/core/Cargo.toml"), "id-core".to_owned())].into(),
+            &[(
+                std::path::PathBuf::from("/ws/core/Cargo.toml"),
+                "id-core".to_owned(),
+            )]
+            .into(),
         )
     }
 
     fn args() -> Vec<String> {
-        vec!["build".into(), "--message-format=json".into(), "-p".into(), "tool".into()]
+        vec![
+            "build".into(),
+            "--message-format=json".into(),
+            "-p".into(),
+            "tool".into(),
+        ]
     }
 
     fn command(args: &[String]) -> CommandLine<'_> {
@@ -453,7 +499,10 @@ help: consider removing the dependency on `anyhow`
             "build failed for package 'tool' in sweep 'default'"
         );
         let body = &report.body;
-        assert_eq!(body[0], "failing command: (cd -- /ws && cargo build '--message-format=json' -p tool)");
+        assert_eq!(
+            body[0],
+            "failing command: (cd -- /ws && cargo build '--message-format=json' -p tool)"
+        );
         let typed = &body[1];
         assert!(typed.starts_with("cargo build:"), "{typed}");
         // Duplicates collapse; a dependency's error stays and its warning
@@ -654,7 +703,10 @@ mod serial_stdout_tests {
             "error: failed to run custom build command\n",
         );
         assert_eq!(rendered.matches("wrapper note").count(), 1, "{rendered}");
-        assert!(rendered.contains("failed to run custom build command"), "{rendered}");
+        assert!(
+            rendered.contains("failed to run custom build command"),
+            "{rendered}"
+        );
     }
 
     #[test]
@@ -680,7 +732,10 @@ mod serial_stdout_tests {
         let stderr = "error[E0425]: cannot find value `x` in this scope\n --> src/lib.rs:3:13\n\nerror: doctest failed, to rerun pass `--doc`\n";
         let rendered = report(console, &stdout, stderr);
         assert!(rendered.contains("no test summary"), "{rendered}");
-        assert!(rendered.contains("test src/lib.rs - a (line 1) ... ok"), "{rendered}");
+        assert!(
+            rendered.contains("test src/lib.rs - a (line 1) ... ok"),
+            "{rendered}"
+        );
         assert!(rendered.contains("error[E0425]"), "{rendered}");
     }
 }
@@ -737,7 +792,11 @@ exit 0
         assert_eq!(parsed.passed, 1);
         assert_eq!(run.outcome.summary_counts(), (1, 0));
         assert_eq!(lane_verdict(&run.outcome), LaneVerdict::Incomplete);
-        assert!(run.outcome.incomplete_reason().contains("before it reached EOF"));
+        assert!(
+            run.outcome
+                .incomplete_reason()
+                .contains("before it reached EOF")
+        );
     }
 }
 
@@ -779,17 +838,14 @@ mod tests {
             build_packages: vec!["pbfhogg-cli".into()],
             ..Default::default()
         }];
-        let sweeps = decide_active_sweeps(
-            &entries,
-            None,
-            None,
-            &["commands".to_owned()],
-            false,
-        )
-        .unwrap();
+        let sweeps =
+            decide_active_sweeps(&entries, None, None, &["commands".to_owned()], false).unwrap();
         assert_eq!(sweeps.len(), 1);
         assert_eq!(sweeps[0].label, "default");
-        assert_eq!(sweeps[0].features.configured_key(), vec!["--features", "commands"]);
+        assert_eq!(
+            sweeps[0].features.configured_key(),
+            vec!["--features", "commands"]
+        );
         // The invocation named them: never projected onto a `-p` selection.
         assert!(sweeps[0].features.invocation_explicit);
         // No build_packages on ad-hoc - the user is spot-checking.
@@ -808,7 +864,10 @@ mod tests {
         let sweeps = decide_active_sweeps(&entries, None, None, &[], true).unwrap();
         assert_eq!(sweeps.len(), 1);
         assert_eq!(sweeps[0].label, "default");
-        assert_eq!(sweeps[0].features.configured_key(), vec!["--no-default-features"]);
+        assert_eq!(
+            sweeps[0].features.configured_key(),
+            vec!["--no-default-features"]
+        );
     }
 
     #[test]
@@ -832,7 +891,10 @@ mod tests {
         let sweeps = decide_active_sweeps(&entries, None, None, &[], false).unwrap();
         assert_eq!(sweeps.len(), 2);
         assert_eq!(sweeps[0].label, "all");
-        assert_eq!(sweeps[0].features.configured_key(), vec!["--features", "a,b"]);
+        assert_eq!(
+            sweeps[0].features.configured_key(),
+            vec!["--features", "a,b"]
+        );
         assert_eq!(sweeps[0].build_packages, vec!["pbfhogg-cli"]);
         assert!(sweeps[0].filters.libtest_args().is_empty());
         assert_eq!(sweeps[1].label, "consumer");
@@ -856,8 +918,7 @@ include_ignored = false
             build_packages: vec!["pbfhogg-cli".into()],
             ..Default::default()
         }];
-        let sweeps =
-            decide_active_sweeps(&entries, Some(&test_cfg), None, &[], false).unwrap();
+        let sweeps = decide_active_sweeps(&entries, Some(&test_cfg), None, &[], false).unwrap();
         assert_eq!(sweeps.len(), 1);
         assert_eq!(sweeps[0].label, "all");
         assert_eq!(sweeps[0].filters.libtest_args(), vec!["--skip", "tier2::"]);
@@ -886,7 +947,12 @@ include_ignored = true
         let sweeps =
             decide_active_sweeps(&entries, Some(&test_cfg), Some("full"), &[], false).unwrap();
         assert_eq!(sweeps.len(), 1);
-        assert!(sweeps[0].filters.libtest_args().contains(&"--include-ignored".into()));
+        assert!(
+            sweeps[0]
+                .filters
+                .libtest_args()
+                .contains(&"--include-ignored".into())
+        );
     }
 
     /// The regression this whole split exists for: `check -p <pkg>
@@ -914,19 +980,17 @@ test_threads = 0
             build_packages: vec!["ignored".into()],
             ..Default::default()
         }];
-        let sweeps = decide_active_sweeps(
-            &entries,
-            Some(&test_cfg),
-            None,
-            &["defi".to_owned()],
-            false,
-        )
-        .unwrap();
+        let sweeps =
+            decide_active_sweeps(&entries, Some(&test_cfg), None, &["defi".to_owned()], false)
+                .unwrap();
         assert_eq!(sweeps.len(), 1);
         // Sweep selection IS overridden: the ad-hoc feature set, and no
         // `[[check]]` entry (hence no build_packages).
         assert_eq!(sweeps[0].label, "default");
-        assert_eq!(sweeps[0].features.configured_key(), vec!["--features", "defi"]);
+        assert_eq!(
+            sweeps[0].features.configured_key(),
+            vec!["--features", "defi"]
+        );
         assert!(sweeps[0].build_packages.is_empty());
         // Run shaping is NOT: the profile's filters and thread policy ride along.
         assert_eq!(
@@ -935,7 +999,9 @@ test_threads = 0
         );
         assert_eq!(
             sweeps[0].lane_exec,
-            crate::profile::LaneExec::Serial { threads: crate::profile::Threads::CargoDefault }
+            crate::profile::LaneExec::Serial {
+                threads: crate::profile::Threads::CargoDefault
+            }
         );
     }
 
@@ -1019,14 +1085,9 @@ env = { HIGH_PRECISION = "0", ONLY_PROFILE = "p" }
                 .collect(),
             ..Default::default()
         }];
-        let sweeps = decide_active_sweeps(
-            &entries,
-            Some(&test_cfg),
-            None,
-            &["defi".to_owned()],
-            false,
-        )
-        .unwrap();
+        let sweeps =
+            decide_active_sweeps(&entries, Some(&test_cfg), None, &["defi".to_owned()], false)
+                .unwrap();
         assert_eq!(
             sweeps[0].env.get("HIGH_PRECISION").map(String::as_str),
             Some("1")
@@ -1071,14 +1132,9 @@ skip = ["serial_tests::"]
             name: "all".into(),
             ..Default::default()
         }];
-        let sweeps = decide_active_sweeps(
-            &entries,
-            Some(&test_cfg),
-            None,
-            &["defi".to_owned()],
-            false,
-        )
-        .unwrap();
+        let sweeps =
+            decide_active_sweeps(&entries, Some(&test_cfg), None, &["defi".to_owned()], false)
+                .unwrap();
         assert_eq!(sweeps.len(), 1);
         assert!(sweeps[0].filters.libtest_args().is_empty());
     }
@@ -1110,15 +1166,17 @@ skip = ["edit_only::"]
             false,
         )
         .unwrap();
-        assert_eq!(sweeps[0].filters.libtest_args(), vec!["--skip", "edit_only::"]);
+        assert_eq!(
+            sweeps[0].filters.libtest_args(),
+            vec!["--skip", "edit_only::"]
+        );
     }
 
     /// No `[test]` section at all: nothing to inherit, and the ad-hoc sweep
     /// stays exactly as it was.
     #[test]
     fn ad_hoc_without_test_config_is_unshaped() {
-        let sweeps =
-            decide_active_sweeps(&[], None, None, &["defi".to_owned()], false).unwrap();
+        let sweeps = decide_active_sweeps(&[], None, None, &["defi".to_owned()], false).unwrap();
         assert!(sweeps[0].filters.libtest_args().is_empty());
         assert_eq!(sweeps[0].lane_exec, crate::profile::LaneExec::default());
     }
@@ -1141,7 +1199,10 @@ skip = ["edit_only::"]
     #[test]
     fn sweep_tag_formats() {
         assert_eq!(sweep_tag(&[], 1), None);
-        assert_eq!(sweep_tag(&["consumer".into()], 2), Some("[consumer]".into()));
+        assert_eq!(
+            sweep_tag(&["consumer".into()], 2),
+            Some("[consumer]".into())
+        );
         // Hit in both of two active sweeps -> `[both]` is honest.
         assert_eq!(
             sweep_tag(&["all-features".into(), "consumer".into()], 2),
@@ -1257,10 +1318,15 @@ warning: desktop: Exported component 'B' doesn't inherit Window
 
         assert!(out.starts_with("cargo clippy: 1 error\n"), "{out}");
         assert!(
-            out.contains("error[cargo::unused_dependencies] core/Cargo.toml:25:1 unused dependency `anyhow`"),
+            out.contains(
+                "error[cargo::unused_dependencies] core/Cargo.toml:25:1 unused dependency `anyhow`"
+            ),
             "{out}"
         );
-        assert!(out.contains("error: failed to run custom build command"), "{out}");
+        assert!(
+            out.contains("error: failed to run custom build command"),
+            "{out}"
+        );
         assert!(out.contains("`fontconfig` required by crate"), "{out}");
         assert!(!out.contains("\"reason\""), "{out}");
         // The listed lint is not repeated from the stream: its excerpt's
@@ -1270,7 +1336,10 @@ warning: desktop: Exported component 'B' doesn't inherit Window
         // A build script's directives go; its messages stay.
         assert!(!out.contains("rerun-if-env-changed"), "{out}");
         assert!(out.contains("cargo:warning=probing fontconfig"), "{out}");
-        assert!(out.contains("(2 build-script directives not shown)"), "{out}");
+        assert!(
+            out.contains("(2 build-script directives not shown)"),
+            "{out}"
+        );
         // Withheld: the two build-script warnings. Not the listed manifest
         // lint, not the tally, not cargo's `build failed` status.
         assert!(out.contains("2 warnings not shown"), "{out}");
@@ -1495,11 +1564,19 @@ warning: `b` (manifest) generated 1 warning
     fn manifest_lints_are_attributed_by_manifest() {
         let info = two_member_info();
         let lint = |file: &str| {
-            format!("warning: unused dependency `x`\n  --> {file}:1:1\n   = note: `cargo::unused_dependencies` is set to `warn` by default\n")
+            format!(
+                "warning: unused dependency `x`\n  --> {file}:1:1\n   = note: `cargo::unused_dependencies` is set to `warn` by default\n"
+            )
         };
-        let stderr = ["core/Cargo.toml", "./daemon/../core/Cargo.toml", "Cargo.toml", "../sibling/Cargo.toml", "vendor/x/Cargo.toml"]
-            .map(lint)
-            .concat();
+        let stderr = [
+            "core/Cargo.toml",
+            "./daemon/../core/Cargo.toml",
+            "Cargo.toml",
+            "../sibling/Cargo.toml",
+            "vendor/x/Cargo.toml",
+        ]
+        .map(lint)
+        .concat();
         let owners = |selected: Option<&[&str]>| -> Vec<(String, crate::diagnostic::Owner)> {
             let mut r = run("r", selected);
             r.stderr.clone_from(&stderr);
@@ -1524,9 +1601,18 @@ warning: `b` (manifest) generated 1 warning
         assert_eq!(
             owners(None),
             [
-                ("core/Cargo.toml".to_owned(), crate::diagnostic::Owner::Member("id-core".into())),
-                ("./daemon/../core/Cargo.toml".to_owned(), crate::diagnostic::Owner::Member("id-core".into())),
-                ("Cargo.toml".to_owned(), crate::diagnostic::Owner::WorkspaceRoot),
+                (
+                    "core/Cargo.toml".to_owned(),
+                    crate::diagnostic::Owner::Member("id-core".into())
+                ),
+                (
+                    "./daemon/../core/Cargo.toml".to_owned(),
+                    crate::diagnostic::Owner::Member("id-core".into())
+                ),
+                (
+                    "Cargo.toml".to_owned(),
+                    crate::diagnostic::Owner::WorkspaceRoot
+                ),
                 (
                     "../sibling/Cargo.toml".to_owned(),
                     crate::diagnostic::Owner::NonMember(crate::diagnostic::NonMemberOwner::Path(
@@ -1542,8 +1628,14 @@ warning: `b` (manifest) generated 1 warning
             ]
         );
         // `-p daemon`: core's manifest is not this run's; the root's still is.
-        let narrowed: Vec<String> = owners(Some(&["daemon"])).into_iter().map(|(f, _)| f).collect();
-        assert_eq!(narrowed, ["Cargo.toml", "../sibling/Cargo.toml", "vendor/x/Cargo.toml"]);
+        let narrowed: Vec<String> = owners(Some(&["daemon"]))
+            .into_iter()
+            .map(|(f, _)| f)
+            .collect();
+        assert_eq!(
+            narrowed,
+            ["Cargo.toml", "../sibling/Cargo.toml", "vendor/x/Cargo.toml"]
+        );
 
         let dependency = |file: &str| {
             let r = attributed(
@@ -1582,8 +1674,14 @@ warning: `b` (manifest) generated 1 warning
             default_members: ["id-core".to_owned(), "id-daemon".to_owned()].into(),
             workspace_root: std::path::PathBuf::from("/ws"),
             member_manifests: [
-                (std::path::PathBuf::from("/ws/core/Cargo.toml"), "id-core".to_owned()),
-                (std::path::PathBuf::from("/ws/daemon/Cargo.toml"), "id-daemon".to_owned()),
+                (
+                    std::path::PathBuf::from("/ws/core/Cargo.toml"),
+                    "id-core".to_owned(),
+                ),
+                (
+                    std::path::PathBuf::from("/ws/daemon/Cargo.toml"),
+                    "id-daemon".to_owned(),
+                ),
             ]
             .into(),
         }
@@ -1638,14 +1736,7 @@ warning: `b` (manifest) generated 1 warning
     fn merge_clippy_dedups_and_combines_sweeps() {
         let console = &crate::output::ConsoleSession::new();
         let json_a = [
-            json_compiler_message(
-                "warning",
-                Some("unused_variables"),
-                "x",
-                "src/foo.rs",
-                1,
-                1,
-            ),
+            json_compiler_message("warning", Some("unused_variables"), "x", "src/foo.rs", 1, 1),
             json_compiler_message(
                 "warning",
                 Some("needless_pass_by_value"),
@@ -1657,22 +1748,8 @@ warning: `b` (manifest) generated 1 warning
         ]
         .join("\n");
         let json_b = [
-            json_compiler_message(
-                "warning",
-                Some("unused_variables"),
-                "x",
-                "src/foo.rs",
-                1,
-                1,
-            ),
-            json_compiler_message(
-                "warning",
-                Some("too_many_lines"),
-                "z",
-                "src/baz.rs",
-                3,
-                1,
-            ),
+            json_compiler_message("warning", Some("unused_variables"), "x", "src/foo.rs", 1, 1),
+            json_compiler_message("warning", Some("too_many_lines"), "z", "src/baz.rs", 3, 1),
         ]
         .join("\n");
         let parses = vec![
@@ -1752,9 +1829,10 @@ warning: `b` (manifest) generated 1 warning
         assert!(!parsed.parse_failed);
         assert_eq!(parsed.diagnostics.len(), 2);
         for d in &parsed.diagnostics {
-            assert!(d
-                .format_as(crate::rustc_text::Level::Error)
-                .starts_with("error[clippy::collapsible_if] src/compose.rs:"));
+            assert!(
+                d.format_as(crate::rustc_text::Level::Error)
+                    .starts_with("error[clippy::collapsible_if] src/compose.rs:")
+            );
         }
     }
 
@@ -1817,19 +1895,28 @@ warning: `b` (manifest) generated 1 warning
     fn only_a_dependency_warning_is_not_an_error() {
         let console = &crate::output::ConsoleSession::new();
         let event = |level: &str, package: Option<&str>| {
-            let mut json = json_compiler_message(level, Some("unused_imports"), "unused", "src/a.rs", 1, 1);
+            let mut json =
+                json_compiler_message(level, Some("unused_imports"), "unused", "src/a.rs", 1, 1);
             if let Some(id) = package {
-                json = json.replacen("{\"reason\"", &format!("{{\"package_id\":\"{id}\",\"reason\""), 1);
+                json = json.replacen(
+                    "{\"reason\"",
+                    &format!("{{\"package_id\":\"{id}\",\"reason\""),
+                    1,
+                );
             }
             cargo_json::parse_cargo_diagnostics(console, &json).remove(0)
         };
-        let members: HashMap<String, String> = [("member#a@1.0.0".to_owned(), "a".to_owned())].into();
+        let members: HashMap<String, String> =
+            [("member#a@1.0.0".to_owned(), "a".to_owned())].into();
         let dep = "path+file:///elsewhere#b@1.0.0";
 
         // The warning with no package id sits at `src/a.rs`, which only the
         // member's manifest directory makes the workspace's own.
-        let manifests: HashMap<std::path::PathBuf, String> =
-            [(std::path::PathBuf::from("/ws/Cargo.toml"), "member#a@1.0.0".to_owned())].into();
+        let manifests: HashMap<std::path::PathBuf, String> = [(
+            std::path::PathBuf::from("/ws/Cargo.toml"),
+            "member#a@1.0.0".to_owned(),
+        )]
+        .into();
         let owners = crate::diagnostic::OwnerIndex::from_metadata_at(
             Path::new("/ws"),
             Path::new("/ws"),
@@ -1841,7 +1928,10 @@ warning: `b` (manifest) generated 1 warning
             diagnostic.is_dependency_warning()
         };
         assert!(is_dependency_warning(event("warning", Some(dep))));
-        assert!(!is_dependency_warning(event("warning", Some("member#a@1.0.0"))));
+        assert!(!is_dependency_warning(event(
+            "warning",
+            Some("member#a@1.0.0")
+        )));
         assert!(!is_dependency_warning(event("warning", None)));
         assert!(!is_dependency_warning(event("error", Some(dep))));
     }
@@ -1861,9 +1951,15 @@ warning: `b` (manifest) generated 1 warning
         );
         let parsed = parse_clippy_from_json(console, &input, false, &[]);
         assert_eq!(parsed.diagnostics.len(), 1);
-        assert_eq!(parsed.diagnostics[0].level, crate::rustc_text::Level::Warning);
         assert_eq!(
-            parsed.diagnostics[0].format_as(crate::rustc_text::Level::Error).split(' ').next(),
+            parsed.diagnostics[0].level,
+            crate::rustc_text::Level::Warning
+        );
+        assert_eq!(
+            parsed.diagnostics[0]
+                .format_as(crate::rustc_text::Level::Error)
+                .split(' ')
+                .next(),
             Some("error[clippy::manual_string_new]")
         );
     }
@@ -2051,9 +2147,14 @@ warning: `b` (manifest) generated 1 warning
         ] {
             assert!(test_runner::LibtestArgs::from_argv(launch, &argv).is_err());
         }
-        let invocation = test_runner::LibtestArgs::from_argv(launch, &["--nocapture", "--test-threads=1"]).unwrap();
+        let invocation =
+            test_runner::LibtestArgs::from_argv(launch, &["--nocapture", "--test-threads=1"])
+                .unwrap();
         let argv = invocation.render(launch);
-        assert_eq!(&argv[argv.len() - 4..], ["-Z", "unstable-options", "--format", "json"]);
+        assert_eq!(
+            &argv[argv.len() - 4..],
+            ["-Z", "unstable-options", "--format", "json"]
+        );
     }
 
     #[test]
@@ -2120,20 +2221,21 @@ warning: `b` (manifest) generated 1 warning
     fn forwarded_target_selector_ignores_non_target_flags() {
         // The default sweep shape: feature scoping + package, no target
         // selector - so `--tests` is what suppresses doctests here.
-        assert!(!ForwardedArgs::parse(&s(&[
-            "test",
-            "-p",
-            "pkg",
-            "--features",
-            "a,b",
-            "--message-format=json",
-        ])).has_target_selector());
-        assert!(!ForwardedArgs::parse(&s(&[
-            "test",
-            "--workspace",
-            "--exclude",
-            "slow",
-        ])).has_target_selector());
+        assert!(
+            !ForwardedArgs::parse(&s(&[
+                "test",
+                "-p",
+                "pkg",
+                "--features",
+                "a,b",
+                "--message-format=json",
+            ]))
+            .has_target_selector()
+        );
+        assert!(
+            !ForwardedArgs::parse(&s(&["test", "--workspace", "--exclude", "slow",]))
+                .has_target_selector()
+        );
     }
 
     #[test]
@@ -2144,7 +2246,7 @@ warning: `b` (manifest) generated 1 warning
         // emits an absolute path joined onto the cargo-resolved
         // target_dir.
         let target = Path::new("/home/u/proj/target");
-        let env = build_test_env(Some(&Project::Nidhogg),target, "debug");
+        let env = build_test_env(Some(&Project::Nidhogg), target, "debug");
         let tmp = env
             .iter()
             .find(|(k, _)| k == "CARGO_TARGET_TMPDIR")
@@ -2161,7 +2263,7 @@ warning: `b` (manifest) generated 1 warning
 
     #[test]
     fn build_test_env_no_tmpdir_for_non_nidhogg() {
-        let env = build_test_env(Some(&Project::Pbfhogg),Path::new("/x/target"), "release");
+        let env = build_test_env(Some(&Project::Pbfhogg), Path::new("/x/target"), "release");
         assert!(env.iter().all(|(k, _)| k != "CARGO_TARGET_TMPDIR"));
         assert_eq!(
             env.iter()
@@ -2203,7 +2305,10 @@ warning: `b` (manifest) generated 1 warning
         let dir = format!("/meta/target/.brokkr-targets/.rustflags-{key}");
         assert_eq!(get(&env, "CARGO_TARGET_DIR"), Some(dir.as_str()));
         // BROKKR_TEST_BIN_DIR tracks the isolated dir, not the plain one.
-        assert_eq!(get(&env, "BROKKR_TEST_BIN_DIR"), Some(format!("{dir}/debug").as_str()));
+        assert_eq!(
+            get(&env, "BROKKR_TEST_BIN_DIR"),
+            Some(format!("{dir}/debug").as_str())
+        );
         // RUSTFLAGS carries the sweep's flags (composed with any inherited).
         let rf = rustflags_value(&env).expect("rustflags env set");
         assert!(rf.contains("--cfg") && rf.contains("madsim"), "got: {rf}");
@@ -2259,15 +2364,28 @@ warning: `b` (manifest) generated 1 warning
         assert!(get(&env, "BROKKR_TEST_BIN_DIR").is_none());
         // A plain sweep contributes nothing.
         assert!(
-            sweep_cargo_env(&crate::profile::PlannedSweep::from(crate::profile::SweepDecl::default()), Path::new("/meta/target"), &[]).unwrap().is_empty()
+            sweep_cargo_env(
+                &crate::profile::PlannedSweep::from(crate::profile::SweepDecl::default()),
+                Path::new("/meta/target"),
+                &[]
+            )
+            .unwrap()
+            .is_empty()
         );
         // A plain sweep with env-sink lint allows carries them and nothing else.
         let allows = vec!["-Aclippy::assert_is_empty".to_owned()];
-        let env = sweep_cargo_env(&crate::profile::PlannedSweep::from(crate::profile::SweepDecl::default()), Path::new("/meta/target"), &allows).unwrap();
+        let env = sweep_cargo_env(
+            &crate::profile::PlannedSweep::from(crate::profile::SweepDecl::default()),
+            Path::new("/meta/target"),
+            &allows,
+        )
+        .unwrap();
         assert!(get(&env, "CARGO_TARGET_DIR").is_none());
-        assert!(rustflags_value(&env)
-            .expect("allow flags reach the env")
-            .contains("-Aclippy::assert_is_empty"));
+        assert!(
+            rustflags_value(&env)
+                .expect("allow flags reach the env")
+                .contains("-Aclippy::assert_is_empty")
+        );
     }
 
     #[test]
@@ -2285,7 +2403,10 @@ warning: `b` (manifest) generated 1 warning
             ("RUSTDOCFLAGS".to_owned(), "--cfg docsrs".to_owned()),
             ("OTHER".to_owned(), "1".to_owned()),
         ];
-        let mut args = vec!["--config".to_owned(), "build.rustflags=[\"-Ax\"]".to_owned()];
+        let mut args = vec![
+            "--config".to_owned(),
+            "build.rustflags=[\"-Ax\"]".to_owned(),
+        ];
         let placed = crate::build_purpose::environment::place_sweep_rustdocflags(
             console,
             Path::new("."),
@@ -2297,7 +2418,10 @@ warning: `b` (manifest) generated 1 warning
             None,
         )
         .unwrap();
-        let want = ("RUSTDOCFLAGS".to_owned(), "--cfg docsrs --cfg hooks --check".to_owned());
+        let want = (
+            "RUSTDOCFLAGS".to_owned(),
+            "--cfg docsrs --cfg hooks --check".to_owned(),
+        );
         assert_eq!(placed, Some(want.clone()));
         assert_eq!(env.iter().filter(|(k, _)| k == "RUSTDOCFLAGS").count(), 1);
         assert!(env.contains(&want));
@@ -2312,7 +2436,9 @@ warning: `b` (manifest) generated 1 warning
                 console,
                 Path::new("."),
                 &plain,
-                || Err(DevError::Internal("target facts asked for with nothing to place".into())),
+                || Err(DevError::Internal(
+                    "target facts asked for with nothing to place".into()
+                )),
                 &[],
                 &mut env,
                 &mut args,
@@ -2436,7 +2562,10 @@ warning: `b` (manifest) generated 1 warning
             pkg.cargo_profile(),
             CargoSelectionPurpose::TestLane,
         );
-        assert!(test_args.iter().any(|a| a == "-Zfeature-unification"), "test: {test_args:?}");
+        assert!(
+            test_args.iter().any(|a| a == "-Zfeature-unification"),
+            "test: {test_args:?}"
+        );
         assert!(test_args.iter().any(|a| a == pin), "test: {test_args:?}");
 
         let clippy = clippy_args(&pkg, &daemon, &crate::config::LintsConfig::default());
@@ -2448,7 +2577,10 @@ warning: `b` (manifest) generated 1 warning
             pkg.cargo_profile(),
             CargoSelectionPurpose::Shape,
         );
-        assert!(enumeration.iter().any(|a| a == pin), "audit: {enumeration:?}");
+        assert!(
+            enumeration.iter().any(|a| a == pin),
+            "audit: {enumeration:?}"
+        );
 
         // The `build_packages` pre-build and the rustdoc phase compile the
         // sweep too; both once went out without the pin.
@@ -2458,7 +2590,10 @@ warning: `b` (manifest) generated 1 warning
             "pre-build: {pre_build:?}"
         );
         // And it reports what it built, so a complete plan can hash it.
-        assert!(pre_build.iter().any(|a| a == "--message-format=json"), "{pre_build:?}");
+        assert!(
+            pre_build.iter().any(|a| a == "--message-format=json"),
+            "{pre_build:?}"
+        );
 
         let doc = doc_args(&pkg, &daemon, &crate::config::RustdocConfig::default());
         assert!(doc.iter().any(|a| a == pin), "rustdoc: {doc:?}");
@@ -2467,7 +2602,10 @@ warning: `b` (manifest) generated 1 warning
         // libtest receives it.
         if let Some(split) = test_args.iter().position(|a| a == "--") {
             let z = test_args.iter().position(|a| a == "-Zfeature-unification");
-            assert!(z.is_some_and(|i| i < split), "pin after `--`: {test_args:?}");
+            assert!(
+                z.is_some_and(|i| i < split),
+                "pin after `--`: {test_args:?}"
+            );
         }
     }
 
@@ -2525,9 +2663,12 @@ warning: `b` (manifest) generated 1 warning
         // the inventory short: the last terminator is cargo's.
         let later = r#"{"reason":"compiler-artifact","package_id":"client","target":{"name":"client","kind":["bin"]},"profile":{"test":false},"executable":"/t/debug/client"}"#;
         assert_eq!(
-            checked_support_artifacts(&format!("{finished}\n{valid}\n{later}\n{finished}\n"), "server")
-                .unwrap()
-                .len(),
+            checked_support_artifacts(
+                &format!("{finished}\n{valid}\n{later}\n{finished}\n"),
+                "server"
+            )
+            .unwrap()
+            .len(),
             2
         );
     }
@@ -2566,7 +2707,11 @@ warning: `b` (manifest) generated 1 warning
             .iter()
             .any(|a| a == "--release")
         );
-        assert!(!clippy_args(&plain, &run, &crate::config::LintsConfig::default()).iter().any(|a| a == "--release"));
+        assert!(
+            !clippy_args(&plain, &run, &crate::config::LintsConfig::default())
+                .iter()
+                .any(|a| a == "--release")
+        );
         assert!(
             !cargo_selection_args(
                 &plain,
@@ -2594,7 +2739,10 @@ warning: `b` (manifest) generated 1 warning
             ),
             pre_build_args(&plain, &support_req(console, &plain, "bin"), &[]),
         ] {
-            assert!(!args.iter().any(|a| a == "-Zfeature-unification"), "got: {args:?}");
+            assert!(
+                !args.iter().any(|a| a == "-Zfeature-unification"),
+                "got: {args:?}"
+            );
         }
     }
 
@@ -2624,14 +2772,26 @@ warning: `b` (manifest) generated 1 warning
     #[test]
     fn the_verdict_line_calls_cargo_allow_exact_entries_sited() {
         let sited = |s: &str| SitedAllow::parse(s).unwrap();
-        let lints = |exact: Vec<SitedAllow>| crate::config::LintsConfig { allow: Vec::new(), allow_exact: exact };
-        let cargo_only =
-            verdict_context(&None, 1, &lints(vec![sited("cargo::unused_dependencies@a/Cargo.toml")]));
-        assert!(cargo_only.contains("allow_exact: cargo::unused_dependencies (sited)"), "{cargo_only}");
+        let lints = |exact: Vec<SitedAllow>| crate::config::LintsConfig {
+            allow: Vec::new(),
+            allow_exact: exact,
+        };
+        let cargo_only = verdict_context(
+            &None,
+            1,
+            &lints(vec![sited("cargo::unused_dependencies@a/Cargo.toml")]),
+        );
+        assert!(
+            cargo_only.contains("allow_exact: cargo::unused_dependencies (sited)"),
+            "{cargo_only}"
+        );
         let mixed = verdict_context(
             &None,
             1,
-            &lints(vec![sited("cargo::unused_dependencies@a/Cargo.toml"), sited("dead_code@src/a.rs")]),
+            &lints(vec![
+                sited("cargo::unused_dependencies@a/Cargo.toml"),
+                sited("dead_code@src/a.rs"),
+            ]),
         );
         assert!(
             mixed.contains("allow_exact: dead_code, cargo::unused_dependencies (sited)"),
@@ -2647,7 +2807,14 @@ warning: `b` (manifest) generated 1 warning
         let line = describe(&release_sweep(), true, &Selection::Bare);
         assert!(line.contains("profile release"), "got: {line}");
         // An unpinned sweep says nothing - it is the command's default.
-        assert!(!describe(&crate::profile::PlannedSweep::from(crate::profile::SweepDecl::default()), true, &Selection::Bare).contains("profile"));
+        assert!(
+            !describe(
+                &crate::profile::PlannedSweep::from(crate::profile::SweepDecl::default()),
+                true,
+                &Selection::Bare
+            )
+            .contains("profile")
+        );
     }
 
     #[test]
@@ -2678,7 +2845,10 @@ warning: `b` (manifest) generated 1 warning
     fn describe_sweep_reports_package_scope() {
         // No package flags: cargo's default selection, never called the
         // workspace.
-        assert_eq!(describe(&sweep("default"), false, &Selection::Bare), "default selection");
+        assert_eq!(
+            describe(&sweep("default"), false, &Selection::Bare),
+            "default selection"
+        );
 
         // The sweep's own `packages` list; one package is named.
         let scoped = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
@@ -2687,7 +2857,10 @@ warning: `b` (manifest) generated 1 warning
         });
         let own = Selection::configured(&scoped, SelectionPhase::Clippy);
         assert_eq!(describe(&scoped, false, &own), "2 pkgs");
-        assert_eq!(describe(&scoped, false, &Selection::Explicit(s(&["nautilus-core"]))), "-p nautilus-core");
+        assert_eq!(
+            describe(&scoped, false, &Selection::Explicit(s(&["nautilus-core"]))),
+            "-p nautilus-core"
+        );
 
         // `--workspace --exclude` is a test-phase-only shape; the clippy line
         // describes the clippy selection, matching what actually runs.
@@ -2707,10 +2880,16 @@ warning: `b` (manifest) generated 1 warning
     #[test]
     fn describe_sweep_reads_features_back_out_of_argv() {
         let all = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
-            features: crate::profile::FeatureConfig { all_features: true, ..Default::default() },
+            features: crate::profile::FeatureConfig {
+                all_features: true,
+                ..Default::default()
+            },
             ..sweep("all").declaration().clone()
         });
-        assert_eq!(describe(&all, false, &Selection::Bare), "default selection, all-features");
+        assert_eq!(
+            describe(&all, false, &Selection::Bare),
+            "default selection, all-features"
+        );
 
         let consumer = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
             features: crate::profile::FeatureConfig {
@@ -2726,7 +2905,10 @@ warning: `b` (manifest) generated 1 warning
         );
 
         // The `--features=x,y` spelling is equivalent.
-        assert_eq!(describe_features(&s(&["--features=ffi,live"])).as_deref(), Some("+ffi,live"));
+        assert_eq!(
+            describe_features(&s(&["--features=ffi,live"])).as_deref(),
+            Some("+ffi,live")
+        );
     }
 
     /// The line renders the features a run carries, not the configured list:
@@ -2734,7 +2916,10 @@ warning: `b` (manifest) generated 1 warning
     #[test]
     fn describe_sweep_renders_the_projected_features() {
         let s0 = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
-            features: crate::profile::FeatureConfig { tokens: s(&["a/x", "b/y"]), ..Default::default() },
+            features: crate::profile::FeatureConfig {
+                tokens: s(&["a/x", "b/y"]),
+                ..Default::default()
+            },
             ..sweep("two").declaration().clone()
         });
         assert_eq!(
@@ -2748,10 +2933,16 @@ warning: `b` (manifest) generated 1 warning
         // The legacy no-`[[check]]` path names its synthesized sweep after the
         // feature shape, which would otherwise print twice on one line.
         let legacy = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
-            features: crate::profile::FeatureConfig { all_features: true, ..Default::default() },
+            features: crate::profile::FeatureConfig {
+                all_features: true,
+                ..Default::default()
+            },
             ..sweep("all-features").declaration().clone()
         });
-        assert_eq!(describe(&legacy, false, &Selection::Bare), "default selection");
+        assert_eq!(
+            describe(&legacy, false, &Selection::Bare),
+            "default selection"
+        );
     }
 
     #[test]
@@ -2796,7 +2987,10 @@ warning: `b` (manifest) generated 1 warning
             "default selection, 3 skips, include-ignored, parallel"
         );
         // Clippy never takes libtest filters, so its line omits them.
-        assert_eq!(describe(&tier, false, &Selection::Bare), "default selection");
+        assert_eq!(
+            describe(&tier, false, &Selection::Bare),
+            "default selection"
+        );
     }
 
     #[test]
@@ -2844,14 +3038,23 @@ warning: `b` (manifest) generated 1 warning
             },
             ..sweep("serial").declaration().clone()
         });
-        assert_eq!(describe(&serial, true, &Selection::Bare), "default selection, serial");
+        assert_eq!(
+            describe(&serial, true, &Selection::Bare),
+            "default selection, serial"
+        );
         let four = std::num::NonZeroU32::new(4).unwrap();
-        for threads in [crate::profile::Threads::CargoDefault, crate::profile::Threads::Cargo(four)] {
+        for threads in [
+            crate::profile::Threads::CargoDefault,
+            crate::profile::Threads::Cargo(four),
+        ] {
             let parallel = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
                 lane_exec: crate::profile::LaneExec::Serial { threads },
                 ..sweep("par").declaration().clone()
             });
-            assert_eq!(describe(&parallel, true, &Selection::Bare), "default selection, parallel");
+            assert_eq!(
+                describe(&parallel, true, &Selection::Bare),
+                "default selection, parallel"
+            );
         }
     }
 
@@ -2874,7 +3077,10 @@ warning: `b` (manifest) generated 1 warning
     }
 
     fn override_of(packages: &[&str]) -> Selection {
-        Selection::Override { packages: s(packages), provenance: crate::check_cmd::selection::Provenance::Cli }
+        Selection::Override {
+            packages: s(packages),
+            provenance: crate::check_cmd::selection::Provenance::Cli,
+        }
     }
 
     #[test]
@@ -2996,11 +3202,16 @@ warning: `b` (manifest) generated 1 warning
             test_exclude_packages: s(&["a", "b"]),
             ..sweep("default").declaration().clone()
         });
-        assert_eq!(describe(&excluded, true, &override_of(&["x"])), "-p x, serial");
+        assert_eq!(
+            describe(&excluded, true, &override_of(&["x"])),
+            "-p x, serial"
+        );
         assert_eq!(describe(&excluded, false, &override_of(&["x"])), "-p x");
-        assert_eq!(describe(&excluded, false, &override_of(&["x", "y"])), "-p x -p y");
+        assert_eq!(
+            describe(&excluded, false, &override_of(&["x", "y"])),
+            "-p x -p y"
+        );
     }
-
 }
 
 #[cfg(test)]
@@ -3027,7 +3238,9 @@ mod serial_observe_tests {
     fn hear(observe: &SerialObserve<'_>, executable: &str) {
         (observe.sink())(Observation {
             stream: 1,
-            source: StreamSource::Harness { executable: executable.into() },
+            source: StreamSource::Harness {
+                executable: executable.into(),
+            },
             event: ObsEvent::Started { name: "t".into() },
         });
     }
@@ -3040,14 +3253,26 @@ mod serial_observe_tests {
     fn a_plan_attributes_harness_streams_without_being_strict() {
         let tap = LaneTap::new(41_001);
         let (p, unit) = plan(false);
-        let observe = SerialObserve { tap: &tap, plan: Some(p) };
+        let observe = SerialObserve {
+            tap: &tap,
+            plan: Some(p),
+        };
         hear(&observe, "/t/debug/deps/suite-1");
-        assert!(tap.seen_units().contains(&unit), "the planned harness is attributed to its binary");
+        assert!(
+            tap.seen_units().contains(&unit),
+            "the planned harness is attributed to its binary"
+        );
         let other = LaneTap::new(41_002);
         let (p, _) = plan(false);
-        let observe = SerialObserve { tap: &other, plan: Some(p) };
+        let observe = SerialObserve {
+            tap: &other,
+            plan: Some(p),
+        };
         hear(&observe, "/t/debug/deps/unknown-9");
-        assert!(other.seen_units().is_empty(), "an unplanned harness is not attributed");
+        assert!(
+            other.seen_units().is_empty(),
+            "an unplanned harness is not attributed"
+        );
     }
 }
 
@@ -3115,7 +3340,11 @@ mod build_gate_tests {
         let (mut v, gate) = verifier(artifact, true);
         v.line(&line);
         v.line(FINISHED);
-        assert_eq!(gate.state(), GateState::Pending, "a terminator line decides nothing");
+        assert_eq!(
+            gate.state(),
+            GateState::Pending,
+            "a terminator line decides nothing"
+        );
         v.drained(false, NEVER);
         assert_eq!(gate.state(), GateState::Clean);
 
@@ -3125,7 +3354,9 @@ mod build_gate_tests {
         v.line(&line);
         v.line(FINISHED);
         v.at_eof(NEVER);
-        assert!(matches!(gate.state(), GateState::Drift(d) if d.iter().any(|l| l.contains("different content"))));
+        assert!(
+            matches!(gate.state(), GateState::Drift(d) if d.iter().any(|l| l.contains("different content")))
+        );
     }
 
     /// A lookalike terminator a proc macro printed ahead of cargo's neither
@@ -3141,7 +3372,9 @@ mod build_gate_tests {
         v.line(&late);
         v.line(FINISHED);
         v.drained(false, NEVER);
-        assert!(matches!(gate.state(), GateState::Drift(d) if d.iter().any(|l| l.contains("not in the plan"))));
+        assert!(
+            matches!(gate.state(), GateState::Drift(d) if d.iter().any(|l| l.contains("not in the plan")))
+        );
 
         // The last terminator decides: an earlier failure copy does not.
         let (_, artifact, line) = planned("lookalike-failed");
@@ -3188,11 +3421,15 @@ mod build_gate_tests {
     fn an_unplanned_executable_or_envelope_is_drift() {
         let (_, artifact, line) = planned("envelope");
         let (mut v, gate) = verifier(artifact, true);
-        v.check.as_mut().expect("check").runtime_fingerprint = Some(vec!["build-script core out_dir=None linked=[] env=0000000000000000".into()]);
+        v.check.as_mut().expect("check").runtime_fingerprint = Some(vec![
+            "build-script core out_dir=None linked=[] env=0000000000000000".into(),
+        ]);
         v.line(&line);
         v.line(FINISHED);
         v.drained(false, NEVER);
-        assert!(matches!(gate.state(), GateState::Drift(d) if d.iter().any(|l| l.contains("launch envelope"))));
+        assert!(
+            matches!(gate.state(), GateState::Drift(d) if d.iter().any(|l| l.contains("launch envelope")))
+        );
     }
 
     /// A failed build compares nothing, and what is printed once the stream
@@ -3253,7 +3490,10 @@ mod build_gate_tests {
             ..crate::profile::SweepDecl::default()
         });
         let none = ForwardedArgs::parse(&[]);
-        assert_eq!(serial_target_args(&plain, false, &none), vec!["--tests".to_owned()]);
+        assert_eq!(
+            serial_target_args(&plain, false, &none),
+            vec!["--tests".to_owned()]
+        );
         assert!(serial_target_args(&plain, true, &none).is_empty());
         let selected = ForwardedArgs::parse(&["--test".to_owned(), "x".to_owned()]);
         assert!(serial_target_args(&plain, false, &selected).is_empty());
@@ -3269,7 +3509,12 @@ mod build_gate_tests {
             (&["--test=integration"][..], true, false, false),
             (&["matching_test"][..], true, true, false),
             (&["--features", "serde"][..], true, true, false),
-            (&["--config", "build.jobs=2", "matching_test"][..], true, true, false),
+            (
+                &["--config", "build.jobs=2", "matching_test"][..],
+                true,
+                true,
+                false,
+            ),
             (&["--", "matching_test"][..], true, true, false),
             (&["--doc"][..], false, true, true),
             (&["--doc", "matching_test"][..], false, true, true),
@@ -3277,8 +3522,16 @@ mod build_gate_tests {
         ] {
             let args: Vec<_> = args.iter().map(|arg| (*arg).to_owned()).collect();
             let forwarded = ForwardedArgs::parse(&args);
-            assert_eq!(lane_runs_doctests_with_args(&sweep, inline, &forwarded), runs, "{args:?}");
-            assert_eq!(lane_selects_only_doctests(&sweep, &forwarded), only, "{args:?}");
+            assert_eq!(
+                lane_runs_doctests_with_args(&sweep, inline, &forwarded),
+                runs,
+                "{args:?}"
+            );
+            assert_eq!(
+                lane_selects_only_doctests(&sweep, &forwarded),
+                only,
+                "{args:?}"
+            );
         }
     }
 
@@ -3312,4 +3565,3 @@ mod build_gate_tests {
         assert_eq!(carriers[0].env, sweeps[1].env);
     }
 }
-

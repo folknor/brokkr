@@ -112,7 +112,11 @@ fn quarantine_rollup(quarantine: &[QuarantineEntry], per_entry: &[usize]) -> Str
     format!(
         "quarantine: {} {}, {} - {}",
         quarantine.len(),
-        if quarantine.len() == 1 { "entry" } else { "entries" },
+        if quarantine.len() == 1 {
+            "entry"
+        } else {
+            "entries"
+        },
         output::count(pairs, "pair"),
         quarantine_breakdown(quarantine, per_entry)
     )
@@ -137,7 +141,10 @@ fn declared_narrowing(sweeps: &[PlannedSweep], curated_pairs: usize) -> Vec<Stri
         .collect();
 
     if !excluding.is_empty() {
-        out.push(format!("packages excluded from tests in {}", excluding.join(", ")));
+        out.push(format!(
+            "packages excluded from tests in {}",
+            excluding.join(", ")
+        ));
     }
     let curated: Vec<&str> = sweeps
         .iter()
@@ -266,7 +273,11 @@ pub(crate) fn report_policy(
         console.error(&format!(
             "coverage: the plan is incomplete - {}. Policy is reported for what was prepared, and \
              cannot pass.",
-            plan.incomplete.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")
+            plan.incomplete
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ")
         ));
     }
 
@@ -461,11 +472,7 @@ struct FilterTally {
 
 impl FilterLedger {
     fn tally(&mut self, filter: &DeclaredFilter, sweep: &str) -> &mut FilterTally {
-        let pos = match self
-            .tallies
-            .iter()
-            .position(|t| t.filter == *filter)
-        {
+        let pos = match self.tallies.iter().position(|t| t.filter == *filter) {
             Some(p) => p,
             None => {
                 self.tallies.push(FilterTally {
@@ -545,8 +552,13 @@ fn binary_names<'a>(
     ignored: impl IntoIterator<Item = &'a String>,
 ) -> LaneBinaryNames {
     (
-        all.into_iter().map(|name| (package.to_owned(), name.clone())).collect(),
-        ignored.into_iter().map(|name| (package.to_owned(), name.clone())).collect(),
+        all.into_iter()
+            .map(|name| (package.to_owned(), name.clone()))
+            .collect(),
+        ignored
+            .into_iter()
+            .map(|name| (package.to_owned(), name.clone()))
+            .collect(),
     )
 }
 
@@ -595,7 +607,11 @@ pub(crate) fn advisory_dead_filters(
     runs_doctests: impl Fn(&PlannedSweep) -> bool,
 ) -> Vec<DeadFilterRecord> {
     let mut ledger = FilterLedger::default();
-    for (lane_idx, sweep) in sweeps.iter().enumerate().map(|(i, sweep)| (LaneIdx::new(i), sweep)) {
+    for (lane_idx, sweep) in sweeps
+        .iter()
+        .enumerate()
+        .map(|(i, sweep)| (LaneIdx::new(i), sweep))
+    {
         let filters = sweep.lane_filters();
         if filters.filters.is_empty() {
             continue;
@@ -604,12 +620,16 @@ pub(crate) fn advisory_dead_filters(
             Ok(binaries) => ledger.judge_lane(sweep, binaries),
             Err(gap) => {
                 ledger.record_all_unknown(sweep);
-                let labels: Vec<_> = filters.filters.iter()
+                let labels: Vec<_> = filters
+                    .filters
+                    .iter()
                     .map(|f| format!("{} in {}", f.label(), f.origin.display())) // display-contract: filter origin label
                     .collect();
                 console.detail(&format!(
                     "filter liveness for sweep '{}': unjudged ({})\n  {}",
-                    sweep.label, labels.join(", "), gap.reason()
+                    sweep.label,
+                    labels.join(", "),
+                    gap.reason()
                 ));
             }
         }
@@ -647,7 +667,9 @@ impl FilterEvidenceGap<'_> {
             Self::Unavailable(reason) => reason.to_string(),
             Self::Nextest => "nextest's filtered inventory does not establish existence".into(),
             Self::Doctests => "the lane's filters also apply to unlisted doctests".into(),
-            Self::ForwardedLibtest => "forwarded libtest arguments can change filter matching".into(),
+            Self::ForwardedLibtest => {
+                "forwarded libtest arguments can change filter matching".into()
+            }
             Self::IncompleteListings(missing) => missing.join("\n  "),
         }
     }
@@ -665,7 +687,9 @@ fn advisory_candidates<'a>(
             selection.entry(lane_idx).and_then(LaneEntry::skip_reason),
         ));
     }
-    let prepared = lanes.get(lane_idx).and_then(Option::as_ref)
+    let prepared = lanes
+        .get(lane_idx)
+        .and_then(Option::as_ref)
         .ok_or(FilterEvidenceGap::NotPrepared)?;
     if let Some(failure) = &prepared.prepare_failed {
         return Err(FilterEvidenceGap::PreparationFailed(&failure.error));
@@ -731,7 +755,9 @@ fn push_shape_records(
             .iter()
             .filter(|lane| lane.shape == shape && lane.kind != LaneKind::DocOnly)
             .collect();
-        let universe = universes.get(&(shape.clone(), resolution.clone())).and_then(Option::as_ref);
+        let universe = universes
+            .get(&(shape.clone(), resolution.clone()))
+            .and_then(Option::as_ref);
         let sweep = &sweeps[first.get()];
         let record = ShapeRecord {
             shape: shape.clone(),
@@ -741,7 +767,9 @@ fn push_shape_records(
             },
             resolution,
             curated: members.iter().all(|lane| {
-                sweeps.get(lane.lane.get()).is_some_and(|sweep| sweep.curated)
+                sweeps
+                    .get(lane.lane.get())
+                    .is_some_and(|sweep| sweep.curated)
             }),
             complete: universe.is_some() && members.iter().all(|lane| lane.inventory.is_known()),
             universe: universe
@@ -750,7 +778,8 @@ fn push_shape_records(
                         .binaries
                         .iter()
                         .flat_map(|(unit, all, _)| {
-                            all.iter().map(move |name| (unit.clone(), name.clone().into()))
+                            all.iter()
+                                .map(move |name| (unit.clone(), name.clone().into()))
                         })
                         .collect()
                 })
@@ -761,7 +790,9 @@ fn push_shape_records(
                         .binaries
                         .iter()
                         .flat_map(|(unit, _, ignored)| {
-                            ignored.iter().map(move |name| (unit.clone(), name.clone().into()))
+                            ignored
+                                .iter()
+                                .map(move |name| (unit.clone(), name.clone().into()))
                         })
                         .collect()
                 })
@@ -774,6 +805,7 @@ fn push_shape_records(
 /// Second prepare pass: enumerate policy universes by shape, then judge
 /// filter liveness from the per-lane inventories. The first pass has already
 /// fixed every lane's executable selection and artifact record.
+#[allow(clippy::too_many_lines)]
 fn prepare_policy_universes(
     console: &ConsoleSession,
     sweeps: &[PlannedSweep],
@@ -788,12 +820,19 @@ fn prepare_policy_universes(
     let mut ledger = FilterLedger::default();
     let mut stopped = false;
 
-    for (lane_idx, sweep) in sweeps.iter().enumerate().map(|(i, sweep)| (LaneIdx::new(i), sweep)) {
+    for (lane_idx, sweep) in sweeps
+        .iter()
+        .enumerate()
+        .map(|(i, sweep)| (LaneIdx::new(i), sweep))
+    {
         let kind = lane_kind(sweep);
         if kind == LaneKind::DocOnly {
             continue;
         }
-        let prepared = lanes.get(lane_idx).and_then(Option::as_ref).filter(|p| p.unavailable.is_none());
+        let prepared = lanes
+            .get(lane_idx)
+            .and_then(Option::as_ref)
+            .filter(|p| p.unavailable.is_none());
         let attempt = selection.attempt(lane_idx);
         let (Some(prepared), Some(attempt)) = (prepared, attempt) else {
             ledger.record_all_unknown(sweep);
@@ -829,7 +868,8 @@ fn prepare_policy_universes(
                         } else {
                             format!("universe: {e}")
                         };
-                        plan.incomplete.push(format!("sweep '{}': {reason}", sweep.label).into());
+                        plan.incomplete
+                            .push(format!("sweep '{}': {reason}", sweep.label).into());
                         if matches!(e, DevError::Interrupted) || crate::shutdown::should_unwind() {
                             stopped = true;
                         }
@@ -846,11 +886,19 @@ fn prepare_policy_universes(
                 continue;
             };
             for binary in &resolution.binaries {
-                if !universe.binaries.iter().any(|(unit, _, _)| *unit == binary.unit) {
+                if !universe
+                    .binaries
+                    .iter()
+                    .any(|(unit, _, _)| *unit == binary.unit)
+                {
                     lane_ok = false;
                     plan.incomplete.push(
-                        format!("sweep '{}': {} is not in its shape's universe", sweep.label, binary.unit.id())
-                            .into(),
+                        format!(
+                            "sweep '{}': {} is not in its shape's universe",
+                            sweep.label,
+                            binary.unit.id()
+                        )
+                        .into(),
                     );
                 }
             }
@@ -891,7 +939,11 @@ fn prepare_policy_universes(
 /// command per package and the universe must be enumerated the same way - a
 /// batched `-p a -p b` listing would catalogue binaries from a graph no run
 /// produced.
-fn shape_enumeration_args(sweep: &PlannedSweep, run: &ResolutionRun, config_args: Vec<String>) -> Vec<String> {
+fn shape_enumeration_args(
+    sweep: &PlannedSweep,
+    run: &ResolutionRun,
+    config_args: Vec<String>,
+) -> Vec<String> {
     let mut args = config_args;
     args.extend(cargo_selection_args(
         sweep,
@@ -986,10 +1038,9 @@ mod coverage_tests {
     #![allow(clippy::unwrap_used)]
 
     use super::{
-        classify, filter_liveness, shape_enumeration_args, BinaryUnit, CoverageStats, DeclaredFilter,
-        FeatureOracle, FilterKind, FilterLedger, LaneIdx, PhaseSelection, QuarantineEntry,
-        ResolutionRun, PlannedSweep,
-        SelectionPhase, ShapeCoverage,
+        BinaryUnit, CoverageStats, DeclaredFilter, FeatureOracle, FilterKind, FilterLedger,
+        LaneIdx, PhaseSelection, PlannedSweep, QuarantineEntry, ResolutionRun, SelectionPhase,
+        ShapeCoverage, classify, filter_liveness, shape_enumeration_args,
     };
     use crate::config::FeatureUnification;
     use crate::profile::{FilterOrigin, LaneFilters, SweepDecl};
@@ -1041,7 +1092,11 @@ mod coverage_tests {
             &FeatureOracle::fixed(super::features::fixture::piners()),
         )
         .unwrap();
-        sel.attempt(LaneIdx::new(0)).unwrap().run_for(resolution).unwrap().clone()
+        sel.attempt(LaneIdx::new(0))
+            .unwrap()
+            .run_for(resolution)
+            .unwrap()
+            .clone()
     }
 
     /// Package mode enumerates one universe per package, each from the
@@ -1053,7 +1108,10 @@ mod coverage_tests {
         let sweep = planned(SweepDecl {
             packages: vec!["piners-vm".into(), "piners-strategy".into()],
             features: crate::profile::FeatureConfig {
-                tokens: vec!["piners-vm/opcode-counts".into(), "piners-strategy/hotpath".into()],
+                tokens: vec![
+                    "piners-vm/opcode-counts".into(),
+                    "piners-strategy/hotpath".into(),
+                ],
                 ..Default::default()
             },
             feature_unification: FeatureUnification::Package,
@@ -1136,7 +1194,10 @@ mod coverage_tests {
         let names = candidates(&[("core", "tests::slow_case")]);
         let ignored: BTreeSet<(String, String)> = names.iter().cloned().collect();
         let mut ledger = FilterLedger::default();
-        ledger.judge_lane(&sweep, vec![(names.clone(), ignored), (names, BTreeSet::new())]);
+        ledger.judge_lane(
+            &sweep,
+            vec![(names.clone(), ignored), (names, BTreeSet::new())],
+        );
         assert!(ledger.dead().is_empty());
     }
 
@@ -1170,10 +1231,12 @@ mod coverage_tests {
                 selected: Vec::new(),
                 ignored: BTreeSet::new(),
                 benchmarks: Vec::new(),
-                existence: existence.map(|all| Ok(super::Existence {
-                    all: all.iter().map(|n| (*n).to_owned()).collect(),
-                    ignored: BTreeSet::new(),
-                })),
+                existence: existence.map(|all| {
+                    Ok(super::Existence {
+                        all: all.iter().map(|n| (*n).to_owned()).collect(),
+                        ignored: BTreeSet::new(),
+                    })
+                }),
             }],
         });
         let mut lanes = super::Lanes::from_sweeps(std::slice::from_ref(sweep), |_, _| None);
@@ -1198,9 +1261,9 @@ mod coverage_tests {
         super::advisory_dead_filters(console, std::slice::from_ref(sweep), &sel, lanes, |s| {
             super::lane_runs_doctests(s, doctests)
         })
-            .into_iter()
-            .map(|d| d.label.to_string())
-            .collect()
+        .into_iter()
+        .map(|d| d.label.to_string())
+        .collect()
     }
 
     /// brokkr#48: a non-certifying run judges its skips from the lane's own
@@ -1425,13 +1488,10 @@ mod coverage_tests {
         );
 
         // Same shape via `#[ignore]` rather than a skip.
-        let sweep = sweep_with_filters(
-            "default",
-            vec![filter(FilterKind::Only, "latency")],
-            false,
-        );
-        let ignored: BTreeSet<(String, String)> =
-            candidates(&[("core", "latency_manual")]).into_iter().collect();
+        let sweep = sweep_with_filters("default", vec![filter(FilterKind::Only, "latency")], false);
+        let ignored: BTreeSet<(String, String)> = candidates(&[("core", "latency_manual")])
+            .into_iter()
+            .collect();
         let cands = candidates(&[("core", "latency_manual")]);
         assert_eq!(
             dead_labels(&sweep, &cands, &ignored),
@@ -1472,7 +1532,10 @@ mod coverage_tests {
     }
 
     fn set(pairs: &[(BinaryUnit, &str)]) -> BTreeSet<(BinaryUnit, String)> {
-        pairs.iter().map(|(u, t)| (u.clone(), (*t).to_owned())).collect()
+        pairs
+            .iter()
+            .map(|(u, t)| (u.clone(), (*t).to_owned()))
+            .collect()
     }
 
     fn entry(pattern: &str, issue: &str) -> QuarantineEntry {
@@ -1562,14 +1625,14 @@ mod coverage_tests {
         let shapes = vec![ShapeCoverage {
             curated: false,
             label: "default".into(),
-            universe: set(&[(core.clone(), "test_bar_basic"), (core, "test_bar_roundtrip")]),
+            universe: set(&[
+                (core.clone(), "test_bar_basic"),
+                (core, "test_bar_roundtrip"),
+            ]),
             ignored: set(&[]),
             selected: set(&[]),
         }];
-        let q = vec![
-            entry("test_bar", "B50"),
-            entry("test_bar_roundtrip", "B51"),
-        ];
+        let q = vec![entry("test_bar", "B50"), entry("test_bar_roundtrip", "B51")];
         let report = classify(&shapes, &q);
         assert_eq!(report.per_entry, vec![1, 1]);
         assert_eq!(report.stats.orphaned, 0);
@@ -1581,7 +1644,11 @@ mod coverage_tests {
         let shapes = vec![ShapeCoverage {
             curated: true,
             label: "sim/sim-live".into(),
-            universe: set(&[(live.clone(), "targeted"), (live.clone(), "rest_a"), (live.clone(), "rest_b")]),
+            universe: set(&[
+                (live.clone(), "targeted"),
+                (live.clone(), "rest_a"),
+                (live.clone(), "rest_b"),
+            ]),
             ignored: set(&[]),
             selected: set(&[(live, "targeted")]),
         }];
@@ -1641,8 +1708,14 @@ mod coverage_tests {
             curated: false,
             label: "serial/default".into(),
             universe: set(&[
-                (unit("nautilus-infrastructure", "test", "test_cache_redis"), "serial_tests::t"),
-                (unit("nautilus-backtest", "test", "regress"), "serial_tests::t"),
+                (
+                    unit("nautilus-infrastructure", "test", "test_cache_redis"),
+                    "serial_tests::t",
+                ),
+                (
+                    unit("nautilus-backtest", "test", "regress"),
+                    "serial_tests::t",
+                ),
             ]),
             ignored: set(&[]),
             selected: set(&[]),

@@ -67,14 +67,19 @@ pub(crate) struct LaneEnv {
 
 impl LaneEnv {
     pub(crate) fn refs(&self) -> Vec<(&str, &str)> {
-        self.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect()
+        self.env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect()
     }
 
     fn same_resolved_inputs(&self, other: &Self) -> bool {
         let same_target = match (&self.target, &other.target) {
-            (Some(a), Some(b)) => a.triple() == b.triple()
-                && a.facts().cfg() == b.facts().cfg()
-                && a.libdir().as_os_str() == b.libdir().as_os_str(),
+            (Some(a), Some(b)) => {
+                a.triple() == b.triple()
+                    && a.facts().cfg() == b.facts().cfg()
+                    && a.libdir().as_os_str() == b.libdir().as_os_str()
+            }
             (None, None) => true,
             _ => false,
         };
@@ -145,8 +150,10 @@ pub(crate) fn lane_env(
     // the env is live for it whatever the config chain says. The sweep's own
     // env decides the config chain and the target-table env spellings.
     let sweep_env = merged_env(&sweep.env, &[]);
-    let sweep_env_refs: Vec<(&str, &str)> =
-        sweep_env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let sweep_env_refs: Vec<(&str, &str)> = sweep_env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
     // One read of the chain for the whole lane plan: the target, both
     // placements and the launch config. The project env added below sets
     // runtime paths and flags, never the cwd or CARGO_HOME the chain is
@@ -184,7 +191,8 @@ pub(crate) fn lane_env(
         forwarded.support_target_dir(sweep),
     )?;
     let allow_destination = if !allows.env_flags.is_empty() {
-        project_env.iter()
+        project_env
+            .iter()
             .find(|(key, _)| matches!(key.as_str(), "RUSTFLAGS" | "CARGO_ENCODED_RUSTFLAGS"))
             .map(|(key, _)| key.clone())
     } else {
@@ -371,7 +379,9 @@ pub(crate) fn refuse_target_runner(
     };
     let at = match &runner.origin {
         rustflags::SourceOrigin::Environment(_) => format!("`{}` is set", runner.key),
-        rustflags::SourceOrigin::Config(path) => format!("{} sets `{}`", crate::output::path(path), runner.key),
+        rustflags::SourceOrigin::Config(path) => {
+            format!("{} sets `{}`", crate::output::path(path), runner.key)
+        }
     };
     Err(DevError::Config(format!(
         "sweep '{}' targets `{}`, and {at}: brokkr runs a target sweep's binaries itself, so a \
@@ -576,7 +586,10 @@ impl PreparedLane {
     /// The record of a lane whose preparation failed (see
     /// [`Self::prepare_failed`]).
     fn failed(failure: PrepareFailure) -> Self {
-        Self { prepare_failed: Some(failure), ..Self::bare(LaneEnv::default()) }
+        Self {
+            prepare_failed: Some(failure),
+            ..Self::bare(LaneEnv::default())
+        }
     }
 
     pub(crate) fn bare(env: LaneEnv) -> Self {
@@ -607,7 +620,10 @@ impl PreparedLane {
 
     /// A lane with no inventory, and why.
     fn without_inventory(env: LaneEnv, reason: UnavailableReason) -> Self {
-        Self { unavailable: Some(reason), ..Self::bare(env) }
+        Self {
+            unavailable: Some(reason),
+            ..Self::bare(env)
+        }
     }
 
     /// The executable path -> unit index of one resolution: how a harness's
@@ -679,8 +695,12 @@ fn resolution_selection(
         );
         return (args, !sweep.lane_filters().cargo_args().is_empty());
     };
-    let mut args =
-        cargo_selection_args(sweep, run, sweep.cargo_profile(), CargoSelectionPurpose::Shape);
+    let mut args = cargo_selection_args(
+        sweep,
+        run,
+        sweep.cargo_profile(),
+        CargoSelectionPurpose::Shape,
+    );
     let mut selects = false;
     if let Some(pkg) = packages.and_then(|m| m.packages.iter().find(|p| p.name == package)) {
         let selectors = package_selectors(sweep, pkg);
@@ -786,7 +806,10 @@ fn existence_listing(
         if held.is_empty() {
             held.push("no complete listing returned".into());
         }
-        Ok(Err(ExistenceFailure { flag, detail: held.join("\n") }))
+        Ok(Err(ExistenceFailure {
+            flag,
+            detail: held.join("\n"),
+        }))
     };
     let all = match list("--include-ignored")? {
         Ok(listing) => listing,
@@ -934,7 +957,11 @@ fn custom_harness_reason(binary: &TestBinary) -> Option<String> {
 
 /// A binary kept in the inventory with no tests and the reason: its identity
 /// (content hash) is still recorded.
-fn unlisted_binary(binary: &TestBinary, why: String, digests: Digests<'_>) -> Result<PreparedBinary, DevError> {
+fn unlisted_binary(
+    binary: &TestBinary,
+    why: String,
+    digests: Digests<'_>,
+) -> Result<PreparedBinary, DevError> {
     let hash = digests.of(&binary.executable, HashSite::Listing)?;
     Ok(PreparedBinary {
         unit: BinaryUnit::of(binary),
@@ -1120,8 +1147,11 @@ pub(crate) struct CargoBuilt {
 
 impl CargoBuilt {
     fn tracked_paths(&self) -> Vec<String> {
-        let mut out: Vec<String> =
-            self.built.iter().flat_map(|(_, _, bins)| bins.iter().map(|b| b.executable.clone())).collect();
+        let mut out: Vec<String> = self
+            .built
+            .iter()
+            .flat_map(|(_, _, bins)| bins.iter().map(|b| b.executable.clone()))
+            .collect();
         out.extend(self.index.bin_exe_paths());
         out
     }
@@ -1157,7 +1187,11 @@ fn build_resolutions(
         index.merge(idx);
         built.push((run.resolution.clone(), selection, binaries));
     }
-    Ok(CargoBuilt { built, index, by_resolution })
+    Ok(CargoBuilt {
+        built,
+        index,
+        by_resolution,
+    })
 }
 
 /// Why a serial lane's harnesses cannot be attributed, as the short reason
@@ -1257,7 +1291,11 @@ fn rustdoc_testable(target: &crate::cargo::metadata::CargoTarget) -> bool {
 
 impl DocFacts {
     pub(crate) fn from_metadata(meta: &crate::cargo::metadata::CargoMetadata) -> Self {
-        let by_id: HashMap<_, _> = meta.packages.iter().map(|pkg| (pkg.id.clone(), pkg)).collect();
+        let by_id: HashMap<_, _> = meta
+            .packages
+            .iter()
+            .map(|pkg| (pkg.id.clone(), pkg))
+            .collect();
         let names_of = |ids: &[crate::cargo::metadata::PackageId]| {
             ids.iter()
                 .filter_map(|id| by_id.get(id).map(|pkg| pkg.name.clone()))
@@ -1298,7 +1336,12 @@ impl DocFacts {
                 ))
             })
             .collect();
-        Self { members, default_members, doctestable, libraries }
+        Self {
+            members,
+            default_members,
+            doctestable,
+            libraries,
+        }
     }
 
     /// Facts for a workspace of library members, each `(name, doctested)`,
@@ -1308,13 +1351,20 @@ impl DocFacts {
         Self {
             members: members.iter().map(|(n, _)| (*n).to_owned()).collect(),
             default_members: members.iter().map(|(n, _)| (*n).to_owned()).collect(),
-            doctestable: members.iter().filter(|(_, d)| *d).map(|(n, _)| (*n).to_owned()).collect(),
+            doctestable: members
+                .iter()
+                .filter(|(_, d)| *d)
+                .map(|(n, _)| (*n).to_owned())
+                .collect(),
             libraries: members
                 .iter()
                 .map(|(n, d)| {
                     (
                         PathBuf::from(format!("/ws/{n}")),
-                        crate::test_runner::LibraryDoctest { package: (*n).to_owned(), doctested: *d },
+                        crate::test_runner::LibraryDoctest {
+                            package: (*n).to_owned(),
+                            doctested: *d,
+                        },
                     )
                 })
                 .collect(),
@@ -1330,7 +1380,9 @@ impl DocFacts {
     /// The rustdoc admission table a derived carrier's strict session holds:
     /// a library whose manifest opts out is declined there rather than run,
     /// since an explicit `cargo test --doc` would test it regardless.
-    pub(crate) fn rustdoc_dispositions(&self) -> BTreeMap<PathBuf, crate::test_runner::LibraryDoctest> {
+    pub(crate) fn rustdoc_dispositions(
+        &self,
+    ) -> BTreeMap<PathBuf, crate::test_runner::LibraryDoctest> {
         self.libraries.clone()
     }
 
@@ -1354,7 +1406,9 @@ impl DocFacts {
     /// Whether this resolution's `cargo test` is obliged to run a rustdoc
     /// pass: some selected member has a doctested target.
     pub(crate) fn obliges(&self, selection: &Selection) -> bool {
-        self.selected(selection).iter().any(|p| self.doctestable.contains(*p))
+        self.selected(selection)
+            .iter()
+            .any(|p| self.doctestable.contains(*p))
     }
 
     /// The resolutions of a lane that are obliged to present a rustdoc stream.
@@ -1450,7 +1504,11 @@ fn prepare_serial(
             Digests::READ,
         ),
     };
-    let CargoBuilt { built, index, by_resolution } = built;
+    let CargoBuilt {
+        built,
+        index,
+        by_resolution,
+    } = built;
     // The merged index and every resolution's are fingerprinted together,
     // after every resolution was built and before anything is listed: one
     // observation, so a bin shared between indexes is read once.
@@ -1480,16 +1538,24 @@ fn prepare_serial(
     let filter_args = lane_filter_args(sweep, libtest_extra);
     let mut prepared = PreparedLane::bare(env.clone());
     prepared.runtime_fingerprint = fingerprint;
-    prepared.resolution_fingerprints.extend(resolution_fingerprints);
+    prepared
+        .resolution_fingerprints
+        .extend(resolution_fingerprints);
     prepared.doc_required = doc_required;
     prepared.include_ignored = lane_runs_ignored(sweep, libtest_extra);
     prepared.libtest_extra = libtest_extra.to_vec();
     // The sweep's selectors and the forwarded ones: `cargo test` builds and
     // runs both, so the plan lists both, and a harness it does not list is
     // one this build did not produce.
-    prepared.target_filters =
-        sweep.lane_filters().targets.iter().map(CargoTargetSelector::from).collect();
-    prepared.target_filters.extend(forwarded.target_selectors().cloned());
+    prepared.target_filters = sweep
+        .lane_filters()
+        .targets
+        .iter()
+        .map(CargoTargetSelector::from)
+        .collect();
+    prepared
+        .target_filters
+        .extend(forwarded.target_selectors().cloned());
     // A lane that also carries doctests applies its filters to them too, and
     // doctests are not listed, so its filters can never be judged dead here.
     let existence = wants_existence(inputs.certifying, sweep, libtest_extra) && !runs_doctests;
@@ -1510,7 +1576,11 @@ fn prepare_serial(
                 digests,
             )?);
         }
-        prepared.resolutions.push(PreparedResolution { resolution, selection, binaries: out });
+        prepared.resolutions.push(PreparedResolution {
+            resolution,
+            selection,
+            binaries: out,
+        });
     }
     prepared.runtime = Some(runtime);
     Ok(prepared)
@@ -1641,9 +1711,15 @@ fn prepare_direct(
     // matching cargo's semantics for repeated selection flags. Under package
     // mode each per-package prebuild carried only the selectors its package
     // has (`resolution_selection`), so this is where the rest narrow.
-    prepared.target_filters =
-        sweep.lane_filters().targets.iter().map(CargoTargetSelector::from).collect();
-    prepared.target_filters.extend(forwarded.target_selectors().cloned());
+    prepared.target_filters = sweep
+        .lane_filters()
+        .targets
+        .iter()
+        .map(CargoTargetSelector::from)
+        .collect();
+    prepared
+        .target_filters
+        .extend(forwarded.target_selectors().cloned());
     prepared.cargo_extra = forwarded.partition_targets().1;
     prepared.libtest_extra = libtest_extra.clone();
     let existence = wants_existence(inputs.certifying, sweep, &libtest_extra);
@@ -1708,7 +1784,11 @@ fn list_direct_binaries(
                 digests,
             )?);
         }
-        prepared.resolutions.push(PreparedResolution { resolution, selection, binaries: out });
+        prepared.resolutions.push(PreparedResolution {
+            resolution,
+            selection,
+            binaries: out,
+        });
     }
     Ok(())
 }
@@ -1794,7 +1874,11 @@ fn lane_drift_with(
     mut build: impl FnMut(&PreparedResolution) -> Result<(Vec<TestBinary>, BuildRuntimeIndex), DevError>,
     support: &[SupportArtifact],
 ) -> Result<Vec<String>, DevError> {
-    let resolutions: Vec<Option<String>> = prepared.resolutions.iter().map(|r| r.resolution.clone()).collect();
+    let resolutions: Vec<Option<String>> = prepared
+        .resolutions
+        .iter()
+        .map(|r| r.resolution.clone())
+        .collect();
     let check = DriftCheck {
         artifacts: prepared.artifacts(),
         target_filters: &prepared.target_filters,
@@ -1853,8 +1937,11 @@ impl DriftCheck<'_> {
         };
         for (resolution, binaries) in rebuilt {
             for b in drop_excluded(filter_binaries(binaries, self.target_filters), &exclusions) {
-                let hash = crate::test_runner::hash_file_at(HashSite::Compare, Path::new(&b.executable))
-                    .map_err(|e| DevError::io_at("cannot hash test executable", Path::new(&b.executable), e))?;
+                let hash =
+                    crate::test_runner::hash_file_at(HashSite::Compare, Path::new(&b.executable))
+                        .map_err(|e| {
+                        DevError::io_at("cannot hash test executable", Path::new(&b.executable), e)
+                    })?;
                 current.push(ArtifactFingerprint::new(
                     resolution.as_deref(),
                     b.executable.clone(),
@@ -1862,7 +1949,11 @@ impl DriftCheck<'_> {
                 ));
             }
         }
-        Ok(self.compare(&current, &index.fingerprint()?, &support_fingerprint(support)?))
+        Ok(self.compare(
+            &current,
+            &index.fingerprint()?,
+            &support_fingerprint(support)?,
+        ))
     }
 
     /// Hold what a build produced to what was planned: `current` is every
@@ -1885,10 +1976,17 @@ impl DriftCheck<'_> {
                 drift.push(format!("the launch envelope gained `{line}`"));
             }
         }
-        for line in self.support_fingerprint.iter().filter(|l| !support_now.contains(l)) {
+        for line in self
+            .support_fingerprint
+            .iter()
+            .filter(|l| !support_now.contains(l))
+        {
             drift.push(format!("the support build's `{line}` no longer holds"));
         }
-        for line in support_now.iter().filter(|l| !self.support_fingerprint.contains(l)) {
+        for line in support_now
+            .iter()
+            .filter(|l| !self.support_fingerprint.contains(l))
+        {
             drift.push(format!("the support build gained `{line}`"));
         }
         drift
@@ -1938,7 +2036,11 @@ fn build_universe(
     bare.push("--tests".into());
     if let Some(selectors) = union {
         match run.resolution.as_deref() {
-            None => bare.extend(selectors.iter().flat_map(crate::profile::TargetSelector::cargo_args)),
+            None => bare.extend(
+                selectors
+                    .iter()
+                    .flat_map(crate::profile::TargetSelector::cargo_args),
+            ),
             // A package-mode resolution takes only the selectors its package
             // has, as its lanes' own prebuilds do.
             Some(package) => {
@@ -2106,8 +2208,8 @@ fn hash_all(
     paths: &[String],
     site: HashSite,
 ) -> Result<Vec<std::io::Result<String>>, DevError> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use crate::test_runner::{hash_file_until, hash_reader_count};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     let workers = hash_reader_count() as usize;
     let next = AtomicUsize::new(0);
@@ -2121,7 +2223,9 @@ fn hash_all(
                 return;
             }
             let hash = hash_file_until(site, Path::new(path), crate::shutdown::should_unwind);
-            *slots[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hash);
+            *slots[i]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hash);
         }
     };
     std::thread::scope(|scope| {
@@ -2164,7 +2268,9 @@ impl<'a> Digests<'a> {
     pub(crate) const READ: Digests<'static> = Digests { known: None };
 
     fn from_snapshot(snapshot: &'a Snapshot) -> Self {
-        Self { known: Some(snapshot) }
+        Self {
+            known: Some(snapshot),
+        }
     }
 
     pub(crate) fn of(&self, path: &str, site: HashSite) -> Result<String, DevError> {
@@ -2243,10 +2349,14 @@ pub(crate) fn build_profile(
     let outcomes = run_grouped(console, &keyed, serial_builds, &|i| {
         let sweep = &sweeps[i];
         let Some(attempt) = selection.attempt(LaneIdx::new(i)) else {
-            return Err(DevError::Build(format!("sweep '{}' is not attempted", sweep.label)));
+            return Err(DevError::Build(format!(
+                "sweep '{}' is not attempted",
+                sweep.label
+            )));
         };
         let (built, held) = console.capture_errors(|| {
-            let _timer = runtime_budget::measure(runtime_budget::Work::Sweep, Phase::Prepare, &sweep.label);
+            let _timer =
+                runtime_budget::measure(runtime_budget::Work::Sweep, Phase::Prepare, &sweep.label);
             build_lane(
                 console,
                 inputs,
@@ -2298,8 +2408,15 @@ fn build_lane(
     {
         let shape = shape_id(sweep);
         for run in attempt.runs() {
-            let key = (shape.clone(), Resolution::from_option(run.resolution.as_deref()));
-            if !universes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key) {
+            let key = (
+                shape.clone(),
+                Resolution::from_option(run.resolution.as_deref()),
+            );
+            if !universes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key)
+            {
                 continue;
             }
             // Warm-up only: the listing step builds the universe again right
@@ -2346,7 +2463,12 @@ fn build_lane(
         }
         take_snapshot(console, paths)?
     };
-    Ok(LaneBuild { env, support, shape, snapshot })
+    Ok(LaneBuild {
+        env,
+        support,
+        shape,
+        snapshot,
+    })
 }
 
 /// The real preparer: cargo, listings, hashes. Builds each lane again right
@@ -2360,8 +2482,16 @@ pub(crate) struct CargoPreparer<'a> {
 }
 
 impl<'a> CargoPreparer<'a> {
-    pub(crate) fn new(inputs: LaneInputs<'a>, extra_args: &'a [String], builds: ProfileBuilds) -> Self {
-        Self { inputs, extra_args, builds }
+    pub(crate) fn new(
+        inputs: LaneInputs<'a>,
+        extra_args: &'a [String],
+        builds: ProfileBuilds,
+    ) -> Self {
+        Self {
+            inputs,
+            extra_args,
+            builds,
+        }
     }
 }
 
@@ -2386,7 +2516,8 @@ impl Preparer for CargoPreparer<'_> {
         sweep: &PlannedSweep,
         attempt: &Attempt,
     ) -> Result<PreparedLane, DevError> {
-        let _timer = runtime_budget::measure(runtime_budget::Work::Sweep, Phase::Prepare, &sweep.label);
+        let _timer =
+            runtime_budget::measure(runtime_budget::Work::Sweep, Phase::Prepare, &sweep.label);
         if let Some((warmed, held)) = self.builds.lanes.remove(&sweep.label) {
             // What the build step's attempt would have printed, printed
             // now - where this lane's preparation is reported.
@@ -2464,12 +2595,16 @@ impl Preparer for CargoPreparer<'_> {
 /// however many lanes list it.
 fn empty_harness_notes(sweep: &PlannedSweep, prepared: &PreparedLane) -> Vec<String> {
     static SAID: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
-    let narrows = lane_filter_args(sweep, &prepared.libtest_extra).iter().any(|a| a != "--include-ignored");
+    let narrows = lane_filter_args(sweep, &prepared.libtest_extra)
+        .iter()
+        .any(|a| a != "--include-ignored");
     let selects = !prepared.target_filters.is_empty() || !sweep.lane_filters().targets.is_empty();
     if narrows || selects || prepared.pkg_skipped > 0 {
         return Vec::new();
     }
-    let mut said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut said = SAID
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     prepared
         .resolutions
         .iter()
@@ -2537,7 +2672,8 @@ pub(crate) fn prepare_profile(
     let mut error: Option<DevError> = None;
     let mut stopped = false;
     let forwarded = preparer.forwarded();
-    let runs_doctests = |sweep: &PlannedSweep| lane_runs_doctests_with_args(sweep, doctests, &forwarded);
+    let runs_doctests =
+        |sweep: &PlannedSweep| lane_runs_doctests_with_args(sweep, doctests, &forwarded);
 
     // Pass one records each lane's executable inventory. Policy universes and
     // filter liveness are deliberately handled after every lane has an
@@ -2553,7 +2689,8 @@ pub(crate) fn prepare_profile(
 
         if stopped || crate::shutdown::should_unwind() {
             if !stopped {
-                plan.incomplete.push("preparation stopped before every lane was prepared".into());
+                plan.incomplete
+                    .push("preparation stopped before every lane was prepared".into());
             }
             stopped = true;
             record.include_ignored = preparer.include_ignored(sweep);
@@ -2585,7 +2722,9 @@ pub(crate) fn prepare_profile(
                 .as_ref()
                 .map_or(Digests::READ, Digests::from_snapshot);
             prepared.support_fingerprint =
-                support_fingerprint_with(&prepared.support, &mut |exe| digests.of(exe, HashSite::Support))?;
+                support_fingerprint_with(&prepared.support, &mut |exe| {
+                    digests.of(exe, HashSite::Support)
+                })?;
             Ok::<_, DevError>(prepared)
         };
         // On a non-certifying run, hold preparation output and let the lane
@@ -2610,7 +2749,8 @@ pub(crate) fn prepare_profile(
                 prepared
             }
             Err(e) => {
-                let was_stopped = matches!(e, DevError::Interrupted) || crate::shutdown::should_unwind();
+                let was_stopped =
+                    matches!(e, DevError::Interrupted) || crate::shutdown::should_unwind();
                 // The report retains the transcript. The plan names the lane.
                 let reason = match e.original() {
                     DevError::ReportedDiagnostic(_) => "lane could not be prepared".to_owned(),
@@ -2618,15 +2758,23 @@ pub(crate) fn prepare_profile(
                 };
                 if was_stopped {
                     stopped = true;
-                    plan.incomplete.push(format!(
-                        "preparation stopped at sweep '{}' before every lane was prepared",
-                        sweep.label
-                    ).into());
+                    plan.incomplete.push(
+                        format!(
+                            "preparation stopped at sweep '{}' before every lane was prepared",
+                            sweep.label
+                        )
+                        .into(),
+                    );
                 } else {
-                    plan.incomplete.push(format!("sweep '{}': {reason}", sweep.label).into());
+                    plan.incomplete
+                        .push(format!("sweep '{}': {reason}", sweep.label).into());
                 }
                 record.include_ignored = preparer.include_ignored(sweep);
-                let why = if held.is_empty() { reason } else { held.join(" - ") };
+                let why = if held.is_empty() {
+                    reason
+                } else {
+                    held.join(" - ")
+                };
                 record.inventory = Inventory::Unavailable(if was_stopped {
                     UnavailableReason::Stopped
                 } else {
@@ -2658,7 +2806,8 @@ pub(crate) fn prepare_profile(
 
         if let Some(reason) = &prepared.unavailable {
             record.inventory = Inventory::Unavailable(reason.clone());
-            plan.incomplete.push(format!("sweep '{}': no inventory - {reason}", sweep.label).into());
+            plan.incomplete
+                .push(format!("sweep '{}': no inventory - {reason}", sweep.label).into());
             record.include_ignored = prepared.include_ignored;
             plan.lanes.push(record);
             if let Some(slot) = lanes.get_mut(lane_idx) {
@@ -2701,12 +2850,16 @@ pub(crate) fn prepare_profile(
             .resolutions
             .iter()
             .flat_map(|resolution| resolution.binaries.iter())
-            .filter_map(|binary| binary.unlisted.as_ref().map(|why| (binary.unit.id().into(), why.clone())))
+            .filter_map(|binary| {
+                binary
+                    .unlisted
+                    .as_ref()
+                    .map(|why| (binary.unit.id().into(), why.clone()))
+            })
             .collect();
         for (id, why) in &unlisted {
-            plan.incomplete.push(
-                format!("sweep '{}': {id} cannot be enumerated - {why}", sweep.label).into(),
-            );
+            plan.incomplete
+                .push(format!("sweep '{}': {id} cannot be enumerated - {why}", sweep.label).into());
         }
         record.include_ignored = prepared.include_ignored;
         if record.doc_carrier {
@@ -2715,7 +2868,13 @@ pub(crate) fn prepare_profile(
         record.inventory = if lane_selects_only_doctests(sweep, &forwarded) {
             Inventory::DocTests
         } else {
-            Inventory::Prepared { executions, ignored_selected, outside_claim, artifacts, unlisted }
+            Inventory::Prepared {
+                executions,
+                ignored_selected,
+                outside_claim,
+                artifacts,
+                unlisted,
+            }
         };
         plan.lanes.push(record);
         if let Some(slot) = lanes.get_mut(lane_idx) {
@@ -2736,8 +2895,14 @@ pub(crate) fn prepare_profile(
     } else {
         dead_filters = advisory_dead_filters(console, sweeps, selection, &lanes, runs_doctests);
     }
-    plan.complete = plan.incomplete.is_empty() && plan.lanes.iter().all(|lane| lane.inventory.is_known());
-    ProfilePrep { plan, lanes, error, dead_filters }
+    plan.complete =
+        plan.incomplete.is_empty() && plan.lanes.iter().all(|lane| lane.inventory.is_known());
+    ProfilePrep {
+        plan,
+        lanes,
+        error,
+        dead_filters,
+    }
 }
 
 #[cfg(test)]
@@ -2847,7 +3012,10 @@ mod prepare_tests {
                 self.lanes_prepared.push(format!("support:{}", sweep.label));
             }
             if self.support_fails {
-                return Err(DevError::Build(format!("support build failed for '{}'", sweep.label)));
+                return Err(DevError::Build(format!(
+                    "support build failed for '{}'",
+                    sweep.label
+                )));
             }
             if self.stop_at.as_deref() == Some(sweep.label.as_str()) {
                 return Err(DevError::Interrupted);
@@ -2894,7 +3062,9 @@ mod prepare_tests {
     fn sweep(label: &str) -> PlannedSweep {
         planned(crate::profile::SweepDecl {
             label: label.into(),
-            lane_exec: crate::profile::LaneExec::Parallel { budget: crate::profile::LaneBudget::fixed(4) },
+            lane_exec: crate::profile::LaneExec::Parallel {
+                budget: crate::profile::LaneBudget::fixed(4),
+            },
             ..crate::profile::SweepDecl::default()
         })
     }
@@ -2925,14 +3095,26 @@ mod prepare_tests {
             p
         };
         let s = sweep("one");
-        assert!(empty_harness_notes(&s, &lane(&["--skip", "x"])).is_empty(), "a skip narrows the listing");
+        assert!(
+            empty_harness_notes(&s, &lane(&["--skip", "x"])).is_empty(),
+            "a skip narrows the listing"
+        );
         let mut selected = lane(&[]);
         selected.target_filters = vec![CargoTargetSelector::Kind("lib")];
-        assert!(empty_harness_notes(&s, &selected).is_empty(), "an explicit selector builds it regardless");
+        assert!(
+            empty_harness_notes(&s, &selected).is_empty(),
+            "an explicit selector builds it regardless"
+        );
         let notes = empty_harness_notes(&s, &lane(&[]));
         assert_eq!(notes.len(), 1, "{notes:?}");
-        assert!(notes[0].contains("empty-harness-probe") && notes[0].contains("test = false"), "{notes:?}");
-        assert!(empty_harness_notes(&s, &lane(&[])).is_empty(), "named once per process");
+        assert!(
+            notes[0].contains("empty-harness-probe") && notes[0].contains("test = false"),
+            "{notes:?}"
+        );
+        assert!(
+            empty_harness_notes(&s, &lane(&[])).is_empty(),
+            "named once per process"
+        );
     }
 
     #[test]
@@ -2942,8 +3124,17 @@ mod prepare_tests {
         let prep = prepare_all(console, &[sweep("one")], true, &mut fake);
         assert!(prep.plan.complete, "{:?}", prep.plan.incomplete);
         let lane = &prep.plan.lanes[0];
-        let tests: Vec<&str> = lane.inventory.executions().iter().map(|p| p.test.as_str()).collect();
-        assert_eq!(tests, vec!["a"], "the ignored name is selected, not executed");
+        let tests: Vec<&str> = lane
+            .inventory
+            .executions()
+            .iter()
+            .map(|p| p.test.as_str())
+            .collect();
+        assert_eq!(
+            tests,
+            vec!["a"],
+            "the ignored name is selected, not executed"
+        );
         assert_eq!(lane.inventory.ignored_selected().len(), 1);
         assert_eq!(prep.plan.shapes.len(), 1);
         assert_eq!(prep.plan.shapes[0].universe.len(), 3);
@@ -2964,11 +3155,31 @@ mod prepare_tests {
             &mut fake,
         );
         assert!(!prep.plan.complete);
-        assert!(prep.plan.incomplete.iter().any(|m| m.as_str().contains("stopped")), "{:?}", prep.plan.incomplete);
-        assert_eq!(fake.lanes_prepared, vec!["one"], "nothing is prepared after the stop");
-        assert!(matches!(&prep.plan.lanes[0].inventory, Inventory::Prepared { .. }));
-        assert!(matches!(&prep.plan.lanes[1].inventory, Inventory::Unavailable(_)));
-        assert!(matches!(&prep.plan.lanes[2].inventory, Inventory::Unavailable(_)));
+        assert!(
+            prep.plan
+                .incomplete
+                .iter()
+                .any(|m| m.as_str().contains("stopped")),
+            "{:?}",
+            prep.plan.incomplete
+        );
+        assert_eq!(
+            fake.lanes_prepared,
+            vec!["one"],
+            "nothing is prepared after the stop"
+        );
+        assert!(matches!(
+            &prep.plan.lanes[0].inventory,
+            Inventory::Prepared { .. }
+        ));
+        assert!(matches!(
+            &prep.plan.lanes[1].inventory,
+            Inventory::Unavailable(_)
+        ));
+        assert!(matches!(
+            &prep.plan.lanes[2].inventory,
+            Inventory::Unavailable(_)
+        ));
         assert!(matches!(prep.error, Some(DevError::Interrupted)));
     }
 
@@ -2999,7 +3210,10 @@ mod prepare_tests {
         }
         let prep = prepare_all(console, &[sweep("one")], true, &mut Elsewhere);
         assert!(!prep.plan.complete);
-        assert!(matches!(&prep.plan.lanes[0].inventory, Inventory::Prepared { .. }));
+        assert!(matches!(
+            &prep.plan.lanes[0].inventory,
+            Inventory::Prepared { .. }
+        ));
     }
 
     /// A lane's declared support builds run before its listings - a listing
@@ -3028,8 +3242,19 @@ mod prepare_tests {
         };
         let prep = prepare_all(console, &[with_support], true, &mut failing);
         assert!(!prep.plan.complete);
-        assert!(prep.plan.incomplete.iter().any(|m| m.as_str().contains("support build failed")), "{:?}", prep.plan.incomplete);
-        assert_eq!(failing.lanes_prepared, vec!["support:one"], "nothing is listed past a failed support build");
+        assert!(
+            prep.plan
+                .incomplete
+                .iter()
+                .any(|m| m.as_str().contains("support build failed")),
+            "{:?}",
+            prep.plan.incomplete
+        );
+        assert_eq!(
+            failing.lanes_prepared,
+            vec!["support:one"],
+            "nothing is listed past a failed support build"
+        );
     }
 
     /// Regression: a lane the CLI `-p` rules out of the test phase builds
@@ -3043,7 +3268,9 @@ mod prepare_tests {
             decl.build_packages = vec!["server".into()];
             decl.test_exclude_packages = vec!["x".into()];
         });
-        let admitting = revise(sweep("admitting"), |decl| decl.build_packages = vec!["server".into()]);
+        let admitting = revise(sweep("admitting"), |decl| {
+            decl.build_packages = vec!["server".into()];
+        });
         let sweeps = [excluded, admitting];
         let mut fake = Fake::new(None);
         let prep = prepare_profile(
@@ -3060,9 +3287,21 @@ mod prepare_tests {
             "the excluded lane's support build never ran"
         );
         let skipped = &prep.plan.lanes[0];
-        assert!(skipped.inventory.skipped_reason().unwrap().contains("test_exclude_packages"));
-        assert!(matches!(&skipped.inventory, Inventory::Skipped(_)) && skipped.inventory.executions().is_empty());
-        assert!(prep.lanes.get(LaneIdx::new(0)).unwrap().is_none(), "nothing was prepared for it");
+        assert!(
+            skipped
+                .inventory
+                .skipped_reason()
+                .unwrap()
+                .contains("test_exclude_packages")
+        );
+        assert!(
+            matches!(&skipped.inventory, Inventory::Skipped(_))
+                && skipped.inventory.executions().is_empty()
+        );
+        assert!(
+            prep.lanes.get(LaneIdx::new(0)).unwrap().is_none(),
+            "nothing was prepared for it"
+        );
         assert!(prep.plan.lanes[1].inventory.skipped_reason().is_none());
     }
 
@@ -3076,7 +3315,10 @@ mod prepare_tests {
         assert_eq!(ignored_listing_args(&[]), vec!["--ignored"]);
         // A forwarded `--ignored` is replaced, not doubled: getopts refuses a
         // repeated flag, which failed the listing and so the preparation.
-        assert_eq!(ignored_listing_args(&["--ignored", "t::"]), vec!["t::", "--ignored"]);
+        assert_eq!(
+            ignored_listing_args(&["--ignored", "t::"]),
+            vec!["t::", "--ignored"]
+        );
     }
 
     /// Validation case: a forwarded ignored flag counts. `brokkr check -- --
@@ -3089,17 +3331,30 @@ mod prepare_tests {
         let forwarded = |args: &[&str]| args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
         assert!(!lane_runs_ignored(&plain, &[]));
         assert!(lane_runs_ignored(&plain, &forwarded(&["--ignored"])));
-        assert!(lane_runs_ignored(&plain, &forwarded(&["--include-ignored"])));
+        assert!(lane_runs_ignored(
+            &plain,
+            &forwarded(&["--include-ignored"])
+        ));
         let lifting = revise(plain.clone(), |decl| {
-            decl.filters = crate::profile::LaneFilters { include_ignored: true, ..Default::default() };
+            decl.filters = crate::profile::LaneFilters {
+                include_ignored: true,
+                ..Default::default()
+            };
         });
         assert!(lane_runs_ignored(&lifting, &[]));
         // `--skip`'s value is never read as a flag.
-        assert!(!plain.lane_filters().runs_ignored_with(["--skip", "--ignored", "x"]));
+        assert!(
+            !plain
+                .lane_filters()
+                .runs_ignored_with(["--skip", "--ignored", "x"])
+        );
 
         let mut p = PreparedLane::bare(LaneEnv::default());
         p.include_ignored = lane_runs_ignored(&plain, &forwarded(&["--ignored"]));
-        assert!(p.include_ignored, "the lane executes the ignored tests it lists");
+        assert!(
+            p.include_ignored,
+            "the lane executes the ignored tests it lists"
+        );
         let b = PreparedBinary {
             binary: binary("suite"),
             unit: BinaryUnit::of(&binary("suite")),
@@ -3173,13 +3428,26 @@ mod prepare_tests {
         .unwrap();
         assert!(!marker.exists(), "the harness = false executable was run");
         let why = p.unlisted.expect("kept as unlisted");
-        assert!(why.contains("harness = false") && why.contains("not run"), "{why}");
-        assert!(p.selected.is_empty() && !p.hash.is_empty(), "still in the inventory by identity");
+        assert!(
+            why.contains("harness = false") && why.contains("not run"),
+            "{why}"
+        );
+        assert!(
+            p.selected.is_empty() && !p.hash.is_empty(),
+            "still in the inventory by identity"
+        );
     }
 
     /// A `harness = false` target whose executable leaves a marker if run,
     /// with the inputs a listing needs.
-    fn marker_harness(scratch: &str) -> (std::path::PathBuf, std::path::PathBuf, TestBinary, DirectRuntime) {
+    fn marker_harness(
+        scratch: &str,
+    ) -> (
+        std::path::PathBuf,
+        std::path::PathBuf,
+        TestBinary,
+        DirectRuntime,
+    ) {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = crate::test_scratch::scratch("prepare", scratch);
         std::fs::write(
@@ -3211,7 +3479,8 @@ mod prepare_tests {
 
     /// An ownership index that knows no workspace: every site is foreign.
     fn no_owners() -> &'static crate::diagnostic::OwnerIndex {
-        static OWNERS: std::sync::OnceLock<crate::diagnostic::OwnerIndex> = std::sync::OnceLock::new();
+        static OWNERS: std::sync::OnceLock<crate::diagnostic::OwnerIndex> =
+            std::sync::OnceLock::new();
         OWNERS.get_or_init(|| {
             crate::diagnostic::OwnerIndex::from_metadata_at(
                 Path::new("/"),
@@ -3230,14 +3499,21 @@ mod prepare_tests {
         let lane = |label: &str, targets: Vec<crate::profile::TargetSelector>| {
             planned(crate::profile::SweepDecl {
                 label: label.into(),
-                filters: crate::profile::LaneFilters { targets, ..Default::default() },
+                filters: crate::profile::LaneFilters {
+                    targets,
+                    ..Default::default()
+                },
                 ..Default::default()
             })
         };
-        let manual = crate::profile::TargetSelector::Test(crate::profile::TargetName::new("manual"));
+        let manual =
+            crate::profile::TargetSelector::Test(crate::profile::TargetName::new("manual"));
         let sweeps = [
             lane("libs", vec![crate::profile::TargetSelector::Lib]),
-            lane("manual", vec![manual.clone(), crate::profile::TargetSelector::Lib]),
+            lane(
+                "manual",
+                vec![manual.clone(), crate::profile::TargetSelector::Lib],
+            ),
             lane("plain", Vec::new()),
         ];
         let union = universe_selectors(&sweeps);
@@ -3266,7 +3542,14 @@ mod prepare_tests {
     /// A `harness = false` target that answers `--list` the way libtest-mimic
     /// does (the terse listing, an empty one for `--ignored`), counting every
     /// invocation in `CALLS`.
-    fn listing_harness(scratch: &str) -> (std::path::PathBuf, std::path::PathBuf, TestBinary, DirectRuntime) {
+    fn listing_harness(
+        scratch: &str,
+    ) -> (
+        std::path::PathBuf,
+        std::path::PathBuf,
+        TestBinary,
+        DirectRuntime,
+    ) {
         use std::os::unix::fs::PermissionsExt as _;
         let (dir, _marker, mut target, runtime) = marker_harness(scratch);
         let calls = dir.join("CALLS");
@@ -3323,8 +3606,17 @@ mod prepare_tests {
     fn a_checked_listing_records_the_snapshots_digest_and_refuses_an_uncovered_binary() {
         let console = &crate::output::ConsoleSession::new();
         let (_dir, _calls, target, runtime) = listing_harness("checked_listing_digest");
-        let sweep = planned(crate::profile::SweepDecl { label: "par".into(), ..Default::default() });
-        let built = || vec![(None, vec!["-p".to_owned(), "core".to_owned()], vec![target.clone()])];
+        let sweep = planned(crate::profile::SweepDecl {
+            label: "par".into(),
+            ..Default::default()
+        });
+        let built = || {
+            vec![(
+                None,
+                vec!["-p".to_owned(), "core".to_owned()],
+                vec![target.clone()],
+            )]
+        };
         let snapshot: Snapshot = vec![(target.executable.clone(), "from-the-snapshot".to_owned())];
         let mut prepared = PreparedLane::bare(LaneEnv::default());
         list_direct_binaries(
@@ -3388,7 +3680,10 @@ mod prepare_tests {
         .to_string();
         assert!(marker.exists(), "it was asked, as before");
         assert!(err.contains("failing command:"), "{err}");
-        assert!(err.contains("did not produce a complete libtest listing"), "{err}");
+        assert!(
+            err.contains("did not produce a complete libtest listing"),
+            "{err}"
+        );
         assert!(prepared.resolutions.is_empty());
     }
 
@@ -3401,7 +3696,10 @@ mod prepare_tests {
         let p = list_binary_or_unlisted(
             console,
             &inputs_in(&dir, true),
-            &planned(crate::profile::SweepDecl { label: "ser".into(), ..Default::default() }),
+            &planned(crate::profile::SweepDecl {
+                label: "ser".into(),
+                ..Default::default()
+            }),
             &target,
             &[],
             &[],
@@ -3468,8 +3766,21 @@ mod prepare_tests {
             &mut failing,
         );
         assert_eq!(failing.0, 1);
-        let record = prep.lanes.get(LaneIdx::new(0)).unwrap().as_ref().expect("the failure is recorded on the lane");
-        assert!(record.prepare_failed.as_ref().unwrap().held.iter().any(|l| l.contains("./custom --list")));
+        let record = prep
+            .lanes
+            .get(LaneIdx::new(0))
+            .unwrap()
+            .as_ref()
+            .expect("the failure is recorded on the lane");
+        assert!(
+            record
+                .prepare_failed
+                .as_ref()
+                .unwrap()
+                .held
+                .iter()
+                .any(|l| l.contains("./custom --list"))
+        );
 
         let dir = crate::test_scratch::scratch("prepare", "no_retry_after_failed_preparation");
         let tap = LaneTap::new(0);
@@ -3522,10 +3833,17 @@ mod prepare_tests {
     fn written(dir: &Path, name: &str, body: &[u8]) -> TestBinary {
         let path = dir.join(name);
         std::fs::write(&path, body).unwrap();
-        TestBinary { executable: path.to_string_lossy().into_owned(), ..test_binary_for_tests("core", "test", name) }
+        TestBinary {
+            executable: path.to_string_lossy().into_owned(),
+            ..test_binary_for_tests("core", "test", name)
+        }
     }
 
-    fn prepared_from(dir: &Path, binaries: &[(&str, &[u8])], resolutions: &[Option<&str>]) -> PreparedLane {
+    fn prepared_from(
+        dir: &Path,
+        binaries: &[(&str, &[u8])],
+        resolutions: &[Option<&str>],
+    ) -> PreparedLane {
         let mut p = PreparedLane::bare(LaneEnv::default());
         for (r, (name, body)) in resolutions.iter().zip(binaries) {
             let b = written(dir, name, body);
@@ -3554,19 +3872,28 @@ mod prepare_tests {
     #[test]
     fn verification_hashes_after_every_resolution_is_built() {
         let dir = crate::test_scratch::scratch("prepare", "verify_after_all_builds");
-        let p = prepared_from(&dir, &[("a", b"a planned"), ("b", b"b planned")], &[Some("pa"), Some("pb")]);
+        let p = prepared_from(
+            &dir,
+            &[("a", b"a planned"), ("b", b"b planned")],
+            &[Some("pa"), Some("pb")],
+        );
         let a_path = dir.join("a");
         let mut builds = 0;
         let s = sweep("one");
-        let err = verify_lane_with(&s, &p, |r| {
-            builds += 1;
-            // The second resolution's build clobbers the first's binary.
-            if r.resolution.as_deref() == Some("pb") {
-                std::fs::write(&a_path, b"another shape's a").unwrap();
-            }
-            let b = r.binaries[0].binary.clone();
-            Ok((vec![b], BuildRuntimeIndex::default()))
-        }, &[])
+        let err = verify_lane_with(
+            &s,
+            &p,
+            |r| {
+                builds += 1;
+                // The second resolution's build clobbers the first's binary.
+                if r.resolution.as_deref() == Some("pb") {
+                    std::fs::write(&a_path, b"another shape's a").unwrap();
+                }
+                let b = r.binaries[0].binary.clone();
+                Ok((vec![b], BuildRuntimeIndex::default()))
+            },
+            &[],
+        )
         .unwrap_err()
         .to_string();
         assert_eq!(builds, 2);
@@ -3575,8 +3902,18 @@ mod prepare_tests {
         // Untouched, the same plan verifies.
         let dir = crate::test_scratch::scratch("prepare", "verify_untouched");
         let p = prepared_from(&dir, &[("a", b"a planned")], &[None]);
-        verify_lane_with(&s, &p, |r| Ok((vec![r.binaries[0].binary.clone()], BuildRuntimeIndex::default())), &[])
-            .unwrap();
+        verify_lane_with(
+            &s,
+            &p,
+            |r| {
+                Ok((
+                    vec![r.binaries[0].binary.clone()],
+                    BuildRuntimeIndex::default(),
+                ))
+            },
+            &[],
+        )
+        .unwrap();
     }
 
     /// A `build_packages` support executable (outside the test selection,
@@ -3608,17 +3945,31 @@ mod prepare_tests {
             &mut fake,
         );
         let lane = prep.lanes.get(LaneIdx::new(0)).unwrap().as_ref().unwrap();
-        assert_eq!(lane.support_fingerprint.len(), 1, "{:?}", lane.support_fingerprint);
+        assert_eq!(
+            lane.support_fingerprint.len(),
+            1,
+            "{:?}",
+            lane.support_fingerprint
+        );
 
         let mut p = prepared_from(&dir, &[("a", b"a planned")], &[None]);
         p.support_fingerprint = lane.support_fingerprint.clone();
-        let build = |r: &PreparedResolution| Ok((vec![r.binaries[0].binary.clone()], BuildRuntimeIndex::default()));
+        let build = |r: &PreparedResolution| {
+            Ok((
+                vec![r.binaries[0].binary.clone()],
+                BuildRuntimeIndex::default(),
+            ))
+        };
         verify_lane_with(&with_support, &p, build, &support).unwrap();
         std::fs::write(&server, b"another lane's server").unwrap();
-        let err = verify_lane_with(&with_support, &p, build, &support).unwrap_err().to_string();
+        let err = verify_lane_with(&with_support, &p, build, &support)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("support build"), "{err}");
         // A support build that now produces nothing is drift too.
-        let err = verify_lane_with(&with_support, &p, build, &[]).unwrap_err().to_string();
+        let err = verify_lane_with(&with_support, &p, build, &[])
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("support build"), "{err}");
     }
 
@@ -3644,7 +3995,9 @@ mod prepare_tests {
         let build = |r: &PreparedResolution| Ok((vec![r.binaries[0].binary.clone()], index()));
         verify_lane_with(&s, &p, build, &[]).unwrap();
         std::fs::write(&support, b"another shape's server").unwrap();
-        let err = verify_lane_with(&s, &p, build, &[]).unwrap_err().to_string();
+        let err = verify_lane_with(&s, &p, build, &[])
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("launch envelope"), "{err}");
     }
 
@@ -3685,8 +4038,14 @@ mod prepare_tests {
         let meta: crate::cargo::metadata::CargoMetadata = serde_json::from_value(meta).unwrap();
         let facts = DocFacts::from_metadata(&meta);
         let only = |pkg: &str| Selection::Explicit(vec![pkg.into()]);
-        assert!(!facts.obliges(&only("harness_only")), "a library harness without doctests obliges nothing");
-        assert!(facts.obliges(&only("doc_only")), "doctests without a library harness oblige a stream");
+        assert!(
+            !facts.obliges(&only("harness_only")),
+            "a library harness without doctests obliges nothing"
+        );
+        assert!(
+            facts.obliges(&only("doc_only")),
+            "doctests without a library harness oblige a stream"
+        );
         assert!(!facts.obliges(&only("cdy")), "rustdoc tests no cdylib");
         // The default selection is the default members; an exclusion list is
         // the whole workspace less it; an override replaces both.
@@ -3706,7 +4065,9 @@ mod prepare_tests {
     fn cargo_mediated_parallelism_is_refused_under_complete() {
         let parallel_serial = planned(crate::profile::SweepDecl {
             label: "threaded".into(),
-            lane_exec: crate::profile::LaneExec::Serial { threads: crate::profile::Threads::CargoDefault },
+            lane_exec: crate::profile::LaneExec::Serial {
+                threads: crate::profile::Threads::CargoDefault,
+            },
             ..Default::default()
         });
         let err = refuse_unattributable_serial(&parallel_serial, &LaneEnv::default(), &[])
@@ -3715,13 +4076,17 @@ mod prepare_tests {
         assert!(err.contains("parallel = { budget = N }"), "{err}");
         let serial = planned(crate::profile::SweepDecl {
             label: "serial".into(),
-            lane_exec: crate::profile::LaneExec::Serial { threads: crate::profile::Threads::Watchdogged },
+            lane_exec: crate::profile::LaneExec::Serial {
+                threads: crate::profile::Threads::Watchdogged,
+            },
             ..Default::default()
         });
         // The serial sweep passes the parallelism check; whether the shim can
         // run on this host is the second check, decided by the environment.
         let second = refuse_unattributable_serial(&serial, &LaneEnv::default(), &[]);
-        assert!(second.as_ref().is_ok() || second.unwrap_err().to_string().contains("cannot isolate"));
+        assert!(
+            second.as_ref().is_ok() || second.unwrap_err().to_string().contains("cannot isolate")
+        );
     }
 
     /// brokkr#48 end to end: a non-certifying run whose lane carries an
@@ -3766,7 +4131,10 @@ mod prepare_tests {
         };
         let serial = planned(crate::profile::SweepDecl {
             label: "all".into(),
-            filters: crate::profile::LaneFilters { filters: vec![skip("renamed_away"), skip("slow")], ..Default::default() },
+            filters: crate::profile::LaneFilters {
+                filters: vec![skip("renamed_away"), skip("slow")],
+                ..Default::default()
+            },
             ..Default::default()
         });
         let sweeps = [serial];
@@ -3774,7 +4142,12 @@ mod prepare_tests {
         assert!(prep.error.is_none(), "{:?}", prep.error);
         assert!(prep.plan.dead_filters.is_empty(), "not policy");
         assert_eq!(prep.dead_filters.len(), 1, "{:?}", prep.dead_filters);
-        assert!(prep.dead_filters[0].label.to_string().contains("renamed_away"));
+        assert!(
+            prep.dead_filters[0]
+                .label
+                .to_string()
+                .contains("renamed_away")
+        );
     }
 
     /// A lane that cannot be attributed to binaries: inventory unavailable.
@@ -3839,12 +4212,23 @@ mod prepare_tests {
         assert!(prep.error.is_none(), "{:?}", prep.error);
         assert!(prep.plan.complete, "{:?}", prep.plan.incomplete);
         assert!(!prep.plan.certifying);
-        assert!(prep.plan.shapes.is_empty() && prep.plan.dead_filters.is_empty(), "policy is for certifying runs");
+        assert!(
+            prep.plan.shapes.is_empty() && prep.plan.dead_filters.is_empty(),
+            "policy is for certifying runs"
+        );
         let lane = &prep.plan.lanes[0];
         assert!(matches!(&lane.inventory, Inventory::Prepared { .. }));
-        assert_eq!(lane.inventory.executions().len(), 1, "the ignored name is selected, not executed");
+        assert_eq!(
+            lane.inventory.executions().len(),
+            1,
+            "the ignored name is selected, not executed"
+        );
         assert_eq!(lane.inventory.artifacts().len(), 1);
-        assert_eq!(lane.inventory.artifacts()[0].hash.as_str(), "h", "the artifact's identity is recorded on every run");
+        assert_eq!(
+            lane.inventory.artifacts()[0].hash.as_str(),
+            "h",
+            "the artifact's identity is recorded on every run"
+        );
     }
 
     /// Validation case: a lane with no attribution reports its inventory
@@ -3855,7 +4239,9 @@ mod prepare_tests {
         let console = &crate::output::ConsoleSession::new();
         let threaded = planned(crate::profile::SweepDecl {
             label: "threaded".into(),
-            lane_exec: crate::profile::LaneExec::Serial { threads: crate::profile::Threads::CargoDefault },
+            lane_exec: crate::profile::LaneExec::Serial {
+                threads: crate::profile::Threads::CargoDefault,
+            },
             ..Default::default()
         });
         let prep = prepare_all(console, &[threaded], false, &mut Blind);
@@ -3866,10 +4252,19 @@ mod prepare_tests {
         );
         let lane = &prep.plan.lanes[0];
         assert!(matches!(&lane.inventory, Inventory::Unavailable(_)));
-        assert!(lane.inventory.unavailable_reason().unwrap().to_string().contains("one output stream"));
+        assert!(
+            lane.inventory
+                .unavailable_reason()
+                .unwrap()
+                .to_string()
+                .contains("one output stream")
+        );
         assert!(lane.inventory.executions().is_empty() && lane.inventory.artifacts().is_empty());
         assert!(!prep.plan.complete, "a plan with a blind lane is not whole");
-        assert!(prep.lanes.get(LaneIdx::new(0)).unwrap().is_some(), "the lane still runs, through cargo");
+        assert!(
+            prep.lanes.get(LaneIdx::new(0)).unwrap().is_some(),
+            "the lane still runs, through cargo"
+        );
     }
 
     /// Outside a certifying claim a lane that fails to prepare is a lane with
@@ -3902,14 +4297,21 @@ mod prepare_tests {
         }
         let partial = prepare_all(console, &[sweep("one")], false, &mut Failing);
         let lane = &partial.plan.lanes[0];
-        assert!(lane
-            .inventory
-            .unavailable_reason()
-            .unwrap()
-            .to_string()
-            .contains("failing command: cargo test --no-run"), "{:?}", lane.inventory);
         assert!(
-            partial.lanes.get(LaneIdx::new(0)).and_then(Option::as_ref).is_some_and(|l| l.prepare_failed.is_some()),
+            lane.inventory
+                .unavailable_reason()
+                .unwrap()
+                .to_string()
+                .contains("failing command: cargo test --no-run"),
+            "{:?}",
+            lane.inventory
+        );
+        assert!(
+            partial
+                .lanes
+                .get(LaneIdx::new(0))
+                .and_then(Option::as_ref)
+                .is_some_and(|l| l.prepare_failed.is_some()),
             "the failure is recorded for the lane to report, not prepared again"
         );
         assert!(!partial.plan.complete);
@@ -3958,8 +4360,17 @@ mod prepare_tests {
         let lane = &prep.plan.lanes[0];
         assert_eq!(lane.inventory.unlisted().len(), 1);
         assert_eq!(lane.inventory.unlisted()[0].0.as_str(), "core::custom");
-        assert_eq!(lane.inventory.artifacts().len(), 2, "the unlisted binary's identity is still recorded");
-        assert!(lane.inventory.executions().iter().all(|p| p.unit.target != "custom"));
+        assert_eq!(
+            lane.inventory.artifacts().len(),
+            2,
+            "the unlisted binary's identity is still recorded"
+        );
+        assert!(
+            lane.inventory
+                .executions()
+                .iter()
+                .all(|p| p.unit.target != "custom")
+        );
         assert!(!prep.plan.complete);
     }
 }

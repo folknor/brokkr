@@ -22,6 +22,26 @@ include!("config_parts/compose.rs");
 include!("config_parts/user.rs");
 include!("config_parts/tests.rs");
 
+// Never compiled: rustfmt does not follow `include!`, but it follows module
+// declarations whatever their cfg, so these put every file included above in
+// the walk of `brokkr fmt` and check's `fmt` phase. A new `include!` here
+// needs its declaration too.
+#[cfg(false)]
+#[path = "config_parts/compose.rs"]
+mod compose_source;
+#[cfg(false)]
+#[path = "config_parts/parser.rs"]
+mod parser_source;
+#[cfg(false)]
+#[path = "config_parts/schema.rs"]
+mod schema_source;
+#[cfg(false)]
+#[path = "config_parts/tests.rs"]
+mod tests_source;
+#[cfg(false)]
+#[path = "config_parts/user.rs"]
+mod user_source;
+
 /// Load a project config while retaining the composition provenance for
 /// callers that need to report or apply file-level policy without composing
 /// the config a second time.

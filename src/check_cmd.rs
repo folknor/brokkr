@@ -105,3 +105,77 @@ include!("check_cmd/nextest.rs");
 include!("check_cmd/nextest_lane.rs");
 include!("check_cmd/watchdog.rs");
 include!("check_cmd/report.rs");
+
+// Never compiled: rustfmt does not follow `include!`, but it follows module
+// declarations whatever their cfg, so these put every file included above in
+// the walk of `brokkr fmt` and check's `fmt` phase. A new `include!` here
+// needs its declaration too.
+#[cfg(false)]
+#[path = "check_cmd/accounting.rs"]
+mod accounting_source;
+#[cfg(false)]
+#[path = "check_cmd/binaries.rs"]
+mod binaries_source;
+#[cfg(false)]
+#[path = "check_cmd/binary_timings.rs"]
+mod binary_timings_source;
+#[cfg(false)]
+#[path = "check_cmd/check_plan.rs"]
+mod check_plan_source;
+#[cfg(false)]
+#[path = "check_cmd/clippy_cmd.rs"]
+mod clippy_cmd_source;
+#[cfg(false)]
+#[path = "check_cmd/concurrency.rs"]
+mod concurrency_source;
+#[cfg(false)]
+#[path = "check_cmd/continuation.rs"]
+mod continuation_source;
+#[cfg(false)]
+#[path = "check_cmd/coverage.rs"]
+mod coverage_source;
+#[cfg(false)]
+#[path = "check_cmd/diagnostics.rs"]
+mod diagnostics_source;
+#[cfg(false)]
+#[path = "check_cmd/direct_runtime.rs"]
+mod direct_runtime_source;
+#[cfg(false)]
+#[path = "check_cmd/isolate.rs"]
+mod isolate_source;
+#[cfg(false)]
+#[path = "check_cmd/member_check.rs"]
+mod member_check_source;
+#[cfg(false)]
+#[path = "check_cmd/nextest_lane.rs"]
+mod nextest_lane_source;
+#[cfg(false)]
+#[path = "check_cmd/nextest.rs"]
+mod nextest_source;
+#[cfg(false)]
+#[path = "check_cmd/parallel.rs"]
+mod parallel_source;
+#[cfg(false)]
+#[path = "check_cmd/phase.rs"]
+mod phase_source;
+#[cfg(false)]
+#[path = "check_cmd/phase_type.rs"]
+mod phase_type_source;
+#[cfg(false)]
+#[path = "check_cmd/prepare.rs"]
+mod prepare_source;
+#[cfg(false)]
+#[path = "check_cmd/report.rs"]
+mod report_source;
+#[cfg(false)]
+#[path = "check_cmd/test_execution.rs"]
+mod test_execution_source;
+#[cfg(false)]
+#[path = "check_cmd/test_execution_tests.rs"]
+mod test_execution_tests_source;
+#[cfg(false)]
+#[path = "check_cmd/test_phase.rs"]
+mod test_phase_source;
+#[cfg(false)]
+#[path = "check_cmd/watchdog.rs"]
+mod watchdog_source;

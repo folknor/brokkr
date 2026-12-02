@@ -64,9 +64,11 @@ pub(crate) fn describe_sweep(
     features: &[String],
 ) -> String {
     let mut parts: Vec<String> = vec![match selection {
-        Selection::Override { packages, .. } => {
-            packages.iter().map(|pkg| format!("-p {pkg}")).collect::<Vec<_>>().join(" ")
-        }
+        Selection::Override { packages, .. } => packages
+            .iter()
+            .map(|pkg| format!("-p {pkg}"))
+            .collect::<Vec<_>>()
+            .join(" "),
         Selection::Explicit(packages) => match packages.as_slice() {
             [one] => format!("-p {one}"),
             _ => output::count(packages.len(), "pkg"),
@@ -80,9 +82,7 @@ pub(crate) fn describe_sweep(
     // Suppress a feature fragment that just restates the label: the legacy
     // no-`[[check]]` path synthesizes a sweep literally named `all-features`,
     // and `clippy all-features: default selection, all-features` is noise.
-    parts.extend(
-        describe_features(features).filter(|feat| *feat != sweep.label),
-    );
+    parts.extend(describe_features(features).filter(|feat| *feat != sweep.label));
 
     if !sweep.rustflags.is_empty() {
         parts.push(format!(
@@ -183,7 +183,11 @@ pub(crate) fn describe_sweep(
 /// must come from the same feature graph as the tests themselves, or a
 /// package-mode lane runs its tests against a binary built under ambient
 /// resolution.
-fn pre_build_args(sweep: &PlannedSweep, req: &SupportRequest, config_args: &[String]) -> Vec<String> {
+fn pre_build_args(
+    sweep: &PlannedSweep,
+    req: &SupportRequest,
+    config_args: &[String],
+) -> Vec<String> {
     // One JSON stream carries both the support executables and typed compiler
     // diagnostics. The message format does not enter cargo's fingerprint.
     let mut args: Vec<String> = vec!["build".into(), "--message-format=json".into()];
@@ -223,17 +227,25 @@ fn collect_support_artifacts<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<Su
     }
     let mut out: Vec<SupportArtifact> = Vec::new();
     for line in lines {
-        let Ok(a) = serde_json::from_str::<Artifact>(line) else { continue };
+        let Ok(a) = serde_json::from_str::<Artifact>(line) else {
+            continue;
+        };
         if a.reason != "compiler-artifact" {
             continue;
         }
-        let (Some(target), Some(executable)) = (a.target, a.executable) else { continue };
+        let (Some(target), Some(executable)) = (a.target, a.executable) else {
+            continue;
+        };
         // A dependency's build script is the build's machinery, not a
         // support executable anything at test time reads.
         if target.kind.iter().any(|k| k == "custom-build") {
             continue;
         }
-        let art = SupportArtifact { package: a.package_id, target: target.name, executable };
+        let art = SupportArtifact {
+            package: a.package_id,
+            target: target.name,
+            executable,
+        };
         if !out.contains(&art) {
             out.push(art);
         }
@@ -242,7 +254,10 @@ fn collect_support_artifacts<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<Su
 }
 
 /// Require an authoritative build stream before using any support artifacts.
-pub(crate) fn checked_support_artifacts(stdout: &str, package: &str) -> Result<Vec<SupportArtifact>, DevError> {
+pub(crate) fn checked_support_artifacts(
+    stdout: &str,
+    package: &str,
+) -> Result<Vec<SupportArtifact>, DevError> {
     let Ok((stream, finished)) =
         ArtifactStream::completed(stdout, |_| Ok::<(), std::convert::Infallible>(()));
     if finished == Some(Ok(true)) && !stream.malformed {
@@ -262,10 +277,12 @@ pub(crate) fn checked_support_artifacts(stdout: &str, package: &str) -> Result<V
 pub(crate) fn cargo_build_status<'a>(
     lines: impl IntoIterator<Item = &'a str>,
 ) -> Option<Result<bool, ()>> {
-    lines.into_iter().find_map(|line| match CargoRecord::parse(line) {
-        Some(CargoRecord::BuildFinished(status)) => Some(status),
-        _ => None,
-    })
+    lines
+        .into_iter()
+        .find_map(|line| match CargoRecord::parse(line) {
+            Some(CargoRecord::BuildFinished(status)) => Some(status),
+            _ => None,
+        })
 }
 
 /// A serial `cargo test --message-format=json` stdout, cut at its first
@@ -345,13 +362,18 @@ fn serial_failure_report(
     let mut out = Vec::new();
     // Only a test binary writes a real summary; a build tool's lookalike
     // ahead of the terminator does not count.
-    let has_test_summary =
-        gate_accepted && streams.tests.lines().any(|line| line.starts_with("test result:"));
+    let has_test_summary = gate_accepted
+        && streams
+            .tests
+            .lines()
+            .any(|line| line.starts_with("test result:"));
     if streams.status == Some(Err(())) {
         out.push("cargo reported a malformed build-finished record".to_owned());
     }
     let build_confirmed = gate_accepted && streams.build_confirmed();
-    let has_compile_error = diagnostics.iter().any(crate::diagnostic::Diagnostic::is_error);
+    let has_compile_error = diagnostics
+        .iter()
+        .any(crate::diagnostic::Diagnostic::is_error);
     let build_stdout = (!build_confirmed || has_compile_error)
         .then(|| crate::cargo_json::non_record_lines(streams.build))
         .filter(|text| !text.trim().is_empty())
@@ -425,7 +447,12 @@ fn serial_sweep_end(
         return SerialSweepEnd::Green(diagnostics);
     }
     let mut errors = vec![full_command.to_owned()];
-    errors.extend(serial_failure_report(&streams, &diagnostics, stderr, gate.is_ok()));
+    errors.extend(serial_failure_report(
+        &streams,
+        &diagnostics,
+        stderr,
+        gate.is_ok(),
+    ));
     // A red test speaks for itself; a broken record does not, and cargo's
     // summary above can read all green while it fails the sweep.
     for reason in outcome.structural_reasons() {
@@ -437,7 +464,9 @@ fn serial_sweep_end(
             Ok(false)
         }
         test_runner::LaneVerdict::BudgetBlown => {
-            errors.push(format!("a test execution exceeded its deadline in sweep '{unit}'"));
+            errors.push(format!(
+                "a test execution exceeded its deadline in sweep '{unit}'"
+            ));
             return SerialSweepEnd::BudgetBlown(errors);
         }
         test_runner::LaneVerdict::Pass
@@ -489,7 +518,10 @@ pub(crate) fn support_fingerprint_with(
     let mut out = Vec::with_capacity(artifacts.len());
     for a in artifacts {
         let hash = digest(&a.executable)?;
-        out.push(format!("support {} {} {} {hash}", a.package, a.target, a.executable));
+        out.push(format!(
+            "support {} {} {} {hash}",
+            a.package, a.target, a.executable
+        ));
     }
     out.sort();
     out.dedup();
@@ -626,7 +658,11 @@ pub(crate) enum SerialShim {
 /// target selector (a profile's `--test <name>`, a forwarded one) decides its
 /// targets itself, and `--tests` would wrongly broaden it. The serial lane's
 /// preparation builds with exactly these ([`build_serial`]).
-pub(crate) fn serial_target_args(sweep: &PlannedSweep, doctests: bool, forwarded: &ForwardedArgs) -> Vec<String> {
+pub(crate) fn serial_target_args(
+    sweep: &PlannedSweep,
+    doctests: bool,
+    forwarded: &ForwardedArgs,
+) -> Vec<String> {
     if sweep.lane_exec().is_doc_only() {
         vec!["--doc".into()]
     } else if !doctests && !serial_has_explicit_targets(sweep, forwarded) {
@@ -762,7 +798,10 @@ pub(crate) fn cargo_selection_args(
     purpose: CargoSelectionPurpose,
 ) -> Vec<String> {
     crate::build_purpose::sweep_args(
-        sweep, run.package_args(), run.feature_args(), profile,
+        sweep,
+        run.package_args(),
+        run.feature_args(),
+        profile,
         if purpose == CargoSelectionPurpose::TestLane {
             sweep.lane_filters().cargo_args()
         } else {
@@ -780,7 +819,11 @@ pub(crate) fn support_selection_args(
     profile: crate::config::SweepProfile,
 ) -> Vec<String> {
     crate::build_purpose::sweep_args(
-        sweep, request.package_args(), request.feature_args(), profile, Vec::new(),
+        sweep,
+        request.package_args(),
+        request.feature_args(),
+        profile,
+        Vec::new(),
     )
 }
 
@@ -862,7 +905,9 @@ struct BuildVerifier {
 
 impl BuildVerifier {
     fn line(&mut self, line: &str) {
-        let Some(stream) = &mut self.stream else { return };
+        let Some(stream) = &mut self.stream else {
+            return;
+        };
         if let Some(status) = stream.line(line) {
             self.last = Some(status);
         }
@@ -871,7 +916,9 @@ impl BuildVerifier {
     /// The drain found the pipe empty after a shim arrived. `partial` says
     /// bytes were left after the last line feed, which cargo never writes.
     fn drained(&mut self, partial: bool, cancelled: &dyn Fn() -> bool) {
-        let Some(stream) = self.stream.take() else { return };
+        let Some(stream) = self.stream.take() else {
+            return;
+        };
         self.finish(stream, partial, cancelled);
     }
 
@@ -879,7 +926,9 @@ impl BuildVerifier {
     /// ever arrived: nothing ran, and the stream is complete. The caller
     /// checks those conditions; `cancelled` is the lane's stop.
     fn at_eof(&mut self, cancelled: &dyn Fn() -> bool) {
-        let Some(stream) = self.stream.take() else { return };
+        let Some(stream) = self.stream.take() else {
+            return;
+        };
         self.finish(stream, false, cancelled);
     }
 
@@ -895,12 +944,16 @@ impl BuildVerifier {
             _ if partial => GateState::Failed("cargo's build stream ended inside a line".into()),
             None => GateState::Failed("cargo's build stream has no build-finished record".into()),
             Some(Ok(false)) => GateState::BuildFailed,
-            Some(Err(())) => GateState::Failed("cargo reported a malformed build-finished record".into()),
+            Some(Err(())) => {
+                GateState::Failed("cargo reported a malformed build-finished record".into())
+            }
             Some(Ok(true)) if stream.malformed => {
                 GateState::Failed("cargo reported malformed build artifacts".into())
             }
             Some(Ok(true)) => {
-                let Some(check) = self.check.take() else { return };
+                let Some(check) = self.check.take() else {
+                    return;
+                };
                 let Some(verdict) =
                     Self::compare_cancellable(check, self.resolution.take(), stream, cancelled)
                 else {
@@ -914,7 +967,10 @@ impl BuildVerifier {
         if let GateState::Drift(drift) = &verdict
             && !self.strict
         {
-            self.tap.record(JournalRecord::LaneSuperseded { lane: self.tap.lane(), reason: superseded_reason(drift) });
+            self.tap.record(JournalRecord::LaneSuperseded {
+                lane: self.tap.lane(),
+                reason: superseded_reason(drift),
+            });
         }
         self.gate.settle(verdict);
     }
@@ -941,7 +997,9 @@ impl BuildVerifier {
                 drop(send.send(verdict));
             })
         {
-            return Some(GateState::Failed(format!("cannot start artifact comparison: {error}")));
+            return Some(GateState::Failed(format!(
+                "cannot start artifact comparison: {error}"
+            )));
         }
 
         Self::poll_verdict(|wait| receive.recv_timeout(wait), cancelled)
@@ -950,7 +1008,12 @@ impl BuildVerifier {
     // The timed receive wakes on a verdict. Its interval bounds how long a
     // quiet worker can delay observing drain cancellation.
     fn poll_verdict(
-        mut receive: impl FnMut(Duration) -> Result<crate::test_runner::GateState, std::sync::mpsc::RecvTimeoutError>,
+        mut receive: impl FnMut(
+            Duration,
+        ) -> Result<
+            crate::test_runner::GateState,
+            std::sync::mpsc::RecvTimeoutError,
+        >,
         cancelled: &dyn Fn() -> bool,
     ) -> Option<crate::test_runner::GateState> {
         use crate::test_runner::GateState;
@@ -961,7 +1024,9 @@ impl BuildVerifier {
                 Ok(verdict) => return (!cancelled()).then_some(verdict),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
-                    return Some(GateState::Failed("artifact comparison ended without a verdict".into()));
+                    return Some(GateState::Failed(
+                        "artifact comparison ended without a verdict".into(),
+                    ));
                 }
             }
         }
@@ -980,7 +1045,11 @@ impl BuildVerifier {
             runtime_fingerprint: check.runtime_fingerprint.as_ref(),
             support_fingerprint: &check.support_fingerprint,
         };
-        match drift_check.compare_built(&[(resolution, stream.binaries)], &stream.index, &check.support) {
+        match drift_check.compare_built(
+            &[(resolution, stream.binaries)],
+            &stream.index,
+            &check.support,
+        ) {
             Ok(drift) if drift.is_empty() => crate::test_runner::GateState::Clean,
             Ok(drift) => crate::test_runner::GateState::Drift(drift),
             Err(e) => crate::test_runner::GateState::Failed(e.to_string()),
@@ -1050,10 +1119,10 @@ fn gate_outcome(
             "test {unit}: the build could not be verified against the plan: {detail}"
         ))),
         other if strict => Err(DevError::Build(format!(
-                "sweep '{unit}': {}. Its harnesses were refused before any of its tests ran: the run \
+            "sweep '{unit}': {}. Its harnesses were refused before any of its tests ran: the run \
                  would execute binaries the plan never enumerated.",
-                other.describe()
-            ))),
+            other.describe()
+        ))),
         G::Drift(drift) => {
             console.detail(&format!(
                 "test {unit}: {}; its inventory is unavailable",
@@ -1097,28 +1166,37 @@ impl SerialObserve<'_> {
     /// stream to nothing - test records there could not be attributed.
     fn sink(&self) -> crate::test_runner::ObservationSink {
         let resolution = self.plan.as_ref().and_then(|p| p.resolution.clone());
-        let units = self.plan.as_ref().map(|p| p.units.clone()).unwrap_or_default();
+        let units = self
+            .plan
+            .as_ref()
+            .map(|p| p.units.clone())
+            .unwrap_or_default();
         self.tap.sink(
             move |source| match source {
-                crate::test_runner::StreamSource::Harness { executable } => match units.get(executable) {
-                    Some(unit) => StreamOrigin::Binary {
-                        resolution: resolution.clone(),
-                        unit: unit.clone(),
-                        one_test: None,
-                    },
-                    None => StreamOrigin::Unattributed { detail: format!("harness {executable}") },
+                crate::test_runner::StreamSource::Harness { executable } => {
+                    match units.get(executable) {
+                        Some(unit) => StreamOrigin::Binary {
+                            resolution: resolution.clone(),
+                            unit: unit.clone(),
+                            one_test: None,
+                        },
+                        None => StreamOrigin::Unattributed {
+                            detail: format!("harness {executable}"),
+                        },
+                    }
+                }
+                crate::test_runner::StreamSource::Rustdoc => StreamOrigin::Doctest {
+                    resolution: resolution.clone(),
                 },
-                crate::test_runner::StreamSource::Rustdoc => {
-                    StreamOrigin::Doctest { resolution: resolution.clone() }
-                }
-                crate::test_runner::StreamSource::Cargo | crate::test_runner::StreamSource::Process => {
-                    StreamOrigin::Unattributed { detail: "cargo's shared stream".into() }
-                }
+                crate::test_runner::StreamSource::Cargo
+                | crate::test_runner::StreamSource::Process => StreamOrigin::Unattributed {
+                    detail: "cargo's shared stream".into(),
+                },
                 // A serial lane runs no nextest engine; were one to report
                 // here, nothing could attribute its stream to a binary.
-                crate::test_runner::StreamSource::Engine => {
-                    StreamOrigin::Unattributed { detail: "nextest engine stream".into() }
-                }
+                crate::test_runner::StreamSource::Engine => StreamOrigin::Unattributed {
+                    detail: "nextest engine stream".into(),
+                },
             },
             true,
         )
@@ -1138,7 +1216,9 @@ impl SerialObserve<'_> {
                 self.tap.record(JournalRecord::Observed {
                     lane: self.tap.lane(),
                     stream: crate::test_runner::next_stream_id(),
-                    origin: StreamOrigin::Unattributed { detail: format!("harness {exe}") },
+                    origin: StreamOrigin::Unattributed {
+                        detail: format!("harness {exe}"),
+                    },
                     event: crate::test_runner::ObsEvent::AttributionRefused {
                         refusal: crate::test_runner::AttributionRefusal::MissingPlannedStream {
                             executable: exe.clone(),
@@ -1173,7 +1253,11 @@ fn first_isolation_notice(label: &str) -> bool {
 /// the `cargo ... (sweep: <label>)` log line carries the suffix - in
 /// single-sweep mode (legacy `--all-features` path or one `[[check]]`
 /// entry) the label noise is unhelpful.
-#[allow(clippy::too_many_lines, clippy::too_many_arguments, clippy::cognitive_complexity)]
+#[allow(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    clippy::cognitive_complexity
+)]
 fn run_one_test_sweep(
     console: &ConsoleSession,
     project_root: &Path,
@@ -1212,8 +1296,14 @@ fn run_one_test_sweep(
     // connection until the build stream says what was built and it has been
     // compared. Without the shim nothing could hold them, so the lane's route
     // never asks for a gate then.
-    let gate_check = observe.plan.as_ref().and_then(|p| p.gate.clone()).filter(|_| use_shim);
-    let gate = gate_check.as_ref().map(|_| std::sync::Arc::new(crate::test_runner::BuildGate::default()));
+    let gate_check = observe
+        .plan
+        .as_ref()
+        .and_then(|p| p.gate.clone())
+        .filter(|_| use_shim);
+    let gate = gate_check
+        .as_ref()
+        .map(|_| std::sync::Arc::new(crate::test_runner::BuildGate::default()));
     let strict = observe.plan.as_ref().is_some_and(|p| p.strict);
     let obs = crate::test_runner::Observe {
         sink: Some(std::sync::Arc::clone(&sink)),
@@ -1246,8 +1336,8 @@ fn run_one_test_sweep(
     }
     // Shared with the stdout drain, and finished here when the stream ends
     // at EOF with nothing having connected.
-    let verifier = std::sync::Arc::new(std::sync::Mutex::new(gate_check.zip(gate.clone()).map(|(check, gate)| {
-        BuildVerifier {
+    let verifier = std::sync::Arc::new(std::sync::Mutex::new(gate_check.zip(gate.clone()).map(
+        |(check, gate)| BuildVerifier {
             check: Some(check),
             resolution: run.resolution.clone(),
             gate,
@@ -1255,8 +1345,8 @@ fn run_one_test_sweep(
             strict,
             stream: Some(ArtifactStream::default()),
             last: None,
-        }
-    })));
+        },
+    )));
     let drain_verifier = std::sync::Arc::clone(&verifier);
 
     let mut args: Vec<String> = vec!["test".into(), "--message-format=json".into()];
@@ -1362,7 +1452,9 @@ fn run_one_test_sweep(
     // several resolutions, or by the CLI `-p` set that replaced its selection.
     let unit = match (&run.resolution, &run.selection) {
         (Some(pkg), _) => format!("{} ({pkg})", sweep.label),
-        (None, Selection::Override { packages, .. }) => format!("{} ({})", sweep.label, packages.join(", ")),
+        (None, Selection::Override { packages, .. }) => {
+            format!("{} ({})", sweep.label, packages.join(", "))
+        }
         (None, _) => sweep.label.clone(),
     };
 
@@ -1371,10 +1463,7 @@ fn run_one_test_sweep(
     // one streamed earlier is neither beside the failure nor attributable.
     let full_command = format!("failing command: {command} # sweep {unit:?}");
 
-    let env_refs: Vec<(&str, &str)> = env
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
+    let env_refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
 
     // One runner for both thread policies. Many tests share one cargo process
     // either way, so the per-test clock can only name a suspect and the wall
@@ -1395,12 +1484,16 @@ fn run_one_test_sweep(
         test_runner::Ceilings::shared_harness(),
         &obs,
         move |event, cancel| {
-            let mut slot = drain_verifier.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut slot = drain_verifier
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let Some(v) = slot.as_mut() else { return };
             match event {
                 test_runner::StdoutEvent::Line(line) => v.line(line),
                 test_runner::StdoutEvent::Drained { partial } => {
-                    v.drained(partial, &|| cancel.load(std::sync::atomic::Ordering::Acquire));
+                    v.drained(partial, &|| {
+                        cancel.load(std::sync::atomic::Ordering::Acquire)
+                    });
                 }
             }
         },
@@ -1416,7 +1509,15 @@ fn run_one_test_sweep(
     if verdict == test_runner::LaneVerdict::Stopped {
         return Err(DevError::Interrupted);
     }
-    let test_runner::LibtestRun { captured, hung, completed, outcome, stdout_clean_eof, build_elapsed, .. } = libtest_run;
+    let test_runner::LibtestRun {
+        captured,
+        hung,
+        completed,
+        outcome,
+        stdout_clean_eof,
+        build_elapsed,
+        ..
+    } = libtest_run;
     runtime_budget::cargo(&captured, Some(Phase::Test), build_elapsed, true);
     // Nothing connected, so nothing ran and no drain boundary ended the build
     // stream: a successful cargo's clean EOF ends it instead. A failed cargo
@@ -1456,7 +1557,9 @@ fn run_one_test_sweep(
     if !captured.success() && cargo_build_status(stdout.lines()) == Some(Ok(false)) {
         // A lane can run several resolutions. Remember the build failure
         // now and let the lane owner write the single closing record.
-        observe.tap.note_build_failure(Resolution::from_option(run.resolution.as_deref()));
+        observe
+            .tap
+            .note_build_failure(Resolution::from_option(run.resolution.as_deref()));
     }
 
     // A blown time budget stops brokkr; it does not merely fail a sweep.
@@ -1498,7 +1601,10 @@ fn run_one_test_sweep(
 
     if captured.success()
         && gate_result.is_ok()
-        && matches!(verdict, test_runner::LaneVerdict::Pass | test_runner::LaneVerdict::Incomplete)
+        && matches!(
+            verdict,
+            test_runner::LaneVerdict::Pass | test_runner::LaneVerdict::Incomplete
+        )
     {
         observe.missing_streams();
     }
@@ -1580,7 +1686,8 @@ fn run_one_test_sweep(
         };
         note_empty_unit(console, why);
     }
-    let spot_check = run.resolution.is_some() || matches!(run.selection, Selection::Override { .. });
+    let spot_check =
+        run.resolution.is_some() || matches!(run.selection, Selection::Override { .. });
     if passed == 0 && ignored == 0 && spot_check {
         let flags: Vec<String> = run
             .selection

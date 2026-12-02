@@ -8,12 +8,12 @@ use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
+use super::super::{CheckRun, Resolution, active_check_run};
+use super::plan::{AccountingPlan, BinaryUnit};
 use crate::error::DevError;
 use crate::lockfile::RunToken;
 use crate::output;
 use crate::test_runner::{KillCause, ObsEvent, Observation, ObservationSink, StreamSource};
-use super::super::{CheckRun, Resolution, active_check_run};
-use super::plan::{AccountingPlan, BinaryUnit};
 
 // ----- the journal -----
 
@@ -31,7 +31,10 @@ pub(crate) enum StreamOrigin {
         one_test: Option<String>,
     },
     /// The engine lane: every record names its own binary.
-    Engine { resolution: Option<String>, unit: BinaryUnit },
+    Engine {
+        resolution: Option<String>,
+        unit: BinaryUnit,
+    },
     /// rustdoc's stream: doctests, outside binary accounting. `resolution` is
     /// the cargo resolution of the lane that ran it, which is what a carrier's
     /// per-resolution obligation is held against.
@@ -219,14 +222,17 @@ fn watchdog_record() -> JournalRecord {
 }
 
 fn is_watchdog_record(record: &JournalRecord) -> bool {
-    matches!(record, JournalRecord::Terminated(Termination {
-        scope: TerminationScope::Run,
-        lane: None,
-        stream: None,
-        cause: TerminationCause::PhaseDeadline,
-        test: None,
-        charged: None,
-    }))
+    matches!(
+        record,
+        JournalRecord::Terminated(Termination {
+            scope: TerminationScope::Run,
+            lane: None,
+            stream: None,
+            cause: TerminationCause::PhaseDeadline,
+            test: None,
+            charged: None,
+        })
+    )
 }
 
 /// Write all of `buf` to `fd`: retried on `EINTR`, continued after a short
@@ -247,7 +253,10 @@ pub(super) fn write_whole(fd: i32, mut buf: &[u8]) -> std::io::Result<()> {
         }
         let n = usize::try_from(n).unwrap_or(0);
         if n == 0 {
-            return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "write returned 0"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "write returned 0",
+            ));
         }
         buf = &buf[n.min(buf.len())..];
     }
@@ -260,7 +269,10 @@ impl RunJournal {
     /// If expiry precedes marker setup, opening the run retries the write.
     pub(crate) fn write_watchdog_marker(&self, console: &ConsoleSession) {
         let file = {
-            let mut slot = self.marker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut slot = self
+                .marker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             match std::mem::replace(&mut *slot, MarkerSlot::Claimed) {
                 MarkerSlot::Armed(file) => file,
                 MarkerSlot::Unopened => {
@@ -275,20 +287,32 @@ impl RunJournal {
         };
         let result = write_whole(file.as_raw_fd(), WATCHDOG_MARKER);
         {
-            let mut slot = self.marker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut slot = self
+                .marker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if matches!(*slot, MarkerSlot::Claimed) {
-                *slot = if result.is_ok() { MarkerSlot::Written } else { MarkerSlot::Failed };
+                *slot = if result.is_ok() {
+                    MarkerSlot::Written
+                } else {
+                    MarkerSlot::Failed
+                };
             }
         }
         if let Err(e) = result {
-            console.error_forced(&format!("the accounting watchdog marker could not be written: {e}"));
+            console.error_forced(&format!(
+                "the accounting watchdog marker could not be written: {e}"
+            ));
         }
     }
 
     /// Run `f` while holding the writer mutex, the way a wedged writer would.
     #[cfg(test)]
     pub(crate) fn with_writer_locked<R>(&self, f: impl FnOnce() -> R) -> R {
-        let _guard = self.writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         f()
     }
 }
@@ -351,14 +375,20 @@ struct LimitedBuffer {
 
 impl LimitedBuffer {
     fn new(limit: usize) -> Self {
-        Self { bytes: Vec::new(), limit }
+        Self {
+            bytes: Vec::new(),
+            limit,
+        }
     }
 }
 
 impl io::Write for LimitedBuffer {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.len() > self.limit - self.bytes.len() {
-            return Err(io::Error::other(format!("accounting serialization exceeds {} bytes", self.limit)));
+            return Err(io::Error::other(format!(
+                "accounting serialization exceeds {} bytes",
+                self.limit
+            )));
         }
         self.bytes.extend_from_slice(bytes);
         Ok(bytes.len())
@@ -433,7 +463,8 @@ pub(crate) fn is_run_id(name: &str) -> bool {
 }
 
 /// Bind the focused test entry point to its active run's journal.
-pub(crate) fn accounting_open(console: &ConsoleSession,
+pub(crate) fn accounting_open(
+    console: &ConsoleSession,
     state_root: &Path,
     plan: &AccountingPlan,
 ) -> Result<AccountingPaths, DevError> {
@@ -444,29 +475,43 @@ pub(crate) fn accounting_open(console: &ConsoleSession,
 
 impl RunJournal {
     /// Persist the plan and open the journal, before the first test runs.
-    pub(crate) fn open(&self, console: &ConsoleSession, state_root: &Path, plan: &AccountingPlan) -> Result<AccountingPaths, DevError> {
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn open(
+        &self,
+        console: &ConsoleSession,
+        state_root: &Path,
+        plan: &AccountingPlan,
+    ) -> Result<AccountingPaths, DevError> {
         if !is_run_id(&plan.run_id) {
             return Err(DevError::Build(format!(
                 "invalid accounting run id {:?}",
                 plan.run_id
             )));
         }
-        let mut writer = self.writer.lock()
+        let mut writer = self
+            .writer
+            .lock()
             .map_err(|_| io::Error::other("accounting journal lock is poisoned"))?;
         let unopened = matches!(
-            *self.marker.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            *self
+                .marker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
             MarkerSlot::Unopened | MarkerSlot::Pending
         );
         if !unopened {
-            return Err(DevError::Internal("this run already opened an accounting journal".into()));
+            return Err(DevError::Internal(
+                "this run already opened an accounting journal".into(),
+            ));
         }
 
         let base = accounting_base(state_root);
         let dir = base.join(&plan.run_id);
         let plan_path = dir.join("plan.json");
         let mut body = LimitedBuffer::new(PLAN_BYTES);
-        serde_json::to_writer(&mut body, plan)
-            .map_err(|e| DevError::Build(format!("could not serialize the accounting plan: {e}")))?;
+        serde_json::to_writer(&mut body, plan).map_err(|e| {
+            DevError::Build(format!("could not serialize the accounting plan: {e}"))
+        })?;
         crate::clean::layout::ProjectState::new(state_root).store_dir(&base)?;
         // Claim the exact ID already assigned to the plan. A collision must
         // leave both that plan's identity and the existing directory intact.
@@ -478,8 +523,14 @@ impl RunJournal {
             let marker = File::create_new(&marker_path)
                 .map_err(|e| DevError::io_at("cannot create watchdog marker", &marker_path, e))?;
             let pending = {
-                let mut slot = self.marker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                matches!(std::mem::replace(&mut *slot, MarkerSlot::Armed(marker)), MarkerSlot::Pending)
+                let mut slot = self
+                    .marker
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                matches!(
+                    std::mem::replace(&mut *slot, MarkerSlot::Armed(marker)),
+                    MarkerSlot::Pending
+                )
             };
             if pending {
                 self.write_watchdog_marker(console);
@@ -487,21 +538,30 @@ impl RunJournal {
             crate::atomic_write::replace_no_follow_logged(console, &plan_path, &body.bytes)
                 .map_err(|e| DevError::io_at("cannot write accounting plan", &plan_path, e))?;
             let mut journal = JournalFile {
-                file: File::create_new(&journal_path)
-                    .map_err(|e| DevError::io_at("cannot create accounting journal", &journal_path, e))?,
+                file: File::create_new(&journal_path).map_err(|e| {
+                    DevError::io_at("cannot create accounting journal", &journal_path, e)
+                })?,
                 path: journal_path.clone(),
                 bytes_left: JOURNAL_BYTES,
                 watchdog_recorded: false,
                 failed: None,
             };
-            journal.append(&JournalRecord::Opened { run_id: plan.run_id.clone() })
-                .map_err(|e| DevError::io_at("cannot start accounting journal", &journal_path, e))?;
+            journal
+                .append(&JournalRecord::Opened {
+                    run_id: plan.run_id.clone(),
+                })
+                .map_err(|e| {
+                    DevError::io_at("cannot start accounting journal", &journal_path, e)
+                })?;
             Ok(journal)
         })();
         let journal = match prepared {
             Ok(files) => files,
             Err(e) => {
-                let mut slot = self.marker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut slot = self
+                    .marker
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 *slot = if slot.claimed() || matches!(*slot, MarkerSlot::Pending) {
                     MarkerSlot::Pending
                 } else {
@@ -568,14 +628,19 @@ fn accounting_keeps_legacy_ids_and_refuses_to_overwrite_a_run() {
 
 /// The wall-clock milliseconds a run id starts with.
 fn run_id_millis(name: &str) -> u128 {
-    name.split_once('-').and_then(|(ms, _)| ms.parse::<u128>().ok()).unwrap_or(0)
+    name.split_once('-')
+        .and_then(|(ms, _)| ms.parse::<u128>().ok())
+        .unwrap_or(0)
 }
 
 /// Which runs retention removes, with a slot reserved for the opening run.
 #[cfg(test)]
 pub(super) fn runs_to_prune(names: &[String], opening: &str, keep: usize) -> Vec<String> {
     select_accounting_prune(
-        &names.iter().map(|name| (name.clone(), 0)).collect::<Vec<_>>(),
+        &names
+            .iter()
+            .map(|name| (name.clone(), 0))
+            .collect::<Vec<_>>(),
         opening,
         keep,
         u64::MAX,
@@ -617,7 +682,8 @@ fn accounting_run_bytes(dir: &Path) -> io::Result<u64> {
         if name.to_str().is_some_and(|name| {
             matches!(name, "plan.json" | "journal.jsonl" | WATCHDOG_FILE)
                 || name.starts_with(".plan.json.tmp-")
-        }) && entry.file_type()?.is_file() {
+        }) && entry.file_type()?.is_file()
+        {
             bytes = bytes.saturating_add(entry.metadata()?.len());
         }
     }
@@ -655,7 +721,10 @@ pub(super) fn prune_accounting_runs(base: &Path, opening: &str, keep: usize) -> 
         match run {
             Ok(Some(run)) => runs.push(run),
             Ok(None) => {}
-            Err(e) => failures.push(format!("could not inspect an accounting run in {}: {e}", output::path(base))),
+            Err(e) => failures.push(format!(
+                "could not inspect an accounting run in {}: {e}",
+                output::path(base)
+            )),
         }
     }
     let budget = ACCOUNTING_BYTES_KEPT - ACCOUNTING_RUN_BYTES;
@@ -679,12 +748,19 @@ pub(crate) fn journal_append(rec: &JournalRecord) {
 
 impl RunJournal {
     pub(crate) fn append(&self, rec: &JournalRecord) -> bool {
-        let mut writer = self.writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut writer = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(journal) = writer.as_mut() else {
             return false;
         };
         let watchdog = is_watchdog_record(rec);
-        let claimed = self.marker.lock().unwrap_or_else(std::sync::PoisonError::into_inner).claimed();
+        let claimed = self
+            .marker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .claimed();
         if watchdog || claimed {
             journal.record_watchdog();
         }
@@ -695,16 +771,29 @@ impl RunJournal {
     }
 
     /// Close the journal and report whether a marker claim was unconfirmed.
-    pub(crate) fn close(&self, console: &ConsoleSession, watchdog_fired: impl FnOnce() -> bool) -> bool {
-        let mut writer = self.writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    pub(crate) fn close(
+        &self,
+        console: &ConsoleSession,
+        watchdog_fired: impl FnOnce() -> bool,
+    ) -> bool {
+        let mut writer = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(mut journal) = writer.take() else {
             return false;
         };
         // Freeze the observation stream for replay. The separate watchdog
         // file remains armed through coverage and the rest of the run.
         let (claimed, unconfirmed) = {
-            let slot = self.marker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            (slot.claimed(), matches!(*slot, MarkerSlot::Claimed | MarkerSlot::Failed))
+            let slot = self
+                .marker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                slot.claimed(),
+                matches!(*slot, MarkerSlot::Claimed | MarkerSlot::Failed),
+            )
         };
         // Close can get here after expiry but before its worker takes the marker.
         if claimed || watchdog_fired() {
@@ -713,7 +802,10 @@ impl RunJournal {
         journal.record(&JournalRecord::Closed);
         drop(writer);
         if let Some(e) = journal.failed {
-            console.warn(&format!("could not finish accounting journal {}: {e}", output::path(&journal.path)));
+            console.warn(&format!(
+                "could not finish accounting journal {}: {e}",
+                output::path(&journal.path)
+            ));
         }
         unconfirmed
     }
@@ -802,7 +894,11 @@ impl<'a> JournalReader<'a> {
         let mut line = Vec::new();
         // Current records have a write-side line limit. Stream legacy lines
         // as written, including ones that predate that limit.
-        let line_limit = if modern { JOURNAL_LINE_BYTES as u64 } else { u64::MAX };
+        let line_limit = if modern {
+            JOURNAL_LINE_BYTES as u64
+        } else {
+            u64::MAX
+        };
         let mut bytes_left = if modern { JOURNAL_BYTES } else { usize::MAX };
         for line_number in 1_u64.. {
             line.clear();
@@ -824,7 +920,10 @@ impl<'a> JournalReader<'a> {
                 }
             }
             if line.last() != Some(&b'\n') {
-                report(line_number, &"a partial record (no line ending within the record limit)");
+                report(
+                    line_number,
+                    &"a partial record (no line ending within the record limit)",
+                );
                 frame_valid = false;
                 break;
             }
@@ -846,8 +945,14 @@ impl<'a> JournalReader<'a> {
                     frame_valid = false;
                     continue;
                 };
-                if self.run_id.is_some_and(|expected| expected != run_id.as_str()) {
-                    report(line_number, &format_args!("opening record names unexpected run {run_id:?}"));
+                if self
+                    .run_id
+                    .is_some_and(|expected| expected != run_id.as_str())
+                {
+                    report(
+                        line_number,
+                        &format_args!("opening record names unexpected run {run_id:?}"),
+                    );
                     frame_valid = false;
                     break;
                 }
@@ -951,7 +1056,8 @@ fn validate_lane(
         | JournalRecord::ObservedWithSignal { .. }
         | JournalRecord::ProcessExited { .. }
         | JournalRecord::SpawnFailed { .. }
-        | JournalRecord::Terminated(_) if previous == Some(true) => {}
+        | JournalRecord::Terminated(_)
+            if previous == Some(true) => {}
         _ => return Err(format!("record is out of order for lane {lane}")),
     }
     Ok(())
@@ -962,7 +1068,13 @@ fn validate_lane(
 pub(crate) fn read_journal(path: &Path) -> (Vec<JournalRecord>, bool, Vec<String>) {
     let mut reader = match JournalReader::open(path, None) {
         Ok(reader) => reader,
-        Err(e) => return (Vec::new(), false, vec![format!("{} could not be read: {e}", output::path(path))]),
+        Err(e) => {
+            return (
+                Vec::new(),
+                false,
+                vec![format!("{} could not be read: {e}", output::path(path))],
+            );
+        }
     };
     let mut records = Vec::new();
     let (closed, errors) = reader.replay(|record| records.push(record));
@@ -991,10 +1103,20 @@ fn run_stop_cause(run: Option<&CheckRun>) -> TerminationCause {
 /// timeout stops brokkr, and everything after it is unobserved because of
 /// that timeout). Journaled run-wide, so every execution the run never
 /// reached reads as unobserved for a stated reason.
-pub(crate) fn record_run_stop(error: &DevError, decisive: Option<Termination>) -> Option<Termination> {
+pub(crate) fn record_run_stop(
+    error: &DevError,
+    decisive: Option<Termination>,
+) -> Option<Termination> {
     let run = active_check_run();
     let record = |cause| {
-        let t = Termination { scope: TerminationScope::Run, lane: None, stream: None, cause, test: None, charged: None };
+        let t = Termination {
+            scope: TerminationScope::Run,
+            lane: None,
+            stream: None,
+            cause,
+            test: None,
+            charged: None,
+        };
         if let Some(run) = &run {
             run.journal.append(&JournalRecord::Terminated(t.clone()));
         }
@@ -1003,7 +1125,11 @@ pub(crate) fn record_run_stop(error: &DevError, decisive: Option<Termination>) -
     let stop = match error {
         DevError::Interrupted => record(run_stop_cause(run.as_deref())),
         _ if crate::shutdown::should_unwind() => record(run_stop_cause(run.as_deref())),
-        _ => record(decisive.as_ref().map_or(TerminationCause::FailFast, |t| t.cause)),
+        _ => record(
+            decisive
+                .as_ref()
+                .map_or(TerminationCause::FailFast, |t| t.cause),
+        ),
     };
     decisive.or(Some(stop))
 }
@@ -1045,7 +1171,9 @@ impl LaneTap {
 
     pub(crate) fn for_check(lane: usize, label: &str) -> Self {
         let mut tap = Self::new(lane);
-        tap.runtime = Some(Arc::new(super::super::runtime_budget::LaneTiming::new(label)));
+        tap.runtime = Some(Arc::new(super::super::runtime_budget::LaneTiming::new(
+            label,
+        )));
         tap
     }
 
@@ -1067,13 +1195,19 @@ impl LaneTap {
         if let Some(runtime) = &self.runtime {
             runtime.observe(&rec);
         }
-        let appended = self.run.upgrade().is_some_and(|run| run.journal.append(&rec));
+        let appended = self
+            .run
+            .upgrade()
+            .is_some_and(|run| run.journal.append(&rec));
         if let Ok(mut s) = self.state.lock() {
             match rec {
                 JournalRecord::Terminated(t) if s.first_termination.is_none() => {
                     s.first_termination = Some(t);
                 }
-                JournalRecord::Observed { origin: StreamOrigin::Binary { unit, .. }, .. } => {
+                JournalRecord::Observed {
+                    origin: StreamOrigin::Binary { unit, .. },
+                    ..
+                } => {
                     s.seen_units.insert(unit);
                 }
                 _ => {}
@@ -1092,17 +1226,27 @@ impl LaneTap {
     /// finish, after all its resolutions have had a chance to run.
     pub(crate) fn finish(&self, passed: bool) {
         let lane = self.lane();
-        let failed_builds = self.state.lock()
+        let failed_builds = self
+            .state
+            .lock()
             .map(|mut state| std::mem::take(&mut state.failed_builds))
             .unwrap_or_default();
         self.record(if !passed && !failed_builds.is_empty() {
-            JournalRecord::LaneBuildFailed { lane, resolutions: Some(failed_builds) }
+            JournalRecord::LaneBuildFailed {
+                lane,
+                resolutions: Some(failed_builds),
+            }
         } else {
             JournalRecord::LaneFinished { lane, passed }
         });
     }
 
-    pub(crate) fn terminate(&self, scope: TerminationScope, cause: TerminationCause, test: Option<String>) {
+    pub(crate) fn terminate(
+        &self,
+        scope: TerminationScope,
+        cause: TerminationCause,
+        test: Option<String>,
+    ) {
         self.record(JournalRecord::Terminated(Termination {
             scope,
             lane: Some(self.lane),
@@ -1115,12 +1259,18 @@ impl LaneTap {
 
     /// The planned binaries that presented an attributed stream so far.
     pub(crate) fn seen_units(&self) -> BTreeSet<BinaryUnit> {
-        self.state.lock().map(|s| s.seen_units.clone()).unwrap_or_default()
+        self.state
+            .lock()
+            .map(|s| s.seen_units.clone())
+            .unwrap_or_default()
     }
 
     /// The first termination this lane recorded: the one that decided it.
     pub(crate) fn decisive_termination(&self) -> Option<Termination> {
-        self.state.lock().ok().and_then(|s| s.first_termination.clone())
+        self.state
+            .lock()
+            .ok()
+            .and_then(|s| s.first_termination.clone())
     }
 
     /// A sink for one runner call. `origin` resolves each stream's source
@@ -1144,27 +1294,45 @@ impl LaneTap {
                     let (cause, test) = match (cause, one_test) {
                         // A process launched for one test: whatever clock
                         // killed it was that test's own.
-                        (KillCause::PerTest | KillCause::NoCompletion | KillCause::Idle | KillCause::Wall, Some(t)) => {
-                            (TerminationCause::PerTestDeadline, Some(t))
-                        }
+                        (
+                            KillCause::PerTest
+                            | KillCause::NoCompletion
+                            | KillCause::Idle
+                            | KillCause::Wall,
+                            Some(t),
+                        ) => (TerminationCause::PerTestDeadline, Some(t)),
                         (KillCause::PerTest, None) => (TerminationCause::PerTestDeadline, test),
                         (KillCause::NoCompletion | KillCause::Idle | KillCause::Wall, None) => {
                             (TerminationCause::RunDeadline, None)
                         }
                         (KillCause::Cancelled, _) => (TerminationCause::SiblingTimeout, None),
-                        (KillCause::Stopped, _) => (run_stop_cause(tap.run.upgrade().as_deref()), None),
+                        (KillCause::Stopped, _) => {
+                            (run_stop_cause(tap.run.upgrade().as_deref()), None)
+                        }
                     };
-                    let lane_wide = shared && matches!(o.source, StreamSource::Process | StreamSource::Cargo);
+                    let lane_wide =
+                        shared && matches!(o.source, StreamSource::Process | StreamSource::Cargo);
                     // A kill on one binary's stream is that binary's: the
                     // test it names is charged there and nowhere else.
                     let charged = match (&origin, &test, lane_wide) {
-                        (StreamOrigin::Binary { resolution, unit, .. }, Some(_), false) => {
-                            Some(ChargedTo { resolution: resolution.clone(), unit: unit.clone() })
-                        }
+                        (
+                            StreamOrigin::Binary {
+                                resolution, unit, ..
+                            },
+                            Some(_),
+                            false,
+                        ) => Some(ChargedTo {
+                            resolution: resolution.clone(),
+                            unit: unit.clone(),
+                        }),
                         _ => None,
                     };
                     JournalRecord::Terminated(Termination {
-                        scope: if lane_wide { TerminationScope::Lane } else { TerminationScope::Stream },
+                        scope: if lane_wide {
+                            TerminationScope::Lane
+                        } else {
+                            TerminationScope::Stream
+                        },
                         lane: Some(tap.lane),
                         stream: Some(o.stream),
                         cause,
@@ -1172,16 +1340,23 @@ impl LaneTap {
                         charged,
                     })
                 }
-                ObsEvent::Exited { code, signal } => {
-                    JournalRecord::ProcessExited { lane: tap.lane, stream: o.stream, code, signal }
-                }
-                event => JournalRecord::Observed { lane: tap.lane, stream: o.stream, origin, event },
+                ObsEvent::Exited { code, signal } => JournalRecord::ProcessExited {
+                    lane: tap.lane,
+                    stream: o.stream,
+                    code,
+                    signal,
+                },
+                event => JournalRecord::Observed {
+                    lane: tap.lane,
+                    stream: o.stream,
+                    origin,
+                    event,
+                },
             };
             tap.record_acknowledged(rec)
         })
     }
 }
-
 
 #[cfg(test)]
 mod journal_tests {
@@ -1221,7 +1396,10 @@ mod journal_tests {
         let before = std::fs::read(&paths.journal).unwrap();
         journal.write_watchdog_marker(console);
         assert_eq!(std::fs::read(&paths.journal).unwrap(), before);
-        assert_eq!(std::fs::read(paths.journal.with_file_name(WATCHDOG_FILE)).unwrap(), b"1");
+        assert_eq!(
+            std::fs::read(paths.journal.with_file_name(WATCHDOG_FILE)).unwrap(),
+            b"1"
+        );
 
         let (records, closed, errors) = read_journal(&paths.journal);
         assert!(!closed && errors.is_empty(), "{errors:?}");
@@ -1244,7 +1422,10 @@ mod journal_tests {
         let dir = crate::test_scratch::scratch("accounting", "pending_watchdog");
         let paths = journal.open(console, &dir, &plan("100-1")).unwrap();
 
-        assert_eq!(std::fs::read(paths.journal.with_file_name(WATCHDOG_FILE)).unwrap(), b"1");
+        assert_eq!(
+            std::fs::read(paths.journal.with_file_name(WATCHDOG_FILE)).unwrap(),
+            b"1"
+        );
         let (records, closed, errors) = read_journal(&paths.journal);
         assert!(!closed && errors.is_empty(), "{errors:?}");
         assert_eq!(records.last(), Some(&watchdog_record()));
@@ -1275,11 +1456,17 @@ mod journal_tests {
             let (records, closed, errors) = read_journal(&paths.journal);
             assert!(closed && errors.is_empty(), "{errors:?}");
             assert_eq!(
-                records.iter().filter(|r| matches!(r, JournalRecord::LaneStarted { lane: 0 })).count(),
+                records
+                    .iter()
+                    .filter(|r| matches!(r, JournalRecord::LaneStarted { lane: 0 }))
+                    .count(),
                 1
             );
             assert!(records.contains(&JournalRecord::LaneFinished { lane: 0, passed }));
-            assert_eq!(records.iter().filter(|r| is_watchdog_record(r)).count(), usize::from(!passed));
+            assert_eq!(
+                records.iter().filter(|r| is_watchdog_record(r)).count(),
+                usize::from(!passed)
+            );
         }
     }
 
@@ -1288,8 +1475,12 @@ mod journal_tests {
         let dir = crate::test_scratch::scratch("accounting", "validate_frame");
         let path = dir.join("journal.jsonl");
         let plan = plan("100-3");
-        let opened = JournalRecord::Opened { run_id: plan.run_id.clone() };
-        let wrong = JournalRecord::Opened { run_id: "100-4".into() };
+        let opened = JournalRecord::Opened {
+            run_id: plan.run_id.clone(),
+        };
+        let wrong = JournalRecord::Opened {
+            run_id: "100-4".into(),
+        };
         std::fs::write(dir.join(WATCHDOG_FILE), WATCHDOG_MARKER).unwrap();
 
         write_records(&path, &[wrong.clone(), JournalRecord::Closed]);
@@ -1302,7 +1493,10 @@ mod journal_tests {
         write_records(&path, &[opened.clone(), JournalRecord::Closed, wrong]);
         let (closed, errors) = reader.replay(|record| accepted.push(record));
         assert!(!closed);
-        assert_eq!(accepted, vec![opened, watchdog_record(), JournalRecord::Closed]);
+        assert_eq!(
+            accepted,
+            vec![opened, watchdog_record(), JournalRecord::Closed]
+        );
         assert!(errors[0].contains("after the closing record"), "{errors:?}");
     }
 
@@ -1312,10 +1506,23 @@ mod journal_tests {
         let path = dir.join("journal.jsonl");
         let marker = dir.join(WATCHDOG_FILE);
         let plan = plan("100-3");
-        let opened = JournalRecord::Opened { run_id: plan.run_id.clone() };
-        let finished = JournalRecord::LaneFinished { lane: 0, passed: true };
+        let opened = JournalRecord::Opened {
+            run_id: plan.run_id.clone(),
+        };
+        let finished = JournalRecord::LaneFinished {
+            lane: 0,
+            passed: true,
+        };
         let foreign = JournalRecord::LaneStarted { lane: 1 };
-        write_records(&path, &[opened.clone(), foreign, finished.clone(), JournalRecord::Closed]);
+        write_records(
+            &path,
+            &[
+                opened.clone(),
+                foreign,
+                finished.clone(),
+                JournalRecord::Closed,
+            ],
+        );
 
         let mut accepted = Vec::new();
         std::fs::write(&marker, b"").unwrap();
@@ -1327,7 +1534,10 @@ mod journal_tests {
         assert_eq!(accepted, vec![opened.clone(), JournalRecord::Closed]);
 
         std::fs::remove_file(marker).unwrap();
-        write_records(&path, &[opened.clone(), finished.clone(), JournalRecord::Closed]);
+        write_records(
+            &path,
+            &[opened.clone(), finished.clone(), JournalRecord::Closed],
+        );
         let mut reader = JournalReader::open(&path, Some(&plan)).unwrap();
         accepted.clear();
         let (closed, errors) = reader.replay(|record| accepted.push(record));
@@ -1339,7 +1549,9 @@ mod journal_tests {
     fn quota_rejects_a_whole_record_and_keeps_the_first_error() {
         let dir = crate::test_scratch::scratch("accounting", "journal_quota");
         let path = dir.join("journal.jsonl");
-        let opened = JournalRecord::Opened { run_id: "100-3".into() };
+        let opened = JournalRecord::Opened {
+            run_id: "100-3".into(),
+        };
         let encoded = serde_json::to_vec(&opened).unwrap();
         let mut journal = JournalFile {
             file: File::create_new(&path).unwrap(),
@@ -1353,7 +1565,10 @@ mod journal_tests {
         let first_failure = journal.failed.as_ref().unwrap().to_string();
         journal.record(&JournalRecord::Closed);
         assert_eq!(journal.failed.as_ref().unwrap().to_string(), first_failure);
-        assert_eq!(std::fs::read(&path).unwrap(), [encoded, vec![b'\n']].concat());
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            [encoded, vec![b'\n']].concat()
+        );
         let (records, closed, errors) = read_journal(&path);
         assert!(!closed && errors.is_empty());
         assert_eq!(records, vec![opened]);
@@ -1366,8 +1581,16 @@ mod journal_tests {
     #[test]
     fn rollback_reserves_the_opening_slot_and_retention_uses_bytes() {
         let name = |ms| format!("{ms}-2");
-        let runs: Vec<_> = (1..=11).map(|ms| (name(ms), u64::from(ms == 10) * 4)).collect();
-        assert_eq!(select_accounting_prune(&runs, &name(1), 10, 4), vec![name(2)]);
-        assert_eq!(select_accounting_prune(&runs, &name(1), 10, 3), vec![name(10)]);
+        let runs: Vec<_> = (1..=11)
+            .map(|ms| (name(ms), u64::from(ms == 10) * 4))
+            .collect();
+        assert_eq!(
+            select_accounting_prune(&runs, &name(1), 10, 4),
+            vec![name(2)]
+        );
+        assert_eq!(
+            select_accounting_prune(&runs, &name(1), 10, 3),
+            vec![name(10)]
+        );
     }
 }

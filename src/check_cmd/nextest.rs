@@ -161,7 +161,10 @@ mod nextest_classify_tests {
 
     #[test]
     fn matches_is_selected_and_terminal() {
-        assert_eq!(nextest_disposition(&FilterMatch::Matches), Disposition::Selected);
+        assert_eq!(
+            nextest_disposition(&FilterMatch::Matches),
+            Disposition::Selected
+        );
         assert!(Disposition::Selected.is_terminal());
     }
 
@@ -177,7 +180,10 @@ mod nextest_classify_tests {
         // skips) report `Expression`, pattern filters (`skip`/`only`)
         // report `String`.
         for reason in [MismatchReason::Expression, MismatchReason::String] {
-            assert_eq!(nextest_disposition(&mismatch(reason)), Disposition::Unmatched);
+            assert_eq!(
+                nextest_disposition(&mismatch(reason)),
+                Disposition::Unmatched
+            );
         }
         assert!(!Disposition::Unmatched.is_terminal());
     }

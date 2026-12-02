@@ -103,7 +103,14 @@ fn admit_members(
     }
     let skipped = |p: &String| skip.iter().find(|s| &s.package == p);
     if cli.is_empty() {
-        return Ok((members.iter().filter(|m| skipped(m).is_none()).cloned().collect(), Vec::new()));
+        return Ok((
+            members
+                .iter()
+                .filter(|m| skipped(m).is_none())
+                .cloned()
+                .collect(),
+            Vec::new(),
+        ));
     }
     let mut kept = Vec::new();
     let mut notes = Vec::new();
@@ -112,7 +119,10 @@ fn admit_members(
             continue;
         }
         if let Some(s) = skipped(p) {
-            notes.push(format!("-p {p} is skipped by [member_check] ({})", s.reason));
+            notes.push(format!(
+                "-p {p} is skipped by [member_check] ({})",
+                s.reason
+            ));
         } else if !members.contains(p) {
             notes.push(format!("-p {p} is not a workspace member"));
         } else {
@@ -203,7 +213,11 @@ fn plan_members(
                     wanted.then(|| (class, t.name.clone()))
                 })
                 .collect();
-            Some(MemberPlan { name: name.clone(), id: pkg.id.to_string(), expected })
+            Some(MemberPlan {
+                name: name.clone(),
+                id: pkg.id.to_string(),
+                expected,
+            })
         })
         .collect()
 }
@@ -241,8 +255,10 @@ fn scan_artifacts(stdout: &str, package_id: &str) -> ArtifactScan {
     }
 
     let mut checked = std::collections::BTreeSet::new();
-    let mut lib_features: std::collections::BTreeMap<String, std::collections::BTreeSet<Vec<String>>> =
-        std::collections::BTreeMap::new();
+    let mut lib_features: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeSet<Vec<String>>,
+    > = std::collections::BTreeMap::new();
     for line in stdout.lines() {
         let Ok(a) = serde_json::from_str::<Artifact>(line) else {
             continue;
@@ -262,7 +278,10 @@ fn scan_artifacts(stdout: &str, package_id: &str) -> ArtifactScan {
             // Their comparison does not depend on profile evidence.
             let mut features = a.features;
             features.sort();
-            lib_features.entry(a.package_id).or_default().insert(features);
+            lib_features
+                .entry(a.package_id)
+                .or_default()
+                .insert(features);
         }
     }
     let multi_variant = lib_features
@@ -270,7 +289,10 @@ fn scan_artifacts(stdout: &str, package_id: &str) -> ArtifactScan {
         .filter(|(_, sets)| sets.len() > 1)
         .map(|(id, _)| package_name_from_id(&id))
         .collect();
-    ArtifactScan { checked, multi_variant }
+    ArtifactScan {
+        checked,
+        multi_variant,
+    }
 }
 
 /// A candidate explanation for a member-check failure: which features does
@@ -310,7 +332,9 @@ fn explain_lost_features(
     scoped.push(package);
     scoped.extend(unify.iter().map(String::as_str));
 
-    let features_of = |args: &[&str]| -> Option<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>> {
+    let features_of = |args: &[&str]| -> Option<
+        std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    > {
         let owned = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
         let command = output::CommandLine::cargo(project_root, &owned)
             .with_environment(env.iter().map(|&(key, _)| key), &[]);
@@ -328,9 +352,13 @@ fn explain_lost_features(
             };
             // Cargo appends a dedupe marker to repeated subtrees; not a feature.
             let feats = feats.replace("(*)", "");
-            map.entry(pkg.trim().to_owned())
-                .or_default()
-                .extend(feats.split(',').map(str::trim).filter(|f| !f.is_empty()).map(str::to_owned));
+            map.entry(pkg.trim().to_owned()).or_default().extend(
+                feats
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|f| !f.is_empty())
+                    .map(str::to_owned),
+            );
         }
         Some(map)
     };
@@ -343,7 +371,10 @@ fn explain_lost_features(
         let Some(ws_feats) = ws_map.get(pkg) else {
             continue;
         };
-        let diff: Vec<&str> = ws_feats.difference(scoped_feats).map(String::as_str).collect();
+        let diff: Vec<&str> = ws_feats
+            .difference(scoped_feats)
+            .map(String::as_str)
+            .collect();
         if !diff.is_empty() {
             // The version-suffixed package name, kept: two versions of one
             // dep can resolve differently and the reader needs to know which.
@@ -457,7 +488,10 @@ fn probe_missing_bin(
     let captured = run_check_cargo(console, &arg_refs, project_root, env_refs)?;
     let stdout = String::from_utf8_lossy(&captured.stdout);
     if captured.success() {
-        if scan_artifacts(&stdout, &member.id).checked.contains(&(TargetClass::Bin, bin.to_owned())) {
+        if scan_artifacts(&stdout, &member.id)
+            .checked
+            .contains(&(TargetClass::Bin, bin.to_owned()))
+        {
             return Ok(BinVerdict::Checked);
         }
         console.error(&format!(
@@ -508,7 +542,10 @@ fn report_errors(console: &ConsoleSession, package: &str, errors: &[&Diagnostic]
 /// passed; failures are already reported, attributed to this member. `Err`
 /// is reserved for the unsupported-toolchain refusal, which would repeat
 /// identically for every remaining member.
-#[allow(clippy::too_many_lines, reason = "Keep package outcomes and binary follow-up probes together.")]
+#[allow(
+    clippy::too_many_lines,
+    reason = "Keep package outcomes and binary follow-up probes together."
+)]
 fn check_one_member(
     console: &ConsoleSession,
     project_root: &Path,
@@ -680,7 +717,8 @@ fn run_member_check_phase(
             if let Some(unknown) = only.iter().find(|p| !workspace.contains(p)) {
                 return Err(DevError::Config(format!(
                     "[bin] install names '{unknown}', which is not a workspace member"
-                )).into());
+                ))
+                .into());
             }
             only.clone()
         }
@@ -767,7 +805,13 @@ fn member_counts(plans: &[MemberPlan], configured: usize, profile: MemberProfile
     } else {
         output::count(plans.len(), "member")
     };
-    let count = |class| plans.iter().flat_map(|p| &p.expected).filter(|(c, _)| *c == class).count();
+    let count = |class| {
+        plans
+            .iter()
+            .flat_map(|p| &p.expected)
+            .filter(|(c, _)| *c == class)
+            .count()
+    };
     let profile = match profile {
         MemberProfile::Dev => "dev",
         MemberProfile::Release => "release",
@@ -789,7 +833,10 @@ mod member_check_tests {
     }
 
     fn skip(package: &str) -> MemberSkip {
-        MemberSkip { package: package.into(), reason: "why".into() }
+        MemberSkip {
+            package: package.into(),
+            reason: "why".into(),
+        }
     }
 
     #[test]
@@ -799,7 +846,8 @@ mod member_check_tests {
         assert_eq!(kept, s(&["a", "c"]));
         assert!(notes.is_empty());
 
-        let (kept, notes) = admit_members(&members, &[skip("b")], &s(&["c", "b", "x", "c"])).unwrap();
+        let (kept, notes) =
+            admit_members(&members, &[skip("b")], &s(&["c", "b", "x", "c"])).unwrap();
         assert_eq!(kept, s(&["c"]));
         assert_eq!(notes.len(), 2);
         assert!(notes[0].contains("skipped") && notes[1].contains("not a workspace member"));
@@ -854,7 +902,10 @@ mod member_check_tests {
             "error: the `-Z` flag is only accepted on the nightly channel of Cargo",
             false
         ));
-        assert!(is_feature_unification_refusal("error: unknown `-Z` flag specified", false));
+        assert!(is_feature_unification_refusal(
+            "error: unknown `-Z` flag specified",
+            false
+        ));
         assert!(!is_feature_unification_refusal(
             "error: failed to select a version for `nightly-helper`",
             false
@@ -896,10 +947,19 @@ mod member_check_tests {
             expected,
         };
         let plans = vec![
-            plan("a", vec![(TargetClass::Lib, "a".into()), (TargetClass::Bin, "a".into())]),
+            plan(
+                "a",
+                vec![
+                    (TargetClass::Lib, "a".into()),
+                    (TargetClass::Bin, "a".into()),
+                ],
+            ),
             plan("b", vec![(TargetClass::Lib, "b".into())]),
         ];
-        assert_eq!(member_counts(&plans, 2, MemberProfile::Dev), "2 members, 2 libs, 1 bin, dev");
+        assert_eq!(
+            member_counts(&plans, 2, MemberProfile::Dev),
+            "2 members, 2 libs, 1 bin, dev"
+        );
         assert_eq!(
             member_counts(&plans, 3, MemberProfile::Release),
             "2 of 3 members, 2 libs, 1 bin, release"

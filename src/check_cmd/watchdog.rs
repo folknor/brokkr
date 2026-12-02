@@ -50,9 +50,9 @@ use crate::test_runner::ceilings::UNWIND_GRACE;
 // every lane's `cargo test --no-run`, cold on a fresh store - plus every
 // listing.
 
-use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Weak};
 
 crate::policy::declare! {
     WATCHDOG_POLICIES in "src/check_cmd/watchdog.rs" {
@@ -201,7 +201,10 @@ impl CheckRun {
         };
         // Round up so encoding the start cannot shorten the ceiling.
         // The timestamp saturates after more than 140 years.
-        let elapsed = now().saturating_duration_since(self.started).as_nanos().div_ceil(1_000);
+        let elapsed = now()
+            .saturating_duration_since(self.started)
+            .as_nanos()
+            .div_ceil(1_000);
         let micros = u64::try_from(elapsed)
             .unwrap_or(u64::MAX)
             .min(u64::MAX >> CLOCK_SHIFT);
@@ -249,7 +252,11 @@ impl CheckRun {
         self.journal.close(console, || self.fired().is_some())
     }
 
-    fn seal_check_verdict(&self, console: &ConsoleSession, now: Instant) -> Option<WatchdogDeadline> {
+    fn seal_check_verdict(
+        &self,
+        console: &ConsoleSession,
+        now: Instant,
+    ) -> Option<WatchdogDeadline> {
         let deadline = self.seal_verdict(now);
         if deadline.is_some() {
             self.journal.write_watchdog_marker(console);
@@ -277,7 +284,10 @@ impl CheckRun {
     fn expiry_flag(&self, state: u64, now: Instant) -> u64 {
         if self.limit.is_some_and(|limit| now >= self.started + limit) {
             RUN_EXPIRED
-        } else if self.decode_clock(state).is_some_and(|clock| now >= clock.deadline()) {
+        } else if self
+            .decode_clock(state)
+            .is_some_and(|clock| now >= clock.deadline())
+        {
             PHASE_EXPIRED
         } else {
             0
@@ -298,7 +308,10 @@ impl CheckRun {
                 return None;
             }
             let expired = state | flag;
-            match self.clock.compare_exchange(state, expired, Ordering::AcqRel, Ordering::Acquire) {
+            match self
+                .clock
+                .compare_exchange(state, expired, Ordering::AcqRel, Ordering::Acquire)
+            {
                 Ok(_) => return self.watchdog_deadline(expired),
                 Err(updated) => state = updated,
             }
@@ -421,7 +434,10 @@ impl Drop for CheckWatchdog {
     }
 }
 
-fn wait_for_check_deadline(run: &CheckRun, timing: &impl WatchdogTiming) -> Option<WatchdogDeadline> {
+fn wait_for_check_deadline(
+    run: &CheckRun,
+    timing: &impl WatchdogTiming,
+) -> Option<WatchdogDeadline> {
     loop {
         // Drop can follow a foreground expiry before the worker's next poll.
         // A published stop still belongs to this worker.
@@ -475,12 +491,17 @@ fn fire(console: &ConsoleSession, why: String, run: &Arc<CheckRun>, timing: &imp
         backstop: &|| backstop_exit(console, timing),
     };
     if let Some(backstop) = backstop {
-        if fire_with(&run.disarm, UNWIND_GRACE, &diagnostics, &FireEffects {
-            backstop: &|| {
-                unwind.send(UnwindResult::Expired).ok();
+        if fire_with(
+            &run.disarm,
+            UNWIND_GRACE,
+            &diagnostics,
+            &FireEffects {
+                backstop: &|| {
+                    unwind.send(UnwindResult::Expired).ok();
+                },
+                ..effects
             },
-            ..effects
-        }) {
+        ) {
             unwind.send(UnwindResult::Complete).ok();
         }
         backstop.join().ok();
@@ -560,7 +581,9 @@ impl WatchdogDiagnostics {
         }));
         let (kill_count, killed) = std::sync::mpsc::channel();
         let console = spawn_watchdog_worker("check-watchdog-output", move || {
-            emit(&format!("{why} - stopping the run and signalling its live descendants"));
+            emit(&format!(
+                "{why} - stopping the run and signalling its live descendants"
+            ));
             match timing.receive(&report_rx, REPORT_BUDGET) {
                 Ok(report) => emit(&report),
                 Err(RecvTimeoutError::Timeout) => emit(&format!(
@@ -595,7 +618,10 @@ fn spawn_watchdog_worker(
     name: &str,
     work: impl FnOnce() + Send + 'static,
 ) -> Option<std::thread::JoinHandle<()>> {
-    std::thread::Builder::new().name(name.into()).spawn(work).ok()
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(work)
+        .ok()
 }
 
 /// Collect a best-effort snapshot alongside shutdown. Killing can race this
@@ -612,7 +638,10 @@ fn render_in_flight(
     let mut out = if rows.is_empty() {
         "in flight during watchdog shutdown: no child process found".to_owned()
     } else {
-        format!("in flight during watchdog shutdown, {}:", output::count(rows.len(), "process"))
+        format!(
+            "in flight during watchdog shutdown, {}:",
+            output::count(rows.len(), "process")
+        )
     };
     for wait in own_waits {
         out.push_str(&format!("\n  brokkr itself {}", render_wait(wait)));
@@ -622,7 +651,12 @@ fn render_in_flight(
         let indent = "  ".repeat((row.depth + 1).min(16));
         let age = row
             .age_secs
-            .map(|secs| format!(" {}", output::format_duration(std::time::Duration::from_secs(secs))))
+            .map(|secs| {
+                format!(
+                    " {}",
+                    output::format_duration(std::time::Duration::from_secs(secs))
+                )
+            })
             .unwrap_or_default();
         out.push_str(&format!("\n{indent}{}{age} {}", row.pid, row.command));
         for wait in &row.waits_on {
@@ -639,7 +673,11 @@ fn render_wait(wait: &crate::process::inflight::LockWait) -> String {
     );
     match &wait.blocker {
         Some(blocker) => {
-            let role = if blocker.queued { "queued blocker" } else { "holder" };
+            let role = if blocker.queued {
+                "queued blocker"
+            } else {
+                "holder"
+            };
             format!(
                 "waits on a file lock on {path}, reported {role} PID {} ({})",
                 blocker.pid, blocker.command
@@ -674,7 +712,9 @@ fn backstop_exit(console: &ConsoleSession, timing: &impl WatchdogTiming) -> ! {
             let delay = cleanup_timing.now().saturating_duration_since(ending);
             let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
             // The command history requires a numeric elapsed time.
-            let elapsed_ms = process_age_ms().unwrap_or_default().saturating_sub(delay_ms);
+            let elapsed_ms = process_age_ms()
+                .unwrap_or_default()
+                .saturating_sub(delay_ms);
             let raw_args = crate::startup::cli_argv()
                 .and_then(|argv| argv.get(1..))
                 .unwrap_or_default();
@@ -722,8 +762,9 @@ fn run_backstop_cleanup(
                 console.error_forced(
                     "watchdog cleanup did not finish; the next locked command in the tree \
                  recovers any tree edit left in place",
-            );
-        }));
+                );
+            },
+        ));
     }
 }
 
@@ -745,7 +786,10 @@ mod watchdog_tests {
     #[test]
     fn every_phase_uses_the_shared_ceilings_table() {
         for phase in Phase::ALL {
-            assert_eq!(phase.ceiling(), crate::test_runner::ceilings::phase_ceiling(phase));
+            assert_eq!(
+                phase.ceiling(),
+                crate::test_runner::ceilings::phase_ceiling(phase)
+            );
         }
     }
 
@@ -762,7 +806,10 @@ mod watchdog_tests {
         let first = CheckRun::new(None);
         first.enter_phase_with_clock(Phase::Gremlins, || first.started);
         let at = first.phase_clock().expect("phase in flight").deadline();
-        let stop = WatchdogDeadline { phase: Some(Phase::Gremlins), at };
+        let stop = WatchdogDeadline {
+            phase: Some(Phase::Gremlins),
+            at,
+        };
         assert_eq!(first.poll_deadline(at), Some(stop));
         first.leave_phase();
         assert!(first.phase_clock().is_none());
@@ -773,7 +820,10 @@ mod watchdog_tests {
         assert!(second.fired().is_none());
         assert!(second.phase_clock().is_none());
         second.enter_phase_with_clock(Phase::ScriptCheck, || second.started);
-        assert_eq!(second.phase_clock().expect("phase in flight").phase, Phase::ScriptCheck);
+        assert_eq!(
+            second.phase_clock().expect("phase in flight").phase,
+            Phase::ScriptCheck
+        );
         assert!(second.seal_verdict(second.started).is_none());
         second.leave_phase();
         assert!(second.poll_deadline(second.started + limit).is_none());
@@ -807,7 +857,10 @@ mod watchdog_tests {
                 run_id: new_run_id(console),
                 ..AccountingPlan::default()
             };
-            let paths = run.journal.open(console, &root, &plan).expect("open journal");
+            let paths = run
+                .journal
+                .open(console, &root, &plan)
+                .expect("open journal");
             assert!(!run.close_journal(console));
             let (_, closed, errors) = read_journal(&paths.journal);
             assert!(closed && errors.is_empty(), "{errors:?}");
@@ -815,7 +868,13 @@ mod watchdog_tests {
             let at = if let Some(phase) = phase {
                 run.enter_phase_with_clock(phase, || run.started);
                 let at = run.phase_clock().expect("phase in flight").deadline();
-                assert_eq!(run.poll_deadline(at), Some(WatchdogDeadline { phase: Some(phase), at }));
+                assert_eq!(
+                    run.poll_deadline(at),
+                    Some(WatchdogDeadline {
+                        phase: Some(phase),
+                        at
+                    })
+                );
                 run.journal.write_watchdog_marker(console);
                 run.leave_phase();
                 at
@@ -823,8 +882,14 @@ mod watchdog_tests {
                 // The foreground can discover expiry before the worker does.
                 run.started + limit
             };
-            assert_eq!(run.seal_check_verdict(console, at), Some(WatchdogDeadline { phase, at }));
-            assert_eq!(std::fs::read(paths.journal.with_file_name("watchdog.stop")).expect("marker"), b"1");
+            assert_eq!(
+                run.seal_check_verdict(console, at),
+                Some(WatchdogDeadline { phase, at })
+            );
+            assert_eq!(
+                std::fs::read(paths.journal.with_file_name("watchdog.stop")).expect("marker"),
+                b"1"
+            );
             let (records, closed, errors) = read_journal(&paths.journal);
             assert!(closed && errors.is_empty(), "{errors:?}");
             assert_eq!(records.iter().filter(|record| matches!(
@@ -843,7 +908,12 @@ mod watchdog_tests {
         let run = Arc::new(CheckRun::new(None));
         let root = crate::test_scratch::scratch("watchdog", "firing_journal");
         let unit = BinaryUnit::of(&test_binary_for_tests("core", "lib", "core"));
-        let pair = PairId { shape: "s".into(), resolution: Resolution::Combined, unit, test: "queued".into() };
+        let pair = PairId {
+            shape: "s".into(),
+            resolution: Resolution::Combined,
+            unit,
+            test: "queued".into(),
+        };
         let plan = AccountingPlan {
             run_id: new_run_id(console),
             complete: true,
@@ -855,7 +925,12 @@ mod watchdog_tests {
                     artifacts: Vec::new(),
                     unlisted: Vec::new(),
                 },
-                ..LaneRecord::empty(LaneIdx::new(0), "lane".into(), LaneKind::Parallel, "s".into())
+                ..LaneRecord::empty(
+                    LaneIdx::new(0),
+                    "lane".into(),
+                    LaneKind::Parallel,
+                    "s".into(),
+                )
             }],
             ..AccountingPlan::default()
         };
@@ -901,8 +976,15 @@ mod watchdog_tests {
             )),
             "the firing is on the record: {records:?}"
         );
-        let queued = r.accounted.iter().find(|a| a.id.pair.test == "queued").expect("planned");
-        assert_eq!((queued.outcome, queued.detail), (Outcome::Unobserved, Some(Detail::PhaseDeadline)));
+        let queued = r
+            .accounted
+            .iter()
+            .find(|a| a.id.pair.test == "queued")
+            .expect("planned");
+        assert_eq!(
+            (queued.outcome, queued.detail),
+            (Outcome::Unobserved, Some(Detail::PhaseDeadline))
+        );
     }
 
     const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -926,7 +1008,11 @@ mod watchdog_tests {
             self.now.set(self.now.get() + wait);
         }
 
-        fn receive<T>(&self, _receiver: &Receiver<T>, wait: Duration) -> Result<T, RecvTimeoutError> {
+        fn receive<T>(
+            &self,
+            _receiver: &Receiver<T>,
+            wait: Duration,
+        ) -> Result<T, RecvTimeoutError> {
             self.waited.send(wait).ok();
             Err(RecvTimeoutError::Timeout)
         }
@@ -945,7 +1031,10 @@ mod watchdog_tests {
         let run = CheckRun::new_at(Some(limit), started);
         assert_eq!(
             wait_for_check_deadline(&run, &timing),
-            Some(WatchdogDeadline { phase: None, at: started + limit })
+            Some(WatchdogDeadline {
+                phase: None,
+                at: started + limit
+            })
         );
         assert_eq!(waits.try_iter().collect::<Vec<_>>(), [CHECK_CLOCK_POLL; 2]);
     }
@@ -972,8 +1061,15 @@ mod watchdog_tests {
             timing,
         );
         diagnostics.kill_count.send(0).expect("send kill count");
-        assert_eq!(waits.recv_timeout(TEST_WAIT).expect("report wait"), REPORT_BUDGET);
-        diagnostics.console.expect("output thread").join().expect("output finished");
+        assert_eq!(
+            waits.recv_timeout(TEST_WAIT).expect("report wait"),
+            REPORT_BUDGET
+        );
+        diagnostics
+            .console
+            .expect("output thread")
+            .join()
+            .expect("output finished");
         drop(release_report);
         let lines: Vec<_> = lines.into_iter().collect();
         assert_eq!(lines.len(), 3);
@@ -1012,16 +1108,27 @@ mod watchdog_tests {
                         control_tx.send(("wait", delay)).expect("send wait");
                         now.set(now.get() + delay);
                     },
-                    shutdown: &|| control_tx.send(("shutdown", Duration::ZERO)).expect("send shutdown"),
+                    shutdown: &|| {
+                        control_tx
+                            .send(("shutdown", Duration::ZERO))
+                            .expect("send shutdown");
+                    },
                     kill: &|| {
-                        control_tx.send(("kill", Duration::ZERO)).expect("send kill");
+                        control_tx
+                            .send(("kill", Duration::ZERO))
+                            .expect("send kill");
                         1
                     },
-                    backstop: &|| control_tx.send(("backstop", Duration::ZERO)).expect("send backstop"),
+                    backstop: &|| {
+                        control_tx
+                            .send(("backstop", Duration::ZERO))
+                            .expect("send backstop");
+                    },
                 },
             );
         });
-        let mut started = [(); 3].map(|()| started_rx.recv_timeout(TEST_WAIT).expect("sink started"));
+        let mut started =
+            [(); 3].map(|()| started_rx.recv_timeout(TEST_WAIT).expect("sink started"));
         started.sort_unstable();
         assert_eq!(started, ["journal", "output", "report"]);
         for event in [
@@ -1035,7 +1142,9 @@ mod watchdog_tests {
             ("backstop", Duration::ZERO),
         ] {
             assert_eq!(
-                control_rx.recv_timeout(TEST_WAIT).expect("timer progressed"),
+                control_rx
+                    .recv_timeout(TEST_WAIT)
+                    .expect("timer progressed"),
                 event
             );
         }
@@ -1062,7 +1171,8 @@ mod watchdog_tests {
             run_backstop_cleanup(&console, BACKSTOP_CLEANUP_BUDGET, &timing, notice, cleanup);
             exiting.send(()).expect("exiting");
         });
-        let mut started = [(); 2].map(|()| started_rx.recv_timeout(TEST_WAIT).expect("sink started"));
+        let mut started =
+            [(); 2].map(|()| started_rx.recv_timeout(TEST_WAIT).expect("sink started"));
         started.sort_unstable();
         assert_eq!(started, ["cleanup", "notice"]);
         assert_eq!(
@@ -1092,7 +1202,10 @@ mod watchdog_tests {
         // field or unit (ticks read as seconds, say) overshoots that by
         // orders of magnitude.
         let age = process_age_ms();
-        assert!(age.is_some_and(|age| age < 24 * 3600 * 1000), "age {age:?}ms");
+        assert!(
+            age.is_some_and(|age| age < 24 * 3600 * 1000),
+            "age {age:?}ms"
+        );
     }
 
     /// The report nests children under their parents and puts a lock wait
@@ -1101,18 +1214,42 @@ mod watchdog_tests {
     fn in_flight_report_names_the_waiter_the_lock_and_its_holder() {
         use crate::process::inflight::{InFlight, LockBlocker, LockWait};
         let rows = vec![
-            InFlight { depth: 0, pid: 10, age_secs: Some(120), command: "cargo metadata --no-deps".into(),
+            InFlight {
+                depth: 0,
+                pid: 10,
+                age_secs: Some(120),
+                command: "cargo metadata --no-deps".into(),
                 waits_on: vec![LockWait {
                     path: Some("/c/.package-cache".into()),
-                    blocker: Some(LockBlocker { pid: 20, command: "cargo miri test".into(), queued: false }),
-                }] },
-            InFlight { depth: 0, pid: 11, age_secs: None, command: "sh -c cargo miri test".into(), waits_on: Vec::new() },
-            InFlight { depth: 1, pid: 20, age_secs: Some(119), command: "cargo miri test".into(), waits_on: Vec::new() },
+                    blocker: Some(LockBlocker {
+                        pid: 20,
+                        command: "cargo miri test".into(),
+                        queued: false,
+                    }),
+                }],
+            },
+            InFlight {
+                depth: 0,
+                pid: 11,
+                age_secs: None,
+                command: "sh -c cargo miri test".into(),
+                waits_on: Vec::new(),
+            },
+            InFlight {
+                depth: 1,
+                pid: 20,
+                age_secs: Some(119),
+                command: "cargo miri test".into(),
+                waits_on: Vec::new(),
+            },
         ];
         let text = render_in_flight(&rows, &[]);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[0], "in flight during watchdog shutdown, 3 processes:");
-        assert!(lines[1].starts_with("  10 ") && lines[1].ends_with(" cargo metadata --no-deps"), "{text}");
+        assert!(
+            lines[1].starts_with("  10 ") && lines[1].ends_with(" cargo metadata --no-deps"),
+            "{text}"
+        );
         assert_eq!(
             lines[2],
             "    waits on a file lock on /c/.package-cache, reported holder PID 20 (cargo miri test)"
@@ -1129,9 +1266,15 @@ mod watchdog_tests {
     fn phase_time_left_counts_down_from_the_ceiling() {
         let ceiling = Phase::ScriptCheck.ceiling();
         let started = Instant::now();
-        let clock = PhaseClock { phase: Phase::ScriptCheck, started };
+        let clock = PhaseClock {
+            phase: Phase::ScriptCheck,
+            started,
+        };
         assert_eq!(clock.time_left(started), ceiling);
         assert_eq!(clock.time_left(started + ceiling / 2), ceiling / 2);
-        assert_eq!(clock.time_left(started + ceiling + Duration::from_secs(1)), Duration::ZERO);
+        assert_eq!(
+            clock.time_left(started + ceiling + Duration::from_secs(1)),
+            Duration::ZERO
+        );
     }
 }

@@ -43,6 +43,7 @@ impl From<DevError> for TestPhaseFailure {
 /// that recorded as a termination too, so its planned executions read as
 /// unobserved for a stated reason. `stop` receives the termination that
 /// decided the phase, when one did.
+#[allow(clippy::too_many_lines)]
 fn run_test_phase(
     console: &ConsoleSession,
     t: &TestPhaseArgs<'_>,
@@ -137,7 +138,9 @@ fn run_test_phase(
                 commands,
                 certifying,
             },
-            prepared.and_then(|p| p.get(lane_idx)).and_then(Option::as_ref),
+            prepared
+                .and_then(|p| p.get(lane_idx))
+                .and_then(Option::as_ref),
             &owners,
             &tap,
             timings.as_deref_mut(),
@@ -163,10 +166,18 @@ fn run_test_phase(
             console.error(&format!(
                 "test {}: {}",
                 sweep.label,
-                describe_sweep(sweep, true, attempt.selection(), attempt.described_features())
+                describe_sweep(
+                    sweep,
+                    true,
+                    attempt.selection(),
+                    attempt.described_features()
+                )
             ));
-            let attempted =
-                |l: usize| selection.entry(LaneIdx::new(l)).is_some_and(|entry| entry.attempt().is_some());
+            let attempted = |l: usize| {
+                selection
+                    .entry(LaneIdx::new(l))
+                    .is_some_and(|entry| entry.attempt().is_some())
+            };
             let decisive = record_phase_stop(i, sweeps.len(), &e, &tap, attempted);
             let label = |l: usize| sweeps.get(l).map(|s| s.label.clone());
             *stop = decisive.as_ref().map(|d| TerminationSummary::of(d, label));
@@ -229,7 +240,11 @@ fn record_phase_stop(
 
 /// The lanes a fail-fast at `failed` stops: every later one the phase would
 /// have attempted.
-fn fail_fast_casualties(failed: usize, lanes: usize, attempted: impl Fn(usize) -> bool) -> Vec<usize> {
+fn fail_fast_casualties(
+    failed: usize,
+    lanes: usize,
+    attempted: impl Fn(usize) -> bool,
+) -> Vec<usize> {
     (failed + 1..lanes).filter(|&l| attempted(l)).collect()
 }
 
@@ -274,7 +289,8 @@ fn build_lane_support(
     env: &LaneEnv,
     owners: &OwnerIndex,
 ) -> Result<Vec<SupportArtifact>, DevError> {
-    let support_args = ForwardedArgs::parse(a.extra_args).support_config_args(sweep, &env.config_args);
+    let support_args =
+        ForwardedArgs::parse(a.extra_args).support_config_args(sweep, &env.config_args);
     let mut support: Vec<SupportArtifact> = Vec::new();
     for req in a.attempt.support() {
         support.extend(run_sweep_pre_build(
@@ -322,7 +338,10 @@ fn run_test_lane(
     let prepared = match prepared {
         Some(p) if p.prepare_failed.is_some() => {
             if let Some(f) = &p.prepare_failed
-                && matches!(lane_kind(sweep), LaneKind::Parallel | LaneKind::Isolated | LaneKind::Nextest)
+                && matches!(
+                    lane_kind(sweep),
+                    LaneKind::Parallel | LaneKind::Isolated | LaneKind::Nextest
+                )
             {
                 return Err(f.report(console));
             }
@@ -355,14 +374,23 @@ fn run_test_lane(
     };
     allow_notes.report(console, sweep, env.allow_placement.as_ref());
     let kind = lane_kind(sweep);
-    let needs_selection = matches!(kind, LaneKind::Parallel | LaneKind::Isolated | LaneKind::Nextest);
+    let needs_selection = matches!(
+        kind,
+        LaneKind::Parallel | LaneKind::Isolated | LaneKind::Nextest
+    );
     // Preparation used this Cargo config snapshot for its shim decision.
     // Reuse it for the route and the launch so a second discovery cannot
     // change the answer between listing and execution.
     let decide_shim = || {
-        if sweep.lane_exec().threads().is_some_and(crate::profile::Threads::is_cargo_mediated) {
+        if sweep
+            .lane_exec()
+            .threads()
+            .is_some_and(crate::profile::Threads::is_cargo_mediated)
+        {
             SerialShim::CargoThreaded
-        } else if let Some(reason) = serial_shim_fallback_with_config(&forwarded, &env.launch_config) {
+        } else if let Some(reason) =
+            serial_shim_fallback_with_config(&forwarded, &env.launch_config)
+        {
             SerialShim::Unavailable(reason)
         } else if let Some(host) = env.launch_config.host.clone() {
             SerialShim::Attach { host }
@@ -370,8 +398,7 @@ fn run_test_lane(
             SerialShim::Unavailable("host target could not be determined".into())
         }
     };
-    let shim = matches!(kind, LaneKind::Serial | LaneKind::DocOnly)
-        .then(decide_shim);
+    let shim = matches!(kind, LaneKind::Serial | LaneKind::DocOnly).then(decide_shim);
     // A stop during the reads ends the lane as a stop, not as drift.
     let snapshot_holds = |p: &PreparedLane| -> Result<bool, DevError> {
         match p.snapshot.as_ref() {
@@ -515,4 +542,3 @@ fn run_test_lane(
         ),
     }
 }
-
