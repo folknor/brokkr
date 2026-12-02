@@ -16,8 +16,8 @@ use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use super::lua::{MAX_STRING_BYTES, Value};
 pub(super) use super::store::MAX_RECORD_DEPTH as MAX_DEPTH;
 
-crate::policy::declare! {
-    JSON_POLICIES in "src/bench/json.rs" {
+brokkr_policy::declare! {
+    pub(crate) JSON_POLICIES in "src/bench/json.rs" {
         /// The largest text `json.encode` produces. It must fit in a Lua string.
         pub(crate) const MAX_ENCODED: Bytes(usize) = 16 * 1024 * 1024;
         "Encoded bench JSON byte cap";

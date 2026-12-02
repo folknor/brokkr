@@ -22,8 +22,8 @@ use crate::error::{DevError, WaitFailure};
 use crate::output::{CapturedOutput, Ending};
 use crate::process::{child_wait, pipe_capture};
 
-crate::policy::declare! {
-    LISTING_POLICIES in "src/test_runner/run.rs" {
+brokkr_policy::declare! {
+    pub(crate) LISTING_POLICIES in "src/test_runner/run.rs" {
         const LISTING_POLL: Milliseconds = 10;
         "Direct harness listing exit poll interval";
         const PRESENTATION_QUEUE: Count(usize) = 4096;

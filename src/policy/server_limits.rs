@@ -1,7 +1,7 @@
 //! Tunable defaults for policy::server_limits, shared with the CLI policy index.
 
-crate::policy::declare! {
-    SERVER_LIMITS_POLICIES in "src/bin/results_server/main.rs" {
+brokkr_policy::declare! {
+    pub(crate) SERVER_LIMITS_POLICIES in "src/bin/results_server/main.rs" {
         pub(crate) const DEFAULT_CONNECTIONS: Count(usize) = 256;
         "Results server connection cap";
         pub(crate) const DEFAULT_IN_FLIGHT: Count(usize) = 64;

@@ -11,12 +11,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::{LockInfo, LockState};
-use brokkr_lock::AuthHash;
 use crate::pending_lock::{self, LockAccess, PublishError, open_lock, try_shared};
+use brokkr_lock::AuthHash;
 use brokkr_lock::{LockLayout, PrivateDir};
 
-crate::policy::declare! {
-    RECORD_POLICIES in "src/lock/record.rs" {
+brokkr_policy::declare! {
+    pub(crate) RECORD_POLICIES in "src/lock/record.rs" {
         // Allow room for escaped argv and a large child census.
         const MAX_LOCK_RECORD_BYTES: Bytes(usize) = 32 * 1024 * 1024;
         "Holder lock record size cap";

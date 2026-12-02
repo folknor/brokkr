@@ -91,8 +91,8 @@ pub(crate) struct Compiled {
     must_scan: Vec<PathBuf>,
 }
 
-crate::policy::declare! {
-    TEXTLINT_POLICIES in "src/textlint.rs" {
+brokkr_policy::declare! {
+    pub(crate) TEXTLINT_POLICIES in "src/textlint.rs" {
         /// Maximum character count in one rendered source line. This is a presentation
         /// bound shared by every rule, not a per-project matching option.
         const DISPLAY_CAP: Chars(usize) = 200;

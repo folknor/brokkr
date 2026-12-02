@@ -820,8 +820,8 @@ pub struct SidecarSummary {
     pub(crate) clock: ClockOutliers,
 }
 
-crate::policy::declare! {
-    SIDECAR_POLICIES in "src/sidecar.rs" {
+brokkr_policy::declare! {
+    pub(crate) SIDECAR_POLICIES in "src/sidecar.rs" {
         /// Slack past a run's wall before a record's stamp counts as outside the run.
         /// A writer on the contract clock stamps a record before it exits, and brokkr
         /// stamps the wall at or after the exit from an `Instant` taken before the

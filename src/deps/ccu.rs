@@ -36,8 +36,8 @@ const TOOL: &str = "ccu";
 // `run()` consumes the entries in order, pairing them with its success results
 // and emitting skipped outcomes for them on failure.
 const PHASES: [Phase; 2] = [Phase::Outdated, Phase::Stale];
-crate::policy::declare! {
-    CCU_POLICIES in "src/deps/ccu.rs" {
+brokkr_policy::declare! {
+    pub(crate) CCU_POLICIES in "src/deps/ccu.rs" {
         /// Wall-clock ceiling on the `ccu` call. It is a network client, and a
         /// stalled registry connection otherwise hangs `brokkr deps` indefinitely.
         /// Generous on purpose: a large workspace issues one registry query per

@@ -84,8 +84,8 @@ use crate::error::DevError;
 use crate::output;
 use crate::rustflags::{self, EffectiveEnv};
 
-crate::policy::declare! {
-    EVALUATION_POLICIES in "src/cargo_env.rs" {
+brokkr_policy::declare! {
+    pub(crate) EVALUATION_POLICIES in "src/cargo_env.rs" {
         const EVAL_DEADLINE: Seconds = 30;
             "Cargo environment wall ceiling per evaluation";
         const STDOUT_LIMIT: Bytes = 4096;

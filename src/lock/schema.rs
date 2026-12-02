@@ -459,11 +459,7 @@ impl Record {
         write_version(out)?;
         self.identity.write_process(out)?;
         write_acq(out, self.acq_id.as_ref())?;
-        text(
-            out,
-            AUTH,
-            self.auth.as_ref().map_or("", AuthHash::as_str),
-        )?;
+        text(out, AUTH, self.auth.as_ref().map_or("", AuthHash::as_str))?;
         writeln!(out, "{DRAINING}={}", u8::from(self.draining))?;
         number(
             out,

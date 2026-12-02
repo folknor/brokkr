@@ -173,8 +173,8 @@ where
     result
 }
 
-crate::policy::declare! {
-    PROCGROUP_POLICIES in "src/test_runner/procgroup.rs" {
+brokkr_policy::declare! {
+    pub(crate) PROCGROUP_POLICIES in "src/test_runner/procgroup.rs" {
         /// Grace for the listing and test output drains to reach EOF after the child
         /// exits. It starts after the child clocks stop and reads do not refresh it.
         pub(super) const DRAIN_GRACE: Seconds = 2;

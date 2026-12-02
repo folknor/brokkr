@@ -11,8 +11,8 @@ use crate::output::ConsoleSession;
 
 use super::pidfd::{self, PidfdWait};
 
-crate::policy::declare! {
-    CHILD_WAIT_POLICIES in "src/process/child_wait.rs" {
+brokkr_policy::declare! {
+    pub(crate) CHILD_WAIT_POLICIES in "src/process/child_wait.rs" {
         const REAP_GRACE: Seconds = 2;
         "Child reap grace after SIGKILL";
         const REAP_POLL: Milliseconds = 50;

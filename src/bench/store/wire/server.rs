@@ -6,8 +6,8 @@ use super::{Acknowledgement, Answer, Envelope, Failure, Kind, PROTOCOL_VERSION, 
 /// The one route: `POST` a [`Request`], or `GET` the server's identity.
 pub const PATH: &str = "/bench";
 
-crate::policy::declare! {
-    WIRE_SERVER_POLICIES in "src/bench/store/wire/server.rs" {
+brokkr_policy::declare! {
+    pub(crate) WIRE_SERVER_POLICIES in "src/bench/store/wire/server.rs" {
         /// The largest request body the server reads. A larger document is
         /// publishable to a local store but refused remotely as `too_large`.
         pub const MAX_REQUEST_BYTES: Bytes(u64) = 256 << 20;

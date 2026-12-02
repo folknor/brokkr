@@ -39,8 +39,8 @@ use super::observe::{Observed, parse_exec, sanitize};
 use super::report::{CgroupRow, Inventory, ProcRow, SampleCounts, SampleView};
 use crate::child_env::EXEC_ENV;
 
-crate::policy::declare! {
-    COLLECTOR_POLICIES in "src/lock/collector.rs" {
+brokkr_policy::declare! {
+    pub(crate) COLLECTOR_POLICIES in "src/lock/collector.rs" {
         /// Time between a sample's two scans.
         pub(crate) const SAMPLE_GAP: Milliseconds = 250;
         "Lock status process sampling interval";

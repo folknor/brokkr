@@ -129,8 +129,8 @@ fn present_stamp<'de, D: serde::Deserializer<'de>>(
     serde_json::Value::deserialize(deserializer).map(Some)
 }
 
-crate::policy::declare! {
-    WIRE_POLICIES in "src/bench/store/wire.rs" {
+brokkr_policy::declare! {
+    pub(crate) WIRE_POLICIES in "src/bench/store/wire.rs" {
         /// How long the server keeps one connection, head to the last byte of its
         /// answer. The client has its own whole-operation deadline.
         #[allow(dead_code, reason = "the HTTP server enforces the connection deadline")]

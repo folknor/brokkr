@@ -49,8 +49,8 @@ const BROWSER_CACHE_ENV: &str = "PUPPETEER_CACHE_DIR";
 const ACTIVE_RUNTIME: &str = ".active-runtime";
 const READY: &[u8] = b"ready\n";
 
-crate::policy::declare! {
-    LITEHTML_RUNTIME_POLICIES in "src/litehtml/runtime.rs" {
+brokkr_policy::declare! {
+    pub(crate) LITEHTML_RUNTIME_POLICIES in "src/litehtml/runtime.rs" {
         const PNPM_INSTALL_DEADLINE: Seconds = 600;
         "Litehtml package install deadline";
         const CHROME_INSTALL_DEADLINE: Seconds = 600;

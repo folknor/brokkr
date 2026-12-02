@@ -23,8 +23,8 @@ use std::path::{Path, PathBuf};
 
 use crate::error::DevError;
 
-crate::policy::declare! {
-    WORKTREE_LFS_POLICIES in "src/worktree_lfs.rs" {
+brokkr_policy::declare! {
+    pub(crate) WORKTREE_LFS_POLICIES in "src/worktree_lfs.rs" {
         /// The exclusive size limit for pointer text in the Git LFS v1 spec.
         const POINTER_LIMIT: Bytes(u64) = 1024;
         "Git LFS pointer size cutoff";

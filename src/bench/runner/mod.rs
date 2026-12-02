@@ -229,8 +229,8 @@ fn run_tests(console: &ConsoleSession, detection: &Detection) -> Result<(), DevE
     Err(DevError::ReportedDiagnostic(console.report_errors(lines)))
 }
 
-crate::policy::declare! {
-    BENCH_RUNNER_POLICIES in "src/bench/runner/mod.rs" {
+brokkr_policy::declare! {
+    pub(crate) BENCH_RUNNER_POLICIES in "src/bench/runner/mod.rs" {
         /// The stdout and stderr preview a script sees of each child, in bytes.
         pub(crate) const PREVIEW_BYTES: Bytes(usize) = 1024 * 1024;
         "Bench result preview cap";

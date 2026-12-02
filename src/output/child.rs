@@ -30,8 +30,8 @@ use crate::process::{
 };
 use crate::shutdown::ChildIsolation;
 
-crate::policy::declare! {
-    CHILD_POLICIES in "src/output/child.rs" {
+brokkr_policy::declare! {
+    pub(crate) CHILD_POLICIES in "src/output/child.rs" {
         const DEFAULT_CAPTURE_BYTES: Bytes(usize) = 16 * 1024 * 1024;
         "Plain child capture cap per stream";
         const CARGO_CAPTURE_BYTES: Bytes(usize) = 128 * 1024 * 1024;

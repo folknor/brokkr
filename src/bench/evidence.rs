@@ -65,8 +65,8 @@ pub(crate) fn open_store(path: &Path) -> Result<store::Store, DevError> {
     })
 }
 
-crate::policy::declare! {
-    EVIDENCE_POLICIES in "src/bench/evidence.rs" {
+brokkr_policy::declare! {
+    pub(crate) EVIDENCE_POLICIES in "src/bench/evidence.rs" {
         /// The displayed stderr budget, including escapes and omission markers.
         pub(super) const STDERR_DISPLAY_CHARS: Chars(usize) = 2000;
         "Bench stderr display excerpt";

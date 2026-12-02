@@ -11,8 +11,8 @@
 //! Malformed records stay visible and block decisions that require certainty.
 
 use crate::output::ConsoleSession;
-crate::policy::declare! {
-    REGISTRY_POLICIES in "src/serve/registry.rs" {
+brokkr_policy::declare! {
+    pub(crate) REGISTRY_POLICIES in "src/serve/registry.rs" {
         const TOKEN_PREFIX_BYTES: Bytes(usize) = 8;
         "Displayed serve stop ID prefix length";
     }
@@ -31,10 +31,10 @@ use std::time::Duration;
 use crate::clean::layout::ProjectState;
 use crate::fs_probe::{LeafSymlinks, open_regular};
 use crate::lockfile::schema::{Fields, ProcessScope, Scope as ProjectScope, decode_path};
-use brokkr_lock::RunToken;
 use crate::lockfile::unescape_value;
 use crate::pending_lock::PENDING_EXT;
 use crate::process::{HostScope, Pid, ProcIdentity, StartTicks};
+use brokkr_lock::RunToken;
 
 use super::Deadline;
 

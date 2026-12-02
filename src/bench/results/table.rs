@@ -6,8 +6,8 @@ use super::{
     stored_as, timestamp, verdict,
 };
 
-crate::policy::declare! {
-    RESULT_TABLE_POLICIES in "src/bench/results/table.rs" {
+brokkr_policy::declare! {
+    pub(crate) RESULT_TABLE_POLICIES in "src/bench/results/table.rs" {
         /// Widest a params or env cell grows before it is cut with `...`.
         const CELL_MAX: Chars(usize) = 40;
         "Bench results cell width";

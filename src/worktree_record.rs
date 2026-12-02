@@ -54,8 +54,8 @@ use std::time::SystemTime;
 
 use crate::error::DevError;
 
-crate::policy::declare! {
-    WORKTREE_RECORD_POLICIES in "src/worktree_record.rs" {
+brokkr_policy::declare! {
+    pub(crate) WORKTREE_RECORD_POLICIES in "src/worktree_record.rs" {
         /// Default number of worktrees kept per project.
         ///
         /// Chosen for the *heaviest* dependency graph rather than the lightest. A cold

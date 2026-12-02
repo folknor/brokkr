@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags};
 
-crate::policy::declare! {
-    SQLITE_POLICIES in "src/sqlite.rs" {
+brokkr_policy::declare! {
+    pub(crate) SQLITE_POLICIES in "src/sqlite.rs" {
         const BUSY_TIMEOUT: Seconds = 5;
         "SQLite busy wait";
     }

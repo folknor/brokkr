@@ -1,8 +1,8 @@
 use crate::output::ConsoleSession;
 use std::collections::HashSet;
 
-crate::policy::declare! {
-    LITEHTML_CONFIG_POLICIES in "src/config_parts/project_config/litehtml.rs" {
+brokkr_policy::declare! {
+    pub(crate) LITEHTML_CONFIG_POLICIES in "src/config_parts/project_config/litehtml.rs" {
         const DEFAULT_FALLBACK_ASPECT_RATIO: Ratio(f64) = 2.0;
         "Litehtml placeholder fallback aspect ratio" => "litehtml.fallback_aspect_ratio";
     }

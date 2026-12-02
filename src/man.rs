@@ -230,8 +230,8 @@ fn no_color() -> bool {
     crate::startup::var_os("NO_COLOR").is_some() || !crate::output::stdout_is_terminal()
 }
 
-crate::policy::declare! {
-    MAN_POLICIES in "src/man.rs" {
+brokkr_policy::declare! {
+    pub(crate) MAN_POLICIES in "src/man.rs" {
         /// A doc with at least this many `##` sections is indexed rather than dumped
         /// when no section is named. Below it, the whole doc is short enough to be its
         /// own index and an extra hop would just be in the way.

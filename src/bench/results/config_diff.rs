@@ -4,8 +4,8 @@
 
 use super::super::config_snapshot::{Snapshot, Table};
 
-crate::policy::declare! {
-    CONFIG_DIFF_POLICIES in "src/bench/results/config_diff.rs" {
+brokkr_policy::declare! {
+    pub(crate) CONFIG_DIFF_POLICIES in "src/bench/results/config_diff.rs" {
         /// Paths shown before the rest are counted.
         const SHOWN: Count(usize) = 6;
         "Bench resolved config change preview count";

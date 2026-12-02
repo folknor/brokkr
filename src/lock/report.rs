@@ -69,8 +69,8 @@ const PROC_INVENTORY: &str = "x1.proc_inventory";
 const RSS_MISSING: &str = "x1.rss_missing";
 const PROC_RSS_MISSING: &str = "x1.proc_rss_missing";
 
-crate::policy::declare! {
-    REPORT_POLICIES in "src/lock/report.rs" {
+brokkr_policy::declare! {
+    pub(crate) REPORT_POLICIES in "src/lock/report.rs" {
         /// Most bytes the extension may add to a reply.
         const EXT_BUDGET: Bytes(usize) = 24 * 1024;
         "Lock status extension cap";

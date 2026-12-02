@@ -20,8 +20,8 @@
 //! one stored run names every slot planned.
 
 use crate::output::ConsoleSession;
-crate::policy::declare! {
-    BENCH_ROUND_POLICIES in "src/bench/runner/rounds/mod.rs" {
+brokkr_policy::declare! {
+    pub(crate) BENCH_ROUND_POLICIES in "src/bench/runner/rounds/mod.rs" {
         const DEFAULT_CELL_ITERATIONS: Count(u32) = 1;
         "Bench round cell iteration count" => "bench --iterations";
     }

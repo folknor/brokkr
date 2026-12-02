@@ -749,8 +749,8 @@ fn error_detail(e: &DevError) -> String {
     }
 }
 
-crate::policy::declare! {
-    PARALLEL_POLICIES in "src/check_cmd/parallel.rs" {
+brokkr_policy::declare! {
+    pub(crate) PARALLEL_POLICIES in "src/check_cmd/parallel.rs" {
         /// How much of a signal-killed binary's stderr its failure block shows.
         const SIGNAL_STDERR_LINES: Lines(usize) = 40;
         "Signal crash stderr tail";

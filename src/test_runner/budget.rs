@@ -1,7 +1,7 @@
 //! Cancellable admission for parallel test slots and test-plan hash reads.
 
-crate::policy::declare! {
-    BUDGET_POLICIES in "src/test_runner/budget.rs" {
+brokkr_policy::declare! {
+    pub(crate) BUDGET_POLICIES in "src/test_runner/budget.rs" {
         const SLOT_POLL: Milliseconds = 100;
         "Test slot admission poll";
     }

@@ -26,8 +26,8 @@
 //! doc-only rule checks, whose verdict `cmd_check` raises after the
 //! convention phases and re-reads at the build boundary.
 
-crate::policy::declare! {
-    CHECK_PLAN_POLICIES in "src/check_cmd/check_plan.rs" {
+brokkr_policy::declare! {
+    pub(crate) CHECK_PLAN_POLICIES in "src/check_cmd/check_plan.rs" {
         const MAX_ARGS: Count(usize) = 8;
         "Diagnostic argument preview count";
         const MAX_ARG_CHARS: Chars(usize) = 80;

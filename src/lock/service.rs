@@ -50,6 +50,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::error::{AcquireRefusal, DevError, LockError};
+use crate::lockfile::LockInfo;
 use crate::lockfile::collector::Collector;
 use crate::lockfile::observe::Observed;
 use crate::lockfile::report::Extension;
@@ -57,13 +58,12 @@ use crate::lockfile::schema::{
     Fields, Identity, optional, parse_bool, write_acq, write_progress, write_version,
 };
 use brokkr_lock::AcqId;
-use crate::lockfile::LockInfo;
 use brokkr_lock::{LockLayout, PrivateDir};
 
 use super::termination;
 
-crate::policy::declare! {
-    SERVICE_POLICIES in "src/lock/service.rs" {
+brokkr_policy::declare! {
+    pub(crate) SERVICE_POLICIES in "src/lock/service.rs" {
         /// Longest request line accepted. `stop <32 hex>` is 37 bytes.
         const MAX_REQUEST: Bytes(usize) = 256;
         "Lock control socket request cap";

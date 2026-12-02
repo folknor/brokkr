@@ -115,8 +115,8 @@ pub(crate) const RUNNER_ARG: &str = "__brokkr_harness_shim";
 const ROLE_HARNESS: u8 = b'H';
 const ROLE_RUSTDOC: u8 = b'D';
 
-crate::policy::declare! {
-    HARNESS_SHIM_POLICIES in "src/test_runner/harness_shim.rs" {
+brokkr_policy::declare! {
+    pub(crate) HARNESS_SHIM_POLICIES in "src/test_runner/harness_shim.rs" {
         /// How long the listener waits for a connected shim's handshake. The shim
         /// writes it before it reads anything, so a peer that sends nothing is not one.
         const HELLO_TIMEOUT: Seconds = 5;

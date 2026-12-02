@@ -8,8 +8,8 @@
 
 use serde::{Deserialize, Serialize};
 
-crate::policy::declare! {
-    SCHEDULE_POLICIES in "src/bench/store/schedule.rs" {
+brokkr_policy::declare! {
+    pub(crate) SCHEDULE_POLICIES in "src/bench/store/schedule.rs" {
         /// The most rounds a plan holds: far past any comparison, and small enough
         /// that a reader may walk every slot.
         pub const MAX_ROUNDS: Count(u32) = 10_000;

@@ -29,8 +29,8 @@ use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 
 use crate::bench::store::{CacheFile, CacheMode};
 
-crate::policy::declare! {
-    CACHE_POLICIES in "src/bench/cache.rs" {
+brokkr_policy::declare! {
+    pub(crate) CACHE_POLICIES in "src/bench/cache.rs" {
         /// Bytes of a file one scan window maps.
         const SCAN_WINDOW: Bytes(u64) = 1 << 30;
         "Page residency scan window";

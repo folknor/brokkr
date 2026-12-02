@@ -161,8 +161,8 @@ fn write_data(bytes: &[u8]) -> io::Result<()> {
     out.flush()
 }
 
-crate::policy::declare! {
-    CONSOLE_POLICIES in "src/output/console.rs" {
+brokkr_policy::declare! {
+    pub(crate) CONSOLE_POLICIES in "src/output/console.rs" {
         /// The longest status line drawn, in chars. The line is transient and is
         /// never read back, so a fixed cap is enough to keep it from wrapping on an
         /// ordinary terminal (a wrapped line cannot be cleared with one `\r`).

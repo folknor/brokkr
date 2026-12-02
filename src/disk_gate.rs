@@ -24,8 +24,8 @@ use crate::output;
 use crate::output::child::{CaptureCap, ProbeFailure};
 use crate::process::spawn::FullEnv;
 
-crate::policy::declare! {
-    DISK_GATE_POLICIES in "src/disk_gate.rs" {
+brokkr_policy::declare! {
+    pub(crate) DISK_GATE_POLICIES in "src/disk_gate.rs" {
         /// Refuse a checked destination below this share available to the caller.
         pub(crate) const MIN_FREE_PERCENT: Percent(u64) = 5;
         "Build minimum free space";

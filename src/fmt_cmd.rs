@@ -163,8 +163,7 @@ mod tests {
             "include! is closed; give the file a module or a crate: {:?}",
             wiring.including
         );
-        let expected =
-            BTreeSet::from([(HELPER_ALIAS.0.to_owned(), HELPER_ALIAS.1.to_owned())]);
+        let expected = BTreeSet::from([(HELPER_ALIAS.0.to_owned(), HELPER_ALIAS.1.to_owned())]);
         assert_eq!(
             wiring.aliased, expected,
             "cfg(false) path aliases differ from the launch helper's"

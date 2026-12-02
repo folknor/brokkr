@@ -847,8 +847,8 @@ impl Claim {
     }
 }
 
-crate::policy::declare! {
-    CONFIG_PARSER_POLICIES in "src/config_parts/check.rs" {
+brokkr_policy::declare! {
+    pub(crate) CONFIG_PARSER_POLICIES in "src/config_parts/check.rs" {
         /// Shortest test-name substring a `skip` / `only` filter may carry.
         ///
         /// A very short substring is a substring of nearly every test name, so it

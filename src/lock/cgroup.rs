@@ -53,13 +53,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use brokkr_lock::AcqId;
 use crate::host::storage::mountinfo;
+use brokkr_lock::AcqId;
 
 const PREFIX: &str = "brokkr-";
 const OWNER_ATTR: &CStr = c"user.brokkr.acquisition-v1";
-crate::policy::declare! {
-    CGROUP_POLICIES in "src/lock/cgroup.rs" {
+brokkr_policy::declare! {
+    pub(crate) CGROUP_POLICIES in "src/lock/cgroup.rs" {
         const MAX_MEMBER_PIDS: Count(usize) = 65_536;
         "Cgroup member PID cap";
         const MAX_MEMBER_DEPTH: Count(usize) = 8;

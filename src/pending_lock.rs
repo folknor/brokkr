@@ -10,8 +10,8 @@ use std::time::SystemTime;
 
 /// The staging suffix for a lock file that has yet to be published.
 pub(crate) const PENDING_EXT: &str = "pending";
-crate::policy::declare! {
-    PENDING_LOCK_POLICIES in "src/pending_lock.rs" {
+brokkr_policy::declare! {
+    pub(crate) PENDING_LOCK_POLICIES in "src/pending_lock.rs" {
         const PENDING_GRACE: Seconds = 60;
         "Pending lock artifact grace";
     }

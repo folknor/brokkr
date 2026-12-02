@@ -217,6 +217,7 @@ name = "brokkr"
 version = "0.1.0"
 dependencies = [
  "brokkr-lock",
+ "brokkr-policy",
  "camino",
  "clap",
  "dellingr",
@@ -255,6 +256,13 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "xxhash-rust",
+]
+
+[[package]]
+name = "brokkr-policy"
+version = "0.1.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

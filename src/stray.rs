@@ -21,8 +21,8 @@ use crate::output;
 pub(crate) use crate::process::ReaperExemptions;
 use crate::process::{ProcIdentity, ProcStat, REAP_SAMPLE_LIMIT, ReapFailures};
 
-crate::policy::declare! {
-    STRAY_POLICIES in "src/stray.rs" {
+brokkr_policy::declare! {
+    pub(crate) STRAY_POLICIES in "src/stray.rs" {
         // Classification must reach a proven ancestry boundary. Expansion is a
         // separate best-effort policy: stop following a root after 64 edges while
         // retaining the independently classified roots deeper in the tree.

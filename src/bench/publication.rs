@@ -6,8 +6,8 @@
 //! uncertain across later refusals, since the earlier attempt may commit.
 
 use crate::output::ConsoleSession;
-crate::policy::declare! {
-    PUBLICATION_POLICIES in "src/bench/publication.rs" {
+brokkr_policy::declare! {
+    pub(crate) PUBLICATION_POLICIES in "src/bench/publication.rs" {
         const LOCAL_WINDOW: Seconds = 3600;
         "Local bench publication admission window";
         const PUBLISH_WINDOW: Seconds = 120;

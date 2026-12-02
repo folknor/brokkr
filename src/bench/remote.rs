@@ -17,8 +17,8 @@ use crate::error::DevError;
 #[path = "../bin/results_server/endpoint.rs"]
 pub(crate) mod endpoint;
 
-crate::policy::declare! {
-    REMOTE_POLICIES in "src/bench/remote.rs" {
+brokkr_policy::declare! {
+    pub(crate) REMOTE_POLICIES in "src/bench/remote.rs" {
         /// Connecting alone, after which the attempt is known never sent.
         const CONNECT_TIMEOUT: Seconds = 10;
         "Results client connect deadline";

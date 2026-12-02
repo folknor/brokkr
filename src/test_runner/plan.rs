@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use super::budget::Budget;
 use crate::preflight::digest::hash_stream;
 
-crate::policy::declare! {
-    PLAN_POLICIES in "src/test_runner/plan.rs" {
+brokkr_policy::declare! {
+    pub(crate) PLAN_POLICIES in "src/test_runner/plan.rs" {
         const MAX_HASH_READERS: Count(u32) = 8;
         "Artifact hash worker cap";
         /// How long a connection waits for the build stream to be drained. Cargo

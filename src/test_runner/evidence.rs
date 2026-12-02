@@ -30,8 +30,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-crate::policy::declare! {
-    EVIDENCE_POLICIES in "src/test_runner/evidence.rs" {
+brokkr_policy::declare! {
+    pub(crate) EVIDENCE_POLICIES in "src/test_runner/evidence.rs" {
         /// Most tasks one pass reads; a tree beyond this is recorded as truncated.
         const TASK_CAP: Count(usize) = 4096;
         "Hung test evidence task cap";

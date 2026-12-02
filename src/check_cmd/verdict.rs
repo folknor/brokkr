@@ -2,8 +2,8 @@
 //! one schema-versioned `--json` summary trailer (`CheckSummary`).
 
 use crate::output::ConsoleSession;
-crate::policy::declare! {
-    CHECK_VERDICT_POLICIES in "src/check_cmd/verdict.rs" {
+brokkr_policy::declare! {
+    pub(crate) CHECK_VERDICT_POLICIES in "src/check_cmd/verdict.rs" {
         const LIMIT: Count(usize) = 6;
         "Partial check result preview count";
     }

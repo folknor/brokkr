@@ -1,8 +1,9 @@
-//! Typed policy declarations shared by enforcement and the operator index.
+//! The operator index over every typed policy catalogue. The declarations
+//! themselves come from the `brokkr-policy` crate's `declare!`.
 
 use std::io::{self, Write};
 
-mod declaration;
+use brokkr_policy::{Policy, Value};
 
 // The standalone binaries use these constants for enforcement.
 #[allow(dead_code)]
@@ -11,7 +12,6 @@ mod rustc_guard;
 mod server_deploy;
 #[allow(dead_code)]
 mod server_limits;
-pub(crate) use declaration::{Policy, Value, declare};
 
 /// This table also supplies the generated part of the developer index.
 pub(crate) fn write_index(out: &mut impl Write) -> io::Result<()> {

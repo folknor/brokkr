@@ -11,8 +11,9 @@
 //! declares and confirms it runs this build, by the executable digest its
 //! identity route reports (`identity.rs`).
 //!
-//! Self-contained like the rustc guard: the store is included by path, and
-//! nothing else of the brokkr crate is linked. `reference/results-server.md`
+//! Self-contained like the rustc guard: the store is included by path, the
+//! policy macro comes from the small `brokkr-policy` crate, and nothing else
+//! of the brokkr crate is linked. `reference/results-server.md`
 //! is how it is built; `docs/results-server.md` how to run it.
 
 // The store is shared with the brokkr binary, which uses parts of it this
@@ -42,9 +43,6 @@ mod deploy_policy;
 #[allow(dead_code)]
 #[path = "../../policy/server_limits.rs"]
 mod limits_policy;
-#[allow(dead_code)]
-#[path = "../../policy/declaration.rs"]
-mod policy;
 
 mod deploy;
 mod endpoint;

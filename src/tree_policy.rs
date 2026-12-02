@@ -53,8 +53,8 @@
 //! reserved directory.
 
 use crate::output::ConsoleSession;
-crate::policy::declare! {
-    TREE_POLICY_POLICIES in "src/tree_policy.rs" {
+brokkr_policy::declare! {
+    pub(crate) TREE_POLICY_POLICIES in "src/tree_policy.rs" {
         const TAKEOVER_POLL: Milliseconds = 20;
         "Tree policy takeover poll";
         const WATCHDOG_TAKEOVER_WAIT: Seconds = 2;

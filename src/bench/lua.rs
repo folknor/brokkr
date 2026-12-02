@@ -57,8 +57,8 @@ use super::json;
 use super::script_lines::LineMap;
 pub(crate) use super::store::CacheMode;
 
-crate::policy::declare! {
-    LUA_POLICIES in "src/bench/lua.rs" {
+brokkr_policy::declare! {
+    pub(crate) LUA_POLICIES in "src/bench/lua.rs" {
         /// The longest string a script can hold, dellingr's limit: `read()` refuses
         /// a file past it.
         pub(crate) const MAX_STRING_BYTES: Bytes(usize) = ::dellingr::limits::MAX_STRING_BYTES;

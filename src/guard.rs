@@ -24,13 +24,13 @@ use std::path::{Path, PathBuf};
 
 use crate::build_info::companions::{GUARD, sibling_bin_dir};
 use crate::error::DevError;
-use brokkr_lock::protocol::{GUARD_HANDSHAKE_PREFIX, GUARD_INFO_ARG, GUARD_PROTOCOL};
 use crate::output;
 use crate::target_platform::{RoutedWrapper, WrapperKind, WrapperSelection};
+use brokkr_lock::protocol::{GUARD_HANDSHAKE_PREFIX, GUARD_INFO_ARG, GUARD_PROTOCOL};
 
 const WRAPPER_KEY: &str = WrapperKind::General.key();
-crate::policy::declare! {
-    GUARD_POLICIES in "src/guard.rs" {
+brokkr_policy::declare! {
+    pub(crate) GUARD_POLICIES in "src/guard.rs" {
         const GUARD_PROBE_TIMEOUT: Seconds = 3;
         "Rustc guard probe deadline";
     }

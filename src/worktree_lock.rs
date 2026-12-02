@@ -61,7 +61,9 @@ pub fn conventional(root: &Path) -> bool {
     // A package naming no workspace may still be an implicit member of one
     // above it. Scan above the slot container too. An uncertain ancestor
     // makes seeding unsafe, so leave that layout to Cargo.
-    own_root(&manifest, || root.ancestors().skip(1).any(may_declare_workspace))
+    own_root(&manifest, || {
+        root.ancestors().skip(1).any(may_declare_workspace)
+    })
 }
 
 /// Whether a manifest is its own workspace root: it declares `[workspace]`,

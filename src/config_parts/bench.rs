@@ -16,8 +16,8 @@
 //! `[data]` is reserved for project data that `from` paths walk; brokkr never
 //! interprets it beyond requiring a table.
 
-crate::policy::declare! {
-    BENCH_POLICIES in "src/config_parts/bench.rs" {
+brokkr_policy::declare! {
+    pub(crate) BENCH_POLICIES in "src/config_parts/bench.rs" {
         const DEFAULT_ITERATIONS: Count(u32) = 3;
         "Script bench iteration count" => "bench.NAME.iterations or bench --iterations";
     }

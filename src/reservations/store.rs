@@ -42,8 +42,8 @@ use super::paths::{Identity, Spelled};
 const RECORD_VERSION: u32 = 2;
 /// Adds the state of a private directory and the identity of its parent.
 const DIRECTORY_RECORD_VERSION: u32 = 3;
-crate::policy::declare! {
-    STORE_POLICIES in "src/reservations/store.rs" {
+brokkr_policy::declare! {
+    pub(crate) STORE_POLICIES in "src/reservations/store.rs" {
         const MAX_RECORD_BYTES: Bytes(u64) = 64 * 1024 * 1024;
         "Reservation record cap";
         /// How long a critical section waits for another process's to end.
@@ -2013,10 +2013,7 @@ mod tests {
         borrow.close_own_for_test();
         drop(borrow);
         // Residue of other borrows: a record and a temporary without a lock.
-        let stray = brokkr_lock::RunToken::mint()
-            .unwrap()
-            .as_str()
-            .to_owned();
+        let stray = brokkr_lock::RunToken::mint().unwrap().as_str().to_owned();
         std::fs::write(store.path(&stray, BORROW_RECORD_EXT), b"{torn").unwrap();
         std::fs::write(store.path(&stray, BORROW_TMP_EXT), b"").unwrap();
         let scan = store.scan(console);
@@ -2039,10 +2036,7 @@ mod tests {
         let root = crate::test_scratch::scratch("reservations", "store-borrow-stuck");
         let store = Store::at(root.clone(), root.join("leases"));
         std::fs::create_dir_all(store.root()).unwrap();
-        let stray = brokkr_lock::RunToken::mint()
-            .unwrap()
-            .as_str()
-            .to_owned();
+        let stray = brokkr_lock::RunToken::mint().unwrap().as_str().to_owned();
         std::fs::create_dir(store.path(&stray, BORROW_RECORD_EXT)).unwrap();
         let scan = store.scan(console);
         assert!(
@@ -2065,12 +2059,7 @@ mod tests {
             .create_tied(
                 console,
                 Vec::new(),
-                Tie::Borrow(
-                    brokkr_lock::RunToken::mint()
-                        .unwrap()
-                        .as_str()
-                        .to_owned(),
-                ),
+                Tie::Borrow(brokkr_lock::RunToken::mint().unwrap().as_str().to_owned()),
             )
             .unwrap();
         let plain = serde_json::json!({ "version": 2, "resources": [] });

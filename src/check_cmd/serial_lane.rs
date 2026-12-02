@@ -34,8 +34,8 @@ use crate::output::{self, ConsoleSession};
 use crate::profile::PlannedSweep;
 use crate::test_runner;
 
-crate::policy::declare! {
-    BUILD_VERIFIER_POLICIES in "src/check_cmd/serial_lane.rs" {
+brokkr_policy::declare! {
+    pub(crate) BUILD_VERIFIER_POLICIES in "src/check_cmd/serial_lane.rs" {
         const BUILD_VERIFIER_POLL: Milliseconds = 10;
             "Serial build verifier result poll interval";
     }

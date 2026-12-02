@@ -411,8 +411,8 @@ impl Budget {
     };
 }
 
-crate::policy::declare! {
-    BENCH_HOST_POLICIES in "src/bench/runner/host.rs" {
+brokkr_policy::declare! {
+    pub(crate) BENCH_HOST_POLICIES in "src/bench/runner/host.rs" {
         /// How long a call marked `hotpath` and stopped at its `stop_at` marker has,
         /// from the one SIGTERM, to exit and write its report before its process
         /// group is SIGKILLed.

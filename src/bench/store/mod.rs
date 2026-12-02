@@ -57,8 +57,8 @@ pub use list::{ParamMatch, RunFilter, Selection, StoredRun};
 pub use marks::{Mark, MarkOrigin, MarkRequest, MarkView, Marked, Revision};
 pub use schedule::{Axis, MAX_ROUNDS, MAX_SLOTS, Phase, Plan, Schedule, Slot, position};
 
-crate::policy::declare! {
-    STORE_POLICIES in "src/bench/store/mod.rs" {
+brokkr_policy::declare! {
+    pub(crate) STORE_POLICIES in "src/bench/store/mod.rs" {
         /// The depth allowed for records and hotpath reports. This leaves room for
         /// document nesting within the reader's JSON parser depth limit of 128.
         pub(crate) const MAX_RECORD_DEPTH: Count(usize) = 64;

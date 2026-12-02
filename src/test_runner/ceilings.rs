@@ -3,8 +3,8 @@
 //! per-test cap bounds progress even when missing events blur attribution.
 use std::time::Duration;
 
-crate::policy::declare! {
-    CEILING_POLICIES in "src/test_runner/ceilings.rs" {
+brokkr_policy::declare! {
+    pub(crate) CEILING_POLICIES in "src/test_runner/ceilings.rs" {
         pub(crate) const TEST_TIMEOUT: Seconds = 20;
             "Per-test watchdog cap" => "brokkr test --timeout SECS";
         pub(crate) const MAX_TEST_TIMEOUT: Seconds = 280;

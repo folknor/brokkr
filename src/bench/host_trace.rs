@@ -30,8 +30,8 @@ use crate::host::storage::{BlockDevice, block_device, block_device_numbers};
 /// How often the sampler reads, as the sidecar samples a child.
 const INTERVAL: Duration = crate::sidecar::DEFAULT_MEASUREMENT_TUNABLES.sample_interval;
 
-crate::policy::declare! {
-    HOST_TRACE_POLICIES in "src/bench/host_trace.rs" {
+brokkr_policy::declare! {
+    pub(crate) HOST_TRACE_POLICIES in "src/bench/host_trace.rs" {
         /// The periodic readings one run may keep across its iterations.
         pub(crate) const RUN_READINGS: Count(usize) = 100_000;
         "Bench host trace reading cap";

@@ -859,8 +859,8 @@ impl CachePreparation {
     }
 }
 
-crate::policy::declare! {
-    DOCUMENT_POLICIES in "src/bench/store/document.rs" {
+brokkr_policy::declare! {
+    pub(crate) DOCUMENT_POLICIES in "src/bench/store/document.rs" {
         /// The most raw stderr bytes one child's stored tail holds.
         pub const STDERR_TAIL_BYTES: Bytes(usize) = 64 * 1024;
         "Bench per-child stderr tail cap";

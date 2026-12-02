@@ -2,8 +2,8 @@
 //! preferred target.
 
 use crate::output::ConsoleSession;
-crate::policy::declare! {
-    OOM_POLICIES in "src/oom.rs" {
+brokkr_policy::declare! {
+    pub(crate) OOM_POLICIES in "src/oom.rs" {
         const OOM_SCORE_ADJ: Text(&'static str) = "1000";
         "Child Linux OOM score adjustment";
     }

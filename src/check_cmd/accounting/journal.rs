@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex, Weak};
 use super::super::{CheckRun, Resolution, active_check_run};
 use super::plan::{AccountingPlan, BinaryUnit};
 use crate::error::DevError;
-use brokkr_lock::RunToken;
 use crate::output;
 use crate::test_runner::{KillCause, ObsEvent, Observation, ObservationSink, StreamSource};
+use brokkr_lock::RunToken;
 
 // ----- the journal -----
 
@@ -317,8 +317,8 @@ impl RunJournal {
     }
 }
 
-crate::policy::declare! {
-    JOURNAL_POLICIES in "src/check_cmd/accounting/journal.rs" {
+brokkr_policy::declare! {
+    pub(crate) JOURNAL_POLICIES in "src/check_cmd/accounting/journal.rs" {
         pub(crate) const PLAN_BYTES: Bytes(usize) = 64 * 1024 * 1024;
         "Check plan byte cap";
         pub(crate) const JOURNAL_BYTES: Bytes(usize) = 128 * 1024 * 1024;

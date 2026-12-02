@@ -48,8 +48,8 @@ use crate::error::DevError;
 use crate::output;
 use crate::rustflags::{ConfigEnvEntry, EffectiveEnv};
 
-crate::policy::declare! {
-    TARGET_PLATFORM_POLICIES in "src/target_platform.rs" {
+brokkr_policy::declare! {
+    pub(crate) TARGET_PLATFORM_POLICIES in "src/target_platform.rs" {
         /// The first cargo that runs doctests for a `--target` other than the host
         /// unconditionally (`doctest-xcompile`, stabilized in 1.89). Older ones skip
         /// them silently, which a doctest obligation must not pass for.

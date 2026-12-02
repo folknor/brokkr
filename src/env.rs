@@ -152,7 +152,7 @@ fn write_effective_policies(
         )?;
     }
     if let ProjectConfig::Litehtml(litehtml) = project {
-        let ratio = crate::policy::Value::Ratio(litehtml.effective_fallback_aspect_ratio());
+        let ratio = brokkr_policy::Value::Ratio(litehtml.effective_fallback_aspect_ratio());
         writeln!(out, "- Litehtml placeholder fallback aspect ratio: {ratio}")?;
         writeln!(
             out,

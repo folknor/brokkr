@@ -20,8 +20,8 @@ use clap::{ArgGroup, Args, Parser, Subcommand};
 /// before clap parses; clap keeps it for the flag's place in help.
 pub(crate) const LONG_VERSION: &str = env!("BROKKR_LONG_VERSION");
 
-crate::policy::declare! {
-    CLI_DEFAULT_POLICIES in "src/cli/schema.rs" {
+brokkr_policy::declare! {
+    pub(crate) CLI_DEFAULT_POLICIES in "src/cli/schema.rs" {
         /// `brokkr outline --depth` when the flag is absent; clap renders it in the
         /// help text, so the doc comment does not repeat it.
         const DEFAULT_OUTLINE_DEPTH: Count(usize) = 4;

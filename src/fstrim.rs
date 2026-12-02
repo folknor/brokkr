@@ -43,8 +43,8 @@ pub(crate) const HELPER_PATH: &str = FSTRIM_PATH;
 #[cfg(test)]
 pub(crate) const HELPER_PATH: &str = "/usr/local/libexec/brokkr-fstrim-never-installed";
 
-crate::policy::declare! {
-    FSTRIM_POLICIES in "src/fstrim.rs" {
+brokkr_policy::declare! {
+    pub(crate) FSTRIM_POLICIES in "src/fstrim.rs" {
         const PROBE_TIMEOUT: Seconds = 3;
         "Trim helper probe deadline";
     }

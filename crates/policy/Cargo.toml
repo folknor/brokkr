@@ -1,0 +1,19 @@
+# Typed policy declarations: the `declare!` macro and the `Policy` and
+# `Value` types it emits, shared by the brokkr CLI, brokkr-rustc-guard and
+# brokkr-results-server. Kept small: the guard runs as a rustc wrapper on
+# every compile.
+[package]
+name = "brokkr-policy"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+
+[lints]
+workspace = true

@@ -32,8 +32,8 @@ use crate::config::{MatchMode, ScriptCheck, Stream};
 use crate::error::DevError;
 use crate::output::child::DrainIssue;
 
-crate::policy::declare! {
-    SCRIPT_CHECK_POLICIES in "src/script_check.rs" {
+brokkr_policy::declare! {
+    pub(crate) SCRIPT_CHECK_POLICIES in "src/script_check.rs" {
         /// Maximum retained bytes per stream for one script-check. The child keeps
         /// running after this point, but the supervisor drains and discards the rest.
         const CAPTURE_LIMIT: Bytes(usize) = 1024 * 1024;

@@ -29,8 +29,7 @@ use std::time::Instant;
 use super::record::{RecordPaths, RecordWriter, write_auth};
 use super::schema::{Identity, Scope};
 use super::{
-    LockContext, LockGuard, LockInfo, LockInner, LockState, held_at, held_registry,
-    same_agent_hint,
+    LockContext, LockGuard, LockInfo, LockInner, LockState, held_at, held_registry, same_agent_hint,
 };
 use crate::error::{AcquireRefusal, DevError, EntropyPurpose, LockError, MetadataStage};
 use brokkr_lock::{AcqId, AuthHash, LockLayout, Nonce, PrivateDir};
@@ -580,8 +579,8 @@ impl Authorized {
     }
 }
 
-crate::policy::declare! {
-    HOLD_PROTOCOL_POLICIES in "src/lock/hold_protocol.rs" {
+brokkr_policy::declare! {
+    pub(crate) HOLD_PROTOCOL_POLICIES in "src/lock/hold_protocol.rs" {
         /// How often a waiting acquisition retries the flock and re-reads the holder.
         pub(super) const LOCK_POLL: Milliseconds = 100;
         "Lock acquisition poll";

@@ -70,8 +70,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
-crate::policy::declare! {
-    WATCHDOG_POLICIES in "src/check_cmd/watchdog.rs" {
+brokkr_policy::declare! {
+    pub(crate) WATCHDOG_POLICIES in "src/check_cmd/watchdog.rs" {
         const CHECK_CLOCK_POLL: Seconds = 1;
             "Check watchdog deadline poll interval";
         const KILL_SWEEP_POLL: Milliseconds = 100;

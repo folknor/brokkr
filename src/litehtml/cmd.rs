@@ -31,8 +31,8 @@ use super::inputs;
 use super::reference::{self, Inspection, ReferenceFiles};
 use super::runtime::Runtime;
 
-crate::policy::declare! {
-    LITEHTML_CMD_POLICIES in "src/litehtml/cmd.rs" {
+brokkr_policy::declare! {
+    pub(crate) LITEHTML_CMD_POLICIES in "src/litehtml/cmd.rs" {
         // Per invocation, so a slow fixture gets the same room in a full batch as
         // when run on its own. Prepare also spends time fetching images serially.
         const VISUAL_CHILD_DEADLINE: Seconds = 30 * 60;

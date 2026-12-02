@@ -39,10 +39,11 @@ message and source excerpt, which can quote credentials.
 ## The seam
 
 `src/bench/store/` reaches only std, rusqlite, serde, serde_json and
-xxhash-rust and the policy declaration macro. The
-`bench-store-self-contained` textlint rule enforces that boundary. Both
-binaries compile the macro and the store uses it to declare its defaults
-for enforcement and `brokkr env --policies`. The store also shares the
+xxhash-rust and the `brokkr-policy` crate. The
+`bench-store-self-contained` textlint rule enforces that boundary. The
+store calls `brokkr_policy::declare!` to declare its defaults for
+enforcement and `brokkr env --policies`; each catalogue states its own
+visibility, so one the CLI's index must reach from another crate is `pub`. The store also shares the
 `src/cargo_flags.rs`, Cargo's decoding of a flags value: the store
 includes it by path and `src/rustflags.rs` uses the store's copy, so a
 build's composition and the store's judgment of it read one rule. A second binary in this crate includes the

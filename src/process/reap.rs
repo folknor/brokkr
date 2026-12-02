@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use super::{BootId, ProcIdentity, ProcStat, identity_matches, pidfd};
 
-crate::policy::declare! {
-    REAP_POLICIES in "src/process/reap.rs" {
+brokkr_policy::declare! {
+    pub(crate) REAP_POLICIES in "src/process/reap.rs" {
         /// The two token-based reapers retry forks from an earlier census and always
         /// rescan before retiring a registration. They share a per-pass settle limit.
         pub(crate) const MARKER_REAP_PASSES: Count(usize) = 3;

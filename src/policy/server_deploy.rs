@@ -1,7 +1,7 @@
 //! Tunable defaults for policy::server_deploy, shared with the CLI policy index.
 
-crate::policy::declare! {
-    SERVER_DEPLOY_POLICIES in "src/bin/results_server/deploy.rs" {
+brokkr_policy::declare! {
+    pub(crate) SERVER_DEPLOY_POLICIES in "src/bin/results_server/deploy.rs" {
         pub(crate) const DEFAULT_TIMEOUT_SECS: Seconds(u64) = 300;
         "Results server deployment deadline" => "timeout_secs";
         pub(crate) const DECLARATION_TIMEOUT: Seconds = 5;

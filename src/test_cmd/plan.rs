@@ -971,8 +971,8 @@ pub(super) fn prebuild_targets(
     Ok(Some(built))
 }
 
-crate::policy::declare! {
-    TEST_SELECTION_POLICIES in "src/test_cmd/plan.rs" {
+brokkr_policy::declare! {
+    pub(crate) TEST_SELECTION_POLICIES in "src/test_cmd/plan.rs" {
         /// The smallest package the whole-suite refusal applies to. Below it, a name
         /// matching every test is as likely a deliberate "run this small crate's
         /// tests" as a degenerate filter, and the flood it would cause is small.

@@ -8,8 +8,8 @@ use std::path::Path;
 
 use super::{Pid, ProcIdentity, StartTicks};
 
-crate::policy::declare! {
-    PROCESS_TABLE_POLICIES in "src/process/table.rs" {
+brokkr_policy::declare! {
+    pub(crate) PROCESS_TABLE_POLICIES in "src/process/table.rs" {
         // Bound both the shutdown and diagnostic walks over one procfs census.
         const MAX_DESCENDANTS: Count(usize) = 65_536;
         "Process descendant row cap";

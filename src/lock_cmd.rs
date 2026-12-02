@@ -439,8 +439,8 @@ fn reaching_form(scope: &Scope) -> String {
     }
 }
 
-crate::policy::declare! {
-    LOCK_CMD_POLICIES in "src/lock_cmd.rs" {
+brokkr_policy::declare! {
+    pub(crate) LOCK_CMD_POLICIES in "src/lock_cmd.rs" {
         /// How long a kill waits, once, for its cancelled waiters to let go.
         const CANCEL_CONFIRM: Seconds = 2;
         "Waiter cancellation confirmation budget";

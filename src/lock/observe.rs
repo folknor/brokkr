@@ -23,8 +23,8 @@ use std::time::Instant;
 
 use brokkr_lock::{AcqId, RunToken};
 
-crate::policy::declare! {
-    OBSERVE_POLICIES in "src/lock/observe.rs" {
+brokkr_policy::declare! {
+    pub(crate) OBSERVE_POLICIES in "src/lock/observe.rs" {
         /// The most activities kept open at once. A runaway would otherwise grow the
         /// table without bound. Past it the holder counts open guards without metadata.
         const MAX_ACTIVITIES: Count(usize) = 512;

@@ -35,8 +35,8 @@ use crate::pending_lock::{
     self, LockAccess, PENDING_EXT, PublishError, open_lock, try_exclusive, try_shared,
 };
 
-use brokkr_lock::RunToken;
 use super::schema::{Fields, Identity, write_version};
+use brokkr_lock::RunToken;
 
 /// A published waiter.
 const QUEUED_EXT: &str = "queued";
@@ -51,8 +51,8 @@ const HEARTBEAT_BYTES: usize = std::mem::size_of::<u64>();
 /// The admission mutex, under the queue directory. Never unlinked.
 const ADMIT_LOCK: &str = "admit.lock";
 
-crate::policy::declare! {
-    QUEUE_POLICIES in "src/lock/queue.rs" {
+brokkr_policy::declare! {
+    pub(crate) QUEUE_POLICIES in "src/lock/queue.rs" {
         /// How long a waiter's heartbeat may go unrefreshed before a waiter behind it
         /// may take the lock past it. Waiters refresh it every poll round.
         pub(super) const HEARTBEAT_GRACE: Seconds = 1;

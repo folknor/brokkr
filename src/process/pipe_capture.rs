@@ -5,8 +5,8 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-crate::policy::declare! {
-    PIPE_CAPTURE_POLICIES in "src/process/pipe_capture.rs" {
+brokkr_policy::declare! {
+    pub(crate) PIPE_CAPTURE_POLICIES in "src/process/pipe_capture.rs" {
         pub(crate) const CANCEL_POLL: Milliseconds = 100;
         "Cancellable pipe read poll";
         const SETTLE_TICK: Milliseconds = 10;

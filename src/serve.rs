@@ -44,10 +44,10 @@ use std::time::{Duration, Instant};
 use crate::child_env::SERVE_ENV;
 use crate::error::DevError;
 use crate::launch::probed::{self, Program};
-use brokkr_lock::RunToken;
 use crate::lockfile::schema::Scope;
 use crate::output;
 use crate::process::HostScope;
+use brokkr_lock::RunToken;
 
 mod carriers;
 mod log;
@@ -70,8 +70,8 @@ const WITH_SLOT: &str = "with";
 /// A private file with the complete environment for this generation.
 const LAUNCH_ENV_FILE: &str = "launch.env";
 
-crate::policy::declare! {
-    SERVE_POLICIES in "src/serve.rs" {
+brokkr_policy::declare! {
+    pub(crate) SERVE_POLICIES in "src/serve.rs" {
         /// The default SIGTERM grace a server gets before its group is SIGKILLed.
         pub(crate) const DEFAULT_GRACE: Seconds = 5;
         "Serve TERM grace" => "serve --grace";

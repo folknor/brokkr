@@ -78,8 +78,8 @@ pub(crate) struct TestCost {
     pub(crate) seen: u64,
 }
 
-crate::policy::declare! {
-    BINARY_TIMINGS_POLICIES in "src/check_cmd/binary_timings.rs" {
+brokkr_policy::declare! {
+    pub(crate) BINARY_TIMINGS_POLICIES in "src/check_cmd/binary_timings.rs" {
         /// How long a test name may go unobserved before a write drops it. Wall
         /// clock, not a run count: a binary's ignored tests go unobserved through
         /// every plain check between two gates, however many there are.

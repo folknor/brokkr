@@ -489,8 +489,8 @@ fn report_findings<T>(
     Err(DevError::ReportedDiagnostic(report))
 }
 
-crate::policy::declare! {
-    CONVENTIONS_POLICIES in "src/check_cmd/conventions.rs" {
+brokkr_policy::declare! {
+    pub(crate) CONVENTIONS_POLICIES in "src/check_cmd/conventions.rs" {
         /// How much of the phase ceiling a script-check entry leaves unspent: room for
         /// the kill, the drain and the failure report before the phase watchdog would
         /// fire on top of it.

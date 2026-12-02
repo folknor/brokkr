@@ -13,8 +13,8 @@ use crate::error::DevError;
 use crate::fs_probe::{LeafSymlinks, open_regular};
 use crate::output;
 
-crate::policy::declare! {
-    WC_POLICIES in "src/wc.rs" {
+brokkr_policy::declare! {
+    pub(crate) WC_POLICIES in "src/wc.rs" {
         /// Default threshold: files with strictly more lines than this are listed.
         pub const DEFAULT_THRESHOLD: Lines(usize) = 800;
         "Line count threshold" => "wc THRESHOLD";

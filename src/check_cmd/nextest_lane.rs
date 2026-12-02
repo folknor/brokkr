@@ -55,8 +55,8 @@
 //! ledger evidence, and `run` an accepted lane's execution and the journal it
 //! records.
 
-crate::policy::declare! {
-    NEXTEST_LANE_POLICIES in "src/check_cmd/nextest_lane.rs" {
+brokkr_policy::declare! {
+    pub(crate) NEXTEST_LANE_POLICIES in "src/check_cmd/nextest_lane.rs" {
         const NEXTEST_RETRIES: Count(u32) = 0;
         "Nextest test retries";
         const NEXTEST_TIMEOUT_PERIODS: Count(u32) = 1;

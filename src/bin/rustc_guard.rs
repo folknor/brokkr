@@ -30,7 +30,8 @@
 //! refusal breaks someone's build, a wrong pass costs one reap cycle.
 //!
 //! Self-contained: no clap, no history row, no brokkr modules beyond the
-//! small `brokkr_lock` crate and the few files mounted by path below. It reads nothing from `/proc`: process ancestry plays no
+//! small `brokkr_lock` and `brokkr_policy` crates and the few files mounted
+//! by path below. It reads nothing from `/proc`: process ancestry plays no
 //! part in the decision (see the note above [`probe_hold`]).
 
 use std::ffi::{OsStr, OsString};
@@ -50,9 +51,6 @@ mod child_env;
 #[allow(dead_code)]
 #[path = "../policy/rustc_guard.rs"]
 mod guard_policy;
-#[allow(dead_code)]
-#[path = "../policy/declaration.rs"]
-mod policy;
 use guard_policy::MAX_AUTH_PREFIX_BYTES;
 
 #[cfg(test)] // Only the tests hold the classifier's allowlists to rustc's arity.
