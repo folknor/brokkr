@@ -69,10 +69,22 @@ fields:
   -90..90, and each minimum must not exceed its maximum.
 - **`data_dir`**: a top-level dataset field that loads but that no built-in
   command reads. It's present in a script bench's resolved view.
-- **`getid_ids`, `getparents_ids`**: accepted for compatibility and unused.
-  Each entry is `n`, `w` or `r` followed by a decimal ID from 0 to
-  9223372036854775807. Lists must stay non-empty and free of duplicates
-  after parsing (`n1` and `n01` collide). brokkr keeps the parsed order.
+- **`getid_ids`, `getparents_ids`**: ID lists that brokkr validates at load
+  and no built-in command reads. A script bench sees them as configured in
+  the resolved view, and pbfhogg's getid and getparents benches take their
+  IDs from them. Each entry is `n`, `w` or `r` followed by a decimal ID
+  from 0 to 9223372036854775807. Lists must stay non-empty and free of
+  duplicates after parsing (`n1` and `n01` collide). brokkr keeps the
+  parsed order.
+
+  Neither list is part of a script run's pairing key, so changing one leaves
+  the key unchanged when the other pairing inputs stay the same. A change
+  between two runs' stored configs can appear under `config differs`, but
+  runs on different hosts can read different lists from one stored config
+  with no path named. A script that records the IDs it used shows the
+  change in its record. Stored typed rows keep the `ids=` qualifier where
+  the configured list differed from the built-in one (`brokkr man
+  results`).
 
 brokkr parses every digest value as 32 hexadecimal XXH128 digits, in either
 case, and rejects other digest formats at config load. For a retired
@@ -112,7 +124,7 @@ polygon:
 origin = "Geofabrik"
 download_date = "2026-02-20"
 bbox = "12.4,55.6,12.7,55.8"
-getid_ids = ["n115722", "w2080", "r174"]    # compatibility, unused
+getid_ids = ["n115722", "w2080", "r174"]    # read by script benches
 
 [plantasjen.datasets.denmark.pbf.indexed]
 file = "denmark-with-indexdata.osm.pbf"

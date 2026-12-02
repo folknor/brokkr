@@ -1,8 +1,10 @@
 //! Per-dataset OSM element ID lists: the `getid_ids` and `getparents_ids`
 //! keys of a `[<host>.datasets.<name>]` block.
 //!
-//! The built-in getid and getparents benchmarks are retired. Keep their
-//! existing load-time validation for shared configs. Each entry is a kind
+//! The built-in getid and getparents benchmarks are retired, so nothing in
+//! brokkr reads a parsed list. Script benches still read the configured
+//! list through the resolved view, and this type validates it at load.
+//! Each entry is a kind
 //! letter (`n`, `w` or `r`) and a non-negative 64-bit ID. Compare IDs by
 //! parsed value so different decimal spellings still collide.
 

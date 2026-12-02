@@ -28,6 +28,7 @@ Each program receives the executable built by `--with` in `BROKKR_WITH_EXE`.
 
 `results` and `sidecar` still read historical typed-command results and
 sidecar records. brokkr accepts and validates the dataset fields
-`pbf.VARIANT.expect`, `expect`, `getid_ids` and `getparents_ids` for
-compatibility, but doesn't use them. Script benches still see configured
-data in the resolved view.
+`pbf.VARIANT.expect` and `expect` for compatibility, but nothing uses them.
+It validates `getid_ids` and `getparents_ids` too, and no built-in command
+reads them, but the getid and getparents script benches take their IDs from
+them in the resolved view.

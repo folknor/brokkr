@@ -1996,10 +1996,13 @@ pub struct Dataset {
     /// Validated longitude/latitude bounds in
     /// `lon_min,lat_min,lon_max,lat_max` order.
     pub bbox: Option<Bbox>,
-    /// Load-time validation for the retired built-in getid selection.
+    /// IDs a getid script bench requests. Parsed only to validate at load:
+    /// no built-in command reads it, and the resolved view preserves the
+    /// configured list for scripts.
     #[serde(default)]
     pub getid_ids: Option<ElementIdList>,
-    /// Load-time validation for the retired built-in getparents selection.
+    /// IDs a getparents script bench requests. Parsed only to validate at
+    /// load, like `getid_ids`.
     #[serde(default)]
     pub getparents_ids: Option<ElementIdList>,
     /// Retired: the ingested-store directory the retired nidhogg commands
