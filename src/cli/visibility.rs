@@ -160,7 +160,10 @@ impl CommandSpec {
             StdoutPolicy::Console => false,
             StdoutPolicy::Reserved => true,
             StdoutPolicy::InstallNames => {
-                matches!(command, Command::Install(super::InstallCmd { names: true, .. }))
+                matches!(
+                    command,
+                    Command::Install(super::InstallCmd { names: true, .. })
+                )
             }
             StdoutPolicy::DepsJson => {
                 matches!(command, Command::Deps(super::DepsCmd { json: true, .. }))
@@ -248,7 +251,10 @@ impl CommandSpec {
         matches!(
             command,
             super::Command::Fmt(_)
-                | super::Command::Env(super::EnvCmd { policies: false, .. })
+                | super::Command::Env(super::EnvCmd {
+                    policies: false,
+                    ..
+                })
                 | super::Command::Install(super::InstallCmd { names: true, .. })
         )
     }

@@ -163,8 +163,11 @@ pub(crate) fn sample(spec: &SampleSpec<'_>) -> SampleView {
     let mut rss_total = 0u64;
     let mut rss_missing = 0;
     for ((pid, start), (seen, via)) in second.members {
-        let rate = clk
-            .and_then(|clk| first.get(&(pid, start))?.rate_for(&seen, u64::from(clk.get())));
+        let rate = clk.and_then(|clk| {
+            first
+                .get(&(pid, start))?
+                .rate_for(&seen, u64::from(clk.get()))
+        });
         let Some(row) = describe(pid, &seen, via, rate, clk, page_kb, uptime, spec) else {
             continue;
         };

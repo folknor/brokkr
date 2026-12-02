@@ -26,7 +26,6 @@ use crate::output::ConsoleSession;
 mod render;
 mod sections;
 
-
 use crate::cli::CommandId;
 use crate::project::Project;
 

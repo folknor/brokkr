@@ -42,11 +42,17 @@ impl<'a> CommandLine<'a> {
             set.into_iter().filter(|key| !unset.contains(key)).collect();
         let has_set = !set.is_empty();
         if has_set {
-            line.push_str(&format!(" # supply environment overrides for {}", names(set)));
+            line.push_str(&format!(
+                " # supply environment overrides for {}",
+                names(set)
+            ));
         }
         if !unset.is_empty() {
             let separator = if has_set { ", " } else { " # " };
-            line.push_str(&format!("{separator}unset {}", names(unset.iter().copied().collect())));
+            line.push_str(&format!(
+                "{separator}unset {}",
+                names(unset.iter().copied().collect())
+            ));
         }
         line
     }

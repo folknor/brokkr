@@ -679,7 +679,11 @@ pub(super) fn launch_drift(
     };
     let added = keys(&|k| !planned.contains_key(k) && now.contains_key(k));
     let removed = keys(&|k| planned.contains_key(k) && !now.contains_key(k));
-    let changed = keys(&|k| planned.get(k).is_some_and(|v| now.get(k).is_some_and(|w| v != w)));
+    let changed = keys(&|k| {
+        planned
+            .get(k)
+            .is_some_and(|v| now.get(k).is_some_and(|w| v != w))
+    });
     let env: Vec<String> = [("added", added), ("removed", removed), ("changed", changed)]
         .into_iter()
         .filter(|(_, list)| !list.is_empty())
@@ -699,7 +703,10 @@ pub(super) fn launch_drift(
 #[cfg(test)]
 pub(super) fn sweep_drift(
     prepared: &ReadySweep<'_>,
-    build: impl FnMut(usize) -> Result<(Vec<check_cmd::TestBinary>, check_cmd::BuildRuntimeIndex), DevError>,
+    build: impl FnMut(
+        usize,
+    )
+        -> Result<(Vec<check_cmd::TestBinary>, check_cmd::BuildRuntimeIndex), DevError>,
     support: &[check_cmd::SupportArtifact],
 ) -> Result<Vec<String>, DevError> {
     let resolutions = if prepared.focused.is_some() {

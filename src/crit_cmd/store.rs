@@ -196,7 +196,8 @@ impl Store {
         let stage = self.stage();
         // Remove the stale stage before measuring the headroom available for
         // the new generation. The labels directory is the writer's parent.
-        if crate::clean::layout::ProjectState::existing_store_dir_under(self.state_root(), &labels)? {
+        if crate::clean::layout::ProjectState::existing_store_dir_under(self.state_root(), &labels)?
+        {
             remove_owned(&stage)?;
         }
         crate::disk_gate::check_paths(console, &[("Criterion staging", &labels)])?;
@@ -232,7 +233,11 @@ impl Store {
             libc::RENAME_NOREPLACE
         };
         rename2(&stage, &home, flags).map_err(|error| {
-            DevError::io_at(format!("could not publish baseline '{label}' at"), &home, error)
+            DevError::io_at(
+                format!("could not publish baseline '{label}' at"),
+                &home,
+                error,
+            )
         })?;
         self.discard_stage(console);
         Ok(())

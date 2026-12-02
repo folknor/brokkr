@@ -912,7 +912,7 @@ fn sample_watched<H: Host>(
     let mut sample = watched_until::<H, _>(&interrupt, deadline.map(|d| d.at), || {
         sample::<H>(&mut state, script, args, &marks)
     })
-        .unwrap_or_else(|error| failed(error.to_string(), None));
+    .unwrap_or_else(|error| failed(error.to_string(), None));
     let ctx = state
         .user_data_mut::<Option<Ctx<H>>>()
         .and_then(Option::take);

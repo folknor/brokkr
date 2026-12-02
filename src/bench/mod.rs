@@ -531,7 +531,10 @@ mod tests {
         std::fs::write(&file, "[bench.cat]\nscript = \"edited\"\n").unwrap();
         let shown = only(check_script(&bench(inline))).to_string();
         assert!(
-            shown.starts_with(&format!("[bench.cat] {}: line 7: ", crate::output::path(&file))),
+            shown.starts_with(&format!(
+                "[bench.cat] {}: line 7: ",
+                crate::output::path(&file)
+            )),
             "{shown}"
         );
     }

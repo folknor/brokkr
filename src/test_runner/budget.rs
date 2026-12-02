@@ -29,7 +29,11 @@ impl Budget {
         }
     }
 
-    pub(crate) fn acquire_until(&self, n: u32, stopped: impl Fn() -> bool) -> Result<BudgetPermit<'_>, DevError> {
+    pub(crate) fn acquire_until(
+        &self,
+        n: u32,
+        stopped: impl Fn() -> bool,
+    ) -> Result<BudgetPermit<'_>, DevError> {
         let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if stopped() {
@@ -37,11 +41,15 @@ impl Budget {
             }
             if *free >= n {
                 *free -= n;
-                return Ok(BudgetPermit { budget: self, slots: n });
+                return Ok(BudgetPermit {
+                    budget: self,
+                    slots: n,
+                });
             }
             // A permit return wakes waiters. Poll as well because shutdown
             // and sibling abort can arrive with no permit about to return.
-            (free, _) = self.released
+            (free, _) = self
+                .released
                 .wait_timeout(free, SLOT_POLL)
                 .unwrap_or_else(PoisonError::into_inner);
         }
@@ -57,7 +65,11 @@ pub(crate) struct BudgetPermit<'a> {
 
 impl Drop for BudgetPermit<'_> {
     fn drop(&mut self) {
-        *self.budget.free.lock().unwrap_or_else(PoisonError::into_inner) += self.slots;
+        *self
+            .budget
+            .free
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) += self.slots;
         self.budget.released.notify_all();
     }
 }

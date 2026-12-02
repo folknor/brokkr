@@ -1,8 +1,8 @@
 //! Top-level and project command dispatch.
 
 use super::bootstrap::{
-    ServeRequest, WithTarget, require_detection, run_build, run_check, run_clippy,
-    run_deps, run_install, run_man, run_program, run_serve, run_wc,
+    ServeRequest, WithTarget, require_detection, run_build, run_check, run_clippy, run_deps,
+    run_install, run_man, run_program, run_serve, run_wc,
 };
 use super::run_programs::{RunRequest, program_features};
 use crate::bench::runner::{BenchArgs, Request as BenchRequest};
@@ -178,9 +178,8 @@ pub(super) fn run(
         }) => run_man(console, topic.as_deref(), sections, *full, detection),
         Command::Lock => cmd_lock(console),
         Command::CheckHistory(query) => {
-            let root = state_root.ok_or_else(|| {
-                DevError::Internal("check history resolves a state root".into())
-            })?;
+            let root = state_root
+                .ok_or_else(|| DevError::Internal("check history resolves a state root".into()))?;
             crate::check_cmd::runtime_budget::history(console, root.as_path(), query)
         }
         Command::Kill(cli::KillCmd {
@@ -234,7 +233,8 @@ pub(super) fn run(
 
         Command::Run(_) => run_program(
             console,
-            lock.as_ref().ok_or_else(|| DevError::Internal("run requires the lock".into()))?,
+            lock.as_ref()
+                .ok_or_else(|| DevError::Internal("run requires the lock".into()))?,
             run.ok_or_else(|| DevError::Internal("run was not resolved".into()))?,
             detection,
         ),
@@ -494,7 +494,10 @@ fn validate_before_dispatch(command: &Command) -> Result<(), DevError> {
 
 /// The explicit `--with` target when serving.
 fn with_target(program: &cli::ProgramArgs) -> Option<WithTarget<'_>> {
-    program.with.as_deref().map(|name| WithTarget::new(name, program))
+    program
+        .with
+        .as_deref()
+        .map(|name| WithTarget::new(name, program))
 }
 
 // The project command table: one arm per subcommand, so its size tracks the CLI's.

@@ -53,7 +53,11 @@ pub(super) fn run_fixture_lint_phase(
     commands: bool,
 ) -> Result<(), PhaseFailure> {
     let seed_journal = lock::SeedJournal::for_checkout(project_root).map_err(|error| {
-        DevError::io_at("cannot locate the fixture seed journal for", project_root, error)
+        DevError::io_at(
+            "cannot locate the fixture seed journal for",
+            project_root,
+            error,
+        )
     })?;
     seed_journal.recover(console).map_err(DevError::from)?;
     if fixtures.is_empty() {
@@ -383,7 +387,11 @@ fn lint_variants(
 ) -> Result<bool, DevError> {
     let fixture_lock_path = fixture.dir.join("Cargo.lock");
     let lock_before = lock::LockSnapshot::capture(&fixture_lock_path).map_err(|e| {
-        DevError::io_at("cannot snapshot the pre-lint fixture lock", &fixture_lock_path, e)
+        DevError::io_at(
+            "cannot snapshot the pre-lint fixture lock",
+            &fixture_lock_path,
+            e,
+        )
     })?;
     let mut ok = true;
     for variant in &f.variants {
@@ -752,7 +760,12 @@ fn lint_variant(
     args.push("--".into());
     args.extend(f.lint_args.iter().cloned());
     let captured = invocation.run(console, &args)?;
-    super::runtime_budget::cargo(&captured, Some(super::Phase::FixtureLint), Some(captured.elapsed), false);
+    super::runtime_budget::cargo(
+        &captured,
+        Some(super::Phase::FixtureLint),
+        Some(captured.elapsed),
+        false,
+    );
     let stdout = String::from_utf8_lossy(&captured.stdout);
     let diagnostics = crate::cargo_json::parse_cargo_diagnostics(console, &stdout);
 

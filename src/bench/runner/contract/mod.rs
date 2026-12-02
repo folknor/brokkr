@@ -190,7 +190,8 @@ fn run_file(
             return Ok(());
         }
     };
-    let script = match lua::load_script(&source, Some(&crate::output::path(file).to_string()), None) {
+    let script = match lua::load_script(&source, Some(&crate::output::path(file).to_string()), None)
+    {
         Ok(script) => script,
         Err(error) => {
             findings.push(finding(error.to_string()));

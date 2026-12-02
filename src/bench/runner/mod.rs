@@ -309,7 +309,10 @@ fn require_bench_hold(hold: Option<&LockGuard>) -> Result<&LockGuard, DevError> 
 }
 
 /// `brokkr bench NAME` without `--rounds`: each arm its own run, in order.
-#[allow(clippy::too_many_lines, reason = "The arms share one invocation preparation and input hold.")]
+#[allow(
+    clippy::too_many_lines,
+    reason = "The arms share one invocation preparation and input hold."
+)]
 fn run_arms(
     console: &ConsoleSession,
     args: &BenchArgs,
@@ -1463,7 +1466,9 @@ where
         BenchScript::File { path, declared_in } => (
             read_script_file(&bench.name, path, declared_in)?,
             path.clone(),
-            Some(crate::output::with_absolute_paths(|| crate::output::path(path).to_string())),
+            Some(crate::output::with_absolute_paths(|| {
+                crate::output::path(path).to_string()
+            })),
             None,
         ),
     };
@@ -1681,10 +1686,14 @@ impl Attempt<'_> {
             self.frozen,
             self.preflight_modules,
         )?;
-        let rustflags = self.bound.resolved_flags.clone().map(|additions| store::Rustflags {
-            additions,
-            placement: None,
-        });
+        let rustflags = self
+            .bound
+            .resolved_flags
+            .clone()
+            .map(|additions| store::Rustflags {
+                additions,
+                placement: None,
+            });
         let document = store::RunDocument {
             format: store::DOCUMENT_FORMAT,
             uuid: uuid.to_owned(),
@@ -1770,9 +1779,12 @@ impl Attempt<'_> {
                         // The build report retains the full Cargo transcript.
                         // Store its headline to keep the run document bounded.
                         let reason = match error.original() {
-                            DevError::ReportedDiagnostic(report) => {
-                                report.message().lines().next().unwrap_or_default().to_owned()
-                            }
+                            DevError::ReportedDiagnostic(report) => report
+                                .message()
+                                .lines()
+                                .next()
+                                .unwrap_or_default()
+                                .to_owned(),
                             _ => reason_of(&error),
                         };
                         store::RunOutcome::Failed {

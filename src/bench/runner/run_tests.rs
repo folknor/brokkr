@@ -544,7 +544,11 @@ impl Ran {
     }
 
     fn exited_with_failure(&self) {
-        assert!(matches!(self.result, Err(DevError::ExitCode(1))), "{:?}", self.result);
+        assert!(
+            matches!(self.result, Err(DevError::ExitCode(1))),
+            "{:?}",
+            self.result
+        );
     }
 
     fn says(&self, line: &str) {
@@ -829,7 +833,11 @@ fn every_arm_runs_and_is_stored_and_the_failed_ones_are_named() {
     let ran = fixture.bench(console, "single", "probe", 1, &["--mode", "fail"]);
     ran.exited_with_failure();
     ran.says("bench probe failed: ");
-    assert!(!ran.console.lines().any(|line| line.ends_with("bench probe failed")));
+    assert!(
+        !ran.console
+            .lines()
+            .any(|line| line.ends_with("bench probe failed"))
+    );
     assert!(!ran.console.contains("arm 1/1"), "{}", ran.console);
 }
 

@@ -280,7 +280,11 @@ fn fresher_status(
     let Some(ext) = &first.ext else {
         return first;
     };
-    let stale = ext.collecting || ext.sample.as_ref().is_none_or(|s| s.age_ms > STATUS_MAX_AGE_MS);
+    let stale = ext.collecting
+        || ext
+            .sample
+            .as_ref()
+            .is_none_or(|s| s.age_ms > STATUS_MAX_AGE_MS);
     if !stale {
         return first;
     }
@@ -836,7 +840,9 @@ fn claim_stop(
     // its ownership after opening the pidfd so a PID reused during preflight
     // cannot replace it.
     let active = permit.owner_is_active().map_err(|error| {
-        refuse_kill(&format!("cannot recheck the holder's termination file ({error})"))
+        refuse_kill(&format!(
+            "cannot recheck the holder's termination file ({error})"
+        ))
     })?;
     if !active {
         return Err(refuse_kill("the holder exited during preflight"));
@@ -1400,7 +1406,10 @@ fn preflight_identity(
 /// A numeric group send could reach a reused PGID after a generation check.
 fn kill_recorded_target(target: &KillTarget) -> (std::io::Result<bool>, bool) {
     if target.group.is_some()
-        && matches!(target.process.signal_group(libc::SIGKILL), Ok(GroupDelivery::Sent))
+        && matches!(
+            target.process.signal_group(libc::SIGKILL),
+            Ok(GroupDelivery::Sent)
+        )
     {
         return (Ok(true), true);
     }

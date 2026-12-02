@@ -123,7 +123,8 @@ fn children_write_relative_files_beside_their_leased_marker_fifo() {
     let physical_container = scratch.canonicalize().unwrap();
     std::os::unix::fs::symlink(&physical_container, &container).unwrap();
     std::os::unix::fs::symlink("/bin/sh", root.join("probe")).unwrap();
-    let script = script(r#"
+    let script = script(
+        r#"
       function bench()
         local command = 'fifo_dir="${BROKKR_MARKER_FIFO%/*}"; '
           .. 'test ! -e relative-file && test -p "$BROKKR_MARKER_FIFO" && '
@@ -132,14 +133,18 @@ fn children_write_relative_files_beside_their_leased_marker_fifo() {
         record.first = binary('-c', command):ok().stdout
         record.second = binary_with({program = './probe'}, '-c', command):ok().stdout
       end
-    "#);
+    "#,
+    );
     let (iteration, _, _, _) = run_iteration(console, setup(&script, &root, &container));
     let record = record(&iteration);
     for (key, name) in [("first", "0"), ("second", "1")] {
         let work = Path::new(record[key].as_str().unwrap().trim_end());
         assert!(work.starts_with(&physical_container), "{}", work.display());
         assert!(work.ends_with(Path::new("work").join(name)));
-        assert!(!work.exists(), "the iteration reclaimed the child work directory");
+        assert!(
+            !work.exists(),
+            "the iteration reclaimed the child work directory"
+        );
     }
     assert!(!root.join("relative-file").exists());
 }
@@ -581,7 +586,10 @@ fn an_iteration_deadline_stops_a_spinning_script() {
         with.deadline = Some(std::time::Duration::from_millis(300));
         let started = std::time::Instant::now();
         let (iteration, _, _, _) = run_iteration(console, with);
-        assert!(started.elapsed() < std::time::Duration::from_secs(20), "{name}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "{name}"
+        );
         let reason = failure(&iteration);
         assert!(
             reason.contains("iteration passed its deadline of 300ms"),

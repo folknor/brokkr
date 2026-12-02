@@ -106,6 +106,9 @@ pub struct DevConfig {
     /// config for the locked window. Empty when the key is absent, and then
     /// nothing is edited. See [`crate::cargo_config_strip`].
     pub strip_rustflags: Vec<crate::cargo_config_strip::StripSpec>,
+    /// Top-level `fmt_check`: whether `brokkr check` runs its `fmt` phase.
+    /// Absent means false.
+    pub fmt_check: bool,
     /// `[cargo_env]`: variable name -> the entry (a shell command, and the
     /// path that must exist for it to apply) whose output brokkr sets on
     /// every cargo it launches. See [`crate::cargo_env`].

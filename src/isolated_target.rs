@@ -181,8 +181,8 @@ pub(crate) fn sweep(console: &ConsoleSession, base: &Path) -> Swept {
             return out;
         }
     };
-    let claim = crate::reservations::Mutation::claim(console, &[&container_path], &[])
-        .and_then(|claim| {
+    let claim =
+        crate::reservations::Mutation::claim(console, &[&container_path], &[]).and_then(|claim| {
             claim.check_entry_at(&container_path, &fd_path(&container).join("."))?;
             Ok(claim)
         });
@@ -193,7 +193,10 @@ pub(crate) fn sweep(console: &ConsoleSession, base: &Path) -> Swept {
             return out;
         }
         Err(e) => {
-            out.failures.push(format!("cannot claim {}: {e}", crate::output::path(&container_path)));
+            out.failures.push(format!(
+                "cannot claim {}: {e}",
+                crate::output::path(&container_path)
+            ));
             return out;
         }
     };

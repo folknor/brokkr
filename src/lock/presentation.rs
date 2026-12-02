@@ -32,7 +32,6 @@ pub fn verified_uptime_for(identity: ProcIdentity, boot: &BootId) -> Option<Stri
     let rate = crate::process::clock_ticks_per_second()?;
     let start = crate::process::ticks_duration(identity.start().get(), rate);
     let elapsed = crate::process::uptime()?.checked_sub(start)?;
-    crate::process::verify_identity(identity, boot).then(|| {
-        crate::output::format_duration(std::time::Duration::from_secs(elapsed.as_secs()))
-    })
+    crate::process::verify_identity(identity, boot)
+        .then(|| crate::output::format_duration(std::time::Duration::from_secs(elapsed.as_secs())))
 }

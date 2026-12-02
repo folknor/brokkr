@@ -196,7 +196,10 @@ pub(crate) fn load(path: &Path) -> Result<Option<Declaration>, String> {
                 let line = before.iter().filter(|&&byte| byte == b'\n').count() + 1;
                 format!(" at line {line}")
             });
-        format!("{}: invalid deploy declaration{location}", crate::output::path(path))
+        format!(
+            "{}: invalid deploy declaration{location}",
+            crate::output::path(path)
+        )
     })?;
     declaration
         .check()

@@ -20,9 +20,9 @@ use crate::output::ConsoleSession;
 use std::collections::{BTreeSet, HashSet};
 use std::io::ErrorKind;
 use std::path::Path;
-use std::time::SystemTime;
 #[cfg(test)]
 use std::time::Duration;
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize, Serializer};
 

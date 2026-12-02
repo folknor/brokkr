@@ -262,14 +262,8 @@ mod tests {
         ];
         let lines = format_repeat_summary(&one_sweep(reports));
         assert_eq!(lines[0], "summary: 5 runs - 2 PASS, 3 FAIL");
-        assert_eq!(
-            lines[1],
-            "  2x [test:t] flaky: rolled 0 @ src/a.rs:7:9"
-        );
-        assert_eq!(
-            lines[2],
-            "  1x [test:t] flaky: boom @ src/b.rs:1:1"
-        );
+        assert_eq!(lines[1], "  2x [test:t] flaky: rolled 0 @ src/a.rs:7:9");
+        assert_eq!(lines[2], "  1x [test:t] flaky: boom @ src/b.rs:1:1");
         assert_eq!(lines.len(), 3);
     }
 
@@ -289,10 +283,7 @@ mod tests {
         let lines = format_repeat_summary(&one_sweep(reports));
         assert_eq!(lines[1], "  1x [lib:p] a: x @ src/a.rs:1:1");
         assert_eq!(lines[2], "  2x [lib:p] a: x @ src/a.rs:1:1");
-        assert_eq!(
-            lines[3],
-            "     + [test:cli] b: y @ tests/cli.rs:2:2"
-        );
+        assert_eq!(lines[3], "     + [test:cli] b: y @ tests/cli.rs:2:2");
         assert_eq!(lines.len(), 4);
     }
 
@@ -1451,8 +1442,12 @@ include_ignored = false
 
         // A rebuild that fails is not drift, it is a failed build.
         assert!(
-            sweep_drift(&prepared, |_| Err(DevError::Build("rebuild failed".into())), &support)
-                .is_err()
+            sweep_drift(
+                &prepared,
+                |_| Err(DevError::Build("rebuild failed".into())),
+                &support
+            )
+            .is_err()
         );
 
         // A doc-only sweep has no harness to rebuild but still has its support.
@@ -1477,7 +1472,9 @@ include_ignored = false
     #[test]
     fn launch_drift_names_fields_without_values() {
         let pairs = |list: &[(&str, &str)]| -> Vec<(String, std::ffi::OsString)> {
-            list.iter().map(|(k, v)| ((*k).to_owned(), (*v).into())).collect()
+            list.iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).into()))
+                .collect()
         };
         let planned = pairs(&[("A", "1"), ("B", "secret-old"), ("C", "3")]);
         let cwd = Path::new("/x/a");

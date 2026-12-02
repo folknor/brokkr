@@ -68,20 +68,27 @@ impl CpuTopology {
         let mut masks = BTreeMap::new();
         for cpus in [online.as_ref(), default_affinity].into_iter().flatten() {
             for cpu in cpus.iter() {
-                masks.entry(cpu).or_insert_with(|| read_siblings(cpu_root, cpu));
+                masks
+                    .entry(cpu)
+                    .or_insert_with(|| read_siblings(cpu_root, cpu));
             }
         }
 
-        let online_cores = online.as_ref().and_then(|cpus| sibling_groups(cpus, &masks));
+        let online_cores = online
+            .as_ref()
+            .and_then(|cpus| sibling_groups(cpus, &masks));
         let affinity_cores = effective.and_then(|cpus| sibling_groups(cpus, &masks));
-        let logical_fallback = CoreCount::LogicalFallback(os_parallelism.map_or(FALLBACK_PARALLEL_LIBTEST, |n| {
-            u32::try_from(n.get()).unwrap_or(u32::MAX)
-        }));
+        let logical_fallback =
+            CoreCount::LogicalFallback(os_parallelism.map_or(FALLBACK_PARALLEL_LIBTEST, |n| {
+                u32::try_from(n.get()).unwrap_or(u32::MAX)
+            }));
         let default_count = default_affinity
             .and_then(|cpus| default_libtest_count(cpu_root, cpus, &masks, affinity_cores))
             .unwrap_or(logical_fallback);
         let all_cores = affinity_cores.map_or(logical_fallback, CoreCount::Affinity);
-        let online_threads = online.as_ref().and_then(|cpus| u32::try_from(cpus.count()).ok());
+        let online_threads = online
+            .as_ref()
+            .and_then(|cpus| u32::try_from(cpus.count()).ok());
         let frequency_cpus = match (online, allowed) {
             (Some(_), Some(_)) => online_allowed,
             (None, allowed) => allowed,
@@ -148,7 +155,8 @@ impl CoreProbe {
 
 fn read_text(path: &Path) -> Option<String> {
     let mut text = String::new();
-    std::fs::File::open(path).ok()?
+    std::fs::File::open(path)
+        .ok()?
         .take(list::MAX_BYTES as u64 + 1)
         .read_to_string(&mut text)
         .ok()?;
@@ -160,7 +168,11 @@ fn read_list(path: &Path) -> Option<CpuList> {
 }
 
 fn parse_allowed_cpus(status: &str) -> Option<CpuList> {
-    CpuList::parse(status.lines().find_map(|line| line.strip_prefix("Cpus_allowed_list:"))?)
+    CpuList::parse(
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))?,
+    )
 }
 
 type SiblingMasks = BTreeMap<u32, Option<CpuList>>;

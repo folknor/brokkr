@@ -437,7 +437,11 @@ impl FailureState {
         if let Some(record) = failed.as_ref() {
             return DevError::CargoEnv(Arc::clone(record));
         }
-        let record = Arc::new(FailureRecord { message, source, phase });
+        let record = Arc::new(FailureRecord {
+            message,
+            source,
+            phase,
+        });
         *failed = Some(Arc::clone(&record));
         drop(failed);
         console.error_now(&record.to_string());
@@ -1178,11 +1182,17 @@ mod tests {
         assert!(inner.is_empty() && outer.is_empty());
         let record = failed.failure().unwrap();
         assert_eq!(record.phase, phase);
-        assert!(record.to_string().contains("could not check cargo configuration"));
+        assert!(
+            record
+                .to_string()
+                .contains("could not check cargo configuration")
+        );
         assert!(record.to_string().contains(filename));
         assert_eq!(first.to_string(), "cargo_env failed");
-        assert!(matches!(record.source().and_then(|source| source.downcast_ref::<DevError>()),
-            Some(DevError::Config(message)) if message.contains(filename)));
+        assert!(
+            matches!(record.source().and_then(|source| source.downcast_ref::<DevError>()),
+            Some(DevError::Config(message)) if message.contains(filename))
+        );
 
         let later = failed
             .check_config(console, Ok(Some("later conflict".into())), None)

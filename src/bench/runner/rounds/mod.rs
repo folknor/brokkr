@@ -300,7 +300,9 @@ fn plan_invocation<'a>(
         builds,
         plan,
         // A round is the repetition: a cell runs once unless asked.
-        iterations: args.iterations.map_or(DEFAULT_CELL_ITERATIONS, NonZeroU32::get),
+        iterations: args
+            .iterations
+            .map_or(DEFAULT_CELL_ITERATIONS, NonZeroU32::get),
         deadline: args.deadline,
     })
 }

@@ -119,11 +119,15 @@ impl Permit {
         let runtime = LockLayout::runtime(state, false).and_then(in_dir);
         let file = match runtime {
             Ok(file) => file,
-            Err(runtime_error) => match LockLayout::socket_fallback(state, false).and_then(in_dir) {
-                Ok(file) => file,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(runtime_error),
-                Err(error) => return Err(error),
-            },
+            Err(runtime_error) => {
+                match LockLayout::socket_fallback(state, false).and_then(in_dir) {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        return Err(runtime_error);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
         };
         Self::claim_file(file)
     }
@@ -178,7 +182,9 @@ mod tests {
         });
         started.recv().unwrap();
         assert_eq!(
-            finished.recv_timeout(Duration::from_millis(100)).unwrap_err(),
+            finished
+                .recv_timeout(Duration::from_millis(100))
+                .unwrap_err(),
             mpsc::RecvTimeoutError::Timeout
         );
         drop(permit);

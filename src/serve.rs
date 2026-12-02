@@ -177,7 +177,10 @@ impl Outstanding {
         if live.iter().any(|other| {
             other.token != self.token
                 && (other.token.as_str().starts_with(short)
-                    || other.intent.as_ref().is_some_and(|intent| intent.name == short))
+                    || other
+                        .intent
+                        .as_ref()
+                        .is_some_and(|intent| intent.name == short))
         }) {
             format!("id:{}", self.token.as_str())
         } else {

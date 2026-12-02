@@ -107,9 +107,8 @@ impl LaunchSpec {
             .and_then(|tx| tx.scan(console))
             .map_err(|e| io_error("cannot admit a launch", e))?;
         let spell = |path: &Path| {
-            Spelled::of(path, &self.cwd).map_err(|e| {
-                DevError::io_at("cannot resolve launch path", path, e)
-            })
+            Spelled::of(path, &self.cwd)
+                .map_err(|e| DevError::io_at("cannot resolve launch path", path, e))
         };
         let mut resources: Vec<Resource> = Vec::new();
         for (path, access) in self
@@ -156,7 +155,11 @@ impl LaunchSpec {
                         "the failed launch could not release its lease: {error}"
                     ));
                 }
-                return Err(DevError::io_at("cannot create the disposable file", path, e));
+                return Err(DevError::io_at(
+                    "cannot create the disposable file",
+                    path,
+                    e,
+                ));
             }
         }
         if let Some((dir, _, proposal)) = &private {
@@ -251,7 +254,11 @@ pub(super) fn make_private_dir(
                     "the failed launch could not release its lease: {error}"
                 ));
             }
-            Err(DevError::io_at("cannot create the private directory", dir, e))
+            Err(DevError::io_at(
+                "cannot create the private directory",
+                dir,
+                e,
+            ))
         }
     }
 }

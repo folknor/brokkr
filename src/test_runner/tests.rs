@@ -279,7 +279,9 @@ fn a_libtest_pipe_error_preserves_the_os_cause_and_stream_end() -> std::io::Resu
     )
     .expect_err("the injected read must fail");
     assert_eq!(error.raw_os_error(), Some(libc::EIO));
-    let observations = seen.lock().map_err(|_| std::io::Error::other("observations poisoned"))?;
+    let observations = seen
+        .lock()
+        .map_err(|_| std::io::Error::other("observations poisoned"))?;
     assert!(matches!(
         observations.as_slice(),
         [Observation {

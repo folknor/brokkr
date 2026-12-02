@@ -41,10 +41,7 @@ impl CpuList {
     }
 
     pub(super) fn count(&self) -> u64 {
-        self.0
-            .iter()
-            .map(|&(lo, hi)| u64::from(hi - lo) + 1)
-            .sum()
+        self.0.iter().map(|&(lo, hi)| u64::from(hi - lo) + 1).sum()
     }
 
     pub(super) fn contains(&self, cpu: u32) -> bool {
@@ -87,11 +84,25 @@ mod tests {
     #[test]
     fn lists_are_strict_bounded_and_sparse() {
         let list = CpuList::parse(" 6-7,0-3,1,5-6,4294967295\n");
-        assert_eq!(list, Some(CpuList(vec![(0, 3), (5, 7), (u32::MAX, u32::MAX)])));
-        for invalid in ["", "1,", "garbage", "0-2,junk,8", "3-1", "0-4294967295", "0-65536"] {
+        assert_eq!(
+            list,
+            Some(CpuList(vec![(0, 3), (5, 7), (u32::MAX, u32::MAX)]))
+        );
+        for invalid in [
+            "",
+            "1,",
+            "garbage",
+            "0-2,junk,8",
+            "3-1",
+            "0-4294967295",
+            "0-65536",
+        ] {
             assert_eq!(CpuList::parse(invalid), None, "{invalid}");
         }
-        assert_eq!(CpuList::parse("0-65535").map(|cpus| cpus.count()), Some(65_536));
+        assert_eq!(
+            CpuList::parse("0-65535").map(|cpus| cpus.count()),
+            Some(65_536)
+        );
     }
 
     #[test]

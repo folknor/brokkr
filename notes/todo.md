@@ -150,6 +150,19 @@ would churn every litehtml/sluggrs invocation in CI and docs.
 
 ## Backlog
 
+### `include!` fragments are outside the formatter and the fmt gate (2026-12-02)
+
+rustfmt formats what it reaches through `mod` declarations, so the files
+`src/check_cmd.rs` and `src/config.rs` pull in with `include!`
+(`src/check_cmd/phase.rs` among them) are never formatted by
+`brokkr fmt` and never judged by check's `fmt` phase. The two agree, so a
+checked tree is still a `brokkr fmt` fixed point, but those files drift
+freely, and many are visibly wider than rustfmt's defaults. Closing it means
+either converting the fragments to modules (they share the parent's scope on
+purpose) or having both `brokkr fmt` and the phase hand rustfmt the fragment
+files directly, which changes `brokkr fmt` from a raw forwarder. Formatting
+them once would also reflow them, with the clippy follow-up that brings.
+
 ### The parallel-lane timing store is never pruned (2026-11-21)
 
 `.brokkr/parallel-timings.toml` keeps every binary key and entry it has

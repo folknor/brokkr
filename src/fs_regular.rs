@@ -68,7 +68,11 @@ struct ReopenError(io::Error);
 
 impl std::fmt::Display for ReopenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "cannot reopen the pinned file through procfs: {}", self.0)
+        write!(
+            f,
+            "cannot reopen the pinned file through procfs: {}",
+            self.0
+        )
     }
 }
 

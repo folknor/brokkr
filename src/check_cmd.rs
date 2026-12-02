@@ -22,7 +22,7 @@ pub(crate) use verdict::CHECK_VERDICT_POLICIES;
 pub(crate) use activation::decide_active_sweeps;
 use activation::{build_clippy_sweep, effective_profile_name};
 use conventions::{
-    LazyTree, print_script_notes, report_script_stage, run_bench, run_dependency_rules,
+    LazyTree, print_script_notes, report_script_stage, run_bench, run_dependency_rules, run_fmt,
     run_gremlins, run_header, run_manifest, run_publish_cycle, run_script_checks, run_textlint,
     scope_order,
 };

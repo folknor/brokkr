@@ -48,11 +48,11 @@ mod child_env;
 
 // The standalone binary enforces these values, and the CLI renders their metadata.
 #[allow(dead_code)]
-#[path = "../policy/declaration.rs"]
-mod policy;
-#[allow(dead_code)]
 #[path = "../policy/rustc_guard.rs"]
 mod guard_policy;
+#[allow(dead_code)]
+#[path = "../policy/declaration.rs"]
+mod policy;
 use guard_policy::MAX_AUTH_PREFIX_BYTES;
 
 mod lock_probe {
@@ -723,7 +723,10 @@ fn decide() -> Decision {
 /// The guard's admission decision, with filesystem locations and environment
 /// lookup supplied by the caller. Production passes the current user's lock
 /// paths and `var_os`; tests pass scratch paths and a fixed lookup table.
-fn decide_with<F>(paths: impl FnOnce() -> Result<ProtocolPaths, LeaseFailure>, mut env: F) -> Decision
+fn decide_with<F>(
+    paths: impl FnOnce() -> Result<ProtocolPaths, LeaseFailure>,
+    mut env: F,
+) -> Decision
 where
     F: FnMut(&str) -> Option<OsString>,
 {

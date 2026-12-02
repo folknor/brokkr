@@ -290,8 +290,12 @@ impl LaneBudget {
     fn probed(self, probe: crate::cpu_topology::CoreProbe) -> (u32, String) {
         let source = match self {
             Self::Fixed(count) => return (count, String::new()),
-            Self::CacheDomain if probe.topology_fallback => "parallelism fallback; no usable topology",
-            Self::CacheDomain if !probe.cache_domain_detected => "physical cores; no usable L3 domain",
+            Self::CacheDomain if probe.topology_fallback => {
+                "parallelism fallback; no usable topology"
+            }
+            Self::CacheDomain if !probe.cache_domain_detected => {
+                "physical cores; no usable L3 domain"
+            }
             Self::CacheDomain => "cache domain",
             Self::Cores if probe.topology_fallback => "cores; no usable topology",
             Self::Cores => "cores",
@@ -330,7 +334,10 @@ mod lane_budget_tests {
         };
         assert_eq!(
             budget.probed(physical),
-            (4, " (physical cores; no usable L3 domain; quota capped from 8)".into())
+            (
+                4,
+                " (physical cores; no usable L3 domain; quota capped from 8)".into()
+            )
         );
         let fallback = CoreProbe {
             cache_domain_detected: false,

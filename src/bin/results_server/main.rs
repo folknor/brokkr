@@ -37,14 +37,14 @@ mod fs_regular;
 
 // The standalone binary enforces these values, and the CLI renders their metadata.
 #[allow(dead_code)]
-#[path = "../../policy/declaration.rs"]
-mod policy;
+#[path = "../../policy/server_deploy.rs"]
+mod deploy_policy;
 #[allow(dead_code)]
 #[path = "../../policy/server_limits.rs"]
 mod limits_policy;
 #[allow(dead_code)]
-#[path = "../../policy/server_deploy.rs"]
-mod deploy_policy;
+#[path = "../../policy/declaration.rs"]
+mod policy;
 
 mod deploy;
 mod endpoint;

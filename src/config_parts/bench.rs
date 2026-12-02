@@ -828,7 +828,9 @@ fn parse_bench(
         name: name.to_owned(),
         script,
         target: raw.target,
-        iterations: raw.iterations.map_or(DEFAULT_ITERATIONS, std::num::NonZeroU32::get),
+        iterations: raw
+            .iterations
+            .map_or(DEFAULT_ITERATIONS, std::num::NonZeroU32::get),
         deadline,
         profile: raw.profile,
         features: raw.features,
@@ -1291,7 +1293,10 @@ mod tests {
         for (index, (value, expected)) in [
             ("", None),
             ("deadline = 2", Some(std::time::Duration::from_secs(2))),
-            ("deadline = 0.25", Some(std::time::Duration::from_millis(250))),
+            (
+                "deadline = 0.25",
+                Some(std::time::Duration::from_millis(250)),
+            ),
         ]
         .into_iter()
         .enumerate()
@@ -2136,8 +2141,7 @@ mod tests {
                     ),
                 ],
             );
-            let (_, cfg, _, sources) =
-                super::super::load_with_sources(console, &dir).unwrap();
+            let (_, cfg, _, sources) = super::super::load_with_sources(console, &dir).unwrap();
             let notes: Vec<String> = cfg.benches["cat"]
                 .annotations
                 .changelog

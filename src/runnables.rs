@@ -706,7 +706,8 @@ pub(crate) fn snapshot_executable(
         .custom_flags(libc::O_NONBLOCK)
         .open(exe)
         .map_err(|e| DevError::io_at("cannot open executable for snapshot", exe, e))?;
-    let metadata = source.metadata()
+    let metadata = source
+        .metadata()
         .map_err(|e| DevError::io_at("cannot inspect executable for snapshot", exe, e))?;
     if !metadata.is_file() {
         return Err(DevError::Build(format!(
@@ -840,9 +841,7 @@ impl Staging {
         let name = |path: &Path| {
             path.file_name()
                 .map(std::ffi::OsStr::to_owned)
-                .ok_or_else(|| {
-                    DevError::Internal(format!("{} names no file", output::path(path)))
-                })
+                .ok_or_else(|| DevError::Internal(format!("{} names no file", output::path(path))))
         };
         let from = name(&self.path)?;
         let to = name(dest)?;

@@ -75,7 +75,9 @@ pub(crate) fn check_cargo(
         // evaluated [cargo_env]. An advisory handshake may use it even when
         // preparing this build never needed to query the compiler.
         let effective = crate::rustflags::EffectiveEnv::full(env);
-        drop(crate::target_platform::check_cargo_guards(console, cwd, effective));
+        drop(crate::target_platform::check_cargo_guards(
+            console, cwd, effective,
+        ));
     }
     if !is_cargo_build(args) {
         return Ok(());
@@ -112,7 +114,12 @@ pub(crate) fn check_cargo(
         env.insert("CARGO_TARGET_DIR".into(), target.as_os_str().to_owned());
         probe_env = Some(env);
     }
-    let metadata = match cargo_metadata_for_env(console, &metadata_args, cwd, probe_env.as_ref().unwrap_or(env)) {
+    let metadata = match cargo_metadata_for_env(
+        console,
+        &metadata_args,
+        cwd,
+        probe_env.as_ref().unwrap_or(env),
+    ) {
         Ok(metadata) => metadata,
         Err(DevError::Interrupted) => return Err(DevError::Interrupted),
         Err(reason) => {
@@ -157,7 +164,13 @@ pub(crate) fn cargo_metadata_for_env(
     env: &FullEnv,
 ) -> Result<crate::cargo::metadata::CargoMetadata, DevError> {
     let result = output::child::run_probe_full_env(
-        console, "cargo", args, cwd, env, DESTINATION_PROBE_BUDGET, CaptureCap::CARGO,
+        console,
+        "cargo",
+        args,
+        cwd,
+        env,
+        DESTINATION_PROBE_BUDGET,
+        CaptureCap::CARGO,
     );
     let captured = match result {
         Ok(captured) => captured,
@@ -165,7 +178,9 @@ pub(crate) fn cargo_metadata_for_env(
         Err(error) => return Err(DevError::Refused(format!("cargo metadata {error}"))),
     };
     let metadata: crate::cargo::metadata::CargoMetadata = serde_json::from_slice(&captured.stdout)
-        .map_err(|error| DevError::ContractViolation(format!("invalid cargo metadata ({error})")))?;
+        .map_err(|error| {
+            DevError::ContractViolation(format!("invalid cargo metadata ({error})"))
+        })?;
     if !Path::new(&metadata.target_directory).is_absolute() {
         return Err(DevError::ContractViolation(
             "cargo metadata did not report an absolute target directory".to_owned(),

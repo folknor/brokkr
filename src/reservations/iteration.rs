@@ -626,19 +626,15 @@ impl Iteration {
                 )));
             }
         };
-        let target = spell(path)?.replacing_entry(path)
+        let target = spell(path)?
+            .replacing_entry(path)
             .map_err(|e| DevError::io_at("cannot inspect iteration output", path, e))?;
         let lease = self.claim_declared(
             console,
-            vec![Resource::new(
-                &target,
-                Access::Write,
-                Disposition::Reserve,
-            )],
+            vec![Resource::new(&target, Access::Write, Disposition::Reserve)],
         )?;
         let area = self.verified(Area::Out)?;
-        let failed =
-            |e: io::Error| DevError::io_at("cannot write iteration file", path, e);
+        let failed = |e: io::Error| DevError::io_at("cannot write iteration file", path, e);
         let stage = staging_name(name).map_err(failed)?;
         let mut made = area
             .create(console, stage, libc::O_WRONLY)
@@ -1203,8 +1199,8 @@ fn lay_out(dir: &Path, identity: (u64, u64)) -> io::Result<Vec<AreaDir>> {
 /// Compare the final entry without following a link. Only a successful
 /// inspection of a different inode establishes replacement.
 fn verify_name(path: &Path, identity: (u64, u64), expected: &str) -> Result<(), DevError> {
-    let found = std::fs::symlink_metadata(path)
-        .map_err(|e| DevError::io_at("cannot inspect", path, e))?;
+    let found =
+        std::fs::symlink_metadata(path).map_err(|e| DevError::io_at("cannot inspect", path, e))?;
     if identity_of(&found) == identity {
         Ok(())
     } else {

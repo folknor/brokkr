@@ -33,7 +33,7 @@ ceiling:
 | every other phase | 2 min |
 
 The other phases are `gremlins`, `header`, `textlint`, `manifest`, `bench`,
-`dependency_rules` and `publish_cycle`.
+`dependency_rules`, `publish_cycle` and `fmt`.
 
 `prepare` runs on every run that runs tests (see the `coverage` phase and
 "Diagnostic continuation" in `brokkr man check`). It gets the test phase's

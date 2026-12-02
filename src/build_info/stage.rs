@@ -415,8 +415,12 @@ fn sweep_one(bin: &BinDir, name: &OsStr) -> io::Result<()> {
         }
         return Err(io::Error::other("replaced while being swept"));
     }
-    remove(&bin.fd, &retired, &moved)
-        .map_err(|e| io::Error::other(format!("{e}; it is left at {}", crate::output::path(Path::new(&retired)))))
+    remove(&bin.fd, &retired, &moved).map_err(|e| {
+        io::Error::other(format!(
+            "{e}; it is left at {}",
+            crate::output::path(Path::new(&retired))
+        ))
+    })
 }
 
 /// Whether the stage holds its marker: an empty regular file, not a link.

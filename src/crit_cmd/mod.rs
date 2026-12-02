@@ -901,7 +901,10 @@ fn run_bench(
         launch.inputs.env(),
         lock,
     )?;
-    if out.failed_code(crate::output::child::Exits::SUCCESS).is_some() {
+    if out
+        .failed_code(crate::output::child::Exits::SUCCESS)
+        .is_some()
+    {
         // Cargo and Criterion own these inherited streams. Their exit status
         // is sufficient for the verdict even when they printed nothing.
         return Err(DevError::ExitCode(crate::error::EXIT_FAILURE));

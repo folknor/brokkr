@@ -987,12 +987,7 @@ impl Store {
     /// borrow owns nothing and a free one pins nothing; the lock goes last,
     /// so a removal that fails leaves it for the next scan. Held: it must
     /// hold a valid borrow record, else it is unknown.
-    fn classify_borrow(
-        root: &Path,
-        id: &str,
-        scan: &mut Scan,
-        inventory: &mut Inventory,
-    ) {
+    fn classify_borrow(root: &Path, id: &str, scan: &mut Scan, inventory: &mut Inventory) {
         let lock_path = lease_path(root, id, BORROW_LOCK_EXT);
         let file = match open_lock(&lock_path, ReadWrite) {
             Ok(file) => file,
@@ -1387,7 +1382,11 @@ impl Lease {
                     .finish(&self.store, &pinned, kind);
                 }
                 Release::Held if Instant::now() >= deadline => {
-                    let kept = if self.resources.iter().any(|r| r.disposition == Disposition::Private) {
+                    let kept = if self
+                        .resources
+                        .iter()
+                        .any(|r| r.disposition == Disposition::Private)
+                    {
                         "its private resources are kept"
                     } else {
                         "the reservation stays recorded"
@@ -1643,7 +1642,9 @@ fn remove_legacy_private(resource: &Resource) -> io::Result<()> {
             }
             if meta.is_dir() {
                 let parent = open_private_parent(path)?;
-                let name = path.file_name().ok_or_else(|| io::Error::other("a private directory has no name"))?;
+                let name = path
+                    .file_name()
+                    .ok_or_else(|| io::Error::other("a private directory has no name"))?;
                 super::private_cleanup::remove_tree(&parent, name, identity_of(&meta), path)?;
             } else if meta.is_file() {
                 std::fs::remove_file(path)?;

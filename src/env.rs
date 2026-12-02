@@ -118,10 +118,22 @@ fn write_effective_policies(
     let topology = crate::cpu_topology::current();
     let (parallel, source) = LaneBudget::CacheDomain.resolve();
     writeln!(out, "\n## Effective values for {hostname:?}")?;
-    writeln!(out, "\n- Retained worktrees: {}", config.worktree_keep(hostname))?;
+    writeln!(
+        out,
+        "\n- Retained worktrees: {}",
+        config.worktree_keep(hostname)
+    )?;
     writeln!(out, "- Default parallel test budget: {parallel}{source}")?;
-    writeln!(out, "- Default nextest threads: {}", topology.os_logical_parallelism())?;
-    writeln!(out, "- Artifact hash worker limit: {}", crate::test_runner::hash_reader_count())?;
+    writeln!(
+        out,
+        "- Default nextest threads: {}",
+        topology.os_logical_parallelism()
+    )?;
+    writeln!(
+        out,
+        "- Artifact hash worker limit: {}",
+        crate::test_runner::hash_reader_count()
+    )?;
     for sweep in &config.check {
         if let Some(policy) = sweep.parallel {
             let (budget, source) = policy.lane_budget().resolve();
@@ -133,12 +145,20 @@ fn write_effective_policies(
         }
     }
     for (name, bench) in &config.benches {
-        writeln!(out, "- Script bench iterations for {name:?}: {}", bench.iterations)?;
+        writeln!(
+            out,
+            "- Script bench iterations for {name:?}: {}",
+            bench.iterations
+        )?;
     }
     if let ProjectConfig::Litehtml(litehtml) = project {
         let ratio = crate::policy::Value::Ratio(litehtml.effective_fallback_aspect_ratio());
         writeln!(out, "- Litehtml placeholder fallback aspect ratio: {ratio}")?;
-        writeln!(out, "- Litehtml default viewport width: {} px", litehtml.viewport_width)?;
+        writeln!(
+            out,
+            "- Litehtml default viewport width: {} px",
+            litehtml.viewport_width
+        )?;
         for fixture in &litehtml.fixtures {
             if fixture.viewport_width.is_some() {
                 let width = fixture.resolved_viewport_width(litehtml);
@@ -339,7 +359,12 @@ fn write_header(out: &mut impl Write, info: &EnvInfo) -> io::Result<()> {
         "l3 domain:",
         l3_domain(probe, info.cpu.model.as_deref().unwrap_or("unknown")),
     )?;
-    writeln!(out, "{:<12} {}", "parallel:", default_parallel_budget(probe))?;
+    writeln!(
+        out,
+        "{:<12} {}",
+        "parallel:",
+        default_parallel_budget(probe)
+    )?;
     writeln!(
         out,
         "{:<12} {}",
@@ -711,7 +736,9 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::scratch("env", "effective_policies");
-        std::fs::write(root.join("brokkr.toml"), r#"
+        std::fs::write(
+            root.join("brokkr.toml"),
+            r#"
 project = "litehtml-rs"
 include = ["local.toml"]
 
@@ -752,7 +779,10 @@ expected = "pass"
             "Litehtml default viewport width: 900 px",
             "Litehtml viewport width for fixture \"narrow\": 640 px",
         ] {
-            assert!(report.contains(expected), "missing {expected:?} in {report}");
+            assert!(
+                report.contains(expected),
+                "missing {expected:?} in {report}"
+            );
         }
         Ok(())
     }

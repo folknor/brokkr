@@ -110,7 +110,10 @@ pub(crate) fn read_stamp_file(
         .metadata()
         .map_err(|e| format!("cannot stat {}: {e}", crate::output::path(shown)))?;
     if !metadata.is_file() {
-        return Err(format!("{} is not a regular file", crate::output::path(shown)));
+        return Err(format!(
+            "{} is not a regular file",
+            crate::output::path(shown)
+        ));
     }
     read_stamp(file, metadata.len()).map_err(|e| format!("{}: {e}", crate::output::path(shown)))
 }

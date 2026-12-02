@@ -3,7 +3,7 @@
 //! selector hygiene only `check --audit` reports. The scanners live in their
 //! own crate modules. Cargo diagnostics live in `diagnostics.rs`.
 
-use super::{Phase, cargo_line, fmt_wall, phase_inert, phase_ok, phase_time_left};
+use super::{Phase, cargo_line, fmt_wall, phase_inert, phase_ok, phase_time_left, run_check_cargo};
 use crate::config::{
     DependencyRule, Diagnostics, GremlinsConfig, HeaderConfig, ManifestConfig, ScriptCheck, Stage,
     TextlintRule,
@@ -33,7 +33,9 @@ impl<'a> LazyTree<'a> {
 
     pub(super) fn get(&self, console: &ConsoleSession) -> Result<&scope::TreeSnapshot, DevError> {
         self.cell
-            .get_or_init(|| scope::TreeSnapshot::load(console, self.root).map_err(std::sync::Arc::new))
+            .get_or_init(|| {
+                scope::TreeSnapshot::load(console, self.root).map_err(std::sync::Arc::new)
+            })
             .as_ref()
             .map_err(DevError::from_shared)
     }
@@ -547,7 +549,11 @@ pub(super) fn run_script_checks(
     let mut failures: Vec<(&ScriptCheck, crate::script_check::Outcome)> = Vec::new();
     for check in checks {
         let outcome = {
-            let _timer = super::runtime_budget::measure(super::runtime_budget::Work::Script, Phase::ScriptCheck, &check.name);
+            let _timer = super::runtime_budget::measure(
+                super::runtime_budget::Work::Script,
+                Phase::ScriptCheck,
+                &check.name,
+            );
             run_script_entry(console, check, project_root)?
         };
         // Printed as each entry finishes, so a later entry's spawn error or
@@ -898,6 +904,64 @@ pub(super) fn run_publish_cycle(
         );
     });
 
+    Err(DevError::ReportedDiagnostic(report))
+}
+
+/// The `fmt` phase, armed by top-level `fmt_check = true`: refuse a tree
+/// `cargo fmt` would change, so `brokkr fmt` on a tree a check passed is a
+/// no-op.
+///
+/// It runs the same `cargo fmt` `brokkr fmt` forwards to, from the build root,
+/// under check's hold and its tree policy, so the gate and the repair read the
+/// same files with the same formatter. No `--all`: that would reach local path
+/// dependencies, sibling checkouts included. It ignores the CLI `-p` scope,
+/// features and lint sweeps: formatting is a property of the source, not of a
+/// build shape. It certifies the tree at the point it runs, after the
+/// pre-clippy script checks; a later writer is not covered. Files reached
+/// only through `include!` are outside rustfmt's module walk, so neither this
+/// phase nor `brokkr fmt` sees them.
+pub(super) fn run_fmt(
+    console: &ConsoleSession,
+    project_root: &Path,
+    commands: bool,
+) -> Result<(), DevError> {
+    let args = ["fmt", "--check", "--message-format", "short"];
+    cargo_line(
+        console,
+        commands,
+        &format!("cargo {} # fmt", args.join(" ")),
+    );
+    let captured = run_check_cargo(console, &args, project_root, &[])?;
+    if captured.success() {
+        phase_ok(console, Phase::Fmt.label(), None);
+        return Ok(());
+    }
+    let stdout = String::from_utf8_lossy(&captured.stdout);
+    let files: Vec<&str> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if captured.code() != Some(1) || files.is_empty() {
+        // Not a formatting difference: rustfmt failed (a parse error, a
+        // missing component). Its stderr is the diagnostic.
+        captured.check_success("cargo fmt")?;
+        return Err(DevError::Internal(
+            "cargo fmt --check failed with no output".into(),
+        ));
+    }
+    let count = output::count(files.len(), "file");
+    let summary = format!("{count} not formatted as `cargo fmt` would format them");
+    let report = print_gate_error(console, Phase::Fmt, None, summary, |msg| {
+        for file in &files {
+            let path = Path::new(file);
+            push_finding_line(
+                msg,
+                output::path(path.strip_prefix(project_root).unwrap_or(path)),
+            );
+        }
+        push_finding_line(msg, "`brokkr fmt` rewrites them");
+    });
     Err(DevError::ReportedDiagnostic(report))
 }
 

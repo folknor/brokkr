@@ -1051,13 +1051,12 @@ mod tests {
             for line in [artifact, "build note", finished, artifact] {
                 forward(line);
             }
-            assert!(
-                sink.lock()
-                    .is_ok_and(|lines| {
-                        lines.iter().map(|(stream, line)| (*stream, line.as_str()))
-                            .eq(expected.into_iter().map(|line| (output::Stream::Out, line)))
-                    })
-            );
+            assert!(sink.lock().is_ok_and(|lines| {
+                lines
+                    .iter()
+                    .map(|(stream, line)| (*stream, line.as_str()))
+                    .eq(expected.into_iter().map(|line| (output::Stream::Out, line)))
+            }));
         }
     }
 

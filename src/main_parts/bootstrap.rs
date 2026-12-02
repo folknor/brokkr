@@ -137,7 +137,9 @@ impl<'a> InvocationMode<'a> {
             [flag, rest @ ..] if flag == test_runner::RUNNER_ARG => {
                 Self::Harness(test_runner::ShimInvocation::Harness(rest))
             }
-            [flag, rest @ ..] if flag == crate::serve::SUPERVISOR_ARG => Self::ServeSupervisor(rest),
+            [flag, rest @ ..] if flag == crate::serve::SUPERVISOR_ARG => {
+                Self::ServeSupervisor(rest)
+            }
             [flag] if flag == "--version" || flag == "-V" => Self::Version,
             _ => Self::Cli,
         }
@@ -912,6 +914,7 @@ pub(super) fn run_check(
             check_cmd::GatedPhases {
                 member_check: d.config.member_check.as_ref(),
                 fixture_lints: d.config.fixture_lints.as_slice(),
+                fmt_check: d.config.fmt_check,
             },
             d.config.gremlins.as_ref(),
             d.config.header.as_ref(),
@@ -1026,7 +1029,9 @@ pub(super) fn run_check(
         project,
         project_root,
         state_root,
-        test_cfg.and_then(|config| config.check_runtime).unwrap_or_default(),
+        test_cfg
+            .and_then(|config| config.check_runtime)
+            .unwrap_or_default(),
         check_entries,
         lint_sweeps,
         dependency_rules,

@@ -158,7 +158,10 @@ fn statvfs(file: &File) -> io::Result<libc::statvfs> {
     Ok(buf)
 }
 
-#[allow(clippy::unnecessary_cast, reason = "statvfs field widths vary by libc ABI")]
+#[allow(
+    clippy::unnecessary_cast,
+    reason = "statvfs field widths vary by libc ABI"
+)]
 fn statvfs_bytes(buf: &libc::statvfs) -> io::Result<Space> {
     let fragment_size = buf.f_frsize as u64;
     let total = (buf.f_blocks as u64).saturating_mul(fragment_size);

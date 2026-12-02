@@ -86,11 +86,15 @@ pub(crate) fn reclaim(console: &ConsoleSession) -> bool {
         }
     };
     let root = store.root();
-    let mut lines: Vec<String> = scan.reservations.iter().filter_map(|r| {
-        r.retained.as_ref().map(|why| format!(
-            "launch lease {} kept: {why}", r.id
-        ))
-    }).collect();
+    let mut lines: Vec<String> = scan
+        .reservations
+        .iter()
+        .filter_map(|r| {
+            r.retained
+                .as_ref()
+                .map(|why| format!("launch lease {} kept: {why}", r.id))
+        })
+        .collect();
     lines.extend(scan.unknown.iter().map(|(id, reason)| match reason {
         store::Unknown::PossiblyHeld(why) => unknown_lease_message(root, id, why),
         store::Unknown::Free(why) => format!(

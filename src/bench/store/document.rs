@@ -810,7 +810,9 @@ impl CacheMode {
     }
 
     pub(super) fn parse(name: &str) -> Option<Self> {
-        [Self::Cold, Self::Warm].into_iter().find(|mode| mode.name() == name)
+        [Self::Cold, Self::Warm]
+            .into_iter()
+            .find(|mode| mode.name() == name)
     }
 }
 

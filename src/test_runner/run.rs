@@ -769,17 +769,31 @@ fn listing_polls_until_its_wall_and_prefers_a_ready_exit() -> std::io::Result<()
     let start = Instant::now();
     let now = Cell::new(start + LISTING_POLL);
     let wall = LISTING_POLL * 2;
-    let result = poll_listing(start, wall, || Ok(None), || false, || now.get(), |wait| {
-        assert_eq!(wait, LISTING_POLL);
-        now.set(now.get() + wait);
-    })?;
+    let result = poll_listing(
+        start,
+        wall,
+        || Ok(None),
+        || false,
+        || now.get(),
+        |wait| {
+            assert_eq!(wait, LISTING_POLL);
+            now.set(now.get() + wait);
+        },
+    )?;
     assert_eq!(result, ListingExit::TimedOut);
     assert_eq!(now.get(), start + wall);
 
     let status = std::process::ExitStatus::from_raw(0);
-    let result = poll_listing(start, wall, || Ok(Some(status)), || true, || now.get(), |_| {
-        unreachable!("the child has already exited");
-    })?;
+    let result = poll_listing(
+        start,
+        wall,
+        || Ok(Some(status)),
+        || true,
+        || now.get(),
+        |_| {
+            unreachable!("the child has already exited");
+        },
+    )?;
     assert_eq!(result, ListingExit::Reaped(status));
     Ok(())
 }

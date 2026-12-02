@@ -1,5 +1,9 @@
 project = "brokkr"
 
+# Refuse a tree `brokkr fmt` would change, so the formatter on a checked tree
+# is a no-op.
+fmt_check = true
+
 # Several bin targets since brokkr-rustc-guard; keep bare `brokkr run` on brokkr.
 [bin]
 default = "brokkr"

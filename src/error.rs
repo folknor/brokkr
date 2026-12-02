@@ -412,7 +412,11 @@ pub enum WaitFailure {
 impl fmt::Display for WaitFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Syscall { operation, pid, source } => {
+            Self::Syscall {
+                operation,
+                pid,
+                source,
+            } => {
                 write!(f, "{operation} for PID {pid}: {source}")
             }
             Self::IncompleteReap { pid, grace } => write!(
@@ -490,7 +494,10 @@ pub enum DevError {
     /// `curl killed by signal: No such file or directory`.
     Spawn { program: String, error: io::Error },
     /// A child started, but brokkr could not confirm how it ended.
-    Wait { program: String, failure: WaitFailure },
+    Wait {
+        program: String,
+        failure: WaitFailure,
+    },
     /// A command diagnostic awaiting its first rendering.
     Diagnostic(String),
     /// A failure report with its evidence and delivery recorded by the
@@ -654,7 +661,9 @@ impl DevError {
     pub fn rendering_policy(&self) -> RenderingPolicy {
         match self {
             Self::CargoEnv(_) => RenderingPolicy::AlreadyPrinted,
-            Self::ReportedDiagnostic(report) if report.rendered() => RenderingPolicy::AlreadyPrinted,
+            Self::ReportedDiagnostic(report) if report.rendered() => {
+                RenderingPolicy::AlreadyPrinted
+            }
             Self::Shared(error) => error.rendering_policy(),
             Self::ReportedDiagnostic(_)
             | Self::Diagnostic(_)

@@ -1746,11 +1746,7 @@ fn stop_marker_message(requested: &str, matched: &str) -> String {
 }
 
 /// The per-run summary: `counts` is samples, markers and counters in order.
-fn run_summary_line(
-    run_idx: usize,
-    counts: [usize; 3],
-    wall: Duration,
-) -> String {
+fn run_summary_line(run_idx: usize, counts: [usize; 3], wall: Duration) -> String {
     let [samples, markers, counters] = counts;
     format!(
         "sidecar run {}: {samples} samples, {markers} markers, {counters} counters, {}",
@@ -2506,7 +2502,10 @@ mod tests {
             .unwrap();
         assert_eq!(token.len(), 32);
         assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
-        assert!(namespace::abandoned(&dir).paths.is_empty(), "both have readers");
+        assert!(
+            namespace::abandoned(&dir).paths.is_empty(),
+            "both have readers"
+        );
         let path = a.path.clone();
         drop(a);
         assert!(!path.exists(), "drop removes the name");

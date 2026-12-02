@@ -28,10 +28,16 @@ pub(crate) struct Owned {
 /// selects this absolute destination explicitly through `--db`.
 pub(crate) fn resolve(db: &Path) -> Result<PathBuf, String> {
     if !db.is_absolute() {
-        return Err(format!("--db {} is not an absolute path", crate::output::path(db)));
+        return Err(format!(
+            "--db {} is not an absolute path",
+            crate::output::path(db)
+        ));
     }
     let (Some(parent), Some(name)) = (db.parent(), db.file_name()) else {
-        return Err(format!("--db {} does not name a file", crate::output::path(db)));
+        return Err(format!(
+            "--db {} does not name a file",
+            crate::output::path(db)
+        ));
     };
     std::fs::create_dir_all(parent)
         .map_err(|e| format!("cannot create {}: {e}", crate::output::path(parent)))?;
@@ -56,7 +62,10 @@ pub(crate) fn own(db: &Path) -> Result<Owned, String> {
     let path = resolve(db)?;
     match std::fs::metadata(&path) {
         Ok(meta) if !meta.is_file() => {
-            return Err(format!("{} is not a regular file", crate::output::path(&path)));
+            return Err(format!(
+                "{} is not a regular file",
+                crate::output::path(&path)
+            ));
         }
         Ok(meta) if meta.nlink() > 1 => {
             return Err(format!(
@@ -67,7 +76,12 @@ pub(crate) fn own(db: &Path) -> Result<Owned, String> {
         }
         Ok(_) => {}
         Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("cannot inspect {}: {e}", crate::output::path(&path))),
+        Err(e) => {
+            return Err(format!(
+                "cannot inspect {}: {e}",
+                crate::output::path(&path)
+            ));
+        }
     }
     let mut lock_name = path.file_name().unwrap_or_default().to_owned();
     lock_name.push(".lock");
@@ -95,7 +109,10 @@ pub(crate) fn own(db: &Path) -> Result<Owned, String> {
             ));
         }
         Err(TryLockError::Error(e)) => {
-            return Err(format!("cannot lock {}: {e}", crate::output::path(&lock_path)));
+            return Err(format!(
+                "cannot lock {}: {e}",
+                crate::output::path(&lock_path)
+            ));
         }
     }
     let store = Store::open(&path).map_err(|e| format!("{}: {e}", crate::output::path(&path)))?;

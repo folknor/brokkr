@@ -66,6 +66,7 @@ mod tests {
             fixture_lints: Vec::new(),
             disable_toolchain: false,
             strip_rustflags: Vec::new(),
+            fmt_check: false,
             cargo_env: std::collections::BTreeMap::new(),
             benches: BTreeMap::new(),
             bench_lib: None,
@@ -2699,6 +2700,20 @@ sweeps = ["all"]
         ] {
             assert!(parse_dev_config(&root_table(bad)).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn fmt_check_is_a_top_level_bool_and_a_table_stays_a_host() {
+        assert!(!parse_dev_config(&root_table("")).unwrap().fmt_check);
+        assert!(
+            parse_dev_config(&root_table("fmt_check = true\n"))
+                .unwrap()
+                .fmt_check
+        );
+        let cfg = parse_dev_config(&root_table("[fmt_check]\nport = 3034\n")).unwrap();
+        assert!(!cfg.fmt_check);
+        assert!(cfg.hosts.contains_key("fmt_check"));
+        assert!(parse_dev_config(&root_table("fmt_check = \"yes\"\n")).is_err());
     }
 
     #[test]

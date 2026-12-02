@@ -340,7 +340,8 @@ impl Scan<'_> {
                 let entry = match entry {
                     Ok(entry) => entry,
                     Err(e) => {
-                        scan.errors.entry_at("cannot read an entry in", &dir.report, e);
+                        scan.errors
+                            .entry_at("cannot read an entry in", &dir.report, e);
                         continue;
                     }
                 };
