@@ -598,7 +598,7 @@ fn lane_candidates(
 /// has no inventory, an engine (nextest) lane, a doc-only lane, a serial lane
 /// that also carries doctests (its filters reach doctests nobody listed), a
 /// lane run with forwarded libtest args, and any binary without an
-/// unfiltered listing. [`wants_existence`] decides where the listing is taken.
+/// unfiltered listing. `prepare`'s `wants_existence` decides where the listing is taken.
 pub(crate) fn advisory_dead_filters(
     console: &ConsoleSession,
     sweeps: &[PlannedSweep],
@@ -692,7 +692,7 @@ fn advisory_candidates<'a>(
         .and_then(Option::as_ref)
         .ok_or(FilterEvidenceGap::NotPrepared)?;
     if let Some(failure) = &prepared.prepare_failed {
-        return Err(FilterEvidenceGap::PreparationFailed(&failure.error));
+        return Err(FilterEvidenceGap::PreparationFailed(failure.error()));
     }
     if let Some(reason) = &prepared.unavailable {
         return Err(FilterEvidenceGap::Unavailable(reason));
@@ -924,36 +924,6 @@ fn prepare_policy_universes(
         .collect();
 }
 
-/// The enumeration build's selection: the lint allows first, then the shape
-/// resolution's selection.
-///
-/// Prepended rather than appended, matching the process-isolated lane, and a
-/// named function rather than two lines at the call site so the property is
-/// testable without spawning cargo: the enumeration is assembled from exactly
-/// one selection, so an allow that lives in it cannot be dropped on the way.
-/// Not optional: enumeration COMPILES (`cargo test --no-run`), and a lint the
-/// project's `-Dwarnings` turns into an error kills the build before any
-/// diagnostic exists to filter.
-///
-/// One call per cargo resolution: under package mode the lane runs one cargo
-/// command per package and the universe must be enumerated the same way - a
-/// batched `-p a -p b` listing would catalogue binaries from a graph no run
-/// produced.
-fn shape_enumeration_args(
-    sweep: &PlannedSweep,
-    run: &ResolutionRun,
-    config_args: Vec<String>,
-) -> Vec<String> {
-    let mut args = config_args;
-    args.extend(cargo_selection_args(
-        sweep,
-        run,
-        sweep.cargo_profile(),
-        CargoSelectionPurpose::Shape,
-    ));
-    args
-}
-
 struct CoverageReport {
     stats: CoverageStats,
     /// Pair count justified per `[[quarantine]]` entry, index-aligned.
@@ -1039,104 +1009,14 @@ mod coverage_tests {
 
     use super::{
         BinaryUnit, CoverageStats, DeclaredFilter, FeatureOracle, FilterKind, FilterLedger,
-        LaneIdx, PhaseSelection, PlannedSweep, QuarantineEntry, ResolutionRun, SelectionPhase,
-        ShapeCoverage, classify, filter_liveness, shape_enumeration_args,
+        LaneIdx, PhaseSelection, PlannedSweep, QuarantineEntry, SelectionPhase, ShapeCoverage,
+        classify, filter_liveness,
     };
-    use crate::config::FeatureUnification;
     use crate::profile::{FilterOrigin, LaneFilters, SweepDecl};
     use std::collections::BTreeSet;
 
     fn planned(declaration: SweepDecl) -> PlannedSweep {
         PlannedSweep::resolve(declaration, false)
-    }
-
-    #[test]
-    fn enumeration_selection_carries_the_lint_allows() {
-        let console = &crate::output::ConsoleSession::new();
-        // The universe's `cargo test --no-run` compiles, so it is in the test
-        // phase's class: a lint the project's `-Dwarnings` turns into an error
-        // kills the build before any diagnostic exists to filter.
-        let sweep = planned(SweepDecl {
-            packages: vec!["pkg".into()],
-            ..SweepDecl::default()
-        });
-        let allows = vec![
-            "--config".to_owned(),
-            "target.\"cfg(all())\".rustflags=[\"-A\",\"deprecated\"]".to_owned(),
-        ];
-        let run = planned_run(console, &sweep, None);
-        let args = shape_enumeration_args(&sweep, &run, allows.clone());
-        // Prepended, and the shape survives intact behind it.
-        assert_eq!(args[..2], allows[..]);
-        assert_eq!(&args[2..], &["-p".to_owned(), "pkg".to_owned()][..]);
-        // An env-sink project passes none, and the selection is then the shape
-        // alone - no empty-arg residue for cargo to choke on.
-        assert_eq!(
-            shape_enumeration_args(&sweep, &run, Vec::new()),
-            vec!["-p".to_owned(), "pkg".to_owned()]
-        );
-    }
-
-    /// The lane's planned request for `resolution`, as the test selection
-    /// builds it with no invocation override (a complete claim refuses `-p`).
-    fn planned_run(
-        console: &crate::output::ConsoleSession,
-        sweep: &PlannedSweep,
-        resolution: Option<&str>,
-    ) -> ResolutionRun {
-        let sel = PhaseSelection::for_check(
-            console,
-            SelectionPhase::Test,
-            std::slice::from_ref(sweep),
-            &[],
-            &FeatureOracle::fixed(super::features::fixture::piners()),
-        )
-        .unwrap();
-        sel.attempt(LaneIdx::new(0))
-            .unwrap()
-            .run_for(resolution)
-            .unwrap()
-            .clone()
-    }
-
-    /// Package mode enumerates one universe per package, each from the
-    /// package's own request: its `-p` alone and only the tokens it routes -
-    /// the same features its prebuild compiled.
-    #[test]
-    fn a_package_mode_universe_is_enumerated_from_the_planned_request() {
-        let console = &crate::output::ConsoleSession::new();
-        let sweep = planned(SweepDecl {
-            packages: vec!["piners-vm".into(), "piners-strategy".into()],
-            features: crate::profile::FeatureConfig {
-                tokens: vec![
-                    "piners-vm/opcode-counts".into(),
-                    "piners-strategy/hotpath".into(),
-                ],
-                ..Default::default()
-            },
-            feature_unification: FeatureUnification::Package,
-            ..SweepDecl::default()
-        });
-        let vm = shape_enumeration_args(
-            &sweep,
-            &planned_run(console, &sweep, Some("piners-vm")),
-            Vec::new(),
-        );
-        assert!(vm.ends_with(&[
-            "-p".to_owned(),
-            "piners-vm".to_owned(),
-            "--features".to_owned(),
-            "piners-vm/opcode-counts".to_owned()
-        ]));
-        let strategy = shape_enumeration_args(
-            &sweep,
-            &planned_run(console, &sweep, Some("piners-strategy")),
-            Vec::new(),
-        );
-        assert!(strategy.ends_with(&[
-            "--features".to_owned(),
-            "piners-vm/opcode-counts,piners-strategy/hotpath".to_owned()
-        ]));
     }
 
     fn filter(kind: FilterKind, pattern: &str) -> DeclaredFilter {

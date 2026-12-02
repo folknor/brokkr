@@ -2796,7 +2796,7 @@ unchanged, and a template and a literal naming the same triple share an id.
 sweep.
 
 Each test lane resolves the target once, when its environment is decided
-(`resolve_sweep_target` in `src/check_cmd/prepare.rs`, over
+(`resolve_sweep_target` in `src/check_cmd/prepare/lane_env.rs`, over
 `SweepTarget::resolve` in `src/target_platform.rs`). brokkr finds the
 compiler cargo would run by cargo's precedence (`RUSTC`, `CARGO_BUILD_RUSTC`,
 `build.rustc`, `rustc`) under the sweep's env. As in Cargo, the config's
@@ -2891,7 +2891,7 @@ Executing the lane's binaries decides, and the spawn error names the file and
 the OS error.
 
 What brokkr says instead is a fact. `announce_target_hosts`
-(`src/check_cmd/prepare.rs`) compares one chain's stdin `--print=cfg` with
+(`src/check_cmd/prepare/lane_env.rs`) compares one chain's stdin `--print=cfg` with
 and without `--target`, wrappers and Cargo config `[env]` included, on `target_os`, `target_arch`,
 `target_pointer_width` and `target_endian` (`target_platform::differing_host`).
 For each lane the test selection attempts whose facts differ, it narrates one

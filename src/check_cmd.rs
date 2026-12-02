@@ -56,7 +56,6 @@ impl Benches<'_> {
 
 #[cfg(test)]
 use crate::test_runner::hash_file;
-use crate::test_runner::{HashSite, hash_file_at};
 use verdict::{FinishInput, finish_check, run_stop};
 pub(crate) use verdict::{TestTiming, emit_timings};
 
@@ -76,9 +75,9 @@ use crate::error::DevError;
 use crate::output;
 use crate::profile::{DeclaredFilter, FilterKind, LaneExec, PlannedSweep};
 use crate::project::Project;
-use crate::{build, rustflags, test_runner};
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use crate::{build, test_runner};
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 mod diagnostics;
 use diagnostics::{run_clippy_phase, run_rustdoc_phase};
 mod clippy_cmd;
@@ -92,41 +91,35 @@ pub(crate) use crate::build_purpose::features::FeatureOracle;
 #[cfg(test)]
 pub(crate) use crate::build_purpose::features::feature_fixture;
 pub(crate) use crate::build_purpose::requests::SupportRequest;
-use concurrency::{BackgroundScripts, run_grouped, target_dir_key, target_dir_key_with_env};
+use concurrency::BackgroundScripts;
 #[cfg(test)]
 use selection::RunSweeps;
 pub(crate) use selection::{
     AdmissionNote, AdmissionRule, Attempt, Excluded, ExclusionCause, ForwardedArgs, GatedPhases,
     LaneEntry, PhaseSelection, ReachLedger, Resolution, ResolutionRun, Selection, SelectionPhase,
     ShapeId, TestPackageSource, plan_sweep, reject_direct_execution_args,
-    reject_forwarded_package_selectors,
 };
 pub(crate) use selection::{
-    CargoSelectionPurpose, CargoTargetSelector, cargo_selection_args, lane_kind,
-    lane_selects_only_doctests, serial_target_args, support_selection_args,
+    CargoSelectionPurpose, cargo_selection_args, lane_kind, support_selection_args,
 };
 #[cfg(test)]
 pub(crate) use selection::{package_args, resolve_planned_sweep, resolve_unification};
 mod artifacts;
 #[cfg(test)]
 pub(crate) use artifacts::test_binary_for_tests;
-use artifacts::{ArtifactStream, filter_binaries, parse_test_binaries};
+use artifacts::{ArtifactStream, parse_test_binaries};
 pub(crate) use artifacts::{
     BuildRuntimeIndex, CargoRecord, TestBinary, drop_excluded, prebuilt_harnesses,
     refuse_stale_exclusions,
 };
 mod cargo_call;
 use cargo_call::run_check_cargo;
-pub(crate) use cargo_call::{
-    cargo_build_status, is_feature_unification_refusal, test_binaries_as_selected,
-};
+pub(crate) use cargo_call::{cargo_build_status, is_feature_unification_refusal};
 mod support;
 pub(crate) use reporter::announce_feature_drops;
 use reporter::describe_sweep;
-pub(crate) use support::{
-    SupportArtifact, checked_support_artifacts, support_fingerprint, support_fingerprint_with,
-};
-use support::{run_sweep_pre_build, verify_support_paths};
+use support::run_sweep_pre_build;
+pub(crate) use support::{SupportArtifact, checked_support_artifacts, support_fingerprint};
 mod serial_lane;
 pub(crate) use serial_lane::BUILD_VERIFIER_POLICIES;
 use serial_lane::{
@@ -143,7 +136,20 @@ use binary_timings::{AllocInput, Observed, allocate, timings_load, timings_recor
 mod parallel;
 pub(crate) use parallel::PARALLEL_POLICIES;
 use parallel::run_parallel_sweep;
-include!("check_cmd/prepare.rs");
+mod prepare;
+use prepare::{
+    CargoPreparer, Digests, DocFacts, LaneEnv, LaneInputs, NO_UNIVERSE_SELECTORS, PreparedBinary,
+    PreparedLane, PreparedResolution, Preparer, ProfilePrep, TestAllowPlacement, Universe,
+    build_profile, drift_error, lane_drift_of, lane_env, prepare_lane, prepare_profile,
+    refuse_target_sweep_args, snapshot_drift, sweep_doc_facts, universe_selectors,
+    workspace_doc_metadata,
+};
+pub(crate) use prepare::{
+    DriftCheck, announce_target_hosts, refuse_target_runner, resolve_sweep_target,
+    sweep_target_facts,
+};
+#[cfg(test)]
+use prepare::{Existence, verify_lane_with};
 mod accounting;
 use crate::test_runner::{ObsEvent, TestResult};
 pub(crate) use accounting::*;
@@ -152,7 +158,6 @@ mod member_check;
 use member_check::{TargetClass, run_member_check_phase};
 mod direct_runtime;
 mod fixture_lint;
-use direct_runtime::binary_list;
 pub(crate) use direct_runtime::{DirectRuntime, refuse_configured_runner_with_config};
 mod nextest;
 use nextest::{Disposition, nextest_disposition};
@@ -179,9 +184,6 @@ mod coverage_source;
 #[cfg(false)]
 #[path = "check_cmd/nextest_lane.rs"]
 mod nextest_lane_source;
-#[cfg(false)]
-#[path = "check_cmd/prepare.rs"]
-mod prepare_source;
 #[cfg(false)]
 #[path = "check_cmd/test_phase.rs"]
 mod test_phase_source;

@@ -1,106 +1,96 @@
-// The `prepare` phase: the whole invocation planned before any test runs.
-//
-// Two products come out of it, and they are kept apart in code because they are
-// different claims.
-//
-// - The EXECUTION INVENTORY: every enumerable lane (serial, parallel,
-//   isolated, nextest - doctests are not enumerable) is prepared up front, its
-//   shape built (the same `cargo test --no-run` the lane itself uses), every
-//   binary listed under the launch envelope execution will use, its selection
-//   and the executions it implies recorded, a content hash of every test
-//   executable taken. Prepared for EVERY run, not only certifying ones: the
-//   whole invocation up front is what lets a kill in one binary name the
-//   tests of the binaries and lanes after it. A lane that cannot be
-//   attributed to binaries (cargo-mediated parallelism, a serial lane with no
-//   harness shim) is the one thing a non-certifying run keeps that a
-//   certifying one refuses; its inventory is reported unavailable, with the
-//   reason, and nothing is made up for it.
-// - The POLICY UNIVERSE: every test of each required shape, exclusions, filter
-//   liveness. Only under `certifies = "complete"`, whose claim it is.
-//
-// The certifying restrictions (`LaneInputs::certifying`) are therefore a
-// separate switch from preparing at all: refusing the unattributable lanes,
-// enumerating universes, holding each lane to its plan before it runs.
-//
-// Preparing up front is also what separates the two claims the audit used to
-// mix. Policy coverage is a property of what the profile SELECTS, so it must
-// not depend on how far the test phase got: a lane a fail-fast never reached
-// still selects its pairs, and its executions surface as unobserved rather
-// than its pairs as orphaned. And it is what makes the audit possible after a
-// watchdog kill at all - the old audit enumerated after the test phase, which
-// the raised shutdown flag forbids.
-//
-// The lanes then CONSUME the prepared selection rather than re-enumerating.
-// Where an up-front preparation failed, the lanes that need a selection to
-// execute (parallel, isolated, nextest) prepare their own just before they
-// run, through the same code.
+//! The `prepare` phase: the whole invocation planned before any test runs.
+//!
+//! Two products come out of it, and they are kept apart in code because they are
+//! different claims.
+//!
+//! - The EXECUTION INVENTORY: every enumerable lane (serial, parallel,
+//!   isolated, nextest - doctests are not enumerable) is prepared up front, its
+//!   shape built (the same `cargo test --no-run` the lane itself uses), every
+//!   binary listed under the launch envelope execution will use, its selection
+//!   and the executions it implies recorded, a content hash of every test
+//!   executable taken. Prepared for EVERY run, not only certifying ones: the
+//!   whole invocation up front is what lets a kill in one binary name the
+//!   tests of the binaries and lanes after it. A lane that cannot be
+//!   attributed to binaries (cargo-mediated parallelism, a serial lane with no
+//!   harness shim) is the one thing a non-certifying run keeps that a
+//!   certifying one refuses; its inventory is reported unavailable, with the
+//!   reason, and nothing is made up for it.
+//! - The POLICY UNIVERSE: every test of each required shape, exclusions, filter
+//!   liveness. Only under `certifies = "complete"`, whose claim it is.
+//!
+//! The certifying restrictions (`LaneInputs::certifying`) are therefore a
+//! separate switch from preparing at all: refusing the unattributable lanes,
+//! enumerating universes, holding each lane to its plan before it runs.
+//!
+//! Preparing up front is also what separates the two claims the audit used to
+//! mix. Policy coverage is a property of what the profile SELECTS, so it must
+//! not depend on how far the test phase got: a lane a fail-fast never reached
+//! still selects its pairs, and its executions surface as unobserved rather
+//! than its pairs as orphaned. And it is what makes the audit possible after a
+//! watchdog kill at all - the old audit enumerated after the test phase, which
+//! the raised shutdown flag forbids.
+//!
+//! The lanes then CONSUME the prepared selection rather than re-enumerating.
+//! Where an up-front preparation failed, the lanes that need a selection to
+//! execute (parallel, isolated, nextest) prepare their own just before they
+//! run, through the same code.
+//!
+//! This module is the sequencing owner: build, snapshot, listing, the drift
+//! recheck before a lane is accepted, and hashing after every resolution has
+//! built, in that order. Its children hold what preparation reads but does not
+//! sequence: a lane's target and environment (`lane_env`), the doctest facts
+//! the planner also reads (`doc_facts`), and a shape's policy universe
+//! (`universe`).
 
-// Spliced into check_cmd.rs, so `coverage` and `nextest_lane` read this
-// import too.
-use std::collections::BTreeMap;
+mod doc_facts;
+mod lane_env;
+mod universe;
 
-/// The env a lane builds and runs under, and the `--config` flags its cargo
-/// invocations carry. One observation serves each build boundary. Listing
-/// and execution share the observation after the authoritative build.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct LaneEnv {
-    /// `--config` flags carrying `[lints] allow` when the rustflags config
-    /// layer is the live one ([`rustflags::plumbing`]), and the sweep's cfg
-    /// rustflags when the rustdocflags config layer is
-    /// ([`crate::build_purpose::environment::place_sweep_rustdocflags`]).
-    pub(crate) config_args: Vec<String>,
-    /// What cargo sees: the sweep's env over brokkr's own pairs
-    /// ([`sweep_runtime_env`], [`merged_env`]), with a composed rustdocflags
-    /// pair replacing its key. Every cargo run of the lane takes this one
-    /// value rather than re-merging, so a sweep's own `RUSTDOCFLAGS` cannot
-    /// undo the composition.
-    pub(crate) env: Vec<(String, String)>,
-    /// The cargo config chain as cargo will see it under `env`, discovered
-    /// once per lane: the runner refusal, the serial shim decision and every
-    /// direct runtime of the lane read this one snapshot, and a malformed or
-    /// unreadable config fails the lane here instead of at each consumer.
-    pub(crate) launch_config: rustflags::CargoLaunchConfig,
-    /// The read `launch_config` came from, for the direct runtime's host
-    /// loader path, so it names the compiler the same read selects.
-    pub(crate) chain: std::sync::Arc<rustflags::ConfigChain>,
-    /// The sweep's `target`, resolved against the toolchain cargo uses.
-    pub(crate) target: Option<crate::target_platform::SweepTarget>,
-    /// The lint placement for this environment, from the build's own decision.
-    allow_placement: Option<TestAllowPlacement>,
-}
+pub(crate) use doc_facts::{
+    DocFacts, sweep_doc_facts, workspace_doc_facts, workspace_doc_metadata,
+};
+pub(crate) use lane_env::{
+    LaneEnv, TestAllowPlacement, announce_target_hosts, lane_env, refuse_target_runner,
+    refuse_target_sweep_args, resolve_sweep_target, sweep_target_facts,
+};
+pub(crate) use universe::{NO_UNIVERSE_SELECTORS, Universe, UniverseSelectors, universe_selectors};
+use universe::{build_universe, list_universe};
 
-impl LaneEnv {
-    pub(crate) fn refs(&self) -> Vec<(&str, &str)> {
-        self.env
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect()
-    }
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 
-    fn same_resolved_inputs(&self, other: &Self) -> bool {
-        let same_target = match (&self.target, &other.target) {
-            (Some(a), Some(b)) => {
-                a.triple() == b.triple()
-                    && a.facts().cfg() == b.facts().cfg()
-                    && a.libdir().as_os_str() == b.libdir().as_os_str()
-            }
-            (None, None) => true,
-            _ => false,
-        };
-        self.config_args == other.config_args
-            && self.env == other.env
-            && self.launch_config == other.launch_config
-            && same_target
-    }
-}
-
-/// The lint destination chosen while constructing a lane's Cargo inputs,
-/// from the same `lint_allow_plumbing` answer the lane's cargo runs carry.
-#[derive(Debug, Clone)]
-struct TestAllowPlacement {
-    destination: String,
-    may_be_inert: bool,
-}
+use super::artifacts::{
+    BuildRuntimeIndex, TestBinary, drop_excluded, filter_binaries, parse_test_binaries,
+    refuse_stale_exclusions,
+};
+use super::cargo_call::test_binaries_as_selected;
+use super::concurrency::{run_grouped, target_dir_key, target_dir_key_with_env};
+use super::direct_runtime::{DirectRuntime, binary_list, refuse_configured_runner_with_config};
+use super::phase_type::Phase;
+use super::runtime_budget;
+use super::selection::{
+    Attempt, CargoSelectionPurpose, CargoTargetSelector, ForwardedArgs, LaneEntry, PhaseSelection,
+    Resolution, ResolutionRun, ShapeId, cargo_selection_args, lane_kind,
+    lane_selects_only_doctests, reject_direct_execution_args, reject_forwarded_package_selectors,
+    serial_target_args,
+};
+use super::serial_lane::serial_shim_fallback_with_config;
+use super::support::{
+    SupportArtifact, run_sweep_pre_build, support_fingerprint, support_fingerprint_with,
+    verify_support_paths,
+};
+use super::{
+    AccountingPlan, ArtifactFingerprint, BinaryId, BinaryUnit, DeadFilterRecord, Inventory,
+    LaneIdx, LaneKind, LaneRecord, Lanes, NextestBuilt, NextestPrepared, PairId, PlannedArtifact,
+    UnavailableReason, advisory_dead_filters, artifact_drift, assemble_nextest_lane, build_nextest,
+    lane_runs_doctests_with_args, new_run_id, prepare_nextest, prepare_policy_universes,
+    report_certifying_failure, shape_id,
+};
+use crate::error::DevError;
+use crate::output::ConsoleSession;
+use crate::profile::PlannedSweep;
+use crate::project::Project;
+use crate::test_runner::{self, HashSite, hash_file_at};
 
 /// The run-wide inputs a lane needs to be prepared or executed.
 pub(crate) struct LaneInputs<'a> {
@@ -124,303 +114,6 @@ pub(crate) struct LaneInputs<'a> {
     /// ([`universe_selectors`]): what that shape's universe enumerates beside
     /// `--tests`.
     pub(crate) universe_selectors: &'a UniverseSelectors,
-}
-
-/// The explicit target selectors of each build shape's lanes, unioned.
-pub(crate) type UniverseSelectors = BTreeMap<ShapeId, Vec<crate::profile::TargetSelector>>;
-
-/// The union for inputs that enumerate no universe (a lane's run, fixtures).
-pub(crate) static NO_UNIVERSE_SELECTORS: UniverseSelectors = UniverseSelectors::new();
-
-/// Union the target selectors every lane of a shape declares. A shape's
-/// universe is enumerated once, with `--tests`, which leaves out a target
-/// whose manifest sets `test = false` - one an explicit `--lib` / `--test`
-/// still selects. Enumerating the union beside `--tests` puts every target any
-/// of the shape's lanes runs into the universe, and nothing more: a
-/// `test = false` target no lane names stays out, as it always was.
-pub(crate) fn universe_selectors(sweeps: &[PlannedSweep]) -> UniverseSelectors {
-    let mut out = UniverseSelectors::new();
-    for sweep in sweeps.iter().filter(|s| lane_kind(s) != LaneKind::DocOnly) {
-        let union = out.entry(shape_id(sweep)).or_default();
-        for selector in &sweep.lane_filters().targets {
-            if !union.contains(selector) {
-                union.push(selector.clone());
-            }
-        }
-    }
-    out
-}
-
-pub(crate) fn lane_env(
-    console: &ConsoleSession,
-    inputs: &LaneInputs<'_>,
-    sweep: &PlannedSweep,
-    forwarded: &ForwardedArgs,
-) -> Result<LaneEnv, DevError> {
-    // A lint allow reaches this build through exactly one layer, and which
-    // one is per sweep: a sweep carrying `rustflags` exports an env var, so
-    // the env is live for it whatever the config chain says. The sweep's own
-    // env decides the config chain and the target-table env spellings.
-    let sweep_env = merged_env(&sweep.env, &[]);
-    let sweep_env_refs: Vec<(&str, &str)> = sweep_env
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    // One read of the chain for the whole lane plan: the target, both
-    // placements and the launch config. The project env added below sets
-    // runtime paths and flags, never the cwd or CARGO_HOME the chain is
-    // found by, so the sweep's env selects the same files.
-    let chain = rustflags::ConfigChain::read(
-        inputs.project_root,
-        rustflags::EffectiveEnv::new(&sweep_env_refs),
-    );
-    let target = resolve_sweep_target(console, inputs.project_root, sweep, &chain)?;
-    let facts = target
-        .as_ref()
-        .map(crate::target_platform::SweepTarget::facts);
-    let allows = rustflags::lint_allow_plumbing(
-        console,
-        inputs.project_root,
-        !sweep.rustflags.is_empty(),
-        facts,
-        rustflags::EffectiveEnv::new(&sweep_env_refs),
-        inputs.allow_flags,
-        Some(&chain),
-    )?;
-    // Dev unless the sweep pinned a profile: BROKKR_TEST_BIN_DIR must name the
-    // directory this sweep's own pre-build wrote into.
-    let profile_dir = sweep.cargo_profile().target_subdir();
-    // The target root Cargo resolves under this lane's env, or a serial
-    // lane's forwarded `--target-dir`, decides the runtime lookup directories.
-    let project_env = crate::build_purpose::environment::check_runtime_env(
-        console,
-        inputs.project_root,
-        sweep,
-        inputs.project.as_ref(),
-        inputs.target_dir,
-        profile_dir,
-        allows.env_flags,
-        forwarded.support_target_dir(sweep),
-    )?;
-    let allow_destination = if !allows.env_flags.is_empty() {
-        project_env
-            .iter()
-            .find(|(key, _)| matches!(key.as_str(), "RUSTFLAGS" | "CARGO_ENCODED_RUSTFLAGS"))
-            .map(|(key, _)| key.clone())
-    } else {
-        allows.config_key.map(|key| format!("--config {key}"))
-    };
-    let allow_placement = allow_destination.map(|destination| TestAllowPlacement {
-        destination,
-        may_be_inert: !allows.certain,
-    });
-    let mut env = merged_env(&sweep.env, &project_env);
-    let mut config_args = allows.config_args;
-    // The sweep's cfg rustflags reach rustdoc too, so every doctest the lane
-    // runs - inline, doc-only, a derived carrier - is collected and compiled
-    // under the cfg its library was built with. Placed for every invocation
-    // of the lane alike: rustdocflags enter no rustc unit's fingerprint, so a
-    // pre-build or a lane running no doctests compiles exactly as before.
-    crate::build_purpose::environment::place_sweep_rustdocflags(
-        console,
-        inputs.project_root,
-        sweep,
-        || Ok(facts.map(std::borrow::Cow::Borrowed)),
-        &[],
-        &mut env,
-        &mut config_args,
-        Some(&chain),
-    )?;
-    // Cargo sees the merged environment; a sweep CARGO_HOME changes the chain.
-    let env_refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let launch_config = rustflags::CargoLaunchConfig::from_files(
-        console,
-        inputs.project_root,
-        rustflags::EffectiveEnv::new(&env_refs),
-        facts,
-        chain.files()?,
-    )?;
-    refuse_target_runner(sweep, &launch_config)?;
-    Ok(LaneEnv {
-        config_args,
-        env,
-        launch_config,
-        chain: std::sync::Arc::new(chain),
-        target,
-        allow_placement,
-    })
-}
-
-/// The sweep's `target`, resolved through a tested lane's preflight against
-/// the toolchain cargo picks under the sweep's own env, or `None` for a host
-/// sweep, over the caller's one read of the chain. Test machinery only: the
-/// rustdoc phase reads [`sweep_target_facts`]. A host sweep never consults
-/// the chain, so a failed read refuses only a sweep with a target.
-pub(crate) fn resolve_sweep_target(
-    console: &ConsoleSession,
-    project_root: &Path,
-    sweep: &PlannedSweep,
-    chain: &rustflags::ConfigChain,
-) -> Result<Option<crate::target_platform::SweepTarget>, DevError> {
-    let Some(triple) = sweep.target() else {
-        return Ok(None);
-    };
-    let env = merged_env(&sweep.env, &[]);
-    let env_refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let effective = rustflags::EffectiveEnv::new(&env_refs);
-    crate::target_platform::SweepTarget::resolve(
-        console,
-        project_root,
-        triple,
-        effective,
-        chain.files()?,
-    )
-    .map(Some)
-    .map_err(|e| sweep_error(&sweep.label, e))
-}
-
-/// A sweep probe's failure as a config error naming the sweep; an
-/// interruption stays one, so a stop is not reported as a bad config.
-fn sweep_error(label: &str, error: DevError) -> DevError {
-    match error {
-        DevError::Interrupted => DevError::Interrupted,
-        other => DevError::Config(format!("sweep '{label}': {other}")),
-    }
-}
-
-/// The sweep triple's cfg facts from the toolchain cargo picks under the
-/// sweep's own env, or `None` for a host sweep. Refuses nothing about the
-/// toolchain, so a `[[lint_sweep]]` keeps having no target preflight: a
-/// missing standard library is rustc's to report in the lane's own build.
-pub(crate) fn sweep_target_facts(
-    console: &ConsoleSession,
-    project_root: &Path,
-    sweep: &PlannedSweep,
-) -> Result<Option<crate::target_platform::TargetFacts>, DevError> {
-    with_sweep_toolchain(project_root, sweep, |root, target, env, files| {
-        crate::target_platform::TargetFacts::query(console, root, target, env, files)
-    })
-}
-
-/// Run a triple query against the toolchain the sweep's env selects, its
-/// error naming the sweep.
-fn with_sweep_toolchain<T>(
-    project_root: &Path,
-    sweep: &PlannedSweep,
-    query: impl FnOnce(
-        &Path,
-        &str,
-        rustflags::EffectiveEnv<'_>,
-        &[(std::path::PathBuf, toml::Table)],
-    ) -> Result<T, DevError>,
-) -> Result<Option<T>, DevError> {
-    let Some(triple) = sweep.target() else {
-        return Ok(None);
-    };
-    let env = merged_env(&sweep.env, &[]);
-    let env_refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let effective = rustflags::EffectiveEnv::new(&env_refs);
-    let files = rustflags::read_config_files_under(project_root, effective)?;
-    query(project_root, triple, effective, &files)
-        .map(Some)
-        .map_err(|e| sweep_error(&sweep.label, e))
-}
-
-/// The planning line for a tested lane whose target differs from the compiler
-/// host ([`crate::target_platform::differing_host`]), or `None` for a host
-/// lane, an agreeing target, or facts that could not be read.
-///
-/// Said for the attempted lanes only ([`announce_target_hosts`]), and never
-/// enforced. brokkr does not check before building whether this
-/// machine can execute the lane's binaries: no artifact built ahead of the
-/// lane's own proves it (a binfmt_misc handler or the ELF loader can accept
-/// or reject individual files of one triple), and refusing on the facts alone
-/// would refuse emulated hosts that run such sweeps today. Executing the
-/// lane's binaries is what decides, and a failure there names the file and
-/// the OS error. Advisory, so it keeps its own read of the config chain at
-/// planning rather than the lane's, which is taken later.
-fn target_host_note(
-    console: &ConsoleSession,
-    project_root: &Path,
-    sweep: &PlannedSweep,
-) -> Option<String> {
-    let triple = sweep.target()?;
-    let env = merged_env(&sweep.env, &[]);
-    let env_refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let effective = rustflags::EffectiveEnv::new(&env_refs);
-    let files = rustflags::read_config_files_under(project_root, effective).ok()?;
-    let host =
-        crate::target_platform::differing_host(console, project_root, triple, effective, &files)?;
-    Some(format!(
-        "sweep '{}': target `{triple}` differs from compiler host `{host}`; its tests run only if \
-         this machine executes the binaries built for it, which brokkr does not check before \
-         building",
-        sweep.label
-    ))
-}
-
-/// Say [`target_host_note`] for each lane its test selection attempts: an
-/// excluded lane, a disabled test phase or a lint lane owes no execution.
-/// `check` says it at planning, `brokkr test` once its selection is settled.
-pub(crate) fn announce_target_hosts<'a>(
-    console: &ConsoleSession,
-    project_root: &Path,
-    sweeps: &[PlannedSweep],
-    entries: impl Iterator<Item = &'a LaneEntry>,
-    say: impl Fn(&str),
-) {
-    for (sweep, entry) in sweeps.iter().zip(entries) {
-        if matches!(entry, LaneEntry::Attempt(_))
-            && let Some(note) = target_host_note(console, project_root, sweep)
-        {
-            say(&note);
-        }
-    }
-}
-
-/// A target sweep's binaries are executed by brokkr itself in every lane, so
-/// a runner cargo would put them under (qemu for a foreign architecture, say)
-/// is refused rather than bypassed. A `cfg(...)` runner table brokkr cannot
-/// prove false for the triple counts as applying.
-pub(crate) fn refuse_target_runner(
-    sweep: &PlannedSweep,
-    launch: &rustflags::CargoLaunchConfig,
-) -> Result<(), DevError> {
-    let Some(runner) = &launch.target_runner else {
-        return Ok(());
-    };
-    let at = match &runner.origin {
-        rustflags::SourceOrigin::Environment(_) => format!("`{}` is set", runner.key),
-        rustflags::SourceOrigin::Config(path) => {
-            format!("{} sets `{}`", crate::output::path(path), runner.key)
-        }
-    };
-    Err(DevError::Config(format!(
-        "sweep '{}' targets `{}`, and {at}: brokkr runs a target sweep's binaries itself, so a \
-         runner that may apply to them is refused rather than bypassed: emulation through a \
-         runner is not supported.",
-        sweep.label,
-        sweep.target().unwrap_or_default()
-    )))
-}
-
-/// Forwarded cargo args a target sweep refuses in every lane: each moves the
-/// platform, the config, the project or the artifact location the sweep's
-/// preflight resolved.
-pub(crate) fn refuse_target_sweep_args(
-    sweep: &PlannedSweep,
-    forwarded: &ForwardedArgs,
-) -> Result<(), DevError> {
-    let offending = forwarded.platform_overrides();
-    if sweep.target().is_none() || offending.is_empty() {
-        return Ok(());
-    }
-    Err(DevError::Config(format!(
-        "sweep '{}' has a `target`, and the forwarded {} would change the platform, config, \
-         project or artifact location its preflight resolved. Drop it.",
-        sweep.label,
-        offending.join(" ")
-    )))
 }
 
 /// One test binary as a lane will run it.
@@ -570,7 +263,13 @@ pub(crate) struct PrepareFailure {
 }
 
 impl PrepareFailure {
-    fn report(&self, console: &ConsoleSession) -> DevError {
+    /// The failure itself.
+    pub(super) fn error(&self) -> &DevError {
+        &self.error
+    }
+
+    /// Report the failure once, with the diagnostics held back with it.
+    pub(super) fn report(&self, console: &ConsoleSession) -> DevError {
         if !self.held.is_empty() && matches!(self.error.original(), DevError::ReportedDiagnostic(_))
         {
             // Capture contains the report itself and any earlier diagnostics.
@@ -1260,209 +959,6 @@ fn refuse_unattributable_serial(
     }
 }
 
-/// The workspace facts that decide whether a serial lane's `cargo test` runs
-/// doctests at all: which members a selection reaches, and which of them have
-/// a target rustdoc tests. Read from `cargo metadata`, never inferred from the
-/// lane's harnesses - `[lib] test = true, doctest = false` has a library
-/// harness and no doctests, `[lib] test = false, doctest = true` doctests and
-/// no library harness.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct DocFacts {
-    members: Vec<String>,
-    default_members: Vec<String>,
-    /// Member names with a target cargo doctests: `doctest = true` on a
-    /// library of crate type `lib`, `rlib` or `proc-macro` (cargo's
-    /// `Target::doctestable`; a `cdylib`/`staticlib`/`dylib`-only library has
-    /// no rustdoc test pass).
-    doctestable: BTreeSet<String>,
-    /// Every member whose library rustdoc can test at all, by manifest
-    /// directory, and whether its manifest leaves `doctest` on. Positive in
-    /// both directions: a library absent here is unknown, never opted out.
-    libraries: BTreeMap<PathBuf, crate::test_runner::LibraryDoctest>,
-}
-
-/// A target rustdoc can run doctests for, whatever its `doctest` flag says.
-fn rustdoc_testable(target: &crate::cargo::metadata::CargoTarget) -> bool {
-    target
-        .crate_types
-        .iter()
-        .chain(&target.kind)
-        .any(|kind| matches!(kind.as_str(), "lib" | "rlib" | "proc-macro"))
-}
-
-impl DocFacts {
-    pub(crate) fn from_metadata(meta: &crate::cargo::metadata::CargoMetadata) -> Self {
-        let by_id: HashMap<_, _> = meta
-            .packages
-            .iter()
-            .map(|pkg| (pkg.id.clone(), pkg))
-            .collect();
-        let names_of = |ids: &[crate::cargo::metadata::PackageId]| {
-            ids.iter()
-                .filter_map(|id| by_id.get(id).map(|pkg| pkg.name.clone()))
-                .collect::<Vec<_>>()
-        };
-        let members = names_of(&meta.workspace_members);
-        // An older cargo omits the default set; the whole workspace is then
-        // the conservative reading (it can only add an obligation).
-        let default_members = names_of(
-            meta.workspace_default_members
-                .as_deref()
-                .unwrap_or(&meta.workspace_members),
-        );
-        let doctestable = meta
-            .packages
-            .iter()
-            .filter(|pkg| meta.is_member(&pkg.id))
-            .filter(|pkg| {
-                pkg.targets
-                    .iter()
-                    .any(|target| target.doctest.unwrap_or(false) && rustdoc_testable(target))
-            })
-            .map(|pkg| pkg.name.clone())
-            .collect::<BTreeSet<_>>();
-        let libraries = meta
-            .packages
-            .iter()
-            .filter(|pkg| meta.is_member(&pkg.id))
-            .filter_map(|pkg| {
-                let lib = pkg.targets.iter().find(|target| rustdoc_testable(target))?;
-                let dir = Path::new(&pkg.manifest_path).parent()?;
-                Some((
-                    crate::test_runner::canonical_package_dir(dir),
-                    crate::test_runner::LibraryDoctest {
-                        package: pkg.name.clone(),
-                        doctested: lib.doctest.unwrap_or(false),
-                    },
-                ))
-            })
-            .collect();
-        Self {
-            members,
-            default_members,
-            doctestable,
-            libraries,
-        }
-    }
-
-    /// Facts for a workspace of library members, each `(name, doctested)`,
-    /// all default members, each at `/ws/<name>`.
-    #[cfg(test)]
-    pub(crate) fn for_members(members: &[(&str, bool)]) -> Self {
-        Self {
-            members: members.iter().map(|(n, _)| (*n).to_owned()).collect(),
-            default_members: members.iter().map(|(n, _)| (*n).to_owned()).collect(),
-            doctestable: members
-                .iter()
-                .filter(|(_, d)| *d)
-                .map(|(n, _)| (*n).to_owned())
-                .collect(),
-            libraries: members
-                .iter()
-                .map(|(n, d)| {
-                    (
-                        PathBuf::from(format!("/ws/{n}")),
-                        crate::test_runner::LibraryDoctest {
-                            package: (*n).to_owned(),
-                            doctested: *d,
-                        },
-                    )
-                })
-                .collect(),
-        }
-    }
-
-    /// Whether any member has a doctested target at all: a workspace with
-    /// none owes no doctest carrier.
-    pub(crate) fn any_doctestable(&self) -> bool {
-        !self.doctestable.is_empty()
-    }
-
-    /// The rustdoc admission table a derived carrier's strict session holds:
-    /// a library whose manifest opts out is declined there rather than run,
-    /// since an explicit `cargo test --doc` would test it regardless.
-    pub(crate) fn rustdoc_dispositions(
-        &self,
-    ) -> BTreeMap<PathBuf, crate::test_runner::LibraryDoctest> {
-        self.libraries.clone()
-    }
-
-    /// The members one resolution of a serial lane runs `cargo test` over -
-    /// the same selection `package_args` in `build_purpose/requests.rs` spells.
-    fn selected<'a>(&'a self, selection: &'a Selection) -> Vec<&'a str> {
-        match selection {
-            Selection::Explicit(p) | Selection::Override { packages: p, .. } => {
-                p.iter().map(String::as_str).collect()
-            }
-            Selection::WorkspaceExcluding(excluded) => self
-                .members
-                .iter()
-                .map(String::as_str)
-                .filter(|m| !excluded.iter().any(|x| x == m))
-                .collect(),
-            Selection::Bare => self.default_members.iter().map(String::as_str).collect(),
-        }
-    }
-
-    /// Whether this resolution's `cargo test` is obliged to run a rustdoc
-    /// pass: some selected member has a doctested target.
-    pub(crate) fn obliges(&self, selection: &Selection) -> bool {
-        self.selected(selection)
-            .iter()
-            .any(|p| self.doctestable.contains(*p))
-    }
-
-    /// The resolutions of a lane that are obliged to present a rustdoc stream.
-    pub(crate) fn obliged_resolutions(&self, attempt: &Attempt) -> Vec<Resolution> {
-        attempt
-            .runs()
-            .iter()
-            .filter(|run| self.obliges(&run.selection))
-            .map(|run| Resolution::from_option(run.resolution.as_deref()))
-            .collect()
-    }
-}
-
-pub(crate) fn workspace_doc_facts(
-    console: &ConsoleSession,
-    project_root: &Path,
-    env_refs: &[(&str, &str)],
-) -> Result<DocFacts, DevError> {
-    let metadata = workspace_doc_metadata(console, project_root, env_refs)?;
-    Ok(DocFacts::from_metadata(&metadata))
-}
-
-fn workspace_doc_metadata(
-    console: &ConsoleSession,
-    project_root: &Path,
-    env_refs: &[(&str, &str)],
-) -> Result<std::sync::Arc<crate::cargo::metadata::CargoMetadata>, DevError> {
-    // The shared workspace snapshot, keyed on the lane's env, so preparing
-    // several serial lanes under one env runs `cargo metadata` once.
-    crate::cargo::metadata::load(
-        console,
-        project_root,
-        crate::cargo::metadata::Query::workspace(),
-        env_refs,
-        current_phase(),
-    )
-}
-
-/// The source and its derived carrier share the declared environment. For
-/// workspace metadata, the lane adds only artifact paths and compiler flags.
-pub(crate) fn sweep_doc_facts(
-    console: &ConsoleSession,
-    project_root: &Path,
-    sweep: &PlannedSweep,
-) -> Result<DocFacts, DevError> {
-    let env_refs: Vec<_> = sweep
-        .env
-        .iter()
-        .map(|(key, value)| (key.as_str(), value.as_str()))
-        .collect();
-    workspace_doc_facts(console, project_root, &env_refs)
-}
-
 /// The serial lane's preparation: the same build `cargo test` will do, listed.
 /// A lane whose harnesses cannot be attributed is refused under a certifying
 /// claim and has no inventory otherwise - it still runs, through cargo.
@@ -1811,7 +1307,7 @@ fn list_direct_binaries(
 /// of link-search directories (dylibs a build script placed there), which no
 /// artifact stream names. A serial or doc-only lane comes here only when its
 /// harnesses cannot go through the shim; otherwise its own `cargo test` build
-/// is held to the plan when it finishes ([`GateCheck`]), the same comparison
+/// is held to the plan when it finishes ([`super::GateCheck`]), the same comparison
 /// over the build that actually executes, and nothing is rebuilt first.
 ///
 /// `support` is what the lane's `build_packages` pre-builds just produced
@@ -1846,7 +1342,7 @@ pub(crate) fn lane_drift_of(
 }
 
 /// The error a lane fails with when its artifacts are not the planned ones.
-fn drift_error(label: &str, drift: &[String]) -> DevError {
+pub(super) fn drift_error(label: &str, drift: &[String]) -> DevError {
     DevError::Build(format!(
         "sweep '{label}': artifacts changed since the plan - {}. The lane would run binaries the plan \
          never enumerated, so it does not run at all.",
@@ -1857,7 +1353,7 @@ fn drift_error(label: &str, drift: &[String]) -> DevError {
 /// A lane's drift as the error a certifying lane fails with, over a given
 /// build step: how the tests drive the comparison without cargo.
 #[cfg(test)]
-fn verify_lane_with(
+pub(super) fn verify_lane_with(
     sweep: &PlannedSweep,
     prepared: &PreparedLane,
     build: impl FnMut(&PreparedResolution) -> Result<(Vec<TestBinary>, BuildRuntimeIndex), DevError>,
@@ -1992,130 +1488,6 @@ impl DriftCheck<'_> {
         }
         drift
     }
-}
-
-/// One shape resolution's universe: every binary, all its names, its ignored
-/// names.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Universe {
-    pub(crate) binaries: Vec<(BinaryUnit, Vec<String>, BTreeSet<String>)>,
-}
-
-/// A shape resolution's universe build: its test binaries and runtime index.
-/// A universe is the bare shape selection (no target filters - those narrow
-/// lanes, and are audited through their selections), listed
-/// `--include-ignored` with no filters, and `--ignored` for the ignored
-/// subset: built by [`build_universe`], listed by [`list_universe`].
-pub(crate) struct UniverseBuilt {
-    binaries: Vec<TestBinary>,
-    index: BuildRuntimeIndex,
-}
-
-impl UniverseBuilt {
-    fn tracked_paths(&self) -> Vec<String> {
-        let mut out: Vec<String> = self.binaries.iter().map(|b| b.executable.clone()).collect();
-        out.extend(self.index.bin_exe_paths());
-        out
-    }
-}
-
-/// The build half of a universe: the bare shape selection.
-fn build_universe(
-    console: &ConsoleSession,
-    inputs: &LaneInputs<'_>,
-    sweep: &PlannedSweep,
-    run: &ResolutionRun,
-    env: &LaneEnv,
-) -> Result<UniverseBuilt, DevError> {
-    let mut bare = shape_enumeration_args(sweep, run, env.config_args.clone());
-    let union = inputs
-        .universe_selectors
-        .get(&shape_id(sweep))
-        .filter(|selectors| !selectors.is_empty());
-    // Explicit `--tests` first, so the build is exactly this argv; with a
-    // selector beside it, cargo unions the two.
-    bare.push("--tests".into());
-    if let Some(selectors) = union {
-        match run.resolution.as_deref() {
-            None => bare.extend(
-                selectors
-                    .iter()
-                    .flat_map(crate::profile::TargetSelector::cargo_args),
-            ),
-            // A package-mode resolution takes only the selectors its package
-            // has, as its lanes' own prebuilds do.
-            Some(package) => {
-                let metadata = crate::cargo::metadata::load(
-                    console,
-                    inputs.project_root,
-                    crate::cargo::metadata::Query::workspace(),
-                    &[],
-                    None,
-                )?;
-                if let Some(pkg) = metadata.packages.iter().find(|p| p.name == package) {
-                    bare.extend(
-                        selectors
-                            .iter()
-                            .filter(|s| s.selects_in(pkg))
-                            .flat_map(crate::profile::TargetSelector::cargo_args),
-                    );
-                }
-            }
-        }
-    }
-    let (binaries, index) = test_binaries_as_selected(
-        console,
-        inputs.project_root,
-        &bare,
-        &env.refs(),
-        inputs.commands,
-    )?;
-    Ok(UniverseBuilt { binaries, index })
-}
-
-/// The listing half of a universe.
-fn list_universe(
-    console: &ConsoleSession,
-    inputs: &LaneInputs<'_>,
-    env: &LaneEnv,
-    built: UniverseBuilt,
-) -> Result<Universe, DevError> {
-    let env_refs = env.refs();
-    let runtime = DirectRuntime::load_with_config(
-        console,
-        inputs.project_root,
-        &env_refs,
-        built.index,
-        env.launch_config.clone(),
-        env.target.clone(),
-        env.chain.files()?,
-    )?;
-    universe_from_binaries(console, &built.binaries, &env_refs, &runtime)
-}
-
-/// The listing half of [`list_universe`], behind a seam so it can be
-/// driven without a cargo build. A complete profile needs every test of the
-/// shape named, and the only way to name a custom harness's tests is to run
-/// it with `--list`, as enumeration always has: a valid listing is accepted, and
-/// anything else fails the enumeration cleanly ([`binary_list`]) rather than
-/// contribute an empty set.
-fn universe_from_binaries(
-    console: &ConsoleSession,
-    binaries: &[TestBinary],
-    env_refs: &[(&str, &str)],
-    runtime: &DirectRuntime,
-) -> Result<Universe, DevError> {
-    let mut out = Universe::default();
-    for b in binaries {
-        let all = binary_list(console, b, &["--include-ignored"], env_refs, runtime)?;
-        let ignored = binary_list(console, b, &["--ignored"], env_refs, runtime)?;
-        out.binaries.push((
-            BinaryUnit::of(b),
-            all.tests,
-            ignored.tests.into_iter().collect(),
-        ));
-    }
-    Ok(out)
 }
 
 /// The two operations preparation is made of, behind a seam so the plan's
@@ -2910,6 +2282,8 @@ pub(crate) fn prepare_profile(
 mod prepare_tests {
     #![allow(clippy::unwrap_used)]
 
+    use super::super::*;
+    use super::universe::universe_from_binaries;
     use super::*;
 
     /// A snapshot names exactly the files whose content moved.
@@ -4383,5 +3757,104 @@ mod prepare_tests {
                 .all(|p| p.unit.target != "custom")
         );
         assert!(!prep.plan.complete);
+    }
+}
+
+#[cfg(test)]
+mod package_prebuild_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::{BinaryUnit, BuildRuntimeIndex, PlannedArtifact, TestBinary};
+    use crate::check_cmd::test_binary_for_tests;
+
+    fn bin(package: &str, target: &str, kind: &str, exe: &str) -> TestBinary {
+        let mut binary = test_binary_for_tests(package, kind, target);
+        binary.executable = exe.into();
+        binary
+    }
+
+    /// A package-mode prebuild carries the selectors its package has - a
+    /// `test = false` library is built only when `--lib` names it - and none
+    /// it lacks, which cargo would refuse.
+    #[test]
+    fn a_package_prebuild_carries_the_selectors_its_package_has() {
+        let json = r#"{
+            "packages": [
+                {"name": "a", "id": "path+file:///w/a#0.1.0", "targets": [
+                    {"name": "a", "kind": ["lib"], "src_path": "/w/a/src/lib.rs"},
+                    {"name": "stack", "kind": ["test"], "src_path": "/w/a/tests/stack.rs"}]},
+                {"name": "b", "id": "path+file:///w/b#0.1.0", "targets": [
+                    {"name": "cli", "kind": ["test"], "src_path": "/w/b/tests/cli.rs"}]}
+            ],
+            "workspace_members": ["path+file:///w/a#0.1.0", "path+file:///w/b#0.1.0"],
+            "resolve": null
+        }"#;
+        let meta: crate::cargo::metadata::CargoMetadata = serde_json::from_str(json).unwrap();
+        let test =
+            |n: &str| crate::profile::TargetSelector::Test(crate::profile::TargetName::new(n));
+        let sweep = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
+            filters: crate::profile::LaneFilters {
+                targets: vec![
+                    crate::profile::TargetSelector::Lib,
+                    test("st*"),
+                    test("cli"),
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert_eq!(
+            super::package_selectors(&sweep, &meta.packages[0]),
+            ["--lib", "--test", "st*"]
+        );
+        assert_eq!(
+            super::package_selectors(&sweep, &meta.packages[1]),
+            ["--test", "cli"]
+        );
+    }
+
+    /// The re-verification holds out exactly the binaries the prepared lane
+    /// left out; otherwise a rebuild reads an excluded target as drift.
+    #[test]
+    fn re_verification_holds_out_excluded_binaries() {
+        let root = crate::test_scratch::scratch("binaries", "drift_exclusion");
+        let kept_exe = root.join("kept");
+        let slow_exe = root.join("slow_parse");
+        std::fs::write(&kept_exe, b"kept").unwrap();
+        std::fs::write(&slow_exe, b"slow").unwrap();
+        let kept = bin("a", "kept", "test", &kept_exe.display().to_string());
+        let slow = bin("a", "slow_parse", "test", &slow_exe.display().to_string());
+        let planned = vec![PlannedArtifact::new(
+            None,
+            BinaryUnit::of(&kept),
+            kept.executable.clone(),
+            crate::test_runner::hash_file(&kept_exe).unwrap(),
+        )];
+        let excluded = [crate::profile::TargetName::new("slow_*")];
+        let check = |exclusions: &[crate::profile::TargetName]| {
+            super::DriftCheck {
+                artifacts: planned.clone(),
+                target_filters: &[],
+                target_exclusions: exclusions,
+                runtime_fingerprint: None,
+                support_fingerprint: &[],
+            }
+            .run(
+                &[None],
+                |_| {
+                    Ok((
+                        vec![kept.clone(), slow.clone()],
+                        BuildRuntimeIndex::default(),
+                    ))
+                },
+                &[],
+            )
+            .unwrap()
+        };
+        assert!(
+            check(&excluded).is_empty(),
+            "the excluded binary is not drift"
+        );
+        assert!(!check(&[]).is_empty(), "without the exclusion it would be");
     }
 }
