@@ -91,9 +91,8 @@ errors: `stale incremental cache suspected ... run: brokkr clean --cargo PKG`.
 The suffix only says the object came from rustc, so the hint is a suspicion,
 not a diagnosis. It reads wild's `Undefined symbol X, referenced by`, LLD's
 `undefined symbol:` with its `>>> referenced by` lines and GNU ld's
-`undefined reference to`. The hint names the failing package, usually a
-workspace member, not the `brokkr.toml` project name a bare `clean --cargo`
-defaults to. A missing foreign symbol, or one only a native object
+`undefined reference to`. The hint names the failing package, so the sweep
+stays on it; a bare `clean --cargo` cleans every workspace member. A missing foreign symbol, or one only a native object
 references, gets the linker output but no hint. A report read from stderr
 text knows the package but not the target, so it takes the crate name to be
 the package name with `-` as `_`; for a target named otherwise, such as a

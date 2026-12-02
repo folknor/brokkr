@@ -1466,11 +1466,11 @@ pub(crate) struct CleanCmd {
     #[arg(long)]
     pub(crate) worktrees: bool,
 
-    /// Also run `cargo clean -p <PKG>` - wipe this project's own build
-    /// artifacts (all profiles) while keeping dependency artifacts
-    /// cached. The fix for stale-incremental linker failures. PKG
-    /// defaults to the brokkr.toml project name; pass a value to clean
-    /// a different package (e.g. `--cargo pbfhogg-cli`).
+    /// Also run `cargo clean -p` - wipe first-party build artifacts in
+    /// Cargo's selected profile (`build.profile`, else dev) while keeping
+    /// dependency artifacts cached. The fix for stale-incremental linker
+    /// failures. With no PKG, every workspace member is cleaned; pass a
+    /// value to clean just that package (e.g. `--cargo pbfhogg-cli`).
     #[arg(long, num_args = 0..=1, value_name = "PKG")]
     pub(crate) cargo: Option<Option<String>>,
 
@@ -1483,7 +1483,7 @@ pub(crate) struct CleanCmd {
     #[arg(long, hide = true)]
     pub(crate) keep: Option<usize>,
 
-    /// Everything: --worktrees + --cargo (default package).
+    /// Everything: --worktrees + --cargo (every workspace member unless --cargo names a PKG).
     #[arg(long)]
     pub(crate) all: bool,
 

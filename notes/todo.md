@@ -150,6 +150,17 @@ would churn every litehtml/sluggrs invocation in CI and docs.
 
 ## Backlog
 
+### `clean --cargo` reaches one Cargo profile (2026-12-02)
+
+`cargo clean -p` cleans only Cargo's selected profile (`build.profile`,
+else `dev`) and the selected target layout, so stale release-profile state,
+which benches and serve build, survives `brokkr clean --cargo`. The docs
+used to promise all profiles; they now state the real scope. Enumerating
+`dev`, `release` and manifest profiles would skip a config-only
+`build.profile` and any profile removed since the build, and target
+directory names cannot be mapped back to profiles (`debug` is both `dev`
+and `test`, custom `dir-name`s), so no complete selection is known yet.
+
 ### The parallel-lane timing store is never pruned (2026-11-21)
 
 `.brokkr/parallel-timings.toml` keeps every binary key and entry it has

@@ -697,11 +697,11 @@ fn run_project(
             // stops both.
             let mut cargo_result = Ok(());
             if let Some(pkg) = cargo {
-                let pkg = pkg.unwrap_or_else(|| project.name().to_owned());
+                let scope = crate::clean::CargoCleanScope::from_flag(pkg);
                 if dry_run {
-                    console.run_msg(&format!("would run cargo clean -p {pkg}"));
+                    console.run_msg(&scope.preview());
                 } else {
-                    cargo_result = cargo_clean_package(console, build_root, &pkg);
+                    cargo_result = cargo_clean_package(console, build_root, &scope);
                 }
             }
             if let Err(DevError::Interrupted) = cargo_result {

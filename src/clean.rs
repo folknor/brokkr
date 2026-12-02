@@ -505,22 +505,74 @@ fn purge_worktrees(
     Ok(())
 }
 
-/// `brokkr clean --cargo [PKG]`: wipe the project's own build artifacts
-/// (all profiles) while keeping dependency artifacts cached - the fix for
-/// stale incremental-build state (e.g. phantom undefined-symbol linker
-/// errors).
+/// What `brokkr clean --cargo` hands to `cargo clean -p`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CargoCleanScope {
+    /// No package named: every first-party workspace member, read from
+    /// `cargo metadata` under the same environment the clean runs in.
+    /// Defaulting to the `brokkr.toml` project name missed every other
+    /// member of a multi-package workspace.
+    Workspace,
+    /// `--cargo PKG`: just that package spec.
+    Package(String),
+}
+
+impl CargoCleanScope {
+    pub(crate) fn from_flag(pkg: Option<String>) -> Self {
+        pkg.map_or(Self::Workspace, Self::Package)
+    }
+
+    /// The preview line: a preview never runs Cargo, so the workspace scope
+    /// is described rather than listed.
+    pub(crate) fn preview(&self) -> String {
+        match self {
+            Self::Workspace => "would run cargo clean -p for every workspace member".to_owned(),
+            Self::Package(pkg) => format!("would run cargo clean -p {pkg}"),
+        }
+    }
+}
+
+/// The `-p` selectors for every workspace member. Full package ID specs,
+/// not names, so a dependency sharing a member's name is not selected.
+/// Cargo before 1.77 reported opaque IDs (`name version (source)`), which
+/// are not specs; those are refused rather than downgraded to bare names.
+fn member_specs(members: &[String]) -> Result<Vec<&str>, DevError> {
+    members
+        .iter()
+        .map(|id| {
+            if id.contains(' ') {
+                Err(DevError::ContractViolation(format!(
+                    "cargo metadata reported a pre-1.77 package ID `{id}`; \
+                     clean --cargo needs Cargo 1.77 or newer to select workspace members"
+                )))
+            } else if !id.contains('#') {
+                Err(DevError::ContractViolation(format!(
+                    "cargo metadata reported a workspace member ID `{id}` that is not a qualified package spec"
+                )))
+            } else {
+                Ok(id.as_str())
+            }
+        })
+        .collect()
+}
+
+/// `brokkr clean --cargo [PKG]`: wipe the selected packages' build
+/// artifacts while keeping dependency artifacts cached - the fix for stale
+/// incremental-build state (e.g. phantom undefined-symbol linker errors).
+/// Cargo cleans one profile per invocation, the selected one (`build.profile`
+/// or `dev`), and removes by package and target name, so a dependency that
+/// shares a member's name loses its artifacts too.
 pub(crate) fn cargo_clean_package(
     console: &ConsoleSession,
     build_root: &Path,
-    pkg: &str,
+    scope: &CargoCleanScope,
 ) -> Result<(), DevError> {
     use crate::process::spawn::{ChildPolicy, FullEnv};
 
-    let args = ["clean", "--color", "never", "-p", pkg];
     let mut command = ChildPolicy::cargo(None).command(
         console,
         "cargo",
-        &args,
+        &["clean", "--color", "never"],
         Some(build_root),
         &[],
         crate::shutdown::ChildIsolation::Inherit,
@@ -532,6 +584,35 @@ pub(crate) fn cargo_clean_package(
         build_root,
         &FullEnv::from_snapshot_command(&command),
     )?;
+    let member_ids: Vec<String> = metadata
+        .workspace_members
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let shown = match scope {
+        CargoCleanScope::Package(pkg) => {
+            command.arg("-p").arg(pkg);
+            pkg.clone()
+        }
+        CargoCleanScope::Workspace => {
+            let specs = member_specs(&member_ids)?;
+            if specs.is_empty() {
+                // Zero selectors would make Cargo remove the whole target.
+                console.run_msg("cargo clean skipped: the workspace has no members");
+                return Ok(());
+            }
+            for spec in specs {
+                command.arg("-p").arg(spec);
+            }
+            let mut names: Vec<&str> = metadata
+                .workspace_members
+                .iter()
+                .filter_map(|id| metadata.name(id))
+                .collect();
+            names.sort_unstable();
+            names.join(" ")
+        }
+    };
     let target = Path::new(&metadata.target_directory);
     let mut destinations = vec![target];
     command.env("CARGO_TARGET_DIR", target);
@@ -547,7 +628,7 @@ pub(crate) fn cargo_clean_package(
         }
     }
     let claim = crate::reservations::Mutation::claim(console, &destinations, &[])?;
-    console.run_msg(&format!("cargo clean -p {pkg}"));
+    console.run_msg(&format!("cargo clean -p {shown}"));
     let captured = output::child::capture_reserved_cargo_clean(console, command, &claim)?;
     captured.check_success("cargo clean")?;
     let stderr = String::from_utf8_lossy(&captured.stderr);
@@ -892,6 +973,40 @@ mod tests {
         assert_eq!(
             cargo_clean_summary(stderr),
             Some("Removed 12 files, 2.0 MiB total")
+        );
+    }
+
+    #[test]
+    fn member_specs_pass_qualified_ids_and_refuse_legacy_or_bare_ones() {
+        let qualified = vec![
+            "path+file:///w#brokkr@0.1.0".to_owned(),
+            "path+file:///w/crates/lock#brokkr-lock@0.1.0".to_owned(),
+        ];
+        assert_eq!(
+            super::member_specs(&qualified).expect("qualified"),
+            [
+                "path+file:///w#brokkr@0.1.0",
+                "path+file:///w/crates/lock#brokkr-lock@0.1.0"
+            ]
+        );
+        let legacy = vec!["brokkr 0.1.0 (path+file:///w)".to_owned()];
+        assert!(super::member_specs(&legacy).is_err());
+        let bare = vec!["brokkr".to_owned()];
+        assert!(super::member_specs(&bare).is_err());
+    }
+
+    #[test]
+    fn cargo_scope_defaults_to_the_workspace_and_previews_without_cargo() {
+        use super::CargoCleanScope;
+        assert_eq!(CargoCleanScope::from_flag(None), CargoCleanScope::Workspace);
+        assert_eq!(
+            CargoCleanScope::Package("x".to_owned()).preview(),
+            "would run cargo clean -p x"
+        );
+        assert!(
+            CargoCleanScope::Workspace
+                .preview()
+                .contains("every workspace member")
         );
     }
 

@@ -208,9 +208,11 @@ A real clean reports lease reclamation before maintenance checks its own
 candidates. Clean's named removals and maintenance's leftovers take a write
 claim for each candidate. The isolated target sweep claims the container
 through the renames to retired names and deletion. `--cargo` resolves the
-target and build directories with metadata under the prepared environment,
-then claims both roots and lends the claim to Cargo. Cargo chooses the
-package's individual artifacts internally, so brokkr claims the whole roots.
+target and build directories, and with no package named the workspace
+members, with metadata under the prepared environment, then claims both
+roots and lends the claim to Cargo. Cargo chooses the selected packages'
+individual artifacts internally, so brokkr claims the whole roots. A
+preview runs no Cargo, so it names the workspace scope without listing it.
 
 ## Worktree purge
 

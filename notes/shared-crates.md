@@ -161,7 +161,6 @@ Each step is one or more commits on master, `brokkr check` green after each. Ste
    - Source gates: the general textlints (`comments-never-cite-notes`, `brokkr-state-paths-use-layouts`, `cargo-home-has-one-resolver`, `procfs-clock-tick-source`) cover `crates/**/*.rs`; the state-path rule's dead excludes now name `crates/lock/src/protocol.rs`. `check-docs-source-paths.py` refuses an existing `crates/...` path and reads member sources for type names.
 
    Left over:
-   - `brokkr clean --cargo` and `--all` default to `cargo clean -p brokkr`, so they no longer sweep every first-party package's artifacts; `--cargo brokkr-lock` reaches the crate. Whether the default should become the workspace is a clean-scope decision.
    - Binding `LockLayout` to its validated directory as one opened handle would make a mismatched directory unrepresentable. No caller mismatches them today; it is API hardening for its own step.
    - The other `src/**/*.rs` textlints (output, startup, child-env catalogue) name main-binary owners and were left off `crates/`; a new member that should obey one needs adding.
 

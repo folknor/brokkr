@@ -289,10 +289,17 @@ history entry, and every retained diagnostic above.
 
 ## cargo
 
-`--cargo [PKG]` also runs `cargo clean -p PKG`, wiping the package's own
-build artifacts across all profiles while keeping dependency caches. `PKG`
-defaults to the `brokkr.toml` project name; pass one to clean a different
-package. A failed `cargo clean` doesn't stop the rest of the clean: it is
+`--cargo [PKG]` also runs `cargo clean -p`, wiping first-party build
+artifacts while keeping dependency caches. With no `PKG` it selects every
+workspace member from `cargo metadata`, by full package ID, in one
+invocation; with `PKG` it cleans just that package. A workspace with no
+members skips the sweep. Selecting members needs Cargo 1.77 or newer, whose
+metadata reports package ID specs; older IDs are refused.
+
+Cargo cleans only its selected profile, `build.profile` or `dev`, so
+release and custom-profile artifacts survive. It removes files by package
+and target name, so a dependency sharing a member's name loses its
+artifacts too and rebuilds. A failed `cargo clean` doesn't stop the rest of the clean: it is
 reported, the routine clean runs, and the command exits with the cargo
 failure.
 
@@ -303,9 +310,8 @@ destinations. The rest of `brokkr clean` still runs.
 
 This is the fix for stale incremental build state: phantom undefined
 `anon.*.llvm.*` symbols at link time, or a confident false `E0599` from a
-`-p`-scoped build that another shape compiles fine. In both cases, name the
-failing package, which is usually a workspace member rather than the
-project-name default. See `brokkr man test-lanes build-errors`.
+`-p`-scoped build that another shape compiles fine. A bare `--cargo` reaches
+every member; naming the failing package narrows the sweep to it. See `brokkr man test-lanes build-errors`.
 
 ## Retired flags
 
@@ -358,7 +364,8 @@ dir: about 1.3 GB apiece on the nautilus workload.
 
 ## all
 
-`--all` is `--worktrees` plus `--cargo` with the default package.
+`--all` is `--worktrees` plus `--cargo`: every workspace member, or just
+`PKG` when `--cargo PKG` is also given.
 
 ## dry-run
 

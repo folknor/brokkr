@@ -301,7 +301,7 @@ pub(crate) fn check_paths(
     }
     failures.push(
         "Free space or inodes with `brokkr clean` for scratch, \
-         `brokkr clean --cargo` for this package's build artifacts, or \
+         `brokkr clean --cargo` for the workspace's own build artifacts, or \
          `brokkr clean --worktrees` for benchmark worktrees."
             .into(),
     );
