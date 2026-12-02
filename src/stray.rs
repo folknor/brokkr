@@ -826,7 +826,9 @@ fn reap_automatically(console: &ConsoleSession, scope: ReapScope<'_>) -> bool {
 
 /// Only visible Cargo directory locks and build-script artifacts in the
 /// hold's own build directories qualify. Starting Cargo to discover config
-/// here could itself wait on the lock we are trying to clear.
+/// here could itself wait on the lock we are trying to clear. The test
+/// scratch base, and the cargo fixtures under it, are left out on purpose:
+/// see `test_scratch::cargo_fixture`.
 pub fn reap_after_lock(console: &ConsoleSession, build_root: &crate::project::BuildRoot) {
     let root = build_root.as_path();
     // A worktree slot's destination is verified against its origin

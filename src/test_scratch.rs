@@ -14,6 +14,20 @@ const CARGO_FIXTURES: &str = "cargo-fixtures";
 /// A fresh, empty directory for a project a test builds with cargo, named
 /// like `brokkr_test_scratch::scratch`. A build root inside one builds in its
 /// own `target` ([`cargo_fixture_target`]).
+///
+/// No reaper targets a fixture build its test left running, by design. Its
+/// target sits under the scratch base, outside every build directory
+/// `stray::reap_after_lock` scans, and it cannot block a hold through that
+/// target, which is the only evidence that reap acts on. Every fixture process
+/// ends on its own within seconds: the probe crate has no dependencies, its
+/// build script runs one git commit or file write, and its binary sleeps at
+/// most ten seconds. A fixture rustc admitted by the guard carries a compile
+/// lease share, which the stalled-drain reap already kills wherever it lives.
+/// What is left is a fixture stuck on an external tool, such as a hung
+/// linker or git, which would hang any build the same way. `brokkr strays
+/// --kill` clears it like any other Cargo on the host. A per-test token was
+/// rejected, because registering one would write to the real `~/.brokkr` from
+/// unit tests.
 pub(crate) fn cargo_fixture(name: &str) -> PathBuf {
     brokkr_test_scratch::scratch(CARGO_FIXTURES, name)
 }

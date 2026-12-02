@@ -150,17 +150,15 @@ would churn every litehtml/sluggrs invocation in CI and docs.
 
 ## Backlog
 
-### Orphaned cargo fixture builds are outside every reaper's evidence (2026-12-02)
+### The stray reaper's build-directory scope has no test (2026-12-02)
 
-Test scratch moved from `target/test-tmp/` to `.brokkr/test-scratch/`, so a
-cargo fixture build left running by a killed test no longer sits under the
-checkout's `target/`, which `stray::reap_after_lock` scans for Cargo flocks
-and build-script inodes. That coverage was incidental. `test_orphans` covers
-a fixture only while it holds a dead runner's token, not a direct test run
-or a test that died under a live runner. Adding the scratch base to the
-target scan would give a build-dir heuristic authority over fixtures that
-run independently of the hold; a fix needs evidence tied to the fixture's
-owning test process.
+Every test in `src/stray.rs` uses `ReapScope::Host`. The fresh-hold scope
+`ReapScope::TargetDirs`, and `has_scoped_lock`, which checks the flock
+basename, the path prefix and the inode, run only in production. A
+regression in the build-directory evidence, for example a prefix check that
+admits a sibling directory, would not fail any check. A test would need a
+child that holds a `.cargo-lock` flock under a scratch target, and one that
+holds it elsewhere.
 
 ### The parallel-lane timing store is never pruned (2026-11-21)
 
