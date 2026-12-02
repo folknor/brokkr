@@ -2703,6 +2703,14 @@ relying on it expect. The loader path composes over the last explicit
 there is no explicit value. The direct launch keeps native bytes in both the
 loader path and the Cargo config `[env]` overlay.
 
+The envelope hands back the effective overlay those layers produce: one entry
+per key, holding the last layer's value, sorted by key. Bins reach the
+artifact stream in build completion order, so a layered list would differ
+between two builds of the same artifacts. `brokkr test` holds a planned
+envelope to a rechecked one by equality, and its drift message names the
+working directory and the environment keys added, removed or changed, never a
+value.
+
 The prebuild's generated `OUT_DIR` and `CARGO_TARGET_TMPDIR` are compile-time
 inputs (`env!`), not launch variables. A value the caller or sweep supplies
 for either can still reach the test.

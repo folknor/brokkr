@@ -275,7 +275,9 @@ before each sweep runs, brokkr builds it again and holds it to that record,
 since another sweep's build may have overwritten shared outputs, and
 discovery itself ran each harness's code. Brokkr also checks each matched
 harness's working directory and reconstructed Cargo environment against
-the listing. The recheck is silent unless it fails or finds drift.
+the listing. Launch drift names the working directory or the environment
+keys that changed, never their values. The recheck is silent unless it fails
+or finds drift.
 A failure prints its command beside the
 diagnostics, or names the sweep for an error before cargo reports. Drift
 re-prepares the sweep with full narration. Neither build prints cargo's

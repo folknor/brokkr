@@ -33,7 +33,9 @@
 // The order is caller and sweep environment, Cargo config `[env]`, package
 // and Cargo variables, build-script values, bin paths, then the loader path.
 // A build script can replace a package variable. Changing that order would
-// change the values tests already see on a collision.
+// change the values tests already see on a collision. The envelope returns
+// the effective result, one entry per key and sorted, so artifact-stream
+// order (bins finishing in either order) never reaches a comparison.
 //
 // What is deliberately NOT reproduced:
 // - Generated `OUT_DIR` and `CARGO_TARGET_TMPDIR` are compile-time inputs
@@ -285,7 +287,12 @@ impl DirectRuntime {
         let loader_path = join_dylib_path(&search, existing);
         env.push(("LD_LIBRARY_PATH".into(), loader_path));
 
-        Ok((cwd, env))
+        // The child applies the layers in order, so the last write of a key
+        // wins. Return that effective overlay, one entry per key, sorted: the
+        // layers carry artifact-stream order (two bins finishing in either
+        // order), and a plan's envelope is held to a recheck's by equality.
+        let effective: std::collections::BTreeMap<String, OsString> = env.into_iter().collect();
+        Ok((cwd, effective.into_iter().collect()))
     }
 }
 
@@ -752,8 +759,8 @@ mod direct_runtime_tests {
         );
         let rt = runtime_with(BuildRuntimeIndex::default(), packages);
         let (_, env) = rt.envelope(&test_binary(), &[("CARGO_PKG_NAME", "forged")]).unwrap();
-        // Later entries win when the env is applied in order, so the LAST
-        // occurrence is the effective value.
+        // The package value is the one entry for the key.
+        assert_eq!(env.iter().filter(|(k, _)| k == "CARGO_PKG_NAME").count(), 1);
         let last = env
             .iter()
             .rev()
@@ -788,9 +795,29 @@ mod direct_runtime_tests {
                 .find(|(key, _)| key == k)
                 .and_then(|(_, v)| v.to_str())
         };
-        // Plain entry: the existing value stands, no second entry appended.
+        // Plain entry: the existing value stands.
         assert_eq!(last("FIXTURE_ROOT"), Some("/sweep/fixtures"));
-        // Forced entry: the config value lands after and wins.
+        // Forced entry: the config value wins.
         assert_eq!(last("FORCED"), Some("cfg"));
+    }
+
+    // Bins reach the index in artifact-stream order, which is build completion
+    // order. The envelope is the effective overlay, sorted, so a plan and a
+    // recheck that saw two bins finish in either order compare equal.
+    #[test]
+    fn bin_order_in_the_artifact_stream_does_not_change_the_envelope() {
+        let binary = test_binary();
+        let envelope_for = |bins: Vec<(String, String)>| {
+            let mut index = BuildRuntimeIndex::default();
+            index.bin_exes.insert(binary.package_id.clone(), bins);
+            runtime_with(index, HashMap::new()).envelope(&binary, &[]).unwrap()
+        };
+        let cli = ("cli".to_owned(), "/t/debug/cli".to_owned());
+        let bench = ("cli-bench".to_owned(), "/t/debug/cli-bench".to_owned());
+        let one = envelope_for(vec![cli.clone(), bench.clone()]);
+        let other = envelope_for(vec![bench, cli]);
+        assert_eq!(one, other);
+        // One entry per key, in key order.
+        assert!(one.1.windows(2).all(|w| w[0].0 < w[1].0));
     }
 }

@@ -636,11 +636,8 @@ pub(super) fn recheck_sweep(
                 break;
             };
             let (cwd, envelope) = runtime.envelope(binary, &env_refs)?;
-            if cwd != run.cwd || envelope != run.env {
-                drift.push(format!(
-                    "the launch environment or working directory changed for {}",
-                    run.label
-                ));
+            if let Some(what) = launch_drift(&run.cwd, &run.env, &cwd, &envelope) {
+                drift.push(format!("{what} changed for {}", run.label));
                 break;
             }
         }
@@ -651,6 +648,47 @@ pub(super) fn recheck_sweep(
     // executable identities and relative paths. Copying just the artifacts
     // Cargo lists would change those semantics without pinning that closure.
     Ok(Some(drift))
+}
+
+/// What differs between a planned launch and a rechecked one, named without
+/// values: the working directory, and the environment keys added, removed or
+/// changed. Both overlays are `DirectRuntime::envelope`'s effective form, one
+/// entry per key, so order is not a difference. `None` when they are the same.
+pub(super) fn launch_drift(
+    planned_cwd: &Path,
+    planned: &[(String, std::ffi::OsString)],
+    cwd: &Path,
+    now: &[(String, std::ffi::OsString)],
+) -> Option<String> {
+    let planned: std::collections::BTreeMap<_, _> = planned.iter().map(|(k, v)| (k, v)).collect();
+    let now: std::collections::BTreeMap<_, _> = now.iter().map(|(k, v)| (k, v)).collect();
+    let mut parts = Vec::new();
+    if planned_cwd != cwd {
+        parts.push("the working directory".to_owned());
+    }
+    let keys = |pick: &dyn Fn(&String) -> bool| -> Vec<&str> {
+        planned
+            .keys()
+            .chain(now.keys())
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .filter(|k| pick(k))
+            .map(String::as_str)
+            .collect()
+    };
+    let added = keys(&|k| !planned.contains_key(k) && now.contains_key(k));
+    let removed = keys(&|k| planned.contains_key(k) && !now.contains_key(k));
+    let changed = keys(&|k| planned.get(k).is_some_and(|v| now.get(k).is_some_and(|w| v != w)));
+    let env: Vec<String> = [("added", added), ("removed", removed), ("changed", changed)]
+        .into_iter()
+        .filter(|(_, list)| !list.is_empty())
+        .map(|(kind, list)| format!("{kind} {}", list.join(", ")))
+        .collect();
+    if !env.is_empty() {
+        parts.push(format!("the launch environment ({})", env.join("; ")));
+    }
+    (!parts.is_empty()).then(|| parts.join(" and "))
 }
 
 /// Every way a rebuild differs from the prepared sweep: a harness gone or

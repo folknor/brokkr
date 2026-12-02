@@ -1472,6 +1472,25 @@ include_ignored = false
         );
     }
 
+    /// A launch recheck names what drifted - the working directory and the
+    /// environment keys by kind - and never a value.
+    #[test]
+    fn launch_drift_names_fields_without_values() {
+        let pairs = |list: &[(&str, &str)]| -> Vec<(String, std::ffi::OsString)> {
+            list.iter().map(|(k, v)| ((*k).to_owned(), (*v).into())).collect()
+        };
+        let planned = pairs(&[("A", "1"), ("B", "secret-old"), ("C", "3")]);
+        let cwd = Path::new("/x/a");
+        assert_eq!(launch_drift(cwd, &planned, cwd, &planned), None);
+        let now = pairs(&[("B", "secret-new"), ("C", "3"), ("D", "4")]);
+        let what = launch_drift(cwd, &planned, Path::new("/x/b"), &now).unwrap();
+        assert_eq!(
+            what,
+            "the working directory and the launch environment (added D; removed A; changed B)"
+        );
+        assert!(!what.contains("secret"), "{what}");
+    }
+
     /// `settle_sweep`, which `run_ready` calls before it executes each sweep,
     /// re-verifies the build through `recheck_sweep`. The sweep here is
     /// doc-only (so the recheck builds nothing) with a recorded support
