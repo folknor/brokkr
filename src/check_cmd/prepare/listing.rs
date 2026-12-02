@@ -336,11 +336,11 @@ fn list_binary_or_unlisted(
 }
 
 /// Why `binary` is known not to be a libtest harness from its manifest alone,
-/// without running it: `harness = false` (src/test_cmd/focused.rs
-/// classification), or a manifest that cannot be read to tell - an unknown is
-/// not run on the chance that it lists.
+/// without running it: `harness = false` (`check_cmd::harness`), or a
+/// manifest that cannot be read to tell - an unknown is not run on the chance
+/// that it lists.
 fn custom_harness_reason(binary: &TestBinary) -> Option<String> {
-    match crate::test_cmd::focused::eligibility(std::slice::from_ref(binary)) {
+    match crate::check_cmd::harness::eligibility(std::slice::from_ref(binary)) {
         Ok(e) if e.excluded.is_empty() => None,
         Ok(_) => Some(
             "its manifest declares `harness = false`, so it is arbitrary code with no libtest listing; \

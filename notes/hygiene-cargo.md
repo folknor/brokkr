@@ -26,7 +26,7 @@ Reported by: check-orchestration, test-runner, cargo-integration, launch-and-ins
 
 ## CARGO-068 - A sweep rustflags token holding 0x1f reaches rustc as two
 
-Sites: `src/config_parts/parser.rs` (sweep `rustflags` validation), `src/rustflags.rs` (`RustflagsEnv::compose`).
+Sites: `src/config_parts/check.rs` (sweep `rustflags` validation), `src/rustflags.rs` (`RustflagsEnv::compose`).
 Sweep validation accepts a token containing the 0x1f unit separator. Compose joins the encoded form with that separator, so Cargo decodes the token as two arguments, and rustc reads a different list from the one configured (`["-Lsomewhere\u001F-L", "--cfg=x"]` makes the cfg a search path). The cfg reading for rustdoc already marks this inexact and warns. Refusing the token at load is a config-contract change (a loading config would fail), though no such token can mean what it says.
 Enforcement: a refusal at load or at compose, with the user's approval for the load-time form.
 Reported by: the rustdoc cfg placement spar.

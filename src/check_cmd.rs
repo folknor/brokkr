@@ -6,6 +6,12 @@
 //! ownership: each module owns its invariants behind the operations its
 //! siblings call, and the re-exports below are what the rest of the crate,
 //! and the siblings that read through this module, name.
+//!
+//! This stays a module of the `brokkr` package, not a workspace crate: it
+//! leans on `output`, `DevError`, `profile`, `test_runner` and `build_purpose`,
+//! `config` and `cargo_env` read `Phase` back from it, and `test_cmd` uses its
+//! internals throughout, so a crate would be the binary minus `main`. Nothing
+//! outside the binary consumes it.
 
 mod activation;
 pub(crate) mod selection;
@@ -86,6 +92,7 @@ pub(crate) use lanes::{LaneIdx, LaneKind, Lanes};
 #[cfg(test)]
 pub(crate) use selection::{package_args, resolve_planned_sweep, resolve_unification};
 mod artifacts;
+pub(crate) mod harness;
 #[cfg(test)]
 pub(crate) use artifacts::test_binary_for_tests;
 

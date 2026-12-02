@@ -436,7 +436,7 @@ pub(super) fn plan_focused(
             .into_iter()
             .cloned()
             .collect();
-    let split = focused::eligibility(&searched_binaries)?;
+    let split = check_cmd::harness::eligibility(&searched_binaries)?;
     if !split.excluded.is_empty() {
         let labels: Vec<String> = split.excluded.iter().map(|b| b.label()).collect();
         console.test_msg(&format!(

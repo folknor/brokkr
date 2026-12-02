@@ -7,6 +7,11 @@
 //! grammar that decides which keys are sections and which are hostnames.
 //! This module assembles `DevConfig` from them in a fixed order, which is
 //! also the order in which a config with several invalid sections reports.
+//!
+//! This stays a module of the `brokkr` package, not a workspace crate: its
+//! validators reach `check_cmd`, `profile`, `bench`, `datasets`, `textlint`
+//! and `cargo_env`, so a crate boundary would fence nothing. No sibling
+//! project depends on it; they track the config contract by fixture.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};

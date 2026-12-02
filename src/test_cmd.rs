@@ -60,7 +60,7 @@
 //! ones. Combined with `--timeout`, this is the usual way to iterate on a
 //! single hung test without paying for the other sweeps' rebuilds.
 
-pub(crate) mod focused;
+mod focused;
 
 mod display;
 mod plan;

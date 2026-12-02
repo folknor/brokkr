@@ -27,7 +27,7 @@ Findings from the hygiene hunt: values with more than one owner, and assumptions
 
 Sites: `crates/marker-fifo/src/lib.rs`, `../pbfhogg/crates/library/src/sidecar.rs`, `../pbfhogg/crates/lib/src/debug.rs`, `../elivagar/crates/lib/src/telemetry/fifo.rs`, `../ratatoskr/crates/app/src/harness/mod.rs`, `docs/commands/measure.md`.
 The grammar now has one owner, `brokkr-marker-fifo` (wire version 1, frozen corpus, canonical encoder, single-write emit), which brokkr's reader uses. Producers still port it: pbfhogg's library reader and writer keep their own copies of the limits and grammar, elivagar tests its own bytes, and ratatoskr writes with `writeln!` on a blocking handle with no line budget and lets a marker name start `%`. Clocks still differ: elivagar stamps the boot clock since its procfs start, pbfhogg adds a monotonic `Instant` to a procfs age taken at open (so a suspend after open shifts it), ratatoskr counts `Instant` from main. An early shift can sit wholly inside the legal range, and nothing on the wire says which clock a stamp counts on.
-Enforcement: producers depend on the codec or run its corpus (pbfhogg#85, ratatoskr#5). A producer-reported clock identity is a `%!` extension line plus a reader that consumes it; it needs its semantics settled first (which clock and zero, fallbacks, which records it covers, descendants sharing the FIFO).
+Enforcement: producers depend on the codec or run its corpus (pbfhogg#85, elivagar#14, ratatoskr#5). A producer-reported clock identity is a `%!` extension line plus a reader that consumes it; it needs its semantics settled first (which clock and zero, fallbacks, which records it covers, descendants sharing the FIFO).
 Reported by: results-server-and-stores.
 
 ## Visual projects
