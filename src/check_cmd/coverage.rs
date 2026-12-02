@@ -1,9 +1,12 @@
 //! Policy coverage - the half of the `coverage` phase that makes
 //! `certifies = "complete"` mean every test the profile could run is either
-//! selected by some lane or legitimately excluded. Runs only under a complete
-//! profile, after the test phase, and reads nothing but the plan the `prepare`
-//! phase wrote (see accounting.rs for the other half, and prepare.rs for where
-//! the plan comes from).
+//! selected by some lane or legitimately excluded. The policy report
+//! ([`report_policy`]) runs only under a complete profile, after the test
+//! phase, and reads nothing but the plan the `prepare` phase wrote (see
+//! `accounting` for the other half, and `prepare` for where the plan comes
+//! from). Filter liveness is judged earlier, during preparation: from the
+//! policy universes under a complete claim ([`judge_policy_universes`]), from
+//! the lanes' own listings otherwise ([`advisory_dead_filters`]).
 //!
 //! The unit of coverage is the pair - (build shape, resolution, binary, test) -
 //! not the test name: a pass under one feature graph is not evidence about
@@ -32,10 +35,8 @@
 //! test riding an old substring) is visible in the trailer.
 //!
 //! Coverage owns the evidence ledger and the classifier. Enumerating the
-//! universes is preparation's (`prepare::universe`); [`judge_policy_universes`]
-//! turns what enumeration observed into the plan's shape records and dead
-//! filters, and a non-certifying run's filters are judged from the lanes' own
-//! listings ([`advisory_dead_filters`]).
+//! universes is preparation's (`prepare::universe`); coverage only turns what
+//! enumeration observed into the plan's shape records and dead filters.
 
 use std::collections::{BTreeMap, BTreeSet};
 

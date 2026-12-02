@@ -53,7 +53,7 @@ pub(crate) fn cargo_build_status<'a>(
 /// Build the selection's test binaries with package attribution and the
 /// [`BuildRuntimeIndex`] used to launch them. The caller supplies the complete
 /// target selection because appending `--tests` here could broaden it.
-pub(crate) fn test_binaries_as_selected(
+pub(super) fn test_binaries_as_selected(
     console: &ConsoleSession,
     project_root: &Path,
     selection: &[String],
@@ -141,7 +141,7 @@ pub(crate) fn test_binaries_as_selected(
 ///
 /// Wrong in the safe direction by construction: an unrecognised rejection
 /// reads as an ordinary build failure.
-pub(crate) fn is_feature_unification_refusal(stderr: &str, has_rustc_errors: bool) -> bool {
+pub(super) fn is_feature_unification_refusal(stderr: &str, has_rustc_errors: bool) -> bool {
     if has_rustc_errors {
         return false;
     }

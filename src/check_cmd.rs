@@ -113,8 +113,9 @@ pub(crate) use artifacts::{
     refuse_stale_exclusions,
 };
 mod cargo_call;
+pub(crate) use cargo_call::cargo_build_status;
+use cargo_call::is_feature_unification_refusal;
 use cargo_call::run_check_cargo;
-pub(crate) use cargo_call::{cargo_build_status, is_feature_unification_refusal};
 mod support;
 pub(crate) use reporter::announce_feature_drops;
 use reporter::describe_sweep;

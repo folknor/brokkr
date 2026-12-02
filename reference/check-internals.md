@@ -3170,7 +3170,10 @@ passes are:
    alone, and snapshotted straight after that build, as a lane's is. brokkr
    then enumerates the universe and its `#[ignore]`d subset, validates that
    the prepared binaries belong to that universe, and judges filter liveness
-   across the lanes. A skipped or unavailable inventory makes the relevant
+   across the lanes. Enumeration is preparation's (`enumerate_universes`, in
+   `src/check_cmd/prepare/universe.rs`): it says per lane whether the
+   evidence is sound, and coverage judges only what it was given
+   (`judge_policy_universes`). A skipped or unavailable inventory makes the relevant
    filters unknown, not dead. This pass writes the shape and dead-filter
    records; it doesn't alter the selected pairs. Liveness is judged binary by
    binary (`FilterLedger::judge_lane`), each binary against its own names and

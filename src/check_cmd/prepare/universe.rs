@@ -21,7 +21,7 @@ use crate::profile::PlannedSweep;
 
 /// What universe enumeration established about one lane's filters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LaneUniverse {
+pub(in crate::check_cmd) enum LaneUniverse {
     /// A doc-only lane: no binaries, no universe, nothing judged here.
     NotApplicable,
     /// No sound evidence: the lane was not attempted, did not prepare or has
@@ -35,17 +35,17 @@ pub(crate) enum LaneUniverse {
 
 /// The policy universes of a certifying run's shapes, as enumeration
 /// observed them, for coverage to judge.
-pub(crate) struct UniverseEnumeration {
+pub(in crate::check_cmd) struct UniverseEnumeration {
     /// Each shape resolution enumerated, `None` when its enumeration failed.
     /// Enumerated once, by the first lane that needs it.
-    pub(crate) universes: BTreeMap<(ShapeId, Resolution), Option<Universe>>,
+    pub(in crate::check_cmd) universes: BTreeMap<(ShapeId, Resolution), Option<Universe>>,
     /// The shape resolutions in first-seen order, with the lane that first
     /// needed each.
-    pub(crate) shape_order: Vec<(ShapeId, Resolution, LaneIdx)>,
+    pub(in crate::check_cmd) shape_order: Vec<(ShapeId, Resolution, LaneIdx)>,
     /// One disposition per lane, aligned with the sweeps.
-    pub(crate) lanes: Vec<LaneUniverse>,
+    pub(in crate::check_cmd) lanes: Vec<LaneUniverse>,
     /// Why the plan's universe is incomplete, in the order it was found.
-    pub(crate) incomplete: Vec<String>,
+    pub(in crate::check_cmd) incomplete: Vec<String>,
 }
 
 /// Second prepare pass, preparation's half: enumerate the policy universe of
@@ -56,7 +56,7 @@ pub(crate) struct UniverseEnumeration {
 /// A stop (an interrupt, the shutdown flag) ends enumeration for the lanes
 /// after the one it happened in; that lane's remaining resolutions are still
 /// attempted. The first error is kept in `error`.
-pub(crate) fn enumerate_universes(
+pub(super) fn enumerate_universes(
     console: &ConsoleSession,
     sweeps: &[PlannedSweep],
     selection: &PhaseSelection,

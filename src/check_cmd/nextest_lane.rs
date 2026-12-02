@@ -1810,11 +1810,21 @@ mod nextest_lane_tests {
             lane_exec: crate::profile::LaneExec::Nextest { threads: Some(1) },
             ..Default::default()
         });
-        let assembled = assemble(&sweep);
-        assert_eq!(assembled.binaries[0].selected, ["fast", "slow"]);
+        // Preparation accepts the assembly as the lane record execution reads.
+        let prepared = PreparedLane::from_nextest(&LaneEnv::default(), &sweep, assemble(&sweep));
+        assert_eq!(
+            prepared.resolutions[0].binaries[0].selected,
+            ["fast", "slow"]
+        );
+        assert_eq!(prepared.resolutions[0].selection, ["-p", "core"]);
+        assert!(prepared.runtime_fingerprint.is_some());
+        assert_eq!(prepared.target_exclusions, sweep.filters.exclude);
+        assert_eq!(prepared.include_ignored, sweep.filters.include_ignored);
+        assert!(prepared.libtest_extra.is_empty(), "no Cargo TESTNAME given");
+        assert_eq!(prepared.enumerated, 1);
+        let np = prepared.nextest.as_ref().expect("an engine lane");
         let tap = LaneTap::new(0);
-        let timed_out =
-            run_nextest_engine(console, "engine", Some(1), &assembled.engine, &tap).unwrap_err();
+        let timed_out = run_nextest_engine(console, "engine", Some(1), np, &tap).unwrap_err();
         assert!(matches!(timed_out, DevError::ReportedDiagnostic(_)));
         assert_eq!(
             tap.decisive_termination().map(|t| t.cause),
@@ -1835,10 +1845,15 @@ mod nextest_lane_tests {
             },
             ..sweep.declaration().clone()
         });
-        let quick = assemble(&fast);
-        let passed =
-            run_nextest_engine(console, "engine", Some(1), &quick.engine, &LaneTap::new(0))
-                .unwrap();
+        let quick = PreparedLane::from_nextest(&LaneEnv::default(), &fast, assemble(&fast));
+        let passed = run_nextest_engine(
+            console,
+            "engine",
+            Some(1),
+            quick.nextest.as_ref().unwrap(),
+            &LaneTap::new(0),
+        )
+        .unwrap();
         assert!(passed);
     }
 

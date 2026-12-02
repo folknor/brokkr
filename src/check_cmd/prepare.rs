@@ -35,12 +35,15 @@
 //! execute (parallel, isolated, nextest) prepare their own just before they
 //! run, through the same code.
 //!
-//! This module is the sequencing owner: build, snapshot, listing, the drift
-//! recheck before a lane is accepted, and hashing after every resolution has
-//! built, in that order. Its children hold what preparation reads but does not
-//! sequence: a lane's target and environment (`lane_env`), the doctest facts
-//! the planner also reads (`doc_facts`), and a shape's policy universe
-//! (`universe`).
+//! This module is the sequencing owner. A lane's authoritative build completes
+//! every resolution first; the snapshot taken straight after it supplies the
+//! digests the lane is hashed with, before any binary is listed; the drift
+//! recheck follows the listing and decides whether the lane is accepted. It
+//! also constructs every lane record, the engine lane's included
+//! (`PreparedLane::from_nextest`). Its children hold what preparation reads
+//! but does not sequence: a lane's target and environment (`lane_env`), the
+//! doctest facts the planner also reads (`doc_facts`), and a shape's policy
+//! universe and its enumeration (`universe`).
 
 mod doc_facts;
 mod lane_env;
@@ -53,10 +56,8 @@ pub(crate) use lane_env::{
     LaneEnv, TestAllowPlacement, announce_target_hosts, lane_env, refuse_target_runner,
     refuse_target_sweep_args, resolve_sweep_target, sweep_target_facts,
 };
-pub(crate) use universe::{
-    LaneUniverse, NO_UNIVERSE_SELECTORS, Universe, UniverseEnumeration, UniverseSelectors,
-    universe_selectors,
-};
+pub(super) use universe::{LaneUniverse, UniverseEnumeration};
+pub(crate) use universe::{NO_UNIVERSE_SELECTORS, Universe, UniverseSelectors, universe_selectors};
 use universe::{build_universe, enumerate_universes, list_universe};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -298,7 +299,7 @@ impl PreparedLane {
     /// Accept an engine lane's assembly as the lane's record: its one
     /// resolution and binaries, the engine payload execution runs from, and
     /// what its re-verification holds the build to.
-    pub(crate) fn from_nextest(env: &LaneEnv, sweep: &PlannedSweep, lane: NextestAssembly) -> Self {
+    pub(super) fn from_nextest(env: &LaneEnv, sweep: &PlannedSweep, lane: NextestAssembly) -> Self {
         let mut prepared = Self::bare(env.clone());
         prepared.runtime_fingerprint = lane.runtime_fingerprint;
         // The prepared set left the excluded binaries out; the re-verification
