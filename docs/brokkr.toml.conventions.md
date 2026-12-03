@@ -476,11 +476,12 @@ can't run at all, such as `cargo metadata` failing: the phase fails with that
 error, not a generic failure.
 
 The classifier also runs a tripwire, as detection rather than proof. brokkr
-hands a file the walk calls test-only back to production, with a warning,
-when production macro input names it. A name is a `mod NAME` inside macro
-tokens, or a path-shaped string literal whose components are a suffix of the
-file's path. A string literal is path-shaped when it contains `/` or ends in
-`.rs`.
+hands a file the walk calls test-only back to production when production
+macro input names it. brokkr warns if at least one `"skip"` or `"only"` rule
+selects the file after applying its `paths` and `exclude` globs.
+A name is a `mod NAME` inside macro tokens, or a path-shaped string literal
+whose components are a suffix of the file's path. A string literal is
+path-shaped when it contains `/` or ends in `.rs`.
 
 `"only"` selects exactly what `"skip"` skips, less code that no test build
 contains. A byte stays selected when some occurrence of its file doesn't

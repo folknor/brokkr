@@ -205,7 +205,7 @@ impl CompareRow<'_> {
     }
 }
 
-/// The 31-column cell for one side: duration, peak anon, disk read, cores.
+/// The 32-column cell for one side: duration, peak anon, disk read, cores.
 /// A script-bench child's phase no sample landed in has its readings shown
 /// as `-`: absent, not zero.
 fn human_cell(side: Option<&Side>, from: &CompareSide<'_>) -> String {
@@ -214,7 +214,7 @@ fn human_cell(side: Option<&Side>, from: &CompareSide<'_>) -> String {
         |s| {
             if from.process.is_child() && s.stats.samples == 0 {
                 return format!(
-                    "{:>5}ms {:>8} {:>7} {:>6}",
+                    "{:>5}ms {:>8} {:>8} {:>6}",
                     s.duration_us / 1_000,
                     "-",
                     "-",
@@ -228,7 +228,7 @@ fn human_cell(side: Option<&Side>, from: &CompareSide<'_>) -> String {
             )
             .map_or_else(|| "-".to_owned(), |cores| format!("{cores:.1}c"));
             format!(
-                "{:>5}ms {:>6}kB {:>5}MB {cores:>6}",
+                "{:>5}ms {:>6}kB {:>5}MiB {cores:>6}",
                 s.duration_us / 1_000,
                 s.stats.peak_anon,
                 s.stats.disk_read_kb / 1024,
@@ -255,7 +255,7 @@ fn print_human(a: &CompareSide<'_>, b: &CompareSide<'_>, rows: &[CompareRow]) {
     let ordinal = |cell: &str| ordinal_width.map_or_else(String::new, |w| format!(" {cell:>w$}"));
 
     println!(
-        "{:<name_width$}{} {:>31} {:>31} {:>7}",
+        "{:<name_width$}{} {:>32} {:>32} {:>7}",
         "Phase",
         ordinal("#"),
         format!("Run A ({})", a.label()),
@@ -272,7 +272,7 @@ fn print_human(a: &CompareSide<'_>, b: &CompareSide<'_>, rows: &[CompareRow]) {
             .delta_pct()
             .map_or_else(|| "-".to_owned(), |pct| format!("{pct:+.0}%"));
         println!(
-            "{:<name_width$}{} {:>31} {:>31} {:>7}",
+            "{:<name_width$}{} {:>32} {:>32} {:>7}",
             row.name(),
             ordinal(&occurrence),
             human_cell(row.a.as_ref(), a),
@@ -369,6 +369,37 @@ fn print_jsonl(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn human_comparison_displays_disk_read_in_mib() {
+        use crate::sidecar_fmt::timeline_arg_tests::zero_sample;
+
+        let samples = [
+            zero_sample(),
+            sidecar::Sample {
+                timestamp_us: 100_000,
+                read_bytes: 2_050_000,
+                ..zero_sample()
+            },
+        ];
+        let source = CompareSide {
+            uuid: "run",
+            child: None,
+            samples: &samples,
+            markers: &[],
+            process: Process::Sampled,
+            cpu_tick_hz: None,
+            host: None,
+        };
+        let phases = [("work".to_owned(), 0, 100_001)];
+        let captured = side(&phases, &source, Some(0));
+        assert_eq!(
+            human_cell(captured.as_ref(), &source)
+                .split_whitespace()
+                .nth(2),
+            Some("1MiB"),
+        );
+    }
 
     #[test]
     fn average_cores_uses_each_compared_childs_capture_rate() {

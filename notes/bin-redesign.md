@@ -81,8 +81,7 @@ in its own build tree. The commit and extra features remain invocation
 inputs. No config load requires Cargo metadata.
 
 An argv `command` is the other program kind. It runs at the project root
-under the lock and records its status in run history. See
-`notes/run-commands.md` for the command decisions and script inventory.
+under the lock and records its status in run history.
 
 A valid legacy hostname table called `program` keeps its meaning. The
 ambiguous shape includes a lone `[program.tilegen]` table because the host

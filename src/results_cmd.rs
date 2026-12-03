@@ -408,7 +408,13 @@ fn show_table(
             &bench.marks,
         ))?;
     }
-    if typed_rows.is_empty() && bench_rows.is_empty() {
+    if bench.omitted > 0 {
+        let more = if bench_rows.is_empty() { "" } else { " more" };
+        console.result_msg(&format!(
+            "{}{more} matching script-bench run(s) not shown - raise --limit",
+            bench.omitted
+        ));
+    } else if typed_rows.is_empty() && bench_rows.is_empty() {
         console.result_msg("no matching results");
     }
     Ok(())

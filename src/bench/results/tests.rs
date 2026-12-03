@@ -214,6 +214,35 @@ fn a_read_only_open_creates_nothing_and_refuses_what_a_writer_refuses() {
 }
 
 #[test]
+fn the_table_counts_matching_runs_omitted_by_the_limit() {
+    use brokkr_bench_store::ParamMatch::Scalar;
+
+    let path = scratch("table_omitted");
+    let mut docs: Vec<_> = (1..=21)
+        .map(|id| run(id, "cat", 'a', i64::from(id) * 1_000, 100))
+        .collect();
+    let mut nonmatching = run(22, "cat", 'a', 22_000, 100);
+    nonmatching.params.clear();
+    docs.push(nonmatching);
+    publish(&path, &docs);
+
+    let reader = reader(&path);
+    let mut filter = BenchFilter {
+        params: vec![("dataset".into(), Scalar("denmark".into()))],
+        ..filter()
+    };
+    let capped = reader.table(&filter).unwrap();
+    assert_eq!((capped.runs.len(), capped.omitted), (20, 1));
+    assert_eq!(capped.runs[0].doc.uuid, docs[20].uuid);
+    assert_eq!(capped.runs[19].doc.uuid, docs[1].uuid);
+
+    filter.limit = 100;
+    let full = reader.table(&filter).unwrap();
+    assert_eq!((full.runs.len(), full.omitted), (21, 0));
+    assert_eq!(full.runs[20].doc.uuid, docs[0].uuid);
+}
+
+#[test]
 fn the_table_shows_the_wall_used_to_pick_the_result() {
     let path = scratch("table_result_wall");
     let mut measured = run(1, "measured", 'a', 2_000, 3_000);

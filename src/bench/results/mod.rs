@@ -61,6 +61,8 @@ pub(crate) struct BenchFilter {
 pub(crate) struct Listing {
     pub(crate) runs: Vec<StoredRun>,
     pub(crate) marks: store::MarkView,
+    /// Matching runs past `--limit`.
+    pub(crate) omitted: usize,
 }
 
 /// Both sides of a comparison, the second pinned to the first's revision,
@@ -390,15 +392,13 @@ impl BenchReader {
     /// The newest runs the filter selects, at most `filter.limit`.
     pub(crate) fn table(&self, filter: &BenchFilter) -> Result<Listing, DevError> {
         if filter.excluded {
-            return Ok(Listing {
-                runs: Vec::new(),
-                marks: store::MarkView::default(),
-            });
+            return Ok(Listing::default());
         }
         if let Some(commit) = &filter.commit {
             require_prefix(commit, "commit")?;
         }
         let mut selection = self.select_at(&self.filter(filter), None)?;
+        let omitted = selection.uuids.len().saturating_sub(filter.limit);
         selection.uuids.truncate(filter.limit);
         let mut runs = self.load(&selection.uuids, false)?;
         for run in &mut runs {
@@ -413,6 +413,7 @@ impl BenchReader {
         Ok(Listing {
             runs,
             marks: selection.marks,
+            omitted,
         })
     }
 
@@ -436,6 +437,7 @@ impl BenchReader {
         Ok(Listing {
             runs: self.load(&selection.uuids, true)?,
             marks: selection.marks,
+            omitted: 0,
         })
     }
 

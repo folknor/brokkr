@@ -588,7 +588,7 @@ fn scan_with(
         Err(error) => (None, Withheld::TestCode, Some(error)),
         Ok(None) => (None, Withheld::Nothing, None),
         Ok(Some(c)) => {
-            for note in &c.notes {
+            for note in classification_notes(&c, &compiled) {
                 console.warn(&format!("[[textlint]] test_code: {note}"));
             }
             let (pairs, refusal) = refuse_unresolved(&c, &compiled, files);
@@ -741,6 +741,21 @@ fn classify_tests(
     let roots = crate::test_code::workspace_roots(console, tree.root())?;
     let resolve = |path: &Path, max| tree.resolve_source(path, max);
     crate::test_code::classify(tree.root(), &roots, &rust, &resolve, select_tests).map(Some)
+}
+
+fn classification_notes<'a>(
+    classification: &'a crate::test_code::Classification,
+    compiled: &'a [&Compiled],
+) -> impl Iterator<Item = &'a str> {
+    classification.notes.iter().filter_map(move |(file, note)| {
+        file.as_ref()
+            .is_none_or(|rel| {
+                compiled
+                    .iter()
+                    .any(|rule| rule.test_code != TestCode::Include && applies(rule, rel))
+            })
+            .then_some(note.as_str())
+    })
 }
 
 /// Withhold only the scoped pairs that need unobserved source bytes or a
@@ -1137,6 +1152,36 @@ mod tests {
             missing,
             vec![PathBuf::from("src/b.rs"), PathBuf::from("docs/c.md")]
         );
+    }
+
+    fn tripwire_notes(selecting: TestCode) -> Vec<String> {
+        let mut excluded = rule("forbidden");
+        excluded.test_code = TestCode::Skip;
+        excluded.exclude = vec!["src/*_tests.rs".into()];
+        let mut other = rule("forbidden");
+        other.test_code = selecting;
+        let compiled = compile(&[excluded, other]).unwrap();
+        let compiled: Vec<_> = compiled.iter().collect();
+        let mut classification = crate::test_code::Classification::default();
+        classification.notes.push((
+            Some(PathBuf::from("src/config_tests.rs")),
+            "scanned as production".into(),
+        ));
+        classification_notes(&classification, &compiled)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn tripwire_is_silent_when_no_scoped_rule_selects_the_file() {
+        assert!(tripwire_notes(TestCode::Include).is_empty());
+    }
+
+    #[test]
+    fn tripwire_warns_when_a_scoped_rule_selects_the_file() {
+        for scoped in [TestCode::Skip, TestCode::Only] {
+            assert_eq!(tripwire_notes(scoped), vec!["scanned as production"]);
+        }
     }
 
     fn selection_of(r: AuthoredTextlintRule, files: &[&str], absent: &[&str]) -> Selection {

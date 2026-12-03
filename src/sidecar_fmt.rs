@@ -112,7 +112,8 @@ fn host_human((w, capped): &HostWindow) -> String {
         if *capped { " (capped)" } else { "" },
         kb(w.peak_dirty_kb),
         kb(w.peak_writeback_kb),
-        kb(w.written_kb),
+        w.written_kb
+            .map_or_else(|| "-".to_owned(), |v| format!("{v}KiB")),
         w.write_wait_ms
             .map_or_else(|| "-".to_owned(), |v| format!("{v:.2}ms")),
         w.peak_in_flight
@@ -820,7 +821,7 @@ fn print_phase_summary_human(
     cpu_tick_hz: Option<NonZeroU32>,
 ) {
     println!(
-        "{:<24} {:>8} {:>10} {:>10} {:>10} {:>12} {:>12} {:>10}",
+        "{:<24} {:>8} {:>10} {:>10} {:>10} {:>13} {:>13} {:>10}",
         "Phase",
         "Duration",
         "Peak RSS",
@@ -846,7 +847,7 @@ fn print_phase_summary_human(
             // shown, its readings absent.
             if process.is_child() {
                 println!(
-                    "{:<24} {:>6}ms {:>10} {:>10} {:>10} {:>12} {:>12} {:>10}",
+                    "{:<24} {:>6}ms {:>10} {:>10} {:>10} {:>13} {:>13} {:>10}",
                     s.name, s.duration_ms, "-", "-", "-", "-", "-", "-",
                 );
                 host_line();
@@ -855,7 +856,7 @@ fn print_phase_summary_human(
         }
         let avg_cores = avg_cores_str(s.cpu_delta_jiffies, s.sample_span_us, cpu_tick_hz);
         println!(
-            "{:<24} {:>6}ms {:>7} kB {:>7} kB {:>10} {:>9} kB {:>9} kB {:>10}",
+            "{:<24} {:>6}ms {:>7} kB {:>7} kB {:>10} {:>9} KiB {:>9} KiB {:>10}",
             s.name,
             s.duration_ms,
             s.peak_rss_kb,

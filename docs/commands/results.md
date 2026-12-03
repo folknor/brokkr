@@ -55,7 +55,8 @@ Two flags cap the output:
 - **`--limit N`**: caps rows in the table and UUID-prefix views, and
   comparison pairs in `--compare` (default 20 per store). brokkr forms
   compare pairs before applying the cap. A capped UUID-prefix view prints
-  how many matching results each section omitted.
+  how many matching results each section omitted. A capped script-bench
+  table reports how many matching runs it omitted and points to `--limit`.
 - **`--top N`**: caps the functions shown in hotpath reports (default 10,
   `0` for all).
 

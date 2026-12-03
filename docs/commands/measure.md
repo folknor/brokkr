@@ -212,7 +212,8 @@ a `--compare` side add `host`, with these fields:
 - `capped`, when the run's readings ran out in that iteration so later ones
   are missing
 - `peak_dirty_kb`, `peak_writeback_kb`, `peak_in_flight`
-- `device_written_kb`, `device_discarded_kb`, `write_wait_ms`
+- `device_written_kb` and `device_discarded_kb` in KiB
+- `write_wait_ms`
 
 The `--human` tables add a `host:` line under the phase.
 
@@ -618,10 +619,11 @@ empty queries.
 - **The per-phase summary** (the default view) is a `summary` record, then
   one `phase` record per segment. The human table's columns are Phase,
   Duration, Peak RSS, Peak Anon, Peak Mflt, Disk Read, Disk Write and Avg
-  Cores. An indented continuation line adds user and kern cores, majflt,
-  minflt, vol_cs, nonvol_cs and peak_threads. Phases with zero in-phase
-  samples (shorter than the 100 ms cadence) are dropped from the table but
-  kept in JSONL with `avg_cores: null`.
+  Cores. Disk Read and Disk Write use KiB, as do the JSONL fields
+  `disk_read_kb` and `disk_write_kb`. An indented continuation line adds user
+  and kern cores, majflt, minflt, vol_cs, nonvol_cs and peak_threads. Phases
+  with zero in-phase samples (shorter than the 100 ms cadence) are dropped
+  from the table but kept in JSONL with `avg_cores: null`.
 - **Avg cores** divides the CPU time from `utime+stime` by the phase's sample
   span. Each script-bench child uses its recorded tick rate, including in a
   comparison. A missing rate or a span without two distinct sample times
@@ -660,7 +662,8 @@ In JSONL, `--compare` prints a `compare_summary` record (`a_uuid`, `b_uuid`,
 `a_phases`, `b_phases`), then one `compare_phase` record per row (`name`,
 `occurrence`, `a`, `b`, `delta_pct`). Each non-null side has `index`, its
 zero-based position among that run's `type: phase` records in the default
-JSONL view, and `start_us`.
+JSONL view, and `start_us`. The JSONL `disk_read_kb` field uses KiB.
+The human table shows disk reads in whole MiB.
 
 ## Run lifecycle
 

@@ -41,9 +41,8 @@ pub(crate) struct Classification {
     problems: HashMap<PathBuf, String>,
     /// The shadowing sites behind `unresolved`.
     pub(crate) shadows: Vec<String>,
-    /// Operator-facing notes: tripwire vetoes, and why bare `#[test]`
-    /// functions are not being skipped when something could shadow it.
-    pub(crate) notes: Vec<String>,
+    /// Operator-facing notes, with the rule-selection path for tripwire vetoes.
+    pub(crate) notes: Vec<(Option<PathBuf>, String)>,
 }
 
 impl Classification {
@@ -743,10 +742,13 @@ fn verdicts(
                 if let Some((from, evidence)) =
                     walk.evidence.iter().find(|(_, e)| names_file(e, &abs))
                 {
-                    out.notes.push(format!(
-                        "{}: reached only as test code, but {}; scanned as production",
-                        o.shown,
-                        evidence_site(from, evidence)
+                    out.notes.push((
+                        Some(rel.clone()),
+                        format!(
+                            "{}: reached only as test code, but {}; scanned as production",
+                            o.shown,
+                            evidence_site(from, evidence)
+                        ),
                     ));
                     standalone(rel, &abs, bytes, sources, &mut out.problems)?
                 } else {
@@ -828,9 +830,12 @@ pub(crate) fn classify(
     shadows.sort();
     shadows.dedup();
     if !shadows.is_empty() {
-        out.notes.push(format!(
-            "bare #[test] functions in these target crates are scanned as production because something could shadow the builtin attribute:\n  {}",
-            shadows.join("\n  ")
+        out.notes.push((
+            None,
+            format!(
+                "bare #[test] functions in these target crates are scanned as production because something could shadow the builtin attribute:\n  {}",
+                shadows.join("\n  ")
+            ),
         ));
     }
     if differs {
@@ -1422,6 +1427,7 @@ mod tests {
         // A bare identifier or word in a string is not evidence.
         assert_eq!(c.mask(Path::new("src/state.rs")), Some(&FileMask::Test));
         assert_eq!(c.notes.len(), 1);
+        assert_eq!(c.notes[0].0.as_deref(), Some(Path::new("src/shared.rs")));
     }
 
     #[test]
