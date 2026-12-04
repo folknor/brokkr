@@ -1,12 +1,14 @@
 //! Non-failing dataset inventory and content-pin status for environment reports.
-//! Each report shares a bounded digest session and leaves the cache untouched.
+//! Each report shares one digest session. Unless asked to hash, it reads no
+//! dataset contents and reports only what the hash cache already knows.
 
 use std::path::Path;
 
 use crate::config;
 use crate::error::DevError;
+use crate::output::ConsoleSession;
 use crate::preflight::PathDigest;
-use crate::preflight::digest::DigestWork;
+use crate::preflight::digest::{CacheMiss, DigestWork};
 
 use super::registry::Input;
 
@@ -18,6 +20,8 @@ pub enum DatasetStatus {
     Present(PathDigest),
     /// The input exists but differs from its configured pin.
     HashMismatch(PathDigest),
+    /// The input exists, but its digest is not cached and was not computed.
+    NotHashed,
     /// The configured input path is missing.
     Missing,
     /// The path could not be inspected.
@@ -32,7 +36,12 @@ pub enum DatasetStatus {
 
 impl config::ResolvedPaths {
     /// Inventory the selected host's registry in display order.
-    pub fn dataset_status(&self, project_root: &Path) -> Vec<(String, DatasetStatus)> {
+    pub(crate) fn dataset_status(
+        &self,
+        console: &ConsoleSession,
+        project_root: &Path,
+        on_miss: CacheMiss,
+    ) -> Vec<(String, DatasetStatus)> {
         let mut rows = Vec::new();
         for (name, dataset) in &self.datasets {
             let label = inventory_key(name);
@@ -64,15 +73,19 @@ impl config::ResolvedPaths {
                 .map(|(label, _)| (label, DatasetStatus::NoFiles))
                 .collect();
         }
-        let mut work = DigestWork::inventory(project_root);
-        rows.into_iter()
+        let mut work = DigestWork::inventory(project_root, on_miss);
+        let statuses = rows
+            .into_iter()
             .map(|(label, input)| {
                 let status = input
                     .as_ref()
                     .map_or(DatasetStatus::NoFiles, |input| check(input, &mut work));
                 (label, status)
             })
-            .collect()
+            .collect();
+        // An interrupted report keeps the digests it finished.
+        work.save(console);
+        statuses
     }
 }
 
@@ -91,7 +104,7 @@ fn inventory_key(key: &str) -> String {
 }
 
 fn check(input: &Input<'_>, work: &mut DigestWork) -> DatasetStatus {
-    if let Err(error) = work.check_time() {
+    if let Err(error) = work.check_interrupt() {
         return hash_error(error);
     }
     let meta = match std::fs::metadata(&input.path) {
@@ -116,6 +129,7 @@ fn check(input: &Input<'_>, work: &mut DigestWork) -> DatasetStatus {
     };
     let digest = match result {
         Ok(digest) => digest,
+        Err(_) if work.take_skipped() => return DatasetStatus::NotHashed,
         Err(error) => return hash_error(error),
     };
 
@@ -165,7 +179,7 @@ mod tests {
             ["maps/osc.1".snapshot.empty]
             "#,
         );
-        let rows = paths.dataset_status(&root);
+        let rows = paths.dataset_status(&ConsoleSession::new(), &root, CacheMiss::Hash);
         let labels: Vec<_> = rows.iter().map(|(label, _)| label.as_str()).collect();
         assert_eq!(
             labels,
@@ -200,7 +214,7 @@ mod tests {
                 path = "data/missing"
                 "#,
         );
-        let rows = paths.dataset_status(&root);
+        let rows = paths.dataset_status(&ConsoleSession::new(), &root, CacheMiss::Hash);
         assert!(matches!(
             &rows[0].1,
             DatasetStatus::HashError(why) if why.contains("empty directory")
@@ -238,7 +252,7 @@ mod tests {
                 tree_digest = "v1"
                 "#,
         );
-        let rows = paths.dataset_status(&root);
+        let rows = paths.dataset_status(&ConsoleSession::new(), &root, CacheMiss::Hash);
         assert!(matches!(
             rows.as_slice(),
             [

@@ -35,7 +35,7 @@ pub(super) fn compute(path: &Path, work: &mut DigestWork) -> Result<TreeDigest, 
     let mut entries = Vec::new();
     let mut pending = vec![PathBuf::new()];
     while let Some(relative) = pending.pop() {
-        work.check_time()?;
+        work.check_interrupt()?;
         let location = path.join(&relative);
         let dir = open_beneath(&root, &relative, libc::O_DIRECTORY)
             .map_err(|e| lookup_error(&location, e))?;

@@ -547,9 +547,12 @@ fn run_project(
         Command::Env(cli::EnvCmd {
             policies: true,
             effective,
+            ..
         }) => crate::env::cmd_policies(console, effective.then_some(detection)),
         Command::Env(cli::EnvCmd {
-            policies: false, ..
+            policies: false,
+            hash,
+            ..
         }) => cmd_env(
             console,
             dev_config,
@@ -557,6 +560,11 @@ fn run_project(
             &detection.project_root,
             &detection.build_root,
             &detection.config_sources,
+            if hash {
+                crate::preflight::digest::CacheMiss::Hash
+            } else {
+                crate::preflight::digest::CacheMiss::Skip
+            },
         ),
         Command::Results(cli::ResultsCmd {
             query,

@@ -90,7 +90,7 @@ brokkr parses every digest value as 32 hexadecimal XXH128 digits, in either
 case, and rejects other digest formats at config load. For a retired
 `sha256` field, use `xxhash` alongside `file` or `xxh128` alongside `path`.
 If you have a SHA-256 digest, delete the field and copy the XXH128 digest
-from `brokkr env`. Dataset, variant and snapshot names can be `sha256`.
+from `brokkr env --hash`. Dataset, variant and snapshot names can be `sha256`.
 A dataset with `xxh128` and no `path` still loads for compatibility.
 That pin has no input to verify.
 
@@ -102,19 +102,20 @@ such as `.` or `/`. A plain `path` appears under the dataset name alone.
 
 Each input row shows its presence and pin status. A `file` must point to
 a regular file. A plain `path` may also point to a directory. If an input
-has no pin, `brokkr env` prints the computed digest (`no hash configured,
+has no pin, `brokkr env` prints its digest (`no hash configured,
 actual: ...`). A dataset with no inputs shows `(no files configured)`.
+Inspection errors are reported separately from missing inputs.
 
-`brokkr env` reports inspection errors separately from missing inputs.
-It can reuse a cached digest for a settled file on a supported local
-filesystem. A report shares file digests across aliases with matching
-file stamps and shares tree digests for repeat paths using the same codec.
-The report leaves the persistent cache untouched.
+Plain `brokkr env` reads no dataset contents. It checks pins against cached
+digests, and an input without one shows `(present, not hashed)`.
+`brokkr env --hash` reads those inputs in full, which can take minutes for
+large datasets, and caches each digest. Interrupting it keeps the digests
+it finished. The cache covers settled files on supported local filesystems
+and lasts until the next boot.
 
-A report shares a five-minute digest budget and a limit of 250,000 tree
-entries across all rows. It checks the time between filesystem operations
-and reports when a limit prevents a digest. An in-progress filesystem call
-can outlast the time limit. These limits apply to `brokkr env`.
+A report shares file digests across aliases with matching file stamps and
+tree digests for repeat paths using the same codec. All rows share a limit
+of 250,000 tree entries, and a row says when the limit prevents a digest.
 
 This example declares one dataset with a PBF variant, an OSC diff and a
 polygon:
@@ -160,7 +161,7 @@ Both formats ignore permissions, ownership, timestamps, and hard-link
 relationships. Keep the tree stable while brokkr hashes it.
 
 To create a v1 pin or migrate an existing directory pin, set
-`tree_digest = "v1"`, run `brokkr env`, and copy the reported digest into
+`tree_digest = "v1"`, run `brokkr env --hash`, and copy the reported digest into
 `xxh128`. The value is still 32 hexadecimal digits. The selector only
 applies to directories. Regular files keep their content digest.
 

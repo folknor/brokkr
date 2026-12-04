@@ -1096,6 +1096,10 @@ pub(crate) struct DepsCmd {
 // `brokkr env`'s arguments; see `Command::Env`.
 #[derive(Args)]
 pub(crate) struct EnvCmd {
+    /// Hash dataset inputs that have no cached digest. Reads each in full.
+    #[arg(long, conflicts_with = "policies")]
+    pub(crate) hash: bool,
+
     /// Print the built-in policy defaults in a Markdown table.
     #[arg(long)]
     pub(crate) policies: bool,

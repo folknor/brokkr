@@ -260,8 +260,8 @@ pub struct Dataset {
     /// mtime cache that keeps a multi-gigabyte delivery from being re-read.
     ///
     /// Optional, because the digest has to be read off this machine before it
-    /// can be registered: `brokkr env` lists an entry without one and prints
-    /// the digest computed from disk, ready to paste back.
+    /// can be registered: `brokkr env --hash` lists an entry without one and
+    /// prints the digest computed from disk, ready to paste back.
     #[serde(default)]
     pub xxh128: Option<Xxh128>,
     /// Directory codec for the plain path. Bare pins use the legacy codec
@@ -503,8 +503,8 @@ fn refuse_retired_sha256(table: &toml::Table) -> Result<(), DevError> {
         if entry.get("sha256").is_some() {
             return Err(DevError::Config(format!(
                 "{at}.sha256: the `sha256` key is retired. If the value is already a 32-hex \
-                 XXH128 digest, rename the key to `{pin}`. Otherwise delete it, run `brokkr env`, \
-                 and use the computed XXH128 digest as `{pin}`."
+                 XXH128 digest, rename the key to `{pin}`. Otherwise delete it, run \
+                 `brokkr env --hash`, and use the computed XXH128 digest as `{pin}`."
             )));
         }
         Ok(())

@@ -326,31 +326,41 @@ fn path_digest(
     digest
 }
 
-const INVENTORY_TIME: Duration = Duration::from_secs(300);
 const INVENTORY_TREE_ENTRIES: usize = 250_000;
 
-/// State shared by the codecs. Inventory starts one bounded, read-only
-/// session for the whole report. Bench verification still digests any
-/// supported input to completion.
+/// What an inventory does with a file the hash cache has no digest for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CacheMiss {
+    /// Refuse the digest without reading the file's contents.
+    Skip,
+    /// Read the file and record its digest.
+    Hash,
+}
+
+/// State shared by the codecs. Inventory starts one interruptible session
+/// for the whole report. Bench verification digests any supported input to
+/// completion.
 pub(crate) struct DigestWork {
     cache: HashCache,
     inventory: Option<Inventory>,
 }
 
 struct Inventory {
-    deadline: Instant,
+    on_miss: CacheMiss,
+    /// A digest was refused under [`CacheMiss::Skip`] since the last take.
+    skipped: bool,
     remaining_tree_entries: usize,
     files: HashMap<FileStamp, Xxh128>,
     trees: HashMap<(PathBuf, TreeDigestVersion), TreeDigest>,
 }
 
 impl DigestWork {
-    pub(crate) fn inventory(project_root: &Path) -> Self {
-        let deadline = Instant::now() + INVENTORY_TIME;
+    pub(crate) fn inventory(project_root: &Path, on_miss: CacheMiss) -> Self {
         Self {
             cache: HashCache::load(project_root),
             inventory: Some(Inventory {
-                deadline,
+                on_miss,
+                skipped: false,
                 remaining_tree_entries: INVENTORY_TREE_ENTRIES,
                 files: HashMap::new(),
                 trees: HashMap::new(),
@@ -358,22 +368,28 @@ impl DigestWork {
         }
     }
 
-    pub(crate) fn check_time(&self) -> Result<(), DevError> {
-        if self
-            .inventory
-            .as_ref()
-            .is_some_and(|work| Instant::now() >= work.deadline)
-        {
-            return Err(DevError::Preflight(vec![format!(
-                "dataset inventory reached its {} second digest budget",
-                INVENTORY_TIME.as_secs()
-            )]));
+    /// Whether the last digest failed only because a file was not cached.
+    pub(crate) fn take_skipped(&mut self) -> bool {
+        self.inventory
+            .as_mut()
+            .is_some_and(|work| std::mem::take(&mut work.skipped))
+    }
+
+    /// Publish the digests this session read.
+    pub(crate) fn save(self, console: &ConsoleSession) {
+        self.cache.save(console);
+    }
+
+    /// An inventory can read for minutes, so it stops when asked to.
+    pub(crate) fn check_interrupt(&self) -> Result<(), DevError> {
+        if self.inventory.is_some() && crate::shutdown::should_unwind() {
+            return Err(DevError::Interrupted);
         }
         Ok(())
     }
 
     fn visit_tree_entry(&mut self) -> Result<(), DevError> {
-        self.check_time()?;
+        self.check_interrupt()?;
         if let Some(work) = &mut self.inventory {
             work.remaining_tree_entries =
                 work.remaining_tree_entries.checked_sub(1).ok_or_else(|| {
@@ -386,7 +402,7 @@ impl DigestWork {
     }
 
     pub(crate) fn file(&mut self, path: &Path) -> Result<FileDigest, DevError> {
-        self.check_time()?;
+        self.check_interrupt()?;
         hash_file_cached(path, LeafSymlinks::Follow, self).map(FileDigest::new)
     }
 
@@ -395,7 +411,7 @@ impl DigestWork {
         path: &Path,
         version: TreeDigestVersion,
     ) -> Result<TreeDigest, DevError> {
-        self.check_time()?;
+        self.check_interrupt()?;
         // A directory mtime cannot validate its contents across requests.
         // Inside one report, share an exact path and codec only. An alias
         // can reach the same directory through a different mount layout.
@@ -412,7 +428,7 @@ impl DigestWork {
             TreeDigestVersion::Legacy => compute_legacy_tree_digest(path, self),
             TreeDigestVersion::V1 => tree_v1::compute(path, self),
         }?;
-        self.check_time()?;
+        self.check_interrupt()?;
         if let Some((work, key)) = self.inventory.as_mut().zip(key) {
             work.trees.insert(key, digest);
         }
@@ -452,7 +468,7 @@ fn hash_open_file_cached(
     inspect_name: impl FnOnce() -> std::io::Result<Metadata>,
 ) -> Result<Xxh128, DevError> {
     let stamp = FileStamp::of(&meta);
-    work.check_time()?;
+    work.check_interrupt()?;
     // The descriptor stamp identifies a hard link, symlink target, or repeat
     // spelling within this report. Persistent hits keep their stricter
     // mount and age checks.
@@ -469,10 +485,20 @@ fn hash_open_file_cached(
     {
         return Ok(hit);
     }
+    if let Some(inventory) = &mut work.inventory
+        && inventory.on_miss == CacheMiss::Skip
+    {
+        inventory.skipped = true;
+        return Err(DevError::Preflight(vec![format!(
+            "{} has no cached digest",
+            crate::output::path(path)
+        )]));
+    }
     let digest = hash_file_stable(path, &mut file, stamp, inspect_name, work)?;
     if let Some(inventory) = &mut work.inventory {
         inventory.files.insert(stamp, digest);
-    } else if let Some(candidate) = candidate {
+    }
+    if let Some(candidate) = candidate {
         work.cache.record(candidate, digest);
     }
     Ok(digest)
@@ -512,11 +538,11 @@ fn hash_file_stable(
     work: &DigestWork,
 ) -> Result<Xxh128, DevError> {
     let hasher = hash_stream(FILE_HASH_BUFFER_BYTES, |buf| {
-        work.check_time()?;
+        work.check_interrupt()?;
         file.read(buf)
             .map_err(|e| DevError::io_at("cannot read digest input", path, e))
     })?;
-    work.check_time()?;
+    work.check_interrupt()?;
     let after = file
         .metadata()
         .map_err(|e| DevError::io_at("cannot recheck the open digest input", path, e))?;
@@ -741,7 +767,12 @@ mod inventory_tests {
         let alias = tree.join("alias");
         std::fs::hard_link(&file, &alias).unwrap();
 
-        let mut work = DigestWork::inventory(&root);
+        let mut cached_only = DigestWork::inventory(&root, CacheMiss::Skip);
+        assert!(cached_only.file(&file).is_err());
+        assert!(cached_only.take_skipped());
+        assert!(!cached_only.take_skipped());
+
+        let mut work = DigestWork::inventory(&root, CacheMiss::Hash);
         assert_eq!(work.file(&file).unwrap(), work.file(&alias).unwrap());
         assert_eq!(work.inventory.as_ref().unwrap().files.len(), 1);
 
@@ -758,13 +789,26 @@ mod inventory_tests {
 
         work.inventory.as_mut().unwrap().remaining_tree_entries = 1;
         work.tree(&tree, TreeDigestVersion::V1).unwrap();
-        work.inventory.as_mut().unwrap().deadline = Instant::now();
-        assert!(
-            work.file(&file)
-                .unwrap_err()
-                .to_string()
-                .contains("second digest budget")
-        );
+    }
+
+    #[test]
+    fn a_hashing_inventory_saves_digests_for_a_cached_only_one() {
+        let console = &crate::output::ConsoleSession::new();
+        let root = crate::test_scratch::SCRATCH.dir("preflight", "inventory_saves");
+        // A tracked source file is settled, unlike one written here.
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+
+        let mut work = DigestWork::inventory(&root, CacheMiss::Hash);
+        let digest = work.file(&file).unwrap();
+        // A filesystem outside the cache's allowlist has nothing to save.
+        let cacheable = std::fs::File::open(&file).is_ok_and(|open| {
+            let stamp = FileStamp::of(&open.metadata().unwrap());
+            work.cache.candidate(&open, stamp).is_some()
+        });
+        work.save(console);
+
+        let mut cached_only = DigestWork::inventory(&root, CacheMiss::Skip);
+        assert_eq!(cached_only.file(&file).ok(), cacheable.then_some(digest));
     }
 }
 
@@ -921,7 +965,7 @@ fn collect_tree_entries(
     // one open reader, regardless of depth.
     let mut pending = vec![root.to_owned()];
     while let Some(dir) = pending.pop() {
-        work.check_time()?;
+        work.check_interrupt()?;
         let entries = std::fs::read_dir(&dir)
             .map_err(|e| DevError::io_at("cannot open directory", &dir, e))?;
         for entry in entries {

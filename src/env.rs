@@ -16,6 +16,7 @@ use crate::git::{self, ReadDeadline};
 use crate::host::storage::{Space, StorageInfo, StorageProbe};
 use crate::output;
 use crate::output::child::{CaptureCap, ProbeFailure, run_probe};
+use crate::preflight::digest::CacheMiss;
 use crate::project::Project;
 
 /// Environment information for `brokkr env`.
@@ -51,7 +52,8 @@ pub struct UserConfigStatus {
 }
 
 /// Collect all environment information.
-pub fn collect(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collect(
     console: &ConsoleSession,
     paths: &ResolvedPaths,
     target_dir: Option<&Path>,
@@ -59,6 +61,7 @@ pub fn collect(
     project_root: &Path,
     invocation_dir: &Path,
     sources: &crate::config::ConfigSources,
+    on_miss: CacheMiss,
 ) -> EnvInfo {
     let storage_paths = [
         ("data", Some(paths.data_dir.as_path())),
@@ -81,7 +84,7 @@ pub fn collect(
         drives: collect_drives(paths),
         storage,
         tools: collect_tools(console, project, project_root, invocation_dir),
-        datasets: paths.dataset_status(project_root),
+        datasets: paths.dataset_status(console, project_root, on_miss),
         user_config: collect_user_config(sources),
     }
 }
@@ -181,6 +184,7 @@ pub(crate) fn cmd_env(
     project_root: &crate::project::ProjectRoot,
     build_root: &crate::project::BuildRoot,
     sources: &crate::config::ConfigSources,
+    on_miss: CacheMiss,
 ) -> Result<(), DevError> {
     let interrupts = crate::shutdown::SigtermGuard::install(console);
     let hostname = crate::config::hostname()?;
@@ -221,6 +225,7 @@ pub(crate) fn cmd_env(
         project_root.as_path(),
         build_root.as_path(),
         sources,
+        on_miss,
     );
     if crate::shutdown::should_unwind() {
         return Err(DevError::Interrupted);
@@ -554,6 +559,17 @@ fn write_datasets(out: &mut impl Write, info: &EnvInfo) -> io::Result<()> {
         let label = if i == 0 { "datasets:" } else { "" };
         writeln!(out, "{:<12} {}", label, format_dataset(name, status))?;
     }
+    if info
+        .datasets
+        .iter()
+        .any(|(_, status)| matches!(status, DatasetStatus::NotHashed))
+    {
+        writeln!(
+            out,
+            "{:<12} run `brokkr env --hash` to hash the inputs marked not hashed",
+            ""
+        )?;
+    }
     Ok(())
 }
 
@@ -566,6 +582,7 @@ fn format_dataset(name: &str, status: &DatasetStatus) -> String {
         DatasetStatus::HashMismatch(hash) => {
             format!("{name} \u{2717} (hash mismatch, actual: {hash})")
         }
+        DatasetStatus::NotHashed => format!("{name} (present, not hashed)"),
         DatasetStatus::Missing => format!("{name} \u{2717} (missing)"),
         DatasetStatus::InspectError(why) => format!("{name} \u{2717} (cannot inspect: {why})"),
         DatasetStatus::NotRegularFile => format!("{name} \u{2717} (not a regular file)"),
