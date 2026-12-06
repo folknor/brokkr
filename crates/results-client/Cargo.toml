@@ -13,6 +13,7 @@ path = "src/lib.rs"
 
 [dependencies]
 brokkr-bench-store = { path = "../bench-store" }
+rustls-graviola.workspace = true
 ureq.workspace = true
 
 [lints]

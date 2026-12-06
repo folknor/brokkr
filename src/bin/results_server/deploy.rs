@@ -393,6 +393,7 @@ fn confirm(url: &Uri, digest: &str, deadline: Instant) -> Result<(), String> {
 
 pub(crate) fn probe_agent() -> ureq::Agent {
     let config = ureq::Agent::config_builder()
+        .tls_config(endpoint::tls_config())
         .http_status_as_error(false)
         .max_redirects(0)
         // Verify the deployment's declared route. The install hook's proxy

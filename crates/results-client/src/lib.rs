@@ -1,8 +1,12 @@
 //! A results server's URL rules and GET construction, shared by brokkr's
 //! bench client and the results server's deploy probe. The two URL rules
-//! accept different inputs on purpose; each caller builds its own agent.
+//! accept different inputs on purpose; each caller builds its own agent,
+//! taking its TLS config from [`tls_config`].
+
+use std::sync::{Arc, OnceLock};
 
 use ureq::http::Uri;
+use ureq::tls::TlsConfig;
 use ureq::http::uri::{Authority, InvalidUri, PathAndQuery};
 
 use brokkr_bench_store::wire;
@@ -109,6 +113,23 @@ fn with_path_and_query(uri: Uri, value: String) -> Result<Uri, String> {
 pub fn with_probe(uri: &Uri, probe: &str) -> Result<Uri, String> {
     let path_and_query = format!("{}?{}{probe}", uri.path(), wire::PROBE_QUERY_PREFIX);
     with_path_and_query(uri.clone(), path_and_query)
+}
+
+/// The TLS config every results-server agent takes: rustls with graviola,
+/// pure Rust. ureq without its `rustls` feature has no default provider and
+/// panics on the first https request of an agent built without this. Every
+/// agent shares one provider `Arc`, since ureq pools connections by its
+/// identity.
+#[must_use]
+pub fn tls_config() -> TlsConfig {
+    static CONFIG: OnceLock<TlsConfig> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            TlsConfig::builder()
+                .unversioned_rustls_crypto_provider(Arc::new(rustls_graviola::default_provider()))
+                .build()
+        })
+        .clone()
 }
 
 /// A GET carrying the wire protocol header.
