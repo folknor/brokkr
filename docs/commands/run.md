@@ -531,7 +531,9 @@ command's argv.
 Cargo build options are refused for command entries, including `--commit`,
 `--with-commit` and `--with`. Child output goes to the inherited streams.
 The run log records the invocation and completion and history records the
-exit code. See "Stopping a run" for process-group cleanup.
+exit code. See "Stopping a run" for process-group cleanup. `run` holds the
+lock until the command exits; `brokkr serve NAME` starts a long-running
+command in the background instead (`brokkr man serve`).
 
 ## Target discovery
 

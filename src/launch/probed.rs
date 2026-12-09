@@ -41,6 +41,12 @@ impl FrozenEnv {
         }
     }
 
+    /// The invoking environment, for a command program that has no Cargo
+    /// record: what `run` would hand it.
+    pub(crate) fn inherited() -> Self {
+        Self::from_record(FullEnv::inherited())
+    }
+
     /// For a process that outlives the hold (a `brokkr serve` server and its
     /// peer): drop every variable that ties a process to a hold, a run, a
     /// sidecar or a harness, now and again after any later additions, and

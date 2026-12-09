@@ -492,9 +492,12 @@ pub(crate) fn cmd_list(console: &ConsoleSession) -> Result<(), DevError> {
                 ),
                 None => "age unavailable".to_owned(),
             };
+            let what = match &i.exec {
+                Some(exe) => format!("command {}", crate::output::path(exe)),
+                None => format!("target {}", i.target),
+            };
             console.serve_msg(&format!(
-                "    target {}, {age}, root {}",
-                i.target,
+                "    {what}, {age}, root {}",
                 crate::output::path(&i.scope.root)
             ));
             console.serve_msg(&format!("    log {}", crate::output::path(&i.log())));
@@ -836,8 +839,9 @@ pub(crate) struct StartRequest<'a> {
     pub(crate) cwd: &'a Path,
     /// `--name`; the target's name when absent.
     pub(crate) name: Option<&'a str>,
-    /// Snapshots in the artifact store, with their validated cargo records.
-    pub(crate) program: Program,
+    /// What the supervisor starts.
+    pub(crate) program: Launch,
+    /// A built peer, in the artifact store with its validated cargo record.
     pub(crate) with: Option<Program>,
     /// The `--commit` worktree slots the program and peer were built in
     /// ([`Intent::worktrees`]).
@@ -846,6 +850,16 @@ pub(crate) struct StartRequest<'a> {
     pub(crate) grace: Duration,
     pub(crate) ready: Option<&'a str>,
     pub(crate) ready_timeout: Duration,
+}
+
+/// The served executable.
+pub(crate) enum Launch {
+    /// A snapshot in the artifact store with its validated cargo record,
+    /// linked into the generation so it outlives the store.
+    Built(Program),
+    /// A command program's executable, resolved to an absolute path and run
+    /// in place with the invoking environment, as `run` would.
+    Command { exe: PathBuf, env: probed::FrozenEnv },
 }
 
 /// Refuse a start from inside a served program before anything is built: its
@@ -912,12 +926,19 @@ pub(crate) fn start(console: &ConsoleSession, mut req: StartRequest<'_>) -> Resu
     crate::lockfile::require_hold(console, || {
         DevError::Internal("a serve started without holding the brokkr lock".into())
     })?;
-    let target = req
-        .program
-        .path
+    let (path, exec) = match &req.program {
+        Launch::Built(program) => (&program.path, None),
+        Launch::Command { exe, .. } => (exe, Some(exe.clone())),
+    };
+    let target = path
         .file_name()
         .and_then(|n| n.to_str())
-        .ok_or_else(|| DevError::Internal("the served snapshot has no file name".into()))?
+        .ok_or_else(|| {
+            DevError::Refused(format!(
+                "the served executable {} has no UTF-8 file name",
+                crate::output::path(path)
+            ))
+        })?
         .to_owned();
     let name = req.name.unwrap_or(&target).to_owned();
     // The implicit name comes from Cargo's emitted executable filename.
@@ -939,6 +960,7 @@ pub(crate) fn start(console: &ConsoleSession, mut req: StartRequest<'_>) -> Resu
         scope: Scope::new(req.configured.then_some(req.project), req.root),
         name: name.clone(),
         target,
+        exec,
         args: req.args.to_vec(),
         worktrees: std::mem::take(&mut req.worktrees),
         cwd: req.cwd.to_owned(),
@@ -1073,9 +1095,17 @@ fn prepare_generation(
     token: &RunToken,
     req: &mut StartRequest<'_>,
 ) -> Result<(), DevError> {
-    place(&req.program.path, &generation.join(PROGRAM_SLOT))?;
+    let program_env = match &mut req.program {
+        Launch::Built(program) => {
+            place(&program.path, &generation.join(PROGRAM_SLOT))?;
+            &mut program.env
+        }
+        // Run where it is installed: a copy could break an interpreter or a
+        // program that finds its files relative to its own path.
+        Launch::Command { env, .. } => env,
+    };
     // Both outlive the hold the probes ran under.
-    req.program.env.detach();
+    program_env.detach();
     let mut additions = vec![(SERVE_ENV.into(), token.as_str().into())];
     let peer = if let Some(mut peer) = req.with.take() {
         peer.path = place(&peer.path, &generation.join(WITH_SLOT))?;
@@ -1093,7 +1123,7 @@ fn prepare_generation(
     // Detached composition adds no jobserver variables: the server outlives
     // the make job whose tokens they name, so neither the saved server
     // environment nor the peer base keeps them.
-    let env = req.program.env.with_additions(additions);
+    let env = program_env.with_additions(additions);
     // Freezing the runtime would require a file manifest beyond the
     // environment probe. Rewriting Cargo's library paths changes loader
     // behavior, and leasing shared target directories blocks other builds.
@@ -1438,6 +1468,7 @@ mod tests {
             scope: Scope::new(Some("demo"), dir),
             name: "srv".into(),
             target: "srv".into(),
+            exec: None,
             args: Vec::new(),
             worktrees: Vec::new(),
             cwd: "/r".into(),

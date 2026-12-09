@@ -11,7 +11,7 @@ The command has three forms:
 
 ```text
 brokkr serve                       # list the live serves, all projects
-brokkr serve TARGET [build flags] [--name NAME]
+brokkr serve TARGET|PROGRAM [build flags] [--name NAME]
              [--ready TEXT [--ready-timeout SECS]]
              [--grace SECS] [-- ARGS...]    # start (or replace) one
 brokkr serve --stop [WHICH]        # stop one
@@ -39,9 +39,19 @@ from the serving stage, which doesn't.
 `run`: its bin, its `args` ahead of the ones after `--`, and its profile and
 `with` list, with the same refusals for conflicting flags. A serve takes at
 most one peer, so it refuses a program whose `with` list has more than one
-target, and it refuses a command program, which has no Cargo target to build.
+target.
 
-brokkr snapshots the executables and probes their launch environments
+A command program (`command = [...]` in its table) has nothing to build.
+brokkr resolves its executable as `run` does: a name with a slash from the
+project root, a bare name on `PATH`. A missing executable is refused before
+anything is published. The server runs that file in place, not a copy, with
+the invoking environment, from the project root, with its `args` ahead of
+the ones after `--`. The build flags are refused as they are for `run`;
+`--name`, `--ready`, `--grace` and everything below apply unchanged. Since
+nothing is linked into the generation, replacing or removing the installed
+executable affects a running or restarted serve as it would any process.
+
+For a Cargo target, brokkr snapshots the executables and probes their launch environments
 before it starts the serve (see How a program is launched in
 `brokkr man run`). With a peer, brokkr builds the peer first, then the
 server, then probes each in the same order. The generation directory holds
@@ -61,7 +71,9 @@ nothing.
 
 The detached supervisor starts the server directly with the saved
 environment. The saved file follows the assignment rules in How a program
-is launched in `brokkr man run`. brokkr removes hold, test-run, sidecar and
+is launched in `brokkr man run`. A command program's saved
+environment is the invoking one, put through the same removals. brokkr
+removes hold, test-run, sidecar and
 harness ownership keys from both the supervisor's environment and the
 saved server and peer environments, including any a launch addition would
 set. The supervisor's environment and the saved one also omit jobserver
@@ -72,8 +84,8 @@ The peer launcher's merge works against the saved environment (see `--with`
 in `brokkr man run`). brokkr adds the generation's `BROKKR_SERVE` token to
 the server and the peer. With `--with`, brokkr adds the peer paths to the
 server's environment.
-Everything after `--` goes to the server. It runs from the live build root
-with stdin closed. The supervisor merges both output streams into the log
+Everything after `--` goes to the server. It runs from the live build root,
+or the project root for a command program, with stdin closed. The supervisor merges both output streams into the log
 described under Files. brokkr prints the server's PID and the log path,
 releases the lock and returns. The serve lives until it stops or exits.
 
@@ -143,7 +155,8 @@ project. Each line shows:
 - the project and name
 - a short ID, or `id:TOKEN` for corrupt entries and ambiguous short IDs
 - whether it is serving, and the server's PID
-- the target and its age, when the wall-clock readings are available
+- the target, or a command program's executable, and its age when the
+  wall-clock readings are available
 - the state root and the log
 
 `brokkr lock` prints the same liveness summary after the lock holder's.

@@ -522,6 +522,53 @@ fn run_with(
     }
 }
 
+/// Serve a command program: nothing to build, so resolve its executable now,
+/// as `run` would find it from the project root, and hand it to the
+/// supervisor with the invoking environment.
+fn serve_command(
+    console: &ConsoleSession,
+    req: &ServeRequest<'_>,
+    name: &str,
+    argv: &[String],
+    args: &[String],
+) -> Result<(), DevError> {
+    let served = req.name.unwrap_or(name);
+    crate::serve::preflight_start(Some(served))?;
+    let project = require_detection(req.detection)?;
+    runnables::warn_shadowed_bin(console, project.build_root.as_path(), name);
+    let Some((exe, fixed)) = argv.split_first() else {
+        return Err(DevError::Internal(
+            "configured command has no executable".into(),
+        ));
+    };
+    let root = project.project_root.as_path();
+    let exe = crate::process::spawn::lookup_executable(exe, root, crate::startup::lookup_path())
+        .map_err(|why| DevError::Refused(format!("program '{name}': {why}")))?;
+    let exe = std::path::absolute(exe)?;
+    let args: Vec<String> = fixed.iter().chain(args).cloned().collect();
+    let _interrupts = crate::shutdown::SigtermGuard::install(console);
+    crate::serve::start(
+        console,
+        crate::serve::StartRequest {
+            project: project.project.name(),
+            configured: true,
+            root: project.project_root.as_path(),
+            cwd: root,
+            name: Some(served),
+            program: crate::serve::Launch::Command {
+                exe,
+                env: crate::launch::probed::FrozenEnv::inherited(),
+            },
+            with: None,
+            worktrees: Vec::new(),
+            args: &args,
+            grace: req.grace,
+            ready: req.ready,
+            ready_timeout: req.ready_timeout,
+        },
+    )
+}
+
 /// `brokkr serve TARGET`: what dispatch parsed.
 pub(super) struct ServeRequest<'a> {
     /// The resolved server: a configured program or a bin or example target.
@@ -542,10 +589,8 @@ pub(super) fn run_serve(
 ) -> Result<(), DevError> {
     let request = match &req.program {
         RunRequest::Cargo(cargo) => cargo,
-        RunRequest::Command { name, .. } => {
-            return Err(DevError::Refused(format!(
-                "program '{name}' runs a command; serve builds a Cargo target"
-            )));
+        RunRequest::Command { name, argv, args } => {
+            return serve_command(console, req, name, argv, args);
         }
     };
     let with = match request.peers.as_slice() {
@@ -615,7 +660,7 @@ pub(super) fn run_serve(
                 root: trees.state.as_path(),
                 cwd: trees.live.as_path(),
                 name,
-                program,
+                program: crate::serve::Launch::Built(program),
                 with,
                 worktrees,
                 args: &request.args,

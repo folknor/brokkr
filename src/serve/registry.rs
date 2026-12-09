@@ -71,6 +71,14 @@ pub(crate) struct Intent {
     pub(crate) name: String,
     /// The cargo target the program was built from.
     pub(crate) target: String,
+    /// A command program's absolute executable, run in place; absent for a
+    /// built target, which runs from the generation's program slot.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "native_opt_path"
+    )]
+    pub(crate) exec: Option<PathBuf>,
     pub(crate) args: Vec<String>,
     /// The `--commit` worktree slots the server and peer were built in, as
     /// admission chose them. While the generation is outstanding, worktree
@@ -112,6 +120,9 @@ impl Intent {
     }
 
     pub(super) fn program(&self) -> PathBuf {
+        if let Some(exe) = &self.exec {
+            return exe.clone();
+        }
         self.generation()
             .join(super::PROGRAM_SLOT)
             .join(&self.target)
@@ -127,6 +138,7 @@ impl Intent {
                 .is_some_and(|name| name == target.as_os_str())
             && valid_absolute(&self.scope.root)
             && valid_absolute(&self.cwd)
+            && self.exec.as_deref().is_none_or(valid_absolute)
             && self.worktrees.iter().all(|path| valid_absolute(path))
     }
 
@@ -190,6 +202,7 @@ impl Intent {
             scope: ProjectScope::read(&identity)?,
             name: take("name").filter(|n| !n.is_empty())?,
             target: take("target")?,
+            exec: None,
             cwd: path("cwd")?,
             grace: Duration::from_millis(take("grace_ms")?.parse().ok()?),
             host: ProcessScope::read(&identity)?,
@@ -254,6 +267,24 @@ mod native_path {
         deserializer: D,
     ) -> Result<PathBuf, D::Error> {
         OsString::deserialize(deserializer).map(PathBuf::from)
+    }
+}
+
+mod native_opt_path {
+    use super::*;
+
+    #[allow(clippy::ref_option)]
+    pub(super) fn serialize<S: serde::Serializer>(
+        path: &Option<PathBuf>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        path.as_deref().map(Path::as_os_str).serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<PathBuf>, D::Error> {
+        Option::<OsString>::deserialize(deserializer).map(|path| path.map(PathBuf::from))
     }
 }
 
@@ -839,6 +870,7 @@ mod tests {
             scope: ProjectScope::new(None, root),
             name: "srv".into(),
             target: "srv".into(),
+            exec: None,
             args: vec!["--port".into(), "a\nb".into(), String::new()],
             worktrees: Vec::new(),
             cwd: "/r".into(),
@@ -911,6 +943,32 @@ mod tests {
         assert_eq!(
             Intent::decode(&serde_json::to_vec(&i).unwrap(), &i.token).unwrap(),
             i
+        );
+    }
+
+    /// A command program runs its executable in place; a built target runs
+    /// from the slot, and a record without the key is a built target.
+    #[test]
+    fn a_command_generation_runs_its_absolute_executable_in_place() {
+        let built = intent(Path::new("/r"));
+        let encoded = serde_json::to_string(&built).unwrap();
+        assert!(!encoded.contains("\"exec\""));
+        assert_eq!(Intent::decode(encoded.as_bytes(), &built.token).unwrap(), built);
+        let exe = PathBuf::from(OsString::from_vec(b"/opt/\xff/mail".to_vec()));
+        let command = Intent {
+            exec: Some(exe.clone()),
+            ..intent(Path::new("/r"))
+        };
+        assert_eq!(command.program(), exe);
+        let decoded =
+            Intent::decode(&serde_json::to_vec(&command).unwrap(), &command.token).unwrap();
+        assert_eq!(decoded, command);
+        let relative = Intent {
+            exec: Some("bin/mail".into()),
+            ..intent(Path::new("/r"))
+        };
+        assert!(
+            Intent::decode(&serde_json::to_vec(&relative).unwrap(), &relative.token).is_err()
         );
     }
 
