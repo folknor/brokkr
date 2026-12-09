@@ -171,10 +171,11 @@ In depth: `brokkr man clippy`."
     /// In depth: `brokkr man run`.
     #[command(display_order = 0)]
     Run(RunCmd),
-    /// Serve a bin or example target in the background, without the lock.
+    /// Serve a program, bin or example in the background, without the lock.
     ///
     /// Bare lists the live serves, all projects. `serve TARGET` builds it as
-    /// `run` would (same flags, `--with` included), replaces a serve of the
+    /// `run` would (same flags, `--with` included); a configured command
+    /// program needs no build and runs in place. Either replaces a serve of the
     /// same name in this project, starts it detached under a brokkr
     /// supervisor and returns. The global lock is then released.
     /// Script-bench runs and `brokkr crit` baseline sampling refuse while a

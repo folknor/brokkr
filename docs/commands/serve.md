@@ -26,7 +26,7 @@ from the serving stage, which doesn't.
 ## Starting a serve
 
 `brokkr serve TARGET` takes the lock as `run` does and builds `TARGET` with
-`run`'s build flags:
+`run`'s build flags (a command program, below, builds nothing):
 
 - `--debug`, `--release` and `--profile`
 - `--features`, `--all-features` and `--no-default-features`
@@ -258,8 +258,8 @@ A serve keeps its state in two places:
   snapshot. A retirement holds only its own token's claim. Measurement
   and clean discard intent stages left by interrupted starts.
 - `.brokkr/serve/NAME.TOKEN/` under the state root: the generation
-  directory, holding the served executables' links (`program/`, `with/`),
-  private launch files, server logs and supervisor diagnostics. brokkr
+  directory, holding the served executables' links (`program/`, `with/`;
+  a command program has none), private launch files, server logs and supervisor diagnostics. brokkr
   derives this directory from the recorded root, name and token, and opens
   the directory chain without following links below the root. Retirement
   removes the links and launch files. The next successful start of the same

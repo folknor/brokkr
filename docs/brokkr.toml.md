@@ -820,8 +820,8 @@ load error. This is the member-check phase run over the install set: a
 ## program
 
 Each `[program.NAME]` table declares a named invocation for `brokkr run NAME`.
-`brokkr serve NAME` resolves Cargo programs the same way, with at most one
-`with` target. The name must be a nonempty word without a leading hyphen. Cargo programs
+`brokkr serve NAME` resolves programs the same way, with at most one
+`with` target, and runs them in the background. The name must be a nonempty word without a leading hyphen. Cargo programs
 set `bin` to the name of a bin or executable example. `args` is an
 optional list of fixed leading arguments. Each string is one argument.
 
