@@ -920,7 +920,9 @@ what `cargo run --bin` takes), while every `install` entry is a package name
 (`broadarrow-ba`). They aren't interchangeable, and a workspace that names
 its crates `PROJECT-THING` while their binaries stay short, the common
 shape, never sees the two agree. `debug = true` puts both commands on the
-dev profile; `brokkr install --release` overrides it for one run.
+dev profile; `brokkr install --release` overrides it for one run, and
+`install_profile = "release"` makes release the standing install default
+while `run` and `serve` stay on dev.
 
 Without `[bin] install`, brokkr installs the workspace's sole bin-carrying
 package. Several bin-carrying packages are an error listing them, not an
@@ -1085,11 +1087,16 @@ runs, `build` and `install` choose the profile in this order.
 
 1. `--debug`, `--release` or `--profile NAME`, mutually exclusive, which
    clap rejects together
-2. `[bin] profile`
-3. `[bin] debug`
-4. release
+2. `[bin] install_profile`, for `install` only
+3. `[bin] profile`
+4. `[bin] debug`
+5. release
 
-If you set both `[bin]` keys, brokkr warns once about the conflict, even
+With nothing configured, all three build release. A project that develops on
+dev and deploys release sets `debug = true` and `install_profile =
+"release"`. A `serve` of a raw target follows `run`.
+
+If you set both `profile` and `debug`, brokkr warns once about the conflict, even
 when a command-line flag chooses the profile.
 
 `run` and `build` pass `--release` for release. `install` passes `--debug`

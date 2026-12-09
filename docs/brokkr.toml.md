@@ -792,6 +792,11 @@ The keys:
   `"dev"`, `"release"`, or a custom `[profile.NAME]` from the workspace's
   `Cargo.toml` (`cargo run --profile NAME`, `cargo install --profile NAME`).
   See "profile" below.
+- **`install_profile`**: the profile `brokkr install` alone defaults to,
+  named as `profile` takes it. It wins over `profile` and `debug` for
+  `install`, which follows them when it is unset. `run`, `serve` and
+  `build` never read it, so `debug = true` with `install_profile =
+  "release"` develops on dev and deploys release with no flag to remember.
 - **`install_feature_check`**: when `brokkr check` compiles the `install`
   packages' bins under package-mode feature unification. See
   "install_feature_check" below.

@@ -1049,7 +1049,9 @@ pub fn cmd_install(
 ) -> Result<(), DevError> {
     let purpose = crate::build_purpose::Purpose::Install;
     // Resolve the profile once and share it across all install packages.
-    let profile = crate::build_purpose::Profile::from(build_profile(console, cfg, choice));
+    let profile = crate::build_purpose::Profile::from(crate::build_purpose::install_profile(
+        console, cfg, choice,
+    ));
     let (selected, workspace_root) = select_install_packages(console, build_root, cfg)?;
     // Sampled here, under the lock and before anything installs: each
     // package's stamp names its own checkout, which need not be the build

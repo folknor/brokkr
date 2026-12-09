@@ -782,6 +782,28 @@ fn bin_profile_and_absent_debug_are_distinguishable() {
     assert_eq!(bin("").configured_profile(console), None);
 }
 
+/// `install_profile` splits install from run: run keeps the shared default,
+/// install takes its own, and without it install follows the shared one.
+#[test]
+fn bin_install_profile_applies_to_install_only() {
+    use crate::build::RustProfile;
+    let console = &crate::output::ConsoleSession::new();
+    let bin = |raw: &str| -> crate::config::BinConfig { toml::from_str(raw).unwrap() };
+    let split = bin("debug = true\ninstall_profile = \"release\"");
+    assert_eq!(split.configured_profile(console), Some(RustProfile::Dev));
+    assert_eq!(
+        split.configured_install_profile(console),
+        Some(RustProfile::Release)
+    );
+    assert_eq!(
+        bin("debug = true").configured_install_profile(console),
+        Some(RustProfile::Dev)
+    );
+    assert_eq!(bin("").configured_install_profile(console), None);
+    let implied = crate::config::MemberCheckConfig::implied_by_install(&split);
+    assert_eq!(implied.profile, crate::config::MemberProfile::Release);
+}
+
 /// elivagar's tools read `[<host>.tilegen.<name>]`, `output` and the PBF
 /// entry's `locations_on_ways` and `force_sorted` from the composed
 /// config, so a host declaring them keeps loading. A tilegen block alone

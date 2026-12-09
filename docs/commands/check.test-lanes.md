@@ -1076,7 +1076,7 @@ defaults to `always`.
 
 Without a `[member_check]` table, a non-empty `[bin] install` implies an
 install gate. The phase runs over the install packages only, their bins only,
-at the profile `brokkr install` builds (`[bin] debug`), at
+at the profile `brokkr install` builds (`[bin] install_profile`, else `profile` or `debug`), at
 `[bin] install_feature_check`'s cadence (default `gate`). A package there that
 isn't a workspace member fails the phase. A `[member_check]` table supersedes
 the implied gate with every member and its own targets, profile and `when`, so

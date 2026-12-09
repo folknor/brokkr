@@ -115,6 +115,17 @@ pub(crate) fn profile(
     invocation.or(configured).unwrap_or_default()
 }
 
+/// Resolve `install`'s profile: the invocation, `[bin] install_profile`,
+/// then the shared `[bin]` default as [`profile`] reads it, else release.
+pub(crate) fn install_profile(
+    console: &ConsoleSession,
+    bin: Option<&BinConfig>,
+    invocation: Option<RustProfile>,
+) -> RustProfile {
+    let configured = bin.and_then(|config| config.configured_install_profile(console));
+    invocation.or(configured).unwrap_or_default()
+}
+
 /// Sweep profile inputs: the CLI `--debug`/`--release`, the `[[check]]`
 /// entry's pin, and `[test] debug`. Precedence invocation > sweep pin >
 /// config > purpose default. Sweeps build under dev or release only. A sweep

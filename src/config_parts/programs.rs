@@ -27,6 +27,8 @@ use crate::output::ConsoleSession;
 /// - `profile` - the cargo profile both commands default to, by name:
 ///   `dev`, `release` or a custom `[profile.<name>]`. Wins over `debug`
 ///   when both are set.
+/// - `install_profile` - the profile `install` alone defaults to, so a
+///   project can run dev and install release with no flag to remember.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct BinConfig {
@@ -39,6 +41,10 @@ pub struct BinConfig {
     pub debug: Option<bool>,
     /// Default both commands to this cargo profile.
     pub profile: Option<crate::build::RustProfile>,
+    /// The cargo profile `install` alone defaults to, by name. Wins over
+    /// `profile` and `debug` for `install`; `run`, `serve` and `build`
+    /// never read it.
+    pub install_profile: Option<crate::build::RustProfile>,
     /// When `brokkr check` compiles the `install` packages' bins under
     /// package-mode feature unification, the way `cargo install` resolves
     /// them. Unset means `gate`. Only meaningful alongside `install`, and
@@ -53,6 +59,16 @@ impl BinConfig {
         console: &ConsoleSession,
     ) -> Option<crate::build::RustProfile> {
         crate::build::configured_profile(console, "[bin]", self.profile.as_ref(), self.debug)
+    }
+
+    /// The profile `install` defaults to: `install_profile`, else the shared
+    /// default. The shared keys are still read so their conflict is reported.
+    pub fn configured_install_profile(
+        &self,
+        console: &ConsoleSession,
+    ) -> Option<crate::build::RustProfile> {
+        let shared = self.configured_profile(console);
+        self.install_profile.clone().or(shared)
     }
 }
 

@@ -46,7 +46,7 @@ impl MemberCheckConfig {
     /// on `debug_assertions` is then checked as release compiles it. Read
     /// without the profile-over-debug warning, which `install` itself prints.
     pub fn implied_by_install(bin: &BinConfig) -> Self {
-        let dev = match &bin.profile {
+        let dev = match bin.install_profile.as_ref().or(bin.profile.as_ref()) {
             Some(profile) => profile.is_dev(),
             None => bin.debug.unwrap_or(false),
         };
