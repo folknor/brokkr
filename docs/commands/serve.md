@@ -35,6 +35,12 @@ from the serving stage, which doesn't.
   `BROKKR_WITH_EXE` and its raw snapshot in `BROKKR_WITH_ARTIFACT` (see
   `brokkr man run`)
 
+`TARGET` can name a `[program.NAME]` table, which resolves as it does for
+`run`: its bin, its `args` ahead of the ones after `--`, and its profile and
+`with` list, with the same refusals for conflicting flags. A serve takes at
+most one peer, so it refuses a program whose `with` list has more than one
+target, and it refuses a command program, which has no Cargo target to build.
+
 brokkr snapshots the executables and probes their launch environments
 before it starts the serve (see How a program is launched in
 `brokkr man run`). With a peer, brokkr builds the peer first, then the
@@ -73,7 +79,8 @@ releases the lock and returns. The serve lives until it stops or exits.
 
 A serve's identity is its project's state root plus its name. The state root
 is where `brokkr.toml` lives, or the working directory without one. The name
-is the target's name unless `--name NAME` gives another, so you can serve one
+is the program's name for a configured program and the target's executable
+name otherwise, unless `--name NAME` gives another, so you can serve one
 target twice, say two datasets on two ports. A `--name` is 1 to 64 ASCII
 letters, digits, `-` or `_`, checked before anything is built.
 

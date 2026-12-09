@@ -37,13 +37,29 @@ impl<'a> RunRequest<'a> {
         run: &'a RunCmd,
         detection: Option<&'a Detection>,
     ) -> Result<Self, DevError> {
-        let flags = &run.program;
+        Self::resolve_parts(
+            console,
+            run.name.as_deref(),
+            run.bin.as_deref(),
+            &run.program,
+            &run.args,
+            detection,
+        )
+    }
+
+    /// Resolve NAME as a configured program when one is declared, else as a
+    /// bin or example target. `run` and `serve` share this resolution.
+    pub(super) fn resolve_parts(
+        console: &ConsoleSession,
+        name: Option<&'a str>,
+        bin: Option<&'a str>,
+        flags: &'a ProgramArgs,
+        user_args: &'a [String],
+        detection: Option<&'a Detection>,
+    ) -> Result<Self, DevError> {
         let mut cargo = CargoRun {
             alias: None,
-            target: run
-                .bin
-                .as_deref()
-                .map_or(TargetName::Named(run.name.as_deref()), TargetName::Bin),
+            target: bin.map_or(TargetName::Named(name), TargetName::Bin),
             profile: profile_choice(flags.debug, flags.release, flags.profile.as_ref()),
             features: program_features(flags),
             commit: flags.commit.as_deref(),
@@ -53,18 +69,25 @@ impl<'a> RunRequest<'a> {
                 .map(|name| WithTarget::new(name, flags))
                 .into_iter()
                 .collect(),
-            args: Cow::Borrowed(&run.args),
+            args: Cow::Borrowed(user_args),
         };
-        let Some((name, declared, config)) = run.name.as_deref().and_then(|name| {
+        let Some((name, declared, config)) = name.and_then(|name| {
             let config = &detection?.config;
             Some((name, config.programs.get(name)?, config))
         }) else {
+            // Clap enforces this for plain targets unless a program name in
+            // the invocation relaxed it.
+            if cargo.peers.is_empty()
+                && let Some(flag) = peer_flag(flags)
+            {
+                return Err(DevError::Usage(format!("{flag} requires --with")));
+            }
             return Ok(Self::Cargo(cargo));
         };
         let args = if declared.args.is_empty() {
-            Cow::Borrowed(run.args.as_slice())
+            Cow::Borrowed(user_args)
         } else {
-            Cow::Owned(declared.args.iter().chain(&run.args).cloned().collect())
+            Cow::Owned(declared.args.iter().chain(user_args).cloned().collect())
         };
         let (bin, build, commands) = match &declared.kind {
             ProgramKind::Cargo {
@@ -164,7 +187,7 @@ fn peer_flag(flags: &ProgramArgs) -> Option<&'static str> {
     .find_map(|(set, flag)| set.then_some(flag))
 }
 
-pub(super) fn program_features(program: &ProgramArgs) -> FeatureArgs<'_> {
+fn program_features(program: &ProgramArgs) -> FeatureArgs<'_> {
     FeatureArgs {
         features: &program.features,
         all: program.all_features,

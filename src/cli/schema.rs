@@ -789,7 +789,7 @@ pub(crate) struct RunCmd {
 // `brokkr serve`'s arguments; see `Command::Serve`.
 #[derive(Args)]
 pub(crate) struct ServeCmd {
-    /// Bin or example target to serve. Omit to list the live serves.
+    /// Program, bin or example to serve. Omit to list the live serves.
     #[arg(value_name = "TARGET", conflicts_with = "stop")]
     pub(crate) target: Option<String>,
 
@@ -797,7 +797,8 @@ pub(crate) struct ServeCmd {
     pub(crate) program: ProgramArgs,
 
     /// The instance name, so one target can be served twice (two
-    /// datasets on two ports). Default: the target's name. A start
+    /// datasets on two ports). Default: the program's name, else the
+    /// target's executable name. A start
     /// replaces the live serve of this name in this project.
     #[arg(long, value_name = "NAME", requires = "target")]
     pub(crate) name: Option<String>,

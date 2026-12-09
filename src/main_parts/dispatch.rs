@@ -1,10 +1,10 @@
 //! Top-level and project command dispatch.
 
 use super::bootstrap::{
-    ServeRequest, WithTarget, require_detection, run_build, run_check, run_clippy, run_deps,
+    ServeRequest, require_detection, run_build, run_check, run_clippy, run_deps,
     run_install, run_man, run_program, run_serve, run_wc,
 };
-use super::run_programs::{RunRequest, program_features};
+use super::run_programs::RunRequest;
 use crate::bench::runner::{BenchArgs, Request as BenchRequest};
 use crate::clean::CleanOpts;
 use crate::clean::{cargo_clean_package, cmd_clean};
@@ -276,15 +276,14 @@ pub(super) fn run(
                     DevError::Internal("serve start requires the brokkr lock".into())
                 })?,
                 &ServeRequest {
-                    target,
-                    choice: profile_choice(
-                        program.debug,
-                        program.release,
-                        program.profile.as_ref(),
-                    ),
-                    feat: &program_features(program),
-                    commit: program.commit.as_deref(),
-                    with: with_target(program).as_ref(),
+                    program: RunRequest::resolve_parts(
+                        console,
+                        Some(target.as_str()),
+                        None,
+                        program,
+                        args,
+                        detection,
+                    )?,
                     name: name.as_deref(),
                     ready: ready.as_deref(),
                     ready_timeout: ready_timeout.map_or(
@@ -293,7 +292,6 @@ pub(super) fn run(
                     ),
                     grace: grace
                         .map_or(crate::serve::DEFAULT_GRACE, std::time::Duration::from_secs),
-                    args,
                     detection,
                 },
             )
@@ -490,14 +488,6 @@ fn validate_before_dispatch(command: &Command) -> Result<(), DevError> {
         ));
     }
     Ok(())
-}
-
-/// The explicit `--with` target when serving.
-fn with_target(program: &cli::ProgramArgs) -> Option<WithTarget<'_>> {
-    program
-        .with
-        .as_deref()
-        .map(|name| WithTarget::new(name, program))
 }
 
 // The project command table: one arm per subcommand, so its size tracks the CLI's.

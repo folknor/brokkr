@@ -19,32 +19,55 @@ pub(crate) fn add_help(
         };
         help.push_str(&format!("\n  {name} -> {launcher}"));
     }
-    command.mut_subcommand("run", |run| run.after_help(help))
+    command
+        .mut_subcommand("run", |run| run.after_help(help.clone()))
+        .mut_subcommand("serve", |serve| serve.after_help(help))
 }
 
 /// Insert clap's argument separator after a configured name, leaving even a
 /// user-supplied separator in the literal tail. The ordinary run parse then
-/// validates the prefix. Peer requirements for this form are checked after
-/// program resolution, when the configured peers are known.
+/// validates the prefix. Serve already takes its arguments after `--`, so it
+/// only gets the relaxed peer requirements. Peer requirements for either form
+/// are checked after program resolution, when the configured peers are known.
 pub(crate) fn prepare(
     command: clap::Command,
     argv: &[String],
     programs: &BTreeMap<String, Program>,
 ) -> (clap::Command, Option<Vec<String>>) {
+    if names_served_program(argv, programs) {
+        return (relax_peer_requirements(command, "serve"), None);
+    }
     let Some(boundary) = argument_boundary(argv, programs) else {
         return (command, None);
     };
     let mut prepared = argv.to_vec();
     prepared.insert(boundary, "--".into());
-    let command = command.mut_subcommand("run", |run| {
-        run.mut_args(|arg| match arg.get_id().as_str() {
+    (relax_peer_requirements(command, "run"), Some(prepared))
+}
+
+/// A configured program can declare its peer, so the peer flags need no `--with`.
+fn relax_peer_requirements(command: clap::Command, subcommand: &str) -> clap::Command {
+    command.mut_subcommand(subcommand, |sub| {
+        sub.mut_args(|arg| match arg.get_id().as_str() {
             "with_commit" | "with_features" | "with_all_features" | "with_no_default_features" => {
                 arg.requires(clap::builder::Resettable::Reset)
             }
             _ => arg,
         })
-    });
-    (command, Some(prepared))
+    })
+}
+
+/// Whether a serve invocation names a configured program before its `--`.
+/// A false positive only defers the peer check to program resolution.
+fn names_served_program(argv: &[String], programs: &BTreeMap<String, Program>) -> bool {
+    let [_, command, args @ ..] = argv else {
+        return false;
+    };
+    command == "serve"
+        && args
+            .iter()
+            .take_while(|arg| *arg != "--")
+            .any(|arg| programs.contains_key(arg))
 }
 
 fn argument_boundary(argv: &[String], programs: &BTreeMap<String, Program>) -> Option<usize> {
@@ -136,6 +159,35 @@ mod tests {
                 "NAME"
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_served_program_takes_peer_flags_without_with() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let argv = [
+            "brokkr",
+            "serve",
+            "--with-features",
+            "x",
+            "verify",
+            "--",
+            "verify",
+        ]
+        .map(str::to_owned);
+        let (command, prepared) = prepare(Cli::command(), &argv, &programs());
+        assert!(prepared.is_none());
+        let parsed = Cli::from_arg_matches(&command.try_get_matches_from(argv)?)?;
+        let Command::Serve(serve) = parsed.command else {
+            return Err("invocation must parse as serve".into());
+        };
+        assert_eq!(serve.target.as_deref(), Some("verify"));
+        assert_eq!(serve.program.with_features, ["x"]);
+        assert_eq!(serve.args, ["verify"]);
+
+        let plain = ["brokkr", "serve", "--with-features", "x", "other"].map(str::to_owned);
+        let (command, _) = prepare(Cli::command(), &plain, &programs());
+        assert!(command.try_get_matches_from(plain).is_err());
         Ok(())
     }
 

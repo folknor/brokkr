@@ -524,16 +524,12 @@ fn run_with(
 
 /// `brokkr serve TARGET`: what dispatch parsed.
 pub(super) struct ServeRequest<'a> {
-    pub(super) target: &'a str,
-    pub(super) choice: Option<crate::build::RustProfile>,
-    pub(super) feat: &'a runnables::FeatureArgs<'a>,
-    pub(super) commit: Option<&'a str>,
-    pub(super) with: Option<&'a WithTarget<'a>>,
+    /// The resolved server: a configured program or a bin or example target.
+    pub(super) program: RunRequest<'a>,
     pub(super) name: Option<&'a str>,
     pub(super) ready: Option<&'a str>,
     pub(super) ready_timeout: std::time::Duration,
     pub(super) grace: std::time::Duration,
-    pub(super) args: &'a [String],
     pub(super) detection: Option<&'a project::Detection>,
 }
 
@@ -544,20 +540,44 @@ pub(super) fn run_serve(
     lock: &LockGuard,
     req: &ServeRequest<'_>,
 ) -> Result<(), DevError> {
-    crate::serve::preflight_start(req.name)?;
+    let request = match &req.program {
+        RunRequest::Cargo(cargo) => cargo,
+        RunRequest::Command { name, .. } => {
+            return Err(DevError::Refused(format!(
+                "program '{name}' runs a command; serve builds a Cargo target"
+            )));
+        }
+    };
+    let with = match request.peers.as_slice() {
+        [] => None,
+        [peer] => Some(peer),
+        _ => {
+            return Err(DevError::Refused(format!(
+                "program '{}' declares {} with targets; serve takes one",
+                request.alias.unwrap_or_default(),
+                request.peers.len()
+            )));
+        }
+    };
+    // A configured program serves under its own name unless --name says otherwise.
+    let name = req.name.or(request.alias);
+    crate::serve::preflight_start(name)?;
+    if let Some(alias) = request.alias {
+        let project = require_detection(req.detection)?;
+        runnables::warn_shadowed_bin(console, project.build_root.as_path(), alias);
+    }
     let fallback = project::detect_roots()?;
     let trees = ProgramTrees::resolve(req.detection, &fallback);
     let _interrupts = crate::shutdown::SigtermGuard::install(console);
-    trees.with_build_roots(console, req.commit, req.with, |outer_root, peer_root| {
-        let with = req
-            .with
+    trees.with_build_roots(console, request.commit, with, |outer_root, peer_root| {
+        let with = with
             .map(|with| {
                 trees.build_peer(
                     console,
                     lock,
                     peer_root.map(project::BuildRoot::as_path),
                     with,
-                    req.choice.clone(),
+                    request.profile.clone(),
                 )
             })
             .transpose()?;
@@ -566,9 +586,9 @@ pub(super) fn run_serve(
                 console,
                 lock,
                 outer_root.as_path(),
-                runnables::TargetName::Named(Some(req.target)),
-                req.choice.clone(),
-                req.feat,
+                request.target,
+                request.profile.clone(),
+                &request.features,
             )?
             .ok_or_else(|| DevError::Internal("serve did not resolve its target".into()))?;
         let with = with
@@ -594,11 +614,11 @@ pub(super) fn run_serve(
                 configured: req.detection.is_some(),
                 root: trees.state.as_path(),
                 cwd: trees.live.as_path(),
-                name: req.name,
+                name,
                 program,
                 with,
                 worktrees,
-                args: req.args,
+                args: &request.args,
                 grace: req.grace,
                 ready: req.ready,
                 ready_timeout: req.ready_timeout,
