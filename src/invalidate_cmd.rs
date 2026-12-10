@@ -41,7 +41,7 @@ pub(crate) fn cmd_invalidate(
             if force
                 && matches!(
                     error.as_ref(),
-                    rusqlite::Error::SqliteFailure(code, _) if code.extended_code == rusqlite::ffi::SQLITE_READONLY_ROLLBACK
+                    rusqlite::Error::SqliteFailure(code, _) if code.extended_code.get() == rusqlite::ffi::SQLITE_READONLY_ROLLBACK
                 ) =>
         {
             check_write_paths()?;

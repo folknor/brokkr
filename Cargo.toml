@@ -14,7 +14,7 @@ license = "Apache-2.0"
 # Shared by more than one member; each use site adds its own features.
 [workspace.dependencies]
 libc = "0.2.191"
-rusqlite = "0.43.0"
+rusqlite = "0.44.0"
 serde = "1"
 serde_json = "1.0.150"
 toml = "1.1.3"
