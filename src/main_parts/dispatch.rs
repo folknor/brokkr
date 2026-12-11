@@ -1,8 +1,8 @@
 //! Top-level and project command dispatch.
 
 use super::bootstrap::{
-    ServeRequest, require_detection, run_build, run_check, run_clippy, run_deps,
-    run_install, run_man, run_program, run_serve, run_wc,
+    ServeRequest, require_detection, run_build, run_check, run_clippy, run_deps, run_install,
+    run_man, run_program, run_serve, run_wc,
 };
 use super::run_programs::RunRequest;
 use crate::bench::runner::{BenchArgs, Request as BenchRequest};

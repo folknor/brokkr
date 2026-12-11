@@ -481,6 +481,44 @@ fn composition_conformance() {
     }
 }
 
+// A path selection or an exclusion switches the implied gate to the
+// resolved install selection; names alone keep the name-only check.
+#[test]
+fn install_paths_and_except_imply_the_resolved_selection() {
+    for body in [
+        "[bin]\ninstall_paths = [\"bins/*\"]\n",
+        "[bin]\ninstall = [\"a\", \"b\"]\ninstall_except = [\"a\"]\n",
+    ] {
+        let cfg = parse_dev_config(&root_table(body))
+            .unwrap()
+            .member_check
+            .unwrap();
+        assert!(
+            matches!(cfg.only, Some(InstallMembers::Selection(_))),
+            "{body}"
+        );
+    }
+    // install_feature_check accepts a path selection as its set.
+    assert!(
+        parse_dev_config(&root_table(
+            "[bin]\ninstall_paths = [\"bins/*\"]\ninstall_feature_check = \"off\"\n"
+        ))
+        .is_ok()
+    );
+    for (body, needle) in [
+        ("[bin]\ninstall_except = [\"a\"]\n", "no selection"),
+        ("[bin]\ninstall_paths = [\" \"]\n", "blank"),
+        ("[bin]\ninstall_paths = [\"bins/[\"]\n", "invalid glob"),
+        (
+            "[bin]\ninstall = [\"a\"]\ninstall_except = [\"\"]\n",
+            "blank",
+        ),
+    ] {
+        let error = parse_dev_config(&root_table(body)).unwrap_err().to_string();
+        assert!(error.contains(needle), "{body}: {error}");
+    }
+}
+
 // `[bin] install` keeps its contract: without a `[member_check]` table it
 // implies the install gate it always did - its packages' bins, at the
 // install profile, at `install_feature_check`'s cadence.
@@ -490,7 +528,7 @@ fn bin_install_without_member_check_implies_the_install_gate() {
         .unwrap()
         .member_check
         .unwrap();
-    assert_eq!(cfg.only, Some(vec!["cli".to_owned()]));
+    assert!(matches!(&cfg.only, Some(InstallMembers::Names(names)) if names == &["cli"]));
     assert_eq!(cfg.targets, vec![MemberTarget::Bins]);
     assert_eq!(cfg.profile, MemberProfile::Release);
     assert_eq!(cfg.when, Cadence::Gate);
@@ -513,7 +551,8 @@ fn bin_install_without_member_check_implies_the_install_gate() {
     .unwrap()
     .member_check
     .unwrap();
-    assert_eq!((cfg.when, cfg.only), (Cadence::Off, None));
+    assert_eq!(cfg.when, Cadence::Off);
+    assert!(cfg.only.is_none());
 
     // Two cadences for one phase is a conflict; a knob without its list
     // can never fire.

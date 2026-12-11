@@ -953,7 +953,10 @@ mod tests {
         let built = intent(Path::new("/r"));
         let encoded = serde_json::to_string(&built).unwrap();
         assert!(!encoded.contains("\"exec\""));
-        assert_eq!(Intent::decode(encoded.as_bytes(), &built.token).unwrap(), built);
+        assert_eq!(
+            Intent::decode(encoded.as_bytes(), &built.token).unwrap(),
+            built
+        );
         let exe = PathBuf::from(OsString::from_vec(b"/opt/\xff/mail".to_vec()));
         let command = Intent {
             exec: Some(exe.clone()),
@@ -967,9 +970,7 @@ mod tests {
             exec: Some("bin/mail".into()),
             ..intent(Path::new("/r"))
         };
-        assert!(
-            Intent::decode(&serde_json::to_vec(&relative).unwrap(), &relative.token).is_err()
-        );
+        assert!(Intent::decode(&serde_json::to_vec(&relative).unwrap(), &relative.token).is_err());
     }
 
     #[test]

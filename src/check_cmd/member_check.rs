@@ -62,7 +62,7 @@ use super::selection::MemberSelection;
 use super::{
     Phase, PhaseFailure, cargo_line, is_feature_unification_refusal, phase_elapsed, run_check_cargo,
 };
-use crate::config::{MemberCheckConfig, MemberProfile, MemberSkip, MemberTarget};
+use crate::config::{InstallMembers, MemberCheckConfig, MemberProfile, MemberSkip, MemberTarget};
 use crate::diagnostic::Diagnostic;
 use crate::error::DevError;
 use crate::executable_artifact::package_name_from_id;
@@ -722,9 +722,11 @@ pub(super) fn run_member_check_phase(
         .filter(|p| metadata.is_member(&p.id))
         .map(|p| p.name.clone())
         .collect();
-    // Implied by `[bin] install`: the install packages are the member set.
+    // Implied by `[bin] install`: the install packages are the member set,
+    // resolved before `-p` narrows it so a narrowed run cannot hide a stale
+    // selector.
     let members = match &cfg.only {
-        Some(only) => {
+        Some(InstallMembers::Names(only)) => {
             if let Some(unknown) = only.iter().find(|p| !workspace.contains(p)) {
                 return Err(DevError::Config(format!(
                     "[bin] install names '{unknown}', which is not a workspace member"
@@ -732,6 +734,9 @@ pub(super) fn run_member_check_phase(
                 .into());
             }
             only.clone()
+        }
+        Some(InstallMembers::Selection(bin)) => {
+            crate::runnables::install_member_names(&metadata, bin)?
         }
         None => workspace,
     };

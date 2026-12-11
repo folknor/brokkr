@@ -2063,7 +2063,10 @@ mod tests {
             join.join_wrapped_use = true;
             join.paths = vec![glob.into()];
             let err = compile(&[join]).unwrap_err().to_string();
-            assert!(err.contains("join_wrapped_use") && err.contains(glob), "{err}");
+            assert!(
+                err.contains("join_wrapped_use") && err.contains(glob),
+                "{err}"
+            );
         }
         // Without a lexical mode any glob stays legal.
         assert!(compile(&[rule("x")]).is_ok());
@@ -2081,7 +2084,13 @@ mod tests {
         let refs: Vec<&Compiled> = compiled.iter().collect();
         let mut out = Vec::new();
         let src = "// todo\nlet todo = 1;\n";
-        scan_file(Path::new("src/.rs"), src, &refs, FileClass::default(), &mut out);
+        scan_file(
+            Path::new("src/.rs"),
+            src,
+            &refs,
+            FileClass::default(),
+            &mut out,
+        );
         assert_eq!(out.iter().map(|v| v.line).collect::<Vec<_>>(), [2]);
     }
 

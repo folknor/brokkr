@@ -198,6 +198,7 @@ fn check_package(
 }
 
 struct WorkspacePackages<'a> {
+    metadata: &'a CargoMetadata,
     all: Vec<&'a CargoPackage>,
     by_name: BTreeMap<&'a str, &'a CargoPackage>,
 }
@@ -210,20 +211,25 @@ impl<'a> WorkspacePackages<'a> {
             .filter(|pkg| metadata.is_member(&pkg.id))
             .collect();
         let by_name = all.iter().map(|pkg| (pkg.name.as_str(), *pkg)).collect();
-        Self { all, by_name }
+        Self {
+            metadata,
+            all,
+            by_name,
+        }
     }
 
-    /// One rule's `from` set with `except` applied, or every selector error.
+    /// One rule's `from` and `from_paths` set with `except` applied, or every
+    /// selector error.
     fn resolve(
         &self,
-        rule: &DependencyRule,
+        rule: &'a DependencyRule,
         label: &str,
     ) -> Result<Vec<&'a CargoPackage>, Vec<String>> {
         let mut errors = Vec::new();
         let mut selected = BTreeSet::new();
         // The union with "*" already contains the entire workspace. Preserve
         // existing mixed selectors, including spare names for other trees.
-        let candidates = if rule.from.iter().any(|name| name == "*") {
+        let mut candidates = if rule.from.iter().any(|name| name == "*") {
             selected.extend(self.by_name.keys().copied());
             self.all.clone()
         } else {
@@ -246,6 +252,24 @@ impl<'a> WorkspacePackages<'a> {
             }
             pkgs
         };
+        // Every path glob must select a member, even beside "*": a typo must
+        // not leave the rule armed only by the wildcard.
+        let field = format!("[[dependency_rule]] {label} `from_paths`");
+        match crate::member_paths::match_members(self.metadata, &rule.from_paths, &field) {
+            Ok(matches) => {
+                for matched in matches {
+                    if matched.members.is_empty() {
+                        errors.push(crate::member_paths::dead_glob(&field, matched.glob));
+                    }
+                    for pkg in matched.members {
+                        if selected.insert(pkg.name.as_str()) {
+                            candidates.push(pkg);
+                        }
+                    }
+                }
+            }
+            Err(error) => errors.push(error.to_string()),
+        }
         // Check against the names that did resolve so a missing `from` cannot
         // hide a bad `except`. Preserve the authored order of the first error.
         let mut except = BTreeSet::new();
@@ -359,6 +383,7 @@ mod tests {
             from: vec!["app".into()],
             forbid: Some(vec!["db".into()]),
             allow: None,
+            from_paths: Vec::new(),
             except: Vec::new(),
             kinds: Vec::new(),
             optional: None,
@@ -377,9 +402,74 @@ mod tests {
             from: from.iter().map(|s| (*s).to_owned()).collect(),
             forbid: Some(vec!["db".into()]),
             allow: None,
+            from_paths: Vec::new(),
             except: except.iter().map(|s| (*s).to_owned()).collect(),
             kinds: Vec::new(),
             optional: None,
+        }
+    }
+
+    /// A workspace with libraries under crates/ and a binary under bins/,
+    /// each depending on anyhow.
+    fn path_metadata() -> CargoMetadata {
+        let pkg = |name: &str, dir: &str| {
+            format!(
+                r#"{{"name": "{name}", "id": "{name}", "manifest_path": "/repo/{dir}/Cargo.toml",
+                "dependencies": [{{"name": "anyhow", "rename": null, "kind": null, "target": null, "optional": false}}]}}"#
+            )
+        };
+        serde_json::from_str(&format!(
+            r#"{{"workspace_root": "/repo", "packages": [{}, {}, {}],
+            "workspace_members": ["lib-a", "lib-b", "tool"]}}"#,
+            pkg("lib-a", "crates/a"),
+            pkg("lib-b", "crates/b"),
+            pkg("tool", "bins/tool"),
+        ))
+        .unwrap()
+    }
+
+    fn path_rule(from: &[&str], from_paths: &[&str], except: &[&str]) -> DependencyRule {
+        DependencyRule {
+            from_paths: from_paths.iter().map(|s| (*s).to_owned()).collect(),
+            forbid: Some(vec!["anyhow".into()]),
+            ..selector_rule(from, except)
+        }
+    }
+
+    fn flagged(rule: DependencyRule) -> Vec<String> {
+        let report = check_metadata(&path_metadata(), &[rule]).unwrap();
+        report.violations.into_iter().map(|v| v.from).collect()
+    }
+
+    #[test]
+    fn from_paths_selects_members_by_package_directory() {
+        assert_eq!(
+            flagged(path_rule(&[], &["crates/*"], &[])),
+            ["lib-a", "lib-b"]
+        );
+        // Unioned with names, each package once.
+        assert_eq!(
+            flagged(path_rule(&["tool", "lib-a"], &["crates/*"], &[])),
+            ["tool", "lib-a", "lib-b"]
+        );
+        // `except` names still apply to what the paths selected.
+        assert_eq!(
+            flagged(path_rule(&[], &["crates/*"], &["lib-b"])),
+            ["lib-a"]
+        );
+    }
+
+    #[test]
+    fn a_from_paths_glob_selecting_no_member_is_refused_even_beside_the_wildcard() {
+        for from in [&[][..], &["*"][..]] {
+            let rule = path_rule(from, &["crates/*", "cratess/*"], &[]);
+            let rules = [rule];
+            let error = check_metadata(&path_metadata(), &rules)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("\"cratess/*\""), "{error}");
+            let findings = selector_findings(&path_metadata(), &rules);
+            assert_eq!(findings.len(), 1, "{findings:?}");
         }
     }
 
@@ -410,6 +500,7 @@ mod tests {
             from: vec!["app".into()],
             forbid: Some(vec!["db".into(), "service-state".into()]),
             allow: None,
+            from_paths: Vec::new(),
             except: Vec::new(),
             kinds: Vec::new(),
             optional: None,
@@ -428,6 +519,7 @@ mod tests {
             from: vec!["missing".into()],
             forbid: Some(vec!["db".into()]),
             allow: None,
+            from_paths: Vec::new(),
             except: Vec::new(),
             kinds: Vec::new(),
             optional: None,
@@ -445,6 +537,7 @@ mod tests {
             from: vec!["*".into()],
             forbid: Some(vec!["db".into()]),
             allow: None,
+            from_paths: Vec::new(),
             except: Vec::new(),
             kinds: Vec::new(),
             optional: None,
@@ -462,6 +555,7 @@ mod tests {
             from: vec!["*".into()],
             forbid: Some(vec!["db".into()]),
             allow: None,
+            from_paths: Vec::new(),
             except: vec!["app".into()],
             kinds: Vec::new(),
             optional: None,
@@ -481,6 +575,7 @@ mod tests {
             from: vec!["*".into()],
             forbid: Some(vec!["db".into()]),
             allow: None,
+            from_paths: Vec::new(),
             except: vec!["missing".into()],
             kinds: Vec::new(),
             optional: None,
@@ -496,6 +591,7 @@ mod tests {
             from: vec!["app".into()],
             forbid: Some(vec![to.into()]),
             allow: None,
+            from_paths: Vec::new(),
             except: Vec::new(),
             kinds,
             optional,
@@ -574,6 +670,7 @@ mod tests {
             from: from.iter().map(|s| (*s).to_owned()).collect(),
             forbid: None,
             allow: Some(allow.iter().map(|s| (*s).to_owned()).collect()),
+            from_paths: Vec::new(),
             except: Vec::new(),
             kinds,
             optional: None,
@@ -639,6 +736,7 @@ mod tests {
     #[test]
     fn allow_with_wildcard_from_and_except() {
         let rules = vec![DependencyRule {
+            from_paths: Vec::new(),
             except: vec!["app".into()],
             ..allow_rule(&["*"], &[], Vec::new())
         }];

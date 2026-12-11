@@ -199,8 +199,10 @@ In depth: `brokkr man clippy`."
     Build(BuildCmd),
     /// Install the project's binaries (`cargo install --path ...`).
     ///
-    /// Installs the packages named by `[bin] install`, or the workspace's
-    /// sole bin-carrying package when the list is absent. `[bin] debug =
+    /// Installs the packages named by `[bin] install`, then the bin-carrying
+    /// members `[bin] install_paths` selects, less `[bin] install_except`;
+    /// or the workspace's sole bin-carrying package when neither selects
+    /// anything. `[bin] debug =
     /// true` installs with `--debug` and `[bin] profile` with `--profile`;
     /// `--debug`/`--release`/`--profile` override them.
     ///

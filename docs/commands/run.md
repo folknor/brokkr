@@ -692,8 +692,9 @@ brokkr install [--debug|--release|--profile NAME] [--unlocked]
 brokkr install --names
 ```
 
-For each selected package, in the order `[bin] install` lists them, brokkr
-announces and runs:
+For each selected package, in install order (the `[bin] install` names as
+listed, then the `install_paths` packages by directory), brokkr announces and
+runs:
 
 ```text
 cargo install [--debug|--profile NAME] --locked --path PKG_DIR
@@ -924,12 +925,27 @@ dev profile; `brokkr install --release` overrides it for one run, and
 `install_profile = "release"` makes release the standing install default
 while `run` and `serve` stay on dev.
 
-Without `[bin] install`, brokkr installs the workspace's sole bin-carrying
-package. Several bin-carrying packages are an error listing them, not an
-index. Unlike `run`, `install` takes no target argument, so you can't type
-anything to resolve the ambiguity in the moment. The answer is a `[bin]
-install` list, and the error says so. A `[bin] install` entry naming a
-package with no bin target is an error too, not a silent skip.
+Without `[bin] install` or `install_paths`, brokkr installs the workspace's
+sole bin-carrying package. Several bin-carrying packages are an error
+listing them, not an index. Unlike `run`, `install` takes no target
+argument, so you can't type anything to resolve the ambiguity in the
+moment. The answer is a `[bin] install` list, or `install_paths` globs
+selecting packages by directory, and the error says so. A `[bin] install`
+entry naming a package with no bin target is an error too, not a silent
+skip; an `install_paths` glob leaves such packages out, but one that
+selects none with a bin target is an error.
+
+This installs every binary under `bins/` but one, including binaries added
+later:
+
+```toml
+[bin]
+install_paths = ["bins/*"]
+install_except = ["app-sandboxed"]
+```
+
+`install` and `install --names` resolve the same selection, and so does the
+install gate `brokkr check` runs.
 
 ### Post-install steps
 

@@ -163,8 +163,7 @@ mod tests {
     }
 
     #[test]
-    fn a_served_program_takes_peer_flags_without_with() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn a_served_program_takes_peer_flags_without_with() -> Result<(), Box<dyn std::error::Error>> {
         let argv = [
             "brokkr",
             "serve",

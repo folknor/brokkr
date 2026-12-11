@@ -948,8 +948,102 @@ fn resolve_install_packages(
     Ok(out)
 }
 
-/// The packages `install` installs: `[bin] install`, or the workspace's sole
-/// bin-carrying package; and metadata's `workspace_root`.
+/// The configured install selection before exclusions, in install order:
+/// the `install` names as authored, repeats included, then every
+/// bin-carrying member `install_paths` selects that `install` does not name,
+/// once each, ordered by package directory.
+///
+/// Each glob must select a member, and one carrying a bin target; members
+/// it selects without one are left out, as the key promises bin packages.
+fn configured_install(
+    metadata: &crate::cargo::metadata::CargoMetadata,
+    runnables: &[Runnable],
+    cfg: &BinConfig,
+) -> Result<Vec<String>, DevError> {
+    let field = "[bin] install_paths";
+    let carries_bins = |name: &str| runnables.iter().any(|r| !r.example && r.package == name);
+    let mut discovered = Vec::new();
+    for matched in crate::member_paths::match_members(metadata, &cfg.install_paths, field)? {
+        if matched.members.is_empty() {
+            return Err(DevError::Refused(crate::member_paths::dead_glob(
+                field,
+                matched.glob,
+            )));
+        }
+        let bins: Vec<_> = matched
+            .members
+            .into_iter()
+            .filter(|pkg| carries_bins(&pkg.name))
+            .collect();
+        if bins.is_empty() {
+            return Err(DevError::Refused(format!(
+                "{field} entry {:?} selects workspace members, but none carries a bin target",
+                matched.glob
+            )));
+        }
+        discovered.extend(bins);
+    }
+    discovered.retain(|pkg| !cfg.install.contains(&pkg.name));
+    discovered.sort_by_key(|pkg| crate::member_paths::relative_dir(&metadata.workspace_root, pkg));
+    discovered.dedup_by(|a, b| a.id == b.id);
+    let mut out = cfg.install.clone();
+    out.extend(discovered.into_iter().map(|pkg| pkg.name.clone()));
+    Ok(out)
+}
+
+/// Drop `install_except`'s packages from a resolved selection. Each entry
+/// must name a package the selection holds, and something must remain.
+fn apply_install_except<T>(
+    selected: Vec<T>,
+    name: impl Fn(&T) -> &str,
+    except: &[String],
+) -> Result<Vec<T>, DevError> {
+    if let Some(stale) = except
+        .iter()
+        .find(|pkg| !selected.iter().any(|s| name(s) == pkg.as_str()))
+    {
+        return Err(DevError::Refused(format!(
+            "[bin] install_except names '{stale}', which [bin] install and \
+             install_paths do not select"
+        )));
+    }
+    let kept: Vec<T> = selected
+        .into_iter()
+        .filter(|s| !except.iter().any(|pkg| pkg == name(s)))
+        .collect();
+    if kept.is_empty() {
+        return Err(DevError::Refused(
+            "[bin] install_except removes every package [bin] install and \
+             install_paths select - nothing is left to install"
+                .into(),
+        ));
+    }
+    Ok(kept)
+}
+
+/// The package names `brokkr install` installs under a configuration that
+/// uses `install_paths` or `install_except`, once each in install order, for
+/// the member check that install implies. Resolved and validated as install
+/// resolves them.
+pub(crate) fn install_member_names(
+    metadata: &crate::cargo::metadata::CargoMetadata,
+    cfg: &BinConfig,
+) -> Result<Vec<String>, DevError> {
+    let Discovered { runnables, .. } = runnables_of(metadata)?;
+    let configured = configured_install(metadata, &runnables, cfg)?;
+    let resolved = resolve_install_packages(metadata, &runnables, &configured)?;
+    let mut names = Vec::new();
+    for package in apply_install_except(resolved, |p| &p.name, &cfg.install_except)? {
+        if !names.contains(&package.name) {
+            names.push(package.name);
+        }
+    }
+    Ok(names)
+}
+
+/// The packages `install` installs: `[bin] install` and `install_paths` less
+/// `install_except`, or the workspace's sole bin-carrying package; and
+/// metadata's `workspace_root`.
 fn select_install_packages(
     console: &ConsoleSession,
     build_root: &Path,
@@ -963,32 +1057,38 @@ fn select_install_packages(
     } = runnables_of(&metadata)?;
     let bins: Vec<&Runnable> = runnables.iter().filter(|r| !r.example).collect();
 
-    let install = match cfg.map(|c| c.install.as_slice()) {
-        Some(list) if !list.is_empty() => list.to_vec(),
-        _ => {
-            // Auto: exactly one package with bin targets.
-            let mut pkgs: Vec<&Runnable> = Vec::new();
-            for r in &bins {
-                if !pkgs.iter().any(|p| p.package == r.package) {
-                    pkgs.push(r);
-                }
+    if let Some(cfg) = cfg.filter(|c| c.selects_install()) {
+        // Every configured package resolves before any is excluded, so an
+        // exclusion cannot hide a stale name.
+        let configured = configured_install(&metadata, &runnables, cfg)?;
+        let resolved = resolve_install_packages(&metadata, &runnables, &configured)?;
+        let selected = apply_install_except(resolved, |p| &p.name, &cfg.install_except)?;
+        return Ok((selected, workspace_root));
+    }
+    // Auto: exactly one package with bin targets.
+    let mut pkgs: Vec<&Runnable> = Vec::new();
+    for r in &bins {
+        if !pkgs.iter().any(|p| p.package == r.package) {
+            pkgs.push(r);
+        }
+    }
+    let install = match pkgs.as_slice() {
+        [] => {
+            return Err(DevError::Refused(
+                "no bin targets in this workspace - nothing to install".into(),
+            ));
+        }
+        [one] => vec![one.package.clone()],
+        many => {
+            let mut msg = format!("{} packages carry bin targets:\n", many.len());
+            for r in many {
+                msg.push_str(&format!("  {}\n", r.package));
             }
-            match pkgs.as_slice() {
-                [] => {
-                    return Err(DevError::Refused(
-                        "no bin targets in this workspace - nothing to install".into(),
-                    ));
-                }
-                [one] => vec![one.package.clone()],
-                many => {
-                    let mut msg = format!("{} packages carry bin targets:\n", many.len());
-                    for r in many {
-                        msg.push_str(&format!("  {}\n", r.package));
-                    }
-                    msg.push_str("list the ones to install under [bin] install");
-                    return Err(DevError::Refused(msg));
-                }
-            }
+            msg.push_str(
+                "list the ones to install under [bin] install, or select them by \
+                 directory with [bin] install_paths",
+            );
+            return Err(DevError::Refused(msg));
         }
     };
     let selected = resolve_install_packages(&metadata, &runnables, &install)?;
@@ -1448,6 +1548,87 @@ mod tests {
         });
         let meta: crate::cargo::metadata::CargoMetadata = serde_json::from_value(meta).unwrap();
         runnables_of(&meta).unwrap()
+    }
+
+    /// A workspace for install selection: bins under bins/ (one a library),
+    /// a library under crates/, a tool bin outside both.
+    #[allow(clippy::unwrap_used)]
+    fn install_workspace() -> crate::cargo::metadata::CargoMetadata {
+        let pkg = |name: &str, dir: &str, kind: &str| {
+            serde_json::json!({
+                "id": name, "name": name,
+                "manifest_path": format!("/x/{dir}/Cargo.toml"),
+                "targets": [{ "name": name, "kind": [kind], "crate_types": [kind] }],
+            })
+        };
+        let meta = serde_json::json!({
+            "packages": [
+                pkg("zeta", "bins/zeta", "bin"),
+                pkg("alpha", "bins/alpha", "bin"),
+                pkg("helper", "bins/helper", "lib"),
+                pkg("core", "crates/core", "lib"),
+                pkg("tool", "tools/tool", "bin"),
+            ],
+            "workspace_members": ["zeta", "alpha", "helper", "core", "tool"],
+            "workspace_root": "/x",
+        });
+        serde_json::from_value(meta).unwrap()
+    }
+
+    fn install_cfg(install: &[&str], paths: &[&str], except: &[&str]) -> BinConfig {
+        let list = |s: &[&str]| s.iter().map(|s| (*s).to_owned()).collect();
+        BinConfig {
+            install: list(install),
+            install_paths: list(paths),
+            install_except: list(except),
+            ..BinConfig::default()
+        }
+    }
+
+    fn configured(install: &[&str], paths: &[&str]) -> Result<Vec<String>, DevError> {
+        let meta = install_workspace();
+        let d = runnables_of(&meta)?;
+        configured_install(&meta, &d.runnables, &install_cfg(install, paths, &[]))
+    }
+
+    /// Names first as authored, repeats kept; then each bin member the
+    /// globs select, once, by directory, skipping libraries and named ones.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn install_paths_append_bin_members_once_by_directory() {
+        assert_eq!(configured(&[], &["bins/*"]).unwrap(), ["alpha", "zeta"]);
+        assert_eq!(
+            configured(&["tool", "tool", "zeta"], &["bins/*", "bins/a*"]).unwrap(),
+            ["tool", "tool", "zeta", "alpha"]
+        );
+        let dead = configured(&[], &["bin/*"]).unwrap_err().to_string();
+        assert!(dead.contains("matches no workspace member"), "{dead}");
+        let libs = configured(&[], &["crates/*"]).unwrap_err().to_string();
+        assert!(libs.contains("none carries a bin target"), "{libs}");
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn install_except_narrows_the_selection_and_must_leave_something() {
+        let meta = install_workspace();
+        let names = |install: &[&str], paths: &[&str], except: &[&str]| {
+            install_member_names(&meta, &install_cfg(install, paths, except))
+        };
+        assert_eq!(names(&[], &["bins/*"], &["zeta"]).unwrap(), ["alpha"]);
+        // Every occurrence goes, and the member check needs no repeats.
+        assert_eq!(
+            names(&["tool", "tool", "alpha"], &[], &["alpha"]).unwrap(),
+            ["tool"]
+        );
+        let stale = names(&[], &["bins/*"], &["tool"]).unwrap_err().to_string();
+        assert!(stale.contains("do not select"), "{stale}");
+        let empty = names(&["alpha"], &[], &["alpha"]).unwrap_err().to_string();
+        assert!(empty.contains("nothing is left"), "{empty}");
+        // A stale explicit name is refused even when excluded.
+        let hidden = names(&["ghost", "alpha"], &[], &["ghost"])
+            .unwrap_err()
+            .to_string();
+        assert!(hidden.contains("ghost"), "{hidden}");
     }
 
     /// A library example has no executable: it is no candidate for the

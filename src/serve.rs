@@ -859,7 +859,10 @@ pub(crate) enum Launch {
     Built(Program),
     /// A command program's executable, resolved to an absolute path and run
     /// in place with the invoking environment, as `run` would.
-    Command { exe: PathBuf, env: probed::FrozenEnv },
+    Command {
+        exe: PathBuf,
+        env: probed::FrozenEnv,
+    },
 }
 
 /// Refuse a start from inside a served program before anything is built: its

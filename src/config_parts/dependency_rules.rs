@@ -41,9 +41,15 @@ pub struct DependencyRule {
     /// Optional human label surfaced in violation output.
     pub name: Option<String>,
     /// Workspace package(s) whose direct dependency list is checked, or `"*"`
-    /// for all workspace packages.
-    #[serde(deserialize_with = "string_or_vec")]
+    /// for all workspace packages. May be empty when `from_paths` is set.
+    #[serde(default, deserialize_with = "string_or_vec")]
     pub from: Vec<String>,
+    /// Globs over workspace members' package directories, relative to the
+    /// cargo workspace root (`crate::member_paths`), adding every member
+    /// they select - present or added later - to the `from` set. Each glob
+    /// must select at least one member, even beside `from = "*"`.
+    #[serde(default, deserialize_with = "string_or_vec")]
+    pub from_paths: Vec<String>,
     /// Keep both authored fields so the parser can diagnose a missing or
     /// duplicate polarity. The evaluator uses RulePolarity after validation.
     ///
@@ -170,9 +176,9 @@ pub(super) fn parse(
                 "[[dependency_rule]] {label} has empty `name`"
             )));
         }
-        if rule.from.is_empty() {
+        if rule.from.is_empty() && rule.from_paths.is_empty() {
             return Err(DevError::Config(format!(
-                "[[dependency_rule]] {label} has empty `from` list"
+                "[[dependency_rule]] {label} has empty `from` list and no `from_paths`"
             )));
         }
         if rule.from.iter().any(|value| value.trim().is_empty()) {
@@ -180,6 +186,10 @@ pub(super) fn parse(
                 "[[dependency_rule]] {label} has blank string in `from`"
             )));
         }
+        crate::member_paths::validate(
+            &rule.from_paths,
+            &format!("[[dependency_rule]] {label} `from_paths`"),
+        )?;
         crate::dependency_rules::RulePolarity::from_config(rule, &label)?;
     }
 

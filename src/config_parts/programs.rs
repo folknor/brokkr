@@ -19,8 +19,13 @@ use crate::output::ConsoleSession;
 /// - `default` - the target name bare `brokkr run` launches. Without it, a
 ///   sole runnable runs and several runnables list.
 /// - `install` - package names `brokkr install` installs (`cargo install
-///   --path <pkg dir>` each). Without it, the workspace's sole bin-carrying
-///   package installs; several is an error naming this key.
+///   --path <pkg dir>` each). Without it and `install_paths`, the
+///   workspace's sole bin-carrying package installs; several is an error
+///   naming this key.
+/// - `install_paths` - globs over workspace members' package directories
+///   (`crate::member_paths`); every bin-carrying member they select installs
+///   after the `install` names, once each, ordered by directory.
+/// - `install_except` - package names removed from that selection.
 /// - `debug` - default to the dev profile for `run` and `--debug` for
 ///   `install`. Unset means release for both (matching `brokkr test`);
 ///   `--debug`/`--release`/`--profile` on the CLI override either way.
@@ -36,6 +41,12 @@ pub struct BinConfig {
     pub default: Option<String>,
     /// Package names `brokkr install` installs.
     pub install: Vec<String>,
+    /// Package-directory globs whose bin-carrying members `brokkr install`
+    /// installs, after `install`.
+    pub install_paths: Vec<String>,
+    /// Package names removed from the `install` and `install_paths`
+    /// selection.
+    pub install_except: Vec<String>,
     /// Default both commands to the dev profile. An `Option` so a `profile`
     /// beside it can tell a set `debug` from an absent one.
     pub debug: Option<bool>,
@@ -53,6 +64,19 @@ pub struct BinConfig {
 }
 
 impl BinConfig {
+    /// Whether `install` or `install_paths` names packages, so the sole-bin
+    /// fallback does not apply.
+    pub fn selects_install(&self) -> bool {
+        !self.install.is_empty() || !self.install_paths.is_empty()
+    }
+
+    /// Whether the install selection needs metadata to resolve: a path glob
+    /// or an exclusion. Without either, `install` is the name list it always
+    /// was, repeats included.
+    pub fn install_needs_resolution(&self) -> bool {
+        !self.install_paths.is_empty() || !self.install_except.is_empty()
+    }
+
     /// The profile `run` and `install` default to: `profile`, else `debug`.
     pub fn configured_profile(
         &self,
@@ -135,16 +159,29 @@ pub(super) fn parse_bin(
             "[bin] default is blank - name a bin or example target.".into(),
         ));
     }
-    for pkg in &cfg.install {
-        if pkg.trim().is_empty() {
-            return Err(DevError::Config(
-                "[bin] install has a blank entry - list package names.".into(),
-            ));
+    for (key, names) in [
+        ("install", &cfg.install),
+        ("install_except", &cfg.install_except),
+    ] {
+        if names.iter().any(|pkg| pkg.trim().is_empty()) {
+            return Err(DevError::Config(format!(
+                "[bin] {key} has a blank entry - list package names."
+            )));
         }
+    }
+    crate::member_paths::validate(&cfg.install_paths, "[bin] install_paths")?;
+    // An exclusion only narrows an explicit selection; the sole-bin fallback
+    // is not one.
+    if !cfg.install_except.is_empty() && !cfg.selects_install() {
+        return Err(DevError::Config(
+            "[bin] install_except without [bin] install or install_paths - \
+             there is no selection to remove packages from."
+                .into(),
+        ));
     }
     // The gate checks the install set, so a knob with no set is a config
     // that looks armed and can never fire - refused rather than ignored.
-    if cfg.install_feature_check.is_some() && cfg.install.is_empty() {
+    if cfg.install_feature_check.is_some() && !cfg.selects_install() {
         return Err(DevError::Config(
             "[bin] install_feature_check without [bin] install - the gate \
              compiles the install packages, so list them."

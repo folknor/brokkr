@@ -1167,11 +1167,20 @@ forbid = "rusqlite"
 The keys:
 
 - **`name`** (optional): the label shown in violation output.
-- **`from`** (required): a workspace package name, or an array of names,
+- **`from`**: a workspace package name, or an array of names,
   whose direct dependency list is checked. The wildcard `"*"` means every
   workspace package; use it to ban an external crate across the whole
   workspace. An array containing `"*"` selects the whole workspace and
   skips lookup of the other names. Repeated names select a package once.
+  Required unless `from_paths` is set.
+- **`from_paths`** (optional): globs over workspace members' package
+  directories, relative to the cargo workspace root, whose members join the
+  `from` set. A member added later under a matching directory is covered with
+  no edit. `*` stays within one directory level, so `crates/*` selects
+  `crates/core` but not `crates/net/http`, which `crates/**` reaches. The root
+  package's directory is `.`. Every glob must select at least one member,
+  even beside `from = "*"`, so a typo can't leave the rule armed only by
+  the wildcard. A string or an array.
 - **`forbid`**: a package name, or an array of names, that may not appear in
   those direct dependencies. It can name workspace or external crates.
 - **`allow`**: the inverse polarity, the package names that are the *only*
@@ -1179,7 +1188,8 @@ The keys:
   exactly one of `forbid` and `allow`. `allow = []` means no in-scope
   dependencies at all. An `allow` entry nothing depends on isn't an error,
   since the list states what is permitted, not what is required.
-- **`except`** (optional): workspace packages to drop from the `from` set.
+- **`except`** (optional): workspace package names to drop from the `from`
+  and `from_paths` set.
   With `from = "*"` it says "no crate may depend on X, except these". Every
   entry must match a package `from` selects; brokkr refuses unmatched
   entries. If the exceptions cover the entire selection, the rule checks
@@ -1194,10 +1204,21 @@ The keys:
   non-optional dependencies, so it says "if this crate is present it must be
   `optional = true`".
 
-The phase refuses on the first bad `from` or `except` name, giving the rule
-name or its position in the array. It also reports violations from rules
-whose selectors resolve. `brokkr check --audit` lists every bad name across
-all rules. See `brokkr man check audit`.
+The phase refuses on the first bad `from` or `except` name or dead
+`from_paths` glob, giving the rule name or its position in the array. It
+also reports violations from rules whose selectors resolve. `brokkr check
+--audit` lists every bad selector across all rules. See `brokkr man check
+audit`.
+
+This example keeps `anyhow` out of every library crate, present and future,
+while the binaries under `bins/` use it:
+
+```toml
+[[dependency_rule]]
+name = "libraries-use-thiserror"
+from_paths = "crates/*"
+forbid = "anyhow"
+```
 
 `kinds` and `optional` both scope the *same* present-dependency match, and
 absence is never a violation. So manifest conventions follow directly from

@@ -32,7 +32,18 @@ pub struct MemberCheckConfig {
     /// `[member_check]` table), restricting the members to the install
     /// packages - the `[bin]` contract the phase inherited.
     #[serde(skip)]
-    pub only: Option<Vec<String>>,
+    pub only: Option<InstallMembers>,
+}
+
+/// The install packages an implied member check is restricted to.
+#[derive(Debug, Clone)]
+pub enum InstallMembers {
+    /// `[bin] install` alone: its names as authored, each only required to
+    /// be a workspace member, as the phase always read them.
+    Names(Vec<String>),
+    /// `install_paths` or `install_except` in use: the selection `brokkr
+    /// install` resolves, resolved against the phase's own metadata.
+    Selection(Box<BinConfig>),
 }
 
 impl MemberCheckConfig {
@@ -59,7 +70,11 @@ impl MemberCheckConfig {
                 MemberProfile::Release
             },
             skip: Vec::new(),
-            only: Some(bin.install.clone()),
+            only: Some(if bin.install_needs_resolution() {
+                InstallMembers::Selection(Box::new(bin.clone()))
+            } else {
+                InstallMembers::Names(bin.install.clone())
+            }),
         }
     }
 }
@@ -105,7 +120,7 @@ pub(super) fn parse(
 ) -> Result<Option<MemberCheckConfig>, DevError> {
     let Some(value) = table.get("member_check") else {
         return Ok(bin
-            .filter(|b| !b.install.is_empty())
+            .filter(|b| b.selects_install())
             .map(MemberCheckConfig::implied_by_install));
     };
     if bin.is_some_and(|b| b.install_feature_check.is_some()) {

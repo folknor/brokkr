@@ -90,7 +90,9 @@ pub use invocation::captured_env_map;
 pub(crate) use keys::is_host_key;
 pub use lints::{LintsConfig, SitedAllow};
 pub use manifest::{AdapterGroup, ManifestConfig, VersionAlign};
-pub use member_check::{MemberCheckConfig, MemberProfile, MemberSkip, MemberTarget};
+pub use member_check::{
+    InstallMembers, MemberCheckConfig, MemberProfile, MemberSkip, MemberTarget,
+};
 pub use programs::{BinConfig, InstallAction, InstallStep, Program, ProgramKind};
 pub use rustdoc::RustdocConfig;
 pub use script_check::{Diagnostics, MatchMode, ScriptCheck, Stage, Stream};

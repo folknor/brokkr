@@ -781,9 +781,22 @@ The keys:
 - **`default`**: the bin or example name bare `brokkr run` launches. Without
   it, a sole runnable runs; several runnables print an index and exit 0.
 - **`install`**: package names `brokkr install` installs, in order, via
-  `cargo install --locked --path PKG_DIR`. Without it, the workspace's sole
-  bin-carrying package installs; several is an error naming this key. A
-  package with no bin target is a config error.
+  `cargo install --locked --path PKG_DIR`. A name listed twice installs
+  twice. Without it and `install_paths`, the workspace's sole bin-carrying
+  package installs; several is an error naming this key. A package with no
+  bin target is a config error.
+- **`install_paths`**: globs over workspace members' package directories,
+  relative to the cargo workspace root, as `[[dependency_rule]]`
+  `from_paths` takes them (`brokkr man conventions dependency_rule`). Every
+  bin-carrying member they select installs after the `install` names, once
+  each, ordered by directory, and members without a bin target are left out.
+  A glob that selects no member, or only members without a bin target, is
+  an error, so a new binary under `bins/` installs with no edit and a typo
+  can't install nothing.
+- **`install_except`**: package names removed from what `install` and
+  `install_paths` select, every occurrence. Each must name a selected
+  package, and something must remain. It needs `install` or
+  `install_paths`, since the sole-bin fallback has nothing to narrow.
 - **`debug`**: default both commands to the dev profile (`cargo run`
   without `--release`, `cargo install --debug`). Unset means release for
   both, matching `brokkr test`. CLI `--debug`, `--release` and `--profile`

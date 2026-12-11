@@ -6,8 +6,8 @@
 use std::sync::{Arc, OnceLock};
 
 use ureq::http::Uri;
-use ureq::tls::TlsConfig;
 use ureq::http::uri::{Authority, InvalidUri, PathAndQuery};
+use ureq::tls::TlsConfig;
 
 use brokkr_bench_store::wire;
 

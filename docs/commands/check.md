@@ -701,8 +701,9 @@ The audit prints each finding as a warning:
 - Gate-only `[member_check]`, `[bin] install_feature_check`,
   `[[fixture_lint]]`, `[[lint_sweep]]` and user-wide `[[script_check]]`
   entries when no `[test.profiles]` entry certifies `complete`.
-- Every `[[dependency_rule]]` `from` name that isn't a workspace package, and
-  every `except` name that `from` doesn't select. The audit lists all of them,
+- Every `[[dependency_rule]]` `from` name that isn't a workspace package,
+  every `from_paths` glob that selects no member, and every `except` name
+  that `from` and `from_paths` don't select. The audit lists all of them,
   where the dependency-rules phase refuses on the first. Names in `forbid` and
   `allow` are never findings, since absence is never a violation.
 - A `[[quarantine]]` `package` that isn't a workspace package, so the entry

@@ -1074,11 +1074,15 @@ compiles duplicate variants of shared dependencies, so it's priced for the
 pre-landing run, not the edit loop. `[[script_check]]` takes the same key but
 defaults to `always`.
 
-Without a `[member_check]` table, a non-empty `[bin] install` implies an
-install gate. The phase runs over the install packages only, their bins only,
-at the profile `brokkr install` builds (`[bin] install_profile`, else `profile` or `debug`), at
-`[bin] install_feature_check`'s cadence (default `gate`). A package there that
-isn't a workspace member fails the phase. A `[member_check]` table supersedes
+Without a `[member_check]` table, a non-empty `[bin] install` or
+`install_paths` implies an install gate. The phase runs over the install
+packages only, their bins only, at the profile `brokkr install` builds
+(`[bin] install_profile`, else `profile` or `debug`), at
+`[bin] install_feature_check`'s cadence (default `gate`). With `install`
+alone, a package there that isn't a workspace member fails the phase. With
+`install_paths` or `install_except`, the phase resolves the selection as
+`brokkr install` does, once per package, before `-p` narrows it, and
+fails on whatever would refuse the install. A `[member_check]` table supersedes
 the implied gate with every member and its own targets, profile and `when`, so
 `install_feature_check` beside one is a load error. With neither, the phase is
 inert.
