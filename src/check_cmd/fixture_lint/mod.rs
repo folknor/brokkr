@@ -224,7 +224,6 @@ fn lint_fixture(
         Some(Phase::FixtureLint),
     )?;
     let inputs = FixtureInputs {
-        project_root,
         preflight: &preflight,
         target_dir: &target_dir,
         target_env: &target_env,
@@ -281,7 +280,6 @@ fn lint_fixture(
 }
 
 struct FixtureInputs<'a> {
-    project_root: &'a Path,
     preflight: &'a FixturePreflight,
     target_dir: &'a Path,
     target_env: &'a str,
@@ -298,7 +296,6 @@ fn validate_fixture(
     seed_packages: Option<&lock::SourcedPackages>,
 ) -> Result<Option<String>, DevError> {
     let FixtureInputs {
-        project_root,
         preflight,
         target_dir,
         target_env,
@@ -351,15 +348,7 @@ fn validate_fixture(
         }
         return Ok(None);
     }
-    if !lint_variants(
-        console,
-        project_root,
-        f,
-        &fixture,
-        manifest,
-        target_env,
-        commands,
-    )? {
+    if !lint_variants(console, f, &fixture, manifest, target_env, commands)? {
         return Ok(None);
     }
     let expectations: usize = manifest.files.values().map(Vec::len).sum();
@@ -378,7 +367,6 @@ fn validate_fixture(
 /// Run the variants with the fixture lock held to its pre-lint entry and bytes.
 fn lint_variants(
     console: &ConsoleSession,
-    project_root: &Path,
     f: &FixtureLint,
     fixture: &Fixture,
     manifest: &manifest::Manifest,
@@ -397,7 +385,7 @@ fn lint_variants(
     for variant in &f.variants {
         let label = format!("{}/{}", f.name, variant.name);
         let invocation =
-            FixtureInvocation::new(project_root, fixture, variant, target_env, commands);
+            FixtureInvocation::new(fixture, variant, target_env, commands);
         let outcome = lint_variant(console, &label, f, fixture, manifest, &invocation);
         // Check even on an operational error. Stop on drift so the next
         // variant cannot run against a different graph or undo the change.
@@ -670,21 +658,20 @@ struct FixtureInvocation<'a> {
 }
 
 impl<'a> FixtureInvocation<'a> {
+    /// `variant.env` arrives with `{root}` already expanded at detection.
     fn new(
-        project_root: &Path,
         fixture: &'a Fixture,
         variant: &'a crate::config::FixtureVariant,
         target_env: &'a str,
         commands: bool,
     ) -> Self {
-        let root = project_root.to_string_lossy();
         Self {
             cwd: &fixture.dir,
             target_env,
             values: variant
                 .env
                 .iter()
-                .map(|(name, value)| (name.as_str(), value.replace("{root}", &root)))
+                .map(|(name, value)| (name.as_str(), value.clone()))
                 .collect(),
             unset: variant.unset.iter().map(String::as_str).collect(),
             commands,

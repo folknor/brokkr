@@ -291,8 +291,9 @@ impl Detection {
         config_dir: PathBuf,
         cwd: PathBuf,
     ) -> Result<Self, DevError> {
-        let (project, config, project_config, config_sources) =
+        let (project, mut config, project_config, config_sources) =
             config::load_with_sources(console, &config_dir)?;
+        config.expand_root(&cwd);
         Ok(Self {
             project,
             config,
@@ -316,6 +317,37 @@ mod tests {
     /// within this module - the allocator enforces that.
     fn tmpdir(test_name: &str) -> std::path::PathBuf {
         crate::test_scratch::SCRATCH.dir("project", test_name)
+    }
+
+    /// `{root}` in every sweep and fixture env map is the build root, the
+    /// child checkout under a parent config, not the config directory; the
+    /// composed TOML keeps the template.
+    #[test]
+    fn root_template_expands_to_the_build_root() {
+        let parent = tmpdir("root_template");
+        fs::write(
+            parent.join("brokkr.toml"),
+            "project = \"x\"\n\
+             [[check]]\nname = \"all\"\nenv = { A = \"{root}/a\" }\n\
+             [[lint_sweep]]\nname = \"win\"\nenv = { B = \"{root}/b\" }\n\
+             [test.profiles.gate]\ncertifies = \"complete\"\nsweeps = [\"all\"]\n\
+             env = { C = \"{root}\" }\n\
+             [[fixture_lint]]\nname = \"seal\"\npath = \"seal\"\nmanifest = \"seal/expect.toml\"\n\
+             [[fixture_lint.variant]]\nname = \"explicit\"\nenv = { D = \"{root}\" }\n",
+        )
+        .unwrap();
+        let child = parent.join("checkout");
+        fs::create_dir_all(&child).unwrap();
+        let console = &crate::output::ConsoleSession::new();
+        let d = super::Detection::load(console, parent.clone(), child.clone()).unwrap();
+        let c = child.to_string_lossy();
+        assert_eq!(d.config.check[0].env["A"], format!("{c}/a"));
+        assert_eq!(d.config.lint_sweeps[0].env["B"], format!("{c}/b"));
+        let profile = &d.config.test.as_ref().unwrap().profiles["gate"];
+        assert_eq!(profile.env.as_ref().unwrap()["C"], c);
+        assert_eq!(d.config.fixture_lints[0].variants[0].env["D"], c);
+        let composed = toml::to_string(d.config_sources.composed()).unwrap();
+        assert!(composed.contains("{root}/a"), "got: {composed}");
     }
 
     #[test]

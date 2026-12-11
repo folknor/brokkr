@@ -74,7 +74,11 @@ own sections below:
   run. Use it to pin a build-affecting toggle, such as a codegen flag whose
   drift you'd otherwise see only in `git status`, so `brokkr check` is
   reproducible without exporting it by hand. It merges under a referencing
-  profile's `env`, and the entry wins on a key collision.
+  profile's `env`, and the entry wins on a key collision. `{root}` in a
+  value, here or in a profile's `env`, becomes the build root (the working
+  directory, where cargo runs), so a value can name a file in the tree
+  without hard-coding one checkout's path. Build scripts run in their own
+  package's directory, so a relative path can't do this.
 - **`tests`, `skip`, `only`** (default `[]`): per-entry libtest filters.
   `tests` becomes cargo `--test NAME` target selectors, `skip` becomes
   libtest `--skip SUBSTR`, and `only` becomes libtest positional substring

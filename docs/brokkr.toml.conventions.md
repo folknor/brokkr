@@ -1005,7 +1005,7 @@ unset = ["CLIPPY_CONF_DIR"]
 
 [[fixture_lint.variant]]
 name = "explicit"
-env = { CLIPPY_CONF_DIR = "{root}" }  # {root} is the project root
+env = { CLIPPY_CONF_DIR = "{root}" }  # {root} is the build root
 ```
 
 The manifest maps every fixture source file to what it must produce:

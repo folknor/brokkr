@@ -34,7 +34,7 @@ pub struct FixtureLint {
 }
 
 /// One environment the fixture is linted under. `{root}` in an `env` value
-/// is the project root.
+/// is the build root, expanded at detection (`DevConfig::expand_root`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FixtureVariant {

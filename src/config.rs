@@ -221,6 +221,36 @@ pub struct DevConfig {
     pub results_server: Option<ResultsServer>,
 }
 
+impl DevConfig {
+    /// Replace `{root}` with `build_root` in every env map that takes it:
+    /// `[[check]]`, `[[lint_sweep]]`, `[test.profiles.*]` and fixture-lint
+    /// variants. Done once at detection, where the live build root is known;
+    /// the commands that read these maps never run on a `--commit` worktree.
+    /// The composed TOML keeps the authored template.
+    pub(crate) fn expand_root(&mut self, build_root: &Path) {
+        let root = build_root.to_string_lossy();
+        let expand = |env: &mut BTreeMap<String, String>| {
+            for value in env.values_mut() {
+                if value.contains("{root}") {
+                    *value = value.replace("{root}", &root);
+                }
+            }
+        };
+        self.check.iter_mut().for_each(|e| expand(&mut e.env));
+        self.lint_sweeps.iter_mut().for_each(|e| expand(&mut e.env));
+        if let Some(test) = &mut self.test {
+            test.profiles
+                .values_mut()
+                .filter_map(|p| p.env.as_mut())
+                .for_each(expand);
+        }
+        self.fixture_lints
+            .iter_mut()
+            .flat_map(|f| f.variants.iter_mut())
+            .for_each(|v| expand(&mut v.env));
+    }
+}
+
 /// Load a project config while retaining the composition provenance for
 /// callers that need to report or apply file-level policy without composing
 /// the config a second time.
