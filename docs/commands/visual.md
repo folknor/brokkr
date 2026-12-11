@@ -41,9 +41,8 @@ The build and the run's commit stamp use the code tree (cwd), so the
 one-level-up layout builds and describes the checkout, not the config dir.
 Fixtures, snapshots and visual history stay under the config dir. Litehtml
 and sluggrs keep separate versioned stores, `.brokkr/litehtml-visual.db` and
-`.brokkr/sluggrs-visual.db`. A writable command imports that subject's
-existing tables from `.brokkr/results.db` into its visual store. A query
-shows any pending import from a private in-memory copy.
+`.brokkr/sluggrs-visual.db`. A query reads a store on an older schema
+through a private in-memory copy, and never writes it.
 
 A litehtml fixture whose Chrome reference isn't usable at the width it
 renders at (see Chrome reference) is captured automatically only while it has

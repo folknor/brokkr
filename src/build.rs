@@ -1,5 +1,4 @@
-//! Build entry points and the profile types every config table and result
-//! row shares.
+//! Build entry points and the profile types every config table shares.
 //!
 //! `cargo_build` returns the executable and the profile cargo resolved, the
 //! executable picked by [`crate::executable_artifact`] from the build's own
@@ -15,9 +14,6 @@
 //! The profile types:
 //!
 //! - [`RustProfile`]: dev, release or a validated custom [`ProfileName`]
-//! - [`BuildKind`]: a Rust profile, or the external Java or CMake build of
-//!   historical rows; it is the identity a measurement row stores, a custom
-//!   profile as `cargo:NAME` so no name collides with a legacy value
 //! - [`configured_profile`]: the one `profile`-over-`debug` merge every
 //!   config table uses
 
@@ -32,46 +28,31 @@ use crate::lockfile::LockGuard;
 use crate::output;
 
 // ---------------------------------------------------------------------------
-// Profiles and build kinds
+// Profiles
 // ---------------------------------------------------------------------------
 
-/// The prefix that marks a custom profile in a stored build-kind column.
-/// Unprefixed values are the legacy closed set, so a custom profile named
-/// `java` can never be read back as the Java baseline.
-const STORED_NAMED_PREFIX: &str = "cargo:";
-
-/// A custom Cargo profile name (`[profile.<name>]`), syntax-checked.
-///
-/// Two constructors, because selecting and decoding are different questions:
-/// [`Self::select`] also refuses the names brokkr or Cargo own at the target
-/// root ([`crate::target_namespace`]), while [`Self::historical`] only checks
-/// syntax, so a reservation added later never makes a stored row unreadable.
-/// Whether the profile exists is Cargo's to answer, at build time.
+/// A custom Cargo profile name (`[profile.<name>]`), syntax-checked by
+/// [`Self::select`], which also refuses the names brokkr or Cargo own at the
+/// target root ([`crate::target_namespace`]). Whether the profile exists is
+/// Cargo's to answer, at build time.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ProfileName(String);
 
 impl ProfileName {
     /// A name a build may select.
     pub fn select(name: &str) -> Result<Self, String> {
-        let name = Self::historical(name)?;
-        match crate::target_namespace::reserved_reason(&name.0) {
-            Some(why) => Err(format!("cargo profile `{}` cannot be used: {why}", name.0)),
-            None => Ok(name),
-        }
-    }
-
-    /// A name read back from a store: syntax only.
-    fn historical(name: &str) -> Result<Self, String> {
         let valid = !name.is_empty()
             && name
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-        if valid {
-            Ok(Self(name.to_owned()))
-        } else {
-            Err(format!(
+        if !valid {
+            return Err(format!(
                 "`{name}` is not a cargo profile name (ASCII letters, digits, `-` and `_` only)"
-            ))
+            ));
+        }
+        match crate::target_namespace::reserved_reason(name) {
+            Some(why) => Err(format!("cargo profile `{name}` cannot be used: {why}")),
+            None => Ok(Self(name.to_owned())),
         }
     }
 
@@ -172,78 +153,6 @@ pub fn configured_profile(
         (None, debug) => debug.map(RustProfile::for_debug),
     }
 }
-
-/// Identifies how a measured binary was built. Stored on every result row
-/// (column `cargo_profile`) so Rust-built runs stay distinguishable from
-/// each other and from external baselines that go through entirely
-/// different build systems.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum BuildKind {
-    /// A Cargo build under the given profile.
-    Cargo(RustProfile),
-    /// External Java/Maven build: the retired Planetiler baseline's rows.
-    Java,
-    /// External CMake/C++ build: the retired Tilemaker baseline's rows.
-    CMake,
-}
-
-impl Default for BuildKind {
-    fn default() -> Self {
-        Self::Cargo(RustProfile::Release)
-    }
-}
-
-impl BuildKind {
-    /// The human-facing label: a custom profile renders as its bare name.
-    /// Never written to a store - see `Self::to_stored`.
-    pub fn as_label(&self) -> &str {
-        match self {
-            Self::Cargo(profile) => profile.label(),
-            Self::Java => "java",
-            Self::CMake => "cmake",
-        }
-    }
-
-    /// The value written to a store's profile column. Built-ins keep their
-    /// legacy spelling; a custom profile is `cargo:<name>`.
-    #[cfg(test)]
-    pub fn to_stored(&self) -> String {
-        match self {
-            Self::Cargo(RustProfile::Named(name)) => {
-                format!("{STORED_NAMED_PREFIX}{}", name.as_str())
-            }
-            other => other.as_label().to_owned(),
-        }
-    }
-
-    /// Parse a stored value. Unprefixed values are the closed legacy set, so
-    /// a typo still surfaces as `Err`; `cargo:<name>` is syntax-checked only
-    /// (today's reservations do not reach back into history), and the
-    /// non-canonical `cargo:dev`/`cargo:release` are refused.
-    pub fn from_db(s: &str) -> Result<Self, UnknownCargoProfile> {
-        let unknown = || UnknownCargoProfile(s.to_owned());
-        match s {
-            "release" => Ok(Self::Cargo(RustProfile::Release)),
-            "dev" => Ok(Self::Cargo(RustProfile::Dev)),
-            "java" => Ok(Self::Java),
-            "cmake" => Ok(Self::CMake),
-            other => {
-                let name = other
-                    .strip_prefix(STORED_NAMED_PREFIX)
-                    .ok_or_else(unknown)?;
-                if matches!(name, "dev" | "release") {
-                    return Err(unknown());
-                }
-                ProfileName::historical(name)
-                    .map(|n| Self::Cargo(RustProfile::Named(n)))
-                    .map_err(|_| unknown())
-            }
-        }
-    }
-}
-
-#[derive(Debug)]
-pub struct UnknownCargoProfile(pub String);
 
 /// The executable Cargo actually produced for a build request, together with
 /// what describes it on a measurement row and, for a probed build, the
@@ -1122,7 +1031,7 @@ fn filtered_build_stderr(stderr: &[u8]) -> String {
 mod profile_tests {
     #![allow(clippy::unwrap_used)]
 
-    use super::{BuildKind, RustProfile};
+    use super::RustProfile;
 
     #[test]
     fn selection_parses_builtins_first_and_refuses_reserved_names() {
@@ -1191,39 +1100,6 @@ mod profile_tests {
         }
     }
 
-    #[test]
-    fn stored_kinds_round_trip_without_colliding() {
-        let java_named = BuildKind::Cargo(RustProfile::parse("java").unwrap());
-        for kind in [
-            BuildKind::default(),
-            BuildKind::Cargo(RustProfile::Dev),
-            BuildKind::Cargo(RustProfile::parse("corpus").unwrap()),
-            java_named.clone(),
-            BuildKind::Java,
-            BuildKind::CMake,
-        ] {
-            assert_eq!(BuildKind::from_db(&kind.to_stored()).unwrap(), kind);
-        }
-        // A custom profile named `java` is never read back as the baseline.
-        assert_eq!(java_named.to_stored(), "cargo:java");
-        assert_ne!(BuildKind::from_db("java").unwrap(), java_named);
-    }
-
-    #[test]
-    fn decoding_stays_strict_for_legacy_values_and_lenient_for_history() {
-        for bad in [
-            "relesae",
-            "debug",
-            "cargo:dev",
-            "cargo:release",
-            "cargo:",
-            "cargo:a b",
-        ] {
-            assert!(BuildKind::from_db(bad).is_err(), "{bad:?}");
-        }
-        // A name reserved today still decodes from a row written before.
-        assert!(BuildKind::from_db("cargo:tmp").is_ok());
-    }
 }
 
 #[cfg(test)]

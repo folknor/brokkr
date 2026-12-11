@@ -7,7 +7,6 @@
 use crate::output::ConsoleSession;
 use std::num::NonZeroU32;
 
-use crate::db;
 use crate::error::DevError;
 use crate::sidecar;
 
@@ -19,13 +18,13 @@ pub(crate) use filters::{TimelineFilters, sample_field};
 
 /// What is known of the process a view reads, which decides how its stream
 /// is bounded and rendered (`docs/commands/measure.md`, Script-bench
-/// children). A typed run's process is known through its samples alone, and
-/// its views keep the output they always had. A script-bench child's
-/// interval is known exactly, from its spawn to its stored end, so its
-/// timeline closes at `end` on the child's own clock, a phase no sample
-/// landed in is still a phase (its resource readings absent, never zero),
-/// phase records carry microseconds, and a call's sink end shows without
-/// boundaries. `wall_us` stays the measured wall.
+/// children). A process known through its samples alone (an iteration with
+/// no such child) is `Sampled`. A script-bench child's interval is known
+/// exactly, from its spawn to its stored end, so its timeline closes at
+/// `end` on the child's own clock, a phase no sample landed in is still a
+/// phase (its resource readings absent, never zero), phase records carry
+/// microseconds, and a call's sink end shows without boundaries. `wall_us`
+/// stays the measured wall.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Process {
     Sampled,
@@ -36,8 +35,8 @@ pub(crate) enum Process {
 }
 
 impl Process {
-    /// The child's actual wall; `None` for a typed run, whose wall is not
-    /// stored with its samples.
+    /// The child's actual wall; `None` for a process known through its
+    /// samples alone.
     pub(crate) fn wall_us(self) -> Option<i64> {
         match self {
             Self::Sampled => None,
@@ -119,138 +118,6 @@ fn host_human((w, capped): &HostWindow) -> String {
         w.peak_in_flight
             .map_or_else(|| "-".to_owned(), |v| v.to_string()),
     )
-}
-
-/// The provenance line for an abnormal ending, `None` for a clean exit or an
-/// intentional stop-marker end.
-fn ending_line(ending: &crate::output::Ending) -> Option<String> {
-    use crate::output::Ending;
-    match ending {
-        Ending::Exited(0) | Ending::StopMarker(_) => None,
-        Ending::Exited(code) => Some(format!("exit code: {code}")),
-        Ending::Signalled(signal) => {
-            let name = match signal {
-                9 => " SIGKILL (OOM?)",
-                11 => " SIGSEGV",
-                6 => " SIGABRT",
-                _ => "",
-            };
-            Some(format!("killed by signal {signal}{name}"))
-        }
-        Ending::Deadline(limit) => Some(format!(
-            "killed at its {} deadline",
-            crate::output::format_duration(*limit)
-        )),
-        Ending::Interrupted => Some("interrupted".to_owned()),
-        Ending::WaitFailed(why) => Some(format!("could not be waited on: {why}")),
-    }
-}
-
-fn format_epoch(epoch: i64) -> String {
-    epoch.checked_mul(1000).map_or_else(
-        || format!("{epoch} s since the epoch"),
-        |ms| format!("{} UTC", crate::bench::results::timestamp(ms)),
-    )
-}
-
-fn sample_span(samples: &[sidecar::Sample]) -> Option<std::time::Duration> {
-    let first = samples.first()?.timestamp_us;
-    let last = samples.last()?.timestamp_us;
-    (last > first).then(|| std::time::Duration::from_micros(last.abs_diff(first)))
-}
-
-fn verify_recorded_binary(console: &ConsoleSession, path: &str, hash: &str) {
-    use crate::preflight::digest::{FileDigest, historical_file_digest};
-
-    let Ok(expected) = hash.parse::<FileDigest>() else {
-        console.sidecar_msg("current binary not verified: the recorded XXH128 is invalid");
-        return;
-    };
-    match historical_file_digest(std::path::Path::new(path)) {
-        Ok(current) if current == expected => {
-            console.sidecar_msg("current binary xxh128: match");
-        }
-        Ok(current) => {
-            let hash = current.to_string();
-            console.query_warn(&format!("current binary differs (xxh128: {hash:.12}...)"));
-        }
-        Err(reason) => {
-            console.sidecar_msg(&format!("current binary not verified: {reason}"));
-        }
-    }
-}
-
-/// Print run provenance header for sidecar queries.
-///
-/// Writes to stderr so it never contaminates the raw JSONL stream on
-/// stdout (`--samples`, `--markers`, the default phase summary, etc.).
-pub(crate) fn print_run_info(
-    console: &ConsoleSession,
-    store: &db::RunStore,
-    id: &db::RunId,
-    run: Option<usize>,
-) -> Result<(), DevError> {
-    let Some(info) = store.query_sidecar_run_info(id)? else {
-        return Ok(());
-    };
-    // Only print if we have at least some provenance data.
-    if info.run_start_epoch.is_none() && info.binary_path.is_none() {
-        return Ok(());
-    }
-
-    // Line 1: timestamp, PID, command, mode, dataset.
-    if let Some(epoch) = info.run_start_epoch {
-        let dt = format_epoch(epoch);
-        let mut parts = vec![format!("run {dt}")];
-        if let Some(pid) = info.pid {
-            parts.push(format!("PID {pid}"));
-        }
-        if let Some(ref cmd) = info.command {
-            parts.push(format!("command: {cmd}"));
-        }
-        if let Some(ref mode) = info.mode {
-            parts.push(format!("mode: {mode}"));
-        }
-        if let Some(ref dataset) = info.dataset {
-            parts.push(format!("dataset: {dataset}"));
-        }
-        console.sidecar_msg(&parts.join("  "));
-    }
-
-    let mut parts = Vec::new();
-    if let Some(commit) = &info.git_commit {
-        parts.push(format!("commit: {commit}"));
-    }
-    // Each run has its own sample clock. A session-wide span has no meaning.
-    // Use the same ordered sample query for the header in every view,
-    // including marker exports, so the span has one definition.
-    if let Some(run) = run
-        && let Some(span) = sample_span(&store.query_sidecar_samples(id, Some(run))?)
-    {
-        let span = crate::output::format_duration(span);
-        parts.push(format!("sample span: {span}"));
-    }
-    if !parts.is_empty() {
-        console.sidecar_msg(&parts.join("  "));
-    }
-
-    // Line 3: how the run ended (only if abnormal).
-    if let Some(line) = info.ending.as_ref().and_then(ending_line) {
-        console.sidecar_error(&line);
-    }
-
-    // Check automatically so ordinary inspection warns when the binary has
-    // changed since capture. The advisory check has a byte and wait budget.
-    if let Some(path) = &info.binary_path {
-        if let Some(hash) = &info.binary_xxh128 {
-            let short: String = hash.chars().take(12).collect();
-            console.sidecar_msg(&format!("binary: {path} (xxh128: {short}...)"));
-            verify_recorded_binary(console, path, hash);
-        } else {
-            console.sidecar_msg(&format!("binary: {path}"));
-        }
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -424,7 +291,7 @@ fn field_mean(values: &[i64]) -> f64 {
 /// When `fields` is `None`, all fields are output. When `Some`, only the
 /// listed fields are included (plus `t` is always included). `run` names the
 /// sample's iteration for a script-bench child (`"run"` after `t`, under any
-/// projection); a typed sample carries none, as it never has.
+/// projection); a sample with no iteration carries none.
 pub(crate) fn sidecar_sample_json_projected(
     s: &sidecar::Sample,
     fields: Option<&Vec<String>>,
@@ -499,7 +366,7 @@ pub(crate) fn sidecar_marker_json(m: &sidecar::Marker) -> String {
 /// script-bench child ([`Process::Child`]) a call without boundaries whose
 /// sink ends arrived also gets a `call_sink` record (the terminal that
 /// arrived, or `null`, and the sealing count), since its drop account is
-/// evidence no boundary is needed to report; a typed run keeps its output.
+/// evidence no boundary is needed to report.
 #[allow(clippy::print_stdout, clippy::too_many_lines)] // Data output; preserve its bytes and stdout stream.
 pub(crate) fn print_call_timelines(streams: &CallStreams<'_>, process: Process, human: bool) {
     let CallStreams {
@@ -840,8 +707,8 @@ fn print_phase_summary_human(
         };
         if s.samples == 0 {
             // Phase is shorter than the 100ms sampling interval or landed
-            // between two sample ticks. No /proc data to show, so a typed
-            // run skips the row entirely - the JSONL form keeps the
+            // between two sample ticks. No /proc data to show, so a process
+            // known only through samples skips the row; the JSONL form keeps the
             // zero-sample record for tooling that wants it. A script-bench
             // child's phases are bounded exactly, so the phase is still
             // shown, its readings absent.
@@ -890,10 +757,10 @@ fn print_phase_summary_jsonl(
 ) {
     // Top-level summary record: how many phases, total wall time, peak
     // thread count observed across the whole run. Always emitted first so
-    // a streaming parser can allocate based on `phases`. For typed rows,
-    // keep the legacy `wall_ms` key for JSONL consumers. Its value is the
-    // sample span. For bench children it reports the actual wall, and peak
-    // thread count is unknown without samples.
+    // a streaming parser can allocate based on `phases`. A process known
+    // only through its samples reports `wall_ms`, the sample span. A bench
+    // child reports its actual wall, and peak thread count is unknown
+    // without samples.
     let header = match process.wall_us() {
         None => {
             let wall_ms = samples
@@ -1512,33 +1379,6 @@ pub(crate) fn print_counters(counters: &[sidecar::Counter], human: bool) {
 mod timeline_arg_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
-
-    #[test]
-    fn provenance_timestamps_use_utc() {
-        assert_eq!(format_epoch(-1), "1969-12-31 23:59:59 UTC");
-        assert_eq!(
-            format_epoch(i64::MAX),
-            "9223372036854775807 s since the epoch"
-        );
-    }
-
-    #[test]
-    fn sample_span_preserves_subsecond_intervals() {
-        let first = sidecar::Sample {
-            timestamp_us: 20_000,
-            ..zero_sample()
-        };
-        let last = sidecar::Sample {
-            timestamp_us: 420_000,
-            ..zero_sample()
-        };
-        assert_eq!(sample_span(&[]), None);
-        assert_eq!(sample_span(std::slice::from_ref(&first)), None);
-        assert_eq!(
-            sample_span(&[first, last]),
-            Some(std::time::Duration::from_millis(400))
-        );
-    }
 
     pub(super) fn zero_sample() -> sidecar::Sample {
         sidecar::Sample {

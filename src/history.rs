@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use rusqlite::{Connection, OptionalExtension};
 
-use crate::db::store;
+use crate::sqlite_store as store;
 use crate::error::DevError;
 use crate::git::ShortCommit;
 use brokkr_bench_store::PreviousCommand;
@@ -983,7 +983,7 @@ fn db_path() -> Result<PathBuf, DevError> {
 
 /// Apply the command history schema and historical redactions.
 fn apply_schema(conn: &Connection, current: i64) -> Result<(), DevError> {
-    let has_history = crate::db::store::table_exists(conn, "history")?;
+    let has_history = crate::sqlite_store::table_exists(conn, "history")?;
     if current < 2 && has_history {
         // Version 1 stored absolute working directories and machine
         // hostnames. Rebuild the table so those values leave the store.
@@ -1257,7 +1257,7 @@ mod tests {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
         assert_eq!(version, 2);
-        assert!(!crate::db::store::column_exists(&conn, "history", "lock_wait_ms").unwrap());
+        assert!(!crate::sqlite_store::column_exists(&conn, "history", "lock_wait_ms").unwrap());
         drop(conn);
         let db = HistoryDb::open_recording_path(&path).unwrap();
         db.insert(&make_row("new", 0)).unwrap();

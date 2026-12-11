@@ -35,11 +35,7 @@ fn the_store_lives_in_the_per_user_data_home() {
 /// list.
 #[test]
 fn the_stores_sample_fields_are_the_sidecars() {
-    let sidecar: Vec<&str> = crate::sidecar::Sample::db_column_names()
-        .into_iter()
-        .filter(|c| *c != "sample_idx")
-        .collect();
-    assert_eq!(sidecar, Sample::COLUMNS);
+    assert_eq!(crate::sidecar::Sample::FIELD_NAMES, Sample::COLUMNS);
 }
 
 /// A sample whose every field holds a distinct value, so a swapped field in

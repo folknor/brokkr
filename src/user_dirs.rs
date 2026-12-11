@@ -95,7 +95,8 @@ pub(crate) fn bench_outbox() -> Option<PathBuf> {
     bench_db().map(|path| path.with_file_name("bench-outbox"))
 }
 
-/// Durable backups of sidecar samples, stored outside every project tree.
+/// The retired backups of typed sidecar samples. Nothing reads them; the
+/// state inventory reports them until the user removes them.
 pub(crate) fn sidecar_backups_dir() -> Option<PathBuf> {
     xdg_data_home().map(|dir| dir.join("brokkr").join("sidecar-backups"))
 }

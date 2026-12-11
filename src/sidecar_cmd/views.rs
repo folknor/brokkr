@@ -1,5 +1,5 @@
-//! The single-run views, written once over a [`Source`]: for a typed run each
-//! reads, warns and prints in the order it always did.
+//! The single-run views, written once over a [`Source`]: the selected child
+//! of each selected iteration of a script-bench run.
 
 use super::source::Source;
 use crate::error::DevError;
@@ -24,7 +24,7 @@ fn one_run(run_filter: Option<usize>, what: &str) -> Result<usize, DevError> {
 
 pub(super) fn phase_summary(
     console: &ConsoleSession,
-    src: &Source<'_>,
+    src: &Source,
     q: &SidecarQuery,
 ) -> Result<(), DevError> {
     let run_filter = src.run_filter(console, q.run.as_deref())?;
@@ -51,9 +51,10 @@ pub(super) fn phase_summary(
         print_call_timelines(&streams, process, q.human);
         return Ok(());
     }
-    // Samples gate a typed run's process resource table only; a call's
-    // marker intervals stand without them. A bench child's interval is
-    // known, so its phases stand without samples too.
+    // Samples gate the process resource table only when the process is
+    // known through them alone; a call's marker intervals stand without
+    // them. A bench child's interval is known, so its phases stand without
+    // samples too.
     let (samples, _) = src.samples(run_filter)?;
     if samples.is_empty() && process.wall_us().is_none() {
         console.result_msg("no sidecar samples for this result");
@@ -84,7 +85,7 @@ pub(super) fn phase_summary(
 /// known.
 fn phase_window(
     console: &ConsoleSession,
-    src: &Source<'_>,
+    src: &Source,
     run_filter: Option<usize>,
     q: &SidecarQuery,
     samples: &[Sample],
@@ -131,7 +132,7 @@ struct FilteredSamples {
 /// returning `None` for a selection with no samples.
 fn filtered_samples(
     console: &ConsoleSession,
-    src: &Source<'_>,
+    src: &Source,
     q: &SidecarQuery,
 ) -> Result<Option<FilteredSamples>, DevError> {
     sample_call_needs_phase(q)?;
@@ -153,7 +154,7 @@ fn filtered_samples(
 #[allow(clippy::print_stdout)] // Data output; preserve its bytes and stdout stream.
 pub(super) fn samples(
     console: &ConsoleSession,
-    src: &Source<'_>,
+    src: &Source,
     q: &SidecarQuery,
 ) -> Result<(), DevError> {
     let Some(FilteredSamples {
@@ -181,7 +182,7 @@ pub(super) fn samples(
 
 /// The selected runs' markers, narrowed to one call when `--call` is given.
 fn call_markers(
-    src: &Source<'_>,
+    src: &Source,
     run_filter: Option<usize>,
     call: Option<&str>,
 ) -> Result<Vec<crate::sidecar::Marker>, DevError> {
@@ -195,7 +196,7 @@ fn call_markers(
 #[allow(clippy::print_stdout)] // Data output; preserve its bytes and stdout stream.
 pub(super) fn markers(
     console: &ConsoleSession,
-    src: &Source<'_>,
+    src: &Source,
     q: &SidecarQuery,
 ) -> Result<(), DevError> {
     let run_filter = src.run_filter(console, q.run.as_deref())?;
@@ -217,7 +218,7 @@ pub(super) fn markers(
 /// marked (`docs/commands/measure.md`, Marker and counter rules).
 pub(super) fn durations(
     console: &ConsoleSession,
-    src: &Source<'_>,
+    src: &Source,
     q: &SidecarQuery,
 ) -> Result<(), DevError> {
     let run_filter = src.run_filter(console, q.run.as_deref())?;
@@ -234,7 +235,7 @@ pub(super) fn durations(
 
 pub(super) fn stalls(
     console: &ConsoleSession,
-    src: &Source<'_>,
+    src: &Source,
     q: &SidecarQuery,
 ) -> Result<(), DevError> {
     let run_filter = src.run_filter(console, q.run.as_deref())?;
@@ -261,7 +262,7 @@ pub(super) fn stalls(
 
 pub(super) fn counters(
     console: &ConsoleSession,
-    src: &Source<'_>,
+    src: &Source,
     q: &SidecarQuery,
 ) -> Result<(), DevError> {
     let run_filter = src.run_filter(console, q.run.as_deref())?;
@@ -306,7 +307,7 @@ pub(super) fn counters(
 
 pub(super) fn stat(
     console: &ConsoleSession,
-    src: &Source<'_>,
+    src: &Source,
     field: &str,
     q: &SidecarQuery,
 ) -> Result<(), DevError> {

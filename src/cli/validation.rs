@@ -2,13 +2,13 @@
 
 use brokkr_bench_store::ParamMatch;
 
-/// Validate `--meta key=value`: must contain exactly one `=`. Both sides may
-/// be empty (the empty-value case is legitimate for filtering rows where the
-/// stored value is the empty string).
-pub(super) fn validate_meta_filter(s: &str) -> Result<String, String> {
+/// Validate `results --env KEY=VALUE`: must contain exactly one `=`. Both
+/// sides may be empty (the empty-value case is legitimate for filtering
+/// runs where the captured value is the empty string).
+pub(super) fn validate_key_value_filter(s: &str) -> Result<String, String> {
     if s.matches('=').count() != 1 {
         return Err(format!(
-            "expected exactly one '=' in key=value, got '{s}' (use --meta KEY=VALUE)"
+            "expected exactly one '=' in key=value, got '{s}' (use --env KEY=VALUE)"
         ));
     }
     Ok(s.to_owned())
@@ -299,31 +299,6 @@ mod tests {
         let (_, iterations, rest) = bench(parse(["brokkr", "bench"]).unwrap());
         assert_eq!((iterations, rest.len()), (None, 0));
         assert!(parse(["brokkr", "bench", "--iterations", "0", "cat"]).is_err());
-    }
-
-    /// The positional tail the arm key keeps verbatim, from a real parse.
-    fn tail(argv: &'static [&'static str]) -> usize {
-        let mut cmd = <Cli as clap::CommandFactory>::command();
-        let matches = cmd.try_get_matches_from_mut(argv).expect("parse");
-        let argv: Vec<String> = argv.iter().map(|&a| a.to_owned()).collect();
-        crate::run_invocation::positional_tail(&cmd, &matches, &argv).expect("tail")
-    }
-
-    /// Every trailing positional's values are the argv's suffix, `--`
-    /// tokens inside them included, so the arm key's boundary is one count.
-    #[test]
-    fn trailing_positionals_are_the_argv_suffix() {
-        assert_eq!(tail(&["brokkr", "run", "name", "a", "-v"]), 2);
-        assert_eq!(tail(&["brokkr", "run", "name", "a", "--", "x"]), 3);
-        assert_eq!(tail(&["brokkr", "run", "name", "--", "a", "--", "x"]), 3);
-        assert_eq!(tail(&["brokkr", "crit", "--", "--sample-size", "10"]), 2);
-        assert_eq!(tail(&["brokkr", "fmt", "--", "--check"]), 1);
-        assert_eq!(tail(&["brokkr", "fmt", "a", "--b"]), 2);
-        assert_eq!(tail(&["brokkr", "env"]), 0);
-        // A `--` before the optional name leaves it empty; a later `--` is
-        // the child's.
-        assert_eq!(tail(&["brokkr", "run", "--", "gen", "--type", "s"]), 3);
-        assert_eq!(tail(&["brokkr", "run", "-F", "a", "--", "--", "-h"]), 2);
     }
 
     /// The name a `--` precedes is the child's, not brokkr's: `run -- ARGS`

@@ -28,7 +28,7 @@ brokkr visual --all                                 # visual reference tests
 
 ### Measurement
 
-Every project measures through script benches: `brokkr bench NAME` runs a bench the project declares, with `--hotpath` and `--alloc` for profiled runs and `--commit` for older commits (`brokkr man bench`). Every measured child gets a sidecar that samples `/proc` metrics at 100ms (see [Sidecar profiler](#sidecar-profiler) below). The typed measured commands are retired; the history they stored in `.brokkr/results.db` and `.brokkr/sidecar.db` stays readable.
+Every project measures through script benches: `brokkr bench NAME` runs a bench the project declares, with `--hotpath` and `--alloc` for profiled runs and `--commit` for older commits (`brokkr man bench`). Every measured child gets a sidecar that samples `/proc` metrics at 100ms (see [Sidecar profiler](#sidecar-profiler) below). The retired typed measured commands' history was imported into the bench store as `legacy-` benches (`brokkr man results`, Legacy history); brokkr no longer reads their `.brokkr/results.db` and `.brokkr/sidecar.db`.
 
 ### Shared (all projects)
 
@@ -37,8 +37,8 @@ Every project measures through script benches: `brokkr bench NAME` runs a bench 
 | `check` | Run configured conventions, rustdoc and clippy checks, and test sweeps (extra cargo arguments are forwarded) |
 | `test [-p <PKG>] <NAME>` | Run matching cargo tests with ignored tests included; profile comes from CLI flags, the selected sweep, and `[test] debug`. Package selection uses `-p`, `[test] default_package`, then the project's built-in default. `-N` repeats; `-j` sets cargo's compile parallelism. |
 | `env` | Show hostname, kernel, governor, memory, drives, the free space of the data, scratch and target filesystems (never walked for size), tool versions, dataset status, and brokkr's own state: each store's allocated size, the free space of each filesystem holding one, and any filesystem under 10% free |
-| `results` | Query the results database (`.brokkr/results.db`) |
-| `invalidate` | Hard-delete results + sidecar rows by UUID or commit prefix (dry-run unless `-f`) |
+| `results` | Query this project's script-bench runs in the bench store (the configured results server, else the per-user `bench.db`), and mark runs after the fact |
+| `sidecar <uuid>` | Read a script-bench child's samples, markers and counters from the same store |
 | `clean [--worktrees]` | Remove scratch/temp files; `--worktrees` also purges persistent benchmark worktrees |
 | `history` | Browse global command history |
 | `lock` | Show who holds the benchmark lock, and the live serves |
@@ -80,11 +80,11 @@ Run declared script benches with `brokkr bench NAME`. Answer checking runs
 through `brokkr run --with pbfhogg pbfhogg-verify -- CHECK`; dataset download
 and snapshot promotion use `pbfhogg-datasets`, and library verification uses
 `pbfhogg-library`. See `docs/projects/pbfhogg.md`. Historical typed-command
-results remain readable.
+results live in the bench store as `legacy-` benches.
 
 ### elivagar
 
-brokkr has no elivagar commands. elivagar keeps its tooling in-tree: its own crates (the corpus gate, `elivagar-devkit`, datasets, and `elivagar-tools`, which installs the competitor tools) run through the generic `run`, and it measures through script benches (`brokkr bench`, including `brokkr bench planetiler` and `brokkr bench tilemaker`). Its host keys (`[<host>.tilegen.<name>]`, `output`, and the PBF entry's `locations_on_ways` and `force_sorted`) still load, and its script benches read them from the resolved view. Historical typed-command results remain readable.
+brokkr has no elivagar commands. elivagar keeps its tooling in-tree: its own crates (the corpus gate, `elivagar-devkit`, datasets, and `elivagar-tools`, which installs the competitor tools) run through the generic `run`, and it measures through script benches (`brokkr bench`, including `brokkr bench planetiler` and `brokkr bench tilemaker`). Its host keys (`[<host>.tilegen.<name>]`, `output`, and the PBF entry's `locations_on_ways` and `force_sorted`) still load, and its script benches read them from the resolved view. Historical typed-command results live in the bench store as `legacy-` benches.
 
 ### nidhogg
 
@@ -120,7 +120,7 @@ brokkr visual creatine_products
 
 ## Sidecar profiler
 
-Every child a script bench measures (timing, hotpath, alloc) is sampled from `/proc/{pid}/stat`, `/proc/{pid}/io`, and `/proc/{pid}/status` at 100ms intervals, and the data is stored with the run in the bench store. The typed runs' trajectories stay in `.brokkr/sidecar.db` (gitignored - local to the machine that ran it).
+Every child a script bench measures (timing, hotpath, alloc) is sampled from `/proc/{pid}/stat`, `/proc/{pid}/io`, and `/proc/{pid}/status` at 100ms intervals, and the data is stored with the run in the bench store.
 
 The child process receives `BROKKR_MARKER_FIFO` env var pointing to a named pipe for application phase markers and counters. Markers are lines of the form `<timestamp_us> <name>`, counters are `<timestamp_us> @<name>=<value>`, every timestamp in microseconds since the spawned process started, which lines up approximately with the sample clock (not UNIX epoch; "The clock" in `brokkr man measure`); a harness running several calls in one process tags either with its call, `<timestamp_us> %<call_id> ...`, and `brokkr sidecar <uuid> --call <call_id>` reads one call's stream (see "Marker & counter rules" in `brokkr man measure`; a tagged body starting `@@` or `!` is reserved for a call sink's sealing and terminal records). Markers are point-in-time bookmarks - the protocol has no notion of spans or pairs. `--durations` and `--phase` read pair spans from a `FOO_START` / `FOO_END` convention if the emitter happens to follow it; nothing else assumes that structure.
 
@@ -130,7 +130,7 @@ Sidecar data is stored even when the child is OOM-killed - the `/proc` trajector
 
 ### Querying sidecar data
 
-A UUID prefix is required (except for `--compare`) - use `brokkr results` to find one. The `dirty` pseudo-UUID resolves to the most recent typed run that filed no results row; each earlier one keeps its own id.
+A UUID prefix is required (except for `--compare`) - use `brokkr results` to find one.
 
 ```
 brokkr sidecar <uuid>                              # per-phase summary (default view)
@@ -147,7 +147,6 @@ brokkr sidecar <uuid> --stalls                     # *_wait_ns counter stall att
 brokkr sidecar <uuid> --stat anon                  # min/max/avg/p50/p95 for a field
 brokkr sidecar <uuid> --stat anon --phase STAGE2   # per-phase stat
 brokkr sidecar --compare <uuid_a> <uuid_b>         # phase-aligned comparison
-brokkr sidecar dirty --stat anon                   # inspect last failed/dirty run
 brokkr sidecar <bench-uuid> --run 2 --child 0      # a script-bench run: one child of an iteration
 brokkr sidecar --compare <uuid_a>/0/1 <uuid_b>     # a bench side may name ITER/CHILD
 ```
@@ -168,60 +167,34 @@ Both conventions are additive - projects can opt in incrementally. Existing emis
 
 The marker and counter conventions are described here as the durable contract; [`LLM.md`](LLM.md) has broader project history.
 
-## Results database
+## Results
 
-Query stored benchmarks with `brokkr results`:
+Query stored script-bench runs with `brokkr results`. It reads the bench
+store: the configured results server, else the per-user
+`$XDG_DATA_HOME/brokkr/bench.db`.
 
 ```
-brokkr results                                      # table of last 20 results
+brokkr results                                      # table of the last 20 runs
 brokkr results 0b74fb6f                             # look up by UUID prefix
-brokkr results --command read                       # last 20 matching 'read'
-brokkr results --commit a65a                        # filter by commit
-brokkr results --mode hotpath                       # filter by measurement mode
-brokkr results --grep pipelined                     # substring-match cli_args + brokkr_args
-brokkr results --grep apply-changes --grep uring --grep zstd:1   # stack --grep: AND across terms
-brokkr results --grep apply-changes --grep-v uring  # exclude: the arm WITHOUT io_uring
-brokkr results --dataset europe                     # filter by dataset (substring on input file)
-brokkr results --command tags-filter --dataset eu   # combine filters
-brokkr results --meta merged_cache=miss             # filter by runtime-observation metadata key
-brokkr results --command diff-snapshots --grep 'format osc'     # osc-only diff-snapshots runs
-brokkr results --meta merged_cache=miss --command diff           # cold-cache diff runs only
+brokkr results 0b74fb6f --json                      # one run as a JSON document
+brokkr results --command read                       # bench name substring
+brokkr results --commit a65a                        # filter by commit prefix
+brokkr results --param dataset=denmark              # filter by a bound param
+brokkr results --env PBFHOGG_USE_NEW_PATH=1         # filter by a captured env var
+brokkr results --grep apply-changes --grep-v uring  # invocation substrings, AND / exclude
 brokkr results --compare a65a 911c                  # compare two commits side-by-side
+brokkr results --invocation 3f2c                    # summarize a --rounds invocation
 ```
 
-Columns that drive the filters:
+`--grep-v` is the negative form: repeatable, and a run is excluded if it
+matches **any** term (`--grep` ANDs, `--grep-v` ORs). It's the only way to
+select an A/B arm defined by an *absent* flag.
 
-- `command` - the bare subcommand id (`read`, `cat`, `diff-snapshots`, `tilegen`, ... on historical rows); no `bench `/`hotpath ` prefix.
-- `mode` - the measurement mode only (`bench` / `hotpath` / `alloc`).
-- `cli_args` - literal subprocess argv. Every flag and axis the user passed is here verbatim.
-- `brokkr_args` - literal `brokkr <...>` invocation the user typed. Same-column-dual-view, recorded so `--grep` can find either.
-- `meta.*` (via `--meta KEY=VALUE`) - runtime observations only: resolved paths, detected modes, cache hit/miss. Anything derivable from `cli_args` or `brokkr_args` is NOT duplicated here. `meta.` prefix is implicit; multiple `--meta` flags AND together; rows missing the requested key are silently excluded. Available keys depend on the command - e.g. historical pbfhogg `diff` rows carry `meta.merged_cache` + `meta.merged_cache_age_s`, and historical elivagar `tilegen` rows `meta.locations_on_ways_detected`; historical `meta.format`/`meta.index_type`/`meta.start_stage` keys were migrated out in v13 (they live in `cli_args` now).
-
-Use `--grep` for anything that's a flag/axis (`--grep zstd:1`, `--grep 'snapshot 20260411'`, `--grep 'index-type external'`). Use `--meta` for genuine runtime observations.
-
-`--grep-v` is the negative form: repeatable, and a row is excluded if it matches **any** term (`--grep` ANDs, `--grep-v` ORs). It's the only way to select an A/B arm defined by an *absent* flag - `--grep uring` finds the ON arm, but the OFF arm has no distinguishing token to match, so it needs `--grep-v uring`. Both are literal substring matches (`%` and `_` are not wildcards), and both apply to `--compare` as well as the row listing.
-
-`brokkr results <uuid>` additionally shows what a table row can't: the per-iteration walls of a `--bench N` run in execution order, and the `prev.*` pairs naming what ran immediately before. `--compare A B` annotates a pair with a `host:` line when the two runs saw different available memory, governor, or kernel.
-
-The `dataset` column in the output table is the first dash-separated component of the input filename - `europe-20260301-seq4714-with-indexdata.osm.pbf` renders as `europe`. This is a display heuristic: filtering via `--dataset` always substring-matches the full `input_file` column, so filters still work even when the short name collapses distinct datasets (e.g. a hypothetical `europe-west` would display as `europe`). The full filename and size are shown in the single-result detail view (`brokkr results <uuid>`) as the `input` field.
-
-The compare view shows timing, output size, peak RSS, rewrite ratio, and blob distribution columns as applicable. Hotpath comparisons include function-level timing diffs.
-
-### Invalidating results
-
-A benchmark run under the wrong pretences (wrong dataset, wrong features, wrong git state, interrupted sidecar, ...) produces numbers that will skew every future comparison. `brokkr invalidate` hard-deletes such runs from both `.brokkr/results.db` (runs + `run_distribution` + `run_iterations` + `run_kv` + `hotpath_functions` + `hotpath_threads`; every row of a library measurement's group, which shares one UUID; the content-addressed `library_documents` stay) and `.brokkr/sidecar.db` (samples, markers, summary, counters, sink records, call boundaries, meta, and any `sidecar_latest` pointer rows like `dirty` that resolve to a deleted UUID).
-
-Dry-run by default - the command prints each matched UUID and tags whether sidecar data is present, then exits. Pass `-f` / `--force` to actually delete.
-
-```
-brokkr invalidate 0b74fb6f              # preview by UUID prefix
-brokkr invalidate 0b74fb6f -f           # perform
-brokkr invalidate --commit a65a         # preview every run on matching commits
-brokkr invalidate --commit a65a -f      # perform
-brokkr invalidate dirty -f              # nuke the last dirty/failed run's sidecar
-```
-
-Sidecar-only UUIDs (dirty-tree or failed runs with no results DB row) are picked up too, so a single invalidate call cleans both sides. Deletions in `.brokkr/results.db` should be committed like any other change to that file - git history preserves the audit trail.
+A wrong run is never deleted. Marks stored beside the runs hide it instead:
+`--invalidate UUID --reason TEXT` (undo with `--revalidate`), `--retire NAME
+--reason TEXT` for a whole bench (undo with `--unretire`), and `--rename OLD
+NEW`. `--hidden` shows hidden runs too. See `brokkr man results` for the
+filters, the views and the marks.
 
 ## Quick runtime timing
 

@@ -63,7 +63,7 @@ pub(crate) use iteration::{
     Call, ITERATION_DIR_PREFIX, Iteration, NameArea, Names, Preview, Spool, SpoolStream,
     one_component,
 };
-pub(crate) use launch::{LaunchSpec, PRIVATE_DIR_PLACEHOLDER, ReadHold, hold_reads};
+pub(crate) use launch::{LaunchSpec, ReadHold, hold_reads};
 pub(crate) use store::Access;
 
 use std::path::Path;

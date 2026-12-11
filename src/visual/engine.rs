@@ -251,8 +251,7 @@ pub(crate) fn validate_approval_origin(
 }
 
 /// Open a subject's visual store. The opener is handed the project state,
-/// which names both the store and the legacy `results.db` whose tables are
-/// the source of the one-time import.
+/// which names the store.
 pub(crate) fn open_visual_db<T>(
     project_root: &Path,
     open: impl FnOnce(&ProjectState) -> Result<T, DevError>,

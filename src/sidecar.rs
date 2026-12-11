@@ -142,10 +142,9 @@ pub(crate) struct SampleField {
     pub name: &'static str,
 }
 
-/// Define the sample shape and all derived field/storage views together.
-/// The aliases are the public `--fields`/JSON names; the Rust names are also
-/// the SQLite column names. Keeping these pairs here lets the database and
-/// formatter derive their projections from the same list.
+/// Define the sample shape and its field views together. The aliases are the
+/// public `--fields`/JSON names; the Rust names are the bench store's sample
+/// column names, which a test holds equal.
 macro_rules! define_sample {
     ($($field:ident => $name:literal;)+) => {
         /// A single point-in-time sample of process metrics from `/proc`.
@@ -162,6 +161,12 @@ macro_rules! define_sample {
         ];
 
         impl Sample {
+            /// The Rust names of the stamp and every measured field, in
+            /// order: the bench store's sample columns.
+            #[cfg(test)]
+            pub(crate) const FIELD_NAMES: &[&str] =
+                &["timestamp_us", $(stringify!($field)),*];
+
             pub(crate) fn field_value(&self, name: &str) -> Option<i64> {
                 match name {
                     "i" => Some(i64::from(self.sample_idx)),
@@ -170,36 +175,6 @@ macro_rules! define_sample {
                 }
             }
 
-            pub(crate) fn db_column_names() -> Vec<&'static str> {
-                vec!["sample_idx", "timestamp_us", $(stringify!($field),)*]
-            }
-
-            pub(crate) fn db_column_definitions() -> Vec<String> {
-                vec![
-                    "sample_idx INTEGER NOT NULL".to_owned(),
-                    "timestamp_us INTEGER NOT NULL".to_owned(),
-                    $(format!("{} INTEGER", stringify!($field)),)*
-                ]
-            }
-
-            #[cfg(test)]
-            pub(crate) fn db_values(&self) -> Vec<rusqlite::types::Value> {
-                vec![
-                    rusqlite::types::Value::Integer(i64::from(self.sample_idx)),
-                    rusqlite::types::Value::Integer(self.timestamp_us),
-                    $(rusqlite::types::Value::Integer(self.$field),)*
-                ]
-            }
-
-            pub(crate) fn from_db_row(
-                row: &rusqlite::Row<'_>,
-            ) -> rusqlite::Result<Self> {
-                Ok(Self {
-                    sample_idx: row.get("sample_idx")?,
-                    timestamp_us: row.get("timestamp_us")?,
-                    $($field: row.get(stringify!($field))?,)*
-                })
-            }
         }
     };
 }
@@ -768,12 +743,6 @@ pub struct SidecarData {
     pub(crate) records: Vec<Record>,
     /// The call ids tagged records named, kept or not.
     pub(crate) calls_seen: CallCensus,
-    /// Each library call's boundaries and its sink's own account, from its
-    /// call document; empty for every other capture, whose call streams have
-    /// no known boundary. Read only by the test writer that seeds sidecar.db
-    /// for its readers.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) calls: Vec<CallSpan>,
     /// The termination cause assigned by the child supervisor.
     pub ending: Ending,
     pub summary: SidecarSummary,
@@ -788,7 +757,6 @@ impl SidecarData {
             cpu_tick_hz: None,
             records,
             calls_seen: CallCensus::default(),
-            calls: Vec::new(),
             ending: Ending::Exited(0),
             summary: SidecarSummary {
                 loss: CaptureLoss::default(),
@@ -1717,7 +1685,6 @@ impl OpenCapture {
                 cpu_tick_hz: self.cpu_tick_hz,
                 records: capture.records,
                 calls_seen: capture.calls_seen,
-                calls: Vec::new(),
                 ending: run.ending,
                 summary: SidecarSummary {
                     loss: capture.loss,

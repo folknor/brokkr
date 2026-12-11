@@ -1,11 +1,9 @@
 //! Pretty-print hotpath profiling data as column-aligned tables for the
-//! typed results and the script-bench results views.
+//! script-bench results views.
 
 use std::collections::{BTreeSet, HashMap};
 
-use crate::db::{
-    HotpathData, HotpathFunction, HotpathThread, KvPair, KvValue, Percentile, Quantity,
-};
+use crate::hotpath::{HotpathData, HotpathFunction, HotpathThread, Percentile, Quantity};
 
 /// Functions shown per section when the caller does not choose.
 pub const DEFAULT_TOP: usize = 10;
@@ -26,7 +24,7 @@ impl HotpathLoss {
     }
 }
 
-/// The common display input for stored typed rows and decoded bench reports.
+/// The display input: a decoded report and what decoding it dropped.
 pub(crate) struct HotpathView<'a> {
     pub(crate) data: &'a HotpathData,
     pub(crate) loss: HotpathLoss,
@@ -45,8 +43,9 @@ impl<'a> HotpathView<'a> {
     fn function_sections(&mut self) -> [Vec<&'a HotpathFunction>; 2] {
         let mut timing = Vec::new();
         let mut alloc = Vec::new();
-        // Historical typed rows are hydrated separately. Filter them here
-        // while keeping their display-only quantities readable.
+        // A data set built outside the parser can hold rows with nothing to
+        // show. Filter them here while keeping display-only quantities
+        // readable.
         let data = self.data;
         for function in &data.functions {
             if !function.has_display_data() {
@@ -218,19 +217,16 @@ fn format_threads_table(out: &mut String, threads: &[&HotpathThread]) {
     format_table(out, &headers, &rows, 2);
 }
 
-fn thread_annotation(summary: &[KvPair]) -> String {
+fn thread_annotation(summary: &[(String, String)]) -> String {
     let mut parts = Vec::new();
     for (key, label) in [
-        ("threads.rss_bytes", "RSS"),
-        ("threads.total_alloc_bytes", "Alloc"),
-        ("threads.total_dealloc_bytes", "Dealloc"),
-        ("threads.alloc_dealloc_diff", "Diff"),
+        ("rss_bytes", "RSS"),
+        ("total_alloc_bytes", "Alloc"),
+        ("total_dealloc_bytes", "Dealloc"),
+        ("alloc_dealloc_diff", "Diff"),
     ] {
-        if let Some(kv) = summary.iter().find(|kv| kv.key == key) {
-            let value = match &kv.value {
-                KvValue::Text(text) => display_cell(text),
-                other => display_cell(&other.to_string()),
-            };
+        if let Some((_, text)) = summary.iter().find(|(name, _)| name == key) {
+            let value = display_cell(text);
             if !value.trim().is_empty() {
                 parts.push(format!("{label}: {value}"));
             }
@@ -446,7 +442,6 @@ mod tests {
         clippy::useless_vec
     )]
     use super::*;
-    use crate::db::{HotpathData, HotpathFunction};
 
     fn q(value: &str) -> Quantity {
         Quantity::parse(value).expect("valid metric")
@@ -1024,7 +1019,7 @@ mod tests {
             })
             .collect();
         data.thread_summary
-            .push(KvPair::text("threads.rss_bytes", long_value.clone()));
+            .push(("rss_bytes".to_owned(), long_value.clone()));
 
         let shown = format_hotpath_report(&data, 0).expect("legacy report");
         assert!(shown.contains("1.2ms"));

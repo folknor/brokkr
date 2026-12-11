@@ -1,7 +1,6 @@
 //! `brokkr results` over the bench store: the current project's script-bench
-//! runs, listed, looked up by uuid and compared between two commits, beside
-//! the typed rows of `results.db` (`docs/commands/results.md`, Script
-//! benches). The store answers the queries (`store::RunFilter`), locally or
+//! runs, listed, looked up by uuid and compared between two commits
+//! (`docs/commands/results.md`). The store answers the queries (`store::RunFilter`), locally or
 //! on the results server the user-wide config names (`super::remote`); this
 //! module maps `results`' filters onto them and renders what comes back.
 //!
@@ -46,9 +45,6 @@ pub(crate) struct BenchFilter {
     pub(crate) params: Vec<(String, store::ParamMatch)>,
     pub(crate) grep: Vec<String>,
     pub(crate) grep_v: Vec<String>,
-    /// A filter no bench run can answer (`--mode`, `--dataset`, `--meta`)
-    /// was given, so every bench run is excluded.
-    pub(crate) excluded: bool,
     /// `--hidden`: retired and invalidated runs are listed and compared too.
     pub(crate) hidden: bool,
     pub(crate) limit: usize,
@@ -391,9 +387,6 @@ impl BenchReader {
 
     /// The newest runs the filter selects, at most `filter.limit`.
     pub(crate) fn table(&self, filter: &BenchFilter) -> Result<Listing, DevError> {
-        if filter.excluded {
-            return Ok(Listing::default());
-        }
         if let Some(commit) = &filter.commit {
             require_prefix(commit, "commit")?;
         }
@@ -455,10 +448,8 @@ impl BenchReader {
         // run published between the two is in neither.
         let unfiltered = self.select_at(&unfiltered, None)?;
         let candidates = unfiltered.uuids.len();
-        let mut uuids = if filter.excluded {
-            Vec::new()
-        } else {
-            self.select_at(
+        let mut uuids = self
+            .select_at(
                 &RunFilter {
                     uuid_prefix: Some(prefix.to_owned()),
                     hidden: true,
@@ -466,8 +457,7 @@ impl BenchReader {
                 },
                 Some(unfiltered.revision),
             )?
-            .uuids
-        };
+            .uuids;
         let omitted = uuids.len().saturating_sub(filter.limit);
         uuids.truncate(filter.limit);
         let elsewhere = if candidates == 0 {
@@ -526,13 +516,6 @@ impl BenchReader {
     ) -> Result<Comparison, DevError> {
         require_prefix(commit_a, "commit")?;
         require_prefix(commit_b, "commit")?;
-        if filter.excluded {
-            return Ok(Comparison {
-                a: Vec::new(),
-                b: Vec::new(),
-                marks: store::MarkView::default(),
-            });
-        }
         // The second side is pinned to the first's revision, so both see one
         // history of runs and marks.
         let side = |commit: &str,
@@ -603,7 +586,7 @@ fn hidden_detail(kind: &str, origin: &store::MarkOrigin) -> String {
         timestamp(origin.at_unix_ms),
         origin.hostname,
         origin.reason,
-        crate::db::short_uuid(&origin.uuid)
+        crate::uuid::short_uuid(&origin.uuid)
     )
 }
 
@@ -673,8 +656,7 @@ fn short_commit(run: &StoredRun) -> String {
     }
 }
 
-/// A run's start as `YYYY-MM-DD HH:MM:SS` UTC, the form `results.db` rows
-/// carry.
+/// A run's start as `YYYY-MM-DD HH:MM:SS` UTC.
 pub(crate) fn timestamp(unix_ms: i64) -> String {
     let secs = unix_ms.div_euclid(1000);
     let rem = secs.rem_euclid(86_400);
@@ -692,7 +674,7 @@ pub(crate) fn timestamp(unix_ms: i64) -> String {
 
 const MAX_HOTPATH_FALLBACK_BYTES: usize = 2048;
 
-/// Render `record.hotpath` with the typed rows' printer. When it holds no
+/// Render `record.hotpath` with the hotpath printer. When it holds no
 /// recognizable report, return the compact JSON if it fits the display limit.
 fn hotpath_report(
     record: &serde_json::Map<String, serde_json::Value>,
@@ -700,7 +682,7 @@ fn hotpath_report(
 ) -> Option<Result<String, String>> {
     let value = record.get("hotpath")?;
     Some(
-        crate::db::hotpath_data_from_json(value)
+        crate::hotpath::hotpath_data_from_json(value)
             .and_then(|data| crate::hotpath_fmt::format_hotpath_report(&data, top))
             .ok_or_else(|| {
                 let mut json = [0; MAX_HOTPATH_FALLBACK_BYTES];

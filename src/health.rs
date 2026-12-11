@@ -124,15 +124,18 @@ pub(crate) fn state_stores(state_root: &Path) -> Vec<Store> {
             path: state.artifacts_dir(),
             remedy: "brokkr clean".into(),
         },
+        // Retired: nothing reads or writes them. Their history moved to the
+        // bench store, and they stay until the user archives or deletes them.
         Store {
             name: "results.db",
             path: state.results_db(),
-            remedy: "no pruning: the benchmark record".into(),
+            remedy: "retired typed history nothing reads; delete by hand once archived".into(),
         },
         Store {
             name: "sidecar.db",
             path: state.sidecar_db(),
-            remedy: "no pruning: the profiler record".into(),
+            remedy: "retired typed sidecar history nothing reads; delete by hand once archived"
+                .into(),
         },
         Store {
             name: "check-logs",
@@ -229,11 +232,11 @@ fn user_stores() -> Vec<Store> {
             crate::user_dirs::worktrees(),
             "brokkr clean --worktrees, from each checkout",
         ),
-        // Retained backups still occupy space that env and check report.
+        // Retired with sidecar.db; still occupies space env and check report.
         (
             "sidecar-backups",
             crate::user_dirs::sidecar_backups_dir(),
-            "no pruning: retained typed sidecar backups; delete by hand",
+            "retired typed sidecar backups nothing reads; delete by hand",
         ),
         (
             "history.db",

@@ -2,8 +2,8 @@
 
 `brokkr bench NAME` runs a script bench, a `[bench.NAME]` table in
 brokkr.toml (`brokkr man bench-config`), and stores the run in your per-user
-bench store. `brokkr results` reads that store (`brokkr man results`, Script
-benches): the local file, or the results server your user-wide config names
+bench store. `brokkr results` reads that store (`brokkr man results`,
+Store): the local file, or the results server your user-wide config names
 (`results_server`, `brokkr man config`). pbfhogg's benchmarks use this
 command; its answer checking runs through its own `pbfhogg-verify` binary
 (`brokkr man run`).
@@ -677,7 +677,7 @@ competitors by the keys their params bound:
 Every competitor must have exactly one cell in every workload, else brokkr
 refuses the invocation. Matched by key isn't matched by content: two benches
 may resolve one key to different files, which the summary names (`brokkr
-man results`, Script benches).
+man results`, Invocation).
 
 Workloads run one after another. Within one, rounds run one after another,
 each round running every competitor once back to back: in competitor order
@@ -1040,8 +1040,8 @@ FIFO's `@` counter or `%` call-tag form. It may be a span end such as
 `PASS1_END` or a point marker such as `LOADED`, matched exactly. brokkr ends
 the child, its whole process group, once it sees the first marker of that
 name on the child's own marker stream; a call-tagged marker never stops it.
-Unlike `--stop`, a bare `FOO` never falls back to `FOO_END`, so a name
-matches one marker, and the `-FOO` shorthand is refused.
+A bare `FOO` never falls back to `FOO_END`, so a name matches one marker,
+and a `-FOO` shorthand is refused.
 
 The result then has `stopped_at`, that name, and no `exit` or `signal`. The
 marker wins over whatever the child did after it, a nonzero exit included,
@@ -1182,7 +1182,7 @@ only its instrumented stage.
 
 `record.hotpath` is the script's own, and brokkr never fills it. A script
 can set it to `r.hotpath` to render the report beside the record. See
-`brokkr man results script-benches-hotpath-reports` for how brokkr shows
+`brokkr man results hotpath-reports` for how brokkr shows
 an unreadable report.
 
 ## Files

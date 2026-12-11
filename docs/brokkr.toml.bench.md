@@ -20,8 +20,7 @@ brokkr uses the tables in these places:
   it. The phase also runs the contract tests `bench_tests` holds against
   virtual hosts.
 - `brokkr bench NAME` runs one bench and stores the run (`brokkr man bench`).
-- `brokkr results` reads the stored runs (`brokkr man results`, Script
-  benches).
+- `brokkr results` reads the stored runs (`brokkr man results`).
 
 Every refusal this page lists happens when the config loads, for every
 command, so brokkr names a mistake in a bench table before anything is

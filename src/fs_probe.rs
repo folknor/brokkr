@@ -9,8 +9,8 @@ use std::os::unix::fs::{FileTypeExt as _, OpenOptionsExt as _};
 use std::path::Path;
 
 pub(crate) use brokkr_fs_regular::{
-    LeafSymlinks, PathPin, Pinned, ProcCandidate, ProcRoot, is_not_pinned, is_over_limit,
-    open_regular, read_regular,
+    LeafSymlinks, PathPin, Pinned, ProcCandidate, ProcRoot, is_over_limit, open_regular,
+    read_regular,
 };
 
 /// Open a text input without waiting for a FIFO writer. Some text inputs

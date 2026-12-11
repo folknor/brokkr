@@ -9,7 +9,8 @@
 //! structs each `Args` impl builds its own arguments in its own frame.
 
 use super::validation::{
-    parse_param_filter, validate_env_kv, validate_meta_filter, validate_since, validate_test_name,
+    parse_param_filter, validate_env_kv, validate_key_value_filter, validate_since,
+    validate_test_name,
 };
 use clap::{ArgGroup, Args, Parser, Subcommand};
 
@@ -267,21 +268,19 @@ In depth: `brokkr man clippy`."
     #[command(
         display_order = 3,
         long_about = "\
-Query benchmark results from .brokkr/results.db, and this project's
-script-bench runs from the per-user bench store, listed after the typed rows.
+Query this project's script-bench runs in the bench store: the configured
+results server, else the per-user bench.db.
 
 Examples:
-  brokkr results                                    # last 20 results
-  brokkr results --command read                     # last 20 matching 'read'
+  brokkr results                                    # last 20 runs
+  brokkr results --command read                     # last 20 of benches matching 'read'
   brokkr results 0b74fb6f                           # look up by UUID prefix
   brokkr results --commit a65a                      # filter by commit prefix
   brokkr results --command check                    # substring: check-refs, check-ids, ...
-  brokkr results --mode hotpath                     # filter by measurement mode
-  brokkr results --dataset europe                   # filter by dataset (substring match on input file)
-  brokkr results --command tags-filter --dataset eu # combine filters
+  brokkr results --param dataset=denmark            # runs with that param
+  brokkr results --command cat --param dataset=eu   # combine filters
   brokkr results --compare a65a 911c                # compare two commits
-  brokkr results --compare a65a 911c --mode bench   # compare, filtered
-  brokkr results --param dataset=denmark            # script-bench runs with that param
+  brokkr results --compare a65a 911c --command cat  # compare, filtered
   brokkr results --retire old-cat --reason \"replaced by cat\"  # hide a bench's runs
   brokkr results --unretire old-cat                 # show them again
   brokkr results --invalidate 3f2a --reason \"noisy host\"  # hide one run
@@ -299,8 +298,8 @@ In depth: `brokkr man results`."
             .args(["retire", "unretire", "invalidate", "revalidate", "rename"])
             .multiple(false)
             .conflicts_with_all([
-                "query", "commit", "compare", "command", "mode", "dataset", "meta", "env",
-                "param", "grep", "grep_v", "limit", "top", "hidden", "invocation",
+                "query", "commit", "compare", "command", "env", "param", "grep", "grep_v",
+                "limit", "top", "hidden", "invocation",
             ])
     ))]
     // The marks that carry a reason.
@@ -310,20 +309,16 @@ In depth: `brokkr man results`."
     #[command(
         display_order = 4,
         long_about = "\
-Query sidecar data from script-bench runs and stored typed history. Use
-`brokkr results` to find a UUID prefix. Supply the prefix or use
-`--compare UUID_A UUID_B`.
+Query sidecar data from script-bench runs. Use `brokkr results` to find a
+UUID prefix. Supply the prefix or use `--compare UUID_A UUID_B`.
 
-For a script bench, `--run N|all` selects iterations and `--child N`
-selects a child. The default iteration is the result's iteration, or the
-last iteration if the run has no result. For typed history, `--run N|all`
-selects runs within the session and defaults to its best run. The `dirty`
-alias names the latest typed session that has no results.db row.
+`--run N|all` selects iterations and `--child N` selects a child. The
+default iteration is the result's iteration, or the last iteration if the
+run has no result.
 
 Examples:
   brokkr sidecar <uuid>                               # per-phase summary (default view)
-  brokkr sidecar dirty                                # latest typed session with no results row
-  brokkr sidecar <uuid> --human                       # same, as a fixed-width table
+  brokkr sidecar <uuid> --human                      # same, as a fixed-width table
   brokkr sidecar <uuid> --samples                     # raw /proc sample stream (JSONL)
   brokkr sidecar <uuid> --samples --phase STAGE2      # samples within a marker phase
   brokkr sidecar <uuid> --markers                     # raw marker events (JSONL)
@@ -341,9 +336,9 @@ In depth: `brokkr man measure`.",
     /// Clean build artifacts and scratch data.
     ///
     /// Removes only what brokkr created, identified by a brokkr-designated
-    /// directory or a constructed canonical name. The measurement stores
-    /// (results.db, sidecar.db, history.db, and a gate.db left in
-    /// `.brokkr/ratatoskr/`) are permanently out of scope.
+    /// directory or a constructed canonical name. Stored history (history.db,
+    /// the retired results.db and sidecar.db, and a gate.db left in
+    /// `.brokkr/ratatoskr/`) is permanently out of scope.
     ///
     /// In depth: `brokkr man clean`.
     #[command(display_order = 5)]
@@ -483,25 +478,6 @@ Examples:
   brokkr history --slow 10000           # commands that took >10s"
     )]
     History(HistoryCmd),
-    /// Delete results and sidecar data by UUID or commit prefix
-    #[command(
-        display_order = 8,
-        long_about = "\
-Delete rows from .brokkr/results.db (runs + FK children) and
-.brokkr/sidecar.db (samples, markers, summary, counters, meta, latest)
-matching a UUID prefix or commit prefix. Useful when a benchmark was
-run under wrong pretences and the numbers are garbage.
-
-Dry-run by default: lists the rows that would be deleted. Pass -f
-to actually delete.
-
-Examples:
-  brokkr invalidate 0b74fb6f           # preview deletion by UUID prefix
-  brokkr invalidate 0b74fb6f -f        # perform deletion
-  brokkr invalidate --commit a65a      # preview: every row on commit a65a...
-  brokkr invalidate --commit a65a -f   # perform"
-    )]
-    Invalidate(InvalidateCmd),
     /// Run visual tests against reference artifacts.
     ///
     /// In depth: `brokkr man visual`.
@@ -1132,62 +1108,42 @@ pub(crate) struct ResultsCmd {
     /// prefix: each competitor's median and per-round sign, and every
     /// planned cell without a result. Takes no filter, limit or --hidden.
     #[arg(long, value_name = "ID", conflicts_with_all = [
-        "query", "commit", "compare", "command", "mode", "dataset", "meta", "env",
-        "param", "grep", "grep_v", "top", "limit", "hidden",
+        "query", "commit", "compare", "command", "env", "param", "grep", "grep_v", "top",
+        "limit", "hidden",
     ])]
     pub(crate) invocation: Option<String>,
 
-    /// Filter by command (substring match, e.g. "check" matches "check-refs")
+    /// Filter by bench name (substring match, e.g. "check" matches
+    /// "check-refs")
     #[arg(long)]
     pub(crate) command: Option<String>,
 
-    /// Filter by measurement mode (substring match; exact values are
-    /// `bench`, `hotpath`, `alloc`). `--variant` accepted as a legacy
-    /// alias for muscle memory from the pre-rename days.
-    #[arg(long, alias = "variant")]
-    pub(crate) mode: Option<String>,
-
-    /// Filter by dataset (substring match on input filename, e.g. "europe"
-    /// or "eu" matches "europe-20260301-seq4714-with-indexdata.osm")
-    #[arg(long)]
-    pub(crate) dataset: Option<String>,
-
-    /// Filter by metadata key=value (multiple allowed, AND semantics).
-    /// The key is the user-facing name without the `meta.` prefix
-    /// (e.g. `--meta format=osc` matches rows with `meta.format = "osc"`).
-    /// Rows missing the key are silently excluded.
-    #[arg(long, value_parser = validate_meta_filter)]
-    pub(crate) meta: Vec<String>,
-
     /// Filter by captured env var KEY=VALUE (multiple allowed, AND
-    /// semantics). Keys are bare env var names (no `env.` prefix),
-    /// e.g. `--env PBFHOGG_USE_NEW_PATH=1`. Rows without the key
-    /// are excluded - use an explicit baseline value (e.g. `=0`)
-    /// on the off runs rather than relying on absence.
-    #[arg(long, value_parser = validate_meta_filter)]
+    /// semantics). Keys are bare env var names, e.g.
+    /// `--env PBFHOGG_USE_NEW_PATH=1`. Runs without the key are excluded -
+    /// use an explicit baseline value (e.g. `=0`) on the off runs rather
+    /// than relying on absence.
+    #[arg(long, value_parser = validate_key_value_filter)]
     pub(crate) env: Vec<String>,
 
-    /// Filter script-bench runs by a bound param, NAME=VALUE (multiple
-    /// allowed, AND semantics). Use a key or JSON string for a scalar,
-    /// and comma-separated keys or a JSON array for an ordered collection.
-    /// Typed rows carry no params, so this excludes all of them.
+    /// Filter by a bound param, NAME=VALUE (multiple allowed, AND
+    /// semantics). Use a key or JSON string for a scalar, and
+    /// comma-separated keys or a JSON array for an ordered collection.
     #[arg(long, value_parser = parse_param_filter)]
     pub(crate) param: Vec<(String, brokkr_bench_store::ParamMatch)>,
 
-    /// Substring match against the run's invocation: the subprocess
-    /// invocation (`cli_args`), the brokkr invocation (`brokkr_args`), or a
-    /// captured env var as `NAME=VALUE`. Repeatable - each `--grep` must
-    /// match (AND). `git log --grep` style. E.g. `--grep apply-changes
-    /// --grep zstd:1 --grep uring` to find apply-changes runs that used
-    /// both zstd:1 and io_uring, or `--grep LAYER_STATS=1` for an
-    /// env-gated arm. Use `--env` for an exact key=value match.
+    /// Substring match against the run's invocation: brokkr's argv, a
+    /// child's argv or environment additions, or a captured env var as
+    /// `NAME=VALUE`. Repeatable - each `--grep` must match (AND).
+    /// `git log --grep` style. E.g. `--grep zstd:1 --grep uring` finds runs
+    /// that used both, and `--grep LAYER_STATS=1` an env-gated arm. Use
+    /// `--env` for an exact key=value match.
     #[arg(long)]
     pub(crate) grep: Vec<String>,
 
-    /// Inverse of `--grep`: exclude rows whose invocation contains the
-    /// term, across the same three sources (`cli_args`, `brokkr_args`,
-    /// captured env). Repeatable - a row is excluded if it matches ANY term.
-    /// Composes with `--grep`. The A/B case: `--grep apply-changes
+    /// Inverse of `--grep`: exclude runs whose invocation contains the
+    /// term, across the same sources. Repeatable - a run is excluded if it
+    /// matches ANY term. Composes with `--grep`. The A/B case: `--grep zstd
     /// --grep-v uring` selects the arm distinguished only by an absent
     /// flag, which `--grep` alone cannot express.
     #[arg(long = "grep-v")]
@@ -1198,12 +1154,11 @@ pub(crate) struct ResultsCmd {
     /// filter, and the whole run is printed, so `--top` and `--limit` are
     /// refused too (clap ignores their defaults when checking conflicts).
     #[arg(long, requires = "query", conflicts_with_all = [
-        "command", "mode", "dataset", "meta", "env", "param", "grep", "grep_v", "hidden",
-        "top", "limit",
+        "command", "env", "param", "grep", "grep_v", "hidden", "top", "limit",
     ])]
     pub(crate) json: bool,
 
-    /// Maximum rows or comparison pairs per store
+    /// Maximum runs or comparison pairs shown
     #[arg(long, short = 'n', default_value_t = DEFAULT_RESULTS_LIMIT)]
     pub(crate) limit: usize,
 
@@ -1305,15 +1260,15 @@ pub(crate) struct SidecarCmd {
     #[arg(long)]
     pub(crate) human: bool,
 
-    /// Show a specific run index (0-based), or "all" for all runs. Defaults to the best run.
-    /// For a script-bench run, the iteration: by default its result's, or
-    /// the last one for a run without a result. Refused with --compare.
+    /// Show a specific iteration (0-based), or "all" for every iteration.
+    /// Defaults to the result's iteration, or the last one for a run without
+    /// a result. Refused with --compare.
     #[arg(long, conflicts_with = "compare")]
     pub(crate) run: Option<String>,
 
-    /// For a script-bench run, the child (0-based, launch order) of each
-    /// selected iteration. Defaults to the iteration's only child; needed
-    /// when it launched several. Refused for a typed run.
+    /// The child (0-based, launch order) of each selected iteration.
+    /// Defaults to the iteration's only child; needed when it launched
+    /// several.
     #[arg(long, value_name = "N", conflicts_with = "compare")]
     pub(crate) child: Option<usize>,
 
@@ -1584,26 +1539,6 @@ pub(crate) struct HistoryCmd {
     /// Show all entries (ignores -n)
     #[arg(long, conflicts_with = "id")]
     pub(crate) all: bool,
-}
-
-// `brokkr invalidate`'s arguments; see `Command::Invalidate`.
-#[derive(Args)]
-pub(crate) struct InvalidateCmd {
-    /// UUID prefix to invalidate (mutually exclusive with --commit)
-    #[arg(
-        value_name = "UUID",
-        conflicts_with = "commit",
-        required_unless_present = "commit"
-    )]
-    pub(crate) uuid: Option<String>,
-
-    /// Commit hash prefix - invalidate every result rooted at matching commits
-    #[arg(long)]
-    pub(crate) commit: Option<String>,
-
-    /// Actually delete (without this flag, the command is a dry-run)
-    #[arg(short = 'f', long)]
-    pub(crate) force: bool,
 }
 
 // `brokkr visual`'s arguments; see `Command::Visual`.

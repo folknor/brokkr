@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use super::{Measurements, Outcome, Scope, TestWall, Work, micros};
 use crate::clean::layout::ProjectState;
 use crate::cli::CheckHistoryCmd;
-use crate::db::store::{Schema, Writable, read_existing, transaction};
+use crate::sqlite_store::{Schema, Writable, read_existing, transaction};
 use crate::error::DevError;
 use crate::git::Commit;
 use crate::output::{ConsoleSession, format_duration};
@@ -563,7 +563,7 @@ pub(crate) fn history(
     let Some(conn) = read_existing(&path)? else {
         return Ok(console.try_data_stdout("No check runtime history.")?);
     };
-    crate::db::store::pin(&conn)?;
+    crate::sqlite_store::pin(&conn)?;
     if SCHEMA.inspect(&conn)?.version == 0 {
         return Ok(console.try_data_stdout("No check runtime history.")?);
     }

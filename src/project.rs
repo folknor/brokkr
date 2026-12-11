@@ -202,8 +202,8 @@ pub(crate) fn detect_roots() -> Result<(ProjectRoot, BuildRoot), DevError> {
 ///
 /// - `project_root` is the directory that holds `brokkr.toml`. It anchors
 ///   everything brokkr *owns*: the `data/`/`scratch/`/`output/` trees and
-///   the `.brokkr/` state directory (`results.db`, `sidecar.db`, artefacts,
-///   worktree records). Persistent checkouts live in the user state directory.
+///   the `.brokkr/` state directory (artefacts, visual stores, worktree
+///   records). Persistent checkouts live in the user state directory.
 /// - `build_root` is the working directory, where git and cargo run.
 ///
 /// The two coincide in the common case (`brokkr.toml` in cwd) and differ

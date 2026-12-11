@@ -4,8 +4,10 @@ This page covers how brokkr stores script-bench runs, and the contract a
 writer, a reader and a results server share. The code is the
 `brokkr-bench-store` crate (`crates/bench-store/`). brokkr's side of it is `src/bench/evidence.rs`: where
 the file lives, turning a sidecar capture into evidence, and credential
-redaction. Typed-command history isn't here: it stays in each project's
-`.brokkr/results.db` and `.brokkr/sidecar.db`. The run document, Derived,
+redaction. The history of the retired typed measurement commands is here
+too, as `legacy-` benches (`docs/commands/results.md`, "Legacy history");
+brokkr no longer reads the per-project `.brokkr/results.db` and
+`.brokkr/sidecar.db` files they wrote. The run document, Derived,
 not submitted, Publication, Marks and Reading define the store itself; On
 the wire defines the results server protocol and brokkr's client; The
 migration chain defines the schema.

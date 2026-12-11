@@ -416,8 +416,8 @@ pub(super) fn executable_identity(identity: &ExecutableIdentity) -> String {
     }
 }
 
-/// Each captured report of `iterations`, rendered by the typed rows'
-/// printer under its stage, occurrence and iteration; one brokkr cannot
+/// Each captured report of `iterations`, rendered by the hotpath printer
+/// under its stage, occurrence and iteration; one brokkr cannot
 /// render is named instead.
 fn captures(out: &mut Vec<String>, run: &StoredRun, iterations: &[usize], top: usize) {
     for &idx in iterations {
@@ -432,7 +432,7 @@ fn captures(out: &mut Vec<String>, run: &StoredRun, iterations: &[usize], top: u
                 "hotpath {} #{} (iteration {idx})",
                 capture.stage, capture.occurrence
             );
-            let rendered = crate::db::hotpath_data_from_json(report)
+            let rendered = crate::hotpath::hotpath_data_from_json(report)
                 .and_then(|data| crate::hotpath_fmt::format_hotpath_report(&data, top));
             out.push(match rendered {
                 Some(report) => format!("{heading}\n{report}"),

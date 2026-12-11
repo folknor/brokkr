@@ -94,7 +94,7 @@ pub(super) fn run(
     args: &BenchArgs,
     intent: Intent<'_>,
     detection: &Detection,
-    invocation: &crate::db::RunInvocation,
+    invocation: &crate::run_invocation::RunInvocation,
     hold: Option<&super::LockGuard>,
 ) -> Result<(), DevError> {
     let mut planned = plan_invocation(console, args, intent, detection)?;
@@ -247,7 +247,7 @@ fn plan_invocation<'a>(
         .iter()
         .zip(&revisions.commits)
         .map(|(reference, commit)| {
-            let short = crate::db::short_uuid(commit.as_str());
+            let short = crate::uuid::short_uuid(commit.as_str());
             if commit.as_str().starts_with(&reference.to_ascii_lowercase()) {
                 short
             } else {
@@ -445,7 +445,7 @@ fn dry_run(
             build.target.as_deref().unwrap_or("[bin] default"),
             build.profile,
             build.features.join(", "),
-            crate::db::short_uuid(planned.revisions.commits[build.commit].as_str()),
+            crate::uuid::short_uuid(planned.revisions.commits[build.commit].as_str()),
             if planned.revisions.live {
                 ""
             } else {
@@ -460,7 +460,7 @@ fn dry_run(
             console.dry_run_msg(&format!(
                 "bench {} at {}: the recipe of its before entry {boundary:?}",
                 planned.entries[bench].bench.name,
-                crate::db::short_uuid(planned.revisions.commits[commit].as_str()),
+                crate::uuid::short_uuid(planned.revisions.commits[commit].as_str()),
             ));
         }
     }
@@ -547,7 +547,7 @@ fn execute(
     mut planned: Planned<'_>,
     container: PathBuf,
     detection: &Detection,
-    invocation: &crate::db::RunInvocation,
+    invocation: &crate::run_invocation::RunInvocation,
     hold: &super::LockGuard,
 ) -> Result<(), DevError> {
     let recipes = planned.grid.recipes.iter().flatten();
@@ -585,7 +585,7 @@ fn execute(
         argv: crate::history::redact_secret_argv(&invocation.argv),
         modules,
         inputs_held: inputs_held.as_deref(),
-        invocation: crate::db::generate_uuid()?,
+        invocation: crate::uuid::generate_uuid()?,
         helper,
     };
     let mut failed: Vec<String> = Vec::new();
@@ -655,7 +655,7 @@ fn build_all(
             }
         ));
         let attempt = run.attempt(&recipe);
-        let uuid = crate::db::generate_uuid()?;
+        let uuid = crate::uuid::generate_uuid()?;
         let started = Instant::now();
         let mut document = attempt.document(console, commit, &uuid)?;
         if let Some(program) = attempt.build_into(console, commit, tree, keep, &mut document) {
@@ -812,7 +812,7 @@ fn cell(
 ) -> Result<store::RunDocument, DevError> {
     let attempt = run.attempt(recipe);
     let commit = &run.planned.revisions.commits[recipe.commit];
-    let uuid = crate::db::generate_uuid()?;
+    let uuid = crate::uuid::generate_uuid()?;
     let mut document = attempt.document(console, commit, &uuid)?;
     document.build = built.build.clone();
     document.dirty = built.dirty;

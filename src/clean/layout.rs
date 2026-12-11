@@ -101,10 +101,13 @@ impl ProjectState {
         publish_self_ignore(&staging, &marker)
     }
 
+    /// The retired typed results store. Nothing reads it; the state
+    /// inventory reports it until the user removes it.
     pub(crate) fn results_db(&self) -> PathBuf {
         self.root.join("results.db")
     }
 
+    /// The retired typed sidecar store, reported like [`Self::results_db`].
     pub(crate) fn sidecar_db(&self) -> PathBuf {
         self.root.join("sidecar.db")
     }

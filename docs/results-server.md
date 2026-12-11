@@ -2,8 +2,8 @@
 
 `brokkr-results-server` serves the bench store over HTTP, so runs from
 several machines can live in one database on one host. The bench store is
-the per-user store of script-bench runs (`brokkr man results
-script-benches`). This page covers how brokkr uses a server, running it,
+the per-user store of script-bench runs (`brokkr man results store`).
+This page covers how brokkr uses a server, running it,
 access, a deployment example, upgrades, deploying after an install, and
 backups.
 

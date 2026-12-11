@@ -250,7 +250,7 @@ impl Request<'_> {
         self,
         console: &ConsoleSession,
         detection: &Detection,
-        invocation: &crate::db::RunInvocation,
+        invocation: &crate::run_invocation::RunInvocation,
         hold: Option<&LockGuard>,
     ) -> Result<(), DevError> {
         match self.intent {
@@ -320,7 +320,7 @@ fn run_arms(
     target: Target<'_>,
     measurement: store::Measurement,
     detection: &Detection,
-    invocation: &crate::db::RunInvocation,
+    invocation: &crate::run_invocation::RunInvocation,
     hold: Option<&LockGuard>,
 ) -> Result<(), DevError> {
     let hostname = crate::config::hostname()?;
@@ -1151,7 +1151,7 @@ fn dry_run(
             ", no default features"
         },
         selected.origin(),
-        crate::db::short_uuid(commit.as_str()),
+        crate::uuid::short_uuid(commit.as_str()),
         if args.commit().is_some() {
             " in a worktree"
         } else {
@@ -1644,7 +1644,7 @@ impl Attempt<'_> {
         keep: usize,
         since: host::Since,
     ) -> Result<store::RunDocument, DevError> {
-        let uuid = crate::db::generate_uuid()?;
+        let uuid = crate::uuid::generate_uuid()?;
         let mut document = self.document(console, commit, &uuid)?;
         let mut modules = self.preflight_modules.clone();
         if let Some(program) = self.build_into(console, commit, tree, keep, &mut document) {

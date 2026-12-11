@@ -82,9 +82,7 @@ fields:
   between two runs' stored configs can appear under `config differs`, but
   runs on different hosts can read different lists from one stored config
   with no path named. A script that records the IDs it used shows the
-  change in its record. Stored typed rows keep the `ids=` qualifier where
-  the configured list differed from the built-in one (`brokkr man
-  results`).
+  change in its record.
 
 brokkr parses every digest value as 32 hexadecimal XXH128 digits, in either
 case, and rejects other digest formats at config load. For a retired

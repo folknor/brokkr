@@ -143,7 +143,7 @@ fn admit(
              {key}, the features that instrument its build",
             bench.name,
             measurement.flag().unwrap_or_default(),
-            crate::db::short_uuid(commit),
+            crate::uuid::short_uuid(commit),
             match selected.boundary {
                 Some(boundary) => format!(", its before entry {boundary:?},"),
                 None => String::new(),

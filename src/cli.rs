@@ -81,46 +81,19 @@ mod visibility_tests {
         }
     }
 
-    /// The measured-run query commands follow the rows. Litehtml records no
-    /// measured runs (its visual results live in their own store), so it is
-    /// the one project where they have nothing to show; everywhere else - including an
-    /// `Other(_)` tree, which stores script-bench runs - they must stay.
+    /// The run query commands read script-bench runs, which every project,
+    /// an `Other(_)` tree included, can store.
     #[test]
-    fn measured_queries_follow_the_rows() {
-        // `results` and `sidecar` also read script-bench runs, which every
-        // project has.
+    fn run_queries_are_everywhere() {
         for name in ["results", "sidecar"] {
-            for project in Project::ALL.iter().map(|(_, project)| project.clone()) {
+            for project in Project::ALL
+                .iter()
+                .map(|(_, project)| project.clone())
+                .chain([Project::Other("some-foreign-repo".into())])
+            {
                 assert!(visible_in(name, &project), "`{name}` hidden in {project}");
             }
         }
-        // `invalidate` deletes typed rows only, and litehtml has none.
-        assert!(!visible_in("invalidate", &Project::Litehtml));
-        for project in Project::ALL
-            .iter()
-            .map(|(_, project)| project.clone())
-            .filter(|project| *project != Project::Litehtml)
-            .chain([Project::Other("some-foreign-repo".into())])
-        {
-            assert!(
-                visible_in("invalidate", &project),
-                "`invalidate` hidden in {project}"
-            );
-        }
-    }
-
-    /// `Except` must subtract only the projects it names - and crucially must
-    /// keep the command for `Other(_)`, which an equivalent `Only` list of the
-    /// built-ins would have dropped.
-    #[test]
-    fn except_subtracts_without_dropping_other() {
-        assert!(!visible_in("invalidate", &Project::Litehtml));
-        assert!(visible_in("invalidate", &Project::Sluggrs));
-        assert!(visible_in("invalidate", &Project::Piners));
-        assert!(visible_in(
-            "invalidate",
-            &Project::Other("some-foreign-repo".into())
-        ));
     }
 
     /// `Other("litehtml")` is a foreign repo that happens to call itself

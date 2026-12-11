@@ -1,14 +1,15 @@
-//! Typed store diagnostics and private migration snapshots.
-
-use std::path::Path;
+//! brokkr's side of the shared SQLite lifecycle (`brokkr_sqlite`): its
+//! errors as [`DevError`], and read views that pin a store at its first
+//! read and upgrade an older schema on a private in-memory copy, never on
+//! the file. Command history, the visual stores and the check runtime
+//! budget open their files through here.
 
 use rusqlite::Connection;
 
 use crate::error::DevError;
 use brokkr_sqlite::Error;
 pub(crate) use brokkr_sqlite::{
-    Schema, Writable, column_exists, query_only, read_existing, set_journal_mode, table_exists,
-    transaction,
+    Schema, Writable, column_exists, query_only, read_existing, table_exists, transaction,
 };
 
 impl From<Error> for DevError {
@@ -23,20 +24,6 @@ impl From<Error> for DevError {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn open_read_only(path: &Path) -> Result<Connection, DevError> {
-    read_existing(path)?.ok_or_else(|| missing(path))
-}
-
-#[cfg(test)]
-pub(crate) fn missing(path: &Path) -> DevError {
-    DevError::io_at(
-        "database disappeared",
-        path,
-        std::io::Error::from(std::io::ErrorKind::NotFound),
-    )
-}
-
 /// Pin the database at its first read and hold the snapshot until close.
 pub(crate) fn pin(conn: &Connection) -> Result<(), DevError> {
     conn.execute_batch("BEGIN")?;
@@ -44,6 +31,9 @@ pub(crate) fn pin(conn: &Connection) -> Result<(), DevError> {
     Ok(())
 }
 
+/// A pinned read of `source`: the file itself when it is current and
+/// `needs_copy` declines, else a private in-memory copy migrated by
+/// `apply` and finished by `prepare`, opened query-only.
 pub(crate) fn read_view(
     source: Connection,
     schema: Schema,
@@ -64,6 +54,7 @@ pub(crate) fn read_view(
     Ok(query_only(snapshot.into_connection())?)
 }
 
+/// [`read_view`] for a store whose only reason to copy is an older schema.
 pub(crate) fn typed_view(
     source: Connection,
     schema: Schema,
@@ -87,32 +78,4 @@ fn copy(source: &Connection, name: &str) -> Result<Writable, DevError> {
         }
     }
     Ok(Writable::from_backup(snapshot)?)
-}
-
-/// Use byte-preserving file URIs so ATTACH can require existing-file access,
-/// even when the connection's own open flags would allow CREATE.
-pub(crate) fn attach(
-    conn: &Connection,
-    path: &Path,
-    schema: &str,
-    mode: &str,
-) -> Result<(), DevError> {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-
-    let path = std::path::absolute(path)?;
-    let mut uri = String::from("file:");
-    for &byte in path.as_os_str().as_encoded_bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'-' | b'_') {
-            uri.push(char::from(byte));
-        } else {
-            uri.push('%');
-            uri.push(char::from(HEX[usize::from(byte >> 4)]));
-            uri.push(char::from(HEX[usize::from(byte & 15)]));
-        }
-    }
-    conn.execute(
-        "ATTACH DATABASE ?1 AS ?2",
-        [format!("{uri}?mode={mode}"), schema.to_owned()],
-    )?;
-    Ok(())
 }

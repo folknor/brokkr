@@ -86,8 +86,7 @@ No flag combination removes the measurement stores:
 
 | store | why |
 | --- | --- |
-| `.brokkr/results.db` | the benchmark record `brokkr results` reads |
-| `.brokkr/sidecar.db` | the profiler record `brokkr sidecar` reads |
+| `.brokkr/results.db`, `.brokkr/sidecar.db` | the retired typed history, which brokkr no longer reads; its runs are in the bench store as `legacy-` benches (`brokkr man results legacy-history`). Delete the files by hand once you have archived them |
 | `.brokkr/check-runtime.db` | the wall time timeline and baseline samples `brokkr check-history` reads |
 | `.brokkr/litehtml-references/` | published Chrome references |
 | `.brokkr/litehtml-visual.db` | litehtml visual runs, results, and approvals |
@@ -97,7 +96,7 @@ No flag combination removes the measurement stores:
 | `.brokkr/ratatoskr/` | what brokkr's retired ratatoskr commands left, `gate.db` included; clean never names anything under it |
 | `.brokkr/library-certifications/` | certification records an older brokkr's library verification wrote; small, and nothing writes them now |
 | `.brokkr/bench/` | `brokkr crit`'s criterion baselines and their environment stamps |
-| `$XDG_DATA_HOME/brokkr/sidecar-backups/` | backup copies of sidecar.db the typed commands made; nothing writes them now |
+| `$XDG_DATA_HOME/brokkr/sidecar-backups/` | backup copies of sidecar.db the retired typed commands made; nothing reads or writes them |
 
 `brokkr crit` keeps its baselines in `.brokkr/bench/` rather than
 criterion's default `target/criterion`, so neither `brokkr clean` nor your
@@ -115,7 +114,7 @@ anything does:
 | `$XDG_DATA_HOME/brokkr/history.db` | command history grows without pruning |
 | `$XDG_DATA_HOME/brokkr/bench.db` | nothing: every attempted run with its evidence, never pruned |
 | `SCRATCH/bench-iterations/` | each script-bench iteration's directory goes with its lease, at its end or, after a crash, once nothing holding its reservation runs; the empty container stays |
-| `$XDG_DATA_HOME/brokkr/sidecar-backups/` | nothing: up to three whole copies of each project root's sidecar.db, in a directory per root whose `origin` file names it, plus the kind-keyed `KIND-sidecar.db`, `.1` and `.2` at the top level; never written again, never pruned; delete by hand |
+| `$XDG_DATA_HOME/brokkr/sidecar-backups/` | nothing: up to three whole copies of each project root's sidecar.db, in a directory per root whose `origin` file names it, plus the kind-keyed `KIND-sidecar.db`, `.1` and `.2` at the top level; never read or written, never pruned; delete by hand |
 | `.brokkr/hash_cache`, `hash_cache.lock` | a save keeps at most 4096 entries and 1 MiB, newest records first. A run that only hits the cache does not save |
 | `.brokkr/pbfhogg-capabilities` | not read or written; safe to delete |
 | `.brokkr/worktrees.toml` | cutting a new `--commit` worktree drops the vanished records of that checkout only; nothing else does |

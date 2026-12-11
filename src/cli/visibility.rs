@@ -21,9 +21,7 @@ use crate::run_log::RunLogKind;
 pub(crate) enum Visibility {
     Any,
     Only(&'static [Project]),
-    Except(&'static [Project]),
 }
-pub(crate) const MEASURED_DB_ABSENT: &[Project] = &[Project::Litehtml];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConfigNeed {
@@ -117,7 +115,6 @@ Guard => ("guard", Visibility::Any, None, None, true, None, &[]; Console),
 Fstrim => ("fstrim", Visibility::Any, Optional, Blocking, false, Some(RunLogKind::Shared), &[]; Console),
 Kill => ("kill", Visibility::Any, None, None, true, None, &[]; Console),
 History => ("history", Visibility::Any, None, None, true, None, &[]; Reserved),
-Invalidate => ("invalidate", Visibility::Except(MEASURED_DB_ABSENT), Required, None, true, None, &[]; Console),
 Visual => ("visual", Visibility::Only(&[Project::Litehtml, Project::Sluggrs]), Required, Blocking, true, Some(RunLogKind::Shared), &["cargo"]; Console),
 Test => ("test", Visibility::Any, Required, Blocking, true, Some(RunLogKind::Test), &["cargo"]; Console),
 List => ("list", Visibility::Only(&[Project::Litehtml, Project::Sluggrs]), Required, None, true, None, &[]; Console),
@@ -140,15 +137,11 @@ pub(crate) fn invocation() -> Result<CommandId, crate::error::DevError> {
 }
 
 pub(crate) fn visible_to(vis: &Visibility, project: &Project) -> bool {
-    let member = |projects: &[Project]| {
-        projects
-            .iter()
-            .any(|p| std::mem::discriminant(p) == std::mem::discriminant(project))
-    };
     match vis {
         Visibility::Any => true,
-        Visibility::Only(projects) => member(projects),
-        Visibility::Except(projects) => !member(projects),
+        Visibility::Only(projects) => projects
+            .iter()
+            .any(|p| std::mem::discriminant(p) == std::mem::discriminant(project)),
     }
 }
 impl CommandSpec {
@@ -173,8 +166,8 @@ impl CommandSpec {
 
     /// Whether dispatch sets up the project-local state directory. This
     /// policy is about creating the directory and its marker. Results marks
-    /// use the bench store, visual queries import only from existing project
-    /// state, and outline uses a per-user runtime cache.
+    /// use the bench store, visual queries read only existing project state,
+    /// and outline uses a per-user runtime cache.
     pub(crate) fn initializes_project_state(
         &self,
         command: &super::Command,
@@ -189,7 +182,6 @@ impl CommandSpec {
                 Command::Wc(_)
                     | Command::Results(_)
                     | Command::Sidecar(_)
-                    | Command::Invalidate(super::InvalidateCmd { force: false, .. })
                     | Command::List
                     | Command::Report(_)
                     | Command::VisualStatus
@@ -296,15 +288,6 @@ impl CommandSpec {
                 .map(Project::name)
                 .collect::<Vec<_>>()
                 .join(" and "),
-            // Rendered as "only available in <expected> projects".
-            Visibility::Except(projects) => format!(
-                "non-{}",
-                projects
-                    .iter()
-                    .map(Project::name)
-                    .collect::<Vec<_>>()
-                    .join("/non-")
-            ),
             Visibility::Any => return Ok(()),
         };
         Err(crate::error::DevError::WrongProject {
@@ -323,7 +306,7 @@ impl CommandSpec {
                     .collect::<Vec<_>>()
                     .join("/")
             ),
-            Visibility::Any | Visibility::Except(_) => String::new(),
+            Visibility::Any => String::new(),
         }
     }
 }

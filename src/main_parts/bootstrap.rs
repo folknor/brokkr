@@ -221,7 +221,7 @@ fn run_cli(console: &ConsoleSession) {
         output::set_path_anchor(cwd, root);
     }
     let (cli, command_id) = parse_cli(detection.as_ref(), raw_argv);
-    let invocation = crate::db::RunInvocation::from_argv(raw_argv.to_vec());
+    let invocation = crate::run_invocation::RunInvocation::from_argv(raw_argv.to_vec());
     cli::set_invocation(command_id);
     if command_id.spec().reserves_stdout(&cli.command) {
         console.reserve_stdout();

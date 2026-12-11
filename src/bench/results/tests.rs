@@ -425,14 +425,6 @@ fn the_listing_is_one_project_newest_first_by_start_whatever_the_publication_ord
         }),
         vec![("inspect".into(), 3_000)]
     );
-    // A filter no bench run can answer excludes every one.
-    assert!(
-        by(BenchFilter {
-            excluded: true,
-            ..filter()
-        })
-        .is_empty()
-    );
     assert!(
         reader
             .table(&BenchFilter {

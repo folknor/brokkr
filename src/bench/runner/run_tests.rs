@@ -452,7 +452,7 @@ impl Fixture {
         };
         let mut argv = vec!["brokkr".to_owned(), "bench".to_owned(), bench.to_owned()];
         argv.extend(args.params.iter().cloned());
-        let invocation = crate::db::RunInvocation::from_argv(argv);
+        let invocation = crate::run_invocation::RunInvocation::from_argv(argv);
         let hold = (!dry_run).then(|| {
             crate::lockfile::test_hold(
                 console,

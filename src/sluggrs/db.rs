@@ -14,8 +14,7 @@ pub(crate) struct SnapshotDb {
 }
 
 impl SnapshotDb {
-    /// Opens sluggrs' versioned visual store, importing legacy snapshot tables
-    /// from the state's `results.db` on first open.
+    /// Opens sluggrs' versioned visual store for writing.
     pub fn open(state: &ProjectState) -> Result<Self, DevError> {
         Ok(Self {
             inner: VisualDb::open(state, DbSubject::Sluggrs)?,
@@ -23,7 +22,7 @@ impl SnapshotDb {
     }
 
     /// Open sluggrs' visual store for queries (`list`, `visual-status`,
-    /// `report`). Opens writable only for migration or legacy import.
+    /// `report`). Never writes: an older store upgrades on a private copy.
     pub fn open_read_only(state: &ProjectState) -> Result<Self, DevError> {
         Ok(Self {
             inner: VisualDb::open_read_only(state, DbSubject::Sluggrs)?,
@@ -224,7 +223,7 @@ mod tests {
     }
 
     #[test]
-    fn visual_stores_coexist_with_the_main_results_database() {
+    fn the_two_visual_stores_coexist_in_one_state_directory() {
         let dir = crate::test_scratch::SCRATCH.dir("sluggrs_db", "separate_visual_stores");
         let state = ProjectState::new(&dir);
 
@@ -258,13 +257,7 @@ mod tests {
             .unwrap();
         drop(mechanical);
 
-        drop(crate::db::ResultsDb::open(&state.results_db()).unwrap());
-        // Three stores side by side in one state directory.
-        for store in [
-            state.results_db(),
-            state.litehtml_visual_db(),
-            state.sluggrs_visual_db(),
-        ] {
+        for store in [state.litehtml_visual_db(), state.sluggrs_visual_db()] {
             assert!(store.is_file(), "{}", store.display());
         }
 

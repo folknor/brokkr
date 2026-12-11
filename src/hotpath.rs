@@ -1,16 +1,250 @@
-//! Hotpath JSON report parsing.
+//! Hotpath report data: the quantities, functions and threads a
+//! hotpath-instrumented binary reports, and the parser of its JSON report.
+//! `hotpath_fmt` renders them.
 //!
 //! brokkr does not depend on the `hotpath` crate directly - it parses the
 //! JSON report that hotpath-instrumented binaries write to
 //! `HOTPATH_OUTPUT_PATH`. The env vars brokkr sets on the child are
 //! `HOTPATH_METRICS_SERVER_OFF=true`, `HOTPATH_OUTPUT_FORMAT=json`, and
 //! `HOTPATH_OUTPUT_PATH`.
-//!
+
+use std::collections::BTreeMap;
+
 use serde_json::{Map, Value};
 
-use super::types::QuantityKind;
-use super::{HotpathData, HotpathFunction, HotpathThread, KvKey, KvPair, Percentile, Quantity};
 use crate::hotpath_fmt::{HotpathLoss, HotpathView};
+
+/// The dimension carried by a hotpath quantity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuantityKind {
+    Duration,
+    Bytes,
+    Percent,
+}
+
+/// A hotpath metric in a canonical unit.
+///
+/// Signed integer storage is intentional: `mem_diff` can be negative.
+///
+/// A spelling the parser does not recognise is kept verbatim as
+/// [`Quantity::DisplayText`] rather than dropped: the report printed it, so
+/// the row shows it. It takes part in no numeric comparison.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Quantity {
+    DurationNs(i64),
+    Bytes(i64),
+    Percent(f64),
+    DisplayText(String),
+}
+
+impl Quantity {
+    /// Parse the display spelling written by the hotpath JSON reporter. An
+    /// empty spelling is no quantity; any other spelling that is not a
+    /// recognised number-and-unit is kept as display text.
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        if value.is_empty() {
+            return None;
+        }
+        Some(Self::parse_numeric(value).unwrap_or_else(|| Self::DisplayText(value.to_owned())))
+    }
+
+    fn parse_numeric(value: &str) -> Option<Self> {
+        if let Some(number) = value.strip_suffix('%') {
+            let number = number.trim().parse::<f64>().ok()?;
+            return number.is_finite().then_some(Self::Percent(number));
+        }
+
+        let split = value.rfind(char::is_whitespace)?;
+        let number = value[..split].trim().parse::<f64>().ok()?;
+        if !number.is_finite() {
+            return None;
+        }
+        let unit = value[split..].trim();
+        let (kind, scale) = match unit {
+            "ns" => (QuantityKind::Duration, 1.0),
+            "µs" | "μs" | "us" => (QuantityKind::Duration, 1_000.0),
+            "ms" => (QuantityKind::Duration, 1_000_000.0),
+            "s" => (QuantityKind::Duration, 1_000_000_000.0),
+            "B" => (QuantityKind::Bytes, 1.0),
+            "KB" => (QuantityKind::Bytes, 1_024.0),
+            "MB" => (QuantityKind::Bytes, 1_048_576.0),
+            "GB" => (QuantityKind::Bytes, 1_073_741_824.0),
+            "TB" => (QuantityKind::Bytes, 1_099_511_627_776.0),
+            _ => return None,
+        };
+        let value = checked_rounded_i64(number * scale)?;
+        match kind {
+            QuantityKind::Duration => Some(Self::DurationNs(value)),
+            QuantityKind::Bytes => Some(Self::Bytes(value)),
+            QuantityKind::Percent => None,
+        }
+    }
+
+    /// The dimension, `None` for display text.
+    pub(crate) fn kind(&self) -> Option<QuantityKind> {
+        match self {
+            Self::DurationNs(_) => Some(QuantityKind::Duration),
+            Self::Bytes(_) => Some(QuantityKind::Bytes),
+            Self::Percent(_) => Some(QuantityKind::Percent),
+            Self::DisplayText(_) => None,
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn numeric_value(&self) -> Option<f64> {
+        match self {
+            Self::DurationNs(value) | Self::Bytes(value) => Some(*value as f64),
+            Self::Percent(value) => Some(*value),
+            Self::DisplayText(_) => None,
+        }
+    }
+
+    /// Percent change from `baseline`, for two numeric quantities of one
+    /// dimension; display text compares to nothing.
+    pub(crate) fn relative_change_from(&self, baseline: &Self) -> Option<f64> {
+        let kind = self.kind()?;
+        if Some(kind) != baseline.kind() {
+            return None;
+        }
+        let old = baseline.numeric_value()?;
+        if old.abs() <= f64::EPSILON {
+            return None;
+        }
+        Some((self.numeric_value()? - old) / old * 100.0)
+    }
+}
+
+fn checked_rounded_i64(value: f64) -> Option<i64> {
+    let rounded = value.round();
+    // The upper bound is exclusive: i64::MAX rounds to 2^63 as an f64.
+    if !rounded.is_finite() || rounded < i64::MIN as f64 || rounded >= -(i64::MIN as f64) {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    Some(rounded as i64)
+}
+
+impl std::fmt::Display for Quantity {
+    #[allow(clippy::cast_precision_loss)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::DisplayText(ref text) => f.write_str(text),
+            Self::DurationNs(value) => {
+                let magnitude = value.unsigned_abs();
+                let (scaled, unit) = if magnitude < 1_000 {
+                    (value as f64, "ns")
+                } else if magnitude < 1_000_000 {
+                    (value as f64 / 1_000.0, "µs")
+                } else if magnitude < 1_000_000_000 {
+                    (value as f64 / 1_000_000.0, "ms")
+                } else {
+                    (value as f64 / 1_000_000_000.0, "s")
+                };
+                write!(f, "{scaled} {unit}")
+            }
+            Self::Bytes(value) => {
+                let magnitude = value.unsigned_abs();
+                let (scaled, unit) = if magnitude < 1_024 {
+                    (value as f64, "B")
+                } else if magnitude < 1_048_576 {
+                    (value as f64 / 1_024.0, "KB")
+                } else if magnitude < 1_073_741_824 {
+                    (value as f64 / 1_048_576.0, "MB")
+                } else {
+                    (value as f64 / 1_073_741_824.0, "GB")
+                };
+                write!(f, "{scaled} {unit}")
+            }
+            Self::Percent(value) => write!(f, "{value}%"),
+        }
+    }
+}
+
+/// A percentile in the inclusive range 0 to 100. `total_cmp` keeps fractional
+/// percentiles such as 99.9 in numeric order as map keys.
+#[derive(Clone, Copy, Debug)]
+pub struct Percentile(f64);
+
+impl Percentile {
+    pub fn new(value: f64) -> Option<Self> {
+        (value.is_finite() && (0.0..=100.0).contains(&value)).then_some(Self(if value == 0.0 {
+            0.0
+        } else {
+            value
+        }))
+    }
+
+    pub(crate) fn parse_key(key: &str) -> Option<Self> {
+        Self::new(key.strip_prefix('p')?.parse().ok()?)
+    }
+}
+
+impl PartialEq for Percentile {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.total_cmp(&other.0).is_eq()
+    }
+}
+
+impl Eq for Percentile {}
+
+impl PartialOrd for Percentile {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Percentile {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+impl std::fmt::Display for Percentile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "p{}", self.0)
+    }
+}
+
+/// A single function row from hotpath profiling.
+#[derive(Clone)]
+pub struct HotpathFunction {
+    pub section: String,
+    pub description: Option<String>,
+    /// The function's position in its section of the report.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub ordinal: i64,
+    pub name: String,
+    pub calls: Option<i64>,
+    pub avg: Option<Quantity>,
+    pub total: Option<Quantity>,
+    pub percent_total: Option<Quantity>,
+    pub percentiles: BTreeMap<Percentile, Quantity>,
+}
+
+/// A single thread row from hotpath profiling.
+#[derive(Clone)]
+pub struct HotpathThread {
+    pub name: String,
+    pub status: Option<String>,
+    pub cpu_percent: Option<Quantity>,
+    pub cpu_percent_max: Option<Quantity>,
+    pub cpu_percent_avg: Option<Quantity>,
+    pub alloc_bytes: Option<Quantity>,
+    pub dealloc_bytes: Option<Quantity>,
+    pub mem_diff: Option<Quantity>,
+}
+
+/// Structured hotpath profiling data (functions + threads).
+#[derive(Clone)]
+pub struct HotpathData {
+    pub functions: Vec<HotpathFunction>,
+    pub threads: Vec<HotpathThread>,
+    /// The threads section's process-wide totals, as `(key, text)` in the
+    /// report's spelling: `rss_bytes`, `total_alloc_bytes`,
+    /// `total_dealloc_bytes` and `alloc_dealloc_diff`.
+    pub thread_summary: Vec<(String, String)>,
+}
 
 /// A decoded bench report. Loss is derived from the report at read time.
 pub struct ParsedHotpath {
@@ -143,7 +377,7 @@ fn parse_threads_section(value: &Value, report: &mut ParsedHotpath) {
     }
 }
 
-fn thread_summary(obj: &Map<String, Value>) -> Vec<KvPair> {
+fn thread_summary(obj: &Map<String, Value>) -> Vec<(String, String)> {
     [
         "rss_bytes",
         "total_alloc_bytes",
@@ -153,7 +387,7 @@ fn thread_summary(obj: &Map<String, Value>) -> Vec<KvPair> {
     .into_iter()
     .filter_map(|key| {
         let text = obj.get(key)?.as_str()?;
-        (!text.trim().is_empty()).then(|| KvPair::text(KvKey::thread_summary(key), text))
+        (!text.trim().is_empty()).then(|| (key.to_owned(), text.to_owned()))
     })
     .collect()
 }
@@ -235,25 +469,8 @@ fn is_numeric(quantity: &Quantity) -> bool {
 
 #[cfg(test)]
 mod tests {
-    #![allow(
-        clippy::unwrap_used,
-        clippy::unwrap_in_result,
-        clippy::expect_used,
-        clippy::panic,
-        clippy::too_many_lines,
-        clippy::cognitive_complexity,
-        clippy::too_many_arguments,
-        clippy::cast_possible_truncation,
-        clippy::cast_possible_wrap,
-        clippy::cast_sign_loss,
-        clippy::float_cmp,
-        clippy::approx_constant,
-        clippy::needless_pass_by_value,
-        clippy::let_underscore_must_use,
-        clippy::useless_vec
-    )]
-    use super::hotpath_data_from_json;
-    use crate::db::Quantity;
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use super::{Quantity, hotpath_data_from_json};
 
     #[test]
     fn returns_none_when_no_hotpath_sections_exist() {
@@ -320,17 +537,12 @@ mod tests {
         assert_eq!(parsed.functions[1].section, "alloc");
         assert_eq!(parsed.threads.len(), 1);
         assert_eq!(parsed.threads[0].name, "worker-0");
+        assert!(parsed.thread_summary.iter().any(|(key, _)| key == "rss_bytes"));
         assert!(
             parsed
                 .thread_summary
                 .iter()
-                .any(|kv| kv.key == "threads.rss_bytes")
-        );
-        assert!(
-            parsed
-                .thread_summary
-                .iter()
-                .any(|kv| kv.key == "threads.alloc_dealloc_diff")
+                .any(|(key, _)| key == "alloc_dealloc_diff")
         );
     }
 

@@ -127,7 +127,7 @@ pub(crate) fn publish(
     let mut marker = png.stable_sibling(META.as_ref())?;
     copy_artifact(&staged.png, png.file(), MAX_ENCODED_PNG_BYTES)?;
     copy_artifact(&staged.json, json.file(), MAX_LAYOUT_BYTES)?;
-    let id = crate::db::generate_uuid()?;
+    let id = crate::uuid::generate_uuid()?;
     stamp_id(&mut meta, &id);
     stamp_open_artifacts(
         &mut meta,

@@ -1,10 +1,21 @@
 //! The resolved requests of the `results` and `sidecar` commands
 //! ([`ResultsQuery`], [`SidecarQuery`]), built from the parsed CLI.
 
+use crate::bench::results::BenchFilter;
 use crate::cli::SidecarCmd;
-use crate::db::{QueryFilter, like::require_prefix};
 use crate::error::DevError;
 use crate::sidecar_fmt::{TimelineFilters, sample_field};
+
+/// Refuse an empty (or all-whitespace) prefix: as a `LIKE` pattern it would
+/// match every run. `what` names the thing ("uuid") in the error.
+fn require_prefix(prefix: &str, what: &str) -> Result<(), DevError> {
+    if prefix.trim().is_empty() {
+        return Err(DevError::Config(format!(
+            "empty {what} prefix would match every row - give at least one character"
+        )));
+    }
+    Ok(())
+}
 
 /// One selected result view after the CLI's mutually-exclusive selectors and
 /// fixed-width compare operands have been resolved.
@@ -25,16 +36,10 @@ pub(crate) enum ResultsView {
 /// The complete request for the `results` command.
 pub(crate) struct ResultsQuery {
     pub(crate) view: ResultsView,
-    pub(crate) filter: QueryFilter,
-    /// `--param NAME=VALUE`: script-bench runs only, so a non-empty list
-    /// excludes every typed row.
-    pub(crate) params: Vec<(String, brokkr_bench_store::ParamMatch)>,
+    pub(crate) filter: BenchFilter,
     pub(crate) top: usize,
-    /// `--hidden`: script-bench runs that marks hide are listed and compared
-    /// too. Typed rows are not marked, so it leaves them as they are.
-    pub(crate) hidden: bool,
-    /// The detected project's name, which selects its runs in the per-user
-    /// bench store.
+    /// The detected project's name, which selects its runs in the bench
+    /// store.
     pub(crate) project: String,
 }
 
@@ -191,4 +196,16 @@ pub(crate) fn compare_pair<T>(values: Vec<T>, option: &str) -> Result<(T, T), De
         .try_into()
         .map_err(|_| DevError::Usage(format!("{option} requires exactly two values")))?;
     Ok((first, second))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_prefix_is_refused() {
+        assert!(require_prefix("", "uuid").is_err());
+        assert!(require_prefix("  ", "uuid").is_err());
+        assert!(require_prefix("a", "uuid").is_ok());
+    }
 }

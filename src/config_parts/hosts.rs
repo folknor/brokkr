@@ -754,21 +754,6 @@ pub fn host_target_dir(
     }
 }
 
-/// Collect every dataset key configured across every host section. The
-/// results DB is shared across hosts, so the `brokkr results` view
-/// should recognize dataset names from rows that originated on a
-/// different machine too. Keys are returned deduped.
-pub fn all_dataset_keys(config: &DevConfig) -> Vec<String> {
-    use std::collections::BTreeSet;
-    let mut keys: BTreeSet<String> = BTreeSet::new();
-    for host in config.hosts.values() {
-        for key in host.datasets.keys() {
-            keys.insert(key.clone());
-        }
-    }
-    keys.into_iter().collect()
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(

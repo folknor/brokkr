@@ -16,7 +16,7 @@ How the commands and config are used is in `docs/projects/litehtml.md`,
   `src/visual/db.rs`
 - common command formatting
 
-Run IDs use the shared UUID helpers in `src/db/types.rs`. The store checks
+Run IDs use the shared UUID helpers in `src/uuid.rs`. The store checks
 whether the eight-character report selector overlaps another run or an exact
 legacy result ID. It prints the full ID if the selector overlaps or the
 check fails. Element geometry comparison belongs to litehtml.
@@ -157,13 +157,12 @@ image of an animated PNG.
 
 ## litehtml visual store
 
-The litehtml visual tables live in `.brokkr/litehtml-visual.db`.
-`src/visual/db.rs` imports the historical `mechanical_*` rows from
-`.brokkr/results.db` through a read-only attachment. SQLite copies rows
-in source order within the import transaction. Foreign-key enforcement
-pauses for this copy so a partial historical store can retain result
-rows whose run rows are absent. `ResultsDb` owns the source schema version.
-[SQLite store lifecycle](measure-harness.md#sqlite-store-lifecycle).
+The litehtml visual tables live in `.brokkr/litehtml-visual.db`, opened
+through `src/sqlite_store.rs` ([SQLite store
+lifecycle](measure-harness.md#sqlite-store-lifecycle)). brokkr never reads
+the retired `.brokkr/results.db`. A store that once imported its historical
+`mechanical_*` rows keeps them, and may hold result rows whose run rows are
+absent, and a `brokkr_imports` table that nothing reads.
 
 The `mechanical_runs.completed` column has three states:
 
@@ -210,9 +209,9 @@ The sluggrs code is split across these modules:
   project root when it lies within the checkout. A change to where approvals
   live goes through that helper.
 - **`src/sluggrs/db.rs`**: the sluggrs adapter for its versioned snapshot
-  store. Snapshot tables live in `.brokkr/sluggrs-visual.db`, and brokkr
-  imports historical `snapshot_*` rows from `.brokkr/results.db` through
-  the same import in `src/visual/db.rs` that litehtml uses.
+  store. Snapshot tables live in `.brokkr/sluggrs-visual.db`. Historical
+  `snapshot_*` rows imported there once stay; nothing imports from the
+  retired `.brokkr/results.db` any more.
 - **`src/sluggrs/inputs.rs`** fingerprints resolved dimensions, scoring
   settings, and ordered required and optional fonts. It hashes the font
   path bytes and reads the files through the same paths passed to the

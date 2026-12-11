@@ -1,67 +1,11 @@
 # Measurement and the sidecar
 
-This page covers the sidecar profiler brokkr attaches to a measured child,
-`brokkr sidecar` queries, the marker FIFO, and how the typed measurement
-history in `results.db` and `sidecar.db` still reads. "Stored history"
-explains what is left of the typed commands. "Sidecar" through "Hotpath
+This page covers the sidecar profiler brokkr attaches to every child a
+script bench (`brokkr man bench`) launches, the marker FIFO the child writes
+phase markers and counters to, and `brokkr sidecar`, which reads what the
+sidecar captured back out of the bench store. "Sidecar" through "Hotpath
 JSON" are the reference for captured data and `brokkr sidecar` queries, and
 "Refusals" lists what they refuse.
-
-## Stored history
-
-Every project measures through script benches (`brokkr bench NAME`, see
-`brokkr man bench`), which keep their runs in the bench store. No brokkr
-command takes the typed `--bench`, `--hotpath`, `--alloc` or `--stop` mode
-flags any more. `brokkr results` lists and compares earlier typed rows,
-and `brokkr sidecar` queries their trajectories.
-
-When you read typed history or preview an invalidation, brokkr upgrades
-older schemas in memory. The invalidation preview prints the full run IDs
-and human-readable elapsed times. `brokkr invalidate --force` can upgrade a source
-file before it deletes the selected rows. It refuses an older results
-file if the upgrade would discard any embedded sidecar rows.
-
-A typed row is one best-of-N measurement. Its `mode` column is `bench`,
-`hotpath` or `alloc`, and its `elapsed_ms` is the wall rounded to the
-nearest millisecond, with the exact `elapsed_us` beside it where the run
-knew it. A row's trajectory in sidecar.db shares its id. A run that filed no
-row (a dirty tree, a failed insert, an interrupt) kept its trajectory under
-a random id, and the `dirty` alias resolves to the most recent such one.
-
-When an older database still holds the original distribution JSON, brokkr
-can identify zeros that the earlier upgrade substituted for malformed
-fields. If the millisecond-only statistics match that substitution, brokkr
-replaces the summary with the five original fields under
-`distribution.legacy_json`. An existing entry under that key takes
-precedence. Files that already dropped the JSON keep their stored
-distributions because a zero can also be a measured wall rounded to
-milliseconds.
-
-### Iteration walls
-
-A `--bench N` row kept every iteration's wall in the `run_iterations` table
-(`run_id`, `run_idx`, `elapsed_ms`, `elapsed_us`), in execution order.
-`brokkr results UUID` renders them like this:
-
-```text
-elapsed  592200.412 ms (best of 3: 592200.412 / 611400.090 / 634100.733 ms)
-```
-
-The walls are never sorted, because the order is the signal: iteration 1
-fastest and 3 slowest is drift under the run, iteration 1 slowest is a cold
-page cache on the first pass. Rows recorded before schema v16 have no
-iteration data, and rows before schema v19 have no per-iteration
-microseconds. See `brokkr man results precision` for how stored precision
-and incomplete lists appear.
-
-### prev fields
-
-A typed row also recorded its predecessor as `prev.*` kv pairs:
-`prev.command`, `prev.uuid`, `prev.input_file` and `prev.gap_seconds`, from
-the most recent row in the same project's results DB. `prev.gap_seconds`
-runs from the previous run's timestamp to the moment this run started, so
-it's a proxy for page-cache state: together with `prev.input_file` it tells
-"this baseline was warm" from "this baseline was fast".
 
 ## Sidecar
 
@@ -105,29 +49,21 @@ call stream.
 Use the sample filters with `--samples` or `--stat`. `--fields` requires
 `--samples`. `--counters` also accepts `--phase`.
 
-A UUID is required except for `--compare`. The `dirty` pseudo-UUID resolves
-to the most recent typed run that filed no row (see "Stored history"), and
-each earlier one by its own id. A typed `--bench N` session holds all N runs
-in sidecar.db but marks `best_run_idx`, the run whose wall clock matched the
-reported `elapsed_ms`. The default view and `--stat` and `--phase` read that
-best run by default. Use `--run N` to select a zero-based run index below
-the session's run count, or `--run all` for views that read multiple runs.
-A typed query returns a database error if a stored index it uses to identify
-a run is out of range.
+A UUID is required except for `--compare`. It names a script-bench run, and
+`--run` and `--child` pick which of its children a view reads (see
+"Selecting a child"). The runs imported from the retired typed stores are
+script-bench runs too (`brokkr man results legacy-history`).
 
 The UUID argument is a prefix, matched literally (`_` and `%` aren't
-wildcards), and it must name one session. A prefix shared by several sessions
-is an error listing the candidates rather than a merged timeline, and an
-empty prefix is refused.
+wildcards), against the current project's runs. It must name one run. A
+prefix shared by several runs is an error listing the matching uuids rather
+than a merged timeline, and an empty prefix is refused. A prefix naming
+only another project's run says which project it belongs to.
 
-The prefix resolves across `results.db`, `sidecar.db` and the current
-project's script-bench runs at once (see "Script-bench children"). So a
-prefix naming a typed run and a bench run is ambiguous too, the bench
-candidates marked `(script bench)`. A typed run counts whether or not it has
-sidecar data. A prefix naming only another project's bench run says which
-project it belongs to. Because the query reads the bench store, a typed query
-fails when that store can't be read, or the configured results server can't
-be reached, as `brokkr results` does.
+The query reads the bench store: the configured results server, else the
+per-user store. It fails when that store can't be read or the server can't
+be reached, as `brokkr results` does. With no store at all, it prints `no
+script-bench runs yet (run a benchmark first)`.
 
 ## Script-bench children
 
@@ -151,14 +87,14 @@ brokkr judges the whole selection before anything prints. An iteration that
 launched several children without `--child`, none, or fewer than `--child`
 names refuses the query, naming every such iteration. One selected iteration
 that launched no child, with no `--child`, prints its outcome and `launched
-no child` instead. `--child` on a typed run is refused.
+no child` instead.
 
-In JSONL, `run` is the iteration, in sample records too; a typed sample has
-none. The provenance header on stderr names the bench, project, start, commit
-and outcome. It then names the iteration, the child's argv, PID, start offset
-in the block, wall and any abnormal ending. Each selected child's capture
-loss is warned with its exact causes, and its clock check as for a typed run,
-labelled `--run N --child N`.
+In JSONL, `run` is the iteration, in sample records too. The provenance
+header on stderr names the bench, project, start, commit and outcome. It
+then names the iteration, the child's argv, PID, start offset in the block,
+wall and any abnormal ending. Each selected child's capture loss is warned
+with its exact causes, and its clock check (see "Clock check"), labelled
+`--run N --child N`.
 
 ### Child timeline
 
@@ -181,10 +117,11 @@ readings as `null`, never zero. Phase records and `--compare` sides add
 the child's wall, with `samples` and `peak_threads` (`null` without a
 sample). `--stalls` reads against the child's wall.
 
-A child's call streams have no stored boundaries. So the default summary adds
-a `call_sink` record for a call whose sink ends arrived, which a typed run
-without boundaries doesn't print. The record has `run`, `call`, the terminal
-record that arrived or `null`, and the sealing count.
+A child's call streams have no stored boundaries: brokkr knows a call only
+by its records, never by when it was entered or returned. So the default
+summary adds a `call_sink` record for a call whose sink ends arrived. The
+record has `run`, `call`, the terminal record that arrived or `null`, and
+the sealing count.
 
 `--call` knows a call by its records or the child's census of call ids. One
 only the census names is said to have records the capture didn't keep. An
@@ -196,10 +133,9 @@ unknown one under an overflowed census is said to be possibly unrecorded.
 refuses `--run`. brokkr checks both operands' syntax before looking up
 either run. A bench side is its result's iteration and that iteration's
 only child, unless the operand names others. A run without a result never
-compares, as `brokkr results --compare` holds. A typed side takes no
-qualifier and is its best run. Typed and bench sides mix, both being one
-process stream. `compare_summary` gains `a_iteration` and `a_child` (and the
-`b_` pair) for a bench side, and the table heads it `uuid/ITER/CHILD`.
+compares, as `brokkr results --compare` holds. `compare_summary` gains
+`a_iteration` and `a_child` (and the `b_` pair), and the table heads each
+side `uuid/ITER/CHILD`.
 
 ### Host windows
 
@@ -356,10 +292,8 @@ name can't start with `@`, and a tagged marker name can't start with `!`.
 Untagged lines read as plain records: `US @@x=1` is a counter named `@x`.
 
 A harness's call sink writes these when it's sealed. They're never markers or
-counters in any view. sidecar.db stores them (`sidecar_sink_records`, since
-its v10, a terminal's drops as exact decimal text), and the default summary
-reads them. A run stored before v10 had no place for them and was stored as
-incomplete, which it stays.
+counters in any view. The run stores them with the child's evidence, and
+the default summary reads them (see "Child timeline").
 
 ### Wire version
 
@@ -413,8 +347,8 @@ conforms only as far as that delay is negligible: every stamp is early
 against the samples by it. Some readings don't depend on the origin:
 
 - whatever only subtracts two stamps of one stream (`--durations`)
-- `--stop` and `brokkr lock`'s last marker, which read names and brokkr's own
-  observation time, not stamps
+- a stop marker and `brokkr lock`'s last marker, which read names and
+  brokkr's own observation time, not stamps
 
 ### Clock check
 
@@ -425,11 +359,10 @@ before the spawn to the one at the child's observed end, so it includes any
 suspend, as the stamps do; the wall, which excludes suspend, is not the
 bound. When that end reading fails, brokkr warns, naming the clock error,
 and skips the check rather than judge the stamps against the wall. It warns
-about outliers once and stores the count: on the run's sidecar.db summary for a typed run
-(`clock_outliers` and the smallest such stamp, since v11), and on the
-child's evidence for a script-bench child. Every `brokkr sidecar` query of that run repeats the warning, one
-line per run. The records themselves are stored and shown as written; nothing
-is rebased.
+about outliers once and stores the count and the smallest such stamp with
+the child's evidence. Every `brokkr sidecar` query of that child repeats the
+warning. The records themselves are stored and shown as written; nothing is
+rebased.
 
 Such a record is off the contract clock, or was written after the process
 exited by a descendant still holding the FIFO. Passing proves nothing: a late
@@ -442,26 +375,13 @@ the two clocks one after the other, so being descheduled between the reads
 widens the gap as well. The child may also have exited before a suspend and
 only been observed after it.
 
-A run stored before v11 was never checked, and the run's wall is no longer in
-sidecar.db. The upgrade marks one only for a stamp that's negative or at or
-past 10^15 us, and leaves the rest unchecked. That threshold is 31.7 years,
-an operational assumption that no measured process in the stored history ran
-that long, not a protocol rule. Every UNIX-epoch stamp after 2001-09-09
-exceeds it. No reader interprets or rebases a stamp by its magnitude. A
-writer that stamps UNIX-epoch microseconds produces exactly such runs, at
-capture and in the stored history alike.
-
 ### Arrival order and loss
 
 The capture keeps every record in the one order it arrived in, markers,
-counters and sink ends alike. sidecar.db stores each record's position in it
-(`record_idx`, since v10; NULL on older rows, whose cross-kind order was
-never recorded). Counters and sink ends read back in arrival order, and
-markers in `marker_idx` order, the same order among markers. Runs stored by
-the retired `brokkr library` also hold each call's boundaries and its sink's
-own account (`sidecar_calls`), which still read.
+counters and sink ends alike. Counters and sink ends read back in arrival
+order, and markers in `marker_idx` order, the same order among markers.
 
-Every rejected line warns and marks the run's stored trajectory incomplete,
+Every rejected line warns and marks the child's stored capture incomplete,
 so a later `brokkr sidecar` query still says so. That includes invalid UTF-8
 and a record cut off without a newline when the writers close. A query that
 finds no fault doesn't mean every line arrived: the FIFO is best effort, and
@@ -474,14 +394,14 @@ refused, the default stays.
 ### Streams in views
 
 Every view groups markers and counters by `(run, call)` stream. `--call
-CALL_ID` restricts a view to one call. A call id that the selected runs know
-nothing of (no boundaries, markers, counters or sink ends) is an error.
+CALL_ID` restricts a view to one call. A call id that the selected children
+know nothing of (no markers, counters or sink ends, and not in the census)
+is an error.
 
-A call with known boundaries splits its markers at its return for the default
-summary and `--phase`. Those stamped up to `return_us` are its phases, the
-last ending at the return. The later ones are its tail: points that aren't
-timed call work. `--durations` pairs a call's `_START` and `_END` markers
-over its whole stream: a span names its own two ends and needs no boundary.
+A call has no stored boundaries (see "Child timeline"), so every marker of
+its stream is a phase. `--durations` pairs a call's
+`_START` and `_END` markers over its whole stream: a span names its own two
+ends.
 
 Views that read one process timeline refuse `--run all`: the default summary,
 `--stalls`, and any `--phase`. A `--phase` is resolved, and refused if it
@@ -496,25 +416,15 @@ still prints the raw events.
 
 **Default summary and `--compare`** read the process stream only. Each marker
 opens a segment running to the next marker, with no `_START` or `_END`
-meaning. The last runs to just past the last sample, or is zero-length when
-its marker is stamped after the last sample. That's a convention: the run's
-wall isn't stored with its samples, so nothing observed bounds it, and
-`--phase` on that marker gets the same interval. With no markers, the sampled
-run is one `(all)` segment.
+meaning. The last runs to the child's end, and `--phase` on that marker gets
+the same interval (see "Child timeline").
 
 The default summary, never `--compare`, then lists each call stream: any call
-with boundaries, markers or sink ends. Call rows have no resource columns,
-since samples are process-wide. For a call with boundaries it prints:
-
-1. a `type: call` record: entry, return and seal readings, its wall, its
-   sink's account by its own document, the terminal record that arrived or
-   `null`, and the count of sealing emissions
-2. its phases (`type: call_phase`), the last ending at the return
-3. its tail (`type: call_tail`)
-
-Without boundaries, a call's last interval has no known end (`end_us:
-null`). With `--call`, only that call prints. A run with no samples still
-lists its calls.
+with markers or sink ends. Call rows have no resource columns, since samples
+are process-wide. For each call it prints its `call_sink` record when its
+sink ends arrived, then its phases (`type: call_phase`). A call's last
+phase has no known end (`end_us: null`). With `--call`, only that call
+prints. A child with no samples still lists its calls.
 
 **`--markers`** prints raw marker events in arrival order, each with its
 `run` and, when tagged, `call`. It does no pairing or segment projection.
@@ -526,9 +436,8 @@ the `--call` stream, first match in time order:
 2. a completed `FOO_START`..`FOO_END` span
 3. the first marker name containing `FOO`, from that marker to the next
 
-For a call with boundaries, only its phases match, the last ending at the
-return, and a name only its tail has is an error. Without boundaries, a match
-on a call's last marker has no known end and is an error. With `--samples` or
+A match on a call's last marker has no known end and is an error. With
+`--samples` or
 `--stat`, `--call` needs `--phase`, and the samples stay process-wide.
 
 **`--durations`** works per `(run, call)` stream: each `FOO_START` pairs with
@@ -545,12 +454,6 @@ nothing here knows what `WAIT_` means. Totals accumulate in microseconds, so
 a crowd of sub-millisecond spans still sums correctly. Several streams print
 under a heading each. JSONL keeps one record per span and standalone point,
 with `run` and `call`.
-
-**`--stop`** reads the process stream only: a call's marker never stops the
-scenario. `FOO_END` matches verbatim, and `-FOO` resolves to `FOO_END`. Bare
-`FOO` first checks for a marker named `FOO`, then falls back to `FOO_END`.
-brokkr prints the resolved name whenever it differs from the requested
-spelling.
 
 Every chronological projection orders a stream's markers by timestamp, with
 arrival order breaking ties, since a thread stamps a marker before it
@@ -569,19 +472,13 @@ value per name, which is the cumulative total since the counters are
 strictly monotonic. The category is the name minus the `_wait_ns` suffix. It
 reports:
 
-- for the process stream, ms and `% of wall` when the selected run has a
-  usable recorded wall. In a typed session, the best run uses its results
-  row. Other runs use the iteration walls when their stored indices cover
-  every run in the session. Without a usable wall, the view reports totals
-  alone and JSONL omits `wall_us` and `wall_fraction`.
-- for a call with boundaries, ms and `%` of the call's own wall (return minus
-  entry)
-- for any other call stream, ms alone, since the process wall would
-  understate a short call
+- for the process stream, ms and `% of wall` against the child's wall, with
+  `wall_us` and `wall_fraction` in JSONL
+- for a call stream, ms alone, since the process wall would understate a
+  short call
 
-The observed max is a best-effort reading, not the call's total; a stored
-library measurement's call rows have the call's authoritative snapshot. The
-`%` can exceed 100 for waits accumulated across concurrent threads: it's the
+The observed max is a best-effort reading, not the call's total. The `%`
+can exceed 100 for waits accumulated across concurrent threads: it's the
 average number of threads parked in that category, and single-threaded waits
 read as clean sub-100%. One table covers both projects: it picks up
 pbfhogg's `pipeline_*_wait_ns` and elivagar's `sort_chunk_write_wait_ns`,
@@ -605,30 +502,18 @@ stdout. Operator output goes to stderr, including warnings, errors and notices f
 empty queries.
 
 - **The provenance header** goes to stderr, so it never contaminates the
-  stdout JSONL. For typed sessions, it shows the UTC start timestamp, PID,
-  command, mode, dataset and commit where recorded. For one selected run it
-  shows `sample span` when the last sample is later than the first. The
-  span measures time between samples. With `--run all`, the header omits it
-  because each run has its own sample clock. The header also reports
-  abnormal endings and the recorded binary path and digest, when present.
-  With both a path and a valid XXH128 digest, brokkr automatically checks
-  the current file at that path. The check requires an absolute path to a
-  regular file, hashes up to 256 MiB and waits up to 2s. An in-flight
-  filesystem call can continue past that wait. The header reports whether
-  the digest matches or why brokkr couldn't verify it.
+  stdout JSONL. "Selecting a child" lists what it names.
 - **The per-phase summary** (the default view) is a `summary` record, then
   one `phase` record per segment. The human table's columns are Phase,
   Duration, Peak RSS, Peak Anon, Peak Mflt, Disk Read, Disk Write and Avg
   Cores. Disk Read and Disk Write use KiB, as do the JSONL fields
   `disk_read_kb` and `disk_write_kb`. An indented continuation line adds user
-  and kern cores, majflt, minflt, vol_cs, nonvol_cs and peak_threads. Phases
-  with zero in-phase samples (shorter than the 100 ms cadence) are dropped
-  from the table but kept in JSONL with `avg_cores: null`.
+  and kern cores, majflt, minflt, vol_cs, nonvol_cs and peak_threads. A
+  phase with no sample in it is still shown (see "Child timeline").
 - **Avg cores** divides the CPU time from `utime+stime` by the phase's sample
-  span. Each script-bench child uses its recorded tick rate, including in a
-  comparison. A missing rate or a span without two distinct sample times
-  renders `-` in the table and `null` in JSON. Legacy typed history estimates
-  core use with the reader's local tick rate when it is available.
+  span. Each child uses its recorded tick rate, including in a comparison. A
+  missing rate or a span without two distinct sample times renders `-` in
+  the table and `null` in JSON.
 - **Deltas are clamped to >= 0**, because cumulative `/proc` counters could
   regress if the process exits mid-read.
 - **`--counters`** prints `t=SEC name=value` (human) or one JSON object per
@@ -636,8 +521,8 @@ empty queries.
 
 ### Phase compare
 
-`--compare` pairs the two runs' phases (the default summary's segments, best
-run each) by ordinal within a name. The k-th segment named N on A pairs with
+`--compare` pairs the two sides' phases (the default summary's segments of
+each side's child, see "Child compare") by ordinal within a name. The k-th segment named N on A pairs with
 the k-th named N on B. Ordinals count in time order over every segment,
 zero-length and sampleless ones included, so per-partition or per-pass
 repeats compare in order.
@@ -685,23 +570,12 @@ before the exit still wins. It takes no `/proc` sample, so no sample
 postdates the wall. Where a pidfd can't be opened, the exit is found on the
 next tick.
 
-Rows recorded before pidfd exit detection have the tick-quantized wall. It's
-up to one sample interval (100 ms by default) late, always upward, and most
-visible on short single-iteration runs.
-
 ### Stop markers
 
 A stop marker sends SIGKILL to the child's process group. Brokkr waits
 for the leader's reap and records the marker as the ending, so you can
 bench one phase in isolation. A script bench asks for one per call
 (`brokkr man bench`).
-
-A typed results row kept two facts apart: `stop_marker`, the marker that
-actually fired, shown as `killed at "..."`, and `stop_marker_requested`,
-the `--stop` spelling as given. A requested stop whose marker never
-appeared left `stop_marker` empty. Rows recorded before schema v20 only ever
-stored the request. Their `stop_marker` was moved to `stop_marker_requested`
-and cleared, so whether those stops fired is unknown.
 
 ### Deadlines
 
@@ -845,13 +719,9 @@ The run warns about the following causes of incomplete capture.
 - the call-id census limit
 
 The run stores capture-loss flags and a census overflow flag with each
-affected child's sidecar data.
-`brokkr sidecar` warns when a selected trajectory is incomplete. For typed
-sessions, it also warns about stored flags for cut child output. It names
-the UUID and each affected run index in the selection.
-With `--run all`, it uses the stored flags even if the session's run count
-is missing or too low. A flag with an invalid index produces a warning for
-the session as a whole.
+affected child's sidecar data. `brokkr sidecar` warns when a selected
+child's capture is incomplete, naming the UUID, iteration and child and
+each cause (see "Selecting a child").
 
 ### Child output
 
@@ -882,17 +752,12 @@ report that hotpath-instrumented binaries write to `HOTPATH_OUTPUT_PATH`:
 - Function diffs show a relative change only when both totals have the same
   quantity kind. A duration is never compared with an allocation size or
   percentage.
-- The results database keeps the old display-text columns and parses them
-  when a typed metric is missing. Existing rows aren't rewritten.
-- Typed result details show a stored thread summary on its own when a
-  report has no function or thread rows.
 
-brokkr sets these env vars on hotpath child processes:
+brokkr sets these env vars on a marked call's child (`brokkr man bench`):
 
 - `HOTPATH_METRICS_SERVER_OFF=true`
 - `HOTPATH_OUTPUT_FORMAT=json`
-- `HOTPATH_OUTPUT_PATH`, a report path under the project's `.brokkr/`,
-  removed after the launch
+- `HOTPATH_OUTPUT_PATH`, a report path in the iteration's directory
 
 ## Refusals
 
@@ -904,16 +769,14 @@ a brokkr started beneath the lock holder included, are under "Refusals" in
 
 | Message | Cause | Fix |
 |---|---|---|
-| `config: uuid prefix 'PREFIX' is ambiguous - it matches N runs:` | The prefix names several sessions, typed or script bench (see "Sidecar queries"). | Pass a longer prefix from the listed candidates. |
+| `config: uuid prefix 'PREFIX' is ambiguous - it matches N runs:` | The prefix names several runs (see "Sidecar queries"). | Pass a longer prefix from the listed candidates. |
 | `config: empty uuid prefix would match every row - give at least one character` | The UUID argument was empty or blank. | Pass at least one character of the run id. |
 | `script-bench run ID belongs to project NAME` | The prefix names only another project's bench run. | Run `brokkr sidecar` from that project. |
-| `usage: --child selects a child of a script-bench run's iteration; ID is a typed run` | `--child` was given for a typed run, which has one process. | Drop `--child`. |
 | `config: bench run ID: ...` | The selected iterations launched several children without `--child`, or fewer than `--child` names (see "Selecting a child"). | Pass `--child N`, or a `--run` that launched the child you want. |
-| `usage: --run N: typed session ID has N runs` | `--run` names an index outside the typed session. | Pass a zero-based index below the run count. |
 | `usage: --run N: bench run ID has N iterations` | `--run` names an iteration the run doesn't have. | Pass an iteration the run has, or `--run all`. |
 | `usage: VIEW reads one run; pass --run N instead of --run all` | The default summary, `--stalls` and `--phase` read one timeline (see "Streams in views"). | Pass `--run N`. |
 | `config: --phase: no marker matching 'NAME'. Available:` | The phase doesn't resolve in the selected stream (see "Marker views"). | Pass one of the listed names. |
-| `config: --phase: 'NAME' matches only markers call 'ID' emitted after it returned` | The name is only in the call's tail. `resolves to the last marker of call` is the same refusal for a call with no known end. | Pick a phase inside the call's timed work. |
+| `config: --phase: 'NAME' resolves to the last marker of call 'ID'` | That phase has no known end (see "Marker views"). | Pick an earlier phase of the call. |
 | `config: --call: no call 'ID' in the selected runs` | The selected runs know nothing of that call. | Pass a call id the run recorded. |
 | `usage: --call: 'ID' is not a call id` | The id breaks the call id grammar (see "Call streams"). | Pass 1 to 64 bytes of `A-Z a-z 0-9 _ . -`. |
 | `usage: --call with --samples or --stat needs --phase` | Samples are process-wide, so a call needs a phase to give a window. | Add `--phase NAME`. |

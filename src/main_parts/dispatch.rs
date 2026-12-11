@@ -20,8 +20,8 @@ use crate::project::Project;
 use crate::request::{ResultsQuery, SidecarQuery};
 use crate::visual_approve_cmd::cmd_approve;
 use crate::{
-    cli, context, crit_cmd, history_cmd, invalidate_cmd, litehtml, lockfile, output, project,
-    results_cmd, runnables, sidecar_cmd, sluggrs, test_cmd,
+    cli, context, crit_cmd, history_cmd, litehtml, lockfile, output, project, results_cmd,
+    runnables, sidecar_cmd, sluggrs, test_cmd,
 };
 
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
@@ -29,7 +29,7 @@ pub(super) fn run(
     console: &ConsoleSession,
     cli: Cli,
     detection: Option<&project::Detection>,
-    invocation: &crate::db::RunInvocation,
+    invocation: &crate::run_invocation::RunInvocation,
 ) -> Result<(), DevError> {
     let spec = cli::invocation()?.spec();
     if spec.config == cli::ConfigNeed::Required {
@@ -562,9 +562,6 @@ fn run_project(
             compare,
             invocation: rounds_invocation,
             command,
-            mode,
-            dataset,
-            meta,
             env,
             param,
             grep,
@@ -612,18 +609,9 @@ fn run_project(
                 // clap rejects an explicit --top or --limit beside --json.
                 return results_cmd::cmd_results_json(console, dev_config, project.name(), prefix);
             }
-            let filter = crate::db::QueryFilter {
+            let filter = crate::bench::results::BenchFilter {
                 commit,
-                command,
-                mode,
-                dataset,
-                meta: meta
-                    .iter()
-                    .filter_map(|s| {
-                        s.split_once('=')
-                            .map(|(key, value)| (key.to_owned(), value.to_owned()))
-                    })
-                    .collect(),
+                bench: command,
                 env: env
                     .iter()
                     .filter_map(|s| {
@@ -631,8 +619,10 @@ fn run_project(
                             .map(|(key, value)| (key.to_owned(), value.to_owned()))
                     })
                     .collect(),
+                params: param,
                 grep,
                 grep_v,
+                hidden,
                 limit,
             };
             let view = if let Some(prefix) = rounds_invocation.clone() {
@@ -649,28 +639,15 @@ fn run_project(
             let rq = ResultsQuery {
                 view,
                 filter,
-                params: param,
                 top,
-                hidden,
                 project: project.name().to_owned(),
             };
-            results_cmd::cmd_results(console, dev_config, project_root, &rq)
+            results_cmd::cmd_results(console, dev_config, &rq)
         }
         Command::Sidecar(args) => {
             let query = SidecarQuery::try_from(args)?;
-            sidecar_cmd::cmd_sidecar(console, dev_config, project_root, project.name(), &query)
+            sidecar_cmd::cmd_sidecar(console, dev_config, project.name(), &query)
         }
-        Command::Invalidate(cli::InvalidateCmd {
-            uuid,
-            commit,
-            force,
-        }) => invalidate_cmd::cmd_invalidate(
-            console,
-            project_root,
-            uuid.as_deref(),
-            commit.as_deref(),
-            force,
-        ),
         Command::Clean(cli::CleanCmd {
             worktrees,
             cargo,
@@ -878,7 +855,6 @@ mod tests {
             (cli::CommandId::Wc, &["wc"][..]),
             (cli::CommandId::Results, &["results"][..]),
             (cli::CommandId::Sidecar, &["sidecar", "abc123"][..]),
-            (cli::CommandId::Invalidate, &["invalidate", "abc123"][..]),
             (cli::CommandId::List, &["list"][..]),
             (cli::CommandId::Report, &["report", "abc123"][..]),
             (cli::CommandId::VisualStatus, &["visual-status"][..]),

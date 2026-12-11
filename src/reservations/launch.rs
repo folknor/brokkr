@@ -17,8 +17,8 @@ use super::store::{Access, Disposition, Lease, Resource, descriptor_path};
 use crate::error::DevError;
 use crate::process::spawn::SpawnLease;
 
-/// The spelling in stored typed benchmark `cli_args`. The history migration
-/// and the legacy launch fixtures both use it.
+/// The argv token a launch fixture replaces with its private directory.
+#[cfg(test)]
 pub(crate) const PRIVATE_DIR_PLACEHOLDER: &str = "@brokkr-private-dir@";
 
 /// The private directory's name prefix; a 128-bit random token follows.

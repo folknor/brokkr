@@ -124,8 +124,8 @@ impl MarkAction {
         match self {
             Self::Retire { name, .. } => format!("retire {name}"),
             Self::Unretire { name } => format!("unretire {name}"),
-            Self::Invalidate { run, .. } => format!("invalidate {}", crate::db::short_uuid(run)),
-            Self::Revalidate { run } => format!("revalidate {}", crate::db::short_uuid(run)),
+            Self::Invalidate { run, .. } => format!("invalidate {}", crate::uuid::short_uuid(run)),
+            Self::Revalidate { run } => format!("revalidate {}", crate::uuid::short_uuid(run)),
             Self::Rename { from, to } => format!("rename {from} to {to}"),
         }
     }
@@ -150,7 +150,7 @@ impl MarkAction {
             ),
             Self::Revalidate { run } => format!(
                 "recorded: revalidate {}, which no longer hides the run by invalidation (a retired bench's runs stay hidden)",
-                crate::db::short_uuid(run)
+                crate::uuid::short_uuid(run)
             ),
             // Whether this extended a chain or cancelled a path is the
             // fold's to say, and a replay may have been undone since, so the
@@ -164,7 +164,7 @@ impl MarkAction {
 fn mint(action: &MarkAction, project: &str) -> Result<MarkRequest, DevError> {
     let at_unix_ms = mark_time(SystemTime::now())?;
     Ok(MarkRequest {
-        uuid: crate::db::generate_uuid()?,
+        uuid: crate::uuid::generate_uuid()?,
         project: project.to_owned(),
         at_unix_ms,
         hostname: crate::config::hostname()?,
@@ -195,7 +195,7 @@ pub(crate) fn apply(
     let request = mint(action, project)?;
     let named = format!(
         "mark {} ({})",
-        crate::db::short_uuid(&request.uuid),
+        crate::uuid::short_uuid(&request.uuid),
         action.described()
     );
     // A fresh command is a new request, never a replay of this one, so an

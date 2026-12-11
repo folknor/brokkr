@@ -198,7 +198,7 @@ pub(super) fn parse_capture_env(
         if s == "*" {
             return Err(DevError::Config(
                 "capture_env pattern '*' would capture every env var \
-                 (PATH, credentials, ...) into results.db - refusing. \
+                 (PATH, credentials, ...) into every stored run - refusing. \
                  List the specific prefixes you want."
                     .into(),
             ));
@@ -383,7 +383,7 @@ capture_env = "oops"
 
     #[test]
     fn capture_env_rejects_bare_star() {
-        // `"*"` would capture every env var into results.db, including
+        // `"*"` would capture every env var into every stored run, including
         // PATH, SSH_AUTH_SOCK, and any API tokens. Validation is the
         // safety net.
         let text = r#"

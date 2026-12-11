@@ -106,8 +106,8 @@ impl<'r> Cells<'r> {
                 return Err(format!(
                     "its runs disagree on the plan (run {} against run {}), so no summary can \
                      trust either",
-                    crate::db::short_uuid(&run.doc.uuid),
-                    crate::db::short_uuid(&runs[0].doc.uuid)
+                    crate::uuid::short_uuid(&run.doc.uuid),
+                    crate::uuid::short_uuid(&runs[0].doc.uuid)
                 ));
             }
             let slot = schedule.slot;
@@ -121,7 +121,7 @@ impl<'r> Cells<'r> {
             if twice {
                 return Err(format!(
                     "one slot is stored twice (run {}), so the runs are not one invocation's",
-                    crate::db::short_uuid(&run.doc.uuid)
+                    crate::uuid::short_uuid(&run.doc.uuid)
                 ));
             }
             if run.doc.outcome == store::RunOutcome::Interrupted {
@@ -150,8 +150,8 @@ impl<'r> Cells<'r> {
             return Err(format!(
                 "run {} measured a slot after the stop run {} records, so the runs are not one \
                  invocation's",
-                crate::db::short_uuid(&run.doc.uuid),
-                crate::db::short_uuid(&stop.doc.uuid)
+                crate::uuid::short_uuid(&run.doc.uuid),
+                crate::uuid::short_uuid(&stop.doc.uuid)
             ));
         }
         cells.check_builds()?;
@@ -168,7 +168,7 @@ impl<'r> Cells<'r> {
             return Err(format!(
                 "run {} measured a slot whose build is stored as failed, so the runs are not one \
                  invocation's",
-                crate::db::short_uuid(&run.doc.uuid)
+                crate::uuid::short_uuid(&run.doc.uuid)
             ));
         }
         let mut by_build: BTreeMap<u32, &StoredRun> = BTreeMap::new();
@@ -177,7 +177,7 @@ impl<'r> Cells<'r> {
                 return Err(format!(
                     "run {} sits outside its plan's builds, so the runs are not one \
                      invocation's",
-                    crate::db::short_uuid(&run.doc.uuid)
+                    crate::uuid::short_uuid(&run.doc.uuid)
                 ));
             };
             if let Some(first) = by_build.get(&build) {
@@ -185,8 +185,8 @@ impl<'r> Cells<'r> {
                     return Err(format!(
                         "runs {} and {} both ran build {} but record different builds, so the \
                          runs are not one invocation's",
-                        crate::db::short_uuid(&first.doc.uuid),
-                        crate::db::short_uuid(&run.doc.uuid),
+                        crate::uuid::short_uuid(&first.doc.uuid),
+                        crate::uuid::short_uuid(&run.doc.uuid),
                         build + 1
                     ));
                 }
@@ -367,7 +367,7 @@ impl<'r> Cells<'r> {
             lines.push(format!(
                 "  build {} {why} (run {})",
                 build + 1,
-                crate::db::short_uuid(&run.doc.uuid)
+                crate::uuid::short_uuid(&run.doc.uuid)
             ));
         }
         lines.push(
@@ -425,7 +425,7 @@ impl<'r> Cells<'r> {
                                 "{competitor} round {}: {} (run {})",
                                 round + 1,
                                 without_result(run),
-                                crate::db::short_uuid(&run.doc.uuid)
+                                crate::uuid::short_uuid(&run.doc.uuid)
                             )),
                         }
                         wall
@@ -442,7 +442,7 @@ impl<'r> Cells<'r> {
                         gaps.push(format!(
                             "{competitor} round {}: not run, the invocation stopped (run {})",
                             round + 1,
-                            crate::db::short_uuid(&run.doc.uuid)
+                            crate::uuid::short_uuid(&run.doc.uuid)
                         ));
                         None
                     }

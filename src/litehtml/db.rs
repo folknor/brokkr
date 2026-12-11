@@ -27,22 +27,12 @@ pub(crate) fn recorded_width(width: Option<u32>) -> u32 {
 
 const LEGACY_VIEWPORT_WIDTH: u32 = 800;
 
-#[cfg(test)]
-const SCHEMA_RUNS: &str = "\
-CREATE TABLE IF NOT EXISTS mechanical_runs (
-    run_id          TEXT PRIMARY KEY,
-    timestamp       TEXT NOT NULL DEFAULT (datetime('now')),
-    [commit]        TEXT NOT NULL,
-    dirty           INTEGER NOT NULL DEFAULT 0
-)";
-
 pub(crate) struct MechanicalDb {
     inner: VisualDb,
 }
 
 impl MechanicalDb {
-    /// Open litehtml's visual store for writing (`visual`, `approve`),
-    /// importing legacy tables from the state's `results.db` on first open.
+    /// Open litehtml's visual store for writing (`visual`, `approve`).
     pub fn open(state: &ProjectState) -> Result<Self, DevError> {
         Ok(Self {
             inner: VisualDb::open(state, DbSubject::Litehtml)?,
@@ -68,7 +58,8 @@ impl MechanicalDb {
     }
 
     /// Open litehtml's visual store for queries (`list`, `report`,
-    /// `visual-status`). Never writes except to perform the one-time import.
+    /// `visual-status`). Never writes: an older store upgrades on a private
+    /// copy.
     pub fn open_read_only(state: &ProjectState) -> Result<Self, DevError> {
         Ok(Self {
             inner: VisualDb::open_read_only(state, DbSubject::Litehtml)?,
@@ -177,44 +168,12 @@ mod tests {
     use crate::visual::status::Status;
     use rusqlite::Connection;
 
-    fn has_column(conn: &Connection, table: &str, column: &str) -> bool {
-        conn.prepare(&format!("SELECT {column} FROM {table} LIMIT 0"))
-            .is_ok()
-    }
-
     /// Project state under a fresh scratch root, its directory made so a
     /// test can write a store there by hand.
     fn state(name: &str) -> ProjectState {
         let state = ProjectState::new(&crate::test_scratch::SCRATCH.dir("litehtml_db", name));
         std::fs::create_dir_all(state.root()).unwrap();
         state
-    }
-
-    /// Opening the litehtml visual store must leave `user_version` untouched
-    /// in the legacy `results.db`; the main results store owns that stamp.
-    #[test]
-    fn open_leaves_user_version_alone() {
-        let state = state("user_version");
-        let path = state.results_db();
-        {
-            let conn = Connection::open(&path).unwrap();
-            conn.pragma_update(None, "user_version", 0).unwrap();
-        }
-        drop(MechanicalDb::open(&state).unwrap());
-        let conn = Connection::open(&path).unwrap();
-        let v: i32 = conn
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .unwrap();
-        assert_eq!(v, 0);
-
-        conn.pragma_update(None, "user_version", 18).unwrap();
-        drop(conn);
-        drop(MechanicalDb::open(&state).unwrap());
-        let conn = Connection::open(&path).unwrap();
-        let v: i32 = conn
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .unwrap();
-        assert_eq!(v, 18);
     }
 
     fn score(db: &MechanicalDb, run: &str, fixture: &str) {
@@ -367,33 +326,5 @@ mod tests {
         assert_eq!(recorded_width(latest.viewport_width), 800);
         let approval = db.get_approval("a").unwrap().unwrap();
         assert_eq!(recorded_width(approval.viewport_width), 800);
-    }
-
-    /// Importing a legacy table omits its retired `artifact_dir` column from
-    /// the new litehtml store and leaves the original shared file as it was.
-    #[test]
-    fn import_omits_retired_artifact_dir_column() {
-        let state = state("legacy_column");
-        let path = state.results_db();
-        {
-            let conn = Connection::open(&path).unwrap();
-            conn.execute(SCHEMA_RUNS, []).unwrap();
-            conn.execute(
-                "CREATE TABLE mechanical_results (
-                    run_id TEXT NOT NULL, fixture_id TEXT NOT NULL,
-                    pixel_diff_pct REAL, element_match_pct REAL,
-                    status TEXT NOT NULL, artifact_dir TEXT,
-                    PRIMARY KEY (run_id, fixture_id))",
-                [],
-            )
-            .unwrap();
-            conn.pragma_update(None, "user_version", 18).unwrap();
-        }
-        drop(MechanicalDb::open(&state).unwrap());
-        let legacy = Connection::open(&path).unwrap();
-        assert!(has_column(&legacy, "mechanical_results", "artifact_dir"));
-        let visual = Connection::open(state.litehtml_visual_db()).unwrap();
-        assert!(!has_column(&visual, "mechanical_results", "artifact_dir"));
-        assert!(has_column(&visual, "mechanical_results", "status"));
     }
 }

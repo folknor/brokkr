@@ -26,8 +26,9 @@ pbfhogg's own programs own these jobs:
 
 Each program receives the executable built by `--with` in `BROKKR_WITH_EXE`.
 
-`results` and `sidecar` still read historical typed-command results and
-sidecar records. brokkr accepts and validates the dataset fields
+The history of pbfhogg's retired typed commands is in the bench store as
+`legacy-` benches (`brokkr man results legacy-history`). brokkr accepts and
+validates the dataset fields
 `pbf.VARIANT.expect` and `expect` for compatibility, but nothing uses them.
 It validates `getid_ids` and `getparents_ids` too, and no built-in command
 reads them, but the getid and getparents script benches take their IDs from

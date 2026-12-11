@@ -25,8 +25,7 @@ use super::{
 };
 use crate::sidecar;
 
-/// One side of a comparison: a typed run's selected run, or one child of a
-/// script-bench run's iteration.
+/// One side of a comparison: one child of a script-bench run's iteration.
 pub(crate) struct CompareSide<'a> {
     /// The run's full uuid.
     pub(crate) uuid: &'a str,
@@ -44,7 +43,7 @@ impl CompareSide<'_> {
     /// The side as the table heads it: the short uuid, and for a bench child
     /// its iteration and child, `uuid/ITER/CHILD` as an operand names it.
     fn label(&self) -> String {
-        let short = crate::db::short_uuid(self.uuid);
+        let short = crate::uuid::short_uuid(self.uuid);
         match self.child {
             Some((iteration, child)) => format!("{short}/{iteration}/{child}"),
             None => short,
@@ -289,7 +288,7 @@ fn print_human(a: &CompareSide<'_>, b: &CompareSide<'_>, rows: &[CompareRow]) {
 
 /// One side as JSON. A script-bench child's side also carries `end_us` and
 /// `duration_us`, and its readings are `null` for a phase no sample landed
-/// in; a typed side keeps the fields it always had.
+/// in.
 fn side_json(side: Option<&Side>, from: &CompareSide<'_>) -> serde_json::Value {
     side.map_or(serde_json::Value::Null, |s| {
         let mut obj = serde_json::json!({

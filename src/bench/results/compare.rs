@@ -299,7 +299,7 @@ fn capture_diffs(
         match (ca.get(name), cb.get(name)) {
             (Some(x), Some(y)) => {
                 let parsed =
-                    crate::db::hotpath_data_from_json(x).zip(crate::db::hotpath_data_from_json(y));
+                    crate::hotpath::hotpath_data_from_json(x).zip(crate::hotpath::hotpath_data_from_json(y));
                 if let Some((hx, hy)) = parsed
                     && let Some(diff) = crate::hotpath_fmt::format_hotpath_diff(&hx, &hy, top)
                 {
@@ -786,7 +786,7 @@ pub(crate) fn format_compare(
                 let parse = |run: &StoredRun| {
                     result_record(run)
                         .and_then(|r| r.get("hotpath"))
-                        .and_then(crate::db::hotpath_data_from_json)
+                        .and_then(crate::hotpath::hotpath_data_from_json)
                 };
                 let heading = format!(
                     "{} {} - {commit_a} vs {commit_b}",

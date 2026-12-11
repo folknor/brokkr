@@ -1,9 +1,10 @@
 # Measure harness
 
-This file covers brokkr's child capture, sidecar sampling and typed history.
-Script benches are the only measuring path. Their runner is in
-`src/bench/runner/` and its resource contract is in
-`reference/bench-resources.md`. For command usage, see
+This file covers brokkr's child capture, sidecar sampling and the SQLite
+lifecycle its local stores share. Script benches are the only measuring
+path, and the bench store (`reference/bench-store.md`) is the only store of
+measurements. Their runner is in `src/bench/runner/` and its resource
+contract is in `reference/bench-resources.md`. For command usage, see
 `docs/commands/measure.md` (`brokkr man measure`). "Key files" maps the
 modules.
 
@@ -20,94 +21,32 @@ The plumbing is spread over these modules:
 - `src/sidecar/namespace.rs`: FIFO naming and the legacy project-state sweep.
 - `src/sidecar_fmt.rs` and `src/sidecar_fmt/compare.rs`: `brokkr sidecar`
   rendering and `--compare`.
-- `src/db/`: `ResultsDb` and `src/db/sidecar.rs`'s `SidecarDb`, the typed
-  history's readers.
+- `src/sqlite_store.rs`: brokkr's side of the SQLite lifecycle, the pinned
+  read views and the `DevError` conversion.
+- `src/hotpath.rs` and `src/hotpath_fmt.rs`: the hotpath report types and
+  parser, and their rendering.
 - `src/lock/service.rs`: the holder's control socket.
 - `src/shutdown.rs`: `SigtermGuard`.
 - `src/oom.rs`: the child's OOM-killer preference.
-
-## Typed history
-
-Typed reads hold read-only snapshots of both files for the query. The
-first file stays pinned while brokkr pins the second. SQLite must acquire
-exclusive locks on every changed file before it can commit a deletion.
-A reader that can't acquire a consistent snapshot reports the SQLite
-error. A typed comparison reads both commits and their children in the
-same snapshot. It reads both candidate sets before applying the pair
-limit. Typed UUID lookup counts each chunk and merges its newest rows
-before loading children, retaining the overall newest rows and exact count.
-
-For older schemas, `src/db/store.rs` uses SQLite's backup API to copy
-the pinned database into memory and runs the migrations there. Results v9
-drops embedded sidecar tables on that copy. Forced invalidation refuses
-pre-v9 files with embedded sidecar rows, including partial table sets.
-The split store has no columns for the embedded summary metrics, and
-the embedded writer kept the best-run index only in its console output.
-For rows from before UUIDs, both paths derive the same IDs from the stored
-run identity so a preview can select them for deletion. Migration steps
-that collect rows do so before rewriting those rows on the same connection.
-This keeps the traversal stable for one-time local schema upgrades.
-
-Forced invalidation checks both database names before recovery or deletion.
-It requires a real project state directory and single-link regular database
-files. This catches existing aliases into another checkout. SQLite opens
-by pathname, so the operator must keep the state directory and its database
-and journal names stable during the operation.
-
-Forced invalidation upgrades existing files in place before deleting rows.
-It uses one on-disk connection, attaches the second file when present
-and requires DELETE journaling with FULL synchronization on both. SQLite's
-super-journal makes the whole selection one durable commit across both
-files. Readers refuse a hot journal that needs recovery. A forced
-invalidation can let SQLite recover it before opening the preview again.
-
-The results schema cascades deletions through its foreign keys. The writer
-also deletes direct children whose historical tables lack a cascading
-edge. Sidecar has no parent foreign keys and historical files can hold
-partial sessions. Adding foreign keys would rebuild every sample, so
-the delete discovers sidecar tables by their shared UUID key and includes
-the latest alias. The count includes one session for an identity with
-records but no iteration summaries.
-
-`ResultsDb::insert`, `SidecarDb::store_session` and `SidecarDb::set_latest`
-compile under `cfg(test)` to seed reader and deletion fixtures. Bootstrap
-captures argv for script-bench provenance. The typed arm-key normalizer and
-its positional-boundary check compile for fixtures, while results migrations
-retain the historical key transforms. Script benches write through the bench
-store (`reference/bench-store.md`).
-
-Before results v24 drops `runs.extra`, `preserve_malformed_distributions`
-checks whether a millisecond-only distribution matches the v3 zero fallback.
-When the source JSON proves the substitution, it replaces the distribution
-with the five source fields in `run_kv` under `distribution.legacy_json`, if
-that key is free. A file that already dropped the source keeps its
-distribution, because a stored zero can be a rounded wall.
-
-The v2-to-v3 import decodes `runs.extra` and `runs.metadata` independently,
-so a malformed value does not discard a readable sibling. Before v24 drops
-those columns, it imports the summary and thread rows of threads-only
-reports from the source JSON. Existing summary keys and thread rows take
-precedence. Files that have passed v24 have no source for missing records.
-
-The results v25-to-v26 migration creates `library_documents`. Current
-readers use the digests on the runs and leave any stored documents intact.
-`brokkr env` reports the space occupied by retained sidecar backups.
 
 ## SQLite store lifecycle
 
 The `brokkr-sqlite` crate (`crates/sqlite/`) owns the connection policy,
 checked journal modes and migration transactions for the CLI and results
-server. The existing-file
-open returns absence only when the path is missing. Inspection and SQLite
-errors propagate to the caller. Each store has an application ID and
+server. The existing-file open returns absence only when the path is
+missing. Inspection and SQLite errors propagate to the caller. Each store has an application ID and
 recognizes its historical schema by table and column signatures.
 Writable migration records the application ID and version in the same
 transaction. A failed rollback is reported with the error that caused it.
 
-Command-history and visual queries upgrade older schemas on private
-copies. Visual queries also import legacy rows there, even when the
-destination is missing or already on the current schema. Only a writable
-visual command persists the import. A bench warns if it can't read the
+brokkr's side of that lifecycle is `src/sqlite_store.rs`: the `DevError`
+conversion, `pin`, and the `read_view` and `typed_view` read paths.
+Command history, the visual stores and the check runtime budget open
+their files through it. A read pins the file at its first read, and a
+query on an older schema upgrades a private in-memory copy, never the
+file. Only a writable command migrates the file itself. A visual store may
+also hold a `brokkr_imports` table from its one-time import of the retired
+`results.db`; nothing reads it. A bench warns if it can't read the
 previous command for provenance and still records its start time.
 The default history listing limits rows in SQL. `history --all` collects
 the full selection so it can align columns across the listing.
@@ -211,32 +150,8 @@ independently before adding them, because a cumulative `/proc` counter can
 read lower when the process exits between reads. Deltas saturate at the upper
 bound of the rendered integer.
 Each script-bench side uses its own child's stored tick rate. A missing
-rate leaves its derived CPU core figures unknown. Typed history lacks a
-source rate and retains the local-rate estimate when available.
-
-Typed sidecar views validate an explicit run index against the session
-count before printing provenance. The header uses session metadata and
-shows a sample span only for a single selected run with a positive span.
-The header reads that run's ordered samples even for `--markers`, using
-the same sample query as the views that consume the samples.
-The sample span and the per-child run-log summary use the shared operator
-duration renderer. Script-bench provenance reads the recorded wall from the
-selected child.
-
-Typed provenance checks the recorded binary path automatically so ordinary
-inspection warns when the current binary differs from the captured one.
-The check pins the resolved inode and verifies that it is a regular file
-before opening it for reading. The query stops waiting at the deadline and
-the worker checks it between filesystem operations. A syscall already in
-progress can finish later.
-
-Typed `--run all` capture-loss warnings read flagged indices from
-`sidecar_summary` independently of `sidecar_meta.total_runs`. An invalid
-stored index contributes to one session-wide warning.
-
-Metadata and evidence queries that identify a run decode its stored index
-as an unsigned integer. An index outside the supported range makes that
-query return a database error.
+rate leaves its derived CPU core figures unknown. Script-bench provenance
+reads the recorded wall from the selected child.
 
 The prefixed console printers use the invocation's renderer.
 See [Console output](output.md).
@@ -248,9 +163,9 @@ iteration's private `profile/` area. The call's borrow declares the file as
 a write. The runner reads it once the borrow has drained and the iteration
 owns cleanup. See "Hotpath reports" in `reference/bench-resources.md`.
 
-The typed reader loads a stored `threads.*` summary even when the report has
-no function or thread rows. Typed function diffs still require function or
-thread rows on each side.
+`src/hotpath.rs` parses the report into its function and thread rows, and
+`src/hotpath_fmt.rs` renders one report or the diff of two, counting the
+sections and rows it had to skip as malformed.
 
 ## Control socket and guards
 

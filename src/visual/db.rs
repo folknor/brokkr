@@ -2,16 +2,16 @@
 //! `.brokkr/litehtml-visual.db` and `.brokkr/sluggrs-visual.db`.
 //!
 //! `visual` and `approve` open a store read-write ([`VisualDb::open`]); the
-//! query commands upgrade older schemas and import legacy rows on private
-//! copies. A writable open persists the one-time import from `results.db`
-//! and records it in `brokkr_imports`. The legacy tables stay in place.
+//! query commands upgrade an older schema on a private copy, never the file.
+//! A store that ran the retired one-time import from `results.db` also holds
+//! a `brokkr_imports` table recording it; nothing reads it.
 
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, Row};
 
 use crate::clean::layout::ProjectState;
-use crate::db::store;
+use crate::sqlite_store as store;
 use crate::error::DevError;
 
 use super::failure::VisualFailure;
@@ -25,7 +25,6 @@ use super::status::Status;
 // Litehtml 7 adds nullable input digests to results and approvals.
 const LITEHTML_SCHEMA_VERSION: i64 = 7;
 const SLUGGRS_SCHEMA_VERSION: i64 = 6;
-const LEGACY_IMPORT: &str = "results-db-visual-v1";
 
 #[derive(Clone, Copy)]
 pub(crate) enum DbSubject {
@@ -234,43 +233,30 @@ pub(crate) struct VisualDb {
 }
 
 impl VisualDb {
-    /// Open the subject's versioned visual store in `state`. The state's
-    /// `results.db` is retained as the source for a one-time import of the
-    /// former shared tables.
+    /// Open the subject's versioned visual store in `state`.
     pub(crate) fn open(state: &ProjectState, subject: DbSubject) -> Result<Self, DevError> {
         let layout = Layout::for_subject(subject);
         let path = store_path(state, subject);
-        let legacy_results_path = state.results_db();
         let conn = open_writable(&path, &layout)?;
-        import_legacy(&conn, &legacy_results_path, &layout)?;
         Ok(Self { conn, layout })
     }
 
     /// Open a query-only connection, upgrading an older visual file in memory.
-    /// When neither a visual file nor legacy tables exist, query an empty
-    /// in-memory schema without creating a project file.
+    /// With no visual file, query an empty in-memory schema without creating
+    /// a project file.
     pub(crate) fn open_read_only(
         state: &ProjectState,
         subject: DbSubject,
     ) -> Result<Self, DevError> {
         let layout = Layout::for_subject(subject);
         let path = store_path(state, subject);
-        let legacy_results_path = state.results_db();
         let conn = match store::read_existing(&path)? {
-            Some(source) => store::read_view(
-                source,
-                layout.schema(),
-                |source| {
-                    Ok(!legacy_imported(source)?
-                        && has_legacy_tables(&legacy_results_path, &layout)?)
-                },
-                |conn, _| initialize(conn, &layout),
-                |conn| import_legacy(conn, &legacy_results_path, &layout),
-            )?,
+            Some(source) => {
+                store::typed_view(source, layout.schema(), |conn, _| initialize(conn, &layout))?
+            }
             None => {
                 let writable = store::Writable::memory()?;
                 writable.migrate(layout.schema(), |conn, _| initialize(conn, &layout))?;
-                import_legacy(writable.connection(), &legacy_results_path, &layout)?;
                 store::query_only(writable.into_connection())?
             }
         };
@@ -643,7 +629,7 @@ impl VisualDb {
     /// Show a short ID only when a report lookup would select this run.
     /// An exact legacy result can override a prefix even without a run row.
     pub(crate) fn report_selector(&self, run_id: &str) -> String {
-        let short = crate::db::short_uuid(run_id);
+        let short = crate::uuid::short_uuid(run_id);
         let unique = self.conn.query_row(
             &format!(
                 "SELECT NOT EXISTS (SELECT 1 FROM {} WHERE instr(run_id, ?1) = 1 AND run_id != ?2)
@@ -779,7 +765,7 @@ fn open_writable(path: &Path, layout: &Layout) -> Result<Connection, DevError> {
 /// keeps separately. The check is path-based like the directory chain's:
 /// links a checkout supplies are static while a command runs. It bounds the
 /// known names only; a super-journal path named inside a journal is not
-/// checked. Visual imports attach their legacy source read-only.
+/// checked.
 fn refuse_linked_entries(path: &Path) -> Result<(), DevError> {
     let mut names = vec![path.to_path_buf()];
     for suffix in ["-journal", "-wal", "-shm"] {
@@ -855,8 +841,7 @@ fn initialize(conn: &Connection, layout: &Layout) -> Result<(), DevError> {
             approved_at TEXT NOT NULL DEFAULT (datetime('now')), \
             [commit] TEXT NOT NULL, \
             pixel_diff_pct REAL NOT NULL{approval_element}{approval_reference}\
-        );\
-        CREATE TABLE IF NOT EXISTS brokkr_imports (migration TEXT PRIMARY KEY);",
+        );",
         layout.runs, layout.results, layout.runs, layout.id, layout.id, layout.approvals, layout.id,
     ))?;
     add_missing_columns(conn, layout)
@@ -864,26 +849,26 @@ fn initialize(conn: &Connection, layout: &Layout) -> Result<(), DevError> {
 
 /// Adds every column and table a store created by an older layout lacks.
 fn add_missing_columns(conn: &Connection, layout: &Layout) -> Result<(), DevError> {
-    if !crate::db::store::column_exists(conn, layout.results, "failure")? {
+    if !crate::sqlite_store::column_exists(conn, layout.results, "failure")? {
         conn.execute_batch(&format!(
             "ALTER TABLE {} ADD COLUMN failure TEXT",
             layout.results
         ))?;
     }
-    if layout.is_sluggrs() && !crate::db::store::column_exists(conn, layout.runs, "adapter_name")? {
+    if layout.is_sluggrs() && !crate::sqlite_store::column_exists(conn, layout.runs, "adapter_name")? {
         conn.execute_batch(&format!(
             "ALTER TABLE {} ADD COLUMN adapter_name TEXT",
             layout.runs
         ))?;
     }
-    if !crate::db::store::column_exists(conn, layout.runs, "completed")? {
+    if !crate::sqlite_store::column_exists(conn, layout.runs, "completed")? {
         conn.execute_batch(&format!(
             "ALTER TABLE {} ADD COLUMN completed INTEGER",
             layout.runs
         ))?;
     }
     if layout.is_litehtml()
-        && !crate::db::store::column_exists(conn, layout.results, "element_match_pct")?
+        && !crate::sqlite_store::column_exists(conn, layout.results, "element_match_pct")?
     {
         conn.execute_batch(&format!(
             "ALTER TABLE {} ADD COLUMN element_match_pct REAL",
@@ -891,7 +876,7 @@ fn add_missing_columns(conn: &Connection, layout: &Layout) -> Result<(), DevErro
         ))?;
     }
     if layout.is_litehtml()
-        && !crate::db::store::column_exists(conn, layout.approvals, "element_match_pct")?
+        && !crate::sqlite_store::column_exists(conn, layout.approvals, "element_match_pct")?
     {
         conn.execute_batch(&format!(
             "ALTER TABLE {} ADD COLUMN element_match_pct REAL",
@@ -914,7 +899,7 @@ fn add_missing_columns(conn: &Connection, layout: &Layout) -> Result<(), DevErro
             (layout.approvals, "viewport_width", "INTEGER"),
             (layout.approvals, "input_digest", "TEXT"),
         ] {
-            if !crate::db::store::column_exists(conn, table, column)? {
+            if !crate::sqlite_store::column_exists(conn, table, column)? {
                 conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
             }
         }
@@ -927,7 +912,7 @@ fn add_missing_columns(conn: &Connection, layout: &Layout) -> Result<(), DevErro
             (layout.results, "input_digest"),
             (layout.approvals, "image_digest"),
         ] {
-            if !crate::db::store::column_exists(conn, table, column)? {
+            if !crate::sqlite_store::column_exists(conn, table, column)? {
                 conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"))?;
             }
         }
@@ -937,101 +922,6 @@ fn add_missing_columns(conn: &Connection, layout: &Layout) -> Result<(), DevErro
                 published INTEGER NOT NULL DEFAULT 0
             );",
         )?;
-    }
-    Ok(())
-}
-
-fn legacy_imported(conn: &Connection) -> Result<bool, DevError> {
-    if !crate::db::store::table_exists(conn, "brokkr_imports")? {
-        return Ok(false);
-    }
-    Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM brokkr_imports WHERE migration = ?1)",
-        [LEGACY_IMPORT],
-        |row| row.get(0),
-    )?)
-}
-
-fn has_legacy_tables(path: &Path, layout: &Layout) -> Result<bool, DevError> {
-    let Some(conn) = store::read_existing(path)? else {
-        return Ok(false);
-    };
-    store::pin(&conn)?;
-    Ok(store::table_exists(&conn, layout.runs)?
-        || store::table_exists(&conn, layout.results)?
-        || store::table_exists(&conn, layout.approvals)?)
-}
-
-fn import_legacy(conn: &Connection, path: &Path, layout: &Layout) -> Result<(), DevError> {
-    if legacy_imported(conn)? || !has_legacy_tables(path, layout)? {
-        return Ok(());
-    }
-    store::attach(conn, path, "legacy", "ro")?;
-    // Partial historical files can have results whose run rows never
-    // existed. Preserve their direct reports without fabricating runs.
-    conn.pragma_update(None, "foreign_keys", false)?;
-    store::transaction(conn, "BEGIN IMMEDIATE", |conn| {
-        if legacy_imported(conn)? {
-            return Ok(());
-        }
-        copy_legacy_tables(conn, layout)?;
-        conn.execute(
-            "INSERT INTO brokkr_imports (migration) VALUES (?1)",
-            [LEGACY_IMPORT],
-        )?;
-        Ok::<(), DevError>(())
-    })?;
-    conn.pragma_update(None, "foreign_keys", true)?;
-    conn.execute_batch("DETACH DATABASE legacy")?;
-    Ok(())
-}
-
-/// Copy inside SQLite, in source row order, with NULL for columns absent in
-/// older layouts. All reads of the source use the same attached snapshot.
-fn copy_legacy_tables(conn: &Connection, layout: &Layout) -> Result<(), DevError> {
-    let id = layout.id;
-    let projections = [
-        (
-            layout.runs,
-            "run_id, timestamp, [commit], dirty".to_owned(),
-            layout.is_sluggrs().then_some("adapter_name"),
-        ),
-        (
-            layout.results,
-            format!("run_id, {id}, pixel_diff_pct, status"),
-            layout.is_litehtml().then_some("element_match_pct"),
-        ),
-        (
-            layout.approvals,
-            format!("{id}, approved_at, [commit], pixel_diff_pct"),
-            layout.is_litehtml().then_some("element_match_pct"),
-        ),
-    ];
-    for (table, columns, optional) in projections {
-        if !conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM legacy.sqlite_schema WHERE type = 'table' AND name = ?1)",
-            [table],
-            |row| row.get::<_, bool>(0),
-        )? {
-            continue;
-        }
-        let (dest, source) = if let Some(column) = optional {
-            let present = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_table_xinfo(?1, 'legacy') WHERE name = ?2)",
-                [table, column],
-                |row| row.get::<_, bool>(0),
-            )?;
-            let value = if present { column } else { "NULL" };
-            (
-                format!("{columns}, {column}"),
-                format!("{columns}, {value}"),
-            )
-        } else {
-            (columns.clone(), columns)
-        };
-        conn.execute_batch(&format!(
-            "INSERT INTO main.{table} ({dest}) SELECT {source} FROM legacy.{table} ORDER BY rowid"
-        ))?;
     }
     Ok(())
 }
@@ -1104,64 +994,37 @@ mod tests {
     }
 
     #[test]
-    fn old_visual_store_upgrades_and_imports_on_a_query_only_copy() -> Result<(), DevError> {
+    fn old_visual_store_upgrades_on_a_query_only_copy() -> Result<(), DevError> {
         let dir = crate::test_scratch::SCRATCH.dir("visual-db", "old_store_query");
         let state = ProjectState::new(&dir);
         std::fs::create_dir_all(state.root())?;
-        let legacy_path = state.results_db();
-        drop(seed_litehtml_run(&legacy_path, "legacy")?);
         let path = state.litehtml_visual_db();
         let old = seed_litehtml_run(&path, "old")?;
         old.pragma_update(None, "user_version", 1)?;
         drop(old);
         let before = std::fs::read(&path)?;
-        let legacy_before = std::fs::read(&legacy_path)?;
 
         let db = VisualDb::open_read_only(&state, DbSubject::Litehtml)?;
         assert_eq!(db.run_report("old")?.completion, RunCompletion::Unknown);
-        assert!(db.run_report("legacy")?.summary.is_some());
         assert!(db.mark_run_complete("old").is_err());
         drop(db);
         assert_eq!(std::fs::read(&path)?, before);
-        assert_eq!(std::fs::read(&legacy_path)?, legacy_before);
 
         let db = VisualDb::open(&state, DbSubject::Litehtml)?;
-        assert!(legacy_imported(&db.conn)?);
-        assert!(db.run_report("legacy")?.summary.is_some());
         db.mark_run_complete("old")?;
         assert_eq!(db.run_completion("old")?, RunCompletion::Complete);
         Ok(())
     }
 
     #[test]
-    fn visual_queries_import_on_private_copies_for_new_and_current_stores() -> Result<(), DevError>
-    {
-        let subject = DbSubject::Litehtml;
-        for (name, current) in [("first_query_import", false), ("resume_query_import", true)] {
-            let dir = crate::test_scratch::SCRATCH.dir("visual-db", name);
-            let state = ProjectState::new(&dir);
-            std::fs::create_dir_all(state.root())?;
-            drop(seed_litehtml_run(&state.results_db(), "legacy")?);
-            let path = state.litehtml_visual_db();
-            if current {
-                drop(open_writable(&path, &Layout::for_subject(subject))?);
-            }
-            assert_eq!(path.exists(), current);
-
-            let db = VisualDb::open_read_only(&state, subject)?;
-            assert!(db.run_report("legacy")?.summary.is_some());
-            assert!(db.mark_run_complete("legacy").is_err());
-            drop(db);
-
-            assert_eq!(path.exists(), current);
-            if current {
-                let source = store::open_read_only(&path)?;
-                assert!(!legacy_imported(&source)?);
-            }
-            let writable = VisualDb::open(&state, subject)?;
-            assert!(legacy_imported(&writable.conn)?);
-            assert!(writable.run_report("legacy")?.summary.is_some());
-        }
+    fn a_query_without_a_store_creates_no_file() -> Result<(), DevError> {
+        let dir = crate::test_scratch::SCRATCH.dir("visual-db", "no_store_query");
+        let state = ProjectState::new(&dir);
+        std::fs::create_dir_all(state.root())?;
+        let db = VisualDb::open_read_only(&state, DbSubject::Litehtml)?;
+        assert!(db.run_report("anything").is_err());
+        drop(db);
+        assert!(!state.litehtml_visual_db().exists());
         Ok(())
     }
 

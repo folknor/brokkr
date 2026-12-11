@@ -9,23 +9,15 @@ says which one to use.
 
 ## Stores
 
-A script bench's runs go to the per-user bench store, each child's records
-apart. `brokkr results` and `brokkr sidecar UUID` read them there.
+A script bench's runs go to the bench store, the configured results server
+or else the per-user `bench.db`, each child's records apart. `brokkr
+results` and `brokkr sidecar UUID` read them there. `brokkr man measure
+sidecar` has the sidecar's sampling and marker protocol.
 
-Two gitignored databases per project hold the typed history from before
-script benches, read-only (`brokkr man measure stored-history`):
-
-- **`.brokkr/results.db`** holds one row per typed run: `command`,
-  `elapsed_ms`, `commit`, `input`, and a `kv` column of the `key=value`
-  metrics the run scraped from its child's stderr. Query it with
-  `brokkr results`.
-- **`.brokkr/sidecar.db`** holds those runs' `/proc` sample trajectories,
-  phase markers and application counters. Query it with
-  `brokkr sidecar UUID`.
-
-Both live under the project root's `.brokkr/`, never a `--commit`
-worktree's. `brokkr man measure sidecar` has the sidecar's sampling and
-marker protocol.
+The per-project `.brokkr/results.db` and `.brokkr/sidecar.db` of the
+retired typed commands are no longer read. Their history is in the bench
+store as `legacy-` benches (`brokkr man results legacy-history`), and the
+files stay until you delete them.
 
 Before commands such as `check`, a bench run or `clean` write project state,
 brokkr tries to set up `.brokkr/.gitignore` with `*`. It preserves an existing
@@ -35,8 +27,6 @@ already committed.
 
 Queries such as `wc`, `results`, `sidecar` and `crit --baselines` skip marker
 setup, as do previews such as `clean --dry-run` and `bench --dry-run`.
-If `.brokkr/results.db` contains legacy visual tables, `list`, `report` and
-`visual-status` can import them into the subject's visual database.
 `outline` can populate the per-user Node.js script cache.
 
 ## Console output
@@ -106,14 +96,6 @@ A script bench spools a child's stdout and stderr in full to the iteration
 directory, and hands the script a bounded preview of each (`brokkr man
 bench`). brokkr parses neither: a metric the child prints is the script's to
 read and record.
-
-Rows the typed history stored kept `key=value` pairs scraped from a child's
-stderr. A field in one of brokkr's own namespaces (`meta.`, `env.`, `prev.`,
-`threads.`, `sidecar.`, `provenance.`) was dropped there, and `elapsed_ms`
-and `total_ms` were reserved timing names, so neither appears among a row's
-counters. Rows stored before the field-name rule keep whatever keys the older
-scrape gave them, prose-shaped ones included. A `--compare` against such a
-row lists those as counters present on one side only.
 
 ### FIFO
 

@@ -142,10 +142,8 @@ const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "results",
-        summary: "query results.db: filters, --grep, --compare pairing",
+        summary: "query script-bench runs: filters, --grep, --compare pairing, marks",
         content: include_str!("../docs/commands/results.md"),
-        // Mirrors the `results` subcommand's own visibility - litehtml has no
-        // results.db worth querying, so the topic follows the command.
         commands: &[CommandId::Results],
     },
     Topic {
@@ -156,7 +154,7 @@ const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "measure",
-        summary: "the sidecar profiler, marker FIFOs, sidecar queries, typed history",
+        summary: "the sidecar profiler, marker FIFOs, sidecar queries",
         content: include_str!("../docs/commands/measure.md"),
         commands: &[CommandId::Env],
     },
@@ -219,7 +217,7 @@ fn visible_to_project(visibility: &crate::cli::Visibility, project: Option<&Proj
     match project {
         Some(project) => crate::cli::visible_to(visibility, project),
         None => match visibility {
-            crate::cli::Visibility::Any | crate::cli::Visibility::Except(_) => true,
+            crate::cli::Visibility::Any => true,
             crate::cli::Visibility::Only(_) => false,
         },
     }

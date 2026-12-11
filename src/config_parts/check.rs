@@ -378,10 +378,6 @@ pub enum FeatureUnification {
 /// Deliberately not open to custom `[profile.*]` names: sweeps build under
 /// dev or release only (the `build_purpose` policy). Custom profiles are a
 /// harness, run and install feature - [`crate::build::RustProfile`].
-///
-/// Not to be confused with [`crate::build::BuildKind`], which is the
-/// provenance tag stored on a result row and says which build system and
-/// profile produced a measured binary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SweepProfile {

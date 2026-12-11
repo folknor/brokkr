@@ -910,7 +910,7 @@ pub(crate) fn test(
             .map_err(|_| DevError::Internal("Chrome runtime was already set".into()))?;
     }
 
-    let run_id = crate::db::generate_uuid()?;
+    let run_id = crate::uuid::generate_uuid()?;
     let dirty = !git_info.is_clean;
     let state = ProjectState::new(project_root);
     Directory::create(

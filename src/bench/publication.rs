@@ -205,8 +205,8 @@ impl Subject<'_> {
     /// A run's publication. The hint promises only what a lookup proves: a
     /// hit is a committed document under the uuid, not necessarily the one
     /// sent, and a miss settles nothing while an uncertain attempt may still
-    /// commit. The full uuid is named because a short prefix also matches
-    /// typed results and sidecar sessions.
+    /// commit. The full uuid is named because a short prefix can match
+    /// other runs.
     pub(crate) fn run(uuid: &str) -> (String, String) {
         (
             format!("run {uuid}"),

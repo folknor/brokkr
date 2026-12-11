@@ -80,8 +80,7 @@ pub use fixture_lint::{FixtureLint, FixtureVariant};
 pub use gremlins::{CodepointSet, GremlinsConfig};
 pub use header::HeaderConfig;
 pub use hosts::{
-    Dataset, HostConfig, PbfEntry, ResolvedPaths, all_dataset_keys, host_features, host_target_dir,
-    resolve_paths,
+    Dataset, HostConfig, PbfEntry, ResolvedPaths, host_features, host_target_dir, resolve_paths,
 };
 pub(crate) use hosts::{
     HostDataPaths, check_host_section, hostname, raw_host_section, select_host,
