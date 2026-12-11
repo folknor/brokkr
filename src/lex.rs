@@ -106,8 +106,8 @@ pub struct UseStmt {
 
 /// Recognize lexical imports, including import-shaped macro input. Macros
 /// can emit those imports, so excluding them would give an ownership rule a
-/// bypass. The same lexer accepts Rust snippets embedded in other file types
-/// when a rule expressly selects them.
+/// bypass. Only files whose names end in `.rs` reach it: textlint refuses a
+/// lexical rule that could select anything else.
 pub fn use_statements(src: &str, regions: &[Region]) -> Vec<UseStmt> {
     let mut tokens = tokens(src)
         .scan(0, |offset, token| {

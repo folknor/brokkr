@@ -270,6 +270,16 @@ pub(crate) fn compile_rule(rule: &AuthoredTextlintRule) -> Result<Compiled, DevE
         })?),
         None => None,
     };
+    if let Some(field) = lexical_mode(rule)
+        && let Some(glob) = rule.paths.iter().find(|glob| !glob.ends_with(".rs"))
+    {
+        return Err(DevError::Config(format!(
+            "[[textlint]] {:?}: {field} reads Rust tokens, so every `paths` glob must end \
+             in `.rs`, and {glob:?} does not. Narrow the glob to Rust files, or check \
+             other file types with a [[script_check]].",
+            rule.name,
+        )));
+    }
     let except_above = compile_window(&rule.except_above, &rule.name, "except_above")?;
     let except_below = compile_window(&rule.except_below, &rule.name, "except_below")?;
     let require_above = compile_window(&rule.require_above, &rule.name, "require_above")?;
@@ -327,6 +337,23 @@ fn compile_window(
         lines: win.lines,
         re,
     }))
+}
+
+/// The key that makes a rule read the Rust lexer's tokens, if any.
+///
+/// The domain such a rule may select is "names ending in `.rs`": a glob whose
+/// pattern ends in the literal `.rs` matches only such names, so the check is
+/// on spelling alone and holds the same in every tree, user-wide rules
+/// included. A basename of just `.rs` is in that domain and lexed as Rust;
+/// `is_rust` judges `test_code` only.
+fn lexical_mode(rule: &AuthoredTextlintRule) -> Option<&'static str> {
+    if rule.region.is_some() {
+        Some("region")
+    } else if rule.join_wrapped_use {
+        Some("join_wrapped_use")
+    } else {
+        None
+    }
 }
 
 /// The name of a line/region predicate that is incoherent with
@@ -1005,7 +1032,7 @@ mod tests {
     #[test]
     fn only_test_matches_inside_the_selection_alone() {
         let src = "fn p() { sleep(); }\n#[cfg(test)]\nmod tests {\n    fn t() { sleep(); }\n}\n";
-        let mut r = rule("sleep");
+        let mut r = rs(rule("sleep"));
         r.test_code = TestCode::Only;
         r.region = Some("code".into());
         let test_mod = "#[cfg(test)]\nmod tests {\n    fn t() { sleep(); }\n}";
@@ -1049,7 +1076,7 @@ mod tests {
     fn skip_test_blanks_test_bytes_and_composes_with_region() {
         let src = "fn p() { forbidden(); } fn q() { \"forbidden\"; }\n#[cfg(test)]\nfn t() { forbidden(); }\n";
         let mask = masked_span(src, "#[cfg(test)]\nfn t() { forbidden(); }");
-        let mut r = rule("forbidden");
+        let mut r = rs(rule("forbidden"));
         r.test_code = TestCode::Skip;
         r.region = Some("code".into());
         assert_eq!(run_masked(r.clone(), src, &mask), (vec![1], true));
@@ -1553,6 +1580,14 @@ mod tests {
         }
     }
 
+    /// `rule` scoped to Rust files, as `region` and `join_wrapped_use` require.
+    fn rs(rule: AuthoredTextlintRule) -> AuthoredTextlintRule {
+        AuthoredTextlintRule {
+            paths: vec!["**/*.rs".into()],
+            ..rule
+        }
+    }
+
     fn multiline(pattern: &str) -> AuthoredTextlintRule {
         AuthoredTextlintRule {
             multiline: true,
@@ -1625,14 +1660,14 @@ mod tests {
         let src = "io::Error::new( // why\n    e.kind(), /* note */ format!(\"x\"))\n";
         let r = AuthoredTextlintRule {
             region: Some("code".into()),
-            ..multiline(RESTRING)
+            ..rs(multiline(RESTRING))
         };
         assert_eq!(lines_hit(r, "a.rs", src), vec![1]);
         // A match quoted in a comment is out of the code region.
         let quoted = "// io::Error::new(\n//   e.kind(), format!(\"x\"))\n";
         let r = AuthoredTextlintRule {
             region: Some("code".into()),
-            ..multiline(RESTRING)
+            ..rs(multiline(RESTRING))
         };
         assert!(lines_hit(r, "a.rs", quoted).is_empty());
     }
@@ -1773,7 +1808,7 @@ mod tests {
         let src = "\u{FEFF}// ééé\nbad(\n)\n";
         let r = AuthoredTextlintRule {
             region: Some("code".into()),
-            ..multiline(r"bad\(\s*\)")
+            ..rs(multiline(r"bad\(\s*\)"))
         };
         assert_eq!(lines_hit(r, "a.rs", src), vec![2]);
     }
@@ -1988,7 +2023,7 @@ mod tests {
 
     #[test]
     fn region_code_ignores_matches_in_strings_and_comments() {
-        let mut r = rule("todo");
+        let mut r = rs(rule("todo"));
         r.region = Some("code".into());
         // Only the bare `todo` identifier (line 3) is code; the quoted and
         // commented occurrences are masked out.
@@ -1998,7 +2033,7 @@ mod tests {
 
     #[test]
     fn region_string_targets_message_text_only() {
-        let mut r = rule(", got");
+        let mut r = rs(rule(", got"));
         r.region = Some("string".into());
         // The `, got` inside the message string fires; the one in a comment
         // and the one in a code expression do not.
@@ -2008,7 +2043,7 @@ mod tests {
 
     #[test]
     fn region_comment_targets_comments_only() {
-        let mut r = rule("FIXME");
+        let mut r = rs(rule("FIXME"));
         r.region = Some("comment".into());
         let src = "let FIXME = 1; // FIXME real\n";
         // Only the comment occurrence is flagged, not the identifier.
@@ -2016,8 +2051,43 @@ mod tests {
     }
 
     #[test]
+    fn lexical_modes_refuse_a_glob_that_can_select_other_file_types() {
+        for glob in ["src/**", "**/*.ts", "**/*.{rs,ts}", "docs/*.md"] {
+            let mut region = rule("x");
+            region.region = Some("code".into());
+            region.paths = vec!["src/**/*.rs".into(), glob.into()];
+            let err = compile(&[region]).unwrap_err().to_string();
+            assert!(err.contains("region") && err.contains(glob), "{err}");
+
+            let mut join = rule("use x");
+            join.join_wrapped_use = true;
+            join.paths = vec![glob.into()];
+            let err = compile(&[join]).unwrap_err().to_string();
+            assert!(err.contains("join_wrapped_use") && err.contains(glob), "{err}");
+        }
+        // Without a lexical mode any glob stays legal.
+        assert!(compile(&[rule("x")]).is_ok());
+    }
+
+    #[test]
+    fn a_file_named_dot_rs_is_in_the_lexical_domain() {
+        // `**/*.rs` selects `src/.rs`, which has no extension to Path; the
+        // rule's domain is names ending in `.rs`, so the file is lexed.
+        let mut r = rs(rule("todo"));
+        r.region = Some("code".into());
+        assert!(r.paths.iter().all(|glob| glob.ends_with(".rs")));
+        let compiled = compile(&[r]).unwrap();
+        assert!(compiled[0].paths.is_match("src/.rs"));
+        let refs: Vec<&Compiled> = compiled.iter().collect();
+        let mut out = Vec::new();
+        let src = "// todo\nlet todo = 1;\n";
+        scan_file(Path::new("src/.rs"), src, &refs, FileClass::default(), &mut out);
+        assert_eq!(out.iter().map(|v| v.line).collect::<Vec<_>>(), [2]);
+    }
+
+    #[test]
     fn join_wrapped_use_matches_across_lines() {
-        let mut r = rule("use tracing::.*warn");
+        let mut r = rs(rule("use tracing::.*warn"));
         r.join_wrapped_use = true;
         // The wrapped import is caught and reported at the `use` line (1).
         let src = "use tracing::{\n    info,\n    warn,\n};\n";
@@ -2026,14 +2096,14 @@ mod tests {
 
     #[test]
     fn join_wrapped_use_single_line_still_matches() {
-        let mut r = rule("use tracing::");
+        let mut r = rs(rule("use tracing::"));
         r.join_wrapped_use = true;
         assert_eq!(run(r, "use tracing::info;\n"), vec![(1, "r".into())]);
     }
 
     #[test]
     fn join_wrapped_use_marker_on_any_statement_line_suppresses() {
-        let mut r = rule("use tracing::.*warn");
+        let mut r = rs(rule("use tracing::.*warn"));
         r.join_wrapped_use = true;
         r.allow_marker = Some("import-ok".into());
         // Marker on the closing line of the wrapped statement still suppresses.
@@ -2150,7 +2220,7 @@ mod tests {
 
     #[test]
     fn join_wrapped_use_anchors_above_to_first_line() {
-        let mut r = rule("use tracing::.*warn");
+        let mut r = rs(rule("use tracing::.*warn"));
         r.join_wrapped_use = true;
         // The marker one line above the `use` opener is inside a 1-line
         // above-window anchored to the statement's first physical line.
@@ -2161,7 +2231,7 @@ mod tests {
 
     #[test]
     fn join_wrapped_use_anchors_below_to_last_line() {
-        let mut r = rule("use tracing::.*warn");
+        let mut r = rs(rule("use tracing::.*warn"));
         r.join_wrapped_use = true;
         // The token one line below the closing `};` is inside a 1-line
         // below-window anchored to the statement's last physical line - proving
@@ -2174,7 +2244,7 @@ mod tests {
 
     #[test]
     fn join_wrapped_use_sample_can_be_legitimately_excepted() {
-        let mut r = rule("use ");
+        let mut r = rs(rule("use "));
         r.join_wrapped_use = true;
         r.except = vec![r"^use a::b;$".into()];
         assert_eq!(run(r, "use a::b;\nuse a::c;\n"), vec![(2, "r".into())]);
@@ -2184,7 +2254,7 @@ mod tests {
     fn join_wrapped_use_with_specific_except_is_allowed() {
         // A genuine import rule may except one *specific* import without tripping
         // the guard - the probe `use a::b;` does not match a narrow pattern.
-        let mut r = rule("use tracing::.*warn");
+        let mut r = rs(rule("use tracing::.*warn"));
         r.join_wrapped_use = true;
         r.except = vec!["use tracing::info".into()];
         assert!(compile(&[r]).is_ok());
@@ -2196,7 +2266,7 @@ mod tests {
         // `#[cfg(test)]` boundary fires (line 1); the one inside the test module
         // is past the boundary and exempt. Before the fix the latch never armed
         // for a join rule, so both fired.
-        let mut r = rule("use tracing::.*warn");
+        let mut r = rs(rule("use tracing::.*warn"));
         r.join_wrapped_use = true;
         r.skip_after = Some("^#\\[cfg\\(test\\)\\]".into());
         let src = "\
@@ -2215,7 +2285,7 @@ mod tests {
 
     #[test]
     fn import_must_finish_at_or_before_the_cut() {
-        let mut r = rule("use .*forbidden");
+        let mut r = rs(rule("use .*forbidden"));
         r.join_wrapped_use = true;
         r.skip_after = Some("BOUNDARY".into());
         let source = "use a::{\n    // BOUNDARY\n    forbidden,\n};\n";
@@ -2227,7 +2297,7 @@ mod tests {
 
     #[test]
     fn region_requires_visible_content_for_admission() {
-        let mut r = rule("never");
+        let mut r = rs(rule("never"));
         r.region = Some("string".into());
         assert!(!run_classed(r.clone(), "lib.rs", "fn f() {}\n", FileClass::default()).1);
         assert!(run_classed(r, "lib.rs", "fn f() { \"text\"; }\n", FileClass::default()).1);
@@ -2293,7 +2363,7 @@ fn test_error(e: io::Error) { io::Error::new(e.kind(), format!("test")); }
         errors.except_above = Some(win(2, "wire error needs the field name"));
         errors.must_scan = vec![path.into()];
 
-        let mut index = multiline(r"\bparse_field\(\s*input,\s*\d+\s*\)");
+        let mut index = rs(multiline(r"\bparse_field\(\s*input,\s*\d+\s*\)"));
         index.name = "field-index-must-use-schema".into();
         index.require_above = Some(win(2, r"^/// Read field \d+"));
         index.region = Some("code".into());
@@ -2356,7 +2426,7 @@ fn test_error(e: io::Error) { io::Error::new(e.kind(), format!("test")); }
     fn join_wrapped_use_with_region_is_a_config_error() {
         // `region` scopes the per-line pass; the join pass matches joined `use`
         // statements (always code), so the predicate can only no-op the rule.
-        let mut r = rule("use tracing::.*warn");
+        let mut r = rs(rule("use tracing::.*warn"));
         r.join_wrapped_use = true;
         r.region = Some("code".into());
         assert!(compile(&[r]).is_err());
@@ -2365,7 +2435,7 @@ fn test_error(e: io::Error) { io::Error::new(e.kind(), format!("test")); }
     #[test]
     fn join_wrapped_use_with_table_row_only_is_a_config_error() {
         // A `use` statement is never a markdown table row.
-        let mut r = rule("use tracing::.*warn");
+        let mut r = rs(rule("use tracing::.*warn"));
         r.join_wrapped_use = true;
         r.table_row_only = true;
         assert!(compile(&[r]).is_err());
@@ -2374,7 +2444,7 @@ fn test_error(e: io::Error) { io::Error::new(e.kind(), format!("test")); }
     #[test]
     fn join_wrapped_use_with_in_toml_section_is_a_config_error() {
         // A `use` statement is never inside a TOML `[section]`.
-        let mut r = rule("use tracing::.*warn");
+        let mut r = rs(rule("use tracing::.*warn"));
         r.join_wrapped_use = true;
         r.in_toml_section = Some("dependencies".into());
         assert!(compile(&[r]).is_err());

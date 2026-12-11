@@ -268,8 +268,9 @@ impl<'a> FileText<'a> {
             .iter()
             .map(|raw| raw.as_ptr() as usize - content.as_ptr() as usize)
             .collect();
-        // Region and join modes opt into Rust token syntax even in snippets
-        // in other file types. Only structural test_code requires Rust.
+        // Region and join rules select only names ending in `.rs` (refused
+        // otherwise when the rule compiles). test_code needs the Rust
+        // extension as well, for the classifier's masks.
         let regions = rules
             .iter()
             .any(|r| {

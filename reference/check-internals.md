@@ -119,8 +119,10 @@ in that source, and multiline uses a projected line map for newline folding
 and region masking. All three modes share admission, context windows and
 reporting. Joined exceptions keep their reconstructed input. The lexical
 import mode accepts import-shaped macro input to cover imports emitted by
-macros. Lexical scopes remain available for Rust snippets in other selected
-files. Structural test-code scoping uses the Rust extension.
+macros. The lexical modes are Rust-only by spelling: compiling a rule
+refuses any `paths` glob not ending in `.rs`, so the domain is names ending
+in `.rs`, a basename of just `.rs` included, and the check holds the same
+in every tree. Structural test-code scoping uses the Rust extension.
 
 The matcher holds the current file's masks and one rule's context index.
 The scan retains only admitted sentinel paths and bounded findings. The

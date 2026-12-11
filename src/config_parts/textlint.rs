@@ -117,8 +117,8 @@ textlint_schema! {
     #[serde(default)]
     Scalar only_if_file_matches_above: bool,
     /// Lexical region the `pattern` is scoped to: `code`, `string`, or
-    /// `comment`. Tokenized with Rust syntax, including selected snippets in
-    /// text files. Off = match the whole line. `code` never flags a pattern quoted in a comment/string;
+    /// `comment`. Tokenized with Rust syntax, so every `paths` glob must end
+    /// in `.rs` (refused at load otherwise). Off = match the whole line. `code` never flags a pattern quoted in a comment/string;
     /// `string` targets message text (e.g. a `", got"` phrasing rule). Only
     /// `pattern` is scoped - `allow_marker`, `except`, and the reported line
     /// stay the physical line. Optional.
@@ -129,7 +129,8 @@ textlint_schema! {
     /// stripped) before matching, so patterns like `use tracing::.*warn` catch
     /// a multi-line `use` block. The violation is reported at the `use` line,
     /// and `allow_marker` matches on any physical line of the statement.
-    /// Reads import-shaped Rust tokens, including in selected snippets.
+    /// Reads import-shaped Rust tokens, so every `paths` glob must end in
+    /// `.rs`, as for `region`.
     /// Off by default.
     #[serde(default)]
     Scalar join_wrapped_use: bool,
@@ -744,11 +745,11 @@ exclude = ["crates/network/src/net.rs"]
         let rules = textlint_of(
             r#"
 [textlint_preset.a]
-paths = ["a/**"]
+paths = ["a/**/*.rs"]
 region = "code"
 
 [textlint_preset.b]
-paths = ["b/**"]
+paths = ["b/**/*.rs"]
 region = "comment"
 skip_after = "cfg\\(test"
 
@@ -764,10 +765,13 @@ preset = ["a", "b"]
         // The earlier-listed preset wins for scalars *and its list
         // entries come first, so lists and scalars agree on `preset = ["a",
         // "b"]` meaning "a before b" (before the fix, lists came out reversed:
-        // ["b/**", "a/**"]).
+        // ["b/**/*.rs", "a/**/*.rs"]).
         assert_eq!(rules[0].region.as_deref(), Some("code"));
         assert_eq!(rules[0].skip_after.as_deref(), Some("cfg\\(test"));
-        assert_eq!(rules[0].paths, vec!["a/**".to_owned(), "b/**".to_owned()]);
+        assert_eq!(
+            rules[0].paths,
+            vec!["a/**/*.rs".to_owned(), "b/**/*.rs".to_owned()]
+        );
     }
 
     #[test]

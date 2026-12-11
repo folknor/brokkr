@@ -216,16 +216,19 @@ section; the rest are local to the rule:
   or string, and `string` targets message text, such as a `", got"` phrasing
   rule. brokkr tokenizes with the rustc tokenizer as `ra-ap-rustc_lexer`
   publishes it, so current literal forms such as raw C strings split
-  correctly. A rule that selects a snippet in another file type uses the
-  same token syntax. Markers, `except` and reporting use the full line.
+  correctly. Because the tokens are Rust's, every effective `paths` glob,
+  presets included, must end in the literal `.rs`; brokkr refuses the rule
+  at load otherwise. `src/**`, `*.ts` and `*.{rs,ts}` are all refused.
+  To lint other file types by token, use a `[[script_check]]`. Markers,
+  `except` and reporting use the full line.
 - **`join_wrapped_use`**: when `true`, brokkr matches `pattern` against whole
   `use ...;` statements. It first reconstructs a rustfmt-wrapped import onto
   one line, with comments stripped, so `use tracing::.*warn` catches a
   multi-line `use` block. brokkr reports the violation at the `use` line, and
   `allow_marker` matches on any physical line of the statement. The
   statement must finish on or before the `skip_after` boundary. The
-  lexer also sees import-shaped macro input and Rust snippets in other
-  selected files.
+  lexer also sees import-shaped macro input. Its `paths` globs must end in
+  `.rs`, as for `region`.
 - **`multiline`**: when `true`, brokkr matches `pattern` against the whole
   file instead of each line, so a pattern can span a rustfmt-wrapped call.
   The multiline section below has the rules.
