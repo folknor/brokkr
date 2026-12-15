@@ -104,6 +104,15 @@ the server and refuses anything already at that name, so a failure there
 comes after the old serve has stopped. Serves of different identities run side by side. If
 both want the same port, the second server reports the clash in its log.
 
+A running stack (`[stack.NAME.MEMBER]` in `brokkr.toml`) reserves the
+identity of each of its serve members until the stack is taken down, even
+while that member is stopped. A plain start of a reserved identity refuses,
+as does one that would replace a stack member's generation; a stack start
+likewise refuses an identity a plain serve or another stack holds. A live
+serve whose registry entry has an unreadable intent refuses every start,
+since what it holds is unknown, until it is cleared. The check runs before
+anything is built when the name is known, and again before anything stops.
+
 Without `--ready`, the start returns once the supervisor reports the server
 spawned. brokkr allows 15 seconds to publish the generation and receive that
 report. `--ready TEXT` then waits under the lock for non-empty text in the

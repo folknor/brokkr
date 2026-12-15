@@ -20,7 +20,9 @@
 //! Replacement, one shape for a full startup, heal, member restart and
 //! whole restart:
 //! 1. refuse while once steps are unaccounted for, if a new instance starts;
-//! 2. check the set's prerequisites outside it;
+//! 2. check the set's prerequisites outside it, and that this slot may
+//!    claim every serve identity in it (`ownership`): no other stack
+//!    reserves one and no plain serve holds one;
 //! 3. prepare: build and probe every Cargo program and peer the set needs,
 //!    once steps included, and prepare every serve generation unpublished,
 //!    tagged with the instance id (minted here for a new instance);
@@ -443,6 +445,14 @@ impl<'a> Op<'a> {
         }
         // 2.
         self.check_external(old.as_ref(), &set)?;
+        // Before any build: every serve identity the set claims must be
+        // this slot's to claim. `serve::prepare` repeats it decisively.
+        let root = self.cx.detection.project_root.as_path();
+        for member in &set {
+            if matches!(self.plan.members[member].kind, MemberKind::Serve { .. }) {
+                super::ownership::admit(root, member, Some(&stack))?;
+            }
+        }
         // 3.
         let instance_id = fresh
             .clone()

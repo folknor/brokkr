@@ -97,6 +97,22 @@ fn key(root: &Path, stack: &str) -> String {
     format!("{stack}-{:032x}", xxhash_rust::xxh3::xxh3_128(&bytes))
 }
 
+/// Whether state file key `file_key` is the slot of some stack at `root`:
+/// its stack name is everything before the last hyphen, and the key must
+/// be exactly what [`key`] derives from `root` and that name. A file name
+/// that does not parse implicates no root.
+fn key_names_root(file_key: &str, root: &Path) -> bool {
+    let Some((stack, digest)) = file_key.rsplit_once('-') else {
+        return false;
+    };
+    digest.len() == 32
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && valid_name(stack)
+        && key(root, stack) == file_key
+}
+
 /// What an operation does to its slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -441,6 +457,19 @@ pub(crate) enum Probe {
     Free,
 }
 
+/// What one slot claims at a state root, from [`Store::claims_at`].
+#[derive(Debug)]
+pub(crate) enum Claim {
+    /// A live instance of stack `stack` reserves these serve identities.
+    Reserves {
+        stack: String,
+        members: BTreeSet<String>,
+    },
+    /// A record at this root that cannot be trusted: it may reserve
+    /// anything here.
+    Unreadable(StateError),
+}
+
 /// One slot found by [`Store::list`].
 #[derive(Debug)]
 pub(crate) struct Listed {
@@ -572,6 +601,25 @@ impl Store {
     /// config. A record is listed under its file's key, and one whose
     /// stored identity does not derive that key is a collision.
     pub(crate) fn list(&self) -> io::Result<Vec<Listed>> {
+        let out = self
+            .scan()?
+            .into_iter()
+            .map(|(key, read)| {
+                let record = match read {
+                    Ok(record) if record.key() == key => Ok(record),
+                    Ok(_) => Err(self.collision(&key)),
+                    Err(e) => Err(e),
+                };
+                Listed { key, record }
+            })
+            .collect();
+        Ok(out)
+    }
+
+    /// Every state file's key and what it decodes to, sorted by key, the
+    /// directory synced after reading: as for [`Store::read`], what was seen
+    /// survives a crash. A record is not yet checked against its key.
+    fn scan(&self) -> io::Result<Vec<(String, Result<Record, StateError>)>> {
         let mut out = Vec::new();
         for entry in std::fs::read_dir(self.dir.fd_path())? {
             let name = entry?.file_name();
@@ -582,22 +630,69 @@ impl Store {
             else {
                 continue;
             };
-            let record = match self.read_key(key) {
-                Ok(Some(record)) if record.key() == key => Ok(record),
-                Ok(Some(_)) => Err(StateError::Collision {
-                    path: self.label(&Self::state_name(key)),
-                }),
-                Ok(None) => continue,
-                Err(e) => Err(e),
-            };
-            out.push(Listed {
-                key: key.to_owned(),
-                record,
-            });
+            match self.read_key(key) {
+                Ok(None) => {}
+                Ok(Some(record)) => out.push((key.to_owned(), Ok(record))),
+                Err(e) => out.push((key.to_owned(), Err(e))),
+            }
         }
-        out.sort_by(|a, b| a.key.cmp(&b.key));
-        // As for `read`: what the listing saw survives a crash.
+        out.sort_by(|a, b| a.0.cmp(&b.0));
         self.sync()?;
+        Ok(out)
+    }
+
+    fn collision(&self, key: &str) -> StateError {
+        StateError::Collision {
+            path: self.label(&Self::state_name(key)),
+        }
+    }
+
+    /// The user's store if it exists, without creating it: an identity
+    /// claim only reads, and no directory means no stack reserves anything.
+    pub(crate) fn existing() -> Result<Option<Self>, StateError> {
+        let Some(dir) = crate::user_dirs::stacks_dir() else {
+            return Ok(None);
+        };
+        match PrivateDir::open(&dir) {
+            Ok(dir) => Ok(Some(Self { dir })),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// What every slot at state root `root` claims, for an identity claim
+    /// under the global lock (see [`Store::read`] for why a lock-free read
+    /// is enough there). A record that cannot be trusted is reported for
+    /// each root it implicates: an unreadable one for the root its file key
+    /// derives from, a misplaced one for both its key's root and the root it
+    /// records. Records at other roots are not reported.
+    pub(crate) fn claims_at(&self, root: &Path) -> Result<Vec<Claim>, StateError> {
+        let mut out = Vec::new();
+        for (key, read) in self.scan()? {
+            let keyed_here = key_names_root(&key, root);
+            match read {
+                Ok(record) if record.key() == key => {
+                    if let Some(instance) = &record.instance
+                        && record.root.components().eq(root.components())
+                    {
+                        out.push(Claim::Reserves {
+                            stack: record.stack.clone(),
+                            members: instance.reserved().map(str::to_owned).collect(),
+                        });
+                    }
+                }
+                Ok(record) => {
+                    if keyed_here || record.root.components().eq(root.components()) {
+                        out.push(Claim::Unreadable(self.collision(&key)));
+                    }
+                }
+                Err(e) => {
+                    if keyed_here {
+                        out.push(Claim::Unreadable(e));
+                    }
+                }
+            }
+        }
         Ok(out)
     }
 
@@ -1514,10 +1609,63 @@ mod tests {
             store.read(&slot),
             Err(StateError::Collision { .. })
         ));
+        let listed = store.list().unwrap();
+        assert_eq!(listed[0].key, slot.key());
         assert!(matches!(
-            store.list().unwrap()[0].record,
+            listed[0].record,
             Err(StateError::Collision { .. })
         ));
+    }
+
+    #[test]
+    fn claims_are_scoped_to_the_roots_a_record_implicates() {
+        let console = &ConsoleSession::new();
+        let store = store("claims");
+        let here = slot("/r");
+        let mut guard = store
+            .try_acquire(console, &here, OpKind::Up)
+            .unwrap()
+            .unwrap();
+        guard
+            .begin_instance(&plan(), RunToken::mint().unwrap())
+            .unwrap();
+        guard.finish().unwrap();
+        let claims = store.claims_at(Path::new("/r/")).unwrap();
+        assert!(matches!(
+            claims.as_slice(),
+            [Claim::Reserves { stack, members }]
+                if stack == "dev" && members.iter().eq(["daemon", "mock"])
+        ));
+        assert!(store.claims_at(Path::new("/q")).unwrap().is_empty());
+
+        // An unreadable record implicates the root its key derives from.
+        let elsewhere = Slot {
+            stack: "a-b".into(),
+            ..slot("/e")
+        };
+        std::fs::write(store.path(Store::state_name(&elsewhere.key())), b"{").unwrap();
+        assert!(key_names_root(&elsewhere.key(), Path::new("/e")));
+        assert!(!key_names_root(&elsewhere.key(), Path::new("/r")));
+        assert!(!key_names_root("dev-XYZ", Path::new("/e")));
+        assert_eq!(store.claims_at(Path::new("/r")).unwrap().len(), 1);
+        assert!(matches!(
+            store.claims_at(Path::new("/e")).unwrap().as_slice(),
+            [Claim::Unreadable(StateError::Corrupt { .. })]
+        ));
+
+        // A misplaced record implicates its key's root and its own.
+        let misplaced = Record::empty(&slot("/m"));
+        std::fs::write(
+            store.path(Store::state_name(&elsewhere.key())),
+            serde_json::to_vec(&misplaced).unwrap(),
+        )
+        .unwrap();
+        for root in ["/e", "/m"] {
+            assert!(matches!(
+                store.claims_at(Path::new(root)).unwrap().as_slice(),
+                [Claim::Unreadable(StateError::Collision { .. })]
+            ));
+        }
     }
 
     #[test]

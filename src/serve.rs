@@ -2,7 +2,8 @@
 //!
 //! A start runs under the dispatch hold: it builds the program (and a `--with`
 //! target) as snapshots, replaces a live generation of the same identity
-//! (state root plus name), publishes a new generation in the per-user
+//! (state root plus name) once `stack::ownership` admits the start (a
+//! stack's reservation or member refuses a plain start), publishes a new generation in the per-user
 //! registry (`registry`), spawns a detached brokkr supervisor that owns the
 //! server (`supervisor`), and returns, releasing the hold. From then on the
 //! generation is a bench-lock: every measurement refuses while one is
@@ -1085,7 +1086,15 @@ pub(crate) fn start(console: &ConsoleSession, req: StartRequest<'_>) -> Result<(
     // Prepare the new generation before stopping the live one. Publish it
     // after the stop so each registered name selects one generation. The new
     // server can need the old one's port, so spawn is also after the stop.
-    stop_replaced(console, &pending.dir, &pending.root, &pending.intent.name)?;
+    // What is stopped is exactly what admission found and allowed: the hold
+    // keeps any other start of the identity out until publication.
+    for old in &pending.replaces {
+        if crate::shutdown::should_unwind() {
+            return Err(DevError::Interrupted);
+        }
+        console.serve_msg(&format!("replacing {}", old.describe));
+        stop(console, &pending.dir, &old.token)?;
+    }
     if crate::shutdown::should_unwind() {
         return Err(DevError::Interrupted);
     }
@@ -1100,6 +1109,10 @@ pub(crate) struct Pending {
     dir: PathBuf,
     root: PathBuf,
     intent: Intent,
+    /// The live generations of the identity that admission allows this
+    /// start to replace. A plain start stops them; a stack stops its
+    /// recorded generations instead.
+    replaces: Vec<crate::stack::ownership::Replaced>,
     command: Command,
     ready: Option<(PipeReader, String, Duration)>,
     generation: UnpublishedGeneration,
@@ -1133,6 +1146,13 @@ pub(crate) fn prepare(
     // The implicit name comes from Cargo's emitted executable filename.
     // Keep that identity for existing callers, including renamed artifacts.
     validate_name(&name)?;
+    // The decisive ownership check: under the hold, with the final name
+    // (Cargo's executable name when no other was given).
+    let replaces = crate::stack::ownership::admit(
+        req.root,
+        &name,
+        req.stack.as_ref().map(|tag| tag.stack.as_str()),
+    )?;
     std::fs::create_dir_all(&dir).map_err(io("cannot create the serve registry"))?;
 
     let token = RunToken::mint()
@@ -1160,6 +1180,7 @@ pub(crate) fn prepare(
         dir,
         root: req.root.to_owned(),
         intent,
+        replaces,
         command,
         ready: ready
             .zip(req.ready)
@@ -1186,6 +1207,7 @@ impl Pending {
             dir,
             root,
             intent,
+            replaces: _,
             mut command,
             ready,
             mut generation,
@@ -1244,26 +1266,47 @@ impl Pending {
     }
 }
 
-fn stop_replaced(
-    console: &ConsoleSession,
-    dir: &Path,
-    root: &Path,
-    name: &str,
-) -> Result<(), DevError> {
-    let replaced = collect_matching(dir, |entry| {
-        entry
-            .intent
-            .as_ref()
-            .is_some_and(|i| i.scope.root == root && i.name == name)
+/// An outstanding generation that may hold a serve identity, as
+/// [`holders`] finds it.
+#[derive(Debug)]
+pub(crate) enum Holder {
+    /// Its intent cannot be read, so the identity it holds is unknown.
+    Unreadable { describe: String },
+    /// It holds the identity, as a member of stack `stack` or as a plain
+    /// serve.
+    Holds {
+        token: RunToken,
+        stack: Option<String>,
+        describe: String,
+    },
+}
+
+/// Every outstanding generation of identity (`root`, `name`), roots
+/// compared by their components, and every outstanding generation whose
+/// intent cannot be read. The registry is synced after the read, so an
+/// absence some unlocked stop made is durable before a start acts on it.
+pub(crate) fn holders(root: &Path, name: &str) -> Result<Vec<Holder>, DevError> {
+    let dir = registry_dir()?;
+    let found = collect_matching(&dir, |entry| {
+        entry.intent.as_ref().is_none_or(|intent| {
+            intent.name == name && intent.scope.root.components().eq(root.components())
+        })
     })?;
-    for old in replaced {
-        if crate::shutdown::should_unwind() {
-            return Err(DevError::Interrupted);
-        }
-        console.serve_msg(&format!("replacing {}", old.describe()));
-        stop(console, dir, &old.token)?;
-    }
-    Ok(())
+    registry::sync_dir(&dir).map_err(io("cannot sync the serve registry"))?;
+    Ok(found
+        .into_iter()
+        .map(|one| {
+            let describe = one.describe();
+            match one.intent {
+                None => Holder::Unreadable { describe },
+                Some(intent) => Holder::Holds {
+                    token: one.token,
+                    stack: intent.stack.map(|tag| tag.stack),
+                    describe,
+                },
+            }
+        })
+        .collect())
 }
 
 /// Until the intent is published, the launcher owns setup and cleanup.

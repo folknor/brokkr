@@ -1,7 +1,7 @@
 # Stacks: one command for a project's development stack
 
 Design for brokkr#257, agreed in a spar. Landed slices are noted in their
-sections; ownership and the CLI are not yet implemented.
+sections; the CLI is not yet implemented.
 
 ## Shape
 
@@ -139,10 +139,6 @@ in `src/ofd_lock.rs`. Settled there:
 - Serve tokens move only through plan, commit and forget; an instance with
   an outstanding token cannot be replaced or retired, and completing a
   startup requires one published generation per serve.
-
-Open for later slices:
-- ownership admission reads reservations under the global lock, which the
-  read's sync makes durable.
 
 Landed (once slice): `src/stack/once.rs`. Settled there:
 - A Cargo step is built and probed per recipe (target, profile) once per
@@ -296,10 +292,26 @@ Landed (operations slice): `src/stack/ops.rs` (`up`, `restart`, `down`,
 - A server of the stack (its `BROKKR_SERVE` generation tagged with the
   slot) is refused like a once step's descendant.
 
-Open for later slices:
-- until ownership lands, a plain `brokkr serve NAME` replaces a stack
-  member's generation, and a stack launch does not stop a plain serve of
-  the same identity.
+Landed (ownership slice): `src/stack/ownership.rs`, one admission rule
+called decisively from `serve::prepare` under the hold with the final name,
+and before any build from plain serve (when the name is known) and from a
+stack replacement's step 2. Settled there:
+- A start is admitted only if no other slot reserves the identity, every
+  outstanding generation of it is the requester's own (plain for plain,
+  the same slot, any instance, for a stack), and no outstanding registry
+  entry has an unreadable intent: that one blocks every start, as it blocks
+  every measurement, since a missing checkout means no other evidence can
+  scope it.
+- Stack records are read lock-free with `Store::claims_at`; the store is
+  opened, never created. A record that cannot be trusted is scoped by its
+  file key (stack prefix, recomputed digest for the asked root); a
+  misplaced record implicates its key's root and its own.
+- A plain start stops exactly the generations admission returned
+  (`stop_replaced` is gone); a stack stops its recorded ones.
+
+Open for the CLI slice:
+- `brokkr serve --stop NAME` can still stop a stack member by name; the
+  next settle forgets it and a heal restarts it.
 
 ## Accepted residuals
 

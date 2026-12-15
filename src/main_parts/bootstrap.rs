@@ -535,6 +535,7 @@ fn serve_command(
     let served = req.name.unwrap_or(name);
     crate::serve::preflight_start(Some(served))?;
     let project = require_detection(req.detection)?;
+    crate::stack::ownership::admit(project.project_root.as_path(), served, None)?;
     runnables::warn_shadowed_bin(console, project.build_root.as_path(), name);
     let Some((exe, fixed)) = argv.split_first() else {
         return Err(DevError::Internal(
@@ -614,6 +615,11 @@ pub(super) fn run_serve(
     }
     let fallback = project::detect_roots()?;
     let trees = ProgramTrees::resolve(req.detection, &fallback);
+    // Before building, when the name is known; `serve::prepare` repeats it
+    // with the final name.
+    if let Some(name) = name {
+        crate::stack::ownership::admit(trees.state.as_path(), name, None)?;
+    }
     let _interrupts = crate::shutdown::SigtermGuard::install(console);
     trees.with_build_roots(console, request.commit, with, |outer_root, peer_root| {
         let with = with

@@ -522,8 +522,14 @@ pub(super) fn publish(
 /// Make the registry directory's entries durable: after an observed
 /// absence, so an unlink some other retirement made cannot come back after
 /// a crash once the caller has acted on it.
+/// A registry that does not exist yet holds nothing, so there is nothing
+/// to make durable: a scan of it reads as empty, and so does its sync.
 pub(super) fn sync_dir(dir: &Path) -> io::Result<()> {
-    crate::fs_sync::sync_all(&File::open(dir)?)
+    match File::open(dir) {
+        Ok(file) => crate::fs_sync::sync_all(&file),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Publish the supervisor's state, replacing the previous version whole.
