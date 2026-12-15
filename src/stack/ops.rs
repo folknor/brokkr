@@ -452,11 +452,10 @@ impl<'a> Op<'a> {
         };
         // 1.
         if fresh.is_some()
-            && let Some(id) = guard.unresolved_launches().next()
+            && let Some(why) = guard.record().unresolved()
         {
             return Err(DevError::Refused(format!(
-                "stack {stack}: once steps launched by operation {id} are not yet accounted \
-                 for; nothing was stopped"
+                "stack {stack}: {why}; nothing was stopped"
             )));
         }
         // 2.

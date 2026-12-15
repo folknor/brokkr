@@ -8,7 +8,7 @@ same supervisor, log, stop and bench-lock (`brokkr man serve`). This page
 covers the commands, what each operation does, the listing, the guarantees,
 the files and the refusals.
 
-The command has five forms:
+The command has six forms:
 
 ```text
 brokkr stack                        # list every stack, all projects
@@ -16,10 +16,11 @@ brokkr stack up NAME                # start, heal or restart afresh
 brokkr stack restart NAME [MEMBER]  # the whole stack, or one member
 brokkr stack down STACK             # stop everything, release the names
 brokkr stack stop STACK MEMBER      # stop one member and its dependents
+brokkr stack forget STACK OPID      # account for a sandbox's once steps
 ```
 
 `up` and `restart` take the global lock and need the project's config, like
-`brokkr serve TARGET`. The listing, `down` and `stop` take no global lock and
+`brokkr serve TARGET`. The listing, `down`, `stop` and `forget` take no global lock and
 need no config: they work from what the stack recorded when it started, and
 proceed when `brokkr.toml` fails to load. A broken `brokkr.toml` or a
 deleted checkout therefore can't strand a running stack.
@@ -27,7 +28,7 @@ deleted checkout therefore can't strand a running stack.
 ## Selecting a stack
 
 `up` and `restart` take a stack name from this project's `brokkr.toml`.
-`down` and `stop` take a STACK selector, one of:
+`down`, `stop` and `forget` take a STACK selector, one of:
 
 - **`NAME`**: the stack of that name at this project's state root, the
   directory holding `brokkr.toml`. When the config doesn't load, brokkr
@@ -118,6 +119,38 @@ generation as `id:TOKEN`. The refusal gives the `stack stop` and `stack down`
 commands for its stack. `id:TOKEN` stops that one generation and nothing
 that restarts with it; the next `up` starts it again.
 
+## Forgetting once steps
+
+A once step launched in another PID namespace, typically from a sandbox
+that has since exited, can be swept only by an operation run where it
+started, or cleared after a reboot. While it stays recorded no new instance
+starts and `down` can't finish. The listing and those refusals say, per
+operation, what resolves it: the next operation's sweep, an operation run
+where it started, or, for an established foreign namespace, `brokkr stack
+forget key:KEY OPID`. That accounts for every once step of operation `OPID`
+on your word that their processes are gone. It refuses:
+
+- while an operation holds the stack; it never waits and cancels nothing
+- unless the record is established to come from another PID namespace of
+  this boot, as for `brokkr serve --stop id:TOKEN --forget` (`brokkr man
+  serve`). The next operation sweeps one from this namespace itself
+- when the command itself carries `BROKKR_STACK_OP` of that operation, or a
+  search from here finds a process that does
+- with a stack name, when the record found under its key names another
+  root or stack
+
+Unlike the other lifecycle commands, it isn't refused just for running
+under another operation of the same stack: it never waits for or cancels
+one, and only that exact operation id vetoes it.
+
+It changes only that entry. It doesn't start an operation, sweep, settle
+or clear the interrupted operation's record, so a refusal changes nothing.
+If the entry is written but the write can't be confirmed durable, it
+reports that error with the change already made.
+The instance, its tokens and any failed replacement stay for the next
+`up`, `restart` or `down` to reconcile, which may then reclaim the
+instance's pinned peer files and run once steps again.
+
 ## Listing stacks
 
 Bare `brokkr stack` lists every stack of this user, in every project. Bare
@@ -132,7 +165,8 @@ shows:
 - its state root
 - the last failed replacement and its error, until a later replacement
   succeeds
-- once steps whose processes are not yet accounted for
+- once steps whose processes are not yet accounted for, by operation id,
+  with the `stack forget` command for one from another PID namespace
 - each member in startup order: a serve's generation line as `brokkr serve`
   prints it, or `down`; a once step as `done`, or `startup incomplete` when
   the startup that ran it never completed
@@ -166,7 +200,8 @@ man serve`. On top of that:
   once step process still marked with the killed operation. An operation
   from an earlier boot is cleared. One launched in another PID namespace,
   or whose processes can't be read, stays recorded, and while any does, no
-  new instance starts and `down` can't finish.
+  new instance starts and `down` can't finish. `brokkr stack forget`
+  resolves one from another PID namespace (Forgetting once steps).
 
 Some things are not guaranteed:
 

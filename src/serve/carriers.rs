@@ -71,19 +71,19 @@ pub(crate) fn scan_marked(key: &str, token: &str, exempt: Exempt) -> Scan {
     scan_at(Path::new("/proc"), key, token, exempt)
 }
 
-/// The first visible process verified to carry `SERVE_ENV=token`, as
-/// evidence against an operator's word that none survive. Unlike a census it
-/// needs no complete table: rows it cannot read are skipped, and `None`
-/// proves nothing, it only means no evidence was found.
-pub(crate) fn find_one(token: &str) -> Option<Carrier> {
-    find_one_at(Path::new("/proc"), token)
+/// The first visible process verified to carry `key=token`, as evidence
+/// against an operator's word that none survive. Unlike a census it needs no
+/// complete table: rows it cannot read are skipped, and `None` proves
+/// nothing, it only means no evidence was found.
+pub(crate) fn find_one(key: &str, token: &str) -> Option<Carrier> {
+    find_one_at(Path::new("/proc"), key, token)
 }
 
-fn find_one_at(procfs: &Path, token: &str) -> Option<Carrier> {
+fn find_one_at(procfs: &Path, key: &str, token: &str) -> Option<Carrier> {
     let table = ProcTable::snapshot_at(procfs).ok()?;
     table.iter().find_map(|(pid, stat)| {
         let path = procfs.join(format!("{}/environ", pid.get()));
-        let environ = crate::process::environ_value(&path, SERVE_ENV, None).ok()?;
+        let environ = crate::process::environ_value(&path, key, None).ok()?;
         if environ.value.as_deref() != Some(token.as_bytes()) {
             return None;
         }
@@ -328,10 +328,10 @@ mod tests {
             scan_at(&procfs, SERVE_ENV, "abc", Exempt::Nothing),
             Scan::Unknown(_)
         ));
-        assert_eq!(find_one_at(&procfs, "abc"), None);
+        assert_eq!(find_one_at(&procfs, SERVE_ENV, "abc"), None);
         std::fs::write(carrier.join("environ"), b"BROKKR_SERVE=abc\0").unwrap();
         assert!(matches!(
-            find_one_at(&procfs, "abc"),
+            find_one_at(&procfs, SERVE_ENV, "abc"),
             Some(found) if found.identity.pid().get() == 101
         ));
     }

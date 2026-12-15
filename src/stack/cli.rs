@@ -23,6 +23,7 @@ use crate::lockfile::LockGuard;
 use crate::output::{self, ConsoleSession};
 use crate::project::Detection;
 use crate::serve;
+use brokkr_lock::RunToken;
 
 /// Which listing to print.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -65,6 +66,9 @@ pub(crate) fn run_unlocked(
         None => return list(console, Listing::Stacks),
         Some(StackAction::Down { stack }) => (stack, None),
         Some(StackAction::Stop { stack, member }) => (stack, Some(member.as_str())),
+        Some(StackAction::Forget { stack, operation }) => {
+            return forget(console, stack, operation, detection);
+        }
         Some(StackAction::Up { .. } | StackAction::Restart { .. }) => {
             return Err(DevError::Internal(
                 "a stack mode that reads config reached the unlocked path".into(),
@@ -79,6 +83,43 @@ pub(crate) fn run_unlocked(
         None => ops::down(console, &slot),
         Some(member) => ops::stop_member(console, &slot, member),
     }
+}
+
+/// `brokkr stack forget STACK OPID`. The slot is resolved without waiting:
+/// a key is used as given, and a name at this state root gives its key.
+/// The edit itself is [`Store::forget_launch`].
+fn forget(
+    console: &ConsoleSession,
+    selector: &str,
+    operation: &str,
+    detection: Option<&Detection>,
+) -> Result<(), DevError> {
+    let Some(id) = RunToken::parse(operation).filter(|id| id.as_str() == operation) else {
+        return Err(DevError::Usage(format!(
+            "'{operation}' is not an operation id; `brokkr stack` lists the ones outstanding"
+        )));
+    };
+    let (key, expected) = match selector.strip_prefix("key:") {
+        Some(key) => (key.to_owned(), None),
+        None => match resolve(selector, detection)? {
+            Some(slot) => (slot.key(), Some(slot)),
+            None => {
+                return Err(DevError::Refused(format!(
+                    "stack {selector} has no record here"
+                )));
+            }
+        },
+    };
+    let store = Store::existing()
+        .map_err(super::once::state_error)?
+        .ok_or_else(|| DevError::Refused("no stack has ever run as this user".into()))?;
+    store
+        .forget_launch(console, &key, expected.as_ref(), &id)
+        .map_err(super::once::state_error)?;
+    console.run_msg(&format!(
+        "forgot the once steps of operation {operation} on stack key:{key}"
+    ));
+    Ok(())
 }
 
 /// The slot `selector` names, or `None` when nothing knows of it.
@@ -310,11 +351,8 @@ fn render_slot(
             failed.error
         ));
     }
-    if !record.launches.is_empty() {
-        lines.push(format!(
-            "  once steps of {} not yet accounted for; the next operation sweeps them",
-            output::count(record.launches.len(), "operation")
-        ));
+    for (id, scope) in &record.launches {
+        lines.push(format!("  {}", record.launch_note(id, scope)));
     }
     let Some(instance) = &record.instance else {
         push_unaccounted(lines, record, live, shown);

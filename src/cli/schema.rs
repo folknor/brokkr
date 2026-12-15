@@ -878,6 +878,18 @@ pub(crate) enum StackAction {
         /// The serve member to stop
         member: String,
     },
+    /// Account for the once steps of operation OPID as gone, where they ran
+    /// in another PID namespace (an exited sandbox) and no operation can
+    /// sweep them. A process visible here carrying OPID refuses it; beyond
+    /// that you assert none survive. A later down or replacement may then
+    /// reclaim the instance's pinned peer files and replay once steps.
+    Forget {
+        /// A stack name in this project, or `key:KEY` from the listing
+        stack: String,
+        /// The operation id the listing names
+        #[arg(value_name = "OPID")]
+        operation: String,
+    },
 }
 
 impl StackCmd {

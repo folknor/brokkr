@@ -761,6 +761,94 @@ impl Store {
         }
     }
 
+    /// `brokkr stack forget`: drop the one launch entry `operation` from the
+    /// slot with file key `key`, on the operator's word that its once-step
+    /// processes are gone. Not an operation: it never waits for the lock,
+    /// never creates a lock file, and under the lock it neither publishes an
+    /// operation nor recovers launches nor settles, so a refusal changes
+    /// nothing, and the interrupted operation stays recorded. The entry must
+    /// be established to come from another PID namespace of this boot, and
+    /// positive evidence vetoes it: this process carrying the operation id,
+    /// or a visible process found carrying it. Instance, tokens and the
+    /// failed replacement are left as they are, for the next lifecycle
+    /// command to reconcile. A caller that selected by name passes the
+    /// `expected` slot, held to the record's root and stack exactly, as
+    /// [`Store::read`] does.
+    pub(crate) fn forget_launch(
+        &self,
+        console: &ConsoleSession,
+        key: &str,
+        expected: Option<&Slot>,
+        operation: &RunToken,
+    ) -> Result<(), StateError> {
+        // Lock files are never removed, so once one is seen, opening it for
+        // writing (which a write lock needs) creates nothing.
+        if self.probe_existing(key)?.is_none() {
+            return Err(StateError::Refused(format!("no stack has key {key}")));
+        }
+        let lock = self.lock_file(key)?;
+        match crate::ofd_lock::byte_lock(lock.as_raw_fd(), libc::F_OFD_SETLK, 0) {
+            Ok(_) => {}
+            Err(e) if crate::ofd_lock::is_contention(&e) => {
+                return Err(StateError::Refused(format!(
+                    "stack key:{key} is held by a running operation; forget applies only \
+                     between operations"
+                )));
+            }
+            Err(e) => return Err(e.into()),
+        }
+        let mut record = self
+            .read_key(key)?
+            .ok_or_else(|| StateError::Refused(format!("stack key:{key} has no record")))?;
+        self.sync()?;
+        if record.key() != key
+            || expected.is_some_and(|slot| record.root != slot.root || record.stack != slot.stack)
+        {
+            return Err(self.collision(key));
+        }
+        let id = operation.as_str();
+        let Some(scope) = record.launches.get(id) else {
+            return Err(StateError::Refused(format!(
+                "stack {}: no once steps of operation {id} are outstanding",
+                record.stack
+            )));
+        };
+        if !crate::serve::foreign_pid_namespace(scope) {
+            return Err(StateError::Refused(format!(
+                "stack {}: forget applies only to once steps established to have run in \
+                 another PID namespace of this boot, and this command cannot establish that: {}",
+                record.stack,
+                record.launch_note(id, scope)
+            )));
+        }
+        let marker = brokkr_child_env::STACK_OP_ENV;
+        if crate::startup::var_os(marker).is_some_and(|own| own.as_bytes() == id.as_bytes()) {
+            return Err(StateError::Refused(format!(
+                "this command carries {marker} of operation {id}, so its once steps are not gone"
+            )));
+        }
+        if let Some(left) = crate::serve::carriers::find_one(marker, id) {
+            return Err(StateError::Refused(format!(
+                "stack {}: a process visible here still carries operation {id} ({})",
+                record.stack,
+                crate::serve::carriers::describe_sample(std::slice::from_ref(&left))
+            )));
+        }
+        record.launches.remove(id);
+        record.validate().map_err(StateError::Refused)?;
+        let bytes = serde_json::to_vec(&record)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let path = self.path(Self::state_name(key));
+        crate::atomic_write::clear_per_process_stages(&path)?;
+        let written = crate::atomic_write::replace_durable(console, &path, &bytes);
+        drop(lock);
+        match written {
+            Ok(()) => Ok(()),
+            Err(DurableError::Unpublished(e)) => Err(e.into()),
+            Err(unconfirmed) => Err(StateError::Unconfirmed(unconfirmed)),
+        }
+    }
+
     /// Wait for the slot's lock, for an operation that already holds the
     /// global lock.
     pub(crate) fn acquire(
@@ -1238,11 +1326,43 @@ fn serve_member<'r>(record: &'r mut Record, member: &str) -> Result<&'r mut Memb
 }
 
 fn refuse_unresolved(record: &Record) -> Result<(), String> {
-    match record.launches.keys().next() {
-        Some(id) => Err(format!(
-            "once steps launched by operation {id} are not yet accounted for"
-        )),
-        None => Ok(()),
+    record.unresolved().map_or(Ok(()), Err)
+}
+
+impl Record {
+    /// Why the unresolved launch entries block a fresh or retired instance,
+    /// one clause per operation.
+    pub(crate) fn unresolved(&self) -> Option<String> {
+        if self.launches.is_empty() {
+            return None;
+        }
+        let notes: Vec<String> = self
+            .launches
+            .iter()
+            .map(|(id, scope)| self.launch_note(id, scope))
+            .collect();
+        Some(notes.join("; "))
+    }
+
+    /// What resolves one launch entry, by how this reader's recovery would
+    /// classify it: a sweep from here, `stack forget` for an established
+    /// foreign namespace, or neither, from this reader.
+    pub(crate) fn launch_note(&self, id: &str, scope: &ProcessScope) -> String {
+        let head = format!("once steps of operation {id} are not yet accounted for");
+        match crate::serve::scope_of_recorded(scope) {
+            RecordedScope::Here | RecordedScope::EarlierBoot => {
+                format!("{head}; the next operation sweeps them")
+            }
+            RecordedScope::Unknown if crate::serve::foreign_pid_namespace(scope) => format!(
+                "{head}: they ran in another PID namespace; if their processes are gone, \
+                 `brokkr stack forget key:{} {id}` accounts for them",
+                self.key()
+            ),
+            RecordedScope::Unknown => format!(
+                "{head}, and their scope cannot be judged from here; an operation run where \
+                 they started can sweep them"
+            ),
+        }
     }
 }
 
@@ -1538,6 +1658,64 @@ mod tests {
         assert!(third.unresolved_launches().next().is_none());
         third.finish().unwrap();
         assert!(store.read(&slot).unwrap().is_none());
+    }
+
+    /// Forget drops only an established foreign entry, refuses while the
+    /// slot is held, and leaves the interrupted operation recorded.
+    #[test]
+    fn forget_drops_only_a_foreign_launch_and_keeps_the_interruption() {
+        let console = &ConsoleSession::new();
+        let store = store("forget");
+        let slot = slot("/r");
+        let key = slot.key();
+        let here = ProcessScope::current();
+        let mut foreign = here.clone();
+        foreign.pid = Some(crate::process::NsInode::new(
+            here.pid.unwrap().get().wrapping_add(1).max(1),
+        ));
+        let mut unknown = here.clone();
+        unknown.pid = None;
+        let far = RunToken::try_mint().unwrap();
+        let vague = RunToken::try_mint().unwrap();
+        let mut guard = store.acquire(console, &slot, OpKind::Up).unwrap();
+        let interrupted = guard.operation().id.clone();
+        guard
+            .update(|record| {
+                record.launches.insert(far.as_str().to_owned(), foreign);
+                record.launches.insert(vague.as_str().to_owned(), unknown);
+                Ok(())
+            })
+            .unwrap();
+        // Held: refused without waiting.
+        let held = store.forget_launch(console, &key, None, &far);
+        assert!(
+            matches!(&held, Err(StateError::Refused(why)) if why.contains("held")),
+            "{held:?}"
+        );
+        drop(guard);
+        // An unestablished scope and an unknown id refuse.
+        for id in [&vague, &RunToken::try_mint().unwrap()] {
+            assert!(matches!(
+                store.forget_launch(console, &key, None, id),
+                Err(StateError::Refused(_))
+            ));
+        }
+        // A name selector is held to the record's identity exactly.
+        let elsewhere = super::Slot {
+            stack: "other".into(),
+            ..slot.clone()
+        };
+        assert!(matches!(
+            store.forget_launch(console, &key, Some(&elsewhere), &far),
+            Err(StateError::Collision { .. })
+        ));
+        store
+            .forget_launch(console, &key, Some(&slot), &far)
+            .unwrap();
+        let after = store.read(&slot).unwrap().unwrap();
+        assert!(!after.launches.contains_key(far.as_str()));
+        assert!(after.launches.contains_key(vague.as_str()));
+        assert_eq!(after.operation.map(|op| op.id), Some(interrupted));
     }
 
     #[test]

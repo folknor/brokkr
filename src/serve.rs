@@ -54,7 +54,9 @@ pub(crate) mod carriers;
 mod log;
 pub(crate) use log::SERVE_LOG_POLICIES;
 mod registry;
-pub(crate) use registry::{REGISTRY_POLICIES, Scope as RecordedScope, StackTag, scope_of_recorded};
+pub(crate) use registry::{
+    REGISTRY_POLICIES, Scope as RecordedScope, StackTag, foreign_pid_namespace, scope_of_recorded,
+};
 mod supervisor;
 
 pub(crate) use supervisor::{SUPERVISOR_ARG, run_invocation as run_supervisor};
@@ -723,7 +725,7 @@ fn forget(console: &ConsoleSession, dir: &Path, which: Option<&str>) -> Result<(
         }
         (Status::Released, Some(intent)) => intent,
     };
-    if !registry::foreign_pid_namespace(&intent) {
+    if !registry::foreign_pid_namespace(&intent.host) {
         return Err(DevError::Refused(format!(
             "{label}: --forget retires only a serve established to come from another PID \
              namespace of this boot, and this command cannot establish that for this one"
@@ -734,7 +736,7 @@ fn forget(console: &ConsoleSession, dir: &Path, which: Option<&str>) -> Result<(
             "{label}: this command carries the serve's own token, so its processes are not gone"
         )));
     }
-    if let Some(left) = carriers::find_one(token.as_str()) {
+    if let Some(left) = carriers::find_one(SERVE_ENV, token.as_str()) {
         return Err(DevError::Refused(format!(
             "{label}: a process visible here still carries its token ({}); it stays outstanding",
             carriers::describe_sample(std::slice::from_ref(&left))
@@ -851,7 +853,7 @@ fn stop_from(
                     if one
                         .intent
                         .as_ref()
-                        .is_some_and(registry::foreign_pid_namespace) =>
+                        .is_some_and(|i| registry::foreign_pid_namespace(&i.host)) =>
                 {
                     format!(
                         "{why}; it stays outstanding. If its processes are gone (the sandbox \
