@@ -33,14 +33,6 @@
 //! to its group and SIGKILL after [`CANCEL_GRACE`]. A failed cancel read
 //! stops the step too.
 
-#![cfg_attr(
-    test,
-    allow(
-        dead_code,
-        reason = "the stack operations that run once steps land in a later slice of brokkr#257"
-    )
-)]
-
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};

@@ -157,9 +157,14 @@ struct Outstanding {
 }
 
 impl Outstanding {
+    /// Project and serve name, and the stack whose member it is, so every
+    /// report says what owns the generation.
     fn name(&self) -> String {
         match &self.intent {
-            Some(i) => format!("{}/{}", i.project(), i.name),
+            Some(i) => match &i.stack {
+                Some(tag) => format!("{}/{} (stack {})", i.project(), i.name, tag.stack),
+                None => format!("{}/{}", i.project(), i.name),
+            },
             None => "unreadable serve".into(),
         }
     }
@@ -170,8 +175,12 @@ impl Outstanding {
 
     /// Listing IDs double as stop selectors. A bare short ID can match
     /// another token or a name, so use the explicit token if either matches.
+    /// A stack member's generation is stopped alone only by its exact id,
+    /// any shorter selector being refused for it, so it is listed by that.
     fn listed_id(&self, live: &[Self]) -> String {
-        if matches!(self.standing, Standing::Corrupt(_)) {
+        if matches!(self.standing, Standing::Corrupt(_))
+            || self.intent.as_ref().is_some_and(|i| i.stack.is_some())
+        {
             return self.selector();
         }
         let short = self.short_id();
@@ -414,7 +423,12 @@ fn pinning_in(dir: &Path, slot: &Path) -> Result<Option<String>, DevError> {
 /// registry only; reconciling is for the commands that act on it.
 pub(crate) fn warn_if_live(console: &ConsoleSession) {
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if cfg!(test) || matches!(crate::cli::invocation(), Ok(crate::cli::CommandId::Serve)) {
+    if cfg!(test)
+        || matches!(
+            crate::cli::invocation(),
+            Ok(crate::cli::CommandId::Serve | crate::cli::CommandId::Stack)
+        )
+    {
         return;
     }
     let live = registry_dir().and_then(|dir| inspect(&dir));
@@ -482,41 +496,63 @@ pub(crate) fn kill_report(
     }
 }
 
-/// Bare `brokkr serve`: every outstanding generation, all projects.
+/// Bare `brokkr serve`: every outstanding generation, all projects, a
+/// stack's members grouped under their stack (`crate::stack::cli`).
 pub(crate) fn cmd_list(console: &ConsoleSession) -> Result<(), DevError> {
+    crate::stack::cli::list(console, crate::stack::cli::Listing::Serves)
+}
+
+/// One outstanding generation as a listing renders it.
+pub(crate) struct Listed {
+    pub(crate) token: RunToken,
+    /// The intent's state root, serve name and stack tag, when it decodes.
+    pub(crate) affiliation: Option<(PathBuf, String, Option<StackTag>)>,
+    /// The summary line, with an id that is a usable stop selector among
+    /// every outstanding generation.
+    pub(crate) head: String,
+    /// What it runs, its age, root and log, when its intent decodes.
+    pub(crate) details: Vec<String>,
+}
+
+/// Every outstanding generation, observed without signalling or retiring
+/// anything.
+pub(crate) fn listing() -> Result<Vec<Listed>, DevError> {
     let dir = registry_dir()?;
     let live = inspect(&dir)?;
-    if live.is_empty() {
-        console.serve_msg("no live serves");
-        return Ok(());
-    }
-    console.serve_msg(&format!("{}:", output::count(live.len(), "serve")));
     let now = unix_now();
-    for one in &live {
-        console.serve_msg(&format!(
-            "  {}",
-            one.describe_with_id(&one.listed_id(&live))
-        ));
-        if let Some(i) = &one.intent {
-            let age = match now.zip(i.launched) {
-                Some((now, launched)) => format!(
-                    "up {}",
-                    output::format_duration(Duration::from_secs(now.saturating_sub(launched)))
-                ),
-                None => "age unavailable".to_owned(),
-            };
-            let what = match &i.exec {
-                Some(exe) => format!("command {}", crate::output::path(exe)),
-                None => format!("target {}", i.target),
-            };
-            console.serve_msg(&format!(
-                "    {what}, {age}, root {}",
-                crate::output::path(&i.scope.root)
-            ));
-            console.serve_msg(&format!("    log {}", crate::output::path(&i.log())));
-        }
-    }
-    Ok(())
+    Ok(live
+        .iter()
+        .map(|one| {
+            let mut details = Vec::new();
+            if let Some(i) = &one.intent {
+                let age = match now.zip(i.launched) {
+                    Some((now, launched)) => format!(
+                        "up {}",
+                        output::format_duration(Duration::from_secs(now.saturating_sub(launched)))
+                    ),
+                    None => "age unavailable".to_owned(),
+                };
+                let what = match &i.exec {
+                    Some(exe) => format!("command {}", crate::output::path(exe)),
+                    None => format!("target {}", i.target),
+                };
+                details.push(format!(
+                    "{what}, {age}, root {}",
+                    crate::output::path(&i.scope.root)
+                ));
+                details.push(format!("log {}", crate::output::path(&i.log())));
+            }
+            Listed {
+                token: one.token.clone(),
+                affiliation: one
+                    .intent
+                    .as_ref()
+                    .map(|i| (i.scope.root.clone(), i.name.clone(), i.stack.clone())),
+                head: one.describe_with_id(&one.listed_id(&live)),
+                details,
+            }
+        })
+        .collect())
 }
 
 /// Whole seconds since the Unix epoch; `None` when the clock reads before it.
@@ -545,6 +581,9 @@ pub(crate) fn cmd_stop(
         if let Some(token) = RunToken::parse(explicit.unwrap_or(which))
             && let Some(one) = lookup_stop_id(&dir, &token)?
         {
+            if explicit.is_none() {
+                refuse_stack_member(&one)?;
+            }
             return stop_selected(console, &dir, &one, started);
         }
         if explicit.is_some() {
@@ -562,10 +601,14 @@ pub(crate) fn cmd_stop(
         in_project || which.is_some_and(|w| w.len() >= 4 && entry.token.as_str().starts_with(w))
     })?;
     if let Some(one) = chosen.iter().find(|one| which == Some(one.token.as_str())) {
+        refuse_stack_member(one)?;
         return stop_selected(console, &dir, one, started);
     }
     match chosen.as_slice() {
-        [one] => stop_selected(console, &dir, one, started),
+        [one] => {
+            refuse_stack_member(one)?;
+            stop_selected(console, &dir, one, started)
+        }
         [] => {
             let what = which.map_or_else(
                 || "no live serve in this project".to_owned(),
@@ -584,6 +627,37 @@ pub(crate) fn cmd_stop(
             Err(DevError::Refused(with_listing(what, many)))
         }
     }
+}
+
+/// A stack member is stopped through its stack, which stops what restarts
+/// with it. A selector resolved here is never handed to the stack: the stack
+/// would resolve the member again under its lock and could stop a
+/// replacement this stop never selected. Only `id:TOKEN` stops the one
+/// generation directly. The hints name the slot by key, which works
+/// wherever the command runs.
+fn refuse_stack_member(one: &Outstanding) -> Result<(), DevError> {
+    let Some(intent) = &one.intent else {
+        return Ok(());
+    };
+    let Some(tag) = &intent.stack else {
+        return Ok(());
+    };
+    let key = crate::stack::state::Slot {
+        root: intent.scope.root.clone(),
+        stack: tag.stack.clone(),
+        project: None,
+    }
+    .key();
+    Err(DevError::Refused(format!(
+        "{} is a member of stack {}: `brokkr stack stop key:{key} {}` stops it and every member \
+         restarting with it when the stack records it, `brokkr stack down key:{key}` takes the \
+         stack down, and `brokkr serve --stop id:{}` stops this generation alone, which the \
+         stack's next up starts again",
+        one.name(),
+        tag.stack,
+        intent.name,
+        one.token.as_str()
+    )))
 }
 
 fn lookup_stop_id(dir: &Path, token: &RunToken) -> Result<Option<Outstanding>, DevError> {
@@ -865,10 +939,6 @@ pub(crate) struct Observed {
 /// is observed first and then made durable by syncing the registry, so an
 /// unlink some other retirement made cannot come back after the caller has
 /// forgotten the token.
-#[allow(
-    dead_code,
-    reason = "the stack CLI of a later slice of brokkr#257 calls the operations"
-)]
 pub(crate) fn observe(token: &RunToken) -> Result<Option<Observed>, DevError> {
     let dir = registry_dir()?;
     let Some(entry) = registry::read_entry(&dir, token).map_err(io("cannot read a serve entry"))?
@@ -905,10 +975,6 @@ pub(crate) fn observe(token: &RunToken) -> Result<Option<Observed>, DevError> {
 /// Every registry entry whose intent tags it a member of stack `stack` at
 /// state root `root`, by token. Roots compare by their components, as the
 /// stack slot does.
-#[allow(
-    dead_code,
-    reason = "the stack CLI of a later slice of brokkr#257 calls the operations"
-)]
 pub(crate) fn affiliated(root: &Path, stack: &str) -> Result<Vec<RunToken>, DevError> {
     let dir = registry_dir()?;
     let entries = registry::entries(&dir).map_err(io("cannot read the serve registry"))?;
@@ -926,11 +992,24 @@ pub(crate) fn affiliated(root: &Path, stack: &str) -> Result<Vec<RunToken>, DevE
         .collect())
 }
 
+/// Every stack slot some registry entry's intent is tagged with, as state
+/// root and stack name, whether or not the generation is still outstanding:
+/// what a stack selector may name even when no stack record survives. The
+/// same view [`affiliated`] settles from.
+pub(crate) fn tagged_slots() -> Result<Vec<(PathBuf, String)>, DevError> {
+    let dir = registry_dir()?;
+    let entries = registry::entries(&dir).map_err(io("cannot read the serve registry"))?;
+    Ok(entries
+        .into_iter()
+        .filter_map(|entry| {
+            let intent = entry.intent?;
+            let tag = intent.stack?;
+            Some((intent.scope.root, tag.stack))
+        })
+        .collect())
+}
+
 /// Stop generation `token` and confirm, durably, that no entry names it.
-#[allow(
-    dead_code,
-    reason = "the stack CLI of a later slice of brokkr#257 calls the operations"
-)]
 pub(crate) fn stop_generation(console: &ConsoleSession, token: &RunToken) -> Result<(), DevError> {
     let dir = registry_dir()?;
     stop(console, &dir, token)?;
@@ -945,10 +1024,6 @@ pub(crate) fn stop_generation(console: &ConsoleSession, token: &RunToken) -> Res
 
 /// The serve token this process carries and the stack its generation is a
 /// member of: a server of a stack must not run a lifecycle command on it.
-#[allow(
-    dead_code,
-    reason = "the stack CLI of a later slice of brokkr#257 calls the operations"
-)]
 pub(crate) fn carried_stack() -> Result<Option<(PathBuf, StackTag)>, DevError> {
     let Some(carried) = crate::startup::var_os(SERVE_ENV) else {
         return Ok(None);

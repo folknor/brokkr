@@ -46,7 +46,7 @@ struct Topic {
 const TOPICS: &[Topic] = &[
     Topic {
         name: "config",
-        summary: "brokkr.toml: location, include, host sections, [lints], [bin]",
+        summary: "brokkr.toml: location, include, host sections, [lints], [bin], [stack]",
         content: include_str!("../docs/brokkr.toml.md"),
         commands: &[CommandId::Env],
     },
@@ -127,6 +127,12 @@ const TOPICS: &[Topic] = &[
         summary: "serve: background dev servers without the lock, the bench-lock, stopping",
         content: include_str!("../docs/commands/serve.md"),
         commands: &[CommandId::Serve],
+    },
+    Topic {
+        name: "stack",
+        summary: "stack: a project's development stack up, restarted and down in one command",
+        content: include_str!("../docs/commands/stack.md"),
+        commands: &[CommandId::Stack],
     },
     Topic {
         name: "fstrim",

@@ -104,9 +104,10 @@ the server and refuses anything already at that name, so a failure there
 comes after the old serve has stopped. Serves of different identities run side by side. If
 both want the same port, the second server reports the clash in its log.
 
-A running stack (`[stack.NAME.MEMBER]` in `brokkr.toml`) reserves the
-identity of each of its serve members until the stack is taken down, even
-while that member is stopped. A plain start of a reserved identity refuses,
+A running stack (`[stack.NAME.MEMBER]` in `brokkr.toml`, started with
+`brokkr stack up`, see `brokkr man stack`) reserves the identity of each of
+its serve members until the stack is taken down, even while that member is
+stopped. A plain start of a reserved identity refuses,
 as does one that would replace a stack member's generation; a stack start
 likewise refuses an identity a plain serve or another stack holds. A live
 serve whose registry entry has an unreadable intent refuses every start,
@@ -159,9 +160,10 @@ brokkr's.
 ## Listing and stopping
 
 Bare `brokkr serve` lists every outstanding serve of this user, in every
-project. Each line shows:
+project. It lists every stack first, each with its members grouped under it
+as `brokkr stack` shows them, then the plain serves. Each serve shows:
 
-- the project and name
+- the project and name, and the stack it belongs to
 - a short ID, or `id:TOKEN` for corrupt entries and ambiguous short IDs
 - whether it is serving, and the server's PID. A serve started with
   `--ready` also shows `ready` or `not ready`, read from its generation's
@@ -183,6 +185,12 @@ matches a live serve takes precedence over a name. Other ambiguous matches
 list the full tokens. `--stop id:TOKEN` looks up that generation directly,
 even when its token is also a serve name. An expired `id:TOKEN` reports no
 match and skips the registry listing.
+
+A stack member is stopped through its stack, which also stops the members
+that restart with it. `--stop` refuses a stack member and names the `brokkr
+stack stop` and `brokkr stack down` commands for it, unless you give its
+exact `id:TOKEN`, which stops that generation alone. The stack's next `up`
+starts it again.
 
 A stop takes no lock. It resolves WHICH once, to one generation, and acts on
 that generation only, so a stop racing a replacement never stops the

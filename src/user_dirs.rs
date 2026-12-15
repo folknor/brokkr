@@ -66,10 +66,6 @@ pub(crate) fn serves_dir() -> Option<PathBuf> {
 /// The per-user stack state: per declared stack, a stable operation lock,
 /// the instance record and cancel requests (`crate::stack::state`). Unit
 /// tests use a scratch store instead.
-#[allow(
-    dead_code,
-    reason = "the stack operations that open the store land in later slices of brokkr#257"
-)]
 pub(crate) fn stacks_dir() -> Option<PathBuf> {
     brokkr_state_dir().map(|dir| dir.join("stacks"))
 }

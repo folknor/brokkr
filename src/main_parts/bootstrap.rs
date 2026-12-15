@@ -269,7 +269,7 @@ fn run_cli(console: &ConsoleSession) {
     // history and choose the process exit, including propagated child codes.
     // A `[cargo_env]` failure some path tolerated still fails the command.
     let result = crate::cargo_env::seal(match (detection_error, audit) {
-        (Some(error), _) if !detection_error_is_ignored(command_id) => Err(error),
+        (Some(error), _) if !detection_error_is_ignored(command_id, &cli.command) => Err(error),
         // Dispatch's write setup precedes the check handler. Route the
         // audit before that setup so it never creates state or applies policy.
         (_, Some(check)) => run_audit_command(console, check, detection.as_ref()),
@@ -329,9 +329,12 @@ fn run_audit_command(
 /// Only commands that never read a project config run past a detection error.
 /// `Optional` means a command can run when no config file exists; it does not
 /// mean a malformed file may be ignored. Otherwise `check` could run without
-/// the project's gates and report green.
-fn detection_error_is_ignored(command: cli::CommandId) -> bool {
-    command.spec().config == cli::ConfigNeed::None
+/// the project's gates and report green. The stack modes that work from
+/// recorded state alone (listing, down, member stop) never read it either:
+/// a broken config must not strand a running stack.
+fn detection_error_is_ignored(id: cli::CommandId, command: &Command) -> bool {
+    id.spec().config == cli::ConfigNeed::None
+        || matches!(command, Command::Stack(stack) if stack.reads_no_config())
 }
 
 pub(super) fn require_detection(

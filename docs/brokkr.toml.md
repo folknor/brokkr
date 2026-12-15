@@ -895,6 +895,78 @@ For example, a nonempty `[program.tilegen]` table on its own has that
 shape. Use a different program name in that case. See `brokkr man run
 programs`.
 
+## stack
+
+Each `[stack.NAME.MEMBER]` table declares one member of development stack
+`NAME`, which `brokkr stack up NAME` brings up (`brokkr man stack`). A member
+runs a `[program.NAME]` entry, either as a serve that stays up or as a once
+step that must exit successfully. natle's stack, cut down, runs a layout
+step, a mail mock with ready text, a daemon restarted with the mock and a
+backfill step after the daemon:
+
+```toml
+[stack.dev.layout]
+program = "layout"
+kind = "once"
+args = ["dev"]
+
+[stack.dev.mail-mock]
+program = "mail-mock"
+kind = "serve"
+after = ["layout"]
+ready = "readiness sentinel written"
+
+[stack.dev.actionsd]
+program = "actionsd"
+kind = "serve"
+restarts_with = ["mail-mock"]
+env = { SVG_RENDERER = "{peer:natle-svg}" }
+
+[stack.dev.backfill]
+program = "mailsource"
+kind = "once"
+args = ["once"]
+after = ["actionsd"]
+```
+
+A member takes these keys:
+
+- **`program`**: required. The `[program.NAME]` entry it runs. Several
+  members may run one program with different args.
+- **`kind`**: required, `serve` or `once`.
+- **`args`**: arguments after the program's own `args`. The program's
+  `command.SUB` is chosen from the two lists together, as written.
+- **`env`**: variables added to the member's environment and its peers'.
+  A key starting with `BROKKR_` is refused.
+- **`after`**: members this one starts after. A once step must have exited
+  0, a serve with `ready` must be ready, any other serve started.
+- **`ready`**, **`ready_timeout`**, **`grace`**: serve only, as `--ready`,
+  `--ready-timeout` and `--grace` for `brokkr serve`, with the same defaults.
+  `ready_timeout` requires `ready`.
+- **`restarts_with`**: serve only, and naming serves only. Restarting or
+  stopping a named member restarts or stops this one too, transitively. It
+  implies `after`.
+
+The member name is the serve's name, so `[stack.dev.actionsd]` serves as
+`actionsd` in its project. Stack and member names are 1 to 64 ASCII
+letters, digits, `-` or `_`, not starting with `-`. Two stacks may name the
+same serve; whichever is up holds it (`brokkr man serve`).
+
+`{peer:TARGET}` in a member's `args` or `env` values expands to the path of
+the stable copy of peer `TARGET`, which must be a `with` target of the
+program as this member selects it. The copy lasts as long as the serve
+generation, or the stack instance for a once step, so a generated config
+can name it. Other braces are plain text, but there is no escape for a
+literal `{peer:`. A template in the program's own `args` or `command` stays
+literal.
+
+These are load errors: an unknown key, a key the member's kind doesn't
+take, a missing program, an `after` or `restarts_with` naming a member that
+doesn't exist or itself, `restarts_with` naming a once step, a cycle
+through `after` and `restarts_with` (the error names it), and a
+`{peer:TARGET}` that is unclosed or names no selected peer. `stack` is reserved: there is no
+host section of that name.
+
 ## install
 
 The optional `[[install]]` array lists post-install steps `brokkr install`

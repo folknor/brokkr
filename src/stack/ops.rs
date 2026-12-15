@@ -39,11 +39,6 @@
 //! rolled back: a member left down is healed by the next up. Build and
 //! probe waits do not observe a cancel, so a down can wait for them.
 
-#![allow(
-    dead_code,
-    reason = "the stack CLI of a later slice of brokkr#257 calls the operations"
-)]
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::PathBuf;
@@ -62,8 +57,9 @@ use crate::serve::{self, Health, StackTag};
 
 brokkr_policy::declare! {
     pub(crate) OPS_POLICIES in "src/stack/ops.rs" {
-        /// How often a down rereads a held slot's lock and operation.
-        const DOWN_POLL: Milliseconds = 100;
+        /// How often a down rereads a held slot's lock and operation, and
+        /// a key lookup a held slot's record.
+        pub(crate) const DOWN_POLL: Milliseconds = 100;
         "Stack down cancel poll";
     }
 }
@@ -143,6 +139,14 @@ pub(crate) fn restart(cx: &Context<'_>, stack: &str, member: Option<&str>) -> Re
         .acquire(cx.console, &slot, OpKind::Restart)
         .map_err(once::state_error)?;
     let result = (|| {
+        // A member restart naming no serve member is refused before
+        // settling, so it stops nothing.
+        if let Some(member) = member {
+            let named = guard
+                .instance()
+                .ok_or_else(|| DevError::Refused(format!("stack {stack} is not up")))?;
+            once_or_serve(named, stack, member)?;
+        }
         settle(cx.console, &mut guard)?;
         let mut op = Op::new(cx, &plan);
         let Some(member) = member else {
@@ -207,12 +211,17 @@ pub(crate) fn stop_member(
         .acquire(console, slot, OpKind::Stop)
         .map_err(once::state_error)?;
     let result = (|| {
+        // A request naming no serve member is refused before settling, so
+        // it stops nothing. Settling never changes membership.
+        let named = guard
+            .instance()
+            .ok_or_else(|| DevError::Refused(format!("stack {} is not up", slot.stack)))?;
+        once_or_serve(named, &slot.stack, member)?;
         settle(console, &mut guard)?;
         let instance = guard
             .instance()
             .cloned()
             .ok_or_else(|| DevError::Refused(format!("stack {} is not up", slot.stack)))?;
-        once_or_serve(&instance, &slot.stack, member)?;
         let set = instance.restart_closure(&BTreeSet::from([member.to_owned()]));
         stop_published(console, &mut guard, &instance, &set)
     })();
@@ -275,6 +284,13 @@ fn settle(console: &ConsoleSession, guard: &mut Guard<'_>) -> Result<(), DevErro
         stack: guard.record().stack.clone(),
         project: None,
     };
+    if let Some(interrupted) = guard.interrupted() {
+        console.run_msg(&format!(
+            "stack {}: the last operation, {}, was interrupted; settling what it left",
+            slot.stack,
+            interrupted.kind.label()
+        ));
+    }
     let instance = guard.instance().cloned();
     let mut recorded = BTreeSet::new();
     let mut planned = BTreeMap::new();

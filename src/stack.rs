@@ -13,14 +13,7 @@
 //! records a running instance, so a stored record never has to decode a plan
 //! to tear its instance down.
 
-#![cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "the stack operations that resolve plans land in later slices of brokkr#257"
-    )
-)]
-
+pub(crate) mod cli;
 pub(crate) mod once;
 pub(crate) mod ops;
 pub(crate) mod ownership;
@@ -75,16 +68,6 @@ pub(crate) enum Launch {
     Command {
         argv: Vec<String>,
     },
-}
-
-impl Plan {
-    /// Every serve member's name, which is its serve identity.
-    pub(crate) fn serve_identities(&self) -> impl Iterator<Item = &str> {
-        self.members
-            .iter()
-            .filter(|(_, member)| matches!(member.kind, MemberKind::Serve { .. }))
-            .map(|(name, _)| name.as_str())
-    }
 }
 
 /// The digest of a resolved plan, as 32 lowercase hex digits.
@@ -309,7 +292,6 @@ mod tests {
                 peers: vec!["svg".into()],
             }
         );
-        assert_eq!(plan.serve_identities().collect::<Vec<_>>(), ["daemon"]);
         assert_eq!(plan.digest.as_str().len(), 32);
     }
 

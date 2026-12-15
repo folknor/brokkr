@@ -38,6 +38,15 @@ pub(super) fn run(
         spec.require(&detection.project)?;
     }
     validate_before_dispatch(&cli.command)?;
+    if let Command::Stack(stack) = &cli.command {
+        // Listing, down and member stop act on recorded state alone: no
+        // state root, project state, lock or log, so a deleted checkout or
+        // a broken config cannot strand a stack.
+        if stack.reads_no_config() {
+            return crate::stack::cli::run_unlocked(console, stack, detection);
+        }
+        require_detection(detection)?;
+    }
     let run = match &cli.command {
         Command::Run(command) => Some(RunRequest::resolve(console, command, detection)?),
         _ => None,
@@ -296,6 +305,13 @@ pub(super) fn run(
                 },
             )
         }
+        Command::Stack(stack) => crate::stack::cli::run_locked(
+            console,
+            lock.as_ref()
+                .ok_or_else(|| DevError::Internal("stack up and restart hold the lock".into()))?,
+            stack,
+            require_detection(detection)?,
+        ),
         Command::Build(cli::BuildCmd {
             name,
             debug,
@@ -527,6 +543,7 @@ fn run_project(
         | Command::Bench(_)
         | Command::Run(_)
         | Command::Serve(_)
+        | Command::Stack(_)
         | Command::Build(_)
         | Command::Install(_)
         | Command::Wc(_)

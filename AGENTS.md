@@ -24,6 +24,8 @@ The `docs/` files are also compiled into the binary as `brokkr man <topic>` (bar
 - `docs/commands/check.hygiene.md` - time ceilings, `brokkr lock` and the lock queue, `brokkr kill`'s scope, strays and orphans, the rustc guard.
 - `reference/check-internals.md` - how the check/test pipeline is built. Read before changing it.
 - `docs/commands/test.md`, `clippy.md`, `deps.md`, `crit.md`, `run.md` (also `build`, `install`), `serve.md`, `clean.md`, `results.md` - those commands.
+- `docs/commands/stack.md` - `brokkr stack`: development stacks up, restarted and down, the grouped listing.
+- `reference/stack.md` - how stacks are built: plan digest, the per-user state, the operations, ownership, the CLI. Read before changing `src/stack.rs` or `src/stack/`.
 - `docs/commands/fstrim.md` - `brokkr fstrim`: sync and trim under the lock, and the root-owned `brokkr-fstrim` helper it runs. Read before changing `src/fstrim.rs` or `src/bin/fstrim_helper.rs`.
 - `docs/commands/bench.md` - `brokkr bench NAME`: running a script bench, its builtins, what a run stores.
 - `docs/commands/measure.md` - the sidecar profiler, the marker FIFO and `brokkr sidecar`.
@@ -59,7 +61,7 @@ A workspace rooted at the `brokkr` package: the `brokkr` binary, plus the `brokk
 ## Shared commands quick reference
 
 - `check` / `test` - the validation pipeline. A markdown-only dirty tree runs the prose phases only.
-- `bench`, `clippy`, `deps`, `crit`, `run` / `build` / `install`, `serve`, `clean`, `results` - see their docs above.
+- `bench`, `clippy`, `deps`, `crit`, `run` / `build` / `install`, `serve`, `stack`, `clean`, `results` - see their docs above.
 - `man [TOPIC] [SECTION...]` - read the bundled docs.
 - `env` - host facts, tool versions, datasets, and brokkr's own store sizes.
 - `wc [threshold]` - tracked `.rs` files over `threshold` lines (default 800).

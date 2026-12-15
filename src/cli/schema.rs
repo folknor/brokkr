@@ -186,6 +186,18 @@ In depth: `brokkr man clippy`."
     /// In depth: `brokkr man serve`.
     #[command(display_order = 0)]
     Serve(ServeCmd),
+    /// Bring a declared development stack up, restart it or take it down.
+    ///
+    /// A stack (`[stack.NAME.MEMBER]` in brokkr.toml) runs once steps and
+    /// serves in order. Bare lists every stack of this user, all projects,
+    /// with each member's state and the `key:KEY` selector that reaches a
+    /// stack whose checkout or config is gone. `up` and `restart` build
+    /// under the lock; `down` and `stop` take only the stack's own lock,
+    /// read no config, and `down` cancels an operation in flight.
+    ///
+    /// In depth: `brokkr man stack`.
+    #[command(display_order = 0)]
+    Stack(StackCmd),
     /// Build one bin or example target and print a stable path to it.
     ///
     /// Resolves NAME to a Cargo target, builds it under the lock, copies
@@ -822,6 +834,54 @@ pub(crate) struct ServeCmd {
     /// Raw arguments forwarded to the program, after `--`
     #[arg(last = true, requires = "target")]
     pub(crate) args: Vec<String>,
+}
+
+// `brokkr stack`'s arguments; see `Command::Stack`.
+#[derive(Args)]
+pub(crate) struct StackCmd {
+    #[command(subcommand)]
+    pub(crate) action: Option<StackAction>,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum StackAction {
+    /// Start the stack, heal a complete one, or start an incomplete one afresh
+    Up {
+        /// The stack's name in this project's brokkr.toml
+        stack: String,
+    },
+    /// Restart the whole stack, or MEMBER and every member restarting with it
+    Restart {
+        /// The stack's name in this project's brokkr.toml
+        stack: String,
+        /// A serve member; omit to restart the whole stack
+        member: Option<String>,
+    },
+    /// Stop every member and release the stack's identities
+    Down {
+        /// A stack name in this project, or `key:KEY` from the listing
+        stack: String,
+    },
+    /// Stop serve MEMBER and every member restarting with it; the stack
+    /// keeps its identities and `up` starts them again
+    Stop {
+        /// A stack name in this project, or `key:KEY` from the listing
+        stack: String,
+        /// The serve member to stop
+        member: String,
+    },
+}
+
+impl StackCmd {
+    /// Whether this mode reads no config: the listing, down and stop work
+    /// from recorded state alone, so a broken brokkr.toml or a deleted
+    /// checkout cannot strand a stack.
+    pub(crate) fn reads_no_config(&self) -> bool {
+        !matches!(
+            self.action,
+            Some(StackAction::Up { .. } | StackAction::Restart { .. })
+        )
+    }
 }
 
 // `brokkr build`'s arguments; see `Command::Build`.
@@ -1806,5 +1866,32 @@ mod serve_args_tests {
         ));
         assert!(Cli::try_parse_from(["brokkr", "serve", "srv", "--ready", "Listening"]).is_ok());
         assert!(Cli::try_parse_from(["brokkr", "serve", "srv", "--ready", ""]).is_err());
+    }
+
+    #[test]
+    fn only_stack_up_and_restart_read_config_or_take_the_hold() {
+        for (args, config_free) in [
+            (&["stack"][..], true),
+            (&["stack", "down", "dev"][..], true),
+            (&["stack", "down", "key:dev-0"][..], true),
+            (&["stack", "stop", "dev", "api"][..], true),
+            (&["stack", "up", "dev"][..], false),
+            (&["stack", "restart", "dev"][..], false),
+            (&["stack", "restart", "dev", "api"][..], false),
+        ] {
+            let parsed = Cli::try_parse_from(["brokkr"].into_iter().chain(args.iter().copied()))
+                .unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            let super::Command::Stack(stack) = &parsed.command else {
+                panic!("{args:?} is not a stack command");
+            };
+            assert_eq!(stack.reads_no_config(), config_free, "{args:?}");
+            assert_eq!(
+                crate::cli::CommandSpec::reads_only(&parsed.command),
+                config_free,
+                "{args:?}"
+            );
+        }
+        assert!(Cli::try_parse_from(["brokkr", "stack", "stop", "dev"]).is_err());
+        assert!(Cli::try_parse_from(["brokkr", "stack", "up"]).is_err());
     }
 }

@@ -1813,10 +1813,6 @@ pub(crate) fn run_passthrough_full_env(
     clippy::too_many_arguments,
     reason = "the launch inputs, the hold and the stop policy of one supervised child"
 )]
-#[allow(
-    dead_code,
-    reason = "its caller, the stack once steps, is reached by the stack operations of a later slice of brokkr#257"
-)]
 pub(crate) fn run_passthrough_observed(
     console: &ConsoleSession,
     program: &Path,

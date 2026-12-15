@@ -98,6 +98,7 @@ Clippy => ("clippy", Visibility::Any, Optional, Blocking, true, Some(RunLogKind:
 Fmt => ("fmt", Visibility::Any, Optional, None, true, Some(RunLogKind::Shared), &["cargo"]; Console),
 Run => ("run", Visibility::Any, Optional, Blocking, true, Some(RunLogKind::Shared), &["cargo"]; Reserved, Direct),
 Serve => ("serve", Visibility::Any, Optional, Blocking, true, Some(RunLogKind::Shared), &["cargo"]; Console, Direct),
+Stack => ("stack", Visibility::Any, Optional, Blocking, true, Some(RunLogKind::Shared), &["cargo"]; Console),
 Build => ("build", Visibility::Any, Optional, Blocking, true, Some(RunLogKind::Shared), &["cargo"]; Reserved, Direct),
 Install => ("install", Visibility::Any, Optional, Blocking, true, Some(RunLogKind::Shared), &["cargo"]; InstallNames),
 Wc => ("wc", Visibility::Any, Optional, None, true, None, &[]; Console),
@@ -217,7 +218,7 @@ impl CommandSpec {
     /// Whether a listing, preview or serve stop skips the standard hold.
     /// Bare `brokkr serve` and `serve --stop` list or signal a serve
     /// generation, which the serve registry's flocks govern, and build
-    /// nothing. A clean preview inventories candidates without a hold.
+    /// nothing; bare `brokkr stack`, `stack down` and `stack stop` likewise. A clean preview inventories candidates without a hold.
     /// Dispatch asks the parsed request for bench modes.
     pub(crate) fn reads_only(command: &super::Command) -> bool {
         match command {
@@ -229,6 +230,9 @@ impl CommandSpec {
             super::Command::Serve(super::ServeCmd { target, stop, .. }) => {
                 target.is_none() || stop.is_some()
             }
+            // Listing, down and member stop: the stack's own lock governs
+            // them (`crate::stack::ops`), never the global one.
+            super::Command::Stack(stack) => stack.reads_no_config(),
             // Listing install names has no build, post-install steps or run log.
             super::Command::Install(super::InstallCmd { names: true, .. }) => true,
             _ => false,

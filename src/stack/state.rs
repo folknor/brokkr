@@ -124,6 +124,18 @@ pub(crate) enum OpKind {
     Stop,
 }
 
+impl OpKind {
+    /// The operation as a sentence names it.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Up => "up",
+            Self::Restart => "restart",
+            Self::Down => "down",
+            Self::Stop => "member stop",
+        }
+    }
+}
+
 /// One acquisition of a slot's lock.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -523,17 +535,19 @@ impl Store {
         format!("{key}.{CANCEL_INFIX}.")
     }
 
-    /// Whether the slot's lock is held, from a description that never
-    /// acquires it.
-    pub(crate) fn probe(&self, slot: &Slot) -> io::Result<Probe> {
-        let file = self.lock_file(&slot.key())?;
-        Ok(
-            if crate::ofd_lock::byte_lock(file.as_raw_fd(), libc::F_OFD_GETLK, 0)? {
-                Probe::Busy
-            } else {
-                Probe::Free
-            },
-        )
+    /// Whether the lock of the slot with file key `key` is held, from a
+    /// description that never acquires it, and never creating the lock
+    /// file: `None` when no operation ever ran there. A listing and a lookup
+    /// must not leave a lock file behind, since lock files are never removed.
+    pub(crate) fn probe_existing(&self, key: &str) -> io::Result<Option<Probe>> {
+        match self
+            .dir
+            .file(OsStr::new(&format!("{key}.{LOCK_EXT}")), false)
+        {
+            Ok(file) => probe_file(&file).map(Some),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// The slot's record as last published, without the lock. A missing
@@ -700,13 +714,6 @@ impl Store {
     /// operations: a once step (or anything it started) carries the
     /// operation id, and a down it ran would cancel the very operation
     /// waiting on it. Called before any acquisition or cancel write.
-    #[cfg_attr(
-        test,
-        allow(
-            dead_code,
-            reason = "the stack lifecycle commands of a later slice call it"
-        )
-    )]
     pub(crate) fn refuse_descendant(&self, slot: &Slot) -> Result<(), StateError> {
         let Some(carried) = crate::startup::var_os(brokkr_child_env::STACK_OP_ENV) else {
             return Ok(());
@@ -808,7 +815,11 @@ impl Store {
     ) -> Result<Guard<'_>, StateError> {
         let key = slot.key();
         let mut record = self.read(slot)?.unwrap_or_else(|| Record::empty(slot));
-        record.project.clone_from(&slot.project);
+        // A caller that reads no config knows no project; the stored label
+        // stays.
+        if slot.project.is_some() {
+            record.project.clone_from(&slot.project);
+        }
         let interrupted = record.operation.take();
         self.sweep_cancels(&key)?;
         // A writer killed before its rename leaves a per-process stage; the
@@ -852,6 +863,16 @@ impl Store {
         }
         Ok(())
     }
+}
+
+fn probe_file(file: &File) -> io::Result<Probe> {
+    Ok(
+        if crate::ofd_lock::byte_lock(file.as_raw_fd(), libc::F_OFD_GETLK, 0)? {
+            Probe::Busy
+        } else {
+            Probe::Free
+        },
+    )
 }
 
 fn remove(path: &Path) -> io::Result<()> {
@@ -1375,7 +1396,15 @@ mod tests {
             .unwrap()
             .unwrap();
         let id = guard.operation().id.clone();
-        assert_eq!(store.probe(&slot).unwrap(), Probe::Busy);
+        assert_eq!(
+            store.probe_existing(&slot.key()).unwrap(),
+            Some(Probe::Busy)
+        );
+        let elsewhere = Slot {
+            root: "/elsewhere".into(),
+            ..slot.clone()
+        };
+        assert_eq!(store.probe_existing(&elsewhere.key()).unwrap(), None);
         assert!(
             store
                 .try_acquire(console, &slot, OpKind::Up)
@@ -1385,7 +1414,10 @@ mod tests {
         let seen = store.read(&slot).unwrap().unwrap();
         assert_eq!(seen.operation.unwrap().id, id);
         guard.finish().unwrap();
-        assert_eq!(store.probe(&slot).unwrap(), Probe::Free);
+        assert_eq!(
+            store.probe_existing(&slot.key()).unwrap(),
+            Some(Probe::Free)
+        );
         assert!(store.read(&slot).unwrap().is_none());
         assert!(store.list().unwrap().is_empty());
     }
@@ -1398,7 +1430,10 @@ mod tests {
         let first = store.acquire(console, &slot, OpKind::Up).unwrap();
         let id = first.operation().id.clone();
         drop(first);
-        assert_eq!(store.probe(&slot).unwrap(), Probe::Free);
+        assert_eq!(
+            store.probe_existing(&slot.key()).unwrap(),
+            Some(Probe::Free)
+        );
         let second = store.acquire(console, &slot, OpKind::Down).unwrap();
         assert_eq!(second.interrupted().unwrap().id, id);
         assert_ne!(second.operation().id, id);
