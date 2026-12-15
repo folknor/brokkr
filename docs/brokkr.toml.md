@@ -283,7 +283,7 @@ composition:
 `dellingr`, `mogwai`, `check`, `dependency_rule`, `test`, `quarantine`,
 `capture_env`, `gremlins`, `header`, `textlint`, `textlint_preset`,
 `script_check`, `manifest`, `rustdoc`, `deps`, `lints` (and its `clippy`
-alias), `bin`, `member_check`, `fixture_lint`, `disable_toolchain`,
+alias), `bin`, `stack`, `member_check`, `fixture_lint`, `disable_toolchain`,
 `cargo_env`, `bench`, `bench_params`, `data`.
 
 The top-level `program` table declares named runs when it has the program

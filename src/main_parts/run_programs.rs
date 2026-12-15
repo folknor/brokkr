@@ -6,7 +6,7 @@ use super::bootstrap::WithTarget;
 use crate::build::RustProfile;
 use crate::cli::{ProgramArgs, RunCmd};
 use crate::command_args::profile_choice;
-use crate::config::ProgramKind;
+use crate::config::SelectedKind;
 use crate::error::DevError;
 use crate::output::ConsoleSession;
 use crate::project::Detection;
@@ -84,29 +84,21 @@ impl<'a> RunRequest<'a> {
             }
             return Ok(Self::Cargo(cargo));
         };
-        let args = if declared.args.is_empty() {
-            Cow::Borrowed(user_args)
-        } else {
-            Cow::Owned(declared.args.iter().chain(user_args).cloned().collect())
-        };
-        let (bin, build, commands) = match &declared.kind {
-            ProgramKind::Cargo {
+        let selection = declared.select(user_args);
+        let args = Cow::Owned(selection.args);
+        let (bin, profile, peers) = match selection.kind {
+            SelectedKind::Cargo {
                 bin,
-                build,
-                commands,
-            } => (bin, build, commands),
-            ProgramKind::Command(argv) => {
+                profile,
+                peers,
+            } => (bin, profile, peers),
+            SelectedKind::Command { argv } => {
                 validate_command_flags(name, flags)?;
                 return Ok(Self::Command { name, argv, args });
             }
         };
 
-        let settings = args.first().and_then(|arg| commands.get(arg));
-        let profile = settings
-            .and_then(|settings| settings.profile.as_ref())
-            .or(build.profile.as_ref())
-            .cloned();
-        let profile = runnables::build_profile(console, config.bin.as_ref(), profile);
+        let profile = runnables::build_profile(console, config.bin.as_ref(), profile.cloned());
         if let Some(wanted) = &cargo.profile
             && wanted != &profile
         {
@@ -115,12 +107,9 @@ impl<'a> RunRequest<'a> {
             )));
         }
 
-        if let Some(peers) = settings
-            .and_then(|settings| settings.with.as_ref())
-            .or(build.with.as_ref())
-        {
+        if let Some(peers) = peers {
             if let Some(wanted) = flags.with.as_ref()
-                && peers.as_slice() != std::slice::from_ref(wanted)
+                && peers != std::slice::from_ref(wanted)
             {
                 return Err(DevError::Refused(format!(
                     "program '{name}' declares with = {peers:?}; requested --with {wanted}"

@@ -85,6 +85,12 @@ impl BinConfig {
         crate::build::configured_profile(console, "[bin]", self.profile.as_ref(), self.debug)
     }
 
+    /// [`configured_profile`](Self::configured_profile) without its conflict
+    /// warning, for a resolution that has no console to warn on.
+    pub fn profile_choice(&self) -> Option<crate::build::RustProfile> {
+        crate::build::profile_choice(self.profile.as_ref(), self.debug)
+    }
+
     /// The profile `install` defaults to: `install_profile`, else the shared
     /// default. The shared keys are still read so their conflict is reported.
     pub fn configured_install_profile(
@@ -101,6 +107,69 @@ impl BinConfig {
 pub struct Program {
     pub args: Vec<String>,
     pub kind: ProgramKind,
+}
+
+impl Program {
+    /// Select what an invocation with `extra` arguments runs: the fixed
+    /// `args` then `extra`, and for a Cargo program the `command.SUB` table
+    /// the first of those names, if any. Each of its fields overrides the
+    /// program's own independently. The selection is made once on the
+    /// arguments as written; `run`, `serve` and a stack plan all select here.
+    pub fn select<'a>(&'a self, extra: &[String]) -> Selection<'a> {
+        let args: Vec<String> = self.args.iter().chain(extra).cloned().collect();
+        match &self.kind {
+            ProgramKind::Command(argv) => Selection {
+                args,
+                kind: SelectedKind::Command { argv },
+            },
+            ProgramKind::Cargo {
+                bin,
+                build,
+                commands,
+            } => {
+                let settings = args.first().and_then(|arg| commands.get(arg));
+                let profile = settings
+                    .and_then(|settings| settings.profile.as_ref())
+                    .or(build.profile.as_ref());
+                let peers = settings
+                    .and_then(|settings| settings.with.as_deref())
+                    .or(build.with.as_deref());
+                Selection {
+                    args,
+                    kind: SelectedKind::Cargo {
+                        bin,
+                        profile,
+                        peers,
+                    },
+                }
+            }
+        }
+    }
+}
+
+/// What [`Program::select`] chose.
+#[derive(Debug)]
+pub struct Selection<'a> {
+    /// The fixed arguments followed by the invocation's.
+    pub args: Vec<String>,
+    pub kind: SelectedKind<'a>,
+}
+
+#[derive(Debug)]
+pub enum SelectedKind<'a> {
+    Cargo {
+        /// A named runnable: a bin or an example of this name.
+        bin: &'a str,
+        /// The declared profile, before the `[bin]` default applies.
+        profile: Option<&'a crate::build::RustProfile>,
+        /// The declared `with` peers. `None` when nothing declares any,
+        /// which leaves `run --with` free; `Some(&[])` when a `command.SUB`
+        /// table clears the program's.
+        peers: Option<&'a [String]>,
+    },
+    Command {
+        argv: &'a [String],
+    },
 }
 
 #[derive(Debug, Clone)]

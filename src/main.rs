@@ -86,6 +86,7 @@ mod sidecar_cmd;
 mod sidecar_fmt;
 mod sluggrs;
 mod sqlite_store;
+mod stack;
 mod startup;
 mod stray;
 mod target_namespace;

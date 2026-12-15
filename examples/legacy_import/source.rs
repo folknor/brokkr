@@ -119,8 +119,15 @@ pub fn staged_files(research: &Path, name: &str) -> Vec<(PathBuf, String, String
             if file.is_file() {
                 out.push((
                     file,
-                    host.file_name().unwrap_or_default().to_string_lossy().into_owned(),
-                    project.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                    host.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                    project
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
                 ));
             }
         }
@@ -152,22 +159,38 @@ pub fn result_run(file: &Staged, row: Row) -> Result<ResultRun, String> {
     iterations.sort_by_key(|r| int(r, "run_idx"));
     let mut hotpath = Map::new();
     for (name, child, key) in [
-        ("hotpath_functions", ["hotpath_function_metrics", "hotpath_function_percentiles"], "function_id"),
-        ("hotpath_threads", ["hotpath_thread_metrics", ""], "thread_id"),
+        (
+            "hotpath_functions",
+            ["hotpath_function_metrics", "hotpath_function_percentiles"],
+            "function_id",
+        ),
+        (
+            "hotpath_threads",
+            ["hotpath_thread_metrics", ""],
+            "thread_id",
+        ),
     ] {
         let mut parents = table(name)?;
         parents.sort_by_key(|r| (int(r, "ordinal"), int(r, "id")));
         for parent in &mut parents {
-            let Some(pid) = int(parent, "id") else { continue };
+            let Some(pid) = int(parent, "id") else {
+                continue;
+            };
             for sub in child.iter().filter(|s| !s.is_empty() && file.has_table(s)) {
                 let rows = file.rows(&format!("SELECT * FROM {sub} WHERE {key} = ?1"), [pid])?;
                 if !rows.is_empty() {
-                    parent.insert((*sub).to_owned(), Value::Array(rows.into_iter().map(Value::Object).collect()));
+                    parent.insert(
+                        (*sub).to_owned(),
+                        Value::Array(rows.into_iter().map(Value::Object).collect()),
+                    );
                 }
             }
         }
         if !parents.is_empty() {
-            hotpath.insert(name.to_owned(), Value::Array(parents.into_iter().map(Value::Object).collect()));
+            hotpath.insert(
+                name.to_owned(),
+                Value::Array(parents.into_iter().map(Value::Object).collect()),
+            );
         }
     }
     Ok(ResultRun {
@@ -263,7 +286,9 @@ pub fn capture(file: &Staged, uuid: &str) -> Result<Capture, String> {
     // (run, record_idx, stamp, ordinal, record)
     let mut tagged: Vec<(i64, Option<i64>, i64, usize, Record)> = Vec::new();
     for row in by_run("sidecar_markers", "marker_idx")? {
-        let Some(name) = text(&row, "name") else { continue };
+        let Some(name) = text(&row, "name") else {
+            continue;
+        };
         tagged.push((
             int(&row, "run_idx").unwrap_or(0),
             int(&row, "record_idx"),
@@ -295,7 +320,9 @@ pub fn capture(file: &Staged, uuid: &str) -> Result<Capture, String> {
     }
     for row in by_run("sidecar_sink_records", "record_idx")? {
         let stamp = int(&row, "timestamp_us").unwrap_or(0);
-        let Some(call) = text(&row, "call_id") else { continue };
+        let Some(call) = text(&row, "call_id") else {
+            continue;
+        };
         let record = match text(&row, "kind").as_deref() {
             Some("sealing") => {
                 let (Some(name), Some(value)) = (text(&row, "name"), int(&row, "value")) else {
@@ -318,7 +345,9 @@ pub fn capture(file: &Staged, uuid: &str) -> Result<Capture, String> {
                     timestamp_us: stamp,
                     call,
                     end,
-                    drops: text(&row, "drops").and_then(|d| d.parse().ok()).unwrap_or(0),
+                    drops: text(&row, "drops")
+                        .and_then(|d| d.parse().ok())
+                        .unwrap_or(0),
                 }
             }
             _ => continue,

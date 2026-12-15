@@ -81,6 +81,10 @@ name = "bin"
 claim = "always"
 
 [[key]]
+name = "stack"
+claim = "always"
+
+[[key]]
 name = "member_check"
 claim = "always"
 

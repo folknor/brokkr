@@ -9,9 +9,9 @@ use std::sync::LazyLock;
 use regex::Regex;
 use rusqlite::{Connection, OptionalExtension};
 
-use crate::sqlite_store as store;
 use crate::error::DevError;
 use crate::git::ShortCommit;
+use crate::sqlite_store as store;
 use brokkr_bench_store::PreviousCommand;
 use brokkr_sqlite::search::{Substring, contains_pattern};
 

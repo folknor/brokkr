@@ -61,17 +61,35 @@ after = ["actionsd"]
 - `after` orders startup. The condition follows the predecessor's kind: a
   once member must have completed successfully, a serve member must be ready
   if it declares `ready`, otherwise started.
-- `restarts_with` implies `after`, propagates transitively, and restarts a
-  dependent once in a diamond. The combined graph must be acyclic, checked at
-  load.
+- `restarts_with` implies `after`, propagates transitively, and restarts each
+  dependent at most once in a diamond. The combined graph must be acyclic,
+  checked at load.
 - The member name is the serve identity, flat in (state root, name). Several
   members may serve one program with different args.
 - `{peer:TARGET}` in a member's `env` or `args` expands only to that member's
-  own peer slot. No member can name another member's generation path, since
-  that path dies with its generation.
-- `[stack]` is a valid hostname today. Resolve it as `[program]` already is,
-  through `is_host_section`, including during composition and host-key
-  classification.
+  own peer slot, as the peer's artifact snapshot path. No member can name
+  another member's generation path, since that path dies with its
+  generation. Templates live only in the member's own `args` and `env`
+  values, never in `[program]` fixed args or a command argv. `command.SUB`
+  is selected once, on the arguments as written before expansion.
+- `[stack]` is a plain reserved section. No host bears the name, so it has
+  no hostname fallback.
+
+Landed (config slice): `src/config_parts/stacks.rs` validates at load,
+`src/stack.rs` resolves the plan and digest on demand. Member and stack names
+are serve names without a leading hyphen. Member `env` refuses every
+`BROKKR_` key. Two stacks may declare the same serve identity; ownership
+arbitrates it live, not the load.
+
+Open for later slices:
+- serve takes one `with` peer today; a member needs a slot per peer.
+- a `{peer:TARGET}` path a once step writes into config must outlive the
+  once step's own launch.
+- member `env` applies to the launch environment only, never to Cargo
+  build or probe inputs, and a command program's executable is looked up
+  against the effective `PATH`.
+- the state record keeps its own projection of membership and both edge
+  relations for teardown, not a serialized plan.
 
 ## State
 

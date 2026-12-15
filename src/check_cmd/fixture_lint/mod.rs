@@ -384,8 +384,7 @@ fn lint_variants(
     let mut ok = true;
     for variant in &f.variants {
         let label = format!("{}/{}", f.name, variant.name);
-        let invocation =
-            FixtureInvocation::new(fixture, variant, target_env, commands);
+        let invocation = FixtureInvocation::new(fixture, variant, target_env, commands);
         let outcome = lint_variant(console, &label, f, fixture, manifest, &invocation);
         // Check even on an operational error. Stop on drift so the next
         // variant cannot run against a different graph or undo the change.

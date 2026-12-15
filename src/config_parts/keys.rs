@@ -30,6 +30,7 @@ pub(super) const SECTIONS: &[&str] = &[
     "clippy",
     "lints",
     "bin",
+    "stack",
     "member_check",
     "fixture_lint",
     "disable_toolchain",

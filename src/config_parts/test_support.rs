@@ -28,6 +28,7 @@ pub(super) fn make_config(hosts: HashMap<String, HostConfig>) -> DevConfig {
         lints: None,
         bin: None,
         programs: BTreeMap::new(),
+        stacks: BTreeMap::new(),
         install_steps: Vec::new(),
         member_check: None,
         fixture_lints: Vec::new(),
@@ -45,7 +46,7 @@ pub(super) fn make_config(hosts: HashMap<String, HostConfig>) -> DevConfig {
 
 /// The shared sections of a table composed from no files: what a bench's
 /// script location needs is absent, so bench tests go through `compose`.
-pub(super) fn parse_dev_config(table: &toml::Table) -> Result<DevConfig, DevError> {
+pub(crate) fn parse_dev_config(table: &toml::Table) -> Result<DevConfig, DevError> {
     super::parse_dev_config(&ConfigSources::synthetic(table.clone()))
 }
 

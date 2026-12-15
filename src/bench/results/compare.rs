@@ -298,8 +298,8 @@ fn capture_diffs(
     for name in names {
         match (ca.get(name), cb.get(name)) {
             (Some(x), Some(y)) => {
-                let parsed =
-                    crate::hotpath::hotpath_data_from_json(x).zip(crate::hotpath::hotpath_data_from_json(y));
+                let parsed = crate::hotpath::hotpath_data_from_json(x)
+                    .zip(crate::hotpath::hotpath_data_from_json(y));
                 if let Some((hx, hy)) = parsed
                     && let Some(diff) = crate::hotpath_fmt::format_hotpath_diff(&hx, &hy, top)
                 {

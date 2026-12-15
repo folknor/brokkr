@@ -890,7 +890,7 @@ pub(crate) fn refuse_nested_start() -> Result<(), DevError> {
 
 /// A served instance's name: a cargo-target-shaped word, since it names a
 /// directory and is typed back to `--stop`.
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_NAME_BYTES
         && name

@@ -58,9 +58,13 @@ pub mod project_config;
 pub mod rustdoc;
 #[path = "config_parts/script_check.rs"]
 pub mod script_check;
+#[path = "config_parts/stacks.rs"]
+pub mod stacks;
 #[cfg(test)]
 #[path = "config_parts/test_support.rs"]
 mod test_support;
+#[cfg(test)]
+pub(crate) use test_support::parse_dev_config as parse_table_for_tests;
 #[cfg(test)]
 #[path = "config_parts/tests.rs"]
 mod tests;
@@ -92,9 +96,10 @@ pub use manifest::{AdapterGroup, ManifestConfig, VersionAlign};
 pub use member_check::{
     InstallMembers, MemberCheckConfig, MemberProfile, MemberSkip, MemberTarget,
 };
-pub use programs::{BinConfig, InstallAction, InstallStep, Program, ProgramKind};
+pub use programs::{BinConfig, InstallAction, InstallStep, Program, ProgramKind, SelectedKind};
 pub use rustdoc::RustdocConfig;
 pub use script_check::{Diagnostics, MatchMode, ScriptCheck, Stage, Stream};
+pub use stacks::{MemberKind, Stack};
 #[cfg(test)]
 pub(crate) use textlint::parse_textlint;
 pub use textlint::{AuthoredTextlintRule, ContextWindow, TestCode, TextlintRule};
@@ -166,6 +171,10 @@ pub struct DevConfig {
     pub bin: Option<BinConfig>,
     /// Named invocations of `brokkr run` from `[program.NAME]`.
     pub programs: BTreeMap<String, Program>,
+    /// `[stack.NAME]` development stacks by name, validated against
+    /// `programs`. Empty when none are declared. See [`Stack`] and
+    /// `crate::stack` for the plan an operation resolves from one.
+    pub stacks: BTreeMap<String, Stack>,
     /// `[[install]]` steps `brokkr install` runs after every package's
     /// `cargo install` succeeded, in composed order. Empty when none are
     /// declared. See [`InstallStep`] and [`crate::install_step`].
@@ -330,6 +339,7 @@ fn parse_dev_config(sources: &ConfigSources) -> Result<DevConfig, DevError> {
     let lints = lints::parse(table)?;
     let bin = programs::parse_bin(table)?;
     let programs = programs::parse_programs(table)?;
+    let stacks = stacks::parse(table, &programs)?;
     let install_steps = programs::parse_install_steps(table)?;
     let member_check = member_check::parse(table, bin.as_ref())?;
     let fixture_lints = fixture_lint::parse(table)?;
@@ -359,6 +369,7 @@ fn parse_dev_config(sources: &ConfigSources) -> Result<DevConfig, DevError> {
         lints,
         bin,
         programs,
+        stacks,
         install_steps,
         member_check,
         fixture_lints,

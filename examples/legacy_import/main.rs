@@ -43,7 +43,10 @@ use source::{Staged, text};
 
 enum Target {
     DryRun(Store),
-    Server { agent: ureq::Agent, endpoint: ureq::http::Uri },
+    Server {
+        agent: ureq::Agent,
+        endpoint: ureq::http::Uri,
+    },
 }
 
 #[derive(Default)]
@@ -98,7 +101,8 @@ fn run() -> Result<(), String> {
         .ok_or("research must sit in a checkout under Programs")?
         .to_path_buf();
     let mut git = document::Git::new(programs);
-    let mut log = std::fs::File::create(research.join("import-log.txt")).map_err(|e| e.to_string())?;
+    let mut log =
+        std::fs::File::create(research.join("import-log.txt")).map_err(|e| e.to_string())?;
 
     // Results rows: one per uuid, from the copy in the row's own project
     // directory first, then the newest schema, then this host.
@@ -106,7 +110,10 @@ fn run() -> Result<(), String> {
     for (path, host, project) in source::staged_files(&research, "results.db") {
         results_files.push(Staged::open(&path, &host, &project)?);
     }
-    let local = results_files.first().map(|f| f.host.clone()).unwrap_or_default();
+    let local = results_files
+        .first()
+        .map(|f| f.host.clone())
+        .unwrap_or_default();
     // A legacy uuid can name more than one row (both sides of one compare
     // invocation), so a run is its uuid, timestamp, command and wall: the
     // same in every copy. A legacy uuid naming one run keeps it; one shared
@@ -155,8 +162,7 @@ fn run() -> Result<(), String> {
         };
         chosen.insert(uuid, (idx, row, unique.then_some(legacy)));
     }
-    let owned: std::collections::HashSet<String> =
-        per_legacy.keys().cloned().collect();
+    let owned: std::collections::HashSet<String> = per_legacy.keys().cloned().collect();
 
     // Captures: one per uuid, from the copy with the most samples.
     let mut sidecar_files = Vec::new();
@@ -190,7 +196,10 @@ fn run() -> Result<(), String> {
             continue;
         }
         let run = source::result_run(file, row.clone())?;
-        let capture = match legacy.as_ref().and_then(|l| captures.get(l).map(|c| (l, c))) {
+        let capture = match legacy
+            .as_ref()
+            .and_then(|l| captures.get(l).map(|c| (l, c)))
+        {
             Some((legacy, (_, idx))) => Some(source::capture(&sidecar_files[*idx], legacy)?),
             None => None,
         };
@@ -199,7 +208,7 @@ fn run() -> Result<(), String> {
             Ok(doc) => publish(&mut target, &doc, tally, &mut log),
             Err(e) => {
                 tally.refused_locally += 1;
-                note!(log,"{uuid} {project}: not built: {e}");
+                note!(log, "{uuid} {project}: not built: {e}");
             }
         }
     }
@@ -220,7 +229,14 @@ fn run() -> Result<(), String> {
     for (uuid, idx) in orphans {
         let file = &sidecar_files[idx];
         let capture = source::capture(file, uuid)?;
-        match document::from_capture(uuid, &capture, &mut git, &file.host, &file.project, &projects) {
+        match document::from_capture(
+            uuid,
+            &capture,
+            &mut git,
+            &file.host,
+            &file.project,
+            &projects,
+        ) {
             Ok(Some(doc)) => {
                 if only.as_ref().is_some_and(|p| *p != doc.project) {
                     continue;
@@ -230,10 +246,14 @@ fn run() -> Result<(), String> {
             }
             Ok(None) => {
                 undated += 1;
-                note!(log,"{uuid} {}: capture without a date, skipped", file.label());
+                note!(
+                    log,
+                    "{uuid} {}: capture without a date, skipped",
+                    file.label()
+                );
             }
             Err(e) => {
-                note!(log,"{uuid} {}: not built: {e}", file.label());
+                note!(log, "{uuid} {}: not built: {e}", file.label());
             }
         }
     }
@@ -254,7 +274,13 @@ fn run() -> Result<(), String> {
 fn publish(target: &mut Target, doc: &RunDocument, tally: &mut Tally, log: &mut std::fs::File) {
     if let Err(e) = doc.validate().and_then(|()| doc.validate_sidecar_budget()) {
         tally.refused_locally += 1;
-        note!(log,"{} {} {}: refused locally: {e}", doc.uuid, doc.project, doc.bench);
+        note!(
+            log,
+            "{} {} {}: refused locally: {e}",
+            doc.uuid,
+            doc.project,
+            doc.bench
+        );
         return;
     }
     match target {
@@ -263,7 +289,7 @@ fn publish(target: &mut Target, doc: &RunDocument, tally: &mut Tally, log: &mut 
             Ok(Published::AlreadyStored) => tally.already += 1,
             Err(e) => {
                 tally.refused += 1;
-                note!(log,"{} {} {}: {e}", doc.uuid, doc.project, doc.bench);
+                note!(log, "{} {} {}: {e}", doc.uuid, doc.project, doc.bench);
             }
         },
         Target::Server { agent, endpoint } => {
@@ -271,7 +297,7 @@ fn publish(target: &mut Target, doc: &RunDocument, tally: &mut Tally, log: &mut 
                 Ok(body) => body,
                 Err(e) => {
                     tally.refused_locally += 1;
-                    note!(log,"{} {}: encode: {e}", doc.uuid, doc.project);
+                    note!(log, "{} {}: encode: {e}", doc.uuid, doc.project);
                     return;
                 }
             };
@@ -295,7 +321,13 @@ fn publish(target: &mut Target, doc: &RunDocument, tally: &mut Tally, log: &mut 
                             "conflict" => tally.conflict += 1,
                             _ => tally.failed += 1,
                         }
-                        note!(log,"{} {} {}: {kind}: {message}", doc.uuid, doc.project, doc.bench);
+                        note!(
+                            log,
+                            "{} {} {}: {kind}: {message}",
+                            doc.uuid,
+                            doc.project,
+                            doc.bench
+                        );
                         return;
                     }
                 }

@@ -537,7 +537,12 @@ mod tests {
         assert_eq!(parsed.functions[1].section, "alloc");
         assert_eq!(parsed.threads.len(), 1);
         assert_eq!(parsed.threads[0].name, "worker-0");
-        assert!(parsed.thread_summary.iter().any(|(key, _)| key == "rss_bytes"));
+        assert!(
+            parsed
+                .thread_summary
+                .iter()
+                .any(|(key, _)| key == "rss_bytes")
+        );
         assert!(
             parsed
                 .thread_summary

@@ -130,26 +130,32 @@ pub fn configured_profile(
     profile: Option<&RustProfile>,
     debug: Option<bool>,
 ) -> Option<RustProfile> {
-    match (profile, debug) {
-        (Some(profile), Some(debug)) => {
-            use std::collections::HashSet;
-            use std::sync::{LazyLock, Mutex, PoisonError};
+    if let (Some(profile), Some(debug)) = (profile, debug) {
+        use std::collections::HashSet;
+        use std::sync::{LazyLock, Mutex, PoisonError};
 
-            static WARNED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
-            let message = format!(
-                "{table}: config profile = \"{profile}\" overrides config debug = {debug}; \
-                 debug is ignored"
-            );
-            let first = WARNED
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(message.clone());
-            if first {
-                console.warn(&message);
-            }
-            Some(profile.clone())
+        static WARNED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+        let message = format!(
+            "{table}: config profile = \"{profile}\" overrides config debug = {debug}; \
+             debug is ignored"
+        );
+        let first = WARNED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(message.clone());
+        if first {
+            console.warn(&message);
         }
-        (Some(profile), None) => Some(profile.clone()),
+    }
+    profile_choice(profile, debug)
+}
+
+/// The precedence [`configured_profile`] applies, without its conflict
+/// warning: `profile`, else `debug`. A stack plan resolves through this so
+/// resolving it needs no console; the warning stays with `run` and `serve`.
+pub fn profile_choice(profile: Option<&RustProfile>, debug: Option<bool>) -> Option<RustProfile> {
+    match (profile, debug) {
+        (Some(profile), _) => Some(profile.clone()),
         (None, debug) => debug.map(RustProfile::for_debug),
     }
 }
@@ -1099,7 +1105,6 @@ mod profile_tests {
             assert_eq!(text.matches(&message).count(), 1, "{text}");
         }
     }
-
 }
 
 #[cfg(test)]

@@ -13,10 +13,10 @@ use serde::{Deserialize, Serialize};
 use super::{Measurements, Outcome, Scope, TestWall, Work, micros};
 use crate::clean::layout::ProjectState;
 use crate::cli::CheckHistoryCmd;
-use crate::sqlite_store::{Schema, Writable, read_existing, transaction};
 use crate::error::DevError;
 use crate::git::Commit;
 use crate::output::{ConsoleSession, format_duration};
+use crate::sqlite_store::{Schema, Writable, read_existing, transaction};
 
 const SCHEMA: Schema = Schema {
     name: "check runtime",

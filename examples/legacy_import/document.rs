@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use brokkr_bench_store::{
-    BoundParam, Build, Child, ChildEnding, Clock, Conditions, DOCUMENT_FORMAT, Evidence,
-    Iteration, IterationOutcome, Loss, Measurement, ParamValue, Record, ResolvedBuild,
-    RunDocument, RunOutcome, SidecarCounts,
+    BoundParam, Build, Child, ChildEnding, Clock, Conditions, DOCUMENT_FORMAT, Evidence, Iteration,
+    IterationOutcome, Loss, Measurement, ParamValue, Record, ResolvedBuild, RunDocument,
+    RunOutcome, SidecarCounts,
 };
 use serde_json::{Map, Value, json};
 
@@ -91,7 +91,10 @@ pub fn parse_timestamp(text: &str) -> Option<i64> {
     let (date, time) = text.split_once([' ', 'T'])?;
     let mut d = date.split('-').map(|p| p.parse::<i64>().ok());
     let (y, m, day) = (d.next()??, d.next()??, d.next()??);
-    let mut t = time.trim_end_matches('Z').split(':').map(|p| p.parse::<f64>().ok());
+    let mut t = time
+        .trim_end_matches('Z')
+        .split(':')
+        .map(|p| p.parse::<f64>().ok());
     let (hh, mm, ss) = (t.next()??, t.next()??, t.next().flatten().unwrap_or(0.0));
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -152,7 +155,10 @@ fn artifact(meta: Option<&Row>, uuid: &str) -> String {
         .map(|d| d.to_ascii_lowercase())
         .filter(|d| brokkr_bench_store::valid_uuid(d))
         .unwrap_or_else(|| {
-            format!("{:032x}", xxhash_rust::xxh3::xxh3_128(format!("legacy:{uuid}").as_bytes()))
+            format!(
+                "{:032x}",
+                xxhash_rust::xxh3::xxh3_128(format!("legacy:{uuid}").as_bytes())
+            )
         })
 }
 
@@ -174,7 +180,9 @@ fn ending(meta: Option<&Row>) -> Option<ChildEnding> {
             _ => return None,
         });
     }
-    int(meta, "exit_code").and_then(|c| i32::try_from(c).ok()).map(|code| ChildEnding::Exited { code })
+    int(meta, "exit_code")
+        .and_then(|c| i32::try_from(c).ok())
+        .map(|code| ChildEnding::Exited { code })
 }
 
 fn stride<T>(items: Vec<(usize, T)>, cap: usize) -> (Vec<(usize, T)>, bool) {
@@ -255,7 +263,10 @@ fn evidence(run: &RunEvidence, share: &SidecarCounts, stop: Option<&str>) -> Evi
             fifo_unread: false,
             records_capped: cut_priority || cut_markers || cut_counters,
             samples_capped,
-            output_truncated: summary.and_then(|s| int(s, "capture_truncated")).unwrap_or(0) != 0,
+            output_truncated: summary
+                .and_then(|s| int(s, "capture_truncated"))
+                .unwrap_or(0)
+                != 0,
         },
         clock,
         calls_seen,
@@ -325,7 +336,8 @@ fn children(
                 argv: argv.to_vec(),
                 env: BTreeMap::new(),
                 pid: if single {
-                    meta.and_then(|m| int(m, "pid")).and_then(|p| u32::try_from(p).ok())
+                    meta.and_then(|m| int(m, "pid"))
+                        .and_then(|p| u32::try_from(p).ok())
                 } else {
                     None
                 },
@@ -370,14 +382,21 @@ fn split_args(raw: Option<String>) -> Vec<String> {
 }
 
 /// A results.db run, with the capture that shares its uuid if any.
-pub fn from_result(uuid: &str, run: &ResultRun, capture: Option<&Capture>, git: &mut Git, dir_project: &str) -> Result<RunDocument, String> {
+pub fn from_result(
+    uuid: &str,
+    run: &ResultRun,
+    capture: Option<&Capture>,
+    git: &mut Git,
+    dir_project: &str,
+) -> Result<RunDocument, String> {
     let row = &run.row;
     let uuid = uuid.to_owned();
     let project = text(row, "project").unwrap_or_else(|| dir_project.to_owned());
     let command = text(row, "command").ok_or("a run with no command")?;
     let mode = text(row, "mode").or_else(|| text(row, "variant"));
     let timestamp = text(row, "timestamp").ok_or("a run with no timestamp")?;
-    let started = parse_timestamp(&timestamp).ok_or_else(|| format!("unparsed timestamp {timestamp:?}"))?;
+    let started =
+        parse_timestamp(&timestamp).ok_or_else(|| format!("unparsed timestamp {timestamp:?}"))?;
     let raw_commit = text(row, "commit").unwrap_or_default();
     let dirty = raw_commit.contains("dirty");
     let short = raw_commit.split(['-', '+']).next().unwrap_or_default();
@@ -421,7 +440,11 @@ pub fn from_result(uuid: &str, run: &ResultRun, capture: Option<&Capture>, git: 
         params.insert("features".to_owned(), plain(features));
     }
     if !env.is_empty() {
-        let joined = env.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n");
+        let joined = env
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         params.insert("env".to_owned(), plain(joined));
     }
 
@@ -431,7 +454,8 @@ pub fn from_result(uuid: &str, run: &ResultRun, capture: Option<&Capture>, git: 
         .iterations
         .iter()
         .filter_map(|it| {
-            let wall = int(it, "elapsed_us").or_else(|| int(it, "elapsed_ms").map(|ms| ms * 1000))?;
+            let wall =
+                int(it, "elapsed_us").or_else(|| int(it, "elapsed_ms").map(|ms| ms * 1000))?;
             Some((int(it, "run_idx").unwrap_or(0), wall.max(0)))
         })
         .collect();
@@ -451,7 +475,14 @@ pub fn from_result(uuid: &str, run: &ResultRun, capture: Option<&Capture>, git: 
     let record = |run_idx: Option<i64>, aggregate: bool| -> Map<String, Value> {
         let mut map = Map::new();
         map.insert("legacy".to_owned(), legacy.clone());
-        map.insert("legacy_iteration".to_owned(), if aggregate { json!("aggregate") } else { json!(run_idx) });
+        map.insert(
+            "legacy_iteration".to_owned(),
+            if aggregate {
+                json!("aggregate")
+            } else {
+                json!(run_idx)
+            },
+        );
         map.insert("legacy_sidecar".to_owned(), sidecar_json(capture, run_idx));
         map
     };
@@ -505,7 +536,13 @@ pub fn from_result(uuid: &str, run: &ResultRun, capture: Option<&Capture>, git: 
         .collect();
 
     let features: Vec<String> = text(row, "cargo_features")
-        .map(|f| f.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect())
+        .map(|f| {
+            f.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
         .unwrap_or_default();
     Ok(RunDocument {
         format: DOCUMENT_FORMAT,
@@ -554,7 +591,9 @@ pub fn from_result(uuid: &str, run: &ResultRun, capture: Option<&Capture>, git: 
 
 /// The project a capture's binary path names, else the directory's.
 fn capture_project(meta: Option<&Row>, dir_project: &str) -> String {
-    let path = meta.and_then(|m| text(m, "binary_path")).unwrap_or_default();
+    let path = meta
+        .and_then(|m| text(m, "binary_path"))
+        .unwrap_or_default();
     if let Some((_, rest)) = path.split_once("/Programs/")
         && let Some(name) = rest.split('/').next().filter(|n| !n.is_empty())
     {
@@ -576,14 +615,30 @@ fn capture_project(meta: Option<&Row>, dir_project: &str) -> String {
 
 /// A capture with no results.db row: a failed run that keeps its evidence,
 /// has no result and pairs with nothing. `None` when it carries no date.
-pub fn from_capture(uuid: &str, capture: &Capture, git: &mut Git, host: &str, dir_project: &str, projects: &[String]) -> Result<Option<RunDocument>, String> {
+pub fn from_capture(
+    uuid: &str,
+    capture: &Capture,
+    git: &mut Git,
+    host: &str,
+    dir_project: &str,
+    projects: &[String],
+) -> Result<Option<RunDocument>, String> {
     let meta = capture.meta.as_ref();
     let Some(epoch) = meta.and_then(|m| int(m, "run_start_epoch")) else {
         return Ok(None);
     };
     let guess = capture_project(meta, dir_project);
-    let command = meta.and_then(|m| text(m, "command")).unwrap_or_else(|| "unknown".to_owned());
-    let command_name = command.split_whitespace().next().unwrap_or("unknown").rsplit('/').next().unwrap_or("unknown").to_owned();
+    let command = meta
+        .and_then(|m| text(m, "command"))
+        .unwrap_or_else(|| "unknown".to_owned());
+    let command_name = command
+        .split_whitespace()
+        .next()
+        .unwrap_or("unknown")
+        .rsplit('/')
+        .next()
+        .unwrap_or("unknown")
+        .to_owned();
     let mode = meta.and_then(|m| text(m, "mode"));
     let short = meta.and_then(|m| text(m, "git_commit")).unwrap_or_default();
     // The binary's path can name the wrong checkout (a build run from
@@ -613,7 +668,9 @@ pub fn from_capture(uuid: &str, capture: &Capture, git: &mut Git, host: &str, di
     }
     params.insert("profile".to_owned(), plain(format!("unknown:{uuid}")));
 
-    let program = meta.and_then(|m| text(m, "binary_path")).unwrap_or_else(|| command.clone());
+    let program = meta
+        .and_then(|m| text(m, "binary_path"))
+        .unwrap_or_else(|| command.clone());
     let plans: Vec<Option<ChildPlan<'_>>> = capture
         .runs
         .iter()
@@ -625,7 +682,12 @@ pub fn from_capture(uuid: &str, capture: &Capture, git: &mut Git, host: &str, di
             })
         })
         .collect();
-    let kids = children(capture, &plans, &program, &split_args(Some(command.clone())));
+    let kids = children(
+        capture,
+        &plans,
+        &program,
+        &split_args(Some(command.clone())),
+    );
     let iterations: Vec<Iteration> = capture
         .runs
         .keys()

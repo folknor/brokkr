@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OptionalExtension, Row};
 
 use crate::clean::layout::ProjectState;
-use crate::sqlite_store as store;
 use crate::error::DevError;
+use crate::sqlite_store as store;
 
 use super::failure::VisualFailure;
 use super::status::Status;
@@ -855,7 +855,9 @@ fn add_missing_columns(conn: &Connection, layout: &Layout) -> Result<(), DevErro
             layout.results
         ))?;
     }
-    if layout.is_sluggrs() && !crate::sqlite_store::column_exists(conn, layout.runs, "adapter_name")? {
+    if layout.is_sluggrs()
+        && !crate::sqlite_store::column_exists(conn, layout.runs, "adapter_name")?
+    {
         conn.execute_batch(&format!(
             "ALTER TABLE {} ADD COLUMN adapter_name TEXT",
             layout.runs
