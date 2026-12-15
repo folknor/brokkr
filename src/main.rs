@@ -60,6 +60,7 @@ mod maintenance;
 mod man;
 mod manifest;
 mod member_paths;
+mod ofd_lock;
 mod oom;
 mod output;
 mod pending_lock;

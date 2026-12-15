@@ -21,6 +21,8 @@
     )
 )]
 
+pub(crate) mod state;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
@@ -87,6 +89,15 @@ pub(crate) struct PlanDigest(String);
 impl PlanDigest {
     pub(crate) fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// A digest as a stored record spells it: 32 lowercase hex digits.
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        (text.len() == 32
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        .then(|| Self(text.to_owned()))
     }
 }
 

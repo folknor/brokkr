@@ -88,8 +88,6 @@ Open for later slices:
 - member `env` applies to the launch environment only, never to Cargo
   build or probe inputs, and a command program's executable is looked up
   against the effective `PATH`.
-- the state record keeps its own projection of membership and both edge
-  relations for teardown, not a serialized plan.
 
 ## State
 
@@ -127,6 +125,29 @@ It excludes executable bytes, the inherited environment and input files.
 
 Executable links, launch files and logs stay in the project's serve
 generation directories.
+
+Landed (state slice): `src/stack/state.rs`, with the OFD byte lock shared
+in `src/ofd_lock.rs`. Settled there:
+- KEY is the stack name and an xxh3-128 of the root (re-collected from its
+  components, matching serve's `Path` equality) and name; the record is
+  verified against both.
+- The lock is an OFD lock; running-ness is decided by the lock only, never
+  by the recorded operation, which a killed holder leaves stale.
+- A canceller addresses the stack slot, not an instance: it cancels each
+  operation it sees holding the lock, never another down, until it
+  acquires. The listing's selector is a stack selector.
+- Every read syncs the directory after reading. A write whose directory
+  sync failed poisons its guard.
+- Serve tokens move only through plan, promote and forget; an instance with
+  an outstanding token cannot be replaced or retired, and `complete`
+  requires one published generation per serve.
+
+Open for later slices:
+- once steps record no handle yet. If a killed controller can leave a once
+  step running, 257-once adds a durable handle to the record (a version
+  bump).
+- ownership admission reads reservations under the global lock, which the
+  read's sync makes durable.
 
 ## Instances and completion
 
@@ -170,7 +191,7 @@ unchanged plan. `completed` certifies that one startup:
     reverse order and retire the state.
   - down resolves from recorded state, not the current config, so a broken
     `brokkr.toml` or a deleted checkout cannot strand a stack. Listing shows
-    a global instance selector for that path.
+    a global stack selector for that path.
 - **Member stop** propagates through the restart closure. `--stop id:TOKEN`
   keeps today's meaning as the escape hatch.
 - **Replacement** runs in four steps:

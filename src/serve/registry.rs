@@ -411,26 +411,8 @@ impl AsRawFd for Owner {
     }
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the Linux lock constants fit their short fields"
-)]
 fn ownership_lock(fd: RawFd, op: libc::c_int) -> io::Result<bool> {
-    // SAFETY: zero is valid for the entire flock structure. fcntl receives
-    // a live descriptor and a pointer to this initialized in/out value.
-    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
-    lock.l_type = libc::F_WRLCK as libc::c_short;
-    lock.l_whence = libc::SEEK_SET as libc::c_short;
-    lock.l_len = 1;
-    loop {
-        if unsafe { libc::fcntl(fd, op, &raw mut lock) } != -1 {
-            return Ok(lock.l_type != libc::F_UNLCK as libc::c_short);
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
-        }
-    }
+    crate::ofd_lock::byte_lock(fd, op, 0)
 }
 
 pub(super) fn lock_path(dir: &Path, token: &RunToken) -> PathBuf {

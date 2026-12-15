@@ -21,28 +21,8 @@ fn path(dir: &PrivateDir, id: &AcqId) -> PathBuf {
     dir.fd_path().join(format!("{}{SUFFIX}", id.as_str()))
 }
 
-#[allow(
-    clippy::cast_possible_truncation,
-    reason = "Linux lock constants fit the kernel's c_short fields"
-)]
 fn byte_lock(file: &File, command: libc::c_int, byte: libc::off_t) -> io::Result<bool> {
-    // SAFETY: zero initializes the integer fields, including the required
-    // zero l_pid for OFD locks.
-    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
-    lock.l_type = libc::F_WRLCK as libc::c_short;
-    lock.l_whence = libc::SEEK_SET as libc::c_short;
-    lock.l_start = byte;
-    lock.l_len = 1;
-    loop {
-        // SAFETY: file owns the descriptor and lock is a valid flock buffer.
-        if unsafe { libc::fcntl(file.as_raw_fd(), command, &raw mut lock) } == 0 {
-            return Ok(lock.l_type != libc::F_UNLCK as libc::c_short);
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
-        }
-    }
+    crate::ofd_lock::byte_lock(file.as_raw_fd(), command, byte)
 }
 
 pub(super) struct Owner {
