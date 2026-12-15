@@ -104,6 +104,21 @@ pub(crate) struct Intent {
     /// is expected (`super::log::ready_recorded`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) awaits_ready: bool,
+    /// The stack instance this generation is a member of, when a stack
+    /// operation started it. With the state root it names the stack slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) stack: Option<StackTag>,
+}
+
+/// A stack member generation's affiliation: its stack and instance. The
+/// member is the intent's serve name, the slot the intent's root plus
+/// `stack`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StackTag {
+    pub(crate) stack: String,
+    #[serde(with = "token_field")]
+    pub(crate) instance: RunToken,
 }
 
 impl Intent {
@@ -144,6 +159,10 @@ impl Intent {
             && valid_absolute(&self.cwd)
             && self.exec.as_deref().is_none_or(valid_absolute)
             && self.worktrees.iter().all(|path| valid_absolute(path))
+            && self
+                .stack
+                .as_ref()
+                .is_none_or(|tag| super::valid_name(&tag.stack) && !tag.stack.starts_with('-'))
     }
 
     fn decode(bytes: &[u8], token: &RunToken) -> io::Result<Self> {
@@ -217,6 +236,7 @@ impl Intent {
             args,
             worktrees,
             awaits_ready: false,
+            stack: None,
         };
         let generation = intent.generation();
         (path("generation")? == generation
@@ -497,6 +517,13 @@ pub(super) fn publish(
         return Err(error);
     }
     Ok(Owner(file))
+}
+
+/// Make the registry directory's entries durable: after an observed
+/// absence, so an unlink some other retirement made cannot come back after
+/// a crash once the caller has acted on it.
+pub(super) fn sync_dir(dir: &Path) -> io::Result<()> {
+    crate::fs_sync::sync_all(&File::open(dir)?)
 }
 
 /// Publish the supervisor's state, replacing the previous version whole.
@@ -876,7 +903,24 @@ mod tests {
             .into(),
             launched: Some(7),
             awaits_ready: false,
+            stack: None,
         }
+    }
+
+    #[test]
+    fn a_stack_tag_round_trips_and_an_untagged_intent_omits_it() {
+        let plain = intent(Path::new("/r"));
+        let bytes = serde_json::to_vec(&plain).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("\"stack\""));
+        let tagged = Intent {
+            stack: Some(StackTag {
+                stack: "dev".into(),
+                instance: RunToken::mint().unwrap(),
+            }),
+            ..plain
+        };
+        let decoded = Intent::decode(&serde_json::to_vec(&tagged).unwrap(), &tagged.token).unwrap();
+        assert_eq!(decoded, tagged);
     }
 
     #[test]

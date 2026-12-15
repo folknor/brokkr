@@ -1,7 +1,7 @@
 # Stacks: one command for a project's development stack
 
 Design for brokkr#257, agreed in a spar. Landed slices are noted in their
-sections; the operations, ownership and CLI are not yet implemented.
+sections; ownership and the CLI are not yet implemented.
 
 ## Shape
 
@@ -136,9 +136,9 @@ in `src/ofd_lock.rs`. Settled there:
   acquires. The listing's selector is a stack selector.
 - Every read syncs the directory after reading. A write whose directory
   sync failed poisons its guard.
-- Serve tokens move only through plan, promote and forget; an instance with
-  an outstanding token cannot be replaced or retired, and `complete`
-  requires one published generation per serve.
+- Serve tokens move only through plan, commit and forget; an instance with
+  an outstanding token cannot be replaced or retired, and completing a
+  startup requires one published generation per serve.
 
 Open for later slices:
 - ownership admission reads reservations under the global lock, which the
@@ -257,7 +257,56 @@ unchanged plan. `completed` certifies that one startup:
   consumer still gets its own peer slot and launcher, since the launch plan
   embeds the owning token and environment.
 
+Landed (operations slice): `src/stack/ops.rs` (`up`, `restart`, `down`,
+`stop_member`, not yet reachable from the CLI). Settled there:
+- Serve start is two phases, `serve::prepare` (unpublished generation,
+  dropped by removing its directory) and `Pending::launch`; plain serve
+  composes them around its replacement stop. A stack prepares every member
+  before it stops anything.
+- A generation's peer slot N is `with/N/`. A serve member takes every peer
+  (keys suffixed `_N` when several, as for run); plain serve still refuses
+  more than one at its CLI. `{peer:TARGET}` names the generation's own slot.
+  Member env reaches the server and each peer's own record. Serve args stay
+  UTF-8, since the intent records them as strings.
+- The intent carries `stack = {stack, instance}`; the member is its name.
+- Tokens stay planned until the replacement commits: `Guard::commit`
+  publishes them all and, for a startup, sets `completed` in one update.
+  `promote` and `complete` are gone. A commit visible but not confirmed
+  durable stops nothing: its generations were just found up, and a crash
+  restores the planned record, which the next settle stops. Old
+  generations stop with a cancel check before each. `begin_instance` takes an id minted
+  before preparation, so prepared generations carry it.
+- Settling, by every acquirer: a recorded token with no registry entry is
+  forgotten only after the registry directory is synced (observe absent,
+  sync, forget, also after every stop); a recorded token whose intent names
+  another slot, instance or member refuses; tagged but unrecorded
+  generations, then planned ones in reverse recorded order, are stopped.
+  Published generations are stopped only with their replacement set.
+- up on an incomplete instance starts afresh whatever the digest: the old
+  startup certified nothing and teardown uses the recorded graph only. A
+  whole restart killed before the old instance is retired leaves it for
+  heal.
+- Heal treats a serve member as up only if its generation is serving with a
+  known server and, when it awaits ready text, its ready mark is verified
+  present; one that cannot be inspected refuses the operation.
+- Prerequisites are checked before disruption, after preparation and before
+  every forward step, once steps included, against what this operation
+  launched and finished.
+- A once member cannot be restarted or stopped alone.
+- A server of the stack (its `BROKKR_SERVE` generation tagged with the
+  slot) is refused like a once step's descendant.
+
+Open for later slices:
+- until ownership lands, a plain `brokkr serve NAME` replaces a stack
+  member's generation, and a stack launch does not stop a plain serve of
+  the same identity.
+
 ## Accepted residuals
+
+- Build and probe waits do not observe a cancel, so a down can wait for
+  them.
+- Prerequisite checks are point in time: `serve --stop id:TOKEN` can take a
+  prerequisite down right after one passes.
 
 - An `up` queued on the global lock can start a fresh instance after a
   `down` finishes.

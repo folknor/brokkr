@@ -34,7 +34,17 @@ const READY_MARK: &str = "ready";
 /// Whether this generation's server printed its ready text. Only a regular
 /// file at the name counts.
 pub(super) fn ready_recorded(generation: &Path) -> bool {
-    fs::symlink_metadata(generation.join(READY_MARK)).is_ok_and(|meta| meta.is_file())
+    ready_mark(generation).unwrap_or(false)
+}
+
+/// [`ready_recorded`] keeping a failed inspection apart from a verified
+/// absence, for a caller that must not act on a guess.
+pub(super) fn ready_mark(generation: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(generation.join(READY_MARK)) {
+        Ok(meta) => Ok(meta.is_file()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 fn record_ready(generation: &Path) -> io::Result<()> {

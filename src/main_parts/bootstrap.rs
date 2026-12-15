@@ -559,12 +559,13 @@ fn serve_command(
                 exe,
                 env: crate::launch::probed::FrozenEnv::inherited(),
             },
-            with: None,
+            with: Vec::new(),
             worktrees: Vec::new(),
-            args: &args,
+            args: crate::serve::Args::Literal(&args),
             grace: req.grace,
             ready: req.ready,
             ready_timeout: req.ready_timeout,
+            stack: None,
         },
     )
 }
@@ -661,12 +662,13 @@ pub(super) fn run_serve(
                 cwd: trees.live.as_path(),
                 name,
                 program: crate::serve::Launch::Built(program),
-                with,
+                with: with.into_iter().collect(),
                 worktrees,
-                args: &request.args,
+                args: crate::serve::Args::Literal(&request.args),
                 grace: req.grace,
                 ready: req.ready,
                 ready_timeout: req.ready_timeout,
+                stack: None,
             },
         )
     })

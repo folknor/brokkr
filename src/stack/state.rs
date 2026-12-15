@@ -32,7 +32,7 @@
 //! holder, or an identity claim under the global lock, acts on what is
 //! durable, absence included, not merely visible ([`Store::read`]). Serve tokens
 //! move only through explicit transitions ([`Guard::plan`],
-//! [`Guard::promote`], [`Guard::forget`]), so no write silently drops a
+//! [`Guard::commit`], [`Guard::forget`]), so no write silently drops a
 //! generation the stack must still account for; the store enforces the shape,
 //! the caller supplies the evidence that a generation is accounted for.
 
@@ -140,6 +140,43 @@ impl Instance {
             .iter()
             .filter(|(_, member)| member.kind == Kind::Serve)
             .map(|(name, _)| name.as_str())
+    }
+
+    /// Every member after its recorded prerequisites, ties by name: the
+    /// startup order of the recorded graph, reversed for a teardown. The
+    /// record is validated acyclic, so every member appears.
+    pub(crate) fn order(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::with_capacity(self.members.len());
+        while out.len() < self.members.len() {
+            let Some(next) = self.members.iter().find(|(name, member)| {
+                !out.contains(name) && member.after.iter().all(|p| out.contains(p))
+            }) else {
+                break;
+            };
+            out.push(next.0.clone());
+        }
+        out
+    }
+
+    /// `seeds` and every serve member that restarts with one of them,
+    /// transitively: what a restart of `seeds` replaces.
+    pub(crate) fn restart_closure(&self, seeds: &BTreeSet<String>) -> BTreeSet<String> {
+        let mut closure = seeds.clone();
+        loop {
+            let grown: Vec<String> = self
+                .members
+                .iter()
+                .filter(|(name, member)| {
+                    !closure.contains(*name)
+                        && member.restarts_with.iter().any(|m| closure.contains(m))
+                })
+                .map(|(name, _)| name.clone())
+                .collect();
+            if grown.is_empty() {
+                return closure;
+            }
+            closure.extend(grown);
+        }
     }
 
     /// Every generation token the instance still has to account for.
@@ -896,7 +933,9 @@ impl Guard<'_> {
 
     /// Commit a fresh, incomplete instance of `plan`. Refused while the
     /// current instance still has a generation to account for.
-    pub(crate) fn begin_instance(&mut self, plan: &Plan) -> Result<(), StateError> {
+    /// `id` is minted by the caller, so the generations it prepares before
+    /// disrupting the old instance can already carry it.
+    pub(crate) fn begin_instance(&mut self, plan: &Plan, id: RunToken) -> Result<(), StateError> {
         let members = plan
             .members
             .iter()
@@ -916,7 +955,7 @@ impl Guard<'_> {
             })
             .collect();
         let instance = Instance {
-            id: RunToken::try_mint()?,
+            id,
             digest: plan.digest.clone(),
             completed: false,
             members,
@@ -925,24 +964,6 @@ impl Guard<'_> {
             refuse_outstanding(record.instance.as_ref())?;
             refuse_unresolved(record)?;
             record.instance = Some(instance);
-            Ok(())
-        })
-    }
-
-    /// Mark the instance's startup complete.
-    pub(crate) fn complete(&mut self) -> Result<(), StateError> {
-        self.update(|record| {
-            let instance = record.instance.as_mut().ok_or("no instance to complete")?;
-            // The caller vouches for readiness and once-step success; the
-            // store refuses only a startup whose serves are not all running.
-            if let Some((name, _)) = instance.members.iter().find(|(_, member)| {
-                member.kind == Kind::Serve && (member.published.is_none() || member.planned.is_some())
-            }) {
-                return Err(format!(
-                    "member {name} has no single published generation, so the startup is not complete"
-                ));
-            }
-            instance.completed = true;
             Ok(())
         })
     }
@@ -960,21 +981,42 @@ impl Guard<'_> {
         })
     }
 
-    /// Make the planned generation `member`'s published one. Refused while
-    /// an earlier published generation is still unaccounted for.
-    pub(crate) fn promote(&mut self, member: &str) -> Result<(), StateError> {
+    /// Commit a replacement in one durable update: every member in
+    /// `members` gets its planned generation published, and with `complete`
+    /// the instance's startup is certified. Until this update the
+    /// replacement's generations are planned, so a killed controller's
+    /// successor stops them rather than taking them for a working stack.
+    pub(crate) fn commit(
+        &mut self,
+        members: &BTreeSet<String>,
+        complete: bool,
+    ) -> Result<(), StateError> {
         self.update(|record| {
-            let slot = serve_member(record, member)?;
-            if slot.published.is_some() {
-                return Err(format!(
-                    "member {member} still has a published generation to account for"
-                ));
+            for member in members {
+                let slot = serve_member(record, member)?;
+                if slot.published.is_some() {
+                    return Err(format!(
+                        "member {member} still has a published generation to account for"
+                    ));
+                }
+                slot.published = Some(
+                    slot.planned
+                        .take()
+                        .ok_or_else(|| format!("member {member} has no planned generation"))?,
+                );
             }
-            slot.published = Some(
-                slot.planned
-                    .take()
-                    .ok_or_else(|| format!("member {member} has no planned generation"))?,
-            );
+            if complete {
+                let instance = record.instance.as_mut().ok_or("no instance to complete")?;
+                if let Some((name, _)) = instance.members.iter().find(|(_, member)| {
+                    member.kind == Kind::Serve
+                        && (member.published.is_none() || member.planned.is_some())
+                }) {
+                    return Err(format!(
+                        "member {name} has no single published generation, so the startup is not complete"
+                    ));
+                }
+                instance.completed = true;
+            }
             Ok(())
         })
     }
@@ -1327,7 +1369,7 @@ mod tests {
             [id.as_str()]
         );
         assert!(matches!(
-            first.begin_instance(&plan()),
+            first.begin_instance(&plan(), RunToken::mint().unwrap()),
             Err(StateError::Refused(_))
         ));
         assert!(first.record().names_operation(id.as_bytes()));
@@ -1375,9 +1417,20 @@ mod tests {
         let slot = slot("/r");
         let plan = plan();
         let mut guard = store.acquire(console, &slot, OpKind::Up).unwrap();
-        guard.begin_instance(&plan).unwrap();
+        guard
+            .begin_instance(&plan, RunToken::mint().unwrap())
+            .unwrap();
         let instance = guard.instance().unwrap();
         assert!(!instance.completed);
+        assert_eq!(instance.order(), ["layout", "mock", "daemon"]);
+        assert_eq!(
+            instance.restart_closure(&BTreeSet::from(["mock".to_owned()])),
+            BTreeSet::from(["daemon".to_owned(), "mock".to_owned()])
+        );
+        assert_eq!(
+            instance.restart_closure(&BTreeSet::from(["daemon".to_owned()])),
+            BTreeSet::from(["daemon".to_owned()])
+        );
         assert_eq!(instance.reserved().collect::<Vec<_>>(), ["daemon", "mock"]);
         assert_eq!(
             instance.members["daemon"].after,
@@ -1393,15 +1446,28 @@ mod tests {
         guard.plan("mock", &t1).unwrap();
         assert!(guard.plan("mock", &t2).is_err());
         assert!(guard.plan("daemon", &t1).is_err(), "one token, one slot");
-        guard.promote("mock").unwrap();
-        assert!(guard.complete().is_err(), "daemon has no generation");
+        let set = |names: &[&str]| names.iter().map(|&n| n.to_owned()).collect::<BTreeSet<_>>();
+        assert!(
+            guard.commit(&set(&["mock"]), true).is_err(),
+            "daemon has no generation"
+        );
+        assert!(
+            guard.instance().unwrap().members["mock"]
+                .published
+                .is_none()
+        );
+        guard.commit(&set(&["mock"]), false).unwrap();
         let t3 = RunToken::mint().unwrap();
         guard.plan("daemon", &t3).unwrap();
-        guard.promote("daemon").unwrap();
-        guard.complete().unwrap();
+        guard.commit(&set(&["daemon"]), true).unwrap();
+        assert!(guard.instance().unwrap().completed);
         guard.plan("mock", &t2).unwrap();
-        assert!(guard.promote("mock").is_err());
-        assert!(guard.begin_instance(&plan).is_err());
+        assert!(guard.commit(&set(&["mock"]), false).is_err());
+        assert!(
+            guard
+                .begin_instance(&plan, RunToken::mint().unwrap())
+                .is_err()
+        );
         assert!(guard.retire_instance().is_err());
         guard
             .fail_replacement(BTreeSet::from(["mock".to_owned()]), "boom".into())

@@ -1799,6 +1799,7 @@ caps, and script budgets at call sites covered by the index.
 | Serve log tail cap | 65536 bytes | Fixed | `src/serve/log.rs` |
 | Serve log segment size | 8388608 bytes | Fixed | `src/serve/log.rs` |
 | Stack once-step cancel grace | 5s | Fixed | `src/stack/once.rs` |
+| Stack down cancel poll | 100 ms | Fixed | `src/stack/ops.rs` |
 | Litehtml capture child deadline | 1800s | Fixed | `src/litehtml/cmd.rs` |
 | Litehtml prepare child deadline | 3600s | Fixed | `src/litehtml/cmd.rs` |
 | Litehtml package install deadline | 600s | Fixed | `src/litehtml/runtime.rs` |

@@ -75,7 +75,8 @@ pub(crate) struct Builds {
 }
 
 impl Builds {
-    fn get(
+    /// The probed snapshot of `bin` under `profile`, built on first use.
+    pub(super) fn get(
         &mut self,
         console: &ConsoleSession,
         lock: &LockGuard,
@@ -347,7 +348,7 @@ fn launch_env(
     Ok(base.with_additions(additions))
 }
 
-fn member_env(
+pub(super) fn member_env(
     planned: &PlannedMember,
     peers: &BTreeMap<&str, PathBuf>,
 ) -> Result<Vec<(OsString, OsString)>, DevError> {
@@ -359,7 +360,7 @@ fn member_env(
 }
 
 /// The program's fixed args as written, then the member's, expanded.
-fn literal_then_expanded(
+pub(super) fn literal_then_expanded(
     planned: &PlannedMember,
     peers: &BTreeMap<&str, PathBuf>,
 ) -> Result<Vec<OsString>, DevError> {
@@ -409,7 +410,7 @@ fn account(console: &ConsoleSession, guard: &mut Guard<'_>, op: &str) -> Option<
     }
 }
 
-fn cancelled(guard: &Guard<'_>) -> Result<(), DevError> {
+pub(super) fn cancelled(guard: &Guard<'_>) -> Result<(), DevError> {
     match guard.cancel_requested() {
         Ok(false) => Ok(()),
         Ok(true) => Err(DevError::Interrupted),
@@ -419,10 +420,39 @@ fn cancelled(guard: &Guard<'_>) -> Result<(), DevError> {
     }
 }
 
-fn state_error(error: StateError) -> DevError {
+pub(super) fn state_error(error: StateError) -> DevError {
     match error {
         StateError::Io(error) => DevError::Io(error),
         other => DevError::Refused(other.to_string()),
+    }
+}
+
+/// Remove a retired instance's pinned once-step peers, under the stack
+/// lock once the record no longer names the instance. A failure is a
+/// warning: the next pin sweeps what is left.
+pub(super) fn remove_pins(console: &ConsoleSession, root: &Path, stack: &str, instance: &str) {
+    let state = crate::clean::layout::ProjectState::new(root);
+    let dir = state.stack_dir().join(stack).join(instance);
+    // The checkout can change under a recorded root: only a real directory
+    // chain below it, no link on the way, is removed through.
+    match state.existing_store_dir(&dir) {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(e) => {
+            console.warn(&format!(
+                "leaving stack pins {}: {e}",
+                crate::output::path(&dir)
+            ));
+            return;
+        }
+    }
+    match std::fs::remove_dir_all(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => console.warn(&format!(
+            "could not remove retired stack pins {}: {e}",
+            crate::output::path(&dir)
+        )),
     }
 }
 

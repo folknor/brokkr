@@ -53,7 +53,7 @@ pub(crate) mod carriers;
 mod log;
 pub(crate) use log::SERVE_LOG_POLICIES;
 mod registry;
-pub(crate) use registry::{REGISTRY_POLICIES, Scope as RecordedScope, scope_of_recorded};
+pub(crate) use registry::{REGISTRY_POLICIES, Scope as RecordedScope, StackTag, scope_of_recorded};
 mod supervisor;
 
 pub(crate) use supervisor::{SUPERVISOR_ARG, run_invocation as run_supervisor};
@@ -840,6 +840,128 @@ fn wait_free(dir: &Path, token: &RunToken, deadline: Deadline) -> Result<bool, D
     }
 }
 
+/// Where a generation a stack records stands, judged by its token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Health {
+    /// Supervised and serving with a known server, and ready when its start
+    /// gave ready text.
+    Healthy,
+    /// Outstanding but not serving: starting, stopping, ended, not ready.
+    Unhealthy(String),
+    /// Corrupt, or not inspectable: nothing may be launched over it.
+    Unknown(String),
+}
+
+/// One registry entry, as a stack sees it.
+#[derive(Debug)]
+pub(crate) struct Observed {
+    /// The intent's state root, serve name and stack tag, when it decodes.
+    pub(crate) affiliation: Option<(PathBuf, String, Option<StackTag>)>,
+    pub(crate) health: Health,
+}
+
+/// The generation `token` names, or `None` once no entry names it. Absence
+/// is observed first and then made durable by syncing the registry, so an
+/// unlink some other retirement made cannot come back after the caller has
+/// forgotten the token.
+#[allow(
+    dead_code,
+    reason = "the stack CLI of a later slice of brokkr#257 calls the operations"
+)]
+pub(crate) fn observe(token: &RunToken) -> Result<Option<Observed>, DevError> {
+    let dir = registry_dir()?;
+    let Some(entry) = registry::read_entry(&dir, token).map_err(io("cannot read a serve entry"))?
+    else {
+        registry::sync_dir(&dir).map_err(io("cannot sync the serve registry"))?;
+        return Ok(None);
+    };
+    let health = match &entry.status {
+        Status::Corrupt(why) => Health::Unknown(format!("corrupt registry entry: {why}")),
+        Status::Released => Health::Unhealthy("its supervisor is gone".into()),
+        Status::Owned(None) => Health::Unhealthy("starting".into()),
+        Status::Owned(Some(state)) => match (state.phase, state.server, &entry.intent) {
+            (Phase::Serving, Some(_), Some(intent)) if intent.awaits_ready => {
+                match log::ready_mark(&intent.generation()) {
+                    Ok(true) => Health::Healthy,
+                    Ok(false) => Health::Unhealthy("serving, not ready".into()),
+                    Err(e) => Health::Unknown(format!("cannot read its ready mark: {e}")),
+                }
+            }
+            (Phase::Serving, Some(_), Some(_)) => Health::Healthy,
+            (_, _, None) => Health::Unknown("its intent cannot be read".into()),
+            (Phase::Ended, _, _) => Health::Unhealthy("stopping".into()),
+            _ => Health::Unhealthy("starting".into()),
+        },
+    };
+    Ok(Some(Observed {
+        affiliation: entry
+            .intent
+            .map(|intent| (intent.scope.root, intent.name, intent.stack)),
+        health,
+    }))
+}
+
+/// Every registry entry whose intent tags it a member of stack `stack` at
+/// state root `root`, by token. Roots compare by their components, as the
+/// stack slot does.
+#[allow(
+    dead_code,
+    reason = "the stack CLI of a later slice of brokkr#257 calls the operations"
+)]
+pub(crate) fn affiliated(root: &Path, stack: &str) -> Result<Vec<RunToken>, DevError> {
+    let dir = registry_dir()?;
+    let entries = registry::entries(&dir).map_err(io("cannot read the serve registry"))?;
+    // An entry some unlocked stop unlinked before the scan must not return
+    // after the caller has acted on its absence.
+    registry::sync_dir(&dir).map_err(io("cannot sync the serve registry"))?;
+    Ok(entries
+        .into_iter()
+        .filter_map(|entry| {
+            let intent = entry.intent?;
+            let tag = intent.stack.as_ref()?;
+            (tag.stack == stack && intent.scope.root.components().eq(root.components()))
+                .then_some(entry.token)
+        })
+        .collect())
+}
+
+/// Stop generation `token` and confirm, durably, that no entry names it.
+#[allow(
+    dead_code,
+    reason = "the stack CLI of a later slice of brokkr#257 calls the operations"
+)]
+pub(crate) fn stop_generation(console: &ConsoleSession, token: &RunToken) -> Result<(), DevError> {
+    let dir = registry_dir()?;
+    stop(console, &dir, token)?;
+    match observe(token)? {
+        None => Ok(()),
+        Some(_) => Err(DevError::Refused(format!(
+            "serve id:{} is still registered after its stop",
+            token.as_str()
+        ))),
+    }
+}
+
+/// The serve token this process carries and the stack its generation is a
+/// member of: a server of a stack must not run a lifecycle command on it.
+#[allow(
+    dead_code,
+    reason = "the stack CLI of a later slice of brokkr#257 calls the operations"
+)]
+pub(crate) fn carried_stack() -> Result<Option<(PathBuf, StackTag)>, DevError> {
+    let Some(carried) = crate::startup::var_os(SERVE_ENV) else {
+        return Ok(None);
+    };
+    let Some(token) = carried.to_str().and_then(RunToken::parse) else {
+        return Ok(None);
+    };
+    let dir = registry_dir()?;
+    Ok(registry::read_entry(&dir, &token)
+        .map_err(io("cannot read a serve entry"))?
+        .and_then(|entry| entry.intent)
+        .and_then(|intent| intent.stack.map(|tag| (intent.scope.root, tag))))
+}
+
 /// What `brokkr serve TARGET` starts.
 pub(crate) struct StartRequest<'a> {
     pub(crate) project: &'a str,
@@ -853,15 +975,33 @@ pub(crate) struct StartRequest<'a> {
     pub(crate) name: Option<&'a str>,
     /// What the supervisor starts.
     pub(crate) program: Launch,
-    /// A built peer, in the artifact store with its validated cargo record.
-    pub(crate) with: Option<Program>,
+    /// Built peers, in the artifact store with their validated cargo
+    /// records, in slot order.
+    pub(crate) with: Vec<Program>,
     /// The `--commit` worktree slots the program and peer were built in
     /// ([`Intent::worktrees`]).
     pub(crate) worktrees: Vec<PathBuf>,
-    pub(crate) args: &'a [String],
+    pub(crate) args: Args<'a>,
     pub(crate) grace: Duration,
     pub(crate) ready: Option<&'a str>,
     pub(crate) ready_timeout: Duration,
+    /// The stack instance the generation belongs to, for a stack member.
+    pub(crate) stack: Option<StackTag>,
+}
+
+/// The server's arguments, and any environment additions bound to the
+/// generation's pinned peer paths.
+pub(crate) enum Args<'a> {
+    Literal(&'a [String]),
+    /// Called with the pinned peer paths in slot order once they are placed.
+    Bound(&'a dyn Fn(&[PathBuf]) -> Result<Bound, DevError>),
+}
+
+/// What [`Args::Bound`] returns. `env` is added to the server's and every
+/// peer's environment.
+pub(crate) struct Bound {
+    pub(crate) args: Vec<String>,
+    pub(crate) env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 }
 
 /// The served executable.
@@ -936,7 +1076,41 @@ fn local_scope() -> Result<HostScope, DevError> {
 
 /// Start a generation, replacing one of the same identity. Runs under the
 /// dispatch hold, which it needs: a generation is published only under it.
-pub(crate) fn start(console: &ConsoleSession, mut req: StartRequest<'_>) -> Result<(), DevError> {
+pub(crate) fn start(console: &ConsoleSession, req: StartRequest<'_>) -> Result<(), DevError> {
+    let pending = prepare(console, req)?;
+    // Before the supervisor exists: a stop from here on is a request the
+    // waits below poll, so it takes the started server down through `stop`
+    // rather than killing this process and leaving the supervisor running.
+    let _interrupts = crate::shutdown::SigtermGuard::install(console);
+    // Prepare the new generation before stopping the live one. Publish it
+    // after the stop so each registered name selects one generation. The new
+    // server can need the old one's port, so spawn is also after the stop.
+    stop_replaced(console, &pending.dir, &pending.root, &pending.intent.name)?;
+    if crate::shutdown::should_unwind() {
+        return Err(DevError::Interrupted);
+    }
+    pending.launch(console, &|| None)
+}
+
+/// A prepared, unpublished generation: its executables and launch files are
+/// in place and its intent is built, but no registry entry names it, so
+/// dropping it removes its directory. A stack prepares every member this
+/// way before it disrupts anything.
+pub(crate) struct Pending {
+    dir: PathBuf,
+    root: PathBuf,
+    intent: Intent,
+    command: Command,
+    ready: Option<(PipeReader, String, Duration)>,
+    generation: UnpublishedGeneration,
+}
+
+/// Prepare a generation without publishing it or touching any live one.
+/// Runs under the dispatch hold.
+pub(crate) fn prepare(
+    console: &ConsoleSession,
+    mut req: StartRequest<'_>,
+) -> Result<Pending, DevError> {
     let StartHost { dir, scope: host } = preflight_start(req.name)?;
     crate::lockfile::require_hold(console, || {
         DevError::Internal("a serve started without holding the brokkr lock".into())
@@ -960,89 +1134,112 @@ pub(crate) fn start(console: &ConsoleSession, mut req: StartRequest<'_>) -> Resu
     // Keep that identity for existing callers, including renamed artifacts.
     validate_name(&name)?;
     std::fs::create_dir_all(&dir).map_err(io("cannot create the serve registry"))?;
-    let state = crate::clean::layout::ProjectState::new(req.root);
 
     let token = RunToken::mint()
         .ok_or_else(|| DevError::Internal("no entropy for a serve token".into()))?;
-    let generation = registry::generation_path(req.root, &name, &token);
-    let mut pending = UnpublishedGeneration::new(console, &generation)?;
-    prepare_generation(console, &generation, &token, &mut req)?;
-    // The supervisor creates the log itself, exclusively, before the server.
-    let log = generation.join(log::LOG);
-    let (mut command, ready) = prepare_supervisor(&dir, &token, &generation, req.ready)?;
+    let generation =
+        UnpublishedGeneration::new(console, registry::generation_path(req.root, &name, &token))?;
+    let args = prepare_generation(console, &generation.path, &token, &mut req)?;
+    let (command, ready) = prepare_supervisor(&dir, &token, &generation.path, req.ready)?;
     let intent = Intent {
-        token: token.clone(),
+        token,
         scope: Scope::new(req.configured.then_some(req.project), req.root),
-        name: name.clone(),
+        name,
         target,
         exec,
-        args: req.args.to_vec(),
+        args,
         worktrees: std::mem::take(&mut req.worktrees),
         cwd: req.cwd.to_owned(),
         grace: req.grace,
         host: host.into(),
         launched: unix_now(),
         awaits_ready: req.ready.is_some(),
+        stack: req.stack.take(),
     };
-    // Before the supervisor exists: a stop from here on is a request the
-    // waits below poll, so it takes the started server down through `stop`
-    // rather than killing this process and leaving the supervisor running.
-    let _interrupts = crate::shutdown::SigtermGuard::install(console);
-    // Prepare the new generation before stopping the live one. Publish it
-    // after the stop so each registered name selects one generation. The new
-    // server can need the old one's port, so spawn is also after the stop.
-    stop_replaced(console, &dir, req.root, &name)?;
-    if crate::shutdown::should_unwind() {
-        return Err(DevError::Interrupted);
+    Ok(Pending {
+        dir,
+        root: req.root.to_owned(),
+        intent,
+        command,
+        ready: ready
+            .zip(req.ready)
+            .map(|(reader, text)| (reader, text.to_owned(), req.ready_timeout)),
+        generation,
+    })
+}
+
+impl Pending {
+    pub(crate) fn token(&self) -> &RunToken {
+        &self.intent.token
     }
 
-    let started = Instant::now();
-    let start_deadline = Deadline::new(started, START_BUDGET);
-    let owner = registry::publish(console, &dir, &intent, Some(start_deadline))
-        .map_err(io("cannot publish the serve"))?;
-    pending.published = true;
-    command.arg(owner.as_raw_fd().to_string());
-    let spawned = crate::process::spawn::spawn_detached(console, command, owner.as_raw_fd());
-    // From here the supervisor, if it was spawned, owns the generation alone.
-    drop(owner);
-    let result = spawned.and_then(|_| wait_started(&dir, &intent, start_deadline));
-    match result.and_then(|server| {
-        if let (Some(reader), Some(text)) = (ready, req.ready) {
-            let budget = started
-                .elapsed()
-                .min(START_BUDGET)
-                .saturating_add(req.ready_timeout);
-            let deadline = Deadline::new(started, budget);
-            wait_ready(&dir, &intent, reader, text, req.ready_timeout, deadline)?;
-        }
-        sweep_retired_generations(console, &state.serve_dir(), &name, &generation);
-        if crate::shutdown::should_unwind() {
-            return Err(DevError::Interrupted);
-        }
-        Ok(server)
-    }) {
-        Ok(server) => {
-            console.serve_msg(&format!(
-                "serving {}/{name} [{}], PID {server}; log {}",
-                intent.project(),
-                intent.short_id(),
-                crate::output::path(&log)
-            ));
-            console.serve_msg(&format!(
-                "stop it with `brokkr serve --stop id:{}`; measurements refuse until then",
-                token.as_str()
-            ));
-            Ok(())
-        }
-        Err(e) => {
-            if let Err(stop_error) = stop(console, &dir, &token) {
-                console.error(&format!(
-                    "could not take the failed serve down: {stop_error}\n\
-                     retry with `brokkr serve --stop id:{}`",
+    /// Publish the generation, spawn its supervisor and wait for the server
+    /// to start and, with ready text, to be ready. `interrupt` is polled
+    /// with the waits; what it returns fails the start. A failed start stops
+    /// what it published, and an error says so when it could not.
+    pub(crate) fn launch(
+        self,
+        console: &ConsoleSession,
+        interrupt: &dyn Fn() -> Option<DevError>,
+    ) -> Result<(), DevError> {
+        let Self {
+            dir,
+            root,
+            intent,
+            mut command,
+            ready,
+            mut generation,
+        } = self;
+        let token = intent.token.clone();
+        let name = intent.name.clone();
+        // The supervisor creates the log itself, exclusively, before the server.
+        let log = generation.path.join(log::LOG);
+        let started = Instant::now();
+        let start_deadline = Deadline::new(started, START_BUDGET);
+        let owner = registry::publish(console, &dir, &intent, Some(start_deadline))
+            .map_err(io("cannot publish the serve"))?;
+        generation.published = true;
+        command.arg(owner.as_raw_fd().to_string());
+        let spawned = crate::process::spawn::spawn_detached(console, command, owner.as_raw_fd());
+        // From here the supervisor, if it was spawned, owns the generation alone.
+        drop(owner);
+        let result = spawned.and_then(|_| wait_started(&dir, &intent, start_deadline, interrupt));
+        match result.and_then(|server| {
+            if let Some((reader, text, timeout)) = ready {
+                let budget = started.elapsed().min(START_BUDGET).saturating_add(timeout);
+                let deadline = Deadline::new(started, budget);
+                wait_ready(&dir, &intent, reader, &text, timeout, deadline, interrupt)?;
+            }
+            let state = crate::clean::layout::ProjectState::new(&root);
+            sweep_retired_generations(console, &state.serve_dir(), &name, &generation.path);
+            if crate::shutdown::should_unwind() {
+                return Err(DevError::Interrupted);
+            }
+            Ok(server)
+        }) {
+            Ok(server) => {
+                console.serve_msg(&format!(
+                    "serving {}/{name} [{}], PID {server}; log {}",
+                    intent.project(),
+                    intent.short_id(),
+                    crate::output::path(&log)
+                ));
+                console.serve_msg(&format!(
+                    "stop it with `brokkr serve --stop id:{}`; measurements refuse until then",
                     token.as_str()
                 ));
+                Ok(())
             }
-            Err(with_failure_tail(&intent, e))
+            Err(e) => {
+                if let Err(stop_error) = stop(console, &dir, &token) {
+                    console.error(&format!(
+                        "could not take the failed serve down: {stop_error}\n\
+                     retry with `brokkr serve --stop id:{}`",
+                        token.as_str()
+                    ));
+                }
+                Err(with_failure_tail(&intent, e))
+            }
         }
     }
 }
@@ -1070,20 +1267,20 @@ fn stop_replaced(
 }
 
 /// Until the intent is published, the launcher owns setup and cleanup.
-struct UnpublishedGeneration<'a> {
+struct UnpublishedGeneration {
     console: ConsoleSession,
-    path: &'a Path,
+    path: PathBuf,
     published: bool,
 }
 
-impl<'a> UnpublishedGeneration<'a> {
-    fn new(console: &ConsoleSession, path: &'a Path) -> Result<Self, DevError> {
+impl UnpublishedGeneration {
+    fn new(console: &ConsoleSession, path: PathBuf) -> Result<Self, DevError> {
         let parent = path.parent().ok_or_else(|| {
             DevError::Internal("the serve generation has no parent directory".into())
         })?;
         // `parent` is the state root's `serve`; neither may be a symlink.
         crate::clean::layout::store_dir_under(parent.parent().unwrap_or(parent), parent)?;
-        std::fs::create_dir(path)?;
+        std::fs::create_dir(&path)?;
         Ok(Self {
             console: console.clone(),
             path,
@@ -1092,11 +1289,11 @@ impl<'a> UnpublishedGeneration<'a> {
     }
 }
 
-impl Drop for UnpublishedGeneration<'_> {
+impl Drop for UnpublishedGeneration {
     fn drop(&mut self) {
         let console = &self.console;
         if !self.published
-            && let Err(error) = std::fs::remove_dir_all(self.path)
+            && let Err(error) = std::fs::remove_dir_all(&self.path)
         {
             console.warn(&format!(
                 "could not remove unpublished serve generation: {error}"
@@ -1110,7 +1307,7 @@ fn prepare_generation(
     generation: &Path,
     token: &RunToken,
     req: &mut StartRequest<'_>,
-) -> Result<(), DevError> {
+) -> Result<Vec<String>, DevError> {
     let program_env = match &mut req.program {
         Launch::Built(program) => {
             place(&program.path, &generation.join(PROGRAM_SLOT))?;
@@ -1122,20 +1319,46 @@ fn prepare_generation(
     };
     // Both outlive the hold the probes ran under.
     program_env.detach();
-    let mut additions = vec![(SERVE_ENV.into(), token.as_str().into())];
-    let peer = if let Some(mut peer) = req.with.take() {
-        peer.path = place(&peer.path, &generation.join(WITH_SLOT))?;
+    // Peer slot N is `with/N/`, pinned for the generation's life: a path a
+    // member template names dies only with the generation.
+    let mut peers = std::mem::take(&mut req.with);
+    let several = peers.len() > 1;
+    for (index, peer) in peers.iter_mut().enumerate() {
+        let slot = generation.join(WITH_SLOT).join((index + 1).to_string());
+        peer.path = place(&peer.path, &slot)?;
         peer.env.detach();
+    }
+    let paths: Vec<PathBuf> = peers.iter().map(|peer| peer.path.clone()).collect();
+    let bound = match req.args {
+        Args::Literal(args) => Bound {
+            args: args.to_vec(),
+            env: Vec::new(),
+        },
+        Args::Bound(bind) => bind(&paths)?,
+    };
+    let mut additions = vec![(SERVE_ENV.into(), token.as_str().into())];
+    let mut dirs = Vec::with_capacity(peers.len());
+    for (index, peer) in peers.iter_mut().enumerate() {
+        // The member's env is the peer's own launch environment too: the
+        // peer launcher applies only what the server's base changed.
+        for (key, value) in &bound.env {
+            peer.env.set(key.clone(), value.clone());
+        }
         peer.env.set(SERVE_ENV, token.as_str());
         let dir = probed::peer_directory(&peer.path)?;
-        additions.extend(probed::peer_additions(
-            &probed::peer_launcher_path(&dir),
-            &peer.path,
-        ));
-        Some((peer, dir))
-    } else {
-        None
-    };
+        additions.extend(
+            probed::peer_additions(&probed::peer_launcher_path(&dir), &peer.path).map(
+                |(mut key, value)| {
+                    if several {
+                        key.push(format!("_{}", index + 1));
+                    }
+                    (key, value)
+                },
+            ),
+        );
+        dirs.push(dir);
+    }
+    additions.extend(bound.env);
     // Detached composition adds no jobserver variables: the server outlives
     // the make job whose tokens they name, so neither the saved server
     // environment nor the peer base keeps them.
@@ -1150,11 +1373,11 @@ fn prepare_generation(
     // `launch.env` stores the composed server environment as a map of unique
     // OS assignments. The supervisor uses it as the entire server environment
     // and the peer plan uses it as its base.
-    if let Some((peer, dir)) = &peer {
+    for (peer, dir) in peers.iter().zip(&dirs) {
         probed::place_peer(console, peer, dir, &env)?;
     }
     probed::save_env(&generation.join(LAUNCH_ENV_FILE), &env)?;
-    Ok(())
+    Ok(bound.args)
 }
 
 /// Link `exe` into `slot` (a copy where a hard link is refused), so the
@@ -1206,10 +1429,18 @@ fn prepare_supervisor(
 }
 
 /// Wait for the supervisor to report its server spawned; the server's PID.
-fn wait_started(dir: &Path, intent: &Intent, deadline: Deadline) -> Result<u32, DevError> {
+fn wait_started(
+    dir: &Path,
+    intent: &Intent,
+    deadline: Deadline,
+    interrupt: &dyn Fn() -> Option<DevError>,
+) -> Result<u32, DevError> {
     loop {
         if crate::shutdown::should_unwind() {
             return Err(DevError::Interrupted);
+        }
+        if let Some(error) = interrupt() {
+            return Err(error);
         }
         let entry =
             registry::read_entry(dir, &intent.token).map_err(io("cannot read the serve entry"))?;
@@ -1240,10 +1471,14 @@ fn wait_ready(
     text: &str,
     timeout: Duration,
     deadline: Deadline,
+    interrupt: &dyn Fn() -> Option<DevError>,
 ) -> Result<(), DevError> {
     loop {
         if crate::shutdown::should_unwind() {
             return Err(DevError::Interrupted);
+        }
+        if let Some(error) = interrupt() {
+            return Err(error);
         }
         let found = log::read_ready(&mut reader)
             .map_err(|e| not_running(intent, &format!("cannot read readiness: {e}")))?;
@@ -1492,6 +1727,7 @@ mod tests {
             host: host.into(),
             launched: Some(1),
             awaits_ready: false,
+            stack: None,
         }
     }
 
