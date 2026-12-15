@@ -96,6 +96,7 @@ const CATALOGUES: &[&[Policy]] = &[
     crate::serve::SERVE_POLICIES,
     crate::serve::REGISTRY_POLICIES,
     crate::serve::SERVE_LOG_POLICIES,
+    crate::stack::once::ONCE_POLICIES,
     crate::litehtml::cmd::LITEHTML_CMD_POLICIES,
     crate::litehtml::runtime::LITEHTML_RUNTIME_POLICIES,
     crate::config::project_config::litehtml::LITEHTML_CONFIG_POLICIES,

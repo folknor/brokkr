@@ -130,7 +130,7 @@ pub struct ProcessScope {
 }
 
 impl ProcessScope {
-    fn current() -> Self {
+    pub(crate) fn current() -> Self {
         let namespaces = ProcNamespaces::current();
         Self {
             boot: crate::process::local_boot_id(),

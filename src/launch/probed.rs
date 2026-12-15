@@ -106,8 +106,9 @@ impl FrozenEnv {
         env
     }
 
-    /// An explicit value for a peer plan, such as a serve's carrier token.
-    pub(crate) fn set(&mut self, name: &str, value: &str) {
+    /// An explicit value for a peer plan, such as a serve's carrier token or
+    /// a stack member's env addition.
+    pub(crate) fn set(&mut self, name: impl Into<OsString>, value: impl Into<OsString>) {
         self.env.insert(name.into(), value.into());
     }
 }
@@ -865,7 +866,7 @@ mod tests {
             pin\0BROKKR_HOLD_NONCE\0pin\0BROKKR_HOLD_HOME\0pin\0BROKKR_HOLD_CWD\0\
             pin\0BROKKR_EXEC\0pin\0BROKKR_TEST_RUN\0\
             pin\0BROKKR_COMPILE_LEASE\0pin\0BROKKR_MARKER_FIFO\0pin\0BROKKR_SERVE\0\
-            pin\0BROKKR_HARNESS_ARTEFACT_DIR\0base\0OUTER=o\0set\0NATIVE=\xff\0";
+            pin\0BROKKR_STACK_OP\0pin\0BROKKR_HARNESS_ARTEFACT_DIR\0base\0OUTER=o\0set\0NATIVE=\xff\0";
         assert_eq!(
             peer_plan(Path::new("/snapshot/peer"), &frozen, &base).unwrap(),
             expected.as_slice()

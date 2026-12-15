@@ -1,4 +1,6 @@
-//! The processes of a served program, found by the token they carry.
+//! The processes of a served program, found by the token they carry, and
+//! the same census over another marker key: a stack's once steps carry
+//! `BROKKR_STACK_OP` under the same contract (`crate::stack::once`).
 //!
 //! The supervisor stamps `BROKKR_SERVE=<token>` on the server, and the serve
 //! contract is that every process of a served program keeps it in its
@@ -61,7 +63,12 @@ pub(crate) enum Exempt {
 /// process's token to another's identity. The sweep verifies that identity
 /// again when it binds the signal to a pidfd.
 pub(crate) fn scan(token: &str, exempt: Exempt) -> Scan {
-    scan_at(Path::new("/proc"), token, exempt)
+    scan_marked(SERVE_ENV, token, exempt)
+}
+
+/// [`scan`] for the carriers of `key=token`, any marker key.
+pub(crate) fn scan_marked(key: &str, token: &str, exempt: Exempt) -> Scan {
+    scan_at(Path::new("/proc"), key, token, exempt)
 }
 
 /// An empty census is the one answer that retires a generation, and a
@@ -69,15 +76,15 @@ pub(crate) fn scan(token: &str, exempt: Exempt) -> Scan {
 /// confirmed by a second census. A failure on that pass keeps the serve
 /// outstanding. Processes outside this PID namespace's view stay invisible to
 /// both; strict containment would need a delegated per-generation cgroup.
-fn scan_at(procfs: &Path, token: &str, exempt: Exempt) -> Scan {
-    let first = scan_once(procfs, token, exempt);
+fn scan_at(procfs: &Path, key: &str, token: &str, exempt: Exempt) -> Scan {
+    let first = scan_once(procfs, key, token, exempt);
     if matches!(&first, Scan::Known(carriers) if carriers.is_empty()) {
-        return scan_once(procfs, token, exempt);
+        return scan_once(procfs, key, token, exempt);
     }
     first
 }
 
-fn scan_once(procfs: &Path, token: &str, exempt: Exempt) -> Scan {
+fn scan_once(procfs: &Path, key: &str, token: &str, exempt: Exempt) -> Scan {
     let table = match ProcTable::snapshot_at(procfs) {
         Ok(table) => table,
         Err(e) => return Scan::Unknown(format!("cannot read the process table: {e}")),
@@ -88,7 +95,7 @@ fn scan_once(procfs: &Path, token: &str, exempt: Exempt) -> Scan {
     let mut out = Vec::new();
     for (pid, stat) in table.iter() {
         let path = procfs.join(format!("{}/environ", pid.get()));
-        let environ = match crate::process::environ_value(&path, SERVE_ENV, None) {
+        let environ = match crate::process::environ_value(&path, key, None) {
             Ok(environ) => environ,
             Err(error) if ProcStat::is_missing(&error) => continue,
             // Processes outside the serve contract, including other users'
@@ -134,7 +141,7 @@ fn scan_once(procfs: &Path, token: &str, exempt: Exempt) -> Scan {
     Scan::Known(out)
 }
 
-pub(super) fn describe_sample(carriers: &[Carrier]) -> String {
+pub(crate) fn describe_sample(carriers: &[Carrier]) -> String {
     let mut names: Vec<_> = carriers
         .iter()
         .take(REAP_SAMPLE_LIMIT)
@@ -157,9 +164,19 @@ pub(super) fn describe_sample(carriers: &[Carrier]) -> String {
 /// between two verifications of its starttime, rescanning between passes so
 /// a child forked meanwhile is caught next round; return the final scan.
 pub(crate) fn sweep(console: &ConsoleSession, token: &str, exempt: Exempt) -> Scan {
-    let (scan, failures) = sweep_until(token, exempt, None);
+    sweep_marked(console, SERVE_ENV, token, exempt)
+}
+
+/// [`sweep`] for the carriers of `key=token`, any marker key.
+pub(crate) fn sweep_marked(
+    console: &ConsoleSession,
+    key: &str,
+    token: &str,
+    exempt: Exempt,
+) -> Scan {
+    let (scan, failures) = sweep_marked_until(key, token, exempt, None);
     if failures.count() > 0 {
-        console.detail(&format!("serve carrier cleanup: {failures}"));
+        console.detail(&format!("{key} carrier cleanup: {failures}"));
     }
     scan
 }
@@ -169,8 +186,17 @@ pub(super) fn sweep_until(
     exempt: Exempt,
     limit: Option<Deadline>,
 ) -> (Scan, ReapFailures) {
+    sweep_marked_until(SERVE_ENV, token, exempt, limit)
+}
+
+fn sweep_marked_until(
+    key: &str,
+    token: &str,
+    exempt: Exempt,
+    limit: Option<Deadline>,
+) -> (Scan, ReapFailures) {
     let mut failures = ReapFailures::default();
-    let mut last = scan(token, exempt);
+    let mut last = scan_marked(key, token, exempt);
     for _ in 0..MARKER_REAP_PASSES {
         let Scan::Known(carriers) = &last else {
             break;
@@ -202,7 +228,7 @@ pub(super) fn sweep_until(
             MARKER_SETTLE_BUDGET.min(deadline.remaining())
         });
         settle_identified(&targets, room);
-        last = scan(token, exempt);
+        last = scan_marked(key, token, exempt);
         if limit.is_some_and(|deadline| deadline.remaining().is_zero()) {
             break;
         }
@@ -223,7 +249,7 @@ mod tests {
         let stat = process.join("stat");
         std::fs::write(&stat, b"malformed row").unwrap();
         assert!(matches!(
-            scan_at(&procfs, "abc", Exempt::Nothing),
+            scan_at(&procfs, SERVE_ENV, "abc", Exempt::Nothing),
             Scan::Unknown(why) if why.contains("/101/stat")
         ));
 
@@ -236,13 +262,13 @@ mod tests {
         let environ = process.join("environ");
         std::fs::create_dir(&environ).unwrap();
         assert!(matches!(
-            scan_at(&procfs, "abc", Exempt::Nothing),
+            scan_at(&procfs, SERVE_ENV, "abc", Exempt::Nothing),
             Scan::Unknown(why) if why.contains("/101/environ")
         ));
         std::fs::remove_dir(&environ).unwrap();
         std::fs::write(&environ, b"BROKKR_SERVE=\xff\0BROKKR_SERVE=abc\0").unwrap();
         assert_eq!(
-            scan_at(&procfs, "abc", Exempt::Nothing),
+            scan_at(&procfs, SERVE_ENV, "abc", Exempt::Nothing),
             Scan::Known(Vec::new())
         );
 
@@ -252,7 +278,7 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            scan_at(&procfs, "abc", Exempt::Nothing),
+            scan_at(&procfs, SERVE_ENV, "abc", Exempt::Nothing),
             Scan::Known(carriers) if carriers.len() == 1 && carriers[0].identity.pid().get() == 101
         ));
     }

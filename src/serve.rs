@@ -49,11 +49,11 @@ use crate::process::HostScope;
 use brokkr_child_env::SERVE_ENV;
 use brokkr_lock::RunToken;
 
-mod carriers;
+pub(crate) mod carriers;
 mod log;
 pub(crate) use log::SERVE_LOG_POLICIES;
 mod registry;
-pub(crate) use registry::REGISTRY_POLICIES;
+pub(crate) use registry::{REGISTRY_POLICIES, Scope as RecordedScope, scope_of_recorded};
 mod supervisor;
 
 pub(crate) use supervisor::{SUPERVISOR_ARG, run_invocation as run_supervisor};

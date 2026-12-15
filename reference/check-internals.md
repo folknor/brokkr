@@ -1316,7 +1316,8 @@ build and probe share the cohort stamped when they were frozen, since they
 are one Cargo transaction whose inputs must not change between them. A
 reserved spawn stamps the orphan token for both exact and full-environment
 commands. The detached serve supervisor and frozen server and peer records
-drop the same hold, run, harness and jobserver keys, the records again
+drop the same hold, run, stack operation, harness and jobserver keys, the
+records again
 after any additions (`launch::probed::FrozenEnv`).
 
 Ordinary and exact spawns adjust the child's OOM score before the final
@@ -1797,6 +1798,7 @@ caps, and script budgets at call sites covered by the index.
 | Displayed serve stop ID prefix length | 8 bytes | Fixed | `src/serve/registry.rs` |
 | Serve log tail cap | 65536 bytes | Fixed | `src/serve/log.rs` |
 | Serve log segment size | 8388608 bytes | Fixed | `src/serve/log.rs` |
+| Stack once-step cancel grace | 5s | Fixed | `src/stack/once.rs` |
 | Litehtml capture child deadline | 1800s | Fixed | `src/litehtml/cmd.rs` |
 | Litehtml prepare child deadline | 3600s | Fixed | `src/litehtml/cmd.rs` |
 | Litehtml package install deadline | 600s | Fixed | `src/litehtml/runtime.rs` |

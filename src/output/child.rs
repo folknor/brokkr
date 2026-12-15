@@ -1804,6 +1804,61 @@ pub(crate) fn run_passthrough_full_env(
     )
 }
 
+/// A locked child with inherited streams in its own process group, killed
+/// with its parent, under a caller observer that may stop it: a stack's
+/// once step. A stop sends the group one SIGTERM and SIGKILLs it after
+/// `stop_grace`; whatever is left of the group when the leader exits is
+/// killed too. Arguments and the program keep their OS bytes.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the launch inputs, the hold and the stop policy of one supervised child"
+)]
+#[allow(
+    dead_code,
+    reason = "its caller, the stack once steps, is reached by the stack operations of a later slice of brokkr#257"
+)]
+pub(crate) fn run_passthrough_observed(
+    console: &ConsoleSession,
+    program: &Path,
+    args: &[std::ffi::OsString],
+    dir: &Path,
+    env: &crate::process::spawn::FullEnv,
+    lock: &LockGuard,
+    stop_grace: Duration,
+    observe: impl FnMut(Wake) -> Option<String>,
+) -> Result<(Ending, Duration), DevError> {
+    let guard = crate::shutdown::SigtermGuard::install(console);
+    let isolation = ChildIsolation::ProcessGroup(&guard);
+    let mut cmd =
+        crate::process::spawn::ChildPolicy::full_env(program, &[], Some(dir), env, isolation);
+    cmd.inner.args(args);
+    crate::shutdown::die_with_parent(&mut cmd.inner);
+    if crate::shutdown::should_unwind() {
+        return Err(DevError::Interrupted);
+    }
+    let label = program.to_string_lossy();
+    let start = Instant::now();
+    let (child, registration) = spawn_tracked(console, Some(lock), |notify| {
+        crate::process::spawn::spawn_full_env(console, cmd, notify)
+    })?;
+    let run = supervise_child(
+        console,
+        child,
+        &label,
+        start,
+        ChildLimit::None,
+        isolation,
+        ChildOptions {
+            cleanup_group_on_exit: true,
+            stop_grace: Some(stop_grace),
+            ..ChildOptions::DEFAULT
+        },
+        observe,
+    );
+    drop(registration);
+    Ok((run.ending, run.elapsed))
+}
+
 fn passthrough(
     console: &ConsoleSession,
     label: &str,

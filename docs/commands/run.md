@@ -461,7 +461,8 @@ first assignment for each key, as a lookup in the caller would.
 Two kinds of variable are exempt from the merge. `MAKEFLAGS`, `MFLAGS` and
 `CARGO_MAKEFLAGS` are the caller's live values, or absent. The variables
 that tie a process to a hold, a run, a sidecar, a harness artefact
-directory or a serve generation (`BROKKR_SERVE`) always have the peer's
+directory, a serve generation (`BROKKR_SERVE`) or a stack operation
+(`BROKKR_STACK_OP`) always have the peer's
 recorded value, or are absent, whatever the caller passes, so the peer's
 cohort is its probe's, not the outer program's. The launcher is
 available for the lifetime of the run.

@@ -794,7 +794,7 @@ pub(super) fn open_generation(intent: &Intent) -> io::Result<Option<File>> {
 
 /// How a recorded scope relates to this reader's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Scope {
+pub(crate) enum Scope {
     /// Same boot and same PID and time namespaces: a scan here sees the
     /// generation's processes.
     Here,
@@ -809,10 +809,16 @@ pub(super) enum Scope {
 /// recorded empty, a boot id or namespace this reader cannot read - is
 /// [`Scope::Unknown`], never a match.
 pub(super) fn scope_of(intent: &Intent) -> Scope {
+    scope_of_recorded(&intent.host)
+}
+
+/// [`scope_of`] for any recorded process scope, such as the one a stack
+/// records before it launches a once step.
+pub(crate) fn scope_of_recorded(host: &ProcessScope) -> Scope {
     let Some(local_boot) = crate::process::local_boot_id() else {
         return Scope::Unknown;
     };
-    let Some(boot) = &intent.host.boot else {
+    let Some(boot) = &host.boot else {
         return Scope::Unknown;
     };
     let boot = boot.as_str().as_bytes();
@@ -836,8 +842,8 @@ pub(super) fn scope_of(intent: &Intent) -> Scope {
         return Scope::Unknown;
     };
     if crate::process::procfs_is_own_namespace()
-        && intent.host.pid == Some(local.pid_ns())
-        && intent.host.time == Some(local.time_ns())
+        && host.pid == Some(local.pid_ns())
+        && host.time == Some(local.time_ns())
     {
         Scope::Here
     } else {

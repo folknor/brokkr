@@ -21,6 +21,7 @@
     )
 )]
 
+pub(crate) mod once;
 pub(crate) mod state;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,8 +47,10 @@ pub(crate) struct Plan {
 pub(crate) struct PlannedMember {
     pub(crate) program: String,
     pub(crate) launch: Launch,
-    /// The program's fixed args, then the member's, `{peer:TARGET}`
-    /// unexpanded.
+    /// The program's fixed args, taken literally: a template is only ever
+    /// the member's.
+    pub(crate) fixed_args: Vec<String>,
+    /// The member's args, after the fixed ones, `{peer:TARGET}` unexpanded.
     pub(crate) args: Vec<String>,
     /// The member's env additions, `{peer:TARGET}` unexpanded.
     pub(crate) env: BTreeMap<String, String>,
@@ -153,7 +156,8 @@ pub(crate) fn resolve(config: &DevConfig, name: &str) -> Result<Plan, DevError> 
             PlannedMember {
                 program: member.program.clone(),
                 launch,
-                args: selection.args,
+                fixed_args: program.args.clone(),
+                args: member.args.clone(),
                 env: member.env.clone(),
                 prerequisites: member
                     .prerequisites()
@@ -178,7 +182,7 @@ pub(crate) fn resolve(config: &DevConfig, name: &str) -> Result<Plan, DevError> 
 /// name order; sets sorted; peers in their slot order.
 fn digest(members: &BTreeMap<String, PlannedMember>) -> PlanDigest {
     let mut out = Encoder::default();
-    out.string("brokkr.stack-plan.v1");
+    out.string("brokkr.stack-plan.v2");
     out.count(members.len());
     for (name, member) in members {
         out.string(name);
@@ -199,6 +203,9 @@ fn digest(members: &BTreeMap<String, PlannedMember>) -> PlanDigest {
                 out.strings(argv);
             }
         }
+        // Apart, since only the member's args are templates: moving a
+        // string across the boundary can change what launches.
+        out.strings(&member.fixed_args);
         out.strings(&member.args);
         out.count(member.env.len());
         for (key, value) in &member.env {

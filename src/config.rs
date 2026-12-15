@@ -99,7 +99,7 @@ pub use member_check::{
 pub use programs::{BinConfig, InstallAction, InstallStep, Program, ProgramKind, SelectedKind};
 pub use rustdoc::RustdocConfig;
 pub use script_check::{Diagnostics, MatchMode, ScriptCheck, Stage, Stream};
-pub use stacks::{MemberKind, Stack};
+pub use stacks::{MemberKind, Segment, Stack, peer_template};
 #[cfg(test)]
 pub(crate) use textlint::parse_textlint;
 pub use textlint::{AuthoredTextlintRule, ContextWindow, TestCode, TextlintRule};

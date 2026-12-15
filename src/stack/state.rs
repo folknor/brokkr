@@ -53,7 +53,9 @@ use serde::{Deserialize, Serialize};
 use super::{Plan, PlanDigest};
 use crate::atomic_write::DurableError;
 use crate::config::MemberKind;
+use crate::lockfile::schema::ProcessScope;
 use crate::output::ConsoleSession;
+use crate::serve::RecordedScope;
 
 const VERSION: u32 = 1;
 const LOCK_EXT: &str = "lock";
@@ -204,6 +206,13 @@ pub(crate) struct Record {
     pub(crate) operation: Option<Operation>,
     pub(crate) instance: Option<Instance>,
     pub(crate) failed_replacement: Option<FailedReplacement>,
+    /// Operations that may have left once-step processes, by operation id,
+    /// with the process scope they launched in. An entry is written before
+    /// a once step spawns and removed only when a census in that scope
+    /// finds no carrier of the id, so ownership of an unaccounted process
+    /// is never lost with the operation that launched it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) launches: BTreeMap<String, ProcessScope>,
 }
 
 impl Record {
@@ -216,11 +225,22 @@ impl Record {
             operation: None,
             instance: None,
             failed_replacement: None,
+            launches: BTreeMap::new(),
         }
     }
 
     pub(crate) fn key(&self) -> String {
         key(&self.root, &self.stack)
+    }
+
+    /// Whether `id` is this slot's recorded operation or one whose once
+    /// steps are still unaccounted for: what a carried mark is matched to.
+    fn names_operation(&self, id: &[u8]) -> bool {
+        self.operation
+            .iter()
+            .map(|op| op.id.as_str())
+            .chain(self.launches.keys().map(String::as_str))
+            .any(|known| known.as_bytes() == id)
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, String> {
@@ -241,6 +261,13 @@ impl Record {
         }
         if let Some(instance) = &self.instance {
             validate_instance(instance)?;
+        }
+        if let Some(id) = self
+            .launches
+            .keys()
+            .find(|id| RunToken::parse(id).is_none_or(|token| token.as_str() != id.as_str()))
+        {
+            return Err(format!("invalid launch operation id '{id}'"));
         }
         Ok(())
     }
@@ -537,6 +564,35 @@ impl Store {
         Ok(out)
     }
 
+    /// Refuse a lifecycle command on `slot` from under one of its own
+    /// operations: a once step (or anything it started) carries the
+    /// operation id, and a down it ran would cancel the very operation
+    /// waiting on it. Called before any acquisition or cancel write.
+    #[cfg_attr(
+        test,
+        allow(
+            dead_code,
+            reason = "the stack lifecycle commands of a later slice call it"
+        )
+    )]
+    pub(crate) fn refuse_descendant(&self, slot: &Slot) -> Result<(), StateError> {
+        let Some(carried) = crate::startup::var_os(brokkr_child_env::STACK_OP_ENV) else {
+            return Ok(());
+        };
+        let Some(record) = self.read(slot)? else {
+            return Ok(());
+        };
+        if record.names_operation(carried.as_bytes()) {
+            return Err(StateError::Refused(format!(
+                "this process runs under an operation on stack {} (it carries {}), so it \
+                 cannot change that stack",
+                record.stack,
+                brokkr_child_env::STACK_OP_ENV
+            )));
+        }
+        Ok(())
+    }
+
     /// Address a cancel request to one operation of the slot. Idempotent.
     pub(crate) fn request_cancel(&self, slot: &Slot, operation: &RunToken) -> io::Result<()> {
         let name = format!("{}{}", Self::cancel_prefix(&slot.key()), operation.as_str());
@@ -643,6 +699,7 @@ impl Store {
             poisoned: false,
         };
         guard.write(record)?;
+        guard.recover_launches()?;
         Ok(guard)
     }
 
@@ -708,6 +765,84 @@ impl Guard<'_> {
 
     pub(crate) fn instance(&self) -> Option<&Instance> {
         self.record.instance.as_ref()
+    }
+
+    /// Every acquirer's first duty: account for the once-step processes an
+    /// earlier operation may have left. The lock is the proof that every
+    /// recorded operation has ended, so each entry judged from its own
+    /// scope is swept of the carriers of its id: an earlier boot has none,
+    /// a census here that ends Known and empty retires it (a carrier spared
+    /// as this process's family still counts), and anything else - another
+    /// namespace, an unreadable table, a survivor - keeps it.
+    fn recover_launches(&mut self) -> Result<(), StateError> {
+        let mut settled = Vec::new();
+        for (id, scope) in &self.record.launches {
+            match crate::serve::scope_of_recorded(scope) {
+                RecordedScope::EarlierBoot => settled.push(id.clone()),
+                RecordedScope::Here => {
+                    let scan = crate::serve::carriers::sweep_marked(
+                        &self.console,
+                        brokkr_child_env::STACK_OP_ENV,
+                        id,
+                        crate::serve::carriers::Exempt::Family,
+                    );
+                    if matches!(scan, crate::serve::carriers::Scan::Known(ref left) if left.is_empty())
+                    {
+                        settled.push(id.clone());
+                    }
+                }
+                RecordedScope::Unknown => {}
+            }
+        }
+        if settled.is_empty() {
+            return Ok(());
+        }
+        self.update(|record| {
+            for id in &settled {
+                record.launches.remove(id);
+            }
+            Ok(())
+        })
+    }
+
+    /// The operations whose once-step processes are not yet accounted for.
+    pub(crate) fn unresolved_launches(&self) -> impl Iterator<Item = &str> {
+        self.record.launches.keys().map(String::as_str)
+    }
+
+    /// Record, durably, that this operation is about to launch a once step,
+    /// in this process's scope. Refused where this process cannot census its
+    /// own processes, since nothing could then ever account for the step.
+    pub(crate) fn mark_launch(&mut self) -> Result<(), StateError> {
+        let id = self.operation.id.as_str().to_owned();
+        if self.record.launches.contains_key(&id) {
+            return Ok(());
+        }
+        let scope = ProcessScope::current();
+        if crate::serve::scope_of_recorded(&scope) != RecordedScope::Here {
+            return Err(StateError::Refused(
+                "this process cannot read its own boot id, namespaces or process table, so a \
+                 once step launched here could never be accounted for"
+                    .into(),
+            ));
+        }
+        self.update(|record| {
+            record.launches.insert(id, scope);
+            Ok(())
+        })
+    }
+
+    /// Retire this operation's launch entry once the caller's census found
+    /// no carrier of its id.
+    pub(crate) fn settle_launch(&mut self) -> Result<(), StateError> {
+        let id = self.operation.id.as_str().to_owned();
+        if !self.record.launches.contains_key(&id) {
+            return Ok(());
+        }
+        self.update(|record| {
+            record.launches.remove(&id);
+            Ok(())
+        })
     }
 
     /// Whether a canceller addressed this operation.
@@ -788,6 +923,7 @@ impl Guard<'_> {
         };
         self.update(|record| {
             refuse_outstanding(record.instance.as_ref())?;
+            refuse_unresolved(record)?;
             record.instance = Some(instance);
             Ok(())
         })
@@ -891,6 +1027,7 @@ impl Guard<'_> {
     pub(crate) fn retire_instance(&mut self) -> Result<(), StateError> {
         self.update(|record| {
             refuse_outstanding(record.instance.as_ref())?;
+            refuse_unresolved(record)?;
             record.instance = None;
             Ok(())
         })
@@ -903,7 +1040,10 @@ impl Guard<'_> {
         if self.poisoned {
             return Err(StateError::Poisoned);
         }
-        if self.record.instance.is_none() && self.record.failed_replacement.is_none() {
+        if self.record.instance.is_none()
+            && self.record.failed_replacement.is_none()
+            && self.record.launches.is_empty()
+        {
             remove(&self.store.path(Store::state_name(&self.key)))?;
             if let Err(e) = self.store.sync() {
                 self.poisoned = true;
@@ -937,6 +1077,15 @@ fn serve_member<'r>(record: &'r mut Record, member: &str) -> Result<&'r mut Memb
         ));
     }
     Ok(slot)
+}
+
+fn refuse_unresolved(record: &Record) -> Result<(), String> {
+    match record.launches.keys().next() {
+        Some(id) => Err(format!(
+            "once steps launched by operation {id} are not yet accounted for"
+        )),
+        None => Ok(()),
+    }
 }
 
 fn refuse_outstanding(instance: Option<&Instance>) -> Result<(), String> {
@@ -1160,6 +1309,63 @@ mod tests {
             holder.finish().unwrap();
             assert_eq!(waiter.join().unwrap().unwrap(), OpKind::Down);
         });
+    }
+
+    /// A launch entry outlives its operation, blocks a new or retired
+    /// instance and the record's removal, and is retired by the next
+    /// acquirer only where a census in its scope finds no carrier.
+    #[test]
+    fn a_launch_is_accounted_for_before_anything_forgets_it() {
+        let console = &ConsoleSession::new();
+        let store = store("launches");
+        let slot = slot("/r");
+        let mut first = store.acquire(console, &slot, OpKind::Up).unwrap();
+        let id = first.operation().id.as_str().to_owned();
+        first.mark_launch().unwrap();
+        assert_eq!(
+            first.unresolved_launches().collect::<Vec<_>>(),
+            [id.as_str()]
+        );
+        assert!(matches!(
+            first.begin_instance(&plan()),
+            Err(StateError::Refused(_))
+        ));
+        assert!(first.record().names_operation(id.as_bytes()));
+        first.finish().unwrap();
+        // A finished operation with an entry keeps its record.
+        let kept = store.read(&slot).unwrap().unwrap();
+        assert!(kept.names_operation(id.as_bytes()));
+        assert!(kept.operation.is_none());
+
+        // Another namespace's entry stays; this scope's, with no carrier
+        // of its id anywhere, is retired by the next acquisition.
+        let mut foreign = ProcessScope::current();
+        foreign.pid = None;
+        let other = RunToken::try_mint().unwrap().as_str().to_owned();
+        let mut second = store.acquire(console, &slot, OpKind::Up).unwrap();
+        second
+            .update(|record| {
+                record.launches.insert(other.clone(), foreign);
+                Ok(())
+            })
+            .unwrap();
+        drop(second);
+        let mut third = store.acquire(console, &slot, OpKind::Down).unwrap();
+        assert_eq!(
+            third.unresolved_launches().collect::<Vec<_>>(),
+            [other.as_str()]
+        );
+        third
+            .update(|record| {
+                record.launches.clear();
+                Ok(())
+            })
+            .unwrap();
+        third.mark_launch().unwrap();
+        third.settle_launch().unwrap();
+        assert!(third.unresolved_launches().next().is_none());
+        third.finish().unwrap();
+        assert!(store.read(&slot).unwrap().is_none());
     }
 
     #[test]

@@ -32,6 +32,10 @@ pub const TEST_RUN_ENV: &str = "BROKKR_TEST_RUN";
 // Serve stamps a generation token on the server and its peer. Presence
 // blocks nesting, even if empty. The reaper matches the exact token.
 pub const SERVE_ENV: &str = "BROKKR_SERVE";
+// A stack operation stamps its operation id on each once step it launches
+// and on that step's peers. It is the carrier mark a successor sweeps, and
+// how a stack lifecycle command recognises it runs under the operation.
+pub const STACK_OP_ENV: &str = "BROKKR_STACK_OP";
 
 // The measured child reads the FIFO path under the sidecar emitter protocol.
 // Bench supplies a fresh path per call. Startup removes inherited FIFO and
@@ -123,16 +127,18 @@ const HOLD_BOUND_ENV: [&str; 7] = [
     MARKER_FIFO_ENV,
 ];
 
-/// Both the supervisor and the frozen serve record drop hold and invocation
-/// ownership, including a harness attachment.
+/// Both the supervisor and the frozen serve record drop hold, stack
+/// operation and invocation ownership, including a harness attachment.
 pub fn detached_keys() -> impl Iterator<Item = &'static str> {
-    HOLD_BOUND_ENV.into_iter().chain([HARNESS_ARTEFACT_DIR_ENV])
+    HOLD_BOUND_ENV
+        .into_iter()
+        .chain([STACK_OP_ENV, HARNESS_ARTEFACT_DIR_ENV])
 }
 
-/// The peer launcher pins hold, serve and harness ownership to the peer's
-/// record, including absent and empty values.
+/// The peer launcher pins hold, serve, stack operation and harness
+/// ownership to the peer's record, including absent and empty values.
 pub fn peer_pinned_keys() -> impl Iterator<Item = &'static str> {
     HOLD_BOUND_ENV
         .into_iter()
-        .chain([SERVE_ENV, HARNESS_ARTEFACT_DIR_ENV])
+        .chain([SERVE_ENV, STACK_OP_ENV, HARNESS_ARTEFACT_DIR_ENV])
 }

@@ -201,6 +201,15 @@ impl ProjectState {
         self.root.join("serve")
     }
 
+    /// Declared stacks' instance pins, `stack/<stack>/<instance>/`: the peer
+    /// snapshots a once step may write into config, kept for the instance's
+    /// life (`crate::stack::once`). Apart from `artifacts/` for the reason
+    /// `serve/` is; `brokkr clean` has no name for it, and a later full
+    /// startup of the stack sweeps instances it no longer records.
+    pub(crate) fn stack_dir(&self) -> PathBuf {
+        self.root.join("stack")
+    }
+
     pub(crate) fn visual_runs(&self, project: VisualProject) -> PathBuf {
         self.root.join(match project {
             VisualProject::Litehtml => "litehtml-runs",

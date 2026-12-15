@@ -1,6 +1,7 @@
 # Stacks: one command for a project's development stack
 
-Design for brokkr#257, agreed in a spar. Not yet implemented.
+Design for brokkr#257, agreed in a spar. Landed slices are noted in their
+sections; the operations, ownership and CLI are not yet implemented.
 
 ## Shape
 
@@ -83,11 +84,8 @@ arbitrates it live, not the load.
 
 Open for later slices:
 - serve takes one `with` peer today; a member needs a slot per peer.
-- a `{peer:TARGET}` path a once step writes into config must outlive the
-  once step's own launch.
-- member `env` applies to the launch environment only, never to Cargo
-  build or probe inputs, and a command program's executable is looked up
-  against the effective `PATH`.
+- a serve member's `{peer:TARGET}` must name its generation's own pinned
+  peer, as a once step's names its instance pin.
 
 ## State
 
@@ -143,11 +141,40 @@ in `src/ofd_lock.rs`. Settled there:
   requires one published generation per serve.
 
 Open for later slices:
-- once steps record no handle yet. If a killed controller can leave a once
-  step running, 257-once adds a durable handle to the record (a version
-  bump).
 - ownership admission reads reservations under the global lock, which the
   read's sync makes durable.
+
+Landed (once slice): `src/stack/once.rs`. Settled there:
+- A Cargo step is built and probed per recipe (target, profile) once per
+  operation (`once::Builds`, for ops to reuse for serves), the probe
+  refusing a configured runner, and its snapshot is executed directly. A
+  command step is looked up on the `PATH` of its final environment from
+  the project root.
+- The plan keeps the program's fixed args apart from the member's: only
+  the member's expand. The digest is `brokkr.stack-plan.v2`.
+- Each peer slot is pinned per instance at
+  `.brokkr/stack/<stack>/<instance>/<member>/peer-N/`, created exclusively
+  and synced; `{peer:TARGET}` and `BROKKR_WITH_ARTIFACT` name the pin, the
+  `BROKKR_WITH_EXE` launcher lives only for the step. Member env applies to
+  the peer's launch too. Other instances' pins are swept when a step pins
+  with every launch accounted for; retire should remove its own.
+- Ownership under serve's carrier contract: every step process carries
+  `BROKKR_STACK_OP=<operation id>`. No pid handle: the record's `launches`
+  maps an operation id to the process scope it launched in, written durably
+  before the spawn (refused where this process cannot census its own
+  table). After every step, however it ended, its group and carriers are
+  killed, and only a clean census retires the entry; otherwise the step
+  fails. Every acquirer sweeps each entry from its scope (earlier boot:
+  retired; here: Family-exempt sweep, retired only if Known and empty;
+  elsewhere: kept). `begin_instance`, `retire_instance` and record removal
+  refuse while any entry remains. The direct child also dies with its
+  controller.
+- Cancel is checked before spawn and on every supervisor tick; it sends
+  one SIGTERM to the group, SIGKILL after the grace. A failed cancel read
+  stops the step.
+- `Store::refuse_descendant` refuses a lifecycle command carrying the
+  slot's current or unaccounted operation id; ops call it before any
+  acquisition or cancel write.
 
 ## Instances and completion
 
@@ -236,6 +263,8 @@ unchanged plan. `completed` certifies that one startup:
   `down` finishes.
 - A once step that depends on a serve without ready text can hang.
 - Once steps have no exactly-once guarantee.
+- A once-step process that drops `BROKKR_STACK_OP`, becomes unreadable or
+  leaves the PID namespace escapes the census, as under serve's contract.
 
 ## Out of scope
 
