@@ -255,6 +255,7 @@ pub(super) fn run(
             ready_timeout,
             grace,
             stop,
+            forget,
             args,
         }) => {
             if let Some(which) = stop {
@@ -268,6 +269,7 @@ pub(super) fn run(
                     console,
                     Some(which.as_str()).filter(|w| !w.is_empty()),
                     root,
+                    *forget,
                 );
             }
             let Some(target) = target else {

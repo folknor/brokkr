@@ -566,13 +566,18 @@ fn unix_now() -> Option<u64> {
 /// outstanding generation. WHICH: a name in the current project, or a listed
 /// id (any prefix of a token) in any project; a WHICH matching more than one
 /// generation refuses. Takes no lock: the generation is resolved once, to a
-/// token, and only that token is acted on.
+/// token, and only that token is acted on. `forget` is the operator's word
+/// that a released generation from an unreadable scope has nothing left.
 pub(crate) fn cmd_stop(
     console: &ConsoleSession,
     which: Option<&str>,
     root: Option<&Path>,
+    forget: bool,
 ) -> Result<(), DevError> {
     let started = Instant::now();
+    let stop_selected = |console: &ConsoleSession, dir: &Path, one: &Outstanding, started| {
+        stop_selected(console, dir, one, started, forget)
+    };
     let dir = registry_dir()?;
     if let Some(which) = which {
         // An exact token takes precedence over a name. The explicit form
@@ -675,9 +680,11 @@ fn stop_selected(
     dir: &Path,
     one: &Outstanding,
     started: Instant,
+    forget: bool,
 ) -> Result<(), DevError> {
-    stop_from(console, dir, &one.token, started)?;
-    console.serve_msg(&format!("stopped {} [{}]", one.name(), one.short_id()));
+    let forgot = stop_from(console, dir, &one.token, started, forget)?;
+    let verb = if forgot { "forgot" } else { "stopped" };
+    console.serve_msg(&format!("{verb} {} [{}]", one.name(), one.short_id()));
     Ok(())
 }
 
@@ -699,18 +706,25 @@ fn with_listing(mut what: String, live: &[Outstanding]) -> String {
 /// limit the module doc states. Anything less is an error that leaves the
 /// generation outstanding.
 fn stop(console: &ConsoleSession, dir: &Path, token: &RunToken) -> Result<(), DevError> {
-    stop_from(console, dir, token, Instant::now())
+    stop_from(console, dir, token, Instant::now(), false).map(drop)
 }
 
+/// With `forget`, a generation whose ownership is released but whose
+/// recorded scope cannot be judged here (another PID namespace, typically a
+/// sandbox that has since exited) is retired on the operator's word instead
+/// of staying outstanding. Ownership still held means a supervisor lives
+/// somewhere, so that refuses even with `forget`. Returns whether the
+/// generation was forgotten rather than judged quiescent.
 fn stop_from(
     console: &ConsoleSession,
     dir: &Path,
     token: &RunToken,
     started: Instant,
-) -> Result<(), DevError> {
+    forget: bool,
+) -> Result<bool, DevError> {
     let Some(entry) = registry::read_entry(dir, token).map_err(io("cannot read a serve entry"))?
     else {
-        return Ok(());
+        return Ok(false);
     };
     let status = entry.status;
     if let Status::Corrupt(why) = &status {
@@ -723,11 +737,7 @@ fn stop_from(
     let deadline = Deadline::new(started, supervisor_budget + CLEANUP_WAIT);
     if matches!(status, Status::Owned(_)) {
         if registry::scope_of(&intent) != registry::Scope::Here {
-            return Err(DevError::Refused(format!(
-                "{}/{}: {UNKNOWN_SCOPE}; stop it from where it was started",
-                intent.project(),
-                intent.name
-            )));
+            return Err(foreign_owner(&intent, forget));
         }
         stop_supervisor(
             console,
@@ -738,6 +748,16 @@ fn stop_from(
         )?;
     }
     let label = format!("{}/{}", intent.project(), intent.name);
+    if forget {
+        if registry::scope_of(&intent) != registry::Scope::Unknown {
+            return Err(DevError::Refused(format!(
+                "{label}: --forget only retires a serve started in a scope this command cannot \
+                 read; stop this one without it"
+            )));
+        }
+        retire_stopped(console, dir, &intent, deadline)?;
+        return Ok(true);
+    }
     let mut failures = crate::process::ReapFailures::default();
     let found = assess_released(intent, |token| {
         let (scanned, reported) =
@@ -754,7 +774,9 @@ fn stop_from(
         )
     };
     match found {
-        Assessment::Quiescent(intent) => retire_stopped(console, dir, &intent, deadline),
+        Assessment::Quiescent(intent) => {
+            retire_stopped(console, dir, &intent, deadline).map(|()| false)
+        }
         Assessment::Outstanding(one) => {
             let reason = match one.standing {
                 Standing::Abandoned(left) => {
@@ -770,6 +792,19 @@ fn stop_from(
                         }
                     )
                 }
+                Standing::Unknown(why)
+                    if one
+                        .intent
+                        .as_ref()
+                        .is_some_and(|i| registry::scope_of(i) == registry::Scope::Unknown) =>
+                {
+                    format!(
+                        "{why}; it stays outstanding. If its processes are gone (the sandbox \
+                         it started in has exited), `brokkr serve --stop --forget id:{}` \
+                         retires it",
+                        token.as_str()
+                    )
+                }
                 Standing::Unknown(why) => format!("{why}; it stays outstanding"),
                 _ => {
                     return Err(DevError::Internal(
@@ -780,6 +815,22 @@ fn stop_from(
             Err(DevError::Refused(format!("{label}: {reason}{delivery}")))
         }
     }
+}
+
+/// A supervisor this command cannot signal still holds ownership: it runs
+/// somewhere, so even `--forget` must not retire the generation.
+fn foreign_owner(intent: &Intent, forget: bool) -> DevError {
+    let forgetting = if forget {
+        "; its supervisor still holds ownership, so it is running somewhere and --forget \
+         does not apply"
+    } else {
+        ""
+    };
+    DevError::Refused(format!(
+        "{}/{}: {UNKNOWN_SCOPE}; stop it from where it was started{forgetting}",
+        intent.project(),
+        intent.name
+    ))
 }
 
 fn corrupt_stop(token: &RunToken, why: &str) -> DevError {

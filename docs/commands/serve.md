@@ -37,9 +37,11 @@ from the serving stage, which doesn't.
 
 `TARGET` can name a `[program.NAME]` table, which resolves as it does for
 `run`: its bin, its `args` ahead of the ones after `--`, and its profile and
-`with` list, with the same refusals for conflicting flags. A serve takes at
-most one peer, so it refuses a program whose `with` list has more than one
-target.
+`with` list, with the same refusals for conflicting flags. A plain serve
+takes at most one peer, so it refuses a program whose `with` list has more
+than one target. A stack's serve member takes every peer its program
+declares, with the `_N` keys `brokkr run` uses for several (see
+`brokkr man stack`).
 
 A command program (`command = [...]` in its table) has nothing to build.
 brokkr resolves its executable as `run` does: a name with a slash from the
@@ -255,7 +257,12 @@ outstanding.
 brokkr never judges some serves gone. A serve recorded in another PID
 namespace than the reader's, or whose recorded scope this reader can't
 compare with its own, blocks measurement until you stop it from where it
-started. A start refuses where its own boot id or namespaces can't be read,
+started. When that is no longer possible, typically because the sandbox it
+started in has exited, `brokkr serve --stop --forget id:TOKEN` retires it
+on your word that its processes are gone, without a scan. `--forget` refuses
+while the serve's supervisor still holds its ownership lock, since one is
+then running somewhere, and refuses a serve whose scope this command can
+read, which a plain stop handles. A start refuses where its own boot id or namespaces can't be read,
 since such a serve could never be judged. Cleanup can retire a released
 generation from an earlier boot without inspecting processes. brokkr treats
 the registry as local to one host.

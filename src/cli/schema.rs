@@ -831,6 +831,12 @@ pub(crate) struct ServeCmd {
     #[arg(long, value_name = "WHICH", num_args = 0..=1, default_missing_value = "")]
     pub(crate) stop: Option<String>,
 
+    /// With --stop: retire a generation whose supervisor is gone but which
+    /// was started in another PID namespace, so nothing here can scan for
+    /// its processes. You assert they are gone; brokkr cannot check.
+    #[arg(long, requires = "stop")]
+    pub(crate) forget: bool,
+
     /// Raw arguments forwarded to the program, after `--`
     #[arg(last = true, requires = "target")]
     pub(crate) args: Vec<String>,
