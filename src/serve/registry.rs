@@ -845,6 +845,35 @@ pub(super) fn scope_of(intent: &Intent) -> Scope {
     scope_of_recorded(&intent.host)
 }
 
+/// Whether the record is established to come from another PID namespace of
+/// this boot: both boot ids read and equal, this reader's procfs numbers its
+/// own namespace, and the recorded PID namespace inode differs from ours. A
+/// gap in any reading is not evidence, so it answers false. The time
+/// namespace plays no part: it changes how saved start ticks read, not
+/// whether a scan here can see the namespace. A freed namespace's inode can
+/// be reused, so a reader in the recycled one gets false; one outside it
+/// still qualifies. Only `serve --stop --forget` asks; every other reader
+/// treats such a record as [`Scope::Unknown`].
+pub(super) fn foreign_pid_namespace(intent: &Intent) -> bool {
+    let host = &intent.host;
+    let (Some(local_boot), Some(boot), Some(recorded)) =
+        (crate::process::local_boot_id(), &host.boot, host.pid)
+    else {
+        return false;
+    };
+    // The local reading has the kernel's UUID shape, so equality means the
+    // recorded one does too.
+    if !boot.as_str().eq_ignore_ascii_case(local_boot.as_str())
+        || !crate::process::procfs_is_own_namespace()
+    {
+        return false;
+    }
+    // Zero names no namespace, so it is no evidence of a different one.
+    recorded.get() != 0
+        && crate::process::namespace_inode("/proc/self/ns/pid")
+            .is_some_and(|local| local != recorded)
+}
+
 /// [`scope_of`] for any recorded process scope, such as the one a stack
 /// records before it launches a once step.
 pub(crate) fn scope_of_recorded(host: &ProcessScope) -> Scope {

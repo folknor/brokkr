@@ -257,12 +257,31 @@ outstanding.
 brokkr never judges some serves gone. A serve recorded in another PID
 namespace than the reader's, or whose recorded scope this reader can't
 compare with its own, blocks measurement until you stop it from where it
-started. When that is no longer possible, typically because the sandbox it
-started in has exited, `brokkr serve --stop --forget id:TOKEN` retires it
-on your word that its processes are gone, without a scan. `--forget` refuses
-while the serve's supervisor still holds its ownership lock, since one is
-then running somewhere, and refuses a serve whose scope this command can
-read, which a plain stop handles. A start refuses where its own boot id or namespaces can't be read,
+started.
+
+When that is no longer possible, typically because the sandbox it started
+in has exited, `brokkr serve --stop id:TOKEN --forget` retires it on your
+word that its processes are gone. It takes only the full `id:TOKEN`, since
+a name or prefix can come to select another serve than the one you looked
+at, and it decides before signalling anything. It refuses:
+
+- while the serve's supervisor still holds its ownership lock, since the
+  supervisor then runs somewhere;
+- unless the serve is established to come from another PID namespace of
+  this boot: both boot ids read and match, this command's procfs is its
+  own, and the recorded PID namespace differs. A scope this command can't
+  read is not that evidence;
+- when the command itself carries the serve's token, or a search from here
+  finds a process that does. The search skips rows it can't read, and
+  finding none is not proof: you assert that none survive outside this
+  command's view.
+
+Retiring releases the serve's worktree pins and removes its generation files
+where this command can reach them. If the entry is removed but the removal
+can't be made durable, it says so. A plain stop that fails on such a serve
+names the `--forget` form.
+
+A start refuses where its own boot id or namespaces can't be read,
 since such a serve could never be judged. Cleanup can retire a released
 generation from an earlier boot without inspecting processes. brokkr treats
 the registry as local to one host.

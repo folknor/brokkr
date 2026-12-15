@@ -71,6 +71,31 @@ pub(crate) fn scan_marked(key: &str, token: &str, exempt: Exempt) -> Scan {
     scan_at(Path::new("/proc"), key, token, exempt)
 }
 
+/// The first visible process verified to carry `SERVE_ENV=token`, as
+/// evidence against an operator's word that none survive. Unlike a census it
+/// needs no complete table: rows it cannot read are skipped, and `None`
+/// proves nothing, it only means no evidence was found.
+pub(crate) fn find_one(token: &str) -> Option<Carrier> {
+    find_one_at(Path::new("/proc"), token)
+}
+
+fn find_one_at(procfs: &Path, token: &str) -> Option<Carrier> {
+    let table = ProcTable::snapshot_at(procfs).ok()?;
+    table.iter().find_map(|(pid, stat)| {
+        let path = procfs.join(format!("{}/environ", pid.get()));
+        let environ = crate::process::environ_value(&path, SERVE_ENV, None).ok()?;
+        if environ.value.as_deref() != Some(token.as_bytes()) {
+            return None;
+        }
+        let again = ProcStat::read_at(procfs, *pid).ok()?;
+        (again.start() == stat.start() && !matches!(again.state(), 'Z' | 'X')).then(|| Carrier {
+            identity: stat.identity(),
+            comm: stat.comm().to_owned(),
+            exempt: false,
+        })
+    })
+}
+
 /// An empty census is the one answer that retires a generation, and a
 /// process forked during the walk can be missed by it, so an empty result is
 /// confirmed by a second census. A failure on that pass keeps the serve
@@ -280,6 +305,34 @@ mod tests {
         assert!(matches!(
             scan_at(&procfs, SERVE_ENV, "abc", Exempt::Nothing),
             Scan::Known(carriers) if carriers.len() == 1 && carriers[0].identity.pid().get() == 101
+        ));
+    }
+
+    /// A verified carrier is evidence even where an unreadable row leaves
+    /// the census unknown, so a forget veto still sees it.
+    #[test]
+    fn find_one_keeps_a_carrier_past_an_unreadable_row() {
+        let procfs = crate::test_scratch::SCRATCH.dir("serve_carriers", "find_one");
+        let broken = procfs.join("100");
+        std::fs::create_dir(&broken).unwrap();
+        std::fs::write(broken.join("stat"), b"malformed row").unwrap();
+        let carrier = procfs.join("101");
+        std::fs::create_dir(&carrier).unwrap();
+        std::fs::write(
+            carrier.join("stat"),
+            b"101 (srv) S 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 1 0 5 0 0",
+        )
+        .unwrap();
+        std::fs::write(carrier.join("environ"), b"BROKKR_SERVE=other\0").unwrap();
+        assert!(matches!(
+            scan_at(&procfs, SERVE_ENV, "abc", Exempt::Nothing),
+            Scan::Unknown(_)
+        ));
+        assert_eq!(find_one_at(&procfs, "abc"), None);
+        std::fs::write(carrier.join("environ"), b"BROKKR_SERVE=abc\0").unwrap();
+        assert!(matches!(
+            find_one_at(&procfs, "abc"),
+            Some(found) if found.identity.pid().get() == 101
         ));
     }
 

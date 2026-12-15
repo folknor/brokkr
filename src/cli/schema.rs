@@ -831,9 +831,11 @@ pub(crate) struct ServeCmd {
     #[arg(long, value_name = "WHICH", num_args = 0..=1, default_missing_value = "")]
     pub(crate) stop: Option<String>,
 
-    /// With --stop: retire a generation whose supervisor is gone but which
-    /// was started in another PID namespace, so nothing here can scan for
-    /// its processes. You assert they are gone; brokkr cannot check.
+    /// With --stop id:TOKEN: retire a serve whose supervisor is gone but
+    /// which was started in another PID namespace, typically an exited
+    /// sandbox. A process visible here that carries its token refuses it;
+    /// beyond that you assert none survive outside this command's view.
+    /// It releases the serve's worktree pins and files.
     #[arg(long, requires = "stop")]
     pub(crate) forget: bool,
 
