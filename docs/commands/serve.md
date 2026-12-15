@@ -154,7 +154,10 @@ project. Each line shows:
 
 - the project and name
 - a short ID, or `id:TOKEN` for corrupt entries and ambiguous short IDs
-- whether it is serving, and the server's PID
+- whether it is serving, and the server's PID. A serve started with
+  `--ready` also shows `ready` or `not ready`, read from its generation's
+  `ready` mark (see Files), so readiness stays known after the start that
+  waited for it has returned or died
 - the target, or a command program's executable, and its age when the
   wall-clock readings are available
 - the state root and the log
@@ -276,6 +279,11 @@ other entry that replaced one. While a serve is starting, its listed `log`
 may not exist yet. A failure report reads these files only when they are
 regular files, following a symlink, and never opens a FIFO, device or
 socket at those names.
+
+When the ready text matches, the supervisor creates `ready` in the
+generation directory and syncs it before the waiting start hears of the
+match. If it can't, the start fails instead of reporting a readiness no
+later reader could confirm.
 
 The supervisor writes startup errors and an ending summary to `log.status`.
 It also writes `exit.json` when it records the server's ending. When brokkr

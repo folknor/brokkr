@@ -100,6 +100,10 @@ pub(crate) struct Intent {
     pub(crate) host: ProcessScope,
     /// Seconds since the epoch at launch, when the clock supplies it.
     pub(crate) launched: Option<u64>,
+    /// Whether the start gave ready text, so the generation's `ready` mark
+    /// is expected (`super::log::ready_recorded`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) awaits_ready: bool,
 }
 
 impl Intent {
@@ -212,6 +216,7 @@ impl Intent {
             },
             args,
             worktrees,
+            awaits_ready: false,
         };
         let generation = intent.generation();
         (path("generation")? == generation
@@ -882,6 +887,7 @@ mod tests {
             )
             .into(),
             launched: Some(7),
+            awaits_ready: false,
         }
     }
 

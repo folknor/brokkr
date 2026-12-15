@@ -200,7 +200,19 @@ impl Outstanding {
         let standing = match &self.standing {
             Standing::Starting => "starting".to_owned(),
             Standing::Supervised(state) => match (state.phase, state.server) {
-                (Phase::Serving, Some(server)) => format!("serving, PID {}", server.pid().get()),
+                (Phase::Serving, Some(server)) => {
+                    let ready = match &self.intent {
+                        Some(intent) if intent.awaits_ready => {
+                            if log::ready_recorded(&intent.generation()) {
+                                ", ready"
+                            } else {
+                                ", not ready"
+                            }
+                        }
+                        _ => "",
+                    };
+                    format!("serving{ready}, PID {}", server.pid().get())
+                }
                 (Phase::Ended, _) => "stopping".to_owned(),
                 _ => "starting".to_owned(),
             },
@@ -970,6 +982,7 @@ pub(crate) fn start(console: &ConsoleSession, mut req: StartRequest<'_>) -> Resu
         grace: req.grace,
         host: host.into(),
         launched: unix_now(),
+        awaits_ready: req.ready.is_some(),
     };
     // Before the supervisor exists: a stop from here on is a request the
     // waits below poll, so it takes the started server down through `stop`
@@ -1478,6 +1491,7 @@ mod tests {
             grace: DEFAULT_GRACE,
             host: host.into(),
             launched: Some(1),
+            awaits_ready: false,
         }
     }
 

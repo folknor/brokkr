@@ -113,7 +113,7 @@ globset = "0.4"
 # The rust-lang tokenizer, as rust-analyzer republishes it: tracks current
 # token syntax (raw C strings, guarded string prefixes), which textlint's
 # region masking and `skip_test` admission must not misread.
-ra-ap-rustc_lexer = "0.189.0"
+ra-ap-rustc_lexer = "0.190.0"
 # Not used directly. The lexer asserts at compile time that unicode-ident and
 # unicode-properties carry the same Unicode version, but its own requirements
 # admit pairs that disagree. This pins unicode-ident to the release line
@@ -151,7 +151,7 @@ dellingr = "0.8.0"
 # nextest-runner is a 0.x with no API stability promise; Cargo.lock is committed,
 # so upgrades are deliberate work rather than drift. Default features only -
 # `self-update` (rustls/aws-lc-rs/ureq), `config-schema` and `usdt` stay off.
-nextest-runner = "0.130.0"
+nextest-runner = "0.131.0"
 # The summary/ID types (RustBinaryId, TestCaseName, FilterMatch, MismatchReason).
 # A dependency of nextest-runner too, declared explicitly because brokkr names
 # these types directly rather than reaching through the runner for them.

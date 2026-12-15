@@ -1,0 +1,214 @@
+# Stacks: one command for a project's development stack
+
+Design for brokkr#257, agreed in a spar. Not yet implemented.
+
+## Shape
+
+A stack is an orchestration layer over ordinary serve generations. Each
+daemon stays a plain serve with today's guarantees: its own supervisor,
+grace, log, carrier cleanup and bench-lock. The stack owns the graph, the
+running instance's membership and the lifecycle operations. The application
+owns the meaning and reversibility of its setup steps.
+
+Rejected shapes:
+
+- A project-written seed script (status quo): no listing, stop or replace
+  integration, reinvented per project.
+- One supervisor for the whole graph: only pays off for continuous
+  enforcement, which nothing asks for, and its single carrier token makes
+  selective cleanup harder.
+- Letting run programs register serves: still needs every piece of state
+  below, with the graph kept in imperative scripts.
+- Reconciling by launch fingerprint (restart only what changed): unsound.
+  brokkr cannot know a member's inputs. natle's mail mock is `python3`
+  running a script that execs another binary, and config edits never show
+  in the executable, args or env.
+
+Inspiration: systemd (ordering, restart edges, oneshot units), process-compose
+and compose (readiness conditions, completed-successfully setup steps), Nix
+store paths and image digests (immutable artifact handoff).
+
+## Config
+
+```toml
+[stack.dev.layout]
+program = "layout"
+kind = "once"
+args = ["dev"]
+
+[stack.dev.mail-mock]
+program = "mail-mock"
+kind = "serve"
+after = ["layout"]
+ready = "saehrimnir: readiness sentinel written:"
+
+[stack.dev.actionsd]
+program = "actionsd"
+kind = "serve"
+restarts_with = ["mail-mock"]
+
+[stack.dev.backfill]
+program = "mailsource"
+kind = "once"
+args = ["once"]
+after = ["actionsd"]
+```
+
+- Members reference `[program.NAME]` entries and never redefine them. Keys:
+  `program`, `kind` (`serve` or `once`), `args`, `env`, `after`, `ready`,
+  `ready_timeout`, `grace` (serve only), `restarts_with` (serve to serve
+  only).
+- `after` orders startup. The condition follows the predecessor's kind: a
+  once member must have completed successfully, a serve member must be ready
+  if it declares `ready`, otherwise started.
+- `restarts_with` implies `after`, propagates transitively, and restarts a
+  dependent once in a diamond. The combined graph must be acyclic, checked at
+  load.
+- The member name is the serve identity, flat in (state root, name). Several
+  members may serve one program with different args.
+- `{peer:TARGET}` in a member's `env` or `args` expands only to that member's
+  own peer slot. No member can name another member's generation path, since
+  that path dies with its generation.
+- `[stack]` is a valid hostname today. Resolve it as `[program]` already is,
+  through `is_host_section`, including during composition and host-key
+  classification.
+
+## State
+
+Per user, beside the serve registry, in `~/.brokkr/stacks/`. The stack owns
+identities across generations and must survive losing the checkout. KEY is an
+unambiguous encoding of serve's state-root identity plus the stack name. The
+record stores the original root and name in native path bytes and is checked
+against them when read.
+
+- `KEY.lock`: the operation lock, a stable file never renamed or removed.
+  A lock on an atomically replaced record splits into two locks on two
+  inodes.
+- `KEY.state`: atomically replaced. It holds:
+  - the instance id
+  - the resolved plan digest
+  - the reserved member identities
+  - planned and published tokens
+  - `completed`
+  - the current operation
+  - the last failed replacement, kept apart from the last operation
+- `KEY.cancel.OPID`: a cancel request addressed to one operation, so a late
+  request for one operation never cancels the next.
+
+Each member intent carries the stack key and instance id. A planned token is
+written to the state before its intent is published, so a killed controller
+never leaves a member the stack cannot find.
+
+The plan digest covers the resolved declaration:
+- program selection, after `command.SUB` resolution on fixed args plus member args
+- fixed args, effective profile, peer selection
+- member env declarations, readiness, grace, edges
+- once declarations
+
+It excludes executable bytes, the inherited environment and input files.
+
+Executable links, launch files and logs stay in the project's serve
+generation directories.
+
+## Instances and completion
+
+Every full startup gets a fresh instance id, including a full restart with an
+unchanged plan. `completed` certifies that one startup:
+
+- Preparation failing leaves the old instance authoritative.
+- During shutdown the old membership and graph stay recorded until its
+  generations are accounted for.
+- The new instance is committed with `completed = false` before its first
+  once step runs.
+- `completed = true` is set only when the whole startup succeeds.
+
+## Operations
+
+- **up**: takes the global lock, then the stack lock.
+  - No instance: full startup.
+  - Matching digest and `completed`: heal. Start the missing members and
+    their restart closure. Once steps are not replayed. A whole instance is
+    a no-op that reports state. Heal leaves alone any serving member
+    outside the restart closure.
+  - `completed = false`: say so, stop every affiliated generation and run a
+    fresh full startup with once steps replayed.
+  - Digest mismatch: refuse and name restart.
+- **restart**, global lock then stack lock.
+  - Whole stack: stop everything, then a full startup.
+  - One member: replace it and its restart closure. This refuses on:
+    - a digest mismatch
+    - an incomplete instance
+    - a prerequisite outside the replacement set that is not ready under its
+      recorded generation
+  - Prerequisites are checked before anything stops and again at each launch.
+- **down**, stack lock only, so a wedged once step or an unrelated check never
+  blocks it.
+  - If an operation holds the lock, write its cancel request and wait. The
+    request reaches the tracked-child wait, so a running once step is
+    stopped.
+  - Until the holder has published its OPID, keep retrying the lock and the
+    discovery of the current operation.
+  - Then reconcile planned tokens with affiliated registry intents, stop in
+    reverse order and retire the state.
+  - down resolves from recorded state, not the current config, so a broken
+    `brokkr.toml` or a deleted checkout cannot strand a stack. Listing shows
+    a global instance selector for that path.
+- **Member stop** propagates through the restart closure. `--stop id:TOKEN`
+  keeps today's meaning as the escape hatch.
+- **Replacement** runs in four steps:
+  1. Compute the stop set before the first stop.
+  2. Prepare every new generation.
+  3. Stop the old generations in reverse order, along the old graph.
+  4. Start the new ones forward, along the new graph.
+
+  On failure, stop what this operation started. Promise preparation before
+  disruption and bounded, observable partial failure, never rollback.
+- **Ownership**: the instance reserves its member identities while a member
+  is absent, until the instance retires.
+  - A plain serve start of a reserved identity refuses in preflight.
+  - So does a stack start of a plain serve's identity.
+  - Every operation that acquires an identity holds the global lock, so no
+    extra allocation lock is needed.
+  - An instance with no outstanding generations imposes no bench-lock.
+- A stack lifecycle command from a descendant of an operation on the same
+  stack refuses. The descendant is recognized through the inherited hold and
+  an operation env key.
+- Once steps run under the hold by launching a verified snapshot directly,
+  never through the `cargo run` path, which can rebuild at launch. A once
+  step that needs a configured Cargo runner is refused in a stack. A once
+  step can call unlocked brokkr commands; locked ones refuse under the
+  inherited capability.
+- Member `env` additions go through the reserved-key policy and cannot
+  override:
+  - `BROKKR_SERVE`
+  - the operation key
+  - the hold capability
+  - the launch cohort
+  - generated peer bindings
+- Readiness is persisted durably, so an interrupted start is not taken as
+  ready. Today the registry records only Supervising, Serving and Ended.
+- Peers are deduplicated per build recipe, not per program name. Each
+  consumer still gets its own peer slot and launcher, since the launch plan
+  embeds the owning token and environment.
+
+## Accepted residuals
+
+- An `up` queued on the global lock can start a fresh instance after a
+  `down` finishes.
+- A once step that depends on a serve without ready text can hang.
+- Once steps have no exactly-once guarantee.
+
+## Out of scope
+
+- File watching and automatic restart on crash.
+- Continuous enforcement of dependency health.
+- Rollback of application state.
+- Merging an edited graph into a running instance.
+- A general lock delegation mechanism for scripts.
+
+## Consumer side (natle)
+
+natle reads `[svg] renderer` only from TOML. It needs a development-layout
+way to take the path from `BROKKR_WITH_ARTIFACT`, keeping the deployed `/usr`
+restriction. With `[program.actionsd] with = ["natle-svg"]`, that alone
+removes the hand-made link, even under plain `brokkr serve actionsd`.

@@ -25,6 +25,27 @@ brokkr_policy::declare! {
 }
 const READY: &str = "R";
 const READ_FAILED: &str = "E";
+const RECORD_FAILED: &str = "F";
+/// Created in the generation once the ready text matched, before the
+/// launcher hears of it, so the match outlives the launcher's wait: a start
+/// interrupted after the match is still known ready, one before it never is.
+const READY_MARK: &str = "ready";
+
+/// Whether this generation's server printed its ready text. Only a regular
+/// file at the name counts.
+pub(super) fn ready_recorded(generation: &Path) -> bool {
+    fs::symlink_metadata(generation.join(READY_MARK)).is_ok_and(|meta| meta.is_file())
+}
+
+fn record_ready(generation: &Path) -> io::Result<()> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(generation.join(READY_MARK))?;
+    file.sync_all()?;
+    File::open(generation)?.sync_all()
+}
 
 /// The launcher reads only this pipe. Supervisor diagnostics go to STATUS.
 pub(super) fn read_ready(reader: &mut PipeReader) -> io::Result<bool> {
@@ -36,6 +57,11 @@ pub(super) fn read_ready(reader: &mut PipeReader) -> io::Result<bool> {
             Ok(_) if byte.as_slice() == READ_FAILED.as_bytes() => {
                 return Err(io::Error::other(
                     "the supervisor could not read server output",
+                ));
+            }
+            Ok(_) if byte.as_slice() == RECORD_FAILED.as_bytes() => {
+                return Err(io::Error::other(
+                    "the server printed its ready text, but the supervisor could not record it",
                 ));
             }
             Ok(_) => return Err(io::Error::other("invalid serve readiness notification")),
@@ -190,6 +216,7 @@ impl Pump {
         let capacity = usize::try_from(capacity).map_err(|_| io::Error::last_os_error())?;
         let mut log = Some(RetainedLog::open(generation)?);
         let mut matcher = Matcher::new(ready);
+        let generation = generation.to_owned();
         let finish = Arc::new(AtomicBool::new(false));
         let finishing = Arc::clone(&finish);
         let console = console.clone();
@@ -238,8 +265,18 @@ impl Pump {
                     let chunk = &bytes[..count];
                     if matcher.as_mut().is_some_and(|m| m.feed(chunk)) {
                         matcher = None;
-                        // A launcher that left the wait closes its read end.
-                        drop(console.write_stdout(READY));
+                        // Record before reporting: a ready the launcher saw is
+                        // always on disk. A failed record withholds the report,
+                        // so the start fails rather than claim what no later
+                        // reader could confirm.
+                        match record_ready(&generation) {
+                            // A launcher that left the wait closes its read end.
+                            Ok(()) => drop(console.write_stdout(READY)),
+                            Err(e) => {
+                                console.warn(&format!("cannot record serve readiness: {e}"));
+                                drop(console.write_stdout(RECORD_FAILED));
+                            }
+                        }
                     }
                     if let Some(writer) = &mut log
                         && let Err(e) = writer.append(chunk)
@@ -317,4 +354,24 @@ fn last_lines(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let lines: Vec<_> = text.lines().collect();
     lines[lines.len().saturating_sub(20)..].join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn readiness_is_recorded_once_as_a_regular_file() {
+        let dir = crate::test_scratch::SCRATCH.dir("serve", "ready-mark");
+        assert!(!ready_recorded(&dir));
+        record_ready(&dir).unwrap();
+        assert!(ready_recorded(&dir));
+        // Exclusive: a second match never rewrites a mark that exists.
+        assert!(record_ready(&dir).is_err());
+
+        let other = crate::test_scratch::SCRATCH.dir("serve", "ready-mark-link");
+        std::os::unix::fs::symlink(dir.join(READY_MARK), other.join(READY_MARK)).unwrap();
+        assert!(!ready_recorded(&other), "a link at the name is not a mark");
+    }
 }
