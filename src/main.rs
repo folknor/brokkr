@@ -8,6 +8,7 @@ mod bench;
 mod boot_clock;
 mod build;
 mod build_info;
+mod build_ledger;
 mod build_purpose;
 mod cargo;
 mod cargo_config_strip;

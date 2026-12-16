@@ -867,7 +867,7 @@ fn build_pipeline(
     build_root: &Path,
 ) -> Result<PathBuf, DevError> {
     let config = build::BuildConfig::release(None);
-    build::cargo_build(console, lock, &config, build_root).map(|artifact| artifact.path)
+    build::cargo_build(console, lock, &config, build_root, None).map(|artifact| artifact.path)
 }
 
 // ---------------------------------------------------------------------------

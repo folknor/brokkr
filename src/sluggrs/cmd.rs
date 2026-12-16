@@ -316,7 +316,7 @@ fn build_snapshot_binary(
         all_features: false,
         profile: crate::build::RustProfile::Release,
     };
-    build::cargo_build(console, lock, &config, build_root).map(|artifact| artifact.path)
+    build::cargo_build(console, lock, &config, build_root, None).map(|artifact| artifact.path)
 }
 
 /// The renderer's current protocol is a JSON record on stdout. Ordinary log

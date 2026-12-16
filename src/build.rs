@@ -171,7 +171,13 @@ pub struct BuiltArtifact {
     /// The features cargo resolved for the executable's unit, from its
     /// compiler-artifact record, in cargo's order.
     pub unit_features: Vec<String>,
+    /// Cargo's `fresh` for the unit: reused without compiling. `None` when
+    /// its record did not say.
+    pub fresh: Option<bool>,
     probe_recipe: Option<ProbedRecipe>,
+    /// Observed before cargo ran, settled when the executable is snapshotted
+    /// ([`Self::snapshot`]).
+    ledger: Option<crate::build_ledger::Ledger>,
 }
 
 // ---------------------------------------------------------------------------
@@ -293,18 +299,23 @@ pub fn project_info(
 /// Build a crate and return the compiled executable and its build identity.
 ///
 /// Requires the brokkr lock and picks the executable from Cargo's JSON output.
+/// With a `ledger` directory, the build is observed for content-verified
+/// reuse, settled by [`BuiltArtifact::snapshot`] (`crate::build_ledger`).
 pub(crate) fn cargo_build(
     console: &ConsoleSession,
     hold: &LockGuard,
     config: &BuildConfig,
     project_root: &Path,
+    ledger: Option<&Path>,
 ) -> Result<BuiltArtifact, DevError> {
     with_cargo_hold(console, hold, |hold| {
         let target = config.target()?;
         let recipe = BuildRecipe::new(console, config, project_root, None, target)?;
         let selector = recipe.executable_selector(console, config.package.as_ref(), target)?;
-        let (captured, elapsed) = recipe.capture(console, &recipe.args("build"), None, hold)?;
-        finish_build(console, &captured, elapsed, &selector, None)
+        let args = recipe.args("build");
+        let ledger = ledger.map(|dir| recipe.open_ledger(dir, &args));
+        let (captured, elapsed) = recipe.capture(console, &args, None, hold)?;
+        finish_build(console, &captured, elapsed, &selector, None, ledger)
     })
 }
 
@@ -415,6 +426,7 @@ pub(crate) fn cargo_build_probed(
     config: &BuildConfig,
     project_root: &Path,
     injection: Option<&RustflagsInjection>,
+    ledger: Option<&Path>,
 ) -> Result<BuiltArtifact, DevError> {
     with_cargo_hold(console, hold, |hold| {
         let target = config.target()?;
@@ -422,14 +434,39 @@ pub(crate) fn cargo_build_probed(
         let selector = build.executable_selector(console, config.package.as_ref(), target)?;
         let recipe = build.prepare_probe(console, hold)?;
         let args = recipe.build.args("build");
+        let ledger = ledger.map(|dir| recipe.build.open_ledger(dir, &args));
         let (captured, elapsed) = recipe
             .build
             .capture(console, &args, Some(&recipe.env), hold)?;
-        finish_build(console, &captured, elapsed, &selector, Some(recipe))
+        finish_build(console, &captured, elapsed, &selector, Some(recipe), ledger)
     })
 }
 
 impl BuiltArtifact {
+    /// Snapshot the executable into `store` (see
+    /// [`crate::runnables::snapshot_executable`]) and settle the build's
+    /// ledger against the snapshot's digest: a reuse whose recorded inputs
+    /// changed is refused before the snapshot is handed out.
+    pub(crate) fn snapshot(
+        &mut self,
+        console: &ConsoleSession,
+        hold: &LockGuard,
+        build_root: &Path,
+        store: &Path,
+    ) -> Result<(PathBuf, String), DevError> {
+        let exe = build_root.join(&self.path);
+        let (path, digest, generation) =
+            crate::runnables::snapshot_executable(console, hold, &exe, store)?;
+        if let Some(ledger) = self.ledger.take() {
+            let parsed = digest.parse::<crate::preflight::FileDigest>().map_err(|e| {
+                DevError::Internal(format!("snapshot digest {digest} does not parse: {e}"))
+            })?;
+            let verification = ledger.settle(console, &exe, self.fresh, parsed, generation)?;
+            console.build_msg(&verification.describe());
+        }
+        Ok((path, digest))
+    }
+
     pub(crate) fn probe(
         &self,
         console: &ConsoleSession,
@@ -603,6 +640,18 @@ impl BuildRecipe {
         Ok(Selector { packages, target })
     }
 
+    /// The build ledger for this recipe, keyed by its root, its cargo argv
+    /// and the overrides brokkr itself sets, so a bench's injected flags get
+    /// a ledger of their own. The inherited environment is left out: it
+    /// carries per-invocation values, and a baseline bound to the
+    /// executable's digest already makes a mismatched recipe unverified
+    /// rather than refused.
+    fn open_ledger(&self, dir: &Path, args: &[String]) -> crate::build_ledger::Ledger {
+        let mut parts = args.to_vec();
+        parts.push(format!("{:?}", self.overrides));
+        crate::build_ledger::Ledger::open(dir, &self.root, &parts)
+    }
+
     // A fresh hold sweeps probe records, so preparation belongs inside the
     // build's hold just like the Cargo invocation that will write the record.
     fn prepare_probe(
@@ -682,6 +731,7 @@ fn finish_build(
     elapsed: std::time::Duration,
     selector: &Selector<'_>,
     probe_recipe: Option<ProbedRecipe>,
+    ledger: Option<crate::build_ledger::Ledger>,
 ) -> Result<BuiltArtifact, DevError> {
     if !captured.success() {
         return Err(build_failure(console, "cargo build failed", captured));
@@ -693,12 +743,19 @@ fn finish_build(
         path: executable.path,
         target: executable.target,
         unit_features: executable.features,
+        fresh: executable.fresh,
         probe_recipe,
+        ledger,
     };
     console.build_msg(&format!(
-        "done in {} -> {}",
+        "done in {} -> {} ({})",
         output::format_duration(elapsed),
         crate::output::path(&built.path),
+        match built.fresh {
+            Some(true) => "cargo reused it",
+            Some(false) => "compiled",
+            None => "cargo did not say whether it compiled",
+        },
     ));
     Ok(built)
 }

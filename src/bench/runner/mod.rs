@@ -2010,8 +2010,19 @@ impl Attempt<'_> {
             all_features: false,
             profile: profile.clone(),
         };
-        let built = match document.build.rustflags.as_mut() {
-            None => crate::build::cargo_build_probed(console, self.hold, &build, build_root, None)?,
+        let artifacts =
+            crate::clean::layout::ProjectState::new(self.detection.project_root.as_path())
+                .artifacts_dir();
+        let ledger = crate::build_ledger::dir_beside(&artifacts);
+        let mut built = match document.build.rustflags.as_mut() {
+            None => crate::build::cargo_build_probed(
+                console,
+                self.hold,
+                &build,
+                build_root,
+                None,
+                Some(&ledger),
+            )?,
             Some(recipe) => {
                 let injection = crate::build::RustflagsInjection::place(
                     console,
@@ -2034,6 +2045,7 @@ impl Attempt<'_> {
                     &build,
                     build_root,
                     Some(&injection),
+                    Some(&ledger),
                 )?
             }
         };
@@ -2073,15 +2085,7 @@ impl Attempt<'_> {
                  {fix}, or keep {on:?} out of the bench's features and their defaults"
             )));
         }
-        let artifacts =
-            crate::clean::layout::ProjectState::new(self.detection.project_root.as_path())
-                .artifacts_dir();
-        let (program, digest) = crate::runnables::snapshot_executable(
-            console,
-            self.hold,
-            &build_root.join(&built.path),
-            &artifacts,
-        )?;
+        let (program, digest) = built.snapshot(console, self.hold, build_root, &artifacts)?;
         document.build.artifact = Some(digest);
         let env = built.probe(console, self.hold, &program)?;
         Ok(crate::launch::probed::Program { path: program, env })

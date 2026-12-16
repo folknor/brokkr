@@ -72,6 +72,9 @@ pub(crate) struct CargoExecutableArtifact {
     pub(crate) target: String,
     /// The record's `features`: what cargo resolved for this unit.
     pub(crate) features: Vec<String>,
+    /// The record's `fresh`: cargo reused the unit without compiling it.
+    /// `None` when the record carries no boolean there.
+    pub(crate) fresh: Option<bool>,
 }
 
 struct Record {
@@ -261,6 +264,7 @@ fn parse(stdout: &[u8]) -> Result<Vec<Record>, DevError> {
                     .collect()
             })
             .unwrap_or_default();
+        let fresh = val.get("fresh").and_then(serde_json::Value::as_bool);
         records.push(Record {
             package_id,
             kinds,
@@ -268,6 +272,7 @@ fn parse(stdout: &[u8]) -> Result<Vec<Record>, DevError> {
                 path: PathBuf::from(exe),
                 target: name.to_owned(),
                 features,
+                fresh,
             },
         });
     }

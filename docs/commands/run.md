@@ -683,6 +683,39 @@ store, and nothing else does: an interrupted command runs no clean. `clean`
 needs a `brokkr.toml`, so in a tree with none the store is yours to delete,
 since `.brokkr/artifacts/` holds nothing else.
 
+### Reuse checks
+
+Cargo decides that a unit needs no compile by comparing the modification
+times of its inputs with the time of the build that produced it. A file
+whose bytes change while its time doesn't move past that build, through a
+copy or sync that keeps times, a restore or clock skew, leaves cargo handing
+back the old executable. The `done in` line says `compiled` or `cargo
+reused it`, from cargo's own record for the unit.
+
+`build`, `run --with`, `serve`, a stack's once steps and a script bench's
+build check that reuse against a ledger in `.brokkr/build-ledger/`, since
+each launches or hands out a snapshot of the executable. After a compile, brokkr records the inputs cargo's
+dep-info (`target/PROFILE/NAME.d`) lists for the executable, with a digest of
+each regular file that holds the same bytes before cargo starts and after it
+finishes. A directory, an unreadable path, a file that changed during the
+compile and an input the earlier dep-info did not list are recorded without
+one. The first compile of a recipe therefore records no digests, and the
+second can. Only a unit cargo's record says it compiled is recorded. A reuse
+whose executable bytes, executable file and input list all match the record
+rehashes every recorded file, and any one that differs from what was
+recorded fails the command, naming the files, before the path is handed out.
+An executable file that a later compile replaced, even with the same bytes,
+leaves the reuse unverified rather than refused. The
+line after `done in` reports how many inputs matched and how many weren't
+checked, or why no record applied.
+
+The check sees only what the dep-info lists, and only through the files it
+could hash. It doesn't cover the environment, reads a build script or
+procedural macro makes without declaring them, or what rustc read between
+the two observations, and a recipe that differs only in inherited
+environment shares its record. `run` without `--with` and `install` hand
+off what cargo publishes itself, so they aren't checked.
+
 ## install
 
 `brokkr install` installs the project's binaries with `cargo install`, stamps

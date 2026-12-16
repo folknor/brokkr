@@ -522,8 +522,10 @@ pub(crate) fn cmd_build_probed(
         return Ok(None);
     };
     let config = build_config(target, build_profile(console, cfg, choice), feat);
-    let built = crate::build::cargo_build_probed(console, lock, &config, build_root, None)?;
-    let (path, _) = snapshot_executable(console, lock, &build_root.join(&built.path), store)?;
+    let ledger = crate::build_ledger::dir_beside(store);
+    let mut built =
+        crate::build::cargo_build_probed(console, lock, &config, build_root, None, Some(&ledger))?;
+    let (path, _) = built.snapshot(console, lock, build_root, store)?;
     let path = std::path::absolute(path)?;
     Ok(Some(PendingLaunch { path, built }))
 }
@@ -625,8 +627,10 @@ pub fn cmd_build(
         ));
     };
     let build = build_config(target, build_profile(console, cfg, choice), feat);
-    let exe = crate::build::cargo_build(console, lock, &build, build_root)?;
-    snapshot_executable(console, lock, &exe.path, store).map(|(path, _)| path)
+    let ledger = crate::build_ledger::dir_beside(store);
+    let mut exe = crate::build::cargo_build(console, lock, &build, build_root, Some(&ledger))?;
+    exe.snapshot(console, lock, build_root, store)
+        .map(|(path, _)| path)
 }
 
 fn build_config(
@@ -695,12 +699,17 @@ pub(crate) fn resolve_build_target(
 /// under another directory - which is all it is: a program that looks beside
 /// itself for siblings or resources sees the snapshot directory. The hold
 /// serializes publication with other writers and maintenance.
+///
+/// Also returns the source file's generation, read from the descriptor the
+/// copy came from, or `None` when it changed while being copied
+/// (`crate::build_ledger`).
 pub(crate) fn snapshot_executable(
     console: &ConsoleSession,
     _hold: &LockGuard,
     exe: &Path,
     store: &Path,
-) -> Result<(PathBuf, String), DevError> {
+) -> Result<(PathBuf, String, Option<crate::build_ledger::Generation>), DevError> {
+    use crate::build_ledger::Generation;
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
     let file_name = exe.file_name().ok_or_else(|| {
@@ -738,6 +747,11 @@ pub(crate) fn snapshot_executable(
             e,
         )
     })?;
+    let generation = source
+        .metadata()
+        .ok()
+        .map(|after| Generation::of(&after))
+        .filter(|after| *after == Generation::of(&metadata));
     let digest = crate::preflight::compute_file_digest(staging.path())?;
     let digest_name = digest.to_string();
     let dir = store.join(&digest_name);
@@ -750,12 +764,12 @@ pub(crate) fn snapshot_executable(
     if matching_mode
         && crate::preflight::compute_file_digest(&dest).is_ok_and(|existing| existing == digest)
     {
-        return Ok((dest, digest_name));
+        return Ok((dest, digest_name, generation));
     }
     copy.set_permissions(permissions)
         .map_err(|e| DevError::io_at("cannot set snapshot permissions", staging.path(), e))?;
     staging.publish(&copy, &dest)?;
-    Ok((dest, digest_name))
+    Ok((dest, digest_name, generation))
 }
 
 /// The canonical directory name used by the snapshot writer.
@@ -1798,7 +1812,8 @@ mod tests {
 
         std::fs::write(&exe, b"first build").unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let (first, digest) = snapshot_executable(console, lock, &exe, &store).unwrap();
+        let (first, digest, generation) = snapshot_executable(console, lock, &exe, &store).unwrap();
+        assert!(generation.is_some(), "an unchanged source has a generation");
         assert_eq!(first.file_name().unwrap(), "tool", "the name is kept");
         assert_eq!(
             first.parent().unwrap(),
@@ -1839,7 +1854,7 @@ mod tests {
         // A rebuild replaces the uplifted file; the snapshot a script holds
         // keeps the bytes it was handed, and the new build gets its own.
         std::fs::write(&exe, b"second build").unwrap();
-        let (second, _) = snapshot_executable(console, lock, &exe, &store).unwrap();
+        let (second, _, _) = snapshot_executable(console, lock, &exe, &store).unwrap();
         assert_ne!(second, first);
         assert_eq!(std::fs::read(&first).unwrap(), b"first build");
         assert_eq!(std::fs::read(&second).unwrap(), b"second build");
