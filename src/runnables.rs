@@ -923,10 +923,7 @@ fn resolve_install_packages(
             .filter(|r| !r.example && &r.package == pkg)
             .collect();
         let Some(first) = selected.first() else {
-            return Err(DevError::Refused(format!(
-                "[bin] install names '{pkg}', which has no bin target \
-                 in this workspace"
-            )));
+            return Err(DevError::Refused(install_entry_refusal(runnables, pkg)));
         };
         let package = metadata
             .packages
@@ -946,6 +943,37 @@ fn resolve_install_packages(
         });
     }
     Ok(out)
+}
+
+/// Why a `[bin] install` entry selects no bin package. Entries are package
+/// names, so a bin target's name in a package named otherwise is the likely
+/// slip: the refusal names the package to write instead.
+fn install_entry_refusal(runnables: &[Runnable], entry: &str) -> String {
+    let mut owners: Vec<&str> = runnables
+        .iter()
+        .filter(|r| !r.example && r.name == entry)
+        .map(|r| r.package.as_str())
+        .collect();
+    owners.sort_unstable();
+    owners.dedup();
+    match owners.as_slice() {
+        [] => format!(
+            "[bin] install names '{entry}', which is no bin-carrying package \
+             in this workspace"
+        ),
+        [owner] => format!(
+            "[bin] install names '{entry}', a bin target of package '{owner}'; \
+             install entries are package names, so write '{owner}'"
+        ),
+        many => format!(
+            "[bin] install names '{entry}', a bin target of packages {}; \
+             install entries are package names",
+            many.iter()
+                .map(|p| format!("'{p}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
 }
 
 /// The configured install selection before exclusions, in install order:
@@ -1548,6 +1576,25 @@ mod tests {
         });
         let meta: crate::cargo::metadata::CargoMetadata = serde_json::from_value(meta).unwrap();
         runnables_of(&meta).unwrap()
+    }
+
+    #[test]
+    fn install_entry_naming_a_bin_target_names_its_package() {
+        let found = discovered(&[("whistle", "bin", &["bin"]), ("demo", "example", &["bin"])]);
+        assert_eq!(
+            install_entry_refusal(&found.runnables, "whistle"),
+            "[bin] install names 'whistle', a bin target of package 'app'; \
+             install entries are package names, so write 'app'"
+        );
+        for entry in ["demo", "nothing"] {
+            assert_eq!(
+                install_entry_refusal(&found.runnables, entry),
+                format!(
+                    "[bin] install names '{entry}', which is no bin-carrying \
+                     package in this workspace"
+                )
+            );
+        }
     }
 
     /// A workspace for install selection: bins under bins/ (one a library),
