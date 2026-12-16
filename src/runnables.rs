@@ -923,7 +923,9 @@ fn resolve_install_packages(
             .filter(|r| !r.example && &r.package == pkg)
             .collect();
         let Some(first) = selected.first() else {
-            return Err(DevError::Refused(install_entry_refusal(runnables, pkg)));
+            return Err(DevError::Refused(install_entry_refusal(
+                metadata, runnables, pkg,
+            )));
         };
         let package = metadata
             .packages
@@ -946,9 +948,19 @@ fn resolve_install_packages(
 }
 
 /// Why a `[bin] install` entry selects no bin package. Entries are package
-/// names, so a bin target's name in a package named otherwise is the likely
-/// slip: the refusal names the package to write instead.
-fn install_entry_refusal(runnables: &[Runnable], entry: &str) -> String {
+/// names. A workspace package of that name is the entry's meaning, so its
+/// missing bins lead; a bin target of that name in a package named
+/// otherwise is a conditional hint, since selecting that package installs
+/// every bin it has.
+fn install_entry_refusal(
+    metadata: &crate::cargo::metadata::CargoMetadata,
+    runnables: &[Runnable],
+    entry: &str,
+) -> String {
+    let is_member = metadata
+        .packages
+        .iter()
+        .any(|p| p.name == entry && metadata.workspace_members.contains(&p.id));
     let mut owners: Vec<&str> = runnables
         .iter()
         .filter(|r| !r.example && r.name == entry)
@@ -956,22 +968,28 @@ fn install_entry_refusal(runnables: &[Runnable], entry: &str) -> String {
         .collect();
     owners.sort_unstable();
     owners.dedup();
+    let lead = if is_member {
+        format!("[bin] install names package '{entry}', which has no bin target")
+    } else {
+        format!("[bin] install names '{entry}', which is no package in this workspace")
+    };
+    let quoted = |names: &[&str]| {
+        names
+            .iter()
+            .map(|p| format!("'{p}'"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     match owners.as_slice() {
-        [] => format!(
-            "[bin] install names '{entry}', which is no bin-carrying package \
-             in this workspace"
-        ),
+        [] => lead,
         [owner] => format!(
-            "[bin] install names '{entry}', a bin target of package '{owner}'; \
-             install entries are package names, so write '{owner}'"
+            "{lead}; if you meant the bin target '{entry}', select its package \
+             '{owner}', which installs every bin that package has"
         ),
         many => format!(
-            "[bin] install names '{entry}', a bin target of packages {}; \
-             install entries are package names",
-            many.iter()
-                .map(|p| format!("'{p}'"))
-                .collect::<Vec<_>>()
-                .join(", ")
+            "{lead}; a bin target '{entry}' is in packages {}, and install \
+             entries select packages",
+            quoted(many)
         ),
     }
 }
@@ -1579,20 +1597,54 @@ mod tests {
     }
 
     #[test]
-    fn install_entry_naming_a_bin_target_names_its_package() {
-        let found = discovered(&[("whistle", "bin", &["bin"]), ("demo", "example", &["bin"])]);
+    #[allow(clippy::unwrap_used)]
+    fn install_entry_refusal_leads_with_the_package_and_hints_at_bin_owners() {
+        let pkg = |name: &str, targets: serde_json::Value| {
+            serde_json::json!({
+                "id": name, "name": name,
+                "manifest_path": format!("/x/{name}/Cargo.toml"),
+                "targets": targets,
+            })
+        };
+        let bin = |name: &str| serde_json::json!({ "name": name, "kind": ["bin"], "crate_types": ["bin"] });
+        let example =
+            |name: &str| serde_json::json!({ "name": name, "kind": ["example"], "crate_types": ["bin"] });
+        let lib = |name: &str| serde_json::json!({ "name": name, "kind": ["lib"], "crate_types": ["lib"] });
+        let meta = serde_json::json!({
+            "packages": [
+                pkg("cli", serde_json::json!([bin("whistle"), bin("dup"), example("demo")])),
+                pkg("other", serde_json::json!([bin("dup")])),
+                pkg("core", serde_json::json!([lib("core"), bin("tool")])),
+                pkg("tool", serde_json::json!([lib("tool")])),
+            ],
+            "workspace_members": ["cli", "other", "core", "tool"],
+            "workspace_root": "/x",
+        });
+        let meta: crate::cargo::metadata::CargoMetadata = serde_json::from_value(meta).unwrap();
+        let found = runnables_of(&meta).unwrap();
+        let refusal = |entry| install_entry_refusal(&meta, &found.runnables, entry);
         assert_eq!(
-            install_entry_refusal(&found.runnables, "whistle"),
-            "[bin] install names 'whistle', a bin target of package 'app'; \
-             install entries are package names, so write 'app'"
+            refusal("whistle"),
+            "[bin] install names 'whistle', which is no package in this workspace; \
+             if you meant the bin target 'whistle', select its package 'cli', \
+             which installs every bin that package has"
+        );
+        assert_eq!(
+            refusal("tool"),
+            "[bin] install names package 'tool', which has no bin target; \
+             if you meant the bin target 'tool', select its package 'core', \
+             which installs every bin that package has"
+        );
+        assert_eq!(
+            refusal("dup"),
+            "[bin] install names 'dup', which is no package in this workspace; \
+             a bin target 'dup' is in packages 'cli', 'other', and install \
+             entries select packages"
         );
         for entry in ["demo", "nothing"] {
             assert_eq!(
-                install_entry_refusal(&found.runnables, entry),
-                format!(
-                    "[bin] install names '{entry}', which is no bin-carrying \
-                     package in this workspace"
-                )
+                refusal(entry),
+                format!("[bin] install names '{entry}', which is no package in this workspace")
             );
         }
     }

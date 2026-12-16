@@ -921,8 +921,9 @@ that order. Two namespaces are at work. `default` is a target name (`ba`,
 what `cargo run --bin` takes), while every `install` entry is a package name
 (`broadarrow-ba`). They aren't interchangeable, and a workspace that names
 its crates `PROJECT-THING` while their binaries stay short, the common
-shape, never sees the two agree. An `install` entry that names a bin target
-rather than its package is refused, and the refusal names the package. `debug = true` puts both commands on the
+shape, never sees the two agree. An `install` entry that selects no
+bin-carrying package is refused, and when a bin target of that name exists
+the refusal names its package, or every package that has one. `debug = true` puts both commands on the
 dev profile; `brokkr install --release` overrides it for one run, and
 `install_profile = "release"` makes release the standing install default
 while `run` and `serve` stay on dev.
