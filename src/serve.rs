@@ -1013,8 +1013,12 @@ pub(crate) enum Health {
     /// Supervised and serving with a known server, and ready when its start
     /// gave ready text.
     Healthy,
-    /// Outstanding but not serving: starting, stopping, ended, not ready.
+    /// Outstanding but not serving: starting, stopping, ended.
     Unhealthy(String),
+    /// Supervised and serving, but its ready mark is not found. A
+    /// generation a stack committed was ready, so for one the mark was lost
+    /// under a live server, which a start must not stop.
+    Unready(String),
     /// Corrupt, or not inspectable: nothing may be launched over it.
     Unknown(String),
 }
@@ -1046,7 +1050,7 @@ pub(crate) fn observe(token: &RunToken) -> Result<Option<Observed>, DevError> {
             (Phase::Serving, Some(_), Some(intent)) if intent.awaits_ready => {
                 match log::ready_mark(&intent.generation()) {
                     Ok(true) => Health::Healthy,
-                    Ok(false) => Health::Unhealthy("serving, not ready".into()),
+                    Ok(false) => Health::Unready("serving, not ready".into()),
                     Err(e) => Health::Unknown(format!("cannot read its ready mark: {e}")),
                 }
             }

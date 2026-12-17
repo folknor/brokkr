@@ -43,7 +43,9 @@ unexpanded, and the kind with defaults applied.
 
 The `PlanDigest` is a versioned, length-prefixed xxh3-128 over exactly that
 resolved declaration, prerequisites taken as `after` together with
-`restarts_with`, so a redundant `after` doesn't move it. It excludes startup
+`restarts_with`, so a redundant `after` doesn't move it. An optional serve
+is its own kind tag rather than a new field, so a declaration without one
+keeps the digest it had before optional members existed. It excludes startup
 order, executable bytes, the inherited environment and input files. The
 record never stores the plan; it stores the digest and its own projection.
 
@@ -66,8 +68,8 @@ derive its key.
   recorded operation a killed holder leaves stale. A reader probes it with
   `F_OFD_GETLK` and never creates it (`Store::probe_existing`).
 - `KEY.state` is replaced durably, only by the lock holder. It has the
-  instance (id, digest, `completed`, members with kind, edges and planned
-  and published tokens), the current operation, the last failed
+  instance (id, digest, `completed`, members with kind, edges, the optional
+  flag, omitted when false, and planned and published tokens), the current operation, the last failed
   replacement, and `launches`, operation id to process scope, for once
   steps not yet accounted for.
 - `KEY.cancel.OPID` addresses one operation, so a late request never
@@ -84,8 +86,8 @@ An acquirer that knows no project keeps the stored project label.
 
 ## Operations
 
-`stack::ops` holds `up`, `restart`, `down` and `stop_member`. `up` and
-`restart` hold the global lock, then the stack lock. `down` and member stop
+`stack::ops` holds `up`, `restart`, `start`, `down` and `stop_member`.
+`up`, `restart` and `start` hold the global lock, then the stack lock. `down` and member stop
 take the stack lock only, so a wedged once step or an unrelated check never
 blocks them; `down` cancels each operation it sees holding the slot, never
 another down. Every operation first refuses a caller under the same stack:
@@ -98,11 +100,13 @@ token whose intent names another slot, instance or member refuses; tagged
 generations no record names, then planned ones in reverse order, are
 stopped. Published generations are stopped only with their replacement set.
 
-Replacement is one shape for a startup, heal, member restart and whole
-restart:
+Replacement is one shape for a startup, heal, member restart, member start
+and whole restart:
 
 1. Refuse while once steps are unaccounted for, if a new instance starts.
-2. Check prerequisites outside the set, and ownership of every identity.
+2. Check prerequisites outside the set, and ownership of every identity it
+   claims: the set's, or for a new instance every serve in the plan, since
+   an optional one is reserved without a prepare that would check it.
 3. Build and probe (`once::Builds`, once per target and profile) and
    prepare every serve generation unpublished, tagged with the instance id,
    minted here for a new instance.
@@ -112,7 +116,9 @@ restart:
 7. Forward in plan order, each step after a cancel check and a
    prerequisite check: run a once step, or plan, publish and await a serve.
 8. Recheck every launched generation, then `Guard::commit` publishes every
-   planned token and, for a startup, sets `completed`, in one update.
+   planned token and, for a startup, sets `completed`, in one update. A
+   startup commit requires one published generation per default serve and
+   none for an optional one.
 
 A failure after step 5 stops what the operation launched, forgets what it
 could account for and records the failed replacement: bounded, observable
@@ -125,6 +131,19 @@ treats a serve as up only if it is serving with a known server and, when it
 awaits ready text, its ready mark is present; one that can't be inspected
 refuses. A member restart or stop names a serve; a once step is replayed
 only by a whole restart.
+
+An optional serve is a leaf the startup set leaves out: no edge names it
+and it has no restart edges, so the startup set stays closed under
+prerequisites and no restart closure crosses it. A heal skips it in any
+state, so a crashed watcher isn't relaunched behind the operator's back.
+`start` replaces it as a member set of one, only on a completed instance of
+the current digest. Its decision rests on `serve::observe`: a committed
+generation passed its ready wait and a supervisor never returns to
+starting, so after commit `Unhealthy` means its server is gone or exiting,
+which the stop path accounts for. `Unready`, serving with the ready mark
+missing, is a live server whose evidence was lost, and refuses rather than
+being stopped. A member restart of one requires `Healthy`, judged once
+before disruption, so it never turns one on that it found off.
 
 Accepted residuals: a member stop waits behind any holder, a wedged once
 step included, since only down cancels; build and probe waits don't observe
@@ -168,8 +187,10 @@ only release. An untrusted record is scoped by its file key.
 
 ## CLI
 
-`stack::cli` wires the operations. `up` and `restart` run under the dispatch
-hold. The listing, `down` and `stop` are dispatched before any state root,
+`stack::cli` wires the operations. `up`, `restart` and `start` run under the
+dispatch hold. `StackCmd::reads_no_config` names every mode explicitly, so
+a new one has to choose. The listing, `down`, `stop` and `forget` are
+dispatched before any state root,
 project state, lock or log, and bootstrap ignores a config load error for
 exactly those modes, so a deleted checkout or a broken config can't strand
 a stack. Their selector is a name at the state root (detection's, or the

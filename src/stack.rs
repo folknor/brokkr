@@ -204,8 +204,11 @@ fn digest(members: &BTreeMap<String, PlannedMember>) -> PlanDigest {
                 ready,
                 grace,
                 restarts_with,
+                optional,
             } => {
-                out.tag(1);
+                // Optional is its own kind tag, not a new field, so every
+                // declaration without one keeps the digest it had.
+                out.tag(if *optional { 2 } else { 1 });
                 out.duration(*grace);
                 match ready {
                     None => out.tag(0),
@@ -302,6 +305,7 @@ mod tests {
         // same.
         let same = [
             format!("{BASE}grace = 5\n"),
+            format!("{BASE}optional = false\n"),
             BASE.replace("after = [\"layout\"]", "after = [ \"layout\" ]"),
         ];
         for body in &same {
@@ -321,6 +325,7 @@ mod tests {
             format!("{BASE}ready = \"up\"\n"),
             BASE.replace("after = [\"layout\"]", ""),
             BASE.replace("kind = \"once\"", "kind = \"serve\""),
+            format!("{BASE}optional = true\n"),
             format!("[bin]\nprofile = \"dev\"\n{BASE}"),
         ];
         for body in &differ {

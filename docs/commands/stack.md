@@ -5,29 +5,31 @@ command: its setup steps, its servers in order, and the restarts that go
 together. A stack is declared in `brokkr.toml` (`brokkr man config stack`),
 and each of its servers is an ordinary `brokkr serve` generation with the
 same supervisor, log, stop and bench-lock (`brokkr man serve`). This page
-covers the commands, what each operation does, the listing, the guarantees,
-the files and the refusals.
+covers the commands, what each operation does, optional members, the
+listing, the guarantees, the files and the refusals.
 
-The command has six forms:
+The command has seven forms:
 
 ```text
 brokkr stack                        # list every stack, all projects
 brokkr stack up NAME                # start, heal or restart afresh
 brokkr stack restart NAME [MEMBER]  # the whole stack, or one member
+brokkr stack start NAME MEMBER      # turn an optional member on
 brokkr stack down STACK             # stop everything, release the names
 brokkr stack stop STACK MEMBER      # stop one member and its dependents
 brokkr stack forget STACK OPID      # account for a sandbox's once steps
 ```
 
-`up` and `restart` take the global lock and need the project's config, like
-`brokkr serve TARGET`. The listing, `down`, `stop` and `forget` take no global lock and
+`up`, `restart` and `start` take the global lock and need the project's
+config, like `brokkr serve TARGET`. The listing, `down`, `stop` and `forget` take no global lock and
 need no config: they work from what the stack recorded when it started, and
 proceed when `brokkr.toml` fails to load. A broken `brokkr.toml` or a
 deleted checkout therefore can't strand a running stack.
 
 ## Selecting a stack
 
-`up` and `restart` take a stack name from this project's `brokkr.toml`.
+`up`, `restart` and `start` take a stack name from this project's
+`brokkr.toml`.
 `down`, `stop` and `forget` take a STACK selector, one of:
 
 - **`NAME`**: the stack of that name at this project's state root, the
@@ -44,13 +46,14 @@ nothing.
 `brokkr stack up NAME` builds what the stack needs and starts it. What it
 does depends on the stack's recorded state:
 
-- **Not up**: a full startup. Every once step runs and every serve starts,
-  each after the members it starts after.
-- **Up, with the declaration unchanged**: a heal. brokkr starts every serve
-  member that isn't serving, or isn't ready when it declares `ready`, and
-  every member that restarts with one of those. Once steps don't run again,
-  and a member already serving outside that set is left alone. With nothing
-  to heal, `up` reports every member up.
+- **Not up**: a full startup. Every once step runs and every serve that
+  isn't optional starts, each after the members it starts after.
+- **Up, with the declaration unchanged**: a heal. brokkr starts every
+  default serve member that isn't serving, or isn't ready when it declares
+  `ready`, and every member that restarts with one of those. Once steps
+  don't run again, and a member already serving outside that set is left
+  alone. An optional member is never healed, even after a crash. With
+  nothing to heal, `up` reports every default member up.
 - **Up, with a changed declaration**: refused. Restart the whole stack to
   apply the new one.
 - **A startup that never completed**: brokkr says so, stops everything the
@@ -58,15 +61,16 @@ does depends on the stack's recorded state:
   the declaration.
 
 The declaration a running stack is compared with covers each member's
-program selection, profile, peers, args, env, readiness, grace and edges as
-they resolve. It doesn't cover the executables' bytes, the environment you
+program selection, profile, peers, args, env, readiness, grace, edges and
+whether it is optional, as they resolve. It doesn't cover the executables' bytes, the environment you
 run brokkr in, or the files a member reads, so a rebuilt binary or an
 edited config file doesn't count as a change. Restart the member for those.
 
 A full startup runs in this order:
 
-1. Build and probe every Cargo program and peer the stack needs, once per
-   target and profile.
+1. Check that every serve name of the stack, optional ones included, is the
+   stack's to reserve. Build and probe every Cargo program and peer the
+   startup launches, once per target and profile.
 2. Prepare every serve generation, unpublished.
 3. Stop the old instance's serves, in reverse startup order.
 4. Record the new instance, then go forward in startup order: run each once
@@ -87,7 +91,8 @@ found up, and the next operation settles them.
 ## Restarting
 
 `brokkr stack restart NAME` stops everything and runs a full startup, once
-steps included, even when the declaration is unchanged.
+steps included, even when the declaration is unchanged. Optional members it
+stopped stay off.
 
 `brokkr stack restart NAME MEMBER` replaces serve `MEMBER` and every member
 that restarts with it, transitively. Every replacement is prepared before any
@@ -96,9 +101,44 @@ of them stops. It refuses on any of these:
 - the declaration changed since the stack started
 - the last startup never completed
 - `MEMBER` is a once step, which only a whole restart runs again
+- `MEMBER` is optional and isn't serving, ready when it declares `ready`:
+  only `start` turns one on
 - a member the set starts after, outside the set, isn't up
 
 The last check runs before anything stops and again before each start.
+Whether an optional member is serving is checked once, before anything
+stops, so one that exits after the check is still replaced.
+
+## Optional members
+
+A serve member declared `optional = true` stays off until you start it. A
+startup reserves its name, so no plain serve or other stack can take it,
+but doesn't build or launch it. Nothing may start after or restart with an
+optional member, and it has no `restarts_with` of its own, so what starting,
+stopping or restarting it replaces or stops is that member alone, and no
+other member's restart reaches it. Like every operation, each of those
+first stops what an interrupted operation left, which may be other members.
+
+`brokkr stack start NAME MEMBER` turns optional member `MEMBER` on. It
+needs a stack whose startup completed with the declaration `brokkr.toml`
+holds now. What it finds decides what it does:
+
+- **Serving**: nothing; it reports the member up. Its prerequisites aren't
+  checked, since nothing launches.
+- **Off, or its server has exited**: every member `MEMBER` starts after must
+  be up. It builds `MEMBER`, launches it and waits for it as a member
+  restart does, and runs no once step.
+- **Serving but its ready mark is gone**, or a generation it can't judge:
+  refused, since it may be a live server. Inspect it and stop it with
+  `brokkr stack stop`.
+
+A started optional member stays up through a heal and a restart of another
+member, even of one it starts after. `brokkr stack stop NAME MEMBER` turns
+it off again and keeps its name reserved. A whole restart and `down` stop it
+with the rest, and a whole restart leaves it off. A start that fails, or is
+interrupted before it records the member started, leaves a generation the
+next operation stops, as for any member; the member may have run, and done
+work, before that. One interrupted after that record leaves the member up.
 
 ## Stopping
 
@@ -110,14 +150,16 @@ in progress isn't interrupted, so `down` can wait for one to finish.
 
 `brokkr stack stop STACK MEMBER` stops serve `MEMBER` and every member that
 restarts with it, in reverse startup order. The stack keeps their names
-reserved, and the next `up` heals them. Unlike `down`, it waits for an
+reserved, and the next `up` heals them, except an optional member, which
+stays off until `start`. Unlike `down`, it waits for an
 operation in progress instead of cancelling it, even a once step that never
 exits; use `down` then.
 
 `brokkr serve --stop` refuses a stack member unless you name its exact
 generation as `id:TOKEN`. The refusal gives the `stack stop` and `stack down`
 commands for its stack. `id:TOKEN` stops that one generation and nothing
-that restarts with it; the next `up` starts it again.
+that restarts with it; the next `up` starts it again, or for an optional
+member, the next `start`.
 
 ## Forgetting once steps
 
@@ -168,8 +210,11 @@ shows:
 - once steps whose processes are not yet accounted for, by operation id,
   with the `stack forget` command for one from another PID namespace
 - each member in startup order: a serve's generation line as `brokkr serve`
-  prints it, or `down`; a once step as `done`, or `startup incomplete` when
-  the startup that ran it never completed
+  prints it, or `down`; an optional serve with no generation as `off`, with
+  the `stack start` command once the startup completed, run from the stack's
+  root; a once step as
+  `done`, or `startup incomplete` when the startup that ran it never
+  completed
 
 A stack member's generation is listed by its full `id:TOKEN`, the only
 selector `brokkr serve --stop` accepts for it. A generation a stack
@@ -187,13 +232,13 @@ A stack orchestrates serves; each server keeps every guarantee of `brokkr
 man serve`. On top of that:
 
 - While a stack is up it reserves its serve members' names, even while a
-  member is stopped, until `down`. A plain `brokkr serve` of a reserved name
+  member is stopped or an optional one is off, until `down`. A plain `brokkr serve` of a reserved name
   refuses, and so does a stack start of a name a plain serve or another
   stack holds.
 - Measurements refuse while any member's generation is outstanding, as for
   any serve. A stack with every member stopped blocks nothing.
-- `up`, `restart`, `down` or `stop` run by one of the stack's own once
-  steps or servers refuses: `down` from inside a step would wait on itself.
+- `up`, `restart`, `start`, `down` or `stop` run by one of the stack's own
+  once steps or servers refuses: `down` from inside a step would wait on itself.
   Listing is allowed.
 - A killed `up` or `restart` leaves a record the next operation settles: it
   stops generations that were started but never committed, and kills any
@@ -263,6 +308,8 @@ These are the refusals you are most likely to meet:
 | `stack NAME is running a different declaration than brokkr.toml now holds` | The stack's config changed since it started | Run `brokkr stack restart NAME` |
 | `stack NAME never completed its startup` | A member restart on a failed startup | Run `brokkr stack up NAME` |
 | `member MEMBER of stack NAME is a once step` | Restarting or stopping a once step alone | Restart the whole stack |
+| `optional member MEMBER of stack NAME is off` | `restart` named an optional member that isn't serving | Run `brokkr stack start NAME MEMBER` |
+| `member MEMBER of stack NAME is not optional` | `start` named a default member | Run `brokkr stack up NAME` |
 | `member MEMBER starts after OTHER, which is not up` | A prerequisite outside the replacement is down | Bring it up first, or run `brokkr stack up NAME` |
 | `... is a member of stack NAME` | `brokkr serve --stop` named a stack member | Use the `brokkr stack` command the refusal gives |
 | `no stack has key KEY` | No record or serve names that key | Copy the key from `brokkr stack` |

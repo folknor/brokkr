@@ -191,9 +191,10 @@ In depth: `brokkr man clippy`."
     /// A stack (`[stack.NAME.MEMBER]` in brokkr.toml) runs once steps and
     /// serves in order. Bare lists every stack of this user, all projects,
     /// with each member's state and the `key:KEY` selector that reaches a
-    /// stack whose checkout or config is gone. `up` and `restart` build
-    /// under the lock; `down` and `stop` take only the stack's own lock,
-    /// read no config, and `down` cancels an operation in flight.
+    /// stack whose checkout or config is gone. `up`, `restart` and `start`
+    /// build under the lock, and only `start` turns on a member declared
+    /// optional; `down` and `stop` take only the stack's own lock, read no
+    /// config, and `down` cancels an operation in flight.
     ///
     /// In depth: `brokkr man stack`.
     #[command(display_order = 0)]
@@ -865,6 +866,14 @@ pub(crate) enum StackAction {
         /// A serve member; omit to restart the whole stack
         member: Option<String>,
     },
+    /// Turn on optional serve MEMBER of a running stack; one already up is
+    /// left as it is
+    Start {
+        /// The stack's name in this project's brokkr.toml
+        stack: String,
+        /// An optional serve member
+        member: String,
+    },
     /// Stop every member and release the stack's identities
     Down {
         /// A stack name in this project, or `key:KEY` from the listing
@@ -893,14 +902,20 @@ pub(crate) enum StackAction {
 }
 
 impl StackCmd {
-    /// Whether this mode reads no config: the listing, down and stop work
-    /// from recorded state alone, so a broken brokkr.toml or a deleted
-    /// checkout cannot strand a stack.
+    /// Whether this mode reads no config: the listing, down, stop and
+    /// forget work from recorded state alone, so a broken brokkr.toml or a
+    /// deleted checkout cannot strand a stack. Every mode is named, so a
+    /// new one has to choose.
     pub(crate) fn reads_no_config(&self) -> bool {
-        !matches!(
-            self.action,
-            Some(StackAction::Up { .. } | StackAction::Restart { .. })
-        )
+        match self.action {
+            None
+            | Some(
+                StackAction::Down { .. } | StackAction::Stop { .. } | StackAction::Forget { .. },
+            ) => true,
+            Some(
+                StackAction::Up { .. } | StackAction::Restart { .. } | StackAction::Start { .. },
+            ) => false,
+        }
     }
 }
 
@@ -1889,15 +1904,17 @@ mod serve_args_tests {
     }
 
     #[test]
-    fn only_stack_up_and_restart_read_config_or_take_the_hold() {
+    fn only_stack_up_restart_and_start_read_config_or_take_the_hold() {
         for (args, config_free) in [
             (&["stack"][..], true),
             (&["stack", "down", "dev"][..], true),
             (&["stack", "down", "key:dev-0"][..], true),
             (&["stack", "stop", "dev", "api"][..], true),
+            (&["stack", "forget", "dev", "op"][..], true),
             (&["stack", "up", "dev"][..], false),
             (&["stack", "restart", "dev"][..], false),
             (&["stack", "restart", "dev", "api"][..], false),
+            (&["stack", "start", "dev", "runner"][..], false),
         ] {
             let parsed = Cli::try_parse_from(["brokkr"].into_iter().chain(args.iter().copied()))
                 .unwrap_or_else(|e| panic!("{args:?}: {e}"));
@@ -1913,5 +1930,6 @@ mod serve_args_tests {
         }
         assert!(Cli::try_parse_from(["brokkr", "stack", "stop", "dev"]).is_err());
         assert!(Cli::try_parse_from(["brokkr", "stack", "up"]).is_err());
+        assert!(Cli::try_parse_from(["brokkr", "stack", "start", "dev"]).is_err());
     }
 }

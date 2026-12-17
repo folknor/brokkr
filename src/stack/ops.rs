@@ -1,6 +1,15 @@
-//! The stack operations: up, restart, down and member stop.
+//! The stack operations: up, restart, member start, down and member stop.
 //!
-//! up and restart run under the dispatch hold and then take the stack lock;
+//! Optional members. A serve declared optional is recorded and reserved by
+//! every new instance, its name admitted with the rest, but a startup
+//! neither builds nor launches it, a heal skips it whatever its state, and
+//! a startup commit refuses one with a generation. Only a member start turns
+//! one on, as a member replacement of that member alone; a member restart
+//! replaces one only while it is healthy. No edge names an optional member
+//! and it has no restart edges, so no restart closure crosses it. Whole
+//! restart and down stop it with everything else.
+//!
+//! up, restart and start run under the dispatch hold and then take the stack lock;
 //! down and a member stop take the stack lock only, so a wedged once step or
 //! an unrelated check never blocks them, and down cancels the operation it
 //! finds holding the slot. Every operation refuses a caller that runs under
@@ -17,8 +26,8 @@
 //! stops no published generation: those are stopped only with their
 //! replacement set, after preparation.
 //!
-//! Replacement, one shape for a full startup, heal, member restart and
-//! whole restart:
+//! Replacement, one shape for a full startup, heal, member restart, member
+//! start and whole restart:
 //! 1. refuse while once steps are unaccounted for, if a new instance starts;
 //! 2. check the set's prerequisites outside it, and that this slot may
 //!    claim every serve identity in it (`ownership`): no other stack
@@ -109,9 +118,13 @@ pub(crate) fn up(cx: &Context<'_>, stack: &str) -> Result<(), DevError> {
             Some(instance) => {
                 let unhealthy = unhealthy(&instance)?;
                 if unhealthy.is_empty() {
+                    let defaults = instance
+                        .members
+                        .values()
+                        .filter(|m| m.kind == Kind::Serve && !m.optional)
+                        .count();
                     cx.console.run_msg(&format!(
-                        "stack {stack}: every member is up ({} serving)",
-                        instance.reserved().count()
+                        "stack {stack}: every default member is up ({defaults} serving)"
                     ));
                     return Ok(());
                 }
@@ -156,20 +169,88 @@ pub(crate) fn restart(cx: &Context<'_>, stack: &str, member: Option<&str>) -> Re
             .instance()
             .cloned()
             .ok_or_else(|| DevError::Refused(format!("stack {stack} is not up")))?;
-        if instance.digest != plan.digest {
-            return Err(DevError::Refused(format!(
-                "stack {stack} is running a different declaration than brokkr.toml now \
-                 holds; restart the whole stack to apply it"
-            )));
-        }
-        if !instance.completed {
-            return Err(DevError::Refused(format!(
-                "stack {stack} never completed its startup; bring it up or restart it whole"
-            )));
-        }
+        compatible(&instance, &plan)?;
         once_or_serve(&instance, stack, member)?;
+        if instance.members[member].optional {
+            // Only start turns an optional member on: a restart replaces
+            // one found running, never one that is off or crashed.
+            let found = instance.members[member].published.as_ref();
+            match found.map(health).transpose()? {
+                Some(Health::Healthy) => {}
+                Some(Health::Unknown(why)) => return Err(cannot_judge(member, found, &why)),
+                Some(Health::Unready(why)) => return Err(lost_ready(stack, member, &why)),
+                Some(Health::Unhealthy(why)) => {
+                    return Err(DevError::Refused(format!(
+                        "optional member {member} of stack {stack} is {why}; restart replaces \
+                         only a running one, `brokkr stack start {stack} {member}` turns it on"
+                    )));
+                }
+                None => {
+                    return Err(DevError::Refused(format!(
+                        "optional member {member} of stack {stack} is off; `brokkr stack start \
+                         {stack} {member}` turns it on"
+                    )));
+                }
+            }
+        }
         let set = instance.restart_closure(&BTreeSet::from([member.to_owned()]));
         op.replace(&mut guard, Scope::Members(set))
+    })();
+    finish(cx.console, guard, result)
+}
+
+/// Turn optional member `member` on in a complete instance of this plan.
+/// One already serving is left as it is; one that is off, or whose
+/// generation has ended, is started through a member replacement, which
+/// checks its prerequisites and replays no once step. A generation that
+/// serves without its ready mark, or cannot be judged, refuses: it may be
+/// a live server a start must not stop.
+pub(crate) fn start(cx: &Context<'_>, stack: &str, member: &str) -> Result<(), DevError> {
+    serve::refuse_nested_start()?;
+    let plan = super::resolve(&cx.detection.config, stack)?;
+    let slot = slot(cx.detection, stack);
+    let store = Store::user().map_err(once::state_error)?;
+    refuse_descendant(&store, &slot)?;
+    let mut guard = store
+        .acquire(cx.console, &slot, OpKind::Start)
+        .map_err(once::state_error)?;
+    let result = (|| {
+        // Judged on the record before settling, so a refusal stops nothing.
+        let named = guard
+            .instance()
+            .ok_or_else(|| DevError::Refused(format!("stack {stack} is not up")))?;
+        once_or_serve(named, stack, member)?;
+        if !named.members[member].optional {
+            return Err(DevError::Refused(format!(
+                "member {member} of stack {stack} is not optional; `brokkr stack up {stack}` \
+                 starts every default member that is down"
+            )));
+        }
+        settle(cx.console, &mut guard)?;
+        let instance = guard
+            .instance()
+            .cloned()
+            .ok_or_else(|| DevError::Refused(format!("stack {stack} is not up")))?;
+        compatible(&instance, &plan)?;
+        let found = instance.members[member].published.as_ref();
+        match found.map(health).transpose()? {
+            Some(Health::Healthy) => {
+                cx.console
+                    .run_msg(&format!("stack {stack}: member {member} is already up"));
+                return Ok(());
+            }
+            Some(Health::Unknown(why)) => return Err(cannot_judge(member, found, &why)),
+            Some(Health::Unready(why)) => return Err(lost_ready(stack, member, &why)),
+            Some(Health::Unhealthy(why)) => {
+                cx.console
+                    .run_msg(&format!("stack {stack}: member {member} is {why}; replacing it"));
+            }
+            None => {}
+        }
+        Op::new(cx, &plan).replace(
+            &mut guard,
+            Scope::Members(BTreeSet::from([member.to_owned()])),
+        )
     })();
     finish(cx.console, guard, result)
 }
@@ -351,12 +432,14 @@ fn settle(console: &ConsoleSession, guard: &mut Guard<'_>) -> Result<(), DevErro
     Ok(())
 }
 
-/// The serve members of a complete instance that are not up, and why.
-/// What cannot be inspected refuses: nothing is launched over it.
+/// The default serve members of a complete instance that are not up, and
+/// why. An optional member is left as it is, running, stopped or crashed:
+/// only `start` turns one on. What cannot be inspected refuses: nothing is
+/// launched over it.
 fn unhealthy(instance: &Instance) -> Result<BTreeMap<String, String>, DevError> {
     let mut out = BTreeMap::new();
     for (name, member) in &instance.members {
-        if member.kind != Kind::Serve {
+        if member.kind != Kind::Serve || member.optional {
             continue;
         }
         let Some(token) = &member.published else {
@@ -365,18 +448,29 @@ fn unhealthy(instance: &Instance) -> Result<BTreeMap<String, String>, DevError> 
         };
         match health(token)? {
             Health::Healthy => {}
-            Health::Unhealthy(why) => {
+            Health::Unhealthy(why) | Health::Unready(why) => {
                 out.insert(name.clone(), why);
             }
-            Health::Unknown(why) => {
-                return Err(DevError::Refused(format!(
-                    "member {name} (serve id:{}) cannot be judged: {why}",
-                    token.as_str()
-                )));
-            }
+            Health::Unknown(why) => return Err(cannot_judge(name, Some(token), &why)),
         }
     }
     Ok(out)
+}
+
+/// A committed generation serving without the ready mark it had: a live
+/// server neither start nor restart stops.
+fn lost_ready(stack: &str, member: &str, why: &str) -> DevError {
+    DevError::Refused(format!(
+        "member {member} of stack {stack} is {why}, though it was ready when it started; \
+         inspect it, then stop it with `brokkr stack stop {stack} {member}`"
+    ))
+}
+
+fn cannot_judge(member: &str, token: Option<&RunToken>, why: &str) -> DevError {
+    DevError::Refused(format!(
+        "member {member} (serve id:{}) cannot be judged: {why}",
+        token.map_or("?", RunToken::as_str)
+    ))
 }
 
 fn health(token: &RunToken) -> Result<Health, DevError> {
@@ -444,10 +538,7 @@ impl<'a> Op<'a> {
         let stack = self.plan.stack.clone();
         let old = guard.instance().cloned();
         let (set, fresh) = match scope {
-            Scope::Startup => (
-                self.plan.members.keys().cloned().collect::<BTreeSet<_>>(),
-                Some(RunToken::try_mint()?),
-            ),
+            Scope::Startup => (startup_set(self.plan), Some(RunToken::try_mint()?)),
             Scope::Members(set) => (set, None),
         };
         // 1.
@@ -460,13 +551,13 @@ impl<'a> Op<'a> {
         }
         // 2.
         self.check_external(old.as_ref(), &set)?;
-        // Before any build: every serve identity the set claims must be
-        // this slot's to claim. `serve::prepare` repeats it decisively.
+        // Before any build: every serve identity the operation claims must
+        // be this slot's to claim. Under the global hold the answer holds
+        // through `begin_instance`, since only claim-adding starts hold it.
+        // `serve::prepare` repeats it decisively for what it launches.
         let root = self.cx.detection.project_root.as_path();
-        for member in &set {
-            if matches!(self.plan.members[member].kind, MemberKind::Serve { .. }) {
-                super::ownership::admit(root, member, Some(&stack))?;
-            }
+        for member in claimed(self.plan, &set, fresh.is_some()) {
+            super::ownership::admit(root, member, Some(&stack))?;
         }
         // 3.
         let instance_id = fresh
@@ -559,7 +650,9 @@ impl<'a> Op<'a> {
         // 8.
         once::cancelled(guard)?;
         for (member, token) in launched.iter() {
-            if let Health::Unhealthy(why) | Health::Unknown(why) = health(token)? {
+            if let Health::Unhealthy(why) | Health::Unready(why) | Health::Unknown(why) =
+                health(token)?
+            {
                 return Err(DevError::Refused(format!(
                     "member {member} is no longer up ({why}); the replacement is not committed"
                 )));
@@ -751,6 +844,50 @@ impl<'a> Op<'a> {
     }
 }
 
+/// What a startup launches: every member but the optional ones, which a
+/// new instance records and reserves but leaves off.
+fn startup_set(plan: &Plan) -> BTreeSet<String> {
+    plan.members
+        .iter()
+        .filter(|(_, member)| !member.kind.is_optional())
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// The serve identities an operation must be admitted to: a new instance
+/// claims every serve in the plan, optional ones included, since it
+/// reserves them without launching them and no prepare would check them;
+/// a member replacement claims its set's.
+fn claimed<'p>(plan: &'p Plan, set: &'p BTreeSet<String>, fresh: bool) -> Vec<&'p str> {
+    let names: Box<dyn Iterator<Item = &String>> = if fresh {
+        Box::new(plan.members.keys())
+    } else {
+        Box::new(set.iter())
+    };
+    names
+        .filter(|name| matches!(plan.members[*name].kind, MemberKind::Serve { .. }))
+        .map(String::as_str)
+        .collect()
+}
+
+/// A member operation needs the instance a complete startup of this very
+/// declaration made.
+fn compatible(instance: &Instance, plan: &Plan) -> Result<(), DevError> {
+    let stack = &plan.stack;
+    if instance.digest != plan.digest {
+        return Err(DevError::Refused(format!(
+            "stack {stack} is running a different declaration than brokkr.toml now \
+             holds; restart the whole stack to apply it"
+        )));
+    }
+    if !instance.completed {
+        return Err(DevError::Refused(format!(
+            "stack {stack} never completed its startup; bring it up or restart it whole"
+        )));
+    }
+    Ok(())
+}
+
 /// The members of `set` in the plan's startup order.
 fn in_order<'p>(plan: &'p Plan, set: &'p BTreeSet<String>) -> impl Iterator<Item = &'p str> {
     plan.order
@@ -908,6 +1045,111 @@ mod tests {
         );
         let raw = std::ffi::OsString::from_vec(b"/p/\xff".to_vec());
         assert!(utf8_args("m", vec![raw]).is_err());
+    }
+
+    const WATCHED: &str = "project = \"p\"\n[program.tool]\ncommand = [\"tool\"]\n\
+        [stack.dev.layout]\nprogram = \"tool\"\nkind = \"once\"\n\
+        [stack.dev.mock]\nprogram = \"tool\"\nkind = \"serve\"\nafter = [\"layout\"]\n\
+        [stack.dev.daemon]\nprogram = \"tool\"\nkind = \"serve\"\nrestarts_with = [\"mock\"]\n\
+        [stack.dev.watcher]\nprogram = \"tool\"\nkind = \"serve\"\nafter = [\"daemon\"]\n";
+
+    fn plan(optional: bool) -> Plan {
+        let body = if optional {
+            format!("{WATCHED}optional = true\n")
+        } else {
+            WATCHED.to_owned()
+        };
+        let table: toml::Table = toml::from_str(&body).unwrap();
+        let config = crate::config::parse_table_for_tests(&table).unwrap();
+        super::super::resolve(&config, "dev").unwrap()
+    }
+
+    /// The instance a startup of `plan` records, every token absent.
+    fn recorded(plan: &Plan, completed: bool) -> Instance {
+        let members = plan
+            .members
+            .iter()
+            .map(|(name, member)| {
+                let restarts_with = match &member.kind {
+                    MemberKind::Serve { restarts_with, .. } => restarts_with.clone(),
+                    MemberKind::Once => BTreeSet::new(),
+                };
+                let kind = match member.kind {
+                    MemberKind::Once => Kind::Once,
+                    MemberKind::Serve { .. } => Kind::Serve,
+                };
+                let recorded = super::super::state::Member {
+                    kind,
+                    after: member.prerequisites.clone(),
+                    restarts_with,
+                    optional: member.kind.is_optional(),
+                    planned: None,
+                    published: None,
+                };
+                (name.clone(), recorded)
+            })
+            .collect();
+        Instance {
+            id: RunToken::mint().unwrap(),
+            digest: plan.digest.clone(),
+            completed,
+            members,
+        }
+    }
+
+    fn names(items: &[&str]) -> BTreeSet<String> {
+        items.iter().map(|&n| n.to_owned()).collect()
+    }
+
+    #[test]
+    fn a_startup_launches_the_defaults_and_claims_every_serve_name() {
+        let plan = plan(true);
+        let startup = startup_set(&plan);
+        assert_eq!(startup, names(&["daemon", "layout", "mock"]));
+        // The off watcher's name is claimed with the rest, the once step's
+        // is no serve identity.
+        assert_eq!(
+            claimed(&plan, &startup, true),
+            ["daemon", "mock", "watcher"]
+        );
+        // A member replacement claims only its own set.
+        let watcher = names(&["watcher"]);
+        assert_eq!(claimed(&plan, &watcher, false), ["watcher"]);
+        // Without the flag the watcher is a default member.
+        assert!(startup_set(&self::plan(false)).contains("watcher"));
+    }
+
+    #[test]
+    fn no_restart_closure_reaches_an_optional_member() {
+        let plan = plan(true);
+        let mut instance = recorded(&plan, true);
+        for live in [false, true] {
+            instance.members.get_mut("watcher").unwrap().published =
+                live.then(|| RunToken::mint().unwrap());
+            for seed in ["mock", "daemon"] {
+                let closure = instance.restart_closure(&names(&[seed]));
+                assert!(!closure.contains("watcher"), "{seed} live={live}");
+            }
+            assert_eq!(
+                instance.restart_closure(&names(&["watcher"])),
+                names(&["watcher"])
+            );
+        }
+    }
+
+    #[test]
+    fn a_member_operation_needs_a_complete_instance_of_this_declaration() {
+        let optional = plan(true);
+        compatible(&recorded(&optional, true), &optional).unwrap();
+        // Turning the flag on or off is a changed declaration.
+        let error = compatible(&recorded(&plan(false), true), &optional)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("different declaration"), "{error}");
+        let error = compatible(&recorded(&optional, false), &optional)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("never completed"), "{error}");
     }
 
     #[test]

@@ -39,7 +39,7 @@ pub(super) fn run(
     }
     validate_before_dispatch(&cli.command)?;
     if let Command::Stack(stack) = &cli.command {
-        // Listing, down and member stop act on recorded state alone: no
+        // Listing, down, member stop and forget act on recorded state alone: no
         // state root, project state, lock or log, so a deleted checkout or
         // a broken config cannot strand a stack.
         if stack.reads_no_config() {
@@ -310,7 +310,9 @@ pub(super) fn run(
         Command::Stack(stack) => crate::stack::cli::run_locked(
             console,
             lock.as_ref()
-                .ok_or_else(|| DevError::Internal("stack up and restart hold the lock".into()))?,
+                .ok_or_else(|| {
+                    DevError::Internal("stack up, restart and start hold the lock".into())
+                })?,
             stack,
             require_detection(detection)?,
         ),

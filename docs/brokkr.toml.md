@@ -947,6 +947,21 @@ A member takes these keys:
 - **`restarts_with`**: serve only, and naming serves only. Restarting or
   stopping a named member restarts or stops this one too, transitively. It
   implies `after`.
+- **`optional`**: serve only, default `false`. The member stays off until
+  `brokkr stack start NAME MEMBER` turns it on; a startup reserves its name
+  but doesn't build or launch it, and a heal leaves it alone. It may take
+  `after`, but not `restarts_with`, and no member may name it in `after` or
+  `restarts_with`. A watcher that takes queued work as soon as it runs is
+  the case it is for:
+
+  ```toml
+  [stack.dev.runner]
+  program = "runner"
+  kind = "serve"
+  args = ["watch"]
+  after = ["actionsd"]
+  optional = true
+  ```
 
 The member name is the serve's name, so `[stack.dev.actionsd]` serves as
 `actionsd` in its project. Stack and member names are 1 to 64 ASCII
@@ -963,7 +978,9 @@ literal.
 
 These are load errors: an unknown key, a key the member's kind doesn't
 take, a missing program, an `after` or `restarts_with` naming a member that
-doesn't exist or itself, `restarts_with` naming a once step, a cycle
+doesn't exist or itself, `restarts_with` naming a once step, `optional =
+true` on a once step or with a nonempty `restarts_with`, `after` or
+`restarts_with` naming an optional member, a cycle
 through `after` and `restarts_with` (the error names it), and a
 `{peer:TARGET}` that is unclosed or names no selected peer. `stack` is reserved: there is no
 host section of that name.

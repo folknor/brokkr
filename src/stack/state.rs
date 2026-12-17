@@ -122,6 +122,8 @@ pub(crate) enum OpKind {
     Down,
     /// A member stop that propagates through the restart closure.
     Stop,
+    /// Turning an optional member on.
+    Start,
 }
 
 impl OpKind {
@@ -132,6 +134,7 @@ impl OpKind {
             Self::Restart => "restart",
             Self::Down => "down",
             Self::Stop => "member stop",
+            Self::Start => "member start",
         }
     }
 }
@@ -237,6 +240,10 @@ pub(crate) struct Member {
     pub(crate) after: BTreeSet<String>,
     /// Serve members whose restart restarts this one.
     pub(crate) restarts_with: BTreeSet<String>,
+    /// A serve only `brokkr stack start` launches. Absent in a record
+    /// written before optional members existed, which had none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) optional: bool,
     /// A generation recorded before its intent is published, so a killed
     /// controller never leaves a member the stack cannot find.
     #[serde(default, with = "opt_token", skip_serializing_if = "Option::is_none")]
@@ -360,6 +367,16 @@ fn validate_instance(instance: &Instance) -> Result<(), String> {
         if !member.restarts_with.is_subset(&member.after) {
             return Err(format!(
                 "member {name} restarts with a member it does not start after"
+            ));
+        }
+        if member.optional && (member.kind != Kind::Serve || !member.restarts_with.is_empty()) {
+            return Err(format!(
+                "member {name} is optional, which only a serve without restart edges can be"
+            ));
+        }
+        if let Some(edge) = member.after.iter().find(|edge| members[*edge].optional) {
+            return Err(format!(
+                "member {name} starts after {edge}, an optional member"
             ));
         }
         let serves =
@@ -1152,6 +1169,7 @@ impl Guard<'_> {
                     kind,
                     after: member.prerequisites.clone(),
                     restarts_with,
+                    optional: member.kind.is_optional(),
                     planned: None,
                     published: None,
                 };
@@ -1211,13 +1229,25 @@ impl Guard<'_> {
             }
             if complete {
                 let instance = record.instance.as_mut().ok_or("no instance to complete")?;
-                if let Some((name, _)) = instance.members.iter().find(|(_, member)| {
-                    member.kind == Kind::Serve
-                        && (member.published.is_none() || member.planned.is_some())
-                }) {
-                    return Err(format!(
-                        "member {name} has no single published generation, so the startup is not complete"
-                    ));
+                // A startup launches every default serve and no optional
+                // one: anything else certifies a startup that never ran.
+                for (name, member) in &instance.members {
+                    if member.kind != Kind::Serve {
+                        continue;
+                    }
+                    if member.optional {
+                        if member.published.is_some() || member.planned.is_some() {
+                            return Err(format!(
+                                "optional member {name} has a generation, which a startup never \
+                                 launches"
+                            ));
+                        }
+                    } else if member.published.is_none() || member.planned.is_some() {
+                        return Err(format!(
+                            "member {name} has no single published generation, so the startup is \
+                             not complete"
+                        ));
+                    }
                 }
                 instance.completed = true;
             }
@@ -1887,6 +1917,7 @@ mod tests {
             kind: Kind::Serve,
             after: after.iter().map(|s| (*s).to_owned()).collect(),
             restarts_with: BTreeSet::new(),
+            optional: false,
             planned: None,
             published: None,
         };
@@ -1909,5 +1940,118 @@ mod tests {
         instance.members.get_mut("a").unwrap().published = Some(token.clone());
         instance.members.get_mut("b").unwrap().planned = Some(token);
         assert!(validate_instance(&instance).unwrap_err().contains("twice"));
+
+        // Nothing starts after an optional member, and only a serve
+        // without restart edges is one.
+        instance.members.get_mut("a").unwrap().published = None;
+        instance.members.get_mut("b").unwrap().planned = None;
+        instance.members.get_mut("b").unwrap().optional = true;
+        assert!(validate_instance(&instance).unwrap_err().contains("optional"));
+        instance.members.get_mut("a").unwrap().after.clear();
+        validate_instance(&instance).unwrap();
+        instance.members.get_mut("b").unwrap().kind = Kind::Once;
+        assert!(validate_instance(&instance).unwrap_err().contains("optional"));
+    }
+
+    fn optional_plan() -> Plan {
+        let table: toml::Table = toml::from_str(
+            "project = \"p\"\n[program.tool]\ncommand = [\"tool\"]\n\
+             [stack.dev.daemon]\nprogram = \"tool\"\nkind = \"serve\"\n\
+             [stack.dev.watcher]\nprogram = \"tool\"\nkind = \"serve\"\n\
+             after = [\"daemon\"]\noptional = true\n",
+        )
+        .unwrap();
+        let config = crate::config::parse_table_for_tests(&table).unwrap();
+        super::super::resolve(&config, "dev").unwrap()
+    }
+
+    /// An optional member is recorded and reserved, a startup completes
+    /// without it and refuses to complete with it, and a member start
+    /// later commits it without touching completion.
+    #[test]
+    fn an_optional_member_is_reserved_but_outside_the_startup() {
+        let console = &ConsoleSession::new();
+        let store = store("optional");
+        let slot = slot("/r");
+        let set = |names: &[&str]| names.iter().map(|&n| n.to_owned()).collect::<BTreeSet<_>>();
+        let mut guard = store.acquire(console, &slot, OpKind::Up).unwrap();
+        guard
+            .begin_instance(&optional_plan(), RunToken::mint().unwrap())
+            .unwrap();
+        let instance = guard.instance().unwrap();
+        assert!(instance.members["watcher"].optional);
+        assert_eq!(
+            instance.reserved().collect::<Vec<_>>(),
+            ["daemon", "watcher"]
+        );
+        let daemon = RunToken::mint().unwrap();
+        let early = RunToken::mint().unwrap();
+        guard.plan("daemon", &daemon).unwrap();
+        guard.plan("watcher", &early).unwrap();
+        assert!(
+            guard.commit(&set(&["daemon", "watcher"]), true).is_err(),
+            "a startup never launches an optional member"
+        );
+        guard.forget("watcher", &early).unwrap();
+        guard.commit(&set(&["daemon"]), true).unwrap();
+        assert!(guard.instance().unwrap().completed);
+        let watcher = RunToken::mint().unwrap();
+        guard.plan("watcher", &watcher).unwrap();
+        guard.commit(&set(&["watcher"]), false).unwrap();
+        guard.finish().unwrap();
+
+        // The flag survives a round trip and is omitted when false.
+        let record = store.read(&slot).unwrap().unwrap();
+        let members = &record.instance.as_ref().unwrap().members;
+        assert!(members["watcher"].optional);
+        assert_eq!(members["watcher"].published.as_ref(), Some(&watcher));
+        let json = String::from_utf8(serde_json::to_vec(&members["daemon"]).unwrap()).unwrap();
+        assert!(!json.contains("optional"), "{json}");
+    }
+
+    /// A start killed before its commit leaves the watcher planned, which
+    /// the next acquirer's settle stops; one killed after it leaves the
+    /// watcher published, the operator's start having taken effect.
+    #[test]
+    fn an_interrupted_start_is_planned_before_its_commit_and_published_after() {
+        let console = &ConsoleSession::new();
+        let store = store("interrupted_start");
+        let slot = slot("/r");
+        let set = |names: &[&str]| names.iter().map(|&n| n.to_owned()).collect::<BTreeSet<_>>();
+        let mut guard = store.acquire(console, &slot, OpKind::Up).unwrap();
+        guard
+            .begin_instance(&optional_plan(), RunToken::mint().unwrap())
+            .unwrap();
+        guard.plan("daemon", &RunToken::mint().unwrap()).unwrap();
+        guard.commit(&set(&["daemon"]), true).unwrap();
+        guard.finish().unwrap();
+
+        let first = RunToken::mint().unwrap();
+        let mut start = store.acquire(console, &slot, OpKind::Start).unwrap();
+        start.plan("watcher", &first).unwrap();
+        drop(start);
+        let next = store.acquire(console, &slot, OpKind::Up).unwrap();
+        assert_eq!(next.interrupted().unwrap().kind, OpKind::Start);
+        let watcher = &next.instance().unwrap().members["watcher"];
+        assert_eq!(
+            (watcher.planned.as_ref(), watcher.published.as_ref()),
+            (Some(&first), None)
+        );
+        drop(next);
+
+        let mut start = store.acquire(console, &slot, OpKind::Start).unwrap();
+        start.forget("watcher", &first).unwrap();
+        let second = RunToken::mint().unwrap();
+        start.plan("watcher", &second).unwrap();
+        start.commit(&set(&["watcher"]), false).unwrap();
+        drop(start);
+        let next = store.acquire(console, &slot, OpKind::Up).unwrap();
+        let instance = next.instance().unwrap();
+        assert!(instance.completed);
+        let watcher = &instance.members["watcher"];
+        assert_eq!(
+            (watcher.planned.as_ref(), watcher.published.as_ref()),
+            (None, Some(&second))
+        );
     }
 }

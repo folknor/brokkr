@@ -59,7 +59,20 @@ pub enum MemberKind {
         /// Serve members whose restart restarts this one. Each also orders
         /// this one's startup.
         restarts_with: BTreeSet<String>,
+        /// Off until `brokkr stack start` turns it on: a startup reserves
+        /// its name but neither builds nor launches it, and a heal leaves
+        /// it alone. No member names an optional one in `after` or
+        /// `restarts_with`, and it has no `restarts_with` of its own, so no
+        /// restart closure reaches it from a default member or leaves it.
+        optional: bool,
     },
+}
+
+impl MemberKind {
+    /// Whether this is a serve that only `brokkr stack start` launches.
+    pub fn is_optional(&self) -> bool {
+        matches!(self, Self::Serve { optional: true, .. })
+    }
 }
 
 /// A serve member's ready text and how long a start waits for it, default
@@ -165,6 +178,8 @@ struct MemberRaw {
     grace: Option<u64>,
     #[serde(default)]
     restarts_with: Vec<String>,
+    #[serde(default)]
+    optional: bool,
 }
 
 /// Decode and validate `[stack]` against the decoded programs.
@@ -232,6 +247,12 @@ fn parse_stack(
                          only a serve restarts"
                     )));
                 }
+                if target.kind.is_optional() {
+                    return Err(DevError::Config(format!(
+                        "{at} {key} names {other:?}, an optional member; nothing may \
+                         start after or restart with a member that is off until started"
+                    )));
+                }
             }
         }
     }
@@ -272,6 +293,7 @@ fn parse_member(
                 (raw.ready_timeout.is_some(), "ready_timeout"),
                 (raw.grace.is_some(), "grace"),
                 (!restarts_with.is_empty(), "restarts_with"),
+                (raw.optional, "optional"),
             ] {
                 if set {
                     return Err(refuse(format!(
@@ -287,6 +309,13 @@ fn parse_member(
             }
             if raw.ready.as_deref().is_some_and(str::is_empty) {
                 return Err(refuse("ready is empty".into()));
+            }
+            if raw.optional && !restarts_with.is_empty() {
+                return Err(refuse(
+                    "is optional and sets restarts_with; an optional member restarts only \
+                     on its own"
+                        .into(),
+                ));
             }
             let grace = match raw.grace {
                 None => crate::serve::DEFAULT_GRACE,
@@ -307,6 +336,7 @@ fn parse_member(
                 }),
                 grace,
                 restarts_with,
+                optional: raw.optional,
             }
         }
     };
@@ -509,6 +539,19 @@ mod tests {
                 serve("after = [\"b\"]") + b + "restarts_with = [\"a\"]\n",
                 "cycle: a -> b -> a",
             ),
+            (once("optional = true"), "only a serve"),
+            (
+                serve("optional = true\nrestarts_with = [\"b\"]") + b,
+                "restarts only on its own",
+            ),
+            (
+                serve("after = [\"b\"]") + b + "optional = true\n",
+                "an optional member",
+            ),
+            (
+                serve("restarts_with = [\"b\"]") + b + "optional = true\n",
+                "an optional member",
+            ),
             (serve("env = { BROKKR_SERVE = \"1\" }"), "brokkr's own"),
             (serve("env = { \"A=B\" = \"1\" }"), "nonempty without"),
             (serve("args = [\"{peer:helper}\"]"), "names no with target"),
@@ -534,6 +577,26 @@ mod tests {
             let message = refusal(&body);
             assert!(message.contains(needle), "{body}: {message}");
         }
+    }
+
+    #[test]
+    fn an_optional_serve_starts_after_defaults_and_nothing_names_it() {
+        let parsed = stacks(
+            "[stack.dev.daemon]\nprogram = \"tool\"\nkind = \"serve\"\n\
+             [stack.dev.watcher]\nprogram = \"tool\"\nkind = \"serve\"\n\
+             after = [\"daemon\"]\noptional = true\n",
+        )
+        .unwrap();
+        let dev = &parsed["dev"];
+        assert_eq!(dev.order, ["daemon", "watcher"]);
+        assert!(dev.members["watcher"].kind.is_optional());
+        assert!(!dev.members["daemon"].kind.is_optional());
+        // `optional = false` is the default spelled out.
+        let explicit = stacks(
+            "[stack.dev.daemon]\nprogram = \"tool\"\nkind = \"serve\"\noptional = false\n",
+        )
+        .unwrap();
+        assert!(!explicit["dev"].members["daemon"].kind.is_optional());
     }
 
     #[test]

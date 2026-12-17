@@ -1,7 +1,7 @@
 //! `brokkr stack`: the stack lifecycle commands and the grouped listing.
 //!
-//! `up` and `restart` run under the dispatch hold with the project's
-//! config. The listing, `down` and member `stop` read no config: they act on
+//! `up`, `restart` and `start` run under the dispatch hold with the
+//! project's config. The listing, `down` and member `stop` read no config: they act on
 //! the per-user stack records and the serve registry alone, so a deleted
 //! checkout or a broken `brokkr.toml` cannot strand a stack. Their selector
 //! is a stack name at the current state root, or `key:KEY`, a slot's file
@@ -35,7 +35,7 @@ pub(crate) enum Listing {
     Stacks,
 }
 
-/// `stack up` and `stack restart`, under the dispatch hold.
+/// `stack up`, `stack restart` and `stack start`, under the dispatch hold.
 pub(crate) fn run_locked(
     console: &ConsoleSession,
     lock: &LockGuard,
@@ -50,6 +50,7 @@ pub(crate) fn run_locked(
     match &cmd.action {
         Some(StackAction::Up { stack }) => ops::up(&cx, stack),
         Some(StackAction::Restart { stack, member }) => ops::restart(&cx, stack, member.as_deref()),
+        Some(StackAction::Start { stack, member }) => ops::start(&cx, stack, member),
         _ => Err(DevError::Internal(
             "a stack mode that reads no config reached the locked path".into(),
         )),
@@ -69,7 +70,7 @@ pub(crate) fn run_unlocked(
         Some(StackAction::Forget { stack, operation }) => {
             return forget(console, stack, operation, detection);
         }
-        Some(StackAction::Up { .. } | StackAction::Restart { .. }) => {
+        Some(StackAction::Up { .. } | StackAction::Restart { .. } | StackAction::Start { .. }) => {
             return Err(DevError::Internal(
                 "a stack mode that reads config reached the unlocked path".into(),
             ));
@@ -372,7 +373,16 @@ fn render_slot(
             continue;
         }
         if member.planned.is_none() && member.published.is_none() {
-            lines.push(format!("  {name}: down"));
+            if !member.optional {
+                lines.push(format!("  {name}: down"));
+            } else if instance.completed {
+                lines.push(format!(
+                    "  {name}: off (optional; `brokkr stack start {} {name}`)",
+                    record.stack
+                ));
+            } else {
+                lines.push(format!("  {name}: off (optional)"));
+            }
             continue;
         }
         for (token, what) in [
