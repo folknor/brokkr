@@ -34,6 +34,7 @@ use crate::output::ConsoleSession;
 ///   when both are set.
 /// - `install_profile` - the profile `install` alone defaults to, so a
 ///   project can run dev and install release with no flag to remember.
+/// - `install_enabled` - `false` refuses `brokkr install` outright.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct BinConfig {
@@ -61,9 +62,19 @@ pub struct BinConfig {
     /// them. Unset means `gate`. Only meaningful alongside `install`, and
     /// only without a `[member_check]` table, which supersedes it.
     pub install_feature_check: Option<Cadence>,
+    /// `false` turns `brokkr install` off for the project: it refuses before
+    /// building or running any step, and `--names` lists nothing. Unset
+    /// means enabled. The selection keys stay valid beside it, so `check`'s
+    /// install feature gate is unaffected.
+    pub install_enabled: Option<bool>,
 }
 
 impl BinConfig {
+    /// Whether `install_enabled = false` turns `brokkr install` off.
+    pub fn install_disabled(&self) -> bool {
+        self.install_enabled == Some(false)
+    }
+
     /// Whether `install` or `install_paths` names packages, so the sole-bin
     /// fallback does not apply.
     pub fn selects_install(&self) -> bool {

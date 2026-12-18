@@ -753,6 +753,13 @@ warnings, build-script `cargo::warning` lines and cargo's own warnings,
 a `PATH` hint among them,
 and nothing of cargo's progress.
 
+A project whose composed config has `[bin] install_enabled = false` is
+refused before the lock is taken, so nothing builds and no `[[install]]`
+step runs, whether its packages are
+named or left to the sole-bin fallback, and no profile flag overrides it.
+`install --names` then prints nothing and exits 0. `check`, `build`, `run`,
+`serve` and `stack` are unaffected.
+
 ### Build stamp
 
 Every bin `install` installs has the commit it was built from in it, so you
@@ -891,7 +898,8 @@ per line on stdout, for the same packages, and stops. It builds nothing.
 In a configured tree, brokkr takes the global lock for the listing when
 `disable_toolchain` or `strip_rustflags` is active, or when it needs to recover
 an interrupted edit to the toolchain pin or Cargo config. The lock's
-free-space check applies in those cases.
+free-space check applies in those cases. A project with `install_enabled =
+false` gets an empty listing before any of that.
 
 brokkr lists a bin when the package's default features enable each of its
 `required-features`, following only the package's own feature table, since
@@ -981,7 +989,8 @@ install_except = ["app-sandboxed"]
 ```
 
 `install` and `install --names` resolve the same selection, and so does the
-install gate `brokkr check` runs.
+install gate `brokkr check` runs. Under `install_enabled = false` the check
+gate still uses the configured selection.
 
 ### Post-install steps
 

@@ -47,6 +47,11 @@ pub(super) fn run(
         }
         require_detection(detection)?;
     }
+    // Before project state, the run log, the lock or tree policy, so none of
+    // them can mask the refusal and the empty listing needs no Cargo metadata.
+    if let Some(answer) = install_opt_out(&cli.command, detection.map(|d| &d.config)) {
+        return answer;
+    }
     let run = match &cli.command {
         Command::Run(command) => Some(RunRequest::resolve(console, command, detection)?),
         _ => None,
@@ -862,10 +867,70 @@ fn run_project(
     }
 }
 
+/// `[bin] install_enabled = false`'s answer to an install command, or `None`
+/// to dispatch normally: `--names` lists nothing, `install` is refused
+/// whatever its profile flags.
+fn install_opt_out(
+    command: &Command,
+    config: Option<&crate::config::DevConfig>,
+) -> Option<Result<(), DevError>> {
+    let Command::Install(install) = command else {
+        return None;
+    };
+    let bin = config.and_then(|c| c.bin.as_ref());
+    if !bin.is_some_and(crate::config::BinConfig::install_disabled) {
+        return None;
+    }
+    Some(if install.names {
+        Ok(())
+    } else {
+        runnables::require_install_enabled(bin)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::Parser;
+
+    /// Loaded through the config parser, an opted-out project is answered
+    /// for an explicit selection and for the sole-bin fallback alike, and
+    /// every other command or project dispatches normally.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn install_opt_out_answers_install_and_names_only() {
+        let load = |bin: &str| -> crate::config::DevConfig {
+            let table: toml::Table = toml::from_str(&format!("[bin]\n{bin}")).unwrap();
+            crate::config::parse_table_for_tests(&table).unwrap()
+        };
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(["brokkr"].into_iter().chain(args.iter().copied()))
+                .unwrap()
+                .command
+        };
+        for bin in [
+            "install_enabled = false\ninstall = [\"tool\"]",
+            "install_enabled = false\ninstall_paths = [\"bins/*\"]",
+            "install_enabled = false",
+        ] {
+            let config = load(bin);
+            for args in [&["install"][..], &["install", "--release"], &["install", "--debug"]] {
+                let answer = install_opt_out(&parse(args), Some(&config));
+                let err = answer.unwrap().unwrap_err().to_string();
+                assert!(err.contains("install_enabled = false"), "{bin} {args:?}: {err}");
+            }
+            assert!(matches!(
+                install_opt_out(&parse(&["install", "--names"]), Some(&config)),
+                Some(Ok(()))
+            ));
+            assert!(install_opt_out(&parse(&["wc"]), Some(&config)).is_none());
+        }
+        for bin in ["install_enabled = true", "install = [\"tool\"]"] {
+            let config = load(bin);
+            assert!(install_opt_out(&parse(&["install"]), Some(&config)).is_none());
+        }
+        assert!(install_opt_out(&parse(&["install"]), None).is_none());
+    }
 
     #[test]
     fn queries_and_previews_skip_project_state_setup() -> Result<(), clap::Error> {

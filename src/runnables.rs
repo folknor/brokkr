@@ -1155,6 +1155,19 @@ fn select_install_packages(
     Ok((selected, workspace_root))
 }
 
+/// Refuse `brokkr install` for a project whose `[bin] install_enabled` is
+/// `false`, whatever its selection keys say. Dispatch calls it before the
+/// lock, and answers `install --names` with an empty listing instead.
+pub fn require_install_enabled(cfg: Option<&BinConfig>) -> Result<(), DevError> {
+    if cfg.is_some_and(BinConfig::install_disabled) {
+        return Err(DevError::Refused(
+            "[bin] install_enabled = false - this project is not installed with brokkr install"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// `brokkr install --names`: the bin names `install` installs, one per line
 /// on stdout, in package order. Dispatch handles the tree policy needed for
 /// metadata. A package whose bins brokkr cannot name refuses the whole listing:

@@ -813,6 +813,12 @@ The keys:
 - **`install_feature_check`**: when `brokkr check` compiles the `install`
   packages' bins under package-mode feature unification. See
   "install_feature_check" below.
+- **`install_enabled`**: `false` in the composed config turns `brokkr
+  install` off for the project: it refuses before building, and `install
+  --names` lists nothing. Unset or `true` changes nothing, and a
+  higher-precedence include or the project file can override an included
+  `false` (see `include` above). The selection keys stay valid
+  beside it, and `check` still reads them (`brokkr man run install`).
 
 **profile.** `profile` wins over `debug` when both are set, with a warning,
 since `include` composition can leave both set from different layers.
