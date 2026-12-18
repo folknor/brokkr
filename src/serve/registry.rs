@@ -93,6 +93,10 @@ pub(crate) struct Intent {
     /// The server's SIGTERM grace before its group is SIGKILLed.
     #[serde(with = "grace_millis")]
     pub(crate) grace: Duration,
+    /// Where a stop's first SIGTERM goes. A record without the key, legacy
+    /// ones included, signals the group, as every serve did before it.
+    #[serde(default, skip_serializing_if = "super::KillMode::is_group")]
+    pub(crate) kill_mode: super::KillMode,
     /// The launcher's boot and PID and time namespaces: where the recorded
     /// identities mean what they say, and the only place a carrier scan can
     /// see the generation's processes.
@@ -228,6 +232,7 @@ impl Intent {
             exec: None,
             cwd: path("cwd")?,
             grace: Duration::from_millis(take("grace_ms")?.parse().ok()?),
+            kill_mode: super::KillMode::Group,
             host: ProcessScope::read(&identity)?,
             launched: match take("launched")?.as_str() {
                 "-" => None,
@@ -927,6 +932,7 @@ mod tests {
             worktrees: Vec::new(),
             cwd: "/r".into(),
             grace: Duration::from_millis(5000),
+            kill_mode: crate::serve::KillMode::Group,
             host: HostScope::new(
                 crate::process::BootId::new("b").unwrap(),
                 crate::process::NsInode::new(1),
@@ -953,6 +959,26 @@ mod tests {
         };
         let decoded = Intent::decode(&serde_json::to_vec(&tagged).unwrap(), &tagged.token).unwrap();
         assert_eq!(decoded, tagged);
+    }
+
+    /// A group stop is written as no key, so a record from before the key
+    /// decodes as one, and mixed round-trips.
+    #[test]
+    fn kill_mode_is_omitted_for_group_and_round_trips_mixed() {
+        let plain = intent(Path::new("/r"));
+        let bytes = serde_json::to_vec(&plain).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("kill_mode"));
+        assert_eq!(
+            Intent::decode(&bytes, &plain.token).unwrap().kill_mode,
+            crate::serve::KillMode::Group
+        );
+        let mixed = Intent {
+            kill_mode: crate::serve::KillMode::Mixed,
+            ..plain
+        };
+        let bytes = serde_json::to_vec(&mixed).unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("\"kill_mode\":\"mixed\""));
+        assert_eq!(Intent::decode(&bytes, &mixed.token).unwrap(), mixed);
     }
 
     #[test]

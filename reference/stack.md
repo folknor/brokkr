@@ -39,20 +39,35 @@ stack into a `Plan` on demand, without a console. Per member the plan has
 the program selection after `command.SUB` on the fixed args plus the
 member's, the effective profile, the peers in slot order, the fixed args
 apart from the member's (only the member's expand `{peer:TARGET}`), the env
-unexpanded, and the kind with defaults applied.
+unexpanded, its `env_private` claims and the variables every other member
+claims (`env_excluded`), and the kind with defaults applied.
 
 The `PlanDigest` is a versioned, length-prefixed xxh3-128 over exactly that
 resolved declaration, prerequisites taken as `after` together with
 `restarts_with`, so a redundant `after` doesn't move it. An optional serve
 is its own kind tag rather than a new field, so a declaration without one
-keeps the digest it had before optional members existed. It excludes startup
+keeps the digest it had before optional members existed. A plan that claims
+no private variable and sets no `kill_mode = "mixed"` is encoded as v2,
+byte for byte what it was before either existed; one that does is v3, which
+adds each member's claims and each serve's kill mode. The exclusions follow
+from the claims, so they are not encoded. It excludes startup
 order, executable bytes, the inherited environment and input files. The
 record never stores the plan; it stores the digest and its own projection.
 
 Settled at load: member `env` refuses every `BROKKR_` key; `{peer:TARGET}`
 names a with target of the member's own selection, chosen on the args as
 written; two stacks may declare the same serve identity, which ownership
-arbitrates live.
+arbitrates live; a private variable has one owner in its stack, no other
+member's `env` assigns it, and it is neither a `BROKKR_` nor a jobserver
+name, since a once step gets those back after filtering.
+
+Exclusion applies per launch, to copies: the server or step's base and each
+peer's own record are filtered before the member's env is added, and a
+command member's before its executable is looked up on the final `PATH`.
+The probe cache `Builds` shares between members is never filtered, so the
+result does not depend on launch order. Every stack serve's supervisor is
+spawned without any of the stack's claimed names, the owner's included,
+since the supervisor starts its server from the saved environment.
 
 ## State
 

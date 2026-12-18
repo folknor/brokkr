@@ -826,6 +826,12 @@ pub(crate) struct ServeCmd {
     )]
     pub(crate) grace: Option<u64>,
 
+    /// Where a stop's first SIGTERM goes: group, the server's whole process
+    /// group, or mixed, the server alone, so children it drains keep running
+    /// until it exits. The grace and the final group SIGKILL are the same.
+    #[arg(long, value_enum, value_name = "MODE", requires = "target")]
+    pub(crate) kill_mode: Option<crate::serve::KillMode>,
+
     /// Stop a live serve: bare, this project's only one; or the one
     /// named WHICH in this project, or whose listed id starts with
     /// WHICH in any project.

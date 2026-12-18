@@ -884,6 +884,9 @@ pub(crate) struct ChildOptions {
     /// wall limit cuts the grace short, and a leader still running when it
     /// does ends as `Ending::Deadline`, not at the marker.
     pub stop_grace: Option<Duration>,
+    /// Send the stop's SIGTERM to a group leader alone, not its group
+    /// (`brokkr serve --kill-mode mixed`). The SIGKILL after is unchanged.
+    pub sigterm_leader_only: bool,
     /// Keep the exited leader unreaped through drain settling so the group
     /// can still be killed safely afterwards, even without group pidfds.
     pub cleanup_group_on_exit: bool,
@@ -896,6 +899,7 @@ impl ChildOptions {
         sigterm_grace: SIGTERM_FORWARD_BUDGET,
         drain_grace: DRAIN_SETTLE,
         stop_grace: None,
+        sigterm_leader_only: false,
         cleanup_group_on_exit: false,
     };
 
@@ -1416,6 +1420,7 @@ fn stop_at_marker(
         console,
         child.id(),
         isolation,
+        false,
         grace,
         options.poll_interval,
         wall.map(|(deadline, _)| deadline),
@@ -1453,6 +1458,7 @@ fn terminate_and_wait(
         console,
         child.id(),
         isolation,
+        options.sigterm_leader_only,
         options.sigterm_grace,
         options.poll_interval,
         ceiling,
@@ -1529,11 +1535,14 @@ fn finish_wait_failure(
 
 /// Forward SIGTERM and wait within its allowance. Observe exit without
 /// reaping so the lifecycle owner can still signal the group afterwards.
-/// A wall deadline shortens the allowance.
+/// A wall deadline shortens the allowance. `leader_only` sends it to the
+/// leader alone even when it leads a group; the caller's SIGKILL after still
+/// takes the group.
 fn forward_sigterm(
     console: &ConsoleSession,
     pid: u32,
     (isolation, pidfd): Signalling<'_>,
+    leader_only: bool,
     grace: Duration,
     poll_interval: Duration,
     ceiling: Option<Instant>,
@@ -1549,7 +1558,9 @@ fn forward_sigterm(
         }
     }
     let term_at = Instant::now();
-    if isolation.is_process_group() {
+    // The leader is unreaped (checked just above without reaping), so its
+    // PID cannot have been reused.
+    if isolation.is_process_group() && !leader_only {
         signal_owned_group(console, pid, pidfd, libc::SIGTERM);
     } else {
         child_wait::report_signal(
@@ -1620,6 +1631,7 @@ pub(crate) fn supervise_group_leader(
     child: std::process::Child,
     isolation: ChildIsolation<'_>,
     grace: Duration,
+    sigterm_leader_only: bool,
 ) -> Ending {
     supervise_child(
         console,
@@ -1630,6 +1642,7 @@ pub(crate) fn supervise_group_leader(
         isolation,
         ChildOptions {
             sigterm_grace: grace,
+            sigterm_leader_only,
             cleanup_group_on_exit: isolation.is_process_group(),
             ..ChildOptions::DEFAULT
         },
@@ -2381,6 +2394,68 @@ mod tests {
                 "the member that ignored SIGTERM is still alive"
             );
             std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// `sigterm_leader_only` (`kill_mode = "mixed"`): a leader that drains
+    /// its child on SIGTERM lets it finish, where a group SIGTERM kills it
+    /// mid-work; either way nothing of the group outlives the stop.
+    #[test]
+    fn a_leader_only_sigterm_lets_the_leader_drain_its_child() {
+        let console = &crate::output::ConsoleSession::new();
+        let dir = crate::test_scratch::SCRATCH.dir("child", "leader_only_sigterm");
+        for leader_only in [false, true] {
+            // Handshakes, not timing: the leader marks itself ready once its
+            // trap is in, and the child finishes only after the leader has
+            // entered its drain, so a group SIGTERM always finds it working.
+            let done = dir.join(format!("done-{leader_only}"));
+            let ready = dir.join(format!("ready-{leader_only}"));
+            let draining = dir.join(format!("draining-{leader_only}"));
+            let script = format!(
+                "(while [ ! -e '{draining}' ]; do sleep 0.02; done; echo done > '{done}') & \
+                 c=$!; trap \"touch '{draining}'; wait $c; exit 0\" TERM; touch '{ready}'; \
+                 while :; do sleep 0.05; done",
+                draining = draining.display(),
+                done = done.display(),
+                ready = ready.display(),
+            );
+            let signal_guard = crate::shutdown::SigtermGuard::install(console);
+            let isolation = ChildIsolation::ProcessGroup(&signal_guard);
+            let mut child = spawn_captured_unsetting(
+                console,
+                "sh",
+                &["-c", &script],
+                cwd(),
+                &[],
+                &[],
+                isolation,
+                SpawnProfile::Plain,
+            )
+            .unwrap();
+            let pgid = child.id();
+            let started = Instant::now();
+            while !ready.exists() {
+                assert!(started.elapsed() < Duration::from_secs(10), "never ready");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            terminate_and_wait(
+                console,
+                &mut child,
+                (isolation, None),
+                None,
+                &ChildOptions {
+                    sigterm_grace: Duration::from_secs(20),
+                    sigterm_leader_only: leader_only,
+                    ..ChildOptions::DEFAULT
+                },
+                Ending::Interrupted,
+            );
+            assert_eq!(done.exists(), leader_only, "leader_only = {leader_only}");
+            let gone = Instant::now();
+            while crate::process::signal_process_group(pgid, 0).unwrap_or(false) {
+                assert!(gone.elapsed() < Duration::from_secs(5), "the group survived");
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
     }
 

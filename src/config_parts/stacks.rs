@@ -42,6 +42,10 @@ pub struct Member {
     pub args: Vec<String>,
     /// Added to the launch environment. Values may hold `{peer:TARGET}`.
     pub env: BTreeMap<String, String>,
+    /// Inherited variables only this member and its peers may receive: every
+    /// other member of the stack launches without them, and no stack serve's
+    /// supervisor carries them. One owner per name across the stack.
+    pub env_private: BTreeSet<String>,
     /// Members that must be up before this one starts, as declared.
     pub after: BTreeSet<String>,
     pub kind: MemberKind,
@@ -56,6 +60,8 @@ pub enum MemberKind {
         ready: Option<Readiness>,
         /// SIGTERM grace before its group is SIGKILLed, default applied.
         grace: Duration,
+        /// Where a stop's first SIGTERM goes.
+        kill_mode: crate::serve::KillMode,
         /// Serve members whose restart restarts this one. Each also orders
         /// this one's startup.
         restarts_with: BTreeSet<String>,
@@ -172,10 +178,13 @@ struct MemberRaw {
     #[serde(default)]
     env: BTreeMap<String, String>,
     #[serde(default)]
+    env_private: Vec<String>,
+    #[serde(default)]
     after: Vec<String>,
     ready: Option<String>,
     ready_timeout: Option<u64>,
     grace: Option<u64>,
+    kill_mode: Option<crate::serve::KillMode>,
     #[serde(default)]
     restarts_with: Vec<String>,
     #[serde(default)]
@@ -256,8 +265,43 @@ fn parse_stack(
             }
         }
     }
+    // A private variable has one owner, and no other member may assign it:
+    // either would hand it to a member the claim keeps it from.
+    let mut owners: BTreeMap<&str, &str> = BTreeMap::new();
+    for (member, declared) in &members {
+        for var in &declared.env_private {
+            if let Some(first) = owners.insert(var, member) {
+                return Err(DevError::Config(format!(
+                    "[stack.{name}] members {first} and {member} both name {var} in \
+                     env_private; a private variable has one owner"
+                )));
+            }
+        }
+    }
+    for (member, declared) in &members {
+        for var in declared.env.keys() {
+            if let Some(owner) = owners.get(var.as_str()).filter(|owner| **owner != member) {
+                return Err(DevError::Config(format!(
+                    "[stack.{name}.{member}] env sets {var}, which member {owner} holds \
+                     private"
+                )));
+            }
+        }
+    }
     let order = startup_order(name, &members)?;
     Ok(Stack { members, order })
+}
+
+impl Stack {
+    /// The variables member `member` launches without: every other member's
+    /// `env_private`.
+    pub fn private_to_others(&self, member: &str) -> BTreeSet<String> {
+        self.members
+            .iter()
+            .filter(|(name, _)| *name != member)
+            .flat_map(|(_, declared)| declared.env_private.iter().cloned())
+            .collect()
+    }
 }
 
 fn parse_member(
@@ -292,6 +336,7 @@ fn parse_member(
                 (raw.ready.is_some(), "ready"),
                 (raw.ready_timeout.is_some(), "ready_timeout"),
                 (raw.grace.is_some(), "grace"),
+                (raw.kill_mode.is_some(), "kill_mode"),
                 (!restarts_with.is_empty(), "restarts_with"),
                 (raw.optional, "optional"),
             ] {
@@ -335,15 +380,18 @@ fn parse_member(
                         .map_or(crate::serve::DEFAULT_READY_TIMEOUT, Duration::from_secs),
                 }),
                 grace,
+                kill_mode: raw.kill_mode.unwrap_or_default(),
                 restarts_with,
                 optional: raw.optional,
             }
         }
     };
+    let env_private = private_names(at, raw.env_private)?;
     Ok(Member {
         program: raw.program,
         args: raw.args,
         env: raw.env,
+        env_private,
         after,
         kind,
     })
@@ -390,6 +438,29 @@ fn check_launch_inputs(at: &str, raw: &MemberRaw, program: &Program) -> Result<(
         }
     }
     Ok(())
+}
+
+/// A member's `env_private`: distinct variable names, none of them brokkr's
+/// or a jobserver variable.
+fn private_names(at: &str, names: Vec<String>) -> Result<BTreeSet<String>, DevError> {
+    let names = unique(at, "env_private", names)?;
+    for name in &names {
+        let why = if name.is_empty() || name.contains(['=', '\0']) {
+            "is not a variable name"
+        } else if name.starts_with(brokkr_child_env::BROKKR_PREFIX) {
+            "is one of brokkr's own variables"
+        } else if brokkr_child_env::JOBSERVER_KEYS.contains(&name.as_str()) {
+            // A once step gets these back from the live environment after
+            // any filtering, so a claim on them could not hold.
+            "is a jobserver variable brokkr manages itself"
+        } else {
+            continue;
+        };
+        return Err(DevError::Config(format!(
+            "{at} env_private names {name:?}, which {why}"
+        )));
+    }
+    Ok(names)
 }
 
 fn unique(at: &str, key: &str, names: Vec<String>) -> Result<BTreeSet<String>, DevError> {
@@ -553,6 +624,21 @@ mod tests {
                 "an optional member",
             ),
             (serve("env = { BROKKR_SERVE = \"1\" }"), "brokkr's own"),
+            (once("kill_mode = \"mixed\""), "only a serve"),
+            (serve("kill_mode = \"all\""), "unknown variant"),
+            (serve("env_private = [\"T\", \"T\"]"), "twice"),
+            (serve("env_private = [\"\"]"), "not a variable name"),
+            (serve("env_private = [\"A=B\"]"), "not a variable name"),
+            (serve("env_private = [\"BROKKR_X\"]"), "brokkr's own variables"),
+            (serve("env_private = [\"MAKEFLAGS\"]"), "jobserver"),
+            (
+                serve("env_private = [\"T\"]") + b + "env_private = [\"T\"]\n",
+                "a private variable has one owner",
+            ),
+            (
+                serve("env_private = [\"T\"]") + b + "env = { T = \"1\" }\n",
+                "which member a holds private",
+            ),
             (serve("env = { \"A=B\" = \"1\" }"), "nonempty without"),
             (serve("args = [\"{peer:helper}\"]"), "names no with target"),
             (

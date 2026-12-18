@@ -49,6 +49,11 @@ pub(crate) struct PlannedMember {
     pub(crate) args: Vec<String>,
     /// The member's env additions, `{peer:TARGET}` unexpanded.
     pub(crate) env: BTreeMap<String, String>,
+    /// The inherited variables this member claims (`env_private`).
+    pub(crate) env_private: BTreeSet<String>,
+    /// Every other member's claims: removed from this member's launch
+    /// environment and its peers'.
+    pub(crate) env_excluded: BTreeSet<String>,
     /// Direct prerequisites: `after` together with `restarts_with`.
     pub(crate) prerequisites: BTreeSet<String>,
     /// Once or serve, with readiness, grace and restart edges.
@@ -68,6 +73,18 @@ pub(crate) enum Launch {
     Command {
         argv: Vec<String>,
     },
+}
+
+impl Plan {
+    /// Every claimed private variable in the stack: no member's supervisor
+    /// carries one, the owner's included, since it starts its server from
+    /// the saved environment.
+    pub(crate) fn private_names(&self) -> BTreeSet<String> {
+        self.members
+            .values()
+            .flat_map(|member| member.env_private.iter().cloned())
+            .collect()
+    }
 }
 
 /// The digest of a resolved plan, as 32 lowercase hex digits.
@@ -144,6 +161,8 @@ pub(crate) fn resolve(config: &DevConfig, name: &str) -> Result<Plan, DevError> 
                 fixed_args: program.args.clone(),
                 args: member.args.clone(),
                 env: member.env.clone(),
+                env_private: member.env_private.clone(),
+                env_excluded: stack.private_to_others(member_name),
                 prerequisites: member
                     .prerequisites()
                     .into_iter()
@@ -165,9 +184,21 @@ pub(crate) fn resolve(config: &DevConfig, name: &str) -> Result<Plan, DevError> 
 /// Length-prefixed, explicitly tagged and versioned, so neither a `Debug`
 /// rendering nor a field reorder can move a digest silently. Members are in
 /// name order; sets sorted; peers in their slot order.
+///
+/// A plan that uses neither `env_private` nor `kill_mode = "mixed"` keeps
+/// the v2 bytes exactly, so every declaration made before them keeps its
+/// digest; one that uses either is a v3 plan, which adds both per member.
 fn digest(members: &BTreeMap<String, PlannedMember>) -> PlanDigest {
+    let v3 = members.values().any(|member| {
+        !member.env_private.is_empty()
+            || matches!(&member.kind, MemberKind::Serve { kill_mode, .. } if !kill_mode.is_group())
+    });
     let mut out = Encoder::default();
-    out.string("brokkr.stack-plan.v2");
+    out.string(if v3 {
+        "brokkr.stack-plan.v3"
+    } else {
+        "brokkr.stack-plan.v2"
+    });
     out.count(members.len());
     for (name, member) in members {
         out.string(name);
@@ -198,11 +229,17 @@ fn digest(members: &BTreeMap<String, PlannedMember>) -> PlanDigest {
             out.string(value);
         }
         out.strings(&member.prerequisites);
+        if v3 {
+            // The exclusions follow from the claims, so only these are
+            // encoded.
+            out.strings(&member.env_private);
+        }
         match &member.kind {
             MemberKind::Once => out.tag(0),
             MemberKind::Serve {
                 ready,
                 grace,
+                kill_mode,
                 restarts_with,
                 optional,
             } => {
@@ -219,6 +256,12 @@ fn digest(members: &BTreeMap<String, PlannedMember>) -> PlanDigest {
                     }
                 }
                 out.strings(restarts_with);
+                if v3 {
+                    out.tag(match kill_mode {
+                        crate::serve::KillMode::Group => 0,
+                        crate::serve::KillMode::Mixed => 1,
+                    });
+                }
             }
         }
     }
@@ -306,6 +349,8 @@ mod tests {
         let same = [
             format!("{BASE}grace = 5\n"),
             format!("{BASE}optional = false\n"),
+            format!("{BASE}kill_mode = \"group\"\n"),
+            format!("{BASE}env_private = []\n"),
             BASE.replace("after = [\"layout\"]", "after = [ \"layout\" ]"),
         ];
         for body in &same {
@@ -326,17 +371,47 @@ mod tests {
             BASE.replace("after = [\"layout\"]", ""),
             BASE.replace("kind = \"once\"", "kind = \"serve\""),
             format!("{BASE}optional = true\n"),
+            format!("{BASE}kill_mode = \"mixed\"\n"),
+            format!("{BASE}env_private = [\"TOKEN\"]\n"),
             format!("[bin]\nprofile = \"dev\"\n{BASE}"),
         ];
         for body in &differ {
             assert_ne!(plan(body).digest, base, "{body}");
         }
+        // The claim's owner is part of the declaration.
+        let claim = BASE.replace(
+            "kind = \"once\"\n",
+            "kind = \"once\"\nenv_private = [\"TOKEN\"]\n",
+        );
+        assert_ne!(
+            plan(&claim).digest,
+            plan(&format!("{BASE}env_private = [\"TOKEN\"]\n")).digest
+        );
         // The [bin] default only matters where it is the effective profile.
         let pinned = format!("{BASE}args = [\"check\"]\n");
         assert_eq!(
             plan(&pinned).digest,
             plan(&format!("[bin]\nprofile = \"dev\"\n{pinned}")).digest
         );
+    }
+
+    /// A claim is excluded from every other member and kept by its owner,
+    /// and the supervisors drop every claim.
+    #[test]
+    fn a_claim_is_excluded_from_every_other_member() {
+        let body = format!(
+            "{BASE}[stack.dev.runner]\nprogram = \"tool\"\nkind = \"serve\"\n\
+             optional = true\nenv_private = [\"TOKEN\"]\n"
+        );
+        let plan = plan(&body);
+        assert!(plan.members["runner"].env_excluded.is_empty());
+        for other in ["layout", "daemon"] {
+            assert_eq!(
+                plan.members[other].env_excluded,
+                BTreeSet::from(["TOKEN".to_owned()])
+            );
+        }
+        assert_eq!(plan.private_names(), BTreeSet::from(["TOKEN".to_owned()]));
     }
 
     #[test]

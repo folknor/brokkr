@@ -945,11 +945,38 @@ A member takes these keys:
   `command.SUB` is chosen from the two lists together, as written.
 - **`env`**: variables added to the member's environment and its peers'.
   A key starting with `BROKKR_` is refused.
+- **`env_private`**: names of variables only this member and its peers may
+  receive. They are filtered out of every other member's launch, serve or
+  once step, and their peers', and no serve member's supervisor process
+  carries them. The owner's own launch follows the usual rules (the
+  environment its Cargo probe recorded, or the invoking one for a command
+  program, then its `env`). A credential one member needs then reaches that
+  member alone:
+
+  ```toml
+  [stack.dev.runner]
+  program = "runner"
+  kind = "serve"
+  optional = true
+  env_private = ["CLAUDE_CODE_OAUTH_TOKEN"]
+  ```
+
+  Export the token in the shell that runs `brokkr stack start dev runner`:
+  each launch is built by the command that makes it, so the shell `up` ran
+  in doesn't matter for a member `start` launches. A name may have one owner in its stack, no other
+  member's `env` may set it, and a `BROKKR_` name or a jobserver variable
+  (`MAKEFLAGS`, `MFLAGS`, `CARGO_MAKEFLAGS`) is refused. Adding or moving a
+  claim changes the stack's declaration, so a running stack picks it up
+  only when restarted whole.
 - **`after`**: members this one starts after. A once step must have exited
   0, a serve with `ready` must be ready, any other serve started.
 - **`ready`**, **`ready_timeout`**, **`grace`**: serve only, as `--ready`,
   `--ready-timeout` and `--grace` for `brokkr serve`, with the same defaults.
   `ready_timeout` requires `ready`.
+- **`kill_mode`**: serve only, `"group"` (the default) or `"mixed"`, as
+  `--kill-mode` for `brokkr serve`: `mixed` sends a stop's first SIGTERM
+  to the server alone, so children it drains keep running until it exits
+  or the grace ends (`brokkr man serve`).
 - **`restarts_with`**: serve only, and naming serves only. Restarting or
   stopping a named member restarts or stops this one too, transitively. It
   implies `after`.
@@ -988,7 +1015,8 @@ doesn't exist or itself, `restarts_with` naming a once step, `optional =
 true` on a once step or with a nonempty `restarts_with`, `after` or
 `restarts_with` naming an optional member, a cycle
 through `after` and `restarts_with` (the error names it), and a
-`{peer:TARGET}` that is unclosed or names no selected peer. `stack` is reserved: there is no
+`{peer:TARGET}` that is unclosed or names no selected peer, and the
+`env_private` refusals above. `stack` is reserved: there is no
 host section of that name.
 
 ## install

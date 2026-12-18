@@ -13,7 +13,8 @@ The command has three forms:
 brokkr serve                       # list the live serves, all projects
 brokkr serve TARGET|PROGRAM [build flags] [--name NAME]
              [--ready TEXT [--ready-timeout SECS]]
-             [--grace SECS] [-- ARGS...]    # start (or replace) one
+             [--grace SECS] [--kill-mode group|mixed]
+             [-- ARGS...]                   # start (or replace) one
 brokkr serve --stop [WHICH]        # stop one
 ```
 
@@ -201,7 +202,8 @@ replacement.
 A stop sends the supervisor SIGTERM through a verified pidfd. The supervisor
 then does this:
 
-1. Sends the server's process group SIGTERM.
+1. Sends the server's process group SIGTERM, or under `--kill-mode mixed`
+   at the start the server alone.
 2. Waits up to the serve's grace for the server to exit (`--grace SECS` at
    the start, default 5). The grace must fit in an unsigned 64-bit
    millisecond count.
@@ -209,6 +211,16 @@ then does this:
    the server. If waiting fails, group delivery requires a pidfd known to
    name the server and kernel support for signalling the group through it.
 4. SIGKILLs any process still carrying the serve's token, and exits.
+
+`--kill-mode mixed` is for a server that drains on SIGTERM: it stops taking
+work, lets the work it has finish and exits, and some of that work runs in
+child processes in its group, which a group SIGTERM would kill mid-way. Its
+children then keep running until it exits or the grace ends, and step 3
+SIGKILLs whatever of the group is left at that point, as it does by default.
+The server's exit ends the wait, so a server that exits before its children
+finish still has them killed. The default, `group`, is what every serve
+started without the flag gets, and the mode is recorded with the
+generation, so a stop or replacement applies the one it started with.
 
 brokkr SIGKILLs a supervisor that still holds ownership after the grace
 plus 10 seconds, which takes the server with it. The stop also allows up to

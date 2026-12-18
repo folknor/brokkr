@@ -111,6 +111,14 @@ impl FrozenEnv {
     pub(crate) fn set(&mut self, name: impl Into<OsString>, value: impl Into<OsString>) {
         self.env.insert(name.into(), value.into());
     }
+
+    /// Drop each of `names`: another stack member's private variables
+    /// (`[stack.NAME.MEMBER] env_private`).
+    pub(crate) fn remove_all<'a>(&mut self, names: impl IntoIterator<Item = &'a String>) {
+        for name in names {
+            self.env.remove(OsStr::new(name));
+        }
+    }
 }
 
 fn scrub_detached(env: &mut FullEnv) {

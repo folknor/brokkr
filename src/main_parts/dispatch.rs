@@ -259,6 +259,7 @@ pub(super) fn run(
             ready,
             ready_timeout,
             grace,
+            kill_mode,
             stop,
             forget,
             args,
@@ -308,6 +309,7 @@ pub(super) fn run(
                     ),
                     grace: grace
                         .map_or(crate::serve::DEFAULT_GRACE, std::time::Duration::from_secs),
+                    kill_mode: kill_mode.unwrap_or_default(),
                     detection,
                 },
             )

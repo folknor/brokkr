@@ -61,10 +61,17 @@ does depends on the stack's recorded state:
   the declaration.
 
 The declaration a running stack is compared with covers each member's
-program selection, profile, peers, args, env, readiness, grace, edges and
-whether it is optional, as they resolve. It doesn't cover the executables' bytes, the environment you
-run brokkr in, or the files a member reads, so a rebuilt binary or an
-edited config file doesn't count as a change. Restart the member for those.
+program selection, profile, peers, args, env, private variables,
+readiness, grace, kill mode, edges and whether it is optional, as they
+resolve. It doesn't cover the executables' bytes, the environment you run
+brokkr in, or the files a member reads, so a rebuilt binary or an edited
+config file doesn't count as a change. Restart the member for those.
+
+Each launch is built by the command that makes it, from that command's
+environment as `brokkr man run` describes, so members started by different
+commands can see different values. A variable a member claims in
+`env_private` is filtered out of every other member's launch and their
+peers' (`brokkr man config stack`).
 
 A full startup runs in this order:
 

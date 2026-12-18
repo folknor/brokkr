@@ -298,15 +298,8 @@ impl Steps<'_> {
                     })
                     .collect();
                 let env = launch_env(&outer.env, planned, &by_target, bindings, op)?;
-                // The member's env is the peer's launch environment too, and
-                // the peer carries the operation's mark from its own record.
-                for peer in &mut built {
-                    for (key, value) in member_env(planned, &by_target)? {
-                        peer.env.set(key, value);
-                    }
-                    peer.env.set(STACK_OP_ENV, op);
-                }
-                for (launcher, peer) in launchers.iter().zip(&built) {
+                for (launcher, peer) in launchers.iter().zip(&mut built) {
+                    peer_env(&mut peer.env, planned, &by_target, op)?;
                     launcher.install(self.console, peer, &env)?;
                 }
                 Ok(Prepared {
@@ -321,10 +314,11 @@ impl Steps<'_> {
     }
 }
 
-/// The step's environment: the base, the generated peer bindings, the
-/// member's env, then the operation mark. The config refuses every
-/// `BROKKR_` key in a member's env, so neither the mark, the bindings nor
-/// the hold's stamps can be overridden by it.
+/// The step's environment: the base without other members' private
+/// variables, the generated peer bindings, the member's env, then the
+/// operation mark. The config refuses every `BROKKR_` key in a member's env,
+/// so neither the mark, the bindings nor the hold's stamps can be overridden
+/// by it, and keeps another member's private names out of it.
 fn launch_env(
     base: &FrozenEnv,
     planned: &PlannedMember,
@@ -337,7 +331,26 @@ fn launch_env(
         .chain(member_env(planned, peers)?)
         .chain([(STACK_OP_ENV.into(), op.into())])
         .collect();
+    let mut base = base.clone();
+    base.remove_all(&planned.env_excluded);
     Ok(base.with_additions(additions))
+}
+
+/// A peer's own record, which its plan saves beside the step's base: the
+/// member's exclusions and env apply to it too, and it carries the
+/// operation's mark.
+fn peer_env(
+    env: &mut FrozenEnv,
+    planned: &PlannedMember,
+    peers: &BTreeMap<&str, PathBuf>,
+    op: &str,
+) -> Result<(), DevError> {
+    env.remove_all(&planned.env_excluded);
+    for (key, value) in member_env(planned, peers)? {
+        env.set(key, value);
+    }
+    env.set(STACK_OP_ENV, op);
+    Ok(())
 }
 
 pub(super) fn member_env(
@@ -547,9 +560,36 @@ mod tests {
             fixed_args: fixed.iter().map(|&s| s.into()).collect(),
             args: args.iter().map(|&s| s.into()).collect(),
             env: env.iter().map(|&(k, v)| (k.into(), v.into())).collect(),
+            env_private: std::collections::BTreeSet::new(),
+            env_excluded: std::collections::BTreeSet::new(),
             prerequisites: std::collections::BTreeSet::new(),
             kind: MemberKind::Once,
         }
+    }
+
+    /// Another member's private variable is dropped from the inherited base
+    /// and the step keeps the rest.
+    #[test]
+    fn another_members_private_variable_is_dropped() {
+        let mut base = crate::launch::probed::test_env();
+        base.set("TOKEN", "secret");
+        base.set("HOME", "/home/u");
+        let mut planned = member(&[], &[], &[]);
+        let env = launch_env(&base, &planned, &BTreeMap::new(), [], "op").unwrap();
+        assert_eq!(env.get(OsStr::new("TOKEN")), Some(&"secret".into()));
+        planned.env_excluded.insert("TOKEN".into());
+        let env = launch_env(&base, &planned, &BTreeMap::new(), [], "op").unwrap();
+        assert!(env.get(OsStr::new("TOKEN")).is_none());
+        assert_eq!(env.get(OsStr::new("HOME")), Some(&"/home/u".into()));
+
+        // A peer's own record, saved beside that base, loses it too, so the
+        // peer launcher's merge cannot bring it back.
+        let mut peer = crate::launch::probed::test_env();
+        peer.set("TOKEN", "secret");
+        peer_env(&mut peer, &planned, &BTreeMap::new(), "op").unwrap();
+        let saved = peer.with_additions(Vec::<(OsString, OsString)>::new());
+        assert!(saved.get(OsStr::new("TOKEN")).is_none());
+        assert_eq!(saved.get(OsStr::new(STACK_OP_ENV)), Some(&"op".into()));
     }
 
     #[test]

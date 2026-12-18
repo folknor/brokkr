@@ -792,7 +792,13 @@ impl<'a> Op<'a> {
             }
             Launch::Command { .. } => None,
         };
-        let MemberKind::Serve { ready, grace, .. } = &planned.kind else {
+        let MemberKind::Serve {
+            ready,
+            grace,
+            kill_mode,
+            ..
+        } = &planned.kind
+        else {
             // A once step's command is looked up when it runs: an earlier
             // step may create it.
             return Ok(None);
@@ -803,6 +809,9 @@ impl<'a> Op<'a> {
             member,
             ready: ready.as_ref(),
             grace: *grace,
+            kill_mode: *kill_mode,
+            env_excluded: &planned.env_excluded,
+            supervisor_env_removed: self.plan.private_names(),
             tag: StackTag {
                 stack: self.plan.stack.clone(),
                 instance: instance.clone(),
@@ -901,6 +910,11 @@ struct MemberStart<'r> {
     member: &'r str,
     ready: Option<&'r crate::config::Readiness>,
     grace: std::time::Duration,
+    kill_mode: serve::KillMode,
+    /// Other members' private variables.
+    env_excluded: &'r BTreeSet<String>,
+    /// Every private variable of the stack.
+    supervisor_env_removed: BTreeSet<String>,
     tag: StackTag,
 }
 
@@ -921,6 +935,8 @@ impl<'r> MemberStart<'r> {
         };
         let additions = once::member_env(planned, &BTreeMap::new())?;
         let mut env = crate::launch::probed::FrozenEnv::inherited();
+        // Before the lookup, which reads the final PATH.
+        env.remove_all(self.env_excluded);
         let full = env.with_additions(additions.clone());
         let root = self.detection.project_root.as_path();
         let exe = crate::process::spawn::lookup_executable(
@@ -972,6 +988,9 @@ impl<'r> MemberStart<'r> {
             worktrees: Vec::new(),
             args,
             grace: self.grace,
+            kill_mode: self.kill_mode,
+            env_excluded: self.env_excluded.clone(),
+            supervisor_env_removed: self.supervisor_env_removed.clone(),
             ready: self.ready.map(|ready| ready.text.as_str()),
             ready_timeout: self
                 .ready

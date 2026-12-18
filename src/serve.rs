@@ -1007,6 +1007,35 @@ fn wait_free(dir: &Path, token: &RunToken, deadline: Deadline) -> Result<bool, D
     }
 }
 
+/// Where a stop's first SIGTERM goes. The grace, the final group SIGKILL and
+/// the token sweep are the same in both.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    clap::ValueEnum,
+)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum KillMode {
+    /// The server's whole process group.
+    #[default]
+    Group,
+    /// The server alone, so children it means to outlive its own SIGTERM
+    /// (draining work) keep running until it exits or the grace ends.
+    Mixed,
+}
+
+impl KillMode {
+    pub(crate) fn is_group(&self) -> bool {
+        *self == Self::Group
+    }
+}
+
 /// Where a generation a stack records stands, judged by its token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Health {
@@ -1197,6 +1226,13 @@ pub(crate) struct StartRequest<'a> {
     pub(crate) worktrees: Vec<PathBuf>,
     pub(crate) args: Args<'a>,
     pub(crate) grace: Duration,
+    pub(crate) kill_mode: KillMode,
+    /// Variables removed from the server's and every peer's environment:
+    /// other stack members' private ones.
+    pub(crate) env_excluded: std::collections::BTreeSet<String>,
+    /// Variables removed from the supervisor's own environment: every
+    /// private variable of the stack.
+    pub(crate) supervisor_env_removed: std::collections::BTreeSet<String>,
     pub(crate) ready: Option<&'a str>,
     pub(crate) ready_timeout: Duration,
     /// The stack instance the generation belongs to, for a stack member.
@@ -1373,7 +1409,10 @@ pub(crate) fn prepare(
     let generation =
         UnpublishedGeneration::new(console, registry::generation_path(req.root, &name, &token))?;
     let args = prepare_generation(console, &generation.path, &token, &mut req)?;
-    let (command, ready) = prepare_supervisor(&dir, &token, &generation.path, req.ready)?;
+    let (mut command, ready) = prepare_supervisor(&dir, &token, &generation.path, req.ready)?;
+    for name in &req.supervisor_env_removed {
+        command.env_remove(name);
+    }
     let intent = Intent {
         token,
         scope: Scope::new(req.configured.then_some(req.project), req.root),
@@ -1384,6 +1423,7 @@ pub(crate) fn prepare(
         worktrees: std::mem::take(&mut req.worktrees),
         cwd: req.cwd.to_owned(),
         grace: req.grace,
+        kill_mode: req.kill_mode,
         host: host.into(),
         launched: unix_now(),
         awaits_ready: req.ready.is_some(),
@@ -1575,6 +1615,7 @@ fn prepare_generation(
     };
     // Both outlive the hold the probes ran under.
     program_env.detach();
+    program_env.remove_all(&req.env_excluded);
     // Peer slot N is `with/N/`, pinned for the generation's life: a path a
     // member template names dies only with the generation.
     let mut peers = std::mem::take(&mut req.with);
@@ -1583,6 +1624,9 @@ fn prepare_generation(
         let slot = generation.join(WITH_SLOT).join((index + 1).to_string());
         peer.path = place(&peer.path, &slot)?;
         peer.env.detach();
+        // The peer plan saves the peer's own assignments beside the base:
+        // filtering only the base would let them bring a variable back.
+        peer.env.remove_all(&req.env_excluded);
     }
     let paths: Vec<PathBuf> = peers.iter().map(|peer| peer.path.clone()).collect();
     let bound = match req.args {
@@ -1618,7 +1662,12 @@ fn prepare_generation(
     // Detached composition adds no jobserver variables: the server outlives
     // the make job whose tokens they name, so neither the saved server
     // environment nor the peer base keeps them.
-    let env = program_env.with_additions(additions);
+    let mut env = program_env.with_additions(additions);
+    // The additions are brokkr's and the member's own, which the config
+    // keeps off another member's private names; this holds it regardless.
+    for name in &req.env_excluded {
+        env.remove(std::ffi::OsStr::new(name));
+    }
     // Freezing the runtime would require a file manifest beyond the
     // environment probe. Rewriting Cargo's library paths changes loader
     // behavior, and leasing shared target directories blocks other builds.
@@ -2001,6 +2050,7 @@ mod tests {
             worktrees: Vec::new(),
             cwd: "/r".into(),
             grace: DEFAULT_GRACE,
+            kill_mode: KillMode::Group,
             host: host.into(),
             launched: Some(1),
             awaits_ready: false,

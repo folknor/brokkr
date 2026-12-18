@@ -135,6 +135,7 @@ fn run(console: &ConsoleSession, entry: &Path, fd: RawFd) -> Result<(), String> 
         child,
         crate::shutdown::ChildIsolation::ProcessGroup(&guard),
         intent.grace,
+        !intent.kill_mode.is_group(),
     );
 
     // 5. Mark the end before the carrier sweep and final pipe drain. Even

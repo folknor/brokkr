@@ -567,6 +567,9 @@ fn serve_command(
             worktrees: Vec::new(),
             args: crate::serve::Args::Literal(&args),
             grace: req.grace,
+            kill_mode: req.kill_mode,
+            env_excluded: std::collections::BTreeSet::new(),
+            supervisor_env_removed: std::collections::BTreeSet::new(),
             ready: req.ready,
             ready_timeout: req.ready_timeout,
             stack: None,
@@ -582,6 +585,7 @@ pub(super) struct ServeRequest<'a> {
     pub(super) ready: Option<&'a str>,
     pub(super) ready_timeout: std::time::Duration,
     pub(super) grace: std::time::Duration,
+    pub(super) kill_mode: crate::serve::KillMode,
     pub(super) detection: Option<&'a project::Detection>,
 }
 
@@ -675,6 +679,9 @@ pub(super) fn run_serve(
                 worktrees,
                 args: crate::serve::Args::Literal(&request.args),
                 grace: req.grace,
+                kill_mode: req.kill_mode,
+                env_excluded: std::collections::BTreeSet::new(),
+                supervisor_env_removed: std::collections::BTreeSet::new(),
                 ready: req.ready,
                 ready_timeout: req.ready_timeout,
                 stack: None,
