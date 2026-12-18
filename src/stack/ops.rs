@@ -178,7 +178,7 @@ pub(crate) fn restart(cx: &Context<'_>, stack: &str, member: Option<&str>) -> Re
             match found.map(health).transpose()? {
                 Some(Health::Healthy) => {}
                 Some(Health::Unknown(why)) => return Err(cannot_judge(member, found, &why)),
-                Some(Health::Unready(why)) => return Err(lost_ready(stack, member, &why)),
+                Some(Health::Unready) => return Err(lost_ready(stack, member)),
                 Some(Health::Unhealthy(why)) => {
                     return Err(DevError::Refused(format!(
                         "optional member {member} of stack {stack} is {why}; restart replaces \
@@ -240,7 +240,7 @@ pub(crate) fn start(cx: &Context<'_>, stack: &str, member: &str) -> Result<(), D
                 return Ok(());
             }
             Some(Health::Unknown(why)) => return Err(cannot_judge(member, found, &why)),
-            Some(Health::Unready(why)) => return Err(lost_ready(stack, member, &why)),
+            Some(Health::Unready) => return Err(lost_ready(stack, member)),
             Some(Health::Unhealthy(why)) => {
                 cx.console
                     .run_msg(&format!("stack {stack}: member {member} is {why}; replacing it"));
@@ -443,13 +443,13 @@ fn unhealthy(instance: &Instance) -> Result<BTreeMap<String, String>, DevError> 
             continue;
         }
         let Some(token) = &member.published else {
-            out.insert(name.clone(), "not running".to_owned());
+            out.insert(name.clone(), serve::Down::NotRunning.to_string());
             continue;
         };
         match health(token)? {
             Health::Healthy => {}
-            Health::Unhealthy(why) | Health::Unready(why) => {
-                out.insert(name.clone(), why);
+            health @ (Health::Unhealthy(_) | Health::Unready) => {
+                out.extend(health.reason().map(|why| (name.clone(), why)));
             }
             Health::Unknown(why) => return Err(cannot_judge(name, Some(token), &why)),
         }
@@ -459,10 +459,11 @@ fn unhealthy(instance: &Instance) -> Result<BTreeMap<String, String>, DevError> 
 
 /// A committed generation serving without the ready mark it had: a live
 /// server neither start nor restart stops.
-fn lost_ready(stack: &str, member: &str, why: &str) -> DevError {
+fn lost_ready(stack: &str, member: &str) -> DevError {
     DevError::Refused(format!(
-        "member {member} of stack {stack} is {why}, though it was ready when it started; \
-         inspect it, then stop it with `brokkr stack stop {stack} {member}`"
+        "member {member} of stack {stack} is {}, though it was ready when it started; \
+         inspect it, then stop it with `brokkr stack stop {stack} {member}`",
+        serve::UNREADY
     ))
 }
 
@@ -474,10 +475,9 @@ fn cannot_judge(member: &str, token: Option<&RunToken>, why: &str) -> DevError {
 }
 
 fn health(token: &RunToken) -> Result<Health, DevError> {
-    Ok(serve::observe(token)?.map_or_else(
-        || Health::Unhealthy("not running".to_owned()),
-        |observed| observed.health,
-    ))
+    Ok(serve::observe(token)?.map_or(Health::Unhealthy(serve::Down::NotRunning), |observed| {
+        observed.health
+    }))
 }
 
 /// Stop the published generations of `set` in reverse recorded order,
@@ -650,11 +650,10 @@ impl<'a> Op<'a> {
         // 8.
         once::cancelled(guard)?;
         for (member, token) in launched.iter() {
-            if let Health::Unhealthy(why) | Health::Unready(why) | Health::Unknown(why) =
-                health(token)?
-            {
+            if let Some(why) = health(token)?.reason() {
                 return Err(DevError::Refused(format!(
-                    "member {member} is no longer up ({why}); the replacement is not committed"
+                    "member {member} failed its health check before commit ({why}); the \
+                     replacement is not committed"
                 )));
             }
         }

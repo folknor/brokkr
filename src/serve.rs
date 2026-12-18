@@ -1013,14 +1013,56 @@ pub(crate) enum Health {
     /// Supervised and serving with a known server, and ready when its start
     /// gave ready text.
     Healthy,
-    /// Outstanding but not serving: starting, stopping, ended.
-    Unhealthy(String),
+    /// Not serving.
+    Unhealthy(Down),
     /// Supervised and serving, but its ready mark is not found. A
     /// generation a stack committed was ready, so for one the mark was lost
-    /// under a live server, which a start must not stop.
-    Unready(String),
-    /// Corrupt, or not inspectable: nothing may be launched over it.
+    /// under a live server, which a start must not stop. Rendered by
+    /// [`UNREADY`].
+    Unready,
+    /// Corrupt, or not inspectable: nothing may be launched over it. The
+    /// text follows a colon or sits in parentheses, never after "is".
     Unknown(String),
+}
+
+impl Health {
+    /// Why it is not healthy, as one rendering every message shares;
+    /// `None` when healthy.
+    pub(crate) fn reason(&self) -> Option<String> {
+        match self {
+            Self::Healthy => None,
+            Self::Unhealthy(down) => Some(down.to_string()),
+            Self::Unready => Some(UNREADY.to_owned()),
+            Self::Unknown(why) => Some(why.clone()),
+        }
+    }
+}
+
+/// What [`Health::Unready`] renders as: a state, as [`Down`]'s are.
+pub(crate) const UNREADY: &str = "serving without its ready mark";
+
+/// Why a generation is not serving. Each renders as a state that reads
+/// after "is" and inside parentheses ("member web is starting"), never as
+/// a clause of its own; a new cause keeps that shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Down {
+    Starting,
+    Stopping,
+    /// No registry entry names it, or nothing was published.
+    NotRunning,
+    /// Its supervisor exited or was killed.
+    Unsupervised,
+}
+
+impl std::fmt::Display for Down {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Starting => "starting",
+            Self::Stopping => "stopping",
+            Self::NotRunning => "not running",
+            Self::Unsupervised => "without its supervisor",
+        })
+    }
 }
 
 /// One registry entry, as a stack sees it.
@@ -1044,20 +1086,20 @@ pub(crate) fn observe(token: &RunToken) -> Result<Option<Observed>, DevError> {
     };
     let health = match &entry.status {
         Status::Corrupt(why) => Health::Unknown(format!("corrupt registry entry: {why}")),
-        Status::Released => Health::Unhealthy("its supervisor is gone".into()),
-        Status::Owned(None) => Health::Unhealthy("starting".into()),
+        Status::Released => Health::Unhealthy(Down::Unsupervised),
+        Status::Owned(None) => Health::Unhealthy(Down::Starting),
         Status::Owned(Some(state)) => match (state.phase, state.server, &entry.intent) {
             (Phase::Serving, Some(_), Some(intent)) if intent.awaits_ready => {
                 match log::ready_mark(&intent.generation()) {
                     Ok(true) => Health::Healthy,
-                    Ok(false) => Health::Unready("serving, not ready".into()),
+                    Ok(false) => Health::Unready,
                     Err(e) => Health::Unknown(format!("cannot read its ready mark: {e}")),
                 }
             }
             (Phase::Serving, Some(_), Some(_)) => Health::Healthy,
             (_, _, None) => Health::Unknown("its intent cannot be read".into()),
-            (Phase::Ended, _, _) => Health::Unhealthy("stopping".into()),
-            _ => Health::Unhealthy("starting".into()),
+            (Phase::Ended, _, _) => Health::Unhealthy(Down::Stopping),
+            _ => Health::Unhealthy(Down::Starting),
         },
     };
     Ok(Some(Observed {
@@ -1857,6 +1899,27 @@ fn retired_generations(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    /// Every reason a stack splices after "is" is a state, not a clause:
+    /// "member runner is its supervisor is gone" was brokkr 272.
+    #[test]
+    fn health_reasons_read_after_is() {
+        for down in [
+            Down::Starting,
+            Down::Stopping,
+            Down::NotRunning,
+            Down::Unsupervised,
+        ] {
+            let why = Health::Unhealthy(down).reason().unwrap();
+            assert!(!why.contains(" is "), "{why}");
+        }
+        assert_eq!(Health::Unready.reason().as_deref(), Some(UNREADY));
+        assert_eq!(
+            Health::Unhealthy(Down::Unsupervised).reason().as_deref(),
+            Some("without its supervisor")
+        );
+        assert!(Health::Healthy.reason().is_none());
+    }
 
     #[test]
     fn listed_ids_keep_stop_selectors_distinct() {
