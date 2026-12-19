@@ -9,14 +9,14 @@ use xxhash_rust::xxh3::Xxh3;
 
 use crate::config::project_config::sluggrs::{SluggrsConfig, SluggrsSnapshot};
 use crate::fs_probe::{LeafSymlinks, PathPin, Pinned, ProcCandidate};
+use crate::preflight::digest::Sha256State;
+
+use super::receipt::{FontStatus, Receipt};
 
 /// Wall time the font samples behind one fingerprint use between them. It
 /// is separate from the renderer's own limit: a render whose samples run out
 /// still produces an image and a score, only without an approvable digest.
 pub(super) const FONT_SAMPLING_BUDGET: Duration = Duration::from_secs(5 * 60);
-
-/// The renderer's diagnostic for an optional font it could not read.
-const OPTIONAL_SKIP_PREFIX: &[u8] = b"optional font skipped: ";
 
 /// Sampling time left across the samples of one fingerprint. It is a
 /// duration rather than a deadline, so the time a render takes between two
@@ -36,15 +36,15 @@ impl SamplingBudget {
     }
 }
 
-/// One fingerprint and the optional fonts it recorded as unavailable.
-#[derive(PartialEq, Eq)]
+/// One sample of every font, required first then optional: the SHA-256 of
+/// its bytes, or `None` for an unavailable optional font.
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct FontSample {
-    pub(super) digest: String,
-    optional_absent: Vec<bool>,
+    fonts: Vec<Option<String>>,
 }
 
 enum FontRead {
-    Digest(u128),
+    Digest(String),
     Unavailable,
     /// No stable digest: a special file or a length change during the read.
     Unstable,
@@ -65,102 +65,80 @@ impl SnapshotFonts {
         }
     }
 
-    /// The input fingerprint, or `None` when a required font is unavailable,
-    /// a font has no stable digest, or the budget ran out. Running out is
-    /// never recorded as an unavailable font.
-    pub(super) fn fingerprint(
-        &self,
-        config: &SluggrsConfig,
-        budget: &mut SamplingBudget,
-    ) -> Option<FontSample> {
+    /// Sample every font, or `None` when a required font is unavailable, a
+    /// font has no stable digest, or the budget ran out. Running out is never
+    /// recorded as an unavailable font.
+    pub(super) fn sample(&self, budget: &mut SamplingBudget) -> Option<FontSample> {
         let deadline = Instant::now() + budget.remaining;
-        let sample = self.sample(config, deadline);
+        let sample = self.sample_until(deadline);
         budget.remaining = deadline.saturating_duration_since(Instant::now());
         sample
     }
 
-    fn sample(&self, config: &SluggrsConfig, deadline: Instant) -> Option<FontSample> {
-        let policy = config.comparison_policy();
-        let mut hash = Xxh3::new();
-        hash.update(b"sluggrs-inputs-v1");
-        hash.update(&config.width.to_be_bytes());
-        hash.update(&config.height.to_be_bytes());
-        hash.update(&config.pixel_diff_threshold.to_bits().to_be_bytes());
-        hash.update(&policy.regression_tolerance.to_bits().to_be_bytes());
-        hash.update(&[policy.pixel_fuzz_percent]);
-        let mut optional_absent = Vec::with_capacity(self.optional.len());
-        for (required, fonts) in [(true, &self.required), (false, &self.optional)] {
-            hash.update(&(fonts.len() as u64).to_be_bytes());
-            for path in fonts {
-                // Native bytes keep the existing digest for UTF-8 paths.
-                let bytes = path.as_os_str().as_bytes();
-                hash.update(&(bytes.len() as u64).to_be_bytes());
-                hash.update(bytes);
+    fn sample_until(&self, deadline: Instant) -> Option<FontSample> {
+        let mut fonts = Vec::with_capacity(self.required.len() + self.optional.len());
+        for (required, paths) in [(true, &self.required), (false, &self.optional)] {
+            for path in paths {
                 match font_digest(path, deadline) {
-                    FontRead::Digest(digest) => {
-                        hash.update(&[1]);
-                        hash.update(&digest.to_be_bytes());
-                        if !required {
-                            optional_absent.push(false);
-                        }
-                    }
-                    FontRead::Unavailable if !required => {
-                        hash.update(&[0]);
-                        optional_absent.push(true);
-                    }
+                    FontRead::Digest(digest) => fonts.push(Some(digest)),
+                    FontRead::Unavailable if !required => fonts.push(None),
                     FontRead::Unavailable | FontRead::Unstable | FontRead::Expired => {
                         return None;
                     }
                 }
             }
         }
-        (Instant::now() < deadline).then(|| FontSample {
-            digest: format!("{:032x}", hash.digest128()),
-            optional_absent,
-        })
+        (Instant::now() < deadline).then_some(FontSample { fonts })
     }
 
-    /// Whether the renderer's skip diagnostics contradict the optional fonts
-    /// a sample recorded as unavailable. The renderer prints one stderr line
-    /// per optional font it could not read, so the lines must name, byte for
-    /// byte and in argument order, exactly the fonts the sample found
-    /// unavailable.
+    /// The input digest of a render: the comparison config, and for each
+    /// font its path and what the renderer's receipt says it loaded. `None`
+    /// when the sample disagrees with the receipt: a font brokkr read with
+    /// other bytes than the renderer, or read where the renderer could not.
     ///
-    /// This only withholds a digest, never grants one: a renderer that skips
-    /// a font the samples read and prints no line, or reads different bytes
-    /// than they did, is not caught. An exact account of what the renderer
-    /// loaded has to come from a receipt the renderer writes. A path holding
-    /// a line feed, or an unavailable path that appears more than once,
-    /// cannot be matched to one argument and always vetoes.
-    pub(super) fn skips_contradict(&self, sample: &FontSample, stderr: &[u8]) -> bool {
-        let mut expected = Vec::new();
-        for (index, (path, &absent)) in self
-            .optional
-            .iter()
-            .zip(&sample.optional_absent)
-            .enumerate()
-        {
-            let bytes = path.as_os_str().as_bytes();
-            if bytes.contains(&b'\n') {
-                return true;
+    /// The receipt must already have passed `Receipt::validate` against
+    /// these fonts, so its entries line up with the sample's.
+    pub(super) fn input_digest(
+        &self,
+        config: &SluggrsConfig,
+        sample: &FontSample,
+        receipt: &Receipt,
+    ) -> Option<String> {
+        if sample.fonts.len() != receipt.fonts.len() {
+            return None;
+        }
+        let policy = config.comparison_policy();
+        let mut hash = Xxh3::new();
+        hash.update(b"sluggrs-inputs-v2");
+        hash.update(&config.width.to_be_bytes());
+        hash.update(&config.height.to_be_bytes());
+        hash.update(&config.pixel_diff_threshold.to_bits().to_be_bytes());
+        hash.update(&policy.regression_tolerance.to_bits().to_be_bytes());
+        hash.update(&[policy.pixel_fuzz_percent]);
+        hash.update(&(self.required.len() as u64).to_be_bytes());
+        hash.update(&(self.optional.len() as u64).to_be_bytes());
+        let paths = self.required.iter().chain(&self.optional);
+        for ((path, sampled), font) in paths.zip(&sample.fonts).zip(&receipt.fonts) {
+            if sampled != &font.digest {
+                return None;
             }
-            if absent {
-                let repeated = self
-                    .optional
-                    .iter()
-                    .enumerate()
-                    .any(|(other, candidate)| other != index && candidate == path);
-                if repeated {
-                    return true;
+            let bytes = path.as_os_str().as_bytes();
+            hash.update(&(bytes.len() as u64).to_be_bytes());
+            hash.update(bytes);
+            hash.update(&[match font.status {
+                FontStatus::Loaded => 1,
+                FontStatus::Skipped => 2,
+                FontStatus::Error => 3,
+            }]);
+            match &font.digest {
+                Some(digest) => {
+                    hash.update(&[1]);
+                    hash.update(digest.as_bytes());
                 }
-                expected.push(bytes);
+                None => hash.update(&[0]),
             }
         }
-        let skipped: Vec<&[u8]> = stderr
-            .split(|&byte| byte == b'\n')
-            .filter_map(|line| line.strip_prefix(OPTIONAL_SKIP_PREFIX))
-            .collect();
-        skipped != expected
+        Some(format!("{:032x}", hash.digest128()))
     }
 }
 
@@ -247,11 +225,11 @@ fn font_digest(path: &Path, deadline: Instant) -> FontRead {
     // Read the length observed at open and no more: a font growing in place
     // cannot hold the sample open, and one whose length changed has no
     // stable digest. A read error stays an unavailable font, as the renderer
-    // skips an optional font on any read error; the caller's skip check
-    // withholds the digest when the renderer disagrees.
+    // skips an optional font on any read error; the receipt check withholds
+    // the digest when the renderer read it.
     let len = meta.len();
     let mut limited = (&mut file).take(len.saturating_add(1));
-    let mut hash = Xxh3::new();
+    let mut hash = Sha256State::new();
     let mut read = 0u64;
     let mut buf = vec![0u8; 1 << 20];
     loop {
@@ -270,7 +248,7 @@ fn font_digest(path: &Path, deadline: Instant) -> FontRead {
         }
     }
     if read == len {
-        FontRead::Digest(hash.digest128())
+        FontRead::Digest(hash.finish().to_string())
     } else {
         FontRead::Unstable
     }
@@ -278,43 +256,67 @@ fn font_digest(path: &Path, deadline: Instant) -> FontRead {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
 
-    fn fonts(optional: &[&str]) -> SnapshotFonts {
-        SnapshotFonts {
-            required: Vec::new(),
-            optional: optional.iter().map(PathBuf::from).collect(),
+    const DIGEST: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    fn config() -> SluggrsConfig {
+        SluggrsConfig {
+            width: 4,
+            height: 3,
+            pixel_diff_threshold: 0.5,
+            regression_tolerance: None,
+            pixel_fuzz_percent: None,
+            snapshots: Vec::new(),
         }
     }
 
-    fn sample(absent: &[bool]) -> FontSample {
-        FontSample {
-            digest: String::new(),
-            optional_absent: absent.to_vec(),
-        }
+    fn receipt(optional: &str) -> Receipt {
+        let json = format!(
+            r#"{{"version":1,"digest_algorithm":"sha256","id":"s","width":4,"height":3,
+            "renderer":{{"adapter":"GPU","backend":"Vulkan"}},
+            "fonts":[{{"path":"/f/a.ttf","optional":false,"status":"loaded","digest":"{DIGEST}"}},
+            {optional}]}}"#
+        );
+        serde_json::from_str(&json).expect("receipt")
     }
 
     #[test]
-    fn skip_lines_must_name_exactly_the_unavailable_fonts() {
-        let fonts = fonts(&["/f/a.ttf", "/f/b.ttf"]);
-        let absent_b = sample(&[false, true]);
-        let stderr = b"warn: noise\noptional font skipped: /f/b.ttf\n";
-        assert!(!fonts.skips_contradict(&absent_b, stderr));
-        assert!(fonts.skips_contradict(&absent_b, b""));
-        assert!(fonts.skips_contradict(&sample(&[false, false]), stderr));
-        let both = b"optional font skipped: /f/b.ttf\noptional font skipped: /f/a.ttf\n";
-        assert!(fonts.skips_contradict(&sample(&[true, true]), both));
-        assert!(!fonts.skips_contradict(&sample(&[false, false]), b"other\n"));
-    }
+    fn the_digest_binds_what_the_renderer_loaded() {
+        let fonts = SnapshotFonts {
+            required: vec![PathBuf::from("/f/a.ttf")],
+            optional: vec![PathBuf::from("/f/b.ttf")],
+        };
+        let config = config();
+        let skipped = receipt(r#"{"path":"/f/b.ttf","optional":true,"status":"skipped","digest":null}"#);
+        let loaded = receipt(&format!(
+            r#"{{"path":"/f/b.ttf","optional":true,"status":"loaded","digest":"{DIGEST}"}}"#
+        ));
+        let faceless = receipt(&format!(
+            r#"{{"path":"/f/b.ttf","optional":true,"status":"skipped","digest":"{DIGEST}"}}"#
+        ));
+        let absent = FontSample {
+            fonts: vec![Some(DIGEST.into()), None],
+        };
+        let present = FontSample {
+            fonts: vec![Some(DIGEST.into()), Some(DIGEST.into())],
+        };
 
-    #[test]
-    fn ambiguous_paths_always_veto() {
-        let repeated = fonts(&["/f/a.ttf", "/f/b.ttf", "/f/a.ttf"]);
-        let stderr = b"optional font skipped: /f/a.ttf\n";
-        assert!(repeated.skips_contradict(&sample(&[true, false, false]), stderr));
-        assert!(!repeated.skips_contradict(&sample(&[false, false, false]), b""));
-        let newline = fonts(&["/f/a\noptional font skipped: /f/b.ttf"]);
-        assert!(newline.skips_contradict(&sample(&[false]), b""));
+        let skipped_digest = fonts.input_digest(&config, &absent, &skipped).unwrap();
+        let loaded_digest = fonts.input_digest(&config, &present, &loaded).unwrap();
+        let faceless_digest = fonts.input_digest(&config, &present, &faceless).unwrap();
+        assert_ne!(skipped_digest, loaded_digest);
+        assert_ne!(loaded_digest, faceless_digest);
+
+        // brokkr and the renderer disagree on whether the font was readable.
+        assert!(fonts.input_digest(&config, &present, &skipped).is_none());
+        assert!(fonts.input_digest(&config, &absent, &loaded).is_none());
+        let other = FontSample {
+            fonts: vec![Some("0".repeat(64)), Some(DIGEST.into())],
+        };
+        assert!(fonts.input_digest(&config, &other, &loaded).is_none());
     }
 
     #[test]

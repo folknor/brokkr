@@ -23,6 +23,7 @@ use crate::visual::{compare, status};
 
 use super::db::SnapshotDb;
 use super::inputs::{FONT_SAMPLING_BUDGET, SamplingBudget, SnapshotFonts};
+use super::receipt;
 
 fn open_db(project_root: &Path) -> Result<SnapshotDb, DevError> {
     engine::open_visual_db(project_root, SnapshotDb::open)
@@ -350,10 +351,27 @@ fn parse_snapshot_metadata(stdout: &[u8]) -> Result<SnapshotMeta, DevError> {
 
 #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
 struct SnapshotMeta {
-    // These labels describe the selected adapter. A device and driver
-    // receipt needs the renderer to emit the rest of its AdapterInfo.
+    // The labels of the selected adapter that the run records. The record
+    // also carries its vendor, device and driver, which the receipt holds.
     adapter: String,
     backend: String,
+}
+
+fn receipt_expectation<'a>(
+    snapshot: &'a SluggrsSnapshot,
+    config: &SluggrsConfig,
+    adapter: &'a str,
+    backend: &'a str,
+    fonts: &'a SnapshotFonts,
+) -> receipt::Expected<'a> {
+    receipt::Expected {
+        id: &snapshot.id,
+        width: config.width,
+        height: config.height,
+        adapter,
+        backend,
+        fonts,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -434,7 +452,7 @@ fn run_snapshot(
     // The samples share one budget apart from the renderer's limit, and
     // the time the render takes between them is not charged to it.
     let mut sampling = SamplingBudget::new(FONT_SAMPLING_BUDGET);
-    let input_sample = fonts.fingerprint(config, &mut sampling);
+    let input_sample = fonts.sample(&mut sampling);
     let captured = match output::child::run_captured_in_group(
         console,
         binary,
@@ -515,15 +533,43 @@ fn run_snapshot(
             ),
         ));
     }
-    // The child opens the font files itself. Matching reads on both sides
-    // detect changes that persist across the render, but an exact receipt
-    // for the bytes the renderer consumed has to come from the child. Its
-    // skip diagnostics can still veto an unavailable-font record they
-    // contradict.
-    let input_digest = input_sample
-        .filter(|before| !fonts.skips_contradict(before, &captured.stderr))
-        .filter(|before| fonts.fingerprint(config, &mut sampling).as_ref() == Some(before))
-        .map(|sample| sample.digest);
+    // The child opens the font files itself and reports what it loaded in
+    // its receipt. The digest binds that receipt, and only when brokkr's
+    // own reads before and after the render agree with it, so a font that
+    // changed across the render or that the two sides read differently
+    // leaves the result scored but not approvable.
+    let receipt = match output::with_absolute_paths(|| {
+        receipt::read(&receipt::receipt_path(&output_png))
+    }) {
+        Ok(Some(receipt)) => {
+            let expected = receipt_expectation(snapshot, config, &meta.adapter, &meta.backend, &fonts);
+            match receipt.validate(&expected) {
+                Ok(()) => Some(receipt),
+                Err(error) => {
+                    console.warn(&format!("{}: {error}; the render is not approvable", snapshot.id));
+                    None
+                }
+            }
+        }
+        Ok(None) => {
+            console.warn(&format!(
+                "{}: the renderer wrote no receipt; the render is not approvable",
+                snapshot.id
+            ));
+            None
+        }
+        Err(error) => {
+            console.warn(&format!("{}: {error}; the render is not approvable", snapshot.id));
+            None
+        }
+    };
+    let input_digest = receipt.as_ref().and_then(|receipt| {
+        let before = input_sample?;
+        if fonts.sample(&mut sampling)? != before {
+            return None;
+        }
+        fonts.input_digest(config, &before, receipt)
+    });
 
     let policy = config.comparison_policy();
     let comparison = output::with_absolute_paths(|| -> Result<_, DevError> {
@@ -845,6 +891,29 @@ fn approval_destination(path: &Path) -> Result<PathBuf, DevError> {
     }
 }
 
+/// The input digest the render's receipt and today's fonts give, or `None`
+/// when the receipt is missing or invalid, or the fonts no longer match it.
+fn current_input_digest(
+    project_root: &Path,
+    config: &SluggrsConfig,
+    snapshot: &SluggrsSnapshot,
+    render: &SnapshotRender,
+    artifacts: &Path,
+) -> Option<String> {
+    let receipt_path = receipt::receipt_path(&artifacts.join(OUTPUT_PNG));
+    let (Some(parent), Some(name)) = (receipt_path.parent(), receipt_path.file_name()) else {
+        return None;
+    };
+    let dir = Directory::existing(project_root, parent).ok()??;
+    let receipt = receipt::read(&dir.access().join(name)).ok()??;
+    let fonts = SnapshotFonts::resolve(project_root, snapshot);
+    let expected = receipt_expectation(snapshot, config, &render.adapter, &render.backend, &fonts);
+    receipt.validate(&expected).ok()?;
+    let mut sampling = SamplingBudget::new(FONT_SAMPLING_BUDGET);
+    let sample = fonts.sample(&mut sampling)?;
+    fonts.input_digest(config, &sample, &receipt)
+}
+
 struct StagedApproval<'a> {
     id: &'a str,
     previous_digest: Option<String>,
@@ -879,16 +948,13 @@ fn prepare_approval<'a>(
     engine::validate_approval_origin("sluggrs", &result.run_id, run.as_ref(), commit)?;
 
     let render = db.render(&result.run_id, &snapshot.id)?;
-    let input_digest = render
-        .as_ref()
-        .and_then(|render| render.input_digest.as_deref());
-    let fonts = SnapshotFonts::resolve(project_root, snapshot);
-    let Some(input_digest) = input_digest.filter(|digest| {
-        let mut sampling = SamplingBudget::new(FONT_SAMPLING_BUDGET);
-        fonts
-            .fingerprint(config, &mut sampling)
-            .is_some_and(|current| current.digest == *digest)
-    }) else {
+    let artifacts = snapshot_artifacts(project_root, &result.run_id, &snapshot.id);
+    let input_digest = render.as_ref().and_then(|render| {
+        let stored = render.input_digest.as_deref()?;
+        let current = current_input_digest(project_root, config, snapshot, render, &artifacts)?;
+        (current == stored).then_some(current)
+    });
+    let Some(input_digest) = input_digest else {
         return Err(DevError::Verify(format!(
             "latest completed render of '{}' has different or unrecorded render inputs. \
              Rerun it with readable regular font files before approval.",
@@ -896,22 +962,16 @@ fn prepare_approval<'a>(
         )));
     };
 
-    let output_png =
-        snapshot_artifacts(project_root, &result.run_id, &snapshot.id).join(OUTPUT_PNG);
-    let (bytes, path) = if let Some(bytes) = read_image_under(project_root, &output_png)? {
-        (bytes, output_png)
-    } else {
-        // Pre-generation renders stored the PNG beside the approved image.
-        // The recorded output digest still has to match the exact bytes.
-        let legacy = snap_dir.join(OUTPUT_PNG);
-        let bytes = read_image_under(project_root, &legacy)?.ok_or_else(|| {
-            DevError::Verify(format!(
-                "no {OUTPUT_PNG} for snapshot '{}'. Rerun it before approval.",
-                snapshot.id,
-            ))
-        })?;
-        (bytes, legacy)
-    };
+    // Renders from before the per-run layout carry no receipt, so they never
+    // reach this point with an input digest.
+    let output_png = artifacts.join(OUTPUT_PNG);
+    let bytes = read_image_under(project_root, &output_png)?.ok_or_else(|| {
+        DevError::Verify(format!(
+            "no {OUTPUT_PNG} for snapshot '{}'. Rerun it before approval.",
+            snapshot.id,
+        ))
+    })?;
+    let path = output_png;
     validate_output(&snapshot.id, render.as_ref(), &bytes)?;
     let image = compare::decode_png_reader(Cursor::new(bytes), &path)?;
     let baseline_dir = Directory::create(project_root, &snap_dir)?;
@@ -920,7 +980,7 @@ fn prepare_approval<'a>(
         .file_name()
         .ok_or_else(|| DevError::Internal("invalid sluggrs approval path".into()))?;
     let approved_png = baseline_dir.access().join(approved_name);
-    let bytes = encode_approval(&snapshot.id, commit, &image, Some(input_digest))?;
+    let bytes = encode_approval(&snapshot.id, commit, &image, Some(&input_digest))?;
     if !paths.insert(approval_destination(&approved_png)?) {
         return Err(DevError::Verify(format!(
             "multiple snapshots share the approval destination {}",

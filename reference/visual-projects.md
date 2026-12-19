@@ -212,9 +212,15 @@ The sluggrs code is split across these modules:
   store. Snapshot tables live in `.brokkr/sluggrs-visual.db`. Historical
   `snapshot_*` rows imported there once stay; nothing imports from the
   retired `.brokkr/results.db` any more.
-- **`src/sluggrs/inputs.rs`** fingerprints resolved dimensions, scoring
-  settings, and ordered required and optional fonts. It hashes the font
-  path bytes and reads the files through the same paths passed to the
+- **`src/sluggrs/receipt.rs`** reads the renderer's receipt, bounded and
+  only from a regular file, and checks it describes the request: version 1
+  SHA-256, the snapshot ID and size, the adapter and backend stdout named,
+  and one entry per font argument in argument order, a required font loaded
+  and a loaded font carrying a digest. A non-UTF-8 font path cannot match.
+- **`src/sluggrs/inputs.rs`** samples the SHA-256 of each font and
+  fingerprints resolved dimensions, scoring settings, and for each ordered
+  font its path bytes and the receipt's status and digest, only when every
+  sample agrees with the receipt. It reads the files through the same paths passed to the
   renderer, but pins each path with `O_PATH` and reopens only a regular file
   for reading, under a `/proc` checked to be a procfs root, so a device,
   FIFO or socket at a font path, or behind a substitute `/proc`, is never
@@ -222,9 +228,7 @@ The sluggrs code is split across these modules:
   the path itself (missing, not a directory, denied search, a symlink loop,
   too long), is an unavailable font; any other failure, a procfs check or
   reopen failure included, withholds the fingerprint, so a font the sampler cannot read for
-  lack of read permission is not approvable. It records skipped optional
-  fonts. UTF-8 paths retain their
-  previous fingerprint representation.
+  lack of read permission is not approvable.
 
 ## sluggrs run and approval identity
 
@@ -237,24 +241,26 @@ Brokkr checks fixed-size requests against the decoder budget before launch.
 It decodes the same bytes it hashes before scoring and verifies both PNG
 dimensions even when no baseline exists.
 
-Store version 5 records the declared input fingerprint if reads before and
-after the render agree and the renderer's `optional font skipped:` stderr
-lines name, byte for byte and in order, exactly the optional fonts the reads
-found unavailable. The lines only withhold a fingerprint: a path holding a
-line feed, or an unavailable path listed twice, always withholds it. The two
-reads share a five-minute sampling budget apart from the renderer's limit,
-and approval's read gets its own. Running out withholds the fingerprint
-rather than recording a font as unavailable. The budget is checked after
-each open, metadata lookup and read, so one syscall blocked on a hung
-filesystem is not interrupted. Approval requires matching inputs and output
-bytes from the latest eligible row. Older rows lack the fingerprint and
-require a fresh render before approval. An exact record of the fonts the
-renderer consumed would have to come from the renderer.
+Store version 5 records the input fingerprint if the renderer's receipt is
+valid, brokkr's reads before and after the render agree, and each read
+matches the receipt: the same SHA-256 for a font the renderer read, no
+bytes where it could not. The fingerprint binds what the renderer loaded,
+including an optional font it read but skipped for having no usable faces.
+A missing or invalid receipt leaves the render scored, with a warning, but
+unapprovable. The two reads share a five-minute sampling budget apart from
+the renderer's limit, and approval's read gets its own. Running out
+withholds the fingerprint rather than recording a font as unavailable. The
+budget is checked after each open, metadata lookup and read, so one syscall
+blocked on a hung filesystem is not interrupted. Approval rereads the run's
+receipt, samples the fonts again and requires the same fingerprint and
+output bytes from the latest eligible row. Rows from before receipts carry
+an incompatible fingerprint or none and require a fresh render.
 
 The renderer sends an adapter and backend in a JSON object on stdout. Brokkr
 ignores unrelated lines and requires a single valid metadata object. It stores
 the two fields with each decoded render and displays them in the run report.
-Device and driver identity require additional fields from the renderer.
+The receipt must name the same adapter and backend; its vendor, device and
+driver fields are not stored.
 
 New baseline PNGs contain a version 2 text chunk that binds the full commit,
 input fingerprint, snapshot ID and decoded pixels. Brokkr also reads version

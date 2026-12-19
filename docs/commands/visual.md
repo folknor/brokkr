@@ -162,11 +162,14 @@ the pipeline's Ahem font in Ahem mode, and the effective scoring settings.
 
 For sluggrs, rerun `visual` if the requested dimensions, comparison
 settings, or ordered font paths and file contents changed since the render.
-The inputs also record which optional fonts were unavailable. A result that
-predates input tracking or whose font inputs could not be verified requires
-a fresh render before approval. That includes fonts that took longer than
-five minutes to read, and an optional font the renderer reported skipping
-when brokkr read it, or the reverse.
+The inputs come from the receipt the renderer writes beside its PNG, which
+says for each font whether it loaded and the SHA-256 of the bytes it read.
+A render without a valid receipt is still scored, with a warning, but
+cannot be approved. Neither can one whose fonts brokkr could not verify
+against the receipt: fonts that took longer than five minutes to read, a
+font brokkr read with other bytes than the renderer, or an optional font
+the renderer skipped as unreadable when brokkr read it, or the reverse.
+Rerun results scored before brokkr read receipts before approving them.
 
 ## report
 
