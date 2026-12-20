@@ -393,7 +393,6 @@ fn confirm(url: &Uri, digest: &str, deadline: Instant) -> Result<(), String> {
 
 pub(crate) fn probe_agent() -> ureq::Agent {
     let config = ureq::Agent::config_builder()
-        .tls_config(endpoint::tls_config())
         .http_status_as_error(false)
         .max_redirects(0)
         // Verify the deployment's declared route. The install hook's proxy
@@ -402,7 +401,7 @@ pub(crate) fn probe_agent() -> ureq::Agent {
         .max_idle_connections(0)
         .max_idle_connections_per_host(0)
         .build();
-    ureq::Agent::new_with_config(config)
+    endpoint::agent(config)
 }
 
 // Deploy polls for identity convergence and shares one deadline with the

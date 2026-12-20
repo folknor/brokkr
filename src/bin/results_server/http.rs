@@ -1,51 +1,62 @@
-//! The HTTP layer: hyper's HTTP/1.1 server on tokio, one request per
+//! The HTTP layer: straumr's blocking HTTP/1.1 server, one request per
 //! connection, with admission and time bounds from [`Limits`].
 //!
 //! A request is routed and checked from its head alone (path, method,
 //! protocol, declared length), then admitted (an in-flight slot and a byte
 //! reservation) before its body is polled, so an unadmitted body is never
-//! read: hyper sends no `100 Continue` for it, and the refusal goes out at
+//! read: straumr sends no `100 Continue` for it, and the refusal goes out at
 //! once. Delivery of such an early answer is best effort; a peer still
 //! sending may see the connection reset instead. An admitted body is read
 //! under its own deadline and handed to the worker as a job; the handler
 //! waits for the reply until the job's deadline.
 //!
 //! Every answer this layer writes carries the protocol header and, for a
-//! failure, the wire envelope. hyper's own refusals of malformed HTTP carry
+//! failure, the wire envelope. straumr's own refusals of malformed HTTP carry
 //! neither, and a client classifies them by status alone.
 
-use std::convert::Infallible;
-use std::io;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
-
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::{Bytes, Incoming};
-use hyper::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue};
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
-use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::{TokioIo, TokioTimer};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, oneshot};
+use straumr_server::blocking::{
+    BodyError, Config, ConnectionPolicy, Context, Decision, HeadErrors, ListenerEvent, Server,
+};
+use straumr_server::{RequestHead, Response};
+use ureq::http::StatusCode;
 
 use crate::Limits;
-use crate::worker::{Admission, EnqueueError, Queue};
+use crate::worker::{Admission, Capacity, EnqueueError, Queue, Waiting};
 use brokkr_bench_store::wire::{self, Kind, Reply};
 
-/// Validate the wire header name at compile time.
-const PROTOCOL_HEADER: HeaderName = HeaderName::from_static(wire::PROTOCOL_HEADER);
+pub(crate) fn config(limits: Limits) -> Config {
+    let head = limits.head_buffer_bytes;
+    Config {
+        connection: ConnectionPolicy::CancelOnDisconnect,
+        connection_timeout: Some(limits.connection),
+        head_timeout: limits.head,
+        body_timeout: limits.body,
+        write_timeout: limits.connection,
+        max_connections: limits.connections,
+        accept_retry: limits.accept_retry,
+        head_errors: HeadErrors::Empty,
+        route_unknown_expectations: true,
+        // Let the route and protocol checks precede our own size refusal.
+        limits: straumr_server::Limits::new()
+            .with_max_body(u64::MAX)
+            .with_max_head_bytes(head)
+            .with_max_start_line(head)
+            .with_max_header_bytes(head)
+            .with_max_field_line(head),
+        collection_limit: usize::try_from(limits.max_request_bytes).unwrap_or(usize::MAX),
+        drain_timeout: Duration::ZERO,
+        ..Config::default()
+    }
+}
 
 /// What every connection shares.
 pub(crate) struct Shared {
     pub(crate) limits: Limits,
     queue: Queue,
-    connections: Arc<Semaphore>,
-    in_flight: Arc<Semaphore>,
-    budget: Arc<Semaphore>,
-    next_request: AtomicU64,
-    rejected_connections: AtomicU64,
+    capacity: Arc<Mutex<Capacity>>,
     busy_replies: AtomicU64,
     /// Identity resolved before serving, shared by every GET.
     identity: wire::Identity,
@@ -61,134 +72,120 @@ impl Shared {
         Self {
             limits,
             queue,
-            connections: Arc::new(Semaphore::new(limits.connections)),
-            in_flight: Arc::new(Semaphore::new(limits.in_flight)),
-            budget: Arc::new(Semaphore::new(budget)),
-            next_request: AtomicU64::new(1),
-            rejected_connections: AtomicU64::new(0),
+            capacity: Arc::new(Mutex::new(Capacity {
+                slots: limits.in_flight,
+                units: budget,
+            })),
             busy_replies: AtomicU64::new(0),
             identity,
         }
     }
 
     pub(crate) fn admit(&self, length: u64) -> Option<Admission> {
-        let units = u32::try_from(length.div_ceil(self.limits.reservation_unit).max(1)).ok()?;
-        let slot = Arc::clone(&self.in_flight).try_acquire_owned().ok()?;
-        let reservation = Arc::clone(&self.budget)
-            .try_acquire_many_owned(units)
-            .ok()?;
+        let units = usize::try_from(length.div_ceil(self.limits.reservation_unit).max(1)).ok()?;
+        let mut free = self.capacity.lock().unwrap_or_else(PoisonError::into_inner);
+        if free.slots == 0 || free.units < units {
+            return None;
+        }
+        free.slots -= 1;
+        free.units -= units;
         Some(Admission {
-            _slot: slot,
-            _reservation: reservation,
+            capacity: Arc::clone(&self.capacity),
+            units,
         })
     }
 
     #[cfg(test)]
     pub(crate) fn available_admission(&self) -> (usize, usize) {
-        (
-            self.in_flight.available_permits(),
-            self.budget.available_permits(),
-        )
+        let free = self.capacity.lock().unwrap_or_else(PoisonError::into_inner);
+        (free.slots, free.units)
+    }
+
+    pub(crate) fn submit(
+        &self,
+        id: u64,
+        body: Vec<u8>,
+        admission: Admission,
+    ) -> Result<Waiting, Reply> {
+        self.queue
+            .enqueue(id, body, admission, self.limits.wait)
+            .map_err(|error| match error {
+                EnqueueError::Full => Reply::failure(Kind::Busy, "the store's queue is full"),
+                EnqueueError::Closed => Reply::failure(Kind::Busy, "the store worker has stopped"),
+            })
     }
 }
 
-/// Accept connections until `stop` resolves or the worker stops; the latter
-/// is an error, so the process exits non-zero and its manager restarts it.
-pub(crate) async fn serve(
-    listener: TcpListener,
-    shared: Arc<Shared>,
-    mut worker_gone: oneshot::Receiver<()>,
-    stop: impl Future<Output = ()>,
-) -> Result<(), String> {
-    tokio::pin!(stop);
-    loop {
-        tokio::select! {
-            _ = &mut worker_gone => return Err("the store worker stopped".to_owned()),
-            () = &mut stop => return Ok(()),
-            accepted = accept(&listener, shared.limits.accept_retry) => {
-                let stream = accepted?;
-                let id = shared.next_request.fetch_add(1, Ordering::Relaxed);
-                let Ok(slot) = Arc::clone(&shared.connections).try_acquire_owned() else {
-                    let count = shared.rejected_connections.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-                    if count.is_power_of_two() {
-                        crate::log(&format!("request {id}: connection cap reached; rejected {count} total"));
+fn events(rx: mpsc::Receiver<ListenerEvent>) {
+    for event in rx {
+        match event {
+            ListenerEvent::Rejected { id, total, .. } if total.is_power_of_two() => crate::log(
+                &format!("request {id}: connection cap reached; rejected {total} total"),
+            ),
+            ListenerEvent::AcceptRetry(error) => {
+                crate::log(&format!("accept failed, retrying: {error}"));
+            }
+            ListenerEvent::Failure {
+                id, phase, error, ..
+            } if error.kind() == std::io::ErrorKind::TimedOut => {
+                crate::log(&format!("request {id}: deadline expired during {phase:?}"));
+            }
+            ListenerEvent::Panicked { id, phase, .. } => {
+                crate::log(&format!("request {id}: panic during {phase:?}"));
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(crate) fn serve(listener: Server, shared: Arc<Shared>) -> Result<(), String> {
+    let stop = listener.shutdown_handle();
+    let (tx, rx) = mpsc::sync_channel(256);
+    std::thread::Builder::new()
+        .name("listener-events".into())
+        .spawn(move || events(rx))
+        .map_err(|e| format!("cannot start listener diagnostics: {e}"))?;
+    let result = listener
+        .with_events(tx)
+        .serve_with_context(move |head, ctx| {
+            let id = ctx.id();
+            let admission = match route(head, &shared, id) {
+                Ok(admission) => admission,
+                Err(response) => return Decision::Respond(response),
+            };
+            let shared = Arc::clone(&shared);
+            Decision::ReadBody(move |body: Result<Vec<u8>, BodyError>, ctx: &Context<'_>| {
+                ctx.check()?;
+                let answer = match body {
+                    Ok(body) => match shared.submit(id, body, admission) {
+                        Ok(waiting) => waiting.answer(ctx)?,
+                        Err(failure) => failure,
+                    },
+                    Err(BodyError::Timeout) => {
+                        Reply::failure(Kind::ReadTimeout, "the request body did not arrive in time")
                     }
-                    drop(stream);
-                    continue;
+                    Err(error) => Reply::failure(
+                        Kind::BadRequest,
+                        format!("the request body could not be read: {error}"),
+                    ),
                 };
-                let shared = Arc::clone(&shared);
-                tokio::spawn(async move {
-                    connection(stream, shared, id).await;
-                    drop(slot);
-                });
-            }
-        }
+                Ok(reply(
+                    &shared,
+                    id,
+                    answer.failure.map_or(StatusCode::OK, status),
+                    answer,
+                ))
+            })
+        });
+    let survivors = stop.wait(Duration::from_secs(5));
+    if survivors != 0 {
+        crate::log(&format!(
+            "{survivors} connections still active after shutdown"
+        ));
     }
-}
-
-async fn accept(listener: &TcpListener, retry: Duration) -> Result<TcpStream, String> {
-    let mut retrying = false;
-    loop {
-        match listener.accept().await {
-            Ok((stream, _)) => return Ok(stream),
-            Err(error) if retryable_accept(&error) => {
-                if !retrying {
-                    crate::log(&format!("accept failed, retrying: {error}"));
-                    retrying = true;
-                }
-                tokio::time::sleep(retry).await;
-            }
-            Err(error) => return Err(format!("cannot accept connections: {error}")),
-        }
-    }
-}
-
-// Linux can return pending network errors from the incoming socket at
-// accept. Retry those and temporary resource exhaustion on this listener.
-pub(crate) fn retryable_accept(error: &io::Error) -> bool {
-    matches!(
-        error.raw_os_error(),
-        Some(
-            libc::EINTR
-                | libc::EAGAIN
-                | libc::ECONNABORTED
-                | libc::ECONNRESET
-                | libc::EPROTO
-                | libc::ENETDOWN
-                | libc::ENOPROTOOPT
-                | libc::EHOSTDOWN
-                | libc::ENONET
-                | libc::EHOSTUNREACH
-                | libc::EOPNOTSUPP
-                | libc::ENETUNREACH
-                | libc::EMFILE
-                | libc::ENFILE
-                | libc::ENOBUFS
-                | libc::ENOMEM
-        )
-    )
-}
-
-async fn connection(stream: TcpStream, shared: Arc<Shared>, id: u64) {
-    let limits = shared.limits;
-    let service = service_fn(move |request| {
-        let shared = Arc::clone(&shared);
-        async move { Ok::<_, Infallible>(handle(request, &shared, id).await) }
-    });
-    let mut builder = http1::Builder::new();
-    builder
-        .timer(TokioTimer::new())
-        .header_read_timeout(limits.head)
-        .keep_alive(false)
-        .max_buf_size(limits.head_buffer_bytes);
-    let served = builder.serve_connection(TokioIo::new(stream), service);
-    match tokio::time::timeout(limits.connection, served).await {
-        Err(_) => crate::log(&format!("request {id}: connection deadline expired")),
-        Ok(Err(error)) if error.is_timeout() => {
-            crate::log(&format!("request {id}: request head deadline expired"));
-        }
-        Ok(_) => {}
-    }
+    result
+        .map(|_| ())
+        .map_err(|e| format!("cannot accept connections: {e}"))
 }
 
 /// The HTTP adapter's status for a failure. Wire spellings and evidence
@@ -205,19 +202,15 @@ pub(crate) fn status(kind: Kind) -> StatusCode {
     }
 }
 
-fn respond(code: StatusCode, body: Vec<u8>) -> Response<Full<Bytes>> {
-    // Typed status and headers make response construction infallible.
-    let mut response = Response::new(Full::new(Bytes::from(body)));
-    *response.status_mut() = code;
-    let headers = response.headers_mut();
-    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    // A cached identity could report a build no live process runs.
-    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(PROTOCOL_HEADER, HeaderValue::from(wire::PROTOCOL_VERSION));
-    response
+fn respond(code: StatusCode, body: Vec<u8>) -> Response {
+    Response::new(code.as_u16())
+        .header("content-type", "application/json")
+        .header("cache-control", "no-store")
+        .header(wire::PROTOCOL_HEADER, wire::PROTOCOL_VERSION.to_string())
+        .body(body)
 }
 
-fn reply(shared: &Shared, id: u64, code: StatusCode, answer: Reply) -> Response<Full<Bytes>> {
+fn reply(shared: &Shared, id: u64, code: StatusCode, answer: Reply) -> Response {
     if let Some(kind) = answer.failure {
         let count = if kind == Kind::Busy {
             let n = shared
@@ -246,7 +239,7 @@ fn refuse(
     code: StatusCode,
     kind: Kind,
     message: impl Into<String>,
-) -> Response<Full<Bytes>> {
+) -> Response {
     reply(shared, id, code, Reply::failure(kind, message))
 }
 
@@ -254,7 +247,7 @@ fn refuse(
 /// access. `build` is the running executable's digest; `probe`, when the
 /// query gives one, is echoed, so a caller knows the answer was made for its
 /// request.
-fn identity(shared: &Shared, id: u64, query: Option<&str>) -> Response<Full<Bytes>> {
+fn identity(shared: &Shared, id: u64, query: Option<&str>) -> Response {
     let probe = match crate::identity::probe_of(query) {
         Ok(probe) => probe,
         Err(message) => {
@@ -279,37 +272,33 @@ fn identity(shared: &Shared, id: u64, query: Option<&str>) -> Response<Full<Byte
     }
 }
 
-async fn handle(request: Request<Incoming>, shared: &Shared, id: u64) -> Response<Full<Bytes>> {
-    if request.uri().path() != wire::PATH {
-        return refuse(
+fn route(request: &RequestHead<'_>, shared: &Shared, id: u64) -> Result<Admission, Response> {
+    if request.path() != wire::PATH {
+        return Err(refuse(
             shared,
             id,
             StatusCode::NOT_FOUND,
             Kind::BadRequest,
             "no such route",
-        );
+        ));
     }
-    match *request.method() {
+    match request.method_str() {
         // Health checks can discover the protocol without knowing it first.
-        Method::GET => return identity(shared, id, request.uri().query()),
-        Method::POST => {}
+        "GET" => return Err(identity(shared, id, request.query())),
+        "POST" => {}
         _ => {
-            return refuse(
+            return Err(refuse(
                 shared,
                 id,
                 StatusCode::METHOD_NOT_ALLOWED,
                 Kind::BadRequest,
                 "only GET and POST are served",
-            );
+            ));
         }
     }
-    let protocol = request
-        .headers()
-        .get(PROTOCOL_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim);
+    let protocol = request.header_str(wire::PROTOCOL_HEADER).map(str::trim);
     if protocol != Some(wire::PROTOCOL_VERSION.to_string().as_str()) {
-        return refuse(
+        return Err(refuse(
             shared,
             id,
             StatusCode::BAD_REQUEST,
@@ -319,24 +308,19 @@ async fn handle(request: Request<Incoming>, shared: &Shared, id: u64) -> Respons
                 wire::PROTOCOL_VERSION,
                 protocol.unwrap_or("none")
             ),
-        );
+        ));
     }
-    let length = request
-        .headers()
-        .get(CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<u64>().ok());
-    let Some(length) = length else {
-        return refuse(
+    let Some(length) = request.content_length() else {
+        return Err(refuse(
             shared,
             id,
             StatusCode::LENGTH_REQUIRED,
             Kind::BadRequest,
             "a request needs a Content-Length",
-        );
+        ));
     };
     if length > shared.limits.max_request_bytes {
-        return refuse(
+        return Err(refuse(
             shared,
             id,
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -345,64 +329,16 @@ async fn handle(request: Request<Incoming>, shared: &Shared, id: u64) -> Respons
                 "the request is {length} bytes; this server reads at most {}",
                 shared.limits.max_request_bytes
             ),
-        );
+        ));
     }
     let Some(admission) = shared.admit(length) else {
-        return refuse(
+        return Err(refuse(
             shared,
             id,
             StatusCode::SERVICE_UNAVAILABLE,
             Kind::Busy,
             "the server is at capacity",
-        );
-    };
-    let body = read_body(request.into_body(), length, shared.limits.body).await;
-    let answer = match body {
-        Ok(body) => submit(shared, id, body, admission).await,
-        Err(failure) => failure,
-    };
-    let code = answer.failure.map_or(StatusCode::OK, status);
-    reply(shared, id, code, answer)
-}
-
-async fn read_body(body: Incoming, length: u64, timeout: Duration) -> Result<Bytes, Reply> {
-    let cap = usize::try_from(length).unwrap_or(usize::MAX);
-    let read = Limited::new(body, cap).collect();
-    let body = match tokio::time::timeout(timeout, read).await {
-        Err(_) => {
-            return Err(Reply::failure(
-                Kind::ReadTimeout,
-                "the request body did not arrive in time",
-            ));
-        }
-        Ok(Err(error)) => {
-            return Err(Reply::failure(
-                Kind::BadRequest,
-                format!("the request body could not be read: {error}"),
-            ));
-        }
-        Ok(Ok(collected)) => collected.to_bytes(),
-    };
-    if u64::try_from(body.len()).ok() != Some(length) {
-        return Err(Reply::failure(
-            Kind::BadRequest,
-            "the request body does not match its Content-Length",
         ));
-    }
-    Ok(body)
-}
-
-/// Queue a body for the worker and wait for its reply until the job's
-/// deadline. However this future ends, its `Waiting` withdraws a job that has
-/// not started. A claimed job owns admission until it finishes, which lets
-/// a write reach its normal transaction outcome after the caller times out.
-pub(crate) async fn submit(shared: &Shared, id: u64, body: Bytes, admission: Admission) -> Reply {
-    match shared
-        .queue
-        .enqueue(id, body, admission, shared.limits.wait)
-    {
-        Ok(waiting) => waiting.answer().await,
-        Err(EnqueueError::Full) => Reply::failure(Kind::Busy, "the store's queue is full"),
-        Err(EnqueueError::Closed) => Reply::failure(Kind::Busy, "the store worker has stopped"),
-    }
+    };
+    Ok(admission)
 }

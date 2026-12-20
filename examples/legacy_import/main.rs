@@ -82,13 +82,12 @@ fn run() -> Result<(), String> {
     } else if let Some(url) = flag("--server") {
         let (_, endpoint) = brokkr_results_client::from_base(&url)?;
         let config = ureq::Agent::config_builder()
-            .tls_config(brokkr_results_client::tls_config())
             .http_status_as_error(false)
             .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(300)))
             .build();
         Target::Server {
-            agent: ureq::Agent::new_with_config(config),
+            agent: brokkr_results_client::agent(config),
             endpoint,
         }
     } else {

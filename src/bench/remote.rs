@@ -65,7 +65,6 @@ impl Client {
     ) -> Self {
         let config = ureq::Agent::config_builder()
             .proxy(proxy)
-            .tls_config(endpoint::tls_config())
             // Every status is an answer to classify, not an error.
             .http_status_as_error(false)
             // A request is never re-sent elsewhere, a publication least of all.
@@ -79,7 +78,7 @@ impl Client {
             .build();
         Self {
             server: server.clone(),
-            agent: ureq::Agent::new_with_config(config),
+            agent: endpoint::agent(config),
             read,
             publish,
         }
@@ -179,13 +178,12 @@ impl Client {
     pub(crate) fn identity_once(server: &ResultsServer) -> Result<Vec<u8>, String> {
         let config = ureq::Agent::config_builder()
             .proxy(proxy_from_environment())
-            .tls_config(endpoint::tls_config())
             .http_status_as_error(false)
             .max_redirects(0)
             .timeout_connect(Some(IDENTITY_CONNECT_TIMEOUT))
             .timeout_global(Some(IDENTITY_TIMEOUT))
             .build();
-        let agent = ureq::Agent::new_with_config(config);
+        let agent = endpoint::agent(config);
         let sent = endpoint::get(&agent, server.endpoint.clone()).call();
         answer(sent, false, false).map_err(|failure| failure.message)
     }

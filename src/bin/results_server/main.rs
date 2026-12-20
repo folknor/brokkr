@@ -140,27 +140,26 @@ impl Limits {
         if !self.phases_fit_connection() {
             return Err("request phases and egress exceed the connection budget".into());
         }
-        // Hyper's HTTP/1 builder requires at least 8 KiB.
-        if self.head_buffer_bytes < 8192 || self.accept_retry.is_zero() || self.queue == 0 {
-            return Err("invalid request head, accept retry, or queue limit".into());
+        if self.head_buffer_bytes == 0
+            || self.accept_retry.is_zero()
+            || self.queue == 0
+            || self.connections == 0
+        {
+            return Err("invalid request head, connection, accept retry, or queue limit".into());
         }
-        let max_permits = tokio::sync::Semaphore::MAX_PERMITS;
         let valid_budget = self
             .budget_bytes
             .checked_div(self.reservation_unit)
             .and_then(|units| usize::try_from(units).ok())
-            .filter(|&units| (1..=max_permits).contains(&units));
+            .filter(|&units| units > 0);
         let budget = valid_budget.ok_or("invalid byte reservation budget")?;
-        let request_units = u32::try_from(
+        let request_units = usize::try_from(
             self.max_request_bytes
                 .div_ceil(self.reservation_unit)
                 .max(1),
         )
-        .ok()
-        .and_then(|units| usize::try_from(units).ok());
-        if self.connections > max_permits
-            || self.in_flight > max_permits
-            || usize::try_from(self.max_request_bytes).is_err()
+        .ok();
+        if usize::try_from(self.max_request_bytes).is_err()
             || request_units.is_none_or(|units| units > budget)
         {
             return Err("admission limit exceeds its capacity".into());
@@ -227,32 +226,25 @@ fn serve(args: &ServeArgs) -> Result<(), String> {
     let budget = limits.validate()?;
     start_log()?;
     let identity = identity::for_serve(brokkr_build_stamp::own_stamp);
-    // Tokio sizes its I/O pool. The store runs on one dedicated worker.
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("cannot start the async runtime: {e}"))?;
-    let io_workers = runtime.metrics().num_workers();
-    runtime.block_on(async {
-        let listener = tokio::net::TcpListener::bind(args.listen)
-            .await
-            .map_err(|e| format!("cannot listen on {}: {e}", args.listen))?;
-        let bound = listener
-            .local_addr()
-            .map_err(|e| format!("cannot read the listening address: {e}"))?;
-        // A bind failure must leave the database, its directory and lock
-        // untouched. Start answering only after the store is ready.
-        let owned = owner::own(&args.db)?;
-        let path = brokkr_paths::path(&owned.path).to_string();
-        let (queue, worker_gone) = worker::start(owned, limits.queue)?;
-        log(&format!(
-            "serving {path} on {bound}, protocol {}",
-            wire::PROTOCOL_VERSION
-        ));
-        log(&format!(
-            "serve limits: {limits:?}; byte reservation permits: {budget}; I/O workers: {io_workers}"
-        ));
-        let shared = Arc::new(http::Shared::new(limits, budget, queue, identity));
-        http::serve(listener, shared, worker_gone, std::future::pending()).await
-    })
+    let listener = straumr_server::blocking::Server::bind(args.listen, http::config(limits))
+        .map_err(|e| format!("cannot listen on {}: {e}", args.listen))?;
+    let bound = listener
+        .local_addr()
+        .map_err(|e| format!("cannot read the listening address: {e}"))?;
+    // A bind failure must leave the database, its directory and lock
+    // untouched. Start answering only after the store is ready.
+    let owned = owner::own(&args.db)?;
+    let path = brokkr_paths::path(&owned.path).to_string();
+    let (queue, _worker) = worker::start(owned, limits.queue, listener.shutdown_handle())?;
+    log(&format!(
+        "serving {path} on {bound}, protocol {}",
+        wire::PROTOCOL_VERSION
+    ));
+    log(&format!(
+        "serve limits: {limits:?}; byte reservation permits: {budget}"
+    ));
+    let shared = Arc::new(http::Shared::new(limits, budget, queue, identity));
+    http::serve(listener, shared)?;
+    // Only the worker's exit guard can stop this listener.
+    Err("the store worker stopped".into())
 }

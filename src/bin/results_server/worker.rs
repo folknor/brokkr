@@ -1,7 +1,6 @@
 //! The single worker that owns the store. Every request, reads included,
 //! becomes a job on one bounded queue; the worker decodes its body, runs it
-//! and encodes the answer, so no async thread runs unbounded synchronous
-//! work and every write is serial.
+//! and encodes the answer, so every write is serial.
 //!
 //! A job is `Queued`, then `Running` or `Withdrawn`. The worker claims a
 //! job before touching it. A handler that stops waiting withdraws it.
@@ -19,24 +18,36 @@
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
-
-use hyper::body::Bytes;
-use tokio::sync::{OwnedSemaphorePermit, oneshot};
-use tokio::time::Instant;
+use std::time::{Duration, Instant};
+use straumr_server::blocking::{Cancelled, Context, ShutdownHandle, Wait};
 
 use crate::owner::Owned;
 use brokkr_bench_store::Store;
 use brokkr_bench_store::wire::{self, Kind, Reply};
 
+#[derive(Default)]
+pub(crate) struct Capacity {
+    pub(crate) slots: usize,
+    pub(crate) units: usize,
+}
+
 pub(crate) struct Admission {
-    pub(crate) _slot: OwnedSemaphorePermit,
-    pub(crate) _reservation: OwnedSemaphorePermit,
+    pub(crate) capacity: Arc<Mutex<Capacity>>,
+    pub(crate) units: usize,
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        let mut free = self.capacity.lock().unwrap_or_else(PoisonError::into_inner);
+        free.slots += 1;
+        free.units += self.units;
+    }
 }
 
 struct Payload {
-    body: Bytes,
+    body: Vec<u8>,
     _admission: Admission,
 }
 
@@ -50,7 +61,7 @@ struct Job {
     id: u64,
     request: Arc<Request>,
     payload: Payload,
-    reply: oneshot::Sender<Reply>,
+    reply: mpsc::Sender<Reply>,
 }
 
 #[derive(Default)]
@@ -105,7 +116,7 @@ impl Queue {
     pub(crate) fn enqueue(
         &self,
         id: u64,
-        body: Bytes,
+        body: Vec<u8>,
         admission: Admission,
         wait: Duration,
     ) -> Result<Waiting, EnqueueError> {
@@ -121,7 +132,7 @@ impl Queue {
             deadline,
             started: AtomicBool::new(false),
         });
-        let (reply, receiver) = oneshot::channel();
+        let (reply, receiver) = mpsc::channel();
         pending.jobs.push_back(Job {
             id,
             request: Arc::clone(&request),
@@ -200,38 +211,30 @@ impl Drop for Receiver {
 }
 
 /// Fires when the worker stops, however it stops.
-struct Gone(Option<oneshot::Sender<()>>);
+struct Gone(ShutdownHandle);
 
 impl Drop for Gone {
     fn drop(&mut self) {
-        if let Some(gone) = self.0.take()
-            && gone.send(()).is_err()
-        {
-            crate::log("the store worker stopped after the server did");
-        }
+        self.0.abort();
     }
 }
 
-/// Start the worker on the owned store. The receiver fires after it stops.
-/// A thread that cannot be spawned fails startup before anything is served.
+/// Abort the listener on worker exit, after closing the store and queue.
 pub(crate) fn start(
     owned: Owned,
     capacity: usize,
-) -> Result<(Queue, oneshot::Receiver<()>), String> {
+    stop: ShutdownHandle,
+) -> Result<(Queue, std::thread::JoinHandle<()>), String> {
     let (queue, jobs) = channel(capacity);
-    let (gone, worker_gone) = oneshot::channel();
-    let runtime = tokio::runtime::Handle::current();
-    std::thread::Builder::new()
+    let worker = std::thread::Builder::new()
         .name("store-worker".into())
         .spawn(move || {
-            let _gone = Gone(Some(gone));
-            let _runtime = runtime.enter();
-            // Close admission before announcing that the worker is gone.
+            let _gone = Gone(stop);
             let receiver = jobs;
             run(owned, &receiver);
         })
         .map_err(|e| format!("cannot start the store worker: {e}"))?;
-    Ok((queue, worker_gone))
+    Ok((queue, worker))
 }
 
 fn run(owned: Owned, jobs: &Receiver) {
@@ -248,7 +251,7 @@ fn run(owned: Owned, jobs: &Receiver) {
 
 pub(crate) struct Claimed {
     id: u64,
-    reply: oneshot::Sender<Reply>,
+    reply: mpsc::Sender<Reply>,
     payload: Payload,
 }
 
@@ -279,7 +282,7 @@ impl Claimed {
 pub(crate) struct Waiting {
     jobs: Arc<Jobs>,
     request: Arc<Request>,
-    receiver: oneshot::Receiver<Reply>,
+    receiver: mpsc::Receiver<Reply>,
 }
 
 impl Drop for Waiting {
@@ -304,12 +307,16 @@ impl Waiting {
         true
     }
 
-    pub(crate) async fn answer(mut self) -> Reply {
-        let outcome = tokio::time::timeout_at(self.request.deadline, &mut self.receiver).await;
+    pub(crate) fn answer(self, ctx: &Context<'_>) -> Result<Reply, Cancelled> {
+        let outcome = ctx.wait(&self.receiver, self.request.deadline)?;
+        Ok(self.finish(outcome))
+    }
+
+    pub(crate) fn finish(self, outcome: Wait<Reply>) -> Reply {
         let expired = match outcome {
-            Ok(Ok(answer)) => return answer,
-            Ok(Err(_)) => false,
-            Err(_) => true,
+            Wait::Ready(answer) => return answer,
+            Wait::Closed => false,
+            Wait::Expired => true,
         };
         if self.withdraw() {
             Reply::failure(

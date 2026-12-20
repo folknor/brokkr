@@ -1,13 +1,12 @@
 //! A results server's URL rules and GET construction, shared by brokkr's
 //! bench client and the results server's deploy probe. The two URL rules
-//! accept different inputs on purpose; each caller builds its own agent,
-//! taking its TLS config from [`tls_config`].
-
-use std::sync::{Arc, OnceLock};
+//! accept different inputs on purpose; each caller supplies its own config to
+//! [`agent`].
 
 use ureq::http::Uri;
 use ureq::http::uri::{Authority, InvalidUri, PathAndQuery};
-use ureq::tls::TlsConfig;
+use ureq::unversioned::resolver::DefaultResolver;
+use ureq::unversioned::transport::{ConnectProxyConnector, Connector, TcpConnector};
 
 use brokkr_bench_store::wire;
 
@@ -115,21 +114,14 @@ pub fn with_probe(uri: &Uri, probe: &str) -> Result<Uri, String> {
     with_path_and_query(uri.clone(), path_and_query)
 }
 
-/// The TLS config every results-server agent takes: rustls with graviola,
-/// pure Rust. ureq without its `rustls` feature has no default provider and
-/// panics on the first https request of an agent built without this. Every
-/// agent shares one provider `Arc`, since ureq pools connections by its
-/// identity.
+/// Build a blocking agent with the caller's proxy policy and bundled Mozilla roots.
 #[must_use]
-pub fn tls_config() -> TlsConfig {
-    static CONFIG: OnceLock<TlsConfig> = OnceLock::new();
-    CONFIG
-        .get_or_init(|| {
-            TlsConfig::builder()
-                .unversioned_rustls_crypto_provider(Arc::new(rustls_graviola::default_provider()))
-                .build()
-        })
-        .clone()
+pub fn agent(config: ureq::config::Config) -> ureq::Agent {
+    let chain =
+        ().chain(ConnectProxyConnector::default())
+            .chain(TcpConnector::default())
+            .chain(straumr_tls::TlsConnector::default());
+    ureq::Agent::with_parts(config, chain, DefaultResolver::default())
 }
 
 /// A GET carrying the wire protocol header.
@@ -138,4 +130,44 @@ pub fn get(agent: &ureq::Agent, uri: Uri) -> ureq::RequestBuilder<ureq::typestat
     agent
         .get(uri)
         .header(wire::PROTOCOL_HEADER, wire::PROTOCOL_VERSION.to_string())
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn https_starts_tls_and_rejects_a_plain_http_response() {
+    use std::io::{Read, Write};
+    use std::time::Duration;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let timeout = Duration::from_secs(5);
+    let peer = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(timeout)).unwrap();
+        let mut header = [0; 5];
+        stream.read_exact(&mut header).unwrap();
+        assert_eq!(header[0], 22); // TLS handshake record
+        let mut record = vec![0; usize::from(u16::from_be_bytes([header[3], header[4]]))];
+        stream.read_exact(&mut record).unwrap();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+    });
+    let client = agent(
+        ureq::Agent::config_builder()
+            .proxy(None)
+            .timeout_global(Some(timeout))
+            .build(),
+    );
+    let error = client
+        .get(format!("https://{addr}/bench"))
+        .call()
+        .unwrap_err();
+    assert!(
+        matches!(&error, ureq::Error::Io(io) if io.get_ref()
+        .and_then(|e| e.downcast_ref::<straumr_tls::tls::Error>())
+        == Some(&straumr_tls::tls::Error::NotTls)),
+        "{error:?}"
+    );
+    peer.join().unwrap();
 }

@@ -89,15 +89,13 @@ One thread owns the `Store`, whose connection is opened
 `SQLITE_OPEN_NO_MUTEX` and never shared. Each admitted store request,
 including reads, becomes a job on one bounded queue (`Limits::queue`).
 The worker decodes the body, runs it through `wire::serve` and encodes the
-answer. The async threads move the store request and reply bytes. The worker
-runs every write serially under `BEGIN IMMEDIATE`.
-
-Startup reads the async worker count from the live Tokio runtime's metrics.
-Tokio chooses that count from the host or `TOKIO_WORKER_THREADS`.
+answer. Each connection thread passes the request bytes
+to the worker and writes the reply. The worker runs every write serially
+under `BEGIN IMMEDIATE`.
 
 A job starts in the FIFO in `worker.rs`. The queue mutex serializes removal
 by the handler with the worker's deadline check and claim. Both use the
-runtime's monotonic clock. A drop guard withdraws the job when the handler
+system's monotonic clock. A drop guard withdraws the job when the handler
 stops waiting, when a connection times out, or when it closes.
 
 - Winning the withdrawal proves the job never ran: `wait_expired` with
@@ -115,7 +113,8 @@ checks the connection is back in autocommit (`Store::in_transaction`). A
 connection left inside a transaction would poison every later request, so
 the worker stops instead, and the answer is never sent.
 
-A guard signals the server after the worker drops its connection and lock.
+A guard aborts the listener after the worker drops its connection and lock.
+The server waits up to five seconds for connection threads to exit.
 Worker exit can follow a panic outside a job, the queue closing, or a
 poisoned connection. The server then exits non-zero so its service manager
 can restart it. A thread that can't be spawned fails startup before anything
@@ -130,9 +129,8 @@ Startup validates the limits and prints their effective values. The server
 has no tuning flags.
 
 - **Connections** (256): one past the cap is closed unanswered.
-- **The head** (10s, hyper's `header_read_timeout` with its tokio timer,
-  64 KiB buffer). The server takes one request per connection (keep-alive
-  off), so there's no idle connection to time out.
+- **The head** (10s, 64 KiB). The server takes one request per connection
+  and closes it after the response.
 - **Routing and checks from the head alone**: the path and method for all
   requests. For POST, the server also checks the protocol header,
   `Content-Length` (required even for a chunked body), and the request cap
@@ -140,7 +138,7 @@ has no tuning flags.
 - **Admission before the body**: an in-flight slot (64) and a reservation
   of the declared length against a byte budget (1 GiB), both taken before
   the body is polled. A reservation rounds up to 1 KiB units with a minimum
-  of one unit. An unadmitted request gets `busy`, and hyper sends no
+  of one unit. An unadmitted request gets `busy`, and straumr sends no
   `100 Continue` for a body never polled.
 - **The body** (120s), then the queue (`busy` when full).
 - **The wait** (60s) for the worker's answer.
@@ -179,21 +177,31 @@ them:
 
 ## HTTP
 
-The server uses hyper 1's HTTP/1.1 server on the tokio runtime
-nextest-runner already brings, rather than bz's hand-written subset. bz is
-synchronous throughout, which ruled the async servers out there, while
-brokkr links tokio anyway. It speaks HTTP/1.1 only, since the server sits
-behind a TLS proxy speaking HTTP/1.1 to its backend.
+The server uses `straumr-server`'s blocking driver behind a TLS proxy.
+The proxy speaks HTTP/1.1 to the backend. The driver starts one thread
+per accepted connection within the cap. It rejects duplicate lengths
+and requests with both `Content-Length` and `Transfer-Encoding` before
+routing.
+
+After body collection, the handler checks for disconnects before submission
+and while waiting for the worker. Closing the write half of a client socket
+counts as a disconnect. Cancellation withdraws queued jobs. The worker
+finishes any job it already claimed.
+
+The bench client and the deploy probe use `brokkr-results-client` to build
+ureq agents. The connector chain handles CONNECT proxies, TCP and
+`straumr-tls` with bundled Mozilla roots. Deploy disables proxies.
 
 Every answer the service writes has the protocol header, a JSON body and,
 for a failure, the envelope. Its status is advisory: `Kind` maps to 400,
 408, 409, 413, 500, 503 or 504; an unknown route is 404, a method other
-than GET and POST 405, and a missing length 411. hyper's own refusals of
+than GET and POST 405, and a missing length 411. straumr's refusals of
 malformed HTTP have neither the header nor an envelope.
 
 An early answer (a refusal from the head, `busy`) is delivered best
-effort. There's no drain, so a peer still sending its body may see the
-connection reset instead. A client counts that as possibly sent and
+effort. The driver half-closes the socket and drains up to 1 MiB
+for at most one second. A peer still sending its body may see a reset.
+A client counts that as possibly sent and
 retries, which is idempotent by the run uuid.
 
 The HTTP handler answers `GET /bench` from the immutable startup identity
@@ -208,7 +216,8 @@ report a build no live process runs.
 The server logs failed replies on stderr with the request ID, status and
 kind. It also logs header and connection deadlines, store panics and store
 replies whose handler has dropped. Busy replies carry their cumulative count.
-The connection cap is logged at powers of two of its cumulative refusal
+A bounded channel delivers listener events to the logger. The logger
+reports the connection cap at powers of two of its cumulative refusal
 count. IDs are local to the server and stay out of the wire. There is no
 access log. On SIGTERM the process ends without draining. SQLite rolls back
 an interrupted transaction. If a committed publication loses its answer,
@@ -337,8 +346,11 @@ It covers:
 - startup refusal of a foreign database with its journal mode preserved
 - the job races
 
-The job races use a paused clock and claim jobs by hand. They exercise
-cancellation through the handler and expiry through the worker's claim.
+The job tests claim jobs by hand and supply the wait outcome directly.
+A zero wait tests expiry during the worker's claim. Loopback tests cover
+`100 Continue`, early refusal and a stalled body. Run
+`brokkr test results_client_publishes_at_the_request_limit` to send a
+256 MiB publication padded with JSON whitespace.
 
 - A handler dropped before the claim releases admission and frees the queue
   slot, so a new handler can submit while the worker remains idle.

@@ -892,7 +892,7 @@ A client reads the envelope through `Failure::classify_attempt`:
 - An unknown kind is read by its `applied` and `retry` alone.
 - The client uses the envelope's `retry` value and includes its kind and
   message in the diagnostic.
-- A body without a well-formed envelope (a proxy's page, hyper's own
+- A body without a well-formed envelope (a proxy's page, straumr's
   refusal of malformed HTTP, a truncated answer) leaves application
   uncertain. The client uses the status to decide whether to retry.
 

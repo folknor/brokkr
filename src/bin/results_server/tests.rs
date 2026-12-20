@@ -20,6 +20,7 @@ use brokkr_bench_store::wire::{self, Failure, Kind};
 use brokkr_bench_store::{
     Build, Conditions, DOCUMENT_FORMAT, Measurement, RunDocument, RunOutcome, Store,
 };
+use straumr_server::blocking::{ShutdownHandle, Wait};
 
 fn document(uuid: &str, project: &str) -> RunDocument {
     RunDocument {
@@ -69,54 +70,47 @@ const UUID: &str = "0123456789abcdef0123456789abcdef";
 /// The executable digest a test server reports.
 pub(crate) const BUILD: &str = "00112233445566778899aabbccddeeff";
 
-/// A running server on a loopback port; dropping it stops the runtime.
+/// Stop accepting and release the store before the test returns.
 pub(crate) struct Server {
     pub(crate) addr: SocketAddr,
-    stop: Option<tokio::sync::oneshot::Sender<()>>,
-    runtime: Option<tokio::runtime::Runtime>,
+    stop: ShutdownHandle,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        drop(self.stop.take());
-        if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_timeout(Duration::from_secs(5));
+        self.stop.abort();
+        if let Some(thread) = self.thread.take() {
+            thread.join().unwrap();
         }
     }
 }
 
+fn listener(limits: Limits) -> straumr_server::blocking::Server {
+    straumr_server::blocking::Server::bind("127.0.0.1:0", crate::http::config(limits)).unwrap()
+}
+
 pub(crate) fn server(name: &str, limits: Limits) -> Server {
+    let listener = listener(limits);
+    let addr = listener.local_addr().unwrap();
+    let stop = listener.shutdown_handle();
     let dir = crate::SCRATCH.dir("server_tests", name);
     let owned = crate::owner::own(&dir.join("bench.db")).unwrap();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
-    let listener = runtime
-        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
-        .unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (queue, gone) = runtime
-        .block_on(async { worker::start(owned, limits.queue) })
-        .unwrap();
+    let (queue, worker) = worker::start(owned, limits.queue, stop.clone()).unwrap();
     let shared = Arc::new(crate::http::Shared::new(
         limits,
         limits.validate().unwrap(),
         queue,
         wire::Identity::for_server("test", Some(BUILD.into()), None),
     ));
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    runtime.spawn(async move {
-        crate::http::serve(listener, shared, gone, async {
-            drop(stopped.await);
-        })
-        .await
+    let thread = std::thread::spawn(move || {
+        crate::http::serve(listener, shared).unwrap();
+        worker.join().unwrap();
     });
     Server {
         addr,
-        stop: Some(stop),
-        runtime: Some(runtime),
+        stop,
+        thread: Some(thread),
     }
 }
 
@@ -200,6 +194,68 @@ fn select_demo(addr: SocketAddr) -> serde_json::Value {
         },
     )
     .json()
+}
+
+/// Pad a real publication with JSON whitespace to exercise the collection
+/// limit without inflating the decoded document or the database.
+fn publish_padded(name: &str, size: usize) {
+    let server = server(name, Limits::DEFAULT);
+    let config = ureq::Agent::config_builder()
+        .proxy(None)
+        .timeout_global(Some(Duration::from_secs(60)))
+        .build();
+    let agent = brokkr_results_client::agent(config);
+    let mut body = serde_json::to_vec(&publish(&document(UUID, "demo"))).unwrap();
+    body.resize(size, b' ');
+    let response = agent
+        .post(format!("http://{}{}", server.addr, wire::PATH))
+        .header(wire::PROTOCOL_HEADER, wire::PROTOCOL_VERSION.to_string())
+        .header("content-type", "application/json")
+        .header("expect", "100-continue")
+        .send(body.as_slice())
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        select_demo(server.addr)["selected"]["uuids"],
+        serde_json::json!([UUID])
+    );
+}
+
+#[test]
+fn results_client_publishes_through_continue() {
+    publish_padded("continue", 64 << 10);
+}
+
+#[test]
+#[ignore = "allocates a full request on both sides of the connection"]
+fn results_client_publishes_at_the_request_limit() {
+    publish_padded("at-limit", usize::try_from(wire::MAX_REQUEST_BYTES).unwrap());
+}
+
+#[test]
+fn an_incomplete_body_times_out_and_releases_admission() {
+    let server = server(
+        "body-timeout",
+        Limits {
+            body: Duration::from_millis(100),
+            in_flight: 1,
+            ..Limits::DEFAULT
+        },
+    );
+    let answer = exchange(
+        server.addr,
+        &format!(
+            "POST /bench HTTP/1.1\r\nHost: t\r\n{}\r\nContent-Length: 2\r\n\r\n",
+            protocol_header()
+        ),
+        b"{",
+    );
+    assert_eq!(answer.status, 408);
+    assert_eq!(answer.failure().kind, "read_timeout");
+    assert_eq!(
+        post(server.addr, &publish(&document(UUID, "demo"))).status,
+        200
+    );
 }
 
 /// A mark is stored and served: the run it hides leaves the default
@@ -443,7 +499,7 @@ fn an_invalid_document_is_refused_by_the_store_and_capacity_answers_busy() {
     let classified = failure.classify_attempt();
     assert!(classified.unapplied && !classified.retry);
 
-    let full = server_with_no_slots();
+    let full = server_with_no_slots("busy");
     let busy = post(full.addr, &publish(&document(UUID, "demo")));
     assert_eq!(busy.status, 503);
     assert!(busy.has_protocol());
@@ -453,9 +509,9 @@ fn an_invalid_document_is_refused_by_the_store_and_capacity_answers_busy() {
     assert!(classified.unapplied && classified.retry);
 }
 
-fn server_with_no_slots() -> Server {
+fn server_with_no_slots(name: &str) -> Server {
     server(
-        "busy",
+        name,
         Limits {
             in_flight: 0,
             ..Limits::DEFAULT
@@ -495,17 +551,18 @@ fn the_serve_policy_checks_subsecond_phase_totals_and_reservation_capacity() {
 }
 
 #[test]
-fn accept_retries_network_and_resource_errors_but_stops_for_a_bad_listener() {
-    for code in [libc::ECONNABORTED, libc::EHOSTUNREACH, libc::EMFILE] {
-        assert!(crate::http::retryable_accept(
-            &std::io::Error::from_raw_os_error(code)
-        ));
-    }
-    for code in [libc::EBADF, libc::EINVAL, libc::ENOTSOCK] {
-        assert!(!crate::http::retryable_accept(
-            &std::io::Error::from_raw_os_error(code)
-        ));
-    }
+fn busy_refuses_before_continue_and_releases_no_body_to_the_worker() {
+    let server = server_with_no_slots("busy-continue");
+    let answer = exchange(
+        server.addr,
+        &format!(
+            "POST /bench HTTP/1.1\r\nHost: t\r\n{}\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n",
+            protocol_header()
+        ),
+        b"",
+    );
+    assert_eq!(answer.status, 503);
+    assert_eq!(answer.failure().kind, "busy");
 }
 
 #[test]
@@ -548,12 +605,8 @@ fn store(name: &str) -> Store {
     Store::open(&crate::SCRATCH.dir("server_tests", name).join("bench.db")).unwrap()
 }
 
-/// A submission on the real handler path against a queue the test drains by
-/// hand, so it decides when the worker reaches the job. The handler runs on a
-/// paused clock, so its wait expires only when the test blocks on it, never
-/// while the test is claiming: no scheduling window decides a race.
+/// Claim jobs by hand and supply the wait outcome at the point of the race.
 struct Pending {
-    runtime: tokio::runtime::Runtime,
     shared: Arc<crate::http::Shared>,
     jobs: worker::Receiver,
 }
@@ -571,11 +624,6 @@ impl Pending {
             ..Limits::DEFAULT
         };
         Self {
-            runtime: tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .start_paused(true)
-                .build()
-                .unwrap(),
             shared: Arc::new(crate::http::Shared::new(
                 limits,
                 limits.validate().unwrap(),
@@ -588,29 +636,46 @@ impl Pending {
 
     /// Submit a publication holding one in-flight slot, as `handle` does,
     /// and leave it queued for the test to claim or withdraw.
-    fn submit(&self) -> tokio::task::JoinHandle<wire::Reply> {
+    fn submit(&self) -> worker::Waiting {
         let body = serde_json::to_vec(&publish(&document(UUID, "demo"))).unwrap();
         let admission = self
             .shared
             .admit(u64::try_from(body.len()).unwrap())
             .unwrap();
-        let shared = Arc::clone(&self.shared);
-        let handler = self
-            .runtime
-            .spawn(async move { crate::http::submit(&shared, 1, body.into(), admission).await });
-        // Let the handler run until it has queued its job and waits.
-        for _ in 0..100 {
-            if self.jobs.has_pending() {
-                return handler;
-            }
-            self.runtime.block_on(tokio::task::yield_now());
-        }
-        panic!("the handler never queued its job");
+        self.shared.submit(1, body, admission).ok().unwrap()
     }
 
     fn available_admission(&self) -> (usize, usize) {
         self.shared.available_admission()
     }
+}
+
+#[test]
+fn disconnect_while_waiting_withdraws_the_queued_job() {
+    let pending = Pending::new(Duration::from_secs(60), 1);
+    let shared = Arc::clone(&pending.shared);
+    let listener = listener(shared.limits);
+    let stop = listener.shutdown_handle();
+    let addr = listener.local_addr().unwrap();
+    let thread = std::thread::spawn(move || crate::http::serve(listener, shared));
+    let mut stream = TcpStream::connect(addr).unwrap();
+    write!(
+        stream,
+        "POST /bench HTTP/1.1\r\nHost: t\r\n{}\r\nContent-Length: 2\r\n\r\n{{}}",
+        protocol_header()
+    )
+    .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !pending.jobs.has_pending() {
+        assert!(std::time::Instant::now() < deadline, "job never queued");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(stream);
+    assert_eq!(stop.wait(Duration::from_secs(5)), 0);
+    stop.abort();
+    thread.join().unwrap().unwrap();
+    assert!(!pending.jobs.has_pending());
+    assert_eq!(pending.available_admission(), (2, 2));
 }
 
 /// A handler dropped (its connection gone) before the worker reached its
@@ -621,8 +686,7 @@ fn a_job_whose_handler_is_dropped_before_its_claim_never_runs() {
     let pending = Pending::new(Duration::from_secs(60), 4);
     let handler = pending.submit();
     assert_eq!(pending.available_admission(), (1, 1));
-    handler.abort();
-    assert!(pending.runtime.block_on(handler).is_err());
+    drop(handler);
     assert_eq!(
         pending.available_admission(),
         (2, 2),
@@ -640,7 +704,7 @@ fn a_wait_expiring_before_the_claim_is_proved_unapplied() {
     let store = store("expired");
     let pending = Pending::new(Duration::from_secs(60), 4);
     let handler = pending.submit();
-    let reply = pending.runtime.block_on(handler).unwrap();
+    let reply = handler.finish(Wait::Expired);
     assert_eq!(reply.failure, Some(Kind::WaitExpired { withdrawn: true }));
     assert_eq!(Failure::decode(&reply.body).unwrap().applied, Some(false));
     assert_eq!(pending.available_admission(), (2, 2));
@@ -656,11 +720,8 @@ fn a_wait_expiring_after_the_claim_is_uncertain_and_the_job_still_lands() {
     let mut store = store("started");
     let pending = Pending::new(Duration::from_secs(60), 4);
     let handler = pending.submit();
-    let claimed = pending
-        .runtime
-        .block_on(async { pending.jobs.try_claim() })
-        .unwrap();
-    let reply = pending.runtime.block_on(handler).unwrap();
+    let claimed = pending.jobs.try_claim().unwrap();
+    let reply = handler.finish(Wait::Expired);
     assert_eq!(reply.failure, Some(Kind::WaitExpired { withdrawn: false }));
     let failure = Failure::decode(&reply.body).unwrap();
     assert_eq!(failure.applied, None);
@@ -678,44 +739,31 @@ fn a_wait_expiring_after_the_claim_is_uncertain_and_the_job_still_lands() {
 
 #[test]
 fn the_worker_withdraws_an_expired_job_before_the_waiter_is_polled() {
-    let pending = Pending::new(Duration::from_secs(60), 4);
-    let (queue, jobs) = worker::channel(1);
-    let store = store("worker-expired");
-    pending.runtime.block_on(async {
-        let body = serde_json::to_vec(&publish(&document(UUID, "demo"))).unwrap();
-        let admission = pending
-            .shared
-            .admit(u64::try_from(body.len()).unwrap())
-            .unwrap();
-        let wait = Duration::from_secs(60);
-        let waiting = queue.enqueue(1, body.into(), admission, wait).unwrap();
-        tokio::time::advance(wait).await;
-        assert!(jobs.try_claim().is_none());
-        assert_eq!(pending.available_admission(), (2, 2));
-        assert!(!store.has_runs("demo").unwrap());
-        let reply = waiting.answer().await;
-        assert_eq!(reply.failure, Some(Kind::WaitExpired { withdrawn: true }));
-    });
+    let pending = Pending::new(Duration::ZERO, 4);
+    let waiting = pending.submit();
+    assert!(pending.jobs.try_claim().is_none());
+    assert_eq!(pending.available_admission(), (2, 2));
+    let reply = waiting.finish(Wait::Closed);
+    assert_eq!(reply.failure, Some(Kind::WaitExpired { withdrawn: true }));
 }
 
 #[test]
 fn a_withdrawal_frees_a_full_queue_before_the_worker_claims() {
     let pending = Pending::new(Duration::from_secs(60), 1);
     let first = pending.submit();
-    pending.runtime.block_on(async {
-        let admission = pending.shared.admit(2).unwrap();
-        let body = hyper::body::Bytes::from_static(b"{}");
-        let answer = crate::http::submit(&pending.shared, 2, body, admission).await;
-        assert_eq!(answer.failure, Some(Kind::Busy));
-    });
-    first.abort();
-    assert!(pending.runtime.block_on(first).is_err());
+    let admission = pending.shared.admit(2).unwrap();
+    let answer = pending
+        .shared
+        .submit(2, b"{}".to_vec(), admission)
+        .err()
+        .unwrap();
+    assert_eq!(answer.failure, Some(Kind::Busy));
+    drop(first);
     assert_eq!(pending.available_admission(), (2, 2));
 
     let next = pending.submit();
     assert!(pending.jobs.has_pending());
-    next.abort();
-    assert!(pending.runtime.block_on(next).is_err());
+    drop(next);
 }
 
 #[test]
@@ -724,16 +772,13 @@ fn the_worker_owns_the_file_until_it_closes_the_store() {
         .dir("server_tests", "worker-owner")
         .join("bench.db");
     let owned = crate::owner::own(&db).unwrap();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    runtime.block_on(async {
-        let (queue, gone) = worker::start(owned, Limits::DEFAULT.queue).unwrap();
-        assert!(crate::owner::own(&db).is_err());
-        drop(queue);
-        gone.await.unwrap();
-        assert!(crate::owner::own(&db).is_ok());
-    });
+    let listener = listener(Limits::DEFAULT);
+    let (queue, worker) =
+        worker::start(owned, Limits::DEFAULT.queue, listener.shutdown_handle()).unwrap();
+    assert!(crate::owner::own(&db).is_err());
+    drop(queue);
+    worker.join().unwrap();
+    assert!(crate::owner::own(&db).is_ok());
 }
 
 #[test]
