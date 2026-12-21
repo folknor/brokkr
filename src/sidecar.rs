@@ -68,6 +68,9 @@ use std::process::Child;
 use std::time::Duration;
 
 pub(crate) mod namespace;
+mod switches;
+
+use switches::{Switches, ThreadSwitches};
 
 use crate::boot_clock::{BootElapsed, BootInstant, ChildUs, RunStart};
 use crate::error::DevError;
@@ -846,8 +849,6 @@ struct ProcStatus {
     rss_shmem_kb: i64,
     vm_swap_kb: i64,
     vm_hwm_kb: i64,
-    vol_cs: i64,
-    nonvol_cs: i64,
 }
 
 /// Read a fixture's process row through the shared parser.
@@ -918,8 +919,6 @@ fn parse_proc_status(contents: &str) -> Option<ProcStatus> {
         rss_shmem_kb: 0,
         vm_swap_kb: 0,
         vm_hwm_kb: 0,
-        vol_cs: 0,
-        nonvol_cs: 0,
     };
 
     for line in contents.lines() {
@@ -940,8 +939,6 @@ fn parse_proc_status(contents: &str) -> Option<ProcStatus> {
             "RssShmem" => status.rss_shmem_kb = val,
             "VmSwap" => status.vm_swap_kb = val,
             "VmHWM" => status.vm_hwm_kb = val,
-            "voluntary_ctxt_switches" => status.vol_cs = val,
-            "nonvoluntary_ctxt_switches" => status.nonvol_cs = val,
             _ => {}
         }
     }
@@ -958,8 +955,12 @@ fn parse_proc_status(contents: &str) -> Option<ProcStatus> {
 /// `read_bytes = 0` made `last_io.0 - first_io.0` go deeply negative on
 /// the tail phase). Dropping is safer: the preceding sample's values
 /// still anchor the phase correctly.
+///
+/// Context switches are the process's, summed over its threads by
+/// `switches`. A failed thread walk carries the previous totals.
 fn read_proc_metrics(
     process: &ProcDirectory,
+    switches: &mut ThreadSwitches,
     sample_idx: i32,
     timestamp_us: i64,
 ) -> Option<Sample> {
@@ -968,6 +969,12 @@ fn read_proc_metrics(
     let io = parse_proc_io(&String::from_utf8_lossy(&io))?;
     let status = process.read(c"status")?;
     let status = parse_proc_status(&String::from_utf8_lossy(&status))?;
+    let cs = match process.task_statuses() {
+        Some(tasks) => switches.observe(tasks.iter().filter_map(|(tid, bytes)| {
+            Switches::parse_status(&String::from_utf8_lossy(bytes)).map(|s| (*tid, s))
+        })),
+        None => switches.total(),
+    };
 
     Some(Sample {
         sample_idx,
@@ -996,8 +1003,8 @@ fn read_proc_metrics(
         syscr: io.syscr,
         syscw: io.syscw,
 
-        vol_cs: status.vol_cs,
-        nonvol_cs: status.nonvol_cs,
+        vol_cs: cs.vol,
+        nonvol_cs: cs.nonvol,
     })
 }
 
@@ -1011,13 +1018,19 @@ pub(crate) trait SidecarSampler {
     fn sample(&mut self, sample_idx: i32, at: ChildUs) -> Option<Sample>;
 }
 
-pub(crate) struct ProcSidecarSampler(Option<ProcDirectory>);
+pub(crate) struct ProcSidecarSampler {
+    process: Option<ProcDirectory>,
+    switches: ThreadSwitches,
+}
 
 impl ProcSidecarSampler {
     pub(crate) fn for_child(child: &Child) -> Self {
         // This is our own unreaped child. Its PID cannot be recycled before
         // the directory is pinned. Each read then stays on that generation.
-        Self(Pid::new(child.id()).and_then(ProcDirectory::open_local))
+        Self {
+            process: Pid::new(child.id()).and_then(ProcDirectory::open_local),
+            switches: ThreadSwitches::default(),
+        }
     }
 }
 
@@ -1029,7 +1042,12 @@ impl SidecarSampler for ProcSidecarSampler {
     }
 
     fn sample(&mut self, sample_idx: i32, at: ChildUs) -> Option<Sample> {
-        read_proc_metrics(self.0.as_ref()?, sample_idx, at.as_us())
+        read_proc_metrics(
+            self.process.as_ref()?,
+            &mut self.switches,
+            sample_idx,
+            at.as_us(),
+        )
     }
 }
 
@@ -1416,12 +1434,12 @@ impl SidecarFifo {
         }
     }
 
-    fn keep_sample(&mut self) -> bool {
-        if self.samples_remaining == 0 {
-            return false;
-        }
-        self.samples_remaining -= 1;
-        true
+    const fn samples_full(&self) -> bool {
+        self.samples_remaining == 0
+    }
+
+    fn keep_sample(&mut self) {
+        self.samples_remaining = self.samples_remaining.saturating_sub(1);
     }
 
     /// The child environment takes an OS path, including non-UTF-8 bytes.
@@ -1750,18 +1768,22 @@ pub(crate) fn supervise_sidecar(
             // A sample on the exit wake would read a zombie off cadence and
             // postdate the wall; that wake only looks for a stop marker. A
             // sample is stamped on the child's boot clock, the markers' own.
-            if wake == child::Wake::Tick {
+            // Once retention is spent no sample is kept, so none is read:
+            // a thread walk per tick would cost the child for nothing.
+            if wake == child::Wake::Tick && !fifo.samples_full() {
                 let sample = sampler
                     .stamp(start.boot)
                     .and_then(|at| sampler.sample(sample_idx, at));
                 match sample {
-                    Some(sample) if fifo.keep_sample() => {
+                    Some(sample) => {
+                        fifo.keep_sample();
                         samples.push(sample);
                         sample_idx = sample_idx.saturating_add(1);
                     }
-                    Some(_) => capture.loss.samples_capped = true,
                     None => skipped_samples = skipped_samples.saturating_add(1),
                 }
+            } else if wake == child::Wake::Tick {
+                capture.loss.samples_capped = true;
             }
 
             let (matched, _) =
@@ -1843,10 +1865,31 @@ mod tests {
     fn full_sample_self() {
         let pid = std::process::id();
         let process = ProcDirectory::open_local(Pid::new(pid).unwrap()).unwrap();
-        let sample = read_proc_metrics(&process, 0, 12345);
-        assert!(sample.is_some());
+        // A worker that blocks and wakes switches voluntarily on its own
+        // thread, which the leader's status never counts.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker = std::thread::spawn({
+            let stop = std::sync::Arc::clone(&stop);
+            move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        });
+        let mut switches = ThreadSwitches::default();
+        let before = read_proc_metrics(&process, &mut switches, 0, 1).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let sample = read_proc_metrics(&process, &mut switches, 1, 12345);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        worker.join().unwrap();
         let sample = sample.unwrap();
-        assert_eq!(sample.sample_idx, 0);
+        assert!(
+            sample.vol_cs - before.vol_cs >= 10,
+            "worker switches missing: {} then {}",
+            before.vol_cs,
+            sample.vol_cs
+        );
+        assert_eq!(sample.sample_idx, 1);
         assert_eq!(sample.timestamp_us, 12345);
         assert!(sample.rss_kb > 0);
         assert!(sample.utime >= 0);

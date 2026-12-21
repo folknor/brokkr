@@ -84,7 +84,13 @@ can name the clock error.
 The sidecar supplies only the per-tick `/proc` sampler and the FIFO observer.
 The sampler pins the unreaped child's procfs directory once, after checking
 that procfs shows brokkr's own PID namespace. The sampler reads each tick
-through the directory descriptor. The lock-wait snapshot also pins process
+through the directory descriptor, walking its `task` directory for context
+switches: `src/sidecar/switches.rs` keeps each thread ID's last reading so
+the process totals survive thread exits, and a drop in either counter starts
+a new thread under that ID. Thread start time is not read, which would
+double the reads per thread and still not tell every reuse apart. A tick
+after sample retention is spent reads nothing and marks the samples capped.
+The lock-wait snapshot also pins process
 directories and checks each stat row against the PID and start time from
 its procfs snapshot, whose PID namespace can differ from brokkr's.
 The capture reads its CPU tick rate through `process::clock_ticks_per_second`.

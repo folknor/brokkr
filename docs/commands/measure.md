@@ -202,7 +202,7 @@ accept. `t` is always present in `--samples` JSON.
 | `rd`/`wr` | io `read_bytes`/`write_bytes` | bytes to/from block layer |
 | `cwr` | io `cancelled_write_bytes` | writes cancelled before flush |
 | `syscr`/`syscw` | io | read/write syscall counts |
-| `vcs`/`nvcs` | status | voluntary/non-voluntary context switches |
+| `vcs`/`nvcs` | task status | voluntary/non-voluntary context switches, all threads |
 
 A few fields need more than the table says:
 
@@ -213,6 +213,16 @@ A few fields need more than the table says:
 - `hwm` is carried monotonically.
 - `utime` and `stime` are raw CPU ticks. See "Rendering" for conversion.
 - `minflt`, `majflt`, `rchar` and `wchar` are cumulative.
+- `vcs` and `nvcs` are cumulative over every thread the sampler has read,
+  from each thread's `/proc/PID/task/TID/status`, since a process's own
+  `status` counts its main thread alone. A thread that exits keeps the
+  count it last showed, so the figures never decrease. They miss a thread
+  that lived and ended between two samples and a thread's switches after
+  its last read, and a thread's first reading counts all its switches so
+  far. A count below a thread ID's last one is taken as a new thread under
+  that ID; a reused ID whose first count is at least its predecessor's
+  merges the two. A failed thread walk repeats the previous figures. Runs
+  recorded before this change counted the main thread only.
 
 ## Sample filters
 
@@ -698,7 +708,8 @@ children and iterations, in execution order.
   in each child's census.
 
 Earlier children can use up the budget. brokkr still reads the FIFO and
-honors a stop marker after the retention limit. It discards an overlong
+honors a stop marker after the retention limit. Once the samples are used up,
+it stops reading `/proc` altogether. It discards an overlong
 FIFO record through its newline without growing the line buffer.
 
 Reading the FIFO is bounded too. Each supervisor tick consumes at most 4 MiB
