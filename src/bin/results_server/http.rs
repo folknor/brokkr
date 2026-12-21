@@ -27,29 +27,39 @@ use crate::Limits;
 use crate::worker::{Admission, Capacity, EnqueueError, Queue, Waiting};
 use brokkr_bench_store::wire::{self, Kind, Reply};
 
-pub(crate) fn config(limits: Limits) -> Config {
+pub(crate) fn config(limits: Limits) -> Result<Config, String> {
     let head = limits.head_buffer_bytes;
-    Config {
+    // Let the route and protocol checks precede our own size refusal.
+    let http_limits = straumr_server::Limits::new()
+        .with_max_body(u64::MAX)
+        .try_with_max_head_bytes(head)
+        .and_then(|l| l.try_with_max_start_line(head))
+        .and_then(|l| l.try_with_max_header_bytes(head))
+        .and_then(|l| l.try_with_max_field_line(head))
+        .map_err(|error| format!("invalid request head limit: {error}"))?;
+    Ok(Config {
         connection: ConnectionPolicy::CancelOnDisconnect,
         connection_timeout: Some(limits.connection),
-        head_timeout: limits.head,
+        head_timeouts: straumr_server::HeadTimeouts {
+            head: limits.head,
+            idle: None,
+        },
         body_timeout: limits.body,
         write_timeout: limits.connection,
-        max_connections: limits.connections,
-        accept_retry: limits.accept_retry,
+        // One connection past the limit is closed unanswered, never queued.
+        admission: straumr_server::Admission {
+            max_connections: limits.connections,
+            max_pending: 0,
+            accept_retry: limits.accept_retry,
+            drain_timeout: Duration::ZERO,
+            ..straumr_server::Admission::default()
+        },
         head_errors: HeadErrors::Empty,
         route_unknown_expectations: true,
-        // Let the route and protocol checks precede our own size refusal.
-        limits: straumr_server::Limits::new()
-            .with_max_body(u64::MAX)
-            .with_max_head_bytes(head)
-            .with_max_start_line(head)
-            .with_max_header_bytes(head)
-            .with_max_field_line(head),
+        limits: http_limits,
         collection_limit: usize::try_from(limits.max_request_bytes).unwrap_or(usize::MAX),
-        drain_timeout: Duration::ZERO,
         ..Config::default()
-    }
+    })
 }
 
 /// What every connection shares.

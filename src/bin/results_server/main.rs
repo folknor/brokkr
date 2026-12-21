@@ -226,7 +226,7 @@ fn serve(args: &ServeArgs) -> Result<(), String> {
     let budget = limits.validate()?;
     start_log()?;
     let identity = identity::for_serve(brokkr_build_stamp::own_stamp);
-    let listener = straumr_server::blocking::Server::bind(args.listen, http::config(limits))
+    let listener = straumr_server::blocking::Server::bind(args.listen, http::config(limits)?)
         .map_err(|e| format!("cannot listen on {}: {e}", args.listen))?;
     let bound = listener
         .local_addr()

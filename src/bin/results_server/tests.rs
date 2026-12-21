@@ -87,7 +87,7 @@ impl Drop for Server {
 }
 
 fn listener(limits: Limits) -> straumr_server::blocking::Server {
-    straumr_server::blocking::Server::bind("127.0.0.1:0", crate::http::config(limits)).unwrap()
+    straumr_server::blocking::Server::bind("127.0.0.1:0", crate::http::config(limits).unwrap()).unwrap()
 }
 
 pub(crate) fn server(name: &str, limits: Limits) -> Server {
