@@ -2728,6 +2728,7 @@ version = "0.1.0"
 name = "straumr-http-core"
 version = "0.1.0"
 dependencies = [
+ "http",
  "straumr-diagnostics",
 ]
 

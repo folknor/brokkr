@@ -17,10 +17,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
-use straumr_server::blocking::{
-    BodyError, Config, ConnectionPolicy, Context, Decision, HeadErrors, ListenerEvent, Server,
-};
-use straumr_server::{RequestHead, Response};
+use straumr_server::blocking::{BodyError, Config, Context, Decision, ListenerEvent, Server};
+use straumr_server::{BodyLimit, FinalStatus, HeadErrors, RequestHead, Response};
 use ureq::http::StatusCode;
 
 use crate::Limits;
@@ -31,21 +29,30 @@ pub(crate) fn config(limits: Limits) -> Result<Config, String> {
     let head = limits.head_buffer_bytes;
     // Let the route and protocol checks precede our own size refusal.
     let http_limits = straumr_server::Limits::new()
-        .with_max_body(u64::MAX)
+        .with_max_body(BodyLimit(u64::MAX))
         .try_with_max_head_bytes(head)
         .and_then(|l| l.try_with_max_start_line(head))
         .and_then(|l| l.try_with_max_header_bytes(head))
         .and_then(|l| l.try_with_max_field_line(head))
         .map_err(|error| format!("invalid request head limit: {error}"))?;
     Ok(Config {
-        connection: ConnectionPolicy::CancelOnDisconnect,
-        connection_timeout: Some(limits.connection),
-        head_timeouts: straumr_server::HeadTimeouts {
-            head: limits.head,
-            idle: None,
+        transport: straumr_server::TransportConfig {
+            connection_timeout: Some(limits.connection),
+            write_timeout: limits.connection,
+            ..straumr_server::TransportConfig::default()
         },
+        exchange: straumr_server::ExchangeConfig {
+            head_timeouts: straumr_server::HeadTimeouts {
+                head: limits.head,
+                idle: None,
+            },
+            head_errors: HeadErrors::Empty,
+            route_unknown_expectations: true,
+            limits: http_limits,
+            ..straumr_server::ExchangeConfig::default()
+        },
+        cancel_on_disconnect: true,
         body_timeout: limits.body,
-        write_timeout: limits.connection,
         // One connection past the limit is closed unanswered, never queued.
         admission: straumr_server::Admission {
             max_connections: limits.connections,
@@ -54,10 +61,7 @@ pub(crate) fn config(limits: Limits) -> Result<Config, String> {
             drain_timeout: Duration::ZERO,
             ..straumr_server::Admission::default()
         },
-        head_errors: HeadErrors::Empty,
-        route_unknown_expectations: true,
-        limits: http_limits,
-        collection_limit: usize::try_from(limits.max_request_bytes).unwrap_or(usize::MAX),
+        collection_limit: BodyLimit(limits.max_request_bytes),
         ..Config::default()
     })
 }
@@ -213,7 +217,8 @@ pub(crate) fn status(kind: Kind) -> StatusCode {
 }
 
 fn respond(code: StatusCode, body: Vec<u8>) -> Response {
-    Response::new(code.as_u16())
+    // Every code this layer answers with is a final status.
+    Response::new(FinalStatus::new(code.as_u16()).unwrap_or(FinalStatus::INTERNAL_SERVER_ERROR))
         .header("content-type", "application/json")
         .header("cache-control", "no-store")
         .header(wire::PROTOCOL_HEADER, wire::PROTOCOL_VERSION.to_string())
