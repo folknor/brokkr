@@ -1148,7 +1148,8 @@ of one or more workspace packages. A rule has either a `forbid` list, where
 listed names are violations, or an `allow` list, where unlisted names are
 violations. `brokkr check` enforces these rules before clippy and tests, by
 reading `cargo metadata --no-deps`. With no entries, the phase is skipped
-silently.
+silently. A rule that sets `sweep` judges that sweep's resolved graph,
+transitively, instead; see the last part of this section.
 
 This example forbids two crates in `app`, and `rusqlite` in two packages:
 
@@ -1203,6 +1204,9 @@ The keys:
   whose `optional` flag equals it. `optional = false` matches only
   non-optional dependencies, so it says "if this crate is present it must be
   `optional = true`".
+- **`sweep`** (optional): a `[[check]]` or `[[lint_sweep]]` name. The rule
+  then judges what that sweep compiles, transitively. A name that matches no
+  sweep is a load error.
 
 The phase refuses on the first bad `from` or `except` name or dead
 `from_paths` glob, giving the rule name or its position in the array. It
@@ -1265,6 +1269,78 @@ Both polarities match by real package name, never the rename key. So
 either list. `kinds`, `optional`, `from = "*"` and `except` scope an `allow`
 rule exactly as they scope a `forbid` rule.
 
-The rules check direct edges only: brokkr rejects `app -> db` when `db`
-appears in `app`'s manifest dependencies. Encode a transitive architectural
-constraint by adding rules for the intermediate crates too.
+A rule without `sweep` checks direct edges only: brokkr rejects `app -> db`
+when `db` appears in `app`'s manifest dependencies, whether or not any
+feature enables it.
+
+A rule with `sweep` checks what that sweep's cargo would compile. brokkr
+plans the sweep as `brokkr check` plans it: its packages, its features
+projected onto them, its `feature_unification`, profile, `target`, `env` and
+`rustflags`. It does this whichever sweeps or `-p` the current run selected.
+It then runs `cargo check --unit-graph` and follows the graph from each
+`from` package. Every forbidden package version the rule reaches is a
+violation, reported with the shortest path and the sweep's unification and
+target:
+
+```toml
+# The core build must not pull in the renderer, even through another crate,
+# although a sibling member enables it and a dev-dependency uses another
+# version of it.
+[[dependency_rule]]
+name = "core-no-wgpu"
+sweep = "core"
+from = "sluggrs"
+forbid = "wgpu"
+kinds = ["normal", "build"]
+```
+
+```text
+[core-no-wgpu] sweep core (selected unification, host): sluggrs 0.1.0 -> wgpu 30.0.2
+```
+
+How the keys read under `sweep`:
+
+- **`kinds`** names the edges a path may use. `normal` is every library
+  dependency, proc macros included. `build` is a build script's
+  dependencies, and a package's own build script is how a path reaches
+  them. A normal dependency of a build dependency is a normal edge again,
+  so `kinds = ["build"]` doesn't follow it. Without `dev` the graph is the
+  library and binaries; with `dev` it is `--all-targets`. Under resolver 2
+  and later, the features dev-dependencies enable are therefore part of the
+  graph only when the rule asks about dev edges; resolver 1 unifies them
+  either way, and the graph shows what cargo did. Empty `kinds` follows all
+  three.
+- **`from`**, **`from_paths`** and **`except`** select roots as above. Every
+  root must be a package the sweep selects: the ones it names, or cargo's
+  default members when it names none. The selection resolves as in the
+  sweep's own build: together, or one package at a time under
+  `feature_unification = "package"`.
+- A path of length zero is the root itself and never matches. Another
+  version of the root's name does.
+
+A `sweep` rule refuses these:
+
+- **`allow`**, since an allow list would have to name the whole transitive
+  graph.
+- **`optional`**, since a resolved graph holds only what the sweep's
+  features turn on.
+- **`kinds` with `dev` but not `normal`**. In the unit graph, a crate declared
+  both normal and dev is one edge, and a test harness looks like its
+  library, so dev edges can't all be told apart. Include `normal`, or omit
+  `sweep` to check declared direct dependencies.
+
+The graph excludes two kinds of unit edge: cargo passing `links` metadata
+between build scripts, and the standard library units `-Zbuild-std` adds. A
+`links` override that replaces a build script removes that script's
+dependencies, since the build no longer compiles them.
+
+A `sweep` rule needs a nightly cargo (`-Zunstable-options`), even for an
+unpinned sweep. The phase refuses, and never passes, when cargo refuses the
+flags, when the graph has no unit for a root or doesn't decode, or when a
+reached package isn't in `cargo metadata --all-features --locked`. That
+metadata query resolves every feature and target, so offline it needs every
+optional dependency already downloaded, including ones no sweep builds.
+
+The target in a violation is read from the graph's root units, so it names
+the build cargo resolved, whether the sweep's `target`, `CARGO_BUILD_TARGET`
+or `build.target` selected it.

@@ -798,12 +798,14 @@ pub(super) fn run_dependency_rules(
     console: &ConsoleSession,
     project_root: &Path,
     rules: &[DependencyRule],
+    sweeps: (&[crate::config::CheckEntry], &[crate::config::LintSweep]),
     commands: bool,
 ) -> Result<(), DevError> {
     if rules.is_empty() {
         phase_inert(console, Phase::DependencyRules);
         return Ok(());
     }
+    let scopes = dependency_rules::SweepScopes::new(sweeps.0, sweeps.1);
 
     // The displayed argv is the query's own construction, so it cannot drift
     // from the loader. The loader memoizes per invocation, so the line names
@@ -816,32 +818,59 @@ pub(super) fn run_dependency_rules(
             crate::cargo::metadata::Query::workspace().command_line(project_root, &[])
         ),
     );
-    let report = dependency_rules::check(console, project_root, rules)?;
+    let mut report = dependency_rules::check(console, project_root, rules, &scopes)?;
+    let resolved = super::dependency_graphs::judge(
+        console,
+        &super::dependency_graphs::Inputs {
+            project_root,
+            rules,
+            checks: sweeps.0,
+            lint_sweeps: sweeps.1,
+            commands,
+        },
+        &report.resolved,
+    )?;
+    // Both halves can refuse; the first decides the error, and the other is
+    // said rather than lost.
+    match (&report.refusal, resolved.refusal) {
+        (None, refusal) => report.refusal = refusal,
+        (Some(_), Some(also)) => console.error(&also.to_string()),
+        (Some(_), None) => {}
+    }
+    let findings: Vec<String> = report
+        .violations
+        .iter()
+        .map(dependency_rules::format_violation)
+        .chain(
+            resolved
+                .violations
+                .iter()
+                .map(dependency_rules::format_resolved_violation),
+        )
+        .collect();
 
-    if report.violations.is_empty() && report.refusal.is_none() {
-        phase_ok(
-            console,
-            Phase::DependencyRules.label(),
-            Some(format!(
-                "{}, {}",
-                output::count(report.rules, "rule"),
-                output::count(report.checked_packages, "checked workspace package"),
-            )),
+    if findings.is_empty() && report.refusal.is_none() {
+        let mut counts = format!(
+            "{}, {}",
+            output::count(report.rules, "rule"),
+            output::count(report.checked_packages, "checked workspace package"),
         );
+        if !report.resolved.is_empty() {
+            counts.push_str(&format!(
+                ", {} resolved",
+                output::count(report.resolved.len(), "rule")
+            ));
+        }
+        phase_ok(console, Phase::DependencyRules.label(), Some(counts));
         return Ok(());
     }
 
     // Violations from rules whose selectors resolved are shown even when
-    // another rule's selector refused; the refusal decides the error.
-    let findings = if report.violations.is_empty() {
+    // another rule refused; the refusal decides the error.
+    let findings = if findings.is_empty() {
         Ok(())
     } else {
-        report_findings(
-            console,
-            Phase::DependencyRules,
-            &report.violations,
-            dependency_rules::format_violation,
-        )
+        report_findings(console, Phase::DependencyRules, &findings, String::clone)
     };
     match report.refusal {
         Some(error) => Err(error),

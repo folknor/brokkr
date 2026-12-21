@@ -134,6 +134,7 @@ mod accounting;
 pub(crate) use accounting::*;
 mod coverage;
 use coverage::{advisory_dead_filters, judge_policy_universes, report_dead_filters, report_policy};
+mod dependency_graphs;
 mod member_check;
 use member_check::{TargetClass, run_member_check_phase};
 mod direct_runtime;

@@ -1,15 +1,20 @@
-//! Static Cargo dependency-boundary checks for `brokkr check`.
+//! Cargo dependency-boundary checks for `brokkr check`.
 //!
-//! Rules come from `[[dependency_rule]]` entries in `brokkr.toml`.
-//! Each rule judges the direct dependencies of one or more workspace
-//! packages, either against a `forbid` list (listed names are violations) or
-//! an `allow` list (unlisted names are violations).
+//! Rules come from `[[dependency_rule]]` entries in `brokkr.toml`. A rule
+//! without `sweep` judges the declared direct dependencies of one or more
+//! workspace packages, against a `forbid` list (listed names are violations)
+//! or an `allow` list (unlisted names are violations). A rule with `sweep`
+//! judges what that sweep would compile, transitively ([`resolved`]); this
+//! module resolves its selectors and hands its roots to the check-side
+//! driver that asks cargo for the graph.
 //!
 //! The rules read the shared Cargo metadata and `DependencyKind`.
-//! `selector_findings` lists every bad `from` or `except` for
-//! `check --audit` through the phase's resolver. The phase resolves all
-//! selectors before checking edges and keeps findings from valid rules
-//! alongside the first refusal.
+//! `selector_findings` lists every bad `from` or `except`, and every resolved
+//! root outside its sweep's packages, for `check --audit` through the phase's
+//! resolver. The phase resolves all selectors before checking edges and keeps
+//! findings from valid rules alongside the first refusal.
+
+pub mod resolved;
 
 use crate::output::ConsoleSession;
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,6 +25,109 @@ use crate::config::DependencyRule;
 use crate::error::DevError;
 
 pub use crate::deps::DependencyKind;
+
+/// Each configured sweep's own package selection, by name: the packages it
+/// names, or empty for cargo's default members. Resolved rules' roots must
+/// lie inside it.
+pub struct SweepScopes(BTreeMap<String, Vec<String>>);
+
+impl SweepScopes {
+    pub fn new(
+        checks: &[crate::config::CheckEntry],
+        lint_sweeps: &[crate::config::LintSweep],
+    ) -> Self {
+        Self(
+            checks
+                .iter()
+                .map(|c| (c.name.clone(), c.packages.clone()))
+                .chain(
+                    lint_sweeps
+                        .iter()
+                        .map(|l| (l.name.clone(), l.as_check_entry().packages)),
+                )
+                .collect(),
+        )
+    }
+
+    /// The package names `sweep` selects in `metadata`'s workspace.
+    fn selected(&self, sweep: &str, metadata: &CargoMetadata) -> Option<BTreeSet<String>> {
+        let packages = self.0.get(sweep)?;
+        if !packages.is_empty() {
+            return Some(packages.iter().map(|spec| spec_name(spec).to_owned()).collect());
+        }
+        let defaults: BTreeSet<String> = metadata.default_member_ids().into_iter().collect();
+        Some(
+            metadata
+                .packages
+                .iter()
+                .filter(|p| defaults.contains(&p.id.to_string()))
+                .map(|p| p.name.clone())
+                .collect(),
+        )
+    }
+}
+
+/// The package name a sweep's `packages` entry selects. An entry is a cargo
+/// package ID spec, passed to cargo as `-p`: `name`, `name@version`, or a
+/// URL whose fragment is `name@version`, or only the version when the name
+/// is the URL's last path segment.
+fn spec_name(spec: &str) -> &str {
+    let Some((url, fragment)) = spec.rsplit_once('#') else {
+        if spec.contains("://") {
+            return last_segment(spec);
+        }
+        return spec.split_once('@').map_or(spec, |(name, _)| name);
+    };
+    if let Some((name, _)) = fragment.split_once('@') {
+        return name;
+    }
+    if fragment.starts_with(|c: char| c.is_ascii_digit()) {
+        return last_segment(url);
+    }
+    fragment
+}
+
+/// A URL's last path segment, query dropped.
+fn last_segment(url: &str) -> &str {
+    let path = url.split('?').next().unwrap_or(url);
+    let path = path.trim_end_matches('/');
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// A resolved rule whose selectors resolved: what the check-side driver
+/// needs to ask cargo and judge the answer.
+#[derive(Debug, Clone)]
+pub struct ResolvedJob {
+    /// Index into the configured rules.
+    pub index: usize,
+    pub label: String,
+    /// Each root's package ID and name.
+    pub roots: Vec<(String, String)>,
+}
+
+/// A forbidden package a resolved rule's sweep reaches.
+#[derive(Debug, Clone)]
+pub struct ResolvedViolation {
+    pub rule: Option<String>,
+    pub sweep: String,
+    /// The resolution the graph came from: unification and target.
+    pub shape: String,
+    pub witness: resolved::Witness,
+}
+
+pub fn format_resolved_violation(v: &ResolvedViolation) -> String {
+    let mut out = String::new();
+    if let Some(rule) = &v.rule {
+        out.push_str(&format!("[{rule}] "));
+    }
+    out.push_str(&format!(
+        "sweep {} ({}): {}",
+        v.sweep,
+        v.shape,
+        resolved::render_path(&v.witness)
+    ));
+    out
+}
 
 #[derive(Debug, Clone)]
 pub struct DependencyViolation {
@@ -92,6 +200,8 @@ pub struct DependencyReport {
     pub rules: usize,
     pub checked_packages: usize,
     pub violations: Vec<DependencyViolation>,
+    /// The resolved rules whose selectors resolved, for the driver.
+    pub resolved: Vec<ResolvedJob>,
     pub refusal: Option<DevError>,
 }
 
@@ -99,6 +209,7 @@ pub fn check(
     console: &ConsoleSession,
     project_root: &Path,
     rules: &[DependencyRule],
+    scopes: &SweepScopes,
 ) -> Result<DependencyReport, DevError> {
     let metadata = crate::cargo::metadata::load(
         console,
@@ -107,7 +218,7 @@ pub fn check(
         &[],
         None,
     )?;
-    evaluate_metadata(&metadata, rules)
+    evaluate_metadata(&metadata, rules, scopes)
 }
 
 #[cfg(test)]
@@ -115,7 +226,7 @@ fn check_metadata(
     metadata: &CargoMetadata,
     rules: &[DependencyRule],
 ) -> Result<DependencyReport, DevError> {
-    let mut report = evaluate_metadata(metadata, rules)?;
+    let mut report = evaluate_metadata(metadata, rules, &SweepScopes(BTreeMap::new()))?;
     match report.refusal.take() {
         Some(error) => Err(error),
         None => Ok(report),
@@ -125,15 +236,29 @@ fn check_metadata(
 fn evaluate_metadata(
     metadata: &CargoMetadata,
     rules: &[DependencyRule],
+    scopes: &SweepScopes,
 ) -> Result<DependencyReport, DevError> {
     let workspace = WorkspacePackages::new(metadata);
-    let mut resolved = Vec::new();
+    let mut direct = Vec::new();
+    let mut jobs = Vec::new();
     let mut refusal = None;
+    let mut checked = BTreeSet::new();
     for (index, rule) in rules.iter().enumerate() {
         let label = rule_label(rule, index);
         let polarity = RulePolarity::from_config(rule, &label)?;
-        match workspace.resolve(rule, &label) {
-            Ok(packages) => resolved.push((rule, polarity, packages)),
+        match workspace.resolve_scoped(rule, &label, scopes) {
+            Ok(packages) if rule.sweep.is_some() => {
+                checked.extend(packages.iter().map(|p| p.name.as_str()));
+                jobs.push(ResolvedJob {
+                    index,
+                    label,
+                    roots: packages
+                        .iter()
+                        .map(|p| (p.id.to_string(), p.name.clone()))
+                        .collect(),
+                });
+            }
+            Ok(packages) => direct.push((rule, polarity, packages)),
             Err(errors) => {
                 if let Some(error) = errors.into_iter().next() {
                     refusal.get_or_insert(DevError::Config(error));
@@ -142,9 +267,8 @@ fn evaluate_metadata(
         }
     }
 
-    let mut checked = BTreeSet::new();
     let mut violations = Vec::new();
-    for (rule, polarity, packages) in resolved {
+    for (rule, polarity, packages) in direct {
         for pkg in packages {
             checked.insert(pkg.name.as_str());
             check_package(pkg, rule, &polarity, &mut violations, &mut refusal);
@@ -155,6 +279,7 @@ fn evaluate_metadata(
         rules: rules.len(),
         checked_packages: checked.len(),
         violations,
+        resolved: jobs,
         refusal,
     })
 }
@@ -290,18 +415,64 @@ impl<'a> WorkspacePackages<'a> {
             .filter(|pkg| !except.contains(pkg.name.as_str()))
             .collect())
     }
+
+    /// [`Self::resolve`], then, for a resolved rule, every root its sweep
+    /// does not select. The sweep's whole selection is resolved together, so
+    /// a root outside it would be judged in a graph the sweep never builds.
+    fn resolve_scoped(
+        &self,
+        rule: &'a DependencyRule,
+        label: &str,
+        scopes: &SweepScopes,
+    ) -> Result<Vec<&'a CargoPackage>, Vec<String>> {
+        let packages = self.resolve(rule, label)?;
+        let Some(sweep) = &rule.sweep else {
+            return Ok(packages);
+        };
+        let Some(selected) = scopes.selected(sweep, self.metadata) else {
+            return Err(vec![format!(
+                "[[dependency_rule]] {label} names sweep {sweep:?}, which is no [[check]] or [[lint_sweep]]"
+            )]);
+        };
+        let outside: Vec<String> = packages
+            .iter()
+            .filter(|p| !selected.contains(&p.name))
+            .map(|p| format!(
+                "[[dependency_rule]] {label} roots package '{}' outside sweep {sweep:?}, which selects {}",
+                p.name,
+                if selected.is_empty() {
+                    "no package".to_owned()
+                } else {
+                    selected.iter().cloned().collect::<Vec<_>>().join(", ")
+                }
+            ))
+            .collect();
+        if outside.is_empty() {
+            Ok(packages)
+        } else {
+            Err(outside)
+        }
+    }
 }
 
 /// Every selector error across `rules`, for `brokkr check --audit`: the
 /// refusals the dependency-rules phase would raise, all of them rather than
 /// the first. Names in `forbid`/`allow` matching no dependency are not
 /// findings - absence is never a violation.
-pub fn selector_findings(metadata: &CargoMetadata, rules: &[DependencyRule]) -> Vec<String> {
+pub fn selector_findings(
+    metadata: &CargoMetadata,
+    rules: &[DependencyRule],
+    scopes: &SweepScopes,
+) -> Vec<String> {
     let workspace = WorkspacePackages::new(metadata);
     rules
         .iter()
         .enumerate()
-        .filter_map(|(index, rule)| workspace.resolve(rule, &rule_label(rule, index)).err())
+        .filter_map(|(index, rule)| {
+            workspace
+                .resolve_scoped(rule, &rule_label(rule, index), scopes)
+                .err()
+        })
         .flatten()
         .collect()
 }
@@ -387,6 +558,7 @@ mod tests {
             except: Vec::new(),
             kinds: Vec::new(),
             optional: None,
+            sweep: None,
         }];
         let report = check_metadata(&metadata(), &rules).unwrap();
         assert_eq!(report.violations.len(), 1);
@@ -394,6 +566,92 @@ mod tests {
         assert_eq!(violation.from, "app");
         assert_eq!(violation.to, "db");
         assert_eq!(violation.kind, DependencyKind::Normal);
+    }
+
+    fn no_sweeps() -> SweepScopes {
+        SweepScopes(BTreeMap::new())
+    }
+
+    fn sweeps(entries: &[(&str, &[&str])]) -> SweepScopes {
+        SweepScopes(
+            entries
+                .iter()
+                .map(|(name, packages)| {
+                    (
+                        (*name).to_owned(),
+                        packages.iter().map(|p| (*p).to_owned()).collect(),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    fn resolved_rule(from: &[&str], sweep: &str) -> DependencyRule {
+        DependencyRule {
+            sweep: Some(sweep.into()),
+            ..selector_rule(from, &[])
+        }
+    }
+
+    #[test]
+    fn a_resolved_rule_becomes_a_job_and_judges_no_direct_edge() {
+        let rules = [resolved_rule(&["app"], "core")];
+        let report =
+            evaluate_metadata(&metadata(), &rules, &sweeps(&[("core", &["app", "db"])])).unwrap();
+        assert!(report.refusal.is_none());
+        // app depends on db directly, but a resolved rule leaves that to the
+        // sweep's graph.
+        assert!(report.violations.is_empty());
+        assert_eq!(report.resolved.len(), 1);
+        assert_eq!(
+            report.resolved[0].roots,
+            [(
+                "path+file:///repo/crates/app#0.1.0".to_owned(),
+                "app".to_owned()
+            )]
+        );
+        assert_eq!(report.checked_packages, 1);
+    }
+
+    #[test]
+    fn a_resolved_root_outside_its_sweep_is_a_selector_error() {
+        let rules = [resolved_rule(&["app", "db"], "core")];
+        let scopes = sweeps(&[("core", &["app"])]);
+        let findings = selector_findings(&metadata(), &rules, &scopes);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(findings[0].contains("'db' outside sweep \"core\""), "{findings:?}");
+        let report = evaluate_metadata(&metadata(), &rules, &scopes).unwrap();
+        assert!(report.refusal.is_some() && report.resolved.is_empty());
+    }
+
+    #[test]
+    fn a_sweep_package_spec_selects_its_package_by_name() {
+        for (spec, name) in [
+            ("app", "app"),
+            ("app@0.1.0", "app"),
+            ("registry+https://github.com/rust-lang/crates.io-index#serde@1.0.0", "serde"),
+            ("path+file:///repo/crates/app#0.1.0", "app"),
+            ("https://github.com/x/app", "app"),
+            ("git+https://github.com/x/repo?rev=abc#app", "app"),
+        ] {
+            assert_eq!(spec_name(spec), name, "{spec}");
+        }
+        let rules = [resolved_rule(&["app"], "core")];
+        let scopes = sweeps(&[("core", &["app@0.1.0"])]);
+        assert!(selector_findings(&metadata(), &rules, &scopes).is_empty());
+    }
+
+    #[test]
+    fn an_unscoped_sweep_selects_the_default_members() {
+        let mut metadata = metadata();
+        metadata.workspace_default_members =
+            Some(vec![metadata.workspace_members[0].clone()]);
+        let scopes = sweeps(&[("all", &[])]);
+        let inside = [resolved_rule(&["app"], "all")];
+        assert!(selector_findings(&metadata, &inside, &scopes).is_empty());
+        let outside = [resolved_rule(&["db"], "all")];
+        let findings = selector_findings(&metadata, &outside, &scopes);
+        assert!(findings[0].contains("which selects app"), "{findings:?}");
     }
 
     fn selector_rule(from: &[&str], except: &[&str]) -> DependencyRule {
@@ -406,6 +664,7 @@ mod tests {
             except: except.iter().map(|s| (*s).to_owned()).collect(),
             kinds: Vec::new(),
             optional: None,
+            sweep: None,
         }
     }
 
@@ -468,7 +727,7 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(error.contains("\"cratess/*\""), "{error}");
-            let findings = selector_findings(&path_metadata(), &rules);
+            let findings = selector_findings(&path_metadata(), &rules, &no_sweeps());
             assert_eq!(findings.len(), 1, "{findings:?}");
         }
     }
@@ -483,7 +742,7 @@ mod tests {
             // An except outside `from`.
             selector_rule(&["app"], &["db"]),
         ];
-        let findings = selector_findings(&metadata(), &rules);
+        let findings = selector_findings(&metadata(), &rules, &no_sweeps());
         assert_eq!(findings.len(), 4, "{findings:?}");
         assert!(findings[0].contains("'ghost'") && findings[1].contains("'phantom'"));
         assert!(findings[2].contains("except entry \"nowhere\""));
@@ -504,6 +763,7 @@ mod tests {
             except: Vec::new(),
             kinds: Vec::new(),
             optional: None,
+            sweep: None,
         }];
         let report = check_metadata(&metadata(), &rules).unwrap();
         assert_eq!(report.violations.len(), 2);
@@ -523,6 +783,7 @@ mod tests {
             except: Vec::new(),
             kinds: Vec::new(),
             optional: None,
+            sweep: None,
         }];
         let err = check_metadata(&metadata(), &rules).unwrap_err().to_string();
         assert!(err.contains("missing"), "got: {err}");
@@ -541,6 +802,7 @@ mod tests {
             except: Vec::new(),
             kinds: Vec::new(),
             optional: None,
+            sweep: None,
         }];
         assert_eq!(
             check_metadata(&metadata(), &rules)
@@ -559,6 +821,7 @@ mod tests {
             except: vec!["app".into()],
             kinds: Vec::new(),
             optional: None,
+            sweep: None,
         }];
         assert!(
             check_metadata(&metadata(), &excepted)
@@ -579,6 +842,7 @@ mod tests {
             except: vec!["missing".into()],
             kinds: Vec::new(),
             optional: None,
+            sweep: None,
         }];
         let error = check_metadata(&metadata(), &rules).unwrap_err().to_string();
         assert!(error.contains("except entry \"missing\""), "got: {error}");
@@ -595,6 +859,7 @@ mod tests {
             except: Vec::new(),
             kinds,
             optional,
+            sweep: None,
         }
     }
 
@@ -674,6 +939,7 @@ mod tests {
             except: Vec::new(),
             kinds,
             optional: None,
+            sweep: None,
         }
     }
 

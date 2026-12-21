@@ -545,6 +545,10 @@ pub(crate) fn cmd_check_audit(
             console,
             root,
             a.dependency_rules,
+            &crate::dependency_rules::SweepScopes::new(
+                plan_inputs.check_entries,
+                plan_inputs.lint_sweeps,
+            ),
             plan_inputs.quarantine,
             policy_block,
         )
@@ -951,11 +955,13 @@ fn report_unreachable_gate_entries(i: &PlanInputs<'_>, findings: &mut Vec<String
 /// `[[dependency_rule]]` `from` and `except` the dependency-rules phase would
 /// refuse, and every `[[quarantine]] package` - which, naming no member,
 /// can justify no pair. Reads one `cargo metadata --no-deps`, only when some
-/// selector needs it.
+/// selector needs it. A resolved rule's roots are judged against its sweep's
+/// packages here too, without asking cargo for the graph.
 fn workspace_selector_findings(
     console: &ConsoleSession,
     root: &Path,
     rules: &[DependencyRule],
+    scopes: &crate::dependency_rules::SweepScopes,
     quarantine: &[QuarantineEntry],
     policy_block: Option<&str>,
 ) -> Result<Vec<String>, DevError> {
@@ -972,7 +978,7 @@ fn workspace_selector_findings(
         &[],
         None,
     )?;
-    let mut out = crate::dependency_rules::selector_findings(&metadata, rules);
+    let mut out = crate::dependency_rules::selector_findings(&metadata, rules, scopes);
     let members: std::collections::BTreeSet<&str> = metadata
         .packages
         .iter()

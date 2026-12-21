@@ -75,6 +75,13 @@ pub struct DependencyRule {
     /// expresses "must be optional". Unset = match regardless.
     #[serde(default)]
     pub optional: Option<bool>,
+    /// A `[[check]]` or `[[lint_sweep]]` name. When set, the rule judges what
+    /// that sweep's own cargo would compile - its resolved unit graph under
+    /// its packages, features, unification, profile, target and env -
+    /// transitively, instead of the declared direct edges
+    /// (`crate::dependency_rules::resolved`).
+    #[serde(default)]
+    pub sweep: Option<String>,
 }
 
 /// `kinds`: one kind or a list, each parsed into a [`crate::deps::DependencyKind`]
@@ -191,9 +198,81 @@ pub(super) fn parse(
             &format!("[[dependency_rule]] {label} `from_paths`"),
         )?;
         crate::dependency_rules::RulePolarity::from_config(rule, &label)?;
+        if let Some(sweep) = &rule.sweep {
+            validate_resolved(rule, sweep, &label)?;
+        }
     }
 
     Ok(rules)
+}
+
+/// The keys a resolved (`sweep`) rule refuses, and why each would mislead.
+fn validate_resolved(rule: &DependencyRule, sweep: &str, label: &str) -> Result<(), DevError> {
+    use crate::deps::DependencyKind;
+    if sweep.trim().is_empty() {
+        return Err(DevError::Config(format!(
+            "[[dependency_rule]] {label} has blank `sweep`"
+        )));
+    }
+    if rule.allow.is_some() {
+        return Err(DevError::Config(format!(
+            "[[dependency_rule]] {label} sets `sweep` and `allow`. A resolved rule judges every \
+             package the sweep reaches, so an allow list would have to name the whole transitive \
+             graph. Use `forbid`, or omit `sweep` to allow-list the declared direct dependencies."
+        )));
+    }
+    if rule.optional.is_some() {
+        return Err(DevError::Config(format!(
+            "[[dependency_rule]] {label} sets `sweep` and `optional`. A resolved graph holds only \
+             the dependencies the sweep's features activate, so no edge in it is optional. Omit \
+             `sweep` to judge the manifest's optional flags."
+        )));
+    }
+    let has = |kind| rule.kinds.contains(&kind);
+    if has(DependencyKind::Dev) && !has(DependencyKind::Normal) {
+        return Err(DevError::Config(format!(
+            "[[dependency_rule]] {label} sets `sweep` and includes dev without normal. Cargo's \
+             unit graph does not tell every dev edge from a normal one: a crate declared both \
+             ways is one edge, and a test harness looks like its library. Include normal, or \
+             omit `sweep` to check declared direct dependencies across all targets."
+        )));
+    }
+    Ok(())
+}
+
+/// Every resolved rule's `sweep` must name a configured `[[check]]` or
+/// `[[lint_sweep]]`. Run after both catalogues are parsed.
+pub(super) fn validate_sweep_names(
+    rules: &[DependencyRule],
+    checks: &[super::check::CheckEntry],
+    lint_sweeps: &[super::check::LintSweep],
+) -> Result<(), DevError> {
+    for (idx, rule) in rules.iter().enumerate() {
+        let Some(sweep) = &rule.sweep else {
+            continue;
+        };
+        let known = checks.iter().any(|c| &c.name == sweep)
+            || lint_sweeps.iter().any(|l| &l.name == sweep);
+        if !known {
+            let mut names: Vec<&str> = checks
+                .iter()
+                .map(|c| c.name.as_str())
+                .chain(lint_sweeps.iter().map(|l| l.name.as_str()))
+                .collect();
+            names.sort_unstable();
+            let configured = if names.is_empty() {
+                "none is configured".to_owned()
+            } else {
+                format!("configured: {}", names.join(", "))
+            };
+            return Err(DevError::Config(format!(
+                "[[dependency_rule]] {} names sweep {sweep:?}, which is no [[check]] or \
+                 [[lint_sweep]] ({configured})",
+                crate::dependency_rules::rule_label(rule, idx)
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -278,6 +357,67 @@ from = "a"
         );
         let err = parse(&neither).unwrap_err().to_string();
         assert!(err.contains("`forbid` or `allow`"), "got: {err}");
+    }
+
+    fn parse_err(body: &str) -> String {
+        let table = root_table(&format!("project = \"ratatoskr\"\n{body}"));
+        parse(&table).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn a_resolved_rule_refuses_allow_optional_and_dev_without_normal() {
+        let err = parse_err("[[dependency_rule]]\nsweep = \"core\"\nfrom = \"a\"\nallow = []\n");
+        assert!(err.contains("`sweep` and `allow`"), "got: {err}");
+        let err = parse_err(
+            "[[dependency_rule]]\nsweep = \"core\"\nfrom = \"a\"\nforbid = \"b\"\noptional = false\n",
+        );
+        assert!(err.contains("`sweep` and `optional`"), "got: {err}");
+        for kinds in ["[\"dev\"]", "[\"dev\", \"build\"]"] {
+            let err = parse_err(&format!(
+                "[[dependency_rule]]\nsweep = \"core\"\nfrom = \"a\"\nforbid = \"b\"\nkinds = {kinds}\n"
+            ));
+            assert!(err.contains("dev without normal"), "got: {err}");
+        }
+        let err = parse_err("[[dependency_rule]]\nsweep = \" \"\nfrom = \"a\"\nforbid = \"b\"\n");
+        assert!(err.contains("blank `sweep`"), "got: {err}");
+    }
+
+    #[test]
+    fn a_resolved_rule_accepts_every_kind_set_with_normal_or_without_dev() {
+        for kinds in [
+            "[]",
+            "[\"normal\"]",
+            "[\"build\"]",
+            "[\"normal\", \"build\"]",
+            "[\"normal\", \"dev\"]",
+            "[\"normal\", \"dev\", \"build\"]",
+        ] {
+            let table = root_table(&format!(
+                "project = \"ratatoskr\"\n[[dependency_rule]]\nsweep = \"core\"\nfrom = \"a\"\nforbid = \"b\"\nkinds = {kinds}\n"
+            ));
+            let rules = parse(&table).unwrap();
+            assert_eq!(rules[0].sweep.as_deref(), Some("core"));
+        }
+    }
+
+    #[test]
+    fn a_resolved_rule_must_name_a_configured_sweep() {
+        let table = root_table(
+            "project = \"ratatoskr\"\n[[dependency_rule]]\nsweep = \"core\"\nfrom = \"a\"\nforbid = \"b\"\n",
+        );
+        let rules = parse(&table).unwrap();
+        let err = validate_sweep_names(&rules, &[], &[]).unwrap_err().to_string();
+        assert!(err.contains("names sweep \"core\"") && err.contains("none is configured"), "{err}");
+        let known = root_table(
+            "project = \"ratatoskr\"\n[[check]]\nname = \"core\"\n[[dependency_rule]]\nsweep = \"core\"\nfrom = \"a\"\nforbid = \"b\"\n",
+        );
+        let config = parse_dev_config(&known);
+        assert!(config.is_ok(), "{:?}", config.err());
+        let unknown = root_table(
+            "project = \"ratatoskr\"\n[[check]]\nname = \"core\"\n[[dependency_rule]]\nsweep = \"cor\"\nfrom = \"a\"\nforbid = \"b\"\n",
+        );
+        let err = parse_dev_config(&unknown).err().unwrap().to_string();
+        assert!(err.contains("configured: core"), "{err}");
     }
 
     #[test]

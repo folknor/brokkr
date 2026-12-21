@@ -174,6 +174,8 @@ pub(crate) fn cmd_check(
                 benches,
                 script_checks,
                 dependency_rules,
+                check_entries,
+                lint_sweeps,
                 fix_gremlins,
                 commands,
             },
@@ -529,6 +531,10 @@ struct ConventionPhaseArgs<'a> {
     benches: Benches<'a>,
     script_checks: &'a [ScriptCheck],
     dependency_rules: &'a [DependencyRule],
+    /// The sweep catalogue a resolved dependency rule names its sweep from,
+    /// whichever sweeps this run selected.
+    check_entries: &'a [CheckEntry],
+    lint_sweeps: &'a [LintSweep],
     fix_gremlins: bool,
     commands: bool,
 }
@@ -587,7 +593,13 @@ fn run_convention_phases_inner(
     }
     if !schedule.skips(Phase::DependencyRules) {
         convention(run, console, Phase::DependencyRules, || {
-            run_dependency_rules(console, a.project_root, a.dependency_rules, a.commands)
+            run_dependency_rules(
+                console,
+                a.project_root,
+                a.dependency_rules,
+                (a.check_entries, a.lint_sweeps),
+                a.commands,
+            )
         })?;
     }
     if !schedule.skips(Phase::PublishCycle) {

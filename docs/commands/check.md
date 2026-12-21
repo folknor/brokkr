@@ -703,9 +703,11 @@ The audit prints each finding as a warning:
   entries when no `[test.profiles]` entry certifies `complete`.
 - Every `[[dependency_rule]]` `from` name that isn't a workspace package,
   every `from_paths` glob that selects no member, and every `except` name
-  that `from` and `from_paths` don't select. The audit lists all of them,
-  where the dependency-rules phase refuses on the first. Names in `forbid` and
-  `allow` are never findings, since absence is never a violation.
+  that `from` and `from_paths` don't select, and every root of a `sweep` rule
+  that its sweep doesn't select. The audit lists all of them, where the
+  dependency-rules phase refuses on the first. It asks cargo for no unit
+  graph. Names in `forbid` and `allow` are never findings, since absence is
+  never a violation.
 - A `[[quarantine]]` `package` that isn't a workspace package, so the entry
   justifies nothing.
 - A `[lints] allow_exact` entry whose path is absent under the build root (a
@@ -1007,7 +1009,9 @@ the JSON `failed_phase`; the output names the failing entry regardless.
 The dependency_rules phase runs next, only when `[[dependency_rule]]` entries
 exist in `brokkr.toml`; without them brokkr skips it silently. It reads
 `cargo metadata --no-deps` and fails on configured direct-dependency boundary
-violations: `from = "app"` with `forbid = "db"` rejects `app -> db`.
+violations: `from = "app"` with `forbid = "db"` rejects `app -> db`. Its ok
+line counts the rules, the packages they check and, when any sets `sweep`,
+the resolved rules.
 
 A rule can scope the forbidden match by dependency `kinds` (`normal`, `dev`,
 `build`; default all) and `optional` (`optional = false` requires a dep to be
@@ -1015,6 +1019,12 @@ optional). That expresses manifest conventions like "tokio only as a
 dev-dependency". A rule with `allow` instead of `forbid` inverts the
 polarity: every in-scope direct dependency not on the list is a violation,
 which keeps a leaf boundary closed as new crates appear.
+
+A rule with `sweep` judges that sweep's resolved graph from
+`cargo check --unit-graph` instead, transitively, whichever sweeps this run
+selected. It needs a nightly cargo. Its violations name the sweep, its
+unification and target, and the shortest path. See `brokkr man conventions
+dependency_rule`.
 
 A bad selector fails the phase. brokkr also reports violations from rules
 whose selectors resolve.

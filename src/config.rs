@@ -328,6 +328,7 @@ fn parse_dev_config(sources: &ConfigSources) -> Result<DevConfig, DevError> {
         test,
         quarantine,
     } = check::parse(table)?;
+    dependency_rules::validate_sweep_names(&dependency_rules, &check, &lint_sweeps)?;
     let capture_env = invocation::parse_capture_env(table)?;
     let gremlins = gremlins::parse(table)?;
     let header = header::parse(table)?;
