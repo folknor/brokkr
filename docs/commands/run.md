@@ -143,7 +143,8 @@ asking for everything and asking for a list are different questions.
 There is deliberately no `[bin]` feature default. A per-target default would
 change what bare `brokkr run NAME` builds without saying so, which is how a
 keep-or-revert measurement gets corrupted: the flag has to be visible in the
-invocation that produced the number.
+invocation that produced the number. A named program can declare its own
+features, which brokkr prints when you run it (see Programs).
 
 The feature flags belong to `run` and `build`. `install` ships the project's
 binaries as configured and has no feature surface (see Locked by default).
@@ -503,9 +504,23 @@ the live workspace, brokkr warns as it resolves the name.
 A Cargo program owns its effective profile. `--debug`, `--release` and
 `--profile NAME` may confirm that profile. A different selection is refused
 before any build. The first argument, including any fixed leading argument,
-selects a `command.SUB` table if one matches. Its `profile` and `with`
-replace the respective program settings when present. An omitted profile
-uses the program setting or the usual `[bin]` default.
+selects a `command.SUB` table if one matches. Each field in that table
+replaces the corresponding program setting. An omitted profile uses the
+program setting or the usual `[bin]` default.
+
+The program's `features` and `rustflags` apply only to its own Cargo build.
+Peers keep their own settings. brokkr prints the combined feature list and
+extra rustc tokens when the program supplies either list.
+
+- `--features` adds to the program's list, in command-line order.
+  `--no-default-features` disables Cargo defaults and keeps explicit
+  features. brokkr refuses `--all-features` with a nonempty program list.
+- `rustflags` appends to the flags Cargo would use in the build tree.
+  For example, a final `-Ctarget-cpu=x86-64-v3` overrides an earlier
+  `-Ctarget-cpu=native`. brokkr keeps the usual target directory, including
+  worktree isolation for `--commit`. Cargo tracks flag changes there.
+  If brokkr can't determine the winning list, for example when a target
+  selector is ambiguous, it refuses the build.
 
 A declared `with` list owns the peer selection. An explicit
 `--with TARGET` must match the declared single peer. An empty list clears

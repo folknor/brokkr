@@ -1862,6 +1862,72 @@ const UNDECIDED_RUSTFLAGS: EffectiveRustflags = EffectiveRustflags {
     flags: None,
 };
 
+/// Pin the whole winning list for a named program. A --config addition
+/// can precede a later matching cfg key. Encoding the resolved prefix and
+/// additions together keeps the program's tokens last, including spaces.
+pub(crate) fn program_env(
+    console: &ConsoleSession,
+    root: &Path,
+    additions: &[String],
+) -> Result<Option<(String, String)>, crate::error::DevError> {
+    use crate::target_platform::{CompilerHost, TargetFacts};
+
+    if additions.is_empty() {
+        return Ok(None);
+    }
+    let env = EffectiveEnv::new(&[]);
+    let inherited = RustflagsEnv::from(env);
+    if inherited.active().is_some() {
+        return inherited.compose(additions);
+    }
+    let files = read_config_files_under(root, env)?;
+    let cargo_host = || crate::target_platform::cargo_host(console, root, env).ok();
+    let triples =
+        target_triples_for_sink(&cargo_host, &files, env).ok_or_else(unknown_program_flags)?;
+    let host;
+    let target;
+    let platform = match triples.as_slice() {
+        [] => {
+            host = CompilerHost::observe(console, root, env, &files);
+            host.platform()
+        }
+        [triple] => {
+            target = TargetFacts::query(console, root, triple, env, &files).ok();
+            target
+                .as_ref()
+                .map_or(Platform::Unknown(Some(triple)), Platform::Target)
+        }
+        _ => return Err(unknown_program_flags()),
+    };
+    encode_program_flags(&files, platform, env, additions).map(Some)
+}
+
+fn unknown_program_flags() -> crate::error::DevError {
+    crate::error::DevError::Refused(
+        "cannot resolve Cargo's rustflags for a single target to append program rustflags".into(),
+    )
+}
+
+fn encode_program_flags(
+    files: &[(PathBuf, toml::Table)],
+    platform: Platform<'_>,
+    env: EffectiveEnv<'_>,
+    additions: &[String],
+) -> Result<(String, String), crate::error::DevError> {
+    let triple = platform.triple().ok_or_else(unknown_program_flags)?;
+    let mut flags = effective_config_rustflags(files, triple, platform, env)
+        .flags
+        .ok_or_else(unknown_program_flags)?;
+    if flags.iter().any(|flag| flag.contains('\u{1f}')) {
+        return Err(unknown_program_flags());
+    }
+    flags.extend_from_slice(additions);
+    Ok((
+        cargo_flags::ENCODED_RUSTFLAGS.into(),
+        cargo_flags::encode_flags(&flags),
+    ))
+}
+
 /// Resolve flags from the same config and compiler host as runner preflight.
 /// The caller has already ruled out a configured build target.
 pub(crate) fn effective_host_rustflags(
@@ -2759,6 +2825,38 @@ mod tests {
             Err(crate::error::DevError::Config(message))
                 if message.contains("CARGO_ENCODED_RUSTFLAGS")
         ));
+    }
+
+    #[test]
+    fn program_rustflags_follow_every_matching_target_key() {
+        let config = r#"
+[build]
+rustflags = ["-Cignored"]
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-Ctarget-cpu=native"]
+[target.'cfg(unix)']
+rustflags = ["-Clink-arg=a b", "-Ctarget-cpu=x86-64"]
+"#;
+        let files = [(PathBuf::from("config.toml"), config.parse().unwrap())];
+        let env = crate::process::spawn::FullEnv::new();
+        let env = EffectiveEnv::full(&env);
+        let additions = ["-Ctarget-cpu=x86-64-v3".into(), "-Clink-arg=c d".into()];
+        let host = linux_host();
+        let (key, value) =
+            encode_program_flags(&files, Platform::Target(&host), env, &additions).unwrap();
+        assert_eq!(key, "CARGO_ENCODED_RUSTFLAGS");
+        assert_eq!(
+            decode_encoded_flags(&value),
+            [
+                "-Ctarget-cpu=native",
+                "-Clink-arg=a b",
+                "-Ctarget-cpu=x86-64",
+                "-Ctarget-cpu=x86-64-v3",
+                "-Clink-arg=c d"
+            ]
+        );
+        let unknown = Platform::Unknown(Some(host.triple()));
+        assert!(encode_program_flags(&files, unknown, env, &additions).is_err());
     }
 
     #[test]

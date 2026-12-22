@@ -67,6 +67,7 @@ pub(crate) enum Launch {
         /// A named runnable, a bin or an example.
         bin: String,
         profile: RustProfile,
+        build: crate::runnables::BuildArgs,
         /// In declaration order: a peer's slot is its position.
         peers: Vec<String>,
     },
@@ -141,7 +142,14 @@ pub(crate) fn resolve(config: &DevConfig, name: &str) -> Result<Plan, DevError> 
                 bin,
                 profile,
                 peers,
+                features,
+                rustflags,
             } => Launch::Cargo {
+                build: crate::runnables::BuildArgs {
+                    features: features.to_vec(),
+                    rustflags: rustflags.to_vec(),
+                    ..Default::default()
+                },
                 bin: bin.to_owned(),
                 profile: profile
                     .cloned()
@@ -208,8 +216,16 @@ fn digest(members: &BTreeMap<String, PlannedMember>) -> PlanDigest {
                 bin,
                 profile,
                 peers,
+                build,
             } => {
-                out.tag(0);
+                // Keep the original bytes for programs with no additions.
+                if build.features.is_empty() && build.rustflags.is_empty() {
+                    out.tag(0);
+                } else {
+                    out.tag(2);
+                    out.strings(&build.features);
+                    out.strings(&build.rustflags);
+                }
                 out.string(bin);
                 out.string(profile.label());
                 out.strings(peers);
@@ -334,11 +350,28 @@ mod tests {
             daemon.launch,
             Launch::Cargo {
                 bin: "app".into(),
+                build: Default::default(),
                 profile: RustProfile::default(),
                 peers: vec!["svg".into()],
             }
         );
         assert_eq!(plan.digest.as_str().len(), 32);
+    }
+
+    #[test]
+    fn program_flags_change_the_stack_digest_only_when_selected() {
+        let base = plan(BASE);
+        let changed = |key: &str| {
+            let settings = format!("[program.app.command.instrument]\n{key} = ['audit']\n");
+            assert_eq!(plan(&format!("{BASE}{settings}")).digest, base.digest);
+            plan(&format!("{BASE}args = ['instrument']\n{settings}")).digest
+        };
+        let features = changed("features");
+        let rustflags = changed("rustflags");
+        assert_ne!(features, rustflags);
+        let plain = plan(&format!("{BASE}args = ['instrument']\n"));
+        assert_ne!(plain.digest, features);
+        assert_ne!(plain.digest, rustflags);
     }
 
     #[test]

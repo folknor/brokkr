@@ -775,17 +775,27 @@ impl<'a> Op<'a> {
                 bin,
                 profile,
                 peers,
+                build,
             } => {
-                let program =
-                    self.steps
-                        .builds
-                        .get(cx.console, cx.lock, cx.detection, bin, profile)?;
+                let program = self.steps.builds.get(
+                    cx.console,
+                    cx.lock,
+                    cx.detection,
+                    bin,
+                    profile,
+                    build,
+                )?;
                 let with = peers
                     .iter()
                     .map(|peer| {
-                        self.steps
-                            .builds
-                            .get(cx.console, cx.lock, cx.detection, peer, profile)
+                        self.steps.builds.get(
+                            cx.console,
+                            cx.lock,
+                            cx.detection,
+                            peer,
+                            profile,
+                            &Default::default(),
+                        )
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 Some((program, with))

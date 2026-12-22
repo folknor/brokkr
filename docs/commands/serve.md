@@ -37,8 +37,8 @@ from the serving stage, which doesn't.
   `brokkr man run`)
 
 `TARGET` can name a `[program.NAME]` table, which resolves as it does for
-`run`: its bin, its `args` ahead of the ones after `--`, and its profile and
-`with` list, with the same refusals for conflicting flags. A plain serve
+`run`: its bin, its `args` ahead of the ones after `--`, and the build
+settings in `brokkr man run programs`. The same conflicts apply. A plain serve
 takes at most one peer, so it refuses a program whose `with` list has more
 than one target. A stack's serve member takes every peer its program
 declares, with the `_N` keys `brokkr run` uses for several (see

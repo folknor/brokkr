@@ -151,6 +151,14 @@ impl Program {
                         bin,
                         profile,
                         peers,
+                        features: settings
+                            .and_then(|s| s.features.as_deref())
+                            .or(build.features.as_deref())
+                            .unwrap_or_default(),
+                        rustflags: settings
+                            .and_then(|s| s.rustflags.as_deref())
+                            .or(build.rustflags.as_deref())
+                            .unwrap_or_default(),
                     },
                 }
             }
@@ -177,6 +185,8 @@ pub enum SelectedKind<'a> {
         /// which leaves `run --with` free; `Some(&[])` when a `command.SUB`
         /// table clears the program's.
         peers: Option<&'a [String]>,
+        features: &'a [String],
+        rustflags: &'a [String],
     },
     Command {
         argv: &'a [String],
@@ -199,6 +209,8 @@ pub enum ProgramKind {
 pub struct ProgramBuild {
     pub profile: Option<crate::build::RustProfile>,
     pub with: Option<Vec<String>>,
+    pub features: Option<Vec<String>>,
+    pub rustflags: Option<Vec<String>>,
 }
 
 /// One `[[install]]` entry: a named post-install step. Exactly one action key
@@ -277,6 +289,8 @@ struct ProgramRaw {
     bin: Option<String>,
     profile: Option<crate::build::RustProfile>,
     with: Option<Vec<String>>,
+    features: Option<Vec<String>>,
+    rustflags: Option<Vec<String>>,
     command: Option<ProgramCommandRaw>,
     #[serde(default)]
     args: Vec<String>,
@@ -324,6 +338,8 @@ pub(super) fn parse_programs(table: &toml::Table) -> Result<BTreeMap<String, Pro
                 ProgramBuild {
                     profile: raw.profile,
                     with: raw.with,
+                    features: raw.features,
+                    rustflags: raw.rustflags,
                 },
             )?;
             Ok((
@@ -345,9 +361,13 @@ fn parse_program_kind(
 ) -> Result<ProgramKind, DevError> {
     match (bin, command) {
         (None, Some(ProgramCommandRaw::Argv(argv))) => {
-            if build.profile.is_some() || build.with.is_some() {
+            if build.profile.is_some()
+                || build.with.is_some()
+                || build.features.is_some()
+                || build.rustflags.is_some()
+            {
                 return Err(DevError::Config(format!(
-                    "{at} profile and with require a bin"
+                    "{at} profile, with, features and rustflags require a bin"
                 )));
             }
             if argv.first().is_none_or(|exe| exe.trim().is_empty())
@@ -372,7 +392,7 @@ fn parse_program_kind(
             if !program_word(&bin) || bin.starts_with('-') {
                 return Err(DevError::Config(format!("{at} invalid bin name {bin:?}")));
             }
-            validate_program_peers(at, &build)?;
+            validate_program_build(at, &build)?;
             for (sub, settings) in &commands {
                 let at = format!("{at}.command.{sub}");
                 if sub.is_empty() || sub.contains('\0') {
@@ -380,7 +400,7 @@ fn parse_program_kind(
                         "{at} invalid command name {sub:?}"
                     )));
                 }
-                validate_program_peers(&at, settings)?;
+                validate_program_build(&at, settings)?;
             }
             Ok(ProgramKind::Cargo {
                 bin,
@@ -398,7 +418,21 @@ fn program_word(name: &str) -> bool {
     !name.is_empty() && !name.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
-fn validate_program_peers(at: &str, build: &ProgramBuild) -> Result<(), DevError> {
+fn validate_program_build(at: &str, build: &ProgramBuild) -> Result<(), DevError> {
+    for (key, values) in [
+        ("features", &build.features),
+        ("rustflags", &build.rustflags),
+    ] {
+        if values
+            .iter()
+            .flatten()
+            .any(|value| value.trim().is_empty() || value.contains(['\0', '\u{1f}']))
+        {
+            return Err(DevError::Config(format!(
+                "{at} {key} entries cannot be blank or contain NUL or the unit separator"
+            )));
+        }
+    }
     let mut seen = std::collections::BTreeSet::new();
     for peer in build.with.iter().flatten() {
         if !program_word(peer) || peer.starts_with('-') || !seen.insert(peer) {

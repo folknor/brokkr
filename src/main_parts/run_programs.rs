@@ -10,7 +10,7 @@ use crate::config::SelectedKind;
 use crate::error::DevError;
 use crate::output::ConsoleSession;
 use crate::project::Detection;
-use crate::runnables::{self, FeatureArgs, TargetName};
+use crate::runnables::{self, BuildArgs, TargetName};
 
 pub(super) enum RunRequest<'a> {
     Cargo(CargoRun<'a>),
@@ -25,7 +25,7 @@ pub(super) struct CargoRun<'a> {
     pub(super) alias: Option<&'a str>,
     pub(super) target: TargetName<'a>,
     pub(super) profile: Option<RustProfile>,
-    pub(super) features: FeatureArgs<'a>,
+    pub(super) build: BuildArgs,
     pub(super) commit: Option<&'a str>,
     pub(super) peers: Vec<WithTarget<'a>>,
     pub(super) args: Cow<'a, [String]>,
@@ -61,7 +61,7 @@ impl<'a> RunRequest<'a> {
             alias: None,
             target: bin.map_or(TargetName::Named(name), TargetName::Bin),
             profile: profile_choice(flags.debug, flags.release, flags.profile.as_ref()),
-            features: program_features(flags),
+            build: program_features(flags),
             commit: flags.commit.as_deref(),
             peers: flags
                 .with
@@ -86,12 +86,14 @@ impl<'a> RunRequest<'a> {
         };
         let selection = declared.select(user_args);
         let args = Cow::Owned(selection.args);
-        let (bin, profile, peers) = match selection.kind {
+        let (bin, profile, peers, features, rustflags) = match selection.kind {
             SelectedKind::Cargo {
                 bin,
                 profile,
                 peers,
-            } => (bin, profile, peers),
+                features,
+                rustflags,
+            } => (bin, profile, peers, features, rustflags),
             SelectedKind::Command { argv } => {
                 validate_command_flags(name, flags)?;
                 return Ok(Self::Command { name, argv, args });
@@ -128,6 +130,16 @@ impl<'a> RunRequest<'a> {
             )));
         }
 
+        if !features.is_empty() && flags.all_features {
+            return Err(DevError::Refused(format!(
+                "program '{name}' declares features = {features:?}, incompatible with --all-features"
+            )));
+        }
+        cargo.build.features.splice(..0, features.iter().cloned());
+        cargo.build.rustflags = rustflags.to_vec();
+        if !features.is_empty() || !rustflags.is_empty() {
+            cargo.build.announce(console, name);
+        }
         cargo.alias = Some(name);
         cargo.target = TargetName::Named(Some(bin));
         cargo.profile = Some(profile);
@@ -176,9 +188,10 @@ fn peer_flag(flags: &ProgramArgs) -> Option<&'static str> {
     .find_map(|(set, flag)| set.then_some(flag))
 }
 
-fn program_features(program: &ProgramArgs) -> FeatureArgs<'_> {
-    FeatureArgs {
-        features: &program.features,
+fn program_features(program: &ProgramArgs) -> BuildArgs {
+    BuildArgs {
+        features: program.features.clone(),
+        rustflags: Vec::new(),
         all: program.all_features,
         no_default: program.no_default_features,
     }
@@ -217,6 +230,66 @@ mod tests {
             program,
             args: Vec::new(),
         }
+    }
+
+    #[test]
+    fn program_build_settings_apply_only_to_the_outer_build() {
+        let root = crate::test_scratch::SCRATCH.dir("run_programs", "build_settings");
+        std::fs::write(
+            root.join("brokkr.toml"),
+            r#"
+project = "corpus"
+[program.corpus]
+bin = "corpus"
+features = ["harness/view-audit"]
+rustflags = ["-Ctarget-cpu=x86-64-v3"]
+with = ["harness"]
+[program.corpus.command.plain]
+features = []
+[program.corpus.command.other]
+rustflags = ["-Copt-level=1"]
+"#,
+        )
+        .unwrap();
+        let console = &ConsoleSession::new();
+        let detection = Detection::load(console, root.clone(), root).unwrap();
+        let mut run = run_cmd(ProgramArgs {
+            features: vec!["a,b".into(), "c".into()],
+            no_default_features: true,
+            with_features: vec!["peer".into()],
+            ..Default::default()
+        });
+        for (arg, flag) in [
+            ("run", "-Ctarget-cpu=x86-64-v3"),
+            ("other", "-Copt-level=1"),
+        ] {
+            run.args = vec![arg.into()];
+            let RunRequest::Cargo(cargo) =
+                RunRequest::resolve(console, &run, Some(&detection)).unwrap()
+            else {
+                panic!("expected Cargo program")
+            };
+            assert_eq!(cargo.build.features, ["harness/view-audit", "a,b", "c"]);
+            assert!(cargo.build.no_default);
+            assert_eq!(cargo.build.rustflags, [flag]);
+            assert_eq!(cargo.peers[0].feat.features, ["peer"]);
+            assert!(cargo.peers[0].feat.rustflags.is_empty());
+        }
+        run.program = ProgramArgs {
+            all_features: true,
+            ..Default::default()
+        };
+        assert!(
+            matches!(RunRequest::resolve(console, &run, Some(&detection)), Err(DevError::Refused(message)) if message.contains("--all-features"))
+        );
+        run.args = vec!["plain".into()];
+        let RunRequest::Cargo(cargo) =
+            RunRequest::resolve(console, &run, Some(&detection)).unwrap()
+        else {
+            panic!("expected Cargo program")
+        };
+        assert!(cargo.build.all && cargo.build.features.is_empty());
+        assert_eq!(cargo.build.rustflags, ["-Ctarget-cpu=x86-64-v3"]);
     }
 
     #[test]

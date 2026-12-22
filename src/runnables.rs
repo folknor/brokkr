@@ -27,17 +27,31 @@ use crate::process::spawn::CargoInputs;
 // Script benches use the same fallback when they have no profile of their own.
 pub(crate) use crate::build_purpose::profile as build_profile;
 
-/// `run`'s cargo feature selection, forwarded verbatim.
+/// Cargo features and additional compiler flags for one runnable.
 ///
 /// Brokkr stays out of feature resolution: the value of `--features` goes to
 /// cargo unparsed, so cargo's grammar and cargo's error message both apply.
-pub struct FeatureArgs<'a> {
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct BuildArgs {
+    /// Extra rustc tokens for this target's Cargo invocation.
+    pub rustflags: Vec<String>,
     /// Each `--features` occurrence, in order.
-    pub features: &'a [String],
+    pub features: Vec<String>,
     /// `--all-features` (clap-exclusive with `features`).
     pub all: bool,
     /// `--no-default-features`.
     pub no_default: bool,
+}
+
+impl BuildArgs {
+    pub(crate) fn announce(&self, console: &ConsoleSession, bin: &str) {
+        if !self.features.is_empty() || !self.rustflags.is_empty() {
+            console.run_msg(&format!(
+                "{bin} features = {:?}, extra rustflags = {:?}",
+                self.features, self.rustflags
+            ));
+        }
+    }
 }
 
 /// One discovered runnable target.
@@ -303,23 +317,28 @@ pub fn cmd_run(
     cfg: Option<&BinConfig>,
     name: TargetName<'_>,
     choice: Option<crate::build::RustProfile>,
-    feat: &FeatureArgs<'_>,
+    feat: &BuildArgs,
     args: &[String],
     lock: &LockGuard,
 ) -> Result<(), DevError> {
     // Discovery, the captured build and the launching Cargo share the pins.
-    let env = worktree_env(console, build_root)?;
+    let mut env = worktree_env(console, build_root)?;
     let discovered = discover(console, build_root, &env)?;
     let Some(target) = resolve_target(console, &discovered, cfg, name)? else {
         return Ok(());
     };
 
+    env.extend(crate::rustflags::program_env(
+        console,
+        build_root,
+        &feat.rustflags,
+    )?);
     let purpose = crate::build_purpose::Purpose::Run;
     let shape = crate::build_purpose::resolve(crate::build_purpose::Request {
         purpose,
         profile: build_profile(console, cfg, choice).into(),
         packages: vec!["-p".into(), target.package.clone()],
-        features: crate::build_purpose::Features::values(feat.features, feat.all, feat.no_default),
+        features: crate::build_purpose::Features::values(&feat.features, feat.all, feat.no_default),
         unification: Vec::new(),
         targets: Vec::new(),
         env,
@@ -515,7 +534,7 @@ pub(crate) fn cmd_build_probed(
     cfg: Option<&BinConfig>,
     name: TargetName<'_>,
     choice: Option<crate::build::RustProfile>,
-    feat: &FeatureArgs<'_>,
+    feat: &BuildArgs,
 ) -> Result<Option<PendingLaunch>, DevError> {
     let discovered = discover(console, build_root, &worktree_env(console, build_root)?)?;
     let Some(target) = resolve_target(console, &discovered, cfg, name)? else {
@@ -523,8 +542,15 @@ pub(crate) fn cmd_build_probed(
     };
     let config = build_config(target, build_profile(console, cfg, choice), feat);
     let ledger = crate::build_ledger::dir_beside(store);
-    let mut built =
-        crate::build::cargo_build_probed(console, lock, &config, build_root, None, Some(&ledger))?;
+    let flags = crate::rustflags::program_env(console, build_root, &feat.rustflags)?;
+    let mut built = crate::build::cargo_build_probed(
+        console,
+        lock,
+        &config,
+        build_root,
+        crate::build::ProbedFlags::Program(flags),
+        Some(&ledger),
+    )?;
     let (path, _) = built.snapshot(console, lock, build_root, store)?;
     let path = std::path::absolute(path)?;
     Ok(Some(PendingLaunch { path, built }))
@@ -618,7 +644,7 @@ pub fn cmd_build(
     cfg: Option<&BinConfig>,
     name: Option<&str>,
     choice: Option<crate::build::RustProfile>,
-    feat: &FeatureArgs<'_>,
+    feat: &BuildArgs,
 ) -> Result<PathBuf, DevError> {
     let discovered = discover(console, build_root, &worktree_env(console, build_root)?)?;
     let Some(target) = resolve_target(console, &discovered, cfg, TargetName::Named(name))? else {
@@ -636,7 +662,7 @@ pub fn cmd_build(
 fn build_config(
     target: &Runnable,
     profile: crate::build::RustProfile,
-    feat: &FeatureArgs<'_>,
+    feat: &BuildArgs,
 ) -> crate::build::BuildConfig {
     crate::build::BuildConfig {
         package: Some(crate::build::BuildPackage::discovered(
@@ -645,7 +671,7 @@ fn build_config(
         )),
         bin: (!target.example).then(|| target.name.clone()),
         example: target.example.then(|| target.name.clone()),
-        features: feat.features.to_vec(),
+        features: feat.features.clone(),
         default_features: !feat.no_default,
         all_features: feat.all,
         profile,

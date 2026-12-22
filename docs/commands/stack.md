@@ -61,11 +61,11 @@ does depends on the stack's recorded state:
   the declaration.
 
 The declaration a running stack is compared with covers each member's
-program selection, profile, peers, args, env, private variables,
-readiness, grace, kill mode, edges and whether it is optional, as they
-resolve. It doesn't cover the executables' bytes, the environment you run
-brokkr in, or the files a member reads, so a rebuilt binary or an edited
-config file doesn't count as a change. Restart the member for those.
+program selection, profile, features, rustflags, peers, args, env,
+private variables, readiness, grace, kill mode, edges and whether it is
+optional, as they resolve. It excludes executable bytes, the environment
+you run brokkr in and the files a member reads. Restart the member to pick
+up a rebuilt binary or an edited input file.
 
 Each launch is built by the command that makes it, from that command's
 environment as `brokkr man run` describes, so members started by different
@@ -77,7 +77,8 @@ A full startup runs in this order:
 
 1. Check that every serve name of the stack, optional ones included, is the
    stack's to reserve. Build and probe every Cargo program and peer the
-   startup launches, once per target and profile.
+   startup launches, once per combination of target, profile, features
+   and rustflags.
 2. Prepare every serve generation, unpublished.
 3. Stop the old instance's serves, in reverse startup order.
 4. Record the new instance, then go forward in startup order: run each once

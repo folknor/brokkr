@@ -674,6 +674,10 @@ fn program_entries_refuse_invalid_launch_config() {
     for declaration in [
         "command = []",
         "command = ['']",
+        "command = ['node']\nfeatures = []",
+        "command = ['node']\nrustflags = []",
+        "bin = 'app'\nfeatures = [' ']",
+        "bin = 'app'\n[program.app.command.go]\nrustflags = ['']",
         "command = ['node']\nprofile = 'dev'",
         "command = ['node']\nbin = 'app'",
         "bin = 'app'\nwith = ['peer', 'peer']",

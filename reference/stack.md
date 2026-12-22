@@ -37,8 +37,9 @@ into a running instance, and general lock delegation for scripts.
 `config::stacks` validates `[stack]` at load; `stack::resolve` resolves one
 stack into a `Plan` on demand, without a console. Per member the plan has
 the program selection after `command.SUB` on the fixed args plus the
-member's, the effective profile, the peers in slot order, the fixed args
-apart from the member's (only the member's expand `{peer:TARGET}`), the env
+member's, the effective profile, features and rustflags, and the peers in
+slot order. The plan separates fixed args from the member's args because
+only the latter expand `{peer:TARGET}`. It also records the env
 unexpanded, its `env_private` claims and the variables every other member
 claims (`env_excluded`), and the kind with defaults applied.
 
@@ -49,10 +50,11 @@ is its own kind tag rather than a new field, so a declaration without one
 keeps the digest it had before optional members existed. A plan that claims
 no private variable and sets no `kill_mode = "mixed"` is encoded as v2,
 byte for byte what it was before either existed; one that does is v3, which
-adds each member's claims and each serve's kill mode. The exclusions follow
-from the claims, so they are not encoded. It excludes startup
-order, executable bytes, the inherited environment and input files. The
-record never stores the plan; it stores the digest and its own projection.
+adds each member's claims and each serve's kill mode. A Cargo launch with
+features or rustflags has a distinct tag and encodes both lists in order.
+The exclusions follow from the claims, so the digest omits them. It also
+omits startup order, executable bytes, the inherited environment and input
+files. The record stores the digest and its own projection of the plan.
 
 Settled at load: member `env` refuses every `BROKKR_` key; `{peer:TARGET}`
 names a with target of the member's own selection, chosen on the args as
@@ -122,9 +124,10 @@ and whole restart:
 2. Check prerequisites outside the set, and ownership of every identity it
    claims: the set's, or for a new instance every serve in the plan, since
    an optional one is reserved without a prepare that would check it.
-3. Build and probe (`once::Builds`, once per target and profile) and
-   prepare every serve generation unpublished, tagged with the instance id,
-   minted here for a new instance.
+3. Build and probe each combination of target, profile, features and
+   rustflags once (`once::Builds`). Prepare every serve generation
+   unpublished, tagged with the instance id. For a new instance, mint
+   that id here.
 4. Check for a cancel and recheck prerequisites.
 5. Stop the old generations in reverse recorded order, forgetting each.
 6. For a new instance, retire the old one with its pins and begin it.

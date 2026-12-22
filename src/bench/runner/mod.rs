@@ -2020,7 +2020,7 @@ impl Attempt<'_> {
                 self.hold,
                 &build,
                 build_root,
-                None,
+                crate::build::ProbedFlags::Bench(None),
                 Some(&ledger),
             )?,
             Some(recipe) => {
@@ -2044,7 +2044,7 @@ impl Attempt<'_> {
                     self.hold,
                     &build,
                     build_root,
-                    Some(&injection),
+                    crate::build::ProbedFlags::Bench(Some(&injection)),
                     Some(&ledger),
                 )?
             }

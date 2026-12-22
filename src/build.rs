@@ -419,18 +419,32 @@ impl RustflagsInjection {
     }
 }
 
+/// Bench recipes own an isolated directory. Program overrides keep the
+/// normal target layout, including any worktree pins.
+pub(crate) enum ProbedFlags<'a> {
+    Bench(Option<&'a RustflagsInjection>),
+    Program(Option<(String, String)>),
+}
+
 /// Build a target that will be snapshotted and launched with a cargo probe.
 pub(crate) fn cargo_build_probed(
     console: &ConsoleSession,
     hold: &LockGuard,
     config: &BuildConfig,
     project_root: &Path,
-    injection: Option<&RustflagsInjection>,
+    flags: ProbedFlags<'_>,
     ledger: Option<&Path>,
 ) -> Result<BuiltArtifact, DevError> {
     with_cargo_hold(console, hold, |hold| {
         let target = config.target()?;
-        let build = BuildRecipe::new(console, config, project_root, injection, target)?;
+        let (injection, program_env) = match flags {
+            ProbedFlags::Bench(injection) => (injection, None),
+            ProbedFlags::Program(env) => (None, env),
+        };
+        let mut build = BuildRecipe::new(console, config, project_root, injection, target)?;
+        if let Some((key, value)) = program_env {
+            build.overrides.insert(key.into(), value.into());
+        }
         let selector = build.executable_selector(console, config.package.as_ref(), target)?;
         let recipe = build.prepare_probe(console, hold)?;
         let args = recipe.build.args("build");

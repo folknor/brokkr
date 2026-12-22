@@ -868,11 +868,30 @@ with = ["corpus-harness"]
 ```
 
 For a Cargo program, `profile` can name any profile allowed by `[bin] profile`.
-`with` lists distinct Cargo targets in build order. Both can be set on the
-program or overridden per field by a `[program.NAME.command.SUB]` table.
-`SUB` is matched against the first argument after prepending `args`.
-An empty `with` list clears the inherited list. Targets resolve in the
-workspace of each build when you run the program.
+The other build settings take lists of strings.
+
+- **`with`** lists distinct Cargo targets in build order. brokkr resolves
+  each target in the workspace where it builds.
+- **`features`** adds each value as a separate `--features` argument.
+- **`rustflags`** appends rustc arguments after Cargo's effective flags.
+  Each string is one token, even when it contains spaces.
+
+A `[program.NAME.command.SUB]` table can replace any of these fields or
+`profile`. brokkr matches `SUB` against the first argument after prepending
+`args`. Omit a field to inherit it or set a list to `[]` to clear it.
+
+For example, `brokkr run memcheck --probe ID` builds the instrument with
+view auditing and a CPU setting that Valgrind can decode. See
+`brokkr man run programs` for how command-line flags combine with these
+settings.
+
+```toml
+[program.memcheck]
+bin = "jit-diff"
+args = ["--memcheck"]
+features = ["piners-harness/view-audit"]
+rustflags = ["-Ctarget-cpu=x86-64-v3"]
+```
 
 The elivagar devkit needs its peer when it runs `tilegen`.
 
@@ -895,8 +914,8 @@ The following entry runs the oracle script from the project root.
 command = ["node", "scripts/validate/earcut-oracle.mjs"]
 ```
 
-A command entry accepts `args`. The `bin`, `profile`, `with` and
-`command.SUB` fields belong to Cargo programs. A top-level `program`
+A command entry accepts `args`. Only Cargo programs accept `bin`, `profile`,
+`with`, `features`, `rustflags` and `command.SUB`. A top-level `program`
 table that is also valid as a legacy hostname table is read as a host.
 For example, a nonempty `[program.tilegen]` table on its own has that
 shape. Use a different program name in that case. See `brokkr man run

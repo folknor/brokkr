@@ -333,8 +333,9 @@ pub(super) fn run(
             no_default_features,
             commit,
         }) => {
-            let feat = runnables::FeatureArgs {
-                features,
+            let feat = runnables::BuildArgs {
+                features: features.clone(),
+                rustflags: Vec::new(),
                 all: *all_features,
                 no_default: *no_default_features,
             };

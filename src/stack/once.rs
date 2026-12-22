@@ -63,7 +63,7 @@ brokkr_policy::declare! {
 /// pins and launches its own copy.
 #[derive(Default)]
 pub(crate) struct Builds {
-    built: HashMap<(String, String), Program>,
+    built: HashMap<(String, String, crate::runnables::BuildArgs), Program>,
 }
 
 impl Builds {
@@ -75,13 +75,15 @@ impl Builds {
         detection: &Detection,
         bin: &str,
         profile: &crate::build::RustProfile,
+        build: &crate::runnables::BuildArgs,
     ) -> Result<Program, DevError> {
-        let key = (bin.to_owned(), profile.label().to_owned());
+        let key = (bin.to_owned(), profile.label().to_owned(), build.clone());
         if let Some(program) = self.built.get(&key) {
             return Ok(program.clone());
         }
         let store = crate::clean::layout::ProjectState::new(detection.project_root.as_path())
             .artifacts_dir();
+        build.announce(console, bin);
         let pending = crate::runnables::cmd_build_probed(
             console,
             lock,
@@ -90,11 +92,7 @@ impl Builds {
             detection.config.bin.as_ref(),
             crate::runnables::TargetName::Named(Some(bin)),
             Some(profile.clone()),
-            &crate::runnables::FeatureArgs {
-                features: &[],
-                all: false,
-                no_default: false,
-            },
+            build,
         )?
         .ok_or_else(|| DevError::Internal(format!("the stack build did not resolve {bin}")))?;
         let program = pending.probe(console, lock)?;
@@ -251,10 +249,11 @@ impl Steps<'_> {
                 bin,
                 profile,
                 peers,
+                build,
             } => {
-                let outer = self
-                    .builds
-                    .get(self.console, self.lock, detection, bin, profile)?;
+                let outer =
+                    self.builds
+                        .get(self.console, self.lock, detection, bin, profile, build)?;
                 let mut built = Vec::with_capacity(peers.len());
                 for peer in peers {
                     built.push(self.builds.get(
@@ -263,6 +262,7 @@ impl Steps<'_> {
                         detection,
                         peer,
                         profile,
+                        &Default::default(),
                     )?);
                 }
                 let pins = Pins::new(detection, &plan.stack, instance);

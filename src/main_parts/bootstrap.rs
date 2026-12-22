@@ -464,7 +464,7 @@ pub(super) fn run_program(
                 trees.bin,
                 request.target,
                 request.profile,
-                &request.features,
+                &request.build,
                 &request.args,
                 lock,
             )
@@ -510,7 +510,7 @@ fn run_with(
         outer_root.as_path(),
         request.target,
         request.profile.clone(),
-        &request.features,
+        &request.build,
     )?;
     match outer {
         Some(outer) => runnables::cmd_run_built(
@@ -647,7 +647,7 @@ pub(super) fn run_serve(
                 outer_root.as_path(),
                 request.target,
                 request.profile.clone(),
-                &request.features,
+                &request.build,
             )?
             .ok_or_else(|| DevError::Internal("serve did not resolve its target".into()))?;
         let with = with
@@ -794,7 +794,7 @@ impl<'a> ProgramTrees<'a> {
         root: &std::path::Path,
         name: runnables::TargetName<'_>,
         choice: Option<crate::build::RustProfile>,
-        feat: &runnables::FeatureArgs<'_>,
+        feat: &runnables::BuildArgs,
     ) -> Result<Option<runnables::PendingLaunch>, DevError> {
         runnables::cmd_build_probed(
             console,
@@ -835,7 +835,7 @@ impl<'a> ProgramTrees<'a> {
 pub(super) struct WithTarget<'a> {
     pub(super) name: &'a str,
     pub(super) commit: Option<&'a str>,
-    pub(super) feat: runnables::FeatureArgs<'a>,
+    pub(super) feat: runnables::BuildArgs,
 }
 
 impl<'a> WithTarget<'a> {
@@ -843,8 +843,9 @@ impl<'a> WithTarget<'a> {
         Self {
             name,
             commit: flags.with_commit.as_deref(),
-            feat: runnables::FeatureArgs {
-                features: &flags.with_features,
+            feat: runnables::BuildArgs {
+                features: flags.with_features.clone(),
+                rustflags: Vec::new(),
                 all: flags.with_all_features,
                 no_default: flags.with_no_default_features,
             },
@@ -860,7 +861,7 @@ pub(super) fn run_build(
     console: &ConsoleSession,
     name: Option<&str>,
     choice: Option<crate::build::RustProfile>,
-    feat: &runnables::FeatureArgs<'_>,
+    feat: &runnables::BuildArgs,
     commit: Option<&str>,
     detection: Option<&project::Detection>,
 ) -> Result<(), DevError> {
@@ -875,7 +876,7 @@ fn build_snapshot(
     console: &ConsoleSession,
     name: Option<&str>,
     choice: Option<crate::build::RustProfile>,
-    feat: &runnables::FeatureArgs<'_>,
+    feat: &runnables::BuildArgs,
     commit: Option<&str>,
     detection: Option<&project::Detection>,
 ) -> Result<std::path::PathBuf, DevError> {
