@@ -30,6 +30,7 @@ pub(crate) enum ResultsView {
     /// `--invocation ID`: one `--rounds` invocation's summary.
     Invocation {
         prefix: String,
+        metric: Option<String>,
     },
 }
 

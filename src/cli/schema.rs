@@ -1190,6 +1190,15 @@ pub(crate) struct EnvCmd {
     pub(crate) effective: bool,
 }
 
+/// Keep the literal field name below record.kv, including any dots.
+fn metric_key(value: &str) -> Result<String, String> {
+    value
+        .strip_prefix("kv.")
+        .filter(|key| !key.trim().is_empty() && !key.contains(char::is_control))
+        .map(str::to_owned)
+        .ok_or_else(|| "expected kv.NAME, for example kv.warm_record_avg_us".to_owned())
+}
+
 // `brokkr results`'s arguments; see `Command::Results`.
 #[derive(Args)]
 pub(crate) struct ResultsCmd {
@@ -1213,6 +1222,11 @@ pub(crate) struct ResultsCmd {
         "limit", "hidden",
     ])]
     pub(crate) invocation: Option<String>,
+
+    /// Compare a numeric field from the result iteration's record.kv in
+    /// its original units. Defaults to wall time without --metric.
+    #[arg(long, requires = "invocation", value_name = "kv.NAME", value_parser = metric_key)]
+    pub(crate) metric: Option<String>,
 
     /// Filter by bench name (substring match, e.g. "check" matches
     /// "check-refs")
@@ -1872,6 +1886,16 @@ pub(crate) struct LitehtmlVisualArgs {
 mod results_args_tests {
     use super::Cli;
     use clap::{Parser, error::ErrorKind};
+
+    #[test]
+    fn invocation_metric_requires_a_key_and_invocation() {
+        let args = ["brokkr", "results", "--invocation", "abc", "--metric"];
+        assert!(Cli::try_parse_from(["brokkr", "results", "--metric", "kv.bytes"]).is_err());
+        for bad in ["", "kv.", "bytes", "kv. "] {
+            assert!(Cli::try_parse_from(args.into_iter().chain([bad])).is_err());
+        }
+        assert!(Cli::try_parse_from(args.into_iter().chain(["kv.bytes"])).is_ok());
+    }
 
     #[test]
     fn invocation_rejects_explicit_limits_and_hidden() {

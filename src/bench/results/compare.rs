@@ -16,7 +16,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::config_snapshot::Snapshot;
 use super::{
-    bench_name, config_diff, ms, params_summary, result_verdict, result_wall, stored_as, verdict,
+    bench_name, config_diff, ms, params_summary, result_record, result_verdict, result_wall,
+    stored_as, verdict,
 };
 use brokkr_bench_store::{Build, CaptureOutcome, MarkView, StoredRun};
 
@@ -255,10 +256,6 @@ fn verdict_line(a: &StoredRun, b: &StoredRun) -> Option<String> {
             verdict(vb)
         )
     })
-}
-
-fn result_record(run: &StoredRun) -> Option<&serde_json::Map<String, serde_json::Value>> {
-    run.doc.iterations.get(run.best_iteration?)?.record.as_ref()
 }
 
 /// Each captured report of a run's result iteration, by stage and

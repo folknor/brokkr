@@ -960,18 +960,28 @@ fn an_invocation_summary_pairs_rounds_and_names_what_is_missing() {
         doc
     };
     let id = format!("{}{}", "ab", "0".repeat(30));
-    publish(
-        &path,
-        &[
-            cell(1, &id, 0, 0, 1_000),
-            cell(2, &id, 1, 0, 2_000),
-            cell(3, &id, 1, 1, 2_200),
-            cell(4, &id, 0, 1, 1_100),
-            cell(5, &id, 0, 2, 3_000),
-        ],
-    );
+    let mut runs = [
+        cell(1, &id, 0, 0, 1_000),
+        cell(2, &id, 1, 0, 2_000),
+        cell(3, &id, 1, 1, 2_200),
+        cell(4, &id, 0, 1, 1_100),
+        cell(5, &id, 0, 2, 3_000),
+    ];
+    // The first round counts only toward pbfhogg's median. Pairing
+    // compacted rows would compare round two's zero with the wrong 3.
+    for (run, kv) in runs.iter_mut().zip([
+        serde_json::json!({"bytes": 3}),
+        serde_json::json!({"bytes": "12"}),
+        serde_json::json!({"bytes": 0}),
+        serde_json::json!({"bytes": 1.25}),
+        serde_json::json!({}),
+    ]) {
+        run.iterations[0].record = Some(serde_json::Map::from_iter([("kv".into(), kv)]));
+    }
+    publish(&path, &runs);
     let reader = reader(&path);
-    let out = super::format_rounds("ab", &reader.invocation("ab").unwrap());
+    let listing = reader.invocation("ab").unwrap();
+    let out = super::format_rounds("ab", &listing, None);
     assert!(
         out.contains("3 rounds of 2 competitors by param tool, 1 workload"),
         "{out}"
@@ -990,9 +1000,23 @@ fn an_invocation_summary_pairs_rounds_and_names_what_is_missing() {
     );
     assert!(out.contains("osmium round 3: absent"), "{out}");
 
+    let out = super::format_rounds("ab", &listing, Some("bytes"));
+    for expected in [
+        "metric: record.kv.bytes",
+        "pbfhogg: median 2.125 of 2, 3 planned",
+        "osmium: median 0 of 1, 3 planned",
+        "lower in 1, higher in 0, tied in 0 of 1 paired rounds, median paired difference -1.25",
+        "pbfhogg round 3: missing kv.bytes",
+        "osmium round 1: non-numeric kv.bytes",
+        "osmium round 3: absent",
+    ] {
+        assert!(out.contains(expected), "{expected} in {out}");
+    }
+    assert!(!out.contains(" ms"), "{out}");
+
     let other = format!("{}{}", "ab", "1".repeat(30));
     publish(&path, &[cell(6, &other, 0, 0, 1_000)]);
-    let out = super::format_rounds("ab", &reader.invocation("ab").unwrap());
+    let out = super::format_rounds("ab", &reader.invocation("ab").unwrap(), None);
     assert!(
         out.starts_with("2 --rounds invocations start with ab"),
         "{out}"

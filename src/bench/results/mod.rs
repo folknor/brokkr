@@ -627,6 +627,10 @@ fn result_verdict(run: &StoredRun) -> Option<Option<&String>> {
     }
 }
 
+fn result_record(run: &StoredRun) -> Option<&serde_json::Map<String, serde_json::Value>> {
+    run.doc.iterations.get(run.best_iteration?)?.record.as_ref()
+}
+
 /// The result's wall in microseconds: the measured child's when the run
 /// marked one, else the block's.
 fn result_wall(run: &StoredRun) -> Option<i64> {

@@ -20,8 +20,8 @@ pub(crate) fn cmd_results(
     // reached, fails the command: an unanswerable query is not an empty
     // answer.
     let bench = BenchReader::open(&q.project, dev_config.results_server.as_ref())?;
-    if let ResultsView::Invocation { prefix } = &q.view {
-        return show_invocation(console, bench.as_ref(), prefix);
+    if let ResultsView::Invocation { prefix, metric } = &q.view {
+        return show_invocation(console, bench.as_ref(), prefix, metric.as_deref());
     }
     let Some(bench) = bench else {
         match &q.view {
@@ -87,11 +87,13 @@ fn show_invocation(
     console: &ConsoleSession,
     bench: Option<&BenchReader>,
     prefix: &str,
+    metric: Option<&str>,
 ) -> Result<(), DevError> {
     match bench {
         Some(bench) => console.try_data_stdout(&crate::bench::results::format_rounds(
             prefix,
             &bench.invocation(prefix)?,
+            metric,
         ))?,
         None => console.try_data_stdout(&format!(
             "no --rounds invocation of this project starts with {prefix}"

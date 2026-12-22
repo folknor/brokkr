@@ -589,6 +589,7 @@ fn run_project(
             commit,
             compare,
             invocation: rounds_invocation,
+            metric,
             command,
             env,
             param,
@@ -654,7 +655,7 @@ fn run_project(
                 limit,
             };
             let view = if let Some(prefix) = rounds_invocation.clone() {
-                crate::request::ResultsView::Invocation { prefix }
+                crate::request::ResultsView::Invocation { prefix, metric }
             } else if let Some(prefix) = query {
                 crate::request::ResultsView::Uuid { prefix }
             } else if let Some(values) = compare {

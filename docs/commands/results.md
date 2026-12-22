@@ -422,6 +422,24 @@ When the results aren't one kind, such as a different pairing class or a
 measured call's wall against a block's, nothing is compared and the summary
 says why.
 
+Use `--metric kv.NAME` to compare a numeric field from each run's result
+iteration in its original units. For example, compare the time per operation
+that the bench records in microseconds with this command:
+
+```sh
+brokkr results --invocation 16c3a395 --metric kv.warm_record_avg_us
+```
+
+brokkr treats everything after `kv.` as one key in `record.kv`. Zero counts.
+brokkr lists missing and nonnumeric fields by competitor and round. Each
+competitor's median includes all its numeric values. A round counts toward
+the paired comparison only when both competitors have a number.
+
+For a metric, brokkr reports lower, higher and tied counts. The paired
+difference is the later competitor's value minus the first competitor's
+in the same round. Metric medians keep the fractional part when averaging
+the middle two values.
+
 The summary ends with the params whose files or `from` path differ between
 competitors under the same key, the competing param aside, and a param bound
 on one side only named so. Then each planned cell without a result: failed

@@ -13,7 +13,7 @@ use super::{Listing, StoredRun, ms, result_wall, short_commit, timestamp};
 use brokkr_bench_store as store;
 
 /// The summary of the invocation `prefix` names, or why there is none.
-pub(crate) fn format_rounds(prefix: &str, listing: &Listing) -> String {
+pub(crate) fn format_rounds(prefix: &str, listing: &Listing, metric: Option<&str>) -> String {
     let mut by_invocation: BTreeMap<&str, Vec<&StoredRun>> = BTreeMap::new();
     for run in &listing.runs {
         if let Some(schedule) = &run.doc.schedule {
@@ -45,7 +45,7 @@ pub(crate) fn format_rounds(prefix: &str, listing: &Listing) -> String {
     match by_invocation.into_iter().next() {
         None => format!("no --rounds invocation of this project starts with {prefix}"),
         Some((id, runs)) => match Cells::of(id, &runs) {
-            Ok(cells) => cells.render(id, &runs, &listing.marks).join("\n"),
+            Ok(cells) => cells.render(id, &runs, &listing.marks, metric).join("\n"),
             Err(why) => format!("invocation {id}: {why}"),
         },
     }
@@ -311,7 +311,13 @@ impl<'r> Cells<'r> {
         }
     }
 
-    fn render(&self, id: &str, runs: &[&StoredRun], marks: &store::MarkView) -> Vec<String> {
+    fn render(
+        &self,
+        id: &str,
+        runs: &[&StoredRun],
+        marks: &store::MarkView,
+        metric: Option<&str>,
+    ) -> Vec<String> {
         let plan = self.plan;
         let started = runs
             .iter()
@@ -388,6 +394,9 @@ impl<'r> Cells<'r> {
         if runs.iter().any(|r| r.doc.dirty) {
             lines.push("  some cells ran a dirty tree".to_owned());
         }
+        if let Some(key) = metric {
+            lines.push(format!("  metric: record.kv.{key}"));
+        }
         for (w, workload) in plan.workloads.iter().enumerate() {
             let w = u32::try_from(w).unwrap_or(u32::MAX);
             let builds = if uniform {
@@ -401,35 +410,46 @@ impl<'r> Cells<'r> {
             if plan.workloads.len() > 1 || !builds.is_empty() {
                 lines.push(format!("workload {}: {workload}{builds}", w + 1));
             }
-            self.workload(w, &mut lines);
+            match metric {
+                None => self.workload(w, &mut lines, |run| {
+                    result_wall(run).ok_or_else(|| without_result(run))
+                }),
+                Some(key) => self.workload(w, &mut lines, |run| metric_value(run, key)),
+            }
         }
         lines
     }
 
-    /// One workload: each competitor's walls by round, then the medians and
+    /// One workload: each competitor's values by round, then the medians and
     /// signs, the inputs that differ, and every slot without a result.
-    fn workload(&self, w: u32, lines: &mut Vec<String>) {
+    fn workload<T: Sample>(
+        &self,
+        w: u32,
+        lines: &mut Vec<String>,
+        read: impl Fn(&StoredRun) -> Result<T, String>,
+    ) {
         let plan = self.plan;
-        let mut walls: Vec<Vec<Option<i64>>> = Vec::with_capacity(plan.competitors.len());
+        let mut values = Vec::with_capacity(plan.competitors.len());
         let mut kinds = Vec::new();
         let mut gaps: Vec<String> = Vec::new();
         for (c, competitor) in plan.competitors.iter().enumerate() {
             let mut row = Vec::new();
             for round in 0..plan.rounds {
-                let wall = match self.held(w, round, c) {
-                    Held::Run(run) => {
-                        let wall = result_wall(run);
-                        match wall {
-                            Some(_) => kinds.push(run.pairing_class()),
-                            None => gaps.push(format!(
-                                "{competitor} round {}: {} (run {})",
-                                round + 1,
-                                without_result(run),
-                                crate::uuid::short_uuid(&run.doc.uuid)
-                            )),
+                let value = match self.held(w, round, c) {
+                    Held::Run(run) => match read(run) {
+                        Ok(value) => {
+                            kinds.push(run.pairing_class());
+                            Some(value)
                         }
-                        wall
-                    }
+                        Err(why) => {
+                            gaps.push(format!(
+                                "{competitor} round {}: {why} (run {})",
+                                round + 1,
+                                crate::uuid::short_uuid(&run.doc.uuid)
+                            ));
+                            None
+                        }
+                    },
                     Held::Blocked { build } => {
                         gaps.push(format!(
                             "{competitor} round {}: blocked by build {}",
@@ -451,9 +471,9 @@ impl<'r> Cells<'r> {
                         None
                     }
                 };
-                row.push(wall);
+                row.push(value);
             }
-            walls.push(row);
+            values.push(row);
         }
         if kinds.iter().any(Option::is_none) {
             lines.push(
@@ -468,7 +488,7 @@ impl<'r> Cells<'r> {
                     .to_owned(),
             );
         } else {
-            compared(plan, &walls, lines);
+            compared(plan, &values, lines);
         }
         self.inputs(w, lines);
         lines.extend(gaps.into_iter().map(|gap| format!("  {gap}")));
@@ -549,41 +569,115 @@ fn without_result(run: &StoredRun) -> String {
     }
 }
 
+fn metric_value(run: &StoredRun, key: &str) -> Result<f64, String> {
+    if run.best_iteration.is_none() {
+        return Err(without_result(run));
+    }
+    let value = super::result_record(run)
+        .and_then(|record| record.get("kv")?.get(key))
+        .ok_or_else(|| format!("missing kv.{key}"))?;
+    value
+        .as_f64()
+        .ok_or_else(|| format!("non-numeric kv.{key}"))
+}
+
+/// Keep wall arithmetic in integer microseconds. A record field can have
+/// fractional values and its units say nothing about which direction wins.
+trait Sample: Copy + PartialOrd + std::ops::Sub<Output = Self> {
+    const LABELS: (&'static str, &'static str);
+    fn median(values: &mut [Self]) -> Option<Self>;
+    fn render(self) -> String;
+    fn positive(self) -> bool;
+}
+
+impl Sample for i64 {
+    const LABELS: (&'static str, &'static str) = ("faster", "slower");
+
+    fn median(values: &mut [Self]) -> Option<Self> {
+        median(values)
+    }
+
+    fn render(self) -> String {
+        ms(self)
+    }
+
+    fn positive(self) -> bool {
+        self > 0
+    }
+}
+
+impl Sample for f64 {
+    const LABELS: (&'static str, &'static str) = ("lower", "higher");
+
+    fn median(values: &mut [Self]) -> Option<Self> {
+        values.sort_unstable_by(f64::total_cmp);
+        let mid = values.len() / 2;
+        let upper = *values.get(mid)?;
+        Some(if values.len() % 2 == 1 {
+            upper
+        } else {
+            values[mid - 1].midpoint(upper)
+        })
+    }
+
+    fn render(self) -> String {
+        // Suppress floating-point noise in differences without rounding
+        // small metrics to zero.
+        if self == 0.0 {
+            return "0".to_owned();
+        }
+        if !(1e-5..1e12).contains(&self.abs()) {
+            return self.to_string();
+        }
+        format!("{self:.12}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned()
+    }
+
+    fn positive(self) -> bool {
+        self > 0.0
+    }
+}
+
 /// Each competitor's median over its results, then each against the first,
 /// round by round where both hold a result: the signs, ties counted, the
 /// paired count, and the median paired difference.
-fn compared(plan: &store::Plan, walls: &[Vec<Option<i64>>], lines: &mut Vec<String>) {
+fn compared<T: Sample>(plan: &store::Plan, values: &[Vec<Option<T>>], lines: &mut Vec<String>) {
     for (c, competitor) in plan.competitors.iter().enumerate() {
-        let mut got: Vec<i64> = walls[c].iter().flatten().copied().collect();
-        let line = match median(&mut got) {
-            Some(m) => format!("median {} of {}", ms(m), got.len()),
+        let mut got: Vec<T> = values[c].iter().flatten().copied().collect();
+        let line = match T::median(&mut got) {
+            Some(m) => format!("median {} of {}", m.render(), got.len()),
             None => "no result".to_owned(),
         };
         lines.push(format!("  {competitor}: {line}, {} planned", plan.rounds));
     }
     for c in 1..plan.competitors.len() {
-        let (mut faster, mut slower, mut tied) = (0usize, 0usize, 0usize);
+        let (less, more) = T::LABELS;
+        let (mut lower, mut higher, mut tied) = (0usize, 0usize, 0usize);
         let mut deltas = Vec::new();
-        for (base, this) in walls[0].iter().zip(&walls[c]) {
+        for (base, this) in values[0].iter().zip(&values[c]) {
             if let (Some(base), Some(this)) = (base, this) {
-                match this.cmp(base) {
-                    std::cmp::Ordering::Less => faster += 1,
-                    std::cmp::Ordering::Greater => slower += 1,
-                    std::cmp::Ordering::Equal => tied += 1,
+                if this < base {
+                    lower += 1;
+                } else if this > base {
+                    higher += 1;
+                } else {
+                    tied += 1;
                 }
-                deltas.push(this - base);
+                deltas.push(*this - *base);
             }
         }
         let paired = deltas.len();
-        let delta = median(&mut deltas).map_or_else(String::new, |d| {
+        let delta = T::median(&mut deltas).map_or_else(String::new, |d| {
             format!(
                 ", median paired difference {}{}",
-                if d > 0 { "+" } else { "" },
-                ms(d)
+                if d.positive() { "+" } else { "" },
+                d.render()
             )
         });
         lines.push(format!(
-            "  {} against {}: faster in {faster}, slower in {slower}, tied in {tied} of \
+            "  {} against {}: {less} in {lower}, {more} in {higher}, tied in {tied} of \
              {paired} paired rounds{delta}",
             plan.competitors[c], plan.competitors[0]
         ));
