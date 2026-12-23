@@ -180,9 +180,12 @@ fn https_starts_tls_and_rejects_a_plain_http_response() {
         .call()
         .unwrap_err();
     assert!(
-        matches!(&error, ureq::Error::Io(io) if io.get_ref()
-        .and_then(|e| e.downcast_ref::<straumr_tls::tls::Error>())
-        == Some(&straumr_tls::tls::Error::NotTls)),
+        matches!(
+            straumr_tls::UreqFailure::of(&error),
+            Some(straumr_tls::UreqFailure::Peer(
+                straumr_tls::tls::Error::NotTls
+            ))
+        ),
         "{error:?}"
     );
     peer.join().unwrap();
