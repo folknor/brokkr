@@ -17,8 +17,10 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
-use straumr_server::blocking::{BodyError, Config, Context, Decision, ListenerEvent, Server};
-use straumr_server::{BodyLimit, FinalStatus, HeadErrors, RequestHead, Response};
+use straumr_server::blocking::{Config, Context, Decision, Server};
+use straumr_server::{
+    BodyError, BodyLimit, FinalStatus, HeadErrors, ListenerEvent, RequestHead, Response,
+};
 use ureq::http::StatusCode;
 
 use crate::Limits;
@@ -136,7 +138,7 @@ fn events(rx: mpsc::Receiver<ListenerEvent>) {
             ListenerEvent::Rejected { id, total, .. } if total.is_power_of_two() => crate::log(
                 &format!("request {id}: connection cap reached; rejected {total} total"),
             ),
-            ListenerEvent::AcceptRetry(error) => {
+            ListenerEvent::AcceptRetry { error, .. } => {
                 crate::log(&format!("accept failed, retrying: {error}"));
             }
             ListenerEvent::Failure {
@@ -175,7 +177,7 @@ pub(crate) fn serve(listener: Server, shared: Arc<Shared>) -> Result<(), String>
                         Ok(waiting) => waiting.answer(ctx)?,
                         Err(failure) => failure,
                     },
-                    Err(BodyError::Timeout) => {
+                    Err(BodyError::Timeout(_)) => {
                         Reply::failure(Kind::ReadTimeout, "the request body did not arrive in time")
                     }
                     Err(error) => Reply::failure(

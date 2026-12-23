@@ -3,6 +3,8 @@
 //! accept different inputs on purpose; each caller supplies its own config to
 //! [`agent`].
 
+use straumr_tls::TlsConnector;
+use straumr_tls::tls::{ClientConfig, ClientPolicy, RootCertStore};
 use ureq::http::Uri;
 use ureq::http::uri::{Authority, InvalidUri, PathAndQuery};
 use ureq::unversioned::resolver::DefaultResolver;
@@ -115,13 +117,26 @@ pub fn with_probe(uri: &Uri, probe: &str) -> Result<Uri, String> {
 }
 
 /// Build a blocking agent with the caller's proxy policy and bundled Mozilla roots.
-#[must_use]
-pub fn agent(config: ureq::config::Config) -> ureq::Agent {
+///
+/// # Errors
+///
+/// A message naming why TLS cannot be set up. It fails for an `http` URL too:
+/// the agent is built before it sees one.
+pub fn agent(config: ureq::config::Config) -> Result<ureq::Agent, String> {
+    let tls = ClientConfig::builder(ClientPolicy::public())
+        .roots(RootCertStore::mozilla())
+        .build()
+        .and_then(|tls| TlsConnector::new(&tls))
+        .map_err(|e| format!("TLS cannot be set up: {e}"))?;
     let chain =
         ().chain(ConnectProxyConnector::default())
             .chain(TcpConnector::default())
-            .chain(straumr_tls::TlsConnector::default());
-    ureq::Agent::with_parts(config, chain, DefaultResolver::default())
+            .chain(tls);
+    Ok(ureq::Agent::with_parts(
+        config,
+        chain,
+        DefaultResolver::default(),
+    ))
 }
 
 /// A GET carrying the wire protocol header.
@@ -158,7 +173,8 @@ fn https_starts_tls_and_rejects_a_plain_http_response() {
             .proxy(None)
             .timeout_global(Some(timeout))
             .build(),
-    );
+    )
+    .unwrap();
     let error = client
         .get(format!("https://{addr}/bench"))
         .call()

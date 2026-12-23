@@ -39,6 +39,10 @@ pub(crate) fn proxy_from_environment() -> Option<ureq::Proxy> {
     LazyLock::force(&ENV_PROXY).clone()
 }
 
+fn named(server: &ResultsServer, message: &str) -> DevError {
+    DevError::Database(format!("results server {}: {message}", server.shown))
+}
+
 /// A configured results server.
 pub(crate) struct Client {
     server: ResultsServer,
@@ -48,7 +52,7 @@ pub(crate) struct Client {
 }
 
 impl Client {
-    pub(crate) fn new(server: &ResultsServer) -> Self {
+    pub(crate) fn new(server: &ResultsServer) -> Result<Self, DevError> {
         Self::with_proxy(
             server,
             Policy::READ,
@@ -62,7 +66,7 @@ impl Client {
         read: Policy,
         publish: Policy,
         proxy: Option<ureq::Proxy>,
-    ) -> Self {
+    ) -> Result<Self, DevError> {
         let config = ureq::Agent::config_builder()
             .proxy(proxy)
             // Every status is an answer to classify, not an error.
@@ -76,12 +80,13 @@ impl Client {
             .max_idle_connections_per_host(0)
             .timeout_connect(Some(CONNECT_TIMEOUT))
             .build();
-        Self {
+        let agent = endpoint::agent(config).map_err(|error| named(server, &error))?;
+        Ok(Self {
             server: server.clone(),
-            agent: endpoint::agent(config),
+            agent,
             read,
             publish,
-        }
+        })
     }
 
     /// The server as messages name it.
@@ -90,7 +95,7 @@ impl Client {
     }
 
     fn named(&self, message: &str) -> DevError {
-        DevError::Database(format!("results server {}: {message}", self.server.shown))
+        named(&self.server, message)
     }
 
     /// One `POST` of `body`.
@@ -183,7 +188,7 @@ impl Client {
             .timeout_connect(Some(IDENTITY_CONNECT_TIMEOUT))
             .timeout_global(Some(IDENTITY_TIMEOUT))
             .build();
-        let agent = endpoint::agent(config);
+        let agent = endpoint::agent(config)?;
         let sent = endpoint::get(&agent, server.endpoint.clone()).call();
         answer(sent, false, false).map_err(|failure| failure.message)
     }

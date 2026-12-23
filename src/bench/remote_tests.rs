@@ -167,7 +167,7 @@ fn envelope(status: u16, kind: wire::Kind) -> Reply {
 }
 
 fn client(server: &ResultsServer) -> Client {
-    Client::with_proxy(server, QUICK, QUICK, None)
+    Client::with_proxy(server, QUICK, QUICK, None).unwrap()
 }
 
 /// A real store behind the wire, as the server runs it.
@@ -201,7 +201,10 @@ fn a_run_publishes_and_reads_back_through_the_wire_with_the_protocol_on_every_re
     // A replay is answered, not applied twice.
     client.publish(console, &documents[0]).unwrap();
 
-    let reader = BenchReader::remote(Client::with_proxy(&server, QUICK, QUICK, None), "pbfhogg");
+    let reader = BenchReader::remote(
+        Client::with_proxy(&server, QUICK, QUICK, None).unwrap(),
+        "pbfhogg",
+    );
     assert!(reader.has_runs().unwrap());
     let table = reader.table(&filter()).unwrap().runs;
     assert_eq!(
@@ -353,7 +356,7 @@ fn reading_the_answer_body_uses_the_write_deadline() {
         window: Duration::from_millis(300),
         ..QUICK
     };
-    let client = Client::with_proxy(&server, rushed, rushed, None);
+    let client = Client::with_proxy(&server, rushed, rushed, None).unwrap();
     let began = std::time::Instant::now();
     let error = client
         .publish(&ConsoleSession::new(), &run(91, "cat", 'a', 1_000, 500))
@@ -448,6 +451,7 @@ fn writes_use_the_direct_connect_and_bypassed_routes() {
         .unwrap();
     let tunneled = ResultsServer::parse("http://results.invalid:8650").unwrap();
     let error = Client::with_proxy(&tunneled, QUICK, QUICK, Some(proxy.clone()))
+        .unwrap()
         .publish(console, &run(10, "cat", 'a', 1_000, 500))
         .unwrap_err()
         .to_string();
@@ -461,6 +465,7 @@ fn writes_use_the_direct_connect_and_bypassed_routes() {
     );
 
     Client::with_proxy(&direct, QUICK, QUICK, Some(proxy))
+        .unwrap()
         .publish(console, &run(11, "cat", 'a', 1_000, 500))
         .unwrap();
     let direct_seen = direct_seen.lock().unwrap();

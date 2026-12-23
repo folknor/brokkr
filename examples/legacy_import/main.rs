@@ -87,7 +87,7 @@ fn run() -> Result<(), String> {
             .timeout_global(Some(Duration::from_secs(300)))
             .build();
         Target::Server {
-            agent: brokkr_results_client::agent(config),
+            agent: brokkr_results_client::agent(config)?,
             endpoint,
         }
     } else {

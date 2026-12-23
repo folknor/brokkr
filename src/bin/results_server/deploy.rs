@@ -385,13 +385,13 @@ fn stop(child: &mut impl RestartChild) -> Termination {
 /// Probe `url` until an answer reports `digest`. The error is the last
 /// thing seen when the deadline passed.
 fn confirm(url: &Uri, digest: &str, deadline: Instant) -> Result<(), String> {
-    let agent = probe_agent();
+    let agent = probe_agent()?;
     probe_until(digest, deadline, &Monotonic, |timeout| {
         observe(&agent, url, timeout)
     })
 }
 
-pub(crate) fn probe_agent() -> ureq::Agent {
+pub(crate) fn probe_agent() -> Result<ureq::Agent, String> {
     let config = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .max_redirects(0)

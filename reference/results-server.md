@@ -190,7 +190,8 @@ finishes any job it already claimed.
 
 The bench client and the deploy probe use `brokkr-results-client` to build
 ureq agents. The connector chain handles CONNECT proxies, TCP and
-`straumr-tls` with bundled Mozilla roots. Deploy disables proxies.
+`straumr-tls` with its public client policy and bundled Mozilla roots.
+Building an agent fails if TLS cannot be set up. Deploy disables proxies.
 
 Every answer the service writes has the protocol header, a JSON body and,
 for a failure, the envelope. Its status is advisory: `Kind` maps to 400,

@@ -2722,11 +2722,11 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "straumr-diagnostics"
-version = "0.1.0"
+version = "0.0.1"
 
 [[package]]
 name = "straumr-http-core"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "http",
  "straumr-diagnostics",
@@ -2734,20 +2734,28 @@ dependencies = [
 
 [[package]]
 name = "straumr-server"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "rustix 1.1.7",
  "socket2",
  "straumr-diagnostics",
  "straumr-http-core",
+ "straumr-time",
 ]
 
 [[package]]
+name = "straumr-time"
+version = "0.0.1"
+
+[[package]]
 name = "straumr-tls"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
+ "icu_normalizer",
+ "icu_properties",
  "idna",
  "straumr-diagnostics",
+ "straumr-time",
  "ureq",
  "webpki-root-certs",
 ]

@@ -203,7 +203,7 @@ impl BenchReader {
     ) -> Result<Option<Self>, DevError> {
         if let Some(server) = server {
             return Ok(Some(Self::remote(
-                super::remote::Client::new(server),
+                super::remote::Client::new(server)?,
                 project,
             )));
         }

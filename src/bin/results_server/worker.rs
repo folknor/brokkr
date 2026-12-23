@@ -21,7 +21,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
-use straumr_server::blocking::{Cancelled, Context, ShutdownHandle, Wait};
+use straumr_server::Cancelled;
+use straumr_server::blocking::{Context, ShutdownHandle, Wait};
 
 use crate::owner::Owned;
 use brokkr_bench_store::Store;

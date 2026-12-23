@@ -206,7 +206,7 @@ pub(crate) fn apply(
         uncertain_hint: hint,
     };
     let marked = match server {
-        Some(server) => super::remote::Client::new(server).mark(console, &request, &subject)?,
+        Some(server) => super::remote::Client::new(server)?.mark(console, &request, &subject)?,
         None => local(console, &super::evidence::store_path()?, &request, &subject)?,
     };
     console.result_msg(&action.done());

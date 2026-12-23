@@ -266,7 +266,7 @@ impl Request<'_> {
                         "bench --replay needs the original results_server configured".into(),
                     )
                 })?;
-                let client = super::remote::Client::new(server);
+                let client = super::remote::Client::new(server)?;
                 super::outbox::Outbox::open()?.replay(
                     console,
                     &client,
@@ -2285,7 +2285,7 @@ impl Destination {
     // server identity response can't establish that it will accept a write.
     fn open(console: &ConsoleSession, config: &crate::config::DevConfig) -> Result<Self, DevError> {
         if let Some(server) = &config.results_server {
-            let client = super::remote::Client::new(server);
+            let client = super::remote::Client::new(server)?;
             client.probe(console)?;
             return Ok(Self::Remote {
                 client,

@@ -87,7 +87,8 @@ impl Drop for Server {
 }
 
 fn listener(limits: Limits) -> straumr_server::blocking::Server {
-    straumr_server::blocking::Server::bind("127.0.0.1:0", crate::http::config(limits).unwrap()).unwrap()
+    straumr_server::blocking::Server::bind("127.0.0.1:0", crate::http::config(limits).unwrap())
+        .unwrap()
 }
 
 pub(crate) fn server(name: &str, limits: Limits) -> Server {
@@ -204,7 +205,7 @@ fn publish_padded(name: &str, size: usize) {
         .proxy(None)
         .timeout_global(Some(Duration::from_secs(60)))
         .build();
-    let agent = brokkr_results_client::agent(config);
+    let agent = brokkr_results_client::agent(config).unwrap();
     let mut body = serde_json::to_vec(&publish(&document(UUID, "demo"))).unwrap();
     body.resize(size, b' ');
     let response = agent
@@ -229,7 +230,10 @@ fn results_client_publishes_through_continue() {
 #[test]
 #[ignore = "allocates a full request on both sides of the connection"]
 fn results_client_publishes_at_the_request_limit() {
-    publish_padded("at-limit", usize::try_from(wire::MAX_REQUEST_BYTES).unwrap());
+    publish_padded(
+        "at-limit",
+        usize::try_from(wire::MAX_REQUEST_BYTES).unwrap(),
+    );
 }
 
 #[test]

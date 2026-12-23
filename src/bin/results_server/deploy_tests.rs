@@ -56,7 +56,7 @@ fn observe_response(answer: Vec<u8>) -> Result<String, String> {
         done.send(()).unwrap();
     });
     let answer = deploy::observe(
-        &deploy::probe_agent(),
+        &deploy::probe_agent().unwrap(),
         &brokkr_results_client::from_identity_url(&format!("http://{addr}/bench")).unwrap(),
         Duration::from_secs(5),
     );

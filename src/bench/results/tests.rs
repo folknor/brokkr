@@ -357,7 +357,7 @@ fn a_remote_selection_must_honor_the_literal_uuid_prefix() {
             serde_json::from_slice::<wire::Request>(&seen.body).unwrap()
         });
 
-        let found = BenchReader::remote(Client::new(&server), "pbfhogg").named_by(prefix);
+        let found = BenchReader::remote(Client::new(&server).unwrap(), "pbfhogg").named_by(prefix);
         if let Some(uuid) = outside {
             let error = found.unwrap_err().to_string();
             assert!(error.contains(&server.shown), "{error}");
