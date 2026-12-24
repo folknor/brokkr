@@ -1389,17 +1389,6 @@ impl Phase {
     }
 }
 
-/// The host, for a builtin allowed at top level too.
-fn any_host<'a, H: Host>(state: &'a mut State, name: &str) -> Result<&'a mut H, Error> {
-    if ctx::<H>(state).is_none() {
-        return Err(raise_failed(state, format!("{name}(): no bench context")));
-    }
-    match ctx::<H>(state) {
-        Some(ctx) => Ok(&mut ctx.host),
-        None => Err(raise_failed(state, format!("{name}(): no bench context"))),
-    }
-}
-
 fn top(state: &State) -> isize {
     isize::try_from(state.get_top()).unwrap_or(isize::MAX)
 }
@@ -1651,7 +1640,10 @@ fn push_value(state: &mut State, value: &Value, marks: &Marks) -> Result<(), Err
 /// `config()`: a fresh copy of the resolved config each call.
 fn lua_config<H: Host>(state: &mut State) -> Result<u8, Error> {
     stop_first::<H>(state)?;
-    let view = any_host::<H>(state, "config")?.config();
+    let view = match ctx::<H>(state) {
+        Some(ctx) => ctx.host.config(),
+        None => Err(Abort::Failed("config(): no bench context".into())),
+    };
     let view = view.map_err(|abort| raise(state, abort))?;
     let marks = marks::<H>(state)?;
     push_value(state, &view, &marks)?;
