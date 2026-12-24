@@ -112,6 +112,8 @@ pub(super) struct Ticket {
     console: ConsoleSession,
     token: RunToken,
     file: File,
+    /// Joins and rejoins ahead of the other waiters, never of the holder.
+    first: bool,
     pulse: u64,
     observations: Observations,
 }
@@ -121,6 +123,7 @@ impl Ticket {
         console: &ConsoleSession,
         dir: &Path,
         record: &WaiterRecord,
+        first: bool,
     ) -> io::Result<Self> {
         let directory = PrivateDir::create(dir)?;
         let dir = directory.fd_path();
@@ -137,13 +140,14 @@ impl Ticket {
                         console: console.clone(),
                         token,
                         file,
+                        first,
                         pulse: 0,
                         observations: Observations::default(),
                     };
                     loop {
                         let mut order = Order::load(&ticket.dir)?;
                         order.prune(&ticket.dir);
-                        order.append(&ticket.token)?;
+                        order.enter(&ticket.token, first)?;
                         if order.commit(&ticket.dir, ticket.open_mutex()?, &mut || Ok(true))?
                             == Commit::Taken
                         {
@@ -218,7 +222,7 @@ impl Ticket {
         let Some(mine) = mine.filter(|seq| *seq > order.retired) else {
             if !self.cancelled()? {
                 order.prune(&self.dir);
-                order.append(&self.token)?;
+                order.enter(&self.token, self.first)?;
                 order.commit(&self.dir, self.open_mutex()?, &mut || Ok(true))?;
             }
             return Ok(false);
@@ -330,19 +334,33 @@ impl Order {
         })
     }
 
-    fn append(&mut self, token: &RunToken) -> io::Result<()> {
+    /// Give `token` a place: the last one, or with `first` the one ahead of
+    /// every place not yet retired. The places it moves back keep their
+    /// relative order under sequences never used before, and each waiter
+    /// finds its own again by token.
+    fn enter(&mut self, token: &RunToken, first: bool) -> io::Result<()> {
         self.tickets.retain(|ticket| &ticket.token != token);
         if self.tickets.len() >= MAX_TICKETS {
             return Err(io::Error::other("the lock queue is full"));
         }
-        self.last = self
-            .last
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("the queue ticket sequence is exhausted"))?;
-        self.tickets.push(Place {
-            seq: self.last,
+        let retired = self.retired;
+        let at = if first {
+            self.tickets.partition_point(|ticket| ticket.seq <= retired)
+        } else {
+            self.tickets.len()
+        };
+        let entering = Place {
+            seq: 0,
             token: token.clone(),
-        });
+        };
+        self.tickets.insert(at, entering);
+        for ticket in self.tickets.iter_mut().skip(at) {
+            self.last = self
+                .last
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("the queue ticket sequence is exhausted"))?;
+            ticket.seq = self.last;
+        }
         Ok(())
     }
 
@@ -361,14 +379,16 @@ impl Order {
         observations: &mut Observations,
     ) -> io::Result<bool> {
         let ahead = |seq| seq > self.retired && before.is_none_or(|mine| seq < mine);
-        observations.0.retain(|seq, _| ahead(*seq));
-        for ticket in self.tickets.iter().filter(|ticket| ahead(ticket.seq)) {
+        let predecessors = || self.tickets.iter().filter(|ticket| ahead(ticket.seq));
+        let tokens: HashSet<&RunToken> = predecessors().map(|ticket| &ticket.token).collect();
+        observations.0.retain(|token, _| tokens.contains(token));
+        for ticket in predecessors() {
             let Some(file) = live_file(&entry_path(dir, &ticket.token, QUEUED_EXT))? else {
                 continue;
             };
             let mut pulse = [0; HEARTBEAT_BYTES];
             file.read_exact_at(&mut pulse, 0)?;
-            if observations.fresh(ticket.seq, u64::from_le_bytes(pulse), Instant::now()) {
+            if observations.fresh(&ticket.token, u64::from_le_bytes(pulse), Instant::now()) {
                 return Ok(true);
             }
         }
@@ -438,12 +458,13 @@ fn order_id(path: &Path) -> io::Result<Option<(u64, u64)>> {
     }
 }
 
+/// Keyed by token, so a waiter's quiet interval survives a change of sequence.
 #[derive(Default)]
-struct Observations(HashMap<u64, (u64, Instant)>);
+struct Observations(HashMap<RunToken, (u64, Instant)>);
 
 impl Observations {
-    fn fresh(&mut self, seq: u64, pulse: u64, now: Instant) -> bool {
-        let sample = self.0.entry(seq).or_insert((pulse, now));
+    fn fresh(&mut self, token: &RunToken, pulse: u64, now: Instant) -> bool {
+        let sample = self.0.entry(token.clone()).or_insert((pulse, now));
         if sample.0 != pulse {
             *sample = (pulse, now);
         }
@@ -785,14 +806,91 @@ mod tests {
     }
 
     fn join(dir: &Path, scope: &str) -> Ticket {
-        Ticket::join(&ConsoleSession::new(), dir, &record(scope)).unwrap()
+        Ticket::join(&ConsoleSession::new(), dir, &record(scope), false).unwrap()
+    }
+
+    fn join_first(dir: &Path, scope: &str) -> Ticket {
+        Ticket::join(&ConsoleSession::new(), dir, &record(scope), true).unwrap()
+    }
+
+    fn listed(dir: &Path) -> Vec<RunToken> {
+        list(dir)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.token)
+            .collect()
+    }
+
+    #[test]
+    fn a_first_place_goes_ahead_of_the_waiters_and_keeps_their_order() {
+        let dir = scratch("first");
+        let calls = std::cell::Cell::new(0);
+        let mut holder = join(&dir, "holder");
+        // Retired and not yet claimed, so its record is still live.
+        assert!(holder.admit(&mut try_lock(&calls, true)).unwrap());
+        let mut a = join(&dir, "a");
+        let mut b = join(&dir, "b");
+        let mut first = join_first(&dir, "first");
+        assert_eq!(
+            listed(&dir),
+            [&first, &a, &b, &holder].map(|ticket| ticket.token.clone())
+        );
+        assert!(holder.claim().unwrap());
+
+        assert!(!a.admit(&mut try_lock(&calls, true)).unwrap());
+        assert!(!b.admit(&mut try_lock(&calls, true)).unwrap());
+        assert_eq!(calls.get(), 1, "nobody tried the lock ahead of the first");
+        assert!(
+            !first.admit(&mut try_lock(&calls, false)).unwrap(),
+            "a held lock still makes it wait"
+        );
+        assert!(first.admit(&mut try_lock(&calls, true)).unwrap());
+        assert!(first.claim().unwrap());
+
+        assert!(!b.admit(&mut try_lock(&calls, true)).unwrap());
+        assert!(a.admit(&mut try_lock(&calls, true)).unwrap());
+        assert!(a.claim().unwrap());
+        assert!(b.admit(&mut try_lock(&calls, true)).unwrap());
+    }
+
+    #[test]
+    fn a_passed_first_waiter_rejoins_at_the_front() {
+        let dir = scratch("first_rejoin");
+        let calls = std::cell::Cell::new(0);
+        let mut first = join_first(&dir, "first");
+        let mut passer = join(&dir, "passer");
+        let waiting = join(&dir, "waiting");
+        let old = Instant::now().checked_sub(HEARTBEAT_GRACE).unwrap();
+        passer
+            .observations
+            .0
+            .insert(first.token.clone(), (first.pulse, old));
+        assert!(passer.admit(&mut try_lock(&calls, true)).unwrap());
+        assert!(passer.claim().unwrap());
+        assert!(!first.admit(&mut try_lock(&calls, true)).unwrap());
+        assert_eq!(listed(&dir), [first.token.clone(), waiting.token.clone()]);
+    }
+
+    /// Moving a stalled waiter back must not restart its quiet interval.
+    #[test]
+    fn a_quiet_interval_survives_a_move() {
+        let dir = scratch("first_observations");
+        let calls = std::cell::Cell::new(0);
+        let stalled = join(&dir, "stalled");
+        let mut me = join(&dir, "me");
+        let old = Instant::now().checked_sub(HEARTBEAT_GRACE).unwrap();
+        me.observations
+            .0
+            .insert(stalled.token.clone(), (stalled.pulse, old));
+        drop(join_first(&dir, "first"));
+        assert!(me.admit(&mut try_lock(&calls, true)).unwrap());
     }
 
     #[test]
     fn an_exhausted_sequence_refuses_a_new_ticket() {
         let dir = scratch("sequence_exhausted");
         fs::write(dir.join(ORDER), format!("{} 0\n", u64::MAX)).unwrap();
-        let error = Ticket::join(&ConsoleSession::new(), &dir, &record("p"))
+        let error = Ticket::join(&ConsoleSession::new(), &dir, &record("p"), false)
             .err()
             .expect("sequence is exhausted");
         assert!(error.to_string().contains("sequence is exhausted"));
@@ -810,7 +908,7 @@ mod tests {
         assert_eq!(seen[0].token, later.token);
 
         let mut order = Order::load(&dir).unwrap();
-        order.append(&staged).unwrap();
+        order.enter(&staged, false).unwrap();
         assert!(
             order
                 .commit(&dir, later.open_mutex().unwrap(), &mut || Ok(true))
@@ -869,9 +967,12 @@ mod tests {
         let mut head = join(&dir, "head");
         let mut passer = join(&dir, "passer");
         let calls = std::cell::Cell::new(0);
-        let seq = Order::load(&dir).unwrap().tickets[0].seq;
+        let token = head.token.clone();
         let old = Instant::now().checked_sub(HEARTBEAT_GRACE).unwrap();
-        passer.observations.0.insert(seq, (head.pulse, old));
+        passer
+            .observations
+            .0
+            .insert(token.clone(), (head.pulse, old));
         // A new heartbeat wins over a full quiet interval.
         head.heartbeat().unwrap();
         assert!(!passer.admit(&mut try_lock(&calls, false)).unwrap());
@@ -879,7 +980,7 @@ mod tests {
         head.file
             .set_modified(SystemTime::now() + Duration::from_secs(60))
             .unwrap();
-        passer.observations.0.insert(seq, (head.pulse, old));
+        passer.observations.0.insert(token, (head.pulse, old));
         assert!(!passer.admit(&mut try_lock(&calls, false)).unwrap());
         assert_eq!(Order::load(&dir).unwrap().retired, 0);
 

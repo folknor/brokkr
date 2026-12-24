@@ -542,6 +542,17 @@ pub fn acquire(console: &ConsoleSession, ctx: &LockContext<'_>) -> Result<LockGu
     acquire_at(console, &path, ctx, &HOST_EFFECTS)
 }
 
+/// Whether startup found `INSTALL_FIRST_ENV` set. Only `install` acts on it.
+static INSTALL_FIRST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+pub(crate) fn set_install_first(first: bool) {
+    INSTALL_FIRST.set(first).ok();
+}
+
+fn install_first() -> bool {
+    INSTALL_FIRST.get().copied().unwrap_or(false)
+}
+
 /// Time this process spent queued for the global lock, summed over every
 /// acquisition that had to wait. Measured from joining the queue to winning
 /// the flock; an acquisition admitted on its first try adds nothing. History
@@ -902,6 +913,7 @@ mod tests {
             queue,
             &record_paths(&path),
             &waiter_record,
+            false,
         )
     }
 

@@ -342,6 +342,7 @@ pub(super) fn acquire_at_with(
                 &queue,
                 &records,
                 &|| waiter_record(&identity),
+                ctx.command == crate::cli::CommandId::Install && super::install_first(),
             )?;
             flocked.ticket = Some(ticket);
             did_wait
@@ -656,14 +657,16 @@ pub(super) fn wait_for_flock(
     queue: &Path,
     records: &RecordPaths,
     record: &dyn Fn() -> super::queue::WaiterRecord,
+    first: bool,
 ) -> Result<(super::queue::Ticket, bool), DevError> {
-    let mut ticket = super::queue::Ticket::join(console, queue, &record()).map_err(|source| {
-        if crate::shutdown::should_unwind() {
-            DevError::Interrupted
-        } else {
-            DevError::Lock(LockError::acquisition(AcquireRefusal::QueueJoin { source }))
-        }
-    })?;
+    let mut ticket =
+        super::queue::Ticket::join(console, queue, &record(), first).map_err(|source| {
+            if crate::shutdown::should_unwind() {
+                DevError::Interrupted
+            } else {
+                DevError::Lock(LockError::acquisition(AcquireRefusal::QueueJoin { source }))
+            }
+        })?;
     // Counted however the wait ends - admitted, cancelled or interrupted - so
     // a command killed in the queue still reports the time it spent there.
     let mut wait_clock = WaitClock {
