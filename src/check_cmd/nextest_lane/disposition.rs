@@ -31,7 +31,7 @@
 //! So: one unfiltered per-binary listing per build shape resolution
 //! establishes the universe (the `prepare` phase's `list_universe`), and
 //! lane listings - the engine's included - are only ever read for their
-//! selections.
+//! selections, and for whether an empty one is a wrong run ([`LaneInventory`]).
 //!
 //! Default filters do not exist in this model. The engine runs under a
 //! brokkr-synthesized config (see the parent module and its `engine_config`) that declares none, and
@@ -97,7 +97,9 @@ impl Disposition {
 ///    legitimate terminal bucket and CANNOT be detected as an orphan. The
 ///    libtest path has the same effective policy (ignored is credited before
 ///    orphaning), so this is not a regression, but it stops being brokkr's
-///    ordering to change.
+///    ordering to change. That credit comes from the shape's universe, where
+///    the test is ignored at the source: the lane itself re-checks the name
+///    filters and leaves a rejected ignored test out of its selection.
 ///
 ///    DECIDED: one listing, inheriting nextest's precedence. A second listing
 ///    under `--run-ignored all` would report that same test as `Expression` and
@@ -145,6 +147,103 @@ pub(super) fn classify(filter_match: &FilterMatch) -> Disposition {
             | MismatchReason::RerunAlreadyPassed => Disposition::Unclassified,
             _ => Disposition::Unclassified,
         },
+    }
+}
+
+/// What one lane's build and listing hold, counted from the engine's
+/// verdicts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct LaneInventory {
+    /// Test binaries the build produced.
+    pub(super) binaries: usize,
+    /// Binaries the filterset ruled out whole. The engine never lists one, so
+    /// what it holds is unknown.
+    pub(super) skipped_binaries: usize,
+    /// Tests and benchmark functions the lane runs.
+    pub(super) runnable: usize,
+    /// `#[ignore]`d tests the lane's name filters admit and it doesn't lift.
+    pub(super) ignored: usize,
+    /// Tests that would run without the lane's filters. Exactly those: the
+    /// engine reports an ignored test as ignored whatever else rejects it.
+    pub(super) unmatched: usize,
+    /// `#[ignore]`d tests the name filters reject too, which libtest counts
+    /// as filtered out.
+    pub(super) unmatched_ignored: usize,
+}
+
+/// What a lane's inventory gives it to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LaneWork {
+    Runnable,
+    /// The suite is empty, or everything the lane admits is ignored at the
+    /// source: a pass that ran nothing, reported as one.
+    Empty,
+    /// The lane's own filters left it nothing: a wrong run.
+    FilteredOut,
+    /// Nothing was built to run: a wrong run.
+    NoBinaries,
+}
+
+impl LaneInventory {
+    /// Tests libtest would count as filtered out.
+    pub(super) fn filtered_out(&self) -> usize {
+        self.unmatched + self.unmatched_ignored
+    }
+
+    pub(super) fn work(&self) -> LaneWork {
+        if self.runnable > 0 {
+            return LaneWork::Runnable;
+        }
+        if self.binaries == 0 {
+            return LaneWork::NoBinaries;
+        }
+        let admits_nothing = self.ignored == 0 && self.unmatched_ignored > 0;
+        if self.unmatched > 0 || self.skipped_binaries > 0 || admits_nothing {
+            return LaneWork::FilteredOut;
+        }
+        LaneWork::Empty
+    }
+}
+
+#[cfg(test)]
+mod lane_work_tests {
+    use super::{LaneInventory, LaneWork};
+
+    #[test]
+    fn only_a_lane_whose_filters_removed_nothing_may_be_empty() {
+        let one = LaneInventory {
+            binaries: 1,
+            ..LaneInventory::default()
+        };
+        assert_eq!(one.work(), LaneWork::Empty);
+        assert_eq!(LaneInventory { ignored: 2, ..one }.work(), LaneWork::Empty);
+        assert_eq!(LaneInventory::default().work(), LaneWork::NoBinaries);
+        for filtered in [
+            LaneInventory {
+                unmatched: 1,
+                ..one
+            },
+            LaneInventory {
+                unmatched: 1,
+                ignored: 1,
+                ..one
+            },
+            LaneInventory {
+                unmatched_ignored: 1,
+                ..one
+            },
+            LaneInventory {
+                skipped_binaries: 1,
+                ..one
+            },
+        ] {
+            assert_eq!(filtered.work(), LaneWork::FilteredOut, "{filtered:?}");
+            let running = LaneInventory {
+                runnable: 1,
+                ..filtered
+            };
+            assert_eq!(running.work(), LaneWork::Runnable);
+        }
     }
 }
 

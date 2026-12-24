@@ -14,15 +14,16 @@ use super::accounting::{BinaryUnit, JournalRecord, LaneTap, PlannedArtifact, Str
 use super::artifacts::ArtifactStream;
 use super::cargo_call::cargo_build_status;
 use super::diagnostics::{
-    owned_build_diagnostics, render_build_diagnostics, stderr_without_manifest_lints,
+    note_owned_warnings, owned_build_diagnostics, render_build_diagnostics,
+    stderr_without_manifest_lints,
 };
 use super::phase_type::Phase;
-use super::report::{announce_sweep, note_empty_unit, note_tests, note_warning};
+use super::report::{UnitCounts, announce_sweep, close_passing_unit, unit_label};
 use super::reporter::describe_sweep;
 use super::runtime_budget;
 use super::selection::{
     CargoSelectionPurpose, CargoTargetSelector, ForwardedArgs, Resolution, ResolutionRun,
-    Selection, cargo_selection_args, serial_target_args,
+    cargo_selection_args, serial_target_args,
 };
 use super::support::SupportArtifact;
 use super::{DriftCheck, TestTiming};
@@ -958,16 +959,7 @@ pub(super) fn run_one_test_sweep(
             sweep.label
         ));
     }
-    // What the grouped test line and a zero-test note call this execution
-    // unit: the sweep, qualified by its package when one sweep runs as
-    // several resolutions, or by the CLI `-p` set that replaced its selection.
-    let unit = match (&run.resolution, &run.selection) {
-        (Some(pkg), _) => format!("{} ({pkg})", sweep.label),
-        (None, Selection::Override { packages, .. }) => {
-            format!("{} ({})", sweep.label, packages.join(", "))
-        }
-        (None, _) => sweep.label.clone(),
-    };
+    let unit = unit_label(&sweep.label, run.resolution.as_deref(), &run.selection);
 
     // Reprinted on any failure below, `--commands` or not: when a sweep fails,
     // the copy-pasteable cargo line is the most useful thing in the output, and
@@ -1148,9 +1140,7 @@ pub(super) fn run_one_test_sweep(
     // passing run still needs to say.
     // Held until the phase ends and merged with the identical block every other
     // sweep produced: one cargo warning seen by four sweeps is one warning.
-    if let Some(warnings) = render_build_diagnostics("cargo test", &diagnostics, true) {
-        note_warning(console, &warnings, &sweep.label);
-    }
+    note_owned_warnings(console, "cargo test", &sweep.label, &diagnostics);
 
     // A green lane can still select no tests. An empty suite is legitimate,
     // but a filter that excluded every available test is a wrong run.
@@ -1185,34 +1175,17 @@ pub(super) fn run_one_test_sweep(
         .map_err(|_| DevError::Build("observed pass count exceeds usize".into()))?;
     let ignored = usize::try_from(ignored)
         .map_err(|_| DevError::Build("observed ignored count exceeds usize".into()))?;
-    note_tests(console, passed, ignored, filtered_out);
-    console.detail(&format!(
-        "test {unit}: {passed} passed, {ignored} ignored, {filtered_out} filtered out"
-    ));
-    if passed == 0 {
-        let why = if ignored > 0 {
-            format!("{unit} (all {ignored} ignored)")
-        } else {
-            unit.clone()
-        };
-        note_empty_unit(console, why);
-    }
-    let spot_check =
-        run.resolution.is_some() || matches!(run.selection, Selection::Override { .. });
-    if passed == 0 && ignored == 0 && spot_check {
-        let flags: Vec<String> = run
-            .selection
-            .packages()
-            .unwrap_or_default()
-            .iter()
-            .map(|p| format!("-p {p}"))
-            .collect();
-        console.warn(&format!(
-            "`{}` ran no tests - clippy passed, but nothing was validated \
-             (doctests are excluded; the tests may be doctests or live in another crate)",
-            flags.join(" "),
-        ));
-    }
+    close_passing_unit(
+        console,
+        &sweep.label,
+        run.resolution.as_deref(),
+        &run.selection,
+        UnitCounts {
+            passed,
+            ignored,
+            filtered_out,
+        },
+    );
     Ok(true)
 }
 

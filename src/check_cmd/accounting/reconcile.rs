@@ -7,7 +7,8 @@ use std::path::Path;
 use super::super::Resolution;
 use super::super::lanes::LaneIdx;
 use super::journal::{
-    JournalReader, JournalRecord, StreamOrigin, Termination, TerminationCause, TerminationScope,
+    ExecutionEnd, JournalReader, JournalRecord, StreamOrigin, Termination, TerminationCause,
+    TerminationScope,
 };
 use super::plan::{AccountingPlan, BinaryUnit, ExecutionId, Inventory, PairId};
 use crate::test_runner::{
@@ -95,6 +96,27 @@ impl Detail {
             TerminationCause::FailFast => Self::FailFast,
             TerminationCause::Interrupt => Self::Interrupt,
             TerminationCause::EngineError => Self::EngineError,
+        }
+    }
+
+    /// What a stop means for an execution it was not charged to: a per-test
+    /// deadline elsewhere is a sibling's timeout, anything else is its own
+    /// cause.
+    fn of_stop(cause: TerminationCause) -> Self {
+        match cause {
+            TerminationCause::PerTestDeadline => Self::SiblingTimeout,
+            other => Self::of_cause(other),
+        }
+    }
+
+    /// Why a failed execution failed, from how the engine said it ended. A
+    /// stop explains an interruption, never a failure.
+    fn of_failure(end: &ExecutionEnd) -> Option<Self> {
+        match end {
+            ExecutionEnd::Signal { signal } => Some(Self::EngineSignal(*signal)),
+            ExecutionEnd::SpawnError { .. } => Some(Self::SpawnError),
+            ExecutionEnd::ObservationError { .. } => Some(Self::ReadError),
+            ExecutionEnd::Stopped { .. } => None,
         }
     }
 }
@@ -401,8 +423,10 @@ pub(crate) struct Reconciliation {
     pub(crate) journal_closed: bool,
     pub(crate) journal_errors: Vec<String>,
     pub(crate) first_termination: Option<Termination>,
-    /// The observation reduction for each lane, with recorded build failures.
-    /// The phase verdict and the accounting gate use the same stream reducer.
+    /// The observation reduction for each lane. The phase verdict and the
+    /// accounting gate use the same record reducer. A failed finish or build
+    /// turns a verdict that would pass into a failure and leaves a more
+    /// specific one alone.
     pub(crate) lane_verdicts: BTreeMap<usize, LaneVerdict>,
     /// Lanes whose plan stopped describing what they ran, by index, with the
     /// reason ([`JournalRecord::LaneSuperseded`]). Their executions are not
@@ -504,10 +528,10 @@ fn source_for(origin: &StreamOrigin) -> StreamSource {
 #[derive(Default)]
 struct ExecState {
     started_on: Option<u64>,
-    /// Keep the signal with the first terminal from the owning stream,
+    /// Keep how it ended with the first terminal from the owning stream,
     /// which is the same terminal the reducer uses.
     finished: bool,
-    signal: Option<i32>,
+    end: Option<ExecutionEnd>,
     /// The stream that first reported this execution - its harness
     /// invocation. Every later record must come from it.
     owner: Option<u64>,
@@ -533,8 +557,69 @@ impl ExecState {
     }
 }
 
-/// Reduce a termination the same way in live execution and journal replay.
-pub(crate) fn termination_event(cause: TerminationCause, test: Option<String>) -> ObsEvent {
+/// Reduce one journal record into its lane's outcome. Replay uses it for
+/// every lane, and the nextest lane for each record it writes, so a live
+/// verdict and a replayed one come from the same reduction. Records that carry
+/// no evidence about the lane's streams change nothing. The caller picks the
+/// lane: a run-wide termination belongs to no lane's outcome.
+pub(crate) fn reduce_record(outcome: &mut ExecutionOutcome, record: &JournalRecord) {
+    match record {
+        JournalRecord::Observed {
+            stream,
+            origin,
+            event,
+            ..
+        }
+        | JournalRecord::ObservedEnd {
+            stream,
+            origin,
+            event,
+            ..
+        } => outcome.observe_event(*stream, source_for(origin), event),
+        // The stream's own test records name its source.
+        JournalRecord::ProcessExited {
+            stream,
+            code,
+            signal,
+            ..
+        } => outcome.observe_event(
+            *stream,
+            StreamSource::Process,
+            &ObsEvent::Exited {
+                code: *code,
+                signal: *signal,
+            },
+        ),
+        // Stream ids start at one, so zero holds a stop that names no stream.
+        JournalRecord::Terminated(t) => outcome.observe_event(
+            t.stream.unwrap_or_default(),
+            StreamSource::Process,
+            &termination_event(t.cause, t.test.clone()),
+        ),
+        JournalRecord::Opened { .. }
+        | JournalRecord::LaneStarted { .. }
+        | JournalRecord::SpawnFailed { .. }
+        | JournalRecord::LaneFinished { .. }
+        | JournalRecord::LaneBuildFailed { .. }
+        | JournalRecord::LaneSuperseded { .. }
+        | JournalRecord::Closed => {}
+    }
+}
+
+/// Apply a lane's failed finish or failed build to the verdict its records
+/// reduce to. A finish says only that the lane did not pass, so it replaces
+/// `Pass` or a missing verdict. A failed build is a failure in itself and also
+/// explains an incomplete record.
+fn veto(derived: Option<LaneVerdict>, build_failed: bool) -> LaneVerdict {
+    match derived {
+        None | Some(LaneVerdict::Pass) => LaneVerdict::Fail,
+        Some(LaneVerdict::Incomplete) if build_failed => LaneVerdict::Fail,
+        Some(verdict) => verdict,
+    }
+}
+
+/// The observation a termination reduces to.
+fn termination_event(cause: TerminationCause, test: Option<String>) -> ObsEvent {
     match cause {
         TerminationCause::PerTestDeadline => ObsEvent::Killed {
             cause: KillCause::PerTest,
@@ -570,15 +655,13 @@ impl Termination {
                 .is_none_or(|c| &c.resolution == resolution && &c.unit == unit)
     }
 
-    /// What this termination means for an execution it did not charge: a
-    /// per-test deadline elsewhere is a sibling's timeout, anything else is its
-    /// own cause.
+    /// What this termination means for one execution: its own cause where it
+    /// charges that execution, a stop from elsewhere otherwise.
     fn detail_for(&self, resolution: &Option<String>, unit: &BinaryUnit, test: &str) -> Detail {
-        if self.cause == TerminationCause::PerTestDeadline && !self.charges(resolution, unit, test)
-        {
-            Detail::SiblingTimeout
-        } else {
+        if self.charges(resolution, unit, test) {
             Detail::of_cause(self.cause)
+        } else {
+            Detail::of_stop(self.cause)
         }
     }
 }
@@ -760,11 +843,14 @@ fn reconcile_records(
     let mut streams: BTreeMap<u64, StreamState> = BTreeMap::new();
     let mut lane_outcomes: BTreeMap<usize, ExecutionOutcome> = BTreeMap::new();
     let mut execs: BTreeMap<ExecKey, ExecState> = BTreeMap::new();
-    let mut lane_terms: BTreeMap<usize, Vec<Termination>> = BTreeMap::new();
-    let mut run_terms: Vec<Termination> = Vec::new();
+    // Lane and run stops keep their place in the journal: whichever began
+    // first is what kept an execution from starting.
+    let mut stops_seen = 0_usize;
+    let mut lane_terms: BTreeMap<usize, Vec<(usize, Termination)>> = BTreeMap::new();
+    let mut run_terms: Vec<(usize, Termination)> = Vec::new();
     let mut first_termination: Option<Termination> = None;
     let mut spawn_failures: Vec<(usize, StreamOrigin)> = Vec::new();
-    let mut failed_lanes = BTreeSet::new();
+    let mut failed_finishes = BTreeSet::new();
     let mut build_failed = BTreeMap::new();
     // Per lane, whether it finished with nothing yet recorded that stopped
     // it - decided when its `LaneFinished` arrives, so a termination a later
@@ -798,7 +884,7 @@ fn reconcile_records(
                 origin,
                 event,
             }
-            | JournalRecord::ObservedWithSignal {
+            | JournalRecord::ObservedEnd {
                 lane,
                 stream,
                 origin,
@@ -808,11 +894,7 @@ fn reconcile_records(
                 if superseded.contains_key(lane) {
                     return;
                 }
-                lane_outcomes.entry(*lane).or_default().observe_event(
-                    *stream,
-                    source_for(origin),
-                    event,
-                );
+                reduce_record(lane_outcomes.entry(*lane).or_default(), rec);
                 let st = streams.entry(*stream).or_default();
                 st.stream_id = *stream;
                 st.lane = *lane;
@@ -931,11 +1013,8 @@ fn reconcile_records(
                             let e = execs.entry(key).or_default();
                             if !e.finished && e.owner == Some(*stream) {
                                 e.finished = true;
-                                if result == TestResult::Failed
-                                    && matches!(origin, StreamOrigin::Engine { .. })
-                                    && let JournalRecord::ObservedWithSignal { signal, .. } = rec
-                                {
-                                    e.signal = Some(*signal);
+                                if let JournalRecord::ObservedEnd { end, .. } = rec {
+                                    e.end = Some(end.clone());
                                 }
                             }
                         } else if !(result == TestResult::Ignored
@@ -979,27 +1058,14 @@ fn reconcile_records(
                     }
                 }
             }
-            JournalRecord::ProcessExited {
-                lane,
-                stream,
-                code,
-                signal,
-            } => {
+            JournalRecord::ProcessExited { lane, stream, .. } => {
                 if superseded.contains_key(lane) {
                     return;
                 }
                 let st = streams.entry(*stream).or_default();
                 st.stream_id = *stream;
                 st.lane = *lane;
-                let source = st.origin.as_ref().map_or(StreamSource::Process, source_for);
-                lane_outcomes.entry(*lane).or_default().observe_event(
-                    *stream,
-                    source,
-                    &ObsEvent::Exited {
-                        code: *code,
-                        signal: *signal,
-                    },
-                );
+                reduce_record(lane_outcomes.entry(*lane).or_default(), rec);
             }
             JournalRecord::SpawnFailed { lane, origin, .. } if !superseded.contains_key(lane) => {
                 spawn_failures.push((*lane, origin.clone()));
@@ -1010,13 +1076,10 @@ fn reconcile_records(
                     first_termination = Some(t.clone());
                 }
                 if let Some(lane) = t.lane {
-                    let event = termination_event(t.cause, t.test.clone());
-                    lane_outcomes.entry(lane).or_default().observe_event(
-                        t.stream.unwrap_or_default(),
-                        StreamSource::Process,
-                        &event,
-                    );
+                    reduce_record(lane_outcomes.entry(lane).or_default(), rec);
                 }
+                let position = stops_seen;
+                stops_seen += 1;
                 match (t.scope, t.stream, t.lane) {
                     (TerminationScope::Stream, Some(s), lane) => {
                         let st = streams.entry(s).or_default();
@@ -1027,16 +1090,16 @@ fn reconcile_records(
                         st.kills.push(t.clone());
                     }
                     (TerminationScope::Lane, _, Some(l)) => {
-                        lane_terms.entry(l).or_default().push(t.clone());
+                        lane_terms.entry(l).or_default().push((position, t.clone()));
                     }
-                    _ => run_terms.push(t.clone()),
+                    _ => run_terms.push((position, t.clone())),
                 }
             }
             JournalRecord::LaneFinished { lane, passed } => {
-                // A failing finish vetoes the lane verdict. It cannot locate
-                // the failure in the build or the test execution.
+                // A failing finish vetoes a passing lane verdict. It cannot
+                // locate the failure in the build or the test execution.
                 if !passed {
-                    failed_lanes.insert(*lane);
+                    failed_finishes.insert(*lane);
                 }
                 let stopped = lane_terms.contains_key(lane)
                     || !run_terms.is_empty()
@@ -1046,7 +1109,6 @@ fn reconcile_records(
                 lane_finished_clean.insert(*lane, !stopped);
             }
             JournalRecord::LaneBuildFailed { lane, resolutions } => {
-                failed_lanes.insert(*lane);
                 build_failed.insert(*lane, resolutions.clone());
                 lane_finished_clean.insert(*lane, false);
             }
@@ -1330,21 +1392,28 @@ fn reconcile_records(
             _ => false,
         };
         let my_streams: Vec<&StreamState> = streams.values().filter(|s| mine(s)).collect();
-        let lane_term = lane_terms.get(&lane).and_then(|v| v.first());
-        let run_term = run_terms.first();
+        let my_lane_terms = lane_terms.get(&lane).map(Vec::as_slice).unwrap_or_default();
+        // The stop that kept this lane from starting more tests: the first to
+        // begin, whether it was the lane's or the run's.
+        let first_stop = my_lane_terms
+            .first()
+            .into_iter()
+            .chain(run_terms.first())
+            .min_by_key(|(position, _)| *position)
+            .map(|(_, t)| t);
         // Every termination read from this execution's point of view: a
         // per-test deadline charged to it is its own, one charged elsewhere
         // is a sibling's timeout.
         let seen_as = |t: &Termination| t.detail_for(&resolution, unit, test);
-        let wider = || lane_term.or(run_term).map(seen_as);
+        let wider = || first_stop.map(seen_as);
         let stream_kill = |s: &StreamState| s.kills.first().map(seen_as);
         let (outcome, detail) = if let Some(result) = terminal {
             match result {
                 TestResult::Ok => (Outcome::Passed, None),
                 TestResult::Failed => {
                     let detail = state
-                        .and_then(|e| e.signal)
-                        .map(Detail::EngineSignal)
+                        .and_then(|e| e.end.as_ref())
+                        .and_then(Detail::of_failure)
                         .or_else(|| {
                             owner
                                 .is_some_and(|s| {
@@ -1356,17 +1425,23 @@ fn reconcile_records(
                 }
                 TestResult::Ignored => (Outcome::Ignored, None),
                 TestResult::TimedOut => (Outcome::TimedOut, Some(Detail::PerTestDeadline)),
+                // The stop that killed it, which the lane recorded with it. A
+                // record without one falls back to the stops around it, and
+                // to no reason at all rather than a guessed one.
                 TestResult::Interrupted => (
                     Outcome::Interrupted,
-                    Some(wider().unwrap_or(Detail::FailFast)),
+                    match state.and_then(|e| e.end.as_ref()) {
+                        Some(ExecutionEnd::Stopped { cause, .. }) => Some(Detail::of_stop(*cause)),
+                        _ => wider(),
+                    },
                 ),
             }
         } else if my_streams
             .iter()
             .any(|s| s.kills.iter().any(|k| k.charges(&resolution, unit, test)))
-            || lane_terms
-                .get(&lane)
-                .is_some_and(|v| v.iter().any(|t| t.charges(&resolution, unit, test)))
+            || my_lane_terms
+                .iter()
+                .any(|(_, t)| t.charges(&resolution, unit, test))
         {
             (Outcome::TimedOut, Some(Detail::PerTestDeadline))
         } else if spawn_failures.iter().any(|(l, o)| {
@@ -1394,16 +1469,27 @@ fn reconcile_records(
                     })
                 )
             });
-            let detail = s.and_then(stream_kill).or_else(wider).or_else(|| {
-                match s
-                    .and_then(|s| reduced(s, &lane_outcomes))
-                    .and_then(StreamOutcome::end)
-                {
-                    Some(StreamEnd::Cancelled) => Some(Detail::StreamTruncated),
-                    Some(StreamEnd::ReadError) => Some(Detail::ReadError),
-                    _ => None,
-                }
-            });
+            // Every test the engine kills still finishes, so one it lost was
+            // lost to the engine's own failure, whatever stop came first.
+            let lost_by_engine = (s
+                .is_some_and(|s| matches!(&s.origin, Some(StreamOrigin::Engine { .. })))
+                && my_lane_terms
+                    .iter()
+                    .any(|(_, t)| t.cause == TerminationCause::EngineError))
+            .then_some(Detail::EngineError);
+            let detail = lost_by_engine
+                .or_else(|| s.and_then(stream_kill))
+                .or_else(wider)
+                .or_else(|| {
+                    match s
+                        .and_then(|s| reduced(s, &lane_outcomes))
+                        .and_then(StreamOutcome::end)
+                    {
+                        Some(StreamEnd::Cancelled) => Some(Detail::StreamTruncated),
+                        Some(StreamEnd::ReadError) => Some(Detail::ReadError),
+                        _ => None,
+                    }
+                });
             match (
                 detail,
                 s.and_then(|s| reduced(s, &lane_outcomes))
@@ -1484,11 +1570,14 @@ fn reconcile_records(
         .iter()
         .map(|(lane, outcome)| (*lane, lane_verdict(outcome)))
         .collect();
-    lane_verdicts.extend(
-        failed_lanes
-            .into_iter()
-            .map(|lane| (lane, LaneVerdict::Fail)),
-    );
+    for (lane, by_build) in failed_finishes
+        .into_iter()
+        .map(|lane| (lane, false))
+        .chain(build_failed.keys().map(|lane| (*lane, true)))
+    {
+        let verdict = veto(lane_verdicts.get(&lane).copied(), by_build);
+        lane_verdicts.insert(lane, verdict);
+    }
 
     Reconciliation {
         accounted,
@@ -1761,12 +1850,12 @@ mod tests {
                 result: TestResult::Failed,
             };
             if let Some(signal) = signal {
-                let record = JournalRecord::ObservedWithSignal {
+                let record = JournalRecord::ObservedEnd {
                     lane: 0,
                     stream: 1,
                     origin: origin.clone(),
                     event,
-                    signal,
+                    end: ExecutionEnd::Signal { signal },
                 };
                 records.push(serde_json::from_str(&serde_json::to_string(&record)?)?);
             } else {
@@ -1810,7 +1899,7 @@ mod tests {
             if kind == LaneKind::Nextest {
                 records.insert(
                     records.len() - 2,
-                    JournalRecord::ObservedWithSignal {
+                    JournalRecord::ObservedEnd {
                         lane: 0,
                         stream: 1,
                         origin: origin.clone(),
@@ -1818,7 +1907,9 @@ mod tests {
                             name: "fails".into(),
                             result: TestResult::Failed,
                         },
-                        signal: libc::SIGSEGV,
+                        end: ExecutionEnd::Signal {
+                            signal: libc::SIGSEGV,
+                        },
                     },
                 );
                 let report = reconcile(&plan, &records, true, Vec::new());
@@ -1833,5 +1924,445 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    fn engine_plan(tests: &[&str]) -> AccountingPlan {
+        AccountingPlan {
+            complete: true,
+            lanes: vec![prepared_lane(
+                0,
+                LaneKind::Nextest,
+                tests.iter().map(|test| example_pair(test)).collect(),
+            )],
+            ..AccountingPlan::default()
+        }
+    }
+
+    fn engine_origin() -> StreamOrigin {
+        StreamOrigin::Engine {
+            resolution: None,
+            unit: example_pair("").unit,
+        }
+    }
+
+    fn engine_started(test: &str) -> JournalRecord {
+        JournalRecord::Observed {
+            lane: 0,
+            stream: 1,
+            origin: engine_origin(),
+            event: ObsEvent::Started { name: test.into() },
+        }
+    }
+
+    fn engine_finished(test: &str, result: TestResult) -> JournalRecord {
+        JournalRecord::Observed {
+            lane: 0,
+            stream: 1,
+            origin: engine_origin(),
+            event: ObsEvent::Finished {
+                name: test.into(),
+                result,
+            },
+        }
+    }
+
+    fn engine_ended(test: &str, result: TestResult, end: ExecutionEnd) -> JournalRecord {
+        JournalRecord::ObservedEnd {
+            lane: 0,
+            stream: 1,
+            origin: engine_origin(),
+            event: ObsEvent::Finished {
+                name: test.into(),
+                result,
+            },
+            end,
+        }
+    }
+
+    fn engine_killed(test: &str, cause: TerminationCause) -> JournalRecord {
+        engine_ended(
+            test,
+            TestResult::Interrupted,
+            ExecutionEnd::Stopped {
+                cause,
+                signal: Some(libc::SIGKILL),
+            },
+        )
+    }
+
+    fn engine_closed() -> JournalRecord {
+        JournalRecord::Observed {
+            lane: 0,
+            stream: 1,
+            origin: engine_origin(),
+            event: ObsEvent::StreamEnded {
+                end: StreamEnd::Eof,
+            },
+        }
+    }
+
+    fn lane_stop(cause: TerminationCause) -> JournalRecord {
+        JournalRecord::Terminated(Termination {
+            scope: TerminationScope::Lane,
+            lane: Some(0),
+            stream: None,
+            cause,
+            test: None,
+            charged: None,
+        })
+    }
+
+    fn lane_timeout(test: &str) -> JournalRecord {
+        JournalRecord::Terminated(Termination {
+            scope: TerminationScope::Lane,
+            lane: Some(0),
+            stream: None,
+            cause: TerminationCause::PerTestDeadline,
+            test: Some(test.into()),
+            charged: Some(super::super::journal::ChargedTo {
+                resolution: None,
+                unit: example_pair(test).unit,
+            }),
+        })
+    }
+
+    fn run_stop(cause: TerminationCause) -> JournalRecord {
+        JournalRecord::Terminated(Termination {
+            scope: TerminationScope::Run,
+            lane: None,
+            stream: None,
+            cause,
+            test: None,
+            charged: None,
+        })
+    }
+
+    fn account(report: &Reconciliation, test: &str) -> Option<(Outcome, Option<Detail>)> {
+        report
+            .accounted
+            .iter()
+            .find(|a| a.id.pair.test.as_str() == test)
+            .map(|a| (a.outcome, a.detail))
+    }
+
+    /// The live reduction of a lane's own records, as the engine lane makes it.
+    fn live_verdict(records: &[JournalRecord]) -> LaneVerdict {
+        let mut outcome = ExecutionOutcome::default();
+        for record in records {
+            reduce_record(&mut outcome, record);
+        }
+        lane_verdict(&outcome)
+    }
+
+    /// A timeout stops new starts and lets `in_flight` run on; an interrupt
+    /// then kills it. Each execution keeps the stop that decided it.
+    #[test]
+    fn an_interrupt_after_a_timeout_explains_only_what_it_killed() {
+        let records = [
+            engine_started("slow"),
+            engine_started("in_flight"),
+            lane_timeout("slow"),
+            engine_finished("slow", TestResult::TimedOut),
+            lane_stop(TerminationCause::Interrupt),
+            engine_killed("in_flight", TerminationCause::Interrupt),
+            engine_closed(),
+        ];
+        let live = live_verdict(&records);
+        let mut journal = records.to_vec();
+        journal.extend([
+            JournalRecord::LaneFinished {
+                lane: 0,
+                passed: false,
+            },
+            run_stop(TerminationCause::Interrupt),
+            JournalRecord::Closed,
+        ]);
+        let report = reconcile(
+            &engine_plan(&["slow", "in_flight", "queued"]),
+            &journal,
+            true,
+            Vec::new(),
+        );
+        assert_eq!(
+            account(&report, "slow"),
+            Some((Outcome::TimedOut, Some(Detail::PerTestDeadline)))
+        );
+        assert_eq!(
+            account(&report, "in_flight"),
+            Some((Outcome::Interrupted, Some(Detail::Interrupt)))
+        );
+        assert_eq!(
+            account(&report, "queued"),
+            Some((Outcome::Unobserved, Some(Detail::SiblingTimeout)))
+        );
+        assert_eq!(live, LaneVerdict::Stopped);
+        assert_eq!(report.lane_verdicts.get(&0), Some(&live));
+        assert!(!report.green());
+    }
+
+    /// Fail-fast began before `late`'s timeout was delivered, so the timeout
+    /// stopped nothing, and the tests never started stay fail-fast
+    /// casualties, which the report counts instead of naming.
+    #[test]
+    fn a_late_timeout_leaves_the_fail_fast_its_casualties() {
+        let records = [
+            engine_started("bad"),
+            engine_started("late"),
+            engine_started("victim"),
+            engine_finished("bad", TestResult::Failed),
+            lane_stop(TerminationCause::FailFast),
+            engine_finished("late", TestResult::TimedOut),
+            engine_killed("victim", TerminationCause::FailFast),
+            engine_closed(),
+        ];
+        let live = live_verdict(&records);
+        let mut journal = records.to_vec();
+        journal.extend([
+            JournalRecord::LaneFinished {
+                lane: 0,
+                passed: false,
+            },
+            JournalRecord::Closed,
+        ]);
+        let plan = engine_plan(&["bad", "late", "victim", "queued_a", "queued_b"]);
+        let report = reconcile(&plan, &journal, true, Vec::new());
+        assert_eq!(account(&report, "bad"), Some((Outcome::Failed, None)));
+        assert_eq!(
+            account(&report, "late"),
+            Some((Outcome::TimedOut, Some(Detail::PerTestDeadline)))
+        );
+        assert_eq!(
+            account(&report, "victim"),
+            Some((Outcome::Interrupted, Some(Detail::FailFast)))
+        );
+        assert_eq!(
+            report.first_termination.as_ref().map(|t| t.cause),
+            Some(TerminationCause::FailFast)
+        );
+        assert_eq!(report.lane_verdicts.get(&0), Some(&live));
+        assert!(!report.green());
+
+        let text = super::super::build_continuation(&plan, &report, &journal)
+            .map(|c| super::super::render_continuation(&c).join("\n"))
+            .unwrap_or_default();
+        assert!(text.contains("  interrupted  victim  fail fast"), "{text}");
+        assert!(text.contains("  not reached: 2 tests"), "{text}");
+        assert!(!text.contains("queued_a"), "{text}");
+    }
+
+    /// The stop that began first is why a test never started, whether it was
+    /// recorded for the lane or for the run.
+    #[test]
+    fn the_earlier_of_a_lane_and_a_run_stop_explains_the_unstarted() {
+        let plan = engine_plan(&["queued"]);
+        for (records, detail) in [
+            (
+                [
+                    run_stop(TerminationCause::PhaseDeadline),
+                    lane_stop(TerminationCause::FailFast),
+                ],
+                Detail::PhaseDeadline,
+            ),
+            (
+                [
+                    lane_stop(TerminationCause::FailFast),
+                    run_stop(TerminationCause::PhaseDeadline),
+                ],
+                Detail::FailFast,
+            ),
+            // The parallel lane's order: held back by a timeout, then
+            // interrupted before the join.
+            (
+                [
+                    lane_stop(TerminationCause::SiblingTimeout),
+                    lane_stop(TerminationCause::Interrupt),
+                ],
+                Detail::SiblingTimeout,
+            ),
+        ] {
+            let report = reconcile(&plan, &records, true, Vec::new());
+            assert_eq!(
+                account(&report, "queued"),
+                Some((Outcome::Unobserved, Some(detail)))
+            );
+            assert!(!report.green());
+        }
+    }
+
+    /// The engine finishes every test it kills, so one with no terminal was
+    /// lost to the engine's failure even where a timeout came first.
+    #[test]
+    fn a_test_the_engine_lost_reads_engine_error_beside_a_timeout() {
+        let records = [
+            engine_started("slow"),
+            engine_started("lost"),
+            lane_timeout("slow"),
+            engine_finished("slow", TestResult::TimedOut),
+            lane_stop(TerminationCause::EngineError),
+        ];
+        let report = reconcile(
+            &engine_plan(&["slow", "lost", "queued"]),
+            &records,
+            true,
+            Vec::new(),
+        );
+        assert_eq!(
+            account(&report, "lost"),
+            Some((Outcome::Interrupted, Some(Detail::EngineError)))
+        );
+        assert_eq!(
+            account(&report, "queued"),
+            Some((Outcome::Unobserved, Some(Detail::SiblingTimeout)))
+        );
+        assert!(!report.green());
+    }
+
+    /// An interruption with no stop on the record has no reason. None is
+    /// invented for it.
+    #[test]
+    fn an_unexplained_interruption_has_no_detail() {
+        let records = [
+            engine_started("a"),
+            engine_finished("a", TestResult::Interrupted),
+            engine_closed(),
+        ];
+        let report = reconcile(&engine_plan(&["a"]), &records, true, Vec::new());
+        assert_eq!(account(&report, "a"), Some((Outcome::Interrupted, None)));
+        assert!(!report.green());
+    }
+
+    /// Every way an execution can end survives the journal's text and keeps
+    /// its own detail.
+    #[test]
+    fn each_execution_end_round_trips_with_its_own_detail() -> serde_json::Result<()> {
+        let stopped = |cause, signal| ExecutionEnd::Stopped { cause, signal };
+        for (end, result, outcome, detail) in [
+            (
+                ExecutionEnd::Signal {
+                    signal: libc::SIGABRT,
+                },
+                TestResult::Failed,
+                Outcome::Failed,
+                Detail::EngineSignal(libc::SIGABRT),
+            ),
+            (
+                ExecutionEnd::SpawnError {
+                    detail: "no such file".into(),
+                },
+                TestResult::Failed,
+                Outcome::Failed,
+                Detail::SpawnError,
+            ),
+            (
+                ExecutionEnd::ObservationError {
+                    detail: "reading stdout failed".into(),
+                },
+                TestResult::Failed,
+                Outcome::Failed,
+                Detail::ReadError,
+            ),
+            (
+                stopped(TerminationCause::PhaseDeadline, Some(libc::SIGKILL)),
+                TestResult::Interrupted,
+                Outcome::Interrupted,
+                Detail::PhaseDeadline,
+            ),
+            (
+                stopped(TerminationCause::SiblingTimeout, None),
+                TestResult::Interrupted,
+                Outcome::Interrupted,
+                Detail::SiblingTimeout,
+            ),
+            // Another test's deadline is never this one's own.
+            (
+                stopped(TerminationCause::PerTestDeadline, Some(libc::SIGKILL)),
+                TestResult::Interrupted,
+                Outcome::Interrupted,
+                Detail::SiblingTimeout,
+            ),
+        ] {
+            let record = engine_ended("a", result, end);
+            let read: JournalRecord = serde_json::from_str(&serde_json::to_string(&record)?)?;
+            assert_eq!(read, record);
+            let report = reconcile(
+                &engine_plan(&["a"]),
+                &[engine_started("a"), read, engine_closed()],
+                true,
+                Vec::new(),
+            );
+            assert_eq!(account(&report, "a"), Some((outcome, Some(detail))));
+            assert!(!report.green());
+        }
+        Ok(())
+    }
+
+    /// A failed finish or build never hides why the lane really ended.
+    #[test]
+    fn a_failed_lane_vetoes_a_pass_and_keeps_a_specific_verdict() {
+        let plan = engine_plan(&["a"]);
+        let ran = |result| vec![engine_started("a"), engine_finished("a", result)];
+        let with = |mut records: Vec<JournalRecord>, last| {
+            records.push(last);
+            records
+        };
+        for (records, derived, finished, built) in [
+            (
+                with(ran(TestResult::Ok), engine_closed()),
+                LaneVerdict::Pass,
+                LaneVerdict::Fail,
+                LaneVerdict::Fail,
+            ),
+            (
+                with(ran(TestResult::Failed), engine_closed()),
+                LaneVerdict::Fail,
+                LaneVerdict::Fail,
+                LaneVerdict::Fail,
+            ),
+            (
+                ran(TestResult::Ok),
+                LaneVerdict::Incomplete,
+                LaneVerdict::Incomplete,
+                LaneVerdict::Fail,
+            ),
+            (
+                with(ran(TestResult::TimedOut), engine_closed()),
+                LaneVerdict::BudgetBlown,
+                LaneVerdict::BudgetBlown,
+                LaneVerdict::BudgetBlown,
+            ),
+            (
+                with(ran(TestResult::Ok), lane_stop(TerminationCause::Interrupt)),
+                LaneVerdict::Stopped,
+                LaneVerdict::Stopped,
+                LaneVerdict::Stopped,
+            ),
+        ] {
+            assert_eq!(live_verdict(&records), derived);
+            for (finish, expected) in [
+                (
+                    JournalRecord::LaneFinished {
+                        lane: 0,
+                        passed: false,
+                    },
+                    finished,
+                ),
+                (
+                    JournalRecord::LaneBuildFailed {
+                        lane: 0,
+                        resolutions: None,
+                    },
+                    built,
+                ),
+            ] {
+                let journal = with(records.clone(), finish);
+                let report = reconcile(&plan, &journal, true, Vec::new());
+                assert_eq!(
+                    report.lane_verdicts.get(&0),
+                    Some(&expected),
+                    "{derived:?}: {journal:?}"
+                );
+                assert!(!report.green());
+            }
+        }
     }
 }

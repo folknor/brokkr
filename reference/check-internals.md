@@ -1835,6 +1835,7 @@ caps, and script budgets at call sites covered by the index.
 | Nextest slow periods before termination | 1 | Fixed | `src/check_cmd/nextest_lane.rs` |
 | Nextest test ceiling termination grace | 0s | Fixed | `src/check_cmd/nextest_lane.rs` |
 | Nextest failures before a fail-fast lane stops | 1 | Fixed | `src/check_cmd/nextest_lane.rs` |
+| Failed test output kept for the closing report | 33554432 bytes | Fixed | `src/check_cmd/nextest_lane.rs` |
 | Rustc guard authorization prefix cap | 8388608 bytes | Fixed | `crates/lock/src/auth.rs` |
 | Results server connection cap | 256 | Fixed | `src/bin/results_server/main.rs` |
 | Results server admitted request cap | 64 | Fixed | `src/bin/results_server/main.rs` |
@@ -3502,26 +3503,58 @@ Possible details include `assertion`, `signal`, `spawn_error`,
 `sibling_timeout`, `fail_fast`, `stream_truncated`, `read_error`,
 `interrupt`, `missing_terminal` or `engine_error`.
 
-Accounting uses `assertion` for a libtest terminal `failed`. For a nextest
-Unix abort classified as failed, brokkr journals the signal number with that
-test's terminal result. Replay keeps the signal on that execution. A generic
-nextest failure has no detail.
+Accounting uses `assertion` for a libtest terminal `failed`. A nextest
+stream carries a whole binary, so what happened to one test's process is
+journaled with that test's terminal result (`ExecutionEnd`), not on the
+stream:
+
+- a signal nothing in the run sent: `failed`, detail `signal`
+- a process that never started: `failed`, detail `spawn_error`
+- a failed wait or output capture: `failed`, detail `read_error`
+- a stop that killed it: `interrupted`, with that stop as the detail
+
+A generic nextest failure has no detail.
 
 Nextest sends SIGKILL for brokkr's zero-grace shutdown. Its finish event
 reports the wait status without the sender, so an independent SIGKILL
-reported during shutdown also reads as `interrupted`.
+reported during shutdown also reads as `interrupted`. The record keeps the
+raw signal beside that judgement.
+
+`reduce_record` reduces a journal record into a lane's outcome. Replay and
+the nextest lane both use it, so a live lane verdict and the replayed one
+come from the same reduction.
 
 ### Termination rules
+
+Stops can overlap: a timeout keeps a lane from starting more tests, and an
+interrupt then kills the ones still running. So two questions have two
+answers:
+
+- **What ended this execution?** The stop recorded for it: with its terminal
+  result on the nextest lane, or as a kill on its stream on the libtest
+  lanes.
+- **Why did this execution never start?** The first stop on the record that
+  covers its lane, whether it was the lane's or the run's. A lane records a
+  stop as it begins, so record order is the order the stops happened in. A
+  timeout that arrives after another stop began ends only its own test and
+  records no lane stop.
+
+An engine that fails can lose a running test without finishing it. That test
+is `interrupted` with `engine_error`, whatever stop came first. An
+interruption with no stop on the record has no detail.
 
 Each kind of termination resolves the executions it touches:
 
 - **Phase deadline**: a run failure. Active executions are `interrupted`,
   queued ones `unobserved`.
-- **Per-test timeout**: the attributed execution is `timed_out`, the others in
-  its process `interrupted` (`sibling_timeout`), and the run stops, so
-  everything after it is `unobserved` for that reason (`sibling_timeout`). The
-  deadline is charged to the execution, its test **in its binary**, never to
-  a name. On the isolated lane, binary A's `tests::foo` timing out leaves
+- **Per-test timeout**: the attributed execution is `timed_out`, and the test
+  phase ends. Executions the timeout's stop kills are `interrupted`
+  (`sibling_timeout`): the others in its process, the parallel lane's running
+  siblings, and a fail-fast nextest lane's tests in flight. With
+  `fail_fast = false` a nextest lane's tests in flight run on and keep their
+  own results. Executions never started because of the timeout are
+  `unobserved` (`sibling_timeout`). The deadline is charged to the
+  execution, its test **in its binary**, never to a name. On the isolated lane, binary A's `tests::foo` timing out leaves
   binary B's queued `tests::foo` `unobserved`, not `timed_out`.
 - **Idle, no-completion or wall** with no defensible identity: a run-level
   timeout (`run_deadline`), and the affected executions stay unresolved. No

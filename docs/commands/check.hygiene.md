@@ -191,7 +191,9 @@ exit, the idle ceiling covers a gap with no other active stream.
 
 ### Timeout reports
 
-A timeout report names only what varies per occurrence:
+A nextest sweep's timeout report is the test's name and what it wrote: the
+engine does the kill and takes no snapshot. On every other lane the report
+names only what varies per occurrence:
 
 - the clock that fired
 - the time it measured against its limit: one number when the kill was on
@@ -251,8 +253,8 @@ Stopping on a timeout works differently in two lanes:
 - **The nextest lane** stops at the first failed test of any kind, a timeout
   included, and kills the tests in flight. With `fail_fast = false` on the
   entry an ordinary failure doesn't stop it, and a timeout still does: brokkr
-  starts no more tests, except one the engine had already queued, and lets
-  those in flight finish under their own caps. Either way a timed-out test is
+  stops starting tests, though ones the engine had already queued may run,
+  and lets those in flight finish under their own caps. Either way a timed-out test is
   a per-test stop that ends the test phase. The engine's `grace-period` is
   `0s`, because a grace period SIGTERMs at the ceiling and SIGKILLs only
   afterwards, which lets a test that blocks SIGTERM outlive its budget.

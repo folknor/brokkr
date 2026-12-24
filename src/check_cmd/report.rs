@@ -21,7 +21,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use super::nextest_lane::FAILED_TEST_OUTPUT_BYTES;
 use super::phase_type::Phase;
+use super::selection::Selection;
 use super::watchdog::{CheckRun, active_check_run};
 use crate::error::DevError;
 use crate::output::{self, ConsoleSession, format_duration as fmt_wall};
@@ -48,6 +50,35 @@ struct TestTally {
     slowest_parallel: Option<(String, String, std::time::Duration)>,
 }
 
+/// One failed test as the run's closing report shows it again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct FailedTest {
+    pub(super) heading: String,
+    pub(super) output: String,
+}
+
+/// The failures held for the closing report, and how much of the output
+/// budget they have used.
+#[derive(Default)]
+struct FailedTests {
+    held: Vec<FailedTest>,
+    output_bytes: usize,
+}
+
+impl FailedTests {
+    /// Hold one failure. Every heading is kept; output that would pass
+    /// `budget` is left to the run log, which has it already.
+    fn hold(&mut self, mut failed: FailedTest, budget: usize) {
+        let total = self.output_bytes.saturating_add(failed.output.len());
+        if total <= budget {
+            self.output_bytes = total;
+        } else {
+            failed.output = "its output is in the run log".into();
+        }
+        self.held.push(failed);
+    }
+}
+
 #[derive(Default)]
 struct Report {
     /// `Some` while the convention phases are running and collecting their
@@ -59,6 +90,23 @@ struct Report {
     /// first-seen order. Keyed by the whole block, never by line: a block is
     /// a diagnostic and splitting it would corrupt it.
     warnings: Vec<(String, Vec<String>)>,
+    failed_tests: FailedTests,
+}
+
+impl Report {
+    /// Hold one warning block for `sweep`, merged with an identical one.
+    fn hold_warning(&mut self, block: &str, sweep: &str) {
+        match self.warnings.iter_mut().find(|(b, _)| b == block) {
+            Some((_, sweeps)) => {
+                if !sweeps.iter().any(|s| s == sweep) {
+                    sweeps.push(sweep.to_owned());
+                }
+            }
+            None => self
+                .warnings
+                .push((block.to_owned(), vec![sweep.to_owned()])),
+        }
+    }
 }
 
 /// A run's grouped report: `Some` between [`RunScope::begin`] and its drop.
@@ -197,6 +245,110 @@ pub(super) fn note_empty_unit(console: &ConsoleSession, label: String) {
     with_report(console, |r| r.test.empty_units.push(label));
 }
 
+/// Hold a failed test for the run's closing report. Does nothing when no
+/// report is active.
+pub(super) fn note_failed_test(console: &ConsoleSession, failed: FailedTest) {
+    with_report(console, |r| {
+        r.failed_tests.hold(failed, FAILED_TEST_OUTPUT_BYTES);
+    });
+}
+
+/// Take every failed test held so far, in the order they were noted.
+pub(super) fn take_failed_tests(console: &ConsoleSession) -> Vec<FailedTest> {
+    with_report(console, |r| std::mem::take(&mut r.failed_tests).held).unwrap_or_default()
+}
+
+/// What a passing execution unit ran.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct UnitCounts {
+    pub(super) passed: usize,
+    pub(super) ignored: usize,
+    pub(super) filtered_out: usize,
+}
+
+/// What the grouped test line and a zero-test note call an execution unit:
+/// the sweep, qualified by its package when one sweep runs as several
+/// resolutions, or by the CLI `-p` set that replaced its selection.
+pub(super) fn unit_label(sweep: &str, resolution: Option<&str>, selection: &Selection) -> String {
+    match (resolution, selection) {
+        (Some(package), _) => format!("{sweep} ({package})"),
+        (None, Selection::Override { packages, .. }) => {
+            format!("{sweep} ({})", packages.join(", "))
+        }
+        (None, _) => sweep.to_owned(),
+    }
+}
+
+/// What a passing unit that ran no test says about it.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct EmptyUnit {
+    /// Its entry on the grouped test line.
+    named: Option<String>,
+    /// An explicit package spot-check that validated nothing.
+    warning: Option<String>,
+}
+
+impl EmptyUnit {
+    fn of(unit: &str, resolution: Option<&str>, selection: &Selection, counts: UnitCounts) -> Self {
+        if counts.passed > 0 {
+            return Self::default();
+        }
+        if counts.ignored > 0 {
+            return Self {
+                named: Some(format!("{unit} (all {} ignored)", counts.ignored)),
+                warning: None,
+            };
+        }
+        let spot_check = resolution.is_some() || matches!(selection, Selection::Override { .. });
+        let warning = spot_check.then(|| {
+            let flags: Vec<String> = selection
+                .packages()
+                .unwrap_or_default()
+                .iter()
+                .map(|p| format!("-p {p}"))
+                .collect();
+            format!(
+                "`{}` ran no tests - clippy passed, but nothing was validated \
+                 (doctests are excluded; the tests may be doctests or live in another crate)",
+                flags.join(" "),
+            )
+        });
+        Self {
+            named: Some(unit.to_owned()),
+            warning,
+        }
+    }
+}
+
+/// Close a passing execution unit: its counts into the phase's grouped test
+/// line and the run log, and an empty one named. The one close the serial
+/// and nextest lanes share, so an empty suite reads the same from both.
+pub(super) fn close_passing_unit(
+    console: &ConsoleSession,
+    sweep: &str,
+    resolution: Option<&str>,
+    selection: &Selection,
+    counts: UnitCounts,
+) {
+    let unit = unit_label(sweep, resolution, selection);
+    let UnitCounts {
+        passed,
+        ignored,
+        filtered_out,
+    } = counts;
+    note_tests(console, passed, ignored, filtered_out);
+    console.detail(&format!(
+        "test {unit}: {passed} passed, {ignored} ignored, {filtered_out} filtered out"
+    ));
+    let empty = EmptyUnit::of(&unit, resolution, selection, counts);
+    if let Some(named) = empty.named {
+        note_empty_unit(console, named);
+    }
+    if let Some(warning) = empty.warning {
+        console.warn(&warning);
+    }
+}
+
 pub(super) fn note_parallel_slowest(
     console: &ConsoleSession,
     sweep: &str,
@@ -217,17 +369,7 @@ pub(super) fn note_parallel_slowest(
 /// Hold a warning block for the end of its phase, merged with any identical
 /// block another sweep produced. Printed at once when no report is active.
 pub(super) fn note_warning(console: &ConsoleSession, block: &str, sweep: &str) {
-    let held = with_report(console, |r| {
-        match r.warnings.iter_mut().find(|(b, _)| b == block) {
-            Some((_, sweeps)) => {
-                if !sweeps.iter().any(|s| s == sweep) {
-                    sweeps.push(sweep.to_owned());
-                }
-            }
-            None => r.warnings.push((block.to_owned(), vec![sweep.to_owned()])),
-        }
-    })
-    .is_some();
+    let held = with_report(console, |r| r.hold_warning(block, sweep)).is_some();
     if !held {
         console.warn(block);
     }
@@ -343,5 +485,86 @@ impl Drop for RunScope {
     fn drop(&mut self) {
         self.console.disable_status_line();
         self.run.report().end(&self.console);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::check_cmd::selection::Provenance;
+
+    fn failed(name: &str, output: &str) -> FailedTest {
+        FailedTest {
+            heading: name.into(),
+            output: output.into(),
+        }
+    }
+
+    /// Past the budget a failure keeps its heading, and a later one that
+    /// still fits keeps its output.
+    #[test]
+    fn failed_output_past_the_budget_is_left_to_the_run_log() {
+        let mut tests = FailedTests::default();
+        tests.hold(failed("a", "12345"), 8);
+        tests.hold(failed("b", "6789"), 8);
+        tests.hold(failed("c", "678"), 8);
+        assert_eq!(tests.held[0], failed("a", "12345"));
+        assert_eq!(tests.held[1].heading, "b");
+        assert_eq!(tests.held[1].output, "its output is in the run log");
+        assert_eq!(tests.held[2], failed("c", "678"));
+        assert_eq!(tests.output_bytes, 8);
+    }
+
+    #[test]
+    fn an_identical_warning_block_is_held_once() {
+        let mut report = Report::default();
+        report.hold_warning("w", "one");
+        report.hold_warning("w", "one");
+        report.hold_warning("w", "two");
+        report.hold_warning("other", "one");
+        assert_eq!(
+            report.warnings,
+            [
+                ("w".to_owned(), vec!["one".to_owned(), "two".to_owned()]),
+                ("other".to_owned(), vec!["one".to_owned()]),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_empty_unit_is_named_and_a_spot_check_on_it_warns() {
+        let cli = Selection::Override {
+            packages: vec!["leaf".into()],
+            provenance: Provenance::Cli,
+        };
+        let close = |selection: &Selection, passed: usize, ignored: usize| {
+            let unit = unit_label("default", None, selection);
+            let counts = UnitCounts {
+                passed,
+                ignored,
+                filtered_out: 0,
+            };
+            EmptyUnit::of(&unit, None, selection, counts)
+        };
+        assert_eq!(close(&cli, 1, 0), EmptyUnit::default());
+
+        let empty = close(&cli, 0, 0);
+        assert_eq!(empty.named.as_deref(), Some("default (leaf)"));
+        assert!(
+            empty
+                .warning
+                .is_some_and(|w| w.contains("`-p leaf` ran no tests"))
+        );
+
+        let ignored = close(&cli, 0, 3);
+        assert_eq!(
+            ignored.named.as_deref(),
+            Some("default (leaf) (all 3 ignored)")
+        );
+        assert_eq!(ignored.warning, None);
+
+        let whole = close(&Selection::Bare, 0, 0);
+        assert_eq!(whole.named.as_deref(), Some("default"));
+        assert_eq!(whole.warning, None, "only a hand-typed scope warns");
     }
 }

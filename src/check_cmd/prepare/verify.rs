@@ -73,6 +73,8 @@ pub(crate) fn lane_drift_of(
                 &r.selection,
                 &env_refs,
                 inputs.commands,
+                // The build being repeated has said its warnings.
+                None,
             )
         },
         support,

@@ -8,9 +8,10 @@ use std::path::Path;
 use super::artifacts::ArtifactStream;
 use super::cargo_call::run_check_cargo;
 use super::diagnostics::{
-    owned_build_diagnostics, render_build_diagnostics, stderr_without_manifest_lints,
+    note_build_warnings, owned_build_diagnostics, render_build_diagnostics,
+    stderr_without_manifest_lints,
 };
-use super::report::{cargo_line, note_warning};
+use super::report::cargo_line;
 use super::selection::support_selection_args;
 use crate::build_purpose::requests::SupportRequest;
 use crate::error::DevError;
@@ -204,10 +205,14 @@ pub(super) fn run_sweep_pre_build(
     let stdout = String::from_utf8_lossy(&captured.stdout);
     let stderr = String::from_utf8_lossy(&captured.stderr);
     if captured.success() {
-        let diagnostics = owned_build_diagnostics(console, &stdout, &stderr, owners);
-        if let Some(warnings) = render_build_diagnostics("cargo build", &diagnostics, true) {
-            note_warning(console, &warnings, &sweep.label);
-        }
+        note_build_warnings(
+            console,
+            "cargo build",
+            &sweep.label,
+            &stdout,
+            &stderr,
+            owners,
+        );
         return checked_support_artifacts(&stdout, package);
     }
 

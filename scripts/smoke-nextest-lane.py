@@ -2,7 +2,7 @@
 """Smoke test: the `harness = "nextest"` check lane (brokkr-owned config).
 
 Generates a throwaway workspace under scratch/nextest-lane-smoke and drives
-`brokkr check` through three scenarios:
+`brokkr check` through these scenarios:
 
 1. green: a passing suite, the sweep's `skip` filter honoured -> exit 0;
 2. red: a failing test -> exit 1;
@@ -11,7 +11,13 @@ Generates a throwaway workspace under scratch/nextest-lane-smoke and drives
    mask it) is written into the checkout - brokkr must ignore the file
    entirely, so the run stays red. This is the load-bearing scenario: the
    engine runs under brokkr's synthesized config, and everything the lane
-   runs comes from brokkr.toml.
+   runs comes from brokkr.toml;
+4. gate: a complete claim over a mixed nextest and libtest shape, green with
+   its ledger and red with an orphan without it;
+5. empty: a crate with no tests, and one whose tests are all ignored, pass
+   and are named; an `only` that matches nothing still fails the lane;
+6. warnings: a compiler warning clippy can't see prints on a green run, once;
+7. bench: a `#[bench]` function runs once as a test, and can fail the lane.
 
 Usage, from the brokkr repo root:
 
@@ -131,6 +137,58 @@ retries = 2
 """
 
 
+ONE_LANE_CFG = """\
+project = "brokkr"
+
+[[check]]
+name = "nx"
+harness = "nextest"
+"""
+
+IGNORED_LIB = """\
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[ignore]
+    fn manual() {}
+}
+"""
+
+# `#[bench]` needs a nightly toolchain.
+BENCH_LIB = """\
+#![feature(test)]
+extern crate test;
+
+#[bench]
+fn bench_add(b: &mut test::Bencher) {
+    b.iter(|| 1 + 1);
+}
+"""
+
+UNSEEN_WARNING = """\
+
+#[cfg(not(clippy))]
+pub fn warns() {
+    let unseen_by_clippy = 1;
+}
+"""
+
+
+def expect(name: str, code: int, *wanted: str) -> int:
+    """Run `brokkr check -p nsmoke`; 1 when its exit or its output is wrong.
+    Each wanted text must print exactly once."""
+    proc = subprocess.run(
+        [str(BROKKR), "check", "-p", "nsmoke"], cwd=SMOKE, capture_output=True, text=True
+    )
+    out = proc.stdout + proc.stderr
+    print(out, end="")
+    wrong = [text for text in wanted if out.count(text) != 1]
+    if proc.returncode == code and not wrong:
+        return 0
+    print(f"FAIL {name} scenario: want exit {code}, got {proc.returncode}; not once: {wrong}")
+    return 1
+
+
 def run_check() -> int:
     return subprocess.run([str(BROKKR), "check"], cwd=SMOKE).returncode
 
@@ -198,6 +256,34 @@ def main() -> int:
         print(f"FAIL orphan scenario: want exit 1 with an orphan report, got {proc.returncode}")
         fail = 1
     cfg.write_text(full_cfg)
+
+    # One nextest entry from here on: `lt` filters by name, and no test in
+    # these crates matches it.
+    cfg.write_text(ONE_LANE_CFG)
+
+    print("=== empty: a crate with no tests passes and is named ===")
+    lib.write_text("pub fn untested() {}\n")
+    fail |= expect("empty", 0, "no tests ran in nx (nsmoke)", "`-p nsmoke` ran no tests")
+
+    print("=== empty: every test ignored passes and is named ===")
+    lib.write_text(IGNORED_LIB)
+    fail |= expect("ignored", 0, "no tests ran in nx (nsmoke) (all 1 ignored)")
+
+    print("=== empty: a filter that leaves no work still fails ===")
+    lib.write_text(green_lib)
+    cfg.write_text(ONE_LANE_CFG + 'only = ["matches_nothing"]\n')
+    fail |= expect("filtered", 1, "selected no tests to run")
+    cfg.write_text(ONE_LANE_CFG)
+
+    print("=== warnings: one clippy can't see prints on a green run ===")
+    lib.write_text(IGNORED_LIB + UNSEEN_WARNING)
+    fail |= expect("warning", 0, "unused variable: `unseen_by_clippy`")
+
+    print("=== bench: a benchmark function runs once, and can fail the lane ===")
+    lib.write_text(BENCH_LIB)
+    fail |= expect("bench", 0, "test: 1 passed (1 sweep)")
+    lib.write_text(BENCH_LIB.replace("1 + 1);", '1 + 1);\n    panic!("bench ran");'))
+    fail |= expect("bench-fails", 1, "1 of 1 finished test failed", "bench ran")
 
     if fail == 0:
         print("smoke-nextest-lane: all scenarios passed")

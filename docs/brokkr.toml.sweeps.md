@@ -258,7 +258,7 @@ so their destructors don't run and whatever they made on disk stays, and the
 tests not yet started get no verdict.
 
 With `fail_fast = false` the lane runs every selected test and reports every
-failure:
+failure. A failed sweep still ends the test phase, so later sweeps don't run:
 
 ```toml
 [[check]]
@@ -268,8 +268,9 @@ fail_fast = false
 ```
 
 A test that exceeds the 20s cap ends the lane either way. Without fail-fast
-the tests in flight at that point finish, each under its own cap, and brokkr
-starts no more, except that one the engine had already queued may still run.
+the tests in flight at that point finish, each under its own cap, and the lane
+stops starting new ones. Tests the engine had already queued may still run.
+An interrupt or a phase ceiling kills the tests in flight in both modes.
 
 ### doc_only
 
@@ -608,8 +609,8 @@ and `feature_unification`. It also takes `when` (see when below). These keys
 are unknown and a load error:
 
 - every test-shaping key: `tests`, `lib_tests`, `exclude_tests`, `skip`,
-  `only`, `curated`, `parallel`, `harness`, `doc_only`, `build_packages` and
-  `test_exclude_packages`
+  `only`, `curated`, `parallel`, `harness`, `fail_fast`, `doc_only`,
+  `build_packages` and `test_exclude_packages`
 - `profile_required`, since no command overrides a lint sweep's profile
 
 The entry is the whole shape. No profile references a lint sweep, and no

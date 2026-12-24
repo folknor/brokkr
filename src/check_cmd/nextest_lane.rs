@@ -65,6 +65,10 @@ brokkr_policy::declare! {
         "Nextest test ceiling termination grace";
         const NEXTEST_MAX_FAILURES: Count(usize) = 1;
         "Nextest failures before a fail-fast lane stops";
+        /// Held in memory until the verdict, where the run log and the
+        /// live report have every byte already.
+        pub(super) const FAILED_TEST_OUTPUT_BYTES: Bytes = 32 * 1024 * 1024;
+        "Failed test output kept for the closing report";
     }
 }
 
@@ -100,9 +104,10 @@ use nextest_runner::{
 use super::artifacts::{
     ArtifactStream, TestBinary, drop_excluded, parse_test_binaries, refuse_stale_exclusions,
 };
-use super::cargo_call::run_check_cargo;
+use super::cargo_call::{TestBuild, launch_failure, run_test_build};
+use super::diagnostics::note_build_warnings;
 use super::prepare::{Digests, LaneEnv, LaneInputs, PreparedBinary, PreparedLane};
-use super::report::{announce_sweep, cargo_line};
+use super::report::{UnitCounts, announce_sweep, cargo_line, close_passing_unit};
 use super::reporter::describe_sweep;
 use super::selection::{
     Attempt, CargoSelectionPurpose, ForwardedArgs, cargo_selection_args,
@@ -111,10 +116,11 @@ use super::selection::{
 use super::watchdog::current_phase;
 use super::{BinaryUnit, LaneTap, TestTiming};
 use crate::error::DevError;
-use crate::output::{self, ConsoleSession};
+use crate::output::ConsoleSession;
 use crate::profile::PlannedSweep;
 use crate::test_runner;
-use disposition::{Disposition, classify};
+use disposition::{Disposition, LaneInventory, LaneWork, classify};
+use nextest_metadata::RustTestKind;
 
 /// The linked nextest-runner version from the embedded dependency resolution.
 /// The manifest requirement may admit updates, so only the lock identifies
@@ -157,6 +163,8 @@ pub(crate) struct NextestPrepared {
     double_spawn: DoubleSpawnInfo,
     version_env_vars: VersionEnvVars,
     per_test_timeout: std::time::Duration,
+    /// What the listing holds, by the engine's verdicts.
+    inventory: LaneInventory,
     /// nextest binary id -> unit, through the artifact index: how the engine's
     /// events are attributed.
     by_id: HashMap<String, BinaryUnit>,
@@ -405,16 +413,6 @@ fn build_nextest_shape(
         None => build_platforms.host.platform.triple_str().to_owned(),
     };
 
-    let report_launch = |command: &str, e: DevError| {
-        if !matches!(e, DevError::Interrupted) {
-            DevError::ReportedDiagnostic(console.report_errors([
-                format!("sweep '{label}' could not be prepared: {e}"),
-                format!("failing command: {command}"),
-            ]))
-        } else {
-            e
-        }
-    };
     let metadata_query = crate::cargo::metadata::Query {
         platform: Some(triple),
         all_features: true,
@@ -429,7 +427,7 @@ fn build_nextest_shape(
         &env_refs,
         current_phase(),
     )
-    .map_err(|e| report_launch(&metadata_command, e))?;
+    .map_err(|e| launch_failure(console, label, &metadata_command, e))?;
     let metadata_json = metadata
         .raw_json()
         .ok_or_else(|| DevError::Internal("cargo metadata snapshot kept no JSON".into()))?
@@ -438,32 +436,31 @@ fn build_nextest_shape(
     // The build is brokkr's: the same compile-shape argv every other lane
     // uses, streamed into nextest's builder so the artifact facts (binary
     // ids, build meta, dylib paths) are nextest's own reading of it.
-    let mut args: Vec<String> = vec![
-        "test".into(),
-        "--no-run".into(),
-        "--message-format=json".into(),
-    ];
-    args.extend(selection.iter().cloned());
-    let command = output::CommandLine::cargo(project_root, &args)
-        .with_environment(env_refs.iter().map(|&(key, _)| key), &[]);
-    cargo_line(console, inputs.commands, &command);
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let build = run_check_cargo(console, &arg_refs, project_root, &env_refs)
-        .map_err(|e| report_launch(&command, e))?;
-    if !build.success() {
-        let failed = format!("sweep '{label}' could not be prepared: build failed");
-        // Keep the compiler report and Cargo stderr together for preparation
-        // replay. Warning events go directly to the console, outside capture.
-        let mut lines = vec![failed, format!("failing command: {command}")];
-        lines.extend(crate::build::compiler_errors(console, &build.stdout));
-        lines.push(String::from_utf8_lossy(&build.stderr).into_owned());
-        return Err(DevError::ReportedDiagnostic(console.report_errors(lines)));
-    }
+    let TestBuild {
+        command,
+        stdout,
+        stderr,
+    } = run_test_build(
+        console,
+        project_root,
+        &selection,
+        &env_refs,
+        inputs.commands,
+        Some(label),
+    )?;
     // Cargo exited 0; did it actually say anything? Without a `build-finished`
     // record this stdout is not cargo's artifact stream, and an empty case set
     // read from it would be accepted as an empty selection.
-    require_build_finished(&build.stdout, &command)?;
-    let stdout = String::from_utf8_lossy(&build.stdout).into_owned();
+    require_build_finished(&stdout, &command)?;
+    // The engine runs the binaries, so no later cargo run says these.
+    note_build_warnings(
+        console,
+        "cargo test",
+        label,
+        &stdout,
+        &stderr,
+        inputs.owners,
+    );
     Ok(NextestBuilt {
         selection,
         test_name: test_name.map(str::to_owned),
@@ -605,21 +602,18 @@ pub(super) fn assemble_nextest_lane(
     )
     .map_err(|e| DevError::Build(format!("nextest listing failed: {e}")))?;
 
-    if test_list.run_count() == 0 {
-        return Err(DevError::Config(format!(
-            "test {label}: nextest selected no tests to run ({} listed, 0 selected) - the \
-             sweep's filters selected no work; treat as a wrong-run.",
-            test_list.test_count()
-        )));
-    }
-
     // Keep the entire typed selection. A cap here would change which tests
     // the configured lane can run, and an inventory prefix cannot certify it.
     // The engine's per-testcase verdicts, onto brokkr's units. `Selected` is
     // the only executing verdict; `Ignored` already encodes the
     // include-ignored policy; a verdict the ledger has no policy for refuses
     // the lane - an unaudited reason cannot be accounted.
-    let mut selected: BTreeMap<BinaryUnit, (Vec<String>, BTreeSet<String>)> = BTreeMap::new();
+    let mut inventory = LaneInventory {
+        binaries: lane_binaries.len(),
+        skipped_binaries: test_list.skip_counts().skipped_binaries,
+        ..LaneInventory::default()
+    };
+    let mut listed: BTreeMap<BinaryUnit, ListedNames> = BTreeMap::new();
     for t in test_list.iter_tests() {
         let id = t.id().binary_id.to_string();
         let test = t.id().test_name.to_string();
@@ -628,20 +622,57 @@ pub(super) fn assemble_nextest_lane(
                 "the engine listed binary {id}, which the build's artifact stream does not hold"
             )));
         };
-        let slot = selected.entry(unit.clone()).or_default();
-        match classify(&t.test_info.filter_match) {
-            Disposition::Selected => slot.0.push(test),
-            Disposition::Ignored => {
-                slot.0.push(test.clone());
-                slot.1.insert(test);
+        let ignored = match classify(&t.test_info.filter_match) {
+            Disposition::Selected => {
+                inventory.runnable += 1;
+                false
             }
-            Disposition::Unmatched => {}
+            Disposition::Ignored if names_admit(sweep, test_name, &unit.package, &test) => {
+                inventory.ignored += 1;
+                true
+            }
+            Disposition::Ignored => {
+                inventory.unmatched_ignored += 1;
+                continue;
+            }
+            Disposition::Unmatched => {
+                inventory.unmatched += 1;
+                continue;
+            }
             Disposition::Unclassified => {
                 return Err(DevError::Build(format!(
                     "the engine reported a filter verdict brokkr has no policy for on {id}::{test} - \
                      an unaudited reason cannot be accounted, so the lane refuses."
                 )));
             }
+        };
+        let names = listed.entry(unit.clone()).or_default();
+        // The engine runs a `#[bench]` function as a test: libtest without
+        // `--bench` calls its body once. It runs and can fail the lane, but
+        // the claim is about tests, as on the libtest lanes.
+        if t.test_info.kind.as_ref() == Some(&RustTestKind::BENCH) {
+            names.benchmarks.push(test);
+            continue;
+        }
+        if ignored {
+            names.ignored.insert(test.clone());
+        }
+        names.selected.push(test);
+    }
+    match inventory.work() {
+        LaneWork::Runnable | LaneWork::Empty => {}
+        LaneWork::FilteredOut => {
+            return Err(DevError::Config(format!(
+                "test {label}: nextest selected no tests to run ({} listed, 0 selected) - the \
+                 sweep's filters selected no work; treat as a wrong-run.",
+                test_list.test_count()
+            )));
+        }
+        LaneWork::NoBinaries => {
+            return Err(DevError::Config(format!(
+                "test {label}: the build produced no test binaries, so nextest has nothing to \
+                 run; treat as a wrong-run."
+            )));
         }
     }
     let mut binaries = Vec::new();
@@ -652,17 +683,16 @@ pub(super) fn assemble_nextest_lane(
         // matching only an excluded target must read as dead. Its pairs stay
         // in the shape's universe, audited as not run.
         let unit = BinaryUnit::of(b);
-        let (names, ignored) = selected.remove(&unit).unwrap_or_default();
+        let names = listed.remove(&unit).unwrap_or_default();
         let hash = digests.of(&b.executable, crate::test_runner::HashSite::Nextest)?;
-        // No benchmarks: the engine never runs `#[bench]` functions in test mode.
         binaries.push(PreparedBinary {
             binary: b.clone(),
             unit,
             hash,
             unlisted: None,
-            selected: names,
-            ignored,
-            benchmarks: Vec::new(),
+            selected: names.selected,
+            ignored: names.ignored,
+            benchmarks: names.benchmarks,
             // A lane listing is never existence evidence on the engine path:
             // a package-scoped filterset reports a whole suite as skipped
             // with no testcases (see nextest.rs), so its filters stay unknown
@@ -679,6 +709,7 @@ pub(super) fn assemble_nextest_lane(
             double_spawn,
             version_env_vars,
             per_test_timeout: ceiling,
+            inventory,
             by_id,
         },
         selection,
@@ -687,6 +718,28 @@ pub(super) fn assemble_nextest_lane(
         runtime_fingerprint: artifacts.runtime_fingerprint,
         test_name: test_name.map(str::to_owned),
     })
+}
+
+/// The names the engine listed in one binary and the lane admits.
+#[derive(Default)]
+struct ListedNames {
+    selected: Vec<String>,
+    /// The `#[ignore]`d names among `selected`.
+    ignored: BTreeSet<String>,
+    benchmarks: Vec<String>,
+}
+
+/// Whether the lane's name filters admit `test`. Asked only about an ignored
+/// test, whose verdict from the engine says nothing about them.
+fn names_admit(sweep: &PlannedSweep, test_name: Option<&str>, package: &str, test: &str) -> bool {
+    let filters = &sweep.filters;
+    let mut wanted = filters
+        .only()
+        .map(|filter| filter.pattern.as_str())
+        .chain(test_name)
+        .peekable();
+    (wanted.peek().is_none() || wanted.any(|pattern| test.contains(pattern)))
+        && !filters.skips().any(|skip| skip.matches(package, test))
 }
 
 /// What the engine lane's assembly hands preparation: the engine payload
@@ -711,7 +764,8 @@ pub(super) struct NextestAssembly {
 }
 
 /// Run one prepared `harness = "nextest"` sweep. Returns `Ok(false)` for an
-/// ordinary failed test run. A per-test timeout is an `Err` so the phase
+/// ordinary failed test run. A lane with nothing to run passes without
+/// starting the engine, which reads a run of no tests as a failure. A per-test timeout is an `Err` so the phase
 /// records and reports the run-wide stop rather than an ordinary red sweep.
 pub(super) fn run_nextest_sweep(
     console: &ConsoleSession,
@@ -751,13 +805,43 @@ pub(super) fn run_nextest_sweep(
         )));
     };
     let policy = run::EnginePolicy { threads, fail_fast };
-    run::run_nextest_engine(console, &sweep.label, policy, np, tap, timings)
+    let passed = match np.inventory.work() {
+        LaneWork::Runnable => {
+            let ran = run::run_nextest_engine(
+                console,
+                &sweep.label,
+                policy,
+                np,
+                tap,
+                timings,
+                &run::observed_stop,
+            )?;
+            match ran {
+                Some(passed) => passed,
+                None => return Ok(false),
+            }
+        }
+        // Assembly refused the other two.
+        LaneWork::Empty | LaneWork::FilteredOut | LaneWork::NoBinaries => 0,
+    };
+    close_passing_unit(
+        console,
+        &sweep.label,
+        None,
+        attempt.selection(),
+        UnitCounts {
+            passed,
+            ignored: np.inventory.ignored,
+            filtered_out: np.inventory.filtered_out(),
+        },
+    );
+    Ok(true)
 }
 
 /// A successful cargo status alone cannot establish which binaries were built.
 /// Both execution and coverage enumeration need the completed artifact stream.
-fn require_build_finished(stdout: &[u8], command: &str) -> Result<(), DevError> {
-    let (_, _, complete) = parse_test_binaries(&String::from_utf8_lossy(stdout));
+fn require_build_finished(stdout: &str, command: &str) -> Result<(), DevError> {
+    let (_, _, complete) = parse_test_binaries(stdout);
     if complete {
         return Ok(());
     }
@@ -771,8 +855,11 @@ fn require_build_finished(stdout: &[u8], command: &str) -> Result<(), DevError> 
 mod nextest_lane_tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use crate::check_cmd::TerminationCause;
     use crate::check_cmd::prepare::{NO_UNIVERSE_SELECTORS, PreparedResolution, verify_lane_with};
+    use crate::check_cmd::{
+        AccountingPlan, FeatureOracle, Inventory, LaneIdx, LaneKind, LaneRecord, PhaseSelection,
+        SelectionPhase, TerminationCause, reconcile, shape_id,
+    };
     use crate::test_runner::hash_file;
 
     fn planned(declaration: crate::profile::SweepDecl) -> PlannedSweep {
@@ -796,11 +883,11 @@ mod nextest_lane_tests {
     fn artifact_stream_requires_build_finished() {
         let command = "(cd -- /tree && cargo test --no-run)";
         for invalid in [
-            br#"{"reason":"compiler-artifact"}"#.as_slice(),
-            br#"{"reason":"build-finished","success":false}"#,
-            br#"{"reason":"build-finished","success":"true"}"#,
-            br#"{"nested":{"reason":"build-finished","success":true}}"#,
-            b"{\"reason\":\"compiler-artifact\"}\n{\"reason\":\"build-finished\",\"success\":true}",
+            r#"{"reason":"compiler-artifact"}"#,
+            r#"{"reason":"build-finished","success":false}"#,
+            r#"{"reason":"build-finished","success":"true"}"#,
+            r#"{"nested":{"reason":"build-finished","success":true}}"#,
+            "{\"reason\":\"compiler-artifact\"}\n{\"reason\":\"build-finished\",\"success\":true}",
         ] {
             let err = require_build_finished(invalid, command).unwrap_err();
             let message = err.to_string();
@@ -810,7 +897,7 @@ mod nextest_lane_tests {
             );
             assert!(message.contains(command), "{message}");
         }
-        let complete = br#" { "success": true, "reason": "build-finished" } "#;
+        let complete = r#" { "success": true, "reason": "build-finished" } "#;
         assert!(require_build_finished(complete, command).is_ok());
     }
 
@@ -887,9 +974,12 @@ mod nextest_lane_tests {
     /// emit, and that target's executable - a shell script that lists `tests`
     /// and acts on the one it is asked to run by name: `slow` sleeps far past
     /// any ceiling, `bad` fails with a message of several lines, `leak`
-    /// passes and leaves a process holding its output, any other passes.
+    /// passes and leaves a process holding its output, `dies` creates
+    /// [`started_marker`] and is then killed by SIGKILL, any other passes. A
+    /// name starting `ignored` is listed as `#[ignore]`d, and one starting
+    /// `bench` or `ignored_bench` as a benchmark function.
     /// Everything the engine reads, with no cargo involved.
-    fn engine_fixture(root: &Path, tests: &[&str]) -> (String, String) {
+    pub(super) fn engine_fixture(root: &Path, tests: &[&str]) -> (String, String) {
         use std::os::unix::fs::PermissionsExt as _;
         let pkg = root.join("core");
         let deps = root.join("target/debug/deps");
@@ -901,23 +991,36 @@ mod nextest_lane_tests {
         )
         .unwrap();
         let exe = deps.join("suite-1");
-        let listing: String = tests
-            .iter()
-            .map(|test| format!("echo '{test}: test'; "))
-            .collect();
+        let listing = |only_ignored: bool| -> String {
+            tests
+                .iter()
+                .filter(|test| !only_ignored || test.starts_with("ignored"))
+                .map(|test| {
+                    let name = test.strip_prefix("ignored_").unwrap_or(test);
+                    let kind = if name.starts_with("bench") {
+                        "benchmark"
+                    } else {
+                        "test"
+                    };
+                    format!("echo '{test}: {kind}'; ")
+                })
+                .collect()
+        };
+        let (all, ignored) = (listing(false), listing(true));
         std::fs::write(
             &exe,
             format!(
                 "#!/bin/sh\n\
                  case \"$*\" in\n\
-                 *--list*--ignored*) exit 0 ;;\n\
-                 *--list*) {listing}exit 0 ;;\n\
+                 *--list*--ignored*) {ignored}exit 0 ;;\n\
+                 *--list*) {all}exit 0 ;;\n\
                  esac\n\
                  case \"$*\" in\n\
                  *slow*) sleep 30 ;;\n\
                  *bad*) echo 'printed by the test'\n\
                  echo 'panicked: first line' >&2; echo 'second line' >&2; exit 101 ;;\n\
                  *leak*) sleep 2 & ;;\n\
+                 *dies*) : > \"$0.started\"; sleep 0.5; kill -9 $$ ;;\n\
                  esac\n\
                  exit 0\n"
             ),
@@ -945,29 +1048,59 @@ mod nextest_lane_tests {
         (metadata, stream)
     }
 
-    /// Run `tests` through the REAL engine one at a time. Returns the lane's
-    /// result, its run log, its tap and its timing list's names.
-    fn run_engine_lane(
-        name: &str,
+    fn sweep_with(filters: crate::profile::LaneFilters) -> PlannedSweep {
+        planned(crate::profile::SweepDecl {
+            label: "engine".into(),
+            lane_exec: crate::profile::LaneExec::Nextest {
+                threads: Some(1),
+                fail_fast: true,
+            },
+            filters,
+            ..Default::default()
+        })
+    }
+
+    fn name_filter(kind: crate::profile::FilterKind, pattern: &str) -> crate::profile::LaneFilters {
+        crate::profile::LaneFilters {
+            filters: vec![crate::profile::Filter {
+                kind,
+                pattern: pattern.into(),
+                package: None,
+                origin: crate::profile::FilterOrigin::Entry("engine".into()),
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// Assemble a lane over `tests` with the REAL engine's listing.
+    fn assemble(
+        console: &ConsoleSession,
+        root: &Path,
         tests: &[&str],
-        fail_fast: bool,
-    ) -> (Result<bool, DevError>, String, LaneTap, Vec<String>) {
-        let console = crate::output::ConsoleSession::new();
-        let root = crate::test_scratch::SCRATCH.dir("nextest_lane", name);
-        let (metadata, stream) = engine_fixture(&root, tests);
-        let log = root.join("run.log");
-        console.open_run_log(std::fs::File::create(&log).unwrap());
+        sweep: &PlannedSweep,
+    ) -> Result<NextestAssembly, DevError> {
+        let (metadata, stream) = engine_fixture(root, tests);
+        assemble_built(console, root, &metadata, &stream, sweep)
+    }
+
+    fn assemble_built(
+        console: &ConsoleSession,
+        root: &Path,
+        metadata: &str,
+        stream: &str,
+        sweep: &PlannedSweep,
+    ) -> Result<NextestAssembly, DevError> {
         let owners = crate::diagnostic::OwnerIndex::from_metadata_at(
-            &root,
-            &root,
+            root,
+            root,
             &std::collections::HashMap::new(),
             &std::collections::HashMap::new(),
         );
         let inputs = LaneInputs {
             project: None,
-            project_root: &root,
-            state_root: &root,
-            target_dir: &root,
+            project_root: root,
+            state_root: root,
+            target_dir: root,
             allow_flags: &[],
             owners: &owners,
             commands: false,
@@ -975,25 +1108,62 @@ mod nextest_lane_tests {
             doctests: false,
             universe_selectors: &NO_UNIVERSE_SELECTORS,
         };
-        let assembled = assemble_nextest_lane(
-            &console,
+        assemble_nextest_lane(
+            console,
             &inputs,
-            &planned(crate::profile::SweepDecl {
-                label: "engine".into(),
-                ..Default::default()
-            }),
+            sweep,
             vec!["-p".into(), "core".into()],
             &LaneEnv::default(),
             &NextestBuild {
-                metadata_json: &metadata,
-                stdout: &stream,
+                metadata_json: metadata,
+                stdout: stream,
                 test_name: None,
-                build_platforms: build_platforms(&console, &root, &[], None).unwrap(),
+                build_platforms: build_platforms(console, root, &[], None)?,
                 ceiling: std::time::Duration::from_secs(1),
             },
             Digests::READ,
         )
-        .unwrap();
+    }
+
+    /// What a `dies` fixture test creates once it is running.
+    pub(super) fn started_marker(root: &Path) -> std::path::PathBuf {
+        root.join("target/debug/deps/suite-1.started")
+    }
+
+    /// [`run_engine_lane_until`] with a run nothing stops.
+    pub(super) fn run_engine_lane(
+        name: &str,
+        tests: &[&str],
+        fail_fast: bool,
+    ) -> (
+        Result<Option<usize>, DevError>,
+        String,
+        LaneTap,
+        Vec<String>,
+    ) {
+        run_engine_lane_until(name, tests, fail_fast, &|_| None)
+    }
+
+    /// Run `tests` through the REAL engine one at a time, asking `stop` with
+    /// the fixture's root whether brokkr wants the run stopped. Returns the
+    /// lane's result, its run log, its tap and its timing list's names.
+    pub(super) fn run_engine_lane_until(
+        name: &str,
+        tests: &[&str],
+        fail_fast: bool,
+        stop: &(dyn Fn(&Path) -> Option<TerminationCause> + Sync),
+    ) -> (
+        Result<Option<usize>, DevError>,
+        String,
+        LaneTap,
+        Vec<String>,
+    ) {
+        let console = crate::output::ConsoleSession::new();
+        let root = crate::test_scratch::SCRATCH.dir("nextest_lane", name);
+        let log = root.join("run.log");
+        console.open_run_log(std::fs::File::create(&log).unwrap());
+        let sweep = sweep_with(crate::profile::LaneFilters::default());
+        let assembled = assemble(&console, &root, tests, &sweep).unwrap();
         let tap = LaneTap::new(0);
         let mut timings = Vec::new();
         let result = run::run_nextest_engine(
@@ -1006,84 +1176,162 @@ mod nextest_lane_tests {
             &assembled.engine,
             &tap,
             Some(&mut timings),
+            &|| stop(&root),
         );
         console.close_run_log();
         let timed = timings.into_iter().map(|t| t.name).collect();
         (result, std::fs::read_to_string(log).unwrap(), tap, timed)
     }
 
-    /// A lane without fail-fast reports every failure: each one's whole
-    /// output where it happened and its name again in the closing roster,
-    /// with passes in the log only and every test timed.
+    /// Run a whole sweep over `tests` as the test phase does, with `-p core`.
+    /// Returns its result and its run log.
+    fn run_sweep(name: &str, tests: &[&str]) -> (Result<bool, DevError>, String, PreparedLane) {
+        let console = crate::output::ConsoleSession::new();
+        let root = crate::test_scratch::SCRATCH.dir("nextest_lane", name);
+        let log = root.join("run.log");
+        console.open_run_log(std::fs::File::create(&log).unwrap());
+        let sweep = sweep_with(crate::profile::LaneFilters::default());
+        let assembled = assemble(&console, &root, tests, &sweep).unwrap();
+        let prepared = PreparedLane::from_nextest(&LaneEnv::default(), &sweep, assembled);
+        let selection = PhaseSelection::for_check(
+            &console,
+            SelectionPhase::Test,
+            std::slice::from_ref(&sweep),
+            &["core".to_owned()],
+            &FeatureOracle::unavailable(),
+        )
+        .unwrap();
+        let attempt = selection.attempt(LaneIdx::new(0)).unwrap();
+        let tap = LaneTap::new(0);
+        let result = run_nextest_sweep(&console, &sweep, attempt, &prepared, &tap, false, None);
+        console.close_run_log();
+        (result, std::fs::read_to_string(log).unwrap(), prepared)
+    }
+
+    /// A suite with nothing to run passes without starting the engine, and
+    /// says so. The hand-typed `-p` warns when the package holds no test.
     #[test]
-    fn without_fail_fast_every_failure_is_reported() {
-        let (result, log, tap, timed) =
-            run_engine_lane("runs_on", &["bad_a", "bad_b", "good", "leak"], false);
-        assert!(!result.unwrap(), "{log}");
-        assert!(tap.decisive_termination().is_none(), "nothing was stopped");
-        for test in ["bad_a", "bad_b"] {
-            let line = format!("FAIL core [test suite]::{test} (");
-            assert_eq!(log.matches(&line).count(), 2, "{log}");
+    fn a_suite_with_nothing_to_run_passes_and_is_named() {
+        let (result, log, prepared) = run_sweep("empty", &[]);
+        assert!(result.unwrap(), "{log}");
+        assert!(
+            log.contains("test engine (core): 0 passed, 0 ignored, 0 filtered out"),
+            "{log}"
+        );
+        assert!(log.contains("`-p core` ran no tests"), "{log}");
+        let binaries = &prepared.resolutions[0].binaries;
+        assert_eq!(binaries.len(), 1, "the binary stays in the plan");
+        assert!(binaries[0].selected.is_empty());
+
+        let (result, log, prepared) = run_sweep("all_ignored", &["ignored_a", "ignored_b"]);
+        assert!(result.unwrap(), "{log}");
+        assert!(
+            log.contains("test engine (core): 0 passed, 2 ignored, 0 filtered out"),
+            "{log}"
+        );
+        assert!(!log.contains("ran no tests"), "{log}");
+        assert_eq!(prepared.resolutions[0].binaries[0].ignored.len(), 2);
+    }
+
+    /// The plan an empty lane leaves, and the two records it journals, hold
+    /// the green invariant.
+    #[test]
+    fn an_empty_lane_is_accounted_green() {
+        use crate::check_cmd::JournalRecord;
+        let sweep = sweep_with(crate::profile::LaneFilters::default());
+        let mut lane = LaneRecord::empty(
+            LaneIdx::new(0),
+            sweep.label.clone(),
+            LaneKind::Nextest,
+            shape_id(&sweep),
+        );
+        lane.inventory = Inventory::Prepared {
+            executions: Vec::new(),
+            ignored_selected: Vec::new(),
+            outside_claim: Vec::new(),
+            artifacts: Vec::new(),
+            unlisted: Vec::new(),
+        };
+        let plan = AccountingPlan {
+            complete: true,
+            lanes: vec![lane],
+            ..AccountingPlan::default()
+        };
+        let records = [
+            JournalRecord::LaneStarted { lane: 0 },
+            JournalRecord::LaneFinished {
+                lane: 0,
+                passed: true,
+            },
+            JournalRecord::Closed,
+        ];
+        assert!(reconcile(&plan, &records, true, Vec::new()).green());
+    }
+
+    /// Filters that leave no work refuse the lane, however the rest of the
+    /// suite reads: a runnable test filtered away, or an ignored one no
+    /// filter names.
+    #[test]
+    fn filters_that_leave_no_work_refuse_the_lane() {
+        use crate::profile::FilterKind;
+        let console = &crate::output::ConsoleSession::new();
+        let only = || sweep_with(name_filter(FilterKind::Only, "absent"));
+        let cases: [(&str, &[&str]); 3] = [
+            ("only_runnable", &["a", "b"]),
+            ("only_mixed", &["a", "ignored_b"]),
+            ("only_ignored", &["ignored_a"]),
+        ];
+        for (name, tests) in cases {
+            let root = crate::test_scratch::SCRATCH.dir("nextest_lane", name);
+            let err = assemble(console, &root, tests, &only()).err().unwrap();
+            assert!(err.to_string().contains("selected no tests"), "{err}");
         }
-        assert_eq!(log.matches("[error]   second line\n").count(), 2, "{log}");
-        assert_eq!(log.matches("printed by the test").count(), 2, "{log}");
-        assert!(log.contains("exited with code 101"), "{log}");
-        // The pass is narration; the leak is a warning a green run prints.
-        assert!(
-            log.contains("[run]     PASS core [test suite]::good ("),
-            "{log}"
-        );
-        assert!(log.contains(" LEAK core [test suite]::leak ("), "{log}");
-        assert!(
-            log.contains("test engine: 2 of 4 finished tests failed\n"),
-            "{log}"
-        );
-        assert!(
-            log.trim_end()
-                .lines()
-                .last()
-                .unwrap()
-                .contains("  FAIL core [test suite]::bad_b"),
-            "{log}"
-        );
-        assert_eq!(timed, ["bad_a", "bad_b", "good", "leak"]);
+        let root = crate::test_scratch::SCRATCH.dir("nextest_lane", "only_empty");
+        let empty = assemble(console, &root, &[], &only()).unwrap();
+        assert_eq!(empty.engine.inventory.work(), LaneWork::Empty);
     }
 
-    /// The default stops at the first failure and says what it left out.
+    /// An ignored test the name filters reject is filtered out, as libtest
+    /// counts it, though the engine calls it ignored.
     #[test]
-    fn fail_fast_names_the_failure_and_counts_the_rest() {
-        let (result, log, tap, _) = run_engine_lane("stops", &["bad_a", "good_b", "good_c"], true);
-        assert!(!result.unwrap(), "{log}");
-        assert_eq!(
-            tap.decisive_termination().map(|t| t.cause),
-            Some(TerminationCause::FailFast)
-        );
-        assert!(log.contains("second line"), "{log}");
-        assert!(
-            log.contains("test engine: 1 of 1 finished test failed, 2 not run\n"),
-            "{log}"
-        );
+    fn an_ignored_test_outside_the_filters_is_filtered_out() {
+        let console = &crate::output::ConsoleSession::new();
+        let root = crate::test_scratch::SCRATCH.dir("nextest_lane", "ignored_filtered");
+        let sweep = sweep_with(name_filter(crate::profile::FilterKind::Skip, "slow"));
+        let lane = assemble(
+            console,
+            &root,
+            &["fast", "ignored_live", "ignored_slow", "slow"],
+            &sweep,
+        )
+        .unwrap();
+        let inventory = lane.engine.inventory;
+        assert_eq!((inventory.runnable, inventory.ignored), (1, 1));
+        assert_eq!(inventory.filtered_out(), 2);
+        assert_eq!(lane.binaries[0].selected, ["fast", "ignored_live"]);
+        assert_eq!(lane.binaries[0].ignored.len(), 1);
     }
 
-    /// Running on after failures never means running on after the cap: a
-    /// timeout still ends the lane as a per-test stop. The engine may have
-    /// one test queued when it is told, so at most one more runs.
+    /// A benchmark function runs once, as a test would, and stays outside the
+    /// lane's claim. One that fails still fails the lane.
     #[test]
-    fn without_fail_fast_the_cap_still_ends_the_lane() {
-        let (result, log, tap, _) = run_engine_lane(
-            "cap",
-            &["bad_a", "slow", "tail_a", "tail_b", "tail_c"],
-            false,
-        );
-        assert!(matches!(result, Err(DevError::ReportedDiagnostic(_))));
+    fn benchmarks_run_outside_the_claim() {
+        let console = &crate::output::ConsoleSession::new();
+        let root = crate::test_scratch::SCRATCH.dir("nextest_lane", "bench_claim");
+        let sweep = sweep_with(crate::profile::LaneFilters::default());
+        let tests = ["a", "bench_parse", "ignored_bench_slow"];
+        let lane = assemble(console, &root, &tests, &sweep).unwrap();
+        assert_eq!(lane.binaries[0].selected, ["a"]);
+        assert!(lane.binaries[0].ignored.is_empty());
         assert_eq!(
-            tap.decisive_termination().map(|t| t.cause),
-            Some(TerminationCause::PerTestDeadline)
+            lane.binaries[0].benchmarks,
+            ["bench_parse", "ignored_bench_slow"]
         );
-        assert!(log.contains("FAIL core [test suite]::bad_a"), "{log}");
-        assert!(log.contains("exceeded its time budget"), "{log}");
-        assert!(log.matches("PASS core").count() <= 1, "{log}");
-        assert!(!log.contains("nextest run failed to execute"), "{log}");
+
+        let (result, log, _, _) = run_engine_lane("bench_only", &["bench_parse"], true);
+        assert_eq!(result.unwrap(), Some(1), "{log}");
+        let (result, log, _, _) = run_engine_lane("bench_fails", &["bench_bad"], true);
+        assert_eq!(result.unwrap(), None, "{log}");
     }
 
     /// Wiring through the REAL engine: a test that blows the engine's
@@ -1095,47 +1343,12 @@ mod nextest_lane_tests {
     /// preparation cannot substitute another selection's environment. Each
     /// lane runs from the record preparation builds out of the assembly.
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn a_real_engine_run_reports_its_timeout() {
         let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::SCRATCH.dir("nextest_lane", "real_engine");
         let (metadata, stream) = engine_fixture(&root, &["fast", "slow"]);
-        let owners = crate::diagnostic::OwnerIndex::from_metadata_at(
-            &root,
-            &root,
-            &std::collections::HashMap::new(),
-            &std::collections::HashMap::new(),
-        );
-        let inputs = LaneInputs {
-            project: None,
-            project_root: &root,
-            state_root: &root,
-            target_dir: &root,
-            allow_flags: &[],
-            owners: &owners,
-            commands: false,
-            certifying: false,
-            doctests: false,
-            universe_selectors: &NO_UNIVERSE_SELECTORS,
-        };
         let assemble = |sweep: &PlannedSweep| {
-            assemble_nextest_lane(
-                console,
-                &inputs,
-                sweep,
-                vec!["-p".into(), "core".into()],
-                &LaneEnv::default(),
-                &NextestBuild {
-                    metadata_json: &metadata,
-                    stdout: &stream,
-                    test_name: None,
-                    build_platforms: build_platforms(console, &root, &[], None).unwrap(),
-                    // One second: the cap the synthesized config carries.
-                    ceiling: std::time::Duration::from_secs(1),
-                },
-                Digests::READ,
-            )
-            .unwrap()
+            assemble_built(console, &root, &metadata, &stream, sweep).unwrap()
         };
 
         // Both tests listed; the slow one runs into the cap.
@@ -1163,7 +1376,8 @@ mod nextest_lane_tests {
         let np = prepared.nextest.as_ref().expect("an engine lane");
         let tap = LaneTap::new(0);
         let timed_out =
-            run::run_nextest_engine(console, "engine", policy, np, &tap, None).unwrap_err();
+            run::run_nextest_engine(console, "engine", policy, np, &tap, None, &|| None)
+                .unwrap_err();
         assert!(matches!(timed_out, DevError::ReportedDiagnostic(_)));
         assert_eq!(
             tap.decisive_termination().map(|t| t.cause),
@@ -1210,9 +1424,10 @@ mod nextest_lane_tests {
             quick.nextest.as_ref().unwrap(),
             &LaneTap::new(0),
             None,
+            &|| None,
         )
         .unwrap();
-        assert!(passed);
+        assert_eq!(passed, Some(1));
     }
 
     /// `exclude_tests` reaches the REAL engine's filterset: excluding the one
@@ -1223,51 +1438,15 @@ mod nextest_lane_tests {
         let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::SCRATCH.dir("nextest_lane", "exclusion");
         let (metadata, stream) = engine_fixture(&root, &["fast", "slow"]);
-        let owners = crate::diagnostic::OwnerIndex::from_metadata_at(
-            &root,
-            &root,
-            &std::collections::HashMap::new(),
-            &std::collections::HashMap::new(),
-        );
-        let inputs = LaneInputs {
-            project: None,
-            project_root: &root,
-            state_root: &root,
-            target_dir: &root,
-            allow_flags: &[],
-            owners: &owners,
-            commands: false,
-            certifying: false,
-            doctests: false,
-            universe_selectors: &NO_UNIVERSE_SELECTORS,
-        };
         let assemble = |exclude: &str| {
-            let sweep = planned(crate::profile::SweepDecl {
-                label: "engine".into(),
-                filters: crate::profile::LaneFilters {
-                    exclude: vec![crate::profile::TargetName::new(exclude)],
-                    ..Default::default()
-                },
+            let sweep = sweep_with(crate::profile::LaneFilters {
+                exclude: vec![crate::profile::TargetName::new(exclude)],
                 ..Default::default()
             });
-            assemble_nextest_lane(
-                console,
-                &inputs,
-                &sweep,
-                vec!["-p".into(), "core".into()],
-                &LaneEnv::default(),
-                &NextestBuild {
-                    metadata_json: &metadata,
-                    stdout: &stream,
-                    test_name: None,
-                    build_platforms: build_platforms(console, &root, &[], None).unwrap(),
-                    ceiling: std::time::Duration::from_secs(1),
-                },
-                Digests::READ,
-            )
-            .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default()
+            assemble_built(console, &root, &metadata, &stream, &sweep)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default()
         };
         let excluded = assemble("sui*");
         assert!(excluded.contains("selected no tests"), "got: {excluded}");

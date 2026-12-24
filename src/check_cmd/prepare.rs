@@ -112,7 +112,7 @@ pub(crate) struct LaneInputs<'a> {
     pub(crate) state_root: &'a Path,
     pub(crate) target_dir: &'a Path,
     pub(crate) allow_flags: &'a [String],
-    /// Who owns a diagnostic site, for the warnings a pre-build prints.
+    /// Who owns a diagnostic site, for the warnings a build reports.
     pub(crate) owners: &'a crate::diagnostic::OwnerIndex,
     pub(crate) commands: bool,
     /// Under a complete profile: refuse what cannot be attributed, enumerate
@@ -685,12 +685,14 @@ impl CargoBuilt {
 /// Build every resolution of a libtest lane. `selection_of` spells one
 /// resolution's complete cargo selection, target args included, and the
 /// build runs exactly it, so the saved selection is the argv every rebuild
-/// uses.
+/// uses. `warn` is the sweep whose build warnings are reported from here, for
+/// a lane whose execution runs no cargo that would report them.
 fn build_resolutions(
     console: &ConsoleSession,
     inputs: &LaneInputs<'_>,
     attempt: &Attempt,
     env_refs: &[(&str, &str)],
+    warn: Option<&str>,
     selection_of: &dyn Fn(&ResolutionRun) -> Vec<String>,
 ) -> Result<CargoBuilt, DevError> {
     let mut built: BuiltResolutions = Vec::new();
@@ -707,6 +709,7 @@ fn build_resolutions(
             &selection,
             env_refs,
             inputs.commands,
+            warn.map(|sweep| (sweep, inputs.owners)),
         )?;
         by_resolution.push((run.resolution.clone(), idx.clone()));
         index.merge(idx);
@@ -914,7 +917,8 @@ fn build_serial(
     let forwarded = ForwardedArgs::parse(extra_args);
     let cargo_extra = forwarded.cargo();
     let target_args = serial_target_args(sweep, inputs.doctests, &forwarded);
-    build_resolutions(console, inputs, attempt, &env.refs(), &|run| {
+    // The lane's own `cargo test` says this build's warnings.
+    build_resolutions(console, inputs, attempt, &env.refs(), None, &|run| {
         let mut selection = env.config_args.clone();
         selection.extend(cargo_selection_args(
             sweep,
@@ -964,7 +968,8 @@ fn build_direct(
     } else {
         None
     };
-    build_resolutions(console, inputs, attempt, &env.refs(), &|run| {
+    let warn = Some(sweep.label.as_str());
+    build_resolutions(console, inputs, attempt, &env.refs(), warn, &|run| {
         let mut selection = env.config_args.clone();
         let (resolved, selects) = resolution_selection(sweep, run, metadata.as_deref());
         selection.extend(resolved);

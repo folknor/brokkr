@@ -53,11 +53,13 @@ option to enable its JSON event stream. See
 [Process isolation](check.test-lanes.md#process-isolation) for how the
 isolated lane applies name filters.
 
-The test phase fails when a successful `cargo test` ran zero tests (no
-suites, or filters excluded everything), so a too-narrow profile and filter
-combination can't green-light a check. A unit that legitimately ran zero
-tests, with nothing filtered out, still passes. An all-doctest crate is one,
-since `--tests` excludes doctests. The test line names such a unit as
+The test phase fails when a lane ran zero tests because no test binary was
+built or its filters excluded everything, so a too-narrow profile and filter
+combination can't green-light a check. On the serial and nextest lanes a unit
+that legitimately ran zero tests, with nothing filtered out, still passes. An
+all-doctest crate is one, since `--tests` excludes doctests, and so is a crate
+whose every test is `#[ignore]`d. The parallel and process-isolated lanes
+refuse a selection with nothing to run. The test line names such a unit as
 `no tests ran in SWEEP` rather than folding it into the total. On an explicit
 `-p PKG` spot-check that ran nothing, an extra warning says the green
 validated clippy, not tests. Only the hand-typed `-p` path gets that warning,
@@ -232,8 +234,8 @@ prints on a red run too, with its context.
 ### Warnings
 
 brokkr prints each warning once. It parses compiler and manifest warnings from
-a passing test sweep or support pre-build, filters them by owner,
-deduplicates them by typed fields and sorts them. It holds identical rendered
+a passing test sweep's build, on every lane, or a support pre-build, filters
+them by owner, deduplicates them by typed fields and sorts them. It holds identical rendered
 blocks until the phase ends and prints each once with the sweeps that
 produced it (`every sweep` when it's all of them).
 
@@ -786,6 +788,8 @@ These waive the shortcut:
 
 - `--force-rust`, `--gate`, and any `--profile` (and so any `certifies`
   claim)
+- `[test] default_profile`: a project that sets it gets the full run from a
+  bare `brokkr check` too
 - `--features`, `--no-default-features` and `-p`
 - trailing `-- ARGS`
 

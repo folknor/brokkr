@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use super::concurrency::{run_grouped, target_dir_key, target_dir_key_with_env};
 use super::conventions::scope_order;
+use super::report::note_warning;
 use super::reporter::{Reporter, phase_sweep_tag};
 use super::selection::{LaneEntry, PhaseSelection, ResolutionRun};
 use super::{
@@ -1524,6 +1525,34 @@ pub(super) fn owned_build_diagnostics(
         seen.insert((diagnostic.key_as(diagnostic.level), link))
     });
     diagnostics
+}
+
+/// Hold a passing build's warnings for the end of the test phase: compiler
+/// ones from its JSON stream and manifest lints from its stderr, filtered by
+/// owner. A build repeated with the same warnings adds nothing, since cargo
+/// replays them and identical blocks merge.
+pub(super) fn note_build_warnings(
+    console: &ConsoleSession,
+    tool: &str,
+    sweep: &str,
+    stdout: &str,
+    stderr: &str,
+    owners: &OwnerIndex,
+) {
+    let diagnostics = owned_build_diagnostics(console, stdout, stderr, owners);
+    note_owned_warnings(console, tool, sweep, &diagnostics);
+}
+
+/// [`note_build_warnings`] for a build whose diagnostics are already read.
+pub(super) fn note_owned_warnings(
+    console: &ConsoleSession,
+    tool: &str,
+    sweep: &str,
+    diagnostics: &[Diagnostic],
+) {
+    if let Some(warnings) = render_build_diagnostics(tool, diagnostics, true) {
+        note_warning(console, &warnings, sweep);
+    }
 }
 
 /// Stderr without the manifest-lint blocks `owned_build_diagnostics` already

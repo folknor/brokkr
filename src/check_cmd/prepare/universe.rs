@@ -263,6 +263,8 @@ pub(super) fn build_universe(
         &bare,
         &env.refs(),
         inputs.commands,
+        // The shape's lanes build the same code and say its warnings.
+        None,
     )?;
     Ok(UniverseBuilt { binaries, index })
 }

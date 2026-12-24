@@ -568,8 +568,17 @@ pub(super) fn run_parallel_sweep(
                     &aborted,
                 )
             };
-            if out.as_ref().is_ok_and(|r| r.hung.is_some()) {
-                aborted.store(true, std::sync::atomic::Ordering::SeqCst);
+            // The blown budget holds back the queued binaries: theirs is a
+            // sibling's timeout. Recorded as the stop begins, so an interrupt
+            // that arrives before the join does not claim them.
+            if out.as_ref().is_ok_and(|r| r.hung.is_some())
+                && !aborted.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                tap.terminate(
+                    TerminationScope::Lane,
+                    TerminationCause::SiblingTimeout,
+                    None,
+                );
             }
             *result = Some(out);
             let done = finished.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
@@ -611,15 +620,6 @@ pub(super) fn run_parallel_sweep(
     if crate::shutdown::should_unwind() {
         tap.terminate(TerminationScope::Lane, stop_cause(), None);
         return Err(DevError::Interrupted);
-    }
-    // A blown budget stopped the queued binaries: theirs is a sibling's
-    // timeout, recorded as such rather than left to look like a silence.
-    if aborted.load(std::sync::atomic::Ordering::SeqCst) {
-        tap.terminate(
-            TerminationScope::Lane,
-            TerminationCause::SiblingTimeout,
-            None,
-        );
     }
 
     report_runs(

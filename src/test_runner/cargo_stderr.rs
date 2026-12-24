@@ -438,7 +438,7 @@ fn ceil_char(s: &str, mut i: usize) -> usize {
 }
 
 /// Drop CSI escape sequences, so a forced-colour cargo still matches.
-fn strip_ansi(line: &str) -> String {
+pub(crate) fn strip_ansi(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {

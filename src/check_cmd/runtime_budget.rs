@@ -269,7 +269,7 @@ impl LaneObservations {
                 event,
                 ..
             }
-            | JournalRecord::ObservedWithSignal {
+            | JournalRecord::ObservedEnd {
                 stream,
                 origin,
                 event,
@@ -441,5 +441,75 @@ impl Drop for Recording<'_> {
         if let Ok(mut active) = ACTIVE.lock() {
             active.take();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::check_cmd::{BinaryUnit, ExecutionEnd, TerminationCause};
+
+    /// A finish that carries how it ended counts like any other, and only a
+    /// pass gets a duration.
+    #[test]
+    fn finishes_with_an_execution_end_are_counted() {
+        let origin = StreamOrigin::Engine {
+            resolution: None,
+            unit: BinaryUnit {
+                package_id: "path+file:///example#0.1.0".into(),
+                package: "example".into(),
+                kind: "test".into(),
+                target: "suite".into(),
+            },
+        };
+        let observed = |event| JournalRecord::Observed {
+            lane: 0,
+            stream: 1,
+            origin: origin.clone(),
+            event,
+        };
+        let finished = |name: &str, result| ObsEvent::Finished {
+            name: name.into(),
+            result,
+        };
+        let ended = |name, result, end| JournalRecord::ObservedEnd {
+            lane: 0,
+            stream: 1,
+            origin: origin.clone(),
+            event: finished(name, result),
+            end,
+        };
+        let mut seen = LaneObservations::default();
+        let now = Instant::now();
+        for name in ["passed", "aborted", "killed"] {
+            let started = observed(ObsEvent::Started { name: name.into() });
+            seen.observe("engine", &started, now);
+        }
+        for record in [
+            observed(finished("passed", TestResult::Ok)),
+            ended(
+                "aborted",
+                TestResult::Failed,
+                ExecutionEnd::Signal { signal: 6 },
+            ),
+            ended(
+                "killed",
+                TestResult::Interrupted,
+                ExecutionEnd::Stopped {
+                    cause: TerminationCause::FailFast,
+                    signal: Some(9),
+                },
+            ),
+        ] {
+            seen.observe("engine", &record, now + Duration::from_millis(5));
+        }
+        assert_eq!(seen.completed, 3);
+        assert!(seen.started.is_empty(), "every start was paired");
+        let timed: Vec<_> = seen
+            .tests
+            .values()
+            .map(|test| (test.name.as_str(), test.micros))
+            .collect();
+        assert_eq!(timed, [("passed", 5_000)]);
     }
 }

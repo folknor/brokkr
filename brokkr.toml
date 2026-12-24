@@ -21,6 +21,12 @@ default_package = "brokkr"
 # tests that took over a minute one at a time. This file must load in the
 # brokkr already installed on a host, or that host can't run `brokkr install`
 # to upgrade itself: use a new key here only once every host knows it.
+#
+# With a process each, no test can see global state another one leaked, so
+# this sweep can't find such a leak. `brokkr check --no-default-features` can:
+# it runs the same suite serially, sharing one process per test binary.
+# A profile for it would need `default_profile` to keep a bare check on this
+# sweep, and that would cost a bare check its markdown-only shortcut.
 [[check]]
 name = "default"
 harness = "nextest"

@@ -37,9 +37,9 @@ mod report_json;
 
 pub(crate) use continuation::{ContinuationReport, build_continuation, render_continuation};
 pub(crate) use journal::{
-    ACCOUNTING_BYTES_KEPT, ACCOUNTING_RUNS_KEPT, AccountingPaths, ChargedTo, JOURNAL_BYTES,
-    JOURNAL_POLICIES, JournalRecord, LaneTap, PLAN_BYTES, RunJournal, StreamOrigin, Termination,
-    TerminationCause, TerminationScope, accounting_open, journal_append, new_run_id,
+    ACCOUNTING_BYTES_KEPT, ACCOUNTING_RUNS_KEPT, AccountingPaths, ChargedTo, ExecutionEnd,
+    JOURNAL_BYTES, JOURNAL_POLICIES, JournalRecord, LaneTap, PLAN_BYTES, RunJournal, StreamOrigin,
+    Termination, TerminationCause, TerminationScope, accounting_open, journal_append, new_run_id,
     record_run_stop, stop_cause,
 };
 #[cfg(test)]
@@ -584,7 +584,19 @@ mod accounting_tests {
                 test: None,
                 charged: None,
             }),
-            engine(finished("b", TestResult::Interrupted)),
+            JournalRecord::ObservedEnd {
+                lane: 0,
+                stream: 9,
+                origin: StreamOrigin::Engine {
+                    resolution: None,
+                    unit: u.clone(),
+                },
+                event: finished("b", TestResult::Interrupted),
+                end: ExecutionEnd::Stopped {
+                    cause: TerminationCause::FailFast,
+                    signal: Some(libc::SIGKILL),
+                },
+            },
             JournalRecord::Closed,
         ];
         let r = reconcile(&p, &records, true, Vec::new());

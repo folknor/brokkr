@@ -9,6 +9,7 @@ brokkr_policy::declare! {
     }
 }
 
+use super::report::take_failed_tests;
 use super::{
     AccountingBlocks, ContinuationReport, DoctestAccounting, ExecutionAccounting, Phase,
     PolicyCoverage, SummaryScope, TerminationCause, TerminationSummary, WATCHDOG_EXIT_CODE,
@@ -368,6 +369,12 @@ pub(super) fn finish_check(
             ));
             if let Some(continuation) = &report.continuation {
                 console.error(&render_continuation(continuation).join("\n"));
+            }
+            // Last, because a reader who keeps only the end of a long output
+            // must still find the cause. The run log has each one already,
+            // where it happened, and its size is capped.
+            for failed in take_failed_tests(console) {
+                console.error_on_screen(&format!("{}\n{}", failed.heading, failed.output));
             }
             if json {
                 emit_json_summary(

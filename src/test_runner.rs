@@ -38,7 +38,7 @@ mod harness_shim;
 pub(crate) use harness_shim::HARNESS_SHIM_POLICIES;
 
 pub(crate) use budget::Budget;
-pub(crate) use cargo_stderr::CargoLine;
+pub(crate) use cargo_stderr::{CargoLine, strip_ansi};
 pub(crate) use context::RunContext;
 #[cfg(test)]
 pub(crate) use context::StopSignal;

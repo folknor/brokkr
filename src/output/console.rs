@@ -145,6 +145,23 @@ impl ConsoleSession {
         self.emit(ConsoleEvent::LogOnly(msg));
     }
 
+    /// An error for the run log only, with an error's retention priority. It
+    /// takes no renderer lock, so a stalled terminal cannot hold up a thread
+    /// that must keep going. Pair it with [`Self::error_on_screen`]. Returns
+    /// whether a log took it.
+    pub(crate) fn error_in_log(&self, msg: &str) -> bool {
+        let text = Message::Tagged(Tag::Error, msg).frame();
+        let logged = self.append_log(text.as_bytes(), LogPriority::Error, MutexWait::Block);
+        let taken = matches!(logged, Ok(true));
+        self.report_log_failure(None, logged);
+        taken
+    }
+
+    /// An error for the console only: one whose text the run log already holds.
+    pub(crate) fn error_on_screen(&self, msg: &str) {
+        self.emit(ConsoleEvent::ScreenOnlyError(msg));
+    }
+
     /// Use [`Self::detail`] with an open run log or a `[run]` console line otherwise.
     /// For narration from shared code (the lock's toolchain move, `--commit`
     /// worktrees) that also runs under commands with no run log, where a
@@ -317,6 +334,7 @@ enum ConsoleEvent<'a> {
         priority: LogPriority,
     },
     LogOnly(&'a str),
+    ScreenOnlyError(&'a str),
     LogOrConsole(&'a str),
     ShutdownWarning(&'a str),
     ShutdownError(&'a str),
@@ -358,6 +376,14 @@ impl ConsoleSession {
                 let logged =
                     self.append_log(text.as_bytes(), LogPriority::Normal, MutexWait::Block);
                 self.report_log_failure(None, logged);
+            }
+            ConsoleEvent::ScreenOnlyError(msg) => {
+                let text = Message::Tagged(Tag::Error, msg).frame();
+                render(
+                    &mut lock(&self.state.renderer),
+                    Stream::Out,
+                    text.as_bytes(),
+                );
             }
             ConsoleEvent::LogOrConsole(msg) => {
                 let text = Message::Tagged(Tag::Run, msg).frame();

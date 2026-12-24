@@ -631,7 +631,8 @@ pub(crate) struct CheckCmd {
 
     /// After the check is otherwise done, print every test that ran in
     /// descending order by wall-clock time. Build time is excluded - timing
-    /// starts when libtest emits the per-test start marker.
+    /// starts when libtest emits the per-test start marker, or on a nextest
+    /// sweep when the test's process starts.
     #[arg(long)]
     pub(crate) timings: bool,
 

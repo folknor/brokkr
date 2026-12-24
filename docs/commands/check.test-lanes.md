@@ -32,7 +32,8 @@ The test phase runs after clippy, one lane per selected sweep:
   triple's runner and the host's when the shim can be installed.
 - **A failing sweep ends the run** before later sweeps test, so their results
   are absent from a red run.
-- **Warnings** from a passing sweep and its pre-builds are filtered by owner
+- **Warnings** from a passing sweep's build, on every lane, and from its
+  pre-builds are filtered by owner
   (a path dependency outside the workspace prints nothing) and printed once.
 
 ### Build errors
@@ -399,18 +400,28 @@ brokkr and the engine split the work this way:
 ### nextest output
 
 A passing test's `PASS NAME (TIME)` line goes to the run log, not stdout. On
-a terminal the status line names the test that started last. stdout gets:
+a terminal the status line names the test that has been running longest.
+stdout gets:
 
-- a failed or timed-out test as it finishes, as `FAIL NAME (TIME): REASON`
-  with everything it wrote to stdout and stderr, uncut
-- a `LEAK` warning for a test that passed but left a process holding its
+- one line for a failed or timed-out test as it finishes:
+  `FAIL SWEEP: NAME (TIME): REASON`
+- a `LEAK` warning for a test that passed while something still held its
   output open
-- after a failure, a closing list that names every failed test again and
-  counts the tests that were interrupted or never ran
+- after a failure, a line counting the tests that failed, were interrupted or
+  never ran
+- at the very end of the check, after the verdict and the diagnostic
+  continuation and before a `--json` trailer, every failure again with
+  everything the test wrote
+
+The run log holds each failure's full output where it happened, within the
+log's own size cap. The end of stdout repeats up to 32 MiB of output across
+the run; a failure past that keeps its line and points at the log. Colour and
+cursor sequences are removed and other control characters are spelled out.
 
 A test killed because the lane was stopping isn't a failure. The run log
-names it as `INTERRUPTED`. `NAME` includes the package and the test binary,
-and `--timings` lists every finished test under its bare name.
+names it as `INTERRUPTED`, and the continuation lists it with the stop that
+killed it. `NAME` includes the package and the test binary, here and in
+`--timings`, whose times include starting the test's process.
 
 The lane stops at its first failure unless the entry sets `fail_fast = false`
 (see `brokkr man sweeps fail_fast`).
@@ -434,6 +445,19 @@ silently match nothing. Filterset interpolation is restricted to
 identifier-like characters and refuses anything else, because a wrongly
 escaped filter silently changes which tests run.
 
+### Benchmarks and empty suites
+
+The engine runs a `#[bench]` function as it runs a test, and libtest then
+calls its body once without measuring. So a benchmark that panics fails the
+lane, but it's outside the coverage and execution claims, as on every lane.
+
+A suite with no tests passes without starting the engine, and so does one
+whose tests are all `#[ignore]`d, as long as its filters admit at least one of
+them. The grouped test line names it as `no tests ran in SWEEP`, with the
+ignored count when there is one. A lane with nothing to run fails instead
+when its filters removed a test that would have run, when they admit nothing,
+when `exclude_tests` left out a whole binary, or when it built no test binary.
+
 ### Refusals
 
 The lane refuses:
@@ -443,6 +467,7 @@ The lane refuses:
 - the forwarded cargo args the parallel lane rejects
 - a `--format`-style libtest arg smuggled in through a profile
 - filterset values outside the interpolation charset
+- a selection its own filters emptied (see "Benchmarks and empty suites")
 
 These config compositions are load errors:
 
@@ -465,7 +490,11 @@ process-global-state class of bug (two tests contending over a global
 logger). Process-per-test removes that contention and the bug's visibility
 with it, so moving a detector sweep onto the engine retires the detector. Use
 the engine where isolation or per-test fan-out is the point, not as a blanket
-replacement.
+replacement. A project whose only sweep is a nextest one can still run its
+suite in shared processes with `brokkr check --no-default-features`, which
+replaces the sweeps with one serial libtest lane. That lane builds without
+the default features, so it covers the same code only where no selected
+package has any.
 
 ### Coverage audit
 

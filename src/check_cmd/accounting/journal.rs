@@ -89,10 +89,12 @@ pub(crate) enum TerminationScope {
     Stream,
 }
 
-/// A termination as a recorded event: what it stopped, and why. Never
-/// inferred from a signal status - a SIGKILLed process says nothing about who
-/// killed it, and the parallel lane's sibling cancellation looks exactly like
-/// a crash from the outside.
+/// A termination as a recorded event: what it stopped, and why. Terminations
+/// are recorded in the order the stops began, and the first one that covers a
+/// lane is what kept its remaining tests from starting. Never inferred from a
+/// signal status - a SIGKILLed process says nothing about who killed it, and
+/// the parallel lane's sibling cancellation looks exactly like a crash from
+/// the outside.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Termination {
     pub(crate) scope: TerminationScope,
@@ -116,6 +118,26 @@ pub(crate) struct ChargedTo {
     pub(crate) unit: BinaryUnit,
 }
 
+/// What the engine said about how one execution ended, beyond its result.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "how", rename_all = "snake_case")]
+pub(crate) enum ExecutionEnd {
+    /// The test's process died by a signal nothing in the run sent.
+    Signal { signal: i32 },
+    /// The test's process never started.
+    SpawnError { detail: String },
+    /// The process ran, but waiting for it or capturing its output failed.
+    ObservationError { detail: String },
+    /// A stop ended this execution. `cause` is the stop that killed it, which
+    /// is not always the stop that kept the lane's remaining tests from
+    /// starting. `signal` is the wait status the judgement was made from.
+    Stopped {
+        cause: TerminationCause,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signal: Option<i32>,
+    },
+}
+
 /// One line of the journal.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "record", rename_all = "snake_case")]
@@ -132,14 +154,16 @@ pub(crate) enum JournalRecord {
         origin: StreamOrigin,
         event: ObsEvent,
     },
-    /// A nextest terminal failure with its per-test wait status. The stream
-    /// belongs to a binary, so a process exit on it could affect other tests.
-    ObservedWithSignal {
+    /// An engine test's terminal event with how that one execution ended. The
+    /// stream belongs to a binary, so a process exit or a kill recorded on it
+    /// would reach the binary's other tests. Every interrupted engine finish
+    /// is one of these, with [`ExecutionEnd::Stopped`].
+    ObservedEnd {
         lane: usize,
         stream: u64,
         origin: StreamOrigin,
         event: ObsEvent,
-        signal: i32,
+        end: ExecutionEnd,
     },
     /// A directly executed process's exit.
     ProcessExited {
@@ -1021,7 +1045,7 @@ fn validate_lane(
         | JournalRecord::LaneBuildFailed { lane, .. }
         | JournalRecord::LaneSuperseded { lane, .. }
         | JournalRecord::Observed { lane, .. }
-        | JournalRecord::ObservedWithSignal { lane, .. }
+        | JournalRecord::ObservedEnd { lane, .. }
         | JournalRecord::ProcessExited { lane, .. }
         | JournalRecord::SpawnFailed { lane, .. } => *lane,
         JournalRecord::Terminated(t) => match t.lane {
@@ -1053,7 +1077,7 @@ fn validate_lane(
         JournalRecord::Terminated(t)
             if t.scope == TerminationScope::Lane && previous != Some(false) => {}
         JournalRecord::Observed { .. }
-        | JournalRecord::ObservedWithSignal { .. }
+        | JournalRecord::ObservedEnd { .. }
         | JournalRecord::ProcessExited { .. }
         | JournalRecord::SpawnFailed { .. }
         | JournalRecord::Terminated(_)
@@ -1100,9 +1124,11 @@ fn run_stop_cause(run: Option<&CheckRun>) -> TerminationCause {
 /// decided it: a stop (interrupt, phase watchdog) is the run's, and anything
 /// else that ends it - a blown budget, a refusal - is the run's too, carrying
 /// the lane's own `decisive` termination when it recorded one (a per-test
-/// timeout stops brokkr, and everything after it is unobserved because of
-/// that timeout). Journaled run-wide, so every execution the run never
-/// reached reads as unobserved for a stated reason.
+/// timeout ends the test phase, so the tests not yet started stay unobserved
+/// because of it, while tests already in flight can still finish). Journaled
+/// run-wide, so every execution the run never reached reads as unobserved for
+/// a stated reason. An earlier termination on the record keeps its own
+/// executions.
 pub(crate) fn record_run_stop(
     error: &DevError,
     decisive: Option<Termination>,
