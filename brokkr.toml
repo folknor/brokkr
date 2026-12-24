@@ -18,11 +18,12 @@ debug = true
 default_package = "brokkr"
 
 # One process per test, across the cores: the suite is thousands of short
-# tests that took over a minute one at a time.
+# tests that took over a minute one at a time. This file must load in the
+# brokkr already installed on a host, or that host can't run `brokkr install`
+# to upgrade itself: use a new key here only once every host knows it.
 [[check]]
 name = "default"
 harness = "nextest"
-fail_fast = false
 
 # Every workspace member inherits the root's lint policy. The phase parses
 # every selected manifest, but the inheritance rule applies only to one with
