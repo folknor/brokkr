@@ -196,7 +196,8 @@ retains. That covers:
 
 - each sweep's shape and cargo argv
 - per-sweep counts and build and fan-out times
-- the parallel plan and the process-isolated roll-call
+- the parallel plan, and the process-isolated and nextest lanes' line per
+  passing test
 - config-derived skips and build-shape dedupes
 - the feature-token drops of a narrowed run
 
@@ -329,7 +330,7 @@ narration a green run doesn't print:
   and any failure to record new timings
 - the sweep, filters and reason when a partial check can't judge liveness
 - why a partial `check` or a `test` continued without an execution record
-- the roll-call
+- the process-isolated and nextest lanes' line per passing test
 
 brokkr writes each event to the file as it happens, so a watchdog-killed or
 panicked run keeps what it wrote up to the point it stopped. At the cap,
@@ -359,8 +360,8 @@ even for a deeply nested macro backtrace.
 A failed nextest pre-build prints the rendered compiler errors instead, with
 their notes and help, and omits that build's warning-level messages. The
 one-line form keeps a thirty-error run readable; a gate that turns into a
-scroll gets read as one. Nextest writes its live reporter to stderr. A brokkr
-timeout line names the package, binary target and test.
+scroll gets read as one. A nextest sweep's failure and timeout lines name the
+package, binary target and test.
 
 ### Diagnostic order
 

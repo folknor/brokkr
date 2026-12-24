@@ -185,7 +185,7 @@ unskipped one in another binary. The lane:
 - fails the sweep if any test failed or zero tests were enumerated
 - marks its shape lines `process-isolated`
 
-This lane alone keeps a roll-call: the pre-run plan line, one
+This lane keeps a roll-call: the pre-run plan line, one
 `PASS NAME (SECS)` per test, and a `SKIP` line per `#[ignore]`d name in a lane
 without `include_ignored`. The roll-call goes to the run log, not stdout,
 since a passing run's reader pays for every line. The lane's tests fold into
@@ -384,18 +384,36 @@ brokkr and the engine split the work this way:
   engine's in-flight count. Unset or zero uses the available logical CPU
   count from the same host snapshot as listing. The synthesized
   `terminate-after` kills a hung test by name at any concurrency.
-- **The engine owns execution and rendering**: process-per-test scheduling
-  and its reporter. brokkr adds the sweep bookends and decides pass or fail
-  from the run's outcome. brokkr records every engine event (a start, a
-  finish, a retry, the cancellation) for the execution accounting before the
-  reporter sees it, so a failing reporter can't take the record with it.
-  brokkr records a SIGKILL reported after an engine shutdown request as
+- **The engine owns process-per-test scheduling, and brokkr owns the
+  output** (see "nextest output"). brokkr records every engine event (a
+  start, a finish, a retry, the cancellation) for the execution accounting
+  before it prints anything from it, and decides pass or fail from that
+  record. brokkr records a SIGKILL reported after an engine shutdown request as
   `interrupted`. The engine reports the signal without identifying its
   sender. Other signals and nonzero exit codes count as failures. brokkr
   records every engine timeout as `timed_out`.
 - **One listing, kept.** The lane executes the test list its preparation
   built. A second listing at run time could disagree with the plan about what
   the lane selects.
+
+### nextest output
+
+A passing test's `PASS NAME (TIME)` line goes to the run log, not stdout. On
+a terminal the status line names the test that started last. stdout gets:
+
+- a failed or timed-out test as it finishes, as `FAIL NAME (TIME): REASON`
+  with everything it wrote to stdout and stderr, uncut
+- a `LEAK` warning for a test that passed but left a process holding its
+  output open
+- after a failure, a closing list that names every failed test again and
+  counts the tests that were interrupted or never ran
+
+A test killed because the lane was stopping isn't a failure. The run log
+names it as `INTERRUPTED`. `NAME` includes the package and the test binary,
+and `--timings` lists every finished test under its bare name.
+
+The lane stops at its first failure unless the entry sets `fail_fast = false`
+(see `brokkr man sweeps fail_fast`).
 
 ### Filters
 

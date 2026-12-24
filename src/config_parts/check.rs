@@ -298,6 +298,13 @@ pub struct CheckEntry {
     /// harness decides how tests execute, never what cargo compiles.
     #[serde(default)]
     pub harness: Harness,
+    /// Whether a nextest sweep stops at its first failed test. Unset means
+    /// true. `false` runs every selected test and reports every failure; a
+    /// test that exceeds the per-test cap still ends the lane. Refused
+    /// without `harness = "nextest"`: brokkr's own lanes have no such choice.
+    /// Execution policy, never part of the build shape.
+    #[serde(default)]
+    pub fail_fast: Option<bool>,
     /// This entry runs `cargo test --doc` - doctests and nothing else - with
     /// its selection, features, unification pin and cargo profile. The
     /// doctest twin for a `parallel` workspace sweep: doctests live in
@@ -1235,6 +1242,13 @@ fn validate_check_entry_doc_only(entry: &CheckEntry) -> Result<(), DevError> {
 /// The `harness = "nextest"` composition rules on one `[[check]]` entry.
 fn validate_check_entry_harness(entry: &CheckEntry) -> Result<(), DevError> {
     if entry.harness != Harness::Nextest {
+        if entry.fail_fast.is_some() {
+            return Err(DevError::Config(format!(
+                "[[check]] entry '{}' sets `fail_fast` without `harness = \"nextest\"`; only \
+                 the nextest lane reads it. Drop the key.",
+                entry.name
+            )));
+        }
         return Ok(());
     }
     // Two execution owners cannot share one sweep: nextest schedules its own

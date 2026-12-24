@@ -1187,14 +1187,16 @@ fn fstrim_answers_per_arm_and_a_trimming_run_needs_the_helper() {
         ran.console
     );
 
-    // The fixture helper is absent. In a user namespace the helper walk can
-    // refuse an unmapped root-owned ancestor before it reaches that path.
+    // The fixture helper is absent, and on some hosts so is the directory it
+    // would be in. In a user namespace the helper walk can refuse an unmapped
+    // root-owned ancestor before it reaches that path.
     let unavailable = match crate::fstrim::require_ready(console) {
         Err(error) => error,
         Ok(_) => panic!("the fixture unexpectedly found a usable trim helper"),
     };
     assert!(
         unavailable.contains("brokkr-fstrim-never-installed does not exist")
+            || unavailable.contains("/usr/local/libexec does not exist")
             || unavailable.contains("is not root-owned and writable by root alone"),
         "{unavailable}"
     );

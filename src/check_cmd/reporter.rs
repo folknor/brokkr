@@ -244,7 +244,7 @@ pub(crate) fn describe_sweep(
                 )
                 || matches!(
                     execution,
-                    crate::profile::LaneExec::Nextest { threads } if threads != Some(1)
+                    crate::profile::LaneExec::Nextest { threads, .. } if threads != Some(1)
                 )
             {
                 "parallel"

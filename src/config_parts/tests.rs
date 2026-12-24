@@ -783,6 +783,21 @@ fn fixture_lint_parses_and_refuses_deny_levels_and_bad_variants() {
     assert!(parse_dev_config(&root_table(&both)).is_err());
 }
 
+/// `fail_fast` belongs to the nextest lane: beside any other harness, the
+/// default one included, it would read as control it does not have.
+#[test]
+fn fail_fast_needs_the_nextest_harness() {
+    let load = |entry: &str| {
+        parse_dev_config(&root_table(&format!(
+            "project = \"brokkr\"\n[[check]]\nname = \"x\"\n{entry}"
+        )))
+    };
+    assert!(load("harness = \"nextest\"\nfail_fast = false").is_ok());
+    assert!(load("harness = \"nextest\"\nfail_fast = true").is_ok());
+    let err = load("fail_fast = true").unwrap_err().to_string();
+    assert!(err.contains("`fail_fast` without"), "{err}");
+}
+
 /// `[ratatoskr]` is retired: a ratatoskr project loads without one, and
 /// with whatever an older config held there, the legacy sweep field and
 /// gate blocks included.

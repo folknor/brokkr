@@ -1,33 +1,45 @@
 //! An accepted engine lane's execution. Every engine event the journal needs
-//! is recorded before the reporter sees it, a per-test timeout's termination
-//! wins over the fail-fast cancellation it causes, and a SIGKILL seen after
+//! is recorded before the lane's report prints it, a per-test timeout's
+//! termination wins over the cancellation it causes, and a SIGKILL seen after
 //! shutdown began reads as an interruption (the zero grace period the
 //! synthesized config sets makes shutdown use SIGKILL).
 
 use nextest_runner::{
-    helpers::ShowTerminalProgress,
+    config::elements::{MaxFail, TerminateMode, TestThreads},
     input::InputHandlerKind,
-    reporter::{
-        ReporterBuilder, ReporterOutput,
-        events::{
-            AbortDescription, CancelReason, ExecutionResultDescription, FailureDescription,
-            ReporterEvent, RunFinishedStats, RunOutcome, RunStats, TestEventKind,
-        },
-        structured::StructuredReporter,
+    reporter::events::{
+        AbortDescription, CancelReason, ExecutionResultDescription, FailureDescription,
+        ReporterEvent, RunFinishedStats, RunOutcome, RunStats, TestEventKind,
     },
     runner::{TestRunnerBuilder, configure_handle_inheritance},
     signal::SignalHandlerKind,
 };
 
+use super::report::LaneReport;
 use super::{NEXTEST_MAX_FAILURES, NextestPrepared};
 use crate::check_cmd::report::note_tests;
 use crate::check_cmd::{
     ChargedTo, JournalRecord, LaneTap, StreamOrigin, Termination, TerminationCause,
-    TerminationScope, stop_cause, termination_event,
+    TerminationScope, TestTiming, stop_cause, termination_event,
 };
 use crate::error::DevError;
 use crate::output::{self, ConsoleSession};
 use crate::test_runner::{ObsEvent, TestResult};
+
+/// How the lane schedules its tests, from its `LaneExec`.
+#[derive(Clone, Copy)]
+pub(super) struct EnginePolicy {
+    /// Tests in flight; unset or zero uses the host's logical parallelism.
+    pub(super) threads: Option<u32>,
+    /// Stop at the first failed test of any kind.
+    pub(super) fail_fast: bool,
+}
+
+/// The event callback's error: a test exceeded the per-test cap in a lane
+/// that runs on after ordinary failures. Returning it is how the engine is
+/// told to start nothing more.
+#[derive(Debug)]
+struct CapExceeded;
 
 /// The terminal verdict and, for a Unix abort classified as failed, its signal.
 fn engine_result(
@@ -64,7 +76,8 @@ fn engine_result(
 /// What an engine cancellation is, as a termination cause.
 fn cancel_cause(reason: Option<CancelReason>) -> TerminationCause {
     match reason {
-        Some(CancelReason::ReportError) => TerminationCause::EngineError,
+        // The callback's only error is `CapExceeded`.
+        Some(CancelReason::ReportError) => TerminationCause::PerTestDeadline,
         Some(CancelReason::GlobalTimeout) => TerminationCause::RunDeadline,
         Some(CancelReason::Signal | CancelReason::Interrupt | CancelReason::SecondSignal) => {
             stop_cause()
@@ -79,34 +92,34 @@ fn cancel_cause(reason: Option<CancelReason>) -> TerminationCause {
 pub(super) fn run_nextest_engine(
     console: &ConsoleSession,
     label: &str,
-    threads: Option<u32>,
+    policy: EnginePolicy,
     np: &NextestPrepared,
     tap: &LaneTap,
+    timings: Option<&mut Vec<TestTiming>>,
 ) -> Result<bool, DevError> {
     let mut runner_builder = TestRunnerBuilder::default();
-    // Fail-fast, and this is a trade rather than a preference.
+    // The engine delivers a timeout as a failed test, so its own failure
+    // limit cannot stop on one and run on after the other.
     //
-    // Every other brokkr lane enumerates all failures in one run (the libtest
-    // lanes' `--no-fail-fast`). But in this engine a timeout is delivered as a
-    // failed test, and `MaxFail::All` means "run everything regardless of
-    // failures" - so it would run later tests after one exceeded its cap. The
-    // engine offers no way to cancel on a timeout without cancelling on an
-    // ordinary failure too.
+    // Fail-fast stops at the first failure of any kind. `Immediate`, not
+    // `Wait`: tests still running are killed rather than left to burn wall
+    // time after the run is decided.
     //
-    // So this lane stops at the first failure of any kind. The cost is real: a
-    // nextest sweep no longer lists every failing test in one run. A timeout's
-    // typed terminal event is promoted to a run-stopping error below; the cap is
-    // not negotiable and the failure list is, so the cap wins.
-    // `Immediate`, not `Wait`: once the lane is stopping, tests still running are
-    // signalled rather than allowed to finish. Waiting would let a sibling keep
-    // burning wall time after brokkr has already decided the run is over.
-    runner_builder.set_max_fail(nextest_runner::config::elements::MaxFail::Count {
-        max_fail: NEXTEST_MAX_FAILURES,
-        terminate: nextest_runner::config::elements::TerminateMode::Immediate,
+    // Otherwise the engine gets no limit and the event callback stops the
+    // lane on a timeout by returning `CapExceeded`. That starts no more
+    // tests, except one the engine may already have queued, and lets those in
+    // flight finish, each under the same cap.
+    runner_builder.set_max_fail(if policy.fail_fast {
+        MaxFail::Count {
+            max_fail: NEXTEST_MAX_FAILURES,
+            terminate: TerminateMode::Immediate,
+        }
+    } else {
+        MaxFail::All
     });
     // Zero and unset keep the OS logical default used by existing sweeps.
     // Use the same snapshot as listing so the engine skips its own probe.
-    let count = match threads.filter(|&n| n > 0) {
+    let count = match policy.threads.filter(|&n| n > 0) {
         Some(n) => usize::try_from(n).map_err(|_| {
             DevError::Config(format!(
                 "test_threads = {n} does not fit the engine's count"
@@ -114,7 +127,7 @@ pub(super) fn run_nextest_engine(
         })?,
         None => crate::cpu_topology::current().os_logical_parallelism(),
     };
-    runner_builder.set_test_threads(nextest_runner::config::elements::TestThreads::Count(count));
+    runner_builder.set_test_threads(TestThreads::Count(count));
     console.detail(&format!(
         "nextest sweep {label:?} uses {count} test threads"
     ));
@@ -140,16 +153,12 @@ pub(super) fn run_nextest_engine(
         )
         .map_err(|e| DevError::Build(format!("nextest runner: {e}")))?;
 
-    // The terminal reporter owns its live progress display and writes to
-    // stderr. Nextest's writer mode drops that display. brokkr records the
-    // typed events before forwarding them to the reporter.
-    let mut reporter = ReporterBuilder::default().build(
-        &np.test_list,
-        &np.profile,
-        ShowTerminalProgress::from_cargo_configs(&np.cargo_configs, false),
-        ReporterOutput::Terminal,
-        StructuredReporter::new(),
-    );
+    let mut report = LaneReport::new(console, label, np.test_list.run_count(), timings);
+    // The binary is part of a test's name here: names repeat across targets.
+    let display_name = |unit_id: &str, test: &str| match np.by_id.get(unit_id) {
+        Some(unit) => format!("{} [{} {}]::{test}", unit.package, unit.kind, unit.target),
+        None => format!("{unit_id}::{test}"),
+    };
 
     configure_handle_inheritance(false)
         .map_err(|e| DevError::Build(format!("nextest handle setup: {e}")))?;
@@ -195,101 +204,101 @@ pub(super) fn run_nextest_engine(
     let mut lane_cancel_cause = None;
     let mut timed_out_test = None;
     let outcome = runner.try_execute(|event| {
-        // Recorded BEFORE the reporter sees it: a reporter that fails must not
-        // take the evidence with it.
-        if let ReporterEvent::Test(e) = &event {
-            match &e.kind {
-                TestEventKind::TestStarted { test_instance, .. }
-                | TestEventKind::TestRetryStarted { test_instance, .. } => observe(
-                    test_instance.binary_id.to_string(),
-                    ObsEvent::Started {
-                        name: test_instance.test_name.to_string(),
-                    },
-                    None,
-                ),
-                TestEventKind::TestFinished {
-                    test_instance,
-                    run_statuses,
-                    ..
-                } => {
-                    let (result, signal) =
-                        engine_result(&run_statuses.last_status().result, shutdown_requested);
-                    let unit_id = test_instance.binary_id.to_string();
-                    let test_name = test_instance.test_name.to_string();
-                    if result == TestResult::TimedOut {
-                        let unit = np.by_id.get(&unit_id).cloned();
-                        if timed_out_test.is_none() {
-                            let binary = unit.as_ref().map_or_else(
-                                || unit_id.clone(),
-                                |unit| format!("{} [{} {}]", unit.package, unit.kind, unit.target),
-                            );
-                            timed_out_test = Some(format!("{binary}::{test_name}"));
-                        }
-                        // Keep the timeout charge on its binary: test names
-                        // can repeat in another target in the same lane.
-                        tap.record(JournalRecord::Terminated(Termination {
-                            scope: TerminationScope::Lane,
-                            lane: Some(tap.lane()),
-                            stream: None,
-                            cause: TerminationCause::PerTestDeadline,
-                            test: Some(test_name.clone()),
-                            charged: unit.map(|unit| ChargedTo {
-                                resolution: None,
-                                unit,
-                            }),
-                        }));
-                    }
-                    observe(
-                        unit_id,
-                        ObsEvent::Finished {
-                            name: test_name,
-                            result,
-                        },
-                        signal,
-                    );
-                }
-                TestEventKind::RunBeginCancel { current_stats, .. }
-                | TestEventKind::RunBeginKill { current_stats, .. } => {
-                    let reason = current_stats.cancel_reason;
-                    lane_cancel_cause.get_or_insert_with(|| cancel_cause(reason));
-                    // A reporter error or a non-immediate cancellation leaves
-                    // running tests alone. A later escalation can signal them.
-                    shutdown_requested |= matches!(
-                        reason,
-                        Some(
-                            CancelReason::TestFailureImmediate
-                                | CancelReason::GlobalTimeout
-                                | CancelReason::Signal
-                                | CancelReason::Interrupt
-                                | CancelReason::SecondSignal
-                        )
-                    );
-                }
-                TestEventKind::RunFinished {
-                    run_stats: RunFinishedStats::Single(s),
-                    ..
-                } => {
-                    finished = Some(*s);
-                }
-                _ => {}
+        let ReporterEvent::Test(e) = &event else {
+            return Ok(());
+        };
+        match &e.kind {
+            TestEventKind::TestStarted { test_instance, .. }
+            | TestEventKind::TestRetryStarted { test_instance, .. } => {
+                let unit_id = test_instance.binary_id.to_string();
+                let name = test_instance.test_name.to_string();
+                let shown = display_name(&unit_id, &name);
+                observe(unit_id, ObsEvent::Started { name }, None);
+                report.started(&shown);
             }
+            TestEventKind::TestFinished {
+                test_instance,
+                run_statuses,
+                ..
+            } => {
+                let status = run_statuses.last_status();
+                let (result, signal) = engine_result(&status.result, shutdown_requested);
+                let unit_id = test_instance.binary_id.to_string();
+                let test_name = test_instance.test_name.to_string();
+                let shown = display_name(&unit_id, &test_name);
+                let timed_out = result == TestResult::TimedOut;
+                if timed_out {
+                    timed_out_test.get_or_insert_with(|| shown.clone());
+                    // Keep the timeout charge on its binary: test names
+                    // can repeat in another target in the same lane.
+                    tap.record(JournalRecord::Terminated(Termination {
+                        scope: TerminationScope::Lane,
+                        lane: Some(tap.lane()),
+                        stream: None,
+                        cause: TerminationCause::PerTestDeadline,
+                        test: Some(test_name.clone()),
+                        charged: np.by_id.get(&unit_id).cloned().map(|unit| ChargedTo {
+                            resolution: None,
+                            unit,
+                        }),
+                    }));
+                }
+                // Recorded before it is printed: a stalled console must not
+                // take the evidence with it.
+                observe(
+                    unit_id,
+                    ObsEvent::Finished {
+                        name: test_name.clone(),
+                        result,
+                    },
+                    signal,
+                );
+                report.finished(&shown, &test_name, result, status);
+                if timed_out && !policy.fail_fast {
+                    return Err(CapExceeded);
+                }
+            }
+            TestEventKind::RunBeginCancel { current_stats, .. }
+            | TestEventKind::RunBeginKill { current_stats, .. } => {
+                let reason = current_stats.cancel_reason;
+                lane_cancel_cause.get_or_insert_with(|| cancel_cause(reason));
+                // The callback's own stop leaves running tests alone. A
+                // later escalation can signal them.
+                shutdown_requested |= matches!(
+                    reason,
+                    Some(
+                        CancelReason::TestFailureImmediate
+                            | CancelReason::GlobalTimeout
+                            | CancelReason::Signal
+                            | CancelReason::Interrupt
+                            | CancelReason::SecondSignal
+                    )
+                );
+            }
+            TestEventKind::RunFinished {
+                run_stats: RunFinishedStats::Single(s),
+                ..
+            } => {
+                finished = Some(*s);
+            }
+            _ => {}
         }
-        reporter.report_event(event)
+        Ok(())
     });
-    // `Reporter::finish` is infallible and returns only `ReporterStats`, which
-    // this lane does not use.
-    let _ = reporter.finish();
+    report.close();
     let mut engine_error = None;
     let succeeded = match outcome {
         Ok(outcome) => matches!(outcome, RunOutcome::Success),
+        // `CapExceeded` alone is the lane's own stop, already on the record.
         Err(error) => {
-            engine_error = Some(error.to_string());
+            if !error.join_errors.is_empty() {
+                let tasks: Vec<String> =
+                    error.join_errors.iter().map(ToString::to_string).collect();
+                engine_error = Some(format!("engine tasks failed: {}", tasks.join(", ")));
+            }
             false
         }
     };
-    if lane_cancel_cause == Some(TerminationCause::EngineError) {
-        engine_error.get_or_insert_with(|| "the engine reporter failed".into());
-    }
     if !succeeded
         && timed_out_test.is_none()
         && execution.failed_tests().is_empty()
@@ -320,7 +329,7 @@ pub(super) fn run_nextest_engine(
     }
 
     // A timeout's per-test termination is already on its test event and wins
-    // over the engine's ensuing fail-fast cancellation.
+    // over the engine's ensuing cancellation.
     if timed_out_test.is_none()
         && engine_error.is_none()
         && let Some(cause) = lane_cancel_cause
@@ -447,7 +456,7 @@ mod tests {
         );
         assert_eq!(
             cancel_cause(Some(CancelReason::ReportError)),
-            TerminationCause::EngineError
+            TerminationCause::PerTestDeadline
         );
     }
 }

@@ -678,7 +678,7 @@ pub(super) fn run_test_lane(
 
     match (sweep.lane_exec(), prepared) {
         (LaneExec::Nextest { .. }, Some(p)) => {
-            run_nextest_sweep(console, sweep, a.attempt, p, tap, a.commands)
+            run_nextest_sweep(console, sweep, a.attempt, p, tap, a.commands, timings)
         }
         (LaneExec::Parallel { budget }, Some(p)) => run_parallel_sweep(
             console,

@@ -314,7 +314,11 @@ pub enum LaneExec {
     /// Each selected test runs in its own cargo invocation.
     Isolated,
     /// Nextest owns process-per-test execution and its concurrency limit.
-    Nextest { threads: Option<u32> },
+    /// `fail_fast` stops the lane at its first failed test.
+    Nextest {
+        threads: Option<u32>,
+        fail_fast: bool,
+    },
     /// Cargo's doctest pseudo-target, with no test binaries.
     DocOnly { threads: Threads },
 }
@@ -414,6 +418,7 @@ impl LaneExec {
         } else if harness == Harness::Nextest {
             Self::Nextest {
                 threads: configured_threads,
+                fail_fast: true,
             }
         } else if let Some(budget) = parallel_budget {
             Self::Parallel { budget }
@@ -422,6 +427,17 @@ impl LaneExec {
         } else {
             Self::Serial { threads }
         })
+    }
+
+    /// This execution under the entry's `fail_fast` key, which only the
+    /// nextest lane reads. An unset key keeps the resolved default.
+    fn with_entry_fail_fast(self, configured: Option<bool>) -> Self {
+        match (self, configured) {
+            (Self::Nextest { threads, .. }, Some(fail_fast)) => {
+                Self::Nextest { threads, fail_fast }
+            }
+            _ => self,
+        }
     }
 
     /// Whether this execution can apply package-qualified skips because it
@@ -985,7 +1001,7 @@ fn sweep_decl_from_entry(
         filters,
         env,
         rustflags: entry.rustflags.clone(),
-        lane_exec,
+        lane_exec: lane_exec.with_entry_fail_fast(entry.fail_fast),
         curated: entry.curated,
         profile_pin: entry.profile_pin(),
         target_spec: entry
@@ -1706,6 +1722,49 @@ isolation = "process"
         assert_eq!(
             plan_decl(plain).build_shape_key(),
             plan_decl(sweeps[0].clone()).build_shape_key()
+        );
+    }
+
+    /// An absent `fail_fast` keeps the nextest lane stopping at its first
+    /// failure, with and without a profile, and the key moves no build shape.
+    #[test]
+    fn fail_fast_reaches_the_nextest_lane_from_either_path() {
+        let (checks, cfg) = parse_fragment(
+            r#"
+[[check]]
+name = "stops"
+harness = "nextest"
+
+[[check]]
+name = "runs-on"
+harness = "nextest"
+fail_fast = false
+
+[test.profiles.p]
+sweeps = ["stops", "runs-on"]
+test_threads = 3
+"#,
+        );
+        let through_profile = resolve(&cfg, &checks, "p").unwrap();
+        for (i, fail_fast) in [(0, true), (1, false)] {
+            assert_eq!(
+                through_profile[i].lane_exec,
+                LaneExec::Nextest {
+                    threads: Some(3),
+                    fail_fast
+                }
+            );
+            assert_eq!(
+                sweep_from_check_entry(&checks[i]).unwrap().lane_exec,
+                LaneExec::Nextest {
+                    threads: None,
+                    fail_fast
+                }
+            );
+        }
+        assert_eq!(
+            plan_decl(through_profile[0].clone()).build_shape_key(),
+            plan_decl(through_profile[1].clone()).build_shape_key()
         );
     }
 

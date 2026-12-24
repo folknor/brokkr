@@ -246,8 +246,30 @@ These combinations are load errors:
 - `harness = "nextest"` with `feature_unification = "package"`
 - `harness = "nextest"` on a profile setting `isolation = "process"`, which
   is redundant since the engine already isolates
+- `fail_fast` without `harness = "nextest"`
 
 More is in `brokkr man test-lanes nextest`.
+
+### fail_fast
+
+The `fail_fast` key (default `true`, nextest entries only) decides whether
+the lane stops at its first failed test. Stopping kills the tests in flight,
+so their destructors don't run and whatever they made on disk stays, and the
+tests not yet started get no verdict.
+
+With `fail_fast = false` the lane runs every selected test and reports every
+failure:
+
+```toml
+[[check]]
+name = "default"
+harness = "nextest"
+fail_fast = false
+```
+
+A test that exceeds the 20s cap ends the lane either way. Without fail-fast
+the tests in flight at that point finish, each under its own cap, and brokkr
+starts no more, except that one the engine had already queued may still run.
 
 ### doc_only
 
@@ -943,8 +965,9 @@ binaries:
   which a timing-driven split couldn't know.
 - **Use `harness = "nextest"`.** It schedules process-per-test across the
   sweep's binaries under one in-flight count, which is test-granular work
-  conservation within the sweep. The price is fail-fast, a process (and its
-  fixture setup) per test, and the shared-process detector.
+  conservation within the sweep. The price is a process (and its fixture
+  setup) per test, and the shared-process detector. It also stops at the
+  first failure unless the entry sets `fail_fast = false`.
 
 You can't split a library's unit tests into targets this way. A one-slot
 library pole is the arithmetic floor, not the tail: its claim was small from

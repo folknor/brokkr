@@ -2947,7 +2947,10 @@ mod tests {
         );
         let a_twin = with_exec(
             listed("a-serial", &["a"]),
-            LaneExec::Nextest { threads: None },
+            LaneExec::Nextest {
+                threads: None,
+                fail_fast: true,
+            },
         );
         let b = with_exec(
             listed("b", &["b"]),

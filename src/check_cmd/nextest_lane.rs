@@ -34,10 +34,10 @@
 //!   brokkr used to evaluate itself back into the tool.
 //! - Brokkr owns CONCURRENCY: the resolved nextest thread count maps onto the
 //!   engine's in-flight count (unset or zero uses host logical parallelism).
-//! - The engine owns execution and rendering: process-per-test scheduling
-//!   and its reporter. Brokkr wraps it in the usual sweep lines, records the
-//!   engine's own events (starts, finishes, cancellation) before the reporter
-//!   sees them, and decides pass/fail from the run's outcome.
+//! - The engine owns process-per-test scheduling, and nothing it does is
+//!   printed by it. Brokkr records its typed events (starts, finishes,
+//!   cancellation), prints the lane's report from them, and decides pass/fail
+//!   from the same record.
 //!
 //! One listing, kept: the `TestList` the preparation builds is the one the
 //! lane executes. Building a second at run time would let the plan and the run
@@ -52,8 +52,8 @@
 //! one translation: `engine_config` the only engine profile the lane runs
 //! under and the private files it is read from, `filter` the sweep's filters
 //! as engine filters, `disposition` the engine's per-testcase verdicts as
-//! ledger evidence, and `run` an accepted lane's execution and the journal it
-//! records.
+//! ledger evidence, `run` an accepted lane's execution and the journal it
+//! records, and `report` what that execution prints.
 
 brokkr_policy::declare! {
     pub(crate) NEXTEST_LANE_POLICIES in "src/check_cmd/nextest_lane.rs" {
@@ -64,13 +64,14 @@ brokkr_policy::declare! {
         const NEXTEST_GRACE_SECS: Seconds(u64) = 0;
         "Nextest test ceiling termination grace";
         const NEXTEST_MAX_FAILURES: Count(usize) = 1;
-        "Nextest failures before the lane stops";
+        "Nextest failures before a fail-fast lane stops";
     }
 }
 
 mod disposition;
 mod engine_config;
 mod filter;
+mod report;
 mod run;
 
 pub(crate) use engine_config::is_generated_config_name;
@@ -81,7 +82,7 @@ use std::path::Path;
 use camino::Utf8PathBuf;
 use guppy::graph::PackageGraph;
 use nextest_runner::{
-    cargo_config::{CargoConfigs, EnvironmentMap},
+    cargo_config::EnvironmentMap,
     config::core::EvaluatableProfile,
     double_spawn::DoubleSpawnInfo,
     helpers::{ShowTerminalProgress, ThemeCharacters},
@@ -108,7 +109,7 @@ use super::selection::{
     reject_direct_execution_args,
 };
 use super::watchdog::current_phase;
-use super::{BinaryUnit, LaneTap};
+use super::{BinaryUnit, LaneTap, TestTiming};
 use crate::error::DevError;
 use crate::output::{self, ConsoleSession};
 use crate::profile::PlannedSweep;
@@ -152,7 +153,6 @@ fn nextest_engine_version() -> Result<String, DevError> {
 pub(crate) struct NextestPrepared {
     test_list: TestList<'static>,
     profile: EvaluatableProfile<'static>,
-    cargo_configs: CargoConfigs,
     target_runner: TargetRunner,
     double_spawn: DoubleSpawnInfo,
     version_env_vars: VersionEnvVars,
@@ -675,7 +675,6 @@ pub(super) fn assemble_nextest_lane(
         engine: NextestPrepared {
             test_list,
             profile,
-            cargo_configs,
             target_runner,
             double_spawn,
             version_env_vars,
@@ -721,6 +720,7 @@ pub(super) fn run_nextest_sweep(
     prepared: &PreparedLane,
     tap: &LaneTap,
     commands: bool,
+    timings: Option<&mut Vec<TestTiming>>,
 ) -> Result<bool, DevError> {
     let Some(np) = &prepared.nextest else {
         return Err(DevError::Build(format!(
@@ -744,13 +744,14 @@ pub(super) fn run_nextest_sweep(
         None,
         commands,
     );
-    let crate::profile::LaneExec::Nextest { threads } = sweep.lane_exec else {
+    let crate::profile::LaneExec::Nextest { threads, fail_fast } = sweep.lane_exec else {
         return Err(DevError::Build(format!(
             "sweep '{}' reached the nextest lane with {:?}",
             sweep.label, sweep.lane_exec
         )));
     };
-    run::run_nextest_engine(console, &sweep.label, threads, np, tap)
+    let policy = run::EnginePolicy { threads, fail_fast };
+    run::run_nextest_engine(console, &sweep.label, policy, np, tap, timings)
 }
 
 /// A successful cargo status alone cannot establish which binaries were built.
@@ -883,10 +884,12 @@ mod nextest_lane_tests {
 
     /// A one-package workspace laid out under `root`: its `cargo metadata`
     /// document, the artifact stream a build of its one test target would
-    /// emit, and that target's executable - a shell script that lists two
-    /// tests (`fast`, `slow`) and sleeps far past any ceiling when asked to
-    /// run `slow`. Everything the engine reads, with no cargo involved.
-    fn engine_fixture(root: &Path) -> (String, String) {
+    /// emit, and that target's executable - a shell script that lists `tests`
+    /// and acts on the one it is asked to run by name: `slow` sleeps far past
+    /// any ceiling, `bad` fails with a message of several lines, `leak`
+    /// passes and leaves a process holding its output, any other passes.
+    /// Everything the engine reads, with no cargo involved.
+    fn engine_fixture(root: &Path, tests: &[&str]) -> (String, String) {
         use std::os::unix::fs::PermissionsExt as _;
         let pkg = root.join("core");
         let deps = root.join("target/debug/deps");
@@ -898,17 +901,26 @@ mod nextest_lane_tests {
         )
         .unwrap();
         let exe = deps.join("suite-1");
+        let listing: String = tests
+            .iter()
+            .map(|test| format!("echo '{test}: test'; "))
+            .collect();
         std::fs::write(
             &exe,
-            "#!/bin/sh\n\
-             case \"$*\" in\n\
-             *--list*--ignored*) exit 0 ;;\n\
-             *--list*) echo 'fast: test'; echo 'slow: test'; exit 0 ;;\n\
-             esac\n\
-             case \"$*\" in\n\
-             *slow*) sleep 30 ;;\n\
-             esac\n\
-             exit 0\n",
+            format!(
+                "#!/bin/sh\n\
+                 case \"$*\" in\n\
+                 *--list*--ignored*) exit 0 ;;\n\
+                 *--list*) {listing}exit 0 ;;\n\
+                 esac\n\
+                 case \"$*\" in\n\
+                 *slow*) sleep 30 ;;\n\
+                 *bad*) echo 'printed by the test'\n\
+                 echo 'panicked: first line' >&2; echo 'second line' >&2; exit 101 ;;\n\
+                 *leak*) sleep 2 & ;;\n\
+                 esac\n\
+                 exit 0\n"
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -933,6 +945,147 @@ mod nextest_lane_tests {
         (metadata, stream)
     }
 
+    /// Run `tests` through the REAL engine one at a time. Returns the lane's
+    /// result, its run log, its tap and its timing list's names.
+    fn run_engine_lane(
+        name: &str,
+        tests: &[&str],
+        fail_fast: bool,
+    ) -> (Result<bool, DevError>, String, LaneTap, Vec<String>) {
+        let console = crate::output::ConsoleSession::new();
+        let root = crate::test_scratch::SCRATCH.dir("nextest_lane", name);
+        let (metadata, stream) = engine_fixture(&root, tests);
+        let log = root.join("run.log");
+        console.open_run_log(std::fs::File::create(&log).unwrap());
+        let owners = crate::diagnostic::OwnerIndex::from_metadata_at(
+            &root,
+            &root,
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+        );
+        let inputs = LaneInputs {
+            project: None,
+            project_root: &root,
+            state_root: &root,
+            target_dir: &root,
+            allow_flags: &[],
+            owners: &owners,
+            commands: false,
+            certifying: false,
+            doctests: false,
+            universe_selectors: &NO_UNIVERSE_SELECTORS,
+        };
+        let assembled = assemble_nextest_lane(
+            &console,
+            &inputs,
+            &planned(crate::profile::SweepDecl {
+                label: "engine".into(),
+                ..Default::default()
+            }),
+            vec!["-p".into(), "core".into()],
+            &LaneEnv::default(),
+            &NextestBuild {
+                metadata_json: &metadata,
+                stdout: &stream,
+                test_name: None,
+                build_platforms: build_platforms(&console, &root, &[], None).unwrap(),
+                ceiling: std::time::Duration::from_secs(1),
+            },
+            Digests::READ,
+        )
+        .unwrap();
+        let tap = LaneTap::new(0);
+        let mut timings = Vec::new();
+        let result = run::run_nextest_engine(
+            &console,
+            "engine",
+            run::EnginePolicy {
+                threads: Some(1),
+                fail_fast,
+            },
+            &assembled.engine,
+            &tap,
+            Some(&mut timings),
+        );
+        console.close_run_log();
+        let timed = timings.into_iter().map(|t| t.name).collect();
+        (result, std::fs::read_to_string(log).unwrap(), tap, timed)
+    }
+
+    /// A lane without fail-fast reports every failure: each one's whole
+    /// output where it happened and its name again in the closing roster,
+    /// with passes in the log only and every test timed.
+    #[test]
+    fn without_fail_fast_every_failure_is_reported() {
+        let (result, log, tap, timed) =
+            run_engine_lane("runs_on", &["bad_a", "bad_b", "good", "leak"], false);
+        assert!(!result.unwrap(), "{log}");
+        assert!(tap.decisive_termination().is_none(), "nothing was stopped");
+        for test in ["bad_a", "bad_b"] {
+            let line = format!("FAIL core [test suite]::{test} (");
+            assert_eq!(log.matches(&line).count(), 2, "{log}");
+        }
+        assert_eq!(log.matches("[error]   second line\n").count(), 2, "{log}");
+        assert_eq!(log.matches("printed by the test").count(), 2, "{log}");
+        assert!(log.contains("exited with code 101"), "{log}");
+        // The pass is narration; the leak is a warning a green run prints.
+        assert!(
+            log.contains("[run]     PASS core [test suite]::good ("),
+            "{log}"
+        );
+        assert!(log.contains(" LEAK core [test suite]::leak ("), "{log}");
+        assert!(
+            log.contains("test engine: 2 of 4 finished tests failed\n"),
+            "{log}"
+        );
+        assert!(
+            log.trim_end()
+                .lines()
+                .last()
+                .unwrap()
+                .contains("  FAIL core [test suite]::bad_b"),
+            "{log}"
+        );
+        assert_eq!(timed, ["bad_a", "bad_b", "good", "leak"]);
+    }
+
+    /// The default stops at the first failure and says what it left out.
+    #[test]
+    fn fail_fast_names_the_failure_and_counts_the_rest() {
+        let (result, log, tap, _) = run_engine_lane("stops", &["bad_a", "good_b", "good_c"], true);
+        assert!(!result.unwrap(), "{log}");
+        assert_eq!(
+            tap.decisive_termination().map(|t| t.cause),
+            Some(TerminationCause::FailFast)
+        );
+        assert!(log.contains("second line"), "{log}");
+        assert!(
+            log.contains("test engine: 1 of 1 finished test failed, 2 not run\n"),
+            "{log}"
+        );
+    }
+
+    /// Running on after failures never means running on after the cap: a
+    /// timeout still ends the lane as a per-test stop. The engine may have
+    /// one test queued when it is told, so at most one more runs.
+    #[test]
+    fn without_fail_fast_the_cap_still_ends_the_lane() {
+        let (result, log, tap, _) = run_engine_lane(
+            "cap",
+            &["bad_a", "slow", "tail_a", "tail_b", "tail_c"],
+            false,
+        );
+        assert!(matches!(result, Err(DevError::ReportedDiagnostic(_))));
+        assert_eq!(
+            tap.decisive_termination().map(|t| t.cause),
+            Some(TerminationCause::PerTestDeadline)
+        );
+        assert!(log.contains("FAIL core [test suite]::bad_a"), "{log}");
+        assert!(log.contains("exceeded its time budget"), "{log}");
+        assert!(log.matches("PASS core").count() <= 1, "{log}");
+        assert!(!log.contains("nextest run failed to execute"), "{log}");
+    }
+
     /// Wiring through the REAL engine: a test that blows the engine's
     /// per-test cap fails the run and records the stop on the tap, from the
     /// events `run_nextest_engine` collects itself (nothing is injected), and
@@ -946,7 +1099,7 @@ mod nextest_lane_tests {
     fn a_real_engine_run_reports_its_timeout() {
         let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::SCRATCH.dir("nextest_lane", "real_engine");
-        let (metadata, stream) = engine_fixture(&root);
+        let (metadata, stream) = engine_fixture(&root, &["fast", "slow"]);
         let owners = crate::diagnostic::OwnerIndex::from_metadata_at(
             &root,
             &root,
@@ -988,9 +1141,12 @@ mod nextest_lane_tests {
         // Both tests listed; the slow one runs into the cap.
         let sweep = planned(crate::profile::SweepDecl {
             label: "engine".into(),
-            lane_exec: crate::profile::LaneExec::Nextest { threads: Some(1) },
             ..Default::default()
         });
+        let policy = run::EnginePolicy {
+            threads: Some(1),
+            fail_fast: true,
+        };
         // Preparation accepts the assembly as the lane record execution reads.
         let assembled = assemble(&sweep);
         let fingerprint = assembled.runtime_fingerprint.clone();
@@ -1006,7 +1162,8 @@ mod nextest_lane_tests {
         assert_eq!(prepared.enumerated, 1);
         let np = prepared.nextest.as_ref().expect("an engine lane");
         let tap = LaneTap::new(0);
-        let timed_out = run::run_nextest_engine(console, "engine", Some(1), np, &tap).unwrap_err();
+        let timed_out =
+            run::run_nextest_engine(console, "engine", policy, np, &tap, None).unwrap_err();
         assert!(matches!(timed_out, DevError::ReportedDiagnostic(_)));
         assert_eq!(
             tap.decisive_termination().map(|t| t.cause),
@@ -1049,9 +1206,10 @@ mod nextest_lane_tests {
         let passed = run::run_nextest_engine(
             console,
             "engine",
-            Some(1),
+            policy,
             quick.nextest.as_ref().unwrap(),
             &LaneTap::new(0),
+            None,
         )
         .unwrap();
         assert!(passed);
@@ -1064,7 +1222,7 @@ mod nextest_lane_tests {
     fn an_exclusion_reaches_the_engine_filter() {
         let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::SCRATCH.dir("nextest_lane", "exclusion");
-        let (metadata, stream) = engine_fixture(&root);
+        let (metadata, stream) = engine_fixture(&root, &["fast", "slow"]);
         let owners = crate::diagnostic::OwnerIndex::from_metadata_at(
             &root,
             &root,
@@ -1086,7 +1244,6 @@ mod nextest_lane_tests {
         let assemble = |exclude: &str| {
             let sweep = planned(crate::profile::SweepDecl {
                 label: "engine".into(),
-                lane_exec: crate::profile::LaneExec::Nextest { threads: Some(1) },
                 filters: crate::profile::LaneFilters {
                     exclude: vec![crate::profile::TargetName::new(exclude)],
                     ..Default::default()

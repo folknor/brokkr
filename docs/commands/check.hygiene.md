@@ -240,7 +240,7 @@ The three clocks mean:
 
 ### Stopping per lane
 
-Stopping on a timeout has a price in two lanes:
+Stopping on a timeout works differently in two lanes:
 
 - **The parallel-binaries lane** runs a bounded pool of workers over a queue
   of binaries, each waiting for its budget slots before it starts.
@@ -248,16 +248,14 @@ Stopping on a timeout has a price in two lanes:
   shared flag, and queued binaries return without starting. Every binary
   already executing sees the flag within one watchdog poll and kills its own
   process group. Binaries never started are reported as skipped.
-- **The nextest lane** doesn't enumerate every failure in one run. In that
-  engine a timeout arrives as a failed test, so `MaxFail::All` would keep
-  running later tests after the cap. Nextest can't cancel on a timeout
-  without cancelling on a failure, so the lane uses `MaxFail::Count {
-  max_fail: 1, terminate: Immediate }`. brokkr recognizes a timed-out
-  terminal event as a per-test stop and ends the test phase; ordinary
-  failures use the same fail-fast lane behavior. The cap isn't negotiable and
-  the failure list is. Its `grace-period` is `0s`, because a grace period
-  SIGTERMs at the ceiling and SIGKILLs only afterwards, which lets a test that
-  blocks SIGTERM outlive its budget.
+- **The nextest lane** stops at the first failed test of any kind, a timeout
+  included, and kills the tests in flight. With `fail_fast = false` on the
+  entry an ordinary failure doesn't stop it, and a timeout still does: brokkr
+  starts no more tests, except one the engine had already queued, and lets
+  those in flight finish under their own caps. Either way a timed-out test is
+  a per-test stop that ends the test phase. The engine's `grace-period` is
+  `0s`, because a grace period SIGTERMs at the ceiling and SIGKILLs only
+  afterwards, which lets a test that blocks SIGTERM outlive its budget.
 
 A parallel worker panic fails the lane. brokkr still reports the binary
 results that workers recorded before the join.

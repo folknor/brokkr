@@ -17,6 +17,13 @@ end"""
 debug = true
 default_package = "brokkr"
 
+# One process per test, across the cores: the suite is thousands of short
+# tests that took over a minute one at a time.
+[[check]]
+name = "default"
+harness = "nextest"
+fail_fast = false
+
 # Every workspace member inherits the root's lint policy. The phase parses
 # every selected manifest, but the inheritance rule applies only to one with
 # an authored [lib] or [[bin]] table, so a member declares its targets

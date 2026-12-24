@@ -1834,7 +1834,7 @@ caps, and script budgets at call sites covered by the index.
 | Nextest test retries | 0 | Fixed | `src/check_cmd/nextest_lane.rs` |
 | Nextest slow periods before termination | 1 | Fixed | `src/check_cmd/nextest_lane.rs` |
 | Nextest test ceiling termination grace | 0s | Fixed | `src/check_cmd/nextest_lane.rs` |
-| Nextest failures before the lane stops | 1 | Fixed | `src/check_cmd/nextest_lane.rs` |
+| Nextest failures before a fail-fast lane stops | 1 | Fixed | `src/check_cmd/nextest_lane.rs` |
 | Rustc guard authorization prefix cap | 8388608 bytes | Fixed | `crates/lock/src/auth.rs` |
 | Results server connection cap | 256 | Fixed | `src/bin/results_server/main.rs` |
 | Results server admitted request cap | 64 | Fixed | `src/bin/results_server/main.rs` |
