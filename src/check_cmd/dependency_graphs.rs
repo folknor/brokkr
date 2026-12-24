@@ -122,10 +122,7 @@ pub(super) fn judge(
                     }
                     Err(error) => {
                         outcome.refusal.get_or_insert_with(|| {
-                            DevError::Config(format!(
-                                "[[dependency_rule]] {}: {error}",
-                                job.label
-                            ))
+                            DevError::Config(format!("[[dependency_rule]] {}: {error}", job.label))
                         });
                     }
                 }
@@ -225,9 +222,9 @@ fn graphs_for(
         &[],
         oracle,
     )?;
-    let attempt = selection.attempt(LaneIdx::new(0)).ok_or_else(|| {
-        DevError::Config(format!("sweep {sweep:?} selects nothing to compile"))
-    })?;
+    let attempt = selection
+        .attempt(LaneIdx::new(0))
+        .ok_or_else(|| DevError::Config(format!("sweep {sweep:?} selects nothing to compile")))?;
     let env = sweep_env(console, root, &planned)?;
     let env_refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let mut graphs = Vec::new();

@@ -1946,11 +1946,19 @@ mod tests {
         instance.members.get_mut("a").unwrap().published = None;
         instance.members.get_mut("b").unwrap().planned = None;
         instance.members.get_mut("b").unwrap().optional = true;
-        assert!(validate_instance(&instance).unwrap_err().contains("optional"));
+        assert!(
+            validate_instance(&instance)
+                .unwrap_err()
+                .contains("optional")
+        );
         instance.members.get_mut("a").unwrap().after.clear();
         validate_instance(&instance).unwrap();
         instance.members.get_mut("b").unwrap().kind = Kind::Once;
-        assert!(validate_instance(&instance).unwrap_err().contains("optional"));
+        assert!(
+            validate_instance(&instance)
+                .unwrap_err()
+                .contains("optional")
+        );
     }
 
     fn optional_plan() -> Plan {

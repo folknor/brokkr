@@ -2453,7 +2453,10 @@ mod tests {
             assert_eq!(done.exists(), leader_only, "leader_only = {leader_only}");
             let gone = Instant::now();
             while crate::process::signal_process_group(pgid, 0).unwrap_or(false) {
-                assert!(gone.elapsed() < Duration::from_secs(5), "the group survived");
+                assert!(
+                    gone.elapsed() < Duration::from_secs(5),
+                    "the group survived"
+                );
                 std::thread::sleep(Duration::from_millis(20));
             }
         }

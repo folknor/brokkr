@@ -53,7 +53,12 @@ impl SweepScopes {
     fn selected(&self, sweep: &str, metadata: &CargoMetadata) -> Option<BTreeSet<String>> {
         let packages = self.0.get(sweep)?;
         if !packages.is_empty() {
-            return Some(packages.iter().map(|spec| spec_name(spec).to_owned()).collect());
+            return Some(
+                packages
+                    .iter()
+                    .map(|spec| spec_name(spec).to_owned())
+                    .collect(),
+            );
         }
         let defaults: BTreeSet<String> = metadata.default_member_ids().into_iter().collect();
         Some(
@@ -619,7 +624,10 @@ mod tests {
         let scopes = sweeps(&[("core", &["app"])]);
         let findings = selector_findings(&metadata(), &rules, &scopes);
         assert_eq!(findings.len(), 1, "{findings:?}");
-        assert!(findings[0].contains("'db' outside sweep \"core\""), "{findings:?}");
+        assert!(
+            findings[0].contains("'db' outside sweep \"core\""),
+            "{findings:?}"
+        );
         let report = evaluate_metadata(&metadata(), &rules, &scopes).unwrap();
         assert!(report.refusal.is_some() && report.resolved.is_empty());
     }
@@ -629,7 +637,10 @@ mod tests {
         for (spec, name) in [
             ("app", "app"),
             ("app@0.1.0", "app"),
-            ("registry+https://github.com/rust-lang/crates.io-index#serde@1.0.0", "serde"),
+            (
+                "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.0",
+                "serde",
+            ),
             ("path+file:///repo/crates/app#0.1.0", "app"),
             ("https://github.com/x/app", "app"),
             ("git+https://github.com/x/repo?rev=abc#app", "app"),
@@ -644,8 +655,7 @@ mod tests {
     #[test]
     fn an_unscoped_sweep_selects_the_default_members() {
         let mut metadata = metadata();
-        metadata.workspace_default_members =
-            Some(vec![metadata.workspace_members[0].clone()]);
+        metadata.workspace_default_members = Some(vec![metadata.workspace_members[0].clone()]);
         let scopes = sweeps(&[("all", &[])]);
         let inside = [resolved_rule(&["app"], "all")];
         assert!(selector_findings(&metadata, &inside, &scopes).is_empty());

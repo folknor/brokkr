@@ -242,8 +242,9 @@ pub(crate) fn start(cx: &Context<'_>, stack: &str, member: &str) -> Result<(), D
             Some(Health::Unknown(why)) => return Err(cannot_judge(member, found, &why)),
             Some(Health::Unready) => return Err(lost_ready(stack, member)),
             Some(Health::Unhealthy(why)) => {
-                cx.console
-                    .run_msg(&format!("stack {stack}: member {member} is {why}; replacing it"));
+                cx.console.run_msg(&format!(
+                    "stack {stack}: member {member} is {why}; replacing it"
+                ));
             }
             None => {}
         }
@@ -475,9 +476,11 @@ fn cannot_judge(member: &str, token: Option<&RunToken>, why: &str) -> DevError {
 }
 
 fn health(token: &RunToken) -> Result<Health, DevError> {
-    Ok(serve::observe(token)?.map_or(Health::Unhealthy(serve::Down::NotRunning), |observed| {
-        observed.health
-    }))
+    Ok(
+        serve::observe(token)?.map_or(Health::Unhealthy(serve::Down::NotRunning), |observed| {
+            observed.health
+        }),
+    )
 }
 
 /// Stop the published generations of `set` in reverse recorded order,

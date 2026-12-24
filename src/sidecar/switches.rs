@@ -68,7 +68,10 @@ pub(crate) struct ThreadSwitches {
 
 impl ThreadSwitches {
     /// Fold in one complete walk's readings and return the totals.
-    pub(crate) fn observe(&mut self, readings: impl IntoIterator<Item = (u32, Switches)>) -> Switches {
+    pub(crate) fn observe(
+        &mut self,
+        readings: impl IntoIterator<Item = (u32, Switches)>,
+    ) -> Switches {
         for (tid, now) in readings {
             let gain = match self.last.insert(tid, now) {
                 // Either counter dropping means another thread: both of its
@@ -118,6 +121,9 @@ mod tests {
     fn status_needs_both_counters() {
         let both = "Name:\tx\nvoluntary_ctxt_switches:\t12\nnonvoluntary_ctxt_switches:\t3\n";
         assert_eq!(Switches::parse_status(both), Some(s(12, 3)));
-        assert_eq!(Switches::parse_status("voluntary_ctxt_switches:\t12\n"), None);
+        assert_eq!(
+            Switches::parse_status("voluntary_ctxt_switches:\t12\n"),
+            None
+        );
     }
 }

@@ -472,9 +472,11 @@ impl BuiltArtifact {
         let (path, digest, generation) =
             crate::runnables::snapshot_executable(console, hold, &exe, store)?;
         if let Some(ledger) = self.ledger.take() {
-            let parsed = digest.parse::<crate::preflight::FileDigest>().map_err(|e| {
-                DevError::Internal(format!("snapshot digest {digest} does not parse: {e}"))
-            })?;
+            let parsed = digest
+                .parse::<crate::preflight::FileDigest>()
+                .map_err(|e| {
+                    DevError::Internal(format!("snapshot digest {digest} does not parse: {e}"))
+                })?;
             let verification = ledger.settle(console, &exe, self.fresh, parsed, generation)?;
             console.build_msg(&verification.describe());
         }

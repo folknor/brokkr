@@ -57,8 +57,9 @@ impl Observed {
         match std::fs::metadata(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::Absent,
             Err(_) => Self::Unreadable,
-            Ok(meta) if meta.is_file() => crate::preflight::compute_file_digest(path)
-                .map_or(Self::Unreadable, Self::File),
+            Ok(meta) if meta.is_file() => {
+                crate::preflight::compute_file_digest(path).map_or(Self::Unreadable, Self::File)
+            }
             Ok(_) => Self::NotFile,
         }
     }
@@ -252,7 +253,9 @@ impl Ledger {
         generation: Option<Generation>,
     ) -> Result<Verification, DevError> {
         let Some(prior) = self.prior else {
-            return Ok(Verification::ReusedUnverified("no baseline for this recipe"));
+            return Ok(Verification::ReusedUnverified(
+                "no baseline for this recipe",
+            ));
         };
         if prior.executable != executable || prior.executable_digest != digest {
             return Ok(Verification::ReusedUnverified(
@@ -265,7 +268,9 @@ impl Ledger {
             ));
         }
         let Ok(current) = depinfo_inputs(executable) else {
-            return Ok(Verification::ReusedUnverified("its dep-info cannot be read"));
+            return Ok(Verification::ReusedUnverified(
+                "its dep-info cannot be read",
+            ));
         };
         if !current.iter().eq(prior.inputs.iter().map(|(path, _)| path)) {
             return Ok(Verification::ReusedUnverified(
@@ -527,7 +532,9 @@ mod tests {
         }
 
         fn generation(&self) -> Option<Generation> {
-            std::fs::metadata(&self.exe).ok().map(|m| Generation::of(&m))
+            std::fs::metadata(&self.exe)
+                .ok()
+                .map(|m| Generation::of(&m))
         }
     }
 

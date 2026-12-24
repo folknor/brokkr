@@ -92,7 +92,13 @@ impl ProcDirectory {
         let entries = std::fs::read_dir(format!("/proc/self/fd/{}", task.as_raw_fd())).ok()?;
         let mut tids = Vec::new();
         for entry in entries {
-            tids.extend(entry.ok()?.file_name().to_str().and_then(|n| n.parse::<u32>().ok()));
+            tids.extend(
+                entry
+                    .ok()?
+                    .file_name()
+                    .to_str()
+                    .and_then(|n| n.parse::<u32>().ok()),
+            );
         }
         let mut statuses = Vec::with_capacity(tids.len());
         for tid in tids {

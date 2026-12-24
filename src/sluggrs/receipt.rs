@@ -142,7 +142,13 @@ impl Receipt {
             .required
             .iter()
             .map(|path| (path.as_path(), false))
-            .chain(expected.fonts.optional.iter().map(|path| (path.as_path(), true)))
+            .chain(
+                expected
+                    .fonts
+                    .optional
+                    .iter()
+                    .map(|path| (path.as_path(), true)),
+            )
             .collect();
         if arguments.len() != self.fonts.len() {
             return Err(format!(
@@ -156,12 +162,22 @@ impl Receipt {
             if path.to_str() != Some(font.path.as_str()) || font.optional != optional {
                 return Err(format!("receipt font '{}' is out of order", font.path));
             }
-            if font.digest.as_deref().is_some_and(|digest| !is_sha256(digest)) {
-                return Err(format!("receipt font '{}' has a malformed digest", font.path));
+            if font
+                .digest
+                .as_deref()
+                .is_some_and(|digest| !is_sha256(digest))
+            {
+                return Err(format!(
+                    "receipt font '{}' has a malformed digest",
+                    font.path
+                ));
             }
             match font.status {
                 FontStatus::Loaded if font.digest.is_none() => {
-                    return Err(format!("receipt font '{}' loaded without a digest", font.path));
+                    return Err(format!(
+                        "receipt font '{}' loaded without a digest",
+                        font.path
+                    ));
                 }
                 FontStatus::Loaded => {}
                 FontStatus::Skipped if optional => {}
@@ -213,15 +229,15 @@ mod tests {
 
     #[test]
     fn a_receipt_must_match_the_request_in_order() {
-        let skipped =
-            r#"{"path":"/f/b.ttf","optional":true,"status":"skipped","digest":null,"error":"gone"}"#;
+        let skipped = r#"{"path":"/f/b.ttf","optional":true,"status":"skipped","digest":null,"error":"gone"}"#;
         check(&receipt(skipped)).unwrap();
         let loaded = format!(
             r#"{{"path":"/f/b.ttf","optional":true,"status":"loaded","digest":"{DIGEST}","error":null}}"#
         );
         check(&receipt(&loaded)).unwrap();
 
-        let swapped = r#"{"path":"/f/c.ttf","optional":true,"status":"skipped","digest":null,"error":null}"#;
+        let swapped =
+            r#"{"path":"/f/c.ttf","optional":true,"status":"skipped","digest":null,"error":null}"#;
         assert!(check(&receipt(swapped)).is_err());
         let no_digest =
             r#"{"path":"/f/b.ttf","optional":true,"status":"loaded","digest":null,"error":null}"#;

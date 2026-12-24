@@ -1660,8 +1660,7 @@ mod tests {
             })
         };
         let bin = |name: &str| serde_json::json!({ "name": name, "kind": ["bin"], "crate_types": ["bin"] });
-        let example =
-            |name: &str| serde_json::json!({ "name": name, "kind": ["example"], "crate_types": ["bin"] });
+        let example = |name: &str| serde_json::json!({ "name": name, "kind": ["example"], "crate_types": ["bin"] });
         let lib = |name: &str| serde_json::json!({ "name": name, "kind": ["lib"], "crate_types": ["lib"] });
         let meta = serde_json::json!({
             "packages": [

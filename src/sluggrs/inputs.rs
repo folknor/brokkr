@@ -290,7 +290,8 @@ mod tests {
             optional: vec![PathBuf::from("/f/b.ttf")],
         };
         let config = config();
-        let skipped = receipt(r#"{"path":"/f/b.ttf","optional":true,"status":"skipped","digest":null}"#);
+        let skipped =
+            receipt(r#"{"path":"/f/b.ttf","optional":true,"status":"skipped","digest":null}"#);
         let loaded = receipt(&format!(
             r#"{{"path":"/f/b.ttf","optional":true,"status":"loaded","digest":"{DIGEST}"}}"#
         ));

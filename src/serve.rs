@@ -753,10 +753,7 @@ fn forget(console: &ConsoleSession, dir: &Path, which: Option<&str>) -> Result<(
         path: Some(dir.to_owned()),
         source: std::sync::Arc::new(e),
     })?;
-    console.serve_msg(&format!(
-        "forgot {label} [{}]",
-        registry::short_id(&token)
-    ));
+    console.serve_msg(&format!("forgot {label} [{}]", registry::short_id(&token)));
     Ok(())
 }
 

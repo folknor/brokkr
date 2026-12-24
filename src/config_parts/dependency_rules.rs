@@ -251,8 +251,8 @@ pub(super) fn validate_sweep_names(
         let Some(sweep) = &rule.sweep else {
             continue;
         };
-        let known = checks.iter().any(|c| &c.name == sweep)
-            || lint_sweeps.iter().any(|l| &l.name == sweep);
+        let known =
+            checks.iter().any(|c| &c.name == sweep) || lint_sweeps.iter().any(|l| &l.name == sweep);
         if !known {
             let mut names: Vec<&str> = checks
                 .iter()
@@ -406,8 +406,13 @@ from = "a"
             "project = \"ratatoskr\"\n[[dependency_rule]]\nsweep = \"core\"\nfrom = \"a\"\nforbid = \"b\"\n",
         );
         let rules = parse(&table).unwrap();
-        let err = validate_sweep_names(&rules, &[], &[]).unwrap_err().to_string();
-        assert!(err.contains("names sweep \"core\"") && err.contains("none is configured"), "{err}");
+        let err = validate_sweep_names(&rules, &[], &[])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("names sweep \"core\"") && err.contains("none is configured"),
+            "{err}"
+        );
         let known = root_table(
             "project = \"ratatoskr\"\n[[check]]\nname = \"core\"\n[[dependency_rule]]\nsweep = \"core\"\nfrom = \"a\"\nforbid = \"b\"\n",
         );

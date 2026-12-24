@@ -629,7 +629,10 @@ mod tests {
             (serve("env_private = [\"T\", \"T\"]"), "twice"),
             (serve("env_private = [\"\"]"), "not a variable name"),
             (serve("env_private = [\"A=B\"]"), "not a variable name"),
-            (serve("env_private = [\"BROKKR_X\"]"), "brokkr's own variables"),
+            (
+                serve("env_private = [\"BROKKR_X\"]"),
+                "brokkr's own variables",
+            ),
             (serve("env_private = [\"MAKEFLAGS\"]"), "jobserver"),
             (
                 serve("env_private = [\"T\"]") + b + "env_private = [\"T\"]\n",
@@ -678,10 +681,9 @@ mod tests {
         assert!(dev.members["watcher"].kind.is_optional());
         assert!(!dev.members["daemon"].kind.is_optional());
         // `optional = false` is the default spelled out.
-        let explicit = stacks(
-            "[stack.dev.daemon]\nprogram = \"tool\"\nkind = \"serve\"\noptional = false\n",
-        )
-        .unwrap();
+        let explicit =
+            stacks("[stack.dev.daemon]\nprogram = \"tool\"\nkind = \"serve\"\noptional = false\n")
+                .unwrap();
         assert!(!explicit["dev"].members["daemon"].kind.is_optional());
     }
 

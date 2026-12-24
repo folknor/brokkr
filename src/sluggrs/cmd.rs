@@ -538,31 +538,37 @@ fn run_snapshot(
     // own reads before and after the render agree with it, so a font that
     // changed across the render or that the two sides read differently
     // leaves the result scored but not approvable.
-    let receipt = match output::with_absolute_paths(|| {
-        receipt::read(&receipt::receipt_path(&output_png))
-    }) {
-        Ok(Some(receipt)) => {
-            let expected = receipt_expectation(snapshot, config, &meta.adapter, &meta.backend, &fonts);
-            match receipt.validate(&expected) {
-                Ok(()) => Some(receipt),
-                Err(error) => {
-                    console.warn(&format!("{}: {error}; the render is not approvable", snapshot.id));
-                    None
+    let receipt =
+        match output::with_absolute_paths(|| receipt::read(&receipt::receipt_path(&output_png))) {
+            Ok(Some(receipt)) => {
+                let expected =
+                    receipt_expectation(snapshot, config, &meta.adapter, &meta.backend, &fonts);
+                match receipt.validate(&expected) {
+                    Ok(()) => Some(receipt),
+                    Err(error) => {
+                        console.warn(&format!(
+                            "{}: {error}; the render is not approvable",
+                            snapshot.id
+                        ));
+                        None
+                    }
                 }
             }
-        }
-        Ok(None) => {
-            console.warn(&format!(
-                "{}: the renderer wrote no receipt; the render is not approvable",
-                snapshot.id
-            ));
-            None
-        }
-        Err(error) => {
-            console.warn(&format!("{}: {error}; the render is not approvable", snapshot.id));
-            None
-        }
-    };
+            Ok(None) => {
+                console.warn(&format!(
+                    "{}: the renderer wrote no receipt; the render is not approvable",
+                    snapshot.id
+                ));
+                None
+            }
+            Err(error) => {
+                console.warn(&format!(
+                    "{}: {error}; the render is not approvable",
+                    snapshot.id
+                ));
+                None
+            }
+        };
     let input_digest = receipt.as_ref().and_then(|receipt| {
         let before = input_sample?;
         if fonts.sample(&mut sampling)? != before {

@@ -316,10 +316,9 @@ pub(super) fn run(
         }
         Command::Stack(stack) => crate::stack::cli::run_locked(
             console,
-            lock.as_ref()
-                .ok_or_else(|| {
-                    DevError::Internal("stack up, restart and start hold the lock".into())
-                })?,
+            lock.as_ref().ok_or_else(|| {
+                DevError::Internal("stack up, restart and start hold the lock".into())
+            })?,
             stack,
             require_detection(detection)?,
         ),
@@ -918,10 +917,17 @@ mod tests {
             "install_enabled = false",
         ] {
             let config = load(bin);
-            for args in [&["install"][..], &["install", "--release"], &["install", "--debug"]] {
+            for args in [
+                &["install"][..],
+                &["install", "--release"],
+                &["install", "--debug"],
+            ] {
                 let answer = install_opt_out(&parse(args), Some(&config));
                 let err = answer.unwrap().unwrap_err().to_string();
-                assert!(err.contains("install_enabled = false"), "{bin} {args:?}: {err}");
+                assert!(
+                    err.contains("install_enabled = false"),
+                    "{bin} {args:?}: {err}"
+                );
             }
             assert!(matches!(
                 install_opt_out(&parse(&["install", "--names"]), Some(&config)),

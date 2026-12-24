@@ -3,7 +3,13 @@
 use super::*;
 
 /// A unit: package, target kind, mode, std flag and dependency indices.
-type U = (&'static str, &'static str, &'static str, bool, &'static [usize]);
+type U = (
+    &'static str,
+    &'static str,
+    &'static str,
+    bool,
+    &'static [usize],
+);
 
 fn graph(units: &[U], roots: &[usize]) -> UnitGraph {
     let units: Vec<String> = units
@@ -51,13 +57,25 @@ fn fixture() -> UnitGraph {
         &[
             ("app@0.1.0", "lib", "check", false, &[1, 2, 7]), // 0
             ("mid@1.0.0", "lib", "check", false, &[3]),       // 1
-            ("app@0.1.0", "custom-build", "run-custom-build", false, &[4, 8]), // 2
+            (
+                "app@0.1.0",
+                "custom-build",
+                "run-custom-build",
+                false,
+                &[4, 8],
+            ), // 2
             ("bad@2.0.0", "lib", "check", false, &[]),        // 3
             ("app@0.1.0", "custom-build", "build", false, &[5]), // 4
             ("cc@1.2.0", "lib", "check", false, &[6]),        // 5
             ("helper@0.3.0", "lib", "check", false, &[]),     // 6
             ("std@0.0.0", "lib", "check", true, &[]),         // 7
-            ("links-sys@0.1.0", "custom-build", "run-custom-build", false, &[]), // 8
+            (
+                "links-sys@0.1.0",
+                "custom-build",
+                "run-custom-build",
+                false,
+                &[],
+            ), // 8
         ],
         &[0],
     )
@@ -240,7 +258,11 @@ fn a_malformed_graph_is_refused_before_traversal() {
     let bad_root = r#"{"version":1,"units":[],"roots":[0]}"#;
     assert!(UnitGraph::parse(bad_root).unwrap_err().contains("root 0"));
     let bad_version = r#"{"version":2,"units":[],"roots":[]}"#;
-    assert!(UnitGraph::parse(bad_version).unwrap_err().contains("version 2"));
+    assert!(
+        UnitGraph::parse(bad_version)
+            .unwrap_err()
+            .contains("version 2")
+    );
 }
 
 #[test]
