@@ -15,17 +15,27 @@ use crate::lock_service::termination::Permit;
 use crate::lockfile;
 use crate::lockfile::schema::{Identity, RecordedProcess, Scope};
 use crate::output;
+use crate::output::table::{Align, table};
 use crate::process::pidfd::{GroupDelivery, ProcessGroup};
 
 pub(crate) fn cmd_lock(console: &ConsoleSession) -> Result<(), DevError> {
-    let holder = holder_status(console);
-    queue_status(console);
+    let width = output::message_columns();
+    let status = lockfile::status();
+    let info = status.as_ref().ok().and_then(Option::as_ref);
+    if status.is_ok() {
+        holder_status(console, info, width);
+    }
+    queue_status(console, info.map(|info| &info.identity.scope), width);
     // The serves hold no lock but are the other thing a measurement waits
     // on: they make it refuse (`crate::serve`).
-    for line in crate::serve::lock_report(console) {
+    let serves = crate::serve::lock_report(console);
+    if !serves.is_empty() {
+        console.lock_msg("");
+    }
+    for line in serves {
         console.lock_msg(&format!("serve: {line}"));
     }
-    holder
+    status.map(drop)
 }
 
 /// `brokkr lock --json`: the holder and the queue as one object on stdout.
@@ -99,30 +109,41 @@ fn lock_json(
 /// a `brokkr` command line, so `piners: brokkr run ...` cannot read as a
 /// `piners` binary's own command.
 fn invocation_label(identity: &Identity) -> String {
-    let what = if identity.args.is_empty() {
+    format!(
+        "{}: brokkr {}",
+        project_label(&identity.scope),
+        invocation(identity)
+    )
+}
+
+fn invocation(identity: &Identity) -> &str {
+    if identity.args.is_empty() {
         &identity.command
     } else {
         &identity.args
-    };
-    let project = identity
-        .scope
-        .project
-        .as_deref()
-        .unwrap_or("(no brokkr.toml)");
-    format!("{project}: brokkr {what}")
+    }
 }
 
-/// One queued command, as `brokkr lock` and `brokkr kill` name it. Its PID
-/// only where it means the same thing here as to the waiter.
+fn project_label(scope: &Scope) -> &str {
+    scope.project.as_deref().unwrap_or("(no brokkr.toml)")
+}
+
+/// A waiter's PID, only where it means the same thing here as to the waiter.
+fn waiter_pid(identity: &Identity) -> Option<u32> {
+    identity
+        .process
+        .filter(|_| identity.host.shares_namespace())
+        .map(|process| process.pid.get())
+}
+
+/// One queued command, as `brokkr kill` names it.
 fn waiter_label(record: &lockfile::queue::WaiterRecord) -> String {
     let identity = &record.identity;
     let mut label = invocation_label(identity);
     let waited = wait_duration(record.joined, SystemTime::now())
         .map_or_else(|| "n/a".into(), output::format_duration);
-    let pid = identity
-        .process
-        .filter(|_| identity.host.shares_namespace())
-        .map(|process| format!("PID {}, ", process.pid.get()))
+    let pid = waiter_pid(identity)
+        .map(|pid| format!("PID {pid}, "))
         .unwrap_or_default();
     label.push_str(&format!(
         " ({pid}waiting {waited}, root {})",
@@ -147,9 +168,9 @@ fn unreadable_waiter(token: &brokkr_lock::RunToken, why: &str) -> String {
     )
 }
 
-/// `brokkr lock`'s queue lines, oldest first. Reads only: a dead waiter's
-/// leftover is not listed. The next waiter sweeps it.
-fn queue_status(console: &ConsoleSession) {
+/// `brokkr lock`'s queue table, in admission order. Reads only: a dead
+/// waiter's leftover is not listed. The next waiter sweeps it.
+fn queue_status(console: &ConsoleSession, holder: Option<&Scope>, width: Option<usize>) {
     let directory = match lockfile::queue_dir() {
         Ok(Some(dir)) => dir,
         Ok(None) => return,
@@ -159,37 +180,104 @@ fn queue_status(console: &ConsoleSession) {
         }
     };
     let dir = directory.fd_path();
-    match lockfile::queue::list(&dir) {
-        Ok(entries) => {
-            for entry in entries {
-                let state = match entry.standing {
-                    lockfile::queue::Standing::Waiting => "queued",
-                    lockfile::queue::Standing::Cancelling => "queued, cancelled",
-                };
-                match &entry.record {
-                    Ok(record) => console.lock_msg(&format!("{state}: {}", waiter_label(record))),
-                    Err(why) => console.warn(&format!(
-                        "{state}: {}",
-                        unreadable_waiter(&entry.token, why)
-                    )),
-                }
-            }
+    let entries = match lockfile::queue::list(&dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            console.warn(&format!(
+                "cannot read the lock queue {}: {e}",
+                output::path(&dir)
+            ));
+            return;
         }
-        Err(e) => console.warn(&format!(
-            "cannot read the lock queue {}: {e}",
-            output::path(&dir)
-        )),
+    };
+    if entries.is_empty() {
+        return;
+    }
+    console.lock_msg("");
+    console.lock_msg(&format!("queue: {}", entries.len()));
+    let waiters = || {
+        entries
+            .iter()
+            .filter_map(|entry| entry.record.as_ref().ok())
+    };
+    let roots = roots_differ(
+        holder
+            .into_iter()
+            .chain(waiters().map(|record| &record.identity.scope)),
+    );
+    let now = SystemTime::now();
+    let mut rows = Vec::new();
+    let mut unreadable = Vec::new();
+    for entry in &entries {
+        let cancelled = entry.standing == lockfile::queue::Standing::Cancelling;
+        match &entry.record {
+            Ok(record) => {
+                let identity = &record.identity;
+                rows.push(vec![
+                    wait_duration(record.joined, now)
+                        .map_or_else(|| "n/a".into(), output::format_duration),
+                    if cancelled { "cancelled" } else { "" }.to_owned(),
+                    waiter_pid(identity)
+                        .map(|pid| pid.to_string())
+                        .unwrap_or_default(),
+                    project_label(&identity.scope).to_owned(),
+                    if roots {
+                        output::path(&identity.scope.root).to_string()
+                    } else {
+                        String::new()
+                    },
+                    format!("brokkr {}", invocation(identity)),
+                ]);
+            }
+            Err(why) => unreadable.push(format!(
+                "{}: {}",
+                if cancelled {
+                    "queued, cancelled"
+                } else {
+                    "queued"
+                },
+                unreadable_waiter(&entry.token, why)
+            )),
+        }
+    }
+    let columns = [
+        ("WAITING", Align::Right),
+        ("STATE", Align::Left),
+        ("PID", Align::Right),
+        ("PROJECT", Align::Left),
+        ("ROOT", Align::Left),
+        ("COMMAND", Align::Left),
+    ];
+    for line in table(&columns, &rows, width.map(|w| w.saturating_sub(2))) {
+        console.lock_msg(&format!("  {line}"));
+    }
+    for line in unreadable {
+        console.warn(&line);
     }
 }
 
-fn holder_status(console: &ConsoleSession) -> Result<(), DevError> {
-    let Some(info) = lockfile::status()? else {
+/// Whether project names alone leave it open where a command runs: one has no
+/// project, or one project's commands run under different roots.
+fn roots_differ<'a>(scopes: impl IntoIterator<Item = &'a Scope>) -> bool {
+    let mut roots = BTreeMap::new();
+    scopes.into_iter().any(|scope| match &scope.project {
+        None => true,
+        Some(project) => *roots.entry(project).or_insert(&scope.root) != &scope.root,
+    })
+}
+
+fn holder_status(
+    console: &ConsoleSession,
+    info: Option<&lockfile::LockInfo>,
+    width: Option<usize>,
+) {
+    let Some(info) = info else {
         console.lock_msg("no active lock");
-        return Ok(());
+        return;
     };
     if info.pid() == 0 {
         console.lock_msg("the lock is held, but its holder's record cannot be read");
-        return Ok(());
+        return;
     }
 
     let invocation = invocation_label(&info.identity);
@@ -200,17 +288,17 @@ fn holder_status(console: &ConsoleSession) -> Result<(), DevError> {
     // from the host, from a sibling sandbox, from anywhere the socket is.
     let mut unanswered = "it records no control socket".to_owned();
     if info.acq_id.is_some() {
-        match crate::lock_service::request_status(&info) {
+        match crate::lock_service::request_status(info) {
             crate::lock_service::Reply::Status(s) => {
-                let s = fresher_status(&info, s);
-                print_holder_status(console, &info, &s);
-                return Ok(());
+                let s = fresher_status(info, s);
+                print_holder_status(console, info, &s, width);
+                return;
             }
             crate::lock_service::Reply::Busy => {
                 console.lock_msg(&invocation);
                 console.lock_msg("the holder was mid-update; run `brokkr lock` again for details");
-                console.lock_msg(&format!("root: {}", output::path(root)));
-                return Ok(());
+                console.lock_msg(&format!("  root: {}", output::path(root)));
+                return;
             }
             crate::lock_service::Reply::InvalidStatus(reason) => {
                 console.lock_msg(&format!(
@@ -230,7 +318,7 @@ fn holder_status(console: &ConsoleSession) -> Result<(), DevError> {
             | crate::lock_service::Reply::Unconfirmed(why) => unanswered = why,
         }
     }
-    if let Some(hint) = lockfile::same_agent_hint(&info) {
+    if let Some(hint) = lockfile::same_agent_hint(info) {
         console.lock_msg(&hint);
     }
 
@@ -251,8 +339,8 @@ fn holder_status(console: &ConsoleSession) -> Result<(), DevError> {
                 "a PID or time namespace this process cannot verify"
             }
         ));
-        console.lock_msg(&format!("root: {}", output::path(root)));
-        return Ok(());
+        console.lock_msg(&format!("  root: {}", output::path(root)));
+        return;
     }
     let holder_identity = info.process_identity();
     let holder_boot = info.identity.host.boot.as_ref();
@@ -285,16 +373,15 @@ fn holder_status(console: &ConsoleSession) -> Result<(), DevError> {
             "process details unavailable - holder identity could not be verified from this namespace",
         );
     }
-    console.lock_msg(&format!("root: {}", output::path(root)));
+    console.lock_msg(&format!("  root: {}", output::path(root)));
 
     if let Some((r, t)) = info.progress {
-        console.lock_msg(&format!("run {r}/{t}"));
+        console.lock_msg(&format!("  run {r}/{t}"));
     }
 
     if let Some((identity, _)) = verified_holder {
-        print_observed_processes(console, &info, identity);
+        print_observed_processes(console, info, identity, width);
     }
-    Ok(())
 }
 
 /// The holder's processes, observed from here with the same sampler and
@@ -306,6 +393,7 @@ fn print_observed_processes(
     console: &ConsoleSession,
     info: &lockfile::LockInfo,
     holder: crate::process::ProcIdentity,
+    width: Option<usize>,
 ) {
     let acq = info.acq_id.as_ref().map(brokkr_lock::AcqId::as_str);
     // The holder's start: nothing carrying its token is older, so an
@@ -329,7 +417,7 @@ fn print_observed_processes(
         sample: Some(sample),
         ..Default::default()
     };
-    for line in lockfile::report::render(&ext, true) {
+    for line in lockfile::report::render(&ext, true, width) {
         console.lock_msg(&line);
     }
 }
@@ -349,7 +437,7 @@ fn fresher_status(
         || ext
             .sample
             .as_ref()
-            .is_none_or(|s| s.age_ms > STATUS_MAX_AGE_MS);
+            .is_none_or(|s| s.age_ms > lockfile::report::STATUS_MAX_AGE_MS);
     if !stale {
         return first;
     }
@@ -371,33 +459,14 @@ fn print_holder_status(
     console: &ConsoleSession,
     info: &lockfile::LockInfo,
     s: &crate::lock_service::HolderStatus,
+    width: Option<usize>,
 ) {
     let invocation = invocation_label(&s.identity);
-    let mut facts = Vec::new();
-    facts.push(format!("holding {}", output::format_duration(s.held)));
-    // The holder's own figures: brokkr itself, which mostly waits on its
-    // children - their work is in the process lines below.
-    match (s.own_cpu, s.cpu) {
-        (Some(cpu), _) | (None, Some(cpu)) => {
-            facts.push(format!("own CPU {}", output::format_duration(cpu)));
-        }
-        (None, None) => facts.push("own CPU n/a".into()),
-    }
-    if let Some(kb) = s.rss_kb {
-        facts.push(format!("own RSS {} MB", kb / 1024));
-    }
+    console.lock_msg(&invocation);
+    let mut work = vec![format!("held {}", output::format_duration(s.held))];
     if s.snapshot.draining {
-        facts.push("draining earlier compilers".into());
+        work.push("draining earlier compilers".into());
     }
-    let facts = if facts.is_empty() {
-        String::new()
-    } else {
-        format!(" ({})", facts.join(", "))
-    };
-    console.lock_msg(&format!("brokkr{facts}: {invocation}"));
-    console.lock_msg(&format!("root: {}", output::path(&s.identity.scope.root)));
-
-    let mut work = Vec::new();
     if let Some((run, total)) = s.snapshot.progress {
         work.push(format!("run {run}/{total}"));
     }
@@ -408,12 +477,11 @@ fn print_holder_status(
     if s.snapshot.mocks > 0 {
         work.push(output::count(s.snapshot.mocks, "mock server"));
     }
-    if !work.is_empty() {
-        console.lock_msg(&work.join(", "));
-    }
+    console.lock_msg(&format!("  {}", work.join(", ")));
+    console.lock_msg(&format!("  root: {}", output::path(&s.identity.scope.root)));
     if let Some(ext) = &s.ext {
         let same_ns = info.identity.host.shares_namespace();
-        for line in lockfile::report::render(ext, same_ns) {
+        for line in lockfile::report::render(ext, same_ns, width) {
             console.lock_msg(&line);
         }
     }
@@ -526,8 +594,6 @@ brokkr_policy::declare! {
         "Lock release confirmation poll";
         const TASK_STOP_POLL: Milliseconds = 5;
         "Lock child stop confirmation poll";
-        const STATUS_MAX_AGE_MS: Milliseconds(u64) = 2_000;
-        "Maximum age of a cached lock status sample";
     }
 }
 
@@ -1530,6 +1596,16 @@ mod tests {
         assert!(held["holder"].is_null());
         assert_eq!(held["queue"][0]["cancelled"], false);
         assert!(held["queue"][0]["waiter"].is_null());
+    }
+
+    #[test]
+    fn roots_are_shown_only_when_projects_do_not_settle_them() {
+        use super::roots_differ;
+        let scope = |project, root| Scope::new(project, Path::new(root));
+        let a = scope(Some("a"), "/a");
+        assert!(!roots_differ([&a, &scope(Some("b"), "/b"), &a]));
+        assert!(roots_differ([&a, &scope(Some("a"), "/other")]));
+        assert!(roots_differ([&a, &scope(None, "/c")]));
     }
 
     #[test]

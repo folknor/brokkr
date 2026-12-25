@@ -16,7 +16,9 @@
 //!
 //! # Meaning
 //!
-//! Every figure is an observation, labelled as one:
+//! Every figure is an observation. The wire has more of them than the
+//! renderer prints: it leaves out the scan interval, the unreadable count and
+//! the cgroup's name, rate, memory and members.
 //!
 //! - process rows are the holder's descendants, every process carrying this
 //!   acquisition's `BROKKR_EXEC` token, and members of the hold's cgroup;
@@ -30,12 +32,13 @@
 //!   the holder and processes already matched to the hold. The start-time cutoff
 //!   allows a one-second margin before the hold. It falls back to the holder's
 //!   start time when known, or counts candidates of any age otherwise;
-//! - rows are a forest: a process precedes the ones it started, which are
-//!   indented beneath it; a row whose parent is not among the rows is a root;
+//! - rows are a forest: a process precedes the ones it started, whose commands
+//!   are indented beneath it; a row whose parent is not among the rows is a root;
 //! - the cgroup line includes resources charged to the hold's cgroup since
 //!   entry and a bounded observation of its membership.
 
 use super::observe::{clip, sanitize};
+use crate::output::table::{Align, cut, table};
 
 /// `write!` into a `String`, which cannot fail.
 macro_rules! put {
@@ -89,6 +92,12 @@ brokkr_policy::declare! {
         "Lock status extension reserved space";
         const MAX_ACTIVITY_DEPTH: Count(usize) = 12;
         "Lock status activity depth cap";
+        /// `brokkr lock` asks again for a sample older than this, and says how
+        /// old one is that it still has to print.
+        pub(crate) const STATUS_MAX_AGE_MS: Milliseconds(u64) = 2_000;
+        "Maximum age of a cached lock status sample";
+        const MAX_LAUNCH_CHARS: Chars(usize) = 32;
+        "Lock status launch column width on a terminal";
     }
 }
 
@@ -590,16 +599,12 @@ fn observed_duration(ms: Option<u64>) -> String {
     ms.map_or_else(|| "n/a".into(), dur_ms)
 }
 
-/// Thousandths of a core as `"1.25 cores"` / `"35% of a core"`.
-pub(crate) fn cores(milli: u64) -> String {
-    if milli >= 1000 {
-        format!("{:.2} cores", milli as f64 / 1000.0)
-    } else {
-        format!("{}% of a core", milli / 10)
-    }
+/// Thousandths of a core as `"1.25"`.
+fn cores(milli: u64) -> String {
+    format!("{:.2}", milli as f64 / 1000.0)
 }
 
-pub(crate) fn bytes(n: u64) -> String {
+fn bytes(n: u64) -> String {
     #[allow(clippy::cast_precision_loss)]
     let f = n as f64;
     if f >= 1024.0 * 1024.0 * 1024.0 {
@@ -611,9 +616,10 @@ pub(crate) fn bytes(n: u64) -> String {
     }
 }
 
-/// The lines describing activities, processes, cgroup and marker. Shared by
-/// the socket path and the reader-side fallback.
-pub(crate) fn render(ext: &Extension, show_pids: bool) -> Vec<String> {
+/// What the holder is doing and its last marker, then the process table.
+/// Shared by the socket path and the reader-side fallback. `width` is the
+/// terminal's, which the tables are cut to.
+pub(crate) fn render(ext: &Extension, show_pids: bool, width: Option<usize>) -> Vec<String> {
     let mut out = Vec::new();
     let hidden = match &ext.activities {
         None => {
@@ -636,20 +642,22 @@ pub(crate) fn render(ext: &Extension, show_pids: bool) -> Vec<String> {
     {
         out.push(format!("last status: {text} ({} ago)", dur_ms(*age)));
     }
+    if let Some((name, age)) = &ext.marker {
+        out.push(format!("last marker: {name} ({} ago)", dur_ms(*age)));
+    }
+    for line in &mut out {
+        line.insert_str(0, "  ");
+    }
     match &ext.sample {
         Some(sample) => {
-            render_sample(sample, show_pids, &mut out);
-            if let Some(cgroup) = &sample.cgroup {
-                render_cgroup(cgroup, &mut out);
-            }
+            out.push(String::new());
+            render_sample(sample, show_pids, width, &mut out);
         }
         None if ext.collecting => {
+            out.push(String::new());
             out.push("processes: the first sample is still being collected; ask again".into());
         }
         None => {}
-    }
-    if let Some((name, age)) = &ext.marker {
-        out.push(format!("last marker: {name} ({} ago)", dur_ms(*age)));
     }
     out
 }
@@ -736,87 +744,119 @@ fn tree_order<'a>(rows: &[&'a ProcRow]) -> Vec<(&'a ProcRow, usize)> {
     out
 }
 
-fn render_sample(s: &SampleView, show_pids: bool, out: &mut Vec<String>) {
+/// The totals, with a note for each thing that makes them less than whole.
+fn sample_heading(s: &SampleView, zombies: usize) -> String {
+    let mut facts = Vec::new();
     if s.inventory == Inventory::Unavailable {
-        out.push(format!(
-            "processes: procfs unavailable (sampled {} ago)",
-            dur_ms(s.age_ms)
-        ));
-        return;
-    }
-    let rate = match s.counts {
-        Some(counts) if counts.cpu_rated == 0 && s.observed > 0 => "CPU rate n/a".into(),
-        Some(counts) if counts.cpu_rated < s.observed => format!(
-            "{} ({}/{} CPU rates available)",
-            cores(s.cpu_milli_total),
-            counts.cpu_rated,
-            s.observed,
-        ),
-        _ => cores(s.cpu_milli_total),
-    };
-    let rss = if s.rss_missing > 0 && s.rss_missing >= s.observed {
-        "n/a".into()
+        facts.push("procfs unavailable".to_owned());
+    } else if s.observed == 0 {
+        facts.push("none observed".to_owned());
     } else {
-        bytes(s.rss_kb_total.saturating_mul(1024))
-    };
-    let mut head = format!(
-        "processes: {} observed (sampled {} ago over {}): {rate}, summed RSS {}",
-        s.observed,
-        dur_ms(s.age_ms),
-        dur_ms(s.interval_ms),
-        rss,
-    );
-    if s.rss_missing > 0 && s.rss_missing < s.observed {
-        put!(
-            head,
-            " ({}/{} RSS values available)",
-            s.observed - s.rss_missing,
-            s.observed
-        );
+        facts.push(match s.counts {
+            Some(counts) if counts.cpu_rated == 0 => "CPU rate n/a".into(),
+            Some(counts) if counts.cpu_rated < s.observed => format!(
+                "{} cores ({}/{} CPU rates available)",
+                cores(s.cpu_milli_total),
+                counts.cpu_rated,
+                s.observed,
+            ),
+            _ => format!("{} cores", cores(s.cpu_milli_total)),
+        });
+        let rss = bytes(s.rss_kb_total.saturating_mul(1024));
+        facts.push(if s.rss_missing >= s.observed {
+            "RSS n/a".into()
+        } else if s.rss_missing > 0 {
+            format!(
+                "RSS {rss} ({}/{} RSS values available)",
+                s.observed - s.rss_missing,
+                s.observed
+            )
+        } else {
+            format!("RSS {rss}")
+        });
+    }
+    if let Some(cgroup) = &s.cgroup {
+        facts.push(format!(
+            "hold CPU {}",
+            observed_duration(cgroup.cpu_usec.map(|us| us / 1000))
+        ));
     }
     if s.inventory == Inventory::Partial {
-        head.push_str(", procfs scan incomplete");
+        facts.push("procfs scan incomplete".into());
     }
+    if zombies > 0 {
+        facts.push(format!("{zombies} exited awaiting reap"));
+    }
+    if s.age_ms > STATUS_MAX_AGE_MS {
+        facts.push(format!("sampled {} ago", dur_ms(s.age_ms)));
+    }
+    format!("processes: {}", facts.join(", "))
+}
+
+fn render_sample(s: &SampleView, show_pids: bool, width: Option<usize>, out: &mut Vec<String>) {
     // An exited child its parent has not reaped yet has no memory, no CPU
     // rate and no command line: a row for it is noise, a count is enough.
     let kept_zombies = s.rows.iter().filter(|r| r.state == 'Z').count();
     let zombies = s.counts.map_or(kept_zombies, |counts| counts.zombies);
-    if zombies > 0 {
-        put!(head, ", {zombies} exited awaiting reap");
+    out.push(sample_heading(s, zombies));
+    if s.inventory == Inventory::Unavailable {
+        return;
     }
-    if s.unreadable > 0 {
-        put!(head, ", {} environment(s) not inspectable", s.unreadable);
-    }
-    out.push(head);
     let pids = show_pids && s.pids_meaningful;
     let shown: Vec<&ProcRow> = s.rows.iter().filter(|r| r.state != 'Z').collect();
-    for (r, depth) in tree_order(&shown) {
-        let mut line = "  ".repeat(depth + 1);
-        if pids {
-            put!(line, "PID {} ", r.pid);
-        }
-        put!(line, "{}", r.argv);
-        let mut facts = Vec::new();
-        facts.push(match r.cpu_milli {
-            Some(m) => cores(m),
-            None => "CPU rate n/a".into(),
-        });
-        facts.push(format!("CPU {}", observed_duration(r.cpu_ms)));
-        facts.push(format!("RSS {}", observed_rss(r.rss_kb)));
-        facts.push(format!("up {}", observed_duration(r.age_ms)));
-        if r.state != 'R' && r.state != 'S' {
-            facts.push(format!("state {}", r.state));
-        }
-        if let (Some(rd), Some(wr)) = (r.read_bytes, r.write_bytes)
-            && (rd > 0 || wr > 0)
-        {
-            facts.push(format!("io r {} w {}", bytes(rd), bytes(wr)));
-        }
-        put!(line, " - {}", facts.join(", "));
-        if let Some(l) = &r.launched {
-            put!(line, " [{l}]");
-        }
-        out.push(line);
+    let ordered = tree_order(&shown);
+    // One launch is what the holder block already says is running. Several
+    // need telling apart.
+    let launches: std::collections::HashSet<_> = ordered
+        .iter()
+        .filter(|(_, depth)| *depth == 0)
+        .map(|(r, _)| r.launched.as_deref())
+        .collect();
+    let rows: Vec<_> = ordered
+        .iter()
+        .map(|&(r, depth)| {
+            let launched = r
+                .launched
+                .as_deref()
+                .filter(|_| depth == 0 && launches.len() > 1)
+                .unwrap_or_default();
+            let io = |n: Option<u64>| n.filter(|n| *n > 0).map(bytes).unwrap_or_default();
+            vec![
+                if pids {
+                    r.pid.to_string()
+                } else {
+                    String::new()
+                },
+                r.cpu_milli.map_or_else(|| "n/a".into(), cores),
+                observed_duration(r.cpu_ms),
+                observed_rss(r.rss_kb),
+                observed_duration(r.age_ms),
+                io(r.read_bytes),
+                io(r.write_bytes),
+                if matches!(r.state, 'R' | 'S') {
+                    String::new()
+                } else {
+                    r.state.to_string()
+                },
+                cut(launched, width.map(|_| MAX_LAUNCH_CHARS)),
+                format!("{}{}", "  ".repeat(depth), short_program(&r.argv)),
+            ]
+        })
+        .collect();
+    let columns = [
+        ("PID", Align::Right),
+        ("CORES", Align::Right),
+        ("CPU", Align::Right),
+        ("RSS", Align::Right),
+        ("UP", Align::Right),
+        ("READ", Align::Right),
+        ("WRITTEN", Align::Right),
+        ("STATE", Align::Left),
+        ("LAUNCHED", Align::Left),
+        ("COMMAND", Align::Left),
+    ];
+    for line in table(&columns, &rows, width.map(|w| w.saturating_sub(2))) {
+        out.push(format!("  {line}"));
     }
     let omitted = s
         .omitted
@@ -826,28 +866,18 @@ fn render_sample(s: &SampleView, show_pids: bool, out: &mut Vec<String>) {
     }
 }
 
-fn observed_rss(kb: Option<u64>) -> String {
-    kb.map_or_else(|| "n/a".into(), |kb| bytes(kb.saturating_mul(1024)))
+/// A command line with its program's directory left out.
+fn short_program(argv: &str) -> &str {
+    let program = argv.split(' ').next().unwrap_or_default();
+    if program.starts_with('/') {
+        &argv[program.rfind('/').map_or(0, |slash| slash + 1)..]
+    } else {
+        argv
+    }
 }
 
-fn render_cgroup(c: &CgroupRow, out: &mut Vec<String>) {
-    let mut line = format!(
-        "cgroup {}: CPU {} since entry {} ago",
-        c.name,
-        observed_duration(c.cpu_usec.map(|us| us / 1000)),
-        dur_ms(c.since_entry_ms)
-    );
-    if let Some(m) = c.cpu_milli {
-        put!(line, ", now {}", cores(m));
-    }
-    if let Some(mem) = c.memory_bytes {
-        put!(line, ", charged memory {}", bytes(mem));
-    }
-    put!(line, ", {} member process(es)", c.members);
-    if c.members_complete == Some(false) {
-        line.push_str(" (membership sample incomplete)");
-    }
-    out.push(line);
+fn observed_rss(kb: Option<u64>) -> String {
+    kb.map_or_else(|| "n/a".into(), |kb| bytes(kb.saturating_mul(1024)))
 }
 
 #[cfg(test)]
@@ -946,11 +976,10 @@ mod tests {
         let encoded = ext.encode();
         let lines: Vec<_> = encoded.lines().collect();
         let decoded = Extension::decode(lines.iter().copied()).unwrap();
-        let report = render(&decoded, true).join("\n");
+        let report = render(&decoded, true, None).join("\n");
         assert!(report.contains("CPU rate n/a"));
-        assert!(report.contains("CPU n/a"));
-        assert!(report.contains("up n/a"));
-        assert!(report.contains("cgroup brokkr-x: CPU n/a"));
+        assert!(report.contains("hold CPU n/a"));
+        assert!(report.contains("42    n/a  n/a  4 MB  n/a"), "{report}");
 
         let legacy: Vec<_> = lines
             .into_iter()
@@ -970,11 +999,10 @@ mod tests {
         sample.counts.as_mut().unwrap().cpu_rated = 1;
         let encoded = ext.encode();
         let decoded = Extension::decode(encoded.lines()).unwrap();
-        let report = render(&decoded, true).join("\n");
+        let report = render(&decoded, true, None).join("\n");
         assert!(!report.contains("n/a"));
-        assert!(report.contains("0% of a core, CPU 0ms"));
-        assert!(report.contains("up 0ms"));
-        assert!(report.contains("cgroup brokkr-x: CPU 0ms"));
+        assert!(report.contains("hold CPU 0ms"));
+        assert!(report.contains("42   0.00  0ms  4 MB  0ms"), "{report}");
     }
 
     #[test]
@@ -1009,7 +1037,7 @@ mod tests {
         let decoded = Extension::decode(encoded.lines()).unwrap();
         assert!(decoded.activities_omitted > 0);
         assert_eq!(decoded.sample, ext.sample);
-        let report = render(&decoded, true).join("\n");
+        let report = render(&decoded, true, None).join("\n");
         assert!(report.contains("7 exited awaiting reap"));
         assert!(report.contains("200/207 CPU rates available"));
         let sample = decoded.sample.unwrap();
@@ -1034,7 +1062,7 @@ mod tests {
             activities_omitted: 3,
             ..Extension::default()
         };
-        let report = render(&ext, true).join("\n");
+        let report = render(&ext, true, None).join("\n");
         assert!(report.contains("step 13 ("));
         assert!(!report.contains("step 14 ("));
         assert!(report.contains("5 more activities not shown"));
@@ -1057,12 +1085,16 @@ mod tests {
             row(20, 10, "parent"),
             row(50, 1, "other"),
         ];
-        let text = render(&ext, true).join("\n");
-        let at = |s: &str| text.find(s).unwrap();
-        assert!(at("PID 20 parent") < at("PID 30 child"), "{text}");
-        assert!(text.contains("\n    PID 30 child"), "{text}");
-        assert!(text.contains("\n  PID 20 parent"), "{text}");
-        assert!(text.contains("\n  PID 50 other"), "{text}");
+        let text = render(&ext, true, None).join("\n");
+        let commands: Vec<_> = text
+            .lines()
+            .skip_while(|line| !line.contains("COMMAND"))
+            .skip(1)
+            .collect();
+        assert_eq!(commands.len(), 3, "{text}");
+        assert!(commands[0].ends_with("  parent"), "{text}");
+        assert!(commands[1].ends_with("    child"), "{text}");
+        assert!(commands[2].ends_with("  other"), "{text}");
     }
 
     #[test]
@@ -1116,15 +1148,35 @@ mod tests {
 
     #[test]
     fn render_nests_activities_and_names_the_measures() {
-        let lines = render(&sample_ext(), true);
+        let lines = render(&sample_ext(), true, None);
         let all = lines.join("\n");
         assert!(all.contains("doing: verify merge (1m"), "{all}");
         assert!(all.contains("  osmium apply-changes (5"), "{all}");
         assert!(all.contains("3/7"), "{all}");
-        assert!(all.contains("PID 42 osmium apply-changes a b"), "{all}");
-        assert!(all.contains("summed RSS"), "{all}");
-        assert!(all.contains("CPU 0ms since entry"), "{all}");
+        assert!(all.contains("osmium apply-changes a b"), "{all}");
+        assert!(
+            all.contains("processes: 0.98 cores, RSS 4 MB, hold CPU 0ms"),
+            "{all}"
+        );
         assert!(all.contains("last marker: phase2"), "{all}");
-        assert!(!render(&sample_ext(), false).join("\n").contains("PID 42"));
+        assert!(all.contains("PID"), "{all}");
+        assert!(!all.contains("LAUNCHED"), "{all}");
+        let hidden = render(&sample_ext(), false, None).join("\n");
+        assert!(!hidden.contains("PID"), "{hidden}");
+    }
+
+    #[test]
+    fn several_launches_are_told_apart_and_programs_lose_their_directory() {
+        let mut ext = sample_ext();
+        let sample = ext.sample.as_mut().unwrap();
+        let mut other = sample.rows[0].clone();
+        other.pid = 43;
+        other.argv = "/usr/lib/openssh/sftp-server -d /srv".into();
+        other.launched = Some("under serve".into());
+        sample.rows.push(other);
+        let all = render(&ext, true, None).join("\n");
+        assert!(all.contains("LAUNCHED"), "{all}");
+        assert!(all.contains("under serve"), "{all}");
+        assert!(all.contains("  sftp-server -d /srv"), "{all}");
     }
 }

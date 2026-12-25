@@ -666,7 +666,17 @@ pub struct HolderStatus {
     acquisition: Option<AcqId>,
     pub snapshot: Snapshot,
     pub held: Duration,
+    /// The holder's own CPU and RSS, which `brokkr lock` does not print:
+    /// brokkr mostly waits on its children.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "legacy status field, validated on decode")
+    )]
     pub cpu: Option<Duration>,
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "legacy status field, validated on decode")
+    )]
     pub rss_kb: Option<u64>,
     /// Status decoders expect the key. An empty value means unavailable.
     #[cfg_attr(
@@ -676,6 +686,7 @@ pub struct HolderStatus {
     pub threads: Option<u64>,
     /// The holder's own CPU at millisecond resolution (`own_cpu_ms`, absent
     /// from older holders, which send whole seconds only).
+    #[cfg_attr(not(test), allow(dead_code, reason = "status field no reader prints"))]
     pub own_cpu: Option<Duration>,
     /// The report extension (`crate::lockfile::report`), absent from older
     /// holders or dropped when malformed.

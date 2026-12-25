@@ -340,41 +340,47 @@ files and their directory in place while brokkr or its compilers run.
 A typical report looks like this:
 
 ```text
-[lock]    brokkr (holding 29m24s, own CPU 1.2s, own RSS 19 MB): elivagar: brokkr bench ...
-[lock]    root: ...
-[lock]    doing: bench tilegen (29m10s)
-[lock]      iteration (3m02s)
-[lock]    processes: 1 observed (sampled 248ms ago over 254ms): 0.98 cores,
-          summed RSS 4.1 GB
-[lock]      PID 4242 elivagar ... - 0.98 cores, CPU 2m55s, RSS 4.1 GB,
-            up 3m02s, io r 2.1 GB w 800 MB [under bench tilegen]
-[lock]    cgroup brokkr-...: CPU 1h02m since entry 29m ago, now 1.01 cores,
-          3 member process(es)
-[lock]    last marker: STAGE2_START (12s ago)
+[lock]    elivagar: brokkr bench tilegen
+[lock]      held 29m24s
+[lock]      root: ...
+[lock]      doing: bench tilegen (29m10s)
+[lock]               iteration (3m02s)
+[lock]      last marker: STAGE2_START (12s ago)
+[lock]
+[lock]    processes: 0.98 cores, RSS 4.1 GB, hold CPU 1h02m
+[lock]       PID  CORES    CPU     RSS     UP    READ  WRITTEN  COMMAND
+[lock]      4242   0.98  2m55s  4.1 GB  3m02s  2.1 GB   800 MB  elivagar ...
+[lock]
+[lock]    queue: 2
+[lock]      WAITING   PID  PROJECT  COMMAND
+[lock]       12m03s  5120  nidhogg  brokkr check
+[lock]        1m48s  5377  piners   brokkr bench parse
 ```
 
-The long lines are wrapped here; brokkr prints each `[lock]` entry on one
-line. `brokkr lock` only looks: it opens the lock file read-only, creates no
+On a terminal, brokkr cuts the table rows to the window's width, and the
+cut ends in `...`. In a pipe or a file every row is whole. A column with
+nothing in it is left out.
+
+`brokkr lock` only looks: it opens the lock file read-only, creates no
 state directory, and reads a missing lock file as `no active lock`. Neither
 `lock`, `kill` nor bare `guard` writes a `brokkr history` row. `brokkr lock
 run`, which takes the lock for a command of yours, does (`brokkr man
 lock-run`). The lines mean:
 
-- **The first line is brokkr itself.** Its CPU and RSS are the holder's own,
-  mostly a process waiting on its children. The work is in the lines below.
+- **The first line** is the holder's project and invocation.
+- **`held`** is how long it has held the lock. The same line has run N of
+  total, the count of mock servers and `draining earlier compilers` when they
+  apply.
 - **`doing:`** lists the holder's open activities, nested. These are the
   `check` phase in flight (with the lane's status line beside it), a parallel
   lane with its binaries done out of total and each binary in flight,
   measured runs with run N of total, a cargo build, or a download.
 - **`processes:`** are the holder's processes, described under "lock
   processes".
-- **`cgroup`** shows everything Linux charged to the hold's
+- **`hold CPU`** is all the CPU time Linux charged to the hold's
   `brokkr-ACQUISITION_ID` cgroup since entry. This includes the holder and
-  work by processes that have since exited or reparented. The member count
-  is a bounded sample of distinct PIDs across the group and its
-  descendants. The sample visits at most 4,096 directories, including the
-  hold's group. When enumeration hits a limit or can't read part of
-  the group, the line adds `(membership sample incomplete)`.
+  work by processes that have since exited or reparented. It's absent when
+  the hold has no cgroup.
 - **`last marker`** is the latest marker observed among the hold's open
   sidecar captures, with how long ago. Closing a capture removes its
   observation. It's a marker observed, not proof of the child's current
@@ -405,7 +411,9 @@ user xattrs. Groups beyond the sweep limits can remain for later holds.
 The holder never waits on `brokkr lock`: the socket serves the latest sample
 and starts a fresh one. `brokkr lock` asks once more half a second later when
 the first answer had no sample, said a fresh one was being collected, or
-reported a sample over two seconds old. The report gives the sample's age.
+reported a sample over two seconds old. If the sample is still that old, the
+`processes:` line gives its age.
+
 When the holder reaches its activity tracking limit, the report gives the
 number of open activities left out. That count also includes omissions caused
 by the report's size and nesting limits.
@@ -422,10 +430,12 @@ two `/proc` scans about a quarter second apart. Every child spawned under a hold
 gets `BROKKR_EXEC=ACQUISITION_ID.SEQUENCE`. Its descendants inherit the token,
 so brokkr can still find a grandchild that reparented or outlived its parent.
 
-Each row names the step it was launched under:
+When the top-level rows come from more than one launch, a `LAUNCHED` column
+names each one's:
 
-- `[under STEP]` on the process brokkr spawned
-- `[from LAUNCH under STEP]` on one that process started, where LAUNCH is the
+- `under STEP` on a process brokkr spawned for that step
+- `launched directly` on one brokkr spawned outside any step
+- `from LAUNCH under STEP` on one that process started, where LAUNCH is the
   spawned program and its first arguments
 
 The header counts every observed child that exited and waits for its parent
@@ -433,17 +443,11 @@ to reap it. The process list gives the number of live rows left out by its
 size limit. The same limit applies when the holder's socket is silent.
 
 Treat the list as observed, not complete. A process that cleared its
-environment, or work a daemon does on the hold's behalf, isn't in it. The
-"environment(s) not inspectable" count covers processes whose membership
-couldn't be checked and could still be the hold's. They aren't already
-listed, and they started after the cutoff, since an older process can't have
-its token. The cutoff is the hold's estimated start in clock ticks, or the
-holder process's own start when that estimate is unavailable. So the same
-user's long-lived unrelated processes don't show up there. With neither
-cutoff known, older processes can count too.
+environment, or work a daemon does on the hold's behalf, isn't in it.
 
-Rows form a tree. A process comes before the processes it started, indented
-beneath it. A process whose parent isn't in the sample, or was cut by the
+Rows form a tree. A process comes before the processes it started, whose
+commands are indented beneath its own. Programs are shown without their
+directory. A process whose parent isn't in the sample, or was cut by the
 size bound, stands at the top level. Siblings stay busiest first.
 
 The figures on a row follow these rules:
@@ -451,14 +455,15 @@ The figures on a row follow these rules:
 - A row's CPU rate needs the process in both scans with the same token.
 - Unavailable CPU time, CPU rate and process age appear as `n/a`. If only some
   CPU rates are available, the header gives their sum and their count.
-- The cgroup line shows `CPU n/a` if its cumulative CPU counter is unavailable.
-- A row whose RSS can't be read shows `RSS n/a`. When only some RSS values
-  are available, the header gives their sum and their count, and `summed RSS
-  n/a` when none are.
+- The header shows `hold CPU n/a` if the cgroup's CPU counter is unavailable.
+- A row whose RSS can't be read shows `n/a`. When only some RSS values
+  are available, the header gives their sum and their count, and `RSS n/a`
+  when none are.
 - The header adds `procfs scan incomplete` for a partial `/proc` scan, and
   reads `procfs unavailable` when none could be taken.
-- The summed RSS counts shared pages once per process.
-- IO counters include children the process has already waited for.
+- The header's RSS counts shared pages once per process.
+- `STATE` appears for a process that is neither running nor sleeping.
+- `READ` and `WRITTEN` include children the process has already waited for.
 - PIDs are printed only when they mean the same thing to you as to the
   holder.
 
@@ -473,12 +478,10 @@ in your namespace, `brokkr lock` samples its processes from your side with
 the same scanner. It says so if the hold ended meanwhile. Activities and the
 marker live in the holder's memory and aren't available then.
 
-That output opens with `brokkr PID N`, not `brokkr (holding ...)`, and a line
-saying the socket gave no status, why, and whether the holder is stopped.
-Rows name their launch by cohort number only. "Not inspectable" counts
-processes started after the holder process itself, the nearest start this
-side knows. A holder in another PID namespace can't be sampled from here, and
-`brokkr lock` says so.
+That output opens with `brokkr PID N`, and a line saying the socket gave no
+status, why, and whether the holder is stopped. The `LAUNCHED` column names a
+launch by cohort number only. A holder in another PID namespace can't be
+sampled from here, and `brokkr lock` says so.
 
 ### Queue
 
@@ -491,13 +494,15 @@ A mutex serializes admission. If a command stops while holding that mutex,
 admission waits for it to resume or exit. You can still inspect the queue
 and cancel waiters.
 
-After the holder's lines, or `no active lock`, `brokkr lock` prints one
-`queued:` line per brokkr command waiting for the lock, in admission order.
-Each line gives the command's project and invocation, how long it has waited,
-its state root, and its PID where that means the same thing to you. A command
-with no `brokkr.toml` shows as `(no brokkr.toml)` in place of a project, the
-holder too. A waiter whose cancel committed but which hasn't yet let go shows
-as `queued, cancelled`.
+After the holder's lines, or `no active lock`, `brokkr lock` prints a `queue:`
+line with the number of brokkr commands waiting for the lock, and a row for
+each in admission order. A row has how long the command has waited, its
+project and invocation, and its PID where that means the same thing to you. A
+command with no `brokkr.toml` shows as `(no brokkr.toml)` in place of a
+project, the holder too. A `ROOT` column gives the state roots when a waiter
+has no project, or when one project's commands run under different roots. A
+waiter whose cancel committed but which hasn't yet let go has the `STATE`
+`cancelled`.
 
 An unreadable waiter record shows its token in a warning. brokkr reads
 up to 32 MiB per record and 64 MiB across the listing. It also warns if
@@ -760,7 +765,7 @@ fills in:
 | `lock: cannot take the brokkr lock independently while the hold you were started under is active` | A locked brokkr was started beneath the command holding the lock (see "Descendant refusal"). | Run the inner command outside the outer one, or invoke `target/debug/brokkr` directly. |
 | `lock: refusing to take the brokkr lock from inside a compilation brokkr admitted` | A build script or proc macro ran brokkr inside a compile the guard admitted. | Run the brokkr command outside the build. |
 | `lock: the brokkr lock is held ... and this command does not wait for it` | A command that doesn't wait found the lock held. | Rerun once `brokkr lock` shows no holder. |
-| `lock: commands are queued for the brokkr lock and this command does not wait for it` | A command that doesn't wait found a waiter ahead of it (see "Queue"). | Rerun once `brokkr lock` shows no `queued:` line. |
+| `lock: commands are queued for the brokkr lock and this command does not wait for it` | A command that doesn't wait found a waiter ahead of it (see "Queue"). | Rerun once `brokkr lock` shows no queue. |
 | `lock: compilation leases did not drain within Ns` | A compile admitted before this hold still holds its lease (see "guard"). | Run `brokkr strays` to find it, stop it, and rerun. |
 | `lock: cannot record this command in the brokkr lock queue` | brokkr couldn't join the queue. Later queue failures include a failed heartbeat, admission update or claim. | Fix the cause in the parenthesized error, then rerun. |
 | `cancelled by brokkr kill while waiting for the brokkr lock; this command did not run` | A `brokkr kill` in this command's scope cancelled it while it was queued (see "kill"). | Rerun the command. |

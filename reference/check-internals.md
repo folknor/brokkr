@@ -1695,7 +1695,6 @@ caps, and script budgets at call sites covered by the index.
 | Lock status second-request wait margin | 250 ms | Fixed | `src/lock_cmd.rs` |
 | Lock release confirmation poll | 100 ms | Fixed | `src/lock_cmd.rs` |
 | Lock child stop confirmation poll | 5 ms | Fixed | `src/lock_cmd.rs` |
-| Maximum age of a cached lock status sample | 2000 ms | Fixed | `src/lock_cmd.rs` |
 | Lock status process sampling interval | 250 ms | Fixed | `src/lock/collector.rs` |
 | Minimum interval between lock sample starts | 750 ms | Fixed | `src/lock/collector.rs` |
 | Lock process environment read cap | 1048576 bytes | Fixed | `src/lock/collector.rs` |
@@ -1716,6 +1715,8 @@ caps, and script budgets at call sites covered by the index.
 | Lock status activity row cap | 64 | Fixed | `src/lock/report.rs` |
 | Lock status extension reserved space | 2048 bytes | Fixed | `src/lock/report.rs` |
 | Lock status activity depth cap | 12 | Fixed | `src/lock/report.rs` |
+| Maximum age of a cached lock status sample | 2000 ms | Fixed | `src/lock/report.rs` |
+| Lock status launch column width on a terminal | 32 chars | Fixed | `src/lock/report.rs` |
 | Tracked lock activity cap | 512 | Fixed | `src/lock/observe.rs` |
 | Tracked lock launch cap | 4096 | Fixed | `src/lock/observe.rs` |
 | Lock activity label cap | 200 chars | Fixed | `src/lock/observe.rs` |

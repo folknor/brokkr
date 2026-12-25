@@ -19,6 +19,7 @@
 pub(crate) mod child;
 mod command;
 pub(crate) mod console;
+pub(crate) mod table;
 
 pub(crate) use brokkr_paths as paths;
 

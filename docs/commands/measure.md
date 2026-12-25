@@ -632,9 +632,8 @@ a pidfd. The recorded PID and time namespaces must match the caller's, and
 stop also has to claim the same live acquisition before it can signal.
 
 `brokkr lock` asks the same socket for the holder's own account of itself:
-invocation, how long it has held, its own CPU and RSS, run progress, its open
-activities, its processes and the last sidecar marker (see `brokkr man
-hygiene lock`). Both it and the lock wait print an advisory line when the
+invocation, how long it has held, run progress, its open activities, its
+processes and the last sidecar marker (see `brokkr man hygiene lock`). Both it and the lock wait print an advisory line when the
 holder recorded the caller's own `CODEX_THREAD_ID`.
 
 ### Interrupts

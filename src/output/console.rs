@@ -193,6 +193,24 @@ pub(crate) fn stdout_is_terminal() -> bool {
     std::io::stdout().is_terminal()
 }
 
+/// The columns left for a message after its tag, or `None` when stdout is not
+/// a terminal or does not say how wide it is.
+pub(crate) fn message_columns() -> Option<usize> {
+    if !stdout_is_terminal() {
+        return None;
+    }
+    let mut size = libc::winsize {
+        ws_row: 0,
+        ws_col: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: TIOCGWINSZ writes one winsize through a pointer valid for it.
+    let read = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &raw mut size) };
+    (read == 0 && size.ws_col > 0)
+        .then(|| usize::from(size.ws_col).saturating_sub(tag_prefix("").len()))
+}
+
 fn clear_status_line(renderer: &mut Renderer) {
     renderer.status_enabled = false;
     renderer.status = None;
