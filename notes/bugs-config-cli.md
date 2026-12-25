@@ -16,80 +16,6 @@
 These come from hunters who read the source and ran nothing. The examples are
 cases derived from the code, not observed failures.
 
-## CFG-001 - Install can publish from a checkout that has turned installation off
-
-Reported from: config-cli, run-serve-stack.
-
-`docs/commands/run.md` promises that install refuses a changed config across
-the lock wait so the plan agrees with the checkout being stamped.
-`docs/brokkr.toml.md` says `[bin] install_enabled = false` refuses before
-building. The location rule gives the working directory precedence over
-its immediate parent.
-
-Consider a single-bin repo without a config in either location. Queue
-`brokkr install` behind another command, then switch the checkout to a
-revision containing this file before releasing the lock.
-
-```toml
-project = "demo"
-[bin]
-install_enabled = false
-```
-
-In `src/main_parts/dispatch.rs::run`, the opt-out is checked against the
-original detection before acquiring the lock. In
-`src/main_parts/bootstrap.rs::run_install`, the entire recheck is conditional
-on having had a detection. This invocation skips it, hands no bin config or
-steps to `cmd_install`, and can install the sole package at the new revision.
-The same problem occurs with a parent config at startup. Create a nearer
-config while the command waits and it recomposes the old parent by absolute
-path, which can still compare equal. In that case it can even run the
-parent's old post-install steps against a checkout now governed by the
-child. Re-entering the lock calls `detect_roots`, but nothing compares the
-result with the original decision or uses it to refresh the plan.
-
-There's a second gap even at a stable root. Composition consumes `include`
-and discards shadowed values. Changing the include list from one file to an
-identical copy, or editing a shadowed value, passes the table comparison.
-That breaks the documented file-change check even when the plan is equivalent.
-
-Revalidate the discovery result under the hold, including absence and root
-precedence, before applying the old tree policy. Compare the selected project
-sources with the originals, retaining path and content identity from the
-first read. Refuse a changed selection instead of mixing a newly discovered
-root with the old command context. Test all three transitions above and an
-unchanged parent. Assert no build, publication or post-install step on drift.
-
-From run-serve-stack:
-
-**High.** The build stamp section of `docs/commands/run.md` promises refusal when config changes during the lock wait. The install opt-out is supposed to prevent publication.
-
-Start with a sole-bin workspace without a config, or with the governing config one level above it. While install waits, switch the checkout to one with a local `brokkr.toml` setting `[bin] install_enabled = false`. Startup has already run detection and `install_opt_out`. Under the hold, `run_install` in `src/main_parts/bootstrap.rs` skips revalidation entirely for an initially unconfigured tree. For parent detection it recomposes only the old parent file. The parent still compares equal. `context::reenter_command_lock` rediscovers roots but reuses the held lock and never checks the old selection against the new one.
-
-The new checkout's packages can therefore be installed and stamped with the old policy and steps. Recheck the winning config location, including absence, before using the original plan under the hold. Test both transitions above. Separately, the current equality check compares composed TOML values, so the literal promise about any changed file is stronger than the check even at a stable location.
-
-## CFG-002 - Install can wait forever for a second config writer under the global lock
-
-Reported from: config-cli.
-
-The include contract explicitly supports FIFOs in the project, included
-and user files. `src/config_parts/user.rs` also describes one read per
-invocation. A regular project config with `include = ["shared.toml"]` and a
-FIFO at that path suffices. Have one writer supply a valid table and close
-the pipe. Detection finishes normally. Even with no lock contention,
-`run_install` calls `config::compose` a second time after the blocking hold
-is acquired. `Walk::enter` opens the FIFO again. The first writer is gone,
-so this open can block indefinitely while other projects queue. A user FIFO
-has the same problem through `load_user_table`, including when all it supplied
-was a user-only results server removed before merging.
-
-Retain the first read of stream inputs as invocation data. Recheck path
-identity and revalidate ordinary files without asking a one-shot source to
-replay. Include a bounded test with one writer, a regular project root and a
-FIFO include, plus the user override case. Check that a waiting second
-command can acquire the lock. Rejecting FIFOs at load would break the config
-contract.
-
 ## CFG-003 - Retired project sections corrupt reserved stdout
 
 Reported from: config-cli.
@@ -200,29 +126,6 @@ both lists, the shared-feature difference and older `before` recipes. Retain
 the authored strings and the ability to load them. Tightening the schema
 or changing the outcome of existing combined entries needs a compatibility
 decision. An audit diagnostic can identify affected recipes first.
-
-## CFG-006 - Unchanged NaN values make install report a fictitious config edit
-
-Reported from: config-cli.
-
-`run_install` uses ordinary TOML table inequality. This file loads in a
-generic project because `bench::parse` only requires `data` to be a table.
-
-```toml
-project = "demo"
-[data]
-missing = nan
-```
-
-A full install reads it twice and refuses with the changed-while-waiting
-message even on an idle machine. The nested float is unequal to itself.
-This also affects explicitly preserved nonfinite visual thresholds, as in
-`src/config_parts/project_config/sluggrs.rs::historical_dimensions_and_thresholds_still_load`.
-The stored config comparison in `src/bench/config_snapshot.rs::Value::equal`
-already acknowledges this property. Comparing original project file bytes
-as in CFG-001 handles this case too. Test an unchanged NaN, a change from
-NaN to a number and a real install plan change. Do not ban NaNs in opaque
-project data.
 
 ## CFG-007 - Exact environment matching cannot express values containing equals
 

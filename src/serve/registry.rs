@@ -151,6 +151,13 @@ impl Intent {
             .join(&self.target)
     }
 
+    pub(super) fn encode(&self) -> io::Result<Vec<u8>> {
+        if !self.valid(&self.token) {
+            return Err(invalid("invalid serve intent"));
+        }
+        serde_json::to_vec(self).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+    }
+
     fn valid(&self, token: &RunToken) -> bool {
         let target = Path::new(&self.target);
         &self.token == token
@@ -161,7 +168,7 @@ impl Intent {
                 .is_some_and(|name| name == target.as_os_str())
             && valid_absolute(&self.scope.root)
             && valid_absolute(&self.cwd)
-            && self.exec.as_deref().is_none_or(valid_absolute)
+            && self.exec.as_deref().is_none_or(valid_external)
             && self.worktrees.iter().all(|path| valid_absolute(path))
             && self
                 .stack
@@ -251,9 +258,14 @@ impl Intent {
     }
 }
 
+// An in-place command never derives a cleanup directory. Keep symlink/..
+// intact so exec resolves it exactly as executable lookup did.
+fn valid_external(path: &Path) -> bool {
+    path.is_absolute() && !path.as_os_str().as_bytes().contains(&0)
+}
+
 fn valid_absolute(path: &Path) -> bool {
-    path.is_absolute()
-        && !path.as_os_str().as_bytes().contains(&0)
+    valid_external(path)
         && !path
             .components()
             .any(|part| part == std::path::Component::ParentDir)
@@ -472,11 +484,7 @@ pub(super) fn publish(
     intent: &Intent,
     deadline: Option<Deadline>,
 ) -> io::Result<Owner> {
-    if !intent.valid(&intent.token) {
-        return Err(invalid("invalid serve intent"));
-    }
-    let bytes = serde_json::to_vec(intent)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let bytes = intent.encode()?;
     fs::create_dir_all(dir)?;
     let stage = token_path(dir, &intent.token, PENDING_EXT);
     let mut file = File::options()
@@ -1115,6 +1123,31 @@ mod tests {
         assert!(!env.exists());
         assert!(!plan.exists());
         assert!(log.exists());
+    }
+
+    #[test]
+    fn command_lookup_preserves_parents_across_symlinks() {
+        let root = crate::test_scratch::SCRATCH.dir("serve", "command_parents");
+        fs::create_dir_all(root.join("real/project")).unwrap();
+        fs::create_dir_all(root.join("real/tools")).unwrap();
+        std::os::unix::fs::symlink("real/project", root.join("project")).unwrap();
+        let server = root.join("real/tools/server");
+        std::os::unix::fs::symlink("/bin/sh", &server).unwrap();
+        let cwd = root.join("project");
+        for name in ["../tools/server", "server"] {
+            let exe = crate::process::spawn::lookup_executable(
+                name,
+                &cwd,
+                Some(std::ffi::OsStr::new("../tools")),
+            )
+            .unwrap();
+            let mut record = intent(&root);
+            record.exec = Some(std::path::absolute(exe).unwrap());
+            let decoded = Intent::decode(&record.encode().unwrap(), &record.token).unwrap();
+            assert_eq!(decoded.exec, Some(cwd.join("../tools/server")));
+            record.scope.root = cwd.join("../tools");
+            assert!(record.encode().is_err());
+        }
     }
 
     #[test]

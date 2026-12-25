@@ -308,9 +308,11 @@ removes them. brokkr then runs the binary from the directory you invoked
 `brokkr run` in.
 
 Worktrees live in `~/.brokkr/worktrees/CHECKOUT_KEY/SLOT_ID/`. New slots use
-the full commit ID, and brokkr reuses an abbreviated slot only after
-checking its full commit ID. If Git cannot read a candidate checkout's HEAD,
-brokkr stops before replacing the checkout or enforcing retention. Each slot holds the checkout and a symlink
+the full commit ID. For new and reused checkouts, including abbreviated
+slots, brokkr checks that the checkout links to your repository and that
+HEAD matches the full commit ID before and after checking the files. If Git
+cannot read a candidate checkout's HEAD, brokkr stops before replacing the
+checkout or enforcing retention. Each slot holds the checkout and a symlink
 for each sibling named by a relative path dependency in the commit's
 manifests. For example, `../pbfhogg` resolves to the live sibling.
 Absolute paths keep their authored destinations. brokkr refuses a
@@ -659,8 +661,9 @@ Use it from a script that runs a workspace binary itself, such as a
 differential test or a comparison against another implementation, and so
 needs its path rather than a `brokkr run`. A script that runs `cargo build`
 on its own is foreign to the host. The rustc guard refuses its compiles
-while a hold exists, and a fresh hold reaps a cargo holding a lock in that
-command's build directories (`brokkr man hygiene strays`). A script that runs
+while a hold exists. Before building, brokkr reaps a cargo holding a lock
+in the selected checkout's build directories (`brokkr man hygiene strays`).
+A script that runs
 `target/PROFILE/NAME` without building gets whatever the last build of
 anything sharing that path left there, possibly another commit's or another
 feature set's.
@@ -855,9 +858,15 @@ Submodule changes, prose, config files and tracked files under `.brokkr`
 count as changes. Untracked `.brokkr` state and verified edits brokkr makes
 under the lock, such as a moved toolchain pin or a filtered cargo config,
 are exempt, since they are the project's configured install policy at that
-commit. `install` also refuses to run when
-`brokkr.toml` or a file it includes changed while it waited for the lock, so
-a moved checkout can't pair one commit's stamp with another's plan.
+commit.
+
+After the lock wait, before it edits the checkout, `install` checks which
+directory supplies `brokkr.toml`, even if neither directory had one at
+startup. It refuses a different selection, or any change to the contents or
+resolved path of `brokkr.toml` or a file it includes. For a FIFO or device,
+brokkr checks the resolved path and file identity and uses the first read. A
+writer only needs to supply the config once. An edit to the user config
+doesn't refuse, since none of its sections takes part in an install.
 
 To know where the bins land, brokkr passes the Cargo home as `--root`.
 It anchors a relative `CARGO_HOME` at Cargo's working directory and keeps its

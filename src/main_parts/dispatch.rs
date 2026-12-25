@@ -151,6 +151,20 @@ pub(super) fn run(
                 matches!(&cli.command, Command::Clean(_)),
             )
         });
+    // Another checkout can be in place once the lock wait ends. Nothing below
+    // may act on the plan read before it: the tree policy already edits the
+    // checkout, and install stamps and publishes from it.
+    if lock.is_some()
+        && matches!(
+            &cli.command,
+            Command::Install(cli::InstallCmd { names: false, .. })
+        )
+    {
+        project::verify_install_config(
+            crate::startup::cwd()?,
+            detection.map(|d| (d.project_root.as_path(), &d.config_sources)),
+        )?;
+    }
     // Carry the detected tree even with an inactive policy so activation can
     // recover interrupted edits. Read-only modes only carry it when a Cargo
     // query needs a conditional hold.
@@ -170,6 +184,14 @@ pub(super) fn run(
         Some(run) => run.uses_worktree_only(),
         None => spec.uses_worktree(&cli.command)?,
     };
+    if lock.is_some()
+        && !historical
+        && let Some(root) = detection
+            .map(|d| &d.build_root)
+            .or_else(|| fallback_roots.as_ref().map(|roots| &roots.1))
+    {
+        crate::stray::reap_after_lock(console, root.as_path());
+    }
     // The edit borrows the hold, so it is undone before the hold can go.
     let _tree = match (&lock, detection) {
         (Some(lock), Some(d)) if !historical => Some(lock.edit_tree(

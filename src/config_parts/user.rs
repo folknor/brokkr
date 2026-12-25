@@ -76,6 +76,10 @@ pub(super) fn user_config_path_from_override(
 }
 
 /// The only top-level keys a user-wide config may carry.
+///
+/// None of them reaches `brokkr install`, which therefore doesn't recheck this
+/// file after its lock wait (`ConfigSources::project_unchanged`). A new key
+/// that does reach it has to join that recheck.
 pub(super) const USER_CONFIG_KEYS: [&str; 4] = [
     "textlint",
     "textlint_preset",

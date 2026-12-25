@@ -95,6 +95,43 @@ fn collect_support_artifacts<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<Su
     out
 }
 
+/// Hold a support build to the directory its tests will look in. The predicted
+/// directory is only as good as brokkr's reading of the Cargo config, and an
+/// earlier build's copy there would run in place of the one just built. A
+/// sweep whose own env sets the variable chose the directory itself, so there
+/// is no prediction to check.
+pub(crate) fn verify_runtime_dir(
+    sweep: &PlannedSweep,
+    artifacts: Vec<SupportArtifact>,
+    env: &[(&str, &str)],
+) -> Result<Vec<SupportArtifact>, DevError> {
+    if sweep.env.contains_key(brokkr_child_env::TEST_BIN_DIR_ENV) {
+        return Ok(artifacts);
+    }
+    let expected = env.iter().find_map(|&(key, value)| {
+        (key == brokkr_child_env::TEST_BIN_DIR_ENV).then_some(Path::new(value))
+    });
+    for artifact in &artifacts {
+        let actual = Path::new(&artifact.executable).parent();
+        if !expected.zip(actual).is_some_and(|(dir, parent)| {
+            dir == parent
+                || dir
+                    .canonicalize()
+                    .is_ok_and(|path| parent.canonicalize().ok() == Some(path))
+        }) {
+            return Err(DevError::Build(format!(
+                "support executable {} is outside BROKKR_TEST_BIN_DIR ({})",
+                artifact.executable,
+                expected.map_or_else(
+                    || "unset".to_owned(),
+                    |dir| crate::output::path(dir).to_string(),
+                )
+            )));
+        }
+    }
+    Ok(artifacts)
+}
+
 /// Require an authoritative build stream before using any support artifacts.
 pub(crate) fn checked_support_artifacts(
     stdout: &str,
@@ -213,7 +250,8 @@ pub(super) fn run_sweep_pre_build(
             &stderr,
             owners,
         );
-        return checked_support_artifacts(&stdout, package);
+        let artifacts = checked_support_artifacts(&stdout, package)?;
+        return verify_runtime_dir(sweep, artifacts, &env_refs);
     }
 
     // Printed even under `--commands`: the streamed line is neither adjacent
@@ -444,6 +482,42 @@ mod support_artifact_tests {
         clippy::useless_vec
     )]
     use super::*;
+
+    #[test]
+    fn a_stale_tool_cannot_validate_another_output_directory() {
+        let root = crate::test_scratch::SCRATCH.dir("support", "output_root");
+        let plain = root.join("debug");
+        let configured = root.join("x86_64-unknown-linux-gnu/debug");
+        std::fs::create_dir_all(&configured).unwrap();
+        let tool = configured.join("tool");
+        std::fs::write(&tool, "new").unwrap();
+        let artifact = SupportArtifact {
+            package: "tools".into(),
+            target: "tool".into(),
+            executable: tool.to_str().unwrap().into(),
+        };
+        let key = brokkr_child_env::TEST_BIN_DIR_ENV;
+        let sweep = PlannedSweep::from(crate::profile::SweepDecl::default());
+        let own = PlannedSweep::from(crate::profile::SweepDecl {
+            env: [(key.to_owned(), "elsewhere".to_owned())].into(),
+            ..Default::default()
+        });
+        verify_runtime_dir(&own, vec![artifact.clone()], &[(key, "elsewhere")]).unwrap();
+        for stale in [false, true] {
+            if stale {
+                std::fs::create_dir_all(&plain).unwrap();
+                std::fs::write(plain.join("tool"), "old").unwrap();
+            }
+            let wrong = [(key, plain.to_str().unwrap())];
+            assert!(verify_runtime_dir(&sweep, vec![artifact.clone()], &wrong).is_err());
+            let right = [(key, configured.to_str().unwrap())];
+            verify_runtime_dir(&sweep, vec![artifact.clone()], &right).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(Path::new(right[0].1).join("tool")).unwrap(),
+                "new"
+            );
+        }
+    }
 
     /// A pre-build's stream yields its executables - a dependency's lib and
     /// build script are not support executables - and their fingerprint

@@ -122,6 +122,35 @@ fn tokens_are_name_value_pairs_and_help_only_where_a_name_stands() {
 }
 
 #[test]
+fn a_held_file_must_still_match_its_configured_name_at_digest_time() {
+    use std::os::unix::fs::symlink;
+
+    let console = &ConsoleSession::new();
+    let _serial = crate::test_scratch::process_global_lock();
+    let f = fixture(console, "held_name", DATASETS);
+    let mut bound = one(&f, &[]);
+    let input = f.dir.join("data/dk.pbf");
+    std::fs::create_dir_all(f.dir.join("data")).unwrap();
+    std::fs::write(f.dir.join("a"), b"original").unwrap();
+    std::fs::write(f.dir.join("b"), b"other").unwrap();
+    symlink("../a", &input).unwrap();
+    let held = crate::reservations::hold_reads(console, &bound.inputs(), &f.dir).unwrap();
+    symlink("../b", f.dir.join("data/new")).unwrap();
+    std::fs::rename(f.dir.join("data/new"), &input).unwrap();
+    let error = digest_arms(
+        console,
+        [&mut bound],
+        Depth::Every(Some(&held)),
+        &f.dir,
+        &f.sources,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("changed while it was hashed"));
+    let state = crate::clean::layout::ProjectState::new(&f.dir);
+    assert!(!state.hash_cache_file().exists());
+}
+
+#[test]
 fn params_bind_in_dependency_order_into_the_document() {
     let console = &ConsoleSession::new();
     let f = fixture(console, "bind", DATASETS);
@@ -363,21 +392,21 @@ fn help_names_a_required_absence_once() {
     // Help never fails over it: a dependent's keys are unknown, the absence
     // said once.
     let help = parse(&f.bench, &tokens(&["--help"])).unwrap();
-    let Some(Err(why)) = values_for(&f.bench, &help, &f.view, "field") else {
+    let paths = values_for(&f.bench, &help, &f.view, "field").unwrap();
+    let [Err(why)] = paths.as_slice() else {
         panic!("field's keys need --workload");
     };
     assert_eq!(why.matches("--workload is required").count(), 1, "{why}");
-    let Some(Ok(paths)) = values_for(&f.bench, &help, &f.view, "workload") else {
-        panic!("workload's own keys are listed");
-    };
-    assert_eq!(paths[0].keys, ["a", "b"]);
+    let paths = values_for(&f.bench, &help, &f.view, "workload").unwrap();
+    assert_eq!(paths[0].as_ref().unwrap().keys, ["a", "b"]);
     // Said once under several arms too.
     let help = parse(
         &f.bench,
         &tokens(&["--scale", "hotpath,bench,empty", "--help"]),
     )
     .unwrap();
-    let Some(Err(why)) = values_for(&f.bench, &help, &f.view, "field") else {
+    let paths = values_for(&f.bench, &help, &f.view, "field").unwrap();
+    let [Err(why)] = paths.as_slice() else {
         panic!("field's keys need --workload");
     };
     assert_eq!(why.matches("--workload is required").count(), 1, "{why}");
@@ -773,6 +802,30 @@ path = "/dev/null"
 #[test]
 fn help_lists_keys_under_the_parents_given_or_default() {
     let console = &ConsoleSession::new();
+    let body = r#"
+[bench.b]
+script = "function bench() end"
+params.parent = { from = "data" }
+params.variant = { from = "data.{parent}.variants" }
+
+[data.a.variants]
+first = 1
+second = 2
+[data.b]
+"#;
+    let mixed = fixture(console, "mixed_help", body);
+    for parents in ["a,b", "b,a"] {
+        let given = parse(&mixed.bench, &tokens(&["--parent", parents])).unwrap();
+        let paths = values_for(&mixed.bench, &given, &mixed.view, "variant").unwrap();
+        assert_eq!(paths.len(), 2);
+        assert!(paths.iter().flatten().any(|listing| {
+            listing.path == "data.a.variants" && listing.keys == ["first", "second"]
+        }));
+        assert!(paths.iter().any(|item| {
+            item.as_ref()
+                .is_err_and(|why| why.contains("data.b.variants"))
+        }));
+    }
     let f = fixture(console, "help", DATASETS);
     let keys = |words: &[&str], name: &str| {
         let given = parse(&f.bench, &tokens(words)).unwrap();
@@ -781,8 +834,8 @@ fn help_lists_keys_under_the_parents_given_or_default() {
     let listed = |words: &[&str], name: &str| {
         keys(words, name)
             .unwrap()
-            .unwrap()
             .into_iter()
+            .map(Result::unwrap)
             .map(|l| format!("{}: {}", l.path, l.keys.join(",")))
             .collect::<Vec<_>>()
     };
@@ -809,6 +862,7 @@ fn help_lists_keys_under_the_parents_given_or_default() {
     );
     let err = keys(&["--dataset", "norway"], "variant")
         .unwrap()
+        .remove(0)
         .unwrap_err();
     assert!(err.contains("norway"), "{err}");
 }

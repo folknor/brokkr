@@ -154,12 +154,50 @@ impl VerifiedProcess {
     }
 }
 
+/// Whether `child` is a child of the `parent` generation now. A census joins
+/// rows by PID, and even a plausible age order can pair a child with an earlier
+/// or later user of its parent's number, so the child is read again while a
+/// pidfd binds that number. An error is a link nobody can confirm any more:
+/// the parent exited, or a row could not be read, while the child lives on. A
+/// child that is gone has no link.
+pub(crate) fn is_child_of(parent: ProcIdentity, child: ProcIdentity) -> std::io::Result<bool> {
+    let linked = || -> std::io::Result<bool> {
+        let pinned = VerifiedProcess::open(parent, None)
+            .map_err(|refusal| std::io::Error::other(refusal.to_string()))?;
+        let now = ProcStat::read(child.pid())?;
+        // An exiting parent hands its children on, so a link that no longer
+        // reads is a mismatch only while the parent is still there.
+        if pinned.has_exited()? {
+            return Err(std::io::Error::other("parent exited during verification"));
+        }
+        Ok(now.identity() == child && now.parent() == Some(parent.pid()))
+    };
+    match linked() {
+        Err(_) if generation(child) == Generation::Gone => Ok(false),
+        result => result,
+    }
+}
+
 /// The result of signalling a verified process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Delivery {
     Signalled,
+    /// Nothing to signal: the generation is proven gone.
     Exited,
+    /// No signal was sent and the generation may still be running. Only the
+    /// evidence [`generation`] accepts separates this from `Exited`, so every
+    /// caller treats it as a failure.
     Unverified,
+}
+
+impl Delivery {
+    /// The delivery to an identity that could not be bound to a pidfd.
+    const fn unsent(generation: Generation) -> Self {
+        match generation {
+            Generation::Gone => Self::Exited,
+            Generation::Present | Generation::Unknown => Self::Unverified,
+        }
+    }
 }
 
 /// Bind a process identity to a pidfd and deliver a signal through that fd.
@@ -172,7 +210,7 @@ pub fn kill_verified(identity: ProcIdentity, signal: libc::c_int) -> std::io::Re
             return Err(std::io::Error::from_raw_os_error(errno));
         }
         Err(PidfdRefusal::Unverified | PidfdRefusal::IdentityChanged) => {
-            return Ok(Delivery::Unverified);
+            return Ok(Delivery::unsent(generation(identity)));
         }
     };
     process.send_signal(signal).map(|sent| {
@@ -278,5 +316,30 @@ mod tests {
         assert_eq!(generation(other), Generation::Gone);
         let absent = ProcIdentity::new(Pid::new(2_147_483_646).unwrap(), me.start());
         assert_eq!(generation(absent), Generation::Gone);
+    }
+
+    /// Only a proven departure excuses a signal that was never sent. Signal 0
+    /// keeps the real call harmless.
+    #[test]
+    fn an_unsent_signal_needs_positive_evidence_of_departure() {
+        assert_eq!(Delivery::unsent(Generation::Present), Delivery::Unverified);
+        assert_eq!(Delivery::unsent(Generation::Unknown), Delivery::Unverified);
+        let me = ProcStat::read_self().unwrap().identity();
+        let replaced = ProcIdentity::new(me.pid(), StartTicks::new(me.start().get() + 1));
+        assert_eq!(kill_verified(replaced, 0).unwrap(), Delivery::Exited);
+        assert_eq!(kill_verified(me, 0).unwrap(), Delivery::Signalled);
+    }
+
+    #[test]
+    fn a_link_is_confirmed_against_the_parent_generation() {
+        let me = ProcStat::read_self().unwrap();
+        let parent = ProcStat::read(me.parent().unwrap()).unwrap().identity();
+        assert!(parent.could_have_forked(me.identity()));
+        assert!(!me.identity().could_have_forked(me.identity()));
+        assert!(is_child_of(parent, me.identity()).unwrap());
+        assert!(!is_child_of(me.identity(), parent).unwrap());
+        // The parent's number under another generation confirms nothing.
+        let reused = ProcIdentity::new(parent.pid(), StartTicks::new(parent.start().get() + 1));
+        assert!(is_child_of(reused, me.identity()).is_err());
     }
 }

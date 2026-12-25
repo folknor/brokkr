@@ -7,7 +7,7 @@
 
 use crate::output::ConsoleSession;
 use std::collections::{BTreeMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::error::{DevError, LockError};
@@ -1218,7 +1218,8 @@ fn hard_kill_signal(
     }
     // Capture the whole tree before killing any recorded child. Those
     // signals can reparent a descendant that left its parent's group.
-    let initial = hard_kill_census(holder, failed);
+    let mut known = HashSet::new();
+    let initial = hard_kill_census(holder, &mut known, failed, &mut report.messages);
     let recorded: HashSet<_> = targets
         .iter()
         .map(|target| target.process.identity())
@@ -1262,12 +1263,12 @@ fn hard_kill_signal(
     // later forks and include descendants that reparented after the first
     // census. A process that escaped before a census saw it needs separate
     // ownership evidence, such as the group sweep below.
-    let first_census = hard_kill_census(holder, failed);
+    let first_census = hard_kill_census(holder, &mut known, failed, &mut report.messages);
     let still_beneath: HashSet<_> = first_census.iter().map(|row| row.identity).collect();
     retained.retain(|identity| !still_beneath.contains(identity));
     retained.extend(first_census.into_iter().map(|row| row.identity));
     let mut swept = hard_kill_descendants(retained, failed);
-    let second_census = hard_kill_census(holder, failed);
+    let second_census = hard_kill_census(holder, &mut known, failed, &mut report.messages);
     swept += hard_kill_descendants(second_census.into_iter().map(|row| row.identity), failed);
     if swept > 0 {
         report.messages.push(format!(
@@ -1291,14 +1292,34 @@ fn hard_kill_signal(
 }
 
 /// The holder's descendants, less this process: a caller whose ancestry could
-/// not be read must still outlive the holder it froze.
+/// not be read must still outlive the holder it froze. `known` gathers every
+/// process placed in the tree, for the later censuses to rely on.
+///
+/// Only a gap that could hide part of the tree is a failure. Another user's
+/// unreadable row is said once, whichever censuses met it.
 fn hard_kill_census(
     holder: &KillTarget,
+    known: &mut HashSet<crate::process::ProcIdentity>,
     failed: &mut Vec<String>,
+    messages: &mut Vec<String>,
 ) -> Vec<crate::shutdown::Descendant> {
-    match pinned_descendants(&holder.process) {
-        Ok(mut targets) => {
+    match pinned_descendants(&holder.process, known) {
+        Ok(census) => {
+            if let Some(gap) = census.incomplete {
+                failed.push(format!(
+                    "incomplete descendant scan of brokkr PID {}: {gap}",
+                    holder.pid
+                ));
+            }
+            if let Some(gap) = census.foreign {
+                let note = format!("the descendant scan passed over another user's process: {gap}");
+                if !messages.contains(&note) {
+                    messages.push(note);
+                }
+            }
+            let mut targets = census.targets;
             targets.retain(|row| row.identity.pid().get() != std::process::id());
+            known.extend(targets.iter().map(|row| row.identity));
             targets
         }
         Err(error) => {
@@ -1315,15 +1336,16 @@ fn hard_kill_census(
 /// during the walk, when its number could start naming another parent.
 fn pinned_descendants(
     root: &crate::process::VerifiedProcess,
-) -> std::io::Result<Vec<crate::shutdown::Descendant>> {
+    known: &HashSet<crate::process::ProcIdentity>,
+) -> std::io::Result<crate::shutdown::Census> {
     if root.has_exited()? {
-        return Ok(Vec::new());
+        return Ok(crate::shutdown::Census::default());
     }
-    let targets = crate::shutdown::descendants(root.identity())?;
+    let census = crate::shutdown::descendants(root.identity(), known)?;
     if root.has_exited()? {
-        return Ok(Vec::new());
+        return Ok(crate::shutdown::Census::default());
     }
-    Ok(targets)
+    Ok(census)
 }
 
 fn hard_kill_descendants(
@@ -1545,12 +1567,7 @@ fn kill_leaderless_member(
     use crate::process::{Generation, PidfdRefusal, ProcStat, VerifiedProcess};
 
     let pid = row.identity().pid();
-    let path = format!("/proc/{}/environ", pid.get());
-    // An unreadable marker cannot establish membership in this acquisition.
-    let marker = crate::process::environ_value(Path::new(&path), brokkr_child_env::EXEC_ENV, None)
-        .ok()
-        .and_then(|entry| entry.value);
-    if !marked_for(marker.as_deref(), acquisition) {
+    if !lockfile::collector::carries_acquisition(pid.get(), acquisition) {
         return Ok(false);
     }
     let member = match VerifiedProcess::open(row.identity(), Some(boot)) {
@@ -1582,22 +1599,13 @@ fn kill_leaderless_member(
 /// Whether a process row could be a member of the group a recorded leader
 /// (`pgid`, started at `leader_start`) created: in that group, and started no
 /// earlier than the leader. Necessary, never sufficient - a reused pgid passes
-/// too, which is what [`marked_for`] rules out.
+/// too, which is what the acquisition's launch token rules out.
 fn in_leaderless_group(
     row: &crate::process::ProcStat,
     pgid: u32,
     leader_start: crate::process::StartTicks,
 ) -> bool {
     row.group().map(crate::process::Pid::get) == Some(pgid) && row.start() >= leader_start
-}
-
-/// Whether a `BROKKR_EXEC` value names launch cohort of acquisition `acq`.
-fn marked_for(marker: Option<&[u8]>, acq: &str) -> bool {
-    !acq.is_empty()
-        && marker
-            .and_then(|value| std::str::from_utf8(value).ok())
-            .and_then(lockfile::observe::parse_exec)
-            .is_some_and(|(owner, _)| owner == acq)
 }
 
 fn preflight_identity(
@@ -1852,24 +1860,5 @@ mod tests {
         assert!(!in_leaderless_group(&row(50, 1, 40, 999), 40, leader));
         assert!(!in_leaderless_group(&row(50, 1, 41, 5000), 40, leader));
         assert!(!in_leaderless_group(&row(50, 1, 0, 5000), 40, leader));
-    }
-
-    /// Only this acquisition's launch cohort marks a member as ours: a reused
-    /// pgid's members carry another cohort or none, and an empty recorded
-    /// acquisition id proves nothing.
-    #[test]
-    fn only_this_acquisitions_cohort_marks_a_member() {
-        use super::marked_for;
-        let acq = "0123456789abcdef0123456789abcdef";
-        assert!(marked_for(Some(format!("{acq}.7").as_bytes()), acq));
-        assert!(!marked_for(
-            Some(b"fedcba98765432100123456789abcdef.7"),
-            acq
-        ));
-        assert!(!marked_for(Some(acq.as_bytes()), acq));
-        assert!(!marked_for(Some(format!("{acq}.x").as_bytes()), acq));
-        assert!(!marked_for(Some(b"\xff"), acq));
-        assert!(!marked_for(None, acq));
-        assert!(!marked_for(Some(b".7"), ""));
     }
 }

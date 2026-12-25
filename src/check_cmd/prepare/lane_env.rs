@@ -134,6 +134,8 @@ pub(crate) fn lane_env(
         profile_dir,
         allows.env_flags,
         forwarded.support_target_dir(sweep),
+        &chain,
+        rustflags::EffectiveEnv::new(&sweep_env_refs),
     )?;
     let allow_destination = if !allows.env_flags.is_empty() {
         project_env

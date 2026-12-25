@@ -72,8 +72,8 @@ use std::time::SystemTime;
 use crate::output;
 use crate::pending_lock::{self, LockAccess::ReadOnly, PENDING_EXT, open_lock, try_exclusive};
 use crate::process::{
-    Delivery, Generation, MARKER_REAP_PASSES, MARKER_SETTLE_BUDGET, ProcIdentity,
-    REAP_SAMPLE_LIMIT, ReapFailures, generation, kill_verified, settle_identified,
+    Delivery, MARKER_REAP_PASSES, MARKER_SETTLE_BUDGET, ProcIdentity, REAP_SAMPLE_LIMIT,
+    ReapFailures, kill_verified, settle_identified,
 };
 use brokkr_child_env::TEST_RUN_ENV;
 use brokkr_lock::RunToken;
@@ -441,7 +441,7 @@ fn signal_targets(
                     }
                 }
             }
-            Ok(Delivery::Unverified) if generation(orphan.identity) != Generation::Gone => {
+            Ok(Delivery::Unverified) => {
                 report
                     .failures
                     .record(|| format!("verify orphan PID {}: identity unavailable", orphan.pid));
@@ -449,7 +449,7 @@ fn signal_targets(
             Err(error) => report
                 .failures
                 .record(|| format!("SIGKILL orphan PID {}: {error}", orphan.pid)),
-            Ok(Delivery::Exited | Delivery::Unverified) => {}
+            Ok(Delivery::Exited) => {}
         }
     }
     this_pass

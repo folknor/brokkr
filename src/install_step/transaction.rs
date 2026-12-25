@@ -576,10 +576,11 @@ fn finish_cleanup(
     if let Container::Foreign(why) = state {
         return Err(DevError::Refused(why));
     }
-    if record.pending.as_ref() != Some(&phase) {
-        record.pending = Some(phase);
-        registry.store(console, record)?;
-    }
+    // Recovery can see a phase whose rename survived a failed directory
+    // sync. Recommit even a matching phase before destroying the evidence
+    // a durable prepared record would need.
+    record.pending = Some(phase);
+    registry.store(console, record)?;
     if let Container::Ours(dir) = &state {
         // Emptied through the verified descriptor; the name is unlinked only
         // while it still binds that directory.
@@ -1089,6 +1090,129 @@ mod tests {
         assert_eq!(done.pending, None);
         assert_eq!(done.owner.unwrap().fingerprint, s);
         assert_eq!(siblings(&f), vec!["mod".to_owned()]);
+    }
+
+    #[test]
+    fn cleanup_survives_a_visible_only_decision_then_a_second_interruption() {
+        let console = &crate::output::ConsoleSession::new();
+        for published in [false, true] {
+            let f = fixture(if published {
+                "retry_retire"
+            } else {
+                "retry_abort"
+            });
+            let name = container_name('e');
+            let container = f.parent.join(&name);
+            std::fs::create_dir(&container).unwrap();
+            std::fs::write(&f.dest, "old").unwrap();
+            let prior = owner(fingerprint(&f.parent_dir, "mod"));
+            let payload_path = container.join(PAYLOAD);
+            std::fs::write(&payload_path, "new").unwrap();
+            let dir = Dir::open(&container).unwrap();
+            let id = dir_id(dir.stat().unwrap().object());
+            let staged = owner(fingerprint(&dir, "payload"));
+            journal(
+                console,
+                &f,
+                Some(prior.clone()),
+                Pending::Prepared {
+                    container: name.clone(),
+                    id,
+                    prior: Some(prior.clone()),
+                    staged: staged.clone(),
+                    displaced: Some(prior.fingerprint.clone()),
+                },
+            );
+            let path = f.registry.file_for(&f.key);
+            let mut durable = std::fs::read(&path).unwrap();
+            let mut visible = f.registry.load(&f.key).unwrap().unwrap();
+            visible.pending = Some(if published {
+                std::fs::write(&f.dest, "new").unwrap();
+                std::fs::write(&payload_path, "old").unwrap();
+                Pending::Retiring {
+                    container: name,
+                    id,
+                    owner: staged.clone(),
+                }
+            } else {
+                Pending::Aborting {
+                    container: name,
+                    id,
+                    prior: Some(prior.clone()),
+                }
+            });
+            // Model the first rename without its directory sync. Pin that
+            // inode to distinguish a durable rewrite of identical bytes.
+            std::fs::write(&path, serde_json::to_vec(&visible).unwrap()).unwrap();
+            let pin = f.parent.join("visible");
+            std::fs::hard_link(&path, &pin).unwrap();
+            {
+                let _armed = fs::fault::arm(fs::Op::Rmdir, 0, 1, libc::EIO);
+                recover_all(console, &f.registry).unwrap();
+            }
+            assert!(!payload_path.exists());
+            assert!(container.exists());
+            // Only a completed registry replacement advances the snapshot.
+            // Crash with the payload deletion persisted independently.
+            use std::os::unix::fs::MetadataExt;
+            if path.metadata().unwrap().ino() != pin.metadata().unwrap().ino() {
+                durable = std::fs::read(&path).unwrap();
+            }
+            std::fs::write(&path, durable).unwrap();
+            recover_all(console, &f.registry).unwrap();
+            assert!(!container.exists());
+            let expected = if published { staged } else { prior };
+            assert_eq!(fingerprint(&f.parent_dir, "mod"), expected.fingerprint);
+            assert_eq!(
+                f.registry.load(&f.key).unwrap(),
+                Some(Record::new(&f.key, Some(expected)))
+            );
+        }
+    }
+
+    #[test]
+    fn damaged_exchange_bytes_never_authorize_cleanup() {
+        let console = &crate::output::ConsoleSession::new();
+        let f = fixture("damaged_exchange");
+        let name = container_name('a');
+        let container = f.parent.join(&name);
+        std::fs::create_dir(&container).unwrap();
+        let dir = Dir::open(&container).unwrap();
+        let old = container.join(PAYLOAD);
+        std::fs::write(&old, "old").unwrap();
+        std::fs::write(&f.dest, "new").unwrap();
+        let prior = owner(fingerprint(&dir, "payload"));
+        journal(
+            console,
+            &f,
+            Some(prior.clone()),
+            Pending::Prepared {
+                container: name,
+                id: dir_id(dir.stat().unwrap().object()),
+                prior: Some(prior.clone()),
+                staged: owner(fingerprint(&f.parent_dir, "mod")),
+                displaced: Some(prior.fingerprint),
+            },
+        );
+        let path = f.registry.file_for(&f.key);
+        let valid: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let mut wrong_phase = valid.clone();
+        wrong_phase["pending"]["phase"] = "preparing".into();
+        let mut blank_step = valid;
+        blank_step["pending"]["staged"]["step"] = "  ".into();
+        for damaged in [wrong_phase, blank_step] {
+            let bytes = serde_json::to_vec(&damaged).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            let scan = f.registry.all().unwrap();
+            assert!(scan.records.is_empty());
+            assert_eq!(scan.broken.len(), 1);
+            assert!(f.registry.load(&f.key).is_err());
+            recover_all(console, &f.registry).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            assert_eq!(std::fs::read_to_string(&old).unwrap(), "old");
+            assert_eq!(std::fs::read_to_string(&f.dest).unwrap(), "new");
+        }
     }
 
     #[test]

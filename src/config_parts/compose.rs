@@ -59,6 +59,8 @@ pub struct ConfigSources {
     /// Every file in the composition, lowest precedence first; the project's
     /// `brokkr.toml` is last when present.
     files: Vec<PathBuf>,
+    /// The project's files as they were read, for [`Self::project_unchanged`].
+    inputs: Vec<Input>,
     /// Project include files only. The user layer is a composition source but
     /// must not be treated as an in-tree include by dirty-check callers.
     included_files: Vec<PathBuf>,
@@ -106,7 +108,86 @@ pub struct UserLayerSources {
     pub results_server: Option<ResultsServer>,
 }
 
+/// One project config file as composition read it. Keep the spelling too: an
+/// include symlink can move independently of the canonical path used for
+/// provenance.
+#[derive(Debug, Clone)]
+struct Input {
+    path: PathBuf,
+    canonical: PathBuf,
+    content: Content,
+}
+
+#[derive(Debug, Clone)]
+enum Content {
+    Regular(String),
+    /// The device and inode of a FIFO or device, which may supply its text
+    /// only once.
+    Stream(u64, u64),
+}
+
+impl Input {
+    fn record(
+        path: &Path,
+        canonical: PathBuf,
+        file: &std::fs::File,
+        text: String,
+    ) -> std::io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        let content = if meta.is_file() {
+            Content::Regular(text)
+        } else {
+            Content::Stream(meta.dev(), meta.ino())
+        };
+        Ok(Self {
+            path: path.to_owned(),
+            canonical,
+            content,
+        })
+    }
+
+    fn unchanged(&self) -> std::io::Result<bool> {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        if self.path.canonicalize()? != self.canonical {
+            return Ok(false);
+        }
+        match &self.content {
+            Content::Stream(dev, ino) => {
+                // A regular file put in a removed FIFO's place can be given
+                // the same inode number.
+                let meta = self.path.metadata()?;
+                Ok(!meta.is_file() && (meta.dev(), meta.ino()) == (*dev, *ino))
+            }
+            Content::Regular(text) => {
+                // A writer can replace even a regular file with a FIFO
+                // between discovery and open. Never wait for it under lock.
+                let file = std::fs::File::options()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&self.canonical)?;
+                Ok(file.metadata()?.is_file() && crate::fs_probe::read_toml_text(file)? == *text)
+            }
+        }
+    }
+}
+
 impl ConfigSources {
+    /// Whether the project's `brokkr.toml` and every file it includes are
+    /// still the ones this composition read. Any byte counts, because the
+    /// files belong to the checkout and a moved checkout is what this detects.
+    ///
+    /// The user-wide file is left out. No checkout moves it, and none of its
+    /// keys reaches a caller that rechecks (`user::USER_CONFIG_KEYS`).
+    pub(crate) fn project_unchanged(&self) -> std::io::Result<bool> {
+        for input in &self.inputs {
+            if !input.unchanged()? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// The project config's included files, lowest precedence first.
     pub fn included(&self) -> &[PathBuf] {
         &self.included_files
@@ -243,11 +324,13 @@ fn compose_layers_with(
         seen.insert(canonical);
     }
 
+    let mut inputs = Vec::new();
     let mut files = Vec::new();
     let mut bases = Vec::new();
     let mut inline_lines = BTreeMap::new();
     {
         let mut walk = Walk {
+            inputs: &mut inputs,
             stack: Vec::new(),
             active: HashSet::new(),
             seen,
@@ -285,6 +368,7 @@ fn compose_layers_with(
     }
 
     let mut sources = ConfigSources {
+        inputs,
         included_files,
         bases,
         inline_lines,
@@ -413,6 +497,7 @@ fn toml_syntax_error(text: &str, error: &toml::de::Error) -> String {
 /// stack. No depth budget applies: a chain that loads today must keep
 /// loading, and any number would be arbitrary.
 struct Walk<'a> {
+    inputs: &'a mut Vec<Input>,
     /// Canonical paths of the files currently being expanded, outermost
     /// first, for the cycle message.
     stack: Vec<PathBuf>,
@@ -443,6 +528,7 @@ struct Read {
     shown: PathBuf,
     table: toml::Table,
     text: String,
+    input: Input,
     /// Its canonical directory, the base its includes resolve against.
     dir: PathBuf,
 }
@@ -474,6 +560,7 @@ impl Walk<'_> {
                     shown,
                     table,
                     text,
+                    input,
                     dir,
                 }) => {
                     if let Some(canonical) = self.stack.pop() {
@@ -483,6 +570,7 @@ impl Walk<'_> {
                     if !lines.is_empty() {
                         self.inline_lines.insert(shown.clone(), lines);
                     }
+                    self.inputs.push(input);
                     self.out.push((shown, table));
                     self.bases.push(dir);
                 }
@@ -532,10 +620,11 @@ impl Walk<'_> {
         // writer waits for one. The read stops at the first byte no TOML
         // document holds, so a link to an endless device such as /dev/zero
         // refuses instead of filling memory; /dev/null still reads as empty.
-        let text = std::fs::File::open(&canonical)
-            .and_then(crate::fs_probe::read_toml_text)
-            .map_err(|e| named_by(e.to_string()))?;
+        let file = std::fs::File::open(&canonical).map_err(|e| named_by(e.to_string()))?;
+        let text = crate::fs_probe::read_toml_text(&file).map_err(|e| named_by(e.to_string()))?;
 
+        let input = Input::record(path, canonical.clone(), &file, text.clone())
+            .map_err(|e| named_by(e.to_string()))?;
         let shown = if from.is_none() {
             path.to_path_buf()
         } else {
@@ -570,6 +659,7 @@ impl Walk<'_> {
         self.stack.push(canonical);
         Ok((
             Read {
+                input,
                 shown,
                 table,
                 text,
@@ -749,6 +839,54 @@ mod compose_tests {
             std::fs::write(path, text).unwrap();
         }
         dir
+    }
+
+    #[test]
+    fn install_consumes_each_pipe_once() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::sync::mpsc;
+        use std::thread;
+
+        let dir = tree("install_fifo", &[("brokkr.toml", "include = ['shared']")]);
+        let shared = dir.join("shared");
+        let name = std::ffi::CString::new(shared.as_os_str().as_bytes()).unwrap();
+        // SAFETY: name is a live, nul-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let writer = thread::spawn(move || {
+                std::fs::write(&shared, "[data]\nx = nan").unwrap();
+                shared
+            });
+            let sources = compose_layers_with(None, Some(&dir.join("brokkr.toml"))).unwrap();
+            let shared = writer.join().unwrap();
+            assert!(sources.project_unchanged().unwrap());
+            std::fs::remove_file(&shared).unwrap();
+            std::fs::write(shared, "").unwrap();
+            assert!(!sources.project_unchanged().unwrap());
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        worker.join().unwrap();
+    }
+
+    /// Nothing in the user file reaches an install, so rewriting or removing
+    /// it while one waits changes nothing.
+    #[test]
+    fn a_user_config_edit_leaves_the_project_unchanged() {
+        let dir = tree(
+            "user_edit",
+            &[("brokkr.toml", "project = 'demo'"), ("user", "# mine")],
+        );
+        let user = dir.join("user");
+        let layer = (user.clone(), toml::Table::new());
+        let sources = compose_layers_with(Some(layer), Some(&dir.join("brokkr.toml"))).unwrap();
+        std::fs::write(&user, "results_server = 'https://bench.example'").unwrap();
+        assert!(sources.project_unchanged().unwrap());
+        std::fs::remove_file(user).unwrap();
+        assert!(sources.project_unchanged().unwrap());
+        std::fs::write(dir.join("brokkr.toml"), "project = 'demo' # edited").unwrap();
+        assert!(!sources.project_unchanged().unwrap());
     }
 
     fn err_of(dir: &Path) -> String {

@@ -57,7 +57,12 @@ item errors.
 
 Brokkr checks artifact file types with nonblocking opens. Legacy Chrome
 references may resolve leaf symlinks to regular files. Brokkr checks
-reference sizes and hashes or parses their contents on the same descriptors.
+reference sizes and reads bounded snapshots. Litehtml scores the same bytes
+it checks against the Chrome marker, including after publication. For legacy
+markers without digests, it validates the snapshot contents directly.
+Brokkr resolves the HTML parent directory before passing the same path to
+Chrome and the pipeline. A final symlink keeps its own directory as the
+base for relative resources.
 Both projects stream padded rows into an exclusively created `diff.png`
 and remove partial diffs after write failures.
 

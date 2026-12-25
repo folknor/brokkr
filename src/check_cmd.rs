@@ -70,7 +70,7 @@ pub(crate) use clippy_cmd::cmd_clippy;
 mod test_phase;
 use test_phase::{TestPhaseArgs, TestPhaseFailure, run_test_phase};
 mod concurrency;
-pub(crate) use crate::build_purpose::environment::{merged_env, sweep_runtime_env};
+pub(crate) use crate::build_purpose::environment::merged_env;
 #[cfg(test)]
 use crate::build_purpose::features;
 pub(crate) use crate::build_purpose::features::FeatureOracle;
@@ -82,11 +82,15 @@ use concurrency::BackgroundScripts;
 use selection::RunSweeps;
 pub(crate) use selection::{
     AdmissionNote, AdmissionRule, Attempt, Excluded, ExclusionCause, GatedPhases, LaneEntry,
-    PhaseSelection, Resolution, ResolutionRun, Selection, SelectionPhase, TestPackageSource,
-    plan_sweep, resolve_declared_target,
+    PhaseSelection, Resolution, ResolutionRun, TestPackageSource, plan_sweep,
+    resolve_declared_target,
 };
 pub(crate) use selection::{CargoSelectionPurpose, cargo_selection_args, support_selection_args};
+#[cfg(test)]
+pub(crate) use selection::{Selection, SelectionPhase};
 use selection::{lane_runs_doctests, lane_runs_doctests_with_args};
+mod targets;
+pub(crate) use targets::{configured_domain, require_targets};
 mod lanes;
 pub(crate) use lanes::{LaneIdx, LaneKind, Lanes};
 #[cfg(test)]
@@ -106,7 +110,9 @@ use cargo_call::run_check_cargo;
 mod support;
 pub(crate) use reporter::announce_feature_drops;
 use reporter::describe_sweep;
-pub(crate) use support::{SupportArtifact, checked_support_artifacts, support_fingerprint};
+pub(crate) use support::{
+    SupportArtifact, checked_support_artifacts, support_fingerprint, verify_runtime_dir,
+};
 mod serial_lane;
 pub(crate) use serial_lane::BUILD_VERIFIER_POLICIES;
 

@@ -26,7 +26,7 @@ The test phase runs after clippy, one lane per selected sweep:
 - **Without the isolation shim** the sweep drops `--no-fail-fast`, warns, and
   stops at the first failing harness; a complete profile refuses such a
   lane. The shim can't be installed under a configured runner or rustdoc, an
-  ambient non-host build target, or a forwarded `--config` or `--target`.
+  ambient build target (including the host triple), or a forwarded `--config` or `--target`.
   It also needs procfs, a known host triple and kernel support for process
   file descriptors. A `[[check]] target` sweep uses the shim for both the
   triple's runner and the host's when the shim can be installed.
@@ -972,12 +972,17 @@ are different questions, and only the first could be derived.
   entry's package-qualified tokens onto each resolution's one package, so
   `strategy/hotpath` doesn't reach the `vm` resolution (see
   `brokkr man check feature-projection`).
-- **Each resolution gets only its package's target selectors.** A `--lib` or
-  `--test NAME` reaches a resolution's prebuild only when its package has
-  that target, since cargo refuses one it lacks. So an explicitly selected
-  `test = false` target is built there as everywhere else. A package with
-  none of the selected targets builds its default set, which the selectors
-  then narrow to nothing.
+- **Each resolution gets only its package's target selectors.** Serial,
+  parallel and isolated lanes combine configured and forwarded selectors.
+  Each configured target, glob or `lib_tests` must match a package in the
+  entry's own `packages`, whatever `-p` leaves of them, and each forwarded one
+  a package selected for the run. Only packages with a matching target receive
+  that selector, even when its manifest sets `test = false`.
+- **A package with none of the configured targets runs no tests.** A parallel
+  or isolated lane still builds its default test set, which the selectors then
+  narrow to nothing. A serial lane skips it, and so does any lane when you
+  forward a target selector the package lacks. A serial lane left with no
+  package to test fails.
 - **The mode is part of the build shape**, and of what `brokkr test` dedupes
   on. A package-mode and a workspace-mode lane never dedupe into each other in
   clippy, in `brokkr test`, or in the coverage audit.
@@ -1305,9 +1310,17 @@ artefacts:
 
 The profile tracks the cargo invocation one to one; it doesn't track whatever
 profile cargo compiles the test harness with. `TARGET` comes from
-`cargo metadata --no-deps`. A sweep with a `target` triple gets
+`cargo metadata --no-deps`. A sweep with a `target` triple or a single Cargo
+build target (`CARGO_BUILD_TARGET` or `build.target`, even the host triple) gets
 `TARGET/TRIPLE/PROFILE`, where its own artifacts go. Host units cargo builds
 alongside, such as a proc-macro's test harness, receive the same directory.
+
+For a shared sweep in a worktree, brokkr gives Cargo the same directory
+pins it uses for metadata. A support build needs one output directory.
+Before running tests, brokkr checks each support executable Cargo reports
+against `BROKKR_TEST_BIN_DIR`. A mismatch fails the build. A sweep whose own
+`env` sets `BROKKR_TEST_BIN_DIR` chooses the directory itself, so brokkr
+skips this check.
 
 Tests that spawn the rebuilt binary should read this variable as the primary
 source of truth, and fall back to `cfg!(debug_assertions)` only when it's

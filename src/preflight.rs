@@ -3,6 +3,5 @@
 pub mod digest;
 
 pub use digest::{
-    FileDigest, PathDigest, TreeDigestVersion, Xxh128, bytes_digest, cached_path_digest,
-    compute_file_digest,
+    FileDigest, PathDigest, TreeDigestVersion, Xxh128, bytes_digest, compute_file_digest,
 };

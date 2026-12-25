@@ -294,6 +294,15 @@ fn reference_dir(project_root: &Path, id: &str) -> std::io::Result<Option<Direct
     Directory::existing(project_root, &project_root.join("fixtures").join(id))
 }
 
+// Node normalizes ".." before opening a file URL. Resolve directory links
+// first, retaining a leaf symlink's own directory as the document base.
+fn render_path(path: &Path) -> io::Result<std::path::PathBuf> {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => Ok(parent.canonicalize()?.join(name)),
+        _ => path.canonicalize(),
+    }
+}
+
 fn run_fixture(
     console: &ConsoleSession,
     ctx: &TestContext,
@@ -315,9 +324,12 @@ fn run_fixture(
     // Check here to record an ERROR for this fixture before starting its
     // capture. Chrome and the pipeline still own the actual HTML reads.
     let fixture_html = ctx.project_root.join(&fixture.path);
-    match fixture_html.try_exists() {
-        Ok(true) => {}
-        Ok(false) => {
+    let fixture_html = match render_path(&fixture_html).and_then(|path| {
+        path.metadata()?;
+        Ok(path)
+    }) {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return record_error(&VisualFailure::new(
                 Phase::Input,
                 &fixture_html,
@@ -331,15 +343,15 @@ fn run_fixture(
                 format!("cannot inspect fixture HTML: {error}"),
             ));
         }
-    }
+    };
 
     let width = fixture.resolved_viewport_width(ctx.config);
     let input_digest = inputs::fingerprint(ctx.project_root, ctx.build_root, ctx.config, fixture);
-    let (reference_id, reference_dir) = match ensure_reference(console, ctx, fixture, &item, width)?
-    {
-        Ok(reference) => reference,
-        Err(failure) => return record_error(&failure),
-    };
+    let (reference_id, artifacts) =
+        match ensure_reference(console, ctx, fixture, &item, &fixture_html, width)? {
+            Ok(reference) => reference,
+            Err(failure) => return record_error(&failure),
+        };
 
     if let Err(error) = run_pipeline(console, ctx, fixture, &fixture_html, item.access()) {
         return record_error(&VisualFailure::from_error(
@@ -373,7 +385,7 @@ fn run_fixture(
         reference_id: &reference_id,
         input_digest: input_digest.as_deref(),
     };
-    score_fixture(console, ctx, fixture, &item, reference_dir.access(), stamp)
+    score_fixture(console, ctx, fixture, &item, &artifacts, stamp)
 }
 
 /// Select the published reference or capture one. Once an approval exists,
@@ -383,8 +395,9 @@ fn ensure_reference(
     ctx: &TestContext,
     fixture: &LitehtmlFixture,
     item: &Directory,
+    html: &Path,
     width: u32,
-) -> Result<Result<(String, Directory), VisualFailure>, DevError> {
+) -> Result<Result<(String, reference::Artifacts), VisualFailure>, DevError> {
     let destination = managed_reference(ctx.project_root, &fixture.id);
     let capture = || {
         if ctx.capture.get().is_none() {
@@ -400,9 +413,8 @@ fn ensure_reference(
             .capture
             .get()
             .ok_or_else(|| DevError::Internal("Chrome runtime is missing".into()))?;
-        let html = ctx.project_root.join(&fixture.path);
         item.with_stage(console, "capture", |staging| {
-            let stderr = capture_fixture(console, fixture, width, &html, staging, runtime)?;
+            let stderr = capture_fixture(console, fixture, width, html, staging, runtime)?;
             let (id, dir) =
                 publish_reference(console, ctx.project_root, &fixture.id, item, staging, width)?;
             Ok::<_, DevError>((id, dir, stderr))
@@ -415,14 +427,14 @@ fn ensure_reference(
             let Some(dir) = reference_dir(ctx.project_root, &fixture.id)? else {
                 return Ok((Inspection::Unusable("reference is missing".into()), None));
             };
-            let inspection = reference::inspect(dir.access(), width)?;
-            Ok::<_, DevError>((inspection, Some(dir)))
+            let (inspection, data) = reference::snapshot(dir.access(), width)?;
+            Ok::<_, DevError>((inspection, Some((dir, data))))
         };
         match output::with_absolute_paths(inspect) {
-            Ok((Inspection::Usable { reference_id }, Some(dir))) => {
-                return Ok(Ok((reference_id, dir)));
+            Ok((Inspection::Usable { reference_id }, Some((_, Some(data))))) => {
+                return Ok(Ok((reference_id, data)));
             }
-            Ok((Inspection::Unidentified, Some(dir))) => (
+            Ok((Inspection::Unidentified, Some((dir, _)))) => (
                 Phase::Reference,
                 publish_reference(
                     console,
@@ -460,7 +472,17 @@ fn ensure_reference(
                 ctx.db
                     .record_capture_stderr(ctx.run_id, &fixture.id, &stderr)?;
             }
-            Ok(Ok((id, dir)))
+            match output::with_absolute_paths(|| reference::snapshot(dir.access(), width)) {
+                Err(error) => Ok(Err(VisualFailure::from_error(phase, &destination, error)?)),
+                Ok((Inspection::Usable { reference_id }, Some(data))) if reference_id == id => {
+                    Ok(Ok((id, data)))
+                }
+                _ => Ok(Err(VisualFailure::new(
+                    phase,
+                    &destination,
+                    "published Chrome reference changed before rendering".into(),
+                ))),
+            }
         }
         Err(error) => Ok(Err(VisualFailure::from_error(phase, &destination, error)?)),
     }
@@ -517,11 +539,9 @@ fn score_fixture(
     ctx: &TestContext,
     fixture: &LitehtmlFixture,
     item: &Directory,
-    reference_dir: &Path,
+    reference: &reference::Artifacts,
     stamp: ReferenceStamp<'_>,
 ) -> Result<FixtureOutcome, DevError> {
-    let reference = ReferenceFiles::in_dir(reference_dir);
-    let (ref_png, ref_json) = (reference.png.as_path(), reference.json.as_path());
     let item_dir = item.access();
     let pipeline_png = item_dir.join(PIPELINE_PNG);
     let pipeline_json = item_dir.join(PIPELINE_JSON);
@@ -564,7 +584,7 @@ fn score_fixture(
         compare::compare_pixels(
             console,
             &pipeline_png,
-            ref_png,
+            &reference.png,
             &diff_png,
             policy.pixel_fuzz_percent,
         )
@@ -583,7 +603,7 @@ fn score_fixture(
     let elements = output::with_absolute_paths(|| {
         compare::compare_elements(
             &pipeline_json,
-            ref_json,
+            &reference.json,
             compare::ElementComparisonPolicy::from_config(ctx.config),
         )
     });
@@ -1556,6 +1576,24 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn capture_and_pipeline_share_the_physical_parent_and_leaf_alias() {
+        let root = crate::test_scratch::SCRATCH.dir("litehtml_cmd", "render_path");
+        std::fs::create_dir_all(root.join("nested/dir")).unwrap();
+        std::os::unix::fs::symlink("nested/dir", root.join("link")).unwrap();
+        std::fs::write(root.join("mail.html"), "wrong").unwrap();
+        std::fs::write(root.join("content"), "right").unwrap();
+        std::os::unix::fs::symlink("../content", root.join("nested/mail.html")).unwrap();
+        let native = root.join("link/../mail.html");
+        let html = render_path(&native).unwrap();
+        assert_eq!(html, root.canonicalize().unwrap().join("nested/mail.html"));
+        assert_eq!(
+            std::fs::read(&html).unwrap(),
+            std::fs::read(native).unwrap()
+        );
+        assert_eq!(std::fs::read_to_string(html).unwrap(), "right");
+    }
+
     fn fixture(id: &str) -> LitehtmlFixture {
         LitehtmlFixture {
             id: id.into(),
@@ -1745,6 +1783,10 @@ mod tests {
         writer.write_image_data(&[0, 0, 0]).unwrap();
         writer.finish().unwrap();
 
+        let artifacts = reference::Artifacts {
+            png: std::fs::read(&reference.png).unwrap(),
+            json: std::fs::read(&reference.json).unwrap(),
+        };
         let db = open_db(&project_root).unwrap();
         for (run_id, valid_png, layout) in [("pixel", false, VALID_LAYOUT), ("element", true, "{")]
         {
@@ -1780,7 +1822,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let outcome =
-                score_fixture(console, &ctx, fixture, &directory, &fixture_dir, stamp).unwrap();
+                score_fixture(console, &ctx, fixture, &directory, &artifacts, stamp).unwrap();
             assert_eq!(outcome.status, compare::Status::Error, "{run_id}");
             assert_eq!(item_path.join(DIFF_PNG).is_file(), valid_png, "{run_id}");
             assert_eq!(

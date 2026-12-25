@@ -772,6 +772,7 @@ struct ObservedRoots {
 pub(crate) struct ConfigLocation {
     dir: PathBuf,
     file: Option<PathBuf>,
+    pub(crate) absent: bool,
     tree: Result<Vec<ConfigDocument>, String>,
 }
 
@@ -784,7 +785,17 @@ fn error_message(error: crate::error::DevError) -> String {
 
 impl ConfigLocation {
     pub(crate) fn read(dir: PathBuf) -> Self {
+        // A skipped dangling link or an inspection error cannot certify absence.
+        let absent = crate::cargo_config_strip::transaction::BASES
+            .iter()
+            .all(|name| {
+                matches!(
+                    std::fs::symlink_metadata(dir.join(name)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                )
+            });
         let file = selected_config_file(&dir);
+        let absent = absent && file.is_none();
         let mut tree = Vec::new();
         let read = match &file {
             Some(path) => push_config_document(path, &mut tree, &mut HashSet::new()),
@@ -793,6 +804,7 @@ impl ConfigLocation {
         Self {
             dir,
             file,
+            absent,
             tree: read.map(|()| tree).map_err(error_message),
         }
     }
@@ -2184,7 +2196,7 @@ fn target_rustflags_env_var(triple: &str) -> String {
 /// shared input lookup and needs only presence. An empty list is the
 /// implicit host build (no target configured); `None` means the legacy
 /// placement cannot interpret the config shape.
-fn target_triples_for_sink(
+pub(crate) fn target_triples_for_sink(
     cargo_host: &dyn Fn() -> Option<String>,
     files: &[(PathBuf, toml::Table)],
     cargo_env: EffectiveEnv<'_>,

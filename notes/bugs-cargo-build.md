@@ -16,34 +16,6 @@
 These come from hunters who read the source and ran nothing. The examples are
 cases derived from the code, not observed failures.
 
-## BLD-001 - Shared sweeps in a worktree slot discover one target directory and build in another
-
-Reported from: cargo-build.
-
-**High.** The worktree contract in `docs/commands/run.md` says a command inside a slot checks the slot link and builds using the constructed directory. The test environment contract in `docs/commands/check.test-lanes.md` says `BROKKR_TEST_BIN_DIR` points to the just-built support executables.
-
-Take a valid slot cut from a normal repository root. Run a serial check there with a shared sweep, a support package, no explicit target directory and no ambient build target. Let the slot's constructed target be S. Cargo left to itself in the checkout would use T, for example a shared directory set in the user's Cargo config.
-
-1. `src/cargo/metadata.rs::with_workspace_target` adds the slot pins to the workspace metadata query. `build::project_info` consequently reports S. The pins are local to the metadata callback.
-2. `check_target_base` in `src/build_purpose/environment.rs` retains S. `resolve_sweep_env` uses it to export `BROKKR_TEST_BIN_DIR=S/debug`, but emits Cargo directory pins only inside `if let Some(dir) = isolated`. A shared sweep has no such directory. Worktree placement and sweep isolation are separate decisions.
-3. `check_cmd/prepare/lane_env.rs::lane_env` merges that result with the sweep env. The support build in `check_cmd/support.rs` uses this environment and has no directory argument in this example. Cargo writes T/debug. The test can fail to find the executable or, worse, launch an existing S/debug copy from an earlier build. `support_fingerprint_with` hashes the path Cargo reported in T, so verifying that fingerprint cannot catch the discrepancy.
-
-The diagnostic passes have the same split. A plain sweep in `run_one_diagnostic_cargo` gets no slot pins. In contrast, `BuildRecipe::new` explicitly consults worktree placement when there is no bench injection.
-
-Carry the actual directory overrides alongside the metadata answer into every build of the lane. Resolve slot placement, sweep isolation and explicit overrides once, then derive scheduling keys, Cargo inputs and runtime paths from that result. Test with different S and T and an old support executable in S. Assert both the Cargo artifact path and the file reached through the test environment.
-
-## BLD-002 - An ambient Cargo target leaves the serial lane looking in the host output directory
-
-Reported from: cargo-build.
-
-**High.** This breaks the same test environment contract in an ordinary checkout. On an x86_64 Linux host set `[build] target = "x86_64-unknown-linux-gnu"` in Cargo config. Leave the sweep's own `target` absent and use a legacy serial sweep with `build_packages`. An explicit Cargo build target adds the triple directory even when it equals the host.
-
-`resolve_sweep_env` inserts the triple into the profile directory only for `sweep.target()`. Metadata supplies the target base. The support build inherits Cargo config and produces `TARGET/x86_64-unknown-linux-gnu/debug/tool`, while the harness gets `TARGET/debug`. A previous ordinary host build can supply a perfectly runnable stale tool there.
-
-`CargoLaunchConfig::from_files` detects the ambient target. `serial_shim_fallback_with_config` uses that fact to turn off the shim, which still allows this lane to run. Direct lanes and complete profiles have refusals that limit their exposure. The fallback also disagrees with the narrower description "ambient non-host build target" in the test lane docs and `reference/check-internals.md`. It triggers on any presence, including the host triple.
-
-Resolve the effective output triple for the support build, including `CARGO_BUILD_TARGET` and Cargo config. Validate the exported directory against the support artifact paths before launching tests. If several output directories exist, one environment variable cannot identify all of them. Exercise a configured host triple with and without a stale tool in the unqualified directory.
-
 ## BLD-003 - A failed recovery still admits a build with the toolchain disabled
 
 Reported from: cargo-build.

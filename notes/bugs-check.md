@@ -38,26 +38,6 @@ Member edits have a second source of stale evidence. `cargo::metadata::ProbeCont
 
 Revalidate the facts behind the plan after scripts, including the per-environment selection and doctest obligations. Refuse a changed plan with a rerun diagnostic if the necessary phases have already passed. Merely checking default membership again will miss this example.
 
-## CHK-002 - Clustered Cargo package flags escape package mode
-
-Reported from: check-core, check-lanes.
-
-**High for scoped checks.** Package mode in `docs/commands/check.test-lanes.md` requires exactly one package per invocation and refuses forwarded package selectors. Complete profiles already refuse all trailing arguments.
-
-Take a serial package-mode sweep selecting `a`, with another member `b`. Compare `check -- -p b` with `check -- -vp b` and `check -- -vpb`. In `selection::classify_cargo_args`, only a leading `-p` or a long package option creates a package argument. The helper `cargo_short_cluster_takes_operand` even recognizes the final p in `-vp`, but the caller stores both tokens as `Other`. The attached form also becomes `Other`.
-
-Consequently `package_mode_selectors` is empty, `reject_forwarded_package_selectors` succeeds and the original cluster reaches both `prepare::build_serial` and `serial_lane::run_one_test_sweep` alongside the planned `-p a`. Cargo's verbose flag and second package flag produce the very multi-package invocation the refusal exists to prevent. The plan still calls the resolution a. The same misclassification leaves `narrows_package_selection` false when deciding whether to promote a bare parallel sweep to workspace unification.
-
-Have the short-option parser return the first value-taking option's identity as well as its operand boundary. Test both spellings and a negative control such as `-vFpkg/feat`, where p belongs to the operand.
-
-From check-lanes:
-
-**Claim.** The Package mode section of docs/commands/check.test-lanes.md requires one package per resolution and rejects forwarded package selectors. Auto promotion also requires an unscoped whole-workspace selection.
-
-**Path.** Use a package-mode entry for alpha and forward `-- -vp beta` to check in a workspace containing beta. In selection.rs, classify_cargo_args recognizes standalone -p and tokens beginning with -p. For -vp, cargo_short_cluster_takes_operand correctly consumes beta but the pair lands in Other. The attached form -vpbeta also lands in Other. Neither package_mode_selectors nor narrows_package_selection sees it. Both resolve_invocation_sweeps and direct_preflight consult that classification. The actual build retains the original tokens alongside -p alpha. Cargo sees verbose and a second package selection, so beta joins the resolution recorded as alpha. A bare auto parallel sweep can likewise get workspace promotion despite a package restriction.
-
-**Correction and check.** Decode short clusters once, stopping at the first value-taking option and retaining that option's semantic class. Exercise -vp beta, -vpbeta and -vp=beta alongside -vF beta and -Fpkg/feature. Assert both the package-mode rejection and the promotion decision.
-
 ## CHK-003 - Independent package builds share one direct launch environment
 
 Reported from: check-lanes, check-core.
@@ -81,38 +61,6 @@ In a parallel package-mode sweep over unrelated packages a and b, let each build
 The same merge can produce a false refusal. Let a also depend on b with different features from b's own resolution, and let b emit a feature-dependent `rustc-env` value. The two runs for b are distinguishable by Cargo invocation. After the merge, `DirectRuntime::envelope` sees conflicting values for one package ID and refuses b's own test binary as ambiguous.
 
 Carry the per-resolution index through listing, execution and drift verification. Retain the ambiguity check within each invocation. Test that reversing package order leaves each binary with the envelope from its own build.
-
-## CHK-004 - Target projection depends on the execution lane and where the selector was written
-
-Reported from: check-lanes, check-core.
-
-**Claim.** The same Package mode section says only selectors present in each package reach its prebuild. The parallel section promises the union of forwarded and configured targets. The exclude_tests documentation relies on stale positive tests names failing.
-
-**Path.** Take two package resolutions, alpha with integration target left and beta with right. Configure tests = ["left", "right"]. prepare.rs uses resolution_selection and package_selectors on the direct path. On the serial path both build_serial and serial_lane.rs run_one_test_sweep call cargo_selection_args with TestLane, which appends the entire sweep's target list to each package. Cargo gets a nonexistent right for alpha and vice versa. Losing the partial serial inventory does not help because the actual launch repeats it. On a direct lane forwarding `-- --test left --test right` also fails. build_direct appends forwarded.cargo() unchanged to every resolution, and does not even load target metadata when only forwarded selectors exist.
-
-The direct path has the reverse failure as well. Configure tests = ["left", "deleted"] with a working left. package_selectors drops deleted in every resolution. No Cargo invocation or positive selector check sees the stale name. filter_binaries uses any-match, and list_resolutions validates only negative exclusions. A partial parallel check can stay green after the selected target disappears. Compare the domain check before projection in src/test_cmd/plan.rs.
-
-**Correction and check.** Resolve and validate each positive selector over the selection domain once, then project the union per resolution. Carry the resulting Cargo argv into inventory, verification and serial execution. Distinguish a resolution with no applicable targets from an unrestricted one so serial execution cannot accidentally run the defaults. Test disjoint integration targets, a lib plus a bin-only member, a stale sibling of a live selector, and an explicitly selected test = false target.
-
-From check-core:
-
-**Medium.** Package mode in `docs/commands/check.test-lanes.md` says a named test or library selector reaches only a resolution that has that target. Use ordinary serial execution, `packages = ["a", "b"]`, `feature_unification = "package"` and `tests = ["a_cli", "b_cli"]`, each target present only in the corresponding package.
-
-`selection::cargo_selection_args` with `TestLane` appends all of `sweep.lane_filters().cargo_args()`. Both `prepare::build_serial` and the serial execution call use that mode for every resolution. Cargo receives both integration targets for a and rejects b_cli. The direct build has a separate `resolution_selection` that projects configured selectors, but even there forwarded selectors are appended verbatim after projection. A forwarded `--test a_cli` can therefore fail on b as well.
-
-Put effective target selection on the resolution request, including a distinct case for a resolution selecting no runnable targets. Preserve the no-widening rule when Cargo would otherwise default to all tests. Exercise the two-target example on serial and direct lanes, plus a bin-only sibling and a forwarded library selector.
-
-## CHK-006 - Rustdoc stamps the ambient target directory for a shared sweep with a different target root
-
-Reported from: check-core.
-
-**High for freshness correctness.** The rustdoc command documentation and Doc unit freshness in `reference/check-internals.md` place stamps in the sweep's own doc directory.
-
-Use a shared sweep with a distinct Cargo home whose config sets `build.target-dir`, or use `CARGO_BUILD_TARGET_DIR` with no higher-priority setting. These inputs are supported by `build_purpose::environment::check_target_base`. The scheduler calls it via `concurrency::target_dir_key_with_env`. The job discards that answer. In `diagnostics::run_per_build_shape`, the optional directory passed to the worker is always the ambient metadata directory when any lane is isolated. Otherwise it is absent. On success `run_one_diagnostic_cargo` takes either that ambient directory for a shared lane or queries `build::project_info` again without the sweep env.
-
-With lint-only rustdoc and a non-fresh doc artifact reporting empty filenames, `rustdoc_check::stamp_outputs` consequently infers a path under the wrong root. If that root exists it can create or touch another build's page. A reported path under the real root can instead be ignored because it is outside the supplied root. The actual unit stays dirty. Two separately scheduled directories can also have workers stamping the same ambient directory. This case needs neither host proc macros nor an ambient target triple, the uncertainties already documented for inference.
-
-Resolve the effective output root once per job, independently of whether scheduling is serial. Keep the original path for stamping and use the canonical key for grouping. If the real root is unknown, skip the optional stamp with a warning. Test both the empty and explicit filenames cases with a sentinel page in the ambient root.
 
 ## CHK-007 - Failed tests move the coverage audit outside its clock
 

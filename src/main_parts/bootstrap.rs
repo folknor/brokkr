@@ -378,7 +378,9 @@ pub(super) fn run_man(
 
 /// Like `run`, `install` builds the code tree (cwd), riding the same lock +
 /// toolchain-disable window. The session-workflow closer: install the
-/// workspace's bins without reaching for raw cargo.
+/// workspace's bins without reaching for raw cargo. Dispatch has already held
+/// the plan to the checkout found after the lock wait
+/// (`project::verify_install_config`), before it applied the tree policy.
 pub(super) fn run_install(
     console: &ConsoleSession,
     choice: Option<crate::build::RustProfile>,
@@ -395,19 +397,6 @@ pub(super) fn run_install(
         project_root: d.project_root.as_path(),
     });
     let lock = context::reenter_command_lock(console)?;
-    // The plan was read before the lock wait, and the build stamp samples
-    // the checkout after it: a checkout moved in between would pair a new
-    // commit's stamp with the old commit's plan. Recompose and compare.
-    if let Some(d) = detection {
-        let now = crate::config::compose(console, &d.project_root.as_path().join("brokkr.toml"))?;
-        if now.composed() != d.config_sources.composed() {
-            return Err(DevError::Refused(
-                "brokkr.toml or a file it includes changed while install waited for the \
-                 lock - run install again"
-                    .into(),
-            ));
-        }
-    }
     runnables::cmd_install(
         console,
         &build_root,

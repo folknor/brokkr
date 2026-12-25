@@ -628,6 +628,7 @@ pub(super) fn run_pre_build(
             &String::from_utf8_lossy(&captured.stdout),
             package,
         )
+        .and_then(|artifacts| check_cmd::verify_runtime_dir(sweep, artifacts, env))
         .map(Some)
         .inspect_err(|_| console.run_msg(&line));
     }
@@ -1058,7 +1059,7 @@ pub(super) type SweepEnv = (Vec<(String, String)>, Vec<String>);
 /// same fingerprint-thrash grounds - gets its own isolated target dir + matching
 /// BROKKR_TEST_BIN_DIR + composed RUSTFLAGS, so running a sim sweep through
 /// `brokkr test` builds under its cfg without thrashing the plain sweeps. Both
-/// come from `sweep_runtime_env`, so this command and `check` place a lane's
+/// come from `check_runtime_env`, so this command and `check` place a lane's
 /// artifacts in the same directory rather than each deriving its own. The
 /// profile-declared env is merged on top of the project's always-set vars, and
 /// wins on collision so a profile can shadow defaults when it really needs to
@@ -1097,9 +1098,18 @@ pub(super) fn sweep_env(
         allow_flags,
         Some(&chain),
     )?;
-    crate::build_purpose::environment::claim_sweep_target(console, sweep, target_dir)?;
-    let project_env =
-        check_cmd::sweep_runtime_env(sweep, Some(project), target_dir, profile_dir, env_allows)?;
+    let project_env = crate::build_purpose::environment::check_runtime_env(
+        console,
+        project_root,
+        sweep,
+        Some(project),
+        target_dir,
+        profile_dir,
+        env_allows,
+        None,
+        &chain,
+        rustflags::EffectiveEnv::new(&sweep_refs),
+    )?;
     let mut env = check_cmd::merged_env(&sweep.env, project_env.as_slice());
     // The sweep's cfg rustflags reach rustdoc, so a doc-only sweep's doctests
     // are collected and compiled under the cfg, as `check`'s lanes do.
@@ -1346,7 +1356,7 @@ pub(super) fn project_targets_with(
             emptied.push(false);
             continue;
         }
-        let domain = configured_domain(&sweep, metadata);
+        let domain = check_cmd::configured_domain(&sweep, metadata);
         // An exclusion is held to the same domain, as `check` holds it to the
         // lane's built targets: a renamed target must not quietly start
         // running here while `check` refuses the config. It is not projected
@@ -1367,56 +1377,18 @@ pub(super) fn project_targets_with(
             emptied.push(false);
             continue;
         }
+        check_cmd::require_targets(&sweep, filters.targets.iter().map(Into::into), &domain)?;
         let package = metadata.packages.iter().find(|p| p.name == pkg);
-        let mut kept = Vec::new();
-        for selector in &filters.targets {
-            if !domain.iter().any(|p| selector.selects_in(p)) {
-                return Err(DevError::Config(format!(
-                    "sweep '{}' selects `{}`, which no package in its own selection has a target \
-                     for - a stale or misspelled entry, which cargo would refuse under `check`",
-                    sweep.label,
-                    selector.describe()
-                )));
-            }
-            if package.is_some_and(|p| selector.selects_in(p)) {
-                kept.push(selector.clone());
-            }
-        }
+        let kept: Vec<_> = filters
+            .targets
+            .iter()
+            .filter(|selector| package.is_some_and(|p| selector.selects_in(p)))
+            .cloned()
+            .collect();
         emptied.push(kept.is_empty());
         out.push(sweep.with_targets(kept));
     }
     Ok((out, emptied))
-}
-
-/// The packages a sweep's own selection reaches in the test phase.
-fn configured_domain<'m>(
-    sweep: &PlannedSweep,
-    metadata: &'m crate::cargo::metadata::CargoMetadata,
-) -> Vec<&'m crate::cargo::metadata::CargoPackage> {
-    let members: Vec<&crate::cargo::metadata::CargoPackage> = metadata
-        .packages
-        .iter()
-        .filter(|p| metadata.is_member(&p.id))
-        .collect();
-    match check_cmd::Selection::configured(sweep, check_cmd::SelectionPhase::Test) {
-        check_cmd::Selection::Explicit(names) => members
-            .into_iter()
-            .filter(|p| names.contains(&p.name))
-            .collect(),
-        check_cmd::Selection::WorkspaceExcluding(excluded) => members
-            .into_iter()
-            .filter(|p| !excluded.contains(&p.name))
-            .collect(),
-        // Cargo's default selection, as metadata reports it: the default
-        // members, which encode the root-package rule too.
-        _ => {
-            let defaults = metadata.default_member_ids();
-            members
-                .into_iter()
-                .filter(|p| defaults.contains(&p.id.to_string()))
-                .collect()
-        }
-    }
 }
 
 /// Narrow the resolved sweep set to a single `--sweep <label>`. Passing

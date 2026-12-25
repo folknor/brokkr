@@ -527,12 +527,9 @@ pub(crate) fn test_hold(
 /// command / args): the outer command is the honest holder for `brokkr lock`
 /// to report, and its `ctx` was captured from the same argv anyway.
 ///
-/// **Every fresh hold reaps strays and checks the enrolled guard.** Both run
-/// here, in the fresh-hold path, rather than in any one caller: they used to
-/// live in `context::acquire_cmd_lock_opt`, and a dozen commands that called
-/// this function directly (bench contexts, the verify harness, piners,
-/// ratatoskr) silently skipped both. A nested acquire runs neither - the
-/// outer hold already did.
+/// A fresh hold checks the guard and reaps orphans. This entry point
+/// also knows its build root. Dispatch and worktree setup defer the Cargo
+/// directory reap until they select the checkout.
 ///
 /// A typed acquisition refusal lets callers distinguish a nested-holder
 /// refusal, a drain timeout and lock infrastructure failures without parsing

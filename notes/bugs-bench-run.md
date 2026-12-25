@@ -18,36 +18,6 @@ cases derived from the code, not observed failures.
 
 `notes/later.md` covers the wider bench resource caps.
 
-## BEN-001 - A failed cleanup can leave a full iteration invisible to the next trim
-
-Reported from: bench-run, measurement.
-
-**High.** Trimming scratch in `docs/commands/bench.md` says brokkr refuses a trim while another iteration directory remains in the container. The reason given is that its allocated blocks cannot be trimmed. Placement and cleanup in `reference/bench-resources.md` describes two names under which that directory can survive.
-
-In `src/bench/runner/host.rs`, `retained_iterations` only recognizes names starting with `ITERATION_DIR_PREFIX` (`.brokkr-iteration-`). In `src/reservations/store.rs`, `reclaim_directory` first renames the directory to `.brokkr-private-ID`, verifies its identity, syncs the parent and then calls `private_cleanup::remove_tree`. A failure during removal can leave a populated directory under that second name. An empty staging directory left during allocation is a different case.
-
-For example, a child leaves a large file in a scratch subdirectory and removes the owner's search permission on that subdirectory. As an ordinary user brokkr can rename the iteration and then fail to traverse the subtree. The trimmed iteration fails its release check. A later arm or cell still runs. The next lease scan retries cleanup, but a persistent failure becomes a retained reservation in `Transaction::scan`. The new iteration uses a different sibling directory, so `launch::conflict` need find no overlap. The trim scan sees only its own public name and the ignored staging name. It can run the helper and record a successful trimmed sample with the old blocks still allocated. Concurrent reclamation outside the serial flock also creates a window between rename and complete removal.
-
-Make the lease layer supply the trim admission check with all unfinished iteration directories for that container, including ones being reclaimed. Distinguish empty abandoned allocation stages from retained data. Test a failure after rename with a populated subtree, followed by a second trimming arm, then retry after successful cleanup. The second trim must wait or refuse while the data remains.
-
-From measurement:
-
-**High.** The trim sequence in `docs/commands/bench.md` refuses another iteration directory in the container because its blocks are unavailable to trim. Cleanup in `src/reservations/store.rs::reclaim_directory` moves the entire populated directory back to `.brokkr-private-ID` and syncs the parent *before* recursive deletion. A failed deletion leaves that name and the durable lease for retry.
-
-For example, leave a large file inside a subdirectory the owner cannot traverse. The cleanup walk in `src/reservations/private_cleanup.rs` fails after the rename. A subsequent transaction retries, then retains the failed reservation. The next iteration's random sibling does not overlap it. In `src/bench/runner/host.rs`, `retained_iterations` checks only `ITERATION_DIR_PREFIX`, which is `.brokkr-iteration-`. It sees no other iteration. The reset can proceed and be recorded as completed with the earlier files still allocated. The same applies to a nested mount that continues to prevent cleanup. Failing the first trimmed iteration does not protect the next invocation.
-
-Make the reset check understand both allocation names and the lease state behind them. Account for the documented empty staging residue from interrupted allocation so it does not permanently block trims. Test a nonempty staged tree whose reclamation still fails, a successfully reclaimed tree and an empty abandoned proposal. Check the refusal before invoking any helper.
-
-## BEN-002 - A refused iteration can change its already hashed input
-
-Reported from: measurement.
-
-**High.** The run's read hold in `reference/bench-resources.md` covers all arms from before the digest through publication. The v1 directory digest includes even empty directories. The resolved view in `docs/brokkr.toml.bench.md` allows a plain directory dataset and configured scratch.
-
-Bind a v1 dataset rooted at an existing directory D. Put scratch at D/scratch, with no bench-iterations subdirectory. Use a build that leaves D alone. In `src/bench/runner/mod.rs`, `prepare` takes the union read hold and hashes the tree. Later `open_resources` in `src/bench/runner/host.rs` checks placement and capacity and calls `create_dir_all(container)` unconditionally. Only afterwards does `Resources::open` reach `Iteration::admit_with_inputs` and the conflict check. The private write under D conflicts with the run's own read hold, so admission fails. The new directories stay in D. A previously valid pin can now fail on the next invocation. No child or concurrent writer is needed.
-
-Move creation of missing container components under the reservation gate. Check the first missing component and what will be created below it before any mkdir, including symlink-resolved paths. Avoid claiming an already existing shared container wholesale. Test that the refusal leaves both the directory listing and v1 digest unchanged, including when a different arm supplied the read hold.
-
 ## BEN-003 - The stop decision races the leader's exit in both directions
 
 Reported from: measurement.
@@ -74,18 +44,6 @@ Return the match immediately, decide and act on it before narration, and retain 
 From measurement:
 
 **Wall inconsistency.** On the pidfd exit path a normal exit uses the saved `exit_at`. A match on that same wake discards it and takes `RunEnd::now(start)` after draining and stop handling. The reported wall and boot interval then include time after the observed exit, contrary to the sampling section.
-
-## BEN-005 - A real run checks the descriptor name twice and misses replacement of the configured input
-
-Reported from: bench-run.
-
-**High.** Binding params in `docs/brokkr.toml.bench.md` promises refusal without caching if the input path comes to name a different file while hashing. The run must also hash the pinned object described in `reference/bench-resources.md`. Both checks matter.
-
-In `src/bench/params.rs`, `digest_one` passes `ReadHold::digest_path` to `cached_path_digest` for a real run. That path is a procfs descriptor link. In `src/preflight/digest.rs`, `hash_file_cached` builds its final name check from that same path. Consequently `hash_file_stable` compares the open file with the held descriptor again. Nothing in that check looks up the original input name. On success the digest can enter the cache and be saved. Dry runs pass the configured name directly.
-
-Use an eligible, stable, uncached large file A reached through a symlink. While a real run reads A, atomically replace the symlink with one to file B. This leaves A's own stamp unchanged. Even a configured pin for A passes. The runner can proceed to a build and store an attempted run. If the link still points to B, `Iteration::admit_with_inputs` detects the change later, after the build. That later check prevents a normal iteration from starting with B, but does not implement the promised digest refusal. The same distinction applies if a preflight replaces the link before hashing.
-
-Carry the advertised name alongside the pin into the digest operation. Recheck that name against the pinned object before accepting the digest and before recording a cache miss. Exercise the symlink swap at the final inspection boundary and assert that the invocation stops before the build and that no new cache entry was published. An ordinary overwrite test can pass on the descriptor stamp check alone.
 
 ## BEN-006 - JSON size checks happen after potentially exponential allocation
 
@@ -124,26 +82,6 @@ Reported from: bench-run.
 In `src/bench/runner/completion.rs`, `Completion::Preflight.finish` handles `Ending::Deadline` before the common release check. It appends any release error to the text but always returns `Abort::Fail`. Through `lua::call_hook` and `runner::judge` this is a recoverable refusal. A surviving descendant holding the lease after the deadline and release window can therefore overlap the next arm's probe. A normally exited leader with the same release failure returns `Abort::Machinery` and stops the loop.
 
 Keep both diagnostics and give a failed release machinery status even on deadline. The existing fixture tests cover a measured deadline plus release failure and a preflight deadline alone. Combine both flags on a preflight response and verify the machinery result. A two-arm driver test should verify the second probe never starts.
-
-## BEN-009 - Rounds stop collecting hook refusals at the first bench or commit
-
-Reported from: bench-run.
-
-**Medium.** Validate and Preflight promise to name every refusing arm. Rounds explicitly runs preflight per bench and commit. The error collection boundary in `src/bench/runner/mod.rs` is a single `PreparedBench` for pure hooks and a single bench/commit pair for preflights.
-
-For `--rounds 1 a,b` with two failing validators, `rounds::plan_invocation` collects a `Result<Vec<_>, _>` and stops when the first `prepare_bench` returns an error. With successful validators but two refusing preflights, `prepare` uses `preflight_arms(...)?` inside the loop over needed pairs. Only the first pair's refusals survive. With two commits and one bench, even that diagnostic uses only the bench and param label, so the user cannot tell which commit failed a `since()` condition. The ordinary multi-arm refusal test exercises a single pair.
-
-Collect script refusals across the invocation for each hook phase, include the commit in multi-commit preflight labels, and retain immediate termination for interrupts and machinery errors. Test two refusing benches and two refusing commits separately.
-
-## BEN-010 - Help discards valid dependent keys when one parent lacks a table
-
-Reported from: bench-run.
-
-**Medium.** Options in `docs/commands/bench.md` says a parent given several values lists the keys under each path. For a parent selecting `data.a` and `data.b`, let only `data.a.variants` exist. Ask for help with both parents and a dependent from `data.{parent}.variants`.
-
-`params::values_for` accumulates successful paths, then returns a single error on the first failed walk. `runner::describe` prints only "keys unknown" and loses even the successfully collected list. Reversing the parents skips that list entirely. The existing test covers multiple successful paths and a bad parent separately.
-
-Return one listing or diagnostic per distinct substituted path. Test both parent orders and verify that the valid list and the missing path both appear.
 
 ## BEN-011 - Executable resolution loses the OS error before Lua can read it
 

@@ -258,6 +258,34 @@ fn find_config_dir_with(
     None
 }
 
+/// The checkout can change while install queues. Check discovery even
+/// when startup found nothing. Dispatch calls this first thing under the hold,
+/// before the original plan's tree policy edits the checkout.
+pub(crate) fn verify_install_config(
+    cwd: &Path,
+    original: Option<(&Path, &ConfigSources)>,
+) -> Result<(), DevError> {
+    let selected = find_config_dir(cwd);
+    if selected.as_deref() == original.map(|(root, _)| root) {
+        match original {
+            None => return Ok(()),
+            Some((_, sources)) => match sources.project_unchanged() {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(error) => {
+                    return Err(DevError::Refused(format!(
+                        "cannot recheck install config: {error} - run install again"
+                    )));
+                }
+            },
+        }
+    }
+    Err(DevError::Refused(
+        "brokkr.toml or a file it includes changed while install waited for the lock - run install again"
+            .into(),
+    ))
+}
+
 /// Detect the project from the `brokkr.toml` governing the working directory
 /// (in cwd, or one level up), returning `Ok(None)` when none is found.
 ///
@@ -317,6 +345,40 @@ mod tests {
     /// within this module - the allocator enforces that.
     fn tmpdir(test_name: &str) -> std::path::PathBuf {
         crate::test_scratch::SCRATCH.dir("project", test_name)
+    }
+
+    #[test]
+    fn install_rechecks_discovery_and_original_bytes() {
+        let root = tmpdir("install_config");
+        let child = root.join("child");
+        fs::create_dir(&child).unwrap();
+        let verify = super::verify_install_config;
+        verify(&child, None).unwrap();
+        let path = root.join("brokkr.toml");
+        let plan = "include = ['a']\nproject = 'demo'\n[data]\nmissing = nan\n";
+        fs::write(&path, plan).unwrap();
+        fs::write(root.join("a"), "[data]\nmissing = 1").unwrap();
+        fs::copy(root.join("a"), root.join("b")).unwrap();
+        assert!(verify(&child, None).is_err());
+        let sources = crate::config::compose(&crate::output::ConsoleSession::new(), &path).unwrap();
+        let parent = Some((root.as_path(), &sources));
+        verify(&child, parent).unwrap();
+        let local = child.join("brokkr.toml");
+        fs::write(&local, "project = 'demo'\n[bin]\ninstall_enabled = false").unwrap();
+        assert!(verify(&child, None).is_err());
+        assert!(verify(&child, parent).is_err());
+        fs::remove_file(local).unwrap();
+        for edited in [
+            plan.replace("'a'", "'b'"),
+            plan.replace("nan", "1"),
+            format!("{plan}[bin]\ninstall_enabled = false"),
+        ] {
+            fs::write(&path, edited).unwrap();
+            assert!(verify(&child, parent).is_err());
+        }
+        fs::write(path, plan).unwrap();
+        fs::write(root.join("a"), "[data]\nmissing = 2").unwrap();
+        assert!(verify(&child, parent).is_err());
     }
 
     /// `{root}` in every sweep and fixture env map is the build root, the

@@ -1288,9 +1288,10 @@ fn digest_one(
                     tree.unwrap_or_default(),
                 )?
             } else {
-                preflight::cached_path_digest(
+                preflight::digest::named_path_digest(
                     console,
                     digest_path,
+                    &file.path,
                     project_root,
                     tree.unwrap_or_default(),
                 )
@@ -1341,7 +1342,7 @@ pub(crate) struct Listed {
     pub(crate) host: Option<String>,
 }
 
-pub(crate) type KeysByPath = Vec<Listed>;
+pub(crate) type KeysByPath = Vec<Result<Listed, String>>;
 
 /// For `--help`: the keys `name` takes under its `from` path, in key order,
 /// per distinct path its parents lead to: the parents bound as a run would
@@ -1353,7 +1354,7 @@ pub(crate) fn values_for(
     given: &Given,
     view: &View,
     name: &str,
-) -> Option<Result<KeysByPath, String>> {
+) -> Option<KeysByPath> {
     let from = bench.params.get(name)?.from()?;
     let mut ancestors = BTreeSet::new();
     let mut pending: Vec<&str> = from.references().collect();
@@ -1367,11 +1368,11 @@ pub(crate) fn values_for(
     let arms = match expand(bench, given, view, |p| ancestors.contains(p)) {
         Ok(arms) => arms,
         Err(refusals) => {
-            return Some(Err(refusals
+            return Some(vec![Err(refusals
                 .into_iter()
                 .map(|r| r.message)
                 .collect::<Vec<_>>()
-                .join("; ")));
+                .join("; "))]);
         }
     };
     let mut paths: KeysByPath = Vec::new();
@@ -1389,15 +1390,18 @@ pub(crate) fn values_for(
                     keys: key_order(table),
                     host: view.host_of(&path),
                 })
-                .map_err(|missing| missing.under(&path).text)
+                .map_err(|missing| format!("it {}", missing.under(&path).text))
         });
-        match listed {
-            Ok(listed) if paths.iter().any(|p| p.path == listed.path) => {}
-            Ok(listed) => paths.push(listed),
-            Err(why) => return Some(Err(format!("it {why}"))),
+        let duplicate = paths.iter().any(|previous| match (previous, &listed) {
+            (Ok(a), Ok(b)) => a.path == b.path,
+            (Err(a), Err(b)) => a == b,
+            _ => false,
+        });
+        if !duplicate {
+            paths.push(listed);
         }
     }
-    Some(Ok(paths))
+    Some(paths)
 }
 
 #[cfg(test)]

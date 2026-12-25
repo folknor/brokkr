@@ -51,50 +51,6 @@ exposing PIDs or opening direct targets. Keep socket stops available.
 Round-trip a current record with both fields empty and a known start and
 boot, and check all three outcomes against a complete reader scope.
 
-## PRC-003 - Hard kill can report success after losing a descendant census
-
-Reported from: lock-guard, process-output.
-
-**High.** Hygiene says a child missing from the record is found by the
-walk while it remains beneath brokkr. A failed stop is supposed to make
-kill exit 1. There is a silent failure path even for a pinned, stopped
-holder.
-
-`ProcTable::from_entries` in `src/process/table.rs` saves unexpected read
-and enumeration failures in `incomplete` and returns the partial table.
-`shutdown::descendants` discards that evidence. If the holder row is
-missing or mismatched it returns a successful empty vector. If an
-intermediate parent row is missing, its entire branch drops out of the
-parent walk. The two pidfd checks in `pinned_descendants` can establish
-that the holder was alive throughout, yet `hard_kill_census` receives no
-error. Separately, `signal_descendants` treats `Delivery::Unverified` like
-an exit even when a previously visible process just became unreadable.
-
-For example, let the holder have a registered command and an unregistered
-grandchild in a separate group. If the initial walk loses the root stat
-to an I/O error, killing the registered command reparents the grandchild.
-Neither later walk finds it. Its group was never added to the initial
-leader list. The final holder signal can succeed and kill can exit 0 with
-the grandchild running. A persistent error is unnecessary.
-
-Return coverage information alongside identities. In particular, loss of
-the root while the pinned holder remains live is a failed census. Preserve
-usable rows and continue cleanup, but surface unresolved coverage and
-distinguish a proven exit from an unverifiable retained target. Test with
-an injected first-pass root error, successful later reads and reparenting.
-Keep the watchdog's best-effort counting policy separate from kill's exit
-verdict.
-
-From process-output:
-
-**High.** The kill contract counts a refused or failed signal as a failure and distinguishes an exited generation from one whose identity cannot be established.
-
-`process::kill_verified` returns `Delivery::Unverified` when either stat check in `VerifiedProcess::open` fails. `shutdown::signal_descendants` folds this into the same empty arm as `Delivery::Exited`. The callback in `lock_cmd::hard_kill_descendants` therefore never hears about it. An unrecorded, non-group-leading descendant can be seen in the retained census, reparent when its parent dies, and have a transient stat read failure at delivery. It then misses the fresh tree walks and need not belong to any swept group. All reported deliveries can succeed and the command can exit zero while that process is still alive.
-
-There is a second loss at census time. `shutdown::descendants` ignores `ProcTable::incomplete()` and returns an empty success even if the live pinned root's own row was unreadable. `hard_kill_census` only records an error on `Err`. Missing the root this way invalidates the entire walk. An unrelated unreadable row alone need not invalidate every verified target.
-
-Preserve the verification error and use `generation` to exempt a proven departure. Carry an incomplete census separately from the usable rows. Test a retained target with an unreadable stat and a still-present generation, a departed target, and a live root with an unreadable row. The watchdog can retain its own best-effort reporting policy.
-
 ## PRC-005 - A hangup after exec can still terminate the lock command
 
 Reported from: lock-guard.
@@ -274,39 +230,6 @@ page promises. The hygiene guard section also says guards reached only
 by a lane's own build are unchecked, then says preflight checks them
 without a query. `target_platform::check_cargo_guards` is the explicit
 preflight path. Both general statements need qualification.
-
-## PRC-015 - Automatic stray cleanup can select the wrong build
-
-Reported from: process-output.
-
-**High.** The Strays section of `docs/commands/check.hygiene.md` limits automatic cleanup to positive blocking evidence in the command's build directories. For a worktree it specifically names the isolated target. The build section of `docs/commands/run.md` makes the same promise.
-
-There are two opposite errors in the same decision.
-
-- For a command invoked inside a slot, `stray::reap_after_lock` returns immediately on `worktree::in_slot(root) == Ok(true)`. The comment explains that placement is verified later. There is no second call with the verified directory. A Cargo already holding the slot's directory lock can block the build indefinitely even when the link verifies.
-- For a historical-only run invoked from the original checkout, `main_parts/dispatch.rs::run` hands the invocation's build root to lock acquisition. The fresh-hold hook in `lock/hold_protocol.rs` runs before dispatch even computes `historical`. With ordinary placement, `reap_after_lock` selects the whole live `target`. Both the build-script test in `ReapScope::includes` and the lock test in `has_scoped_lock` accept any descendant path. A Cargo holding `target/debug/.cargo-lock`, or a build script in a different slot under `target/brokkr-worktrees`, qualifies while the request builds only slot A. Those directory locks are independent. The reverse also happens for an ordinary live build with a blocker only in a slot.
-
-The existing target-scope test excludes a sibling called `target-other`. It misses independent targets nested under the selected prefix. Move directory-based selection to the point where actual destinations are known, before the first build that uses each. Keep the compile-lease drain separate. Test live, slot A and slot B as three independent destinations, including an invocation starting inside A.
-
-## PRC-016 - Manual stray cleanup can kill current hold work after reparenting
-
-Reported from: process-output.
-
-**High.** Hygiene promises to spare work owned by a verified holder. Its Processes section describes the launch cohort precisely because ownership can survive loss of a parent.
-
-In `src/stray.rs`, local `current_ownership` retains only the holder PID. `classify` protects a process whose parent chain reaches that PID. Neither this pass, the refreshed classification in `kill`, nor `signal` checks the acquisition in `BROKKR_EXEC`. Consider a program under a live hold that starts a helper which starts Cargo and exits. The program stays up waiting for the result by some other channel. Cargo now has a complete chain to a subreaper or init outside the hold. Its unchanged cohort can still identify it in the lock listing. The manual host scope accepts the same-user Cargo executable without requiring a conflicting lock. Both ownership checks can agree on the same live holder and still select its Cargo. A pidfd proves the selected process is the one addressed, which does nothing to correct that selection.
-
-Carry the verified acquisition through selection and delivery. Exclude its known carriers and owned subtrees, including during descendant expansion. Test a stable holder, a reparented Cargo with its cohort and an otherwise identical unrelated Cargo. The problem requires neither PID reuse nor a lock handoff.
-
-## PRC-017 - A census can attach an unrelated process to a shutdown target
-
-Reported from: process-output.
-
-**High, requires PID reuse during a scan.** `ProcTable` explicitly promises only per-row coherence. `ProcTable::descendants` nevertheless joins a child's saved PPID to any row with that number. The watchdog and hard stop both use this walk via `shutdown::descendants`.
-
-Read child C while its parent is P outside the holder's tree. P exits and is reaped, C is adopted elsewhere, and the number P is reused by a new descendant of the holder before the census reads P. The table now has the chain holder -> new P -> C. The new P may have started many ticks after C. Nothing in the walk checks this impossible edge. Pinning the holder on both sides of the walk in `lock_cmd::pinned_descendants` succeeds. C itself never changed generation, so the pidfd checks also succeed. The retained walk deliberately continues to target C even if a fresh census has corrected the edge.
-
-At minimum reject edges with a later parent start, as `stray::parent_of` already does. Revalidate ambiguous links against pinned parents before admitting them to the retained set. Test a synthetic table with root start 10, child start 20 and putative intermediate parent start 30. Preserve legitimate same-tick forks without treating tick equality as proof of ancestry.
 
 ## PRC-018 - The test signal handler can use a group number after reap
 

@@ -338,6 +338,31 @@ struct PinnedSpool {
     file: File,
 }
 
+/// Check every mkdir operand before making the first change. A missing
+/// component followed by .. can disappear from the final reservation.
+fn prepare_container(location: &Path, scan: &super::store::Scan) -> Result<(), DevError> {
+    for path in location.ancestors() {
+        match std::fs::metadata(path) {
+            Ok(_) => break,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let write = Resource::new(&spell(path)?, Access::Write, Disposition::Reserve);
+                if let Some(why) = conflict(scan, &[write]) {
+                    return Err(DevError::Config(why));
+                }
+            }
+            Err(e) => {
+                return Err(DevError::io_at(
+                    "cannot inspect iteration container",
+                    path,
+                    e,
+                ));
+            }
+        }
+    }
+    std::fs::create_dir_all(location)?;
+    Ok(())
+}
+
 impl Iteration {
     /// Admit an iteration reading `inputs` (absolute paths), with its
     /// directory made in `location`. Refused when a reservation conflicts,
@@ -382,6 +407,7 @@ impl Iteration {
         let token = brokkr_lock::RunToken::mint()
             .ok_or_else(|| DevError::Internal("no entropy for an iteration name".into()))?;
         let dir = location.join(format!("{ITERATION_DIR_PREFIX}{}", token.as_str()));
+        prepare_container(location, &scan)?;
         let proposal = spell(&dir)?;
         resources.push(Resource::private_directory(&proposal));
         if let Some(why) = conflict(&scan, &resources) {

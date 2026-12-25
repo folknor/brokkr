@@ -1,7 +1,6 @@
 //! Comparison logic for litehtml visual reference testing.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
@@ -89,7 +88,7 @@ impl ElementComparisonPolicy {
 }
 
 #[cfg(test)]
-const DEFAULT_ELEMENT_POLICY: ElementComparisonPolicy = ElementComparisonPolicy {
+pub(super) const DEFAULT_ELEMENT_POLICY: ElementComparisonPolicy = ElementComparisonPolicy {
     position_tolerance: crate::config::project_config::litehtml::DEFAULT_POSITION_TOLERANCE,
     size_tolerance: crate::config::project_config::litehtml::DEFAULT_SIZE_TOLERANCE,
     zero_height_threshold: ZERO_HEIGHT_THRESHOLD,
@@ -155,11 +154,11 @@ fn is_inline_tag(tag: &str) -> bool {
 
 pub(crate) fn compare_elements(
     pipeline_json: &Path,
-    reference_json: &Path,
+    reference_json: &[u8],
     policy: ElementComparisonPolicy,
 ) -> Result<ElementMatchResult, DevError> {
     let pipeline_elems = read_layout(pipeline_json)?;
-    let reference_elems = read_layout(reference_json)?;
+    let reference_elems = read_reference_layout(reference_json)?;
     let result = compare_element_sets_with_policy(&pipeline_elems, &reference_elems, policy);
     if result.total_elements == 0 {
         return Err(DevError::Verify("no layout boxes to score".into()));
@@ -167,12 +166,8 @@ pub(crate) fn compare_elements(
     Ok(result)
 }
 
-pub(super) fn validate_reference_layout(
-    file: &File,
-    bytes: u64,
-    path: &Path,
-) -> Result<(), DevError> {
-    let elements = read_layout_file(file, bytes, path)?;
+pub(super) fn validate_reference_layout(file: &[u8], path: &Path) -> Result<(), DevError> {
+    let elements = read_layout_file(file, file.len() as u64, path)?;
     if !elements
         .iter()
         .any(|e| !is_head_path(&e.path) && !is_br(e) && e.h.abs() >= ZERO_HEIGHT_THRESHOLD)
@@ -183,6 +178,10 @@ pub(super) fn validate_reference_layout(
         )));
     }
     Ok(())
+}
+
+fn read_reference_layout(bytes: &[u8]) -> Result<Vec<LayoutElement>, DevError> {
+    read_layout_file(bytes, bytes.len() as u64, Path::new("chrome.json"))
 }
 
 fn read_layout(path: &Path) -> Result<Vec<LayoutElement>, DevError> {
@@ -764,7 +763,7 @@ mod tests {
         let dir = crate::test_scratch::SCRATCH.dir("litehtml_compare", "empty_layout");
         let path = dir.join("layout.json");
         std::fs::write(&path, r#"[{"path":"html","x":0,"y":0,"w":1,"h":0}]"#).unwrap();
-        let error = compare_elements(&path, &path, DEFAULT_ELEMENT_POLICY)
+        let error = compare_elements(&path, b"[]", DEFAULT_ELEMENT_POLICY)
             .err()
             .expect("empty comparison must fail");
         assert!(error.to_string().contains("no layout boxes to score"));

@@ -258,12 +258,26 @@ from the sweep. That covers clippy, rustdoc, the pre-builds, the test runs,
 the prebuilds and listings, the coverage enumeration and `brokkr test`.
 
 Forwarded Cargo target selectors are classified once, in `ForwardedArgs`.
-Each keeps its raw tokens, which ride the prebuild, and a typed
+Each keeps its raw tokens for the resolutions it reaches and a typed
 `CargoTargetSelector` projection, which narrows the enumerated binaries. A
 valued selector that lost its operand has no projection; Cargo diagnoses it on
 the original argv. Every lane builds with its complete argv, `--tests`
 included when nothing else names a target, and saves that argv with each
 resolution, so a rebuild before the lane runs exactly what the plan built.
+
+`src/check_cmd/targets.rs` owns the rules for projecting target selectors
+onto packages, for `check`'s package-mode libtest lanes and for `brokkr test`.
+A configured selector is held to the sweep's own packages, so a `-p` that
+leaves its package out doesn't make it stale. A forwarded one is held to the
+packages the run selected.
+
+`prepare::lane_selections` then gives each resolution its share, configured and
+forwarded together. In a direct lane a package with none of the configured
+targets keeps its default prebuild: `packages` lists it, so configs may rely
+on that compile, and the binary filters keep its harnesses from running. A
+serial lane executes whatever it hands cargo, so there the resolution has no
+request. Serial runs replay the saved selection, or use the same projection
+when they have no inventory.
 
 The parallel lane's repro line for a failing binary is the whole request that
 built it, its full package selection and projected features, plus the
@@ -714,11 +728,13 @@ Automatic reaping needs positive evidence that a process blocks this hold.
 Selecting by name alone killed unrelated same-user Cargo jobs and the editor.
 `src/stray.rs` has three `ReapScope`s:
 
-- **The fresh-hold reap.** The hook passes its `BuildRoot` to
-  `stray::reap_after_lock`. Selection requires a granted Cargo directory
-  flock, or a verified build-script executable, inside a known target or
-  build directory. The hook doesn't start Cargo to resolve config, since
-  that Cargo could itself wait on the lock being cleared.
+- **The directory reap.** Dispatch passes the live build root only for
+  commands with a live stage. Each historical checkout passes its own root
+  before its callback. Direct acquisitions with a known root reap on the
+  fresh hold. `stray::reap_after_lock` verifies slot placement through
+  `worktree::isolated_target_dir` and excludes the worktree namespace
+  beneath a live target. Selection requires a granted Cargo directory
+  flock or a verified build-script executable inside the selected tree.
 - **The drain reap.** Selection requires a shared flock on the compile
   lease's device and inode.
 - **`brokkr strays --kill`.** It selects the eligible same-user processes it
@@ -829,9 +845,14 @@ another verified holder below a stray cargo; the reap skips that holder and
 its subtree and doesn't recurse through them.
 
 The reaper builds a child index from a refreshed snapshot. It checks each
-root's recorded generation before expansion, rechecks each parent before
-following its child rows, and cuts off branches protected by ownership,
+root's recorded generation before expansion, confirms each parent link
+(`process::is_child_of`), and cuts off branches protected by ownership,
 formatters or `cargo metadata`. A process can still fork after the census.
+
+Hard kill's census walks the same way. A row's parent PID can have been
+reused by the time the parent's own row is read, so an age order alone never
+proves a link. `is_child_of` pins the parent with a pidfd and reads the child
+again.
 
 ### Identity-checked signals
 
@@ -893,15 +914,27 @@ its error report and still attempts later targets. A process that leaves
 the tree before a census observes it requires independent evidence, such
 as the launch token and group membership described under "Launch token".
 
+A later census takes a retained identity as proven, because the kill itself
+breaks the links the first one confirmed. A census reports two kinds of gap.
+One that could hide part of the tree fails the kill, since a lost row can
+have connected a branch that no later walk finds after reparenting. A row
+that provably belongs to another user is only reported: under `hidepid`
+every such row is unreadable for good, so failing on it would make the exit
+status meaningless on that host, and brokkr couldn't signal the process.
+
 ### Where the reap runs
 
-The reap, and the stale-guard check below, run inside `lockfile::acquire`
-itself, once per *fresh* hold. A re-entrant acquire never reaps, since its
-outer hold already did. The reap lives in `acquire` rather than in a command
-wrapper so that paths taking the lock directly (bench contexts)
-can't skip it.
+The orphan reap and the stale-guard check below run on every *fresh* hold,
+inside the acquisition. A re-entrant acquire runs neither, since its outer
+hold already did.
 
-The post-acquisition reap runs only once the hold is usable, after the drain,
+The directory reap runs once per checkout a hold builds in, as soon as that
+checkout is known. `lockfile::acquire` knows its build root and reaps on the
+fresh hold. Dispatch, `with_worktree` and `lock run` acquire before they
+settle the checkout, so each calls `stray::reap_after_lock` itself. A new path
+that acquires without a tree owes that call.
+
+The directory reap runs only once the hold is usable, after the drain,
 so it can't rescue an acquisition that is itself blocked. That is why the
 drain has its own reap on stall (see "The compile lease").
 
@@ -2044,6 +2077,11 @@ handles non-fresh doc artifacts:
 - **Reported index inside the target dir**: brokkr refreshes only a regular,
   single-link file containing its exact placeholder.
 
+The scheduler resolves the output directory under each sweep's Cargo
+environment even for serial builds. It groups by the canonical path and
+passes the original path to the stamp writer. If discovery fails, brokkr
+warns and skips stamping that job.
+
 A stamp uses the time before Cargo started, so an unchanged member stays fresh
 and a source edited during the run stays newer. Cargo replays cached
 diagnostics for fresh units, so a warning keeps failing the phase on an
@@ -2451,7 +2489,7 @@ and rustdoc settings. These conditions prevent installation.
 
 - a runner already configured for the host
 - a configured rustdoc
-- an ambient target other than the host (`CARGO_BUILD_TARGET`,
+- any ambient target, including the host triple (`CARGO_BUILD_TARGET`,
   `build.target`) on a sweep without its own `target`
 - a forwarded `--config` or `--target`
 - unreadable `/proc/self/exe`, an undetermined host triple, or a kernel

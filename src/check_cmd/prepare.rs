@@ -92,6 +92,7 @@ use super::serial_lane::serial_shim_fallback_with_config;
 use super::support::{
     SupportArtifact, run_sweep_pre_build, support_fingerprint_with, verify_support_paths,
 };
+use super::targets::{configured_domain, package_selectors, require_targets};
 use super::{
     AccountingPlan, BinaryId, BinaryUnit, DeadFilterRecord, Inventory, LaneIdx, LaneKind,
     LaneRecord, Lanes, NextestAssembly, NextestBuilt, NextestPrepared, PairId, PlannedArtifact,
@@ -419,62 +420,140 @@ impl PreparedLane {
     }
 }
 
-/// A resolution's selection, as the direct-execution lanes spell it: the
-/// lane's whole selection for the combined resolution, else the one package
-/// REPLACING the sweep's own `-p` list (cargo unions selection flags) - with
-/// the profile, the unification pin and the features, which the parallel
-/// lane's per-package prebuild used to drop. The features are the request's
-/// projection onto that one package. A per-package prebuild carries the
-/// sweep's target selectors projected onto its package: cargo refuses a
-/// selector naming a target the package lacks, and leaving them all off would
-/// build cargo's default set, which omits a target its manifest marks
-/// `test = false` - one an explicit `--lib` / `--test` selects. A package with
-/// none of the selected targets builds its default set, which the selectors
-/// then narrow to nothing. `packages` is the workspace metadata, loaded when
-/// a package-mode lane selects targets. The boolean says whether the
-/// returned argv carries a target selector, so the caller knows whether
-/// `--tests` is needed to build the test harnesses.
-fn resolution_selection(
+/// What a package-mode lane does with a package that has none of the sweep's
+/// configured targets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Untargeted {
+    /// Build its default test set, as the parallel and isolated lanes
+    /// document. Listing the package in `packages` asks for that compile, and
+    /// a test of another package may spawn a binary the build leaves behind.
+    /// The lane then runs none of it, because it executes only the binaries
+    /// its selectors keep. A selector forwarded for one run asks for less, so
+    /// it skips the package instead.
+    Build,
+    /// Skip it. A serial lane runs whatever the argv it hands cargo builds.
+    Skip,
+}
+
+/// The complete cargo selection of each of a libtest lane's resolutions, in
+/// `attempt` order. In package mode every selector is first held to the
+/// packages it may name, then each resolution gets the ones its package has.
+/// `None` skips a resolution: handing cargo no target flags would run its
+/// default set.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "These are the lane's planned request and what its executor makes of it."
+)]
+pub(super) fn lane_selections(
+    console: &ConsoleSession,
+    root: &Path,
     sweep: &PlannedSweep,
-    run: &ResolutionRun,
-    packages: Option<&crate::cargo::metadata::CargoMetadata>,
-) -> (Vec<String>, bool) {
-    let Some(package) = run.resolution.as_deref() else {
-        let args = cargo_selection_args(
+    attempt: &Attempt,
+    forwarded: &ForwardedArgs,
+    env: &LaneEnv,
+    defaults: &[String],
+    untargeted: Untargeted,
+) -> Result<Vec<Option<Vec<String>>>, DevError> {
+    let explicit = super::selection::serial_has_explicit_targets(sweep, forwarded);
+    let metadata = if explicit && attempt.runs().iter().any(|r| r.resolution.is_some()) {
+        Some(crate::cargo::metadata::load(
+            console,
+            root,
+            crate::cargo::metadata::Query::workspace(),
+            &env.refs(),
+            None,
+        )?)
+    } else {
+        None
+    };
+    project_selections(
+        sweep,
+        attempt,
+        forwarded,
+        &env.config_args,
+        metadata.as_deref(),
+        defaults,
+        untargeted,
+    )
+}
+
+/// [`lane_selections`] against the workspace metadata, given when the lane
+/// projects target selectors onto its packages.
+fn project_selections(
+    sweep: &PlannedSweep,
+    attempt: &Attempt,
+    forwarded: &ForwardedArgs,
+    config_args: &[String],
+    metadata: Option<&crate::cargo::metadata::CargoMetadata>,
+    defaults: &[String],
+    untargeted: Untargeted,
+) -> Result<Vec<Option<Vec<String>>>, DevError> {
+    // One package per run. A `packages` entry that metadata lists under
+    // another name (a package ID spec) cannot be projected here, so a direct
+    // lane narrows the default set and a serial one leaves it to cargo.
+    let packages = metadata.and_then(|meta| {
+        attempt
+            .runs()
+            .iter()
+            .map(|run| {
+                meta.packages.iter().find(|p| {
+                    run.resolution.as_deref() == Some(p.name.as_str()) && meta.is_member(&p.id)
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+    });
+    if let (Some(meta), Some(packages)) = (metadata, &packages) {
+        let configured = sweep.lane_filters().targets.iter();
+        require_targets(
+            sweep,
+            configured.map(CargoTargetSelector::from),
+            &configured_domain(sweep, meta),
+        )?;
+        require_targets(sweep, forwarded.target_selectors().cloned(), packages)?;
+    }
+    let builds_untargeted = untargeted == Untargeted::Build && !forwarded.has_target_selector();
+    let mut selections = Vec::with_capacity(attempt.runs().len());
+    for (index, run) in attempt.runs().iter().enumerate() {
+        let mut args = config_args.to_vec();
+        args.extend(cargo_selection_args(
             sweep,
             run,
             sweep.cargo_profile(),
-            CargoSelectionPurpose::TestLane,
-        );
-        return (args, !sweep.lane_filters().cargo_args().is_empty());
-    };
-    let mut args = cargo_selection_args(
-        sweep,
-        run,
-        sweep.cargo_profile(),
-        CargoSelectionPurpose::Shape,
-    );
-    let mut selects = false;
-    if let Some(pkg) = packages.and_then(|m| m.packages.iter().find(|p| p.name == package)) {
-        let selectors = package_selectors(sweep, pkg);
-        selects = !selectors.is_empty();
-        args.extend(selectors);
+            CargoSelectionPurpose::Shape,
+        ));
+        let targets = match packages.as_ref().and_then(|found| found.get(index)) {
+            Some(package) => package_selectors(sweep, forwarded, package),
+            None if metadata.is_some() && builds_untargeted => None,
+            None => {
+                let mut whole = sweep.lane_filters().cargo_args();
+                whole.extend_from_slice(forwarded.cargo());
+                Some(whole)
+            }
+        };
+        match targets {
+            Some(targets) => args.extend(targets),
+            None if builds_untargeted => {
+                args.extend_from_slice(forwarded.cargo());
+                args.push("--tests".into());
+            }
+            None => {
+                selections.push(None);
+                continue;
+            }
+        }
+        args.extend_from_slice(defaults);
+        selections.push(Some(args));
     }
-    (args, selects)
-}
-
-/// The sweep's target selectors one package has, as cargo argv.
-fn package_selectors(
-    sweep: &PlannedSweep,
-    package: &crate::cargo::metadata::CargoPackage,
-) -> Vec<String> {
-    sweep
-        .lane_filters()
-        .targets
-        .iter()
-        .filter(|selector| selector.selects_in(package))
-        .flat_map(crate::profile::TargetSelector::cargo_args)
-        .collect()
+    // A `-p` can leave only packages the sweep's selectors do not reach. A
+    // lane that skipped everything must not read as one that passed.
+    if !selections.is_empty() && selections.iter().all(Option::is_none) {
+        return Err(DevError::Config(format!(
+            "sweep '{}': zero tests ran - none of the packages selected for this run has a \
+             target the sweep selects",
+            sweep.label
+        )));
+    }
+    Ok(selections)
 }
 
 /// Cargo passes its positional TESTNAME ahead of the arguments after `--`.
@@ -687,7 +766,7 @@ impl CargoBuilt {
     }
 }
 
-/// Build every resolution of a libtest lane. `selection_of` spells one
+/// Build every resolution of a libtest lane. Each selection spells one
 /// resolution's complete cargo selection, target args included, and the
 /// build runs exactly it, so the saved selection is the argv every rebuild
 /// uses. `warn` is the sweep whose build warnings are reported from here, for
@@ -698,7 +777,7 @@ fn build_resolutions(
     attempt: &Attempt,
     env_refs: &[(&str, &str)],
     warn: Option<&str>,
-    selection_of: &dyn Fn(&ResolutionRun) -> Vec<String>,
+    selections: Vec<Option<Vec<String>>>,
 ) -> Result<CargoBuilt, DevError> {
     let mut built: BuiltResolutions = Vec::new();
     let mut index = BuildRuntimeIndex::default();
@@ -706,8 +785,10 @@ fn build_resolutions(
     // Under package mode one prebuild PER PACKAGE, never a batched multi-`-p`:
     // the batched graph is observably not the N independent resolutions the
     // mode exists for, so it would enumerate binaries no run uses.
-    for run in attempt.runs() {
-        let selection = selection_of(run);
+    for (run, selection) in attempt.runs().iter().zip(selections) {
+        let Some(selection) = selection else {
+            continue;
+        };
         let (binaries, idx) = test_binaries_as_selected(
             console,
             inputs.project_root,
@@ -920,21 +1001,19 @@ fn build_serial(
     env: &LaneEnv,
 ) -> Result<CargoBuilt, DevError> {
     let forwarded = ForwardedArgs::parse(extra_args);
-    let cargo_extra = forwarded.cargo();
-    let target_args = serial_target_args(sweep, inputs.doctests, &forwarded);
+    let defaults = serial_target_args(sweep, inputs.doctests, &forwarded);
+    let selections = lane_selections(
+        console,
+        inputs.project_root,
+        sweep,
+        attempt,
+        &forwarded,
+        env,
+        &defaults,
+        Untargeted::Skip,
+    )?;
     // The lane's own `cargo test` says this build's warnings.
-    build_resolutions(console, inputs, attempt, &env.refs(), None, &|run| {
-        let mut selection = env.config_args.clone();
-        selection.extend(cargo_selection_args(
-            sweep,
-            run,
-            sweep.cargo_profile(),
-            CargoSelectionPurpose::TestLane,
-        ));
-        selection.extend(cargo_extra.iter().cloned());
-        selection.extend(target_args.iter().cloned());
-        selection
-    })
+    build_resolutions(console, inputs, attempt, &env.refs(), None, selections)
 }
 
 /// What the direct lanes refuse before building anything.
@@ -961,32 +1040,26 @@ fn build_direct(
 ) -> Result<CargoBuilt, DevError> {
     let forwarded = ForwardedArgs::parse(extra_args);
     direct_preflight(sweep, &forwarded, env)?;
-    let per_package = attempt.runs().iter().any(|run| run.resolution.is_some());
-    let metadata = if per_package && !sweep.lane_filters().targets.is_empty() {
-        Some(crate::cargo::metadata::load(
-            console,
-            inputs.project_root,
-            crate::cargo::metadata::Query::workspace(),
-            &[],
-            None,
-        )?)
+    // `--tests` builds lib, bins and integration harnesses. A selection that
+    // already names a target must not be broadened: Cargo unions selection
+    // flags.
+    let defaults = if super::selection::serial_has_explicit_targets(sweep, &forwarded) {
+        Vec::new()
     } else {
-        None
+        vec!["--tests".into()]
     };
+    let selections = lane_selections(
+        console,
+        inputs.project_root,
+        sweep,
+        attempt,
+        &forwarded,
+        env,
+        &defaults,
+        Untargeted::Build,
+    )?;
     let warn = Some(sweep.label.as_str());
-    build_resolutions(console, inputs, attempt, &env.refs(), warn, &|run| {
-        let mut selection = env.config_args.clone();
-        let (resolved, selects) = resolution_selection(sweep, run, metadata.as_deref());
-        selection.extend(resolved);
-        selection.extend(forwarded.cargo().iter().cloned());
-        // `--tests` builds lib, bins and integration harnesses. A selection
-        // that already names a target must not be broadened: Cargo unions
-        // selection flags.
-        if !selects && !forwarded.has_target_selector() {
-            selection.push("--tests".into());
-        }
-        selection
-    })
+    build_resolutions(console, inputs, attempt, &env.refs(), warn, selections)
 }
 
 /// The direct-execution lanes' preparation (parallel and isolated): prebuild
@@ -1033,7 +1106,8 @@ fn prepare_direct(
     // The sweep's own target selectors UNION with any the caller supplied,
     // matching cargo's semantics for repeated selection flags. Under package
     // mode each per-package prebuild carried only the selectors its package
-    // has (`resolution_selection`), so this is where the rest narrow.
+    // has (`lane_selections`), and this is what drops the default set of a
+    // package that has none.
     prepared.target_filters = sweep
         .lane_filters()
         .targets
@@ -2622,44 +2696,82 @@ mod prepare_tests {
 #[cfg(test)]
 mod package_prebuild_tests {
     #![allow(clippy::unwrap_used)]
+    use super::super::selection::SelectionPhase;
+    use super::super::{FeatureOracle, LaneIdx};
+    use super::*;
+    use crate::profile::{LaneFilters, SweepDecl, TargetName, TargetSelector};
 
-    /// A package-mode prebuild carries the selectors its package has - a
-    /// `test = false` library is built only when `--lib` names it - and none
-    /// it lacks, which cargo would refuse.
+    /// A package with none of the configured targets is still built by a
+    /// direct lane and skipped by a serial one, `-p` narrows the run without
+    /// making the other package's selector stale, and a serial lane left with
+    /// nothing fails.
     #[test]
-    fn a_package_prebuild_carries_the_selectors_its_package_has() {
+    fn a_package_without_a_configured_target_builds_only_in_a_direct_lane() {
+        let console = &ConsoleSession::new();
         let json = r#"{
             "packages": [
                 {"name": "a", "id": "path+file:///w/a#0.1.0", "targets": [
-                    {"name": "a", "kind": ["lib"], "src_path": "/w/a/src/lib.rs"},
                     {"name": "stack", "kind": ["test"], "src_path": "/w/a/tests/stack.rs"}]},
                 {"name": "b", "id": "path+file:///w/b#0.1.0", "targets": [
-                    {"name": "cli", "kind": ["test"], "src_path": "/w/b/tests/cli.rs"}]}
+                    {"name": "tool", "kind": ["bin"], "src_path": "/w/b/src/main.rs"}]}
             ],
             "workspace_members": ["path+file:///w/a#0.1.0", "path+file:///w/b#0.1.0"],
             "resolve": null
         }"#;
         let meta: crate::cargo::metadata::CargoMetadata = serde_json::from_str(json).unwrap();
-        let test =
-            |n: &str| crate::profile::TargetSelector::Test(crate::profile::TargetName::new(n));
-        let sweep = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
-            filters: crate::profile::LaneFilters {
-                targets: vec![
-                    crate::profile::TargetSelector::Lib,
-                    test("st*"),
-                    test("cli"),
-                ],
+        let sweep = PlannedSweep::from(SweepDecl {
+            label: "pkg".into(),
+            packages: vec!["a".into(), "b".into()],
+            feature_unification: crate::config::FeatureUnification::Package,
+            filters: LaneFilters {
+                targets: vec![TargetSelector::Test(TargetName::new("stack"))],
                 ..Default::default()
             },
             ..Default::default()
         });
-        assert_eq!(
-            super::package_selectors(&sweep, &meta.packages[0]),
-            ["--lib", "--test", "st*"]
-        );
-        assert_eq!(
-            super::package_selectors(&sweep, &meta.packages[1]),
-            ["--test", "cli"]
-        );
+        let project = |cli: &[&str], forwarded: &[&str], untargeted| {
+            let strings = |args: &[&str]| args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
+            let selection = PhaseSelection::for_check(
+                console,
+                SelectionPhase::Test,
+                std::slice::from_ref(&sweep),
+                &strings(cli),
+                &FeatureOracle::unavailable(),
+            )
+            .unwrap();
+            let attempt = selection.attempt(LaneIdx::new(0)).unwrap();
+            let forwarded = ForwardedArgs::parse(&strings(forwarded));
+            project_selections(
+                &sweep,
+                attempt,
+                &forwarded,
+                &[],
+                Some(&meta),
+                &[],
+                untargeted,
+            )
+        };
+        let ends = |args: &Option<Vec<String>>, tail: &[&str]| {
+            args.as_ref().is_some_and(|args| {
+                args.iter()
+                    .rev()
+                    .zip(tail.iter().rev())
+                    .all(|(a, b)| a == b)
+            })
+        };
+
+        let direct = project(&[], &[], Untargeted::Build).unwrap();
+        assert!(ends(&direct[0], &["--test", "stack"]), "{direct:?}");
+        assert!(ends(&direct[1], &["--tests"]), "{direct:?}");
+        let serial = project(&[], &[], Untargeted::Skip).unwrap();
+        assert!(ends(&serial[0], &["--test", "stack"]), "{serial:?}");
+        assert_eq!(serial[1], None);
+        // A forwarded selector asks for that target alone.
+        let narrowed = project(&[], &["--test", "stack"], Untargeted::Build).unwrap();
+        assert_eq!(narrowed[1], None);
+
+        assert!(project(&["b"], &[], Untargeted::Build).is_ok());
+        assert!(project(&["b"], &[], Untargeted::Skip).is_err());
+        assert!(project(&[], &["--test", "gone"], Untargeted::Build).is_err());
     }
 }

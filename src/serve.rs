@@ -327,6 +327,14 @@ fn assess_released(intent: Intent, census: impl FnOnce(&str) -> Scan) -> Assessm
 fn outstanding(console: &ConsoleSession, dir: &Path) -> Result<Vec<Outstanding>, DevError> {
     registry::clear_pending(console, dir);
     let entries = registry::entries(dir).map_err(io("cannot read the serve registry"))?;
+    reconcile(console, dir, entries)
+}
+
+fn reconcile(
+    console: &ConsoleSession,
+    dir: &Path,
+    entries: impl IntoIterator<Item = Entry>,
+) -> Result<Vec<Outstanding>, DevError> {
     let mut live = Vec::new();
     for entry in entries {
         match assess(entry, Some(console)) {
@@ -1422,10 +1430,22 @@ pub(crate) fn prepare(
         grace: req.grace,
         kill_mode: req.kill_mode,
         host: host.into(),
-        launched: unix_now(),
+        launched: None,
         awaits_ready: req.ready.is_some(),
         stack: req.stack.take(),
     };
+    // Exercise the publication codec before any replacement can stop a server.
+    intent
+        .encode()
+        .map_err(io("cannot encode the serve intent"))?;
+    if intent.stack.is_none()
+        && let Err(error) = retire_ended(console, &dir, req.root, &intent.name)
+    {
+        console.warn(&format!(
+            "could not retire ended serves for {}: {error}",
+            intent.name
+        ));
+    }
     Ok(Pending {
         dir,
         root: req.root.to_owned(),
@@ -1437,6 +1457,12 @@ pub(crate) fn prepare(
             .map(|(reader, text)| (reader, text.to_owned(), req.ready_timeout)),
         generation,
     })
+}
+
+impl Intent {
+    fn mark_launch(&mut self, now: Option<u64>) {
+        self.launched = now;
+    }
 }
 
 impl Pending {
@@ -1456,7 +1482,7 @@ impl Pending {
         let Self {
             dir,
             root,
-            intent,
+            mut intent,
             replaces: _,
             mut command,
             ready,
@@ -1468,6 +1494,7 @@ impl Pending {
         let log = generation.path.join(log::LOG);
         let started = Instant::now();
         let start_deadline = Deadline::new(started, START_BUDGET);
+        intent.mark_launch(unix_now());
         let owner = registry::publish(console, &dir, &intent, Some(start_deadline))
             .map_err(io("cannot publish the serve"))?;
         generation.published = true;
@@ -1531,6 +1558,29 @@ pub(crate) enum Holder {
     },
 }
 
+fn same_identity(intent: &Intent, root: &Path, name: &str) -> bool {
+    intent.name == name && intent.scope.root.components().eq(root.components())
+}
+
+// Admission omits released, empty generations. Retire their records under
+// the hold so the successful launch can sweep their logs.
+fn retire_ended(
+    console: &ConsoleSession,
+    dir: &Path,
+    root: &Path,
+    name: &str,
+) -> Result<(), DevError> {
+    let entries = registry::entries(dir).map_err(io("cannot read the serve registry"))?;
+    let selected = entries.into_iter().filter(|entry| {
+        entry
+            .intent
+            .as_ref()
+            .is_some_and(|intent| same_identity(intent, root, name))
+    });
+    reconcile(console, dir, selected)?;
+    Ok(())
+}
+
 /// Every outstanding generation of identity (`root`, `name`), roots
 /// compared by their components, and every outstanding generation whose
 /// intent cannot be read. The registry is synced after the read, so an
@@ -1538,9 +1588,10 @@ pub(crate) enum Holder {
 pub(crate) fn holders(root: &Path, name: &str) -> Result<Vec<Holder>, DevError> {
     let dir = registry_dir()?;
     let found = collect_matching(&dir, |entry| {
-        entry.intent.as_ref().is_none_or(|intent| {
-            intent.name == name && intent.scope.root.components().eq(root.components())
-        })
+        entry
+            .intent
+            .as_ref()
+            .is_none_or(|intent| same_identity(intent, root, name))
     })?;
     registry::sync_dir(&dir).map_err(io("cannot sync the serve registry"))?;
     Ok(found
@@ -2052,6 +2103,36 @@ mod tests {
             launched: Some(1),
             awaits_ready: false,
             stack: None,
+        }
+    }
+
+    #[test]
+    fn publication_dates_the_generation_after_setup() {
+        let mut intent = fixture(Path::new("/project"));
+        intent.launched = None;
+        intent.encode().unwrap();
+        assert_eq!(intent.launched, None);
+        intent.mark_launch(Some(1200));
+        assert_eq!(intent.launched, Some(1200));
+    }
+
+    #[test]
+    fn successive_replacements_sweep_only_the_selected_ended_generations() {
+        let console = &crate::output::ConsoleSession::new();
+        let root = crate::test_scratch::SCRATCH.dir("serve", "natural_exits");
+        let dir = root.join("registry");
+        let other = Intent {
+            name: "other".into(),
+            ..fixture(&root)
+        };
+        drop(registry::publish(console, &dir, &other, None).unwrap());
+        for _ in 0..2 {
+            let old = fixture(&root);
+            std::fs::create_dir_all(old.generation()).unwrap();
+            drop(registry::publish(console, &dir, &old, None).unwrap());
+            retire_ended(console, &dir, &root, "srv").unwrap();
+            assert!(registry::read_entry(&dir, &old.token).unwrap().is_none());
+            assert!(registry::read_entry(&dir, &other.token).unwrap().is_some());
         }
     }
 

@@ -28,7 +28,8 @@ pub use self::reap::{
     kill_verified,
 };
 pub(crate) use self::reap::{
-    MARKER_REAP_PASSES, MARKER_SETTLE_BUDGET, REAP_SAMPLE_LIMIT, ReapFailures, settle_identified,
+    MARKER_REAP_PASSES, MARKER_SETTLE_BUDGET, REAP_SAMPLE_LIMIT, ReapFailures, is_child_of,
+    settle_identified,
 };
 pub use self::table::{ProcStat, ProcTable};
 

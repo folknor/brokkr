@@ -697,6 +697,9 @@ Before anything is built, brokkr prepares everything once, as for arms:
   `since()` answering for that commit, and its answers kept for the
   commit's cells
 
+Each hook runs for every bench and commit before its refusals end the
+invocation. With several commits, a preflight refusal names its commit.
+
 Then brokkr makes each distinct build once, in the order the cells first
 need them, workload by workload and competitors in order. A build is
 distinct by commit, target, profile, features, default features, the

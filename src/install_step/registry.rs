@@ -47,7 +47,9 @@ pub(super) struct DirId {
 /// needs; `prior` is always the record's owner before the transaction, which
 /// an abort restores.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "phase", rename_all = "lowercase")]
+// Ignoring another phase's fields could turn a published exchange into
+// a preparing transaction and authorize deletion of the displaced tree.
+#[serde(tag = "phase", rename_all = "lowercase", deny_unknown_fields)]
 pub(super) enum Pending {
     /// Written before the container is created.
     Allocated {
@@ -308,6 +310,9 @@ fn check_fingerprint(what: &str, fingerprint: &str) -> Result<(), String> {
 }
 
 fn check_owner(what: &str, owner: &Owner) -> Result<(), String> {
+    if !super::valid_step_name(&owner.step) {
+        return Err(format!("{what} step name is blank"));
+    }
     check_fingerprint(what, &owner.fingerprint)
 }
 

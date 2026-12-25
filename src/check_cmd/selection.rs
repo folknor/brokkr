@@ -266,6 +266,30 @@ impl ForwardedArgs {
         (targets, rest)
     }
 
+    /// Keep operand boundaries and positional TESTNAME intact during projection.
+    pub(super) fn projected_cargo(
+        &self,
+        mut keep: impl FnMut(&CargoTargetSelector) -> bool,
+    ) -> Vec<String> {
+        let mut args = Vec::new();
+        for arg in &self.classified {
+            let tokens = match arg {
+                ForwardedCargoArg::Target { tokens, selector } => {
+                    if selector.as_ref().is_some_and(|s| !keep(s)) {
+                        continue;
+                    }
+                    tokens
+                }
+                ForwardedCargoArg::Package(tokens)
+                | ForwardedCargoArg::Workspace(tokens)
+                | ForwardedCargoArg::Unsupported(tokens)
+                | ForwardedCargoArg::Other(tokens) => tokens,
+            };
+            args.extend_from_slice(tokens);
+        }
+        args
+    }
+
     pub(crate) fn has_target_selector(&self) -> bool {
         self.classified
             .iter()
@@ -447,6 +471,7 @@ fn classify_cargo_args(args: &[String]) -> Vec<ForwardedCargoArg> {
     while i < args.len() {
         let arg = &args[i];
         let head = arg.split_once('=').map_or(arg.as_str(), |(head, _)| head);
+        let short = short_operand(head);
         if VALUED_TARGETS.contains(&head) {
             let kind = match head {
                 "--test" => "test",
@@ -477,8 +502,8 @@ fn classify_cargo_args(args: &[String]) -> Vec<ForwardedCargoArg> {
                 tokens: vec![arg.clone()],
                 selector: Some(selector),
             });
-        } else if ["-p", "--package", "--exclude"].contains(&head) {
-            let tokens = if arg.contains('=') {
+        } else if ["--package", "--exclude"].contains(&head) || matches!(short, Some(('p', _))) {
+            let tokens = if arg.contains('=') || matches!(short, Some(('p', true))) {
                 vec![arg.clone()]
             } else if let Some(value) = args.get(i + 1) {
                 i += 1;
@@ -487,8 +512,6 @@ fn classify_cargo_args(args: &[String]) -> Vec<ForwardedCargoArg> {
                 vec![arg.clone()]
             };
             classified.push(ForwardedCargoArg::Package(tokens));
-        } else if arg.starts_with("-p") && !arg.starts_with("--") && arg.len() > 2 {
-            classified.push(ForwardedCargoArg::Package(vec![arg.clone()]));
         } else if matches!(arg.as_str(), "--workspace" | "--all") {
             classified.push(ForwardedCargoArg::Workspace(vec![arg.clone()]));
         } else {
@@ -509,17 +532,13 @@ fn classify_cargo_args(args: &[String]) -> Vec<ForwardedCargoArg> {
                 "--target-dir",
                 "--profile",
                 "--features",
-                "-F",
                 "--jobs",
-                "-j",
-                "-Z",
                 "--color",
                 "--message-format",
                 "--lockfile-path",
-                "-C",
             ]
             .contains(&head)
-                || cargo_short_cluster_takes_operand(head))
+                || matches!(short, Some((_, false))))
                 && !arg.contains('=')
                 && let Some(value) = args.get(i + 1)
             {
@@ -537,20 +556,18 @@ fn classify_cargo_args(args: &[String]) -> Vec<ForwardedCargoArg> {
     classified
 }
 
-/// A value-taking short option at the end of a cluster still consumes the
-/// next token, as in `-vj 4` or `-rF feature`.
-fn cargo_short_cluster_takes_operand(token: &str) -> bool {
-    let Some((last, preceding)) = token
-        .strip_prefix('-')
-        .and_then(|short| short.as_bytes().split_last())
-    else {
-        return false;
-    };
-    matches!(*last, b'p' | b'F' | b'j' | b'Z' | b'C')
-        && !preceding.is_empty()
-        && preceding
-            .iter()
-            .all(|flag| matches!(*flag, b'r' | b'v' | b'q' | b'h'))
+/// The first value-taking option owns the rest of the cluster. The boolean
+/// says whether its operand is attached, so `-vFpkg` never selects a package.
+fn short_operand(token: &str) -> Option<(char, bool)> {
+    let mut flags = token.strip_prefix('-')?.chars();
+    while let Some(flag) = flags.next() {
+        match flag {
+            'r' | 'v' | 'q' | 'h' => {}
+            'p' | 'F' | 'j' | 'Z' | 'C' => return Some((flag, !flags.as_str().is_empty())),
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// The one invocation-wide resolution point: package scope, forwarded
@@ -1274,8 +1291,9 @@ pub(crate) enum AdmissionRule {
     /// The sweep has a `packages` list and it is not on it.
     NotListed,
     /// The sweep selects test targets (`tests`, `lib_tests`) and the package
-    /// has none of them. Only a focused `brokkr test` run projects selection
-    /// onto its package; `check -p` hands cargo the selection as configured.
+    /// has none of them. Only a focused `brokkr test` run rules a package out
+    /// for that. `check` admits it, and a package-mode lane then projects the
+    /// selectors onto each resolution (`prepare::lane_selections`).
     NoSelectedTarget,
 }
 
@@ -2743,6 +2761,21 @@ mod tests {
             own.attempt(LaneIdx::new(0)).unwrap().selection(),
             &Selection::Explicit(s(&["a", "b"]))
         );
+    }
+
+    #[test]
+    fn clustered_package_flags_control_admission_and_promotion() {
+        let sweep = package_mode(listed("pkg", &["a"]));
+        for args in [&["-vp", "beta"][..], &["-vpbeta"], &["-vp=beta"]] {
+            let forwarded = ForwardedArgs::parse(&s(args));
+            assert!(forwarded.narrows_package_selection());
+            assert!(reject_forwarded_package_selectors(&sweep, &forwarded).is_err());
+        }
+        for args in [&["-vF", "pkg/feat"][..], &["-vFpkg/feat"], &["--", "-vp"]] {
+            let forwarded = ForwardedArgs::parse(&s(args));
+            assert!(!forwarded.narrows_package_selection());
+            assert!(reject_forwarded_package_selectors(&sweep, &forwarded).is_ok());
+        }
     }
 
     #[test]

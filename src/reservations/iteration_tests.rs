@@ -379,3 +379,87 @@ fn output_and_scratch_names_are_single_components_given_once() {
     assert!(iteration.scratch(console, "x").is_err());
     iteration.release(console).unwrap();
 }
+
+#[test]
+fn trim_sees_a_populated_stage_until_the_next_successful_scan() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let _lock = crate::test_scratch::process_global_lock();
+    let console = &ConsoleSession::new();
+    let (root, _) = fixture("trim-stage");
+    let container = std::fs::File::open(&root).unwrap().into();
+    let first = Iteration::admit(console, &root, &[]).unwrap();
+    let id = scan(console)
+        .reservations
+        .into_iter()
+        .find(|r| r.resources.iter().any(|res| res.lexical == first.dir()))
+        .unwrap()
+        .id;
+    let stage = root.join(super::store::private_stage_name(&id));
+    let blocked = first.dir().join("blocked");
+    std::fs::create_dir(&blocked).unwrap();
+    std::fs::write(blocked.join("data"), b"allocated").unwrap();
+    std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let paused = if std::fs::read_dir(&blocked).is_err() {
+        assert!(first.release(console).is_err());
+        None
+    } else {
+        // Privileged users can traverse mode 000. Pause at the same
+        // post-rename state with the owner still held.
+        std::fs::rename(first.dir(), &stage).unwrap();
+        Some(first)
+    };
+    let second = Iteration::admit(console, &root, &[]).unwrap();
+    let own = second.dir().file_name().unwrap();
+    let retained = super::retained_iteration(&container, own).unwrap();
+    assert_eq!(retained.as_deref(), stage.file_name());
+    std::fs::set_permissions(
+        stage.join("blocked"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    if let Some(first) = paused {
+        first.release(console).unwrap();
+    }
+    assert!(!scan(console).reservations.iter().any(|r| r.id == id));
+    assert!(!stage.exists());
+    std::fs::create_dir(root.join(super::store::private_stage_name("abandoned"))).unwrap();
+    assert_eq!(super::retained_iteration(&container, own).unwrap(), None);
+    second.release(console).unwrap();
+}
+
+#[test]
+fn another_arms_read_hold_protects_the_tree_before_container_creation() {
+    use crate::preflight::TreeDigestVersion::V1;
+    use crate::preflight::digest::read_only_path_digest;
+
+    let _lock = crate::test_scratch::process_global_lock();
+    let console = &ConsoleSession::new();
+    let (root, input) = fixture("iteration-container-read");
+    let tree = root.join("dataset");
+    std::fs::create_dir(&tree).unwrap();
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink(&tree, &alias).unwrap();
+    let held = super::hold_reads(console, &[tree.clone(), input.clone()], &root).unwrap();
+    let digest = || read_only_path_digest(console, &tree, &root, V1).unwrap();
+    let before = digest();
+    for location in [
+        tree.join("scratch/bench-iterations"),
+        alias.join("scratch/bench-iterations"),
+    ] {
+        assert!(
+            Iteration::admit_with_inputs(
+                console,
+                &location,
+                std::slice::from_ref(&input),
+                Some(&held),
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read_dir(&tree).unwrap().count(), 0);
+        assert_eq!(digest(), before);
+    }
+    drop(held);
+    let iteration =
+        Iteration::admit(console, &alias.join("scratch/bench-iterations"), &[]).unwrap();
+    iteration.release(console).unwrap();
+}

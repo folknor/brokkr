@@ -98,11 +98,13 @@ The stamp's comparison rules each prevent a specific false answer:
   digests and the chain the compiler probe runs under come from the same
   bytes, so an edit during capture, the probe's own wrapper included, can't
   pair an old root with a new include tree or a compiler with a config it
-  wasn't probed under. The one exception is a root whose include tree fails
-  to read: its fallback root digest reopens the file.
+  wasn't probed under. The reader records absence when selecting files,
+  before the compiler probe runs.
 - "Not there" is a recorded value (`(unset)`, `(absent)`), so unset against
   set refuses. "Could not read" is not a value and doesn't refuse on its
-  own. Failed include reads and compiler probes warn and omit their fields.
+  own. Compiler probe failures warn and omit their fields. A failed
+  config or include read or environment merge refuses measurement and
+  comparison because brokkr cannot verify `CRITERION_HOME`.
 - Only fields both stamps recorded are compared, so adding a stamp field
   never invalidates the existing baselines.
 - The compiler identity is the `-vV` of the chain cargo runs, under the
@@ -152,8 +154,9 @@ fresh `BENCH/new/` scratch and `BENCH/LABEL/` hold the same
 `estimates.json`, `sample.json` and `benchmark.json`, each a whole JSON
 object, so the data a comparison loads is the run's own and readable
 (criterion logs a failed write and carries on, so a torn scratch file can
-be copied faithfully); a scratch estimate without its saved copy
-refuses the publish, and none at all is the empty-run refusal. The seed
+be copied faithfully). Any one of those direct scratch files requires
+the complete matching set. No such files means an empty run. brokkr also
+projects the staged label before publication to check seeded results too. The seed
 never carries scratch, so a stale earlier run cannot count.
 
 A comparison builds a scratch home in the same place holding copies of

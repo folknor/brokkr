@@ -1505,8 +1505,53 @@ impl Reclamation<'_> {
     }
 }
 
-fn private_stage_name(id: &str) -> String {
-    format!(".brokkr-private-{id}")
+const PRIVATE_STAGE_PREFIX: &str = ".brokkr-private-";
+
+pub(super) fn private_stage_name(id: &str) -> String {
+    format!("{PRIVATE_STAGE_PREFIX}{id}")
+}
+
+/// Reclamation can rename a live tree while trim admission lists the
+/// container. Finish looking for live names before looking for stages so
+/// a move to an earlier directory offset cannot hide the tree.
+pub(crate) fn retained_iteration(
+    container: &std::os::fd::OwnedFd,
+    own: &std::ffi::OsStr,
+) -> Result<Option<std::ffi::OsString>, String> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let at = PathBuf::from(format!("/proc/self/fd/{}", container.as_raw_fd()));
+    let inspect = || -> io::Result<_> {
+        for entry in std::fs::read_dir(&at)? {
+            let name = entry?.file_name();
+            if name != own
+                && name
+                    .as_bytes()
+                    .starts_with(super::iteration::ITERATION_DIR_PREFIX.as_bytes())
+            {
+                return Ok(Some(name));
+            }
+        }
+        for entry in std::fs::read_dir(&at)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if !name.as_bytes().starts_with(PRIVATE_STAGE_PREFIX.as_bytes()) {
+                continue;
+            }
+            // An allocation interrupted before identity publication can
+            // leave an empty stage forever. Never follow a replacement link.
+            let stage = match open_directory(&entry.path(), libc::O_NOFOLLOW) {
+                Ok(stage) => stage,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            let mut contents = std::fs::read_dir(descriptor_path(&stage))?;
+            if contents.next().transpose()?.is_some() {
+                return Ok(Some(name));
+            }
+        }
+        Ok(None)
+    };
+    inspect().map_err(|e| format!("cannot inspect the iteration container: {e}"))
 }
 
 fn directory_matches(path: &Path, identity: (u64, u64)) -> io::Result<Option<bool>> {

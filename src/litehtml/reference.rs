@@ -14,7 +14,7 @@
 
 use crate::output::ConsoleSession;
 use std::fs::{File, Metadata};
-use std::io::{self, Read as _, Seek as _, Write as _};
+use std::io::{self, Cursor, Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use crate::atomic_write::{Leaf, Staged};
@@ -65,19 +65,32 @@ pub(crate) enum Inspection {
 /// artifact mismatches are unusable. Legacy artifacts are decoded and parsed
 /// to establish whether they can be scored.
 pub(crate) fn inspect(dir: &Path, width: u32) -> Result<Inspection, DevError> {
+    Ok(snapshot(dir, width)?.0)
+}
+
+/// Keep the exact encoded inputs checked against the marker through rendering.
+pub(super) struct Artifacts {
+    pub(super) png: Vec<u8>,
+    pub(super) json: Vec<u8>,
+}
+
+pub(super) fn snapshot(
+    dir: &Path,
+    width: u32,
+) -> Result<(Inspection, Option<Artifacts>), DevError> {
     let files = ReferenceFiles::in_dir(dir);
     let meta = match read_meta(&files.meta)? {
         Ok(meta) => meta,
-        Err(reason) => return Ok(Inspection::Unusable(reason)),
+        Err(reason) => return Ok((Inspection::Unusable(reason), None)),
     };
     let inspection = judge_meta(&meta, width);
     if matches!(&inspection, Inspection::Unusable(_)) {
-        return Ok(inspection);
+        return Ok((inspection, None));
     }
-    if let Err(reason) = check_artifacts(&files, &meta)? {
-        return Ok(Inspection::Unusable(reason));
+    match check_artifacts(&files, &meta)? {
+        Ok(data) => Ok((inspection, Some(data))),
+        Err(reason) => Ok((Inspection::Unusable(reason), None)),
     }
-    Ok(inspection)
 }
 
 /// Publish the capture staged in `staging` as the reference in `dir`, after
@@ -162,7 +175,7 @@ fn copy_artifact(source: &Path, destination: &mut File, limit: u64) -> Result<()
 fn check_artifacts(
     files: &ReferenceFiles,
     meta: &serde_json::Map<String, serde_json::Value>,
-) -> Result<Result<(), String>, DevError> {
+) -> Result<Result<Artifacts, String>, DevError> {
     let check = |name, path: &Path, key: &str, limit| {
         let (file, info) = match open_regular(path, LeafSymlinks::Follow) {
             Ok(Some(opened)) => opened,
@@ -175,15 +188,16 @@ fn check_artifacts(
         if let Err(error) = check_artifact_size(path, info.len(), limit) {
             return Ok(Err(error.to_string()));
         }
+        let bytes = read_artifact(file, path, limit)?;
         if let Some(expected) = meta.get(key) {
-            let digest = artifact_digest(&file, path, limit)?;
+            let digest = artifact_digest(&bytes);
             if expected.as_str() != Some(digest.as_str()) {
                 return Ok(Err(format!("{name} does not match {META}")));
             }
         }
-        Ok(Ok((file, info)))
+        Ok(Ok(bytes))
     };
-    let (png, _) = match check(PNG, &files.png, PNG_DIGEST, MAX_ENCODED_PNG_BYTES)? {
+    let png = match check(PNG, &files.png, PNG_DIGEST, MAX_ENCODED_PNG_BYTES)? {
         Ok(opened) => opened,
         Err(reason) => return Ok(Err(reason)),
     };
@@ -191,21 +205,17 @@ fn check_artifacts(
         Ok(opened) => opened,
         Err(reason) => return Ok(Err(reason)),
     };
-    match (
-        meta.contains_key(PNG_DIGEST),
-        meta.contains_key(JSON_DIGEST),
-    ) {
-        (true, true) => Ok(Ok(())),
-        // Validate legacy contents on the same descriptors as the size checks.
-        (false, false) => {
-            let (layout, info) = json;
-            let validated = decode_png_reader(png, &files.png).and_then(|_| {
-                super::compare::validate_reference_layout(&layout, info.len(), &files.json)
-            });
-            Ok(validated.map_err(|error| error.to_string()))
-        }
-        _ => Ok(Err(format!("{META} has incomplete artifact digests"))),
+    if meta.contains_key(PNG_DIGEST) != meta.contains_key(JSON_DIGEST) {
+        return Ok(Err(format!("{META} has incomplete artifact digests")));
     }
+    if !meta.contains_key(PNG_DIGEST) {
+        let validation = decode_png_reader(Cursor::new(&png), &files.png)
+            .and_then(|_| super::compare::validate_reference_layout(&json, &files.json));
+        if let Err(error) = validation {
+            return Ok(Err(error.to_string()));
+        }
+    }
+    Ok(Ok(Artifacts { png, json }))
 }
 
 fn stamp_open_artifacts(
@@ -213,21 +223,14 @@ fn stamp_open_artifacts(
     (image, png): (&mut File, &Path),
     (layout, json): (&mut File, &Path),
 ) -> Result<(), DevError> {
-    // Validate and hash through the same open descriptors used for copying.
     image.rewind()?;
-    decode_png_reader(&mut *image, png)?;
-    image.rewind()?;
+    let bytes = read_artifact(image, png, MAX_ENCODED_PNG_BYTES)?;
+    decode_png_reader(Cursor::new(&bytes), png)?;
+    meta.insert(PNG_DIGEST.into(), artifact_digest(&bytes).into());
     layout.rewind()?;
-    super::compare::validate_reference_layout(layout, layout.metadata()?.len(), json)?;
-    layout.rewind()?;
-    meta.insert(
-        PNG_DIGEST.into(),
-        artifact_digest(image, png, MAX_ENCODED_PNG_BYTES)?.into(),
-    );
-    meta.insert(
-        JSON_DIGEST.into(),
-        artifact_digest(layout, json, MAX_LAYOUT_BYTES)?.into(),
-    );
+    let bytes = read_artifact(layout, json, MAX_LAYOUT_BYTES)?;
+    super::compare::validate_reference_layout(&bytes, json)?;
+    meta.insert(JSON_DIGEST.into(), artifact_digest(&bytes).into());
     Ok(())
 }
 
@@ -250,18 +253,15 @@ fn open_artifact(path: &Path) -> Result<(File, Metadata), DevError> {
     })
 }
 
-fn artifact_digest(file: impl io::Read, path: &Path, limit: u64) -> Result<String, DevError> {
-    let mut file = file.take(limit + 1);
-    let mut digest = xxhash_rust::xxh3::Xxh3::new();
-    let mut buf = [0; 8192];
-    loop {
-        let len = file.read(&mut buf)?;
-        check_artifact_size(path, limit + 1 - file.limit(), limit)?;
-        if len == 0 {
-            return Ok(format!("{:032x}", digest.digest128()));
-        }
-        digest.update(&buf[..len]);
-    }
+fn read_artifact(file: impl io::Read, path: &Path, limit: u64) -> Result<Vec<u8>, DevError> {
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    check_artifact_size(path, bytes.len() as u64, limit)?;
+    Ok(bytes)
+}
+
+fn artifact_digest(bytes: &[u8]) -> String {
+    format!("{:032x}", xxhash_rust::xxh3::xxh3_128(bytes))
 }
 
 /// The sidecar as a JSON object, or the reason it is not one. Kept as a
@@ -502,6 +502,32 @@ mod tests {
             inspect(&dir, 800).unwrap(),
             Inspection::Unusable("chrome.json does not match chrome.meta.json".into())
         );
+    }
+
+    #[test]
+    fn scoring_keeps_the_checked_layout_across_edit_and_restore() {
+        let console = &crate::output::ConsoleSession::new();
+        let dir = crate::test_scratch::SCRATCH.dir("litehtml_reference", "snapshot");
+        let id = seed_published(console, &dir, &dir);
+        let path = dir.join(JSON);
+        let original = std::fs::read(&path).unwrap();
+        let (inspection, data) = snapshot(&dir, 800).unwrap();
+        assert_eq!(inspection, Inspection::Usable { reference_id: id });
+        let data = data.unwrap();
+        std::fs::write(&path, b"[]").unwrap();
+        assert!(matches!(
+            inspect(&dir, 800).unwrap(),
+            Inspection::Unusable(_)
+        ));
+        let result = super::super::compare::compare_elements(
+            &dir.join("source").join(JSON),
+            &data.json,
+            super::super::compare::DEFAULT_ELEMENT_POLICY,
+        )
+        .unwrap();
+        assert!((result.match_pct - 100.0).abs() < f64::EPSILON);
+        std::fs::write(path, original).unwrap();
+        assert_eq!(inspect(&dir, 800).unwrap(), inspection);
     }
 
     #[test]

@@ -87,6 +87,14 @@ impl ProcIdentity {
     pub const fn start(self) -> StartTicks {
         self.start
     }
+
+    /// Whether this generation is old enough to have forked `child`. A row's
+    /// parent PID can have been reused since it was read, and a later start
+    /// proves that. Equal ticks are possible for a real parent, so passing
+    /// this is necessary and never sufficient.
+    pub(crate) fn could_have_forked(self, child: Self) -> bool {
+        self != child && self.start <= child.start
+    }
 }
 
 /// The host and namespace scope in which a process identity is meaningful.

@@ -77,15 +77,11 @@ impl Stamp {
         // the config records below, so the stamp never pairs a compiler with
         // a config digest it was not probed under.
         let observed = rustflags::ConfigObservation::read(build_root, env);
-        let files = observed.files();
-        if let Ok(files) = &files {
-            refuse_forced_criterion_home(files)?;
-        }
-        let info = files.and_then(|files| {
-            let config_env = rustflags::merged_config_env(&files)?;
-            crate::target_platform::CargoProbe::new(console, build_root, env, &files, &config_env)?
-                .version(console)
-        });
+        let files = observed.files()?;
+        let config_env = checked_config_env(&files)?;
+        let info =
+            crate::target_platform::CargoProbe::new(console, build_root, env, &files, &config_env)
+                .and_then(|probe| probe.version(console));
         match info {
             Ok(info) => {
                 fields.insert("chain_rustc".into(), info.release.clone());
@@ -112,7 +108,7 @@ impl Stamp {
             };
             fields.insert(var.to_lowercase(), val);
         }
-        record_cargo_configs(console, &mut fields, &observed);
+        record_cargo_configs(&mut fields, &observed);
 
         Ok(Self { fields })
     }
@@ -224,19 +220,24 @@ pub const CRITERION_HOME: &str = "CRITERION_HOME";
 /// Refuse a Cargo config whose `[env]` forces `CRITERION_HOME`: criterion
 /// would then write and read baselines outside the home whose stamps brokkr
 /// checked. A plain entry only fills a hole, and brokkr always sets the
-/// variable. A config that cannot be read decides nothing here; Cargo
-/// reports it.
+/// variable.
+///
+/// A config that cannot be read or merged refuses too, for a comparison as
+/// for a measurement, and `--lenient` doesn't lift it. Both launch
+/// `cargo bench`, which loads the same files, and a comparison sent to
+/// another store would report a delta between baselines nobody named. This
+/// differs from a stamp reading that failed, which leaves a field out: some
+/// hosts never report a CPU model, while a broken Cargo config is an edit
+/// away from working.
 pub fn check_criterion_home(build_root: &Path, env: EffectiveEnv<'_>) -> Result<(), DevError> {
-    match crate::rustflags::read_config_files_under(build_root, env) {
-        Ok(files) => refuse_forced_criterion_home(&files),
-        Err(_) => Ok(()),
-    }
+    let files = rustflags::ConfigObservation::read(build_root, env).files()?;
+    checked_config_env(&files).map(|_| ())
 }
 
-fn refuse_forced_criterion_home(files: &[(PathBuf, toml::Table)]) -> Result<(), DevError> {
-    let Ok(config_env) = rustflags::merged_config_env(files) else {
-        return Ok(());
-    };
+fn checked_config_env(
+    files: &[(PathBuf, toml::Table)],
+) -> Result<Vec<rustflags::ConfigEnvEntry>, DevError> {
+    let config_env = rustflags::merged_config_env(files)?;
     if config_env
         .iter()
         .any(|entry| entry.key == CRITERION_HOME && entry.force)
@@ -246,7 +247,7 @@ fn refuse_forced_criterion_home(files: &[(PathBuf, toml::Table)]) -> Result<(), 
              baselines outside the store brokkr checks. Remove the entry"
         )));
     }
-    Ok(())
+    Ok(config_env)
 }
 
 /// An environment value as a stamp line records it, or a refusal when the
@@ -273,20 +274,19 @@ fn recordable(var: &str, value: std::ffi::OsString) -> Result<String, DevError> 
 
 /// Record the config locations for cargo's working directory and env.
 fn record_cargo_configs(
-    console: &ConsoleSession,
     fields: &mut BTreeMap<String, String>,
     observed: &rustflags::ConfigObservation,
 ) {
-    let Some(cwd) = observed.cwd() else {
+    if observed.cwd().is_none() {
         return;
-    };
+    }
     // The home is recorded even when it is one of the ancestors, from that
     // ancestor's one reading.
     if let Some(home) = observed.home() {
-        if no_config_candidate(home.dir()) {
+        if home.absent {
             fields.insert("cargo_config".into(), ABSENT.into());
         } else {
-            record_config(console, fields, home, "cargo_config");
+            record_config(fields, home, "cargo_config");
         }
     }
     // Depth pairs corresponding locations across baselines even when one
@@ -295,71 +295,38 @@ fn record_cargo_configs(
     // so an ancestor's absence is no reading, and pairing by path instead
     // would compare nothing across the two.
     for (depth, location) in observed.ancestors().iter().enumerate() {
-        record_config(
-            console,
-            fields,
-            location,
-            &format!("repo_cargo_config_d{depth}"),
-        );
+        record_config(fields, location, &format!("repo_cargo_config_d{depth}"));
     }
-    if !fields.contains_key("repo_cargo_config_d0") && no_config_candidate(&cwd.join(".cargo")) {
+    if observed.ancestors().first().is_some_and(|root| root.absent) {
         fields.insert("repo_cargo_config_d0".into(), ABSENT.into());
     }
-}
-
-/// Whether `dir` holds nothing at either cargo config spelling, not even a
-/// dangling symlink: only then is the config absent. Something there that
-/// cargo's probe passes over is a file whose contents are unknown, not an
-/// absence.
-fn no_config_candidate(dir: &Path) -> bool {
-    crate::cargo_config_strip::transaction::BASES
-        .iter()
-        .all(|name| {
-            matches!(
-                std::fs::symlink_metadata(dir.join(name)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound
-            )
-        })
 }
 
 /// Keep the root digest in its historical format. Record the include tree
 /// separately so older stamps still compare on the root config they recorded.
 fn record_config(
-    console: &ConsoleSession,
     fields: &mut BTreeMap<String, String>,
     location: &rustflags::ConfigLocation,
     key: &str,
 ) {
-    let Some(path) = location.file() else {
+    if location.file().is_none() {
         return;
-    };
+    }
     // The root digest and the include tree come from one read of each file,
     // the one the compiler probe's chain was built from, so an edit between
-    // them cannot pair an old root with a new tree. When the tree cannot be
-    // read, the root is still digested on its own; that fallback reopens the
-    // root, the one reading not shared, since a tree that failed holds no
-    // bytes of it.
-    match location.texts() {
-        Ok(files) => {
-            if let Some((_, root)) = files.first() {
-                fields.insert(
-                    key.to_owned(),
-                    preflight::bytes_digest(root.as_bytes()).to_string(),
-                );
-            }
-            let digest = config_tree_digest(&files, location.dir());
-            fields.insert(format!("{key}_include_tree"), format!("{digest:032x}"));
-        }
-        Err(error) => {
-            if let Ok(digest) = preflight::compute_file_digest(path) {
-                fields.insert(key.to_owned(), digest.to_string());
-            }
-            console.warn(&format!(
-                "crit: could not record the include tree for {}: {error}",
-                crate::output::path(path)
-            ));
-        }
+    // them cannot pair an old root with a new tree. A capture has already
+    // refused a tree that cannot be read ([`check_criterion_home`]).
+    let Ok(files) = location.texts() else {
+        return;
+    };
+    if let Some((_, root)) = files.first() {
+        fields.insert(
+            key.to_owned(),
+            preflight::bytes_digest(root.as_bytes()).to_string(),
+        );
     }
+    let digest = config_tree_digest(&files, location.dir());
+    fields.insert(format!("{key}_include_tree"), format!("{digest:032x}"));
 }
 
 fn config_tree_digest(files: &[(&Path, &str)], dir: &Path) -> u128 {
@@ -619,6 +586,11 @@ mod tests {
             "[env]\nCRITERION_HOME = 'fills-a-hole'\n",
         )?;
         assert!(super::check_criterion_home(&root, env).is_ok());
+        for bad in ["include = ['missing.toml']", "[env]\nBAD = 1"] {
+            std::fs::write(root.join(".cargo/config.toml"), bad)?;
+            assert!(super::check_criterion_home(&root, env).is_err());
+            assert!(Stamp::capture(console, &root, env).is_err());
+        }
         Ok(())
     }
 
@@ -682,7 +654,6 @@ mod tests {
 
     #[test]
     fn cargo_config_stamp_uses_the_childs_physical_cwd() -> Result<(), crate::error::DevError> {
-        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::SCRATCH.dir("crit_stamp", "physical_config_cwd");
         let cwd = root.join("physical/build");
         let spelled = root.join("spelled");
@@ -705,13 +676,17 @@ mod tests {
         let mut stamp = empty();
         let env = EffectiveEnv::new(&[("CARGO_HOME", ""), ("HOME", "user")]);
         let observed = crate::rustflags::ConfigObservation::read(&build_root, env);
-        record_cargo_configs(console, &mut stamp.fields, &observed);
+        std::fs::remove_file(user_config.join("config.toml"))?;
+        std::fs::create_dir_all(build_root.join(".cargo"))?;
+        std::fs::write(build_root.join(".cargo/config"), "[build]")?;
+        record_cargo_configs(&mut stamp.fields, &observed);
 
-        for (key, dir) in [
-            ("cargo_config", user_config),
-            ("repo_cargo_config_d1", ancestor_config),
+        for (key, flag) in [
+            ("cargo_config", "user"),
+            ("repo_cargo_config_d1", "ancestor"),
         ] {
-            let digest = super::preflight::compute_file_digest(&dir.join("config.toml"))?;
+            let text = format!("[build]\nrustflags = ['--cfg={flag}']\n");
+            let digest = super::preflight::bytes_digest(text.as_bytes());
             assert_eq!(stamp.fields[key], digest.to_string(), "{key}");
         }
         assert_eq!(stamp.fields["repo_cargo_config_d0"], super::ABSENT);
@@ -720,7 +695,6 @@ mod tests {
 
     #[test]
     fn included_edits_and_optional_appearance_change_the_stamp() -> std::io::Result<()> {
-        let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::SCRATCH.dir("crit_stamp", "include_tree");
         let dir = root.join(".cargo");
         let shared = dir.join("shared");
@@ -734,12 +708,7 @@ mod tests {
         let capture = || {
             let mut stamp = empty();
             let location = crate::rustflags::ConfigLocation::read(dir.clone());
-            super::record_config(
-                console,
-                &mut stamp.fields,
-                &location,
-                "repo_cargo_config_d0",
-            );
+            super::record_config(&mut stamp.fields, &location, "repo_cargo_config_d0");
             stamp
         };
         let before = capture();

@@ -16,16 +16,6 @@
 These come from hunters who read the source and ran nothing. The examples are
 cases derived from the code, not observed failures.
 
-## VIS-003 - Litehtml can approve scores measured against different Chrome artifacts
-
-Reported from: deps-visual.
-
-**High.** The Chrome reference and approval sections of `docs/commands/visual.md` require the recorded reference to be the one scored and make artifact edits invalidate the reference. In `src/litehtml/reference.rs`, `inspect` opens and checks the files, then drops them and returns an ID. In `src/litehtml/cmd.rs`, `ensure_reference` retains only that ID and a directory. After the renderer runs, `score_fixture` reconstructs the two names. The pixel and element comparators open them independently with no digest comparison.
-
-Take a managed reference A. Replace its PNG with another valid PNG during rendering, leaving the marker alone. The run can score B's pixels and A's layout and store A's ID. Restore A before approval and `prepare_approval` sees a valid A with exactly the recorded ID. The HTML fingerprint does not cover the Chrome files. Even without restoration the live run can pass against invalid bytes. The global lock serializes brokkr writers, but an editor or a fixture checkout can change files independently. Pinning the directory only protects its location.
-
-Make a validated reference own the actual data used for comparison. Decode and parse from bounded snapshots whose digests were checked against the marker, including immediately after publication. A second pathname check after scoring still misses a replacement followed by restoration. Test by changing one leaf between inspection and comparison, then restoring it before the approval check. Either score the original pair or fail the item.
-
 ## VIS-004 - A stop during scoring can produce a completed run
 
 Reported from: deps-visual.
@@ -51,16 +41,6 @@ Reported from: deps-visual.
 Run a clean passing comparison at 12:10, correct the clock to 12:00 and complete another run of the same item with ERROR. Both status and approval still select the pass. With unchanged commit and inputs, approval can publish the older image or scores despite the newer failed result. This affects both stores and needs no concurrent writers.
 
 Give new runs a durable monotonic insertion order under the existing command lock. Preserve historical ordering explicitly during migration and use timestamps for display. Test equal and decreasing timestamps, an intervening incomplete run, and a newer completed error.
-
-## VIS-007 - Chrome and the pipeline can open different HTML files
-
-Reported from: deps-visual.
-
-**High.** The fixture path is supposed to identify the input both sides render. `run_fixture`, `inputs::fingerprint` and `run_pipeline` use the joined filesystem path. `src/litehtml/capture.js` passes it to `pathToFileURL`, which resolves dot segments lexically. Linux resolves a parent component after following the preceding symlink.
-
-For `link -> nested/dir` and `path = "link/../mail.html"`, the filesystem reads `nested/mail.html`. The URL points to the root's `mail.html`. If both exist, capture can succeed with the wrong document. The fingerprint checks only the former file. This case passes the fixture config validation and the existence check.
-
-Resolve the input consistently before handing it to either renderer. Preserve the intended base directory for relative resources when choosing how to handle a final symlink. Test with distinct text in those two files and verify the capture URL names the same input as the pipeline.
 
 ## VIS-008 - Rounding changes pass and regression decisions at inclusive boundaries
 

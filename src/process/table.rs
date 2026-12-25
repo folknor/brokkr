@@ -184,7 +184,16 @@ impl ProcStat {
 #[derive(Debug, Default)]
 pub struct ProcTable {
     rows: HashMap<Pid, ProcStat>,
-    incomplete: Option<String>,
+    gaps: Vec<Gap>,
+}
+
+/// One unexpected failure enumerating or reading a visible entry.
+#[derive(Debug)]
+pub(crate) struct Gap {
+    /// The entry whose row was not read. `None` when the listing itself
+    /// failed, which can hide any process.
+    pub(crate) pid: Option<Pid>,
+    pub(crate) reason: String,
 }
 
 impl ProcTable {
@@ -217,7 +226,7 @@ impl ProcTable {
         }
     }
 
-    fn from_entries(
+    pub(crate) fn from_entries(
         entries: impl IntoIterator<Item = io::Result<OsString>>,
         read_stat: impl Fn(Pid) -> io::Result<ProcStat>,
     ) -> Self {
@@ -226,9 +235,10 @@ impl ProcTable {
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(error) => {
-                    table
-                        .incomplete
-                        .get_or_insert_with(|| format!("cannot list /proc: {error}"));
+                    table.gaps.push(Gap {
+                        pid: None,
+                        reason: format!("cannot list /proc: {error}"),
+                    });
                     continue;
                 }
             };
@@ -244,11 +254,10 @@ impl ProcTable {
                     table.rows.insert(pid, stat);
                 }
                 Err(error) if ProcStat::is_missing(&error) => {}
-                Err(error) => {
-                    table.incomplete.get_or_insert_with(|| {
-                        format!("cannot read /proc/{}/stat: {error}", pid.get())
-                    });
-                }
+                Err(error) => table.gaps.push(Gap {
+                    pid: Some(pid),
+                    reason: format!("cannot read /proc/{}/stat: {error}", pid.get()),
+                }),
             }
         }
         table
@@ -258,7 +267,12 @@ impl ProcTable {
     /// Mount and namespace visibility can omit entries outright. Fork and
     /// exit can move processes between reads, including when this is `None`.
     pub(crate) fn incomplete(&self) -> Option<&str> {
-        self.incomplete.as_deref()
+        self.gaps.first().map(|gap| gap.reason.as_str())
+    }
+
+    /// Every such failure, for a caller that can tell which ones matter to it.
+    pub(crate) fn gaps(&self) -> &[Gap] {
+        &self.gaps
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&Pid, &ProcStat)> {
@@ -271,7 +285,8 @@ impl ProcTable {
 
     /// Descendants in preorder, with siblings oldest first and direct
     /// children at depth zero. Reverse the result for leaf-first signalling.
-    pub(crate) fn descendants(&self, root: Pid) -> Vec<(usize, &ProcStat)> {
+    /// The flag records whether the cap omitted any rows.
+    pub(crate) fn descendants(&self, root: Pid) -> (Vec<(usize, &ProcStat)>, bool) {
         let mut children = HashMap::<Pid, Vec<&ProcStat>>::new();
         for (&pid, stat) in &self.rows {
             if pid != root
@@ -286,7 +301,8 @@ impl ProcTable {
             if let Some(row) = row {
                 out.push((depth - 1, row));
                 if out.len() == MAX_DESCENDANTS {
-                    break;
+                    let truncated = !stack.is_empty() || children.contains_key(&pid);
+                    return (out, truncated);
                 }
             }
             // Each PID has only one row and each child list is consumed
@@ -301,7 +317,7 @@ impl ProcTable {
                 );
             }
         }
-        out
+        (out, false)
     }
 }
 

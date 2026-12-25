@@ -37,7 +37,7 @@ use std::time::Instant;
 use super::{
     Attempt, BenchArgs, Destination, Modules, Prepared, PreparedBench as Entry, Revisions, Target,
     admit_build, check_measurement, digest_inputs, find, host, iteration_container, not_run,
-    prepare, prepare_bench, publish_arm,
+    prepare, prepare_bench, prepare_pure, publish_arm,
 };
 use crate::bench::{lua, params, view};
 use crate::config::bench::Bench;
@@ -233,14 +233,11 @@ fn plan_invocation<'a>(
         detection.project_root.as_path(),
     );
     let config = std::sync::Arc::new(view.lua());
-    let entries = targets
+    let mut entries = targets
         .into_iter()
-        .map(|target| {
-            prepare_bench(console, target, &view, &config, |error| {
-                shared_params(error, &axis)
-            })
-        })
+        .map(|target| prepare_bench(console, target, &view, |error| shared_params(error, &axis)))
         .collect::<Result<Vec<_>, _>>()?;
+    prepare_pure(console, &mut entries, &config)?;
     let revisions = Revisions::resolve(console, args, detection)?;
     let commit_labels: Vec<_> = revisions
         .refs

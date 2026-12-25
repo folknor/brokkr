@@ -16,7 +16,6 @@
 use crate::output::ConsoleSession;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -154,32 +153,6 @@ pub(super) struct ResetTarget<'a> {
     cursor_error: Option<&'a host_trace::CursorStartError>,
 }
 
-/// The first other `.brokkr-iteration-` entry in the container, read
-/// through the pinned descriptor `container`, names compared as bytes;
-/// `None` once the listing is exhausted. A listing that fails, or an entry
-/// that does not read, is an error, never a pass.
-fn retained_iterations(
-    container: &OwnedFd,
-    own: &std::ffi::OsStr,
-) -> Result<Option<std::ffi::OsString>, String> {
-    use std::os::unix::ffi::OsStrExt as _;
-    let at = format!("/proc/self/fd/{}", container.as_raw_fd());
-    let entries = std::fs::read_dir(&at).map_err(|e| format!("cannot list the container: {e}"))?;
-    for entry in entries {
-        let name = entry
-            .map_err(|e| format!("cannot list the container: {e}"))?
-            .file_name();
-        if name != own
-            && name
-                .as_bytes()
-                .starts_with(crate::reservations::ITERATION_DIR_PREFIX.as_bytes())
-        {
-            return Ok(Some(name));
-        }
-    }
-    Ok(None)
-}
-
 /// Sync and trim the filesystem holding the iteration directory, which
 /// must be the admitted inode on the container's filesystem: what the reset
 /// record holds, completed or not. A refusal of brokkr's own (no cursor to
@@ -241,7 +214,7 @@ fn reset_iteration(
     // Blocks another iteration's directory still holds are not free to
     // trim: a reset over them would not be the reset it records.
     let own = at.dir.file_name().unwrap_or_default();
-    match retained_iterations(&container.dir, own) {
+    match crate::reservations::retained_iteration(&container.dir, own) {
         Err(why) => return refuse(why),
         Ok(Some(retained)) => {
             return refuse(format!(
@@ -484,7 +457,6 @@ fn open_resources(
     crate::output::with_absolute_paths(|| {
         crate::disk_gate::check_paths(console, &[("bench iteration storage", container)])
     })?;
-    std::fs::create_dir_all(container)?;
     Resources::open(console, container, inputs, inputs_held)
 }
 

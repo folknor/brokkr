@@ -288,12 +288,7 @@ fn sweep_env(
     root: &Path,
     sweep: &PlannedSweep,
 ) -> Result<Vec<(String, String)>, DevError> {
-    let brokkr_env = if sweep.target_location().is_isolated() {
-        let dir = crate::build::project_info(console, root)?.target_dir;
-        crate::build_purpose::environment::sweep_cargo_env(sweep, &dir, &[])?
-    } else {
-        Vec::new()
-    };
+    let brokkr_env = crate::build_purpose::environment::sweep_cargo_env(console, root, sweep)?;
     Ok(crate::build_purpose::environment::merged_env(
         &sweep.env,
         &brokkr_env,

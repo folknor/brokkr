@@ -122,6 +122,7 @@ fn hold_and_run(
             run_log: None,
         },
     )?;
+    crate::stray::reap_after_lock(console, build_root.as_path());
     run_under(console, argv, cwd, &lock, signals)
 }
 

@@ -330,7 +330,8 @@ fn run_arms(
         detection.project_root.as_path(),
     );
     let config = Arc::new(view.lua());
-    let mut entry = prepare_bench(console, target, &view, &config, |error| error)?;
+    let mut entry = prepare_bench(console, target, &view, |error| error)?;
+    prepare_pure(console, std::slice::from_mut(&mut entry), &config)?;
     let bench = entry.bench;
     let name = &bench.name;
     let container = iteration_container(console, detection, &hostname)?;
@@ -811,7 +812,6 @@ fn prepare_bench<'a>(
     console: &ConsoleSession,
     Target { bench, given }: Target<'a>,
     view: &view::View,
-    config: &Arc<lua::Value>,
     bind_error: impl FnOnce(DevError) -> DevError,
 ) -> Result<PreparedBench<'a>, DevError> {
     let mut arms = params::bind(bench, &given, view).map_err(bind_error)?;
@@ -819,7 +819,7 @@ fn prepare_bench<'a>(
     require_validation(bench, &frozen.script)?;
     let labels = params::arm_labels(&arms);
     resolve_flags(bench, &mut arms, &labels)?;
-    let mut entry = PreparedBench {
+    Ok(PreparedBench {
         bench,
         given,
         frozen,
@@ -827,57 +827,59 @@ fn prepare_bench<'a>(
         trims: vec![false; arms.len()],
         arms,
         labels,
-    };
-    entry.prepare_pure(console, config)?;
-    Ok(entry)
+    })
 }
 
-impl PreparedBench<'_> {
-    /// Run each pure hook across all arms before advancing to the next one.
-    fn prepare_pure(
-        &mut self,
-        console: &ConsoleSession,
-        config: &Arc<lua::Value>,
-    ) -> Result<(), DevError> {
-        let script = &self.frozen.script;
-        let guard = crate::shutdown::SigtermGuard::install(console);
-        let ran = (|| {
-            for hook in pure_hooks(script) {
-                let mut refusals = Vec::new();
-                for (index, bound) in self.arms.iter().enumerate() {
+/// Finish each pure phase across the invocation before advancing.
+fn prepare_pure(
+    console: &ConsoleSession,
+    entries: &mut [PreparedBench<'_>],
+    config: &Arc<lua::Value>,
+) -> Result<(), DevError> {
+    let guard = crate::shutdown::SigtermGuard::install(console);
+    let ran = (|| {
+        for hook in PURE_HOOKS {
+            let mut refusals = Vec::new();
+            for entry in &mut *entries {
+                let script = &entry.frozen.script;
+                if !pure_hooks(script).any(|declared| declared == hook) {
+                    continue;
+                }
+                for (index, bound) in entry.arms.iter().enumerate() {
                     if crate::shutdown::should_unwind() {
                         return Err(DevError::Interrupted);
                     }
                     let ran = pure_hook(console, hook, script, bound, config);
-                    self.validated[index].extend(ran.modules);
+                    entry.validated[index].extend(ran.modules);
                     if let lua::HookOutcome::Decided(trim) = ran.outcome {
-                        self.trims[index] = trim;
+                        entry.trims[index] = trim;
                     }
                     judge(
                         hook,
-                        &shown(&self.bench.name, &self.labels[index]),
+                        &shown(&entry.bench.name, &entry.labels[index]),
                         ran.outcome,
                         &mut refusals,
                     )?;
                 }
-                settle((), refusals)?;
             }
-            Ok(())
-        })();
-        if guard.leave() {
-            return Err(DevError::Interrupted);
+            settle((), refusals)?;
         }
-        ran
+        Ok(())
+    })();
+    if guard.leave() {
+        return Err(DevError::Interrupted);
     }
+    ran
 }
 
-fn pure_hooks(script: &lua::Script) -> impl Iterator<Item = lua::Hook> {
-    [
-        script.has_validate().then_some(lua::Hook::Validate),
-        script.has_fstrim().then_some(lua::Hook::Fstrim),
-    ]
-    .into_iter()
-    .flatten()
+const PURE_HOOKS: [lua::Hook; 2] = [lua::Hook::Validate, lua::Hook::Fstrim];
+
+fn pure_hooks(script: &lua::Script) -> impl Iterator<Item = lua::Hook> + '_ {
+    PURE_HOOKS.into_iter().filter(move |hook| match hook {
+        lua::Hook::Validate => script.has_validate(),
+        lua::Hook::Fstrim => script.has_fstrim(),
+        lua::Hook::Preflight => false,
+    })
 }
 
 fn pure_hook(
@@ -980,22 +982,29 @@ fn prepare(
         let sinces: Vec<_> = (0..revisions.commits.len())
             .map(|index| revisions.since(index))
             .collect();
+        let mut refusals = Vec::new();
         for &(b, k) in needed {
             let entry = &entries[b];
+            let name = if revisions.refs.len() > 1 {
+                format!("{} at {}", entry.bench.name, revisions.refs[k])
+            } else {
+                entry.bench.name.clone()
+            };
             let mut found = preflight_arms(
                 console,
-                entry,
+                (&name, entry),
                 config,
                 detection,
                 &sinces[k],
                 inputs_held.as_ref(),
+                &mut refusals,
             )?;
             for (found, validated) in found.iter_mut().zip(&entry.validated) {
                 found.extend(validated.iter().cloned());
             }
             modules.insert((b, k), found);
         }
-        Ok::<_, DevError>((modules, sinces))
+        settle((modules, sinces), refusals)
     })();
     if guard.leave() {
         return Err(DevError::Interrupted);
@@ -1220,24 +1229,22 @@ fn dry_run(
 /// for, which that arm's document records.
 fn preflight_arms(
     console: &ConsoleSession,
-    entry: &PreparedBench<'_>,
+    (name, entry): (&str, &PreparedBench<'_>),
     config: &Arc<lua::Value>,
     detection: &Detection,
     since: &host::Since,
     inputs_held: Option<&Arc<crate::reservations::ReadHold>>,
+    refusals: &mut Vec<String>,
 ) -> Result<Vec<BTreeSet<String>>, DevError> {
     let PreparedBench {
-        bench,
         frozen,
         arms,
         labels,
         ..
     } = entry;
-    let name = &bench.name;
     if !frozen.script.has_preflight() {
         return Ok(vec![BTreeSet::new(); arms.len()]);
     }
-    let mut refusals = Vec::new();
     let mut modules = Vec::with_capacity(arms.len());
     for (index, bound) in arms.iter().enumerate() {
         if crate::shutdown::should_unwind() {
@@ -1253,14 +1260,10 @@ fn preflight_arms(
         };
         let (ran, _) = preparation_hook(console, lua::Hook::Preflight, &frozen.script, bound, host);
         modules.push(ran.modules);
-        judge(
-            lua::Hook::Preflight,
-            &shown(name, &labels[index]),
-            ran.outcome,
-            &mut refusals,
-        )?;
+        let label = shown(name, &labels[index]);
+        judge(lua::Hook::Preflight, &label, ran.outcome, refusals)?;
     }
-    settle(modules, refusals)
+    Ok(modules)
 }
 
 /// Live builds must start at the commit frozen for the invocation.
@@ -1402,24 +1405,25 @@ fn describe(
             line.push_str(&format!(": {help}"));
         }
         lines.push(line);
-        match params::values_for(bench, given, view, name) {
-            None => {}
-            Some(Ok(paths)) => {
-                let several = paths.len() > 1;
-                for listed in paths {
-                    let under = if several {
-                        format!(" under {}", listed.path)
-                    } else {
-                        String::new()
-                    };
-                    lines.push(match (listed.keys.is_empty(), &listed.host) {
-                        (true, Some(host)) => format!("      no keys{under} on {host}"),
-                        (true, None) => format!("      no keys{under}"),
-                        (false, _) => format!("      keys{under}: {}", listed.keys.join(", ")),
-                    });
+        if let Some(paths) = params::values_for(bench, given, view, name) {
+            let several = paths.len() > 1;
+            for listing in paths {
+                match listing {
+                    Err(why) => lines.push(format!("      keys unknown: {why}")),
+                    Ok(listed) => {
+                        let under = if several {
+                            format!(" under {}", listed.path)
+                        } else {
+                            String::new()
+                        };
+                        lines.push(match (listed.keys.is_empty(), &listed.host) {
+                            (true, Some(host)) => format!("      no keys{under} on {host}"),
+                            (true, None) => format!("      no keys{under}"),
+                            (false, _) => format!("      keys{under}: {}", listed.keys.join(", ")),
+                        });
+                    }
                 }
             }
-            Some(Err(why)) => lines.push(format!("      keys unknown: {why}")),
         }
     }
     console.bench_msg(&lines.join("\n"));

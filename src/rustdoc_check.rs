@@ -467,6 +467,46 @@ mod tests {
     }
 
     #[test]
+    fn inferred_and_reported_pages_use_the_lane_root() {
+        let console = &crate::output::ConsoleSession::new();
+        let root = crate::test_scratch::SCRATCH.dir("rustdoc_check", "lane_root");
+        let ambient = root.join("ambient/doc/sample_doc/index.html");
+        let lane = root.join("lane");
+        let page = lane.join("doc/sample_doc/index.html");
+        fs::create_dir_all(ambient.parent().expect("lane stamp fixture"))
+            .expect("lane stamp fixture");
+        fs::create_dir_all(lane.join("doc")).expect("lane stamp fixture");
+        fs::write(&ambient, PLACEHOLDER).expect("lane stamp fixture");
+        let before = fs::metadata(&ambient)
+            .expect("lane stamp fixture")
+            .modified()
+            .expect("lane stamp fixture");
+        let started = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        stamp_outputs(console, DOC_ARTIFACT, &lane, None, started);
+        assert_eq!(
+            fs::read_to_string(&page).expect("lane stamp fixture"),
+            PLACEHOLDER
+        );
+        let later = started + Duration::from_secs(30);
+        let reported = DOC_ARTIFACT.replace("[]", &serde_json::json!([page, ambient]).to_string());
+        stamp_outputs(console, &reported, &lane, None, later);
+        assert_eq!(
+            fs::metadata(&page)
+                .expect("lane stamp fixture")
+                .modified()
+                .expect("lane stamp fixture"),
+            later
+        );
+        assert_eq!(
+            fs::metadata(&ambient)
+                .expect("lane stamp fixture")
+                .modified()
+                .expect("lane stamp fixture"),
+            before
+        );
+    }
+
+    #[test]
     fn a_stamp_creates_a_missing_page_and_preserves_an_existing_page() {
         let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::SCRATCH.dir("rustdoc_check", "stamp_page");

@@ -491,7 +491,7 @@ pub(super) fn parse_install_steps(
     let mut steps = Vec::with_capacity(raw.len());
     for entry in raw {
         let name = entry.name;
-        if name.trim().is_empty() {
+        if !crate::install_step::valid_step_name(&name) {
             return Err(DevError::Config("[[install]] has a blank name.".into()));
         }
         if !seen.insert(name.clone()) {

@@ -375,7 +375,39 @@ fn run_sequential_resolutions(
     tap: &LaneTap,
 ) -> Result<bool, DevError> {
     let mut all_passed = true;
-    for run in attempt.runs() {
+    // Doc-only and unattributed runs have no binary inventory to replay.
+    let selections = if let Some(lane) = prepared
+        && lane.unavailable.is_none()
+        && !lane.resolutions.is_empty()
+    {
+        attempt
+            .runs()
+            .iter()
+            .map(|run| {
+                lane.resolutions
+                    .iter()
+                    .find(|r| r.resolution == run.resolution)
+                    .map(|r| r.selection.clone())
+            })
+            .collect()
+    } else {
+        let forwarded = ForwardedArgs::parse(extra_args);
+        let defaults = super::selection::serial_target_args(sweep, flags.0, &forwarded);
+        super::prepare::lane_selections(
+            console,
+            project_root,
+            sweep,
+            attempt,
+            &forwarded,
+            env,
+            &defaults,
+            super::prepare::Untargeted::Skip,
+        )?
+    };
+    for (run, selection) in attempt.runs().iter().zip(selections) {
+        let Some(selection) = selection else {
+            continue;
+        };
         let resolution = run.resolution.clone();
         // A derived carrier runs exactly the resolutions that owe doctests: a
         // package-mode lane's bin-only package has no library for `--doc`,
@@ -424,8 +456,7 @@ fn run_sequential_resolutions(
             extra_args,
             &env.env,
             owners,
-            &env.config_args,
-            flags.0,
+            &selection,
             flags.1,
             flags.2,
             timings.as_deref_mut(),

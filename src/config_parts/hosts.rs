@@ -242,7 +242,7 @@ pub struct Dataset {
     /// delivery is two `.csv.zst` archives beside three JSON descriptors, and
     /// the consuming CLI takes the directory), and a pin that could only name
     /// one file inside it would leave the real input unpinned while reading as
-    /// verified. See [`crate::preflight::cached_path_digest`].
+    /// verified. See [`crate::preflight::digest::cached_path_digest`].
     ///
     /// This is not a substitute for the run's own content verification, which
     /// asks a different question - whether the data is what the ledger says.

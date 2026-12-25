@@ -439,6 +439,15 @@ a mount, it retains the lease and can retry after the mount is removed.
 Private paths in version 1 and version 2 records can still be reclaimed by
 path when the record has no inode identity.
 
+Before trimming, brokkr checks the container for other iteration names,
+then for populated staging directories. A cleanup that moves a tree
+between checks leaves it visible under the staging name. Empty stages left
+by interrupted allocation allow trimming.
+
+Under the serial flock, iteration admission checks each missing container
+component as a write against the reservation inventory before creating any
+directories. An existing shared container needs no write claim of its own.
+
 Before a run and again when opening each iteration, the runner checks the
 resolved container against the project's state root (`.brokkr/`). It follows
 existing symlinks before later `..` components and treats absent names as

@@ -311,8 +311,18 @@ exited or left the tree is reachable only through the record.
 Hard kill retains descendant identities before signalling recorded children.
 It includes those identities in the first of two fresh sweeps, even if they
 reparent. It discards a walk if the holder's pidfd reports exit during the
-scan. It reports descendant signalling errors after attempting the remaining
-targets.
+scan. It checks each new parent link again with the parent pinned and skips
+a branch whose link it can't confirm.
+
+Hard kill attempts the remaining targets and exits 1 for an incomplete scan
+or a descendant signalling error. A scan is incomplete when something it
+could not read may have hidden part of the holder's tree: the holder's own
+row, a failed `/proc` listing, a parent that exited during the check, or an
+unreadable process that brokkr can't show to be another user's. Another
+user's unreadable process gets one line in the output and doesn't fail the
+kill, since a `hidepid` mount can refuse all of them. If brokkr can't verify a
+retained target at delivery, it reports failure unless it can prove the
+generation has gone.
 
 A cooperative stop refuses new work before its fork or just before exec.
 A child that passed the last check may start just after the stop, and the
@@ -623,12 +633,15 @@ points:
 
 - During a stalled compile-lease drain, it reaps Cargo-family processes with
   a visible share of the host-wide compile lease.
-- After a fresh hold, it reaps Cargo-family processes holding a Cargo
+- Under the hold, it reaps Cargo-family processes holding a Cargo
   directory lock, and running build scripts, in the command's known build
   directories. That is the isolated worktree target when there is one,
   otherwise the first of `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR` and
   `<build root>/target`, plus `CARGO_BUILD_BUILD_DIR` when set. A Cargo
-  configuration file's target directory isn't consulted.
+  configuration file's target directory isn't consulted for live builds.
+  Each historical checkout gets its own reap before use. Starting inside a
+  slot uses the same verified target. Live builds skip the nested
+  `brokkr-worktrees` directory.
 
 A cargo elsewhere on the host, or a rustc left running by a dead cargo, is
 not reaped automatically. Use `brokkr strays --kill` for those.
@@ -638,7 +651,8 @@ and a bounded sample of command and starter names. Failed deliveries include
 a sample of PIDs and reasons. The reap follows these rules:
 
 - This brokkr, its ancestors and its descendants are always spared, as is
-  work owned by a verified lock holder.
+  work owned by a verified lock holder. A matching launch token protects
+  the process and its descendants even after the launching parent exits.
 - rust-analyzer itself is never killed, nor are the process trees of `cargo
   metadata` and formatters (`cargo fmt`, `cargo-fmt`): they take no build
   lock and compile nothing.
@@ -648,7 +662,7 @@ a sample of PIDs and reasons. The reap follows these rules:
   reap still acts on the candidates whose ancestry and identity it can
   verify.
 
-A second reap at the same point kills orphaned test processes. These are
+A separate reap on each fresh hold kills orphaned test processes. These are
 tests left running by a brokkr that died without a handler (the OOM killer).
 The reap finds them by the run token every test child has, not by name.
 It signals leaves first and rescans for survivors before removing each

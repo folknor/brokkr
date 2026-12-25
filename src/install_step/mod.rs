@@ -35,6 +35,11 @@ use fs::Dir;
 use registry::{DirId, Owner, Registry};
 use tree::Observed;
 
+/// Configured steps and stored receipts share the same name contract.
+pub(crate) fn valid_step_name(name: &str) -> bool {
+    !name.trim().is_empty()
+}
+
 /// The project side of an install: its steps and where they resolve.
 pub struct Steps<'a> {
     pub steps: &'a [InstallStep],

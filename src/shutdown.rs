@@ -48,6 +48,7 @@
 //! fresh hold (`crate::test_orphans`).
 
 use crate::output::ConsoleSession;
+use std::collections::HashSet;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
@@ -1043,26 +1044,112 @@ pub(crate) struct Descendant {
     pub(crate) leads_group: bool,
 }
 
-/// Processes whose parent chains reach `root`, in child-before-parent order.
-/// Identity and group both come from the same census. `root` is excluded.
-pub(crate) fn descendants(root: crate::process::ProcIdentity) -> io::Result<Vec<Descendant>> {
+/// What one walk of the tree found, and what it could not see. Each reason is
+/// the first of its kind.
+#[derive(Default)]
+pub(crate) struct Census {
+    pub(crate) targets: Vec<Descendant>,
+    /// Why a process beneath the root can be missing from `targets`.
+    pub(crate) incomplete: Option<String>,
+    /// A row that could not be read and belongs to another user. `hidepid`
+    /// refuses all of those for good, so counting them against the tree would
+    /// fail every hard kill on such a host. One that is beneath the root, a
+    /// setuid child, is past brokkr's reach whether it is seen or not.
+    pub(crate) foreign: Option<String>,
+}
+
+/// The processes beneath `root`. `known` holds the ones an earlier census
+/// already placed there: they stay in the tree though a parent killed since
+/// then no longer confirms the link.
+pub(crate) fn descendants(
+    root: crate::process::ProcIdentity,
+    known: &HashSet<crate::process::ProcIdentity>,
+) -> io::Result<Census> {
     let snapshot = crate::process::ProcTable::snapshot()?;
+    Ok(census(
+        root,
+        &snapshot,
+        |pid| {
+            use std::os::unix::fs::MetadataExt as _;
+            // SAFETY: geteuid has no preconditions.
+            let own = unsafe { libc::geteuid() };
+            std::fs::metadata(format!("/proc/{}", pid.get())).is_ok_and(|meta| meta.uid() != own)
+        },
+        |parent, child| {
+            if known.contains(&child) {
+                return Ok(true);
+            }
+            crate::process::is_child_of(parent, child)
+        },
+    ))
+}
+
+/// Preorder lets a rejected edge exclude its entire branch, while every
+/// independent branch still gets a turn. `foreign` answers only for a row it
+/// can prove is another user's: a process that vanished since the snapshot
+/// may have connected a branch.
+fn census(
+    root: crate::process::ProcIdentity,
+    snapshot: &crate::process::ProcTable,
+    foreign: impl Fn(crate::process::Pid) -> bool,
+    mut verify: impl FnMut(
+        crate::process::ProcIdentity,
+        crate::process::ProcIdentity,
+    ) -> io::Result<bool>,
+) -> Census {
+    let mut result = Census::default();
+    for gap in snapshot.gaps() {
+        let reason = if gap.pid.is_some_and(&foreign) {
+            &mut result.foreign
+        } else {
+            &mut result.incomplete
+        };
+        reason.get_or_insert_with(|| gap.reason.clone());
+    }
     if snapshot
         .get(root.pid())
         .map(crate::process::ProcStat::identity)
         != Some(root)
     {
-        return Ok(Vec::new());
+        result
+            .incomplete
+            .get_or_insert_with(|| format!("missing or changed root PID {}", root.pid().get()));
+        return result;
     }
-    Ok(snapshot
-        .descendants(root.pid())
-        .into_iter()
-        .rev()
-        .map(|(_, stat)| Descendant {
-            identity: stat.identity(),
-            leads_group: stat.group() == Some(stat.identity().pid()),
-        })
-        .collect())
+    let (rows, truncated) = snapshot.descendants(root.pid());
+    if truncated {
+        result
+            .incomplete
+            .get_or_insert_with(|| "descendant limit reached".to_owned());
+    }
+    let mut path = vec![root];
+    for (depth, stat) in rows {
+        path.truncate(depth + 1);
+        let Some(&parent) = path.get(depth) else {
+            continue;
+        };
+        let identity = stat.identity();
+        if !parent.could_have_forked(identity) {
+            continue;
+        }
+        match verify(parent, identity) {
+            Ok(true) => {
+                path.push(identity);
+                result.targets.push(Descendant {
+                    identity,
+                    leads_group: stat.group() == Some(identity.pid()),
+                });
+            }
+            Ok(false) => {}
+            Err(error) => {
+                result.incomplete.get_or_insert_with(|| {
+                    format!("verify parent of PID {}: {error}", identity.pid().get())
+                });
+            }
+        }
+    }
+    result.targets.reverse();
+    result
 }
 
 /// SIGKILL a retained census in descendant-before-parent order. Each signal
@@ -1073,11 +1160,19 @@ pub(crate) fn signal_descendants(
     targets: impl IntoIterator<Item = crate::process::ProcIdentity>,
     mut report_failure: impl FnMut(crate::process::ProcIdentity, io::Error),
 ) -> usize {
+    use crate::process::Delivery;
+
     let mut killed = 0usize;
     for identity in targets {
         match crate::process::kill_verified(identity, libc::SIGKILL) {
-            Ok(crate::process::Delivery::Signalled) => killed += 1,
-            Ok(crate::process::Delivery::Exited | crate::process::Delivery::Unverified) => {}
+            Ok(Delivery::Signalled) => killed += 1,
+            Ok(Delivery::Exited) => {}
+            Ok(Delivery::Unverified) => {
+                report_failure(
+                    identity,
+                    io::Error::other("could not verify process identity"),
+                );
+            }
             Err(error) => report_failure(identity, error),
         }
     }
@@ -1098,8 +1193,11 @@ pub(crate) fn kill_descendants(root: u32) -> usize {
     if row.identity().pid().get() != root {
         return 0;
     }
-    descendants(row.identity()).map_or(0, |targets| {
-        signal_descendants(targets.into_iter().map(|row| row.identity), |_, _| {})
+    descendants(row.identity(), &HashSet::new()).map_or(0, |census| {
+        signal_descendants(
+            census.targets.into_iter().map(|row| row.identity),
+            |_, _| {},
+        )
     })
 }
 
@@ -1107,6 +1205,106 @@ pub(crate) fn kill_descendants(root: u32) -> usize {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    fn tree(rows: &[(u32, u32, u64)]) -> crate::process::ProcTable {
+        let entries = rows
+            .iter()
+            .map(|(pid, _, _)| Ok(std::ffi::OsString::from(pid.to_string())));
+        crate::process::ProcTable::from_entries(entries, |pid| {
+            let &(number, parent, start) = rows.iter().find(|row| row.0 == pid.get()).unwrap();
+            if start == 0 {
+                return Err(io::Error::other("injected stat error"));
+            }
+            Ok(crate::process::ProcStat::parse(&format!(
+                "{number} (worker) S {parent} 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 {start} 0 0"
+            ))
+            .unwrap())
+        })
+    }
+
+    #[test]
+    fn later_reparenting_cannot_repair_a_lost_first_scan() {
+        let later = tree(&[(1, 0, 10), (3, 0, 20)]);
+        let root = later
+            .get(crate::process::Pid::new(1).unwrap())
+            .unwrap()
+            .identity();
+        let first = tree(&[(1, 0, 0), (2, 1, 15), (3, 2, 20)]);
+        let scans =
+            [&first, &later, &later].map(|table| census(root, table, |_| false, |_, _| Ok(true)));
+        assert!(scans.iter().all(|scan| scan.targets.is_empty()));
+        assert!(
+            scans[0]
+                .incomplete
+                .as_deref()
+                .unwrap()
+                .contains("/proc/1/stat")
+        );
+        assert!(scans[1].incomplete.is_none());
+
+        let partial = tree(&[(1, 0, 10), (2, 1, 0), (3, 2, 20), (4, 1, 25)]);
+        let scan = census(root, &partial, |_| false, |_, _| Ok(true));
+        assert!(scan.incomplete.is_some());
+        assert_eq!(scan.targets.len(), 1);
+        assert_eq!(scan.targets[0].identity.pid().get(), 4);
+    }
+
+    /// Another user's unreadable row is reported without costing the census
+    /// its completeness, and does not hide one that does.
+    #[test]
+    fn only_a_gap_that_could_reach_the_tree_makes_a_census_incomplete() {
+        let elsewhere = tree(&[(1, 0, 10), (2, 1, 15), (7, 0, 0)]);
+        let root = elsewhere
+            .get(crate::process::Pid::new(1).unwrap())
+            .unwrap()
+            .identity();
+        let foreign = |pid: crate::process::Pid| pid.get() == 7;
+        let scan = census(root, &elsewhere, foreign, |_, _| Ok(true));
+        assert!(scan.incomplete.is_none());
+        assert!(scan.foreign.as_deref().unwrap().contains("/proc/7/stat"));
+        assert_eq!(scan.targets.len(), 1);
+
+        let both = tree(&[(1, 0, 10), (7, 0, 0), (8, 0, 0)]);
+        let scan = census(root, &both, foreign, |_, _| Ok(true));
+        assert!(scan.incomplete.as_deref().unwrap().contains("/proc/8/stat"));
+
+        let entries = [Err(io::Error::other("listing failed")), Ok("1".into())];
+        let unlisted = crate::process::ProcTable::from_entries(entries, |_| {
+            Ok(elsewhere.get(root.pid()).unwrap().clone())
+        });
+        let scan = census(root, &unlisted, |_| true, |_, _| Ok(true));
+        assert!(
+            scan.incomplete
+                .as_deref()
+                .unwrap()
+                .contains("listing failed")
+        );
+    }
+
+    #[test]
+    fn ancestry_requires_a_current_link_even_for_equal_ticks() {
+        for (start, linked, expected) in [(30, true, 1), (20, false, 1), (20, true, 3)] {
+            let table = tree(&[(1, 0, 10), (2, 1, start), (3, 2, 20), (4, 3, 40)]);
+            let root = table
+                .get(crate::process::Pid::new(1).unwrap())
+                .unwrap()
+                .identity();
+            let scan = census(
+                root,
+                &table,
+                |_| false,
+                |parent, _| {
+                    if parent.pid().get() == 2 {
+                        assert_eq!(start, 20);
+                        return Ok(linked);
+                    }
+                    Ok(true)
+                },
+            );
+            assert_eq!(scan.targets.len(), expected);
+            assert_eq!(scan.targets.last().unwrap().identity.pid().get(), 2);
+        }
+    }
 
     #[test]
     fn failed_mapping_retains_errno_and_can_be_retried_after_a_stop() {
@@ -1230,8 +1428,12 @@ mod tests {
                 .unwrap()
                 .identity()
         };
-        let found = descendants(identity_of(grandparent)).unwrap();
-        let mine = found.iter().find(|d| d.identity.pid().get() == me).unwrap();
+        let found = descendants(identity_of(grandparent), &HashSet::new()).unwrap();
+        let mine = found
+            .targets
+            .iter()
+            .find(|d| d.identity.pid().get() == me)
+            .unwrap();
         assert_eq!(
             Some(mine.identity.start()),
             crate::process::proc_starttime(me),
@@ -1245,8 +1447,9 @@ mod tests {
             .unwrap()
             .identity();
         assert!(
-            !descendants(root)
+            !descendants(root, &HashSet::new())
                 .unwrap()
+                .targets
                 .iter()
                 .any(|d| d.identity.pid().get() == me)
         );

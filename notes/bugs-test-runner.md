@@ -350,3 +350,14 @@ branch of `run_iteration` supplies the same timing sink to `run_one` as
 the direct branch. Valid rustdoc start/result events reach that sink.
 The help also omits the pre-build refusal of `--timeout` when any eligible
 sweep is doc-only, as does the timeout section of the command manual.
+
+## TST-020 - A bench rounds test fails while a real server is running
+
+Reported from: a reviewer.
+
+`rounds_report_every_refusing_bench_and_commit` in
+`src/bench/runner/run_tests.rs` reaches the check for live serves, which reads
+the host's real serve registry. With a `brokkr serve` generation up on the
+machine, the test fails for a reason unrelated to what it covers. Isolate the
+serve state it reads, and check the neighbouring runner tests for the same
+dependency.

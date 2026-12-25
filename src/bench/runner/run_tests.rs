@@ -1013,6 +1013,89 @@ fn alloc_runs_profile_with_their_alloc_features() {
     );
 }
 
+#[test]
+fn rounds_report_every_refusing_bench_and_commit() {
+    let console = &ConsoleSession::new();
+    let _serial = crate::test_scratch::process_global_lock();
+    let body = r#"
+project = "rounds-refusals"
+[bench.a]
+script = """
+function validate() fail("bad a") end
+function bench() end"""
+[bench.b]
+script = """
+function validate() fail("bad b") end
+function bench() end"""
+[bench.c]
+script = """
+function preflight() fail("bad commit") end
+function bench() end"""
+"#;
+    let fixture = Fixture::with_files(console, "rounds-refusals", &[("brokkr.toml", body)]);
+    git(
+        console,
+        &fixture.root,
+        &["commit", "--allow-empty", "-m", "second"],
+    );
+    for (name, commits, reasons) in [
+        ("a,b", vec![], ["bad a", "bad b"]),
+        ("c", vec!["HEAD", "HEAD~1"], ["bad commit", "bad commit"]),
+    ] {
+        let capture = LogCapture::open(console, name);
+        let args = BenchArgs {
+            name: Some(name.to_owned()),
+            commits: commits.into_iter().map(str::to_owned).collect(),
+            iterations: None,
+            deadline: None,
+            rounds: std::num::NonZeroU32::new(1),
+            versus: None,
+            hotpath: false,
+            alloc: false,
+            params: Vec::new(),
+            dry_run: false,
+            test: false,
+            replay: None,
+        };
+        let invocation = crate::run_invocation::RunInvocation::from_argv(vec![
+            "brokkr".to_owned(),
+            "bench".to_owned(),
+            name.to_owned(),
+        ]);
+        let hold = crate::lockfile::test_hold(
+            console,
+            &fixture.detection.project_root,
+            &fixture.detection.build_root,
+        );
+        let result = args
+            .request(&fixture.detection.config.benches)
+            .and_then(|request| request.run(console, &fixture.detection, &invocation, Some(&hold)));
+        let Err(DevError::Preflight(errors)) = result else {
+            panic!("expected the hook refusals");
+        };
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        if name == "c" {
+            assert!(
+                errors.iter().any(|line| line.contains(" at HEAD:")),
+                "{errors:?}"
+            );
+            assert!(
+                errors.iter().any(|line| line.contains(" at HEAD~1:")),
+                "{errors:?}"
+            );
+        }
+        for reason in reasons {
+            assert!(
+                errors.iter().any(|error| error.contains(reason)),
+                "{errors:?}"
+            );
+        }
+        assert!(!capture.text().contains("cargo build"));
+        drop(capture);
+    }
+    assert!(fixture.stored().is_empty());
+}
+
 /// A preflight runs for every arm before anything is built: one arm's
 /// refusal refuses the invocation whole, every refusing arm named, nothing
 /// built and nothing stored; when every arm passes, the arms run as ever.

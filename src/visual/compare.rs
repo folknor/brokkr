@@ -244,14 +244,14 @@ fn padded_row(image: &DecodedPng, y: usize) -> impl Iterator<Item = [u8; 4]> + '
 pub(crate) fn compare_pixels(
     console: &ConsoleSession,
     pipeline_png: &Path,
-    reference_png: &Path,
+    reference_png: &[u8],
     diff_output: &Path,
     fuzz_percent: u8,
 ) -> Result<PixelDiffResult, DevError> {
     compare_decoded(
         console,
         &decode_png(pipeline_png)?,
-        &decode_png(reference_png)?,
+        &decode_png_reader(std::io::Cursor::new(reference_png), Path::new("chrome.png"))?,
         diff_output,
         fuzz_percent,
     )

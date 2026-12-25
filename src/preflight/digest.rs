@@ -279,7 +279,21 @@ pub fn cached_path_digest(
     project_root: &Path,
     version: TreeDigestVersion,
 ) -> Result<PathDigest, DevError> {
-    path_digest(console, path, project_root, version, true)
+    path_digest(console, path, path, project_root, version, true)
+}
+
+/// Read through the hold, but recheck the configured name before publication.
+pub(crate) fn named_path_digest(
+    console: &ConsoleSession,
+    path: &Path,
+    advertised: &Path,
+    project_root: &Path,
+    version: TreeDigestVersion,
+) -> Result<PathDigest, DevError> {
+    if path == advertised {
+        return cached_path_digest(console, path, project_root, version);
+    }
+    path_digest(console, path, advertised, project_root, version, true)
 }
 
 /// Look up existing cache entries and hash misses without publishing them.
@@ -289,12 +303,13 @@ pub(crate) fn read_only_path_digest(
     project_root: &Path,
     version: TreeDigestVersion,
 ) -> Result<PathDigest, DevError> {
-    path_digest(console, path, project_root, version, false)
+    path_digest(console, path, path, project_root, version, false)
 }
 
 fn path_digest(
     console: &ConsoleSession,
     path: &Path,
+    advertised: &Path,
     project_root: &Path,
     version: TreeDigestVersion,
     save_cache: bool,
@@ -316,7 +331,9 @@ fn path_digest(
     let digest = if meta.is_dir() {
         work.tree(path, version).map(PathDigest::Tree)
     } else {
-        work.file(path).map(PathDigest::File)
+        hash_with_name(path, advertised, LeafSymlinks::Follow, &mut work)
+            .map(FileDigest::new)
+            .map(PathDigest::File)
     };
     // Keep stable file digests even if a later entry refused the tree.
     if save_cache {
@@ -442,6 +459,15 @@ fn hash_file_cached(
     symlinks: LeafSymlinks,
     work: &mut DigestWork,
 ) -> Result<Xxh128, DevError> {
+    hash_with_name(path, path, symlinks, work)
+}
+
+fn hash_with_name(
+    path: &Path,
+    advertised: &Path,
+    symlinks: LeafSymlinks,
+    work: &mut DigestWork,
+) -> Result<Xxh128, DevError> {
     // Resolve through the regular-file probe for both hits and misses. The
     // descriptor identifies the filesystem and the bytes to read on a miss.
     let Some(opened) = open_regular(path, symlinks)
@@ -452,9 +478,9 @@ fn hash_file_cached(
             crate::output::path(path)
         )]));
     };
-    hash_open_file_cached(path, opened, work, || match symlinks {
-        LeafSymlinks::Follow => std::fs::metadata(path),
-        LeafSymlinks::Reject => std::fs::symlink_metadata(path),
+    hash_open_file_cached(advertised, opened, work, || match symlinks {
+        LeafSymlinks::Follow => std::fs::metadata(advertised),
+        LeafSymlinks::Reject => std::fs::symlink_metadata(advertised),
     })
 }
 
@@ -482,6 +508,9 @@ fn hash_open_file_cached(
     if let Some(candidate) = candidate
         && let Some(hit) = work.cache.lookup(candidate)
     {
+        let named = inspect_name()
+            .map_err(|e| DevError::io_at("cannot recheck the digest input path", path, e))?;
+        check_name(path, stamp, &named)?;
         return Ok(hit);
     }
     if let Some(inventory) = &mut work.inventory
@@ -547,14 +576,20 @@ fn hash_file_stable(
         .map_err(|e| DevError::io_at("cannot recheck the open digest input", path, e))?;
     let named = inspect_name()
         .map_err(|e| DevError::io_at("cannot recheck the digest input path", path, e))?;
-    if before != FileStamp::of(&after) || !named.is_file() || before != FileStamp::of(&named) {
+    check_name(path, before, &after)?;
+    check_name(path, before, &named)?;
+    Ok(Xxh128(hasher.digest128().to_be_bytes()))
+}
+
+fn check_name(path: &Path, before: FileStamp, named: &Metadata) -> Result<(), DevError> {
+    if !named.is_file() || before != FileStamp::of(named) {
         return Err(DevError::Preflight(vec![format!(
             "{} changed while it was hashed: something wrote or replaced it during the read, \
              so no digest describes it; run again once nothing writes it",
             crate::output::path(path)
         )]));
     }
-    Ok(Xxh128(hasher.digest128().to_be_bytes()))
+    Ok(())
 }
 
 /// Compute XXH128 of a file, reading in 64 KB chunks.
@@ -602,6 +637,29 @@ mod inventory_tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn replacing_only_the_advertised_link_refuses_the_miss_before_recording() {
+        use std::os::unix::fs::symlink;
+
+        let root = crate::test_scratch::SCRATCH.dir("preflight", "advertised_link");
+        let original = root.join("original");
+        let name = root.join("input");
+        let replacement = root.join("replacement");
+        std::fs::write(&original, b"original").unwrap();
+        std::fs::write(root.join("other"), b"other").unwrap();
+        symlink(&original, &name).unwrap();
+        symlink(root.join("other"), &replacement).unwrap();
+        let opened = open_regular(&name, LeafSymlinks::Follow).unwrap().unwrap();
+        let mut work = DigestWork::inventory(&root, CacheMiss::Hash);
+        let error = hash_open_file_cached(&name, opened, &mut work, || {
+            std::fs::rename(replacement, &name)?;
+            std::fs::metadata(&name)
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("changed while it was hashed"));
+        assert!(work.inventory.as_ref().unwrap().files.is_empty());
+    }
 
     #[test]
     fn inventory_shares_aliases_and_bounds_both_tree_codecs() {

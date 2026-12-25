@@ -21,10 +21,7 @@ use super::phase_type::Phase;
 use super::report::{UnitCounts, announce_sweep, close_passing_unit, unit_label};
 use super::reporter::describe_sweep;
 use super::runtime_budget;
-use super::selection::{
-    CargoSelectionPurpose, CargoTargetSelector, ForwardedArgs, Resolution, ResolutionRun,
-    cargo_selection_args, serial_target_args,
-};
+use super::selection::{CargoTargetSelector, ForwardedArgs, Resolution, ResolutionRun};
 use super::support::SupportArtifact;
 use super::{DriftCheck, TestTiming};
 #[cfg(test)]
@@ -779,8 +776,7 @@ pub(super) fn run_one_test_sweep(
     extra_args: &[String],
     env: &[(String, String)],
     owners: &crate::diagnostic::OwnerIndex,
-    config_args: &[String],
-    doctests: bool,
+    selection: &[String],
     multi: bool,
     commands: bool,
     timings: Option<&mut Vec<TestTiming>>,
@@ -788,7 +784,7 @@ pub(super) fn run_one_test_sweep(
     shim: &SerialShim,
 ) -> Result<bool, DevError> {
     let forwarded = ForwardedArgs::parse(extra_args);
-    let (cargo_extra, libtest_extra) = (forwarded.cargo(), forwarded.libtest());
+    let libtest_extra = forwarded.libtest();
     // Cargo-mediated test threads take the unisolated runner; a watchdogged
     // serial lane isolates its harnesses unless it cannot.
     // (Under a complete profile neither escape exists: preparation refused
@@ -862,15 +858,6 @@ pub(super) fn run_one_test_sweep(
     let drain_verifier = std::sync::Arc::clone(&verifier);
 
     let mut args: Vec<String> = vec!["test".into(), "--message-format=json".into()];
-    // Before the selection and the `--` split: `--config` is a cargo option,
-    // and everything past `--` belongs to libtest.
-    args.extend(config_args.iter().cloned());
-    args.extend(cargo_selection_args(
-        sweep,
-        run,
-        sweep.cargo_profile(),
-        CargoSelectionPurpose::TestLane,
-    ));
     // Without this, cargo stops after the FIRST test binary that fails, so a
     // red run reports the failures of one target and stays silent about every
     // later one. The exit code is honest either way, which is what made the
@@ -884,16 +871,15 @@ pub(super) fn run_one_test_sweep(
     // the next harness would be billed for the dead test - so a sweep that
     // cannot isolate stops at the first failing harness instead, and says so
     // below. Dropping a forwarded --no-fail-fast too, for the same reason.
-    if shim_reason.is_none() && !cargo_extra.iter().any(|c| c == "--no-fail-fast") {
+    if shim_reason.is_none() && !selection.iter().any(|c| c == "--no-fail-fast") {
         args.push("--no-fail-fast".into());
     }
-    for c in cargo_extra {
+    for c in selection {
         if shim_reason.is_some() && c == "--no-fail-fast" {
             continue;
         }
         args.push(c.clone());
     }
-    args.extend(serial_target_args(sweep, doctests, &forwarded));
 
     // Thread policy comes from the resolved lane; every policy uses the
     // same JSON tracker and hard per-test watchdog.

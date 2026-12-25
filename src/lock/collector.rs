@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::observe::{Observed, parse_exec, sanitize};
+use super::observe::{Observed, names_acquisition, parse_exec, sanitize};
 use super::report::{CgroupRow, Inventory, ProcRow, SampleCounts, SampleView};
 use brokkr_child_env::EXEC_ENV;
 
@@ -363,8 +363,7 @@ fn scan(
             if seen
                 .token
                 .as_deref()
-                .and_then(parse_exec)
-                .is_some_and(|(a, _)| a == acq)
+                .is_some_and(|token| names_acquisition(token, acq))
             {
                 via.entry(*pid).or_default().push('T');
             }
@@ -554,6 +553,21 @@ enum Environ {
     Found(String),
     Absent,
     Unreadable,
+}
+
+/// Whether a process carries a launch token of acquisition `acq`, wherever it
+/// was adopted: the evidence that spares it from the stray reap and lets a hard
+/// kill signal it. The listing's read cap does not apply, because a token
+/// behind a large environment would leave the hold's own work unprotected. An
+/// unreadable environment proves nothing.
+pub(crate) fn carries_acquisition(pid: u32, acq: &str) -> bool {
+    let path = format!("/proc/{pid}/environ");
+    crate::process::environ_value(Path::new(&path), EXEC_ENV, None)
+        .ok()
+        .and_then(|entry| entry.value)
+        .is_some_and(|value| {
+            std::str::from_utf8(&value).is_ok_and(|value| names_acquisition(value, acq))
+        })
 }
 
 /// A cut block without a complete marker counts as uninspectable.
@@ -768,6 +782,11 @@ mod tests {
         {
             std::thread::sleep(Duration::from_millis(10));
         }
+        assert!(carries_acquisition(child.id(), acq));
+        assert!(!carries_acquisition(
+            child.id(),
+            "0123456789abcdef0123456789abcdef"
+        ));
         let view = sample(&SampleSpec {
             acq: Some(acq),
             // No such process: nothing is a descendant, so only the token

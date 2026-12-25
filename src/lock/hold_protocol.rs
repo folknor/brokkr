@@ -67,8 +67,8 @@ pub(super) struct HoldEffects {
     ) -> Result<Option<crate::tree_policy::HeldTree>, DevError>,
     /// Mint and publish a compilation capability for the live hold.
     pub(super) mint_capability: bool,
-    /// Runs once the fresh hold is registered: the stray reap and the stale
-    /// guard warning.
+    /// Runs once the fresh hold is registered: host maintenance and,
+    /// when placement is known, the directory reap.
     pub(super) after_fresh_hold: fn(&ConsoleSession, &crate::project::BuildRoot),
     /// Enter the per-acquisition accounting cgroup where delegation allows
     /// (`super::cgroup`), before the hold goes live and spawns anything.
@@ -112,7 +112,7 @@ pub(super) const HOST_EFFECTS_WITHOUT_TREE: HoldEffects = HoldEffects {
     drain: host_drain,
     tree: no_tree,
     mint_capability: true,
-    after_fresh_hold: host_after_fresh_hold,
+    after_fresh_hold: host_maintenance,
     cgroup: super::cgroup::enter,
     maintenance: false,
 };
@@ -202,7 +202,11 @@ fn host_drain(
 /// beside one; the warning says so once, and a measurement refuses at its own
 /// start (`crate::serve::refuse_measurement`).
 fn host_after_fresh_hold(console: &ConsoleSession, build_root: &crate::project::BuildRoot) {
-    crate::stray::reap_after_lock(console, build_root);
+    host_maintenance(console, build_root);
+    crate::stray::reap_after_lock(console, build_root.as_path());
+}
+
+fn host_maintenance(console: &ConsoleSession, build_root: &crate::project::BuildRoot) {
     crate::test_orphans::reap_after_lock(console);
     crate::guard::warn_if_guard_stale(console, build_root.as_path());
     crate::serve::warn_if_live(console);

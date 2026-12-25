@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use super::concurrency::{run_grouped, target_dir_key, target_dir_key_with_env};
+use super::concurrency::{run_grouped, target_dir_key_with_env};
 use super::conventions::scope_order;
 use super::report::note_warning;
 use super::reporter::{Reporter, phase_sweep_tag};
@@ -14,7 +14,7 @@ use super::{
     CargoSelectionPurpose, LaneIdx, Phase, PhaseFailure, cargo_selection_args, describe_sweep,
     phase_elapsed, phase_inert, runtime_budget, sweep_target_facts,
 };
-use crate::build_purpose::environment::{merged_env, sweep_cargo_env};
+use crate::build_purpose::environment::{claim_sweep_target, merged_env, sweep_cargo_env};
 use crate::config::{LintsConfig, RustdocConfig, SitedAllow};
 use crate::diagnostic::{Diagnostic, Owner, OwnerIndex};
 use crate::error::DevError;
@@ -93,7 +93,7 @@ fn run_one_clippy(
     sweep: &PlannedSweep,
     run: &ResolutionRun,
     lints: &LintsConfig,
-    meta_target_dir: Option<&Path>,
+    output_dir: Option<&Path>,
     reporter: Reporter,
 ) -> Result<SweepResult, DevError> {
     let args = clippy_args(sweep, run, lints);
@@ -104,7 +104,7 @@ fn run_one_clippy(
         sweep,
         &args,
         run,
-        meta_target_dir,
+        output_dir,
         reporter,
     );
     // No SweepResult reaches the normal reporter on a spawn error, interrupt
@@ -173,29 +173,18 @@ fn run_one_diagnostic_cargo(
     sweep: &PlannedSweep,
     args: &[String],
     run: &ResolutionRun,
-    meta_target_dir: Option<&Path>,
+    output_dir: Option<&Path>,
     reporter: Reporter,
 ) -> Result<SweepResult, DevError> {
     let selection = &run.selection;
-    // Apply the sweep's env to the clippy build too, so a build-affecting
-    // var (codegen toggle, etc.) is set consistently across every phase -
-    // clippy, the test pre-build, and the test run - not just the tests.
-    // A sweep with `rustflags` (or package-mode unification) clippy-checks
-    // under the same cfg + isolated target dir as its tests, so the gate's
-    // lints match its build. Plain sweeps contribute nothing here, and for
-    // those `meta_target_dir` is `None` (computed by the caller).
-    //
-    // No lint allows in the env here: clippy passes the same `-A` set on its
-    // own argv (`clippy_args`), and a second copy in RUSTFLAGS would only
-    // change the build fingerprint away from the test phase's, costing a
-    // rebuild for no change in what is suppressed.
-    let brokkr_env = match meta_target_dir {
-        Some(dir) => {
-            crate::build_purpose::environment::claim_sweep_target(console, sweep, dir)?;
-            sweep_cargo_env(sweep, dir, &[])?
-        }
-        None => Vec::new(),
-    };
+    // Apply the sweep's env to the diagnostic build too, so a build-affecting
+    // var, a cfg in `rustflags` and the target dir are set consistently
+    // across every phase, not just the tests.
+    if sweep.target_location().is_isolated() {
+        let target_dir = build::project_info(console, project_root)?.target_dir;
+        claim_sweep_target(console, sweep, &target_dir)?;
+    }
+    let brokkr_env = sweep_cargo_env(console, project_root, sweep)?;
     // Composed through `merged_env`, the test phase's rule, so every phase
     // agrees on who wins a collision: the sweep's env. Config loading refuses
     // the colliding keys (`RUSTFLAGS`, `CARGO_TARGET_DIR`, ...) in `[[check]]`
@@ -250,32 +239,17 @@ fn run_one_diagnostic_cargo(
     runtime_budget::cargo(&captured, Some(phase), Some(captured.elapsed), false);
     let stdout = String::from_utf8_lossy(&captured.stdout).into_owned();
     if doc_check && captured.success() {
-        // The sweep's isolated target dir when it has one (its env points
-        // cargo there), else the one cargo metadata reports. A failed Cargo
+        // `output_dir` is the directory the scheduler resolved under this
+        // sweep's own env, any isolation leaf included. A failed Cargo
         // invocation can leave partial documentation. Artifact messages alone
         // give no assurance about the mode or output path of each unit.
-        let target_dir = match meta_target_dir {
-            Some(dir) => Ok(
-                crate::build_purpose::environment::isolated_target_dir(sweep, dir)
-                    .unwrap_or_else(|| dir.to_path_buf()),
-            ),
-            None => build::project_info(console, project_root).map(|i| i.target_dir),
-        };
-        match target_dir {
-            Ok(dir) => {
-                crate::rustdoc_check::stamp_outputs(
-                    console,
-                    &stdout,
-                    &dir,
-                    sweep.target(),
-                    started,
-                );
-            }
-            Err(error) => {
-                console.warn(&format!(
-                    "could not locate the rustdoc freshness stamps ({error})"
-                ));
-            }
+        if let Some(dir) = output_dir {
+            crate::rustdoc_check::stamp_outputs(console, &stdout, dir, sweep.target(), started);
+        } else {
+            console.warn(&format!(
+                "sweep '{}': unknown Cargo target directory, skipping rustdoc freshness stamps",
+                sweep.label
+            ));
         }
     }
     let diagnostics = cargo_json::parse_cargo_diagnostics(console, &stdout);
@@ -630,19 +604,6 @@ fn run_per_build_shape(
     run_one: impl Fn(&PlannedSweep, &ResolutionRun, Option<&Path>) -> Result<SweepResult, DevError>
     + Sync,
 ) -> Result<PhaseRuns, DevError> {
-    // cargo's resolved target dir, so a `rustflags` sweep clippy-checks in the
-    // *same* isolated `<target>/.brokkr-targets/.rustflags-<hash>` its test phase builds into -
-    // they must agree on the location, and a workspace can place it off the
-    // project root (S3-20). Passed only when some sweep needs it: "any sweep
-    // needs an isolated dir", not "any sweep has rustflags" - a package-mode
-    // sweep isolates on its own, and the old predicate would have left it
-    // clippy-checking in the shared dir while its tests built in the isolated
-    // one, the two disagreeing about where the artifacts are.
-    let meta_target_dir = sweeps
-        .iter()
-        .any(|sweep| sweep.target_location().is_isolated())
-        .then(|| info.target_dir.clone());
-
     // Every cargo run the phase makes, in configured order: (sweep, run).
     let mut jobs: Vec<(usize, &ResolutionRun)> = Vec::new();
     // Log only inside `check`, whose run log keeps them and which announced
@@ -703,23 +664,25 @@ fn run_per_build_shape(
     // One chain per target directory, the chains concurrent
     // (`run_grouped`): runs sharing a directory would only queue on cargo's
     // build-dir lock.
+    // run_grouped canonicalizes its own keys. Keep Cargo's spelling for
+    // artifact paths, even when a single chain needs no grouping.
     let keyed: Vec<(usize, PathBuf)> = jobs
         .iter()
         .enumerate()
         .map(|(j, (i, _))| {
-            // One chain anyway: skip the per-lane metadata probe.
-            let key = if serial_builds {
-                target_dir_key(&sweeps[*i], &info.target_dir)
-            } else {
-                target_dir_key_with_env(console, project_root, &sweeps[*i], &info.target_dir)
-            };
-            (j, key)
+            let dir = target_dir_key_with_env(console, project_root, &sweeps[*i], &info.target_dir);
+            (j, dir)
         })
         .collect();
     let outcomes = run_grouped(console, &keyed, serial_builds, &|j| {
         let (i, run) = jobs[j];
         let _timer = runtime_budget::measure(runtime_budget::Work::Sweep, phase, &sweeps[i].label);
-        run_one(&sweeps[i], run, meta_target_dir.as_deref())
+        let dir = keyed[j].1.as_path();
+        run_one(
+            &sweeps[i],
+            run,
+            (!dir.as_os_str().is_empty()).then_some(dir),
+        )
     });
     let mut reached = vec![false; sweeps.len()];
     let mut ran = PhaseRuns {

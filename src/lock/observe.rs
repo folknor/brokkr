@@ -301,6 +301,12 @@ pub(crate) fn parse_exec(value: &str) -> Option<(&str, u64)> {
     Some((acq, seq.parse().ok()?))
 }
 
+/// Whether a `BROKKR_EXEC` value names a launch of acquisition `acq`. Another
+/// hold's launches name their own, and an empty recorded id proves nothing.
+pub(crate) fn names_acquisition(value: &str, acq: &str) -> bool {
+    !acq.is_empty() && parse_exec(value).is_some_and(|(owner, _)| owner == acq)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -333,6 +339,21 @@ mod tests {
         let record = o.launch_record(seq).unwrap();
         assert_eq!(record.label, "pbfhogg apply-changes");
         assert_eq!(record.under.as_deref(), Some("verify merge"));
+    }
+
+    #[test]
+    fn only_this_acquisitions_launches_name_it() {
+        let acq = "0123456789abcdef0123456789abcdef";
+        assert!(names_acquisition(&format!("{acq}.7"), acq));
+        for other in [
+            "fedcba98765432100123456789abcdef.7",
+            acq,
+            &format!("{acq}.x"),
+            "",
+        ] {
+            assert!(!names_acquisition(other, acq), "{other}");
+        }
+        assert!(!names_acquisition(".7", ""));
     }
 
     #[test]

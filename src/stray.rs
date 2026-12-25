@@ -82,22 +82,23 @@ fn is_cargo_executable(name: &str) -> bool {
 
 /// The current holder's local PID or its separate PID namespace. The shared
 /// process-tree rule also protects our own invocation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 struct Ownership {
+    acquisition: Option<brokkr_lock::AcqId>,
     me: u32,
     holder: Option<u32>,
     foreign_ns: Option<u64>,
 }
 
 impl Ownership {
-    fn exemptions(self, table: &HashMap<u32, ProcEntry>) -> ReaperExemptions {
+    fn exemptions(&self, table: &HashMap<u32, ProcEntry>) -> ReaperExemptions {
         ReaperExemptions::from_parent_pairs(
             self.me,
             table.iter().map(|(&pid, entry)| (pid, entry.ppid)),
         )
     }
 
-    fn owns(self, pid: u32, exemptions: &ReaperExemptions) -> bool {
+    fn owns(&self, pid: u32, exemptions: &ReaperExemptions) -> bool {
         exemptions.contains(pid)
             || self.holder == Some(pid)
             || self.foreign_ns.is_some_and(|ns| within_ns(pid, ns))
@@ -157,6 +158,7 @@ impl From<ScanRefusal> for DevError {
 
 fn current_ownership(table: &HashMap<u32, ProcEntry>) -> Result<Ownership, ScanRefusal> {
     let mut ownership = Ownership {
+        acquisition: None,
         me: std::process::id(),
         holder: None,
         foreign_ns: None,
@@ -190,7 +192,35 @@ fn current_ownership(table: &HashMap<u32, ProcEntry>) -> Result<Ownership, ScanR
     } else {
         return Err(ScanRefusal::UnknownHolder);
     }
+    ownership.acquisition = info.acq_id;
     Ok(ownership)
+}
+
+// Mark even non-Cargo carriers. Both ancestry classification and descendant
+// expansion stop at a protected tree, including children that cleared env.
+fn protect_launches(table: &mut HashMap<u32, ProcEntry>, owner: &Ownership, scope: ReapScope<'_>) {
+    mark_launches(
+        table,
+        owner,
+        scope,
+        crate::lockfile::collector::carries_acquisition,
+    );
+}
+
+fn mark_launches(
+    table: &mut HashMap<u32, ProcEntry>,
+    owner: &Ownership,
+    scope: ReapScope<'_>,
+    carries: impl Fn(u32, &str) -> bool,
+) {
+    let Some(acq) = &owner.acquisition else {
+        return;
+    };
+    for (&pid, row) in table.iter_mut().take_while(|_| scope.active()) {
+        if carries(pid, acq.as_str()) {
+            row.protection = Protection::Tree;
+        }
+    }
 }
 
 struct ProcEntry {
@@ -329,18 +359,16 @@ fn read_proc(
 }
 
 fn parent_of<'a>(table: &'a HashMap<u32, ProcEntry>, child: &ProcEntry) -> Option<&'a ProcEntry> {
-    // Rows can be read in any order. The parent cannot be a later generation
-    // than the child (equal start ticks are possible).
-    let parent = table.get(&child.ppid)?;
-    (parent.identity != child.identity && parent.identity.start() <= child.identity.start())
-        .then_some(parent)
+    table
+        .get(&child.ppid)
+        .filter(|parent| parent.identity.could_have_forked(child.identity))
 }
 
 /// Find visible cargo-family candidates, leaves first. Stop when the ancestry
 /// is protected or cannot be verified from this snapshot.
 fn classify(
     table: &HashMap<u32, ProcEntry>,
-    ownership: Ownership,
+    ownership: &Ownership,
     scope: ReapScope<'_>,
 ) -> Vec<Stray> {
     let exemptions = ownership.exemptions(table);
@@ -463,7 +491,7 @@ impl ReapScope<'_> {
                 if name == "build-script-build" || name.starts_with("build_script_build-") {
                     // The same spelling can refer to different files across
                     // mount namespaces. Verify the inode in our target tree.
-                    return dirs.iter().any(|dir| exe.starts_with(dir))
+                    return in_destination(dirs, &exe)
                         && FileId::from_path(&exe)
                             .is_some_and(|id| FileId::from_path(&proc.join("exe")) == Some(id));
                 }
@@ -472,6 +500,14 @@ impl ReapScope<'_> {
             Self::CompileLease { .. } => has_scoped_lock(&proc, self),
         }
     }
+}
+
+/// A live target contains a namespace of independent Cargo destinations.
+fn in_destination(dirs: &[PathBuf], path: &Path) -> bool {
+    dirs.iter().any(|dir| {
+        path.strip_prefix(dir)
+            .is_ok_and(|relative| !relative.starts_with(crate::target_namespace::WORKTREES))
+    })
 }
 
 fn same_user(proc: &Path) -> bool {
@@ -513,7 +549,7 @@ fn has_scoped_lock(proc: &Path, scope: ReapScope<'_>) -> bool {
                     matches!(
                         name,
                         Some(".cargo-lock" | ".cargo-build-lock" | ".cargo-artifact-lock")
-                    ) && dirs.iter().any(|dir| path.starts_with(dir))
+                    ) && in_destination(dirs, &path)
                         && FileId::from_path(&path) == Some(id)
                 }
                 ReapScope::Host => false,
@@ -539,8 +575,11 @@ fn find(
     scope: ReapScope<'_>,
     report_incomplete: impl FnOnce(&str),
 ) -> Result<Vec<Stray>, ScanRefusal> {
-    let table = read_proc(scope, report_incomplete)?;
-    let mut strays = classify(&table, current_ownership(&table)?, scope);
+    let mut table = read_proc(scope, report_incomplete)?;
+    let ownership = current_ownership(&table)?;
+    protect_launches(&mut table, &ownership, scope);
+    scope.check()?;
+    let mut strays = classify(&table, &ownership, scope);
     strays.retain(|stray| {
         scope.active() && scope.includes(stray) && crate::process::identity_matches(stray.identity)
     });
@@ -548,14 +587,15 @@ fn find(
     Ok(strays)
 }
 
-/// Descendant edges come from the refreshed table. Recheck each parent after
-/// the census before using its PID as an index into the child rows.
+/// Descendant edges come from the refreshed table. `linked` confirms each one
+/// after the census ([`crate::process::is_child_of`]), since a reused parent
+/// PID can index another process's children.
 fn collect_descendants(
     table: &HashMap<u32, ProcEntry>,
     roots: &[(usize, ProcIdentity)],
-    ownership: Ownership,
+    ownership: &Ownership,
     scope: ReapScope<'_>,
-    live: impl Fn(ProcIdentity) -> bool,
+    linked: impl Fn(ProcIdentity, ProcIdentity) -> bool,
 ) -> Vec<(usize, ProcIdentity)> {
     let exemptions = ownership.exemptions(table);
     let mut children: HashMap<u32, Vec<&ProcEntry>> = HashMap::new();
@@ -577,17 +617,16 @@ fn collect_descendants(
         let Some(kids) = children.get(&parent.pid().get()) else {
             continue;
         };
-        if distance == DESCENDANT_DEPTH_LIMIT
-            || ownership.owns(parent.pid().get(), &exemptions)
-            || !live(parent)
-        {
+        if distance == DESCENDANT_DEPTH_LIMIT || ownership.owns(parent.pid().get(), &exemptions) {
             continue;
         }
         for child in kids.iter().take_while(|_| scope.active()) {
             let pid = child.identity.pid().get();
             if child.protection != Protection::None
-                || child.identity.start() < parent.start()
+                || !parent.could_have_forked(child.identity)
                 || ownership.owns(pid, &exemptions)
+                || seen.contains(&pid)
+                || !linked(parent, child.identity)
                 || !seen.insert(pid)
             {
                 continue;
@@ -622,9 +661,11 @@ fn kill<'a>(
     // Selection and delivery use different points in time. The manual list
     // may take time to print, and an automatic root may have entered a
     // protected tree or stopped blocking the hold while we checked its fds.
-    let table = read_proc(scope, report_incomplete)?;
+    let mut table = read_proc(scope, report_incomplete)?;
     let ownership = current_ownership(&table)?;
-    let fresh: HashMap<_, _> = classify(&table, ownership, scope)
+    protect_launches(&mut table, &ownership, scope);
+    scope.check()?;
+    let fresh: HashMap<_, _> = classify(&table, &ownership, scope)
         .into_iter()
         .map(|stray| (stray.identity, stray))
         .collect();
@@ -653,13 +694,9 @@ fn kill<'a>(
         .iter()
         .map(|&(depth, identity, _)| (depth, identity))
         .collect();
-    let descendants = collect_descendants(
-        &table,
-        &roots,
-        ownership,
-        scope,
-        crate::process::identity_matches,
-    );
+    let descendants = collect_descendants(&table, &roots, &ownership, scope, |parent, child| {
+        crate::process::is_child_of(parent, child).unwrap_or(false)
+    });
     targets.extend(
         descendants
             .into_iter()
@@ -674,7 +711,7 @@ fn kill<'a>(
         return Err(ScanRefusal::UnknownHolder);
     }
     for (_, identity, stray) in targets.into_iter().take_while(|_| scope.active()) {
-        match signal(identity, stray.map(|s| s.comm.as_str()), scope) {
+        match signal(identity, stray.map(|s| s.comm.as_str()), scope, &ownership) {
             SignalResult::Sent => {
                 if let Some(stray) = stray {
                     report.roots_signalled += 1;
@@ -704,6 +741,7 @@ fn signal(
     identity: ProcIdentity,
     expected_comm: Option<&str>,
     scope: ReapScope<'_>,
+    ownership: &Ownership,
 ) -> SignalResult {
     let pid = identity.pid();
     let reason = match ProcStat::read(pid) {
@@ -712,6 +750,9 @@ fn signal(
                 return SignalResult::Gone;
             }
             if expected_comm.is_some_and(|comm| comm != stat.comm())
+                || ownership.acquisition.as_ref().is_some_and(|acq| {
+                    crate::lockfile::collector::carries_acquisition(pid.get(), acq.as_str())
+                })
                 || protection(pid.get(), stat.comm()) != Protection::None
                 || !same_user(Path::new(&format!("/proc/{}", pid.get())))
             {
@@ -824,21 +865,36 @@ fn reap_automatically(console: &ConsoleSession, scope: ReapScope<'_>) -> bool {
     }
 }
 
-/// Only visible Cargo directory locks and build-script artifacts in the
-/// hold's own build directories qualify. Starting Cargo to discover config
-/// here could itself wait on the lock we are trying to clear. The test
-/// scratch base, and the cargo fixtures under it, are left out on purpose:
-/// see `test_scratch::cargo_fixture`.
-pub fn reap_after_lock(console: &ConsoleSession, build_root: &crate::project::BuildRoot) {
-    let root = build_root.as_path();
-    // A worktree slot's destination is verified against its origin
-    // checkout's Cargo placement, which needs Cargo; here nothing is verified
-    // yet, so neither its target link nor an ambient build dir is evidence
-    // of which directories this hold builds in. Its builds verify later.
-    // A tree whose slot-ness cannot be told is treated as a slot.
-    if !matches!(crate::worktree::in_slot(root), Ok(false)) {
+/// Resolve slots through the same placement check as the build. Never
+/// infer a live destination from a failed slot verification.
+pub(crate) fn reap_after_lock(console: &ConsoleSession, root: &Path) {
+    #[cfg(test)]
+    if crate::test_scratch::cargo_fixture_target(root).is_some() {
         return;
     }
+    match build_dirs(console, root) {
+        Ok(dirs) if !dirs.is_empty() => {
+            reap_automatically(console, ReapScope::TargetDirs(&dirs));
+        }
+        Ok(_) => {}
+        Err(error) => console.detail(&format!("skipping stray reap: {error}")),
+    }
+}
+
+fn build_dirs(console: &ConsoleSession, root: &Path) -> Result<Vec<PathBuf>, DevError> {
+    let paths = match crate::worktree::isolated_target_dir(console, root)? {
+        Some(target) => vec![target],
+        None => live_dirs(root),
+    };
+    Ok(paths
+        .into_iter()
+        .filter_map(|dir| fs::canonicalize(dir).ok())
+        .filter(|dir| dir.is_dir())
+        .collect())
+}
+
+// Starting Cargo here to discover live config could itself wait on the lock.
+fn live_dirs(root: &Path) -> Vec<PathBuf> {
     let env_path = |key| {
         crate::startup::var_os(key)
             .filter(|dir| !dir.is_empty())
@@ -847,14 +903,9 @@ pub fn reap_after_lock(console: &ConsoleSession, build_root: &crate::project::Bu
     let target = env_path("CARGO_TARGET_DIR")
         .or_else(|| env_path("CARGO_BUILD_TARGET_DIR"))
         .unwrap_or_else(|| root.join("target"));
-    let dirs: Vec<_> = std::iter::once(target)
+    std::iter::once(target)
         .chain(env_path("CARGO_BUILD_BUILD_DIR"))
-        .filter_map(|dir| fs::canonicalize(dir).ok())
-        .filter(|dir| dir.is_dir())
-        .collect();
-    if !dirs.is_empty() {
-        reap_automatically(console, ReapScope::TargetDirs(&dirs));
-    }
+        .collect()
 }
 
 /// Try to clear earlier compilers with a visible share of the lease flock.
@@ -948,6 +999,7 @@ mod tests {
         assert!(within_ns(me, own));
         assert!(!within_ns(me, own.wrapping_add(1)));
         let o = Ownership {
+            acquisition: None,
             me: 1,
             holder: None,
             foreign_ns: Some(own),
@@ -958,10 +1010,69 @@ mod tests {
 
     fn foreign() -> Ownership {
         Ownership {
+            acquisition: None,
             me: 999_999,
             holder: None,
             foreign_ns: None,
         }
+    }
+
+    #[test]
+    fn starting_inside_a_pinned_tree_selects_only_its_verified_destination() {
+        // The fixture supplies the same pinned placement as a verified slot.
+        // Inspect placement directly, without running the host reaper.
+        let root = crate::test_scratch::cargo_fixture("stray_pinned");
+        let target = root.join("target");
+        fs::create_dir_all(&target).unwrap();
+        let dirs = build_dirs(&ConsoleSession::new(), &root).unwrap();
+        assert_eq!(dirs, [target.canonicalize().unwrap()]);
+    }
+
+    #[test]
+    fn live_and_each_verified_slot_have_independent_locks_and_scripts() {
+        let live = PathBuf::from("/project/target");
+        let slots = live.join(crate::target_namespace::WORKTREES).join("key");
+        let roots = [live, slots.join("a"), slots.join("b")];
+        for selected in &roots {
+            for destination in &roots {
+                for file in ["debug/.cargo-lock", "debug/build/pkg/build-script-build"] {
+                    assert_eq!(
+                        in_destination(std::slice::from_ref(selected), &destination.join(file)),
+                        selected == destination,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adopted_launches_and_their_unmarked_children_survive_both_walks() {
+        let mut rows = table(&[
+            (1, 0, "init"),
+            (10, 1, "brokkr"),
+            (20, 1, "cargo"),
+            (30, 1, "cargo"),
+            (40, 30, "helper"),
+            (50, 40, "rustc"),
+            (60, 30, "worker"),
+        ]);
+        let mut owner = foreign();
+        owner.holder = Some(10);
+        let id = "0123456789abcdef0123456789abcdef";
+        owner.acquisition = brokkr_lock::AcqId::parse(id);
+        mark_launches(&mut rows, &owner, ReapScope::Host, |pid, acq| {
+            acq == id && matches!(pid, 20 | 40)
+        });
+        let roots = classify(&rows, &owner, ReapScope::Host);
+        assert_eq!(roots.iter().map(|s| s.pid).collect::<Vec<_>>(), [30]);
+        let children = collect_descendants(
+            &rows,
+            &[(0, rows[&30].identity)],
+            &owner,
+            ReapScope::Host,
+            |_, _| true,
+        );
+        assert_eq!(children, [(1, rows[&60].identity)]);
     }
 
     #[test]
@@ -978,11 +1089,16 @@ mod tests {
         let sibling = scratch.join("target-other");
         fs::create_dir(&dirs[0]).unwrap();
         fs::create_dir(&sibling).unwrap();
+        let slot = dirs[0]
+            .join(crate::target_namespace::WORKTREES)
+            .join("key/a");
+        fs::create_dir_all(&slot).unwrap();
         let scope = ReapScope::TargetDirs(&dirs);
         let console = ConsoleSession::new();
         for (path, expected) in [
             (dirs[0].join(".cargo-lock"), true),
             (sibling.join(".cargo-lock"), false),
+            (slot.join(".cargo-lock"), false),
             (dirs[0].join("other.lock"), false),
         ] {
             // The shell keeps the open file description after flock exits.
@@ -1039,7 +1155,7 @@ mod tests {
             (40, 30, "rustfmt"),
         ]);
         t.get_mut(&20).unwrap().protection = Protection::Tree;
-        assert!(classify(&t, foreign(), ReapScope::Host).is_empty());
+        assert!(classify(&t, &foreign(), ReapScope::Host).is_empty());
     }
 
     #[test]
@@ -1054,7 +1170,8 @@ mod tests {
         assert!(
             classify(
                 &t,
-                Ownership {
+                &Ownership {
+                    acquisition: None,
                     me: 999_999,
                     holder: Some(20),
                     foreign_ns: None,
@@ -1067,7 +1184,8 @@ mod tests {
         assert!(
             classify(
                 &t,
-                Ownership {
+                &Ownership {
+                    acquisition: None,
                     me: 20,
                     holder: Some(20),
                     foreign_ns: None,
@@ -1090,7 +1208,7 @@ mod tests {
             (30, 20, "cargo"),
             (40, 30, "rustc"),
         ]);
-        let pids: Vec<u32> = classify(&t, foreign(), ReapScope::Host)
+        let pids: Vec<u32> = classify(&t, &foreign(), ReapScope::Host)
             .iter()
             .map(|s| s.pid)
             .collect();
@@ -1109,18 +1227,25 @@ mod tests {
             (40, 30, "rustc"),
         ]);
         let own = Ownership {
+            acquisition: None,
             me: 20,
             holder: Some(20),
             foreign_ns: None,
         };
         // Neither the caller Cargo nor our child Cargo is a stray.
-        let pids: Vec<u32> = classify(&t, own, ReapScope::Host)
+        let pids: Vec<u32> = classify(&t, &own, ReapScope::Host)
             .iter()
             .map(|s| s.pid)
             .collect();
         assert!(pids.is_empty());
 
-        let out = collect_descendants(&t, &[(0, t[&10].identity)], own, ReapScope::Host, |_| true);
+        let out = collect_descendants(
+            &t,
+            &[(0, t[&10].identity)],
+            &own,
+            ReapScope::Host,
+            |_, _| true,
+        );
         let reached: Vec<u32> = out
             .iter()
             .map(|(_, identity)| identity.pid().get())
@@ -1142,7 +1267,7 @@ mod tests {
         ]);
         // Both roots cover 30; it must appear once.
         let roots = [(0, t[&10].identity), (1, t[&20].identity)];
-        let out = collect_descendants(&t, &roots, foreign(), ReapScope::Host, |_| true);
+        let out = collect_descendants(&t, &roots, &foreign(), ReapScope::Host, |_, _| true);
         let mut pids: Vec<u32> = out
             .iter()
             .map(|(_, identity)| identity.pid().get())
@@ -1160,7 +1285,7 @@ mod tests {
             (10, 1, "rust-analyzer"),
             (20, 10, "cargo"),
         ]);
-        let strays = classify(&t, foreign(), ReapScope::Host);
+        let strays = classify(&t, &foreign(), ReapScope::Host);
         assert_eq!(strays.len(), 1);
         assert_eq!(strays[0].identity.start().get(), 2_000);
     }
@@ -1183,7 +1308,7 @@ mod tests {
             (30, 20, "build_script_bu"),
             (31, 20, "build_script_bu"),
         ]);
-        let strays = classify(&t, foreign(), ReapScope::Host);
+        let strays = classify(&t, &foreign(), ReapScope::Host);
         let pids: Vec<u32> = strays.iter().map(|s| s.pid).collect();
         assert_eq!(pids, vec![30, 31, 20]);
         assert!(
@@ -1213,7 +1338,7 @@ mod tests {
             (30, 20, "build_script_bu"),
             (31, 20, "build_script_bu"),
         ]);
-        let strays = classify(&t, foreign(), ReapScope::Host);
+        let strays = classify(&t, &foreign(), ReapScope::Host);
         let line = reap_line(&ReapReport {
             roots_signalled: strays.len(),
             strays_signalled: strays.iter().collect(),

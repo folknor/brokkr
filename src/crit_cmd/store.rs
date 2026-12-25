@@ -535,11 +535,8 @@ fn collision(path: &Path) -> DevError {
 /// After a run: refuse a staged home (`stage`, holding the criterion tree)
 /// with anything but real directories and regular files in it, the home
 /// itself included, then count the results this run saved under `label`. A
-/// result counts only when criterion's scratch `BENCH/new/` holds a fresh
-/// estimate (the seed never carries scratch) and `BENCH/LABEL/` holds the
-/// same `estimates.json`, `sample.json` and `benchmark.json` bytes, so the
-/// data a comparison will load is this run's. A scratch estimate whose saved
-/// copy is missing or differs refuses the whole publish.
+/// direct scratch file signals a measurement. The seed carries no scratch.
+/// A path component named new can still hold nested benchmarks.
 pub fn saved_results(stage: &Path, label: &str) -> Result<usize, DevError> {
     validate_tree(stage)?;
     let root = Store::criterion_of(stage);
@@ -553,8 +550,18 @@ pub fn saved_results(stage: &Path, label: &str) -> Result<usize, DevError> {
                 continue;
             }
             let path = entry.path();
-            if entry.file_name() == CRITERION_SCRATCH && holds_regular(&path, &["estimates.json"])?
-            {
+            if entry.file_name() == CRITERION_SCRATCH {
+                let mut measured = false;
+                for name in SAVED_RESULT_FILES {
+                    if holds_regular(&path, &[name])? {
+                        measured = true;
+                        break;
+                    }
+                }
+                if !measured {
+                    pending.push(path);
+                    continue;
+                }
                 let saved_dir = dir.join(label);
                 for name in SAVED_RESULT_FILES {
                     let fresh = std::fs::read(path.join(name));
@@ -575,6 +582,9 @@ pub fn saved_results(stage: &Path, label: &str) -> Result<usize, DevError> {
             pending.push(path);
         }
     }
+    // Last, so a result this run failed to save is named as that. What is
+    // left is a partial result without scratch, a seeded one included.
+    project(&root, label)?;
     Ok(saved)
 }
 
@@ -653,7 +663,7 @@ mod tests {
         assert!(matches!(project(&root, "l"), Err(DevError::Refused(_))));
     }
 
-    /// Only a scratch estimate with an identical saved copy counts; a saved
+    /// Only complete scratch with an identical saved copy counts; a saved
     /// result with no scratch is the seed, and a stale saved sample refuses.
     #[test]
     fn only_results_saved_from_this_runs_scratch_count() {
@@ -665,6 +675,15 @@ mod tests {
         result(&root, "fresh", "new", "run");
         result(&root, "fresh", "l", "run");
         assert_eq!(saved_results(&stage, "l").unwrap(), 1);
+
+        result(&root, "group/new/nested", "l", "old");
+        for missing in SAVED_RESULT_FILES {
+            let scratch = result(&root, "second", "new", "run");
+            result(&root, "second", "l", "run");
+            std::fs::remove_file(scratch.join(missing)).unwrap();
+            assert!(saved_results(&stage, "l").is_err(), "{missing}");
+        }
+        std::fs::remove_dir_all(root.join("second")).unwrap();
 
         result(&root, "stale", "new", "run");
         result(&root, "stale", "l", "run");
@@ -681,6 +700,34 @@ mod tests {
             saved_results(&stage, "l"),
             Err(DevError::Refused(_))
         ));
+    }
+
+    #[test]
+    fn a_partial_generation_preserves_the_live_home() {
+        let console = &crate::output::ConsoleSession::new();
+        let state = crate::test_scratch::SCRATCH.dir("crit_store", "partial");
+        let store = Store::new(state.join("bench"));
+        let home = store.label_home("l");
+        let live = Store::criterion_of(&home);
+        let old = result(&live, "old", "l", "original").join("sample.json");
+        let bytes = std::fs::read(&old).unwrap();
+        for merge in [false, true] {
+            let stage = store.fresh_stage(console).unwrap();
+            let root = Store::criterion_of(&stage);
+            if merge {
+                let seed = project(&live, "l").unwrap();
+                place(&root, &[(&seed[0], "l")]).unwrap();
+            }
+            result(&root, "good", "new", "run");
+            result(&root, "good", "l", "run");
+            let partial = result(&root, "other", "l", "run");
+            std::fs::remove_file(partial.join("sample.json")).unwrap();
+            let publication =
+                saved_results(&stage, "l").and_then(|_| store.publish(console, "l", true));
+            assert!(publication.is_err());
+            assert_eq!(std::fs::read(&old).unwrap(), bytes);
+            assert!(!live.join("good").exists());
+        }
     }
 
     /// A criterion tree the child replaced with a link refuses the publish.

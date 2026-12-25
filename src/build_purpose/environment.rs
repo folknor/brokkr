@@ -224,31 +224,42 @@ fn composed_rustflags_env(
     crate::rustflags::RustflagsEnv::process().compose(&additions)
 }
 
-/// The directory pins and rustflags of an isolated sweep.
-/// Composition can return a config error when it
-/// cannot safely append to an inherited rustflags source. Used by clippy (which needs no
-/// `BROKKR_TEST_BIN_DIR`); the test phase gets the same knobs plus the bin dir
-/// through [`sweep_runtime_env`].
-/// `allow_flags` carries the environment's share of the `[lints] allow` flags,
-/// on the same terms as [`sweep_runtime_env`] - empty when they ride cargo's
-/// `--config`, and empty too for a caller that passes `-A` on its own argv
-/// (clippy does). A caller that COMPILES and does neither gets a build without
-/// the suppressions, which is a hard error wherever the project's `-Dwarnings`
-/// turns one of those lints into one.
+/// What brokkr adds to the environment of a sweep's Cargo run that executes no
+/// test: clippy, rustdoc and the unit graphs. An isolated sweep gets its
+/// directory pins and rustflags, a shared one the pins of the worktree slot it
+/// runs in, if any. The test phase gets the same through
+/// [`check_runtime_env`], with `BROKKR_TEST_BIN_DIR`, so every phase builds
+/// one shape in one directory.
+///
+/// Composition can return a config error when it cannot safely append to an
+/// inherited rustflags source. No `[lints] allow` flags are here: clippy
+/// passes `-A` on its own argv, and a second copy in RUSTFLAGS would only
+/// change the build fingerprint away from the test phase's.
 pub(crate) fn sweep_cargo_env(
+    console: &ConsoleSession,
+    root: &Path,
     sweep: &PlannedSweep,
-    meta_target_dir: &Path,
-    allow_flags: &[String],
-) -> Result<Vec<(String, String)>, crate::error::DevError> {
-    resolve_sweep_env(
-        false,
-        sweep,
-        None,
-        meta_target_dir,
-        "debug",
-        allow_flags,
-        None,
-    )
+) -> Result<Vec<(String, String)>, DevError> {
+    sweep_cargo_env_at(console, root, sweep, || {
+        Ok(crate::build::project_info(console, root)?.target_dir)
+    })
+}
+
+/// [`sweep_cargo_env`] with Cargo's target root found by `target_root`, which
+/// only an isolated sweep asks for.
+fn sweep_cargo_env_at(
+    console: &ConsoleSession,
+    root: &Path,
+    sweep: &PlannedSweep,
+    target_root: impl FnOnce() -> Result<PathBuf, DevError>,
+) -> Result<Vec<(String, String)>, DevError> {
+    let mut out = if sweep.target_location().is_isolated() {
+        resolve_sweep_env(false, sweep, None, &target_root()?, "debug", &[], None)?
+    } else {
+        Vec::new()
+    };
+    add_shared_pins(console, root, sweep, &mut out)?;
+    Ok(out)
 }
 
 /// The full base env for one sweep's test/pre-build cargo runs: `build_test_env`
@@ -296,6 +307,8 @@ pub(crate) fn check_runtime_env(
     profile_dir: &str,
     allow_flags: &[String],
     target_override: Option<&Path>,
+    chain: &crate::rustflags::ConfigChain,
+    env: crate::rustflags::EffectiveEnv<'_>,
 ) -> Result<Vec<(String, String)>, DevError> {
     let target_override = target_override.map(|dir| project_root.join(dir));
     let base = if target_override.is_some() {
@@ -314,15 +327,65 @@ pub(crate) fn check_runtime_env(
     if target_override.is_none() {
         claim_sweep_target(console, sweep, &base)?;
     }
-    resolve_sweep_env(
-        true,
-        sweep,
-        project,
-        &base,
-        profile_dir,
-        allow_flags,
-        target_override.as_deref(),
-    )
+    let profile = if sweep.target().is_none()
+        && let Ok(files) = chain.files()
+    {
+        let host = || crate::target_platform::cargo_host(console, project_root, env).ok();
+        let targets = crate::rustflags::target_triples_for_sink(&host, files, env);
+        ambient_profile(sweep, profile_dir, targets.as_deref())?
+    } else {
+        profile_dir.to_owned()
+    };
+    let mut out = match &target_override {
+        Some(dir) => resolve_sweep_env(
+            true,
+            sweep,
+            project,
+            &base,
+            &profile,
+            allow_flags,
+            Some(dir),
+        )?,
+        None => sweep_runtime_env(sweep, project, &base, &profile, allow_flags)?,
+    };
+    add_shared_pins(console, project_root, sweep, &mut out)?;
+    Ok(out)
+}
+
+/// The profile directory under the target root for a sweep that names no
+/// target of its own: Cargo adds the ambient triple, even the host's. `None`
+/// is a config shape brokkr cannot interpret and Cargo may, so it keeps the
+/// plain directory and leaves the answer to `verify_runtime_dir`, which reads
+/// where the support build really wrote.
+fn ambient_profile(
+    sweep: &PlannedSweep,
+    profile: &str,
+    targets: Option<&[String]>,
+) -> Result<String, DevError> {
+    match targets {
+        Some([first, rest @ ..]) if rest.iter().all(|target| target == first) => {
+            Ok(format!("{first}/{profile}"))
+        }
+        Some([_, ..]) if !sweep.build_packages.is_empty() => Err(DevError::Config(format!(
+            "sweep '{}': build_packages needs one Cargo output target for BROKKR_TEST_BIN_DIR",
+            sweep.label
+        ))),
+        _ => Ok(profile.to_owned()),
+    }
+}
+
+/// Metadata pins shared worktree builds unless the sweep supplies its own
+/// target. Isolated lanes already have both pins from [`resolve_sweep_env`].
+fn add_shared_pins(
+    console: &ConsoleSession,
+    root: &Path,
+    sweep: &PlannedSweep,
+    env: &mut Vec<(String, String)>,
+) -> Result<(), DevError> {
+    if !sweep.target_location().is_isolated() && !sweep.env.contains_key("CARGO_TARGET_DIR") {
+        env.extend(worktree_env(console, root)?);
+    }
+    Ok(())
 }
 
 fn resolve_sweep_env(
@@ -634,6 +697,66 @@ mod sweep_env_tests {
     }
 
     #[test]
+    fn configured_host_selects_the_qualified_support_directory() {
+        let sweep = PlannedSweep::from(crate::profile::SweepDecl {
+            build_packages: vec!["tools".into()],
+            ..Default::default()
+        });
+        let triple = "x86_64-unknown-linux-gnu";
+        let doc = format!("[build]\ntarget = '{triple}'")
+            .parse::<toml::Table>()
+            .unwrap();
+        let files = vec![("config.toml".into(), doc)];
+        let vars = [("CARGO_BUILD_TARGET", triple)];
+        for (config, vars) in [(&files[..], &[][..]), (&[][..], &vars[..])] {
+            let targets = crate::rustflags::target_triples_for_sink(
+                &|| Some(triple.into()),
+                config,
+                crate::rustflags::EffectiveEnv::new(vars),
+            );
+            let profile = ambient_profile(&sweep, "debug", targets.as_deref()).unwrap();
+            assert_eq!(profile, format!("{triple}/debug"));
+        }
+        let two = [triple.to_owned(), "another".to_owned()];
+        assert!(ambient_profile(&sweep, "debug", Some(&two)).is_err());
+        assert_eq!(ambient_profile(&sweep, "debug", None).unwrap(), "debug");
+    }
+
+    #[test]
+    fn shared_slot_build_and_runtime_reach_the_same_tool() {
+        let root = crate::test_scratch::cargo_fixture("shared_slot");
+        let slot = root.join("target");
+        let ordinary = root.join("ordinary");
+        let sweep = PlannedSweep::from(crate::profile::SweepDecl::default());
+        let console = ConsoleSession::new();
+        let vars = [("CARGO_BUILD_TARGET", "x86_64-unknown-linux-gnu")];
+        let effective = crate::rustflags::EffectiveEnv::new(&vars);
+        let chain = crate::rustflags::ConfigChain::read(&root, effective);
+        let env = check_runtime_env(
+            &console,
+            &root,
+            &sweep,
+            None,
+            &slot,
+            "debug",
+            &[],
+            None,
+            &chain,
+            effective,
+        )
+        .unwrap();
+        let cargo_root = get(&env, "CARGO_TARGET_DIR").map_or(ordinary.as_path(), Path::new);
+        let artifact = cargo_root.join("x86_64-unknown-linux-gnu/debug/tool");
+        let lookup = Path::new(get(&env, "BROKKR_TEST_BIN_DIR").unwrap()).join("tool");
+        std::fs::create_dir_all(lookup.parent().unwrap()).unwrap();
+        std::fs::write(&lookup, "stale").unwrap();
+        std::fs::create_dir_all(artifact.parent().unwrap()).unwrap();
+        std::fs::write(&artifact, "current").unwrap();
+        assert_eq!(artifact, slot.join("x86_64-unknown-linux-gnu/debug/tool"));
+        assert_eq!(std::fs::read_to_string(lookup).unwrap(), "current");
+    }
+
+    #[test]
     fn sweep_runtime_env_plain_sweep_uses_metadata_target() {
         let env = sweep_runtime_env(
             &crate::profile::PlannedSweep::from(crate::profile::SweepDecl::default()),
@@ -651,33 +774,33 @@ mod sweep_env_tests {
     #[test]
     fn sweep_cargo_env_omits_bin_dir() {
         let key = crate::config::check::rustflags_target_key(&rustflags_sweep().rustflags).unwrap();
-        let env = sweep_cargo_env(&rustflags_sweep(), Path::new("/meta/target"), &[]).unwrap();
+        let console = ConsoleSession::new();
+        let root = crate::test_scratch::cargo_fixture("sweep_cargo_env");
+        let at = |sweep: &PlannedSweep| {
+            sweep_cargo_env_at(&console, &root, sweep, || Ok("/meta/target".into())).unwrap()
+        };
+        let env = at(&rustflags_sweep());
         // Clippy shares the same isolated dir the test phase builds into.
         assert_eq!(
             get(&env, "CARGO_TARGET_DIR"),
             Some(format!("/meta/target/.brokkr-targets/.rustflags-{key}").as_str())
         );
-        assert!(rustflags_value(&env).is_some());
+        // Without them clippy and rustdoc would judge the code the cfg hides.
+        assert!(rustflags_value(&env).is_some_and(|flags| flags.contains("madsim")));
         // Clippy has no test binary to spawn.
         assert!(get(&env, "BROKKR_TEST_BIN_DIR").is_none());
-        // A plain sweep contributes nothing.
-        assert!(
-            sweep_cargo_env(
-                &crate::profile::PlannedSweep::from(crate::profile::SweepDecl::default()),
-                Path::new("/meta/target"),
-                &[]
-            )
-            .unwrap()
-            .is_empty()
+        // A plain sweep carries the slot's pins and nothing else.
+        let plain = PlannedSweep::from(crate::profile::SweepDecl::default());
+        let env = at(&plain);
+        assert_eq!(
+            get(&env, "CARGO_TARGET_DIR").map(Path::new),
+            Some(root.join("target").as_path())
         );
-        // A plain sweep with env-sink lint allows carries them and nothing else.
+        assert!(rustflags_value(&env).is_none());
+        // A plain test lane with env-sink lint allows carries them unpinned.
         let allows = vec!["-Aclippy::assert_is_empty".to_owned()];
-        let env = sweep_cargo_env(
-            &crate::profile::PlannedSweep::from(crate::profile::SweepDecl::default()),
-            Path::new("/meta/target"),
-            &allows,
-        )
-        .unwrap();
+        let env =
+            sweep_runtime_env(&plain, None, Path::new("/meta/target"), "debug", &allows).unwrap();
         assert!(get(&env, "CARGO_TARGET_DIR").is_none());
         assert!(
             rustflags_value(&env)

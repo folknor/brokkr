@@ -16,31 +16,6 @@
 These come from hunters who read the source and ran nothing. The examples are
 cases derived from the code, not observed failures.
 
-## RUN-002 - A valid command path containing `..` fails only after the old server stops
-
-Reported from: run-serve-stack.
-
-**High.** `docs/commands/run.md` and `docs/commands/serve.md` allow relative command executables from the project root. Stack preparation promises to catch preparation failures before stopping old members.
-
-Consider `command = ["../tools/server"]` with an existing executable there. The same case arises with a bare executable found through a relative `../tools` entry on PATH. `lookup_executable` checks the joined path, and both `serve_command` in `src/main_parts/bootstrap.rs` and `MemberStart::command` in `src/stack/ops.rs` use `std::path::absolute`. On Unix this retains parent components. `serve::prepare` accepts the path and builds a pending generation. Only `registry::publish` calls `Intent::valid`, whose `valid_absolute` rejects every parent component, including in `exec`.
-
-A plain replacement has already stopped its predecessor. A whole stack restart can have stopped every old server, retired the old instance and run setup steps before failing with `invalid serve intent`. The failure is determined entirely by a value known in preparation.
-
-Make the prepared value contain an already validated, encodable intent. Preserve filesystem resolution of command paths, including symlinks before a parent component. The external command path has a different role from paths used to derive directories for deletion. Test direct and PATH-based lookup with a parent component and verify any rejection precedes disruption.
-
-## RUN-003 - Recovery can delete the evidence for an exchange before its cleanup decision is durable
-
-Reported from: run-serve-stack.
-
-**High under repeated failure.** The transaction module promises that each phase is durable before the operation it authorizes. `reference/atomic-replacement.md` explicitly distinguishes a visible rename from confirmed directory sync.
-
-1. A replacement reaches durable `Prepared`, exchanges the payload, syncs both directories and verifies the displaced tree.
-2. `finish_cleanup` in `src/install_step/transaction.rs` stores `Retiring`. The registry rename succeeds, then the process dies before the directory sync or the sync fails. The visible record says `Retiring`, while the durable record can still say `Prepared`.
-3. A second install reads the visible record through `Registry::all`. That read does no directory sync. Recovery calls `finish_cleanup` with the same phase, so the condition `record.pending.as_ref() != Some(&phase)` skips the durable store. It clears the displaced payload and removes the container.
-4. A machine crash after those removals persist but before the registry update persists can restore `Prepared` with no container. This ordering is especially clear with the registry and destination on different filesystems. `prepared_side` explicitly refuses a missing container. The destination now needs manual recovery even though the transaction had all the evidence it needed.
-
-The same problem applies when resuming `Aborting` from a prepared transaction. Confirm the visible registry phase durably under the hold before resuming irreversible cleanup, even when its contents already match. The existing filesystem fault sweep injects failures before effects and excludes the atomic registry writer. Add a model with separate visible and durable registry snapshots and a second failure during recovery.
-
 ## RUN-004 - Serve stop can accept forbidden build flags and stop a generation
 
 Reported from: run-serve-stack.
@@ -50,16 +25,6 @@ Reported from: run-serve-stack.
 With a program named `api`, consider `serve --stop api --with-features tracing`. In `src/cli/run_programs.rs`, `names_served_program` treats any matching token before the separator as a program name, including the value of `--stop`. It removes clap's peer requirements. In `src/cli/schema.rs`, `ProgramArgs::is_empty` omits `with_commit`, `with_features`, `with_all_features` and `with_no_default_features`. With only those flags it returns true. The stop branch in `src/main_parts/dispatch.rs` therefore proceeds to `cmd_stop` without ever running program resolution. A matching plain serve is stopped. A peer flag value matching a configured name can trigger the same relaxation even for an unrelated selector.
 
 Check all fields when deciding whether any build flag was supplied. Restrict relaxation to a parsed start target. Exercise the complete preparation and dispatch validation path with each peer option and a stop selector equal to a configured name.
-
-## RUN-005 - A naturally ended plain serve survives same-name cleanup on disk
-
-Reported from: run-serve-stack.
-
-**Medium.** The Files section in `docs/commands/serve.md` says the next successful start of the same name removes ended generations.
-
-Let a plain server start successfully and later exit with no remaining carriers. Its supervisor records the ending and releases ownership. The registry entry remains. `serve::holders` calls `collect_matching`, which drops `Assessment::Quiescent` without retiring it. Consequently `start` has no old token to stop. After the new launch, `sweep_retired_generations` removes a directory only if `registry::read_entry` finds no entry at all. It skips the old directory. Even exact stop lookup treats the quiescent generation as absent.
-
-Repeated exits and starts accumulate logs, executable links, private launch files and registry entries until another path such as measurement or clean reconciles them. Each future listing can perform two full process censuses per released generation. Reconcile quiescent generations of the selected identity under the hold before the successful-start sweep. Test two successive natural exits without intervening clean or measurement and retain a separate unrelated generation as a control.
 
 ## RUN-006 - Copy ownership misses a nested destination under a directory alias
 
@@ -82,16 +47,6 @@ Reported from: run-serve-stack.
 
 Both are deterministic without concurrent mutation. Distinguish a returning artifact from parents created by the new transaction, preserve the old receipt's restore semantics, and share one absence classification. Test the first install and its unchanged rerun for both layout changes.
 
-## RUN-008 - Impossible copy journals can authorize recovery
-
-Reported from: run-serve-stack.
-
-**Medium, requires damaged state.** The post-install contract says a journal no transaction writes is warned about, blocks copies and is never acted on.
-
-In `src/install_step/registry.rs`, `Pending` is internally tagged and accepts unknown fields. A prepared record whose phase alone incorrectly reads `preparing` still has `staged` and `displaced`, fields that phase never writes. Deserialization silently discards them. The remaining container, id and prior owner satisfy `Record::validate`. For an interrupted exchange that already published, `recover` then takes the preparing branch, clears the container holding the old tree and restores the old receipt over the new destination. It skips the two-sided evidence check in `prepared_side`.
-
-Another concrete mismatch is that `check_owner` checks only the fingerprint, even though a blank step name cannot pass `parse_install_steps`. Reject contradictory phase fields and impossible owners at the decoding boundary. Test malformed serialized bytes through `Registry::all` and recovery, since testing typed records alone misses fields lost in decoding.
-
 ## RUN-010 - Stack peer pins do not sync the whole path they promise
 
 Reported from: run-serve-stack.
@@ -101,14 +56,6 @@ Reported from: run-serve-stack.
 `Pins::pin` syncs the file, slot, member, instance and named stack directory. It stops there. `ProjectState::store_dir` in `src/clean/layout.rs` creates missing directories using `create_real_dir` without syncing their parents. On a first pin, the entry for the named stack in `.brokkr/stack` and that directory's entry in `.brokkr` can still be unconfirmed. Syncing the named stack directory confirms its contents only. The separate per-user state store can durably certify startup while a crash loses the link to the pins. A heal of the completed instance skips the once step that made them.
 
 Confirm the remaining ancestors up to a durable project anchor, including on retry after interrupted directory creation. Verify the sync sequence with an initially absent stack store.
-
-## RUN-011 - Stack age includes time spent waiting to launch
-
-Reported from: run-serve-stack.
-
-**Low.** The serve listing promises generation age, the registry field says seconds at launch, and the renderer labels the duration `up`.
-
-`serve::prepare` sets `Intent::launched` when constructing `Pending`. Stack operations prepare generations before later builds, old-server shutdown, once steps and earlier readiness waits. A server following a twenty-minute setup step can show twenty minutes of uptime immediately after it spawns. Plain replacements also count the old generation's shutdown grace. Set the timestamp immediately before publication in `Pending::launch` and test with a controlled clock between preparation and launch.
 
 ## RUN-012 - Different accepted readiness timeouts have the same declaration digest
 

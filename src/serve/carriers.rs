@@ -21,8 +21,8 @@ use std::io;
 use std::path::Path;
 
 use crate::process::{
-    Delivery, Generation, MARKER_REAP_PASSES, MARKER_SETTLE_BUDGET, Pid, ProcIdentity, ProcStat,
-    ProcTable, REAP_SAMPLE_LIMIT, ReapFailures, generation, kill_verified, settle_identified,
+    Delivery, MARKER_REAP_PASSES, MARKER_SETTLE_BUDGET, Pid, ProcIdentity, ProcStat, ProcTable,
+    REAP_SAMPLE_LIMIT, ReapFailures, kill_verified, settle_identified,
 };
 use brokkr_child_env::SERVE_ENV;
 
@@ -236,7 +236,7 @@ fn sweep_marked_until(
         }
         for &identity in &targets {
             match kill_verified(identity, libc::SIGKILL) {
-                Ok(Delivery::Unverified) if generation(identity) != Generation::Gone => {
+                Ok(Delivery::Unverified) => {
                     failures.record(|| {
                         format!(
                             "verify carrier PID {}: identity unavailable",
@@ -246,7 +246,7 @@ fn sweep_marked_until(
                 }
                 Err(error) => failures
                     .record(|| format!("SIGKILL carrier PID {}: {error}", identity.pid().get())),
-                Ok(_) => {}
+                Ok(Delivery::Signalled | Delivery::Exited) => {}
             }
         }
         let room = limit.map_or(MARKER_SETTLE_BUDGET, |deadline| {

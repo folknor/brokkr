@@ -87,7 +87,7 @@ fn subtree_at(procfs: &Path, root: u32) -> (Vec<InFlight>, Vec<LockWait>) {
         return (Vec::new(), Vec::new());
     };
     let mut out = Vec::new();
-    for (depth, stat) in table.descendants(root) {
+    for (depth, stat) in table.descendants(root).0 {
         let pid = stat.identity().pid().get();
         let age_secs = uptime.zip(hz).map(|(up, hz)| {
             up.saturating_sub(super::ticks_duration(stat.start().get(), hz))

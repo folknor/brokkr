@@ -60,11 +60,10 @@ pub(crate) use guard::{
 #[cfg(test)]
 pub(crate) use iteration::open_input;
 pub(crate) use iteration::{
-    Call, ITERATION_DIR_PREFIX, Iteration, NameArea, Names, Preview, Spool, SpoolStream,
-    one_component,
+    Call, Iteration, NameArea, Names, Preview, Spool, SpoolStream, one_component,
 };
 pub(crate) use launch::{LaunchSpec, ReadHold, hold_reads};
-pub(crate) use store::Access;
+pub(crate) use store::{Access, retained_iteration};
 
 use std::path::Path;
 use std::sync::OnceLock;

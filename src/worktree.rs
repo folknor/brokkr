@@ -468,16 +468,7 @@ impl Worktree {
             // `detail_or_console`: `run`, `verify` and `sync` take `--commit`
             // without opening a run log.
             console.detail_or_console(&format!("reusing worktree for {short} ({subject})"));
-            let lfs_pointers = admit(console, git_root, &slot, &checkout, &short)?;
-            let lockfile = seed_lock(console, git_root, &slot, &checkout)?;
-            return Ok(Self {
-                path: checkout,
-                commit: short,
-                subject,
-                record_name,
-                lfs_pointers,
-                lockfile,
-            });
+            return Self::admit(console, git_root, &slot, &full_hash, subject, record_name);
         }
 
         // A missing checkout, interrupted cut or different commit makes the
@@ -542,18 +533,9 @@ impl Worktree {
             ],
             &[("GIT_LFS_SKIP_DOWNLOAD_ERRORS", "1")],
         )?;
-        let lfs_pointers = admit(console, git_root, &slot, &checkout, &short)?;
-        let lockfile = seed_lock(console, git_root, &slot, &checkout)?;
+        let tree = Self::admit(console, git_root, &slot, &full_hash, subject, record_name)?;
         std::fs::remove_file(slot.join(CUTTING_MARK))?;
-
-        Ok(Self {
-            path: checkout,
-            commit: short,
-            subject,
-            record_name,
-            lfs_pointers,
-            lockfile,
-        })
+        Ok(tree)
     }
 }
 
@@ -583,8 +565,7 @@ fn reusable_legacy_slot(
             if std::fs::symlink_metadata(&checkout).is_ok_and(|meta| meta.is_dir())
                 // Anything but a linked checkout is not reusable, and the new
                 // cut goes under the current key, so it refuses nothing here.
-                && let GitFile::Linked { common, .. } = git_file(&checkout)?
-                && common == git_common_dir(console, git_root)?
+                && linked_to_origin(console, git_root, &checkout)?
                 && complete_at(console, &slot, &checkout, commit)?
             {
                 return Ok(Some(slot));
@@ -634,8 +615,8 @@ fn directory_present(path: &Path) -> Result<bool, DevError> {
 }
 
 /// Settle an admitted checkout's root lock and narrate where it came from.
-/// After [`admit`], so a seeded file never decides the pristine check, and
-/// before any cargo call in the checkout.
+/// After the status check, so a seeded file never decides the pristine check,
+/// and before any cargo call in the checkout.
 fn seed_lock(
     console: &ConsoleSession,
     git_root: &Path,
@@ -647,34 +628,87 @@ fn seed_lock(
     Ok(source)
 }
 
-/// The checks every admission of a checkout passes, cut or reused: it is
-/// pristine, has working slot placement, and has its LFS pointers reported.
-/// Returns the pointers for the caller to record.
-fn admit(
+/// Admission needs positive evidence even when removal could reclaim an
+/// abandoned cut without a gitfile. A clean status describes Git's own HEAD.
+fn verify_checkout(
     console: &ConsoleSession,
     git_root: &Path,
-    slot: &Path,
     checkout: &Path,
-    short: &crate::git::ShortCommit,
-) -> Result<Vec<crate::worktree_lfs::Pointer>, DevError> {
-    if crate::git::TreeState::read_worktree(console, checkout)?.for_reuse(console) {
+    expected: &crate::git::Commit,
+) -> Result<(), DevError> {
+    if !linked_to_origin(console, git_root, checkout)? {
         return Err(DevError::Refused(format!(
-            "worktree at {} has been modified since brokkr cut it (by a checkout hook, or by \
-             hand), so a run would measure changed code under {short}'s name; refusing to use \
-             it. Remove it with `brokkr clean --worktrees` (or move any work out and delete the \
-             directory), then rerun",
-            crate::output::path(checkout)
+            "{} is not a linked worktree of {}; refusing to use it. Move any work out, delete \
+             the directory by hand, then rerun",
+            output::path(checkout),
+            output::path(git_root)
         )));
     }
-    // Derive links only after checking that the manifests belong to this cut.
-    furnish(console, git_root, slot, checkout)?;
-    // From here every Cargo call in the checkout is placed from this origin.
-    admitted(checkout, git_root);
-    let pointers = crate::worktree_lfs::inspect(console, checkout)?;
-    if let Some(line) = crate::worktree_lfs::warning(checkout, short.as_str(), &pointers) {
-        console.warn(&line);
+    let head = crate::git::head(console, checkout, crate::git::ReadDeadline::Standard)?;
+    if &head != expected {
+        return Err(DevError::Refused(format!(
+            "worktree at {} has HEAD {}, expected {}: a checkout hook or another process moved \
+             it, so a run would measure another commit; refusing to use it",
+            output::path(checkout),
+            head.as_str(),
+            expected.as_str()
+        )));
     }
-    Ok(pointers)
+    Ok(())
+}
+
+fn linked_to_origin(
+    console: &ConsoleSession,
+    git_root: &Path,
+    checkout: &Path,
+) -> Result<bool, DevError> {
+    let GitFile::Linked { common, .. } = git_file(checkout)? else {
+        return Ok(false);
+    };
+    Ok(common == git_common_dir(console, git_root)?)
+}
+
+impl Worktree {
+    fn admit(
+        console: &ConsoleSession,
+        git_root: &Path,
+        slot: &Path,
+        expected: &crate::git::Commit,
+        subject: String,
+        record_name: String,
+    ) -> Result<Self, DevError> {
+        let path = checkout_in(git_root, slot);
+        let checkout = path.as_path();
+        let short = expected.short();
+        // A successful post-checkout hook can reset to another clean commit.
+        verify_checkout(console, git_root, checkout, expected)?;
+        if crate::git::TreeState::read_worktree(console, checkout)?.for_reuse(console) {
+            return Err(DevError::Refused(format!(
+                "worktree at {} has been modified since brokkr cut it (by a checkout hook, or by \
+                 hand), so a run would measure changed code under {short}'s name; refusing to use \
+                 it. Remove it with `brokkr clean --worktrees` (or move any work out and delete the \
+                 directory), then rerun",
+                crate::output::path(checkout)
+            )));
+        }
+        // Derive links only after checking that the manifests belong to this cut.
+        furnish(console, git_root, slot, checkout)?;
+        let pointers = crate::worktree_lfs::inspect(console, checkout)?;
+        if let Some(line) = crate::worktree_lfs::warning(checkout, short.as_str(), &pointers) {
+            console.warn(&line);
+        }
+        let lockfile = seed_lock(console, git_root, slot, checkout)?;
+        verify_checkout(console, git_root, checkout, expected)?;
+        admitted(checkout, git_root);
+        Ok(Self {
+            path,
+            commit: short,
+            subject,
+            record_name,
+            lfs_pointers: pointers,
+            lockfile,
+        })
+    }
 }
 
 /// The only target path this slot may use. Check the constructed descendants
@@ -1067,7 +1101,12 @@ fn matches_origin(
 /// Only an absent entry permits the abandoned-cut fallback. A standalone
 /// repository, an unsupported gitfile and unreadable metadata all block it.
 fn removal_common_dir(checkout: &Path) -> Result<Option<PathBuf>, DevError> {
-    match git_file(checkout)? {
+    match git_file(checkout).map_err(|error| {
+        DevError::Refused(format!(
+            "cannot establish worktree ownership from {}: {error}",
+            output::path(&checkout.join(".git"))
+        ))
+    })? {
         GitFile::Missing => Ok(None),
         GitFile::Linked { common, .. } => Ok(Some(common)),
         GitFile::Unsupported => Err(DevError::Refused(format!(
@@ -2038,6 +2077,8 @@ mod tests {
             refused();
             std::fs::write(&link, "invalid").expect("malformed gitfile");
             refused();
+            std::fs::write(&link, vec![0; 65537]).expect("oversized gitfile");
+            refused();
         }
     }
 
@@ -2159,7 +2200,9 @@ mod tests {
                 .is_none()
         );
         assert!(list_at(console, &git_root, &dirs).is_empty());
-        assert_eq!(list_at(console, &other, &dirs), vec![slot]);
+        assert_eq!(list_at(console, &other, &dirs), vec![slot.clone()]);
+        assert!(super::verify_checkout(console, &other, &checkout, &commit).is_ok());
+        assert!(super::verify_checkout(console, &git_root, &checkout, &commit).is_err());
         std::fs::remove_file(checkout.join(".git")).expect("lose checkout metadata");
         assert_eq!(
             super::victim(console, &other, &checkout).expect("origin registration"),
@@ -2173,6 +2216,80 @@ mod tests {
                 .expect("standalone slot")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn admission_rejects_a_standalone_clone_and_a_clean_reset_by_a_hook() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let console = &crate::output::ConsoleSession::new();
+        let root = crate::test_scratch::SCRATCH.dir("worktree", "admission_identity");
+        let origin = root.join("live");
+        std::fs::create_dir(&origin).expect("origin");
+        let git = |args: &[&str]| {
+            crate::git::run(console, &origin, "fixture", args.iter().copied()).expect("git");
+        };
+        git(&["init", "--quiet", "--template="]);
+        for message in ["first", "second"] {
+            git(&[
+                "-c",
+                "user.name=Tester",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "--allow-empty",
+                "--no-gpg-sign",
+                "-m",
+                message,
+            ]);
+        }
+        let expected = crate::git::resolve_commit(console, &origin, "HEAD").expect("HEAD");
+        let slot = root.join(expected.as_str());
+        let checkout = super::checkout_in(&origin, &slot);
+        std::fs::create_dir(&slot).expect("slot");
+        let path = checkout.to_str().expect("checkout path");
+        git(&["clone", "--template=", ".", path]);
+        assert!(super::complete_at(console, &slot, &checkout, &expected).expect("reuse probe"));
+        let admit = || {
+            super::Worktree::admit(
+                console,
+                &origin,
+                &slot,
+                &expected,
+                "second".into(),
+                "fixture".into(),
+            )
+        };
+        assert!(matches!(
+            admit(),
+            Err(crate::error::DevError::Refused(why)) if why.contains("linked worktree")
+        ));
+        std::fs::rename(&checkout, root.join("clone")).expect("move clone");
+
+        let hooks = root.join("hooks");
+        std::fs::create_dir(&hooks).expect("hooks");
+        let hook = hooks.join("post-checkout");
+        std::fs::write(&hook, "#!/bin/sh\nexec git reset --hard HEAD^\n").expect("hook");
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        std::fs::write(slot.join(super::CUTTING_MARK), b"").expect("cut marker");
+        git(&[
+            "-c",
+            &format!("core.hooksPath={}", hooks.display()),
+            "worktree",
+            "add",
+            "--detach",
+            path,
+            expected.as_str(),
+        ]);
+        let parent = crate::git::resolve_commit(console, &origin, "HEAD^").expect("parent");
+        assert!(super::verify_checkout(console, &origin, &checkout, &parent).is_ok());
+        assert!(matches!(
+            admit(),
+            Err(crate::error::DevError::Refused(why)) if why.contains("has HEAD")
+        ));
+        assert!(slot.join(super::CUTTING_MARK).exists());
     }
 
     #[test]

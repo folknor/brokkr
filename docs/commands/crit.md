@@ -170,9 +170,9 @@ The gate has these limits:
   never had isn't a difference, so a new field doesn't invalidate every
   existing baseline. A reading that failed, such as a digest brokkr
   couldn't compute or a CPU model the host doesn't report, doesn't refuse
-  on its own. brokkr warns when the compiler probe or include digest fails.
-  Older stamps recorded the `rustc` on `PATH` under other field names, so
-  against one of them the compiler isn't compared at all.
+  on its own. brokkr warns when the compiler probe fails. Older stamps
+  recorded the `rustc` on `PATH` under other field names, so against one of
+  them the compiler isn't compared at all.
 - A stamp that exists but can't be read (permissions, I/O) or isn't one
   brokkr wrote (empty, a line without `=`, a repeated key) isn't a pass:
   `--compare` refuses, since the environments were never checked.
@@ -181,9 +181,12 @@ The gate has these limits:
   that isn't UTF-8, holds a line break, or is literally `(unset)` or
   `(absent)`.
 - A cargo config `[env]` entry that forces `CRITERION_HOME`, or a
-  `[cargo_env]` entry for it, refuses the run, since criterion would use another store than the one brokkr checks.
-  A harness that sets its own criterion output directory is beyond what
-  brokkr can check.
+  `[cargo_env]` entry for it, refuses the run, since criterion would use
+  another store than the one brokkr checks. A Cargo config brokkr can't read,
+  or whose `[env]` it can't merge, refuses for the same reason. Both apply to
+  measuring and to `--compare`, and `--lenient` doesn't lift them. A harness
+  that sets its own criterion output directory is beyond what brokkr can
+  check.
 
 ## Baseline store
 
@@ -233,9 +236,10 @@ it to `BENCHMARK_ID/NAME/` for baseline `NAME`. brokkr counts a benchmark
 as saved when the copy's `estimates.json`, `sample.json` and
 `benchmark.json` match the fresh ones and read as whole JSON files. A run
 that saved none is refused with `cargo bench saved nothing into baseline
-...`, and one where criterion
-measured a benchmark but did not save it is refused naming it. Either way
-the baseline is left as it was. If every save is refused this way after a
+...`. Any one of the three files directly under `new/` marks the benchmark as
+measured, and one whose set is incomplete or doesn't match is refused naming
+it. brokkr also checks the staged baseline for incomplete results before
+publishing. Whichever check refuses, the baseline is left as it was. If every save is refused this way after a
 criterion upgrade, criterion has moved those files.
 
 Stored results are keyed by criterion's benchmark ID. Two bench targets
