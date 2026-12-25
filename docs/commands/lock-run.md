@@ -15,10 +15,9 @@ passed on unchanged. They have to be valid UTF-8.
 
 ## How the command runs
 
-brokkr waits in the lock queue like any other command, starts yours once it
-has the lock, and releases the lock when your command exits. No brokkr
-option skips the queue or limits the wait. `brokkr kill` cancels a waiting
-command, which then never starts.
+brokkr waits in the lock queue, starts your command once it has the lock, and
+releases the lock when your command exits. No brokkr option limits the wait.
+`brokkr kill` cancels a waiting command, which then never starts.
 
 - **Streams**: the command has brokkr's own stdin, stdout and stderr.
   Everything brokkr prints goes to stderr.

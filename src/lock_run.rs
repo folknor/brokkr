@@ -1,5 +1,5 @@
 //! `brokkr lock run -- COMMAND ARGS`: a command that is not a brokkr command,
-//! run under the global lock after waiting in the queue like any other.
+//! run under the global lock after waiting in the queue.
 //!
 //! brokkr stays the command's parent and the lock's only owner, and the hold
 //! ends when the command itself exits. The command is never handed the flock's

@@ -542,7 +542,8 @@ pub fn acquire(console: &ConsoleSession, ctx: &LockContext<'_>) -> Result<LockGu
     acquire_at(console, &path, ctx, &HOST_EFFECTS)
 }
 
-/// Whether startup found `INSTALL_FIRST_ENV` set. Only `install` acts on it.
+/// Whether startup found `INSTALL_FIRST_ENV` set. Only `install` and
+/// `lock run` act on it.
 static INSTALL_FIRST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 pub(crate) fn set_install_first(first: bool) {
