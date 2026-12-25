@@ -658,16 +658,31 @@ pub(crate) fn diagnostic_argv(argv: &[String]) -> String {
     render_argv(argv, crate::startup::var("HOME").as_deref())
 }
 
+/// [`diagnostic_argv`] with the program's directory left out: the spelling
+/// launch labels and the process rows matched against them share. Shortened
+/// before quoting, while a space in the path still belongs to its word.
+pub(crate) fn launch_argv(mut argv: Vec<String>) -> String {
+    if let Some(program) = argv.first_mut()
+        && let Some((_, name)) = program.rsplit_once('/')
+    {
+        *program = name.to_owned();
+    }
+    diagnostic_argv(&argv)
+}
+
 /// [`diagnostic_argv`] over the NUL-terminated words of a `/proc` command
 /// line, with invalid UTF-8 replaced.
 pub(crate) fn diagnostic_cmdline(raw: &[u8]) -> String {
-    let argv: Vec<String> = raw
-        .strip_suffix(&[0])
+    diagnostic_argv(&cmdline_words(raw))
+}
+
+/// Keep argument boundaries until the caller has selected the program name.
+pub(crate) fn cmdline_words(raw: &[u8]) -> Vec<String> {
+    raw.strip_suffix(&[0])
         .unwrap_or(raw)
         .split(|byte| *byte == 0)
         .map(|word| String::from_utf8_lossy(word).into_owned())
-        .collect();
-    diagnostic_argv(&argv)
+        .collect()
 }
 
 fn render_argv(argv: &[String], home: Option<&str>) -> String {

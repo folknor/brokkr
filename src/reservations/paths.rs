@@ -1,8 +1,9 @@
 //! Resolve reservation paths component by component from an explicit base.
-//! Keep lexical and resolved spellings, the symlinks traversed, and the
+//! Keep lexical and resolved spellings, the traversal dependencies, and the
 //! identities along the walk. Existing entries use descriptor-relative
 //! lookups. Missing suffixes are prospective spellings for future outputs.
 
+use std::collections::VecDeque;
 use std::ffi::{CStr, CString, OsString};
 use std::fs::File;
 use std::io;
@@ -11,12 +12,12 @@ use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-/// Both forms of one path, and every symlink resolution went through.
+/// Both forms of one path, and its traversal dependencies.
 #[derive(Debug, Clone)]
 pub(crate) struct Spelled {
     pub(crate) lexical: PathBuf,
     pub(crate) resolved: PathBuf,
-    /// Each symlink traversed on the way, as the resolved path of the link
+    /// Each traversed symlink or existing directory exited by .., as the path of the entry
     /// itself: removing one, or a directory holding one, cuts the path as
     /// surely as removing its end.
     pub(crate) via: Vec<PathBuf>,
@@ -31,6 +32,7 @@ type Inode = (u64, u64);
 pub(super) struct Identity {
     ancestors: Vec<Inode>,
     missing: PathBuf,
+    // The wire name predates directory dependencies.
     links: Vec<Inode>,
 }
 
@@ -60,7 +62,7 @@ impl Identity {
         })
     }
 
-    fn cuts_link(&self, other: &Self) -> bool {
+    fn cuts_traversal(&self, other: &Self) -> bool {
         self.missing.as_os_str().is_empty()
             && self
                 .ancestors
@@ -158,6 +160,15 @@ impl Spelled {
         Ok(self)
     }
 
+    /// Atomic replacement has already removed the old leaf from this walk.
+    pub(super) fn existing_inode(&self) -> Option<Inode> {
+        if self.identity.missing.as_os_str().is_empty() {
+            self.identity.ancestors.last().copied()
+        } else {
+            None
+        }
+    }
+
     pub(super) fn contains_resolved(&self, other: &Self) -> bool {
         // A recorded existing owner requires its original identity. Legacy
         // and prospective paths have only the recorded spelling to compare.
@@ -168,7 +179,7 @@ impl Spelled {
     }
 
     /// Whether either path's forms equal, contain or enclose the other's, or
-    /// one encloses a symlink the other's resolution goes through.
+    /// one encloses an entry the other's traversal needs.
     pub(crate) fn overlaps(&self, other: &Self) -> bool {
         let mine = [&self.lexical, &self.resolved];
         let theirs = [&other.lexical, &other.resolved];
@@ -184,8 +195,8 @@ impl Spelled {
             || cuts(&mine, &other.via)
             || self.identity.contains(&other.identity, &other.resolved)
             || other.identity.contains(&self.identity, &self.resolved)
-            || self.identity.cuts_link(&other.identity)
-            || other.identity.cuts_link(&self.identity)
+            || self.identity.cuts_traversal(&other.identity)
+            || other.identity.cuts_traversal(&self.identity)
     }
 }
 
@@ -204,21 +215,22 @@ fn lexical(absolute: &Path) -> PathBuf {
     out
 }
 
+/// The components a walk looks up: names and `..`.
+fn steps(path: &Path) -> VecDeque<OsString> {
+    path.components()
+        .filter_map(|part| match part {
+            Component::ParentDir | Component::Normal(_) => Some(part.as_os_str().to_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Walk existing components through pinned parents. Once a missing suffix
 /// has been popped, resume lookups from the last existing directory.
 fn resolve(absolute: &Path) -> io::Result<Spelled> {
     use super::store::identity_of;
-    use std::collections::VecDeque;
     use std::os::unix::fs::OpenOptionsExt as _;
 
-    let steps = |path: &Path| {
-        path.components()
-            .filter_map(|part| match part {
-                Component::ParentDir | Component::Normal(_) => Some(part.as_os_str().to_owned()),
-                _ => None,
-            })
-            .collect::<VecDeque<_>>()
-    };
     let mut pending = steps(absolute);
     let root = std::fs::OpenOptions::new()
         .read(true)
@@ -230,9 +242,12 @@ fn resolve(absolute: &Path) -> io::Result<Spelled> {
     let mut missing = PathBuf::new();
     let mut via = Vec::new();
     let mut links = Vec::new();
+    let mut symlinks = 0;
     while let Some(name) = pending.pop_front() {
         if name == ".." {
             if !missing.pop() && pins.len() > 1 {
+                via.push(out.clone());
+                links.extend(&ids);
                 pins.pop();
                 ids.pop();
             }
@@ -252,7 +267,8 @@ fn resolve(absolute: &Path) -> io::Result<Spelled> {
             Ok(file) => {
                 let meta = file.metadata()?;
                 if meta.is_symlink() {
-                    if via.len() == 40 {
+                    symlinks += 1;
+                    if symlinks > 40 {
                         return Err(io::Error::from_raw_os_error(libc::ELOOP));
                     }
                     let target = read_link(&file)?;
@@ -347,6 +363,23 @@ fn read_link(link: &File) -> io::Result<PathBuf> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn popped_directories_are_dependencies_only() {
+        let root = crate::test_scratch::SCRATCH.dir("reservations", "popped");
+        std::fs::create_dir_all(root.join("group/helper")).unwrap();
+        std::fs::write(root.join("input"), b"").unwrap();
+        let target = "group/helper/../../input";
+        std::os::unix::fs::symlink(target, root.join("alias")).unwrap();
+        let spell = |name: &str| Spelled::of(Path::new(name), &root).unwrap();
+        for input in [spell(target), spell("alias")] {
+            let helper = spell("group/helper");
+            assert!(input.overlaps(&helper));
+            assert!(spell("group").overlaps(&input));
+            assert!(!input.overlaps(&spell("group/sibling")));
+            assert!(!helper.contains_resolved(&input));
+        }
+    }
 
     #[test]
     fn lexical_form_folds_dots() {

@@ -636,6 +636,26 @@ mod tests {
     }
 
     #[test]
+    fn missing_namespaces_never_authorize_local_pids() {
+        let record = Record {
+            identity: Identity {
+                host: ProcessScope {
+                    boot: BootId::new("known-boot"),
+                    ..ProcessScope::default()
+                },
+                process: RecordedProcess::parse("1", "42"),
+                ..Identity::default()
+            },
+            ..Record::default()
+        };
+        let mut bytes = Vec::new();
+        record.write(&mut bytes).unwrap();
+        let decoded = Record::decode(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        assert_eq!(decoded.identity, record.identity);
+        assert!(!decoded.identity.host.shares_namespace());
+    }
+
+    #[test]
     fn malformed_scope_progress_and_child_lists_fail_closed() {
         for bad in [
             "configured=maybe\n",

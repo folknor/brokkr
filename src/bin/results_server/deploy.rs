@@ -382,8 +382,8 @@ fn stop(child: &mut impl RestartChild) -> Termination {
     }
 }
 
-/// Probe `url` until an answer reports `digest`. The error is the last
-/// thing seen when the deadline passed.
+/// Probe `url` until an answer reports `digest`. Report the last probe
+/// outcome and the latest different build, if any.
 fn confirm(url: &Uri, digest: &str, deadline: Instant) -> Result<(), String> {
     let agent = probe_agent()?;
     probe_until(digest, deadline, &Monotonic, |timeout| {
@@ -413,29 +413,39 @@ pub(crate) fn probe_until(
     mut probe: impl FnMut(Duration) -> Result<String, String>,
 ) -> Result<(), String> {
     let mut backoff = BACKOFF_FIRST;
-    let mut last = "no probe was sent".to_owned();
+    let mut other_build = None;
+    let mut last_error = Some("no probe was sent".to_owned());
     loop {
         let remaining = deadline.saturating_duration_since(clock.now());
         if remaining.is_zero() {
-            return Err(last);
+            break;
         }
         match probe(remaining.min(PROBE_TIMEOUT)) {
             Ok(build) if build == digest => {
-                return if clock.now() < deadline {
-                    Ok(())
-                } else {
-                    Err("it answered with this build after the deadline".into())
-                };
+                if clock.now() < deadline {
+                    return Ok(());
+                }
+                last_error = Some("it answered with this build after the deadline".into());
+                break;
             }
-            Ok(build) => last = format!("it answered with build {build}"),
-            Err(why) => last = why,
+            Ok(build) => {
+                other_build = Some(build);
+                last_error = None;
+            }
+            Err(why) => last_error = Some(why),
         }
         let remaining = deadline.saturating_duration_since(clock.now());
         if remaining.is_zero() {
-            return Err(last);
+            break;
         }
         clock.sleep(backoff.min(remaining));
         backoff = (backoff * 2).min(BACKOFF_MAX);
+    }
+    match (last_error, other_build) {
+        (Some(why), Some(build)) => Err(format!("{why}; earlier it answered with build {build}")),
+        (Some(why), None) => Err(why),
+        (None, Some(build)) => Err(format!("it answered with build {build}")),
+        (None, None) => unreachable!("a successful probe recorded its build"),
     }
 }
 

@@ -70,6 +70,7 @@ const CGROUP: &str = "x1.cgroup";
 const CGROUP_MEMBERS_COMPLETE: &str = "x1.cgroup_members_complete";
 const PROC_INVENTORY: &str = "x1.proc_inventory";
 const RSS_MISSING: &str = "x1.rss_missing";
+const PROC_COHORT: &str = "x1.proc_cohort";
 const PROC_RSS_MISSING: &str = "x1.proc_rss_missing";
 
 brokkr_policy::declare! {
@@ -194,6 +195,7 @@ pub(crate) struct ProcRow {
     pub(crate) state: char,
     pub(crate) read_bytes: Option<u64>,
     pub(crate) write_bytes: Option<u64>,
+    pub(crate) cohort: Option<u64>,
     pub(crate) launched: Option<String>,
     pub(crate) argv: String,
 }
@@ -259,6 +261,9 @@ fn proc_line(r: &ProcRow) -> String {
         text(r.launched.as_deref().unwrap_or("")),
         text(&r.argv),
     );
+    if let Some(seq) = r.cohort {
+        putln!(line, "{PROC_COHORT}={seq}");
+    }
     if r.rss_kb.is_none() {
         putln!(line, "{PROC_RSS_MISSING}={}", r.pid);
     }
@@ -385,7 +390,7 @@ impl Extension {
         let mut seen_version = false;
         let mut activities = Vec::new();
         let mut activities_busy = false;
-        let mut rows = Vec::new();
+        let mut rows: Vec<ProcRow> = Vec::new();
         let mut cgroup = None;
         let mut cgroup_members_complete = None;
         let mut sample_facts = None;
@@ -419,6 +424,9 @@ impl Extension {
                 SAMPLE => ext.sample = Some(decode_sample(&parts())?),
                 SAMPLE_FACTS => sample_facts = Some(decode_sample_facts(&parts())?),
                 PROC => rows.push(decode_proc(&parts())?),
+                PROC_COHORT => {
+                    rows.last_mut()?.cohort = Some(num(value)?);
+                }
                 CGROUP => cgroup = Some(decode_cgroup(&parts())?),
                 CGROUP_MEMBERS_COMPLETE => cgroup_members_complete = Some(decode_flag(value)?),
                 PROC_INVENTORY => inventory = Some(Inventory::decode(value)?),
@@ -567,6 +575,7 @@ fn decode_proc(p: &[&str]) -> Option<ProcRow> {
         state: p[7].chars().next().unwrap_or('?'),
         read_bytes: opt_num(p[8])?,
         write_bytes: opt_num(p[9])?,
+        cohort: None,
         launched: non_empty(p[10]),
         argv: p[11].to_owned(),
     })
@@ -810,7 +819,9 @@ fn render_sample(s: &SampleView, show_pids: bool, width: Option<usize>, out: &mu
     let launches: std::collections::HashSet<_> = ordered
         .iter()
         .filter(|(_, depth)| *depth == 0)
-        .map(|(r, _)| r.launched.as_deref())
+        // Older replies carry only the label. A missing token alone
+        // supplies no evidence of another launch.
+        .filter_map(|(r, _)| r.cohort.map(Ok).or_else(|| r.launched.as_deref().map(Err)))
         .collect();
     let rows: Vec<_> = ordered
         .iter()
@@ -866,13 +877,39 @@ fn render_sample(s: &SampleView, show_pids: bool, width: Option<usize>, out: &mu
     }
 }
 
-/// A command line with its program's directory left out.
-fn short_program(argv: &str) -> &str {
-    let program = argv.split(' ').next().unwrap_or_default();
-    if program.starts_with('/') {
-        &argv[program.rfind('/').map_or(0, |slash| slash + 1)..]
+/// A command line with its program's directory left out. The row holds
+/// rendered text (`history::diagnostic_argv`): a program with a space in its
+/// path is quoted, a home directory reads `~`, and a long line is cut, maybe
+/// inside the quotes.
+fn short_program(argv: &str) -> std::borrow::Cow<'_, str> {
+    let quoted = argv.strip_prefix('"');
+    let text = quoted.unwrap_or(argv);
+    let mut escaped = false;
+    let end = text
+        .find(|c: char| {
+            if quoted.is_none() {
+                return c == ' ';
+            }
+            let closes = c == '"' && !escaped;
+            escaped = c == '\\' && !escaped;
+            closes
+        })
+        .unwrap_or(text.len());
+    let (program, rest) = text.split_at(end);
+    let Some((_, name)) = program
+        .rsplit_once('/')
+        .filter(|_| program.starts_with('/') || program.starts_with("~/"))
+    else {
+        return argv.into();
+    };
+    if quoted.is_none() {
+        return argv[program.len() - name.len()..].into();
+    }
+    // The space can have been in the directory alone.
+    if name.contains([' ', '\\', '\'']) {
+        format!("\"{name}{rest}").into()
     } else {
-        argv
+        format!("{name}{}", rest.strip_prefix('"').unwrap_or(rest)).into()
     }
 }
 
@@ -934,6 +971,7 @@ mod tests {
                     state: 'R',
                     read_bytes: Some(10),
                     write_bytes: None,
+                    cohort: Some(1),
                     launched: Some("osmium [verify merge]".into()),
                     argv: "osmium apply-changes a b".into(),
                 }],
@@ -1166,12 +1204,56 @@ mod tests {
     }
 
     #[test]
+    fn launch_column_tracks_cohorts_across_the_socket() {
+        let mut ext = sample_ext();
+        let rows = &mut ext.sample.as_mut().unwrap().rows;
+        let mut other = rows[0].clone();
+        other.pid = 43;
+        other.cohort = Some(2);
+        rows.push(other);
+        let encoded = ext.encode();
+        let decoded = Extension::decode(encoded.lines()).unwrap();
+        assert!(render(&decoded, true, None).join("\n").contains("LAUNCHED"));
+
+        let rows = &mut ext.sample.as_mut().unwrap().rows;
+        rows[1].cohort = Some(1);
+        rows[1].launched = Some("from osmium under verify".into());
+        assert!(!render(&ext, true, None).join("\n").contains("LAUNCHED"));
+
+        for row in &mut ext.sample.as_mut().unwrap().rows {
+            row.cohort = None;
+        }
+        assert!(render(&ext, true, None).join("\n").contains("LAUNCHED"));
+    }
+
+    #[test]
+    fn a_program_loses_its_directory_whatever_its_quoting() {
+        for (argv, short) in [
+            ("/usr/bin/tool -d /srv", "tool -d /srv"),
+            ("~/target/debug/tool x", "tool x"),
+            ("./tool a/b", "./tool a/b"),
+            ("[kworker/0:1]", "[kworker/0:1]"),
+            (
+                r#""/target dir/bin/my tool" --skip a/b"#,
+                r#""my tool" --skip a/b"#,
+            ),
+            (r#""/target dir/bin/tool" --skip"#, "tool --skip"),
+            (r#""/a \"b\" c/my \"x\" tool" y"#, r#""my \"x\" tool" y"#),
+            (r#""/target dir/bin/my to"#, r#""my to"#),
+            (r#""my tool" /srv"#, r#""my tool" /srv"#),
+        ] {
+            assert_eq!(short_program(argv), short, "{argv}");
+        }
+    }
+
+    #[test]
     fn several_launches_are_told_apart_and_programs_lose_their_directory() {
         let mut ext = sample_ext();
         let sample = ext.sample.as_mut().unwrap();
         let mut other = sample.rows[0].clone();
         other.pid = 43;
         other.argv = "/usr/lib/openssh/sftp-server -d /srv".into();
+        other.cohort = Some(2);
         other.launched = Some("under serve".into());
         sample.rows.push(other);
         let all = render(&ext, true, None).join("\n");

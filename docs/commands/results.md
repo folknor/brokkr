@@ -323,7 +323,9 @@ rather than splitting it:
   bench`, What a run stores), where its starting `Dirty` and `Writeback`
   differ and where its gap from the cell before it differs: the
   predecessor, the elapsed time, and what the device wrote and discarded in
-  the gap.
+  the gap. The comparison shows differing gauges in KiB and elapsed times
+  in microseconds. It prints the full predecessor UUID and marks a missing
+  trace on either side.
 - **`verdict:`**: the results' verdicts differ, nil against `""` included:
   the sides measured different answers.
 - **`record:`**: the result records' entries that moved, `hotpath` aside.
@@ -334,7 +336,9 @@ rather than splitting it:
 - **`other runs under this key with a different env or build:`**: how many
   runs each side holds under the key whose captured env or requested build
   differ from the compared one, naming the newest: an arm the pair
-  collapsed.
+  collapsed. The requested build includes the resolved `rustflags` additions
+  in order. An empty recipe adds the same flags as a plain build. The
+  comparison reports placement differences separately.
 - **`older pair with equal captured env and requested build:`**: when the
   compared pair differs in either, the pair under the key whose older run is
   latest among pairs equal in both, with its walls and its own build and
@@ -440,7 +444,9 @@ the paired comparison only when both competitors have a number.
 For a metric, brokkr reports lower, higher and tied counts. The paired
 difference is the later competitor's value minus the first competitor's
 in the same round. Metric medians keep the fractional part when averaging
-the middle two values.
+the middle two values. brokkr keeps integer records exact. If a floating-point
+difference overflows, brokkr reports the paired median as unavailable and
+still counts the round by direction.
 
 The summary ends with the params whose files or `from` path differ between
 competitors under the same key, the competing param aside, and a param bound

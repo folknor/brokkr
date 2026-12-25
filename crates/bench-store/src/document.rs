@@ -189,7 +189,8 @@ impl Placement {
                 }
                 toml::from_str::<toml::Table>(&format!("v = {list}"))
                     .ok()
-                    .and_then(|t| t.get("v").cloned())
+                    .filter(|table| table.len() == 1)
+                    .and_then(|mut table| table.remove("v"))
                     .and_then(|v| v.try_into::<Vec<String>>().ok())
                     .is_some_and(|tokens| tokens == additions)
             }

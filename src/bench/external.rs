@@ -22,7 +22,7 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 use crate::preflight::digest::{FILE_HASH_BUFFER_BYTES, hash_stream};
-use crate::process::spawn::{AbsoluteExecutable, FullEnv, lookup_executable};
+use crate::process::spawn::{AbsoluteExecutable, FullEnv, resolve_executable};
 use brokkr_bench_store::ExecutableIdentity;
 
 /// Why an external program could not be started: what was being done, and
@@ -31,6 +31,7 @@ use brokkr_bench_store::ExecutableIdentity;
 pub(crate) struct StartError {
     pub(crate) operation: &'static str,
     pub(crate) reason: String,
+    pub(crate) errno: Option<i32>,
 }
 
 impl std::fmt::Display for StartError {
@@ -64,6 +65,7 @@ impl ResolvedProgram {
         }?;
         let path = AbsoluteExecutable::new(found).ok_or_else(|| StartError {
             operation: "resolve",
+            errno: None,
             reason: format!("the path to {name} is not absolute"),
         })?;
         Ok(Self { path, inherited })
@@ -73,9 +75,10 @@ impl ResolvedProgram {
 /// Drop `.` so one file reached as `./tool` or `bin/./tool` is recorded
 /// as one path. Keep `..` because a preceding link changes its meaning.
 fn resolve(name: &str, cwd: &Path, path: Option<&OsStr>) -> Result<PathBuf, StartError> {
-    let found = lookup_executable(name, cwd, path).map_err(|reason| StartError {
+    let found = resolve_executable(name, cwd, path).map_err(|error| StartError {
         operation: "resolve",
-        reason,
+        errno: error.errno,
+        reason: error.reason,
     })?;
     Ok(found
         .components()
@@ -146,6 +149,15 @@ mod tests {
         );
         let missing = resolve("absent", &root, Some(OsStr::new(&path))).unwrap_err();
         assert_eq!(missing.operation, "resolve");
+        assert_eq!(missing.errno, None);
+        for (name, errno) in [
+            ("./absent", libc::ENOENT),
+            ("first/tool/child", libc::ENOTDIR),
+            ("first/tool", libc::EACCES),
+        ] {
+            let error = resolve(name, &root, None).unwrap_err();
+            assert_eq!(error.errno, Some(errno), "{name}");
+        }
         assert!(missing.reason.contains("not on PATH"), "{missing}");
         let only = resolve("tool", &root, Some(first.as_os_str())).unwrap_err();
         assert!(

@@ -527,6 +527,17 @@ fn sweep(dir: &Path) -> io::Result<()> {
     result
 }
 
+/// Hold this probe through the inode check and unlink.
+fn probe_abandoned(file: &File, pending: bool) -> io::Result<bool> {
+    // Only pending files can still acquire a publisher. On published
+    // records an exclusive probe would look like a waiter to live_file.
+    if pending {
+        try_exclusive(file)
+    } else {
+        try_shared(file)
+    }
+}
+
 fn sweep_record(path: &Path, pending: bool) -> io::Result<()> {
     let file = match open_lock(path, LockAccess::ReadOnly) {
         Ok(file) => file,
@@ -537,7 +548,7 @@ fn sweep_record(path: &Path, pending: bool) -> io::Result<()> {
     if pending && !pending_lock::pending_aged(&meta, SystemTime::now)? {
         return Ok(());
     }
-    if try_exclusive(&file)? && order_id(path)? == Some((meta.dev(), meta.ino())) {
+    if probe_abandoned(&file, pending)? && order_id(path)? == Some((meta.dev(), meta.ino())) {
         remove_if_present(path)?;
     }
     Ok(())
@@ -1043,9 +1054,12 @@ mod tests {
     #[test]
     fn a_dead_waiters_record_is_ignored_and_swept() {
         let dir = crate::test_scratch::SCRATCH.dir("lock_queue", "sweep");
-        let token = RunToken::mint().unwrap();
-        let dead = entry_path(&dir, &token, QUEUED_EXT);
-        std::fs::write(&dead, record("gone").encode().unwrap()).unwrap();
+        let mut ticket = join(&dir, "gone");
+        let dead = entry_path(&dir, &ticket.token, QUEUED_EXT);
+        // Close the publishing descriptor without dropping the ticket,
+        // leaving its order entry and pathname as a crash would.
+        ticket.file = open_lock(&dead, LockAccess::ReadOnly).unwrap();
+        assert!(probe_abandoned(&ticket.file, false).unwrap());
         assert!(list(&dir).unwrap().is_empty());
         let live = join(&dir, "p");
         assert!(!dead.exists(), "the join swept the dead record");

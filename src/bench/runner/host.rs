@@ -364,6 +364,8 @@ fn reset_outcome(reset: &store::Reset, interrupted: bool) -> Option<store::Itera
 /// iterations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Budget {
+    /// Remaining remote bytes, or Err when the record alone exceeded them.
+    pub(super) record: Option<Result<usize, ()>>,
     /// Hotpath report bytes, as the store serializes them.
     pub(super) reports: usize,
     /// Raw stderr tail bytes.
@@ -377,6 +379,7 @@ pub(super) struct Budget {
 impl Budget {
     /// A whole run's.
     pub(super) const RUN: Self = Self {
+        record: None,
         reports: store::RUN_REPORT_BYTES,
         stderr: store::STDERR_RUN_BYTES,
         host_readings: crate::bench::host_trace::RUN_READINGS,
@@ -554,7 +557,7 @@ pub(super) fn run_iteration(
         budget,
         since,
         // Started here, after the reset: a trim is not the script's time.
-        deadline: setup.deadline.map(lua::Deadline::from_now),
+        deadline: setup.deadline.and_then(lua::Deadline::from_now),
     };
     let (sample, mut host) =
         sample_unless_reset_failed(setup.script, setup.args, host, reset_failed.is_some());
@@ -1479,6 +1482,10 @@ pub(super) fn stopping() -> Result<(), Abort> {
 }
 
 impl lua::Host for IterationHost {
+    fn record_budget(&mut self) -> Option<&mut Result<usize, ()>> {
+        self.budget.record.as_mut()
+    }
+
     fn stop(&mut self) -> Result<(), Abort> {
         stopping()?;
         match self.deadline {

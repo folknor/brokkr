@@ -6,6 +6,7 @@ use crate::output::ConsoleSession;
 /// A host that records what the script asked for and answers from fixtures.
 #[derive(Default)]
 struct Fake {
+    record: Option<Result<usize, ()>>,
     calls: Vec<Vec<Word>>,
     options: Vec<CallOptions>,
     exit: Option<i32>,
@@ -22,6 +23,10 @@ struct Fake {
 }
 
 impl Host for Fake {
+    fn record_budget(&mut self) -> Option<&mut Result<usize, ()>> {
+        self.record.as_mut()
+    }
+
     fn stop(&mut self) -> Result<(), Abort> {
         self.stops += 1;
         if self.stop_now || self.stop_from.is_some_and(|n| self.stops >= n) {
@@ -1305,4 +1310,66 @@ fn a_stop_interrupts_a_script_spinning_in_pure_lua() {
         let (sample, _) = run_sample(&ConsoleSession::new(), &script, &Args::default(), Spinner);
         assert_eq!(sample.outcome, SampleOutcome::Interrupted, "{source}");
     }
+}
+
+#[test]
+fn shared_tables_charge_each_visit_before_expanding_the_next() {
+    let script = "function bench()
+        local t = {'x'}
+        for i = 1, 35 do t = {t, t} end
+        record.tree = t
+    end";
+    let host = Fake {
+        record: Some(Ok(32)),
+        ..Fake::default()
+    };
+    let (sample, host) = run(script, host);
+    assert_eq!(host.record, Some(Err(())));
+    assert!(reason(&sample).contains("byte budget"));
+
+    let (sample, _) = run(
+        "function bench()
+            local x = 'x'
+            for i = 1, 20 do x = x .. x end
+            local t = {x}
+            for i = 1, 5 do t = {t, t} end
+            json.encode(t)
+        end",
+        Fake::default(),
+    );
+    assert!(reason(&sample).contains("byte budget"));
+
+    let (sample, _) = run(
+        "function bench() local t = {'x'}; record.text = json.encode({t, t}) end",
+        Fake::default(),
+    );
+    assert_eq!(completed(&sample)["text"], r#"[["x"],["x"]]"#);
+}
+
+#[test]
+fn expansion_charges_keys_and_strings_at_the_boundary() {
+    for (limit, fits) in [(10, true), (9, false)] {
+        let host = Fake {
+            record: Some(Ok(limit)),
+            ..Fake::default()
+        };
+        let (sample, host) = run("function bench() record.k = 'ab' end", host);
+        assert_eq!(sample.record.is_some(), fits);
+        assert_eq!(host.record == Some(Err(())), !fits);
+    }
+}
+
+#[test]
+fn accepted_deadlines_can_outlive_the_clock() {
+    use crate::cli::{Cli, Command};
+    use clap::Parser;
+
+    let cli = Cli::try_parse_from(["brokkr", "bench", "--deadline", "1e19", "example"]).unwrap();
+    let Command::Bench(command) = cli.command else {
+        panic!("expected bench");
+    };
+    let limit = crate::config::bench::deadline(1e19).unwrap();
+    assert_eq!(command.deadline, Some(limit));
+    assert!(Deadline::from_now(limit).is_none());
+    assert!(Deadline::from_now(Duration::from_secs(1)).is_some());
 }

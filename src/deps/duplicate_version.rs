@@ -73,8 +73,7 @@ pub fn run(metadata: &CargoMetadata) -> Vec<DuplicateVersionEvent> {
         let pins = versions
             .into_iter()
             .map(|(version, packages)| {
-                let picked_by = picked_by(metadata, &packages, &reachable);
-                let via_workspace = via_workspace(metadata, &packages, name, &picked_by);
+                let (picked_by, via_workspace) = blame_routes(metadata, &packages, &reachable);
                 VersionPin {
                     version: version.to_owned(),
                     picked_by,
@@ -92,11 +91,12 @@ pub fn run(metadata: &CargoMetadata) -> Vec<DuplicateVersionEvent> {
 
 /// One reverse step over Normal-kind edges, sorted and deduplicated by the
 /// typed fields that the JSON event exposes.
-fn picked_by(
+fn blame_routes(
     metadata: &CargoMetadata,
     packages: &[&CargoPackage],
     reachable: &HashSet<&PackageId>,
-) -> Vec<Picker> {
+) -> (Vec<Picker>, Vec<String>) {
+    let mut anchors = BTreeSet::new();
     let mut blame: BTreeMap<(String, Option<String>, bool), Picker> = BTreeMap::new();
     for parent in packages
         .iter()
@@ -104,6 +104,15 @@ fn picked_by(
         .filter(|parent| reachable.contains(*parent))
     {
         let direct = metadata.is_member(parent);
+        // Start above this picker so a direct selection of the picker
+        // itself adds no label. Other routes can still have an anchor.
+        if !direct {
+            for anchor in metadata.normal_workspace_anchors(parent) {
+                if let Some(name) = metadata.name(anchor) {
+                    anchors.insert(name.to_owned());
+                }
+            }
+        }
         let name = metadata
             .name(parent)
             .map(str::to_owned)
@@ -119,36 +128,48 @@ fn picked_by(
                 direct,
             });
     }
-    blame.into_values().collect()
-}
-
-/// Workspace-direct dependency names above the pin, omitting names already
-/// present in `picked_by` and the duplicate's own name.
-fn via_workspace(
-    metadata: &CargoMetadata,
-    packages: &[&CargoPackage],
-    target_name: &str,
-    picked_by: &[Picker],
-) -> Vec<String> {
-    let picked_names: HashSet<&str> = picked_by
-        .iter()
-        .map(|picker| picker.name.as_str())
-        .collect();
-    packages
-        .iter()
-        .flat_map(|pkg| metadata.normal_workspace_anchors(&pkg.id))
-        .filter_map(|anchor| metadata.name(anchor))
-        .filter(|name| *name != target_name && !picked_names.contains(name))
-        .map(str::to_owned)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
+    (blame.into_values().collect(), anchors.into_iter().collect())
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn anchors_survive_picker_label_collisions() {
+        for version in ["2.0.0", "1.0.0"] {
+            let metadata = serde_json::from_value(serde_json::json!({
+                "packages": [
+                    {"id": "app", "name": "app", "version": "1"},
+                    {"id": "reg", "name": "bridge", "version": version, "source": "registry+x"},
+                    {"id": "git", "name": "bridge", "version": "1.0.0", "source": "git+y"},
+                    {"id": "helper", "name": "helper", "version": "1"},
+                    {"id": "other", "name": "other", "version": "1"},
+                    {"id": "one", "name": "leaf", "version": "1"},
+                    {"id": "two", "name": "leaf", "version": "2"}
+                ],
+                "workspace_members": ["app"],
+                "resolve": {"nodes": [
+                    {"id": "app", "deps": [
+                        {"pkg": "reg", "dep_kinds": [{}]},
+                        {"pkg": "other", "dep_kinds": [{}]},
+                        {"pkg": "two", "dep_kinds": [{}]}
+                    ]},
+                    {"id": "reg", "deps": [{"pkg": "helper", "dep_kinds": [{}]}]},
+                    {"id": "helper", "deps": [{"pkg": "one", "dep_kinds": [{}]}]},
+                    {"id": "other", "deps": [{"pkg": "git", "dep_kinds": [{}]}]},
+                    {"id": "git", "deps": [{"pkg": "one", "dep_kinds": [{}]}]}
+                ]}
+            }))
+            .unwrap();
+            let events = run(&metadata);
+            let leaf = events.iter().find(|event| event.krate == "leaf").unwrap();
+            assert_eq!(leaf.pins[0].via_workspace, ["bridge", "other"]);
+            assert_eq!(leaf.pins[0].picked_by.len(), 2);
+            assert!(leaf.pins[1].via_workspace.is_empty());
+        }
+    }
 
     #[test]
     fn only_distinct_normal_reachable_versions_count() {

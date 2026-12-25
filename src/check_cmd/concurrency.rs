@@ -212,22 +212,10 @@ pub(super) fn run_grouped<T: Send>(
         }
     }
     let mut slots: Vec<Option<Result<T, DevError>>> = items.iter().map(|_| None).collect();
-    let run_chain = |chain: &[usize]| -> Vec<(usize, Result<T, DevError>)> {
-        let mut out = Vec::new();
-        for &pos in chain {
-            let r = if crate::shutdown::should_unwind() {
-                Err(DevError::Interrupted)
-            } else {
-                work(items[pos].0)
-            };
-            let stopped =
-                matches!(r, Err(DevError::Interrupted)) || crate::shutdown::should_unwind();
-            out.push((pos, r));
-            if stopped {
-                break;
-            }
-        }
-        out
+    let run_chain = |chain: &[usize]| {
+        attempted_jobs(chain, crate::shutdown::should_unwind, |pos| {
+            work(items[pos].0)
+        })
     };
     let mut save = |results: Vec<(usize, Result<T, DevError>)>| {
         for (pos, result) in results {
@@ -272,6 +260,27 @@ pub(super) fn run_grouped<T: Send>(
         });
     }
     items.iter().map(|(i, _)| *i).zip(slots).collect()
+}
+
+/// Only an invocation can fill a slot, including one that itself stops.
+fn attempted_jobs<T>(
+    chain: &[usize],
+    stopped: impl Fn() -> bool,
+    work: impl Fn(usize) -> Result<T, DevError>,
+) -> Vec<(usize, Result<T, DevError>)> {
+    let mut out = Vec::new();
+    for &pos in chain {
+        if stopped() {
+            break;
+        }
+        let result = work(pos);
+        let interrupted = matches!(result, Err(DevError::Interrupted));
+        out.push((pos, result));
+        if interrupted {
+            break;
+        }
+    }
+    out
 }
 
 /// The background script checks of one run.
@@ -450,6 +459,28 @@ impl Drop for BackgroundScripts {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn only_invoked_jobs_fill_slots_on_shutdown() {
+        let entries = std::cell::RefCell::new(Vec::new());
+        let work = |i| {
+            entries.borrow_mut().push(i);
+            Ok(())
+        };
+        let stopped = || !entries.borrow().is_empty();
+        let attempts = attempted_jobs(&[0, 1], stopped, work);
+        assert!(attempted_jobs(&[2], stopped, work).is_empty());
+        assert_eq!(
+            attempts.into_iter().map(|(i, _)| i).collect::<Vec<_>>(),
+            *entries.borrow()
+        );
+        let interrupted =
+            attempted_jobs(&[3, 4], || false, |_| Err::<(), _>(DevError::Interrupted));
+        assert!(matches!(
+            interrupted.as_slice(),
+            [(3, Err(DevError::Interrupted))]
+        ));
+    }
 
     /// Items sharing a key run in the order given, an error does not stop
     /// its chain, a stop does (and only its own), and results come back in

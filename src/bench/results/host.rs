@@ -28,43 +28,66 @@ fn gauges(r: &Reading) -> String {
     )
 }
 
-fn device_part(w: &Window) -> Option<String> {
+fn device_part(w: &Window, exact: bool) -> Option<String> {
+    let size = |kb| if exact { format!("{kb} KiB") } else { mb(kb) };
     let written = w.written_kb?;
-    let mut text = format!("device wrote {}", mb(written));
+    let mut text = format!("device wrote {}", size(written));
     if let Some(discarded) = w.discarded_kb {
-        text.push_str(&format!(", discarded {}", mb(discarded)));
+        text.push_str(&format!(", discarded {}", size(discarded)));
     }
     if let Some(wait) = w.write_wait_ms {
-        text.push_str(&format!(", mean write wait {wait:.2} ms per request"));
+        let shown = if exact {
+            wait.to_string()
+        } else {
+            format!("{wait:.2}")
+        };
+        text.push_str(&format!(", mean write wait {shown} ms per request"));
     }
     Some(text)
 }
 
-fn cell_name(cell: &brokkr_bench_store::Cell) -> String {
+fn cell_name(cell: &brokkr_bench_store::Cell, exact: bool) -> String {
     format!(
         "{} {} iteration {} ({})",
         cell.project,
         cell.bench,
         cell.iteration,
-        cell.run.chars().take(8).collect::<String>()
+        if exact {
+            cell.run.as_str()
+        } else {
+            cell.run.get(..8).unwrap_or(&cell.run)
+        }
     )
 }
 
 /// The gap from the last recorded cell end, as a line.
 pub(crate) fn gap_line(trace: &HostTrace) -> String {
-    match host_trace::gap(trace) {
+    render_gap(gap_details(trace), false)
+}
+
+#[derive(PartialEq)]
+enum MissingDelta {
+    Identity,
+    Unread,
+    Decreased,
+}
+
+type GapDetails = (Gap, Option<MissingDelta>);
+
+fn render_gap((gap, reason): GapDetails, exact: bool) -> String {
+    match gap {
         Gap::None => "no earlier cell recorded on this host".to_owned(),
         Gap::Unended { cell } => format!(
             "after {}, which never recorded its end: the gap and what it did are unknown",
-            cell_name(&cell)
+            cell_name(&cell, exact)
         ),
         Gap::OtherBoot { cell } => format!(
             "after {}, in another boot or not shown to precede this one: no gap applies",
-            cell_name(&cell)
+            cell_name(&cell, exact)
         ),
         Gap::NoStart { cell } => format!(
             "after the end of {}; this iteration's start reading is missing, so the gap is unknown",
-            cell_name(&cell)
+            cell_name(&cell, exact)
         ),
         Gap::Ended {
             cell,
@@ -74,15 +97,23 @@ pub(crate) fn gap_line(trace: &HostTrace) -> String {
         } => {
             let mut text = format!(
                 "{} after the end of {}",
-                seconds(elapsed_us),
-                cell_name(&cell)
+                if exact {
+                    format!("{elapsed_us} us")
+                } else {
+                    seconds(elapsed_us)
+                },
+                cell_name(&cell, exact)
             );
             if !release_completed {
                 text.push_str(" (its release was deferred, cleanup may have followed)");
             }
-            match device.as_ref().and_then(device_part) {
+            match device.as_ref().and_then(|w| device_part(w, exact)) {
                 Some(part) => text.push_str(&format!("; in the gap the {part}")),
-                None => text.push_str("; device not shown to be the same instance, no delta"),
+                None => text.push_str(match reason {
+                    Some(MissingDelta::Decreased) => "; counter readings decreased, no delta",
+                    Some(MissingDelta::Unread) => "; missing device counters, no delta",
+                    _ => "; device not shown to be the same instance, no delta",
+                }),
             }
             text
         }
@@ -179,7 +210,7 @@ pub(crate) fn iteration_lines(iteration: &Iteration) -> Vec<String> {
         opt_mb(window.peak_dirty_kb),
         opt_mb(window.peak_writeback_kb)
     );
-    if let Some(part) = device_part(&window) {
+    if let Some(part) = device_part(&window, false) {
         during.push_str(&format!("; {part}"));
     }
     if label == "around" {
@@ -226,24 +257,70 @@ pub(crate) fn condition_lines(conditions: &Conditions, started_unix_ms: i64) -> 
     lines
 }
 
+/// The gap reports device deltas only. Peaks include the start gauges
+/// and in-flight requests, which are not part of those deltas.
+fn gap_details(trace: &HostTrace) -> GapDetails {
+    let mut gap = host_trace::gap(trace);
+    if let Gap::Ended {
+        device: Some(window),
+        ..
+    } = &mut gap
+    {
+        window.peak_dirty_kb = None;
+        window.peak_writeback_kb = None;
+        window.peak_in_flight = None;
+    }
+    // Gap discards the window on any failure. Report what the readings
+    // show without inferring that a decrease proves a device reset.
+    let reason = match (&gap, &trace.previous, &trace.start) {
+        (
+            Gap::Ended { device: None, .. },
+            Some(brokkr_bench_store::Cursor::Ended {
+                device, reading, ..
+            }),
+            Some(start),
+        ) => Some(
+            // Another device's counters can be lower without decreasing.
+            if !host_trace::same_device(device.as_ref(), trace.device.as_ref()) {
+                MissingDelta::Identity
+            } else if reading.device.is_none() || start.device.is_none() {
+                MissingDelta::Unread
+            } else {
+                MissingDelta::Decreased
+            },
+        ),
+        _ => None,
+    };
+    (gap, reason)
+}
+
 /// What differs between two result iterations' host state, for the
 /// `host:` line of `brokkr results --compare`.
 pub(crate) fn compare_parts(a: &Iteration, b: &Iteration) -> Vec<String> {
-    let (Some(ta), Some(tb)) = (&a.host, &b.host) else {
-        return Vec::new();
-    };
+    let (ta, tb) = (a.host.as_ref(), b.host.as_ref());
     let mut parts = Vec::new();
-    let gauge = |t: &HostTrace| t.start.as_ref().map(gauges);
-    if gauge(ta) != gauge(tb) {
-        parts.push(format!(
-            "start {} vs {}",
-            gauge(ta).unwrap_or_else(|| "(unread)".to_owned()),
-            gauge(tb).unwrap_or_else(|| "(unread)".to_owned())
-        ));
+    let gauge = |trace: &HostTrace| trace.start.as_ref().map(|r| (r.dirty_kb, r.writeback_kb));
+    if ta.map(gauge) != tb.map(gauge) {
+        let show = |trace: Option<&HostTrace>| match trace.map(gauge) {
+            None => "(no trace)".to_owned(),
+            Some(None) => "(unread)".to_owned(),
+            Some(Some((dirty, writeback))) => {
+                let size = |kb: Option<i64>| kb.map_or_else(|| "?".to_owned(), |n| n.to_string());
+                format!(
+                    "Dirty {} KiB, Writeback {} KiB",
+                    size(dirty),
+                    size(writeback)
+                )
+            }
+        };
+        parts.push(format!("start {} vs {}", show(ta), show(tb)));
     }
-    let (ga, gb) = (gap_line(ta), gap_line(tb));
+    let (ga, gb) = (ta.map(gap_details), tb.map(gap_details));
     if ga != gb {
-        parts.push(format!("before {ga} vs {gb}"));
+        let show = |gap: Option<GapDetails>| {
+            gap.map_or_else(|| "(no trace)".to_owned(), |g| render_gap(g, true))
+        };
+        parts.push(format!("before {} vs {}", show(ga), show(gb)));
     }
     parts
 }
@@ -340,6 +417,55 @@ mod tests {
             reading: reading(5_000_000, counters(2048, 5, 50, 0)),
             release_completed: true,
         }
+    }
+
+    #[test]
+    fn comparison_keeps_small_changes_and_full_predecessors() {
+        let mut previous = ended(Some(7));
+        let mut a = trace(Some(previous.clone()), Some(7));
+        if let Cursor::Ended { cell, reading, .. } = &mut previous {
+            cell.run.replace_range(31.., "b");
+            reading.at_us = 9_960_000;
+        }
+        let mut b = trace(Some(previous), Some(7));
+        if let Some(Cursor::Ended { reading, .. }) = &mut a.previous {
+            reading.at_us = 9_990_000;
+        }
+        a.start.as_mut().unwrap().dirty_kb = Some(1024);
+        b.start.as_mut().unwrap().dirty_kb = Some(1028);
+        let iteration = |host| Iteration {
+            outcome: brokkr_bench_store::IterationOutcome::Completed { verdict: None },
+            wall_us: Some(1_000_000),
+            record: None,
+            children: Vec::new(),
+            host,
+            reset: None,
+        };
+        let left = iteration(Some(a));
+        let mut right = iteration(Some(b));
+        let right_trace = right.host.as_mut().unwrap();
+        let original = right_trace.previous.take();
+        right_trace.previous = left.host.as_ref().unwrap().previous.clone();
+        assert_eq!(compare_parts(&left, &right).len(), 1);
+        right.host.as_mut().unwrap().previous = original;
+        let parts = compare_parts(&left, &right);
+        assert!(parts[0].contains("1024 KiB") && parts[0].contains("1028 KiB"));
+        assert!(parts[1].contains("10000 us") && parts[1].contains("40000 us"));
+        assert!(parts[1].contains(&"a".repeat(32)));
+        assert!(parts[1].contains(&format!("{}b", "a".repeat(31))));
+        assert!(compare_parts(&left, &iteration(None))[0].contains("no trace"));
+    }
+
+    #[test]
+    fn same_disk_counter_regression_withholds_the_delta() {
+        let mut host = trace(Some(ended(Some(7))), Some(7));
+        host.start = Some(reading(10_000_000, counters(1, 10, 100, 2048)));
+        assert!(gap_line(&host).contains("counter readings decreased"));
+        host.start.as_mut().unwrap().device = None;
+        assert!(gap_line(&host).contains("missing device counters"));
+        let mut other = trace(Some(ended(Some(7))), Some(8));
+        other.start = Some(reading(10_000_000, counters(1, 10, 100, 2048)));
+        assert!(gap_line(&other).contains("not shown to be the same instance"));
     }
 
     #[test]

@@ -506,6 +506,11 @@ impl std::error::Error for Abort {}
 
 /// The common host used at top level and by pure hooks.
 pub(crate) trait Host: Send + 'static {
+    /// Remote hosts reserve the remaining publication bytes before extraction.
+    fn record_budget(&mut self) -> Option<&mut Result<usize, ()>> {
+        None
+    }
+
     fn stop(&mut self) -> Result<(), Abort>;
     /// Observed from the watcher thread, including during pure Lua.
     fn stop_requested() -> bool;
@@ -840,11 +845,10 @@ pub(crate) struct Deadline {
 
 impl Deadline {
     /// A deadline of `limit` from now.
-    pub(crate) fn from_now(limit: Duration) -> Self {
-        Self {
-            limit,
-            at: Instant::now() + limit,
-        }
+    pub(crate) fn from_now(limit: Duration) -> Option<Self> {
+        // A bound beyond the monotonic clock cannot expire.
+        let at = Instant::now().checked_add(limit)?;
+        Some(Self { limit, at })
     }
 
     pub(crate) fn passed(&self) -> bool {
@@ -1075,7 +1079,18 @@ fn sample<H: Host>(state: &mut State, script: &Script, args: &Args, marks: &Mark
             );
         }
     };
-    match extract_record(state, marks) {
+    let limit = ctx::<H>(state)
+        .and_then(|ctx| ctx.host.record_budget())
+        .and_then(|budget| budget.as_ref().ok().copied())
+        .unwrap_or(usize::MAX);
+    let mut budget = Expansion::new(limit);
+    let result = extract_record(state, marks, &mut budget);
+    if budget.exceeded
+        && let Some(slot) = ctx::<H>(state).and_then(|ctx| ctx.host.record_budget())
+    {
+        *slot = Err(());
+    }
+    match result {
         Ok(record) => Sample {
             outcome: SampleOutcome::Completed(verdict),
             wall: Some(wall),
@@ -2402,7 +2417,8 @@ fn lua_json_encode<H: Host>(state: &mut State) -> Result<u8, Error> {
     let marks = marks::<H>(state)?;
     let refused =
         |state: &State, why: String| raise_failed(state, format!("json.encode(): the value {why}"));
-    let value = value_at(state, 1, 1, &marks).map_err(|why| refused(state, why))?;
+    let mut budget = Expansion::new(json::MAX_ENCODED);
+    let value = value_at(state, 1, 1, &marks, &mut budget).map_err(|why| refused(state, why))?;
     let text = json::encode(&value).map_err(|why| refused(state, why))?;
     state.push_bytes(&text)?;
     Ok(1)
@@ -2440,10 +2456,44 @@ fn empty(state: &mut State, table: isize) -> Result<bool, Error> {
     }
 }
 
+/// A contract spec can contain a whole arm of publication evidence.
+fn publication_limit() -> usize {
+    usize::try_from(brokkr_bench_store::wire::MAX_REQUEST_BYTES).unwrap_or(usize::MAX)
+}
+
+/// Charge each occurrence before copying it. Every scalar takes at least
+/// one byte, every container two, and a key needs quotes and a colon.
+/// Escapes, commas and longer tokens are left to the exact writer.
+struct Expansion {
+    remaining: usize,
+    exceeded: bool,
+    ancestors: Vec<isize>,
+}
+
+impl Expansion {
+    fn new(remaining: usize) -> Self {
+        Self {
+            remaining,
+            exceeded: false,
+            ancestors: Vec::new(),
+        }
+    }
+
+    fn charge(&mut self, bytes: usize) -> Result<(), String> {
+        let Some(left) = self.remaining.checked_sub(bytes) else {
+            self.exceeded = true;
+            return Err("exceeds the encoded byte budget".into());
+        };
+        self.remaining = left;
+        Ok(())
+    }
+}
+
 /// `record` in the shape the store admits.
 fn extract_record(
     state: &mut State,
     marks: &Marks,
+    budget: &mut Expansion,
 ) -> Result<serde_json::Map<String, serde_json::Value>, String> {
     state
         .get_global("record")
@@ -2455,7 +2505,7 @@ fn extract_record(
         ));
     }
     let at = top(state);
-    let value = value_at(state, at, 1, marks)?;
+    let value = value_at(state, at, 1, marks, budget)?;
     json::record(&value)
 }
 
@@ -2465,7 +2515,14 @@ fn extract_record(
 /// nil) a null. A handle, a function, a non-finite number or a string that is
 /// not UTF-8 is refused, and so is anything past [`json::MAX_DEPTH`], which
 /// also ends a table that holds itself.
-fn value_at(state: &mut State, idx: isize, level: usize, marks: &Marks) -> Result<Value, String> {
+fn value_at(
+    state: &mut State,
+    idx: isize,
+    level: usize,
+    marks: &Marks,
+    budget: &mut Expansion,
+) -> Result<Value, String> {
+    budget.charge(1)?;
     let lua = |e: Error| format!("cannot be read: {e}");
     match state.typ(idx) {
         LuaType::Nil => Ok(Value::Null),
@@ -2479,12 +2536,26 @@ fn value_at(state: &mut State, idx: isize, level: usize, marks: &Marks) -> Resul
             }
         }
         LuaType::String => {
-            let bytes = state.to_bytes(idx).map_err(lua)?.to_vec();
+            let bytes = state.to_bytes(idx).map_err(lua)?;
+            budget.charge(bytes.len() + 1)?;
+            let bytes = bytes.to_vec();
             String::from_utf8(bytes)
                 .map(Value::Text)
                 .map_err(|_| "holds a string that is not UTF-8".to_owned())
         }
-        LuaType::Table => table_value(state, idx, level, marks),
+        LuaType::Table => {
+            if budget
+                .ancestors
+                .iter()
+                .any(|&parent| state.raw_equal(parent, idx))
+            {
+                return Err("refers to itself".into());
+            }
+            budget.ancestors.push(idx);
+            let result = table_value(state, idx, level, marks, budget);
+            budget.ancestors.pop();
+            result
+        }
         LuaType::Function => Err(
             "holds a function: only nil, booleans, numbers, strings and tables are stored"
                 .to_owned(),
@@ -2497,7 +2568,9 @@ fn table_value(
     idx: isize,
     level: usize,
     marks: &Marks,
+    budget: &mut Expansion,
 ) -> Result<Value, String> {
+    budget.charge(1)?;
     let lua = |e: Error| format!("cannot be read: {e}");
     // A handle or json.null is a value, not a container: judged before the
     // depth a container would add.
@@ -2527,10 +2600,12 @@ fn table_value(
     while state.table_next(idx).map_err(lua)? {
         let key_idx = top(state) - 1;
         let value_idx = top(state);
-        let value = value_at(state, value_idx, level + 1, marks)?;
+        let value = value_at(state, value_idx, level + 1, marks, budget)?;
         match state.typ(key_idx) {
             LuaType::String => {
-                let bytes = state.to_bytes(key_idx).map_err(lua)?.to_vec();
+                let bytes = state.to_bytes(key_idx).map_err(lua)?;
+                budget.charge(bytes.len() + 3)?;
+                let bytes = bytes.to_vec();
                 let key = String::from_utf8(bytes)
                     .map_err(|_| "has a key that is not UTF-8".to_owned())?;
                 object.push((key, value));
@@ -2838,7 +2913,8 @@ fn lua_suite_run<D: Driver>(state: &mut State) -> Result<u8, Error> {
         ));
     }
     let marks = marks::<Suite<D>>(state)?;
-    let spec = value_at(state, 1, 1, &marks)
+    let mut budget = Expansion::new(publication_limit());
+    let spec = value_at(state, 1, 1, &marks, &mut budget)
         .map_err(|why| raise_failed(state, format!("run(): the spec {why}")))?;
     let answer = match ctx::<Suite<D>>(state) {
         Some(ctx) => ctx.host.driver.run(spec),

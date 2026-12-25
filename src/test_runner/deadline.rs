@@ -685,6 +685,7 @@ pub(super) fn watchdog_loop(
     ceilings: Ceilings,
     started: Instant,
     tap: Option<StreamTap>,
+    abort: Option<super::ParallelAbort>,
 ) {
     watchdog_loop_with_timing(
         console,
@@ -698,6 +699,7 @@ pub(super) fn watchdog_loop(
         WATCHDOG_POLL,
         started,
         tap.as_ref(),
+        abort.as_ref(),
     );
 }
 
@@ -721,6 +723,7 @@ pub(super) fn watchdog_loop_with_timing(
     started: Instant,
     // Where the verdict is reported, before the kill it causes.
     tap: Option<&StreamTap>,
+    abort: Option<&super::ParallelAbort>,
 ) {
     let timeout = ceilings.per_test;
     evidence::ensure_dispatcher();
@@ -762,6 +765,9 @@ pub(super) fn watchdog_loop_with_timing(
             continue;
         };
         let verdict_at = Instant::now();
+        if let Some(lane) = abort {
+            lane.publish(&verdict.reason);
+        }
         let candidates = candidates(&verdict, &readings);
         enforce_deadline(
             console,

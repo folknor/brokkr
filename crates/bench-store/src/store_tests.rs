@@ -437,6 +437,18 @@ fn a_rustflags_record_must_carry_its_additions() {
         ),
         "does not carry",
     );
+    refused(
+        &with(
+            Some(Placement::Config {
+                args: vec![
+                    "--config".into(),
+                    "build.rustflags=[\"-Cx\"]\nother=true".into(),
+                ],
+            }),
+            &["-Cx"],
+        ),
+        "does not carry",
+    );
     refused(&with(Some(Placement::None), &["-Cx"]), "nothing injected");
     refused(&with(None, &["-Cx"]), "never placed");
     refused(&with(Some(Placement::None), &[""]), "rustflags token");

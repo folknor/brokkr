@@ -30,13 +30,15 @@ fn http_uri(value: &str, allow_credentials: bool) -> Result<Uri, UrlError> {
         .filter(|authority| !authority.host().is_empty())
         .ok_or(UrlError::Host)?
         .as_str();
-    if !allow_credentials && authority.contains('@') {
-        return Err(UrlError::Credentials);
-    }
+    let host_port = match authority.rsplit_once('@') {
+        Some(_) if !allow_credentials => return Err(UrlError::Credentials),
+        Some((_, host_port)) => host_port,
+        None => authority,
+    };
     // The HTTP parser reports an invalid port as absent, which can make
     // the client fall back to a scheme's default and reach another service.
     // A colon inside brackets belongs to the IPv6 host.
-    let explicit = authority
+    let explicit = host_port
         .rsplit_once(':')
         .map(|(_, port)| port)
         .filter(|port| !port.contains(']'));

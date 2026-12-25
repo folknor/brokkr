@@ -207,21 +207,44 @@ pub(crate) fn lookup_executable(
     cwd: &Path,
     path: Option<&OsStr>,
 ) -> Result<PathBuf, String> {
+    resolve_executable(name, cwd, path).map_err(|error| error.reason)
+}
+
+#[derive(Debug)]
+pub(crate) struct LookupError {
+    pub(crate) reason: String,
+    pub(crate) errno: Option<i32>,
+    pub(crate) found: bool,
+}
+
+/// Keep the direct probe's errno. A PATH search summarizes multiple probes.
+pub(crate) fn resolve_executable(
+    name: &str,
+    cwd: &Path,
+    path: Option<&OsStr>,
+) -> Result<PathBuf, LookupError> {
     if name.contains('/') {
         let candidate = cwd.join(name);
-        check_executable(&candidate)
-            .map_err(|why| format!("{}: {why}", crate::output::path(&candidate)))?;
+        check_executable(&candidate).map_err(|why| LookupError {
+            reason: format!("{}: {why}", crate::output::path(&candidate)),
+            errno: why.errno(),
+            found: !matches!(why, ExecutableRefusal::Absent(_)),
+        })?;
         return Ok(candidate);
     }
     let Some(path) = path else {
-        return Err(format!("{name} cannot be looked up: the child has no PATH"));
+        return Err(LookupError {
+            reason: format!("{name} cannot be looked up: the child has no PATH"),
+            errno: None,
+            found: false,
+        });
     };
     let mut refused = Vec::new();
     for entry in std::env::split_paths(path) {
         let candidate = cwd.join(entry).join(name);
         match check_executable(&candidate) {
             Ok(()) => return Ok(candidate),
-            Err(ExecutableRefusal::Absent) => {}
+            Err(ExecutableRefusal::Absent(_)) => {}
             Err(why) => refused.push(format!("{} {why}", crate::output::path(&candidate))),
         }
     }
@@ -229,22 +252,35 @@ pub(crate) fn lookup_executable(
     if !refused.is_empty() {
         reason.push_str(&format!("; found but not runnable: {}", refused.join(", ")));
     }
-    Err(reason)
+    Err(LookupError {
+        reason,
+        errno: None,
+        found: !refused.is_empty(),
+    })
 }
 
 enum ExecutableRefusal {
-    Absent,
+    Absent(std::io::Error),
     NotRegular,
-    NotExecutable,
+    NotExecutable(std::io::Error),
     Unreadable(std::io::Error),
+}
+
+impl ExecutableRefusal {
+    fn errno(&self) -> Option<i32> {
+        match self {
+            Self::Absent(e) | Self::Unreadable(e) | Self::NotExecutable(e) => e.raw_os_error(),
+            Self::NotRegular => None,
+        }
+    }
 }
 
 impl std::fmt::Display for ExecutableRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Absent => f.write_str("does not exist"),
+            Self::Absent(_) => f.write_str("does not exist"),
             Self::NotRegular => f.write_str("is not a regular file"),
-            Self::NotExecutable => f.write_str("is not executable by this user"),
+            Self::NotExecutable(_) => f.write_str("is not executable by this user"),
             Self::Unreadable(e) => write!(f, "cannot be inspected: {e}"),
         }
     }
@@ -254,10 +290,10 @@ fn check_executable(candidate: &Path) -> Result<(), ExecutableRefusal> {
     let meta = match std::fs::metadata(candidate) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(ExecutableRefusal::Absent);
+            return Err(ExecutableRefusal::Absent(e));
         }
         Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => {
-            return Err(ExecutableRefusal::Absent);
+            return Err(ExecutableRefusal::Absent(e));
         }
         Err(e) => return Err(ExecutableRefusal::Unreadable(e)),
     };
@@ -265,11 +301,15 @@ fn check_executable(candidate: &Path) -> Result<(), ExecutableRefusal> {
         return Err(ExecutableRefusal::NotRegular);
     }
     let Ok(path) = std::ffi::CString::new(candidate.as_os_str().as_bytes()) else {
-        return Err(ExecutableRefusal::Absent);
+        return Err(ExecutableRefusal::Absent(std::io::Error::from(
+            std::io::ErrorKind::InvalidInput,
+        )));
     };
     // SAFETY: a valid C string for the call's duration.
     if unsafe { libc::access(path.as_ptr(), libc::X_OK) } != 0 {
-        return Err(ExecutableRefusal::NotExecutable);
+        return Err(ExecutableRefusal::NotExecutable(
+            std::io::Error::last_os_error(),
+        ));
     }
     Ok(())
 }
@@ -445,7 +485,11 @@ impl ChildPolicy {
             &[],
             isolation,
         )?;
-        Ok(ExactCommand { command, inherited })
+        Ok(ExactCommand {
+            command,
+            inherited,
+            arg0: None,
+        })
     }
 
     /// Clear inheritance and keep the plain child's non-environment policy.
@@ -1020,6 +1064,7 @@ pub(crate) fn spawn_exact(
     let ExactCommand {
         command,
         mut inherited,
+        arg0,
     } = command;
     let PreparedCommand {
         inner: mut command,
@@ -1034,7 +1079,7 @@ pub(crate) fn spawn_exact(
     };
     stamp_launch_context(&mut command);
     inherited.apply(&command);
-    let exact = Exact::of(&command, &inherited).map_err(setup)?;
+    let exact = Exact::of(&command, &inherited, arg0.as_deref()).map_err(setup)?;
     // The launch gate ([`LaunchGuard`]) shares this pipe: a refusal writes
     // its own byte where the exec stage writes `x`.
     let (permit, reader, writer) = gate_parts(&program).map_err(ExactSpawnError::Setup)?;
@@ -1081,16 +1126,19 @@ fn classify_exact_failure(
 }
 
 /// A command [`spawn_exact`] runs, made by [`ChildPolicy::exact`]: only its
-/// streams and added variables can be set, so its environment is the
-/// inherited one with the command's own changes and its `argv[0]` its
-/// program, which is what `spawn_exact` passes to `execve`. A variable added
+/// streams, added variables and invocation spelling can be set. A variable added
 /// here (a byte-valued path such as the marker FIFO) sits outside the policy.
 pub(crate) struct ExactCommand {
     command: PreparedCommand,
     inherited: FullEnv,
+    arg0: Option<OsString>,
 }
 
 impl ExactCommand {
+    pub(crate) fn arg0(&mut self, name: &str) {
+        self.arg0 = Some(name.into());
+    }
+
     pub(crate) fn spawn_reserved<L: SpawnLease>(
         mut self,
         console: &ConsoleSession,
@@ -1158,13 +1206,13 @@ unsafe impl Send for Exact {}
 unsafe impl Sync for Exact {}
 
 impl Exact {
-    fn of(command: &Command, env: &FullEnv) -> std::io::Result<Self> {
+    fn of(command: &Command, env: &FullEnv, arg0: Option<&OsStr>) -> std::io::Result<Self> {
         let c = |bytes: &[u8]| {
             std::ffi::CString::new(bytes)
                 .map_err(|_| std::io::Error::other("an argument or variable holds a NUL byte"))
         };
         let mut strings = vec![c(command.get_program().as_bytes())?];
-        strings.push(c(command.get_program().as_bytes())?);
+        strings.push(c(arg0.unwrap_or_else(|| command.get_program()).as_bytes())?);
         for arg in command.get_args() {
             strings.push(c(arg.as_bytes())?);
         }
@@ -1206,17 +1254,11 @@ impl Exact {
 /// The launch label `brokkr lock` shows for a child: the program's file name
 /// and its first few arguments.
 fn launch_label(command: &Command) -> String {
-    let program = command.get_program().to_string_lossy();
-    let name = program.rsplit('/').next().unwrap_or(&program).to_owned();
-    let argv: Vec<String> = std::iter::once(name)
-        .chain(
-            command
-                .get_args()
-                .take(3)
-                .map(|a| a.to_string_lossy().into_owned()),
-        )
+    let argv = std::iter::once(command.get_program())
+        .chain(command.get_args().take(3))
+        .map(|word| word.to_string_lossy().into_owned())
         .collect();
-    crate::history::diagnostic_argv(&argv)
+    crate::history::launch_argv(argv)
 }
 
 /// Configure a captured command's streams after the common process policy.
@@ -1228,6 +1270,19 @@ pub(crate) fn capture_stdio(command: &mut Command) {
 mod exact_tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
+
+    #[test]
+    fn invocation_spelling_is_independent_of_the_exec_path() {
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c");
+        for name in ["sh", "./sh"] {
+            let exact = Exact::of(&command, &FullEnv::new(), Some(OsStr::new(name))).unwrap();
+            assert_eq!(exact._strings[0].as_bytes(), b"/bin/sh");
+            assert_eq!(exact._strings[1].as_bytes(), name.as_bytes());
+            assert_eq!(exact._strings[2].as_bytes(), b"-c");
+            assert_eq!(exact.argv[0], exact._strings[1].as_ptr());
+        }
+    }
 
     #[test]
     fn marker_write_retries_only_interruption() {

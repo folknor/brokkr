@@ -31,19 +31,22 @@ fn short(run: &StoredRun) -> String {
 }
 
 /// What was asked of the build, which the pairing key leaves out.
-fn requested(build: &Build) -> (&Option<String>, &str, &[String], bool) {
-    (
-        &build.target,
-        build.profile.as_str(),
-        build.features.as_slice(),
-        build.default_features,
-    )
+fn same_request(a: &Build, b: &Build) -> bool {
+    fn additions(build: &Build) -> &[String] {
+        build.rustflags.as_ref().map_or(&[], |f| &f.additions)
+    }
+
+    a.target == b.target
+        && a.profile == b.profile
+        && a.features == b.features
+        && a.default_features == b.default_features
+        && additions(a) == additions(b)
 }
 
 /// Same captured environment and same requested build.
 fn same_context(a: &StoredRun, b: &StoredRun) -> bool {
     a.doc.conditions.captured_env == b.doc.conditions.captured_env
-        && requested(&a.doc.build) == requested(&b.doc.build)
+        && same_request(&a.doc.build, &b.doc.build)
 }
 
 fn change(a: Option<i64>, b: Option<i64>) -> String {
@@ -539,6 +542,9 @@ fn pointer_line(
     );
     if let Some(build) = build_line(&x.doc.build, &y.doc.build) {
         line.push_str(&format!("; {}", build.trim_start()));
+    }
+    if let Some(flags) = rustflags_line(x, y) {
+        line.push_str(&format!("; {}", flags.trim_start()));
     }
     if let Some(host) = host_line(x, y) {
         line.push_str(&format!("; {}", host.trim_start()));

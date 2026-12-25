@@ -51,15 +51,18 @@
 //!
 //! WHAT "ADVISORY" MEANS HERE. History never decides which tests are selected
 //! or how a test's result is judged. Missing, unreadable and invalid history
-//! all fall back to empty, with the reason in the run log. A bad allocation can
+//! all fall back to empty, with the reason in the run log. Recording is
+//! stricter: it replaces invalid history but never a file whose read failed,
+//! which may hold good history. A bad allocation can
 //! lengthen the test phase, and the phase ceiling judges the lengthened phase,
 //! so a stale estimate is a performance input that can still reach a timeout.
 //!
 //! The file is brokkr-owned state under `state_root/.brokkr/`. Each record
 //! carries when it was last observed; a name unobserved for
 //! `RETENTION_SECS` is dropped on the next write, so renamed and deleted tests
-//! do not accumulate. That is retention only: an old sample is still a better
-//! prior than the plan mean, so lookups do not age records out.
+//! do not accumulate. A store over `TIMING_FILE_BYTES` drops its least recently
+//! observed names as well. That is retention only: an old sample is still a
+//! better prior than the plan mean, so lookups do not age records out.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -87,6 +90,10 @@ brokkr_policy::declare! {
         "Per-name test timing retention";
         const TIMING_FILE_BYTES: Bytes(u64) = 16 * 1024 * 1024;
         "Test timing file size cap";
+        /// Wider than the write cap, so a store written before that cap
+        /// applied is read and trimmed rather than lost.
+        const TIMING_READ_BYTES: Bytes(u64) = 64 * 1024 * 1024;
+        "Test timing file read limit";
     }
 }
 
@@ -106,8 +113,11 @@ fn store_path(state_root: &Path) -> std::path::PathBuf {
 enum TimingHistory {
     Loaded(Store),
     Missing,
+    /// The read failed, so the file may hold good history.
     Unreadable(std::io::Error),
-    Invalid(toml::de::Error),
+    /// The file was read and holds no history this brokkr can use, or it is
+    /// over the read limit. Another read would say the same.
+    Invalid(String),
 }
 
 impl TimingHistory {
@@ -118,44 +128,54 @@ impl TimingHistory {
         let read = crate::fs_probe::read_regular(
             path,
             crate::fs_probe::LeafSymlinks::Follow,
-            TIMING_FILE_BYTES,
-        )
-        .and_then(|bytes| {
-            let bytes = bytes.ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::InvalidData, "not a regular file")
-            })?;
-            String::from_utf8(bytes)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-        });
+            TIMING_READ_BYTES,
+        );
         match read {
-            Ok(text) => match toml::from_str(&text) {
-                Ok(store) => Self::Loaded(store),
-                Err(error) => Self::Invalid(error),
-            },
+            Ok(Some(bytes)) => std::str::from_utf8(&bytes)
+                .map_err(|error| error.to_string())
+                .and_then(|text| toml::from_str(text).map_err(|error| error.to_string()))
+                .map_or_else(Self::Invalid, Self::Loaded),
+            Ok(None) => Self::Unreadable(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "not a regular file",
+            )),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::Missing,
+            Err(error) if crate::fs_probe::is_over_limit(&error) => {
+                Self::Invalid(error.to_string())
+            }
             Err(error) => Self::Unreadable(error),
         }
     }
 
-    fn or_empty(self, console: &ConsoleSession, path: &Path, scope: &str, effect: &str) -> Store {
-        let reason = match self {
-            Self::Loaded(store) => return store,
-            Self::Missing => "file is missing".to_owned(),
-            Self::Unreadable(error) => format!("could not read: {error}"),
-            Self::Invalid(error) => format!("invalid timing data: {error}"),
+    /// The history a new observation merges into, or `None` when the file
+    /// may still hold good history and must stay as it is.
+    fn for_merge(self, console: &ConsoleSession, path: &Path, scope: &str) -> Option<Store> {
+        let (reason, base) = match self {
+            Self::Loaded(store) => return Some(store),
+            Self::Missing => ("file is missing".to_owned(), Some(Store::new())),
+            Self::Unreadable(error) => (
+                format!("could not read: {error}\n  nothing is recorded over it"),
+                None,
+            ),
+            Self::Invalid(error) => (
+                format!("invalid timing data: {error}\n  the next record replaces it"),
+                Some(Store::new()),
+            ),
         };
         console.detail(&format!(
-            "test timings for {scope} at {}: {reason}\n  {effect}",
+            "test timings for {scope} at {}: {reason}",
             output::path(path)
         ));
-        Store::new()
+        base
     }
 }
 
 /// Read the recorded times, logging any fallback the allocator has to use.
 pub(crate) fn timings_load(console: &ConsoleSession, state_root: &Path, lane: &str) -> Store {
     let path = store_path(state_root);
-    TimingHistory::read(&path).or_empty(console, &path, lane, "allocating from test counts")
+    TimingHistory::read(&path)
+        .for_merge(console, &path, lane)
+        .unwrap_or_default()
 }
 
 /// One binary of a plan as the allocator sees it: its measurement key and the
@@ -289,12 +309,9 @@ fn timings_record(
     now: u64,
 ) {
     let path = store_path(state_root);
-    let mut store = TimingHistory::read(&path).or_empty(
-        console,
-        &path,
-        entry,
-        "merging observations into an empty history",
-    );
+    let Some(mut store) = TimingHistory::read(&path).for_merge(console, &path, entry) else {
+        return;
+    };
     let entries = store.entry(entry.to_owned()).or_default();
     for binary in observed {
         if binary.completed.is_empty() {
@@ -308,7 +325,7 @@ fn timings_record(
     }
     expire(&mut store, now);
 
-    if let Err(reason) = write_timings(console, &path, &store) {
+    if let Err(reason) = write_timings(console, &path, &mut store) {
         console.detail(&format!(
             "could not record test timings for {entry} in {}: {reason}",
             output::path(&path)
@@ -316,14 +333,30 @@ fn timings_record(
     }
 }
 
-fn write_timings(console: &ConsoleSession, path: &Path, store: &Store) -> Result<(), String> {
+fn write_timings(console: &ConsoleSession, path: &Path, store: &mut Store) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| "timing store has no parent directory".to_owned())?;
     // The store sits in the state root, which must be a real directory.
     crate::clean::layout::store_dir_under(parent, parent)
         .map_err(|error| format!("could not create the directory: {error}"))?;
-    let text = toml::to_string(store).map_err(|error| format!("could not serialize: {error}"))?;
+    let render = |store: &Store| {
+        toml::to_string(store).map_err(|error| format!("could not serialize: {error}"))
+    };
+    let mut text = render(store)?;
+    let excess = (text.len() as u64).saturating_sub(TIMING_FILE_BYTES);
+    if excess > 0 {
+        let dropped = trim(store, excess);
+        console.detail(&format!(
+            "test timings at {}: dropped the {dropped} least recently observed to fit {}",
+            output::path(path),
+            output::format_bytes(TIMING_FILE_BYTES)
+        ));
+        text = render(store)?;
+        if store.is_empty() || text.len() as u64 > TIMING_FILE_BYTES {
+            return Err(format!("merged history exceeds {TIMING_FILE_BYTES} bytes"));
+        }
+    }
     // Atomic publication stages each write at its own name. The brokkr lock
     // protects the read/merge/write transaction across sweeps and invocations.
     crate::atomic_write::replace_no_follow_logged(console, path, text.as_bytes())
@@ -338,9 +371,50 @@ fn expire(store: &mut Store, now: u64) {
         for tests in binaries.values_mut() {
             tests.retain(|_, cost| cost.seen >= cutoff);
         }
+    }
+    drop_empty(store);
+}
+
+fn drop_empty(store: &mut Store) {
+    for binaries in store.values_mut() {
         binaries.retain(|_, tests| !tests.is_empty());
     }
     store.retain(|_, binaries| !binaries.is_empty());
+}
+
+/// Remove at least `excess` serialized bytes, least recently observed first,
+/// and among equals the cheapest, which move an allocation least. Returns how
+/// many records went. A record's three names are a floor on what it takes in
+/// the file, where each has a table header of its own.
+fn trim(store: &mut Store, excess: u64) -> usize {
+    let mut records: Vec<_> = store
+        .iter()
+        .flat_map(|(entry, binaries)| {
+            binaries.iter().flat_map(move |(binary, tests)| {
+                tests
+                    .iter()
+                    .map(move |(name, cost)| ((cost.seen, cost.us), entry, binary, name))
+            })
+        })
+        .collect();
+    records.sort_unstable();
+    let mut freed = 0_u64;
+    let doomed: Vec<(String, String, String)> = records
+        .into_iter()
+        .take_while(|(_, entry, binary, name)| {
+            let short = freed < excess;
+            freed = freed.saturating_add((entry.len() + binary.len() + name.len()) as u64);
+            short
+        })
+        .map(|(_, entry, binary, name)| (entry.clone(), binary.clone(), name.clone()))
+        .collect();
+    for (entry, binary, name) in &doomed {
+        if let Some(tests) = store.get_mut(entry).and_then(|b| b.get_mut(binary)) {
+            tests.remove(name);
+        }
+    }
+    drop_empty(store);
+    doomed.len()
 }
 
 #[cfg(test)]
@@ -471,6 +545,29 @@ mod binary_timings_tests {
         assert_eq!(allocate(&[input("empty", &[])], None, 0), vec![(0, 1)]);
     }
 
+    // The parallel lane admits strictly in this order. That strands no slot
+    // only while the claims above one slot fit in the budget together, so
+    // nothing smaller could have run in place of a waiting head.
+    #[test]
+    fn claims_above_one_slot_always_fit_together() {
+        let pool = names("t", 400);
+        for counts in [&[9, 1, 1, 1][..], &[400, 399, 3, 2, 2, 1], &[5, 5, 5, 5, 5]] {
+            let inputs: Vec<AllocInput<'_>> = counts
+                .iter()
+                .enumerate()
+                .map(|(i, n)| AllocInput {
+                    key: i.to_string(),
+                    names: pool[..*n].iter().map(String::as_str).collect(),
+                })
+                .collect();
+            for budget in 1..=48 {
+                let claims = allocate(&inputs, None, budget);
+                let wide: u32 = claims.iter().map(|(_, n)| *n).filter(|n| *n > 1).sum();
+                assert!(wide <= budget, "{counts:?} at {budget}: {claims:?}");
+            }
+        }
+    }
+
     // Fat binaries keep room for each other.
     #[test]
     fn allocation_leaves_room_for_multiple_large_binaries() {
@@ -491,6 +588,82 @@ mod binary_timings_tests {
 
     fn state(scratch: &str) -> std::path::PathBuf {
         crate::test_scratch::SCRATCH.dir("binary_timings", scratch)
+    }
+
+    #[test]
+    fn a_store_at_the_cap_drops_its_oldest_records_and_keeps_recording() {
+        let console = &crate::output::ConsoleSession::new();
+        let root = state("timings-limit");
+        let path = store_path(&root);
+        let record = |name: &str, now| {
+            let sample = Observed {
+                key: "binary".into(),
+                completed: vec![(name.to_owned(), Duration::from_secs(1))],
+            };
+            timings_record(console, &root, "lane", &[sample], now);
+        };
+        let names = || -> Vec<String> {
+            timings_load(console, &root, "lane")["lane"]["binary"]
+                .keys()
+                .cloned()
+                .collect()
+        };
+        let limit = usize::try_from(TIMING_FILE_BYTES).unwrap();
+        // Two of these fit under the cap and three do not.
+        let long = |letter: &str| letter.repeat(limit * 2 / 5);
+        record(&long("a"), 100);
+        record(&long("b"), 200);
+        record("small", 300);
+        assert_eq!(names().len(), 3);
+        record(&long("c"), 400);
+        assert_eq!(names(), [long("b"), long("c"), "small".to_owned()]);
+        assert!(std::fs::metadata(&path).unwrap().len() <= TIMING_FILE_BYTES);
+
+        // One record that cannot fit alone leaves the file as it was.
+        let old = std::fs::read(&path).unwrap();
+        record(&"x".repeat(limit), 500);
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+
+        // A store over the write cap is still read and merged into.
+        let mut large = old;
+        large.resize(limit + 1, b' ');
+        std::fs::write(&path, &large).unwrap();
+        record("new", 600);
+        assert_eq!(names().len(), 4);
+        assert!(std::fs::metadata(&path).unwrap().len() <= TIMING_FILE_BYTES);
+    }
+
+    #[test]
+    fn a_corrupt_store_is_replaced_and_an_unreadable_one_is_kept() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let console = &crate::output::ConsoleSession::new();
+        let root = state("timings-corrupt");
+        let path = store_path(&root);
+        let record = |name: &str| {
+            let sample = Observed {
+                key: "binary".into(),
+                completed: vec![(name.to_owned(), Duration::from_secs(1))],
+            };
+            timings_record(console, &root, "lane", &[sample], 100);
+        };
+        record("first");
+        let old_format: &[u8] = b"[default.\"pkg/test:t\"]\nserial = 22300\nslowest = 10100\n";
+        for corrupt in [&b"["[..], b"\xff", old_format] {
+            std::fs::write(&path, corrupt).unwrap();
+            record("next");
+            let store = timings_load(console, &root, "lane");
+            assert!(store["lane"]["binary"].contains_key("next"));
+        }
+
+        let kept = std::fs::read(&path).unwrap();
+        let mode = |bits| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(bits));
+        mode(0o000).unwrap();
+        // Permission bits do not stop root.
+        if std::fs::File::open(&path).is_err() {
+            record("lost");
+        }
+        mode(0o600).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), kept);
     }
 
     // A run merges per name: what it did not complete keeps its record, what

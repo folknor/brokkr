@@ -15,7 +15,7 @@ use crate::error::DevError;
 use crate::lockfile::{self, LockGuard};
 use crate::output::ConsoleSession;
 use crate::output::child::{Ending, run_lock_command};
-use crate::process::spawn::{AbsoluteExecutable, ExactSpawnError, lookup_executable};
+use crate::process::spawn::{AbsoluteExecutable, ExactSpawnError, resolve_executable};
 use crate::project;
 use crate::shutdown::CommandSignals;
 use std::path::{Path, PathBuf};
@@ -138,10 +138,7 @@ fn run_under(
     let Some((name, args)) = argv.split_first() else {
         return Err(DevError::Internal("lock run parsed no command".into()).into());
     };
-    let path = resolve(name, cwd).map_err(|why| NotStarted {
-        code: EXIT_NOT_FOUND,
-        why,
-    })?;
+    let path = resolve(name, cwd, crate::startup::lookup_path())?;
     let program = AbsoluteExecutable::new(path.clone())
         .ok_or_else(|| DevError::Internal("the working directory is not absolute".into()))?;
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -165,11 +162,18 @@ fn run_under(
 
 /// A name with a slash is a path, which the exec itself judges. Any other is
 /// searched on `PATH`.
-fn resolve(name: &str, cwd: &Path) -> Result<PathBuf, String> {
+fn resolve(name: &str, cwd: &Path, path: Option<&std::ffi::OsStr>) -> Result<PathBuf, NotStarted> {
     if name.contains('/') {
         return Ok(cwd.join(name));
     }
-    lookup_executable(name, cwd, crate::startup::lookup_path())
+    resolve_executable(name, cwd, path).map_err(|error| NotStarted {
+        code: if error.found {
+            EXIT_NOT_EXECUTABLE
+        } else {
+            EXIT_NOT_FOUND
+        },
+        why: error.reason,
+    })
 }
 
 #[cfg(test)]
@@ -214,6 +218,32 @@ mod tests {
     }
 
     #[test]
+    fn path_search_remembers_refusals_until_a_runnable_match() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = crate::test_scratch::SCRATCH.dir("lock_run", "lookup");
+        let task = dir.join("task");
+        std::fs::write(&task, "").unwrap();
+        std::fs::set_permissions(&task, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let path = Some(std::ffi::OsStr::new("missing::other"));
+        assert_eq!(
+            resolve("task", &dir, path).unwrap_err().code,
+            EXIT_NOT_EXECUTABLE
+        );
+        assert_eq!(
+            resolve("absent", &dir, path).unwrap_err().code,
+            EXIT_NOT_FOUND
+        );
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        let runnable = dir.join("other/task");
+        std::fs::write(&runnable, "").unwrap();
+        std::fs::set_permissions(&runnable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            resolve("task", &dir, path).map_err(|e| e.why).unwrap(),
+            runnable
+        );
+    }
+
+    #[test]
     fn the_command_reports_its_own_status_or_why_it_never_started() {
         use std::os::unix::fs::PermissionsExt as _;
         if !isolated("the_command_reports_its_own_status_or_why_it_never_started") {
@@ -228,6 +258,15 @@ mod tests {
             run(&["sh", "-c", "kill -KILL $$"], &dir),
             Ok(Ending::Signalled(libc::SIGKILL))
         ));
+        std::os::unix::fs::symlink("/bin/sh", dir.join("task")).unwrap();
+        // With no operand after the script, `$0` is the shell's own argv[0].
+        for name in ["sh", "./task"] {
+            let script = format!(r#"test "$0" = {name}"#);
+            assert!(
+                matches!(run(&[name, "-c", &script], &dir), Ok(Ending::Exited(0))),
+                "{name}"
+            );
+        }
         let script = dir.join("script");
         std::fs::write(&script, "#!/no/such/interpreter\n").unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();

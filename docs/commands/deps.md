@@ -167,9 +167,10 @@ version pin has two fields:
   answers "who landed on this version?" without JSON consumers parsing
   labels.
 - **`via_workspace`**: the workspace-direct dependencies that lead to the
-  pin through chains whose immediate picker is transitive. It is empty when
-  every picker is already a workspace member or a workspace-direct
-  dependency, since `picked_by` then names what to bump. This answers "what
+  pin through at least one dependency between them and the pin. brokkr
+  checks each route by package ID before merging names. A name can appear
+  in both fields when it identifies a picker and a dependency above a
+  picker on another route. This answers "what
   in my `Cargo.toml` can I update?" without your running `cargo tree -i`.
 
 The phase filters packages and pickers before counting versions.
@@ -235,7 +236,15 @@ close a cycle. For a dev-dependency with a wildcard requirement, brokkr reads
 the manifest, including the workspace declaration when inherited. An
 explicit `version = "*"` counts as a version. If the member declaration or
 its inherited workspace declaration is missing, brokkr reports a metadata
-contract error.
+contract error. brokkr checks the dependency key in every matching target
+table, including equivalent cfg spellings. If one of those local
+declarations names a version, the edge counts, because Cargo publishes that
+declaration.
+
+A path can stop resolving after Cargo reported it. brokkr then can't tell
+whether the dependency is the workspace member. If the edge could complete a
+cycle and no other cycle was found, brokkr reports an error with both paths.
+An edge that could not complete a cycle doesn't affect the result.
 
 An unrecognized Cargo dependency kind on a local edge between publishable
 members prevents the phase from determining whether that edge is published.

@@ -131,7 +131,7 @@ pub(crate) struct Resource {
     /// `(st_dev, st_ino)` of a private directory, once it exists.
     #[serde(default)]
     identity: Option<(u64, u64)>,
-    /// The symlinks the path's resolution goes through.
+    /// Traversal dependencies, including symlinks and directories exited by ..
     #[serde(default)]
     via: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Identity::is_empty")]
@@ -324,7 +324,7 @@ pub(crate) enum Tie {
 }
 
 /// A published lease as its record states it.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 struct Recorded {
     resources: Vec<Resource>,
     tie: Tie,
@@ -714,6 +714,7 @@ impl Transaction<'_> {
             let inventory = store.classify(console, &pinned, &mut scan);
             reclaimed += scan.reclaimed;
             let mut claims = Vec::new();
+            let mut retry = false;
             for free in inventory.free {
                 let retained = owner_kept(&free.id, &free.recorded.tie, &inventory.pins, &scan)
                     .or_else(|| failures.get(&free.id).map(|why: &String| Some(why.clone())));
@@ -723,19 +724,38 @@ impl Transaction<'_> {
                         resources: free.recorded.resources,
                         retained,
                     }),
-                    None => claims.push(free),
+                    // No new borrow can appear under the serial flock. A
+                    // concurrent reclaimer can still hold or retire a lease.
+                    None if claims.len() < CLAIM_BATCH => {
+                        let path = lease_path(&pinned, &free.id, LOCK_EXT);
+                        let lock = match open_lock(&path, ReadWrite) {
+                            Ok(lock) => lock,
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                            Err(e) => return Err(e),
+                        };
+                        if try_exclusive(&lock)?
+                            && read_record(&pinned, &free.id, Kind::Durable)?.as_ref()
+                                == Some(&free.recorded)
+                        {
+                            claims.push((free, lock));
+                        } else {
+                            // Refresh even if every candidate changed.
+                            retry = true;
+                        }
+                    }
+                    None => break,
                 }
             }
             residue.append(&mut scan.residue);
-            if claims.is_empty() {
+            if claims.is_empty() && !retry {
                 scan.residue = residue;
                 scan.reclaimed = reclaimed;
                 return Ok((transaction, scan));
             }
             drop(transaction);
-            for claim in claims {
+            for (claim, lock) in claims {
                 let reclamation = Reclamation {
-                    _lock: claim.lock,
+                    _lock: lock,
                     id: &claim.id,
                     resources: &claim.recorded.resources,
                 };
@@ -819,7 +839,7 @@ impl Store {
 
     /// Phase one of a scan: held leases become reservations and their
     /// borrows' owners pins, unestablished ones unknown; the free ones are
-    /// returned undecided, each with its exclusive flock. Pending locks past
+    /// returned as snapshots without locks. Pending locks past
     /// their grace, unpublished free leases and orphaned temporary records,
     /// none of which anything can depend on, are removed on the way.
     fn classify(&self, console: &ConsoleSession, root: &Path, scan: &mut Scan) -> Inventory {
@@ -952,7 +972,6 @@ impl Store {
                     inventory.free.push(Free {
                         id: id.to_owned(),
                         recorded,
-                        lock: file,
                     });
                 }
                 Err(e) => {
@@ -1108,11 +1127,13 @@ impl Inventory {
     }
 }
 
-/// A free lease, its exclusive flock kept until it is decided.
+// Leave room for record reads, traversal and retirement even on small limits.
+const CLAIM_BATCH: usize = 8;
+
+/// A snapshot only. Claiming requires a fresh flock and matching record.
 struct Free {
     id: String,
     recorded: Recorded,
-    lock: File,
 }
 
 /// Whether the free lease `id` must be kept rather than reclaimed: only an
@@ -1895,6 +1916,43 @@ mod tests {
             assert!(!dir.exists(), "reclaimed with its owner: {}", dir.display());
         }
         assert_no_lease_files(&store);
+    }
+
+    #[test]
+    fn cleanup_under_small_descriptor_limit() {
+        // Limit only this test's subprocess. Both depth and owner count
+        // exceed the entire descriptor budget independently.
+        if std::env::var_os("BROKKR_TEST_LIMITED_CLEANUP").is_none() {
+            let status = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(r#"ulimit -n 32 && exec "$0" cleanup_under_small_descriptor_limit"#)
+                .arg(std::env::current_exe().unwrap())
+                .env("BROKKR_TEST_LIMITED_CLEANUP", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let console = &crate::output::ConsoleSession::new();
+        let root = crate::test_scratch::SCRATCH.dir("reservations", "store-budget");
+        let store = Store::at(root.clone(), root.join("leases"));
+        for n in 0..48 {
+            let dir = root.join(n.to_string());
+            let deep = dir.join("d/".repeat(64));
+            std::fs::create_dir_all(&deep).unwrap();
+            std::fs::write(deep.join("leaf"), b"x").unwrap();
+            let mut owner = store
+                .create_tied(console, vec![private(&dir)], Tie::Owner)
+                .unwrap();
+            let meta = std::fs::metadata(&dir).unwrap();
+            owner.set_identity(0, identity_of(&meta)).unwrap();
+            drop(owner.file.take());
+        }
+        let scan = store.scan(console);
+        assert!(scan.unknown.is_empty(), "{scan:?}");
+        assert_eq!(scan.reclaimed, 48);
+        assert_no_lease_files(&store);
+        assert!(!root.join("0").exists());
     }
 
     /// Crash after the child exited: neither lease was released, neither is

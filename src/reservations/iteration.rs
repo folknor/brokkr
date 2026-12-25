@@ -798,8 +798,7 @@ impl Iteration {
             .and_then(|tx| tx.scan(console))
             .map_err(|e| io_error("cannot admit iteration resources", e))?;
         let owner = self.owner()?;
-        let spools: Vec<PathBuf> = self.spools.iter().map(|s| s.path.clone()).collect();
-        authorize(owner.resources(), &self.inputs, &spools, declared)?;
+        authorize(owner.resources(), &self.inputs, &self.spools, declared)?;
         scan.reservations.retain(|r| r.id != owner.id());
         match conflict(&scan, declared) {
             Some(why) => Err(DevError::Config(why)),
@@ -1153,7 +1152,7 @@ fn spell(path: &Path) -> Result<Spelled, DevError> {
 fn authorize(
     owner: &[Resource],
     inputs: &[PathBuf],
-    spools: &[PathBuf],
+    spools: &[PinnedSpool],
     declared: &[Resource],
 ) -> Result<(), DevError> {
     let mut read_only: Vec<(Spelled, &Path)> = Vec::new();
@@ -1165,11 +1164,23 @@ fn authorize(
     for input in inputs {
         read_only.push((spell(input)?, input));
     }
+    // A child can move the inode and leave a different file at its name.
+    let mut pinned = std::collections::BTreeMap::new();
     for spool in spools {
-        read_only.push((spell(spool)?, spool));
+        read_only.push((spell(&spool.path)?, &spool.path));
+        pinned.insert(identity_of(&spool.file.metadata()?), &spool.path);
     }
     for resource in declared {
         let spelled = resource.spelled();
+        if resource.access == Access::Write
+            && let Some(what) = spelled.existing_inode().and_then(|id| pinned.get(&id))
+        {
+            return Err(DevError::Config(format!(
+                "a call may not write {}: the spool {} is read-only for the run",
+                crate::output::path(&resource.lexical),
+                crate::output::path(what)
+            )));
+        }
         if resource.access == Access::Write
             && let Some((_, what)) = read_only.iter().find(|(r, _)| r.overlaps(&spelled))
         {

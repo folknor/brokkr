@@ -27,7 +27,7 @@ use super::accounting::{
 };
 use super::check_plan::{CheckPlan, Narrator, PhaseSchedule, PhaseSkip, PlanInputs, plan_check};
 use super::fixture_lint::run_fixture_lint_phase;
-use super::lanes::LaneIdx;
+use super::lanes::{LaneIdx, Lanes};
 use super::phase_type::{Phase, PhaseFailure};
 use super::report::{RunScope, conventions_close, conventions_open};
 use super::reporter::Reporter;
@@ -707,9 +707,20 @@ fn run_build_phases(
         })?;
     }
     if !schedule.skips(Phase::Prepare) {
-        let mut p = in_phase(run, console, Phase::Prepare, || {
+        let preparation = in_phase(run, console, Phase::Prepare, || {
             run_prepare_phase(console, a, run, certifying).map_err(Into::into)
-        })?;
+        });
+        let mut p = match preparation {
+            Ok(p) => p,
+            Err(error) => {
+                // Metadata and the background join can fail before listing.
+                // Keep the operational error for the final phase resolver.
+                let p = unavailable_preparation(a.tested(), certifying);
+                runtime_budget::inventory(&p.prep.plan, false);
+                test_failure = Some(error);
+                p
+            }
+        };
         let proceed = if certifying {
             p.prep.error.is_none() && p.prep.plan.complete && p.paths.is_some()
         } else {
@@ -717,7 +728,7 @@ fn run_build_phases(
             // run here.
             !crate::shutdown::should_unwind()
         };
-        if proceed {
+        if proceed && test_failure.is_none() {
             p.test_phase_ran = true;
             let mut termination = None;
             let outcome = in_phase(run, console, Phase::Test, || {
@@ -751,7 +762,7 @@ fn run_build_phases(
             });
             run_report.note_termination(termination);
             test_failure = outcome.err();
-        } else {
+        } else if test_failure.is_none() {
             test_failure = Some(CheckFailure::at(
                 Phase::Prepare,
                 PhaseFailure::Findings(Phase::Prepare),
@@ -773,6 +784,45 @@ fn run_build_phases(
         run_report,
         test_failure,
     )
+}
+
+/// No lane has been listed yet. Keep the absence of an inventory distinct
+/// from a complete plan that selected zero executions.
+fn unavailable_preparation(sweeps: &[PlannedSweep], certifying: bool) -> Prepared {
+    Prepared {
+        prep: ProfilePrep {
+            plan: AccountingPlan {
+                certifying,
+                incomplete: vec!["preparation stopped before listing".into()],
+                ..AccountingPlan::default()
+            },
+            lanes: Lanes::from_sweeps(sweeps, |_, _| None),
+            error: None,
+            dead_filters: Vec::new(),
+        },
+        paths: None,
+        test_phase_ran: false,
+        journal_marker_unconfirmed: false,
+    }
+}
+
+/// The audit owns its clock even when an earlier failure owns the verdict.
+fn record_audit(
+    run: &CheckRun,
+    console: &ConsoleSession,
+    prepared: &Prepared,
+    sweeps: &[PlannedSweep],
+    quarantine: &[QuarantineEntry],
+    tests_green: bool,
+    report: &mut RunReport,
+) -> Result<(), CheckFailure> {
+    in_phase(run, console, Phase::Coverage, || {
+        let audit = audit_coverage(console, prepared, sweeps, quarantine, tests_green);
+        report.note_termination(audit.termination);
+        report.record_accounting(audit.blocks);
+        report.record_continuation(audit.continuation);
+        audit.result
+    })
 }
 
 /// The `prepare` phase: plan the whole invocation, persist the plan, open the
@@ -976,26 +1026,15 @@ fn finish_build_phases(
     // most needed exactly on the unhealthy runs.
     if let Some(prepared) = prepared {
         if !schedule.skips(Phase::Coverage) {
-            let tests_green = test_failure.is_none();
-            let mut audit = || {
-                let audit =
-                    audit_coverage(console, &prepared, a.tested(), a.quarantine, tests_green);
-                // Keep the counts even when the audit supplies the verdict.
-                run_report.note_termination(audit.termination);
-                run_report.record_accounting(audit.blocks);
-                run_report.record_continuation(audit.continuation);
-                audit.result
-            };
-            if tests_green {
-                in_phase(run, console, Phase::Coverage, audit)?;
-            } else {
-                // The audit after a test or preparation error adds evidence
-                // without starting a new phase or changing that error.
-                if let Err(error) = audit() {
-                    let phase = test_failure.as_ref().and_then(|failure| failure.phase);
-                    return Err(CheckFailure { phase, error });
-                }
-            }
+            record_audit(
+                run,
+                console,
+                &prepared,
+                a.tested(),
+                a.quarantine,
+                test_failure.is_none(),
+                run_report,
+            )?;
         } else {
             // No claim to audit, but the inventory and the journal are as real:
             // what a stop left unresolved is read from them the same way.
@@ -1528,6 +1567,50 @@ mod continuation_gate_tests {
             test_phase_ran: ran,
             journal_marker_unconfirmed: false,
         }
+    }
+
+    #[test]
+    fn metadata_failure_keeps_prepare_attribution() {
+        let console = ConsoleSession::new();
+        let failure = CheckFailure::at(Phase::Prepare, DevError::Build("metadata".into()).into());
+        let (result, phase) = resolve_phase_outcome(&console, Err(failure), Ok(()), None);
+        assert_eq!(phase, Some(Phase::Prepare));
+        assert!(matches!(result, Err(DevError::Build(message)) if message == "metadata"));
+    }
+
+    #[test]
+    fn background_join_failure_supplies_the_script_phase() {
+        let console = ConsoleSession::new();
+        let failure = CheckFailure::at(Phase::Prepare, DevError::ExitCode(1).into());
+        let (result, phase) =
+            resolve_phase_outcome(&console, Err(failure), Err(DevError::ExitCode(1)), None);
+        assert_eq!(phase, Some(Phase::ScriptCheck));
+        assert!(matches!(result, Err(DevError::ExitCode(1))));
+    }
+
+    #[test]
+    fn before_listing_both_claims_are_incomplete() {
+        let console = ConsoleSession::new();
+        let sweeps = [PlannedSweep::from(crate::profile::SweepDecl::default())];
+        let p = unavailable_preparation(&sweeps, true);
+        let audit = audit_coverage(&console, &p, &sweeps, &[], false);
+        assert!(audit.result.is_ok());
+        assert!(!audit.blocks.policy_coverage.plan_complete);
+        assert_eq!(audit.blocks.policy_coverage.status, "incomplete");
+        assert_eq!(audit.blocks.execution_accounting.status, "incomplete");
+        assert_eq!(audit.blocks.doctests.accounting, "unknown");
+        assert!(audit.continuation.is_none());
+    }
+
+    #[test]
+    fn red_test_replay_closes_coverage_without_failing_the_audit() {
+        let console = ConsoleSession::new();
+        let run = CheckRun::new(None);
+        let p = prepared("red_replay", true, &[]);
+        let sweeps = [PlannedSweep::from(crate::profile::SweepDecl::default())];
+        let mut report = RunReport::default();
+        assert!(record_audit(&run, &console, &p, &sweeps, &[], false, &mut report).is_ok());
+        assert!(run.seal_verdict(std::time::Instant::now()).is_none());
     }
 
     /// A run that stopped in preparation executed nothing: its executions are

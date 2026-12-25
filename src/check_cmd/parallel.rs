@@ -242,6 +242,23 @@ struct DirectExtras<'a> {
     cargo_extra: &'a [String],
 }
 
+/// Hold the queue through reservation. Permit returns use only the pool,
+/// so the head can wait without blocking releases or letting smaller claims
+/// pass. Strict order strands no slot: `allocate` rounds shares down, so every
+/// claim above one slot fits at once and only one-slot claims ever wait.
+fn admit<'a, T>(
+    queue: &Mutex<impl Iterator<Item = (u32, T)>>,
+    pool: &'a Budget,
+    aborted: impl Fn() -> bool,
+) -> Option<(T, Result<test_runner::BudgetPermit<'a>, DevError>)> {
+    let mut pending = queue
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (slots, item) = pending.next()?;
+    let permit = pool.acquire_until(slots, || crate::shutdown::should_unwind() || aborted());
+    Some((item, permit))
+}
+
 /// Run one binary to completion, having already claimed `slots` of the
 /// budget. Executes the prebuilt binary directly under the cargo launch
 /// envelope. Everything the binary's stream says
@@ -256,7 +273,7 @@ fn run_one_binary(
     env_refs: &[(&str, &str)],
     slots: u32,
     tap: &LaneTap,
-    abort: &std::sync::atomic::AtomicBool,
+    abort: &test_runner::ParallelAbort,
 ) -> Result<BinaryRun, DevError> {
     let binary = &run.planned.binary;
     let origin = StreamOrigin::Binary {
@@ -310,6 +327,12 @@ fn run_one_binary(
             origin,
             detail: error.to_string(),
         });
+    }
+    if matches!(&run_result, Err(DevError::Interrupted))
+        && abort.first.get().is_some()
+        && !crate::shutdown::should_unwind()
+    {
+        return Ok(BinaryRun::skipped_after_abort(run.resolution, binary));
     }
     let finished = run_result?;
     let finished_at = Instant::now();
@@ -497,7 +520,7 @@ pub(super) fn run_parallel_sweep(
 
     let pool = Budget::new(budget);
     // A timeout cancels both running siblings and work not yet dequeued.
-    let aborted = std::sync::atomic::AtomicBool::new(false);
+    let aborted = std::sync::Arc::new(std::sync::OnceLock::new());
     let extras = DirectExtras {
         project_root,
         libtest_extra: &prepared.libtest_extra,
@@ -517,7 +540,13 @@ pub(super) fn run_parallel_sweep(
     // exclusive access to that slot, and unwinding leaves earlier results in
     // place for the join to read in plan order.
     let mut runs: Vec<_> = planned.iter().map(|_| None).collect();
-    let queue = Mutex::new(planned.iter().zip(&mut runs));
+    let queue = Mutex::new(
+        planned
+            .iter()
+            .zip(&mut runs)
+            .enumerate()
+            .map(|(index, ((run, slots), result))| (*slots, (index, run, *slots, result))),
+    );
     // The lane and each binary in flight as holder activities, so `brokkr
     // lock` shows which binaries run and how many are done. Workers name the
     // lane as their parent explicitly: threads do not inherit activities.
@@ -528,17 +557,12 @@ pub(super) fn run_parallel_sweep(
     lane_handle.progress(0, total);
     let work = || {
         loop {
-            let next = queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .next();
-            let Some(((run, slots), result)) = next else {
+            let Some(((index, run, slots, result), claim)) =
+                admit(&queue, &pool, || aborted.get().is_some())
+            else {
                 break;
             };
-            let permit = match pool.acquire_until(*slots, || {
-                crate::shutdown::should_unwind()
-                    || aborted.load(std::sync::atomic::Ordering::SeqCst)
-            }) {
+            let permit = match claim {
                 Ok(permit) => Some(permit),
                 Err(error) if crate::shutdown::should_unwind() => {
                     *result = Some(Err(error));
@@ -546,7 +570,7 @@ pub(super) fn run_parallel_sweep(
                 }
                 Err(_) => None,
             };
-            let out = if permit.is_none() || aborted.load(std::sync::atomic::Ordering::SeqCst) {
+            let out = if permit.is_none() || aborted.get().is_some() {
                 Ok(BinaryRun::skipped_after_abort(
                     run.resolution,
                     &run.planned.binary,
@@ -559,22 +583,25 @@ pub(super) fn run_parallel_sweep(
                         run.planned.binary.package, run.planned.binary.target
                     ),
                 );
-                run_one_binary(
-                    console, state_root, sweep, run, &extras, &env_refs, *slots, tap, &aborted,
-                )
-            };
-            // The blown budget holds back the queued binaries: theirs is a
-            // sibling's timeout. Recorded as the stop begins, so an interrupt
-            // that arrives before the join does not claim them.
-            if out.as_ref().is_ok_and(|r| r.hung.is_some())
-                && !aborted.swap(true, std::sync::atomic::Ordering::SeqCst)
-            {
-                tap.terminate(
-                    TerminationScope::Lane,
-                    TerminationCause::SiblingTimeout,
-                    None,
+                let abort = test_runner::ParallelAbort {
+                    first: std::sync::Arc::clone(&aborted),
+                    index,
+                };
+                let out = run_one_binary(
+                    console, state_root, sweep, run, &extras, &env_refs, slots, tap, &abort,
                 );
-            }
+                // This binary's timeout holds back the queued ones, even when
+                // its cleanup then failed. Recorded here, once, so an
+                // interrupt that arrives before the join does not claim them.
+                if aborted.get().is_some_and(|(first, _)| *first == index) {
+                    tap.terminate(
+                        TerminationScope::Lane,
+                        TerminationCause::SiblingTimeout,
+                        None,
+                    );
+                }
+                out
+            };
             *result = Some(out);
             let done = finished.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             lane_handle.progress(done, total);
@@ -585,9 +612,21 @@ pub(super) fn run_parallel_sweep(
         .len()
         .min(usize::try_from(budget).unwrap_or(usize::MAX));
     let worker_errors = run_parallel_workers(console, workers, &work);
+    let winner = aborted.get().map(|(index, reason)| {
+        let binary = &planned[*index].0.planned.binary;
+        let label = format!("{}/{}", binary.package, binary.target);
+        FirstTimeout {
+            index: *index,
+            label,
+            reason,
+        }
+    });
     let runs: Vec<_> = runs
         .into_iter()
-        .flatten()
+        .map(|result| {
+            result
+                .unwrap_or_else(|| Err(DevError::Internal("parallel worker left no result".into())))
+        })
         .chain(worker_errors.into_iter().map(Err))
         .collect();
     record_parallel_tail(&sweep.label, budget, &runs);
@@ -622,6 +661,7 @@ pub(super) fn run_parallel_sweep(
         project_root,
         sweep,
         runs,
+        winner.as_ref(),
         fanout_started,
         build_elapsed,
         timings,
@@ -752,6 +792,14 @@ brokkr_policy::declare! {
     }
 }
 
+/// Joining keeps plan order even when the first deadline belongs to a
+/// later entry or its worker returns only a cleanup error.
+struct FirstTimeout<'a> {
+    index: usize,
+    label: String,
+    reason: &'a test_runner::TimeoutReason,
+}
+
 /// Render every binary's buffered output and decide the sweep's verdict.
 ///
 /// Split from the fan-out above so the concurrency and the reporting can be
@@ -759,12 +807,13 @@ brokkr_policy::declare! {
 /// than in completion order, because a gate's output is diffed between runs
 /// and ordering it by which binary happened to finish first makes two
 /// identical red runs look different.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn report_runs(
     console: &ConsoleSession,
     project_root: &Path,
     sweep: &PlannedSweep,
     runs: Vec<Result<BinaryRun, DevError>>,
+    winner: Option<&FirstTimeout<'_>>,
     started: Instant,
     build_elapsed: Duration,
     mut timings: Option<&mut Vec<TestTiming>>,
@@ -785,11 +834,19 @@ fn report_runs(
     // one that blew its budget - on the first such error, so the operator saw
     // one spawn error and none of the failures that had already run.
     let mut errors: Vec<DevError> = Vec::new();
-    for run in runs {
+    for (index, run) in runs.into_iter().enumerate() {
+        let deciding = winner.filter(|first| first.index == index);
         let run = match run {
             Ok(run) => run,
             Err(e) => {
                 ok = false;
+                if let Some(FirstTimeout { label, reason, .. }) = deciding {
+                    let report = console.report_errors([format!(
+                        "sweep '{}' binary {label} exceeded its budget ({reason:?})",
+                        sweep.label
+                    )]);
+                    budget_blown = Some((label.clone(), report));
+                }
                 errors.push(e);
                 continue;
             }
@@ -817,7 +874,12 @@ fn report_runs(
         let stdout = String::from_utf8_lossy(&run.captured.stdout);
         let stderr = String::from_utf8_lossy(&run.captured.stderr);
 
-        match run.verdict {
+        let verdict = if deciding.is_some() {
+            LaneVerdict::BudgetBlown
+        } else {
+            run.verdict
+        };
+        match verdict {
             LaneVerdict::Pass => {}
             LaneVerdict::BudgetBlown => {
                 let detail = run.hung.as_ref().map_or_else(
@@ -830,7 +892,9 @@ fn report_runs(
                     run.command,
                 ]);
                 ok = false;
-                budget_blown = Some((run.label, report));
+                if deciding.is_some() || winner.is_none() {
+                    budget_blown = Some((run.label, report));
+                }
                 continue;
             }
             LaneVerdict::Stopped => return Err(DevError::Interrupted),
@@ -964,6 +1028,100 @@ fn report_runs(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn reservation_precedes_execution() {
+        use std::sync::Barrier;
+
+        let pool = Budget::new(4);
+        let queue = Mutex::new([3, 1, 1, 1].into_iter().map(|slots| (slots, slots)));
+        let reserved = Barrier::new(2);
+        let release = Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let locked = std::cell::Cell::new(false);
+                let (slots, permit) = admit(&queue, &pool, || {
+                    // The admission check runs under the pool lock. A second
+                    // worker must still be unable to dequeue here.
+                    locked.set(queue.try_lock().is_err());
+                    false
+                })
+                .unwrap();
+                let _held = permit.unwrap();
+                reserved.wait();
+                release.wait();
+                assert!(locked.get());
+                assert_eq!(slots, 3);
+            });
+            reserved.wait();
+            let (slots, permit) = admit(&queue, &pool, || false).unwrap();
+            let _small = permit.unwrap();
+            let checked = std::cell::Cell::new(false);
+            let blocked = pool.acquire_until(1, || checked.replace(true));
+            release.wait();
+            assert_eq!(slots, 1);
+            assert!(matches!(blocked, Err(DevError::Interrupted)));
+        });
+    }
+
+    #[test]
+    fn cancellation_outlives_cleanup_failure() {
+        use std::sync::{Arc, Barrier, OnceLock};
+
+        let reserved = Barrier::new(2);
+        let release = Barrier::new(2);
+        let pool = Budget::new(2);
+        let queue = Mutex::new([(1, ()); 3].into_iter());
+        let first = Arc::new(OnceLock::new());
+        let abort = test_runner::ParallelAbort {
+            first: Arc::clone(&first),
+            index: 0,
+        };
+        let claim = || admit(&queue, &pool, || first.get().is_some()).unwrap().1;
+        let owner = claim().unwrap();
+        let sibling = claim().unwrap();
+        std::thread::scope(|scope| {
+            let cleanup = scope.spawn(|| {
+                let _permit = owner;
+                abort.publish(&test_runner::TimeoutReason::Idle);
+                reserved.wait();
+                release.wait();
+                Err::<(), _>(DevError::Internal("cleanup failed".into()))
+            });
+            reserved.wait();
+            drop(sibling);
+            let third = claim();
+            release.wait();
+            assert!(matches!(third, Err(DevError::Interrupted)));
+            assert!(cleanup.join().unwrap().is_err());
+        });
+        assert_eq!(first.get(), Some(&(0, test_runner::TimeoutReason::Idle)));
+    }
+
+    #[test]
+    fn cleanup_error_still_reports_the_deciding_timeout() {
+        let console = ConsoleSession::new();
+        let winner = FirstTimeout {
+            index: 1,
+            label: "pkg/slow".into(),
+            reason: &test_runner::TimeoutReason::Idle,
+        };
+        let runs = vec![
+            Err(DevError::Build("other binary failed".into())),
+            Err(DevError::Internal("cleanup failed".into())),
+        ];
+        let result = report_runs(
+            &console,
+            Path::new("."),
+            &bare_sweep(),
+            runs,
+            Some(&winner),
+            Instant::now(),
+            Duration::ZERO,
+            None,
+        );
+        assert!(matches!(result, Err(DevError::ReportedDiagnostic(_))));
+    }
 
     fn v(args: &[&str]) -> Vec<String> {
         args.iter().map(|s| (*s).to_owned()).collect()

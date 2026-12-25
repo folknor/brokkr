@@ -1941,6 +1941,7 @@ pub(crate) fn run_lock_command(
             isolation,
         )
         .map_err(ExactSpawnError::Setup)?;
+    command.arg0(label);
     command.die_with_parent();
     signals.before_launch();
     let start = Instant::now();

@@ -37,7 +37,7 @@ mod run;
 mod harness_shim;
 pub(crate) use harness_shim::HARNESS_SHIM_POLICIES;
 
-pub(crate) use budget::Budget;
+pub(crate) use budget::{Budget, BudgetPermit};
 pub(crate) use cargo_stderr::{CargoLine, strip_ansi};
 pub(crate) use context::RunContext;
 #[cfg(test)]
@@ -73,7 +73,7 @@ pub(crate) use plan::{
 };
 pub(crate) use run::LISTING_POLICIES;
 pub(crate) use run::{
-    Launch, Leader, LibtestInvocation, LibtestRun, Observe, ShimMode, StdoutEvent,
+    Launch, Leader, LibtestInvocation, LibtestRun, Observe, ParallelAbort, ShimMode, StdoutEvent,
     effective_test_threads, run_libtest, run_libtest_with_stdout_cancel, run_listing,
 };
 

@@ -785,7 +785,7 @@ the `#[ignore]`d ones unless the lane runs them, plus the benchmark functions
 test mode runs once. brokkr records each test's duration in
 `.brokkr/parallel-timings.toml` after every parallel sweep and merges it per
 test name. A run doesn't overwrite the record of a test it didn't complete.
-Only the 30-day retention under warm-up can remove it. So a plain check that
+Only the retention and size limits under warm-up can remove it. So a plain check that
 skips a binary's slow ignored tests leaves their durations in place for the
 next gate, and a skip or only filter can't overwrite the costs of tests it
 left out. Records are grouped by the `[[check]]` entry name, never the
@@ -825,10 +825,14 @@ mid-run reports no tests, so it records nothing.
 The timings file never decides which tests are selected or how a result is
 judged.
 A missing or unreadable file, or one in an older format that no longer
-parses, reads as no history. An allocation is still a performance input,
-though. A stale estimate can lengthen the test phase, and the phase's time
+parses, reads as no history. The next run starts a new history when the file
+is missing, doesn't parse or is over 64 MiB. If reading it fails for another
+reason, such as permissions, brokkr leaves it alone and records nothing.
+An allocation is still a performance input, though. A stale estimate can lengthen the test phase, and the phase's time
 ceiling judges the longer phase. A test unobserved for 30 days is dropped
-on the next write, so renamed and deleted tests don't pile up. That only
+on the next write, so renamed and deleted tests don't pile up. If the file
+would still pass 16 MiB, the write also drops the tests observed longest
+ago. That only
 limits what the file keeps: until then, an old record is read like a fresh
 one.
 

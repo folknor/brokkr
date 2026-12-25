@@ -2128,6 +2128,7 @@ impl Attempt<'_> {
                 document.outcome = store::RunOutcome::Interrupted;
                 return Ok(since);
             }
+            budget.record = bytes.as_ref().map(|bytes| Ok(bytes.remaining()));
             let (iteration, returned, budget_left, required) = host::run_iteration(
                 console,
                 host::IterationSetup {
@@ -2150,6 +2151,10 @@ impl Attempt<'_> {
             );
             since = returned;
             budget = budget_left;
+            if matches!(budget.record, Some(Err(()))) && !crate::shutdown::should_unwind() {
+                document.outcome = DocumentBudget::overflow();
+                return Ok(since);
+            }
             let known = modules.len();
             modules.extend(required);
             let config = (modules.len() != known)

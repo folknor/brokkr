@@ -18,39 +18,6 @@ cases derived from the code, not observed failures.
 
 `notes/later.md` covers the wider terminal width and escaping policy.
 
-## PRC-002 - Two unknown namespaces count as a match
-
-Reported from: lock-guard.
-
-**High.** The direct stop contract requires matching PID and time
-namespaces. The process table shown by lock also promises to suppress PIDs
-that have no verified meaning for the reader.
-
-`ProcNamespaces::current` in `src/process/facts.rs` independently maps
-metadata failures on the two namespace links to absent values. A restricted
-procfs can still supply the boot ID and self stat. `ProcessScope::current`
-in `src/lock/schema.rs` writes both absent values as empty fields in a
-current schema record. Its reader restores both as `None`.
-`ProcessScope::shares_namespace` delegates to `src/process/mod.rs`'s
-`shares_namespaces`, where `(None, None) => true` once the reader has a
-complete local scope and its own procfs. The comment calls this a legacy
-case, but the helper has no schema information. Losing both readings gives
-more authority than losing just one.
-
-This immediately exposes foreign PID numbers in `waiter_pid` and can
-enable the PID column in `print_holder_status`. More seriously,
-`stop_holder` and the direct fallback in `kill_graceful` can proceed.
-Boot ID plus PID plus start ticks do reduce the risk. They cannot resolve
-two processes on the same boot in different PID namespaces with the same
-local number and start tick. In that case `preflight_holder` pins the
-reader's local process, while the OFD claim proves the real acquisition
-is active. Those checks can both succeed for different processes.
-
-Require positive namespace equality for current lock records before
-exposing PIDs or opening direct targets. Keep socket stops available.
-Round-trip a current record with both fields empty and a known start and
-boot, and check all three outcomes against a complete reader scope.
-
 ## PRC-005 - A hangup after exec can still terminate the lock command
 
 Reported from: lock-guard.
@@ -75,108 +42,6 @@ commit launch against it through the shared gate. A deterministic test
 can pause the parent after successful exec but before spawn returns and
 model the hangup there. Also check the pre-admission cancellation case.
 
-## PRC-006 - PATH lookup turns a found, non-executable command into exit 127
-
-Reported from: lock-guard.
-
-**Medium.** Both the CLI help and the exit table distinguish 126 for a
-command found but not executable from 127 for a missing command.
-`lookup_executable` in `src/process/spawn.rs` collects rejected candidates
-but returns only a string when no candidate passes. `run_under` in
-`src/lock_run.rs` maps every such error to `EXIT_NOT_FOUND`.
-
-With one regular file named `task` on PATH and no execute bit, lookup
-reports it was found but not runnable and returns 127. Naming that same
-file by a path containing a slash reaches the exec error branch, where its
-existing metadata yields 126. The difference matters to scripts selecting
-a fallback on 127. Keep searching past unusable candidates, but retain a
-typed refusal if the search exhausts. Cover missing, non-executable only,
-and an unusable candidate followed by a runnable one.
-
-## PRC-007 - Lock run changes the command's first argument
-
-Reported from: lock-guard.
-
-**Medium.** The lock-run page says everything after the separator is passed
-unchanged. `run_under` resolves the user's command word to an absolute
-path, then uses the original word only as a supervision label.
-`Exact::of` in `src/process/spawn.rs` puts the resolved program in both
-the exec path and the first argv slot. A native program inspecting
-`argv[0]` receives an absolute pathname for both a bare name and a
-relative path such as `./task`. Programs that select a mode or locate
-resources using their invocation spelling can observe this.
-
-Carry the original command word separately through the exact launch,
-leaving the resolved path as the exec target. Test the constructed argv
-for both spellings with a native command. A shebang script would obscure
-this distinction because the kernel builds the interpreter's argv.
-
-## PRC-008 - The guard refuses ordinary information probes with known flags
-
-Reported from: lock-guard.
-
-**Medium.** Hygiene says pure compiler-information queries are always
-admitted and explains the cost of a cached refusal. In
-`src/bin/rustc_guard/main.rs`, a probe shaped like
-`- --crate-name ___ --print=cfg -O` reaches `classify_direct`'s short
-option branch. It accepts only `VALUE_LETTERS`. The operand-free
-optimization flag makes the entire invocation a compile. The same happens
-with `-g`, or with `--remap-path-prefix=/work=.` in the long option
-branch. These are known options in `crates/rustc-args/src/lib.rs`.
-They can be supplied by the user's rustflags on the print query. The
-leading stdin marker prevents the nested-wrapper retry.
-
-With a healthy active hold, no capability and no override, this reaches
-the ordinary refusal path even though the requested early print requires
-no compilation. An external Cargo can cache that failure. The diagnostic
-about cache poisoning only explains the failure once it has happened.
-Add explicit safe probe spellings with their actual arities to the
-admission policy and exercise both direct and nested batteries. Keep the
-existing conservative treatment of unknown flags, mutable response files
-and print modes that need compilation.
-
-## PRC-009 - Guard status can declare its own resolved candidate missing
-
-Reported from: lock-guard.
-
-**Medium.** Bare guard promises to identify the candidate Cargo selects
-and handshake that file. With a home setting of
-`build.rustc-wrapper = "brokkr-rustc-guard"` and a working executable on
-PATH outside the current directory, `report_effective_wrappers` uses
-`RoutedWrapper::route` and can find and handshake it. Then
-`classify_wrapper` recognizes the basename as a brokkr guard and
-`report_configured_guard` checks `PathBuf::from(wrapper).exists()` in
-the current directory. It warns that invocations selecting the enrolled
-guard will fail. Both messages can appear in one report.
-
-For a relative setting containing a slash there is a third anchor.
-`stale_warning` and the configured handshake use `/` as their working
-directory, while `ToolSource::program` anchors a config value at the
-config directory's parent. The check can therefore report a working
-enrollment as stale. Resolve the home setting with its own source and
-the appropriate environment, retaining the distinction between enrollment
-and an effective override. Reuse that resolved candidate for the
-existence check and handshake. Test from a directory containing neither
-the bare executable nor the relative config target.
-
-## PRC-010 - Lock status loses distinct launches with identical labels
-
-Reported from: lock-guard.
-
-**Low.** Hygiene says the LAUNCHED column appears for multiple top-level
-launches. `Observed::launch` allocates distinct sequence numbers, but
-`collector::describe` reduces each to display text. Two direct children
-started outside activities both become `launched directly`. Two under
-the same step can likewise get identical labels. `report::render_sample`
-counts distinct label strings, so both cases suppress the entire column.
-Conversely, a direct process and a reparented descendant with the same
-token can have different labels and appear to be multiple launches.
-
-Carry the cohort number alongside the display label and decide column
-visibility from distinct cohorts. Cover equal labels with different
-sequences and different labels with one sequence. The existing test
-changes the display label, which misses the distinction.
-
 ## PRC-011 - Queue wait accounting starts after the join
 
 Reported from: lock-guard.
@@ -189,22 +54,6 @@ published record's waiting time includes minutes of join retries.
 `LOCK_WAIT_MS` explicitly defines first-try wins this way, so this is a
 measurement discrepancy, not a FIFO violation. Use a common start
 event if the two figures are intended to agree.
-
-## PRC-012 - A queue sweep can briefly revive a dead waiter in a listing
-
-Reported from: lock-guard.
-
-**A queue sweep can briefly revive a dead waiter in a listing.**
-`queue::sweep_record` obtains an exclusive flock on an abandoned
-queued or cancelled file before checking its inode and unlinking it.
-During that window `live_file` sees a conflicting exclusive flock and
-treats it as the waiter. A concurrent listing can show a dead command,
-and admission can defer to it. If the sweeper is suspended there, the
-false listing lasts until it resumes, even though the heartbeat grace
-eventually lets admission pass. A separate ownership byte for the
-publisher, or a cleanup protocol that never impersonates a published
-waiter, would separate these states. Test with a suspended sweep
-between the exclusive probe and unlink.
 
 ## PRC-013 - JSON lock inspection starts a full process sample
 

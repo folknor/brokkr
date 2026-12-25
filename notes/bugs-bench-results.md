@@ -26,36 +26,6 @@ The same independent implementation accepts failure envelopes without checking t
 
 Put acknowledgement verification and the attempt classification shared by both clients in the results client crate. Keep import-specific pacing and reporting separate. Exercise a different UUID, missing and duplicated headers, a lost response followed by a refusal, and a local UUID conflict. None should count as a confirmed import of U.
 
-## RES-008 - Metric comparisons can turn a higher value into a tie
-
-Reported from: bench-results.
-
-`docs/commands/results.md` promises lower, higher and tied counts and the median of per-round differences in the metric's units. In `rounds.rs`, metric_value converts every JSON number to f64 before comparison or subtraction. The store can hold exact JSON integers 9007199254740992 and 9007199254740993. They become the same double. One paired round reports a tie and zero difference instead of higher by one. This is demonstrable with stored integer records regardless of the narrower range of some script producers.
-
-A separate case needs no wide integers. Finite values -1e308 and 1e308 yield an infinite difference. A second round in the opposite direction gives an even median of opposite infinities, hence NaN, although the mathematical median is zero.
-
-Preserve integer ordering and use wide arithmetic for integer differences and half units. Define an explicit diagnostic for unrepresentable floating differences. Test both cases through the summary, including the counts.
-
-## RES-009 - Comparison can hide a build arm or point to an unequal build
-
-Reported from: bench-results.
-
-The comparison in `docs/commands/results.md` counts other runs with a different requested build and points to an older pair with equal requested builds. The rounds documentation explicitly includes resolved rustflags in what makes builds distinct.
-
-In `src/bench/results/compare.rs`, requested projects only target, profile, features and default features. same_context uses it for collapsed_line and pointer_line. Consider identical parameters and captured environment, with A's newest run requesting one layout flag, A's preceding run requesting a second layout, and B requesting that second layout. The primary pair gets its rustflags line. The other arm is omitted from the count and the actual equal pair gets no pointer. If an environment mismatch triggers the search, a pair with unequal flag recipes can instead be labelled equal. The pointer prints build_line and host_line only, so the flags difference is invisible there.
-
-Use the resolved requested additions in the shared build comparison, keeping the separate distinction between what was asked for and where it was injected. Test a change confined to those additions with an older equal arm.
-
-## RES-010 - Host differences disappear during formatting
-
-Reported from: bench-results.
-
-`docs/commands/bench.md`, Host state, and `docs/commands/results.md`, Compare, promise differences in the starting gauges and predecessor gap. In `src/bench/results/host.rs`, compare_parts compares the strings returned by gauges and gap_line. Starting Dirty of 1024 and 1028 KiB both produce 1.0 MB. With equal Writeback the change disappears. Two gaps of 10 and 40 ms both print 0.0 s. Predecessor UUIDs are truncated to eight digits before equality is decided. A missing trace on either side suppresses the whole check.
-
-There is also a misleading reason in gap_line. `src/bench/host_trace.rs::gap` discards the device window when counters regress or a reading lacks counters, even with identical device and diskseq. The view then says the device was not shown to be the same instance. The evidence can show exactly that while failing to establish a delta.
-
-Compare the original gauge and gap fields before rendering. Increase precision where the display would obscure a difference and preserve the reason a delta is unavailable. Include a same-device counter regression in the display tests.
-
 ## RES-011 - Legacy deduplication can discard an entire side of a comparison
 
 Reported from: bench-results.
@@ -93,24 +63,6 @@ Also, `legacy-` is only a name prefix. The pairing projection in `crates/bench-s
 Reported from: bench-results.
 
 Finally, document::artifact substitutes the hash of `legacy:UUID` when no valid binary digest exists. The Build field promises a digest of the artifact. The single-run view prints this synthetic value as an artifact and the JSON document exposes it without a synthetic marker. Git::resolve similarly pads unresolved prefixes with zeros, although the legacy record at least flags unresolved commits. A consumer cannot treat these values as observed build identities. Represent unavailable legacy evidence explicitly and distinguish it in the views. Do not rewrite existing measurements based on guesses.
-
-## RES-016 - Deploy misreads a userinfo colon as a port
-
-Reported from: bench-results.
-
-`reference/results-server.md`, Deploy, explicitly accepts userinfo for the full identity URL. In `crates/results-client/src/lib.rs::http_uri`, the explicit port check splits the entire authority at its last colon. For `https://user:example@host/bench` it parses `example@host` as a u16. Adding an explicit :443 makes the same userinfo pass that check. Inspect the host and port portion after userinfo, retaining the separate ban for client base URLs. Test both spellings without printing the URL in diagnostics.
-
-## RES-017 - Deploy forgets a build mismatch when a later probe fails
-
-Reported from: bench-results.
-
-The reference also promises to remember a different build and name it at the deadline. In `src/bin/results_server/deploy.rs::probe_until`, every error overwrites last. A valid answer from build B followed by connection failures while the process restarts reports only the final failure. The manual-clock test in deploy_tests.rs exercises the reverse order. Retain the last observed digest separately and report both facts when convergence fails.
-
-## RES-018 - The rustflags config entry check accepts extra assignments
-
-Reported from: bench-results.
-
-**Rustflags validation.** `reference/bench-store.md` permits one config entry carrying exactly the requested array. In document.rs, Placement::carries parses the suffix after the first equals sign as a TOML document prefixed by `v = `, then inspects only v. An argument consisting of `build.rustflags=["-Copt-level=2"]` followed by a newline and `other=true` passes for that one addition. The parsed table has two entries. Reject extra assignments and test the entire argument.
 
 ## RES-019 - Rounds views do not disclose a renamed bench consistently
 

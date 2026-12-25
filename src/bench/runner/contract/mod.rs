@@ -25,7 +25,7 @@ use crate::output::ConsoleSession;
 mod host;
 mod spec;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -53,6 +53,32 @@ struct Session {
     console: ConsoleSession,
     context: Context,
     sources: Mutex<Sources>,
+    /// The test file being run's own, taken when it ends.
+    cache_paths: Mutex<CachePaths>,
+}
+
+/// The `page_cache` paths one test file's arms were given. Arms can share a
+/// table, so a path is a fault only when no arm of the file binds it, which
+/// is known once the file has run.
+#[derive(Default)]
+struct CachePaths {
+    given: BTreeSet<String>,
+    bound: BTreeSet<String>,
+}
+
+impl CachePaths {
+    fn note<'a>(&mut self, paths: impl Iterator<Item = &'a String>, binds: impl Fn(&str) -> bool) {
+        for path in paths {
+            if binds(path) {
+                self.bound.insert(path.clone());
+            }
+            self.given.insert(path.clone());
+        }
+    }
+
+    fn unbound(&self) -> impl Iterator<Item = &String> {
+        self.given.difference(&self.bound)
+    }
 }
 
 // Freeze on first use so a bind refusal or an unused bench needs no source.
@@ -155,6 +181,7 @@ pub(crate) fn run_files(
         console: console.clone(),
         context,
         sources: Mutex::default(),
+        cache_paths: Mutex::default(),
     });
     let context = &session.context;
     let libraries: std::collections::BTreeSet<&std::path::Path> = context
@@ -221,10 +248,25 @@ fn run_file(
             session: Arc::clone(session),
         },
     );
+    // Taken however the file ended, so the next one starts empty.
+    let cache_paths = std::mem::take(
+        &mut *session
+            .cache_paths
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
     for case in &ran.cases {
         if let Some(why) = &case.failure {
             findings.push(finding(format!("test {:?}: {why}", case.name)));
         }
+    }
+    // A file cut short may hold the binding arm in a case it never reached.
+    if ran.ended == lua::SuiteEnd::Done {
+        findings.extend(cache_paths.unbound().map(|path| {
+            finding(format!(
+                "a spec's page_cache gives {path}, which is no input any run() in this file binds"
+            ))
+        }));
     }
     match ran.ended {
         lua::SuiteEnd::Interrupted => return Err(DevError::Interrupted),
@@ -408,16 +450,17 @@ impl Session {
                 host::ITERATION_ROOT
             )));
         }
-        if let Some(path) = spec.files.keys().find(|path| {
-            !inputs
-                .iter()
-                .any(|input| input.as_os_str() == path.as_str())
-        }) {
+        let binds = |path: &str| inputs.iter().any(|input| input.as_os_str() == path);
+        if let Some(path) = spec.files.keys().find(|path| !binds(path)) {
             return Err(fixture_fault(format!(
                 "run(): the spec's files gives {path}, which is no input this arm binds: files \
                  holds the inputs' contents, and the iteration makes everything else"
             )));
         }
+        self.cache_paths
+            .lock()
+            .map_err(|_| fixture_fault("run(): the file's page_cache paths are poisoned"))?
+            .note(spec.page_cache.keys(), binds);
         let script = self
             .sources
             .lock()

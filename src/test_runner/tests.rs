@@ -585,6 +585,10 @@ fn a_delayed_watchdog_uses_the_observed_exit_even_after_reap() {
     for (elapsed, over) in [(Duration::ZERO, false), (TEST_TIMEOUT, true)] {
         let done = Arc::new(Doorbell::default());
         done.ring_at(finished);
+        let abort = ParallelAbort {
+            first: Arc::new(std::sync::OnceLock::new()),
+            index: 3,
+        };
         let hung = Arc::new(Mutex::new(None));
         watchdog_loop_with_timing(
             &console,
@@ -598,9 +602,21 @@ fn a_delayed_watchdog_uses_the_observed_exit_even_after_reap() {
             Duration::from_secs(3600),
             finished - elapsed,
             None,
+            Some(&abort),
         );
         let report = hung.lock().expect("report");
         assert_eq!(report.is_some(), over);
+        assert_eq!(abort.first.get().is_some(), over);
+        if over {
+            let sibling = ParallelAbort {
+                first: Arc::clone(&abort.first),
+                index: 1,
+            };
+            assert!(!abort.sibling_expired());
+            assert!(sibling.sibling_expired());
+            sibling.publish(&TimeoutReason::Idle);
+            assert_eq!(abort.first.get(), Some(&(3, TimeoutReason::OneTestWall)));
+        }
         if let Some(report) = report.as_ref() {
             assert_eq!(report.reason, TimeoutReason::OneTestWall);
             assert!(!report.killed);
@@ -674,6 +690,7 @@ fn ringing_the_doorbell_wakes_a_sleeping_watchdog() {
                 },
                 Duration::from_secs(3600),
                 Instant::now(),
+                None,
                 None,
             );
         })
@@ -764,6 +781,7 @@ fn the_wall_deadline_fires_with_no_events_at_all() {
         },
         Duration::from_millis(5),
         Instant::now(),
+        None,
         None,
     );
     child.wait().ok();
@@ -917,6 +935,7 @@ fn an_expired_per_test_cap_kills_even_with_the_wall_far_away() {
         Duration::from_millis(5),
         Instant::now(),
         None,
+        None,
     );
     child.wait().ok();
 
@@ -994,6 +1013,7 @@ fn watchdog_kills_process_group_and_writes_snapshot() {
         Duration::from_millis(5),
         Instant::now(),
         None,
+        None,
     );
     child.wait().ok();
 
@@ -1053,6 +1073,7 @@ fn hung_shell(console: &ConsoleSession, name: &str, kind: Leader) -> (u32, HungT
         Ceilings::one_test(Duration::from_millis(20), "sh"),
         Duration::from_millis(5),
         Instant::now(),
+        None,
         None,
     );
     child.wait().ok();

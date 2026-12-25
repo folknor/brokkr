@@ -151,6 +151,30 @@ fn conflicting_declarations_are_refused_at_the_call() {
     iteration.release(console).unwrap();
 }
 
+#[test]
+fn moved_spool_and_replacement_are_both_read_only() {
+    let console = &ConsoleSession::new();
+    let _lock = crate::test_scratch::process_global_lock();
+    let (root, input) = fixture("iteration-moved-spool");
+    let mut iteration = Iteration::admit(console, &root, &[input]).unwrap();
+    let out = iteration.output("moved").unwrap();
+    let alias = iteration.output("alias").unwrap();
+    let call = iteration.call(console, &[], None, false).unwrap();
+    let spool = call.finish(console).unwrap();
+    std::fs::rename(spool.path(), &out).unwrap();
+    std::fs::write(spool.path(), b"replacement").unwrap();
+    std::fs::hard_link(&out, &alias).unwrap();
+    for path in [&out, &alias, &spool.path().to_path_buf()] {
+        let err = iteration
+            .call(console, &[(path.clone(), Access::Write)], None, false)
+            .unwrap_err();
+        assert!(err.to_string().contains("read-only for the run"), "{err}");
+    }
+    iteration.write_file(console, &alias, b"new").unwrap();
+    assert!(std::fs::read(out).unwrap().is_empty());
+    iteration.release(console).unwrap();
+}
+
 /// brokkr's own scratch creation is a write admitted like a call's: a
 /// sibling borrow still reserving `scratch/` refuses it.
 #[test]

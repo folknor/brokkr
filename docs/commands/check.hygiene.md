@@ -446,8 +446,11 @@ two `/proc` scans about a quarter second apart. Every child spawned under a hold
 gets `BROKKR_EXEC=ACQUISITION_ID.SEQUENCE`. Its descendants inherit the token,
 so brokkr can still find a grandchild that reparented or outlived its parent.
 
-When the top-level rows come from more than one launch, a `LAUNCHED` column
-names each one's:
+Brokkr counts distinct launch sequences among the top-level rows. The
+status extension sends each known sequence as an optional decimal
+`x1.proc_cohort` immediately after its `x1.proc` row. Readers ignore
+unknown keys and use labels when sequences are unavailable. With more
+than one launch, the `LAUNCHED` column shows where each row came from:
 
 - `under STEP` on a process brokkr spawned for that step
 - `launched directly` on one brokkr spawned outside any step
@@ -777,7 +780,7 @@ fills in:
 |---|---|---|
 | `config: HOME is relative. Set HOME to an absolute path` | brokkr requires a working-directory-independent [per-user state location](../brokkr.toml.md#user-config). | Set `HOME` to your absolute home directory and rerun. |
 | `PATH/brokkr.toml does not load, so a bare brokkr kill cannot know this project's key` | A bare `brokkr kill` found a `brokkr.toml` that doesn't load, so it has no scope (see "kill"). | Fix the config, or name the scope with `brokkr kill --project NAME` or `--all`. |
-| `lock: the holder runs in another PID or time namespace (a sandboxed command)` | `--hard` signals by PID, and the holder's PIDs mean nothing in your namespace. | Run `brokkr kill` without `--hard`, or stop the session that owns the holder. |
+| `lock: cannot verify the holder shares this PID and time namespace` | `--hard` signals by PID, and the holder's PIDs mean nothing in another namespace. The holder is sandboxed, or its record or your `/proc` doesn't show the namespaces. | Run `brokkr kill` without `--hard`, or stop the session that owns the holder. |
 | `lock: ROLE PID N: identity could not be verified from this namespace - ... no signals were sent` | `--hard` couldn't verify a recorded process by starttime, so it sent nothing (see "Interrupts"). The same suffix follows `could not open a pidfd` and `process changed identity during verification`. | Run `brokkr lock` to see the holder, then retry, or use `brokkr kill` without `--hard`. |
 | `lock: ..., and the holder runs in a PID or time namespace this process cannot verify` | The holder didn't answer its control socket, and the direct SIGTERM fallback needs your namespace. | Stop the session that owns the holder, or run the kill from the holder's namespace. |
 | `lock: cannot claim acquisition ID for a direct stop` | The termination file is unavailable or a stop already claims the acquisition. | Run `brokkr lock` to see the holder. Retry, use the cooperative stop, or stop the session that owns the holder. |

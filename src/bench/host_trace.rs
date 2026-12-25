@@ -467,12 +467,28 @@ pub(crate) struct Window {
 /// Every reading of `trace` stamped within `[from_us, to_us]`, boundary
 /// readings included, summarized.
 pub(crate) fn window(trace: &brokkr_bench_store::HostTrace, from_us: i64, to_us: i64) -> Window {
+    readings_in(trace, from_us..=to_us)
+}
+
+/// A phase owns its start and excludes its successor's start, even for deltas.
+pub(crate) fn phase_window(
+    trace: &brokkr_bench_store::HostTrace,
+    from_us: i64,
+    to_us: i64,
+) -> Window {
+    readings_in(trace, from_us..to_us)
+}
+
+fn readings_in(
+    trace: &brokkr_bench_store::HostTrace,
+    bounds: impl std::ops::RangeBounds<i64>,
+) -> Window {
     let all = trace
         .start
         .iter()
         .chain(&trace.readings)
         .chain(&trace.end)
-        .filter(|r| r.at_us >= from_us && r.at_us <= to_us);
+        .filter(|r| bounds.contains(&r.at_us));
     summarize(all)
 }
 
@@ -556,6 +572,20 @@ pub(crate) enum Gap {
     },
 }
 
+/// Whether both are shown to be one device instance, which takes a diskseq.
+pub(crate) fn same_device(
+    a: Option<&brokkr_bench_store::Device>,
+    b: Option<&brokkr_bench_store::Device>,
+) -> bool {
+    a.zip(b).is_some_and(|(a, b)| {
+        a.name == b.name
+            && a.major == b.major
+            && a.minor == b.minor
+            && a.diskseq.is_some()
+            && a.diskseq == b.diskseq
+    })
+}
+
 pub(crate) fn gap(trace: &brokkr_bench_store::HostTrace) -> Gap {
     let Some(previous) = &trace.previous else {
         return Gap::None;
@@ -581,17 +611,7 @@ pub(crate) fn gap(trace: &brokkr_bench_store::HostTrace) -> Gap {
             {
                 return Gap::OtherBoot { cell: cell.clone() };
             }
-            let same_device = match (device, &trace.device) {
-                (Some(a), Some(b)) => {
-                    a.name == b.name
-                        && a.major == b.major
-                        && a.minor == b.minor
-                        && a.diskseq.is_some()
-                        && a.diskseq == b.diskseq
-                }
-                _ => false,
-            };
-            let device = same_device
+            let device = same_device(device.as_ref(), trace.device.as_ref())
                 .then(|| summarize([reading, start].into_iter()))
                 .filter(|w| w.written_kb.is_some());
             Gap::Ended {
@@ -608,6 +628,33 @@ pub(crate) fn gap(trace: &brokkr_bench_store::HostTrace) -> Gap {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn phase_excludes_the_next_peak_and_empty_phases_have_no_readings() {
+        let reading = |at_us| Reading {
+            at_us,
+            dirty_kb: Some(at_us),
+            writeback_kb: None,
+            device: None,
+        };
+        let trace = brokkr_bench_store::HostTrace {
+            boot_id: None,
+            device: None,
+            previous: None,
+            cursor_written: false,
+            block_start_us: None,
+            start: Some(reading(10)),
+            readings: vec![reading(20)],
+            end: Some(reading(30)),
+            released: None,
+            release_completed: false,
+            capped: false,
+        };
+        assert_eq!(phase_window(&trace, 10, 20).peak_dirty_kb, Some(10));
+        assert_eq!(phase_window(&trace, 20, 20).readings, 0);
+        assert_eq!(phase_window(&trace, 20, 30).readings, 1);
+        assert_eq!(window(&trace, 10, 20).readings, 2);
+    }
 
     #[test]
     fn cursor_updates_with_an_obstruction_at_the_old_stage_name() {

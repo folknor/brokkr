@@ -607,25 +607,33 @@ fn without_result(run: &StoredRun) -> String {
     }
 }
 
-fn metric_value(run: &StoredRun, key: &str) -> Result<f64, String> {
+fn metric_value(run: &StoredRun, key: &str) -> Result<Metric, String> {
     if run.best_iteration.is_none() {
         return Err(without_result(run));
     }
     let value = super::result_record(run)
         .and_then(|record| record.get("kv")?.get(key))
         .ok_or_else(|| format!("missing kv.{key}"))?;
+    if let Some(n) = value.as_i64() {
+        return Ok(Metric::integer(n));
+    }
+    if let Some(n) = value.as_u64() {
+        return Ok(Metric::integer(n));
+    }
     value
         .as_f64()
+        .map(Metric::number)
         .ok_or_else(|| format!("non-numeric kv.{key}"))
 }
 
 /// Keep wall arithmetic in integer microseconds. A record field can have
 /// fractional values and its units say nothing about which direction wins.
-trait Sample: Copy + PartialOrd + std::ops::Sub<Output = Self> {
+trait Sample: Copy + std::ops::Sub<Output = Self> {
     const LABELS: (&'static str, &'static str);
     fn median(values: &mut [Self]) -> Option<Self>;
     fn render(self) -> String;
     fn positive(self) -> bool;
+    fn order(self, other: Self) -> std::cmp::Ordering;
 }
 
 impl Sample for i64 {
@@ -639,42 +647,122 @@ impl Sample for i64 {
         ms(self)
     }
 
+    fn order(self, other: Self) -> std::cmp::Ordering {
+        self.cmp(&other)
+    }
+
     fn positive(self) -> bool {
         self > 0
     }
 }
 
-impl Sample for f64 {
+/// Twice the value for JSON integers, their differences and their medians.
+/// Even the sum of two doubled u64 minus i64 differences fits in i128.
+/// A median is terminal: only whole inputs and differences get averaged.
+#[derive(Clone, Copy, PartialEq)]
+enum Metric {
+    Twice(i128),
+    Float(f64),
+}
+
+impl Metric {
+    fn integer(n: impl Into<i128>) -> Self {
+        Self::Twice(2 * n.into())
+    }
+
+    // Integral floats near the JSON integer range can also participate
+    // in exact subtraction. Leave ample headroom for doubled differences.
+    #[allow(clippy::cast_possible_truncation)]
+    fn number(value: f64) -> Self {
+        if value.fract() == 0.0 && value.abs() < 1e20 {
+            Self::integer(value as i128)
+        } else {
+            Self::Float(value)
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss)] // Only for arithmetic with a float.
+    fn approximate(self) -> f64 {
+        match self {
+            Self::Twice(n) => n as f64 / 2.0,
+            Self::Float(x) => x,
+        }
+    }
+}
+
+impl Sample for Metric {
     const LABELS: (&'static str, &'static str) = ("lower", "higher");
 
+    // In a mixed pair compare the integral part first. The saturating
+    // cast is safe because every exact sample lies inside +/- 2^68.
+    #[allow(clippy::cast_possible_truncation)]
+    fn order(self, other: Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Twice(a), Self::Twice(b)) => a.cmp(&b),
+            (Self::Twice(a), Self::Float(b)) => {
+                let whole = (b as i128).clamp(-(1 << 68), 1 << 68);
+                a.cmp(&(2 * whole))
+                    .then_with(|| 0.0_f64.total_cmp(&(b.fract() + 0.0)))
+            }
+            (Self::Float(_), Self::Twice(_)) => other.order(self).reverse(),
+            (Self::Float(a), Self::Float(b)) => (a + 0.0).total_cmp(&(b + 0.0)),
+        }
+    }
+
     fn median(values: &mut [Self]) -> Option<Self> {
-        values.sort_unstable_by(f64::total_cmp);
+        if values.iter().any(|v| !v.approximate().is_finite()) {
+            return Some(Self::Float(f64::INFINITY));
+        }
+        values.sort_unstable_by(|a, b| a.order(*b));
         let mid = values.len() / 2;
         let upper = *values.get(mid)?;
-        Some(if values.len() % 2 == 1 {
-            upper
-        } else {
-            values[mid - 1].midpoint(upper)
+        if values.len() % 2 == 1 {
+            return Some(upper);
+        }
+        let lower = values[mid - 1];
+        Some(match (lower, upper) {
+            (Self::Twice(a), Self::Twice(b)) => Self::Twice((a + b) / 2),
+            _ => Self::Float(lower.approximate().midpoint(upper.approximate())),
         })
     }
 
     fn render(self) -> String {
+        if let Self::Twice(n) = self {
+            let sign = if n < 0 { "-" } else { "" };
+            let fraction = if n % 2 == 0 { "" } else { ".5" };
+            return format!("{sign}{}{fraction}", n.abs() / 2);
+        }
+        let value = self.approximate();
+        if !value.is_finite() {
+            return "unavailable (floating-point difference out of range)".to_owned();
+        }
         // Suppress floating-point noise in differences without rounding
         // small metrics to zero.
-        if self == 0.0 {
+        if value == 0.0 {
             return "0".to_owned();
         }
-        if !(1e-5..1e12).contains(&self.abs()) {
-            return self.to_string();
+        if !(1e-5..1e12).contains(&value.abs()) {
+            return value.to_string();
         }
-        format!("{self:.12}")
+        format!("{value:.12}")
             .trim_end_matches('0')
             .trim_end_matches('.')
             .to_owned()
     }
 
     fn positive(self) -> bool {
-        self > 0.0
+        self.approximate().is_finite() && self.approximate() > 0.0
+    }
+}
+
+impl std::ops::Sub for Metric {
+    type Output = Self;
+
+    fn sub(self, rhs: Self) -> Self {
+        match (self, rhs) {
+            (Self::Twice(a), Self::Twice(b)) => Self::Twice(a - b),
+            _ => Self::Float(self.approximate() - rhs.approximate()),
+        }
     }
 }
 
@@ -696,12 +784,10 @@ fn compared<T: Sample>(plan: &store::Plan, values: &[Vec<Option<T>>], lines: &mu
         let mut deltas = Vec::new();
         for (base, this) in values[0].iter().zip(&values[c]) {
             if let (Some(base), Some(this)) = (base, this) {
-                if this < base {
-                    lower += 1;
-                } else if this > base {
-                    higher += 1;
-                } else {
-                    tied += 1;
+                match this.order(*base) {
+                    std::cmp::Ordering::Less => lower += 1,
+                    std::cmp::Ordering::Greater => higher += 1,
+                    std::cmp::Ordering::Equal => tied += 1,
                 }
                 deltas.push(*this - *base);
             }
@@ -739,6 +825,19 @@ fn median(values: &mut [i64]) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn metric_extremes_keep_negative_half_units_and_wide_differences() {
+        use super::{Metric, Sample};
+
+        let difference = Metric::integer(i64::MIN) - Metric::integer(u64::MAX);
+        assert_eq!(difference.render(), "-27670116110564327423");
+        let mut pair = [difference, Metric::integer(0)];
+        assert_eq!(
+            Metric::median(&mut pair).map(Sample::render).as_deref(),
+            Some("-13835058055282163711.5")
+        );
+    }
+
     #[test]
     fn median_of_odd_and_even_counts() {
         assert_eq!(super::median(&mut []), None);

@@ -77,6 +77,10 @@ impl Budget {
         }
     }
 
+    pub(super) fn remaining(&self) -> usize {
+        usize::try_from(LIMIT - self.used).unwrap_or(usize::MAX)
+    }
+
     pub(super) fn admit(
         &mut self,
         document: &RunDocument,

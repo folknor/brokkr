@@ -20,7 +20,9 @@ function validate(params)
   if params.mode == "bad" then fail("mode bad is not one the bench runs") end
 end
 function preflight(params)
-  if params.mode == "probe" then binary_with({program = "probe", deadline = 2}):ok() end
+  if params.mode == "probe" then
+    binary_with({program = "probe", deadline = 2, measured = false, cold = {}, warm = {}}):ok()
+  end
 end
 function bench(params, keys)
   if params.mode == "probe" then return end
@@ -241,6 +243,64 @@ end)
     );
     let found = findings(console, "completion", &source);
     assert!(found.is_empty(), "{found:#?}");
+}
+
+#[test]
+fn a_timed_out_probe_with_a_held_lease_fails_the_case() {
+    let source = format!(
+        "{SPEC}{}",
+        r#"
+test("held lease", function()
+  run(spec({params = {"--mode", "probe"}, calls = {},
+            preflight_calls = {{deadline_expired = true, release_error = "still held"}}}))
+end)
+"#
+    );
+    let found = findings(&ConsoleSession::new(), "lease", &source);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    for message in [
+        "preflight() could not run",
+        "passed its deadline",
+        "holds its lease",
+        "still held",
+    ] {
+        assert!(found[0].contains(message), "{found:#?}");
+    }
+}
+
+/// Two arms share one table, each binding one of its paths. Only the path
+/// neither binds is a fault, though no script queries any of them.
+#[test]
+fn a_cache_path_must_bind_in_some_arm_of_its_file() {
+    let source = format!(
+        "{SPEC}{}",
+        r#"
+local shared = {
+  [project_root .. "/data/denmark.pbf"] = "busy",
+  [project_root .. "/data/other.pbf"] = "busy",
+}
+test("one arm", function()
+  assert(run(spec({page_cache = shared})).outcome == "completed")
+end)
+test("another arm", function()
+  local r = run(spec({
+    page_cache = shared,
+    host = { datasets = { denmark = { pbf = { indexed = { file = "other.pbf" } } } } },
+    files = { [project_root .. "/data/other.pbf"] = "PBFDATA" },
+  }))
+  assert(r.outcome == "completed", r.reason)
+end)
+test("typo", function()
+  run(spec({page_cache = {[project_root .. "/data/denmak.pbf"] = "busy"}}))
+end)
+"#
+    );
+    let found = findings(&ConsoleSession::new(), "cache", &source);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    assert!(
+        found[0].contains("page_cache") && found[0].contains("denmak.pbf"),
+        "{found:#?}"
+    );
 }
 
 /// A file that declares no case, or fails outside one, is a finding; a

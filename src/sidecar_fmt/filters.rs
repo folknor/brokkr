@@ -69,38 +69,102 @@ impl TimeRange {
                 "--range: expected 'start..end' in seconds, got '{range}'"
             ))
         })?;
-        let (start_sec, start_us) = Self::endpoint(start, "start")?;
-        let (end_sec, end_us) = Self::endpoint(end, "end")?;
-        if start_sec > end_sec {
+        let start = Seconds::parse(start, "--range: start")?;
+        let end = Seconds::parse(end, "--range: end")?;
+        if start.compare(&end).is_gt() {
             return Err(DevError::Config(format!(
                 "--range: start exceeds end in '{range}'"
             )));
         }
-        // Each endpoint fits i64. Keep the existing sub-microsecond truncation.
-        #[allow(clippy::cast_possible_truncation)]
         Ok(Self {
-            start_us: start_us as i64,
-            end_us: end_us as i64,
+            start_us: start.micros,
+            end_us: end.micros,
         })
-    }
-
-    fn endpoint(value: &str, name: &str) -> Result<(f64, f64), DevError> {
-        let seconds: f64 = value.trim().parse().map_err(|_| {
-            DevError::Config(format!("--range: cannot parse {name} '{value}' as number"))
-        })?;
-        let micros = seconds * 1_000_000.0;
-        // The first f64 at or above i64::MAX is 2^63.
-        const MAX_EXCLUSIVE: f64 = 9_223_372_036_854_775_808.0;
-        if !(-MAX_EXCLUSIVE..MAX_EXCLUSIVE).contains(&micros) {
-            return Err(DevError::Config(format!(
-                "--range: {name} '{value}' must be finite and fit in signed microseconds"
-            )));
-        }
-        Ok((seconds, micros))
     }
 
     fn contains(self, timestamp_us: i64) -> bool {
         (self.start_us..self.end_us).contains(&timestamp_us)
+    }
+}
+
+// Keep normalized digits for ordering even when both bounds truncate to
+// the same microsecond. The point counts digits before the microsecond dot.
+struct Seconds {
+    negative: bool,
+    point: i128,
+    digits: String,
+    micros: i64,
+}
+
+impl Seconds {
+    fn parse(input: &str, label: &str) -> Result<Self, DevError> {
+        let invalid = || {
+            DevError::Config(format!(
+                "{label} '{input}' must be finite and fit in signed microseconds"
+            ))
+        };
+        let text = input.trim();
+        let negative = text.starts_with('-');
+        let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+        let (mantissa, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
+        let power = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
+        if power.is_empty() || !power.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        let exponent = exponent.parse::<i128>().unwrap_or_else(|_| {
+            if exponent.starts_with('-') {
+                i128::MIN
+            } else {
+                i128::MAX
+            }
+        });
+        let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        let raw = format!("{whole}{fraction}");
+        if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        let significant = raw.trim_start_matches('0');
+        let digits = significant.trim_end_matches('0').to_owned();
+        if digits.is_empty() {
+            return Ok(Self {
+                negative: false,
+                point: i128::MIN,
+                digits,
+                micros: 0,
+            });
+        }
+        let leading = raw.len() - significant.len();
+        let point = exponent
+            .saturating_add(whole.len() as i128 + 6 - leading as i128)
+            .max(i128::MIN + 1);
+        if point > 19 {
+            return Err(invalid());
+        }
+        let places = usize::try_from(point).unwrap_or_default();
+        let mut micros = 0_i64;
+        for i in 0..places {
+            let digit = i64::from(digits.as_bytes().get(i).copied().unwrap_or(b'0') - b'0');
+            let signed = if negative { -digit } else { digit };
+            micros = micros
+                .checked_mul(10)
+                .and_then(|v| v.checked_add(signed))
+                .ok_or_else(invalid)?;
+        }
+        Ok(Self {
+            negative,
+            point,
+            digits,
+            micros,
+        })
+    }
+
+    fn compare(&self, other: &Self) -> std::cmp::Ordering {
+        let magnitude = (self.point, &self.digits).cmp(&(other.point, &other.digits));
+        other.negative.cmp(&self.negative).then(if self.negative {
+            magnitude.reverse()
+        } else {
+            magnitude
+        })
     }
 }
 
@@ -148,11 +212,16 @@ impl Predicate {
         ] {
             if let Some((field, threshold)) = cond.split_once(token) {
                 let threshold = threshold.trim();
-                let threshold = threshold.parse().map_err(|_| {
-                    DevError::Config(format!("--where: cannot parse '{threshold}' as integer"))
-                })?;
+                let field = sample_field("--where", field.trim())?;
+                let threshold = if field == "t" {
+                    Seconds::parse(threshold, "--where: t")?.micros
+                } else {
+                    threshold.parse().map_err(|_| {
+                        DevError::Config(format!("--where: cannot parse '{threshold}' as integer"))
+                    })?
+                };
                 return Ok(Self {
-                    field: sample_field("--where", field.trim())?,
+                    field,
                     operator,
                     threshold,
                 });
@@ -184,6 +253,25 @@ mod tests {
     use crate::cli::{Cli, Command};
     use crate::sidecar_fmt::timeline_arg_tests::zero_sample;
     use clap::Parser;
+
+    #[test]
+    fn exact_seconds_select_samples() {
+        let range = TimeRange::parse("1.000001..1.000002").unwrap();
+        assert!(!range.contains(1_000_000));
+        assert!(range.contains(1_000_001));
+        assert!(!range.contains(1_000_002));
+        let range = TimeRange::parse("-10000019e-7..-1").unwrap();
+        assert!(range.contains(-1_000_001));
+        let limits = TimeRange::parse("-9223372036854.775808..9223372036854.775807").unwrap();
+        assert_eq!((limits.start_us, limits.end_us), (i64::MIN, i64::MAX));
+        assert!(TimeRange::parse("0..9223372036854.775808").is_err());
+        assert!(TimeRange::parse("-9223372036854.775809..0").is_err());
+        let mut sample = zero_sample();
+        sample.timestamp_us = 1_000_001;
+        assert!(Predicate::parse("t>1").unwrap().matches(&sample));
+        assert!(Predicate::parse("t==1.000001").unwrap().matches(&sample));
+        assert_eq!(sample_field("--stat", "t").unwrap(), "t");
+    }
 
     #[test]
     fn pre_store_validation_checks_ranges() {
@@ -241,7 +329,7 @@ mod tests {
         ] {
             assert_eq!(Predicate::parse(cond).unwrap().matches(&sample), matches);
         }
-        for cond in ["majflt", "majflt=>1", "majflt>x", "majflts>0", "t>0"] {
+        for cond in ["majflt", "majflt=>1", "majflt>x", "majflts>0", "t>NaN"] {
             assert!(Predicate::parse(cond).is_err(), "{cond}");
         }
     }

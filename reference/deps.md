@@ -71,7 +71,8 @@ Each sequence of IDs is distinct. Exhaustive output can still grow
 exponentially.
 
 Duplicate detection computes Normal reachability once before grouping
-packages by name and version. Its workspace-anchor walk visits each
+packages by name and version. It starts the workspace-anchor walk at each
+nonmember picker before merging labels. Each walk visits each
 nonmember once because its output is a set of anchors.
 
 Deps loads one resolving snapshot. The shared projection walks reachable
@@ -127,7 +128,16 @@ and show how focus represents two routes with identical compact labels.
 
 The graph uses the metadata path of each local declaration to identify its
 workspace target. For different path spellings, the walk compares cached
-canonical directory paths. Cargo encodes both an omitted requirement and an explicit
+canonical directory paths. A failed lookup leaves the edge unresolved. After
+the walk, an unresolved edge is an error only when no cycle was found and
+its target leads back to its source, counting other unresolved edges as
+real. Otherwise the verdict is the same either way.
+
+The walk collects the dependency key's declarations across equivalent target
+selectors, after resolving inheritance, and keeps those with a path and the
+edge's package name. Metadata lists one entry per declaration, and Cargo
+strips only the versionless ones, so one version among them keeps the edge.
+Cargo encodes both an omitted requirement and an explicit
 wildcard as `req = "*"`. For an ambiguous dev edge, the phase reads the
 member's manifest and follows workspace inheritance before checking for a
 version. If the member declaration or its inherited workspace declaration is

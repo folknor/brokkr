@@ -54,7 +54,12 @@ impl PreflightHost {
         let resolved = match external::ResolvedProgram::resolve(name, &self.cwd, env) {
             Ok(program) => program,
             Err(error) => {
-                return Ok(not_started(name, error.operation, None, error.to_string()));
+                return Ok(not_started(
+                    name,
+                    error.operation,
+                    error.errno,
+                    error.to_string(),
+                ));
             }
         };
         let program = resolved.path.as_path();

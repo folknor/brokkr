@@ -125,31 +125,23 @@ impl Completion<'_> {
         if matches!(self, Self::Preflight { .. }) {
             match ending {
                 Ending::Interrupted => return Err(Abort::Interrupted),
-                Ending::Deadline(limit) => {
-                    let mut why = overdue(&program, *limit);
-                    if let Err(error) = &released {
-                        why.push_str(&format!(
-                            ", and something it started still holds its lease: {error}"
-                        ));
-                    }
-                    return Err(Abort::Fail(why));
-                }
-                Ending::Exited(_) | Ending::Signalled(_) => {}
+                Ending::Deadline(_) | Ending::Exited(_) | Ending::Signalled(_) => {}
                 other => return Err(self.unexpected(&program, other)),
             }
         }
-        let released = released.map_err(|error| match self {
-            Self::Preflight { requested } => Abort::Machinery(format!(
-                "{requested} exited but something it started still holds its lease: {error}"
-            )),
-            Self::Measured => {
-                let how = match ending {
-                    Ending::Deadline(limit) => format!("{}, and", overdue(&program, *limit)),
-                    _ => format!("{program} exited but"),
-                };
-                Abort::Failed(format!(
+        let released = released.map_err(|error| {
+            let how = match (&self, ending) {
+                (_, Ending::Deadline(limit)) => format!("{}, and", overdue(&program, *limit)),
+                (Self::Preflight { requested }, _) => format!("{requested} exited but"),
+                (Self::Measured, _) => format!("{program} exited but"),
+            };
+            match self {
+                Self::Preflight { .. } => Abort::Machinery(format!(
+                    "{how} something it started still holds its lease: {error}"
+                )),
+                Self::Measured => Abort::Failed(format!(
                     "{how} something it started still holds its borrow: {error}"
-                ))
+                )),
             }
         })?;
         let (exit, signal, stopped_at) = match ending {
@@ -188,4 +180,34 @@ fn overdue(program: &str, limit: Duration) -> String {
         "{program} passed its deadline of {}: brokkr killed its process group",
         crate::output::format_duration(limit)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bench::lua::{Hook, HookOutcome};
+
+    #[test]
+    fn a_held_lease_stops_judging_arms_even_after_a_deadline() {
+        for (release, expected) in [(Ok(()), 2), (Err("held"), 1)] {
+            let mut started = Vec::new();
+            let mut refusals = Vec::new();
+            let result = ["first", "second"].into_iter().try_for_each(|arm| {
+                started.push(arm);
+                let outcome = match (Completion::Preflight { requested: arm }).finish(
+                    arm.to_owned(),
+                    &Ending::Deadline(Duration::from_secs(1)),
+                    release,
+                    |()| unreachable!(),
+                ) {
+                    Err(Abort::Machinery(why)) => HookOutcome::Failed(why),
+                    Err(Abort::Fail(why)) => HookOutcome::Refused(why),
+                    _ => unreachable!(),
+                };
+                super::super::judge(Hook::Preflight, arm, outcome, &mut refusals)
+            });
+            assert_eq!(started.len(), expected);
+            assert_eq!(result.is_err(), release.is_err());
+        }
+    }
 }

@@ -62,18 +62,14 @@ fn nspid_is_own(status: &str, pid: u32) -> bool {
     entries.next().and_then(|p| p.parse::<u32>().ok()) == Some(pid) && entries.next().is_none()
 }
 
-/// Compare recorded namespace inodes with this process. Empty legacy
-/// records retain the procfs-only rule.
+/// Restricted procfs can leave both fields empty even on a current record.
 pub(crate) fn shares_namespaces(pid_ns: Option<NsInode>, time_ns: Option<NsInode>) -> bool {
-    let Some(local_scope) = HostScope::current() else {
+    let (Some(pid), Some(time)) = (pid_ns, time_ns) else {
         return false;
     };
     procfs_is_own_namespace()
-        && match (pid_ns, time_ns) {
-            (None, None) => true,
-            (Some(pid), Some(time)) => pid == local_scope.pid_ns() && time == local_scope.time_ns(),
-            _ => false,
-        }
+        && HostScope::current()
+            .is_some_and(|local| pid == local.pid_ns() && time == local.time_ns())
 }
 
 /// Whether a recorded process identity is still the same visible process.

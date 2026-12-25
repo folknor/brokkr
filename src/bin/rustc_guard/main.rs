@@ -419,6 +419,7 @@ const VALUE_OPTS: &[&str] = &[
     "--target",
     "--cfg",
     "--check-cfg",
+    "--remap-path-prefix",
     "--cap-lints",
     "--error-format",
     "--json",
@@ -431,6 +432,9 @@ const VALUE_OPTS: &[&str] = &[
     "--forbid",
     "--force-warn",
 ];
+
+/// Exact operand-free rustflags accepted on a probe.
+const PROBE_FLAGS: &[&str] = &["-O", "-g"];
 
 /// Short options a probe may carry, value attached or separate. With
 /// [`VALUE_OPTS`] this is admission policy, not rustc's grammar: arity is
@@ -554,6 +558,9 @@ fn classify_direct(args: &[std::ffi::OsString]) -> Invocation {
             if name == "print" {
                 prints.push(value);
             }
+            continue;
+        }
+        if PROBE_FLAGS.contains(&arg) {
             continue;
         }
         if let Some(short) = arg.strip_prefix('-') {
@@ -803,6 +810,41 @@ mod classify_tests {
         }
         for letter in super::VALUE_LETTERS {
             assert!(brokkr_rustc_args::SHORT_VALUES.contains(letter), "{letter}");
+        }
+    }
+
+    #[test]
+    fn inherited_probe_flags_preserve_operand_boundaries() {
+        for flag in super::PROBE_FLAGS {
+            let letter = char::from(flag.as_bytes()[1]);
+            assert!(brokkr_rustc_args::SHORT_FLAGS.contains(&letter));
+        }
+        for prefix in [vec!["-"], vec!["rustc", "-"]] {
+            let mut battery = prefix;
+            battery.extend(["--crate-name", "___", "--print=cfg"]);
+            for flags in [
+                &["-O"][..],
+                &["-g"],
+                &["--remap-path-prefix=/work=."],
+                &["--remap-path-prefix", "/work=."],
+            ] {
+                assert_eq!(
+                    classify(&args(&[&battery[..], flags].concat())),
+                    Invocation::Query
+                );
+            }
+            for flags in [
+                &["-Ounknown"][..],
+                &["-g", "@args"],
+                &["--remap-path-prefix"],
+                &["--remap-path-prefix", "@args"],
+                &["-O", "--print=link-args"],
+            ] {
+                assert_eq!(
+                    classify(&args(&[&battery[..], flags].concat())),
+                    Invocation::Compile
+                );
+            }
         }
     }
 

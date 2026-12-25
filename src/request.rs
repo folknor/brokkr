@@ -141,9 +141,7 @@ impl TryFrom<SidecarCmd> for SidecarQuery {
         // neither store contains the requested run.
         let filters = TimelineFilters::parse(&args)?;
         for field in &args.fields {
-            if field != "t" {
-                sample_field("--fields", field)?;
-            }
+            sample_field("--fields", field)?;
         }
         let stat = args
             .stat

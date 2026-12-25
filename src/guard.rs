@@ -342,7 +342,7 @@ enum GuardProbe {
 
 /// Exec a guard's handshake, bounded so an old guard that misparses the
 /// flag - or one blocked on a draining compile lease - becomes a distinct
-/// warning rather than a hang. The enrolment check runs it from `/` with
+/// warning rather than a hang. The enrolment check runs it from the cwd with
 /// brokkr's environment; a routed guard runs from the root and under the
 /// environment its chain would.
 fn probe_guard(
@@ -407,6 +407,53 @@ fn interpret_handshake(capture: &output::CapturedOutput) -> GuardProbe {
     }
 }
 
+/// Resolve the home value even when a project or environment selects another
+/// wrapper. Bare names still use the invocation's Cargo PATH.
+fn enrolled_probe(console: &ConsoleSession, config_path: &Path, wrapper: &str) -> GuardProbe {
+    let cwd = match std::env::current_dir() {
+        Ok(path) => path,
+        Err(error) => return GuardProbe::Stale(format!("cannot determine cwd: {error}")),
+    };
+    let env = crate::rustflags::EffectiveEnv::new(&[]);
+    let config_env = crate::rustflags::read_config_files_under(&cwd, env)
+        .and_then(|files| crate::rustflags::merged_config_env(&files))
+        .map_err(|error| error.to_string());
+    let route = enrolled_route(
+        config_path,
+        wrapper,
+        &cwd,
+        config_env.as_deref().map_err(String::as_str),
+    );
+    match route.executable {
+        Ok(path) => match path.to_str() {
+            Some(program) => probe_guard(
+                console,
+                program,
+                &cwd,
+                &crate::process::spawn::FullEnv::inherited(),
+            ),
+            None => GuardProbe::Stale("resolved to a non-UTF-8 path".into()),
+        },
+        Err(why) => GuardProbe::Stale(format!("cannot be run: {why}")),
+    }
+}
+
+fn enrolled_route(
+    config_path: &Path,
+    wrapper: &str,
+    cwd: &Path,
+    config_env: Result<&[crate::rustflags::ConfigEnvEntry], &str>,
+) -> RoutedWrapper {
+    RoutedWrapper::route(
+        WrapperKind::General,
+        wrapper.into(),
+        crate::target_platform::ToolSource::Config(config_path),
+        cwd,
+        crate::rustflags::EffectiveEnv::new(&[]),
+        config_env,
+    )
+}
+
 /// The stale-guard warning for the enrolled wrapper, or `None` when the
 /// enrolled guard is current or no brokkr guard is enrolled at all (an
 /// unenrolled or foreign wrapper is `brokkr guard`'s business, not a
@@ -415,9 +462,10 @@ fn interpret_handshake(capture: &output::CapturedOutput) -> GuardProbe {
 fn stale_warning(console: &ConsoleSession) -> Option<String> {
     let enrolled = cargo_config_path().and_then(|config_path| {
         let (doc, _) = load_doc(&config_path)?;
-        Ok(configured_wrapper(&doc, &config_path)?.map(str::to_owned))
+        let wrapper = configured_wrapper(&doc, &config_path)?.map(str::to_owned);
+        Ok(wrapper.map(|word| (word, config_path)))
     });
-    let wrapper = match enrolled {
+    let (wrapper, config_path) = match enrolled {
         Ok(Some(wrapper)) => wrapper,
         Ok(None) => return None,
         Err(error) => {
@@ -442,12 +490,7 @@ fn stale_warning(console: &ConsoleSession) -> Option<String> {
         "run `brokkr guard --remove` to clear the other install's path, then `brokkr guard --install` here"
             .to_owned()
     };
-    match probe_guard(
-        console,
-        wrapper,
-        Path::new("/"),
-        &crate::process::spawn::FullEnv::inherited(),
-    ) {
+    match enrolled_probe(console, &config_path, wrapper) {
         GuardProbe::Current => None,
         GuardProbe::Mismatch(proto) => Some(format!(
             "the enrolled rustc guard speaks protocol {proto}, this brokkr expects {GUARD_PROTOCOL} - \
@@ -716,18 +759,7 @@ fn report_configured_guard(
         "{heading}: build.{WRAPPER_KEY} = \"{wrapper}\" in {}",
         crate::output::path(config_path)
     ));
-    if !PathBuf::from(wrapper).exists() {
-        console.warn(
-            "cargo invocations that select the missing enrolled guard will fail until the owning install restores it or `brokkr guard --remove` unsets it",
-        );
-        return;
-    }
-    match probe_guard(
-        console,
-        wrapper,
-        Path::new("/"),
-        &crate::process::spawn::FullEnv::inherited(),
-    ) {
+    match enrolled_probe(console, config_path, wrapper) {
         GuardProbe::Current => {
             console.guard_msg(&format!("guard protocol {GUARD_PROTOCOL}: current"));
         }
@@ -823,6 +855,29 @@ mod tests {
         assert!(is_brokkr_guard(alias.as_os_str(), Some(&alias)));
         assert!(!is_brokkr_guard(other.as_os_str(), Some(&other)));
         assert!(!is_brokkr_guard(OsStr::new("not-brokkr-rustc-guard"), None));
+    }
+
+    #[test]
+    fn enrollment_uses_path_or_the_home_config_anchor_outside_the_cwd() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::test_scratch::SCRATCH.dir("guard", "enrollment");
+        let cwd = dir.join("project");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let tool = bin.join("brokkr-rustc-guard");
+        std::fs::write(&tool, "").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let entries = [crate::rustflags::ConfigEnvEntry {
+            key: "PATH".into(),
+            value: bin.into_os_string(),
+            force: true,
+        }];
+        let config = dir.join(".cargo/config.toml");
+        for word in ["brokkr-rustc-guard", "bin/brokkr-rustc-guard"] {
+            let route = enrolled_route(&config, word, &cwd, Ok(&entries));
+            assert_eq!(route.executable, Ok(tool.clone()));
+        }
     }
 
     #[test]

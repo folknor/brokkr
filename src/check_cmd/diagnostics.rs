@@ -704,7 +704,8 @@ fn run_per_build_shape(
         .filter(|was_reached| *was_reached)
         .count();
     for (j, outcome) in outcomes {
-        let Some(outcome) = outcome else { continue };
+        // An empty slot means shutdown prevented invocation.
+        let outcome = outcome.ok_or(DevError::Interrupted)?;
         match outcome {
             Ok(r) => ran.results.push(r),
             // A stop ends the phase at once: nothing more is reported.

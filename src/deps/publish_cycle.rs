@@ -113,58 +113,77 @@ pub(super) fn run(metadata: &CargoMetadata) -> Result<Vec<PublishCycleEvent>, De
             }
         };
         let key = dep.rename.as_deref().unwrap_or(&dep.name);
-        let Some(spec) = dev_spec(manifest, dep.target.as_deref(), key) else {
-            return Err(DevError::ContractViolation(format!(
+        // Metadata lists one entry per declaration, all with the same
+        // normalized selector. Cargo publishes the versioned ones, so one
+        // version among them keeps the edge.
+        let mut versioned = None;
+        for spec in dev_specs(manifest, dep.target.as_deref(), key) {
+            let declared = if spec
+                .as_table_like()
+                .and_then(|table| table.get("workspace"))
+                .and_then(Item::as_bool)
+                == Some(true)
+            {
+                let path = Path::new(&metadata.workspace_root).join("Cargo.toml");
+                if workspace.is_none() {
+                    workspace = Some(read_manifest(&path).map_err(DevError::Config)?);
+                }
+                // A missing declaration cannot distinguish an explicit wildcard
+                // from a versionless dependency in the earlier metadata.
+                let Some(inherited) = workspace
+                    .as_ref()
+                    .and_then(|doc| ManifestDeps::workspace_table(doc.as_table()))
+                    .and_then(|table| table.get(key))
+                else {
+                    return Err(DevError::ContractViolation(format!(
+                        "cargo metadata dev-dependency {key:?} inherited by {} missing from {}",
+                        crate::output::path(Path::new(&pkg.manifest_path)),
+                        crate::output::path(&path)
+                    )));
+                };
+                inherited
+            } else {
+                spec
+            };
+            if names_local(declared, key, &dep.name) {
+                versioned = Some(versioned == Some(true) || has_version(declared));
+            }
+        }
+        versioned.ok_or_else(|| {
+            DevError::ContractViolation(format!(
                 "cargo metadata dev-dependency {key:?} missing from {}",
                 crate::output::path(Path::new(&pkg.manifest_path))
-            )));
-        };
-        if spec
-            .as_table_like()
-            .and_then(|table| table.get("workspace"))
-            .and_then(Item::as_bool)
-            == Some(true)
-        {
-            let path = Path::new(&metadata.workspace_root).join("Cargo.toml");
-            if workspace.is_none() {
-                workspace = Some(read_manifest(&path).map_err(DevError::Config)?);
-            }
-            // A missing declaration cannot distinguish an explicit wildcard
-            // from a versionless dependency in the earlier metadata.
-            let Some(inherited) = workspace
-                .as_ref()
-                .and_then(|doc| ManifestDeps::workspace_table(doc.as_table()))
-                .and_then(|table| table.get(key))
-            else {
-                return Err(DevError::ContractViolation(format!(
-                    "cargo metadata dev-dependency {key:?} inherited by {} missing from {}",
-                    crate::output::path(Path::new(&pkg.manifest_path)),
-                    crate::output::path(&path)
-                )));
-            };
-            return Ok(has_version(inherited));
-        }
-        Ok(has_version(spec))
+            ))
+        })
     })
 }
 
-fn dev_spec<'a>(manifest: &'a DocumentMut, target: Option<&str>, key: &str) -> Option<&'a Item> {
-    let table = match target {
-        Some(target) => {
-            let targets = manifest.as_item().get("target")?.as_table_like()?;
-            targets.get(target).or_else(|| {
-                // Cargo can serialize a cfg expression with normalized spacing.
-                let normalized = compact_cfg(target);
-                targets
-                    .iter()
-                    .find_map(|(key, value)| (compact_cfg(key) == normalized).then_some(value))
-            })?
-        }
-        None => manifest.as_item(),
+fn dev_specs<'a>(manifest: &'a DocumentMut, target: Option<&str>, key: &str) -> Vec<&'a Item> {
+    let mut specs = Vec::new();
+    // Cargo reads the underscored table only when the other is absent.
+    let mut collect = |table: &'a Item| {
+        let deps = table
+            .get("dev-dependencies")
+            .or_else(|| table.get("dev_dependencies"));
+        specs.extend(deps.and_then(|deps| deps.get(key)));
     };
-    ["dev-dependencies", "dev_dependencies"]
-        .iter()
-        .find_map(|name| table.get(*name)?.get(key))
+    if let Some(target) = target {
+        if let Some(targets) = manifest
+            .as_item()
+            .get("target")
+            .and_then(Item::as_table_like)
+        {
+            let normalized = compact_cfg(target);
+            for (selector, table) in targets.iter() {
+                if compact_cfg(selector) == normalized {
+                    collect(table);
+                }
+            }
+        }
+    } else {
+        collect(manifest.as_item());
+    }
+    specs
 }
 
 fn compact_cfg(selector: &str) -> String {
@@ -185,6 +204,16 @@ fn compact_cfg(selector: &str) -> String {
     compact
 }
 
+/// Whether a declaration under `key` is a local dependency on `package`.
+/// Equivalent target tables can give one key to different packages, or to
+/// a registry release beside the local path.
+fn names_local(spec: &Item, key: &str, package: &str) -> bool {
+    spec.as_table_like().is_some_and(|table| {
+        let named = table.get("package").and_then(Item::as_str).unwrap_or(key);
+        table.contains_key("path") && named == package
+    })
+}
+
 fn has_version(spec: &Item) -> bool {
     spec.as_str().is_some()
         || spec
@@ -195,18 +224,25 @@ fn has_version(spec: &Item) -> bool {
 fn same_directory<'a>(
     left: &'a Path,
     right: &'a Path,
-    canonical_paths: &mut HashMap<&'a Path, Option<PathBuf>>,
-) -> bool {
+    canonical_paths: &mut HashMap<&'a Path, PathBuf>,
+) -> Result<bool, DevError> {
     if left == right {
-        return true;
+        return Ok(true);
     }
     for path in [left, right] {
-        canonical_paths
-            .entry(path)
-            .or_insert_with(|| path.canonicalize().ok());
+        if let Entry::Vacant(entry) = canonical_paths.entry(path) {
+            let resolved = path.canonicalize().map_err(|err| {
+                DevError::ContractViolation(format!(
+                    "cannot compare dependency {} with workspace member {}: resolving {} failed: {err}",
+                    crate::output::path(left),
+                    crate::output::path(right),
+                    crate::output::path(path)
+                ))
+            })?;
+            entry.insert(resolved);
+        }
     }
-    // A lookup failure is no evidence that two different paths match.
-    canonical_paths[left].is_some() && canonical_paths[left] == canonical_paths[right]
+    Ok(canonical_paths[left] == canonical_paths[right])
 }
 
 fn analyze<'a>(
@@ -233,6 +269,8 @@ fn analyze<'a>(
     // that would actually have to change.
     let mut edges: HashMap<&str, Vec<(&str, PublishedEdge)>> = HashMap::new();
     let mut canonical_paths = HashMap::new();
+    // Published edges whose local target could not be identified.
+    let mut unresolved: Vec<(&str, &str, DevError)> = Vec::new();
     for (&name, &pkg) in &publishable {
         let mut out: Vec<(&str, PublishedEdge)> = Vec::new();
         for dep in &pkg.dependencies {
@@ -253,7 +291,8 @@ fn analyze<'a>(
             ) else {
                 continue;
             };
-            if !same_directory(path, member_dir, &mut canonical_paths) {
+            let identity = same_directory(path, member_dir, &mut canonical_paths);
+            if matches!(identity, Ok(false)) {
                 continue;
             }
             let kind = match dep.kind {
@@ -267,6 +306,10 @@ fn analyze<'a>(
                     return Err(dep.unknown_kind_error(name, "checking publication cycles"));
                 }
             };
+            if let Err(error) = identity {
+                unresolved.push((name, *target, error));
+                continue;
+            }
             if let Some(slot) = out.iter_mut().find(|(t, _)| t == target) {
                 // Prefer the structural kind in the report: a normal edge
                 // can't be fixed by deleting a version key.
@@ -297,8 +340,43 @@ fn analyze<'a>(
             &mut events,
         );
     }
+    // An established cycle is a verdict whatever the unresolved edges are.
+    // Without one, an unresolved edge matters only if it could close a cycle.
+    if events.is_empty()
+        && let Some(at) = unresolved
+            .iter()
+            .position(|(from, to, _)| reaches(to, from, &edges, &unresolved))
+    {
+        return Err(unresolved.swap_remove(at).2);
+    }
     events.sort_by(|a, b| a.members.cmp(&b.members));
     Ok(events)
+}
+
+/// Whether `from` leads to `to` if every unresolved edge is a real one.
+fn reaches(
+    from: &str,
+    to: &str,
+    edges: &HashMap<&str, Vec<(&str, PublishedEdge)>>,
+    unresolved: &[(&str, &str, DevError)],
+) -> bool {
+    let mut seen = HashSet::new();
+    let mut pending = vec![from];
+    while let Some(node) = pending.pop() {
+        if node == to {
+            return true;
+        }
+        if !seen.insert(node) {
+            continue;
+        }
+        let known = edges.get(node).into_iter().flatten().map(|(next, _)| *next);
+        let possible = unresolved
+            .iter()
+            .filter(|(start, _, _)| *start == node)
+            .map(|(_, next, _)| *next);
+        pending.extend(known.chain(possible));
+    }
+    false
 }
 
 /// Lower binds tighter when two edges join the same pair.
@@ -542,7 +620,7 @@ mod tests {
         .expect("member manifest");
 
         let mut dependency_b = dep("b", Some("dev"), "*");
-        dependency_b.path = Some(alias);
+        dependency_b.path = Some(alias.clone());
         let mut dependency_a = dep("a", None, "0.1");
         dependency_a.path = Some(root.join("a"));
         let mut a = pkg("a", vec![dependency_b]);
@@ -555,6 +633,22 @@ mod tests {
         let events = super::run(&metadata).expect("publication analysis");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].edges[0].kind, PublishedEdge::DevVersioned);
+
+        std::fs::remove_file(&alias).expect("remove alias after metadata");
+        let Err(error) = super::run(&metadata) else {
+            panic!("missing alias must prevent a verdict");
+        };
+        let message = error.to_string();
+        assert!(message.contains("alias"));
+        assert!(message.contains(&crate::output::path(&root.join("b")).to_string()));
+
+        // Without the way back, the unresolved edge can close nothing.
+        let returning = std::mem::take(&mut metadata.packages[1].dependencies);
+        assert!(super::run(&metadata).expect("no possible cycle").is_empty());
+        metadata.packages[1].dependencies = returning;
+
+        std::fs::create_dir(&alias).expect("distinct dependency directory");
+        assert!(super::run(&metadata).expect("distinct path").is_empty());
     }
 
     #[test]
@@ -562,23 +656,45 @@ mod tests {
         let mut wildcard = dep("b", Some("dev"), "*");
         wildcard.rename = Some("alias".into());
         wildcard.target = Some("cfg(any(unix, windows))".into());
-        let m = meta(vec![
+        let mut m = meta(vec![
             pkg("a", vec![wildcard]),
             pkg("b", vec![dep("a", None, "0.1")]),
         ]);
-        let manifest: DocumentMut = r#"
+        let root = crate::test_scratch::SCRATCH.dir("publish_cycle", "equivalent_targets");
+        let path = root.join("Cargo.toml");
+        m.packages[0].manifest_path = path.to_string_lossy().into_owned();
+        // The way back must name the directory the manifest now lives in.
+        m.packages[1].dependencies[0].path = Some(root);
+        let manifest = r#"
+[target.'cfg(any(unix, windows))'.dev-dependencies]
+other = "1"
 [target.'cfg(any(unix,windows,))'.dev-dependencies]
 alias = { package = "b", path = "../b", version = "*" }
-"#
-        .parse()
-        .expect("fixture manifest");
-        let events = analyze(&m, |_, dep| {
-            let key = dep.rename.as_deref().unwrap_or(&dep.name);
-            Ok(dev_spec(&manifest, dep.target.as_deref(), key).is_some_and(has_version))
-        })
-        .expect("fixture analysis");
+"#;
+        std::fs::write(&path, manifest).expect("fixture manifest");
+        let events = super::run(&m).expect("normalized selector");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].edges[0].kind, PublishedEdge::DevVersioned);
+
+        // Cargo publishes the versioned declaration whatever its twin says.
+        let versionless = r#"alias = { package = "b", path = "../b" }"#;
+        let doc = manifest.replace("other = \"1\"", versionless);
+        std::fs::write(&path, doc).expect("overlapping declarations");
+        assert_eq!(super::run(&m).expect("one is published").len(), 1);
+
+        // A version on another package, or on a registry release, under the
+        // same key says nothing about the local dependency.
+        let versioned = r#"alias = { package = "b", path = "../b", version = "*" }"#;
+        for other in [
+            r#"alias = { package = "c", path = "../c", version = "*" }"#,
+            r#"alias = { package = "b", version = "1" }"#,
+        ] {
+            let doc = manifest
+                .replace("other = \"1\"", other)
+                .replace(versioned, versionless);
+            std::fs::write(&path, doc).expect("unrelated declaration");
+            assert!(super::run(&m).expect("versionless").is_empty());
+        }
     }
 
     #[test]

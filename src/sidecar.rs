@@ -159,6 +159,8 @@ macro_rules! define_sample {
         }
 
         pub(crate) const SAMPLE_FIELDS: &[SampleField] = &[
+            // t uses integer microseconds internally and decimal seconds at the CLI.
+            SampleField { name: "t" },
             SampleField { name: "i" },
             $(SampleField { name: $name },)*
         ];
@@ -172,6 +174,7 @@ macro_rules! define_sample {
 
             pub(crate) fn field_value(&self, name: &str) -> Option<i64> {
                 match name {
+                    "t" => Some(self.timestamp_us),
                     "i" => Some(i64::from(self.sample_idx)),
                     $($name => Some(self.$field),)*
                     _ => None,

@@ -53,32 +53,6 @@ Reported from: deps-visual.
 
 Keep counts through threshold comparisons where possible and use a consistent, precision-aware boundary rule for stored percentages, improvement annotations and coordinate differences. Test equality and genuine excess on each side. Rounding to the dashboard's one decimal would lose real differences.
 
-## VIS-009 - Publication checks can silently lose a local dependency edge
-
-Reported from: deps-visual.
-
-**Medium.** `docs/commands/deps.md` includes symlink aliases in publication cycles and says partial enumeration cannot affect gating. In `src/deps/publish_cycle.rs::same_directory`, both canonicalization errors become cached None values. A failed lookup is treated exactly like two different directories.
-
-Consider A with a versioned local dev-dependency on an alias of B and B depending normally on A. If the alias becomes unavailable after metadata loads, the walk skips the closing edge and can report no cycle. The manifest reread for an ambiguous wildcard and even the unknown-kind check are downstream of that skip. Both deps and check share this path. This is separate from the documented DFS pruning.
-
-Return a fallible identity comparison and name the unresolved paths when a same-name local candidate cannot be classified. Test a metadata snapshot with a valid symlink, then remove the link before analysis. A distinct, successfully resolved directory should still be ignored.
-
-## VIS-010 - The publish-cycle check picks one of two equivalent target tables
-
-Reported from: deps-visual.
-
-There is another ambiguity in `dev_spec`. It chooses one target table before looking for the dependency key. Given tables spelled `cfg(unix)` and `cfg( unix )` with different dev-dependencies, a normalized metadata selector of `cfg(unix)` always selects the former, even for a key only present in the latter. That produces a spurious missing-declaration error. Search equivalent tables for the declaration, and handle conflicting version evidence explicitly. This case can be tested directly against the manifest lookup with normalized metadata.
-
-## VIS-011 - Duplicate blame drops an actionable workspace dependency
-
-Reported from: deps-visual.
-
-**Medium.** The duplicate phase promises workspace-direct dependencies leading to a pin through a transitive picker. `normal_workspace_anchors` finds package IDs, but `src/deps/duplicate_version.rs::via_workspace` discards every anchor whose name occurs anywhere in `picked_by`.
-
-Use Normal routes `app -> bridge 2 -> helper -> leaf 1` and `app -> other -> bridge 1 -> leaf 1`, plus a route to leaf 2. For leaf 1 the pickers are helper and bridge 1. The anchors are bridge 2 and other. The name filter removes bridge 2 even though it is a different package and the only editable anchor for the helper route. The remaining picker label points at a version the workspace does not directly select.
-
-Classify the immediate picker and anchor by package ID on the route before reducing the resulting anchors to names. Add the graph above and a case with identical labels from separate sources.
-
 ## VIS-012 - ccu loses distinct manifest locations
 
 Reported from: deps-visual.

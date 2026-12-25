@@ -852,7 +852,7 @@ fn stop_holder(
     // thing here as it did to the holder.
     if !info.identity.host.shares_namespace() {
         return Err(refuse_kill(
-            "the holder runs in another PID or time namespace (a sandboxed command); `brokkr kill` \
+            "cannot verify the holder shares this PID and time namespace; `brokkr kill` \
              without --hard asks it to stop over its control socket, or stop the session that owns \
              it",
         ));
@@ -1455,8 +1455,8 @@ fn preflight_holder(info: &lockfile::LockInfo) -> Result<KillTarget, String> {
 
 /// Whether a recorded child or mock is provably no longer the process brokkr
 /// recorded, so `--hard` may skip it instead of refusing. Needs the holder's
-/// namespace tokens (a legacy record without them keeps pure all-or-nothing:
-/// a matching holder pid and starttime there is no namespace proof), the
+/// namespace tokens (a matching holder pid and starttime is no namespace
+/// proof, and callers refuse a record without the tokens), the
 /// recorded boot to be this kernel's, a parseable starttime, and positive
 /// evidence from `process::generation` - never a bare missing `/proc` entry,
 /// which `hidepid` produces for live processes. Callers have verified the
@@ -1719,6 +1719,19 @@ mod tests {
         assert!(held["holder"].is_null());
         assert_eq!(held["queue"][0]["cancelled"], false);
         assert!(held["queue"][0]["waiter"].is_null());
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn a_waiter_with_unknown_namespaces_has_no_local_pid() {
+        let identity = super::Identity {
+            process: Some(super::RecordedProcess {
+                pid: crate::process::Pid::new(42).expect("positive PID"),
+                start: Some(crate::process::StartTicks::new(1)),
+            }),
+            ..super::Identity::default()
+        };
+        assert_eq!(super::waiter_pid(&identity), None);
     }
 
     #[test]

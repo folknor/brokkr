@@ -107,6 +107,34 @@ impl Clock for ManualClock {
 }
 
 #[test]
+fn deploy_accepts_userinfo_with_and_without_an_explicit_port() {
+    for url in [
+        "https://user:example@host/bench",
+        "https://user:example@host:443/bench",
+    ] {
+        assert!(brokkr_results_client::from_identity_url(url).is_ok());
+        assert!(brokkr_results_client::from_base(url).is_err());
+    }
+    let error = brokkr_results_client::from_identity_url("https://user:example@host:99999/bench")
+        .unwrap_err();
+    assert!(error.contains("port") && !error.contains("example"));
+}
+
+#[test]
+fn a_failed_probe_keeps_the_latest_different_build() {
+    let clock = ManualClock::default();
+    let deadline = clock.now() + Duration::from_millis(350);
+    let mut builds = ["a".repeat(32), "f".repeat(32)].into_iter();
+    let error = deploy::probe_until(BUILD, deadline, &clock, |_| {
+        builds.next().ok_or_else(|| "connection refused".to_owned())
+    })
+    .unwrap_err();
+    assert!(error.contains("connection refused"));
+    assert!(error.contains(&"f".repeat(32)));
+    assert!(!error.contains(&"a".repeat(32)));
+}
+
+#[test]
 fn probe_backoff_and_attempt_timeouts_fit_the_deadline() {
     let clock = ManualClock::default();
     let deadline = clock.now() + Duration::from_millis(350);

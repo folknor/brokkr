@@ -285,7 +285,9 @@ These rules apply to its children:
 - Its children are external programs only, `binary_with({program = ...})`
   (see binary_with), since the build doesn't exist yet. They run from the
   live project root. brokkr refuses `binary()`, a call without `program`,
-  and `hotpath`, `stop_at`, `measured`, `cold`, `warm` and every handle.
+  `hotpath`, `stop_at`, `measured = true`, a non-empty `cold` or `warm`, and
+  every handle. `measured = false` and an empty list ask for nothing, so a
+  helper shared with `bench()` can pass them.
 - `deadline` bounds a probe as it bounds a bench's child. A probe that
   outlives it refuses the invocation naming it, as a failed `r:ok()` does.
 - A program that can't be found or executed is a result, not a failure.
@@ -528,7 +530,8 @@ so a misspelt one fails the case rather than test less:
   Only a bound input may be given; outputs, scratch and spools start empty,
   made by the iteration.
 - **`page_cache`**: `page_cache(path, mode)`'s reason for each input that
-  can't be prepared; an input absent from it can be.
+  can't be prepared; an input absent from it can be. Arms can share one
+  table (see below).
 
 Every string a fixture holds is UTF-8, as a Lua string handed to brokkr
 always is.
@@ -577,6 +580,12 @@ fails the case at its `run`:
 - an input under `/brokkr-contract/iteration`
 - a bench or host the config wouldn't have
 - a build call with no `program` to name it by
+
+Arms can share one `page_cache` table, so an arm may be given a path it
+doesn't bind. A path that no `run` in the test file binds is misspelt or
+stale. brokkr reports it against the file once every case has run, whether
+or not a script queried it. A `run` refused at `bind` binds nothing, and its
+`page_cache` isn't checked.
 
 The virtual hosts decide what a run's hosts decide, the same way. They apply
 the same call rules: a second `measured` call, a `cold` or `warm` input the
@@ -1304,7 +1313,11 @@ deeper than 64, finite numbers, UTF-8 strings, and no handle or function.
   as the resolved view hands TOML integers. A number with a fraction or an
   exponent, or an integer past 64 bits, is a double. Whole numbers within
   2^53 encode as integers.
-- `json.encode` refuses output past 16 MiB.
+- `json.encode` refuses output past 16 MiB. Each reference to a shared
+  table counts separately, as it does in a remote publication. For a
+  contract test, keep each expanded `run(spec)` within 256 MiB. brokkr
+  counts at least one byte per value, two per table, the UTF-8 bytes of
+  strings and keys, quotes and the colon after each key.
 
 ## Interrupts
 

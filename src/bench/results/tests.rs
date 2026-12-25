@@ -749,6 +749,39 @@ fn captures_render_per_stage_and_compare_by_stage() {
 }
 
 #[test]
+fn flag_additions_select_the_older_arm_even_when_placement_differs() {
+    use brokkr_bench_store::{Placement, Rustflags};
+
+    let path = scratch("flag-arms");
+    let arm = |id, commit, token: &str, inherited: &str| {
+        let mut doc = run(id, "cat", commit, i64::from(id) * 1000, 1000);
+        doc.build.rustflags = Some(Rustflags {
+            additions: vec![token.to_owned()],
+            placement: Some(Placement::Env {
+                key: "RUSTFLAGS".to_owned(),
+                value: format!("{inherited} {token}"),
+            }),
+        });
+        doc
+    };
+    publish(
+        &path,
+        &[
+            arm(1, 'a', "-Copt-level=1", "-g"),
+            arm(2, 'a', "-Copt-level=2", "-g"),
+            arm(3, 'b', "-Copt-level=1", "-O"),
+        ],
+    );
+    let reader = reader(&path);
+    let sides = reader.compare_sides("a", "b", &filter()).unwrap();
+    let out = compare(&sides, "a", "b", 20);
+    assert!(out.contains("different env or build: A 1"), "{out}");
+    let pointer = out.lines().find(|l| l.contains("older pair")).unwrap();
+    assert!(pointer.contains("rustflags differ"), "{pointer}");
+    assert!(!pointer.contains("opt-level=2"), "{pointer}");
+}
+
+#[test]
 fn a_collapsed_arm_is_disclosed_and_an_equal_context_pair_pointed_at() {
     let path = scratch("arms");
     let with = |mut doc: RunDocument, value: &str| {
@@ -993,6 +1026,39 @@ fn rounds_runs() -> [RunDocument; 5] {
         run.iterations[0].record = Some(serde_json::Map::from_iter([("kv".into(), kv)]));
     }
     runs
+}
+
+#[test]
+fn metric_summary_keeps_wide_integer_signs_and_reports_float_overflow() {
+    let path = scratch("metric-range");
+    let mut runs = rounds_runs();
+    let n = 1_u64 << 53;
+    for (run, (wide, huge)) in
+        runs.iter_mut()
+            .zip([(n, -1e308), (n + 1, 1e308), (n + 2, -1e308), (n, 1e308)])
+    {
+        let kv = serde_json::json!({"wide": wide, "huge": huge});
+        run.iterations[0].record = Some(serde_json::Map::from_iter([("kv".into(), kv)]));
+    }
+    publish(&path, &runs);
+    let reader = reader(&path);
+    let listing = reader.invocation("ab").unwrap();
+    let wide = super::format_rounds("ab", &listing, Some("wide"));
+    assert!(wide.contains("median 9007199254740993.5 of 2"), "{wide}");
+    assert!(
+        wide.contains("higher in 2, tied in 0 of 2 paired rounds, median paired difference +1.5"),
+        "{wide}"
+    );
+    let huge = super::format_rounds("ab", &listing, Some("huge"));
+    assert!(
+        huge.contains("lower in 1, higher in 1, tied in 0 of 2 paired rounds"),
+        "{huge}"
+    );
+    assert!(
+        huge.contains("median paired difference unavailable"),
+        "{huge}"
+    );
+    assert!(!huge.contains("NaN"), "{huge}");
 }
 
 /// A `--rounds` invocation's summary: each competitor's median, the

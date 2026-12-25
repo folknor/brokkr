@@ -1,11 +1,11 @@
 //! Delete a lease's owned directory without crossing mounts or following links.
 
 use std::ffi::{CStr, CString, OsStr};
-use std::fs::{File, ReadDir};
+use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd as _, FromRawFd as _};
 use std::os::unix::ffi::OsStrExt as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use super::store::{descriptor_path, identity_of};
 
@@ -17,50 +17,60 @@ pub(super) fn remove_tree(
 ) -> io::Result<()> {
     let name = CString::new(name.as_bytes())?;
     let root = open_entry(parent, &name).map_err(|e| inspection_error(path, &e))?;
-    let meta = root.metadata()?;
+    verify_directory(&root, expected)?;
+    // Keep only the current directory open. Reopen its parent through
+    // .. on ascent and verify both sides before removing the empty entry.
+    let mut stack = vec![(name, expected)];
+    let mut current = root;
+    let mut location = path.to_owned();
+    while !stack.is_empty() {
+        let mut entries = std::fs::read_dir(descriptor_path(&current))?;
+        let mut descended = false;
+        for entry in &mut entries {
+            let entry = entry?.file_name();
+            let component = CString::new(entry.as_bytes())?;
+            let child = open_entry(&current, &component)
+                .map_err(|e| inspection_error(&location.join(&entry), &e))?;
+            let meta = child.metadata()?;
+            if meta.is_dir() {
+                location.push(entry);
+                stack.push((component, identity_of(&meta)));
+                current = child;
+                descended = true;
+                break;
+            }
+            unlink(&current, &component, 0)?;
+        }
+        if descended {
+            continue;
+        }
+        let (name, expected) = stack
+            .pop()
+            .ok_or_else(|| io::Error::other("missing cleanup directory"))?;
+        let ancestor = match stack.last() {
+            Some((_, id)) => {
+                let up = open_entry(&current, c"..")?;
+                verify_directory(&up, *id)?;
+                up
+            }
+            None => parent.try_clone()?,
+        };
+        verify_directory(&open_entry(&ancestor, &name)?, expected)?;
+        unlink(&ancestor, &name, libc::AT_REMOVEDIR)?;
+        current = ancestor;
+        location.pop();
+    }
+    Ok(())
+}
+
+fn verify_directory(file: &File, expected: (u64, u64)) -> io::Result<()> {
+    let meta = file.metadata()?;
     if !meta.is_dir() || expected != identity_of(&meta) {
         return Err(io::Error::other(
             "the private directory changed before reclamation",
         ));
     }
-    let mut stack = vec![Directory::new(root, name, path.to_owned())?];
-    while let Some(dir) = stack.last_mut() {
-        if let Some(entry) = dir.entries.next() {
-            let entry = entry?.file_name();
-            let name = CString::new(entry.as_bytes())?;
-            let child = open_entry(&dir.file, &name)
-                .map_err(|e| inspection_error(&dir.path.join(&entry), &e))?;
-            if child.metadata()?.is_dir() {
-                let path = dir.path.join(&entry);
-                stack.push(Directory::new(child, name, path)?);
-            } else {
-                unlink(&dir.file, &name, 0)?;
-            }
-        } else if let Some(done) = stack.pop() {
-            let parent = stack.last().map_or(parent, |dir| &dir.file);
-            unlink(parent, &done.name, libc::AT_REMOVEDIR)?;
-        }
-    }
     Ok(())
-}
-
-struct Directory {
-    file: File,
-    entries: ReadDir,
-    name: CString,
-    path: PathBuf,
-}
-
-impl Directory {
-    fn new(file: File, name: CString, path: PathBuf) -> io::Result<Self> {
-        let entries = std::fs::read_dir(descriptor_path(&file))?;
-        Ok(Self {
-            file,
-            entries,
-            name,
-            path,
-        })
-    }
 }
 
 fn inspection_error(path: &Path, error: &io::Error) -> io::Error {

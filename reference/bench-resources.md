@@ -46,6 +46,8 @@ cases follow:
   reclaims both: the borrow's record and lock, and the owner's directory.
 
 The store transaction classifies leases before it claims free owners.
+It drops free locks during inventory, then takes a bounded batch under
+the serial flock and checks each record again before reclamation.
 A claim holds the free lease's exclusive flock and leaves its record
 visible while removing private resources outside the transaction. Before
 admission, brokkr takes the serial flock again and refreshes the inventory.
@@ -119,7 +121,9 @@ pins. Other paths resolve at the call.
 The store transaction applies three checks before publishing the borrow:
 
 1. **Read-only veto.** A declared write overlapping an input (as recorded,
-   and as it resolves now) or an earlier call's spool is refused. This is
+   and as it resolves now) or an earlier call's spool is refused. The veto
+   covers both the current spool name and writes through any name for the
+   pinned inode. Replacing a separate hard link atomically is allowed. This is
    "inputs are read-only for the run": an input's preflight digest stays
    current.
 2. **Authority.** Every declared path, as it resolves now, must lie within
@@ -434,7 +438,9 @@ If another process replaces the public name during the move, brokkr tries
 to restore the replacement and keeps it for inspection if restoration
 fails. For every private directory, including legacy records, the removal
 opens entries relative to held directories with Linux `openat2`. It unlinks
-symlinks and refuses to cross mounts, including bind mounts. If it reaches
+symlinks and refuses to cross mounts, including bind mounts. It keeps a
+stack of names and identities, reopening each parent through `..` and
+checking parent and child identities on ascent. If it reaches
 a mount, it retains the lease and can retry after the mount is removed.
 Private paths in version 1 and version 2 records can still be reclaimed by
 path when the record has no inode identity.
@@ -466,7 +472,9 @@ directory for `clean --cargo`. Brokkr holds a write claim over both while
 Cargo removes package artifacts. The isolated-target sweep claims its
 container, which covers the names it uses to retire and delete caches.
 
-The gate compares lexical paths, resolved paths, traversed symlinks and
+The gate protects traversed symlinks and existing directories exited by
+`..` against removal without granting authority over their contents.
+It compares lexical paths, resolved paths, traversal dependencies and
 recorded device and inode identities. Identity matches existing operands
 reached through hard links, bind mounts and case folding. Missing entries
 use prospective suffixes under their nearest existing directory. Records

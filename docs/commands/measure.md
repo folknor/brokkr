@@ -141,8 +141,9 @@ side `uuid/ITER/CHILD`.
 
 A child of an iteration stored with a host trace (`brokkr man bench`, What a
 run stores) gets each phase's host window. That's the iteration's host
-readings stamped inside the phase, on the child's clock. A phase record and
-a `--compare` side add `host`, with these fields:
+readings on the child's clock, including the phase start and excluding its
+end. A zero-length phase has no readings. A phase record and a `--compare`
+side add `host`, with these fields:
 
 - `readings`
 - `capped`, when the run's readings ran out in that iteration so later ones
@@ -208,7 +209,8 @@ A few fields need more than the table says:
 
 - `t` is seconds since brokkr spawned the process, on the boot clock from a
   reading taken just before the spawn ("The clock" under "Marker & counter
-  rules").
+  rules"). Sample, marker and counter JSONL records print `t` with six decimal
+  places so you can recover each microsecond.
 - `anon` is the usual "real memory" signal.
 - `hwm` is carried monotonically.
 - `utime` and `stime` are raw CPU ticks. See "Rendering" for conversion.
@@ -231,18 +233,20 @@ These flags filter and project `--samples` output (and, where noted,
 
 - **`--fields rss,anon`**: project to a subset; JSON always keeps `t`.
 - **`--where "majflt>0"`**: filter rows. Operators are `>`, `<`, `>=`, `<=`,
-  `==` and `!=`, against any field in "Sample fields".
+  `==` and `!=`, against any field in "Sample fields". For `t`, write seconds
+  as in `--where "t>1.000001"`. Other fields take integers.
 - **`--every N`**: keep every Nth row (downsample). Use a positive integer.
 - **`--tail N` then `--head M`**: tail is applied first, so `--tail 100
   --head 10` is "last 100 rows, then the first 10 of those".
 - **`--range 10.0..82.0`**: a seconds window that includes the start and
   excludes the end, at microsecond resolution. Both endpoints must be
   finite and fit in signed microseconds. The end can equal or follow the
-  start.
+  start. For both range endpoints and `--where` on `t`, brokkr truncates
+  fractions of a microsecond toward zero.
 - **`--phase FOO`**: restrict to a marker phase, by the name-resolution rules
   in "Marker views".
 - **`--stat FIELD`**: prints min, max and avg, plus p50 and p95 as
-  linear-interpolation percentiles.
+  linear-interpolation percentiles. `--stat t` reports seconds.
 
 brokkr checks `--range`, `--where` and the field names in `--fields` and
 `--stat` before opening a history store. Invalid filters are errors even
@@ -791,10 +795,10 @@ a brokkr started beneath the lock holder included, are under "Refusals" in
 | `usage: --call: 'ID' is not a call id` | The id breaks the call id grammar (see "Call streams"). | Pass 1 to 64 bytes of `A-Z a-z 0-9 _ . -`. |
 | `usage: --call with --samples or --stat needs --phase` | Samples are process-wide, so a call needs a phase to give a window. | Add `--phase NAME`. |
 | `config: FLAG: unknown sample field 'NAME'` | `--fields`, `--where` or `--stat` named a field outside "Sample fields". | Use a field from the listed ones. |
-| `config: --where: invalid condition 'COND'` | The condition doesn't parse (see "Sample filters"). | Write it as `FIELD OP INTEGER`, such as `majflt>0`. |
+| `config: --where: invalid condition 'COND'` | The condition doesn't parse (see "Sample filters"). | Use `majflt>0` or `t>1.5`, for example. |
 | `config: --range: expected 'start..end' in seconds` | The range doesn't parse. | Write it as `10.0..82.0`. |
 | `config: --range: start exceeds end in 'RANGE'` | The range runs backward. | Put the earlier time first. |
-| `config: --range: ENDPOINT 'VALUE' must be finite and fit in signed microseconds` | An endpoint is infinite, NaN or out of bounds. | Pass finite times that fit in signed microseconds. |
+| `config: --range: ENDPOINT 'VALUE' must be finite and fit in signed microseconds` | An endpoint isn't a decimal number, is infinite or NaN, or is out of bounds. `--where` on `t` refuses its value the same way. | Pass finite times in seconds that fit in signed microseconds. |
 | `config: --compare: bench run ID has no result; only a run with a result compares` | A bench side has no result iteration (see "Child compare"). | Compare a run that recorded a result. |
 | `usage: --compare: 'OPERAND' has more than UUID/ITER/CHILD` | The operand has too many parts. | Write `UUID`, `UUID/ITER` or `UUID/ITER/CHILD`. |
 | `usage: --compare: 'OPERAND': iteration 'VALUE' is not a number (UUID, UUID/ITER or UUID/ITER/CHILD)` | The iteration is missing or invalid. The child check uses `child` in place of `iteration`. | Use a nonnegative integer for each qualifier you include. |

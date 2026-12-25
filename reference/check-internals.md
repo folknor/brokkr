@@ -1723,6 +1723,7 @@ caps, and script budgets at call sites covered by the index.
 | Test gate pending poll | 50 ms | Fixed | `src/test_runner/plan.rs` |
 | Per-name test timing retention | 2592000s | Fixed | `src/check_cmd/binary_timings.rs` |
 | Test timing file size cap | 16777216 bytes | Fixed | `src/check_cmd/binary_timings.rs` |
+| Test timing file read limit | 67108864 bytes | Fixed | `src/check_cmd/binary_timings.rs` |
 | Signal crash stderr tail | 40 lines | Fixed | `src/check_cmd/parallel.rs` |
 | Diagnostic argument preview count | 8 | Fixed | `src/check_cmd/check_plan.rs` |
 | Diagnostic argument preview width | 80 chars | Fixed | `src/check_cmd/check_plan.rs` |
@@ -3040,18 +3041,31 @@ in-flight tests. Each binary claims a slice of the budget proportional to its
 serial cost for this run. That cost is the sum of the recorded durations of
 the names it will execute: `PreparedBinary::executed` under the lane's
 `include_ignored`, plus its benchmark functions. The claim is floored at one
-slot and capped at that count.
+slot and capped at that count. Workers hold the queue lock until they
+reserve the head claim. Returning slots takes only the budget lock. The
+reservation order fixes admission even when the OS runs a later worker
+first. No smaller claim can fit while the head waits. Every claim above one
+slot is a whole part of the budget, rounded down, so together they fit in
+it and are all admitted at once. Only one-slot claims ever wait, and
+backfilling behind them would gain nothing. The first watchdog to decide a timeout publishes its binary's
+plan index and cause before collecting evidence. That watchdog controls
+the timed-out process while siblings observe cancellation.
 
 Costs live in `.brokkr/parallel-timings.toml`, one record per test name
 (integer microseconds and the time it was last observed). They're grouped by
 `[[check]]` entry, then by a measurement key of resolution, package id and
 `kind:target`. A run merges what it completed, interrupted runs included,
-and overwrites no other name's record. Only the 30-day write-time retention
-removes one. Per-binary records were overwritten by whichever selection ran
+and overwrites no other name's record. Only a write removes one: past the
+30-day retention, or to fit the file size cap. Per-binary records were overwritten by whichever selection ran
 last (brokkr#224). An unrecorded name is priced at the mean over the recorded
 names in the plan's inventories. A tree with no history weights by test
 count instead, so a budget change measured there takes two runs, not one.
-The write goes to a sibling file renamed over the store, so a failed write
+A missing file, one that was read but doesn't parse, and one over the read
+limit all merge into empty history. After any other read error the file may
+hold good records, so the run records nothing. A write over the size cap
+drops the least recently observed names, cheapest first among equals. The
+read limit is wider, so a larger file from before the cap is trimmed and not
+lost. The write goes to a sibling file renamed over the store, so a failed write
 leaves the old store whole. Before the Unix epoch, brokkr keeps the existing
 timing store and logs why it skipped the write. The pure allocator returns
 claims by plan index, largest first, so two runs sharing a measurement key both launch. Durations

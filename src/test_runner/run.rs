@@ -72,6 +72,26 @@ pub(crate) enum Launch<'a> {
     Direct { program: &'a str },
 }
 
+/// The deciding plan index and cause survive even a failed cleanup.
+/// The deciding child stays under its watchdog for evidence collection.
+#[derive(Clone)]
+pub(crate) struct ParallelAbort {
+    pub(crate) first: Arc<std::sync::OnceLock<(usize, super::TimeoutReason)>>,
+    pub(crate) index: usize,
+}
+
+impl ParallelAbort {
+    pub(crate) fn publish(&self, reason: &super::TimeoutReason) {
+        self.first.get_or_init(|| (self.index, reason.clone()));
+    }
+
+    pub(super) fn sibling_expired(&self) -> bool {
+        self.first
+            .get()
+            .is_some_and(|(index, _)| *index != self.index)
+    }
+}
+
 /// Per-invocation process inputs shared by all libtest lanes.
 pub(crate) struct LibtestInvocation<'a> {
     pub(crate) args: super::LibtestArgs,
@@ -79,8 +99,8 @@ pub(crate) struct LibtestInvocation<'a> {
     pub(crate) state_root: &'a Path,
     pub(crate) env: LibtestEnv<'a>,
     pub(crate) context: RunContext,
-    /// Set by the parallel lane when a sibling exceeds its budget.
-    pub(crate) abort: Option<&'a AtomicBool>,
+    /// Shared by direct parallel runs from admission through the final wait.
+    pub(crate) abort: Option<&'a ParallelAbort>,
 }
 
 pub(crate) struct LibtestRun {
@@ -388,6 +408,9 @@ where
 
     // Command::spawn returns the PID only after exec. Catch a stop before
     // starting the fork, then check it as soon as the group is registered.
+    if abort.is_some_and(ParallelAbort::sibling_expired) {
+        return Err(DevError::Interrupted);
+    }
     let _signals = crate::shutdown::SigtermGuard::install(console);
     let (mut child, leader, program) = match (launch, env) {
         (Launch::Cargo, LibtestEnv::Cargo(_)) => (
@@ -528,9 +551,11 @@ where
             let hung = Arc::clone(&hung);
             let handle = Arc::clone(&handle);
             let console = console.clone();
+            let abort = abort.cloned();
             worker::start("watchdog", move || {
                 watchdog_loop(
-                    &console, state_root, handle, leader, tracker, done, hung, ceilings, start, tap,
+                    &console, state_root, handle, leader, tracker, done, hung, ceilings, start,
+                    tap, abort,
                 );
             })
         }?;
@@ -721,7 +746,7 @@ fn wait_child(
     child: &mut std::process::Child,
     handle: &LeaderHandle,
     program: &str,
-    abort: Option<&AtomicBool>,
+    abort: Option<&ParallelAbort>,
     context: &RunContext,
 ) -> Result<(std::process::ExitStatus, bool, bool), DevError> {
     // Exit wakes the wait through the leader's pidfd; the poll interval only
@@ -734,7 +759,7 @@ fn wait_child(
             Ok(None) => {
                 observed_child = true;
                 let stopped = context.stop.is_requested();
-                let cancelled = abort.is_some_and(|flag| flag.load(Ordering::SeqCst));
+                let cancelled = abort.is_some_and(ParallelAbort::sibling_expired);
                 if stopped || cancelled {
                     return handle
                         .kill_and_reap(console, child)

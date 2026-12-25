@@ -472,7 +472,8 @@ fn describe(
     uptime: Option<Duration>,
     spec: &SampleSpec<'_>,
 ) -> Option<ProcRow> {
-    let argv = cmdline(pid).unwrap_or_else(|| format!("[{}]", seen.stat.comm()));
+    let (argv, short) =
+        cmdline(pid).unwrap_or_else(|| (format!("[{}]", seen.stat.comm()), String::new()));
     let io = std::fs::read_to_string(format!("/proc/{pid}/io")).ok();
     let field = |key: &str| {
         io.as_deref().and_then(|t| {
@@ -493,27 +494,28 @@ fn describe(
     let age_ms = uptime
         .zip(ticks_duration(stat_start(&seen.stat)))
         .map(|(up, start)| millis(up.saturating_sub(start)));
-    let launched = seen
+    // Sequence numbers are local to the acquisition. A descendant or
+    // cgroup member can carry an unrelated token.
+    let launch = seen
         .token
         .as_deref()
         .and_then(parse_exec)
-        .map(|(acq, seq)| {
-            match spec.observed {
-                Some(o) if o.acq().as_str() == acq => match o.launch_record(seq) {
-                    // The launch's label is its own (shortened) command line, so
-                    // on the launched process itself only the activity is news;
-                    // a descendant names the launch it came from.
-                    Some(r) => match (is_the_launch(&argv, &r.label), r.under) {
-                        (true, Some(under)) => format!("under {under}"),
-                        (true, None) => "launched directly".to_owned(),
-                        (false, Some(under)) => format!("from {} under {under}", r.label),
-                        (false, None) => format!("from {}", r.label),
-                    },
-                    None => format!("cohort {seq}, label not kept"),
-                },
-                _ => format!("cohort {seq}"),
-            }
-        });
+        .filter(|(acq, _)| Some(*acq) == spec.acq);
+    let launched = launch.map(|(acq, seq)| match spec.observed {
+        Some(o) if o.acq().as_str() == acq => match o.launch_record(seq) {
+            // The launch's label is its own (shortened) command line, so
+            // on the launched process itself only the activity is news;
+            // a descendant names the launch it came from.
+            Some(r) => match (is_the_launch(&short, &r.label), r.under) {
+                (true, Some(under)) => format!("under {under}"),
+                (true, None) => "launched directly".to_owned(),
+                (false, Some(under)) => format!("from {} under {under}", r.label),
+                (false, None) => format!("from {}", r.label),
+            },
+            None => format!("cohort {seq}, label not kept"),
+        },
+        _ => format!("cohort {seq}"),
+    });
     Some(ProcRow {
         pid,
         ppid: seen.stat.parent().map_or(0, crate::process::Pid::get),
@@ -527,25 +529,15 @@ fn describe(
         state: seen.stat.state(),
         read_bytes,
         write_bytes,
+        cohort: launch.map(|(_, seq)| seq),
         launched,
         argv,
     })
 }
 
-/// Whether a process's command line is the launch a cohort label names. The
-/// label (`spawn::launch_label`) is the program's file name and its first
-/// few arguments, so the row's argv with its program shortened the same way
-/// starts with it. An exec'd wrapper or a forked child does not match and is
-/// shown as coming from the launch.
-fn is_the_launch(argv: &str, label: &str) -> bool {
-    let (program, rest) = argv.split_once(' ').unwrap_or((argv, ""));
-    let name = program.rsplit('/').next().unwrap_or(program);
-    let shortened = if rest.is_empty() {
-        name.to_owned()
-    } else {
-        format!("{name} {rest}")
-    };
-    !label.is_empty() && shortened.starts_with(label)
+/// Launch labels can be clipped in the middle of an argument.
+fn is_the_launch(short: &str, label: &str) -> bool {
+    !label.is_empty() && short.starts_with(label)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -582,17 +574,28 @@ fn exec_token(path: &Path) -> Environ {
     }
 }
 
-fn cmdline(pid: u32) -> Option<String> {
+fn cmdline(pid: u32) -> Option<(String, String)> {
     let file = std::fs::File::open(format!("/proc/{pid}/cmdline")).ok()?;
     let mut buf = Vec::new();
     file.take(MAX_CMDLINE).read_to_end(&mut buf).ok()?;
     if buf.is_empty() {
         return None;
     }
-    // Rendered as a launch label is, so `is_the_launch` can compare them, and
-    // so a row shows no credential the label hides.
-    let text = crate::history::diagnostic_cmdline(&buf);
-    Some(sanitize(&text).chars().take(MAX_COMMAND_CHARS).collect())
+    Some(render_cmdline(&buf))
+}
+
+/// The row's command line, and its spelling as a launch label.
+fn render_cmdline(raw: &[u8]) -> (String, String) {
+    let words = crate::history::cmdline_words(raw);
+    let full = crate::history::diagnostic_argv(&words);
+    let short = crate::history::launch_argv(words);
+    let bounded = |text: &str| {
+        sanitize(text)
+            .chars()
+            .take(MAX_COMMAND_CHARS)
+            .collect::<String>()
+    };
+    (bounded(&full), bounded(&short))
 }
 
 fn page_size_kb() -> Option<u64> {
@@ -746,25 +749,16 @@ mod tests {
     /// file name, first arguments); a child it started does not.
     #[test]
     fn the_launch_is_told_from_its_children() {
-        let label = "all-e54d --skip tier2:: --skip";
-        assert!(is_the_launch(
-            "/target/debug/out/all-e54d --skip tier2:: --skip tier3:: --test-threads=2",
-            label
-        ));
-        assert!(!is_the_launch(
-            "/target/debug/pbfhogg add-locations-to-ways in.pbf -o out.pbf",
-            label
-        ));
-        assert!(is_the_launch("/usr/bin/sleep", "sleep"));
-        assert!(!is_the_launch("/usr/bin/sleep", ""));
+        let (_, short) = render_cmdline(b"/target dir/bin/my tool\0--skip\0tail\0");
+        assert!(is_the_launch(&short, r#""my tool" --skip"#));
+        assert!(!is_the_launch(&short, "other"));
+        assert!(!is_the_launch(&short, ""));
     }
 
     /// Quoting and redaction render a row and its launch label alike.
     #[test]
     fn a_redacted_launch_still_matches_its_label() {
-        let row = crate::history::diagnostic_cmdline(
-            b"/opt/tool\0--token\0first second\0two words\0tail\0",
-        );
+        let (_, row) = render_cmdline(b"/opt/tool\0--token\0first second\0two words\0tail\0");
         assert!(!row.contains("first"), "{row}");
         let label = ["tool", "--token", "first second", "two words"].map(str::to_owned);
         assert!(
@@ -808,6 +802,7 @@ mod tests {
         child.kill().ok();
         child.wait().ok();
         let row = view.rows.iter().find(|r| r.pid == child.id()).unwrap();
+        assert_eq!(row.cohort, Some(7));
         assert_eq!(row.via, "T", "{row:?}");
         assert_eq!(row.launched.as_deref(), Some("cohort 7"));
         assert!(row.argv.starts_with("sleep 5"), "{row:?}");

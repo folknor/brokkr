@@ -78,7 +78,7 @@ impl HostProjection<'_> {
         use crate::boot_clock::ChildUs;
         let on_trace = |us: i64| self.child_zero.offset_by(ChildUs::decoded(us)).as_us();
         (
-            crate::bench::host_trace::window(self.trace, on_trace(from_us), on_trace(to_us)),
+            crate::bench::host_trace::phase_window(self.trace, on_trace(from_us), on_trace(to_us)),
             self.trace.capped,
         )
     }
@@ -271,11 +271,28 @@ pub(crate) fn print_field_stat(samples: &[&sidecar::Sample], field: &str) -> Res
 
     println!("field    {field}");
     println!("samples  {n}");
-    println!("min      {min}");
-    println!("max      {max}");
-    println!("avg      {avg:.1}");
-    println!("p50      {}", sidecar::linear_percentile(&values, 50));
-    println!("p95      {}", sidecar::linear_percentile(&values, 95));
+    let display = |value: i64| {
+        if field == "t" {
+            seconds(value)
+        } else {
+            value.to_string()
+        }
+    };
+    println!("min      {}", display(min));
+    println!("max      {}", display(max));
+    if field == "t" {
+        println!("avg      {:.7}", avg / 1_000_000.0);
+    } else {
+        println!("avg      {avg:.1}");
+    }
+    println!(
+        "p50      {}",
+        display(sidecar::linear_percentile(&values, 50))
+    );
+    println!(
+        "p95      {}",
+        display(sidecar::linear_percentile(&values, 95))
+    );
     Ok(())
 }
 
@@ -283,6 +300,17 @@ pub(crate) fn print_field_stat(samples: &[&sidecar::Sample], field: &str) -> Res
 #[allow(clippy::cast_precision_loss)]
 fn field_mean(values: &[i64]) -> f64 {
     values.iter().copied().map(i128::from).sum::<i128>() as f64 / values.len() as f64
+}
+
+/// Emit the decimal token directly so even the signed limits round-trip.
+fn seconds(us: i64) -> String {
+    let sign = if us < 0 { "-" } else { "" };
+    let magnitude = us.unsigned_abs();
+    format!(
+        "{sign}{}.{:06}",
+        magnitude / 1_000_000,
+        magnitude % 1_000_000
+    )
 }
 
 /// Format a sample as JSONL, optionally projecting only selected fields.
@@ -298,12 +326,11 @@ pub(crate) fn sidecar_sample_json_projected(
     run: Option<usize>,
 ) -> String {
     // t is always fractional seconds.
-    #[allow(clippy::cast_precision_loss)]
-    let t_sec = s.timestamp_us as f64 / 1_000_000.0;
+    let t_sec = seconds(s.timestamp_us);
 
     let capacity = fields.map_or(sidecar::SAMPLE_FIELDS.len(), Vec::len) + 1;
     let mut parts = Vec::with_capacity(capacity);
-    parts.push(format!("\"t\":{t_sec:.3}"));
+    parts.push(format!("\"t\":{t_sec}"));
     if let Some(run) = run {
         parts.push(format!("\"run\":{run}"));
     }
@@ -313,7 +340,7 @@ pub(crate) fn sidecar_sample_json_projected(
             // never carried it.
             for field in sidecar::SAMPLE_FIELDS
                 .iter()
-                .filter(|field| field.name != "i")
+                .filter(|field| !matches!(field.name, "i" | "t"))
             {
                 if let Some(value) = s.field_value(field.name) {
                     parts.push(format!("\"{}\":{value}", field.name));
@@ -341,16 +368,15 @@ pub(crate) fn sidecar_sample_json_projected(
 /// encoded by serde_json, which escapes every control character. The old
 /// hand-rolled escape covered only `\\`, `"` and `\n`, so a tab or any other
 /// control byte in a marker name produced invalid JSONL. `t` stays
-/// hand-formatted to keep its fixed three decimals.
+/// hand-formatted to keep its six decimal places.
 pub(crate) fn sidecar_marker_json(m: &sidecar::Marker) -> String {
-    #[allow(clippy::cast_precision_loss)]
-    let t_sec = m.timestamp_us as f64 / 1_000_000.0;
+    let t_sec = seconds(m.timestamp_us);
     let name = serde_json::Value::String(m.name.clone());
     let call = m.call.as_ref().map_or_else(String::new, |call| {
         format!(",\"call\":{}", serde_json::Value::String(call.clone()))
     });
     format!(
-        "{{\"i\":{},\"t\":{t_sec:.3},\"name\":{name},\"run\":{}{call}}}",
+        "{{\"i\":{},\"t\":{t_sec},\"name\":{name},\"run\":{}{call}}}",
         m.marker_idx, m.run_idx
     )
 }
@@ -1363,16 +1389,21 @@ pub(crate) fn print_counters(counters: &[sidecar::Counter], human: bool) {
         return;
     }
     for c in counters {
-        #[allow(clippy::cast_precision_loss)]
-        let t_sec = c.timestamp_us as f64 / 1_000_000.0;
-        let mut obj = serde_json::json!({
-            "t": t_sec,
-            "name": c.name,
-            "value": c.value,
-        });
-        stream_fields(&mut obj, c.run_idx, c.call.as_deref());
-        println!("{obj}");
+        println!("{}", counter_json(c));
     }
+}
+
+fn counter_json(c: &sidecar::Counter) -> String {
+    let name = serde_json::Value::String(c.name.clone());
+    let call = c.call.as_ref().map_or_else(String::new, |call| {
+        format!(",\"call\":{}", serde_json::Value::String(call.clone()))
+    });
+    format!(
+        "{{\"t\":{},\"name\":{name},\"value\":{},\"run\":{}{call}}}",
+        seconds(c.timestamp_us),
+        c.value,
+        c.run_idx
+    )
 }
 
 #[cfg(test)]
@@ -1506,10 +1537,43 @@ mod timeline_arg_tests {
     }
 
     #[test]
+    fn raw_counter_preserves_time_and_stream() {
+        let counter = sidecar::Counter {
+            timestamp_us: 100,
+            name: "a\"b".into(),
+            value: -1,
+            run_idx: 3,
+            call: Some("task".into()),
+        };
+        let line = counter_json(&counter);
+        assert!(line.contains("\"t\":0.000100"));
+        let row: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(row["call"], "task");
+        assert_eq!(row["run"], 3);
+        assert_eq!(row["name"], counter.name);
+    }
+
+    #[test]
+    fn projected_time_keeps_microseconds_once() {
+        for us in [100, 400, -1, i64::MIN, i64::MAX] {
+            let mut sample = zero_sample();
+            sample.timestamp_us = us;
+            let expected = format!("{{\"t\":{}}}", seconds(us));
+            assert_eq!(
+                sidecar_sample_json_projected(&sample, Some(&vec!["t".into()]), None),
+                expected
+            );
+        }
+        assert_eq!(seconds(100), "0.000100");
+        assert_eq!(seconds(400), "0.000400");
+        assert_eq!(seconds(i64::MIN), "-9223372036854.775808");
+    }
+
+    #[test]
     fn marker_json_escapes_control_characters() {
         let m = sidecar::Marker {
             marker_idx: 3,
-            timestamp_us: 1_500_000,
+            timestamp_us: 400,
             name: String::from("A\tB\u{1}\"q\"\\\n"),
             run_idx: 2,
             call: Some("c-1".to_owned()),
@@ -1521,8 +1585,8 @@ mod timeline_arg_tests {
         assert_eq!(v["run"], 2);
         assert_eq!(v["call"], "c-1");
         assert!(
-            line.contains("\"t\":1.500"),
-            "t keeps three decimals: {line}"
+            line.contains("\"t\":0.000400"),
+            "t keeps six decimals: {line}"
         );
     }
 }
