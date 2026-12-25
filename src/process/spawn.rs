@@ -1102,6 +1102,11 @@ impl ExactCommand {
         })
     }
 
+    /// SIGKILL the program if brokkr dies first (`shutdown::die_with_parent`).
+    pub(crate) fn die_with_parent(&mut self) {
+        crate::shutdown::die_with_parent(&mut self.command);
+    }
+
     pub(crate) fn env(&mut self, name: &str, value: &OsStr) -> &mut Self {
         self.command.env(name, value);
         self

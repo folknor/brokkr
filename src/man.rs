@@ -135,6 +135,12 @@ const TOPICS: &[Topic] = &[
         commands: &[CommandId::Stack],
     },
     Topic {
+        name: "lock-run",
+        summary: "lock run: any command under the global lock, its exit statuses and stopping it",
+        content: include_str!("../docs/commands/lock-run.md"),
+        commands: &[CommandId::Lock],
+    },
+    Topic {
         name: "fstrim",
         summary: "fstrim: sync and trim under the lock, the brokkr-fstrim helper and its install",
         content: include_str!("../docs/commands/fstrim.md"),

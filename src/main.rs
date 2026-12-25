@@ -54,6 +54,7 @@ mod launch;
 mod lex;
 mod litehtml;
 mod lock_cmd;
+mod lock_run;
 mod lock_service;
 mod lockfile;
 mod main_parts;

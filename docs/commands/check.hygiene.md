@@ -356,8 +356,9 @@ A typical report looks like this:
 The long lines are wrapped here; brokkr prints each `[lock]` entry on one
 line. `brokkr lock` only looks: it opens the lock file read-only, creates no
 state directory, and reads a missing lock file as `no active lock`. Neither
-`lock`, `kill` nor bare `guard` writes a `brokkr history` row. The lines
-mean:
+`lock`, `kill` nor bare `guard` writes a `brokkr history` row. `brokkr lock
+run`, which takes the lock for a command of yours, does (`brokkr man
+lock-run`). The lines mean:
 
 - **The first line is brokkr itself.** Its CPU and RSS are the holder's own,
   mostly a process waiting on its children. The work is in the lines below.
@@ -506,6 +507,26 @@ Then `brokkr lock` prints one `serve:` line per live `brokkr serve` server,
 since a serve holds no lock but makes every measurement refuse. It only
 looks: the commands that act on them clean what a dead waiter or a stopped
 serve left (`brokkr man serve`).
+
+### JSON
+
+`brokkr lock --json` prints the holder and the queue as one JSON object on
+one line of stdout, without processes or serves:
+
+- **`state`**: `free` or `held`.
+- **`holder`**: `project`, `command`, `args`, `root`, `draining` and
+  `held_s`. It's null when the lock is free, and also when the lock is held
+  but the holder's record can't be read, so test `state` to learn whether
+  the lock is free.
+- **`queue`**: the waiting commands in admission order. Each has `cancelled`
+  and `waiter`, which has `project`, `command`, `args`, `root` and
+  `waiting_s`, or is null when its record can't be read.
+
+`args` is the whole invocation, quoted for a shell. `project` is null for a
+command with no `brokkr.toml`. `held_s` and `waiting_s` are whole seconds,
+or null when unknown. A `root` that isn't UTF-8 has replacement characters.
+If brokkr can't inspect the lock or the queue, it prints no object and
+exits 1.
 
 ## kill
 

@@ -582,6 +582,83 @@ impl Drop for SigtermGuard {
     }
 }
 
+/// The signals `brokkr lock run` handles beyond [`SigtermGuard`]'s pair: a
+/// terminal hangup and Ctrl-\, which would otherwise kill brokkr, and release
+/// the lock, under a command that never saw the signal.
+const COMMAND_SIGNALS: [libc::c_int; 2] = [libc::SIGHUP, libc::SIGQUIT];
+
+/// Set once the command runs: from then on a hangup is not a stop.
+static ABSORB_HANGUP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn command_handler(sig: libc::c_int) {
+    if sig == libc::SIGHUP && ABSORB_HANGUP.load(Ordering::SeqCst) {
+        return;
+    }
+    shutdown_handler(sig);
+}
+
+/// The signal window of `brokkr lock run` (`crate::lock_run`), from before it
+/// queues until its command has ended. Every covered signal is a stop request
+/// until the command runs. A handler rather than `SIG_IGN` absorbs the hangup,
+/// since an exec resets a handler and passes an ignore on to the command. A
+/// signal ignored at startup (`nohup`) stays ignored.
+pub(crate) struct CommandSignals {
+    console: ConsoleSession,
+    saved: [Option<libc::sigaction>; COMMAND_SIGNALS.len()],
+    guard: SigtermGuard,
+}
+
+impl CommandSignals {
+    pub(crate) fn install(console: &ConsoleSession) -> Self {
+        // The guard publishes the signal owner the handler checks.
+        let guard = SigtermGuard::install(console);
+        let saved = COMMAND_SIGNALS.map(|signum| {
+            let installed = signal_action(signum, None).and_then(|original| {
+                if original.sa_sigaction == libc::SIG_IGN {
+                    return Ok(None);
+                }
+                signal_action(signum, Some(&handler_action(command_handler)))?;
+                Ok(Some(original))
+            });
+            installed.unwrap_or_else(|error| {
+                warn_signal_action(console, signum, &error);
+                None
+            })
+        });
+        Self {
+            console: console.clone(),
+            saved,
+            guard,
+        }
+    }
+
+    pub(crate) fn guard(&self) -> &SigtermGuard {
+        &self.guard
+    }
+
+    /// Before the spawn: a repeated signal no longer kills brokkr, since the
+    /// command can already run while the spawn call has yet to return.
+    pub(crate) fn before_launch(&self) {
+        never_escalate();
+    }
+
+    pub(crate) fn launched(&self) {
+        ABSORB_HANGUP.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for CommandSignals {
+    fn drop(&mut self) {
+        for (signum, saved) in COMMAND_SIGNALS.into_iter().zip(&self.saved) {
+            if let Some(action) = saved
+                && let Err(error) = signal_action(signum, Some(action))
+            {
+                warn_signal_action(&self.console, signum, &error);
+            }
+        }
+    }
+}
+
 /// Process-group isolation that can only be selected while a shutdown guard is
 /// in scope. A grouped child leaves the parent's terminal process group, so
 /// the guard is the proof that brokkr will bridge terminal and `brokkr kill`

@@ -47,6 +47,7 @@ pub(crate) enum StdoutPolicy {
     Reserved,
     InstallNames,
     DepsJson,
+    LockData,
 }
 
 macro_rules! worktree_policy {
@@ -110,7 +111,7 @@ Env => ("env", Visibility::Any, Required, None, false, Some(RunLogKind::Shared),
 Results => ("results", Visibility::Any, Required, None, true, None, &[]; Reserved),
 Sidecar => ("sidecar", Visibility::Any, Required, None, true, None, &[]; Reserved),
 Clean => ("clean", Visibility::Any, Required, Blocking, false, Some(RunLogKind::Shared), &["cargo"]; Console),
-Lock => ("lock", Visibility::Any, None, None, true, None, &[]; Console),
+Lock => ("lock", Visibility::Any, None, None, true, None, &[]; LockData),
 Strays => ("strays", Visibility::Any, None, None, true, None, &[]; Console),
 Guard => ("guard", Visibility::Any, None, None, true, None, &[]; Console),
 Fstrim => ("fstrim", Visibility::Any, Optional, Blocking, false, Some(RunLogKind::Shared), &[]; Console),
@@ -162,6 +163,11 @@ impl CommandSpec {
             StdoutPolicy::DepsJson => {
                 matches!(command, Command::Deps(super::DepsCmd { json: true, .. }))
             }
+            // The JSON object, or the output of the command `lock run` runs.
+            StdoutPolicy::LockData => matches!(
+                command,
+                Command::Lock(lock) if lock.json || lock.action.is_some()
+            ),
         }
     }
 

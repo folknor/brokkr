@@ -26,6 +26,7 @@ The `docs/` files are also compiled into the binary as `brokkr man <topic>` (bar
 - `docs/commands/test.md`, `clippy.md`, `deps.md`, `crit.md`, `run.md` (also `build`, `install`), `serve.md`, `clean.md`, `results.md` - those commands.
 - `docs/commands/stack.md` - `brokkr stack`: development stacks up, restarted and down, the grouped listing.
 - `reference/stack.md` - how stacks are built: plan digest, the per-user state, the operations, ownership, the CLI. Read before changing `src/stack.rs` or `src/stack/`.
+- `docs/commands/lock-run.md` - `brokkr lock run`: any command under the global lock, its exit statuses, stopping it. Read before changing `src/lock_run.rs`.
 - `docs/commands/fstrim.md` - `brokkr fstrim`: sync and trim under the lock, and the root-owned `brokkr-fstrim` helper it runs. Read before changing `src/fstrim.rs` or `src/bin/fstrim_helper.rs`.
 - `docs/commands/bench.md` - `brokkr bench NAME`: running a script bench, its builtins, what a run stores.
 - `docs/commands/measure.md` - the sidecar profiler, the marker FIFO and `brokkr sidecar`.
@@ -66,7 +67,7 @@ A workspace rooted at the `brokkr` package: the `brokkr` binary, plus the `brokk
 - `env` - host facts, tool versions, datasets, and brokkr's own store sizes.
 - `wc [threshold]` - tracked `.rs` files over `threshold` lines (default 800).
 - `history` - global command history.
-- `lock`, `strays [--kill]`, `guard [--install|--remove]`, `kill [--hard] [--project NAME | --all]` - lock status and queue, process hygiene, and stopping this project's commands (another project's only when named).
+- `lock [--json]`, `lock run -- COMMAND`, `strays [--kill]`, `guard [--install|--remove]`, `kill [--hard] [--project NAME | --all]` - lock status and queue, process hygiene, and stopping this project's commands (another project's only when named).
 - `fstrim [PATH...]` - sync and trim filesystems under the lock, through the installed helper.
 - `sidecar <uuid>` - sidecar profiler data.
 - `fmt` - `cargo fmt` wrapper, locked only when the tree has a policy or interrupted edit to apply or recover.

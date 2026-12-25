@@ -235,6 +235,12 @@ fn run_cli(console: &ConsoleSession) {
         ));
     }
     if let Err(error) = home {
+        let error = match &cli.command {
+            Command::Lock(cli::LockCmd {
+                action: Some(_), ..
+            }) => crate::lock_run::refuse(console, error),
+            _ => error,
+        };
         ProcessVerdict::from_error(&error).finish(console);
         return;
     }
@@ -258,7 +264,7 @@ fn run_cli(console: &ConsoleSession) {
             Command::History(_)
                 | Command::CheckHistory(_)
                 | Command::Clean(cli::CleanCmd { dry_run: true, .. })
-                | Command::Lock
+                | Command::Lock(cli::LockCmd { action: None, .. })
                 | Command::Kill(_)
                 | Command::Guard(cli::GuardCmd {
                     install: false,
@@ -1248,6 +1254,9 @@ mod tests {
             (&["deps", "pkg"][..], false),
             (&["install", "--names"][..], true),
             (&["install"][..], false),
+            (&["lock"][..], false),
+            (&["lock", "--json"][..], true),
+            (&["lock", "run", "--", "sh", "-c", "true"][..], true),
         ] {
             let parsed = Cli::try_parse_from(["brokkr"].into_iter().chain(args.iter().copied()));
             let id = cli::CommandId::from_name(args[0]);

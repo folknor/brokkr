@@ -47,6 +47,15 @@ pub(super) fn run(
         }
         require_detection(detection)?;
     }
+    // Takes the lock itself: its command is no project's, so none of the
+    // project state, run log or tree policy below applies.
+    if let Command::Lock(cli::LockCmd {
+        action: Some(cli::LockAction::Run(command)),
+        ..
+    }) = &cli.command
+    {
+        return crate::lock_run::cmd_lock_run(console, &command.argv, detection);
+    }
     // Before project state, the run log, the lock or tree policy, so none of
     // them can mask the refusal and the empty listing needs no Cargo metadata.
     if let Some(answer) = install_opt_out(&cli.command, detection.map(|d| &d.config)) {
@@ -190,7 +199,8 @@ pub(super) fn run(
             sections,
             full,
         }) => run_man(console, topic.as_deref(), sections, *full, detection),
-        Command::Lock => cmd_lock(console),
+        Command::Lock(cli::LockCmd { json: true, .. }) => crate::lock_cmd::cmd_lock_json(console),
+        Command::Lock(_) => cmd_lock(console),
         Command::CheckHistory(query) => {
             let root = state_root
                 .ok_or_else(|| DevError::Internal("check history resolves a state root".into()))?;
@@ -540,7 +550,7 @@ fn run_project(
     let build_root = detection.build_root.as_path();
 
     match command {
-        Command::Lock
+        Command::Lock(_)
         | Command::Kill(_)
         | Command::Strays(_)
         | Command::Guard(_)

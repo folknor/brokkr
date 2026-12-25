@@ -890,6 +890,10 @@ pub(crate) struct ChildOptions {
     /// Keep the exited leader unreaped through drain settling so the group
     /// can still be killed safely afterwards, even without group pidfds.
     pub cleanup_group_on_exit: bool,
+    /// On a stop, send SIGTERM once and keep waiting without a deadline. The
+    /// ending is then the child's own, never [`Ending::Interrupted`]
+    /// (`brokkr lock run`, whose command decides what a stop may cut short).
+    pub stop_waits: bool,
 }
 
 impl ChildOptions {
@@ -901,6 +905,7 @@ impl ChildOptions {
         stop_grace: None,
         sigterm_leader_only: false,
         cleanup_group_on_exit: false,
+        stop_waits: false,
     };
 
     pub(crate) const CARGO: Self = Self {
@@ -1045,6 +1050,7 @@ pub(crate) fn supervise_child_with_stdout(
     let mut exit_at = None;
     let mut observed_child = false;
     let mut keep_group_leader = options.cleanup_group_on_exit;
+    let mut stop_forwarded = false;
 
     #[allow(unused_assignments)] // every ending path stamps its observation time
     let mut child_elapsed = None;
@@ -1072,7 +1078,12 @@ pub(crate) fn supervise_child_with_stdout(
             break Some(ending);
         }
 
-        if crate::shutdown::should_unwind() {
+        if options.stop_waits {
+            if !stop_forwarded && crate::shutdown::should_unwind() {
+                stop_forwarded = true;
+                forward_stop(console, child_pid, label, (isolation, group_fd.as_ref()));
+            }
+        } else if crate::shutdown::should_unwind() {
             let ending = terminate_and_wait(
                 console,
                 &mut child,
@@ -1597,6 +1608,28 @@ fn forward_sigterm(
     }
 }
 
+/// Pass a stop on to a child that decides for itself when to end. The caller
+/// has not reaped it, so its PID is still its own. SIGCONT follows, since a
+/// group stopped by a terminal read would never act on the SIGTERM.
+fn forward_stop(
+    console: &ConsoleSession,
+    pid: u32,
+    label: &str,
+    (isolation, pidfd): Signalling<'_>,
+) {
+    for signal in [libc::SIGTERM, libc::SIGCONT] {
+        if isolation.is_process_group() {
+            signal_owned_group(console, pid, pidfd, signal);
+        } else {
+            let sent = crate::process::signal_pid(pid, signal);
+            child_wait::report_signal(console, "PID", pid, signal, sent);
+        }
+    }
+    console.lock_msg(&format!(
+        "stop requested: sent SIGTERM to {label} and waiting for it to exit"
+    ));
+}
+
 fn signal_owned_group(
     console: &ConsoleSession,
     pid: u32,
@@ -1866,6 +1899,56 @@ pub(crate) fn run_passthrough_observed(
     );
     drop(registration);
     Ok((run.ending, run.elapsed))
+}
+
+/// Run the command of `brokkr lock run` in its own group with inherited
+/// streams, until it exits by itself. What is left of the group then is
+/// killed before this returns, so while the caller still holds the lock.
+pub(crate) fn run_lock_command(
+    console: &ConsoleSession,
+    program: &crate::process::spawn::AbsoluteExecutable,
+    args: &[&str],
+    dir: &Path,
+    label: &str,
+    lock: &LockGuard,
+    signals: &crate::shutdown::CommandSignals,
+) -> Result<Ending, crate::process::spawn::ExactSpawnError> {
+    use crate::process::spawn::{self, ChildPolicy, ExactSpawnError, FullEnv};
+
+    let isolation = ChildIsolation::ProcessGroup(signals.guard());
+    let mut command = ChildPolicy::plain()
+        .exact(
+            console,
+            program,
+            args,
+            Some(dir),
+            &[],
+            FullEnv::inherited(),
+            isolation,
+        )
+        .map_err(ExactSpawnError::Setup)?;
+    command.die_with_parent();
+    signals.before_launch();
+    let start = Instant::now();
+    let child = spawn::spawn_exact(console, command)?;
+    signals.launched();
+    let registration = lock.register_child(console, child.id());
+    let run = supervise_child(
+        console,
+        child,
+        label,
+        start,
+        ChildLimit::None,
+        isolation,
+        ChildOptions {
+            cleanup_group_on_exit: true,
+            stop_waits: true,
+            ..ChildOptions::DEFAULT
+        },
+        |_| None,
+    );
+    drop(registration);
+    Ok(run.ending)
 }
 
 fn passthrough(

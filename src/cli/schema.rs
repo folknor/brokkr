@@ -356,9 +356,14 @@ In depth: `brokkr man measure`.",
     /// In depth: `brokkr man clean`.
     #[command(display_order = 5)]
     Clean(CleanCmd),
-    /// Show lock status (who holds the benchmark lock)
+    /// Show lock status, or run any command under the lock (`lock run -- COMMAND`)
+    ///
+    /// Bare lists the holder, its processes, the queue and the live serves.
+    /// `--json` prints the holder and the queue as one JSON object.
+    ///
+    /// In depth: `brokkr man lock-run`, and `brokkr man hygiene lock`.
     #[command(display_order = 6)]
-    Lock,
+    Lock(LockCmd),
     /// List eligible cargo-family processes running outside brokkr (--kill reaps them)
     #[command(
         display_order = 6,
@@ -1597,6 +1602,38 @@ pub(crate) struct GuardCmd {
     /// Remove the guard's build.rustc-wrapper entry.
     #[arg(long)]
     pub(crate) remove: bool,
+}
+
+// `brokkr lock`'s arguments; see `Command::Lock`.
+#[derive(Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub(crate) struct LockCmd {
+    /// Print the holder and the queue as one JSON object on stdout.
+    #[arg(long)]
+    pub(crate) json: bool,
+    #[command(subcommand)]
+    pub(crate) action: Option<LockAction>,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum LockAction {
+    /// Wait for the lock, then run COMMAND and hold the lock until it exits.
+    ///
+    /// COMMAND keeps brokkr's stdin, stdout and stderr, and brokkr's own
+    /// lines go to stderr. brokkr exits with COMMAND's status, 128+N when
+    /// signal N killed it, 125 when brokkr failed or was stopped before
+    /// COMMAND started, 126 when COMMAND could not be executed and 127 when
+    /// it was not found.
+    ///
+    /// In depth: `brokkr man lock-run`.
+    Run(LockRunCmd),
+}
+
+#[derive(Args)]
+pub(crate) struct LockRunCmd {
+    /// The command and its arguments, after `--`.
+    #[arg(last = true, required = true, value_name = "COMMAND")]
+    pub(crate) argv: Vec<String>,
 }
 
 // `brokkr kill`'s arguments; see `Command::Kill`.

@@ -28,6 +28,71 @@ pub(crate) fn cmd_lock(console: &ConsoleSession) -> Result<(), DevError> {
     holder
 }
 
+/// `brokkr lock --json`: the holder and the queue as one object on stdout.
+/// A held lock whose holder's record cannot be read is `held` with a null
+/// holder, never `free`, and a probe that fails prints no object at all.
+pub(crate) fn cmd_lock_json(console: &ConsoleSession) -> Result<(), DevError> {
+    let holder = read_holder()?;
+    let queue = match lockfile::queue_dir()? {
+        Some(directory) => lockfile::queue::list(&directory.fd_path()).map_err(|e| {
+            DevError::Lock(LockError::from(format!("cannot read the lock queue: {e}")))
+        })?,
+        None => Vec::new(),
+    };
+    let held = holder
+        .as_ref()
+        .and_then(|info| match crate::lock_service::request_status(info) {
+            crate::lock_service::Reply::Status(status) => Some(status.held),
+            _ => None,
+        });
+    let report = lock_json(holder.as_ref(), held, &queue, SystemTime::now());
+    console.try_data_stdout(&report.to_string())?;
+    Ok(())
+}
+
+fn lock_json(
+    holder: Option<&lockfile::LockInfo>,
+    held: Option<Duration>,
+    queue: &[lockfile::queue::Entry],
+    now: SystemTime,
+) -> serde_json::Value {
+    let identity = |identity: &Identity| {
+        serde_json::json!({
+            "project": identity.scope.project,
+            "command": identity.command,
+            "args": identity.args,
+            "root": identity.scope.root.to_string_lossy(),
+        })
+    };
+    let holder_json = holder.filter(|info| info.pid() != 0).map(|info| {
+        let mut value = identity(&info.identity);
+        value["draining"] = info.draining.into();
+        value["held_s"] = held.map(|held| held.as_secs()).into();
+        value
+    });
+    let queue: Vec<_> = queue
+        .iter()
+        .map(|entry| {
+            let waiter = entry.record.as_ref().ok().map(|record| {
+                let mut value = identity(&record.identity);
+                value["waiting_s"] = wait_duration(record.joined, now)
+                    .map(|waited| waited.as_secs())
+                    .into();
+                value
+            });
+            serde_json::json!({
+                "cancelled": entry.standing == lockfile::queue::Standing::Cancelling,
+                "waiter": waiter,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "state": if holder.is_some() { "held" } else { "free" },
+        "holder": holder_json,
+        "queue": queue,
+    })
+}
+
 /// What a holder or a queued command was asked to do, as `brokkr lock` and
 /// `brokkr kill` name it: the project key and the invocation, or the
 /// invocation marked as having no `brokkr.toml`. The invocation is spelled as
@@ -1442,6 +1507,29 @@ mod tests {
         assert_eq!(wait_duration(11, now), None);
         assert_eq!(wait_duration(0, now), None);
         assert_eq!(wait_duration(1, UNIX_EPOCH - Duration::from_secs(1)), None);
+    }
+
+    /// A lock whose holder cannot be read must not read as free, and an
+    /// unreadable waiter still counts.
+    #[test]
+    fn the_json_report_keeps_unreadable_records_apart_from_absent_ones() {
+        use super::{lock_json, lockfile};
+        let free = lock_json(None, None, &[], UNIX_EPOCH);
+        assert_eq!(free["state"], "free");
+        assert!(free["holder"].is_null());
+
+        let unreadable = lockfile::LockInfo::default();
+        let entry = lockfile::queue::Entry {
+            token: brokkr_lock::RunToken::parse("0123456789abcdef0123456789abcdef")
+                .unwrap_or_else(|| panic!("a well-formed token")),
+            standing: lockfile::queue::Standing::Waiting,
+            record: Err("unreadable".into()),
+        };
+        let held = lock_json(Some(&unreadable), None, &[entry], UNIX_EPOCH);
+        assert_eq!(held["state"], "held");
+        assert!(held["holder"].is_null());
+        assert_eq!(held["queue"][0]["cancelled"], false);
+        assert!(held["queue"][0]["waiter"].is_null());
     }
 
     #[test]
