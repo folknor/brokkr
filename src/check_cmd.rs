@@ -150,7 +150,7 @@ mod watchdog;
 pub(crate) use watchdog::{
     CHECK_CEILING, CheckWatchdog, WATCHDOG_EXIT_CODE, WATCHDOG_POLICIES, WatchdogDeadline,
     close_run_journal, current_phase, enter_phase, first_cfg_reading_notice,
-    first_rustdoc_guess_notice, watchdog_fired,
+    first_rustdoc_guess_notice,
 };
 use watchdog::{CheckRun, active_check_run, phase_elapsed, phase_time_left};
 mod report;

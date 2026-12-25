@@ -102,26 +102,6 @@ From check-core:
 
 Put effective target selection on the resolution request, including a distinct case for a resolution selecting no runnable targets. Preserve the no-widening rule when Cargo would otherwise default to all tests. Exercise the two-target example on serial and direct lanes, plus a bin-only sibling and a forwarded library selector.
 
-## CHK-005 - Phase expiry can disappear between polls
-
-Reported from: check-core, check-lanes.
-
-**Medium.** Time ceilings in `docs/commands/check.hygiene.md` give each phase its own bound and assign exit 124 to a ceiling stop.
-
-`watchdog::wait_for_check_deadline` polls at one-second intervals. Suppose a phase has 100 ms left at a poll and finishes 200 ms later. `PhaseGuard::drop` calls `CheckRun::leave_phase`, which clears the clock when no expiry bit has been published. It never checks the time. The next poll sees an empty clock or a new phase. Even the final foreground `seal_verdict` can only recover a still-visible deadline. A check below its whole-run ceiling can pass despite the phase overrun. Worker starvation extends the window beyond one poll.
-
-The standalone Clippy path also reads only `watchdog_fired()`, then prints its result while the worker is still armed. A worker publishing expiry during that output can print a ceiling failure alongside a clean verdict. Drop calls `finish` and discards the published deadline. The early returns during planning bypass the check entirely. The command also lacks the final cooperative shutdown sample used by `cmd_check` and `test_cmd::run`, so a signal after the last child returns can leave a clean result.
-
-Close or replace a phase atomically with an expiry check against its outgoing clock. Seal the standalone verdict on every return path before result output. Test with the existing injected clock, including a deadline crossed between polls and a worker publishing as the foreground finishes.
-
-From check-lanes:
-
-**Claim.** docs/commands/check.hygiene.md gives each phase a ceiling and makes expiry decisive. The reference describes expiry as surviving phase teardown.
-
-**Path.** watchdog.rs wait_for_check_deadline parks for CHECK_CLOCK_POLL (one second). Suppose the last poll precedes the test deadline by 300 ms and the phase returns 100 ms after its 15 minutes, still within the whole-run limit. PhaseGuard::drop calls leave_phase, which clears the phase word whenever STOP_MASK is clear. It never samples the time. The next poll and seal_verdict have lost the deadline. Even a watchdog that has computed expiry can lose the compare_exchange to teardown and retry against an empty clock. enter_phase_with_clock can similarly replace a due clock, and finish disarms before clearing it. A delayed watchdog thread makes the lost interval longer than a poll.
-
-**Correction and check.** Make phase close, replacement and final disarm evaluate the outgoing deadline in the same atomic transition that retires it. Preserve the expired phase and wake the watchdog. Use the existing injected timing approach to close immediately before, at and after expiry without an intervening poll, then enter another phase and seal. Only the first case should pass.
-
 ## CHK-006 - Rustdoc stamps the ambient target directory for a shared sweep with a different target root
 
 Reported from: check-core.
@@ -178,22 +158,6 @@ In `concurrency::run_grouped`, a chain observing shutdown before calling `work` 
 
 Carry cancellation separately from attempted job results, or mark reach at closure entry. Check the trailer against a list of actual closure entries, including a closure that itself returns Interrupted.
 
-## CHK-012 - The missing-bin waiver accepts unrelated stderr
-
-Reported from: check-core.
-
-**Medium.** Member check's zero-target refusal in `docs/commands/check.test-lanes.md` requires Cargo's own named required-features refusal and says anything else fails closed.
-
-`member_check::probe_missing_bin` accepts any failed process with no parsed stdout errors and the two independent stderr substrings `requires the features` and the backtick-quoted bin name. No Cargo error header, target kind, common block or normal exit is required. A tool emitting a warning mentioning the bin and a separate message about a feature requirement, then failing for another reason, is enough. For a deterministic fixture, supply a successful initial stream with a library but no bin, then a failing probe with stderr lines "warning: inspecting `tool`" and "error: helper requires the features database". This returns Ineligible. The library keeps the all-waived check from firing, so the phase can go green without proving why tool was absent.
-
-Recognize the specific Cargo refusal as one diagnostic, with the expected bin in its target position, and reject unrelated failure endings. Include a genuine required-features case and the two-line counterexample. Separately, `member_counts` counts every declared expected bin even after waivers. A library and one waived bin still produce an ok summary counting one bin. When all members are skipped by configuration, the empty admission line blames `-p` even when none was supplied.
-
-## CHK-013 - The zero-test warning misstates what ran
-
-Reported from: check-core.
-
-**Low.** Usage in `docs/commands/check.md` reserves the zero-test spot-check warning for hand-typed package scope. `report::EmptyUnit::of` uses `resolution.is_some() || matches!(selection, Selection::Override { .. })`. A configured package-mode serial sweep with an empty lib harness passes a resolution and `Selection::Explicit`, so it warns on an unscoped run. The fixed text also claims Clippy passed when a partial profile skipped Clippy, and says doctests are excluded even when they were enabled. Use selection provenance and actual phase facts. Test an unscoped package-mode sweep and a scoped partial profile skipping Clippy.
-
 ## CHK-014 - Quarantine specificity ignores package scope
 
 Reported from: check-core.
@@ -211,22 +175,6 @@ There is also a documentation conflict independent of overlap. The quarantine se
 Reported from: check-core.
 
 **Documentation.** The `test_exclude_packages` description in `docs/brokkr.toml.sweeps.md` says Clippy still runs workspace-wide. `Selection::configured` returns Bare outside the test phase when packages is empty. No workspace flag is emitted. In a workspace with default members a and b, another member c and a test exclusion of b, tests select a and c but Clippy selects only a. An independent c can be tested without being linted. The same default-members qualification is missing in the virtual-workspace description of `docs/commands/clippy.md`. The check command guide and reference describe the actual bare selection correctly. Correct the wording without changing existing sweep semantics.
-
-## CHK-017 - An all-ignored isolated sweep passes without starting a test
-
-Reported from: check-lanes.
-
-**Claim.** docs/commands/check.md explicitly permits all-ignored units on serial and nextest and requires parallel and process-isolated lanes to refuse a selection with nothing to run. The diagnostic in isolate.rs makes the same promise.
-
-**Path.** Give a process-isolated profile one integration test marked #[ignore], leave include_ignored off and use no filters. prepare/listing.rs keeps its name in selected and also puts it in ignored. In isolate.rs, run_isolated_sweep constructs cases from selected. plan_runnable clones all those cases and checks only whether the vector is empty. The launch loop skips the one case, leaving failed and ran both zero. The success branch records zero passed, one ignored and returns Ok(true). There is no missing expected execution to rescue the verdict. prepare_profile put the name in ignored_selected.
-
-**Correction and check.** Partition the cases before deciding whether there is work. Keep the SKIP roll-call, but require a nonempty executing partition. Test the all-ignored example, a qualified skip removing the last ordinary case, and the same inputs with include_ignored enabled.
-
-## CHK-018 - An isolated test that reports itself ignored counts as a pass
-
-Reported from: check-lanes.
-
-There is a second false pass in the same loop. run_one_isolated_test explicitly accepts TestResult::Ignored as a pass for a case it actually launched, prints PASS and increments the passed total by counting launches minus pre-launch skips. A custom harness can list an ordinary case and then report it ignored in a complete, successful suite. The runtime recorder excludes that terminal from observed executions. A complete claim can catch the discrepancy later, but the lane already reports a pass. Require Ok for the selected name and take its own duration, instead of completed.first().
 
 ## CHK-019 - Nextest can silently omit or replace a configured host runner
 
@@ -329,3 +277,15 @@ Reported from: check-lanes.
 Reported from: check-lanes.
 
 **Unreachable serialization warning.** For budget greater than one, two positive weights cannot each take the whole budget under allocate's proportional floor division. With no history the parallel caller has already removed empty name lists. With history every weight is at least one. The count cap only reduces claims. warn_serialized_claims therefore cannot diagnose actual serialization under ordinary inputs. Measuring overlap from the start and finish intervals would expose it, including the admission race in CHK-023.
+
+## CHK-031 - The isolated lane passes a dash-prefixed test name as an option
+
+Reported from: a reviewer.
+
+`isolated_args` in `src/check_cmd/isolate.rs` puts the test name before libtest's `--`. A custom harness test whose name starts with `-` is then read as an option on the process-isolated lane. From reading, the likely result is a failed test, not a false pass. `brokkr test` had the same problem, and `append_selection` in `src/test_cmd/plan.rs` now places such names after the separator.
+
+## CHK-032 - A lint inside a macro expansion is reported at the standard library
+
+Reported from: a green agent, observed in a real run.
+
+Clippy's `cloned_ref_to_slice_refs` fired on an argument inside `assert_eq!` in `src/worktree.rs`. `brokkr check` printed its location as `rust/library/core/src/macros/mod.rs:45:24`, with no pointer to the calling line, so the site had to be found by searching the source. When the primary span is inside a macro expansion outside the workspace, the line should name the workspace call site from the span's expansion.

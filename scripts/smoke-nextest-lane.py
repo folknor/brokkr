@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Smoke test: the `harness = "nextest"` check lane (brokkr-owned config).
 
-Generates a throwaway workspace under scratch/nextest-lane-smoke and drives
+Generates a throwaway workspace under scratch/nextest-lane-smoke.* and drives
 `brokkr check` through these scenarios:
 
 1. green: a passing suite, the sweep's `skip` filter honoured -> exit 0;
@@ -23,18 +23,17 @@ Usage, from the brokkr repo root:
 
     python3 scripts/smoke-nextest-lane.py [path-to-brokkr]
 
-Defaults to target/debug/brokkr. The generated directory is left behind for
-inspection; it is disposable and regenerated on every run.
+Defaults to target/debug/brokkr. Each run generates its own directory. A
+passing run removes it; a failed or interrupted one leaves it for inspection.
 """
 
-import pathlib
 import shutil
 import subprocess
 import sys
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-SMOKE = ROOT / "scratch" / "nextest-lane-smoke"
-BROKKR = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "target" / "debug" / "brokkr"
+# Importing the shared fixture must not leave a __pycache__ in the checkout.
+sys.dont_write_bytecode = True
+from smoke_fixture import finish, setup
 
 FILES = {
     # `crate-type = ["rlib", ...]` on purpose: cargo then reports the lib
@@ -194,15 +193,12 @@ def run_check() -> int:
 
 
 def main() -> int:
-    if not BROKKR.is_file():
-        print(f"smoke: brokkr binary not found at {BROKKR}", file=sys.stderr)
-        return 2
-    shutil.rmtree(SMOKE, ignore_errors=True)
+    global BROKKR, SMOKE
+    BROKKR, SMOKE = setup("nextest-lane", "debug")
     for rel, content in FILES.items():
         path = SMOKE / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content)
-    subprocess.run(["git", "init", "-q"], cwd=SMOKE, check=True)
     subprocess.run(["git", "add", "-A"], cwd=SMOKE, check=True)
 
     fail = 0
@@ -291,4 +287,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    code = main()
+    finish(SMOKE, code)

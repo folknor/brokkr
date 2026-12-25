@@ -48,59 +48,6 @@ and the equivalent of `process::ProcDirectory::open_local` for the collector
 root. Exercise a two-entry `NSpid` with a readable `/proc/self/exe`. Expect
 the existing unavailable-shim policy and unavailable root evidence.
 
-## TST-002 - A doc-only filter can become a Cargo flag and run unrelated tests
-
-Reported from: test-runner.
-
-`docs/commands/test.md` promises substring matching within the selected
-package and a failing exit when no sweep matches. Consider a doc-only sweep,
-a package with passing doctests and no name containing `--offline`, and
-`brokkr test -p pkg --sweep docs -- --offline`. Clap's separator makes the
-last token the positional name. `cli::validation::validate_test_name` accepts
-it because it is nonblank.
-
-`test_cmd/plan.rs::test_argv` places the name immediately after `--doc`,
-before Cargo's separator, and skips the filter when copying the libtest
-arguments. The command now contains `--doc --offline -- ...`. Cargo consumes
-the option and rustdoc gets no name filter. `run_iteration` gives this run
-`listed: None`. Passing doctests therefore produce PASS for the nonexistent
-name. This also changes Cargo's behavior during the build.
-
-The direct path has the same loss of type information. After matching,
-`direct_libtest_args` hands the name to `LibtestArgs::from_argv`, which
-classifies a leading dash as an option. A custom framework listing a name
-such as `--exact-case` can reach this even under a normal filter `case` with
-`--timeout`. Discovery comparison comes too late to constrain what ran.
-
-Carry the filter as a positional value through construction. Use the
-libtest end-of-options boundary for option-shaped names, including in the
-arguments forwarded through Cargo. Verify that an unmatched option-shaped
-name cannot run all doctests.
-
-## TST-003 - A focused harness can report every selected test ignored and get PASS
-
-Reported from: test-runner.
-
-`docs/commands/test.md` says the command runs matches including ignored
-tests and requires custom frameworks to account for the selection. The
-runner already distinguishes a start followed by `ignored` from execution
-in `TestTracker::observe_result`.
-
-Take a harness retaining `harness = true` that implements JSON discovery
-but does not honor `--include-ignored`. Have it list one test, then emit a
-suite of one, start the listed name, report it ignored, summarize zero passed,
-zero failed and one ignored, and exit 0. All records are valid. In
-`test_runner/outcome.rs`, `lane_verdict` accepts the complete stream,
-`terminal_names` includes ignored results and `terminal_count` is one.
-In `test_cmd/verdict.rs::run_one`, `discovery_mismatch` compares only the
-names and the zero-match branch is bypassed. The footer says PASS even
-though no test body ran. A mixture of executed and ignored matches hides
-the skipped subset too. The exact one-test form has the same problem.
-
-Make focused reconciliation check each selected name's disposition against
-the requested ignore mode. Keep ordinary check lanes that deliberately skip
-ignored tests separate. Test both an all-ignored and a mixed response.
-
 ## TST-004 - A late result can erase a deadline before the watchdog observes it
 
 Reported from: test-runner.

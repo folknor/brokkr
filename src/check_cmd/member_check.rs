@@ -455,6 +455,36 @@ enum BinVerdict {
     Failed,
 }
 
+/// Cargo refuses target selection before compiling. Match its complete
+/// error line and allow only its feature hint after it. Earlier warnings
+/// can precede the refusal, but another error makes the failure ambiguous.
+/// `CARGO_TERM_COLOR=always` colors the captured stream too.
+fn required_features_refusal(code: Option<i32>, stderr: &str, bin: &str) -> bool {
+    if code != Some(101) {
+        return false;
+    }
+    let mut lines = stderr.lines().map(crate::test_runner::strip_ansi);
+    let Some(error) = lines.find(|line| line.starts_with("error")) else {
+        return false;
+    };
+    let Some((package, features)) = error
+        .strip_prefix(&format!("error: target `{bin}` in package `"))
+        .and_then(|rest| rest.split_once("` requires the features: "))
+    else {
+        return false;
+    };
+    if package.is_empty() || package.contains('`') || features.trim().is_empty() {
+        return false;
+    }
+    let mut tail = lines.filter(|line| !line.trim().is_empty());
+    let Some(hint) = tail.next() else {
+        return true;
+    };
+    hint.starts_with("Consider enabling them by passing, e.g., `--features=\"")
+        && hint.ends_with("\"`")
+        && tail.next().is_none()
+}
+
 /// Ask cargo whether a missing bin was ineligible or simply not built.
 ///
 /// WHY AN ORACLE RATHER THAN A MODEL. The obvious fix for "the phase
@@ -516,13 +546,7 @@ fn probe_missing_bin(
     let events = cargo_json::parse_cargo_diagnostics(console, &stdout);
     let errors: Vec<_> = events.iter().filter(|d| d.is_error()).collect();
 
-    // Cargo reports missing required features in stderr without a structured
-    // target-selection reason. Require the probed bin's name and the known
-    // refusal text. If cargo rephrases it, the bin fails closed.
-    if errors.is_empty()
-        && stderr.contains("requires the features")
-        && stderr.contains(&format!("`{bin}`"))
-    {
+    if errors.is_empty() && required_features_refusal(captured.code(), &stderr, bin) {
         return Ok(BinVerdict::Ineligible);
     }
 
@@ -549,10 +573,9 @@ fn report_errors(console: &ConsoleSession, package: &str, errors: &[&Diagnostic]
     console.error(msg.trim_end());
 }
 
-/// Check one member under its own package-mode resolve. Returns whether it
-/// passed; failures are already reported, attributed to this member. `Err`
-/// is reserved for the unsupported-toolchain refusal, which would repeat
-/// identically for every remaining member.
+/// Check one member under its own package-mode resolve. Returns the waived bin
+/// count on success and `None` after reporting a member failure. Only an
+/// unsupported toolchain returns `Err`, since it affects every member.
 #[allow(
     clippy::too_many_lines,
     reason = "Keep package outcomes and binary follow-up probes together."
@@ -565,7 +588,7 @@ fn check_one_member(
     allow_args: &[String],
     env_refs: &[(&str, &str)],
     commands: bool,
-) -> Result<bool, DevError> {
+) -> Result<Option<usize>, DevError> {
     // The running status names the member in flight, so a watchdog report
     // attributes a timeout to it.
     console.status(&format!("member-check {}", member.name));
@@ -577,7 +600,7 @@ fn check_one_member(
              checked. Add it to [member_check] skip with a reason.",
             member.name
         ));
-        return Ok(false);
+        return Ok(None);
     }
     let args = member_check_args(&member.name, &member.selectors(), profile, allow_args);
     let command = output::CommandLine::cargo(project_root, &args)
@@ -626,7 +649,7 @@ fn check_one_member(
             ));
         }
         explain_lost_features(console, project_root, &member.name, env_refs, commands);
-        return Ok(false);
+        return Ok(None);
     }
 
     // A target absent from the stream is not yet a failure and not yet a
@@ -663,7 +686,7 @@ fn check_one_member(
         }
     }
     if !ok {
-        return Ok(false);
+        return Ok(None);
     }
     if waived.len() == member.expected.len() {
         // THE ZERO-TARGET REFUSAL, in its surviving form. Waiving bins one
@@ -675,7 +698,7 @@ fn check_one_member(
             member.name,
             waived.join(", "),
         ));
-        return Ok(false);
+        return Ok(None);
     }
     if !waived.is_empty() {
         // Reported, not silent: a bin cargo declined to build is a bin this
@@ -688,11 +711,11 @@ fn check_one_member(
             waived.join(", "),
         ));
     }
-    Ok(true)
+    Ok(Some(waived.len()))
 }
 
 /// Run the member-check phase. `Ok(())` when inapplicable; a visible skip
-/// when `-p` rules every member out.
+/// when configuration or `-p` rules every member out.
 ///
 /// One cargo invocation per member - the batched multi-`-p` form is NOT
 /// equivalent (see the module header) - so every member is checked and
@@ -716,37 +739,18 @@ pub(super) fn run_member_check_phase(
     cargo_line(console, commands, &query.command_line(project_root, &[]));
     let metadata =
         crate::cargo::metadata::load(console, project_root, query, &[], Some(Phase::MemberCheck))?;
-    let workspace: Vec<String> = metadata
-        .packages
-        .iter()
-        .filter(|p| metadata.is_member(&p.id))
-        .map(|p| p.name.clone())
-        .collect();
-    // Implied by `[bin] install`: the install packages are the member set,
-    // resolved before `-p` narrows it so a narrowed run cannot hide a stale
-    // selector.
-    let members = match &cfg.only {
-        Some(InstallMembers::Names(only)) => {
-            if let Some(unknown) = only.iter().find(|p| !workspace.contains(p)) {
-                return Err(DevError::Config(format!(
-                    "[bin] install names '{unknown}', which is not a workspace member"
-                ))
-                .into());
-            }
-            only.clone()
-        }
-        Some(InstallMembers::Selection(bin)) => {
-            crate::runnables::install_member_names(&metadata, bin)?
-        }
-        None => workspace,
-    };
+    let members = member_set(&metadata, cfg.only.as_ref())?;
     let configured = members.len() - cfg.skip.len().min(members.len());
     let (admitted, notes) = admit_members(&members, &cfg.skip, cli)?;
     for note in &notes {
         console.detail(&format!("member-check: {note}"));
     }
     if admitted.is_empty() {
-        console.run_msg("member-check: skipped (-p rules every checked member out)");
+        console.run_msg(if configured == 0 {
+            "member-check: skipped (configuration selects no members)"
+        } else {
+            "member-check: skipped (-p rules every checked member out)"
+        });
         return Ok(());
     }
     let plans = plan_members(&metadata, &admitted, &cfg.targets);
@@ -783,8 +787,9 @@ pub(super) fn run_member_check_phase(
         .collect();
 
     let mut ok = true;
+    let mut waived_bins = 0;
     for plan in &plans {
-        ok &= check_one_member(
+        match check_one_member(
             console,
             project_root,
             plan,
@@ -792,7 +797,10 @@ pub(super) fn run_member_check_phase(
             &allow_args,
             &env_refs,
             commands,
-        )?;
+        )? {
+            Some(count) => waived_bins += count,
+            None => ok = false,
+        }
     }
     if !ok {
         // Each member reports its diagnostics as its build completes.
@@ -807,15 +815,49 @@ pub(super) fn run_member_check_phase(
     );
     console.run_msg(&format!(
         "member-check: ok ({}) in {}",
-        member_counts(&plans, configured, cfg.profile),
+        member_counts(&plans, configured, waived_bins, cfg.profile),
         fmt_wall(phase_elapsed())
     ));
     Ok(())
 }
 
+/// The members the configuration names. Under `[bin] install` the install
+/// packages are the member set, resolved before `-p` narrows it so a narrowed
+/// run cannot hide a stale selector.
+fn member_set(
+    metadata: &crate::cargo::metadata::CargoMetadata,
+    only: Option<&InstallMembers>,
+) -> Result<Vec<String>, DevError> {
+    let workspace: Vec<String> = metadata
+        .packages
+        .iter()
+        .filter(|p| metadata.is_member(&p.id))
+        .map(|p| p.name.clone())
+        .collect();
+    Ok(match only {
+        Some(InstallMembers::Names(only)) => {
+            if let Some(unknown) = only.iter().find(|p| !workspace.contains(p)) {
+                return Err(DevError::Config(format!(
+                    "[bin] install names '{unknown}', which is not a workspace member"
+                )));
+            }
+            only.clone()
+        }
+        Some(InstallMembers::Selection(bin)) => {
+            crate::runnables::install_member_names(metadata, bin)?
+        }
+        None => workspace,
+    })
+}
+
 /// `3 members, 2 libs, 4 bins, dev`, or `1 of 3 members, ...` when `-p`
 /// narrowed the set.
-fn member_counts(plans: &[MemberPlan], configured: usize, profile: MemberProfile) -> String {
+fn member_counts(
+    plans: &[MemberPlan],
+    configured: usize,
+    waived_bins: usize,
+    profile: MemberProfile,
+) -> String {
     let members = if plans.len() < configured {
         format!("{} of {}", plans.len(), output::count(configured, "member"))
     } else {
@@ -835,7 +877,10 @@ fn member_counts(plans: &[MemberPlan], configured: usize, profile: MemberProfile
     format!(
         "{members}, {}, {}, {profile}",
         output::count(count(TargetClass::Lib), TargetClass::Lib.label()),
-        output::count(count(TargetClass::Bin), TargetClass::Bin.label()),
+        output::count(
+            count(TargetClass::Bin) - waived_bins,
+            TargetClass::Bin.label()
+        ),
     )
 }
 
@@ -956,6 +1001,26 @@ mod tests {
     }
 
     #[test]
+    fn only_cargos_named_feature_refusal_waives_a_bin() {
+        let refusal = "error: target `tool` in package `app` requires the features: `database`\n\
+                       Consider enabling them by passing, e.g., `--features=\"database\"`";
+        let accepts = |stderr: &str| required_features_refusal(Some(101), stderr, "tool");
+        assert!(accepts(refusal));
+        assert!(accepts(&refusal.replacen(
+            "error:",
+            "\u{1b}[1m\u{1b}[91merror\u{1b}[0m:",
+            1
+        )));
+        assert!(!accepts(
+            "warning: inspecting `tool`\nerror: helper requires the features database"
+        ));
+        assert!(!accepts(&format!("{refusal}\nerror: unrelated failure")));
+        assert!(!accepts(&refusal.replace("`tool`", "`other`")));
+        assert!(!required_features_refusal(None, refusal, "tool"));
+        assert!(!required_features_refusal(Some(1), refusal, "tool"));
+    }
+
+    #[test]
     fn the_ok_line_counts_classes_and_names_the_profile() {
         let plan = |name: &str, expected: Vec<(TargetClass, String)>| MemberPlan {
             name: name.into(),
@@ -973,11 +1038,15 @@ mod tests {
             plan("b", vec![(TargetClass::Lib, "b".into())]),
         ];
         assert_eq!(
-            member_counts(&plans, 2, MemberProfile::Dev),
+            member_counts(&plans, 2, 0, MemberProfile::Dev),
             "2 members, 2 libs, 1 bin, dev"
         );
         assert_eq!(
-            member_counts(&plans, 3, MemberProfile::Release),
+            member_counts(&plans, 2, 1, MemberProfile::Dev),
+            "2 members, 2 libs, 0 bins, dev"
+        );
+        assert_eq!(
+            member_counts(&plans, 3, 0, MemberProfile::Release),
             "2 of 3 members, 2 libs, 1 bin, release"
         );
     }

@@ -66,6 +66,7 @@ cache is first held against every dataset entry the host configures:
 `pbf`, `osc`, `pmtiles`, `polygon`, each snapshot's `pbf` and `osc`, and
 the plain `path`. A candidate that is the file or directory an input
 reaches, holds one, or lies inside a directory input is kept and named.
+Clean keeps symlinks inside a directory input, including dangling links.
 Clean compares file identity, so a symlinked spelling or a case-folding
 filesystem doesn't hide the overlap. The rule protects the input's data,
 not its spelling: a dataset path that routes through a directory clean
@@ -115,6 +116,7 @@ anything does:
 | `$XDG_DATA_HOME/brokkr/bench.db` | nothing: every attempted run with its evidence, never pruned |
 | `SCRATCH/bench-iterations/` | each script-bench iteration's directory goes with its lease, at its end or, after a crash, once nothing holding its reservation runs; the empty container stays |
 | `$XDG_DATA_HOME/brokkr/sidecar-backups/` | nothing: up to three whole copies of each project root's sidecar.db, in a directory per root whose `origin` file names it, plus the kind-keyed `KIND-sidecar.db`, `.1` and `.2` at the top level; never read or written, never pruned; delete by hand |
+| `~/.brokkr/repairs/` | one backup per file a `brokkr check --fix-gremlins` was rewriting when it was interrupted. The next one in that checkout recovers the file and removes its backup, or names a backup to reconcile by hand (`brokkr man check gremlins`) |
 | `.brokkr/hash_cache`, `hash_cache.lock` | a save keeps at most 4096 entries and 1 MiB, newest records first. A run that only hits the cache does not save |
 | `.brokkr/pbfhogg-capabilities` | not read or written; safe to delete |
 | `.brokkr/worktrees.toml` | cutting a new `--commit` worktree drops the vanished records of that checkout only; nothing else does |
@@ -224,8 +226,9 @@ Scratch removal differs per project:
 - **Pbfhogg outputs**: clean removes the retired commands' known
   bench and hotpath PBF, OSC and diff text outputs, `multi-extract/`, the
   `geocode-DATASET/` dirs for configured datasets, and merged-PBF cache
-  names constructed from configured PBF and OSC entries. Other pbfhogg
-  scratch files survive.
+  names constructed from configured PBF and OSC entries. If a dataset name
+  or OSC key puts a slash or NUL in the output name, clean warns and skips
+  that output. Other pbfhogg scratch files survive.
 - **Pbfhogg gate**: removals of pbfhogg's leftover verify output and scratch
   go through the reservation gate. Clean names, keeps and skips a path a
   reserved child still uses while the rest of the clean goes on, and never
@@ -357,7 +360,10 @@ spare a slot that an outstanding `brokkr serve --commit` generation was
 built in, and warns naming the serve; stop the serve, then purge again. It
 also keeps, with a warning naming the reason, a worktree Git has locked, one
 whose checkout entry is a symlink or not a directory, and one whose checkout
-belongs to another repository, legacy siblings included. Each worktree gets
+belongs to another repository or has a `.git` that doesn't show which one it
+belongs to, such as a standalone repository. This covers legacy siblings too.
+Under the earlier checkout key, clean leaves such a slot out of the count and
+reports an ambiguous `.git` as a scan failure. Each worktree gets
 one line once its fate is known: `removed worktree NAME`, or a warning that
 it was kept and why.
 

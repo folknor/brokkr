@@ -1068,6 +1068,7 @@ mod tests {
                     concat!(
                         "#[cfg_attr(not(test), cfg(any()))] mod only;\n",
                         "#[cfg_attr(not(test), path = \"shipping.rs\")] mod switched;\n",
+                        "#[cfg(test)] #[cfg_attr(test, path = \"alternate\")] mod outer { mod leaf; }\n",
                         "mod ordinary;\n",
                         "#[cfg(test)] const INCLUDED: u8 = include!(\"expression.rs\");\n",
                         "#[test] fn probe() { assert_eq!(INCLUDED, 1); }\n",
@@ -1077,6 +1078,8 @@ mod tests {
                 ("src/only/child.rs", ""),
                 ("src/shipping.rs", ""),
                 ("src/switched.rs", ""),
+                ("src/alternate/leaf.rs", "fn forbidden() {}"),
+                ("src/outer/leaf.rs", "fn unused() {}"),
                 ("src/ordinary/mod.rs", ""),
                 ("src/expression.rs", "1"),
             ],
@@ -1086,12 +1089,19 @@ mod tests {
             "src/only/child.rs",
             "src/shipping.rs",
             "src/switched.rs",
+            "src/alternate/leaf.rs",
+            "src/outer/leaf.rs",
             "src/ordinary/mod.rs",
             "src/expression.rs",
         ];
         let prod = rustc_dependencies(&dir, false);
         let test = rustc_dependencies(&dir, true);
         let got = run(&dir, &[("src/lib.rs", false)], &files).unwrap();
+        assert_eq!(
+            selected(&got, &dir, "src/alternate/leaf.rs"),
+            ["fn forbidden() {}"]
+        );
+        assert!(selected(&got, &dir, "src/outer/leaf.rs").is_empty());
         for file in files {
             let only = test.split_ascii_whitespace().any(|p| p == file)
                 && !prod.split_ascii_whitespace().any(|p| p == file);

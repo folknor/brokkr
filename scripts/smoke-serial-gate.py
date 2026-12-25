@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Smoke test: a serial lane verifies its own `cargo test` build at the gate.
 
-Generates a throwaway workspace under scratch/serial-gate-smoke - a library
+Generates a throwaway workspace under scratch/serial-gate-smoke.* - a library
 with unit tests, an integration test that runs the package's bin through
 CARGO_BIN_EXE, a `build_packages` support package, doctests on - and drives
 `brokkr check` over it:
@@ -19,19 +19,17 @@ Usage, from the brokkr repo root:
 
     python3 scripts/smoke-serial-gate.py [path-to-brokkr]
 
-Defaults to target/release/brokkr. The generated directory is left behind for
-inspection; it is disposable and regenerated on every run.
+Defaults to target/release/brokkr. Each run generates its own directory. A
+passing run removes it; a failed or interrupted one leaves it for inspection.
 """
 
 import json
-import pathlib
-import shutil
 import subprocess
 import sys
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-SMOKE = ROOT / "scratch" / "serial-gate-smoke"
-BROKKR = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "target" / "release" / "brokkr"
+# Importing the shared fixture must not leave a __pycache__ in the checkout.
+sys.dont_write_bytecode = True
+from smoke_fixture import finish, setup
 
 FILES = {
     "Cargo.toml": """\
@@ -171,11 +169,9 @@ def expect(desc, ok, proc=None):
 
 
 def main():
-    if SMOKE.exists():
-        shutil.rmtree(SMOKE)
-    SMOKE.mkdir(parents=True)
+    global BROKKR, SMOKE
+    BROKKR, SMOKE = setup("serial-gate", "release")
     write(FILES)
-    subprocess.run(["git", "init", "-q"], cwd=SMOKE, check=True)
     subprocess.run(["git", "add", "-A"], cwd=SMOKE, check=True)
 
     proc = run("check", "--commands", "--json")
@@ -219,4 +215,5 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    code = main()
+    finish(SMOKE, code)

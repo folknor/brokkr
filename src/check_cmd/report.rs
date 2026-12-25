@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 
 use super::nextest_lane::FAILED_TEST_OUTPUT_BYTES;
 use super::phase_type::Phase;
-use super::selection::Selection;
+use super::selection::{Provenance, Selection};
 use super::watchdog::{CheckRun, active_check_run};
 use crate::error::DevError;
 use crate::output::{self, ConsoleSession, format_duration as fmt_wall};
@@ -289,7 +289,7 @@ struct EmptyUnit {
 }
 
 impl EmptyUnit {
-    fn of(unit: &str, resolution: Option<&str>, selection: &Selection, counts: UnitCounts) -> Self {
+    fn of(unit: &str, selection: &Selection, counts: UnitCounts) -> Self {
         if counts.passed > 0 {
             return Self::default();
         }
@@ -299,20 +299,20 @@ impl EmptyUnit {
                 warning: None,
             };
         }
-        let spot_check = resolution.is_some() || matches!(selection, Selection::Override { .. });
-        let warning = spot_check.then(|| {
-            let flags: Vec<String> = selection
-                .packages()
-                .unwrap_or_default()
-                .iter()
-                .map(|p| format!("-p {p}"))
-                .collect();
-            format!(
-                "`{}` ran no tests - clippy passed, but nothing was validated \
-                 (doctests are excluded; the tests may be doctests or live in another crate)",
-                flags.join(" "),
-            )
-        });
+        let warning = match selection {
+            Selection::Override {
+                packages,
+                provenance: Provenance::Cli,
+            } => {
+                let flags = packages
+                    .iter()
+                    .map(|p| format!("-p {p}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                Some(format!("`{flags}` ran no tests in {unit}"))
+            }
+            _ => None,
+        };
         Self {
             named: Some(unit.to_owned()),
             warning,
@@ -340,7 +340,7 @@ pub(super) fn close_passing_unit(
     console.detail(&format!(
         "test {unit}: {passed} passed, {ignored} ignored, {filtered_out} filtered out"
     ));
-    let empty = EmptyUnit::of(&unit, resolution, selection, counts);
+    let empty = EmptyUnit::of(&unit, selection, counts);
     if let Some(named) = empty.named {
         note_empty_unit(console, named);
     }
@@ -491,7 +491,6 @@ impl Drop for RunScope {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::check_cmd::selection::Provenance;
 
     fn failed(name: &str, output: &str) -> FailedTest {
         FailedTest {
@@ -532,6 +531,15 @@ mod tests {
     }
 
     #[test]
+    fn package_resolution_alone_does_not_make_a_spot_check() {
+        let selection = Selection::Explicit(vec!["leaf".into()]);
+        let unit = unit_label("serial", Some("leaf"), &selection);
+        let empty = EmptyUnit::of(&unit, &selection, UnitCounts::default());
+        assert_eq!(empty.named.as_deref(), Some("serial (leaf)"));
+        assert_eq!(empty.warning, None);
+    }
+
+    #[test]
     fn an_empty_unit_is_named_and_a_spot_check_on_it_warns() {
         let cli = Selection::Override {
             packages: vec!["leaf".into()],
@@ -544,16 +552,15 @@ mod tests {
                 ignored,
                 filtered_out: 0,
             };
-            EmptyUnit::of(&unit, None, selection, counts)
+            EmptyUnit::of(&unit, selection, counts)
         };
         assert_eq!(close(&cli, 1, 0), EmptyUnit::default());
 
         let empty = close(&cli, 0, 0);
         assert_eq!(empty.named.as_deref(), Some("default (leaf)"));
-        assert!(
-            empty
-                .warning
-                .is_some_and(|w| w.contains("`-p leaf` ran no tests"))
+        assert_eq!(
+            empty.warning.as_deref(),
+            Some("`-p leaf` ran no tests in default (leaf)")
         );
 
         let ignored = close(&cli, 0, 3);

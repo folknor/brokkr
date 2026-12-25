@@ -465,6 +465,12 @@ of these:
 - a module with both `x.rs` and `x/mod.rs`
 - a reachable file that doesn't parse
 
+In a test-only inline module, brokkr looks for child files in every directory
+a test build may select. A `cfg_attr` path that `test` settles is followed or
+dropped. With an unknown guard such as `unix`, or a plain and a conditional
+path together, brokkr follows each candidate. A file in any of them counts as
+test code, so an `"only"` rule can report one that this host doesn't build.
+
 An unreadable or out-of-checkout edge also refuses classification.
 Traversal has limits on source bytes, path observations, edge visits and
 source nesting. When a standalone file cannot parse, `"skip"` scans it as

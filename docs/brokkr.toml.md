@@ -412,7 +412,8 @@ Eviction obeys four rules:
 - **A worktree brokkr can't safely hand to Git is never removed**, by
   eviction, purge or replacement: one Git has locked (`git worktree lock`),
   one whose checkout entry is a symlink or not a directory, and one whose
-  checkout belongs to another repository. Removing a locked one would leave a
+  checkout belongs to another repository or has a `.git` that doesn't show
+  which one it belongs to, such as a standalone repository. Removing a locked one would leave a
   registration Git keeps, and every later cut of that commit would fail.
   brokkr decides this before deleting anything, from the origin repository's
   own worktree list. A lock taken by someone else after that check can still

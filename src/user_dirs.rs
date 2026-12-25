@@ -70,6 +70,13 @@ pub(crate) fn stacks_dir() -> Option<PathBuf> {
     brokkr_state_dir().map(|dir| dir.join("stacks"))
 }
 
+/// Both versions of each source file a convention repair is rewriting in
+/// place (`crate::scope`): one file per target inode, gone once the repair
+/// or its recovery is done. Unit tests use a scratch directory instead.
+pub(crate) fn repairs_dir() -> Option<PathBuf> {
+    brokkr_state_dir().map(|dir| dir.join("repairs"))
+}
+
 /// Private state for isolated harness and rustdoc output.
 pub(crate) fn harness_dir() -> Option<PathBuf> {
     brokkr_state_dir().map(|dir| dir.join("harness"))

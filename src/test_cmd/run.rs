@@ -79,14 +79,7 @@ pub(crate) fn run(
         let multi = collected.iter().any(|t| t.sweep != collected[0].sweep);
         check_cmd::emit_timings(console, &collected, multi);
     }
-    // Whatever `result` is: a ceiling that fired as the last child exited can
-    // leave an `Ok` behind it, and a killed run is not a pass.
-    if ceiling.finish().is_some() {
-        return Err(DevError::ExitCode(check_cmd::WATCHDOG_EXIT_CODE));
-    }
-    if crate::shutdown::should_unwind() {
-        return Err(DevError::Interrupted);
-    }
+    ceiling.settle()?;
     result
 }
 

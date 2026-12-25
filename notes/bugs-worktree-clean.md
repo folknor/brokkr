@@ -16,32 +16,6 @@
 These come from hunters who read the source and ran nothing. The examples are
 cases derived from the code, not observed failures.
 
-## WTC-001 - Dataset names and OSC keys can redirect routine pbfhogg cleanup
-
-Reported from: worktree-clean.
-
-**High, unrelated data loss.** The ownership sections of `docs/commands/clean.md` and `reference/clean.md` limit this sweep to constructed scratch names. `docs/brokkr.toml.datasets.md` explicitly accommodates names with separators and preserves nonnumeric OSC keys.
-
-`src/config_parts/hosts.rs::validate_datasets` constrains snapshot keys and polygon names. Dataset names remain strings, as do OSC keys through `src/datasets/registry.rs::SequenceKey`. In `src/clean/layout.rs`, `scratch_dir_with_dataset` joins the whole formatted string and `merged_pbf_cache` interpolates the OSC key into another join. Neither proves it has one filename.
-
-For example, take scratch at `project/scratch`, an existing `scratch/geocode-west/`, and a single dataset named `"west/../../archive"`. The directory candidate is `scratch/geocode-west/../../archive`, which reaches `project/archive`. The intermediate directory must exist. Even a simple `"west/tiles"` can nominate a nested directory inside an existing tree. A sequence key containing a slash similarly lets a merged-cache candidate name a file under another directory, subject to the fixed suffix.
-
-`clean_scratch` passes these paths to real removals. `Inputs::sparing` protects configured inputs, and `reservations::guard::Operand::open` checks that its pinned parent reaches the named entry. Neither establishes that the parent is scratch. An unrelated archive with no reservation, configured input or backup goes through.
-
-Construct a typed single filename at the cleanup boundary and skip unrepresentable legacy names with a warning. Keep the existing config language. Test both constructors with slash-bearing keys, including an existing intermediate component, and assert that every accepted candidate has exactly the designated parent.
-
-## WTC-002 - A standalone Git repository looks like an abandoned checkout to purge and eviction
-
-Reported from: worktree-clean.
-
-**High, unrelated repository loss.** `docs/commands/clean.md` and `docs/brokkr.toml.md` promise to keep checkouts belonging to another repository, including legacy siblings.
-
-In `src/worktree.rs`, `victim` uses `git_file` to determine foreign ownership. The latter calls `read_regular` with leaf links rejected. In `crates/fs-regular/src/lib.rs` a directory returns `Ok(None)`. Consequently a normal standalone repository with a real `.git/` directory produces the same verdict as a missing gitfile. A valid separate-git-dir file outside the specific `worktrees/NAME` shape also returns `None`.
-
-Consider a standalone copy at `.brokkr-worktree-foo-abcd` beside checkout `foo`. Its name qualifies, its own Git directory is ignored, and the origin's registrations have no such entry. `remove_legacy` passes false to `remove_checkout`, which recursively removes the entire copy, including its object database. No uncommitted changes are required for loss. A replacement standalone repository at a slot's checkout path can also pass retention's clean status test. That status is from the foreign repository itself.
-
-Separate absent metadata from evidence of another or indeterminate repository. Keep a real Git directory and any unsupported gitfile shape unless ownership is established independently. Exercise both layouts, a separate Git directory, and a genuinely absent gitfile with a surviving origin registration. Check that refusal precedes target deletion.
-
 ## WTC-003 - A new cut can admit a different clean commit under the requested ID
 
 Reported from: worktree-clean.
@@ -84,36 +58,6 @@ In `src/disk_gate.rs::check_cargo`, the guard handshake recognizes `doc`, but th
 
 Use one classification for compiling Cargo verbs with explicit differences for install and guard policy. Test the actual argument vectors produced by diagnostic phases against a low-space probe, including a separate intermediate directory.
 
-## WTC-007 - A partial worktree inventory can discard all confirmed candidates
-
-Reported from: worktree-clean.
-
-**Medium.** The ownership section of `docs/commands/clean.md` promises to use confirmed entries from a partial worktree listing. `ScanErrors::matching_dirs` does preserve individual successful entries, but the surrounding functions undo that behavior.
-
-In `src/worktree.rs::list_at_with_scan`, after collecting current slots, a failed open of the earlier key or a single error reading a legacy gitfile returns through `?`. In `list_for_clean`, a failure opening the live checkout's parent for legacy siblings also discards all container slots. `cmd_clean` absorbs the error and substitutes two empty vectors. A readable current slot beside an oversized legacy gitfile can thus yield a failure followed by a zero-worktree summary, and the confirmed slot is never considered. Retention uses the same all-or-nothing listing.
-
-Accumulate results and scan errors per key, sibling directory and legacy entry. Keep an uncertain slot, report the first failure with its path and preserve confirmed candidates. Test one good current slot with each independent legacy failure and check the count as well as the candidate list.
-
-## WTC-008 - The old checkout key defeats the new key's filename length handling
-
-Reported from: worktree-clean.
-
-**Medium.** `checkout_dirs_at` truncates the readable stem of the current key to fit a 255-byte component. The old key still appends nine bytes to the entire name. For a legal 247-byte checkout basename on such a filesystem, the current key fits and the old key is 256 bytes.
-
-On a first cut, `reusable_legacy_slot` calls `directory_present` on the old key. The resulting name-too-long error propagates before Git can create the current slot. Listing also probes the impossible old name and loses current results as described in WTC-007. This is independent of overall path length.
-
-Treat a legacy component the container filesystem cannot represent as an impossible historical location there. Keep the original legacy spelling wherever representable. Test 246 and 247 byte names, including a multibyte boundary, through lookup and listing as well as construction.
-
-## WTC-009 - Maintenance recursively deletes directories matching generated file names
-
-Reported from: worktree-clean.
-
-**High, automatic deletion on unrelated commands.** `reference/clean.md` bases maintenance on leftovers the writer can construct. `docs/commands/clean.md` identifies the nextest entries as private config files. `GeneratedEngineConfig::write` in `src/check_cmd/nextest_lane/engine_config.rs` exclusively creates a file and skips an occupied name.
-
-In `src/maintenance.rs::scan_in`, the project-state matcher ignores file type for nextest names. The callback hands any matching entry to `run`, which chooses recursive removal whenever the observed type is a directory. A directory such as `.brokkr/nextest-synth.123-0.toml/` with contents can therefore disappear on the next ordinary locked command. No nextest write could have left it. The preview also counts it. `scan_artifacts` has the same issue for staging copy names.
-
-Give each enumerator responsibility for specifying the allowed entry type and removal operation. A file-only writer should never nominate a recursive deletion. Test populated directories alongside actual regular leftovers of both kinds, including the lockless preview.
-
 ## WTC-010 - Maintenance ignores a stop between removals and loses removal failures
 
 Reported from: worktree-clean.
@@ -123,16 +67,6 @@ Reported from: worktree-clean.
 In `src/maintenance.rs::run` the visitor starts another mutation for each candidate without checking shutdown. Neither `Mutation::claim` nor its file and directory removal methods perform that check. A stop during one large removal therefore permits further removals before dispatch reaches the cleaner. Separately, an ordinary deletion error only emits a warning. It sets neither `kept` nor a scan error and contributes no failure count. With one failed unlink, no successful removals and otherwise complete scans, the function returns false. Dispatch passes that to `cmd_clean`, which can print `nothing to clean` and succeed.
 
 Return a maintenance outcome carrying interruptions, failed removals and reported activity separately. Check for stop before each new removal. Preserve best-effort recovery on other commands while feeding explicit clean's failure summary. Test an injected stop after the first candidate and an unlink failure after successful enumeration.
-
-## WTC-011 - Removing a symlink within a configured directory changes the protected input
-
-Reported from: worktree-clean.
-
-**Medium.** `docs/commands/clean.md` protects candidates inside a configured directory. `docs/brokkr.toml.datasets.md` defines a legacy directory pin to include symlink target text. This makes the link itself input data when it is a member of the directory.
-
-`src/clean/inputs.rs::Inputs::sparing` returns immediately for every symlink candidate, before testing even its parent. For example, configure a plain directory input equal to scratch with a symlink named `bench-sort-output.osm.pbf` inside it. The pbfhogg file sweep accepts that entry and unlinks it. The target survives, but the next legacy digest of the input changes. This differs from cutting an incidental route to a separately configured endpoint, which the docs explicitly allow.
-
-For leaf links check the containing directory's identity and ancestors against directory inputs before exempting the endpoint. Retain the existing test for removing an alias to a separately protected directory. Add a test for an alias that is itself inside a protected directory, including an alternate spelling of its parent.
 
 ## WTC-012 - Digest parsing accepts signs where a hex digit is required
 
@@ -165,3 +99,15 @@ Reported from: worktree-clean.
 Reported from: worktree-clean.
 
 **The dataset inventory guide gives two answers for unpinned inputs.** `docs/brokkr.toml.datasets.md` says an unpinned input prints its actual digest, then says plain inventory shows a cache miss as present and unhashed. `DigestWork` with `CacheMiss::Skip` cannot supply an uncached digest. Qualify the first statement by cache availability or hashing mode.
+
+## WTC-017 - Slot reuse accepts a standalone repository at the requested commit
+
+Reported from: a fixer working on worktree removal.
+
+Reusing a current slot checks the cut marker and HEAD in `complete_at` in `src/worktree.rs` without establishing that the checkout belongs to the origin. A standalone repository that replaced the slot's checkout and sits at the requested commit is therefore admitted and built from. The removal paths now share an ownership check that recognizes this case.
+
+## WTC-018 - An unreadable gitfile stops a worktree purge partway
+
+Reported from: a reviewer.
+
+In `src/worktree.rs`, an I/O error reading a checkout's `.git` file, or an oversized one, still propagates out of the purge, so the checkouts after it are never considered. A `.git` whose ownership cannot be identified is already kept with a reason while the purge continues.

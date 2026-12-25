@@ -174,12 +174,17 @@ pub(crate) struct Existence {
 }
 
 impl PreparedBinary {
-    /// The names this lane executes: its selection, less the ignored names
-    /// unless the lane lifts `#[ignore]`.
+    /// Whether the lane executes `name`, one it selects: an ignored test
+    /// runs only where the lane lifts `#[ignore]`.
+    pub(crate) fn executes(&self, name: &str, include_ignored: bool) -> bool {
+        include_ignored || !self.ignored.contains(name)
+    }
+
+    /// The names this lane executes, out of its selection.
     pub(crate) fn executed(&self, include_ignored: bool) -> impl Iterator<Item = &String> {
         self.selected
             .iter()
-            .filter(move |n| include_ignored || !self.ignored.contains(*n))
+            .filter(move |n| self.executes(n, include_ignored))
     }
 }
 
@@ -1636,7 +1641,7 @@ pub(crate) fn prepare_profile(
                         unit: binary.unit.clone(),
                         test: name.clone().into(),
                     };
-                    if prepared.include_ignored || !binary.ignored.contains(name) {
+                    if binary.executes(name, prepared.include_ignored) {
                         executions.push(pair);
                     } else {
                         ignored_selected.push(pair);

@@ -116,8 +116,8 @@ focused run selects libtest names.
 `harness = true` isn't proof of libtest, since a `custom_test_frameworks`
 runner keeps it. That is why every eligible listing must prove itself
 complete, and why each executed harness must then account for exactly the
-tests its listing matched. If the terminal results differ in name or count
-from the listing, brokkr reports `run disagrees with discovery`.
+tests its listing matched. brokkr reports `run disagrees with discovery`
+if the names or counts differ or the harness reports any match as ignored.
 
 brokkr runs one process per harness because a single `cargo test` stops at
 the first harness with a failing test. The harnesses after it never run,
@@ -129,8 +129,10 @@ stream. A crash ends only its own run, and every failure belongs to the
 harness that printed it, so one test name in two harnesses is two failures.
 
 A `doc_only` sweep keeps a single cargo invocation, `cargo test -p PKG --doc
-NAME`. Ordinary discovery can't see doctests, and a named `cargo test` runs
-none otherwise.
+NAME`. For a `NAME` starting with `-`, brokkr puts the name after all libtest
+flags and a final `--` in both launch modes. Cargo also gets its own `--`
+before those flags. Ordinary discovery can't see doctests, and a named
+`cargo test` runs none otherwise.
 
 brokkr always adds `--include-ignored --nocapture --test-threads=1`, plus
 `-Z unstable-options --format json` to drive libtest's event stream

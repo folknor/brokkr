@@ -288,6 +288,9 @@ mock a lock record lists, and refuses the whole kill on one it can't verify.
 The exception is a recorded process that has provably exited or whose PID now
 names another process. brokkr reports the skip and can still kill the holder.
 
+A hard kill started from inside the holder's own work would take down the
+shell or job you ran it from. It refuses there before sending any signal.
+
 Before scanning descendants, hard kill sends SIGSTOP to the holder and waits
 up to one second for its threads to stop. A debugger stop counts too. If
 hard kill can't confirm the stop by then, it reports the timeout, continues
@@ -760,6 +763,8 @@ fills in:
 | `lock: ROLE PID N: identity could not be verified from this namespace - ... no signals were sent` | `--hard` couldn't verify a recorded process by starttime, so it sent nothing (see "Interrupts"). The same suffix follows `could not open a pidfd` and `process changed identity during verification`. | Run `brokkr lock` to see the holder, then retry, or use `brokkr kill` without `--hard`. |
 | `lock: ..., and the holder runs in a PID or time namespace this process cannot verify` | The holder didn't answer its control socket, and the direct SIGTERM fallback needs your namespace. | Stop the session that owns the holder, or run the kill from the holder's namespace. |
 | `lock: cannot claim acquisition ID for a direct stop` | The termination file is unavailable or a stop already claims the acquisition. | Run `brokkr lock` to see the holder. Retry, use the cooperative stop, or stop the session that owns the holder. |
+| `lock: caller is in the hard stop tree` or `caller shares a hard stop target group` | You ran `--hard` from inside the work it would kill. | Run it from a separate terminal outside the job, or use `brokkr kill` without `--hard`. |
+| `lock: cannot verify the caller's process group` | Kill couldn't read its own entry in `/proc`. | Run it where `/proc` is mounted and readable. |
 | `lock: stop delivered but not confirmed` | The holder got the stop but didn't answer, and kill couldn't confirm that it released the lock. | Run `brokkr lock` to see whether it is stopping. Use `brokkr kill --hard` if it is wedged. |
 | `lock: the lock is held, but its holder's record cannot be read` | brokkr couldn't read a live holder record within the 32 MiB limit, so kill couldn't determine its scope. | Wait a moment and rerun `brokkr kill`. |
 | `lock: cannot take the brokkr lock independently while the hold you were started under is active` | A locked brokkr was started beneath the command holding the lock (see "Descendant refusal"). | Run the inner command outside the outer one, or invoke `target/debug/brokkr` directly. |

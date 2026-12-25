@@ -698,13 +698,24 @@ fn discovery_mismatch(
     outcome: &test_runner::ExecutionOutcome,
 ) -> Option<Failure> {
     let mut want: Vec<&str> = listed.iter().map(String::as_str).collect();
-    let mut got: Vec<&str> = outcome.terminal_names().collect();
+    // Focused runs always request --include-ignored. Check lanes may skip tests.
+    let mut ignored = Vec::new();
+    let mut got = Vec::new();
+    for (name, result) in outcome.terminal_results() {
+        got.push(name);
+        if result == test_runner::TestResult::Ignored {
+            ignored.push(name);
+        }
+    }
     want.sort_unstable();
     got.sort_unstable();
-    if want == got {
-        return None;
-    }
-    let msg = if want.len() == got.len() {
+    let msg = if want == got {
+        if ignored.is_empty() {
+            return None;
+        }
+        ignored.sort_unstable();
+        format!("harness ignored selected tests despite --include-ignored: {ignored:?}")
+    } else if want.len() == got.len() {
         let (listed, reported) = want.iter().zip(&got).find(|(a, b)| a != b)?;
         format!("first differing name: discovery listed {listed:?}, the run reported {reported:?}")
     } else {
@@ -1090,6 +1101,44 @@ mod tests {
         let detail = failure.msg.expect("name mismatch detail");
         assert!(detail.contains("wanted") && detail.contains("other"));
         assert!(discovery_mismatch("lib", &["other".into()], &outcome).is_none());
+    }
+
+    #[test]
+    fn focused_runs_require_execution_of_every_match() {
+        for passed in [0, 1] {
+            let mut outcome = ExecutionOutcome::default();
+            let mut listed = vec![String::from("skipped")];
+            if passed == 1 {
+                listed.push("ran".into());
+            }
+            let mut emit = |event| outcome.observe_event(1, StreamSource::Process, &event);
+            emit(ObsEvent::SuiteStarted {
+                test_count: listed.len() as u64,
+            });
+            for name in &listed {
+                emit(ObsEvent::Started { name: name.clone() });
+                emit(ObsEvent::Finished {
+                    name: name.clone(),
+                    result: if name == "skipped" {
+                        TestResult::Ignored
+                    } else {
+                        TestResult::Ok
+                    },
+                });
+            }
+            emit(ObsEvent::SuiteFinished {
+                passed,
+                failed: 0,
+                ignored: 1,
+            });
+            emit(ObsEvent::StreamEnded {
+                end: StreamEnd::Eof,
+            });
+            assert_eq!(test_runner::lane_verdict(&outcome), LaneVerdict::Pass);
+            let failure = discovery_mismatch("lib", &listed, &outcome).expect("ignored match");
+            let detail = failure.msg.expect("ignored names");
+            assert!(detail.contains("skipped") && !detail.contains("ran"));
+        }
     }
 
     #[test]

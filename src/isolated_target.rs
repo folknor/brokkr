@@ -119,16 +119,17 @@ fn publish(console: &ConsoleSession, container: &File, leaf: &OsStr) -> io::Resu
     mkdirat(container, &staging)?;
     let staged = (|| {
         let dir = open_dir_at(container, &staging)?;
-        create_file_at(&dir, OsStr::new("CACHEDIR.TAG"), CACHEDIR_TAG)?;
-        // Last, so a staging dir with a complete marker is a complete leaf.
+        // Establish ownership before adding payload so clean can recover
+        // even a stage interrupted during the tag write.
         create_file_at(&dir, OsStr::new(MARKER), MARKER_LINE)?;
+        create_file_at(&dir, OsStr::new("CACHEDIR.TAG"), CACHEDIR_TAG)?;
         renameat2(container, &staging, container, leaf, libc::RENAME_NOREPLACE)
     })();
     match staged {
         Ok(()) => Ok(true),
         Err(e) => {
             let lost = matches!(e.raw_os_error(), Some(libc::EEXIST | libc::ENOTEMPTY));
-            // A staging dir left behind is swept by the next clean.
+            // Clean keeps a nonempty stage if the marker write failed midway.
             if let Err(cleanup) = std::fs::remove_dir_all(fd_path(container).join(&staging)) {
                 console.warn(&format!(
                     "could not remove isolated-target staging {}: {cleanup}",
@@ -574,6 +575,26 @@ mod tests {
                 .join(MARKER)
                 .is_file()
         );
+    }
+
+    #[test]
+    fn a_marker_alone_permits_stage_recovery_and_a_cache_tag_alone_does_not() {
+        let console = &crate::output::ConsoleSession::new();
+        let base = crate::test_scratch::SCRATCH.dir("isolated_target", "stage_order");
+        let container = base.join(CONTAINER);
+        let owned = container.join(".claim-owned");
+        let foreign = container.join(".claim-tag");
+        std::fs::create_dir_all(&owned).unwrap();
+        std::fs::create_dir(&foreign).unwrap();
+        std::fs::write(owned.join(MARKER), MARKER_LINE).unwrap();
+        let tag = foreign.join("CACHEDIR.TAG");
+        std::fs::write(&tag, CACHEDIR_TAG).unwrap();
+
+        let swept = sweep(console, &base);
+        assert_eq!(swept.removed, 1);
+        assert_eq!(swept.kept.len(), 1);
+        assert!(!owned.exists());
+        assert_eq!(std::fs::read(tag).unwrap(), CACHEDIR_TAG);
     }
 
     #[test]

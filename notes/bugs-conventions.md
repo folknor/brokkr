@@ -33,63 +33,6 @@ This extends beyond the fixer. A textlint rule forbidding the stripped token in 
 
 Separate the checkout used as convention input from the temporary Cargo view. Plan repairs against the original names under the hold, before publishing derived files, and regenerate derived files from the repaired input. Keep recovery's refusal to discard a changed copy. Test both policies with an assertion on the final file bytes, sidecars and a second lock acquisition, in addition to the gate result.
 
-## CNV-002 - A failed repair can erase an untracked source file
-
-Reported from: conventions.
-
-**High.** `TreeSnapshot::write_edit` in `src/scope/tree.rs` checks the descriptors carefully, evicts the cached copy, calls `set_len(0)`, then calls `write_all`. The original bytes have no recovery path. An I/O error after truncation leaves a zero-length file or a prefix. A watchdog exit in the same interval has the same effect. All hard links see the damage. Untracked files are explicitly covered by the fixer and may have no other copy.
-
-For example, use a selected untracked Markdown file with one fixable character and inject an error on the first write after a successful truncate. `gremlins::fix` only appends a `FixSummary` on success. The phase reports a rewrite error and any earlier successes, with no indication that this failing file has lost its contents. A later scan of the empty file can be clean.
-
-The reference explicitly wants in-place writes for shared inodes. Preserve a recoverable preimage through the destructive interval for those writes, with rollback on ordinary errors and recovery on restart. A staged replacement is simpler for unshared regular targets where the directory permits it. Exercise short write followed by failure, death after truncation, hard links and a symlink to a target outside the checkout.
-
-## CNV-003 - A concurrent edit can be certified using bytes that never matched the saved stamp
-
-Reported from: conventions.
-
-**High.** The snapshot contract in `reference/check-internals.md` under Convention inputs says the shared stamp and bytes describe the repaired file and a successful shortened check verifies them. `write_edit` obtains the final stamp from the descriptor but supplies the bytes from its own output buffer to `remember`. There is no check that those bytes are what the new stamp describes.
-
-A concrete interleaving on a small tracked Markdown file is enough. Let brokkr finish `write_all`. Before its `target.metadata()`, let a second writer overwrite the same inode with different Markdown containing a fresh violation and close it. Brokkr adopts the second writer's stamp, clears the digest, then caches its own clean buffer. `read` returns that buffer on a cache hit. `verify_prose` sees the same path, the second writer's stamp, the same inventory and Markdown-only dirt. The violation is still on disk at verification. This is a persistent change, beyond the reference's caveat about transient edits between observations. A writer between the final pre-write check and truncation can also lose its edit.
-
-Verify the resulting bytes on the pinned inode with stable before/after stamps, compare them with the intended output and recheck the selected name before committing the observation. The already open read descriptor can be used with positional reads. On disagreement fail the repair and invalidate the observation. Keep the separate limit on what can be promised about racing writers explicit. Test with a synchronization point between write and metadata, including equal-length replacement bytes.
-
-## CNV-004 - Raw Rust identifiers defeat the fixture's unconditional inclusion proof
-
-Reported from: conventions.
-
-**High.** The fixture inventory in `docs/brokkr.toml.conventions.md` says every listed file must compile through unconditional module declarations and every route with `cfg` or `cfg_attr` is refused. In `src/check_cmd/fixture_lint/walk.rs`, `is_conditional` uses `Path::is_ident`, `path_attr` does the same, and module names come from `m.ident.to_string()`. The pinned syn 3.0.10 delegates the comparison to the identifier. In proc-macro2 1.0.107's fallback implementation a raw identifier only compares equal to a string with its `r#` prefix. Rust resolves the underlying identifier, as `src/test_code/cfg.rs::is_named` already accounts for.
-
-Put this in a fixture library beside an ordinary call that produces an expected warning:
-
-```rust
-#[r#cfg(any())]
-mod clean;
-```
-
-List `src/clean.rs` as clean. The walker reads it and credits reachability. Rust removes the declaration. The required warning elsewhere and the fresh library artifact can both exist, so the variant can pass without compiling the clean file. A raw `cfg_attr` can do the same. Conversely, `mod r#type;` sends the walker looking for `r#type.rs` instead of `type.rs`.
-
-Share identifier normalization and path spelling between both Rust walkers while keeping their different proof policies. Cover raw inner attributes, module names and path attributes. The repository's own `src/fmt_cmd.rs` wiring test has the same comparison problem. `spelled_includes` misses `r#include!("fragment.rs")` and the alias test misses raw `cfg` and `path`.
-
-## CNV-005 - Test-only inline module path switches silently route lint to the wrong file
-
-Reported from: conventions.
-
-**High for test-only rules.** The textlint contract promises to follow module paths under `cfg_attr`, and specifically refuses an inline module with such a path in production. Consider this crate root:
-
-```rust
-#[cfg(test)]
-#[cfg_attr(test, path = "alternate")]
-mod outer {
-    mod leaf;
-}
-```
-
-Put an unconditional forbidden call inside a function in `src/alternate/leaf.rs`. Select it with a `test_code = "only"` rule. In the test build the inline module's lookup directory is `src/alternate`. No other target reaches the file.
-
-In `src/test_code/facts.rs`, `Collector::module` enters `attributed` first, which sets `self.test`. The conditional path triggers `refuse`, which immediately returns in that context. The inline branch proceeds with the ordinary directory `src/outer` and never follows the alternative. `Walk::follow` accepts the absence of both ordinary candidates. In `graph.rs::verdicts` the actual file falls back to standalone classification. It has no local cfg mask, so the only rule sees no bytes. A leftover `src/outer/leaf.rs` would receive test-only status instead, even though that build doesn't load it.
-
-Resolve the known test branch before visiting children, or carry an unresolved test selection through to the affected rules. Test both directories with distinct tokens and compare against test-build depfiles, extending the existing differential fixtures. A production-only refusal cannot serve as a test-selection decision.
-
 ## CNV-006 - Manifest sorting drops entire classes of declarations
 
 Reported from: conventions.
@@ -239,3 +182,26 @@ rewrite selection. Removing a leading current-directory marker would change
 the effective scope of existing rules, so first flag the ineffective
 spelling in audit and seek approval for any change of meaning. Do not
 collapse parent components through symlinks.
+
+## CNV-021 - An out-of-line module with a conditional path selects both files
+
+Reported from: a fixer working on the inline module case.
+
+For an out-of-line module whose path is switched by `cfg_attr`, the test-code
+classifier keeps both the plain path and the conditional one when both can be
+active. Under a `test_code = "only"` rule that can select a file the test
+build never loads. The inline case was since ruled to follow every candidate
+directory on purpose, on the ground that `"only"` covers code some test build
+may contain. If that reading holds here too, this entry only owes a comment at
+the site saying so.
+
+## CNV-022 - An orphaned repair backup can refuse an unrelated file
+
+Reported from: a reconciler working on the in-place source repair.
+
+Backups in `src/scope/tree/repair.rs` are keyed by inode number. If an editor
+replaces a file whose repair was interrupted, the backup stays. An unrelated
+file that later reuses the inode number is then refused by `--fix-gremlins`
+until the backup is deleted by hand. The error names the original path. Only
+`--fix-gremlins` looks for interrupted repairs, so a plain check never says
+that one is pending.

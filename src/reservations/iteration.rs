@@ -251,6 +251,8 @@ impl NameArea {
     }
 }
 
+/// Whether `name`, as spelled, is one filename: joining it to a directory
+/// names a direct child.
 pub(crate) fn one_component(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\0'])
 }

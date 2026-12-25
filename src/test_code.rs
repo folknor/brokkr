@@ -32,7 +32,11 @@
 //! `include!` other than the `OUT_DIR` form, a syntax node syn keeps
 //! verbatim, an inline module with a `cfg_attr` path, a module with both
 //! `x.rs` and `x/mod.rs`, a file that does not parse - refuses the whole
-//! classification rather than guessing. A file the walk calls test-only whose
+//! classification rather than guessing. In a test context the same inline
+//! module contributes every directory a test build may select, as a file
+//! module with several paths does: each candidate is reached only as test
+//! code, so following one too many hides nothing that ships.
+//! A file the walk calls test-only whose
 //! name production macro input spells is handed back to production (the
 //! tripwire); that is detection, not proof. A file nothing reaches is scanned
 //! as production, with only its own `cfg` masks: bare `#[test]` is not
@@ -42,4 +46,7 @@ mod cfg;
 mod facts;
 mod graph;
 
+#[cfg(test)]
+pub(crate) use cfg::path_attr;
+pub(crate) use cfg::{is_named, literal_path};
 pub(crate) use graph::{Classification, FileMask, Source, classify, workspace_roots};

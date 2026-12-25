@@ -144,7 +144,7 @@ pub(super) fn analyze(
         test: context.test,
         dead: context.dead,
         file_dir: entry.dir.clone(),
-        dir: entry.dir.clone(),
+        dirs: vec![entry.dir.clone()],
         stem: entry.stem.clone(),
         bare: false,
         facts: Facts::default(),
@@ -178,8 +178,10 @@ struct Collector {
     dead: bool,
     /// The analyzed file's own directory: where `include!` resolves.
     file_dir: PathBuf,
-    /// The current module directory (inline modules extend it).
-    dir: PathBuf,
+    /// The current module directory (inline modules extend it), or every
+    /// candidate for it inside an inline module whose `cfg_attr` path a test
+    /// build may or may not select. Never empty.
+    dirs: Vec<PathBuf>,
     /// The non-mod-rs stem still pending at this point.
     stem: Option<String>,
     /// Inside a bare-`#[test]` function reached in production context.
@@ -257,10 +259,10 @@ impl Collector {
     }
 
     /// `dir`, extended by the pending non-mod-rs stem.
-    fn ordinary_dir(&self) -> PathBuf {
+    fn ordinary_dir(&self, dir: &Path) -> PathBuf {
         match &self.stem {
-            Some(stem) => self.dir.join(stem),
-            None => self.dir.clone(),
+            Some(stem) => dir.join(stem),
+            None => dir.to_path_buf(),
         }
     }
 
@@ -270,6 +272,11 @@ impl Collector {
             let name = m.ident.unraw().to_string();
             let path = cfg::path_attr(&m.attrs);
             let conditional = cfg::conditional_paths(&m.attrs);
+            // An alternative every test build selects replaces the default
+            // path there. A plain path and a conditional path can both be
+            // active, and rustc uses attribute order: keep both candidates.
+            let ordinary = path.is_none();
+            let replaced = ordinary && conditional.iter().any(|alt| alt.always_in_test);
             if let Some((_, items)) = &m.content {
                 if !conditional.is_empty() {
                     s.refuse(
@@ -277,48 +284,72 @@ impl Collector {
                         "an inline module with a cfg_attr path is outside the source model",
                     );
                 }
-                // An explicit path replaces the pending stem; an ordinary
-                // inline module consumes it and nests its own name.
-                let child = path.map_or_else(|| s.ordinary_dir().join(&name), |p| s.dir.join(p));
-                let saved_dir = std::mem::replace(&mut s.dir, child);
+                let children = s.inline_dirs(&name, path.as_deref(), &conditional, replaced);
+                let saved_dirs = std::mem::replace(&mut s.dirs, children);
                 let saved_stem = s.stem.take();
                 for item in items {
                     s.visit_item(item);
                 }
-                s.dir = saved_dir;
+                s.dirs = saved_dirs;
                 s.stem = saved_stem;
                 return;
             }
-            // A plain path and a conditional path can both be active;
-            // rustc uses attribute order. Keep both candidates in that case.
-            let ordinary = path.is_none();
-            let target = match path {
-                Some(p) => Target::Explicit(s.dir.join(p)),
-                None => Target::Ordinary {
-                    dir: s.ordinary_dir(),
-                    name,
-                },
-            };
-            // An alternative every test build selects replaces the default
-            // path there, so the default is dead in test builds.
-            let replaced = ordinary && conditional.iter().any(|alt| alt.always_in_test);
             let replaced_in_production =
                 ordinary && conditional.iter().any(|alt| alt.always_in_production);
-            s.edge(
-                target,
-                s.test || replaced_in_production,
-                s.dead || replaced,
-                false,
-            );
-            for alt in conditional {
+            for dir in s.dirs.clone() {
+                let target = match &path {
+                    Some(p) => Target::Explicit(dir.join(p)),
+                    None => Target::Ordinary {
+                        dir: s.ordinary_dir(&dir),
+                        name: name.clone(),
+                    },
+                };
                 s.edge(
-                    Target::Explicit(s.dir.join(alt.path)),
-                    s.test || alt.test_only,
-                    s.dead || alt.never_in_test,
+                    target,
+                    s.test || replaced_in_production,
+                    s.dead || replaced,
                     false,
                 );
+                for alt in &conditional {
+                    s.edge(
+                        Target::Explicit(dir.join(&alt.path)),
+                        s.test || alt.test_only,
+                        s.dead || alt.never_in_test,
+                        false,
+                    );
+                }
             }
         });
+    }
+
+    /// Every directory a test build may resolve an inline module's children
+    /// in, by the rule a file module's edges follow: a candidate no test
+    /// build selects is left out, an uncertain one stays. A production
+    /// context with alternatives is refused, so the test reading suffices.
+    fn inline_dirs(
+        &self,
+        name: &str,
+        path: Option<&str>,
+        conditional: &[cfg::ConditionalPath],
+        replaced: bool,
+    ) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut add = |dir: PathBuf| {
+            if !out.contains(&dir) {
+                out.push(dir);
+            }
+        };
+        for dir in &self.dirs {
+            // An explicit path replaces the pending stem; an ordinary inline
+            // module consumes it and nests its own name.
+            if !replaced {
+                add(path.map_or_else(|| self.ordinary_dir(dir).join(name), |p| dir.join(p)));
+            }
+            for alt in conditional.iter().filter(|alt| !alt.never_in_test) {
+                add(dir.join(&alt.path));
+            }
+        }
+        out
     }
 
     /// An `include!` argument: a string literal is an edge, exactly
@@ -938,6 +969,65 @@ mod tests {
     }
 
     #[test]
+    fn test_inline_paths_use_the_guard_in_the_inherited_context() {
+        let src = r#"#[cfg_attr(not(test), path = "shipping")] mod outer { mod leaf; }"#;
+        let facts = analyze(src, &entry(), TEST, false).unwrap();
+        assert!(facts.refusals.is_empty());
+        assert_eq!(
+            facts.edges[0].target,
+            Target::Ordinary {
+                dir: PathBuf::from("src/foo/outer"),
+                name: "leaf".into(),
+            }
+        );
+        let prod = analyze(src, &entry(), Context::default(), false).unwrap();
+        assert_eq!(prod.refusals.len(), 1);
+    }
+
+    #[test]
+    fn an_uncertain_inline_path_keeps_every_directory_a_test_build_may_use() {
+        let dirs = |src: &str| {
+            let facts = analyze(src, &entry(), TEST, false).unwrap();
+            assert!(facts.refusals.is_empty(), "{src}");
+            facts
+                .edges
+                .into_iter()
+                .map(|edge| match edge.target {
+                    Target::Ordinary { dir, .. } => dir,
+                    Target::Explicit(path) => path,
+                })
+                .collect::<Vec<_>>()
+        };
+        let paths = |want: &[&str]| want.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(
+            dirs(r#"#[cfg_attr(unix, path = "platform")] mod outer { mod leaf; }"#),
+            paths(&["src/foo/outer", "src/platform"])
+        );
+        assert_eq!(
+            dirs(
+                r#"#[path = "plain"] #[cfg_attr(test, path = "testing")] mod outer { mod leaf; }"#
+            ),
+            paths(&["src/plain", "src/testing"])
+        );
+        // A certain alternative drops the default, and nesting keeps both.
+        assert_eq!(
+            dirs(
+                r#"#[cfg_attr(test, path = "a")] mod outer {
+                    #[cfg_attr(unix, path = "b")] mod inner { mod leaf; }
+                }"#
+            ),
+            paths(&["src/a/inner", "src/a/b"])
+        );
+        // An honored bare test function gets the same candidates.
+        let bare = r#"#[test] fn probe() {
+            #[cfg_attr(unix, path = "platform")] mod outer { mod leaf; }
+        }"#;
+        let facts = analyze(bare, &entry(), Context::default(), false).unwrap();
+        assert_eq!((facts.refusals.len(), facts.bare_refusals.len()), (0, 1));
+        assert_eq!(facts.edges.iter().filter(|edge| edge.bare).count(), 2);
+    }
+
+    #[test]
     fn module_edges_follow_rustc_directory_ownership() {
         // `entry()` is the non-mod-rs file `src/foo.rs`.
         let src = "mod a;\n#[cfg(test)]\nmod t;\n#[path = \"x/y.rs\"]\nmod p;\nmod inl {\n    mod b;\n    #[path = \"q.rs\"]\n    mod q;\n}\n#[path = \"other\"]\nmod moved { mod c; }\n";
@@ -1125,7 +1215,7 @@ mod tests {
             test: false,
             dead: false,
             file_dir: PathBuf::from("src"),
-            dir: PathBuf::from("src"),
+            dirs: vec![PathBuf::from("src")],
             stem: None,
             bare: false,
             facts: Facts::default(),

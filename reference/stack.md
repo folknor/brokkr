@@ -133,10 +133,16 @@ and whole restart:
 6. For a new instance, retire the old one with its pins and begin it.
 7. Forward in plan order, each step after a cancel check and a
    prerequisite check: run a once step, or plan, publish and await a serve.
-8. Recheck every launched generation, then `Guard::commit` publishes every
-   planned token and, for a startup, sets `completed`, in one update. A
-   startup commit requires one published generation per default serve and
-   none for an optional one.
+8. Recheck every launched generation and check for cancellation again.
+   In one update, `Guard::commit` publishes every planned token and clears
+   the last failed replacement. For startup the same update sets `completed`
+   and requires one published generation per default serve and none for an
+   optional one.
+
+The controller keeps a signal guard from before step 5 through failure
+cleanup. Detached supervisors survive Ctrl-C, so the controller checks for
+shutdown alongside the operation's cancel request and stops its launches
+on interruption.
 
 A failure after step 5 stops what the operation launched, forgets what it
 could account for and records the failed replacement: bounded, observable

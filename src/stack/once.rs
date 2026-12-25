@@ -416,6 +416,9 @@ fn account(console: &ConsoleSession, guard: &mut Guard<'_>, op: &str) -> Option<
 }
 
 pub(super) fn cancelled(guard: &Guard<'_>) -> Result<(), DevError> {
+    if crate::shutdown::should_unwind() {
+        return Err(DevError::Interrupted);
+    }
     match guard.cancel_requested() {
         Ok(false) => Ok(()),
         Ok(true) => Err(DevError::Interrupted),

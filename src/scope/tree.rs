@@ -2,6 +2,8 @@
 //! scanners and the Rust source graph share the first observation of a path.
 //! A shortened check verifies its observations again before it can pass.
 
+mod repair;
+
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, Metadata, OpenOptions};
@@ -51,6 +53,7 @@ enum FileKind {
 
 struct ObservedFile {
     stamp: Stamp,
+    failed_repair: bool,
     digest: Option<u128>,
     bytes: Option<Arc<[u8]>>,
 }
@@ -162,6 +165,7 @@ impl TreeSnapshot {
                 (None, None) => {}
                 (Some(path), Some((canonical, meta)))
                     if path.canonical == canonical
+                        && !path.file.borrow().failed_repair
                         && path.file.borrow().stamp == Stamp::from(&meta) => {}
                 _ => {
                     return Err(changed(&format!(
@@ -250,6 +254,7 @@ impl TreeSnapshot {
         let file = inodes.entry((stamp.dev, stamp.ino)).or_insert_with(|| {
             Rc::new(RefCell::new(ObservedFile {
                 stamp,
+                failed_repair: false,
                 digest: None,
                 bytes: None,
             }))
@@ -321,6 +326,13 @@ impl TreeSnapshot {
         max: usize,
         probe: Option<usize>,
     ) -> Result<Option<Arc<[u8]>>, DevError> {
+        if observed.file.borrow().failed_repair {
+            return Err(DevError::io_at(
+                "cannot read",
+                &self.root.join(rel),
+                input_changed(),
+            ));
+        }
         let too_large = || {
             let prefix = if probe.is_some() {
                 "textlint scan"
@@ -412,6 +424,8 @@ impl TreeSnapshot {
     }
 
     pub(crate) fn read_for_edit(&self, rel: &Path) -> Result<Option<EditSource>, DevError> {
+        let path = self.root.join(rel);
+        repair::recover(&path).map_err(|e| DevError::io_at("cannot recover repair", &path, e))?;
         let Some(observed) = self.observe(rel)? else {
             return Ok(None);
         };
@@ -447,46 +461,31 @@ impl TreeSnapshot {
         source: EditSource,
         bytes: Vec<u8>,
     ) -> Result<(), DevError> {
-        let EditSource {
-            observed,
-            file: source_file,
-            stamp,
-            ..
-        } = source;
-        let write = || {
-            let path = self.root.join(rel);
-            if path.canonicalize()? != observed.canonical || observed.file.borrow().stamp != stamp {
-                return Err(input_changed());
-            }
-            observed.check(&source_file)?;
-            // Check the writable descriptor before truncating. Nonblocking
-            // open also prevents waiting on a FIFO substituted at this path.
-            let mut target = OpenOptions::new()
-                .write(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&observed.canonical)?;
-            observed.check(&target)?;
-            if opened_path(&target)? != observed.canonical {
-                return Err(input_changed());
-            }
-            // A failed write can change the inode. Drop the cached bytes
-            // before modifying it, and keep the old stamp and digest until
-            // the whole repair succeeds.
-            if let Some(previous) = observed.file.borrow_mut().bytes.take() {
-                self.cached_bytes
-                    .set(self.cached_bytes.get() - previous.len());
-            }
-            // In-place repair preserves hard links and needs no sibling file.
-            target.set_len(0)?;
-            target.write_all(&bytes)?;
-            let stamp = Stamp::from(&target.metadata()?);
+        self.write_with(rel, source, bytes, |target, output| {
+            target.write_all(output)
+        })
+    }
+
+    fn write_with(
+        &self,
+        rel: &Path,
+        source: EditSource,
+        bytes: Vec<u8>,
+        write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+    ) -> Result<(), DevError> {
+        let error = |e| DevError::io_at("cannot rewrite", &self.root.join(rel), e);
+        let repaired = self.repair(rel, &source, &bytes, write);
+        // One source allows one write, whether or not it succeeded.
+        let EditSource { observed, .. } = source;
+        let stamp = repaired.map_err(|e| {
+            observed.file.borrow_mut().failed_repair = true;
+            error(e)
+        })?;
+        {
             let mut file = observed.file.borrow_mut();
             file.stamp = stamp;
             file.digest = None;
-            Ok(())
-        };
-        let error = |e| DevError::io_at("cannot rewrite", &self.root.join(rel), e);
-        write().map_err(error)?;
+        }
         self.remember(&observed, bytes).map_err(error)?;
         Ok(())
     }
@@ -494,7 +493,8 @@ impl TreeSnapshot {
 
 impl ObservedPath {
     fn check(&self, file: &File) -> io::Result<()> {
-        if Stamp::from(&file.metadata()?) == self.file.borrow().stamp {
+        let observed = self.file.borrow();
+        if !observed.failed_repair && Stamp::from(&file.metadata()?) == observed.stamp {
             Ok(())
         } else {
             Err(input_changed())

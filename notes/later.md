@@ -20,6 +20,12 @@ Ordinary Cargo streams have byte caps, but the test runner, newline assembly, sh
 
 Each bench child writes full stdout and stderr spools and can write a full report before its size is checked. Call count, scratch bytes, handles and sample duration have no aggregate cap, binding builds the full Cartesian product before rounds enforces its slot bound, and sidecar evidence is bounded per child only. Iteration-level quotas would check bounds before expansion and reads. Sites: `src/reservations/iteration.rs`, `src/bench/params.rs`, `src/bench/runner/rounds/mod.rs`, `src/bench/library.rs`, `src/bench/lua.rs`, `src/sidecar.rs`.
 
+A two-competitor invocation with two independent 300-key scalar fans creates 180,000 arms, running the pure hooks for each, for a schedule that cannot fit 100,000 slots. `plan::intern` also searches the accumulated keys linearly for each arm. The known round and competitor counts could stop the expansion as soon as the excess is provable.
+
+## Non-UTF-8 paths in lease records
+
+FIFO creation and the child environment carry native filesystem bytes, but `Resource` in `src/reservations/store.rs` serializes `PathBuf` fields as JSON. A UTF-8 scratch alias resolving to a non-UTF-8 directory therefore fails record serialization before the FIFO is created, and so does a mutation claim on a non-UTF-8 entry. A lossless native path representation would support them end to end, and would need to keep reading the existing records.
+
 ## A target option for deps
 
 `deps` audit and focus always project the metadata graph for the host. A target option would project for another platform, through the same filter `cargo metadata --filter-platform` applies, which the live differential test already pins. Feature resolution would stay one unfiltered snapshot. Sites: `src/deps/mod.rs`, `src/cargo/metadata.rs`, `src/deps/focus.rs`, `docs/commands/deps.md`.

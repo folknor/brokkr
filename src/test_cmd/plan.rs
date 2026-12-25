@@ -553,19 +553,27 @@ pub(super) fn sweep_prefix(label: Option<&str>) -> String {
 /// The caller must have resolved `filter` to a full name first; `--exact` on a
 /// user's substring would match nothing.
 pub(super) fn direct_libtest_args(filter: &str, exact: bool) -> Vec<String> {
-    let mut args: Vec<String> = [
-        filter,
-        "--include-ignored",
-        "--nocapture",
-        "--test-threads=1",
-    ]
-    .iter()
-    .map(|s| (*s).to_owned())
-    .collect();
+    let mut args = Vec::new();
+    append_selection(&mut args, filter, exact, false);
+    args
+}
+
+fn append_selection(args: &mut Vec<String>, filter: &str, exact: bool, cargo: bool) {
+    let needs_separator = filter.starts_with('-');
+    if !needs_separator {
+        args.push(filter.into());
+    }
+    if cargo {
+        args.push("--".into());
+    }
+    args.extend(["--include-ignored", "--nocapture", "--test-threads=1"].map(str::to_owned));
     if exact {
         args.push("--exact".into());
     }
-    args
+    if needs_separator {
+        // Keep options ahead of libtest's separator, even for a literal "--".
+        args.extend(["--".into(), filter.into()]);
+    }
 }
 
 /// `--timeout` within a doc-only sweep: refused, because the single-test
@@ -895,18 +903,11 @@ pub(super) fn prebuild_argv(shape: &BuildShape<'_>) -> Vec<String> {
     args
 }
 
-/// The `cargo test --doc` argv for one doc-only sweep's run of `name`. The
-/// libtest half is [`direct_libtest_args`]'s, minus the filter, which cargo
-/// takes positionally.
+/// Option-shaped names cross both Cargo's and libtest's separators.
 pub(super) fn test_argv(shape: &BuildShape<'_>, name: &str) -> Vec<String> {
     let mut args = cargo_head(shape, &["test"]);
-    // A doc-only sweep runs doctests and nothing else, here as everywhere:
-    // <NAME> filters within the `--doc` pseudo-target, and a name matching
-    // no doctest SKIPs like any feature-gated miss.
     args.push("--doc".into());
-    args.push(name.into());
-    args.push("--".into());
-    args.extend(direct_libtest_args(name, false).into_iter().skip(1));
+    append_selection(&mut args, name, false, true);
     args
 }
 
@@ -1444,6 +1445,35 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
     use output::child::{DeadlineCapture, DrainIssue};
+
+    #[test]
+    fn option_shaped_filters_survive_rendering_as_one_literal() {
+        for name in ["--offline", "--exact-case", "--", "-Z"] {
+            for launch in [
+                test_runner::Launch::Cargo,
+                test_runner::Launch::Direct { program: "harness" },
+            ] {
+                let cargo = launch == test_runner::Launch::Cargo;
+                let mut args = Vec::new();
+                if cargo {
+                    args.extend(["test".into(), "--doc".into()]);
+                }
+                append_selection(&mut args, name, !cargo, cargo);
+                let refs: Vec<_> = args.iter().map(String::as_str).collect();
+                let rendered = test_runner::LibtestArgs::from_argv(launch, &refs)
+                    .expect("literal filter")
+                    .render(launch);
+                let harness = if cargo {
+                    assert_eq!(&rendered[..3], ["test", "--doc", "--"]);
+                    &rendered[3..]
+                } else {
+                    &rendered[..]
+                };
+                assert_eq!(&harness[harness.len() - 2..], ["--", name]);
+                assert_eq!(harness.iter().any(|arg| arg == "--exact"), !cargo);
+            }
+        }
+    }
 
     #[test]
     fn prebuild_rejects_incomplete_capture_with_the_affected_streams_and_causes() {

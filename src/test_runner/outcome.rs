@@ -261,13 +261,12 @@ impl ExecutionOutcome {
             })
     }
 
-    /// Each terminal record's name, retaining occurrences across streams and suites.
-    pub(crate) fn terminal_names(&self) -> impl Iterator<Item = &str> {
+    /// Each terminal record's name and result, retaining occurrences across streams and suites.
+    pub(crate) fn terminal_results(&self) -> impl Iterator<Item = (&str, TestResult)> {
         self.streams
             .values()
             .flat_map(|stream| stream.tests.iter())
-            .filter(|(_, test)| test.terminal.is_some())
-            .map(|((_, name), _)| name.as_str())
+            .filter_map(|((_, name), test)| test.terminal.map(|result| (name.as_str(), result)))
     }
 
     /// The result of the one test by this name. `None` when no stream or

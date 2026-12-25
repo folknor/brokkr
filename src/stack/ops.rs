@@ -576,6 +576,10 @@ impl<'a> Op<'a> {
         // 4.
         once::cancelled(guard)?;
         self.check_external(old.as_ref(), &set)?;
+        // Detached supervisors survive a terminal interrupt. Keep the
+        // cooperative window open through cleanup of every launch.
+        let _interrupts = crate::shutdown::SigtermGuard::install(self.cx.console);
+        once::cancelled(guard)?;
         // 5. to 8.
         let mut launched = Vec::new();
         let result = self.disrupt(
@@ -588,11 +592,6 @@ impl<'a> Op<'a> {
         );
         match result {
             Ok(()) => {
-                if guard.record().failed_replacement.is_some() {
-                    guard
-                        .clear_failed_replacement()
-                        .map_err(once::state_error)?;
-                }
                 self.cx.console.run_msg(&format!("stack {stack} is up"));
                 Ok(())
             }
@@ -621,6 +620,7 @@ impl<'a> Op<'a> {
         }
         // 6.
         if let Some(id) = fresh {
+            once::cancelled(guard)?;
             if let Some(old) = old {
                 guard.retire_instance().map_err(once::state_error)?;
                 let root = guard.record().root.clone();
@@ -646,7 +646,7 @@ impl<'a> Op<'a> {
                     launched.push((member.to_owned(), token));
                     console.run_msg(&format!("stack {}: starting {member}", self.plan.stack));
                     let watched: &Guard<'_> = guard;
-                    generation.launch(console, &|| interrupt(watched))?;
+                    generation.launch(console, &|| once::cancelled(watched).err())?;
                 }
             }
         }
@@ -661,6 +661,7 @@ impl<'a> Op<'a> {
             }
         }
         let committed = launched.iter().map(|(member, _)| member.clone()).collect();
+        once::cancelled(guard)?;
         match guard.commit(&committed, fresh.is_some()) {
             Ok(()) => Ok(()),
             // The commit is visible but not confirmed durable. Every
@@ -1051,21 +1052,93 @@ fn not_up(member: &str, prerequisite: &str) -> DevError {
     ))
 }
 
-/// The launch waits' view of a cancel request.
-fn interrupt(guard: &Guard<'_>) -> Option<DevError> {
-    match guard.cancel_requested() {
-        Ok(false) => None,
-        Ok(true) => Some(DevError::Interrupted),
-        Err(error) => Some(DevError::Refused(format!(
-            "cannot read the stack's cancel request: {error}"
-        ))),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    // The supervisor re-execs the controller, so this needs a real binary.
+    #[test]
+    #[ignore = "set STACK_TEST_BIN to an absolute brokkr binary path"]
+    fn interrupt_during_second_ready_wait() {
+        signal_during_start("interrupt", libc::SIGINT);
+    }
+
+    #[test]
+    #[ignore = "set STACK_TEST_BIN to an absolute brokkr binary path"]
+    fn killed_controller_leaves_generations_for_down() {
+        signal_during_start("kill", libc::SIGKILL);
+    }
+
+    fn signal_during_start(case: &str, signal: i32) {
+        use std::os::unix::process::ExitStatusExt as _;
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        let bin = std::env::var_os("STACK_TEST_BIN").unwrap();
+        let root = crate::test_scratch::SCRATCH.dir("stack_signal", case);
+        let home = root.join("home");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(
+            root.join("brokkr.toml"),
+            r#"project = "p"
+[program.server]
+command = ["/bin/sh", "-c"]
+[stack.dev.first]
+program = "server"
+kind = "serve"
+args = ["echo online && exec sleep 120"]
+ready = "online"
+[stack.dev.second]
+program = "server"
+kind = "serve"
+after = ["first"]
+args = ["touch waiting && exec sleep 120"]
+ready = "never"
+ready_timeout = 90
+"#,
+        )
+        .unwrap();
+        let stack = || {
+            let mut cmd = Command::new(&bin);
+            cmd.current_dir(&root).env("HOME", &home).arg("stack");
+            cmd
+        };
+        let mut child = stack().args(["up", "dev"]).spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !root.join("waiting").exists() && Instant::now() < deadline {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let waiting = root.join("waiting").exists();
+        // Let the supervisor report the second spawn while readiness stalls.
+        std::thread::sleep(Duration::from_millis(250));
+        if child.try_wait().unwrap().is_none() {
+            crate::process::signal_pid(child.id(), signal).unwrap();
+        }
+        let status = child.wait().unwrap();
+        let listing = stack().output().unwrap();
+        let down = stack().args(["down", "dev"]).status().unwrap();
+        assert!(waiting && down.success() && listing.status.success());
+        let shown = format!(
+            "{}{}",
+            String::from_utf8_lossy(&listing.stdout),
+            String::from_utf8_lossy(&listing.stderr)
+        );
+        if signal == libc::SIGINT {
+            assert_eq!(status.code(), Some(130));
+            assert!(shown.contains("last failed replacement"), "{shown}");
+            assert!(shown.contains("first: down"), "{shown}");
+            assert!(shown.contains("second: down"), "{shown}");
+            assert!(!shown.contains("id:"), "{shown}");
+        } else {
+            assert_eq!(status.signal(), Some(libc::SIGKILL));
+            assert!(shown.contains("first: uncommitted"), "{shown}");
+            assert!(shown.contains("second: uncommitted"), "{shown}");
+        }
+    }
 
     #[test]
     fn utf8_args_refuse_bytes_a_recorded_argv_cannot_hold() {

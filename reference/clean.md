@@ -12,7 +12,8 @@ markers, and exact names constructed from configuration.
 
 Dataset names contain hyphens, so clean constructs and compares the full
 filename. Exact comparison keeps a configured dataset `foo` from claiming
-files for `foo-bar`.
+files for `foo-bar`. Both geocode and merge-cache outputs must fit one
+scratch filename. `ScratchName` checks the full spelling before the join.
 
 Isolated Cargo caches are owned by record, not by name, because plain
 Cargo can produce any directory name under a shared target root: a custom
@@ -55,7 +56,8 @@ candidate is compared with each configured input by file identity both
 ways (the candidate is the input's object or one of its directories, or
 the input is a directory above the candidate) and by lexical path. It
 protects data, not spelling: a route through a candidate, by `..` or a
-link inside it, may be cut. A bind mount between candidate and input is
+link inside it, may be cut. For a leaf symlink, clean checks the parent
+and its ancestors because a directory input includes the link text. A bind mount between candidate and input is
 outside this configured-input check. It replaced a lexical
 PBF and OSC exclusion on merged-cache names, which an alias or a
 case-folding filesystem defeated. Worktree purge, isolated targets,
@@ -235,9 +237,11 @@ key. `worktree::list` looks under that key and the earlier 32-bit key for
 purge, preview and eviction. Brokkr leaves earlier slots in place because
 Git registrations, target links and retention records refer to their paths.
 
-For slots under the earlier key, brokkr checks the Git repository when the
-checkout's `.git` file identifies it. A slot without usable Git metadata
-stays eligible for purge by its original key. If two build roots share that
+For slots under the earlier key, brokkr checks the Git repository the
+checkout's `.git` file identifies. A slot with no `.git` at all stays
+eligible for purge by its original key. One whose `.git` exists but doesn't
+identify a linked worktree's repository stays in place and counts as a scan
+failure. One scan failure doesn't discard the slots already found. If two build roots share that
 key and Git gives no distinction, the layout cannot say which root cut it.
 
 Brokkr constructs each isolated target path under Cargo's currently resolved
@@ -264,7 +268,8 @@ A corrupt serve intent also keeps the slot because its pins are unknown.
 Before deleting anything it keeps a serve-pinned slot, a checkout entry that
 is a symlink or not a directory (Git resolves the whole operand and could
 remove the worktree it leads to), a checkout whose `.git` names another
-repository, and a registration Git has locked. The registration comes from
+repository or identifies none (a standalone repository, a separate Git
+directory, a malformed file), and a registration Git has locked. The registration comes from
 the origin's `git worktree list --porcelain -z`, so a checkout whose `.git`
 file is gone still matches; an unreadable list is an error. Only a matched
 registration goes to `git worktree remove`; an unregistered checkout is

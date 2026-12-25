@@ -126,12 +126,6 @@ Reported from: cargo-build.
 
 **Ledger cost and leftovers.** `Ledger::baseline` linearly searches the entire pre-build vector for each dep-info path. For N distinct paths in unchanged order this takes N(N+1)/2 path comparisons in addition to hashing. Index the first observation by path and retain the ordered output vector for reuse comparison. The per-PID temporary JSON created by `Ledger::write` also survives a failed rename or interrupted write. I found no ledger cleanup in the store inventory. The staged file can contain the entire dependency list.
 
-## BLD-010 - An interrupted isolated-target allocation leaves an unmarked stage
-
-Reported from: cargo-build.
-
-**Interrupted cache allocation.** `src/isolated_target.rs::publish` writes `CACHEDIR.TAG` before the ownership marker. A stop between writes leaves a nonempty unmarked `.claim-*` that every clean keeps and reports. This is consistent with the ownership rule in `reference/clean.md`, although the comment saying a leftover stage is swept by the next clean overstates recovery. Creating the marker first and publishing only after both writes would shorten this window. Never infer ownership from the tag alone.
-
 ## BLD-011 - Reading a build stamp accepts a missing final newline
 
 Reported from: cargo-build.

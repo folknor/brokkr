@@ -61,9 +61,9 @@ all-doctest crate is one, since `--tests` excludes doctests, and so is a crate
 whose every test is `#[ignore]`d. The parallel and process-isolated lanes
 refuse a selection with nothing to run. The test line names such a unit as
 `no tests ran in SWEEP` rather than folding it into the total. On an explicit
-`-p PKG` spot-check that ran nothing, an extra warning says the green
-validated clippy, not tests. Only the hand-typed `-p` path gets that warning,
-so a whole-workspace run never nags.
+`-p PKG` spot-check, brokkr also warns when the unit ran no tests and
+reported no ignored tests. The warning names the sweep and package. Only
+a hand-typed `-p` gets that warning.
 
 ## Lock wait
 
@@ -827,7 +827,28 @@ The Arrows block (`U+2190..=21FF`) and the box-drawing and geometric shapes
 tree or table rendering use them legitimately.
 
 `--fix-gremlins` applies built-in replacements in place before the scan.
-It leaves files with invalid UTF-8 untouched. The scan still reports
+Keep editors from writing the same files during repair. If a write fails,
+brokkr tries to restore the original bytes.
+
+A repair interrupted partway leaves a marker at the end of the file: a NUL
+byte, `brokkr repair` and a hexadecimal digest. Rerun `--fix-gremlins` with
+the same HOME and selection to recover it. Before reading each target,
+brokkr checks for its backup under `~/.brokkr/repairs`:
+
+- a file with the marker, otherwise holding only bytes of the two versions,
+  gets its original contents back
+- a file that is exactly the original or the intended output is kept, and
+  the backup is removed
+- any other file was written by something else, even one that is a prefix of
+  a saved version, so brokkr leaves it alone, fails and prints the backup's
+  path
+
+In the last case, reconcile the file by hand, then delete the backup. The
+backup starts with two little-endian 64-bit unsigned lengths, for the
+original contents and the resolved path. The path bytes follow, then the
+original contents and the intended output.
+
+`--fix-gremlins` leaves files with invalid UTF-8 untouched. The scan still reports
 violations in those files and codepoints with scan-only bans. The failure
 hint recommends `--fix-gremlins` only when some finding can be fixed
 automatically.

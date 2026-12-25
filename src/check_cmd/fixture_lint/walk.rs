@@ -26,6 +26,9 @@
 //! Item-level `cfg` inside a reached file (a `#[cfg(any())]` function holding
 //! a sealed call) is outside the walk: a documented fixture constraint.
 
+use crate::test_code::{is_named, literal_path};
+use syn::ext::IdentExt;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -59,21 +62,12 @@ pub(super) fn walk(root: &Path) -> Walk {
 fn is_conditional(attrs: &[syn::Attribute]) -> bool {
     attrs
         .iter()
-        .any(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr"))
+        .any(|a| is_named(a.path(), "cfg") || is_named(a.path(), "cfg_attr"))
 }
 
 fn path_attr(attrs: &[syn::Attribute]) -> Option<Result<String, ()>> {
-    let attr = attrs.iter().find(|a| a.path().is_ident("path"))?;
-    let syn::Meta::NameValue(nv) = &attr.meta else {
-        return Some(Err(()));
-    };
-    match &nv.value {
-        syn::Expr::Lit(syn::ExprLit {
-            lit: syn::Lit::Str(s),
-            ..
-        }) => Some(Ok(s.value())),
-        _ => Some(Err(())),
-    }
+    let attr = attrs.iter().find(|a| is_named(a.path(), "path"))?;
+    Some(literal_path(&attr.meta).ok_or(()))
 }
 
 /// Visit one file. `module_dir` is where its child modules resolve.
@@ -153,7 +147,7 @@ fn visit_items(
         let syn::Item::Mod(m) = item else {
             continue;
         };
-        let name = m.ident.to_string();
+        let name = m.ident.unraw().to_string();
         if is_conditional(&m.attrs) {
             out.refusals.push(format!(
                 "{}: `mod {name}` carries cfg/cfg_attr - a conditional route proves nothing",
@@ -267,6 +261,34 @@ mod tests {
             .iter()
             .map(|p| p.strip_prefix(&dir).unwrap().to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn raw_routes_use_rust_names_and_require_unconditional_files() {
+        let dir = tree(
+            "raw_routes",
+            &[
+                (
+                    "src/lib.rs",
+                    r#"#[r#cfg(any())] mod clean;
+#[r#cfg_attr(all(), cfg(any()))] mod switched;
+mod inner;
+mod r#type;
+#[r#path = "actual.rs"] mod alias;"#,
+                ),
+                ("src/clean.rs", ""),
+                ("src/switched.rs", ""),
+                ("src/inner.rs", "#![r#cfg(any())]"),
+                ("src/type.rs", ""),
+                ("src/actual.rs", ""),
+            ],
+        );
+        let w = walk(&dir.join("src/lib.rs"));
+        assert_eq!(
+            rel(&dir, &w),
+            ["src/actual.rs", "src/lib.rs", "src/type.rs"]
+        );
+        assert_eq!(w.refusals.len(), 3, "{:?}", w.refusals);
     }
 
     #[test]

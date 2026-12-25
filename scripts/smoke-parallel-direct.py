@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Smoke test: the parallel fan-out's direct execution of test binaries.
 
-Generates a throwaway workspace under scratch/parallel-direct-smoke whose
+Generates a throwaway workspace under scratch/parallel-direct-smoke.* whose
 tests assert cargo's runtime launch contract - package-root cwd, runtime
 CARGO_PKG_NAME, OUT_DIR - and drives `brokkr check` over it twice:
 
@@ -19,18 +19,16 @@ Usage, from the brokkr repo root:
 
     python3 scripts/smoke-parallel-direct.py [path-to-brokkr]
 
-Defaults to target/debug/brokkr. The generated directory is left behind for
-inspection; it is disposable and regenerated on every run.
+Defaults to target/debug/brokkr. Each run generates its own directory. A
+passing run removes it; a failed or interrupted one leaves it for inspection.
 """
 
-import pathlib
-import shutil
 import subprocess
 import sys
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-SMOKE = ROOT / "scratch" / "parallel-direct-smoke"
-BROKKR = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "target" / "debug" / "brokkr"
+# Importing the shared fixture must not leave a __pycache__ in the checkout.
+sys.dont_write_bytecode = True
+from smoke_fixture import finish, setup
 
 FILES = {
     "Cargo.toml": """\
@@ -165,15 +163,12 @@ pub fn add(a: u64, b: u64) -> u64 {
 
 
 def main() -> int:
-    if not BROKKR.is_file():
-        print(f"smoke: brokkr binary not found at {BROKKR}", file=sys.stderr)
-        return 2
-    shutil.rmtree(SMOKE, ignore_errors=True)
+    global BROKKR, SMOKE
+    BROKKR, SMOKE = setup("parallel-direct", "debug")
     for rel, content in FILES.items():
         path = SMOKE / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content)
-    subprocess.run(["git", "init", "-q"], cwd=SMOKE, check=True)
     subprocess.run(["git", "add", "-A"], cwd=SMOKE, check=True)
 
     proc = subprocess.run([str(BROKKR), "check"], cwd=SMOKE)
@@ -200,4 +195,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    code = main()
+    finish(SMOKE, code)

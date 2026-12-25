@@ -23,7 +23,9 @@ mod tests {
     use std::collections::BTreeSet;
     use std::path::{Component, Path, PathBuf};
 
-    use syn::{Attribute, Item, Lit, Meta};
+    use crate::test_code::{is_named, path_attr};
+    use syn::ext::IdentExt;
+    use syn::{Attribute, Item, Meta};
 
     /// Lexical normalization, so `src/launch/../build.rs` and `src/build.rs`
     /// compare equal.
@@ -41,21 +43,9 @@ mod tests {
         out
     }
 
-    fn path_attr(attrs: &[Attribute]) -> Option<String> {
-        attrs.iter().find_map(|attr| match &attr.meta {
-            Meta::NameValue(nv) if nv.path.is_ident("path") => match &nv.value {
-                syn::Expr::Lit(syn::ExprLit {
-                    lit: Lit::Str(s), ..
-                }) => Some(s.value()),
-                _ => None,
-            },
-            _ => None,
-        })
-    }
-
     fn cfg_false(attrs: &[Attribute]) -> bool {
         attrs.iter().any(|attr| match &attr.meta {
-            Meta::List(list) if list.path.is_ident("cfg") => list.tokens.to_string() == "false",
+            Meta::List(list) if is_named(&list.path, "cfg") => list.tokens.to_string() == "false",
             _ => false,
         })
     }
@@ -86,7 +76,7 @@ mod tests {
         for tree in tokens {
             match tree {
                 proc_macro2::TokenTree::Ident(ident) => {
-                    after_include = ident == "include";
+                    after_include = ident.unraw() == "include";
                     continue;
                 }
                 proc_macro2::TokenTree::Punct(p) if after_include && p.as_char() == '!' => {
@@ -98,6 +88,19 @@ mod tests {
             after_include = false;
         }
         count
+    }
+
+    #[test]
+    fn raw_wiring_counts_as_source_wiring() {
+        let tokens = r#"#[r#cfg(false)] #[r#path = "alias.rs"] mod alias;"#;
+        let file = syn::parse_file(tokens).expect("parse alias");
+        let Item::Mod(module) = &file.items[0] else {
+            panic!("expected module");
+        };
+        assert!(cfg_false(&module.attrs));
+        assert_eq!(path_attr(&module.attrs).as_deref(), Some("alias.rs"));
+        let tokens = r#"r#include!("fragment.rs")"#.parse().expect("tokens");
+        assert_eq!(spelled_includes(tokens), 1);
     }
 
     impl Wiring {

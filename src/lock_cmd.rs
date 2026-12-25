@@ -583,6 +583,9 @@ brokkr_policy::declare! {
         "Unreadable lock record retries";
         const UNREADABLE_RETRY_GAP: Milliseconds = 100;
         "Unreadable lock record retry interval";
+        /// Attempts at the caller's ancestry before it counts as unreadable.
+        const EXECUTOR_WALKS: Count(usize) = 3;
+        "Hard kill caller ancestry attempts";
         /// How long [`stop_unconfirmed`] watches for the holder to let go.
         const RELEASE_WAIT: Seconds = 3;
         "Lock release confirmation budget";
@@ -1033,6 +1036,22 @@ fn hard_kill(console: &ConsoleSession, info: &lockfile::LockInfo) -> Result<(), 
     // the holder `--hard` exists for unkillable.
     let mut report = HardKillReport::default();
     let (targets, leaderless) = preflight_recorded(&stop.info, &mut report.messages)?;
+    let roots: HashSet<_> = std::iter::once(stop.holder.pid)
+        .chain(targets.iter().map(|target| target.pid))
+        .collect();
+    // Only a target leading its own group gets a group signal. The holder is
+    // signalled alone, so sharing its group does not endanger the caller.
+    let groups: HashSet<_> = targets
+        .iter()
+        .filter(|target| target.group.is_some())
+        .map(|target| target.pid)
+        .collect();
+    preflight_executor(
+        &roots,
+        &groups,
+        std::process::id(),
+        crate::process::ProcStat::read,
+    )?;
     hard_kill_signal(&stop, &targets, leaderless, &mut report);
     // Output can block. Release the acquisition before printing anything.
     drop(stop);
@@ -1107,6 +1126,68 @@ fn preflight_recorded(
     Ok((targets, leaderless))
 }
 
+/// The executor must survive until it kills the frozen holder. The one signal
+/// it could not outlive is a target group's, so its own group must be
+/// readable and outside `groups`. Every other signal goes to one verified
+/// process, and the sweeps leave the executor out ([`hard_kill_census`],
+/// [`kill_leaderless_groups`]).
+///
+/// A caller found beneath a target is refused as well, since the stop would
+/// kill the shell or job it reports to. An ancestry that stays unreadable
+/// does not refuse: `hidepid` hides other users' ancestors for good, and the
+/// executor survives wherever it sits.
+fn preflight_executor(
+    roots: &HashSet<u32>,
+    groups: &HashSet<u32>,
+    caller: u32,
+    read: impl Fn(crate::process::Pid) -> std::io::Result<crate::process::ProcStat>,
+) -> Result<(), DevError> {
+    let caller = crate::process::Pid::new(caller)
+        .ok_or_else(|| refuse_caller("cannot verify the caller's process group"))?;
+    let row = read(caller).map_err(|error| {
+        refuse_caller(&format!(
+            "cannot verify the caller's process group: {error}"
+        ))
+    })?;
+    if row
+        .group()
+        .is_some_and(|group| groups.contains(&group.get()))
+    {
+        return Err(refuse_caller("caller shares a hard stop target group"));
+    }
+    // A parent that exits during a walk breaks that walk only: the next one
+    // reads the caller's new parent.
+    for _ in 0..EXECUTOR_WALKS {
+        match beneath(roots, caller, &read) {
+            Some(true) => return Err(refuse_caller("caller is in the hard stop tree")),
+            Some(false) => return Ok(()),
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+/// Whether `pid` or one of its ancestors is in `roots`. `None` when a row on
+/// the way cannot be read, or PID reuse made the chain loop.
+fn beneath(
+    roots: &HashSet<u32>,
+    pid: crate::process::Pid,
+    read: impl Fn(crate::process::Pid) -> std::io::Result<crate::process::ProcStat>,
+) -> Option<bool> {
+    let mut next = Some(pid);
+    let mut seen = HashSet::new();
+    while let Some(pid) = next {
+        if roots.contains(&pid.get()) {
+            return Some(true);
+        }
+        if !seen.insert(pid.get()) {
+            return None;
+        }
+        next = read(pid).ok()?.parent();
+    }
+    Some(false)
+}
+
 fn hard_kill_signal(
     stop: &ClaimedStop,
     targets: &[KillTarget],
@@ -1156,8 +1237,16 @@ fn hard_kill_signal(
     // (and anyone peeking at `brokkr lock` sees stale state pointing at a
     // live child with no owner).
     for target in targets {
-        let (delivery, group_sent) = kill_recorded_target(target);
-        let kind = if group_sent { "PG" } else { "PID" };
+        let group_sent = kill_recorded_target(
+            target.role,
+            target.pid,
+            target
+                .group
+                .map(|_| target.process.signal_group(libc::SIGKILL)),
+            || target.process.send_signal(libc::SIGKILL),
+            &mut report.messages,
+            failed,
+        );
         // Undelivered, or delivered to the leader alone (its pgid lookup was
         // lost, or it leads no group): either way no group signal went out,
         // so the member sweep covers its group once it is gone. A process
@@ -1165,12 +1254,6 @@ fn hard_kill_signal(
         if !group_sent {
             leaderless.push((target.role, target.pid, target.process.identity().start()));
         }
-        report_kill_delivery(
-            &format!("SIGKILL {} {kind} {}", target.role, target.pid),
-            &delivery,
-            &mut report.messages,
-            failed,
-        );
     }
     // Then everything else beneath brokkr. The recorded child is only the
     // process brokkr published: a test binary under cargo, a rustc under a
@@ -1207,12 +1290,17 @@ fn hard_kill_signal(
         .push("follow up with `brokkr clean` to wipe scratch".into());
 }
 
+/// The holder's descendants, less this process: a caller whose ancestry could
+/// not be read must still outlive the holder it froze.
 fn hard_kill_census(
     holder: &KillTarget,
     failed: &mut Vec<String>,
 ) -> Vec<crate::shutdown::Descendant> {
     match pinned_descendants(&holder.process) {
-        Ok(targets) => targets,
+        Ok(mut targets) => {
+            targets.retain(|row| row.identity.pid().get() != std::process::id());
+            targets
+        }
         Err(error) => {
             failed.push(format!(
                 "scan descendants of brokkr PID {}: {error}",
@@ -1296,6 +1384,14 @@ fn is_stopped_state(state: char) -> bool {
 fn refuse_kill(why: &str) -> DevError {
     DevError::Lock(LockError::from(format!(
         "{why} - lock holder and child process identities must all verify from this PID/time namespace before killing; no signals were sent"
+    )))
+}
+
+/// The refusal for where the kill itself runs, which no identity check fixes.
+fn refuse_caller(why: &str) -> DevError {
+    DevError::Lock(LockError::from(format!(
+        "{why} - run `brokkr kill --hard` from a separate terminal outside the job, or use \
+         `brokkr kill`; no signals were sent"
     )))
 }
 
@@ -1535,16 +1631,35 @@ fn preflight_identity(
 /// Kill a verified process or its group. When group delivery fails, the
 /// separate member sweep supplies acquisition evidence for each target.
 /// A numeric group send could reach a reused PGID after a generation check.
-fn kill_recorded_target(target: &KillTarget) -> (std::io::Result<bool>, bool) {
-    if target.group.is_some()
-        && matches!(
-            target.process.signal_group(libc::SIGKILL),
-            Ok(GroupDelivery::Sent)
-        )
-    {
-        return (Ok(true), true);
+fn kill_recorded_target(
+    role: &str,
+    pid: u32,
+    group: Option<Result<GroupDelivery, libc::c_int>>,
+    send_pid: impl FnOnce() -> std::io::Result<bool>,
+    messages: &mut Vec<String>,
+    failed: &mut Vec<String>,
+) -> bool {
+    let group_label = format!("SIGKILL {role} PG {pid}");
+    match group {
+        Some(Ok(GroupDelivery::Sent)) => {
+            report_kill_delivery(&group_label, &Ok(true), messages, failed);
+            return true;
+        }
+        Some(Err(errno)) => report_kill_delivery(
+            &group_label,
+            &Err(std::io::Error::from_raw_os_error(errno)),
+            messages,
+            failed,
+        ),
+        Some(Ok(GroupDelivery::Gone | GroupDelivery::Unavailable)) | None => {}
     }
-    (target.process.send_signal(libc::SIGKILL), false)
+    report_kill_delivery(
+        &format!("SIGKILL {role} PID {pid}"),
+        &send_pid(),
+        messages,
+        failed,
+    );
+    false
 }
 
 fn report_kill_delivery(
@@ -1643,11 +1758,85 @@ mod tests {
         assert!(!KillScope::Unconfigured(first.into()).covers(&Scope::new(None, second)));
     }
 
-    /// A stat row for `pid` in group `pgrp`, started at `start` ticks.
+    /// Holder 10 and group-leading child 20. PID 25 is a child of the holder
+    /// and PID 40 has no readable row.
+    #[test]
+    fn hard_stop_refuses_a_caller_it_would_take_down() {
+        let roots = super::HashSet::from([10, 20]);
+        let groups = super::HashSet::from([20]);
+        for (caller, group, parent, allowed) in [
+            (20, 20, 1, false),
+            (30, 20, 1, false),
+            (30, 30, 25, false),
+            (30, 30, 1, true),
+            // The holder's group gets no signal.
+            (30, 10, 1, true),
+            // An ancestor hidden for good.
+            (30, 30, 40, true),
+            (30, 20, 40, false),
+        ] {
+            let result = super::preflight_executor(&roots, &groups, caller, |pid| {
+                let ppid = match pid.get() {
+                    30 => parent,
+                    25 => 10,
+                    40 => return Err(std::io::Error::from_raw_os_error(libc::ENOENT)),
+                    _ => 0,
+                };
+                Ok(row(pid.get(), ppid, group, 1))
+            });
+            assert_eq!(result.is_ok(), allowed, "{caller} {group} {parent}");
+        }
+    }
+
+    /// The first walk loses PID 40 to an exit. The second sees where the
+    /// caller was reparented.
+    #[test]
+    fn a_parent_exiting_mid_walk_is_walked_again() {
+        let roots = super::HashSet::from([10]);
+        for (adopter, allowed) in [(1, true), (10, false)] {
+            let gone = std::cell::Cell::new(false);
+            let result = super::preflight_executor(&roots, &super::HashSet::new(), 30, |pid| {
+                let ppid = match pid.get() {
+                    30 if gone.get() => adopter,
+                    30 => 40,
+                    40 => {
+                        gone.set(true);
+                        return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                    }
+                    _ => 0,
+                };
+                Ok(row(pid.get(), ppid, 30, 1))
+            });
+            assert_eq!(result.is_ok(), allowed);
+        }
+    }
+
+    #[test]
+    fn group_errors_survive_successful_leader_fallback() {
+        for group in [Err(libc::EPERM), Ok(super::GroupDelivery::Unavailable)] {
+            let mut report = super::HardKillReport::default();
+            assert!(!super::kill_recorded_target(
+                "child",
+                20,
+                Some(group),
+                || Ok(true),
+                &mut report.messages,
+                &mut report.failures,
+            ));
+            assert_eq!(report.messages, ["SIGKILL child PID 20: sent"]);
+            assert_eq!(report.failures.len(), usize::from(group.is_err()));
+            if let Some(error) = report.failures.first() {
+                assert!(error.starts_with("SIGKILL child PG 20: "));
+            }
+        }
+    }
+
+    /// A stat row for `pid` under `ppid`, in group `pgrp`, started at `start`
+    /// ticks.
     #[allow(clippy::expect_used)]
-    fn row(pid: u32, pgrp: u32, start: u64) -> crate::process::ProcStat {
+    fn row(pid: u32, ppid: u32, pgrp: u32, start: u64) -> crate::process::ProcStat {
         crate::process::ProcStat::parse(&format!(
-            "{pid} (cmd) S 1 {pgrp} {pgrp} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 {start} 0 0"
+            "{pid} (cmd) S {ppid} {pgrp} {pgrp} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 {start} 0 0"
         ))
         .expect("synthetic stat row parses")
     }
@@ -1658,11 +1847,11 @@ mod tests {
     fn a_leaderless_member_is_in_the_group_and_not_older_than_its_leader() {
         use super::in_leaderless_group;
         let leader = crate::process::StartTicks::new(1000);
-        assert!(in_leaderless_group(&row(50, 40, 1000), 40, leader));
-        assert!(in_leaderless_group(&row(50, 40, 5000), 40, leader));
-        assert!(!in_leaderless_group(&row(50, 40, 999), 40, leader));
-        assert!(!in_leaderless_group(&row(50, 41, 5000), 40, leader));
-        assert!(!in_leaderless_group(&row(50, 0, 5000), 40, leader));
+        assert!(in_leaderless_group(&row(50, 1, 40, 1000), 40, leader));
+        assert!(in_leaderless_group(&row(50, 1, 40, 5000), 40, leader));
+        assert!(!in_leaderless_group(&row(50, 1, 40, 999), 40, leader));
+        assert!(!in_leaderless_group(&row(50, 1, 41, 5000), 40, leader));
+        assert!(!in_leaderless_group(&row(50, 1, 0, 5000), 40, leader));
     }
 
     /// Only this acquisition's launch cohort marks a member as ours: a reused

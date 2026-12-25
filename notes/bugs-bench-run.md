@@ -171,12 +171,6 @@ Reported from: bench-run.
 
 **Rounds reread the shared library per bench.** `rounds::plan_invocation` calls `prepare_bench` per target, and `freeze` calls `Library::read` afresh each time. Two competitors can compile different versions of the same helper if it changes during preparation, even between the first and second validators. Each individual frozen copy is stable thereafter. The contract suite already caches libraries by path. An invocation-wide source cache would avoid this extra axis of variation and repeated compilation.
 
-## BEN-015 - The schedule limit comes after expensive expansion
-
-Reported from: bench-run.
-
-**The schedule limit comes after expensive expansion.** `params::expand` clones partial bindings across the entire Cartesian product, including owned Lua values. Pure hooks run for those arms before `grid` checks even the one-round slot limit. `plan::intern` then linearly searches accumulated keys for each arm. A two-competitor invocation with two independent 300-key scalar fans creates 180,000 arms for a schedule that cannot fit 100,000 slots. Use the known rounds and competitor counts to bound expansion as soon as excess is provable, and index structured keys while keeping first-seen order.
-
 ## BEN-016 - Two bench descriptions disagree with the implementation
 
 Reported from: bench-run.
@@ -280,9 +274,3 @@ Reported from: measurement.
 Reported from: measurement.
 
 **Health can discard per-path capacity readings.** `src/host/storage.rs` deliberately keeps quota effects from each fstatvfs. `src/health.rs::probe` groups by mount ID and retains only the first Space. If two store roots on one mount report different available space, their order decides whether pressure is reported for both. Preserve per-store readings through evaluation and group only compatible findings for display.
-
-## BEN-030 - Lease records cannot represent non-UTF-8 paths the FIFO supports
-
-Reported from: measurement.
-
-**Native FIFO paths meet a narrower lease format.** The FIFO creation and environment code support filesystem bytes as described in the harness reference. However, `Resource` in `src/reservations/store.rs` derives JSON serialization for PathBuf fields. A UTF-8 scratch alias resolving to a non-UTF-8 directory fails record serialization before FIFO creation. The same applies to a mutation claim on a non-UTF-8 entry. Distinguish the transport guarantee from end-to-end path support. A lossless native path representation would need to keep reading the existing records.

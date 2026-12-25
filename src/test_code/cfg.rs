@@ -20,7 +20,7 @@ use syn::{Attribute, Ident, Lit, LitBool, Meta, Token};
 /// Whether `path` is the single identifier `name`. Rust drops the `r#` of a
 /// raw identifier, so `r#path` and `r#test` name what `path` and `test` do;
 /// `Path::is_ident` compares the spelling and would miss them.
-pub(super) fn is_named(path: &syn::Path, name: &str) -> bool {
+pub(crate) fn is_named(path: &syn::Path, name: &str) -> bool {
     path.leading_colon.is_none()
         && path.segments.len() == 1
         && path.segments[0].arguments.is_none()
@@ -232,23 +232,16 @@ fn collect_cfg_attr(
 pub(super) fn conditional_paths(attrs: &[Attribute]) -> Vec<ConditionalPath> {
     conditional_metas(attrs)
         .into_iter()
-        .filter_map(|(meta, guards)| match meta {
-            Meta::NameValue(nv) if is_named(&nv.path, "path") => match nv.value {
-                syn::Expr::Lit(syn::ExprLit {
-                    lit: Lit::Str(s), ..
-                }) => {
-                    let all = Pred::All(guards);
-                    Some(ConditionalPath {
-                        path: s.value(),
-                        test_only: all.eval(false) == Truth::False,
-                        never_in_test: all.eval(true) == Truth::False,
-                        always_in_test: all.eval(true) == Truth::True,
-                        always_in_production: all.eval(false) == Truth::True,
-                    })
-                }
-                _ => None,
-            },
-            _ => None,
+        .filter_map(|(meta, guards)| {
+            let path = literal_path(&meta)?;
+            let all = Pred::All(guards);
+            Some(ConditionalPath {
+                path,
+                test_only: all.eval(false) == Truth::False,
+                never_in_test: all.eval(true) == Truth::False,
+                always_in_test: all.eval(true) == Truth::True,
+                always_in_production: all.eval(false) == Truth::True,
+            })
         })
         .collect()
 }
@@ -266,8 +259,13 @@ pub(super) fn macro_use_metas(attrs: &[Attribute]) -> Vec<Meta> {
 }
 
 /// The value of a plain `#[path = "..."]` attribute, if present.
-pub(super) fn path_attr(attrs: &[Attribute]) -> Option<String> {
-    attrs.iter().find_map(|attr| match &attr.meta {
+pub(crate) fn path_attr(attrs: &[Attribute]) -> Option<String> {
+    attrs.iter().find_map(|attr| literal_path(&attr.meta))
+}
+
+/// Decode one literal path. Strict callers separately reject malformed attributes.
+pub(crate) fn literal_path(meta: &Meta) -> Option<String> {
+    match meta {
         Meta::NameValue(nv) if is_named(&nv.path, "path") => match &nv.value {
             syn::Expr::Lit(syn::ExprLit {
                 lit: Lit::Str(s), ..
@@ -275,7 +273,7 @@ pub(super) fn path_attr(attrs: &[Attribute]) -> Option<String> {
             _ => None,
         },
         _ => None,
-    })
+    }
 }
 
 #[cfg(test)]

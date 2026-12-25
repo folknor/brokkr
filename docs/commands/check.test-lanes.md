@@ -183,7 +183,8 @@ unskipped one in another binary. The lane:
 - runs every test even after failures, since the per-test failure list is the
   point
 - stops when a budget is blown
-- fails the sweep if any test failed or zero tests were enumerated
+- fails the sweep if no runnable tests remain after filters, skips and
+  ignore handling, or if any launched test fails to report `ok` for its name
 - marks its shape lines `process-isolated`
 
 This lane keeps a roll-call: the pre-run plan line, one
@@ -1080,8 +1081,8 @@ Two refusals keep it honest:
   stream has the bin's artifact credits it, a compile error fails the member,
   and cargo's own `requires the features` refusal naming that target waives
   it, since `cargo install` would skip it too. Anything else fails closed.
-  Waived bins are reported by name, and a member whose targets are all waived
-  still fails.
+  brokkr names waived bins and leaves them out of the checked bin count.
+  A member whose targets are all waived still fails.
 - **No toolchain fallback.** A cargo without package-mode support fails with
   a named remedy: update nightly, or turn the phase off
   (`[member_check] when = "off"`, or `[bin] install_feature_check = "off"`

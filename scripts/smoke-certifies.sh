@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Smoke test: certifies + skip_phases + --gate.
 #
-# Generates a throwaway crate under scratch/certifies-smoke and drives
+# Generates a throwaway crate under scratch/certifies-smoke.* and drives
 # brokkr check through the partial/complete/gate paths. The verdict
 # scenarios assert on exit codes (the 0/10/1 contract, clap's 2 for flag
 # conflicts). The coverage-failure scenarios cannot stop there: exit 1 is
@@ -18,15 +18,21 @@
 #   bash scripts/smoke-certifies.sh
 #   BROKKR_BIN=/path/to/brokkr bash scripts/smoke-certifies.sh
 #
-# The generated directory is left behind for inspection; it is disposable
-# and regenerated on every run.
-set -u
+# Each run generates its own directory. A passing run removes it; a failed or
+# interrupted one leaves it behind for inspection.
+set -euo pipefail
 
-root="$(cd "$(dirname "$0")/.."; pwd)"
+unset CDPATH
+scripts="$(cd -P -- "$(dirname -- "$0")" && pwd -P)"
 brokkr_bin="${BROKKR_BIN:-brokkr}"
-smoke="$root/scratch/certifies-smoke"
-rm -rf "$smoke"
-mkdir -p "$smoke/src"
+if [[ "$brokkr_bin" == */* && "$brokkr_bin" != /* ]]; then
+  brokkr_bin="$PWD/$brokkr_bin"
+fi
+# Git hooks can export the enclosing repository and its index.
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars)
+smoke="$(bash "$scripts/smoke-fixture.sh" certifies)"
+mkdir "$smoke/src"
 
 # Every member a default member, so the bare selection IS the workspace: a
 # complete profile under `doctests = true` needs a workspace-shaped doctest
@@ -307,8 +313,7 @@ issue = "B2"
 reason = "member's shared suite needs a service the gate host lacks"
 EOF
 
-cd "$smoke"
-git init -q
+cd -- "${smoke:?missing fixture path}"
 git add -A
 
 if ! command -v jq >/dev/null 2>&1; then
@@ -340,8 +345,8 @@ summary=""
 rc=0
 check_json() {
   local out="$smoke/check.stdout"
-  "$brokkr_bin" "$@" >"$out"
-  rc=$?
+  rc=0
+  "$brokkr_bin" "$@" >"$out" || rc=$?
   cat "$out"
   summary="$(tail -n 1 "$out")"
 }
@@ -352,7 +357,7 @@ expect_json() {
   desc="$1"
   filter="$2"
   local got
-  got="$(printf '%s' "$summary" | jq -r "$filter" 2>/dev/null)"
+  got="$(printf '%s' "$summary" | jq -r "$filter" 2>/dev/null)" || got="jq error"
   if [ "$got" = "true" ]; then
     echo "ok   $desc"
   else
@@ -377,8 +382,9 @@ green='.schema == 2 and .failed_phase == null and .termination == null
   and (.doctests.observed.carriers | all(.completed and .streams >= 1))'
 
 echo "=== bare check: partial default profile ==="
-"$brokkr_bin" check --json
-expect "bare check = partial" 10 $?
+rc=0
+"$brokkr_bin" check --json || rc=$?
+expect "bare check = partial" 10 "$rc"
 
 echo "=== --gate: complete profile ==="
 check_json check --gate --json
@@ -415,8 +421,9 @@ echo "=== gate-threaded: cargo-mediated parallelism under complete is a load-tim
 cp brokkr.toml brokkr.toml.bak
 printf '\n[test.profiles.gate-threaded]\ncertifies = "complete"\nsweeps = ["default"]\ntest_threads = 0\nskip = ["skipme", "shared::"]\n' >> brokkr.toml
 threaded_out="$smoke/gate-threaded.out"
-"$brokkr_bin" check --profile edit >"$threaded_out" 2>&1
-expect "test_threads = 0 under complete = config error" 1 $?
+rc=0
+"$brokkr_bin" check --profile edit >"$threaded_out" 2>&1 || rc=$?
+expect "test_threads = 0 under complete = config error" 1 "$rc"
 if grep -q "gate-threaded" "$threaded_out"; then
   echo "ok   the load error names the profile"
 else
@@ -507,7 +514,7 @@ expect_json "the continuation names its source run and carries no replay" \
 # lines: after the optional output prefix, two spaces, the outcome word, then
 # the test name. The closing notes also say "unobserved" but never start that
 # way.
-want_names="$(printf '%s' "$summary" | jq -r '.diagnostic_continuation.candidates[].test' | sort)"
+want_names="$(printf '%s' "$summary" | jq -r '.diagnostic_continuation.candidates[].test' | sort)" || want_names=""
 candidate_re='^(\[[a-z]+\] +)?  (unobserved|interrupted) +([^ ]+)'
 got_names="$(
   while IFS= read -r line; do
@@ -526,23 +533,31 @@ fi
 echo "=== a filter under the length floor is a load-time error ==="
 cp brokkr.toml brokkr.toml.bak
 printf '\n[test.profiles.degenerate]\nsweeps = ["default"]\nskip = ["ser"]\n' >> brokkr.toml
-"$brokkr_bin" check --profile edit
-expect "three-character filter = config error" 1 $?
+rc=0
+"$brokkr_bin" check --profile edit || rc=$?
+expect "three-character filter = config error" 1 "$rc"
 mv brokkr.toml.bak brokkr.toml
 
 echo "=== --gate -p: rejected by clap ==="
-"$brokkr_bin" check --gate -p certifies-smoke
-expect "--gate -p = usage error" 2 $?
+rc=0
+"$brokkr_bin" check --gate -p certifies-smoke || rc=$?
+expect "--gate -p = usage error" 2 "$rc"
 
 echo "=== --profile gate -p: rejected at resolve time ==="
-"$brokkr_bin" check --profile gate -p certifies-smoke
-expect "complete + -p = config error" 1 $?
+rc=0
+"$brokkr_bin" check --profile gate -p certifies-smoke || rc=$?
+expect "complete + -p = config error" 1 "$rc"
 
 echo "=== --profile edit -p: scoped partial ==="
-"$brokkr_bin" check --profile edit -p certifies-smoke --json
-expect "partial + -p = exit 10" 10 $?
+rc=0
+"$brokkr_bin" check --profile edit -p certifies-smoke --json || rc=$?
+expect "partial + -p = exit 10" 10 "$rc"
 
 if [ "$fail" -eq 0 ]; then
   echo "smoke: all scenarios passed"
+  cd -- "$scripts"
+  bash smoke-fixture.sh --passed "$smoke"
+else
+  echo "smoke: kept $smoke" >&2
 fi
 exit $fail

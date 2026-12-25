@@ -143,10 +143,11 @@ holds now. What it finds decides what it does:
 A started optional member stays up through a heal and a restart of another
 member, even of one it starts after. `brokkr stack stop NAME MEMBER` turns
 it off again and keeps its name reserved. A whole restart and `down` stop it
-with the rest, and a whole restart leaves it off. A start that fails, or is
-interrupted before it records the member started, leaves a generation the
-next operation stops, as for any member; the member may have run, and done
-work, before that. One interrupted after that record leaves the member up.
+with the rest, and a whole restart leaves it off. A start that fails, or that
+Ctrl-C interrupts before it records the member started, stops the member, as
+for any member. One killed outright leaves a generation the next operation
+stops. The member may have run, and done work, before that. One interrupted
+after that record leaves the member up.
 
 ## Stopping
 

@@ -203,14 +203,17 @@ fn scan_in(
         let artifacts = state.artifacts_dir();
         scan.entries(
             &Location::new(state.root()),
-            |name, _| {
-                artifacts.file_name() == Some(std::ffi::OsStr::new(name))
-                    || [&synth, &sweep]
+            |name, kind| {
+                if kind.is_dir() {
+                    return artifacts.file_name() == Some(OsStr::new(name));
+                }
+                kind.is_file()
+                    && [&synth, &sweep]
                         .iter()
                         .any(|base| crate::check_cmd::is_generated_config_name(base, name))
             },
             |scan, path, _, kind| {
-                if path.report == artifacts {
+                if kind.is_dir() {
                     scan_artifacts(scan, path);
                 } else {
                     (scan.candidate)(path, kind, Candidate::Leftover);
@@ -225,11 +228,11 @@ fn scan_artifacts(scan: &mut Scan<'_>, artifacts: &Location) {
     scan.entries(
         artifacts,
         |name, kind| {
-            crate::runnables::is_staging_copy_name(name)
+            (kind.is_file() && crate::runnables::is_staging_copy_name(name))
                 || (kind.is_dir() && crate::runnables::is_snapshot_dir_name(name))
         },
-        |scan, path, name, kind| {
-            if crate::runnables::is_staging_copy_name(name) {
+        |scan, path, _, kind| {
+            if kind.is_file() {
                 (scan.candidate)(path, kind, Candidate::Leftover);
             } else {
                 // Earlier launchers have no user-wide index. Recover them
@@ -511,6 +514,37 @@ mod tests {
         ];
         expected.sort();
         assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn file_writers_only_nominate_regular_files_for_removal_and_preview() {
+        let root = crate::test_scratch::SCRATCH.dir("maintenance", "file_types");
+        let state = ProjectState::new(&root);
+        let artifacts = state.artifacts_dir();
+        fs::create_dir_all(&artifacts).unwrap();
+        let config = state.root().join("nextest-synth.9-2.toml");
+        let copy = artifacts.join(".staging-9-0");
+        for file in [&config, &copy] {
+            fs::write(file, b"partial").unwrap();
+        }
+        for dir in [
+            state.root().join("nextest-sweep-env.9-3.toml"),
+            artifacts.join(".staging-9-1"),
+        ] {
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("mine"), b"data").unwrap();
+        }
+        std::os::unix::fs::symlink(&config, artifacts.join(".staging-9-2")).unwrap();
+        for clean in [false, true] {
+            let mut found = Vec::new();
+            let errors = scan_in(None, None, Some(&root), clean, &mut |path, kind, _| {
+                assert!(kind.is_file());
+                found.push(path.report.clone());
+            });
+            assert!(!errors.incomplete());
+            found.sort();
+            assert_eq!(found, [copy.clone(), config.clone()]);
+        }
     }
 
     #[test]

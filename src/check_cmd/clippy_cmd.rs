@@ -7,10 +7,7 @@ use super::activation::build_clippy_sweep;
 use super::concurrency::resolve_serial_builds;
 use super::reporter::Reporter;
 use super::selection::{ForwardedArgs, PhaseSelection, SelectionPhase, resolve_invocation_sweeps};
-use super::{
-    CheckWatchdog, Phase, PhaseFailure, WATCHDOG_EXIT_CODE, enter_phase, run_clippy_phase,
-    watchdog_fired,
-};
+use super::{CheckWatchdog, Phase, PhaseFailure, enter_phase, run_clippy_phase};
 use crate::build_purpose::features::FeatureOracle;
 use crate::config::{CheckEntry, LintSweep, LintsConfig};
 use crate::error::DevError;
@@ -37,10 +34,66 @@ pub(crate) fn cmd_clippy(
     // `check`'s clippy ceiling applies here too: the ceilings exist because of
     // an observed 1h15m clippy hang, and this runner drives the same pipeline.
     // The caller already holds the lock, so a wait behind another command is
-    // not charged. Declared before the guard, so the guard drops first.
-    let _ceiling = CheckWatchdog::arm_for(console, "brokkr clippy", None)?;
+    // not charged. The watchdog owns the signal guard through the join.
+    let mut ceiling = CheckWatchdog::arm_for(console, "brokkr clippy", None)?;
     enter_phase(Phase::Clippy);
-    let _interrupts = crate::shutdown::SigtermGuard::install(console);
+    let outcome = investigate(
+        console,
+        project_root,
+        check_entries,
+        lint_sweeps,
+        packages,
+        all_features,
+        features,
+        no_default_features,
+        sweep_name,
+        lib_only,
+        env_overrides,
+        lints,
+    );
+    // Planning errors and the last child's result share one verdict boundary.
+    ceiling.settle()?;
+    match outcome {
+        Ok(()) => {
+            console.result_msg(&format!("clippy clean in {}", fmt_wall(started.elapsed())));
+            Ok(())
+        }
+        // A *rendered* clippy failure: the phase already printed the diagnostics,
+        // so add the summary and exit 1 without main echoing a second line.
+        //
+        // Matched on the phase's own verdict, not on any `Build`: the phase
+        // also returns `Build` from `project_info` ("cargo metadata failed:
+        // ...", "no Cargo.toml ..."), and those carry their whole diagnostic
+        // in the message - swallowing them printed `clippy failed in 0.0s`
+        // with no cause in a non-Rust directory. The findings verdict means
+        // the phase already rendered the lint diagnostics.
+        Err(PhaseFailure::Findings(Phase::Clippy)) => {
+            console.error(&format!("clippy failed in {}", fmt_wall(started.elapsed())));
+            Err(DevError::ExitCode(1))
+        }
+        // Anything else (no Cargo.toml, cargo metadata failure, cargo missing,
+        // spawn failure, cooperative interrupt) is NOT an already-rendered lint
+        // result - propagate the real cause so main reports it, instead of
+        // masking it behind "clippy failed".
+        Err(other) => Err(other.into_dev_error()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn investigate(
+    console: &ConsoleSession,
+    project_root: &Path,
+    check_entries: &[CheckEntry],
+    lint_sweeps: &[LintSweep],
+    packages: &[String],
+    all_features: bool,
+    features: &[String],
+    no_default_features: bool,
+    sweep_name: Option<&str>,
+    lib_only: bool,
+    env_overrides: &[(String, String)],
+    lints: &LintsConfig,
+) -> Result<(), PhaseFailure> {
     let mut declaration = build_clippy_sweep(
         check_entries,
         lint_sweeps,
@@ -100,7 +153,7 @@ pub(crate) fn cmd_clippy(
     let oracle = FeatureOracle::at(project_root);
     let selection =
         PhaseSelection::for_check(console, SelectionPhase::Clippy, sweeps, &[], &oracle)?;
-    let outcome = run_clippy_phase(
+    run_clippy_phase(
         console,
         project_root,
         sweeps,
@@ -110,38 +163,7 @@ pub(crate) fn cmd_clippy(
         &mut |_| {},
         probe_is_narrowed(&sweep),
         serial_builds.serial(),
-    );
-    // The watchdog already said why it killed the run; whatever the kill
-    // surfaced as is its echo. Checked whatever the outcome: a ceiling that
-    // fired just as the last child exited can leave an `Ok` behind it, and a
-    // run the watchdog killed is not "clean".
-    if watchdog_fired().is_some() {
-        return Err(DevError::ExitCode(WATCHDOG_EXIT_CODE));
-    }
-    match outcome {
-        Ok(()) => {
-            console.result_msg(&format!("clippy clean in {}", fmt_wall(started.elapsed())));
-            Ok(())
-        }
-        // A *rendered* clippy failure: the phase already printed the diagnostics,
-        // so add the summary and exit 1 without main echoing a second line.
-        //
-        // Matched on the phase's own verdict, not on any `Build`: the phase
-        // also returns `Build` from `project_info` ("cargo metadata failed:
-        // ...", "no Cargo.toml ..."), and those carry their whole diagnostic
-        // in the message - swallowing them printed `clippy failed in 0.0s`
-        // with no cause in a non-Rust directory. The findings verdict means
-        // the phase already rendered the lint diagnostics.
-        Err(PhaseFailure::Findings(Phase::Clippy)) => {
-            console.error(&format!("clippy failed in {}", fmt_wall(started.elapsed())));
-            Err(DevError::ExitCode(1))
-        }
-        // Anything else (no Cargo.toml, cargo metadata failure, cargo missing,
-        // spawn failure, cooperative interrupt) is NOT an already-rendered lint
-        // result - propagate the real cause so main reports it, instead of
-        // masking it behind "clippy failed".
-        Err(other) => Err(other.into_dev_error()),
-    }
+    )
 }
 
 /// Whether the probe's shape is narrower than `check`'s sweeps together could

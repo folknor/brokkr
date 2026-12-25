@@ -16,20 +16,6 @@
 These come from hunters who read the source and ran nothing. The examples are
 cases derived from the code, not observed failures.
 
-## VIS-001 - A failed smoke setup can stage the caller's entire checkout
-
-Reported from: deps-visual.
-
-**High.** The header of `scripts/smoke-certifies.sh` promises a disposable crate under scratch. The script enables only `set -u`. It ignores failures from removal, creation, fixture writes, `cd "$smoke"` and Git setup. If scratch is an ordinary file, for example, creation and the change of directory fail. The next two commands are `git init -q` and `git add -A` in the caller's working directory. In the documented invocation that is brokkr itself. This can replace a carefully prepared partial index with every local change. The jq availability check comes later. With jq present, even the relative backup, append and restore operations on brokkr.toml can run in the caller's directory. A failed Git init inside a successfully created fixture can also leave Git searching the enclosing checkout.
-
-Make fixture setup fail immediately on every error. Give each run a directory it created exclusively, check the repository root before staging, and handle expected nonzero statuses explicitly in the assertion helpers. Test a refused scratch creation and a failed init with a disposable enclosing repository whose index and config must stay byte-identical.
-
-## VIS-002 - Concurrent smoke drivers share fixed fixture directories
-
-Reported from: deps-visual.
-
-The fixed directory names also let two invocations of any of the four smoke drivers delete or rewrite each other's live fixtures. Cleanup and fixture edits happen outside the child command lock. In `smoke-nextest-lane.py` and `smoke-parallel-direct.py`, `rmtree(..., ignore_errors=True)` even continues into an existing tree after a cleanup failure. Per-run directories address both cases.
-
 ## VIS-003 - Litehtml can approve scores measured against different Chrome artifacts
 
 Reported from: deps-visual.
@@ -170,12 +156,6 @@ Reported from: deps-visual.
 Reported from: deps-visual.
 
 **wc, low.** `src/wc.rs::run` prints UTF-8 names verbatim and escapes only invalid UTF-8. A visible file named `a\n99999  fake.rs` with an actual LF in place of the escape produces a second apparent result row, defeating the largest-first table and file count. Quote control-bearing names too. The direct `println!` calls also panic on a failed stdout write. Use a fallible table writer.
-
-## VIS-020 - Smoke drivers resolve a relative binary path after changing directory
-
-Reported from: deps-visual.
-
-**Medium.** The three Python smoke drivers advertise a path argument. Each stores `Path(sys.argv[1])` and launches it with `cwd=SMOKE`. A repo-relative `target/debug/brokkr` can pass the caller-side file check and then fail to launch inside scratch. A single-component path can turn into a PATH lookup. Resolve the supplied path against the caller's directory before changing cwd. The shell driver has the same issue for relative paths with a slash in BROKKR_BIN.
 
 ## VIS-021 - Smoke assertions accept unrelated failures
 

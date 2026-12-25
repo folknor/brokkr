@@ -67,45 +67,30 @@ pub(super) fn run_isolated_sweep(
             sweep.label
         )));
     };
-    let plan = IsolatedPlan {
-        cases: prepared
-            .resolutions
-            .iter()
-            .flat_map(|r| {
-                r.binaries.iter().flat_map(move |b| {
-                    b.selected.iter().map(move |name| IsolatedCase {
-                        binary: b.binary.clone(),
-                        unit: b.unit.clone(),
-                        resolution: r.resolution.clone(),
-                        ignored: b.ignored.contains(name),
-                        name: name.clone(),
-                    })
-                })
-            })
-            .collect(),
-        pkg_skipped: prepared.pkg_skipped,
-        include_ignored: prepared.include_ignored,
-    };
-
-    let Some((runnable, pkg_skipped)) = plan_runnable(console, &plan, &sweep.label) else {
+    let mut plan = IsolatedPlan::default();
+    for resolution in &prepared.resolutions {
+        for binary in &resolution.binaries {
+            plan.add_binary(
+                console,
+                binary,
+                resolution.resolution.as_deref(),
+                prepared.include_ignored,
+            );
+        }
+    }
+    let pkg_skipped = prepared.pkg_skipped;
+    let ignored = plan.ignored;
+    let Some(runnable) = plan_runnable(console, plan, pkg_skipped, &sweep.label) else {
         return Ok(false);
     };
 
     let (options, forwarded_ignored_mode) =
         test_runner::LibtestArgs::isolated_options(&prepared.libtest_extra)?;
-    let add_include_ignored = plan.include_ignored && !forwarded_ignored_mode;
-    let runnable_count = runnable.len();
+    let add_include_ignored = prepared.include_ignored && !forwarded_ignored_mode;
+    let ran = runnable.len();
     let mut failed = 0usize;
-    let mut ignored = 0usize;
     for case in &runnable {
         let name = &case.name;
-        if case.ignored && !plan.include_ignored {
-            ignored += 1;
-            console.detail(&format!(
-                "SKIP {name} (#[ignore], lane runs without --include-ignored)"
-            ));
-            continue;
-        }
         // The harness too: the same name in two harnesses is two runs now.
         console.status(&format!(
             "test {}: {}/{} {name}",
@@ -151,7 +136,6 @@ pub(super) fn run_isolated_sweep(
     }
 
     let ignored_note = ignored_note(ignored);
-    let ran = runnable_count - ignored;
 
     if failed > 0 {
         console.error(&format!(
@@ -238,14 +222,14 @@ enum IsolatedOutcome {
     TimedOut(output::ErrorReport),
 }
 
-/// The runnable binary/test pairs and the package-qualified-skipped count.
+/// The runnable binary/test pairs after lane exclusions.
 fn plan_runnable(
     console: &ConsoleSession,
-    plan: &IsolatedPlan,
+    plan: IsolatedPlan,
+    pkg_skipped: usize,
     label: &str,
-) -> Option<(Vec<IsolatedCase>, usize)> {
-    let runnable = plan.cases.clone();
-    let pkg_skipped = plan.pkg_skipped;
+) -> Option<Vec<IsolatedCase>> {
+    let runnable = plan.cases;
 
     if runnable.is_empty() {
         console.error(&format!(
@@ -260,7 +244,7 @@ fn plan_runnable(
         count_tests(runnable.len()),
         skip_note(pkg_skipped)
     ));
-    Some((runnable, pkg_skipped))
+    Some(runnable)
 }
 
 /// `", N pkg-skipped"` when a package-qualified skip excluded names.
@@ -273,20 +257,46 @@ fn skip_note(n: usize) -> String {
 }
 
 /// One test in one prebuilt harness.
-#[derive(Clone)]
 struct IsolatedCase {
     binary: TestBinary,
     unit: BinaryUnit,
     resolution: Option<String>,
     name: String,
-    ignored: bool,
 }
 
 /// What a process-isolated sweep will run, from the prepared plan.
+#[derive(Default)]
 struct IsolatedPlan {
     cases: Vec<IsolatedCase>,
-    pkg_skipped: usize,
-    include_ignored: bool,
+    ignored: usize,
+}
+
+impl IsolatedPlan {
+    fn add_binary(
+        &mut self,
+        console: &ConsoleSession,
+        binary: &super::PreparedBinary,
+        resolution: Option<&str>,
+        include_ignored: bool,
+    ) {
+        // Only selected names count: a qualified skip can leave names in
+        // the ignored-only listing that no longer belong to this lane.
+        for name in &binary.selected {
+            if binary.executes(name, include_ignored) {
+                self.cases.push(IsolatedCase {
+                    binary: binary.binary.clone(),
+                    unit: binary.unit.clone(),
+                    resolution: resolution.map(str::to_owned),
+                    name: name.clone(),
+                });
+            } else {
+                self.ignored += 1;
+                console.detail(&format!(
+                    "SKIP {name} (#[ignore], lane runs without --include-ignored)"
+                ));
+            }
+        }
+    }
 }
 
 /// One prebuilt binary with one exact test, under the standard per-test cap.
@@ -414,13 +424,8 @@ fn run_one_isolated_test(
             return Ok(IsolatedOutcome::Failed);
         }
         test_runner::LaneVerdict::Pass => {
-            if !matches!(
-                run.outcome.test_result(name),
-                Some(test_runner::TestResult::Ok | test_runner::TestResult::Ignored)
-            ) {
-                console.error(&format!(
-                    "FAIL {name}: the invocation did not report this selected test's result"
-                ));
+            if let Err(reason) = selected_result(run.outcome.test_result(name)) {
+                console.error(&format!("FAIL {name}: {reason}"));
                 console.error(&format!("failing command: {command}"));
                 return Ok(IsolatedOutcome::Failed);
             }
@@ -432,12 +437,31 @@ fn run_one_isolated_test(
     // where progress is worth watching - but a passing run's reader pays for
     // every line, and the live view is the status line's job: it names the
     // test in flight on a terminal, which is what the roll-call was for.
-    let elapsed = run.completed.first().map(|(_, e)| *e);
+    let elapsed = selected_elapsed(name, &run.completed);
     match elapsed {
         Some(e) => console.detail(&format!("PASS {name} ({})", output::format_duration(e))),
         None => console.detail(&format!("PASS {name}")),
     }
     Ok(IsolatedOutcome::Passed(elapsed))
+}
+
+fn selected_result(result: Option<test_runner::TestResult>) -> Result<(), &'static str> {
+    match result {
+        Some(test_runner::TestResult::Ok) => Ok(()),
+        Some(test_runner::TestResult::Ignored) => Err("the harness ignored this selected test"),
+        Some(_) => Err("the harness reported a non-passing result"),
+        None => Err("the invocation did not report this selected test's result"),
+    }
+}
+
+fn selected_elapsed(
+    name: &str,
+    completed: &[(String, std::time::Duration)],
+) -> Option<std::time::Duration> {
+    completed
+        .iter()
+        .find(|(test, _)| test == name)
+        .map(|(_, e)| *e)
 }
 
 #[cfg(test)]
@@ -446,7 +470,7 @@ mod tests {
 
     use super::{BinaryUnit, IsolatedCase, IsolatedPlan, isolated_args, plan_runnable};
 
-    fn case(package: &str, executable: &str, ignored: bool) -> IsolatedCase {
+    fn case(package: &str, executable: &str) -> IsolatedCase {
         let mut binary = crate::check_cmd::test_binary_for_tests(package, "test", "suite");
         binary.executable = executable.into();
         IsolatedCase {
@@ -454,25 +478,64 @@ mod tests {
             binary,
             resolution: None,
             name: "same_name".into(),
-            ignored,
         }
     }
 
     #[test]
     fn plan_keeps_same_named_tests_in_distinct_harnesses() {
         let console = &crate::output::ConsoleSession::new();
-        let plan = IsolatedPlan {
-            cases: vec![case("a", "/a/suite", false), case("b", "/b/suite", true)],
-            pkg_skipped: 1,
-            include_ignored: false,
-        };
-        let (runnable, skipped) = plan_runnable(console, &plan, "sweep").expect("runnable plan");
+        let mut plan = IsolatedPlan::default();
+        plan.cases.push(case("a", "/a/suite"));
+        plan.cases.push(case("b", "/b/suite"));
+        let runnable = plan_runnable(console, plan, 1, "sweep").expect("runnable plan");
         assert_eq!(runnable.len(), 2);
         assert_eq!(runnable[0].binary.executable, "/a/suite");
         assert_eq!(runnable[1].binary.executable, "/b/suite");
-        assert!(!runnable[0].ignored);
-        assert!(runnable[1].ignored);
-        assert_eq!(skipped, 1);
+    }
+
+    #[test]
+    fn only_ignored_names_remain_after_listing_or_a_qualified_skip() {
+        let console = &crate::output::ConsoleSession::new();
+        let c = case("a", "/a/suite");
+        let binary = crate::check_cmd::PreparedBinary {
+            binary: c.binary,
+            unit: c.unit,
+            hash: String::new(),
+            unlisted: None,
+            selected: vec![c.name.clone()],
+            ignored: [c.name].into(),
+            benchmarks: Vec::new(),
+            existence: None,
+        };
+        for skipped in [0, 1] {
+            for include in [false, true] {
+                let mut plan = IsolatedPlan::default();
+                plan.add_binary(console, &binary, None, include);
+                assert_eq!(plan.ignored, usize::from(!include));
+                assert_eq!(
+                    plan_runnable(console, plan, skipped, "sweep").is_some(),
+                    include
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_passing_suite_still_owes_the_selected_test_a_pass_and_its_own_timing() {
+        use super::{selected_elapsed, selected_result};
+        use crate::test_runner::TestResult;
+        use std::time::Duration;
+
+        assert!(selected_result(Some(TestResult::Ignored)).is_err());
+        assert!(selected_result(None).is_err());
+        assert!(selected_result(Some(TestResult::Ok)).is_ok());
+        let elapsed = Duration::from_secs(2);
+        let completed = [
+            ("other".into(), Duration::ZERO),
+            ("selected".into(), elapsed),
+        ];
+        assert_eq!(selected_elapsed("selected", &completed), Some(elapsed));
+        assert_eq!(selected_elapsed("missing", &completed), None);
     }
 
     /// Binary A's `same_name` timing out is charged to A's execution alone.
@@ -487,8 +550,8 @@ mod tests {
             Outcome, PairId, Resolution, StreamOrigin, reconcile,
         };
         use crate::test_runner::ObsEvent;
-        let a = case("a", "/a/suite", false);
-        let b = case("b", "/b/suite", false);
+        let a = case("a", "/a/suite");
+        let b = case("b", "/b/suite");
         let pair = |c: &IsolatedCase| PairId {
             shape: "s".into(),
             resolution: Resolution::Combined,

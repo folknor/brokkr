@@ -572,7 +572,7 @@ fn reusable_legacy_slot(
     dir: &Path,
     commit: &crate::git::Commit,
 ) -> Result<Option<PathBuf>, DevError> {
-    if !directory_present(dir)? {
+    if !legacy_key_present(dir)? {
         return Ok(None);
     }
     let short = commit.short();
@@ -581,8 +581,10 @@ fn reusable_legacy_slot(
         if std::fs::symlink_metadata(&slot).is_ok_and(|meta| meta.is_dir()) {
             let checkout = checkout_in(git_root, &slot);
             if std::fs::symlink_metadata(&checkout).is_ok_and(|meta| meta.is_dir())
-                && let Some(repo) = legacy_git_dir(&checkout)?
-                && repo == git_common_dir(console, git_root)?
+                // Anything but a linked checkout is not reusable, and the new
+                // cut goes under the current key, so it refuses nothing here.
+                && let GitFile::Linked { common, .. } = git_file(&checkout)?
+                && common == git_common_dir(console, git_root)?
                 && complete_at(console, &slot, &checkout, commit)?
             {
                 return Ok(Some(slot));
@@ -607,6 +609,15 @@ fn complete_at(
     // A later clean status cannot establish the missing commit identity.
     let head = crate::git::head(console, checkout, crate::git::ReadDeadline::Standard)?;
     Ok(&head == commit)
+}
+
+/// Probe the original spelling even on filesystems supporting longer names.
+/// Only the old key can exceed the component limit for a valid current key.
+fn legacy_key_present(dir: &Path) -> Result<bool, DevError> {
+    match directory_present(dir) {
+        Err(DevError::Io(error)) if error.raw_os_error() == Some(libc::ENAMETOOLONG) => Ok(false),
+        result => result,
+    }
 }
 
 /// Permit a missing directory or a real one without following its final link.
@@ -963,14 +974,14 @@ fn escape_of(manifest_dir: &Path, dep: &str) -> Escape {
 /// be the **build** root - the same root [`Worktree::create`] was given - since
 /// the checkout key is derived from it.
 pub fn list(console: &ConsoleSession, git_root: &Path) -> Result<Vec<PathBuf>, DevError> {
-    list_at(console, git_root, &checkout_dirs(git_root)?)
+    Ok(list_at(console, git_root, &checkout_dirs(git_root)?))
 }
 
 fn list_at(
     console: &ConsoleSession,
     git_root: &Path,
     [current, legacy]: &[PathBuf; 2],
-) -> Result<Vec<PathBuf>, DevError> {
+) -> Vec<PathBuf> {
     let mut scan = ScanErrors::default();
     let found = list_at_with_scan(console, git_root, [current, legacy], &mut scan);
     scan.report("worktree scan", |message| console.detail(message));
@@ -984,8 +995,8 @@ pub(crate) fn list_for_clean(
     scan: &mut ScanErrors,
 ) -> Result<(Vec<PathBuf>, Vec<PathBuf>), DevError> {
     let [current, legacy] = checkout_dirs(git_root)?;
-    let slots = list_at_with_scan(console, git_root, [&current, &legacy], scan)?;
-    Ok((slots, list_legacy(git_root, scan)?))
+    let slots = list_at_with_scan(console, git_root, [&current, &legacy], scan);
+    Ok((slots, list_legacy(git_root, scan)))
 }
 
 fn list_at_with_scan(
@@ -993,68 +1004,98 @@ fn list_at_with_scan(
     git_root: &Path,
     [current, legacy]: [&Path; 2],
     scan: &mut ScanErrors,
-) -> Result<Vec<PathBuf>, DevError> {
-    let mut found = list_slots(current, scan)?;
+) -> Vec<PathBuf> {
+    let mut found = Vec::new();
     let mut common_dir = None;
-    for slot in list_slots(legacy, scan)? {
-        if let Some(repo) = legacy_git_dir(&checkout_in(git_root, &slot))? {
-            if common_dir.is_none() {
-                common_dir = Some(git_common_dir(console, git_root)?);
-            }
-            if common_dir.as_ref() != Some(&repo) {
+    for (dir, earlier) in [(current, false), (legacy, true)] {
+        let present = if earlier {
+            legacy_key_present(dir)
+        } else {
+            directory_present(dir)
+        };
+        match present {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) => {
+                scan.entry(dir, io::Error::other(error));
                 continue;
             }
         }
-        // The old 32-bit key can collide for same-named checkouts, and Git's
-        // common dir only identifies the repository. Keep slots visible to
-        // explicit purge even when an abandoned cut has only its key left.
-        found.push(slot);
+        let Some(entries) = scan.read_dir(dir, dir) else {
+            continue;
+        };
+        let slots =
+            scan.matching_dirs(dir, entries, |name| name.to_str().is_some_and(is_slot_name));
+        if !earlier {
+            found.extend(slots);
+            continue;
+        }
+        // Only the earlier key needs collision filtering. Missing metadata
+        // still nominates an abandoned cut for explicit purge.
+        for slot in slots {
+            let checkout = checkout_in(git_root, &slot);
+            match matches_origin(console, git_root, &checkout, &mut common_dir) {
+                Ok(true) => found.push(slot),
+                Ok(false) => {}
+                Err(error) => scan.entry(&checkout.join(".git"), io::Error::other(error)),
+            }
+        }
     }
-    Ok(found)
+    found
 }
 
-fn list_slots(dir: &Path, scan: &mut ScanErrors) -> Result<Vec<PathBuf>, DevError> {
-    let present = directory_present(dir).map_err(|error| match error {
-        DevError::Io(source) => worktree_scan_error(dir, source),
-        other => other,
-    })?;
-    if !present {
-        return Ok(Vec::new());
-    }
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(worktree_scan_error(dir, e)),
+/// Cache only a successful origin lookup for the duration of a scan.
+fn matches_origin(
+    console: &ConsoleSession,
+    git_root: &Path,
+    checkout: &Path,
+    common_dir: &mut Option<PathBuf>,
+) -> Result<bool, DevError> {
+    let Some(repo) = removal_common_dir(checkout)? else {
+        return Ok(true);
     };
-    Ok(scan.matching_dirs(dir, entries, |name| name.to_str().is_some_and(is_slot_name)))
+    if common_dir.is_none() {
+        *common_dir = Some(git_common_dir(console, git_root)?);
+    }
+    Ok(common_dir.as_ref() == Some(&repo))
 }
 
 /// A linked checkout's `.git` file points into its repository's `worktrees`
 /// directory. The earlier key can coincide across repositories, even when
 /// both contain the same commit. An abandoned cut may have no Git metadata.
 ///
-/// The entry is pinned once and type-checked on that descriptor, so a swap
-/// cannot turn the read into a FIFO wait or an unbounded one. Missing and
-/// non-regular entries are `None`, as an abandoned cut is. An oversized file
-/// is an error rather than `None`: `None` keeps a colliding slot in clean's
-/// legacy inventory, so it must not stand for evidence that was discarded.
-fn legacy_git_dir(checkout: &Path) -> Result<Option<PathBuf>, DevError> {
-    Ok(git_file(checkout)?.map(|(common, _)| common))
+/// Only an absent entry permits the abandoned-cut fallback. A standalone
+/// repository, an unsupported gitfile and unreadable metadata all block it.
+fn removal_common_dir(checkout: &Path) -> Result<Option<PathBuf>, DevError> {
+    match git_file(checkout)? {
+        GitFile::Missing => Ok(None),
+        GitFile::Linked { common, .. } => Ok(Some(common)),
+        GitFile::Unsupported => Err(DevError::Refused(format!(
+            "cannot establish worktree ownership from {}",
+            output::path(&checkout.join(".git"))
+        ))),
+    }
 }
 
 /// Far above a `gitdir: ` line holding a `PATH_MAX` path.
 const GITFILE_LIMIT: u64 = 64 * 1024;
 
-/// The canonical `<common dir>/worktrees/<name>` a checkout's `.git` file
-/// names, read as [`legacy_git_dir`] describes. `None` also when the last
-/// component is not a plain name, which the common dir alone tolerates.
+/// Cold discovery needs positive evidence of a linked checkout.
 fn git_registration(checkout: &Path) -> Result<Option<PathBuf>, DevError> {
-    Ok(git_file(checkout)?.and_then(|(common, name)| Some(common.join("worktrees").join(name?))))
+    Ok(match git_file(checkout)? {
+        GitFile::Linked { common, name } => Some(common.join("worktrees").join(name)),
+        GitFile::Missing | GitFile::Unsupported => None,
+    })
 }
 
-/// The canonical common dir a checkout's `.git` file names, with the
-/// registration's name when it has one.
-fn git_file(checkout: &Path) -> Result<Option<(PathBuf, Option<OsString>)>, DevError> {
+enum GitFile {
+    Missing,
+    Unsupported,
+    Linked { common: PathBuf, name: OsString },
+}
+
+/// Pin the entry before reading so a FIFO cannot block the ownership check.
+fn git_file(checkout: &Path) -> Result<GitFile, DevError> {
     let link = checkout.join(".git");
     let bytes = match crate::fs_probe::read_regular(
         &link,
@@ -1062,8 +1103,8 @@ fn git_file(checkout: &Path) -> Result<Option<(PathBuf, Option<OsString>)>, DevE
         GITFILE_LIMIT,
     ) {
         Ok(Some(bytes)) => bytes,
-        Ok(None) => return Ok(None),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Ok(None) => return Ok(GitFile::Unsupported),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(GitFile::Missing),
         Err(error) => {
             return Err(DevError::Io(io::Error::new(
                 error.kind(),
@@ -1072,7 +1113,7 @@ fn git_file(checkout: &Path) -> Result<Option<(PathBuf, Option<OsString>)>, DevE
         }
     };
     let Some(raw) = bytes.strip_prefix(b"gitdir: ") else {
-        return Ok(None);
+        return Ok(GitFile::Unsupported);
     };
     let path = checkout.join(OsStr::from_bytes(raw.strip_suffix(b"\n").unwrap_or(raw)));
     let Some(repo) = path
@@ -1080,13 +1121,18 @@ fn git_file(checkout: &Path) -> Result<Option<(PathBuf, Option<OsString>)>, DevE
         .filter(|dir| dir.file_name() == Some(OsStr::new("worktrees")))
         .and_then(Path::parent)
     else {
-        return Ok(None);
+        return Ok(GitFile::Unsupported);
     };
-    let name = path.file_name().map(OsStr::to_owned);
+    let Some(name) = path.file_name() else {
+        return Ok(GitFile::Unsupported);
+    };
     // Only the common dir must exist; a pruned registration still names it.
     match std::fs::canonicalize(repo) {
-        Ok(repo) => Ok(Some((repo, name))),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Ok(common) => Ok(GitFile::Linked {
+            common,
+            name: name.to_owned(),
+        }),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(GitFile::Unsupported),
         Err(error) => Err(error.into()),
     }
 }
@@ -1136,28 +1182,18 @@ fn git_common_dir(console: &ConsoleSession, git_root: &Path) -> Result<PathBuf, 
 /// keeps a checkout whose `.git` names another repository, one Git has
 /// locked, and one that is a link or not a directory. The sweep stays because
 /// hosts that ran an older brokkr still hold these, a whole checkout each.
-fn list_legacy(git_root: &Path, scan: &mut ScanErrors) -> Result<Vec<PathBuf>, DevError> {
+fn list_legacy(git_root: &Path, scan: &mut ScanErrors) -> Vec<PathBuf> {
     let Some(parent) = git_root.parent() else {
-        return Ok(Vec::new());
+        return Vec::new();
     };
     let prefix = legacy_prefix(git_root);
-    let entries = match std::fs::read_dir(parent) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(worktree_scan_error(parent, e)),
+    let Some(entries) = scan.read_dir(parent, parent) else {
+        return Vec::new();
     };
-    Ok(scan.matching_dirs(parent, entries, |name| {
+    scan.matching_dirs(parent, entries, |name| {
         name.to_str()
             .is_some_and(|name| is_worktree_name(&prefix, name))
-    }))
-}
-
-#[allow(clippy::needless_pass_by_value)] // Called with the error a `map_err` hands over.
-fn worktree_scan_error(dir: &Path, source: io::Error) -> DevError {
-    DevError::Io(io::Error::new(
-        source.kind(),
-        format!("cannot scan worktrees in {}: {source}", output::path(dir)),
-    ))
+    })
 }
 
 /// The legacy sibling-name prefix for `root`: `.brokkr-worktree-<root name>-`.
@@ -1451,7 +1487,8 @@ fn served(console: &ConsoleSession, slot: &Path) -> Result<Option<String>, DevEr
 ///
 /// Kept: a checkout entry that is a symlink or not a directory (Git would
 /// resolve the whole operand and could remove the worktree it leads to), a
-/// checkout whose `.git` names another repository (a slot's key says where
+/// checkout whose `.git` names another repository or does not show which one
+/// it belongs to, as a standalone repository's does not (a slot's key says where
 /// brokkr put it, not what was put there since), and a registration Git has
 /// locked (a removal would leave a locked registration that prune keeps and
 /// that makes every later cut of the path fail). The registration is read
@@ -1464,13 +1501,18 @@ fn victim(
 ) -> Result<Result<bool, String>, DevError> {
     match checkout.symlink_metadata() {
         Ok(meta) if meta.is_dir() => {
-            if let Some((common, _)) = git_file(checkout)?
-                && common != git_common_dir(console, git_root)?
-            {
-                return Ok(Err(format!(
-                    "its checkout belongs to the repository at {}",
-                    output::path(&common)
-                )));
+            match matches_origin(console, git_root, checkout, &mut None) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Ok(Err(format!(
+                        "the checkout at {} belongs to another repository",
+                        output::path(checkout)
+                    )));
+                }
+                // Ownership that cannot be shown keeps this checkout. An
+                // error would stop the purge short of the others.
+                Err(DevError::Refused(why)) => return Ok(Err(why)),
+                Err(error) => return Err(error),
             }
         }
         Ok(_) => {
@@ -1906,6 +1948,100 @@ mod tests {
     }
 
     #[test]
+    fn long_checkout_names_probe_the_original_key_and_list_current_slots() {
+        let console = &crate::output::ConsoleSession::new();
+        let root = crate::test_scratch::SCRATCH.dir("worktree", "long_keys");
+        for len in [246, 247] {
+            let origin = root.join(format!("{}é{}", "x".repeat(221), "y".repeat(len - 223)));
+            std::fs::create_dir(&origin).expect("origin");
+            let dirs = checkout_dirs_at(&root.join("slots"), &origin).expect("keys");
+            assert_eq!(dirs[0].file_name().expect("current").len(), 254);
+            assert_eq!(dirs[1].file_name().expect("legacy").len(), len + 9);
+            let current = dirs[0].join("abcd");
+            std::fs::create_dir_all(&current).expect("current slot");
+            assert!(!super::legacy_key_present(&dirs[1]).expect("first cut"));
+            let mut expected = vec![current];
+            if len == 246 {
+                let old = dirs[1].join("beef");
+                std::fs::create_dir_all(&old).expect("earlier slot");
+                assert!(super::legacy_key_present(&dirs[1]).expect("earlier key"));
+                expected.push(old);
+            }
+            let mut scan = super::ScanErrors::default();
+            let slots = super::list_at_with_scan(console, &origin, [&dirs[0], &dirs[1]], &mut scan);
+            assert_eq!(slots, expected);
+            assert!(!scan.incomplete());
+        }
+    }
+
+    #[test]
+    fn scan_retains_confirmed_slots_across_independent_failures() {
+        let console = &crate::output::ConsoleSession::new();
+        let root = crate::test_scratch::SCRATCH.dir("worktree", "partial_inventory");
+        let origin = root.join("live");
+        let current = root.join("current");
+        let legacy = root.join("earlier");
+        let good = current.join("abcd");
+        std::fs::create_dir_all(&good).expect("current slot");
+        std::fs::write(&legacy, b"occupied").expect("blocked key");
+        std::fs::write(&origin, b"occupied").expect("blocked sibling parent");
+        let mut scan = super::ScanErrors::default();
+        assert_eq!(
+            super::list_at_with_scan(console, &origin, [&current, &legacy], &mut scan),
+            std::slice::from_ref(&good)
+        );
+        assert!(super::list_legacy(&origin.join("child"), &mut scan).is_empty());
+        scan.report("inventory", |message| {
+            assert!(message.contains("1 directory failure and 1 entry failure"));
+            assert!(message.contains("earlier"));
+        });
+
+        std::fs::remove_file(&legacy).expect("clear key");
+        let abandoned = legacy.join("beef");
+        let suspect = legacy.join("dead/live");
+        std::fs::create_dir_all(&abandoned).expect("abandoned slot");
+        std::fs::create_dir_all(&suspect).expect("uncertain checkout");
+        std::fs::write(suspect.join(".git"), vec![0; 65537]).expect("oversized metadata");
+        let mut scan = super::ScanErrors::default();
+        assert_eq!(
+            super::list_at_with_scan(console, &origin, [&current, &legacy], &mut scan),
+            [good, abandoned]
+        );
+        assert!(scan.incomplete());
+        scan.report("inventory", |message| {
+            assert!(message.contains("1 entry failure"));
+            assert!(message.contains("dead/live/.git"));
+        });
+    }
+
+    #[test]
+    fn standalone_and_indeterminate_checkouts_fail_the_pre_target_removal_gate() {
+        let console = &crate::output::ConsoleSession::new();
+        let root = crate::test_scratch::SCRATCH.dir("worktree", "foreign_checkout");
+        let origin = root.join("live");
+        for checkout in [
+            root.join(".brokkr-worktree-live-abcd"),
+            root.join("abcd/live"),
+        ] {
+            let link = checkout.join(".git");
+            std::fs::create_dir_all(&link).expect("standalone Git directory");
+            let refused = || {
+                // Kept with a reason, so a purge goes on with the others.
+                assert!(matches!(
+                    super::victim(console, &origin, &checkout),
+                    Ok(Err(_))
+                ));
+            };
+            refused();
+            std::fs::remove_dir(&link).expect("clear Git directory");
+            std::fs::write(&link, "gitdir: ../separate.git\n").expect("separate Git directory");
+            refused();
+            std::fs::write(&link, "invalid").expect("malformed gitfile");
+            refused();
+        }
+    }
+
+    #[test]
     fn current_and_earlier_keys_are_both_listed_without_moving_slots() {
         let console = &crate::output::ConsoleSession::new();
         let scratch = crate::test_scratch::SCRATCH.dir("worktree", "list_both_keys");
@@ -1937,7 +2073,7 @@ mod tests {
             Some(earlier_target)
         );
 
-        let mut listed = list_at(console, &git_root, &dirs).expect("list both checkout keys");
+        let mut listed = list_at(console, &git_root, &dirs);
         listed.sort();
         let mut expected = vec![current, earlier, earlier_short];
         expected.sort();
@@ -2022,14 +2158,20 @@ mod tests {
                 .expect("foreign slot")
                 .is_none()
         );
-        assert!(
-            list_at(console, &git_root, &dirs)
-                .expect("foreign inventory")
-                .is_empty()
-        );
+        assert!(list_at(console, &git_root, &dirs).is_empty());
+        assert_eq!(list_at(console, &other, &dirs), vec![slot]);
+        std::fs::remove_file(checkout.join(".git")).expect("lose checkout metadata");
         assert_eq!(
-            list_at(console, &other, &dirs).expect("own inventory"),
-            vec![slot]
+            super::victim(console, &other, &checkout).expect("origin registration"),
+            Ok(true)
+        );
+        // A standalone repository in the slot is not reused, and does not
+        // refuse a cut that goes under the current key.
+        std::fs::create_dir(checkout.join(".git")).expect("standalone Git directory");
+        assert!(
+            reusable_legacy_slot(console, &other, &dirs[1], &commit)
+                .expect("standalone slot")
+                .is_none()
         );
     }
 

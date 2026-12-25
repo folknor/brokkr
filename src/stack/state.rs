@@ -1251,6 +1251,7 @@ impl Guard<'_> {
                 }
                 instance.completed = true;
             }
+            record.failed_replacement = None;
             Ok(())
         })
     }
@@ -1287,13 +1288,6 @@ impl Guard<'_> {
         };
         self.update(|record| {
             record.failed_replacement = Some(failure);
-            Ok(())
-        })
-    }
-
-    pub(crate) fn clear_failed_replacement(&mut self) -> Result<(), StateError> {
-        self.update(|record| {
-            record.failed_replacement = None;
             Ok(())
         })
     }
@@ -1812,7 +1806,16 @@ mod tests {
             .unwrap();
         let failure = guard.record().failed_replacement.clone().unwrap();
         assert_eq!(failure.operation, guard.operation().id);
-        guard.clear_failed_replacement().unwrap();
+        guard.forget("mock", &t1).unwrap();
+        guard.commit(&set(&["mock"]), false).unwrap();
+        let committed = store.read(&slot).unwrap().unwrap();
+        assert!(committed.failed_replacement.is_none());
+        assert_eq!(
+            committed.instance.as_ref().unwrap().members["mock"]
+                .published
+                .as_ref(),
+            Some(&t2)
+        );
         guard.finish().unwrap();
 
         // The record survives the operation and a fresh read sees it whole.
@@ -1821,11 +1824,10 @@ mod tests {
         let mock = &record.instance.as_ref().unwrap().members["mock"];
         assert_eq!(
             (mock.published.as_ref(), mock.planned.as_ref()),
-            (Some(&t1), Some(&t2))
+            (Some(&t2), None)
         );
 
         let mut guard = store.acquire(console, &slot, OpKind::Down).unwrap();
-        guard.forget("mock", &t1).unwrap();
         guard.forget("mock", &t2).unwrap();
         guard.forget("daemon", &t3).unwrap();
         guard.retire_instance().unwrap();

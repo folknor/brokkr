@@ -149,10 +149,18 @@ const STOP_MASK: u64 = PHASE_EXPIRED | RUN_EXPIRED;
 const CLOCK_SHIFT: u32 = 12;
 const _: () = assert!(Phase::ALL.len() <= u8::MAX as usize);
 
+#[derive(Clone, Copy)]
+enum Transition {
+    Enter(u64),
+    Leave,
+    Seal,
+}
+
 pub(super) struct CheckRun {
     started: Instant,
     limit: Option<Duration>,
     clock: AtomicU64,
+    worker: std::sync::OnceLock<std::thread::Thread>,
     disarm: AtomicBool,
     journal: RunJournal,
     report: ReportState,
@@ -184,6 +192,7 @@ impl CheckRun {
             started,
             limit,
             clock: AtomicU64::new(0),
+            worker: std::sync::OnceLock::new(),
             disarm: AtomicBool::new(false),
             journal: RunJournal::default(),
             report: ReportState::default(),
@@ -274,7 +283,8 @@ impl CheckRun {
         };
         // Round up so encoding the start cannot shorten the ceiling.
         // The timestamp saturates after more than 140 years.
-        let elapsed = now()
+        let now = now();
+        let elapsed = now
             .saturating_duration_since(self.started)
             .as_nanos()
             .div_ceil(1_000);
@@ -282,23 +292,50 @@ impl CheckRun {
             .unwrap_or(u64::MAX)
             .min(u64::MAX >> CLOCK_SHIFT);
         let word = (micros << CLOCK_SHIFT) | (index as u64 + 1);
-        self.clock
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-                (state & (STOP_MASK | VERDICT_SEALED) == 0).then_some(word)
-            })
-            .ok();
+        self.transition(now, Transition::Enter(word));
     }
 
     fn leave_phase(&self) {
-        self.clock
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-                Some(if state & STOP_MASK == 0 {
-                    state & VERDICT_SEALED
-                } else {
-                    state | PHASE_CLOSED
-                })
-            })
-            .ok();
+        self.transition(Instant::now(), Transition::Leave);
+    }
+
+    // Only the foreground changes phases. A worker racing the boundary can
+    // publish a stop, which pins the outgoing clock even after scope exit.
+    fn transition(&self, now: Instant, change: Transition) {
+        let mut state = self.clock.load(Ordering::Acquire);
+        loop {
+            if state & VERDICT_SEALED != 0 {
+                return;
+            }
+            let expiry = if state & STOP_MASK == 0 {
+                self.expiry_flag(state, now)
+            } else {
+                0
+            };
+            let outgoing = state | expiry;
+            let stopped = outgoing & STOP_MASK != 0;
+            let updated = match change {
+                Transition::Enter(_) if stopped => outgoing,
+                Transition::Enter(word) => word,
+                Transition::Leave if stopped => outgoing | PHASE_CLOSED,
+                Transition::Leave => 0,
+                Transition::Seal => outgoing | VERDICT_SEALED,
+            };
+            match self
+                .clock
+                .compare_exchange(state, updated, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    if expiry != 0
+                        && let Some(worker) = self.worker.get()
+                    {
+                        worker.unpark();
+                    }
+                    return;
+                }
+                Err(actual) => state = actual,
+            }
+        }
     }
 
     fn watchdog_deadline(&self, state: u64) -> Option<WatchdogDeadline> {
@@ -343,16 +380,7 @@ impl CheckRun {
         // An expiry already published wins and keeps its unwind backstop.
         // Check the deadline here as well in case the worker is between polls.
         // Once sealed, the result can be exposed to readers of either stream.
-        self.clock
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-                let expiry = if state & (STOP_MASK | VERDICT_SEALED) == 0 {
-                    self.expiry_flag(state, now)
-                } else {
-                    0
-                };
-                Some(state | VERDICT_SEALED | expiry)
-            })
-            .ok();
+        self.transition(now, Transition::Seal);
         self.fired()
     }
 
@@ -421,11 +449,6 @@ pub(crate) fn first_rustdoc_guess_notice(label: &str) -> bool {
 /// in a watched command, apart from the placement guess.
 pub(crate) fn first_cfg_reading_notice(label: &str) -> bool {
     active_check_run().is_none_or(|run| run.first_notice("cfg reading", label))
-}
-
-/// Why the current run's watchdog fired, if it has.
-pub(crate) fn watchdog_fired() -> Option<WatchdogDeadline> {
-    active_check_run()?.fired()
 }
 
 /// Start a fresh window for the commands that borrow check's ceilings
@@ -504,6 +527,7 @@ impl CheckWatchdog {
                 program: format!("{command} time-limit watchdog thread"),
                 error,
             })?;
+        run.worker.set(thread.thread().clone()).ok();
         *ACTIVE_CHECK_RUN
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(&run);
@@ -514,10 +538,25 @@ impl CheckWatchdog {
         })
     }
 
+    /// The verdict boundary of a standalone command, once its timed work and
+    /// reporting are done and whatever they returned: a deadline that fired
+    /// as the last child exited can leave an `Ok` behind it, and neither a
+    /// killed nor an interrupted run is a pass. The watchdog has already said
+    /// why it fired, so its exit code is the whole error.
+    pub(crate) fn settle(&mut self) -> Result<(), DevError> {
+        if self.finish().is_some() {
+            return Err(DevError::ExitCode(WATCHDOG_EXIT_CODE));
+        }
+        if crate::shutdown::should_unwind() {
+            return Err(DevError::Interrupted);
+        }
+        Ok(())
+    }
+
     /// Join before reading the verdict when all timed work has finished.
-    pub(crate) fn finish(&mut self) -> Option<WatchdogDeadline> {
+    fn finish(&mut self) -> Option<WatchdogDeadline> {
+        self.run.seal_verdict(Instant::now());
         self.run.disarm.store(true, Ordering::Release);
-        self.run.leave_phase();
         if let Some(t) = self.thread.take() {
             t.thread().unpark();
             t.join().ok();
@@ -904,6 +943,30 @@ mod watchdog_tests {
         assert!(Phase::Test.ceiling() > Phase::Clippy.ceiling());
         assert_eq!(Phase::Prepare.ceiling(), Phase::Test.ceiling());
         assert!(CHECK_CEILING > Phase::Test.ceiling());
+    }
+
+    #[test]
+    fn outgoing_clock_is_checked_between_polls() {
+        let tick = Duration::from_nanos(1);
+        for close in [true, false] {
+            for offset in [Duration::ZERO, tick, tick * 2] {
+                let run = CheckRun::new(None);
+                run.enter_phase_with_clock(Phase::Prepare, || run.started);
+                let at = run.phase_clock().expect("prepare").deadline();
+                let now = at - tick + offset;
+                if close {
+                    run.transition(now, Transition::Leave);
+                }
+                run.enter_phase_with_clock(Phase::Test, || now);
+                let expected = (now >= at).then_some(WatchdogDeadline {
+                    phase: Some(Phase::Prepare),
+                    at,
+                });
+                assert_eq!(run.fired(), expected);
+                assert_eq!(run.seal_verdict(now), expected);
+                assert_eq!(run.poll_deadline(now + Phase::Test.ceiling()), expected);
+            }
+        }
     }
 
     #[test]

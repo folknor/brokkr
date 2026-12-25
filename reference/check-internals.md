@@ -39,8 +39,30 @@ shared bytes, including through hard links. The cache retains up to
 128 MiB. When a file does not fit, a later read verifies its filesystem
 stamp and content digest. A binary prefix can satisfy textlint without a
 full read. Filesystem reads check the inode and its stamp before and after
-reading. Repairs check the target again before an in-place write, then
-update the shared stamp and bytes.
+reading.
+
+Repairs write in place to preserve hard links, so an interruption can leave
+a file half written. `scope::tree::repair` makes that state recognizable:
+
+1. Lock the target and save the original and intended bytes outside the
+   checkout.
+2. Append a marker past the end of both versions and sync it. The marker is
+   a digest of the backup's contents.
+3. Write the intended bytes below the marker and sync them.
+4. Reread the whole file, then cut it to the intended length, which removes
+   the marker in one step.
+
+Recovery restores the original only for a file whose marker matches the
+backup and whose other bytes each belong to one of the two versions, or for
+one where the marker itself was cut short. Truncating first would leave a
+bare prefix, which looks the same as someone's own edit. Recovery refuses
+such a prefix and reports the backup path.
+
+After the cut, a positional reread must match the intended bytes under a
+stable stamp. Brokkr checks the selected name against that stamp before
+updating the shared observation. Only cooperating writers respect the lock.
+Another writer can still lose an edit that falls between a check and the
+write after it.
 
 A successful shortened run verifies its original inventory, the stamps
 and targets it observed, and checkout-wide dirt after script checks finish.
@@ -642,7 +664,13 @@ point is abandoned, not awaited, and can be lost.
 Each phase owns its clock and the holder's activity for its span: leaving
 the phase closes both, and a failure between phases names no phase. The
 watchdog publishes an expired phase and its deadline atomically, without
-taking the reporting lock.
+taking the reporting lock. Closing or replacing a phase checks its outgoing
+deadline in the same atomic update. A foreground expiry wakes the worker
+and preserves the deadline through later phase changes.
+
+Standalone `clippy` and `test` seal the clock before disarming the worker.
+Clippy includes planning errors in that decision and checks for an
+interrupt after the join, before printing its summary.
 
 `check` seals its verdict after phase work and reporting such as timings
 and status-line teardown. The seal checks for a due deadline and shares
@@ -836,6 +864,19 @@ A missing `/proc` entry alone isn't evidence, since `hidepid` hides live
 processes. The holder's own slot writers prune by the same positive rule,
 never by a zombie state, since a zombie thread-group leader can still have
 running threads.
+
+The process running the kill must outlive the holder it freezes. Two checks
+run before the first signal:
+
+- Its own process group must be readable and not one that gets a group
+  signal. The holder's group gets none.
+- Its ancestry must not reach the holder or a recorded target. A parent
+  exiting mid-walk breaks one reading, so brokkr walks again.
+
+An ancestry that stays unreadable doesn't refuse the kill, since `hidepid`
+hides other users' ancestors permanently. Survival doesn't rest on the walk:
+every sweep leaves the killing process out, and only a group signal could
+reach it otherwise.
 
 A recorded process-group leader gets a group signal through its verified
 pidfd when the kernel and sandbox support that call. The numeric fallback
@@ -1690,6 +1731,7 @@ caps, and script budgets at call sites covered by the index.
 | Waiter cancellation confirmation budget | 2s | Fixed | `src/lock_cmd.rs` |
 | Unreadable lock record retries | 3 | Fixed | `src/lock_cmd.rs` |
 | Unreadable lock record retry interval | 100 ms | Fixed | `src/lock_cmd.rs` |
+| Hard kill caller ancestry attempts | 3 | Fixed | `src/lock_cmd.rs` |
 | Lock release confirmation budget | 3s | Fixed | `src/lock_cmd.rs` |
 | Lock child stop confirmation budget | 1s | Fixed | `src/lock_cmd.rs` |
 | Lock status second-request wait margin | 250 ms | Fixed | `src/lock_cmd.rs` |

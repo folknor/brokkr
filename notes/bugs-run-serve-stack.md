@@ -16,18 +16,6 @@
 These come from hunters who read the source and ran nothing. The examples are
 cases derived from the code, not observed failures.
 
-## RUN-001 - Ctrl-C during stack readiness can leave the replacement running
-
-Reported from: run-serve-stack.
-
-**High.** The failure and exit contracts in `docs/commands/stack.md` promise cleanup of launches after disruption and exit 130 on interruption. The serve start contract also says Ctrl-C while waiting takes the starting server down.
-
-Take a stack of command programs with a server waiting for ready text. Once its supervisor has spawned, interrupt the foreground stack command. The supervisor has its own session from `process::spawn::spawn_detached`. The server dies with that supervisor, which survives the foreground interrupt.
-
-Plain `serve::start` installs a `shutdown::SigtermGuard` around the replacement and launch. Stack operations go straight from `Op::disrupt` in `src/stack/ops.rs` to `Pending::launch`. Neither the stack dispatch path nor the stack operation nor this method installs that guard. A build or once step's child guard has already gone out of scope. As `src/shutdown.rs` explains, outside a guard the signal can terminate brokkr directly. The polls of `should_unwind` in `wait_started` and `wait_ready` then get no chance to return an error. Neither the pending launch's stop nor `Op::clean_up` runs. The generation stays live and uncommitted, blocking measurements until something else settles it. Earlier members of this replacement can stay live too.
-
-Cover the entire disruptive operation with cooperative signal handling. Check both the process shutdown state and the stack cancel marker between steps and before commit. A guard alone would leave `once::cancelled` polling only the marker. Test the signal during a ready wait after a prior member has launched, checking both generations and the recorded failure. Keep hard-kill recovery as a distinct test.
-
 ## RUN-002 - A valid command path containing `..` fails only after the old server stops
 
 Reported from: run-serve-stack.
@@ -103,16 +91,6 @@ Reported from: run-serve-stack.
 In `src/install_step/registry.rs`, `Pending` is internally tagged and accepts unknown fields. A prepared record whose phase alone incorrectly reads `preparing` still has `staged` and `displaced`, fields that phase never writes. Deserialization silently discards them. The remaining container, id and prior owner satisfy `Record::validate`. For an interrupted exchange that already published, `recover` then takes the preparing branch, clears the container holding the old tree and restores the old receipt over the new destination. It skips the two-sided evidence check in `prepared_side`.
 
 Another concrete mismatch is that `check_owner` checks only the fingerprint, even though a blank step name cannot pass `parse_install_steps`. Reject contradictory phase fields and impossible owners at the decoding boundary. Test malformed serialized bytes through `Registry::all` and recovery, since testing typed records alone misses fields lost in decoding.
-
-## RUN-009 - A successful stack commit can retain an earlier failure indefinitely
-
-Reported from: run-serve-stack.
-
-**Medium under interruption.** The stack listing promises the last failed replacement until a later replacement succeeds. The reference defines success by a single durable commit of the planned generations and startup completion.
-
-`Guard::commit` in `src/stack/state.rs` publishes the tokens and completion bit. Only after `Op::disrupt` returns does `Op::replace` issue a separate `clear_failed_replacement` write. Kill the holder between those writes, or fail the second write before rename. The next acquirer sees committed healthy members and no planned tokens. An ordinary healthy `up` returns early and never clears the failure. The listing continues reporting the earlier failure alongside the successfully replaced members. A failed second write also reports an operation error after all replacements committed.
-
-Clear the previous failure inside the commit update. Test by reopening the store immediately after commit without running any subsequent guard operation.
 
 ## RUN-010 - Stack peer pins do not sync the whole path they promise
 

@@ -228,6 +228,11 @@ fn user_stores() -> Vec<Store> {
             "a killed test session's goes when dispatch next takes a fresh hold",
         ),
         (
+            "repairs",
+            crate::user_dirs::repairs_dir(),
+            "backups of interrupted --fix-gremlins writes. Rerunning it in the same checkout recovers them",
+        ),
+        (
             "worktrees",
             crate::user_dirs::worktrees(),
             "brokkr clean --worktrees, from each checkout",

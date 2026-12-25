@@ -906,9 +906,16 @@ fn clean_scratch(
     }
 
     if *project == Project::Pbfhogg {
-        let pbfhogg = layout::PbfhoggLayout::new(paths);
+        let mut pbfhogg = layout::PbfhoggLayout::new(paths);
+        let files = pbfhogg.scratch_files();
+        let dirs = pbfhogg.scratch_dirs();
+        for name in &pbfhogg.skipped {
+            console.warn(&format!(
+                "skipping pbfhogg output {name:?}: expected one filename"
+            ));
+        }
         let mut removed = 0usize;
-        for file in pbfhogg.scratch_files() {
+        for file in files {
             removed += usize::from(c.file(console, &file)?);
         }
         if removed > 0 {
@@ -920,7 +927,7 @@ fn clean_scratch(
             ));
         }
         // Few, and not all under scratch: each is named.
-        for dir in pbfhogg.scratch_dirs() {
+        for dir in dirs {
             if c.guarded_dir(console, &dir)? {
                 console.run_msg(&format!("{} {}", c.past(), output::path(&dir)));
             }

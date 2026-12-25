@@ -98,12 +98,20 @@ impl Inputs {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
             Err(e) => return Some(format!("cannot inspect it: {e}")),
         };
-        // Removing a link removes the link only.
-        if meta.file_type().is_symlink() {
-            return None;
-        }
+        // A directory input owns the link text, even for a dangling
+        // link. Inspect its parent without following the leaf to an input
+        // that the unlink would leave intact.
+        let link = meta.is_symlink();
+        let start = if link {
+            candidate
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."))
+        } else {
+            candidate
+        };
         let own = id(&meta);
-        let above = match chain(candidate) {
+        let above = match chain(start) {
             Ok(ids) => ids,
             Err(e) => return Some(format!("cannot resolve it: {e}")),
         };
@@ -112,11 +120,12 @@ impl Inputs {
         self.inputs
             .iter()
             .find(|input| {
-                input.endpoint == Some(own)
-                    || input.ancestors.contains(&own)
-                    || input.endpoint.is_some_and(|end| above.contains(&end))
-                    || input.lexical.starts_with(&lexical)
-                    || lexical.starts_with(&input.lexical)
+                input.endpoint.is_some_and(|end| above.contains(&end))
+                    || (!link
+                        && (input.endpoint == Some(own)
+                            || input.ancestors.contains(&own)
+                            || input.lexical.starts_with(&lexical)
+                            || lexical.starts_with(&input.lexical)))
             })
             .map(|input| {
                 format!(
@@ -224,6 +233,22 @@ mod tests {
         assert!(spared.sparing(&delivery.join("part")).is_some());
         // The link itself goes as a link.
         assert!(spared.sparing(&root.join("linked")).is_none());
+    }
+
+    #[test]
+    fn directory_inputs_own_leaf_links_through_parent_aliases() {
+        let root = crate::test_scratch::SCRATCH.dir("clean_inputs", "leaf_links");
+        let delivery = root.join("delivery");
+        std::fs::create_dir_all(delivery.join("part")).unwrap();
+        std::os::unix::fs::symlink(&delivery, root.join("alias")).unwrap();
+        let spared = inputs(std::slice::from_ref(&delivery));
+        for target in ["missing", "../.."] {
+            let link = delivery.join("part").join(target.replace('/', "_"));
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            assert!(spared.sparing(&link).is_some());
+            let alias = root.join("alias/part").join(link.file_name().unwrap());
+            assert!(spared.sparing(&alias).is_some());
+        }
     }
 
     #[test]

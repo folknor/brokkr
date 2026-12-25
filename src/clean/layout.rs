@@ -415,12 +415,35 @@ pub(crate) enum PbfhoggFileKind {
 /// The retired pbfhogg commands' known scratch outputs, kept for cleanup;
 /// arbitrary `.pbf`/`.osc.gz` files in scratch are not targets.
 pub(crate) struct PbfhoggLayout<'a> {
+    pub(super) skipped: BTreeSet<String>,
     paths: &'a config::ResolvedPaths,
+}
+
+/// Validate the complete spelling before joining. Components alone would
+/// discard trailing slashes and dot segments.
+#[derive(Debug)]
+struct ScratchName(String);
+
+impl ScratchName {
+    fn new(name: String) -> Result<Self, String> {
+        if crate::reservations::one_component(&name) {
+            Ok(Self(name))
+        } else {
+            Err(name)
+        }
+    }
+
+    fn under(self, scratch: &Path) -> PathBuf {
+        scratch.join(self.0)
+    }
 }
 
 impl<'a> PbfhoggLayout<'a> {
     pub(crate) fn new(paths: &'a config::ResolvedPaths) -> Self {
-        Self { paths }
+        Self {
+            paths,
+            skipped: BTreeSet::new(),
+        }
     }
 
     /// The retired verify harness's exact output path under Cargo's resolved
@@ -489,34 +512,25 @@ impl<'a> PbfhoggLayout<'a> {
         scratch_dir.join("multi-extract")
     }
 
-    pub(crate) fn scratch_dir_with_dataset(
-        scratch_dir: &Path,
-        prefix: &str,
-        dataset: &str,
-    ) -> PathBuf {
-        scratch_dir.join(format!("{prefix}-{dataset}"))
+    fn geocode_dir(dataset: &str) -> Result<ScratchName, String> {
+        ScratchName::new(format!("geocode-{dataset}"))
     }
 
-    pub(crate) fn geocode_dir(scratch_dir: &Path, dataset: &str) -> PathBuf {
-        Self::scratch_dir_with_dataset(scratch_dir, "geocode", dataset)
-    }
-
-    pub(crate) fn merged_pbf_cache(
-        scratch_dir: &Path,
+    fn merged_pbf_cache(
         pbf_path: &Path,
         snapshot_key: &str,
         osc_seq: &str,
-    ) -> PathBuf {
+    ) -> Result<ScratchName, String> {
         let stem = pbf_path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("input");
-        scratch_dir.join(format!(
+        ScratchName::new(format!(
             "{stem}-snap{snapshot_key}-osc{osc_seq}-bench-merged.osm.pbf"
         ))
     }
 
-    pub(crate) fn scratch_files(&self) -> Vec<PathBuf> {
+    pub(crate) fn scratch_files(&mut self) -> Vec<PathBuf> {
         const PBF_COMMANDS: &[&str] = &[
             "sort",
             "cat",
@@ -534,7 +548,7 @@ impl<'a> PbfhoggLayout<'a> {
         const OSC_COMMANDS: &[&str] = &["tags-filter", "merge-changes", "diff", "diff-snapshots"];
         const TEXT_COMMANDS: &[&str] = &["diff", "diff-snapshots"];
 
-        let scratch_dir = self.scratch();
+        let scratch_dir = &self.paths.scratch_dir;
         let mut files = BTreeSet::new();
         // The retired typed commands did not create a `.pbfhogg-external-join-*`
         // directory, so clean does not reclaim that unconstructed namespace.
@@ -577,8 +591,8 @@ impl<'a> PbfhoggLayout<'a> {
         files.into_iter().collect()
     }
 
-    pub(crate) fn scratch_dirs(&self) -> Vec<PathBuf> {
-        let scratch_dir = self.scratch();
+    pub(crate) fn scratch_dirs(&mut self) -> Vec<PathBuf> {
+        let scratch_dir = &self.paths.scratch_dir;
         let mut dirs = BTreeSet::new();
         // The fixed-name private directory an older brokkr gave pbfhogg
         // children, beside their outputs: on a host that ran one, a killed
@@ -588,7 +602,12 @@ impl<'a> PbfhoggLayout<'a> {
         dirs.insert(self.paths.data_dir.join(".brokkr-pbfhogg"));
         dirs.insert(Self::multi_extract_dir(scratch_dir));
         for dataset in self.paths.datasets.keys() {
-            dirs.insert(Self::geocode_dir(scratch_dir, dataset));
+            Self::add_candidate(
+                scratch_dir,
+                &mut dirs,
+                &mut self.skipped,
+                Self::geocode_dir(dataset),
+            );
         }
         dirs.into_iter().collect()
     }
@@ -596,15 +615,36 @@ impl<'a> PbfhoggLayout<'a> {
     /// The merged-PBF cache names constructed from configured entries. A
     /// name that reaches a configured input is not dropped here: clean holds
     /// every candidate against the inputs by identity before removing it.
-    fn add_merged_pbf_caches(&self, files: &mut BTreeSet<PathBuf>) {
+    fn add_merged_pbf_caches(&mut self, files: &mut BTreeSet<PathBuf>) {
         let sources = self
             .paths
             .datasets
             .values()
             .flat_map(config::Dataset::legacy_merge_sources);
-        files.extend(sources.map(|(snapshot, pbf, seq)| {
-            Self::merged_pbf_cache(self.scratch(), pbf, snapshot, seq.as_str())
-        }));
+        for (snapshot, pbf, seq) in sources {
+            Self::add_candidate(
+                &self.paths.scratch_dir,
+                files,
+                &mut self.skipped,
+                Self::merged_pbf_cache(pbf, snapshot, seq.as_str()),
+            );
+        }
+    }
+
+    fn add_candidate(
+        scratch: &Path,
+        paths: &mut BTreeSet<PathBuf>,
+        skipped: &mut BTreeSet<String>,
+        name: Result<ScratchName, String>,
+    ) {
+        match name {
+            Ok(name) => {
+                paths.insert(name.under(scratch));
+            }
+            Err(name) => {
+                skipped.insert(name);
+            }
+        }
     }
 }
 
@@ -627,6 +667,33 @@ fn is_library_run(name: &str) -> bool {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_outputs_are_direct_scratch_children() {
+        let root = crate::test_scratch::SCRATCH.dir("layout", "scratch_names");
+        let scratch = root.join("scratch");
+        std::fs::create_dir_all(scratch.join("geocode-west")).unwrap();
+        std::fs::create_dir_all(root.join("archive")).unwrap();
+        let cache = |seq: &str| PbfhoggLayout::merged_pbf_cache(Path::new("west.pbf"), "base", seq);
+        for key in [
+            "west/../../archive",
+            "west/tiles",
+            "west/",
+            "west/.",
+            "a\0b",
+        ] {
+            assert!(PbfhoggLayout::geocode_dir(key).is_err());
+            assert!(cache(key).is_err());
+        }
+        for key in ["west-east", "04705", "older.key", ".."] {
+            for name in [PbfhoggLayout::geocode_dir(key), cache(key)] {
+                assert_eq!(
+                    name.unwrap().under(&scratch).parent(),
+                    Some(scratch.as_path())
+                );
+            }
+        }
+    }
 
     #[test]
     fn library_names_match_what_the_retired_writer_made() {
