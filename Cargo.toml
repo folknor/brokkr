@@ -188,6 +188,15 @@ libc.workspace = true
 # The test scratch allocator every member's tests share (crates/test-scratch).
 brokkr-test-scratch = { path = "crates/test-scratch" }
 
+# For `brokkr install` after a source edit. Replaying real commits, incremental
+# cut a reinstall by a fifth to a third, and by about 30% on 4 CPUs, for twice
+# the build directory. A cold install took as long, and brokkr ran as fast.
+# opt-level stays at the default 3: at 1, `brokkr check`'s textlint phase ran
+# 31% slower, or 5% with only workspace code at 1, and every project's check
+# would pay that. 2 saved under a second per reinstall.
+[profile.release]
+incremental = true
+
 [lints]
 workspace = true
 
