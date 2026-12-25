@@ -61,10 +61,7 @@ pub(super) fn run(
     if let Some(answer) = install_opt_out(&cli.command, detection.map(|d| &d.config)) {
         return answer;
     }
-    let run = match &cli.command {
-        Command::Run(command) => Some(RunRequest::resolve(console, command, detection)?),
-        _ => None,
-    };
+    let run = resolve_start(console, &cli.command, detection)?;
     // Resolve the mode before any project state or lock is created.
     let bench_args = match &cli.command {
         Command::Bench(command) => Some(BenchArgs::from(command)),
@@ -286,7 +283,6 @@ pub(super) fn run(
         ),
         Command::Serve(cli::ServeCmd {
             target,
-            program,
             name,
             ready,
             ready_timeout,
@@ -294,14 +290,9 @@ pub(super) fn run(
             kill_mode,
             stop,
             forget,
-            args,
+            ..
         }) => {
             if let Some(which) = stop {
-                if !program.is_empty() {
-                    return Err(DevError::Usage(
-                        "--stop takes no build flags; it stops a serve already running".into(),
-                    ));
-                }
                 let root = state_root.map(project::ProjectRoot::as_path);
                 return crate::serve::cmd_stop(
                     console,
@@ -310,29 +301,17 @@ pub(super) fn run(
                     *forget,
                 );
             }
-            let Some(target) = target else {
-                if !program.is_empty() {
-                    return Err(DevError::Usage(
-                        "name the TARGET to serve; bare `brokkr serve` lists the live serves"
-                            .into(),
-                    ));
-                }
+            if target.is_none() {
                 return crate::serve::cmd_list(console);
-            };
+            }
             run_serve(
                 console,
                 lock.as_ref().ok_or_else(|| {
                     DevError::Internal("serve start requires the brokkr lock".into())
                 })?,
                 &ServeRequest {
-                    program: RunRequest::resolve_parts(
-                        console,
-                        Some(target.as_str()),
-                        None,
-                        program,
-                        args,
-                        detection,
-                    )?,
+                    program: run
+                        .ok_or_else(|| DevError::Internal("serve start was not resolved".into()))?,
                     name: name.as_deref(),
                     ready: ready.as_deref(),
                     ready_timeout: ready_timeout.map_or(
@@ -533,8 +512,45 @@ fn cargo_tree_needs_lock(dir: &std::path::Path, policy: &crate::tree_policy::Tre
         })
 }
 
-/// Refuse retired flags before creating state, opening a log or taking a hold.
+/// Tree policy and launch must see the same subcommand-selected peers.
+fn resolve_start<'a>(
+    console: &ConsoleSession,
+    command: &'a Command,
+    detection: Option<&'a project::Detection>,
+) -> Result<Option<RunRequest<'a>>, DevError> {
+    Ok(match command {
+        Command::Run(command) => Some(RunRequest::resolve(console, command, detection)?),
+        Command::Serve(serve) => serve
+            .target
+            .as_deref()
+            .map(|target| {
+                RunRequest::resolve_parts(
+                    console,
+                    Some(target),
+                    None,
+                    &serve.program,
+                    &serve.args,
+                    detection,
+                )
+            })
+            .transpose()?,
+        _ => None,
+    })
+}
+
+/// Reject invalid modes before creating state, opening a log or taking a hold.
 fn validate_before_dispatch(command: &Command) -> Result<(), DevError> {
+    if let Command::Serve(serve) = command
+        && serve.target.is_none()
+        && !serve.program.is_empty()
+    {
+        let message = if serve.stop.is_some() {
+            "--stop takes no build flags; it stops a serve already running"
+        } else {
+            "name the TARGET to serve; bare `brokkr serve` lists the live serves"
+        };
+        return Err(DevError::Usage(message.into()));
+    }
     // The hidden spellings keep the documented pointer to elivagar-devkit
     // for old invocations. They must never enter the clean handler.
     if let Command::Clean(clean) = command
@@ -927,6 +943,105 @@ fn install_opt_out(
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn serve_policy_follows_the_selected_peers() {
+        let root = crate::test_scratch::SCRATCH.dir("dispatch", "serve_policy");
+        std::fs::write(
+            root.join("brokkr.toml"),
+            r#"
+project = "demo"
+disable_toolchain = true
+[program.api]
+bin = "server"
+with = ["helper"]
+[program.api.command.plain]
+with = []
+[program.other]
+bin = "server"
+[program.other.command.extra]
+with = ["helper"]
+"#,
+        )
+        .unwrap();
+        let console = ConsoleSession::new();
+        let detection = project::Detection::load(&console, root.clone(), root).unwrap();
+        for (args, historical) in [
+            (&["api"][..], false),
+            (&["api", "--with", "helper"], false),
+            (&["other", "--", "extra"], false),
+            (&["api", "--", "plain"], true),
+            (&["api", "--with-commit", "HEAD"], true),
+        ] {
+            let argv = ["brokkr", "serve", "--commit", "HEAD"]
+                .into_iter()
+                .chain(args.iter().copied())
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            let command = prepared_serve(&argv, &detection).unwrap();
+            let request = resolve_start(&console, &command, Some(&detection))
+                .unwrap()
+                .unwrap();
+            assert_eq!(request.uses_worktree_only(), historical, "{argv:?}");
+        }
+    }
+
+    fn prepared_serve(
+        argv: &[String],
+        detection: &project::Detection,
+    ) -> Result<Command, clap::Error> {
+        use clap::{CommandFactory as _, FromArgMatches as _};
+
+        let (schema, prepared) =
+            cli::run_programs::prepare(Cli::command(), argv, &detection.config.programs);
+        let matches = schema.try_get_matches_from(prepared.as_deref().unwrap_or(argv))?;
+        Ok(Cli::from_arg_matches(&matches)?.command)
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn peer_options_cannot_reach_stop_or_list() {
+        let root = crate::test_scratch::SCRATCH.dir("dispatch", "serve_stop");
+        std::fs::write(
+            root.join("brokkr.toml"),
+            "project = 'demo'\n[program.api]\nbin = 'server'\n",
+        )
+        .unwrap();
+        let detection =
+            project::Detection::load(&ConsoleSession::new(), root.clone(), root).unwrap();
+        for flag in [
+            "--with-commit=HEAD",
+            "--with-features=tracing",
+            "--with-all-features",
+            "--with-no-default-features",
+        ] {
+            for selector in [&["--stop", "api"][..], &["--stop", "other"], &[]] {
+                let argv = ["brokkr", "serve"]
+                    .into_iter()
+                    .chain(selector.iter().copied())
+                    .chain([flag])
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                assert!(prepared_serve(&argv, &detection).is_err(), "{argv:?}");
+                let mut explicit = argv.clone();
+                explicit.push("--with=helper".into());
+                let mut command = prepared_serve(&explicit, &detection).unwrap();
+                assert!(matches!(
+                    validate_before_dispatch(&command),
+                    Err(DevError::Usage(_))
+                ));
+                // Exercise the dispatch guard independently of clap's requirement.
+                if let Command::Serve(serve) = &mut command {
+                    serve.program.with = None;
+                }
+                assert!(matches!(
+                    validate_before_dispatch(&command),
+                    Err(DevError::Usage(_))
+                ));
+            }
+        }
+    }
 
     /// Loaded through the config parser, an opted-out project is answered
     /// for an explicit selection and for the sole-bin fallback alike, and

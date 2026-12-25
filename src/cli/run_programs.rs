@@ -47,27 +47,30 @@ pub(crate) fn prepare(
 
 /// A configured program can declare its peer, so the peer flags need no `--with`.
 fn relax_peer_requirements(command: clap::Command, subcommand: &str) -> clap::Command {
-    command.mut_subcommand(subcommand, |sub| {
-        sub.mut_args(|arg| match arg.get_id().as_str() {
-            "with_commit" | "with_features" | "with_all_features" | "with_no_default_features" => {
-                arg.requires(clap::builder::Resettable::Reset)
-            }
-            _ => arg,
-        })
+    command.mut_subcommand(subcommand, relax_peer_args)
+}
+
+fn relax_peer_args(sub: clap::Command) -> clap::Command {
+    sub.mut_args(|arg| match arg.get_id().as_str() {
+        "with_commit" | "with_features" | "with_all_features" | "with_no_default_features" => {
+            arg.requires(clap::builder::Resettable::Reset)
+        }
+        _ => arg,
     })
 }
 
-/// Whether a serve invocation names a configured program before its `--`.
-/// A false positive only defers the peer check to program resolution.
+/// Probe with peer requirements deferred so clap can identify TARGET even
+/// when a configured peer supplies the missing --with.
 fn names_served_program(argv: &[String], programs: &BTreeMap<String, Program>) -> bool {
-    let [_, command, args @ ..] = argv else {
+    if !matches!(argv.get(1), Some(command) if command == "serve") {
         return false;
-    };
-    command == "serve"
-        && args
-            .iter()
-            .take_while(|arg| *arg != "--")
-            .any(|arg| programs.contains_key(arg))
+    }
+    let probe = super::ServeCmd::augment_args(clap::Command::new("serve"));
+    relax_peer_args(probe)
+        .try_get_matches_from(&argv[1..])
+        .ok()
+        .and_then(|matches| matches.get_one::<String>("target").cloned())
+        .is_some_and(|target| programs.contains_key(&target))
 }
 
 fn argument_boundary(argv: &[String], programs: &BTreeMap<String, Program>) -> Option<usize> {
@@ -183,6 +186,19 @@ mod tests {
         assert_eq!(serve.target.as_deref(), Some("verify"));
         assert_eq!(serve.program.with_features, ["x"]);
         assert_eq!(serve.args, ["verify"]);
+
+        for args in [
+            ["--stop", "verify", "--with-features", "x"],
+            ["--stop", "other", "--with-features", "verify"],
+            ["other", "--with-features", "verify", "--debug"],
+        ] {
+            let argv = ["brokkr", "serve"]
+                .into_iter()
+                .chain(args)
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            assert!(!names_served_program(&argv, &programs()), "{argv:?}");
+        }
 
         let plain = ["brokkr", "serve", "--with-features", "x", "other"].map(str::to_owned);
         let (command, _) = prepare(Cli::command(), &plain, &programs());

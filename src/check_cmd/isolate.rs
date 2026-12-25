@@ -61,12 +61,6 @@ pub(super) fn run_isolated_sweep(
         None,
         commands,
     );
-    let Some(runtime) = prepared.runtime.as_ref() else {
-        return Err(DevError::Build(format!(
-            "sweep '{}' reached the isolated lane unprepared",
-            sweep.label
-        )));
-    };
     let mut plan = IsolatedPlan::default();
     for resolution in &prepared.resolutions {
         for binary in &resolution.binaries {
@@ -101,7 +95,7 @@ pub(super) fn run_isolated_sweep(
             project_root,
             state_root,
             case,
-            runtime,
+            prepared.runtime_for(&case.resolution)?,
             add_include_ignored,
             &options,
             &env_refs,

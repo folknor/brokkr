@@ -614,6 +614,25 @@ fn the_protocol_refuses_what_it_does_not_define() {
     };
     assert!(serde_json::from_str::<Request>(&request(document.clone())).is_ok());
 
+    let mut stored = StoredRun {
+        doc: frozen_document(),
+        config_digest: "ffeeddccbbaa99887766554433221100".into(),
+        pairing_key: "[\"bench-pair-v1\"]".into(),
+        best_iteration: Some(0),
+        children_loaded: true,
+    };
+    stored.doc.schedule.as_mut().unwrap().phase = crate::Phase::Build { build: 0 };
+    let mut run = serde_json::json!({"run": stored});
+    let mut build = run["run"]["doc"].clone();
+    assert!(serde_json::from_str::<Request>(&request(build.clone())).is_ok());
+    assert!(serde_json::from_value::<Answer>(run.clone()).is_ok());
+    build["schedule"]["phase"]["build"]["extra"] = serde_json::json!(1);
+    run["run"]["doc"] = build.clone();
+    refuses::<Request>(&request(build));
+    refuses::<Answer>(&run.to_string());
+    refuses::<Answer>(r#"{"published":["u","stored"]}"#);
+    refuses::<Answer>(r#"{"marked":["u","applied"]}"#);
+
     let mut extra = document.clone();
     extra["novel"] = serde_json::json!(1);
     refuses::<Request>(&request(extra));
@@ -752,6 +771,14 @@ fn envelope(json: &str) -> Option<Failure> {
 /// envelope establishes it.
 #[test]
 fn the_failure_envelope_is_tolerant_but_never_claims_more_than_it_proves() {
+    for malformed in [
+        r#"[["refused","reason",false,false]]"#,
+        r#"{"error":["refused","reason",false,false]}"#,
+        r#"{"error":{"kind":"refused","message":"m","applied":false,"retry":false,"x":1,"x":2}}"#,
+        r#"{"error":{"kind":"refused","message":"m","applied":false,"retry":false},"x":1,"x":2}"#,
+    ] {
+        assert!(envelope(malformed).is_none(), "{malformed}");
+    }
     let exact = envelope(
         r#"{"error": {"kind": "failed", "message": "disk", "applied": false, "retry": true}}"#,
     )

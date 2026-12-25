@@ -117,6 +117,7 @@ pub(super) fn engine_cargo_configs(
     project_root: &Path,
     state_root: &Path,
     env: &[(&str, &str)],
+    host: &str,
 ) -> Result<CargoConfigs, DevError> {
     let sweep_config = write_sweep_env_config(console, state_root, env)?;
     let mut overrides = vec![sweep_config.path.as_str().to_owned()];
@@ -129,9 +130,19 @@ pub(super) fn engine_cargo_configs(
     // before merging files. A generated merged table still leaves the original
     // files in the parser and changes their precedence. The isolated loader
     // can also rediscover parents if the build root has no `.cargo` directory.
-    // TargetRunner reads the embedding process's runner env after CLI files.
-    // An API accepting the resolved environment and runners would let brokkr
-    // skip this discovery and preserve Cargo's launch semantics.
+    // TargetRunner checks CLI options before CLI files, then process env.
+    // Child [env] entries never participate. Keep the string form so nextest
+    // splits arguments and anchors relative paths at the build root.
+    let key = crate::rustflags::runner_env_var(host);
+    if let Some(value) = effective.get_os(&key) {
+        let runner = value
+            .to_str()
+            .ok_or_else(|| DevError::Config(format!("{key} is not UTF-8")))?;
+        overrides.push(format!(
+            "target.{host}.runner = {}",
+            toml_edit::Value::from(runner)
+        ));
+    }
     for path in crate::rustflags::config_paths_under(project_root, effective)? {
         overrides.push(
             path.to_str()
@@ -305,6 +316,34 @@ fn write_sweep_env_config(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn sweep_runner_beats_project_file_and_keeps_arguments() {
+        use nextest_runner::target_runner::TargetRunner;
+
+        let console = &ConsoleSession::new();
+        let root = crate::test_scratch::SCRATCH.dir("nextest_lane", "runner_override");
+        let platforms = BuildPlatforms::new_with_no_target().unwrap();
+        let host = platforms.host.platform.triple_str();
+        let key = crate::rustflags::runner_env_var(host);
+        std::fs::create_dir_all(root.join(".cargo")).unwrap();
+        std::fs::write(
+            root.join(".cargo/config.toml"),
+            format!("[target.{host}]\nrunner = 'file-wrapper'\n"),
+        )
+        .unwrap();
+        let resolve = |value: &str| {
+            let configs =
+                engine_cargo_configs(console, &root, &root, &[(key.as_str(), value)], host)
+                    .unwrap();
+            TargetRunner::new(&configs, &platforms)
+        };
+        let runner = resolve("sweep-wrapper --marker").unwrap();
+        let wrapper = runner.host().unwrap();
+        assert_eq!(wrapper.binary(), "sweep-wrapper");
+        assert_eq!(wrapper.args().collect::<Vec<_>>(), ["--marker"]);
+        assert!(resolve(" ").is_err());
+    }
 
     #[test]
     fn generated_configs_are_private_complete_and_owner_only() {

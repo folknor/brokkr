@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use crate::error::WaitFailure;
 use crate::output::ConsoleSession;
 
-use super::pidfd::{self, PidfdWait};
+use super::pidfd::{self, GroupDelivery, PidfdWait};
 
 brokkr_policy::declare! {
     pub(crate) CHILD_WAIT_POLICIES in "src/process/child_wait.rs" {
@@ -102,9 +102,60 @@ pub(crate) fn report_signal(
     }
 }
 
+/// SIGKILL what is left of a group whose leader was already reaped. Its
+/// number can name another group by now, so only the leader's pidfd reaches
+/// it. When the kill can't be confirmed, say so and leave the child's own
+/// ending alone: a signal refused before the reap warns and changes nothing
+/// either, and on a host that filters these syscalls no command could pass.
+pub(crate) fn kill_reaped_group(console: &ConsoleSession, pid: u32, fd: Option<&OwnedFd>) {
+    let killed = fd
+        .ok_or_else(|| io::Error::other("this host gave no pidfd for its leader"))
+        .and_then(|fd| confirm_kill(pidfd::signal_group(fd, libc::SIGKILL)));
+    if let Err(error) = killed {
+        console.warn(&format!(
+            "process group {pid} may have left processes running, brokkr could not kill it: {error}"
+        ));
+    }
+}
+
+/// A group is dealt with when the signal was sent or nothing was left to
+/// receive it. A kernel that can't address the group proves neither.
+fn confirm_kill(delivery: Result<GroupDelivery, libc::c_int>) -> io::Result<()> {
+    match delivery.map_err(io::Error::from_raw_os_error)? {
+        GroupDelivery::Sent | GroupDelivery::Gone => Ok(()),
+        GroupDelivery::Unavailable => Err(io::Error::other(
+            "this kernel cannot signal a group by pidfd",
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_delivery_or_an_empty_group_confirms_a_kill() {
+        assert!(confirm_kill(Ok(GroupDelivery::Sent)).is_ok());
+        assert!(confirm_kill(Ok(GroupDelivery::Gone)).is_ok());
+        assert!(confirm_kill(Ok(GroupDelivery::Unavailable)).is_err());
+        assert!(confirm_kill(Err(libc::EPERM)).is_err());
+    }
+
+    #[test]
+    fn an_unconfirmed_group_kill_is_reported() {
+        let console = &ConsoleSession::new();
+        let log = crate::test_scratch::SCRATCH
+            .dir("child_wait", "unconfirmed_group")
+            .join("run.log");
+        console.open_run_log(std::fs::File::create(&log).expect("run log"));
+        kill_reaped_group(console, 42, None);
+        console.close_run_log();
+        let text = std::fs::read_to_string(log).expect("run log text");
+        assert!(
+            text.contains("process group 42 may have left processes"),
+            "{text}"
+        );
+    }
 
     #[test]
     fn a_child_that_does_not_exit_reports_an_incomplete_reap() {

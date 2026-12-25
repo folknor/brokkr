@@ -209,12 +209,14 @@ impl Client {
     /// Send the same encoded publication on each attempt and require its UUID.
     pub(crate) fn publish_bytes(
         &self,
+        origin: publication::Origin,
         console: &ConsoleSession,
         uuid: &str,
         body: &[u8],
     ) -> Result<(), DevError> {
         let (named, hint) = publication::Subject::run(uuid);
         self.write_request(
+            origin,
             console,
             &publication::Subject {
                 named: &named,
@@ -237,7 +239,7 @@ impl Client {
         document: &brokkr_bench_store::RunDocument,
     ) -> Result<(), DevError> {
         let body = super::document_budget::encode(document)?;
-        self.publish_bytes(console, &document.uuid, &body)
+        self.publish_bytes(publication::Origin::Fresh, console, &document.uuid, &body)
     }
 
     /// Append a mark and require its request UUID on the acknowledgement.
@@ -252,6 +254,7 @@ impl Client {
         })
         .map_err(|e| DevError::Database(format!("{} cannot be encoded: {e}", subject.named)))?;
         self.write_request(
+            publication::Origin::Fresh,
             console,
             subject,
             &request.uuid,
@@ -265,32 +268,43 @@ impl Client {
 
     fn write_request<T>(
         &self,
+        origin: publication::Origin,
         console: &ConsoleSession,
         subject: &publication::Subject<'_>,
         uuid: &str,
         body: &[u8],
         acknowledgement: impl Fn(wire::Answer) -> Option<wire::Acknowledgement<T>>,
     ) -> Result<T, DevError> {
-        publication::write(console, subject, self.shown(), self.publish, |remaining| {
-            self.post(body, remaining).and_then(|body| {
-                let answer = serde_json::from_slice(&body).map_err(|error| {
-                    Failure::uncertain(
-                        true,
-                        format!("its acknowledgement could not be decoded: {error}"),
-                    )
-                })?;
-                let ack = acknowledgement(answer).ok_or_else(|| {
-                    Failure::uncertain(true, "it returned the wrong acknowledgement kind".into())
-                })?;
-                if ack.uuid != uuid {
-                    return Err(Failure::uncertain(
-                        true,
-                        format!("it acknowledged UUID {:?}, expected {uuid}", ack.uuid),
-                    ));
-                }
-                Ok(ack.outcome)
-            })
-        })
+        publication::write_from(
+            console,
+            subject,
+            self.shown(),
+            self.publish,
+            origin,
+            |remaining| {
+                self.post(body, remaining).and_then(|body| {
+                    let answer = serde_json::from_slice(&body).map_err(|error| {
+                        Failure::uncertain(
+                            true,
+                            format!("its acknowledgement could not be decoded: {error}"),
+                        )
+                    })?;
+                    let ack = acknowledgement(answer).ok_or_else(|| {
+                        Failure::uncertain(
+                            true,
+                            "it returned the wrong acknowledgement kind".into(),
+                        )
+                    })?;
+                    if ack.uuid != uuid {
+                        return Err(Failure::uncertain(
+                            true,
+                            format!("it acknowledged UUID {:?}, expected {uuid}", ack.uuid),
+                        ));
+                    }
+                    Ok(ack.outcome)
+                })
+            },
+        )
     }
 }
 

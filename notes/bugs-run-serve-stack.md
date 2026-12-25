@@ -16,16 +16,6 @@
 These come from hunters who read the source and ran nothing. The examples are
 cases derived from the code, not observed failures.
 
-## RUN-004 - Serve stop can accept forbidden build flags and stop a generation
-
-Reported from: run-serve-stack.
-
-**High because a malformed request acts.** The CLI's stop path explicitly promises to reject build flags. The run documentation also requires a peer for peer flags.
-
-With a program named `api`, consider `serve --stop api --with-features tracing`. In `src/cli/run_programs.rs`, `names_served_program` treats any matching token before the separator as a program name, including the value of `--stop`. It removes clap's peer requirements. In `src/cli/schema.rs`, `ProgramArgs::is_empty` omits `with_commit`, `with_features`, `with_all_features` and `with_no_default_features`. With only those flags it returns true. The stop branch in `src/main_parts/dispatch.rs` therefore proceeds to `cmd_stop` without ever running program resolution. A matching plain serve is stopped. A peer flag value matching a configured name can trigger the same relaxation even for an unrelated selector.
-
-Check all fields when deciding whether any build flag was supplied. Restrict relaxation to a parsed start target. Exercise the complete preparation and dispatch validation path with each peer option and a stop selector equal to a configured name.
-
 ## RUN-006 - Copy ownership misses a nested destination under a directory alias
 
 Reported from: run-serve-stack.
@@ -62,12 +52,6 @@ Confirm the remaining ancestors up to a durable project anchor, including on ret
 Reported from: run-serve-stack.
 
 **Low, extreme inputs.** The plan digest in `reference/stack.md` covers the resolved readiness settings. `config_parts::stacks` caps grace but accepts `ready_timeout` in seconds without the millisecond bound. `stack::Encoder::duration` saturates milliseconds to `u64::MAX`. Both 18446744073709552 and 18446744073709553 seconds fit a TOML integer and collapse to the same encoding. Changing between them passes the unchanged-declaration check. Use a distinguishable encoding for the overflow range while retaining ordinary declaration bytes.
-
-## RUN-013 - Named build errors omit the promised index
-
-Reported from: run-serve-stack.
-
-**Low.** The build section of `docs/commands/run.md` promises the same index as run when NAME fails to pick exactly one target. In `src/runnables.rs`, `cmd_build` propagates the error from `resolve_target` immediately for a typo, a library-only example or an ambiguous explicit name. Only the bare multiple-candidate branch prints the index. A typo in a workspace with two binaries prints a suggestion to run another command to see the list. Share the index renderer with build's refusal path and keep stdout empty.
 
 ## RUN-014 - Additional discrepancy to verify against the host Cargo
 

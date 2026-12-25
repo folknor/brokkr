@@ -252,7 +252,7 @@ pub(super) fn run_sweeps(
     if let Some(c) = &continuation {
         console.error(&check_cmd::render_continuation(c).join("\n"));
     }
-    ran?;
+    let searched = ran?;
 
     // A sweep that found no match is news only beside a sweep that did: then
     // "feature-gated out of this sweep" is real information. When none matched,
@@ -276,8 +276,7 @@ pub(super) fn run_sweeps(
     }
 
     let outcomes: Vec<Outcome> = reports.iter().map(|r| r.report.outcome).collect();
-    let searched = Searched::of(&ready).describe();
-    aggregate_exit(&outcomes, &pkg, name, &searched)
+    aggregate_exit(&outcomes, &pkg, name, &searched.describe())
 }
 
 /// Which sweeps the run is eligible to attempt for `pkg`, and how.
@@ -365,7 +364,8 @@ pub(super) fn run_ready<'s>(
     inventory: Option<&TestInventory>,
     reports: &mut Vec<SweepReport<'s>>,
     notes: &mut Vec<NoMatchNote>,
-) -> Result<(), DevError> {
+) -> Result<Searched, DevError> {
+    let mut searched = Searched::default();
     let console = cx.console;
     for (si, prepared) in ready.iter().enumerate() {
         // A rebuilt sweep is re-prepared from this same planned sweep, so its
@@ -386,14 +386,13 @@ pub(super) fn run_ready<'s>(
         // Rechecking and iteration one historically get separate windows.
         // Combining them with preparation would newly time out slow sweeps.
         check_cmd::enter_phase(check_cmd::Phase::Test);
-        let fresh;
-        let r: &ReadySweep<'_> = match settle_sweep(console, prepared, cx, inventory, si, repeat) {
-            Ok(Settled::Unchanged) => prepared,
-            Ok(Settled::Rebuilt(f)) => {
-                fresh = *f;
-                &fresh
-            }
-            Ok(Settled::Failed(report)) => {
+        let settled =
+            settle_sweep(console, prepared, cx, inventory, si, repeat).inspect_err(|e| {
+                check_cmd::record_run_stop(e, None);
+            })?;
+        let replacement = match settled.for_search(prepared, &mut searched) {
+            Ok(replacement) => replacement,
+            Err(report) => {
                 if report.outcome == Outcome::BuildFailed
                     && let Some(inv) = inventory
                 {
@@ -402,11 +401,8 @@ pub(super) fn run_ready<'s>(
                 reports.push(tagged(report));
                 continue;
             }
-            Err(e) => {
-                check_cmd::record_run_stop(&e, None);
-                return Err(e);
-            }
         };
+        let r = replacement.as_deref().unwrap_or(prepared);
         let env_refs: Vec<(&str, &str)> = r
             .env
             .iter()
@@ -482,7 +478,7 @@ pub(super) fn run_ready<'s>(
             }
         }
     }
-    Ok(())
+    Ok(searched)
 }
 
 /// What building a sweep again, just before it runs, came to.
@@ -494,6 +490,23 @@ pub(super) enum Settled<'s> {
     Rebuilt(Box<ReadySweep<'s>>),
     /// The sweep no longer builds (already reported).
     Failed(RunReport),
+}
+
+impl<'s> Settled<'s> {
+    /// Count the plan we will actually search, once before the repeat loop.
+    pub(super) fn for_search(
+        self,
+        prepared: &ReadySweep<'s>,
+        searched: &mut Searched,
+    ) -> Result<Option<Box<ReadySweep<'s>>>, RunReport> {
+        let replacement = match self {
+            Self::Unchanged => None,
+            Self::Rebuilt(fresh) => Some(fresh),
+            Self::Failed(report) => return Err(report),
+        };
+        searched.record(replacement.as_deref().unwrap_or(prepared));
+        Ok(replacement)
+    }
 }
 
 /// Build `prepared` again and prove the build is the one its plan was taken

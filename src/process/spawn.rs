@@ -1208,16 +1208,15 @@ impl Exact {
 fn launch_label(command: &Command) -> String {
     let program = command.get_program().to_string_lossy();
     let name = program.rsplit('/').next().unwrap_or(&program).to_owned();
-    let args: Vec<String> = command
-        .get_args()
-        .take(3)
-        .map(|a| a.to_string_lossy().into_owned())
+    let argv: Vec<String> = std::iter::once(name)
+        .chain(
+            command
+                .get_args()
+                .take(3)
+                .map(|a| a.to_string_lossy().into_owned()),
+        )
         .collect();
-    if args.is_empty() {
-        name
-    } else {
-        format!("{name} {}", args.join(" "))
-    }
+    crate::history::diagnostic_argv(&argv)
 }
 
 /// Configure a captured command's streams after the common process policy.

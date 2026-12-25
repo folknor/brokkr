@@ -346,11 +346,12 @@ test lists with no JSON round-trip. The engine version is brokkr's
 `Cargo.toml` pin, printed on the lane's header line.
 
 Everything the lane runs and claims comes from `brokkr.toml`. The engine runs
-under a config brokkr synthesizes each run (`.brokkr/nextest-synth.toml`
-under the state dir): retries zero, no default-filter, no test groups, no
-setup scripts. Its `slow-timeout` and `terminate-after` are set to brokkr's
-own 20s per-test watchdog ceiling, so the hang kill the other lanes have
-comes per process, for free. brokkr never opens the checkout's
+under a config brokkr writes to `nextest-synth.PID-N.toml` in the state dir.
+Each private file name includes the process ID and a counter. brokkr removes
+the file after the engine reads it. The profile has zero retries, no
+default-filter, no test groups, no setup scripts. brokkr sets `slow-timeout`
+and `terminate-after` to its own 20s per-test watchdog ceiling, so the hang
+kill the other lanes have comes per process, for free. brokkr never opens the checkout's
 `.config/nextest.toml` and never reads `NEXTEST_PROFILE`: a foreign config
 must not get a vote in what a brokkr gate runs.
 
@@ -368,19 +369,21 @@ brokkr and the engine split the work this way:
   `success: true`. An incomplete or invalid stream fails the lane.
 - **Cargo's target runner is honoured, and a failure to resolve it fails the
   lane.** The engine resolves `[target.TRIPLE].runner` from the cargo config
-  chain. When that resolution errors, the lane stops with the error rather
-  than falling back to no runner. A fallback would execute binaries directly
-  where cargo would have wrapped them (qemu, wine, valgrind): a wrong run
-  whose output reveals nothing.
+  chain. The sweep's own `CARGO_TARGET_TRIPLE_RUNNER` wins over an inherited
+  one, and either wins over a config file. An error stops the lane rather
+  than running the binaries without their wrapper (qemu, wine, valgrind). The
+  engine lists and runs every host binary under that one runner. A complete
+  check lists each binary a second time for its coverage, and brokkr runs
+  those listings under the same runner.
 - **brokkr owns the test env.** The sweep env the libtest lanes set on
   `cargo test` reaches every test process and listing run the engine starts:
   `[[check]] env`, a profile's `env`, `BROKKR_TEST_BIN_DIR`, and host-specific
   values like nidhogg's `CARGO_TARGET_TMPDIR`. The engine builds its own
   commands, so brokkr passes the pairs through the one route it applies to
   all of them: cargo's `[env]` table, via a generated config file
-  (`.brokkr/nextest-sweep-env.toml` under the state dir, rewritten per run).
-  Its entries are `force = true`, so a sweep value beats an inherited one, as
-  on the libtest lanes.
+  (`nextest-sweep-env.PID-N.toml` in the state dir), private and removed
+  after the engine reads it as well. Its entries are `force = true`, so a
+  sweep value beats an inherited one, as on the libtest lanes.
 - **brokkr owns the filters.** See "nextest filters".
 - **brokkr owns concurrency.** The profile's `test_threads` maps onto the
   engine's in-flight count. Unset or zero uses the available logical CPU
@@ -689,9 +692,11 @@ lane of the shape selects explicitly (`tests`, `lib_tests`), so a
 Every non-selected pair must be one of:
 
 - **quarantined**: a `[[quarantine]]` pattern matches it, optionally
-  package-scoped (every binary of that package), counted per entry. The most
-  specific matching pattern takes the pair, so a narrow entry is never starved
-  by a broad one it nests under.
+  package-scoped (every binary of that package), counted per entry. The longest
+  matching pattern wins. For equal lengths, brokkr prefers a package match,
+  then the first declaration. If that leaves a pattern stale and breaking
+  ties by declaration order alone credits every pattern, brokkr uses that
+  assignment for the run.
 - **ignored** at the source: counted and reported, not fatal.
 
 Anything else is orphaned and fails the check, listed in full as

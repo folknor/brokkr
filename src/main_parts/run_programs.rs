@@ -78,7 +78,7 @@ impl<'a> RunRequest<'a> {
             // Clap enforces this for plain targets unless a program name in
             // the invocation relaxed it.
             if cargo.peers.is_empty()
-                && let Some(flag) = peer_flag(flags)
+                && let Some(flag) = flags.peer_flag()
             {
                 return Err(DevError::Usage(format!("{flag} requires --with")));
             }
@@ -123,7 +123,7 @@ impl<'a> RunRequest<'a> {
                 .collect();
         }
         if cargo.peers.is_empty()
-            && let Some(flag) = peer_flag(flags)
+            && let Some(flag) = flags.peer_flag()
         {
             return Err(DevError::Usage(format!(
                 "{flag} requires a with target for program '{name}'"
@@ -156,7 +156,6 @@ impl<'a> RunRequest<'a> {
 fn validate_command_flags(name: &str, flags: &ProgramArgs) -> Result<(), DevError> {
     let explicit = [
         (flags.commit.is_some(), "--commit"),
-        (flags.with_commit.is_some(), "--with-commit"),
         (flags.with.is_some(), "--with"),
         (flags.profile.is_some(), "--profile"),
         (flags.debug, "--debug"),
@@ -168,24 +167,13 @@ fn validate_command_flags(name: &str, flags: &ProgramArgs) -> Result<(), DevErro
     if let Some(flag) = explicit
         .into_iter()
         .find_map(|(set, flag)| set.then_some(flag))
-        .or_else(|| peer_flag(flags))
+        .or_else(|| flags.peer_flag())
     {
         return Err(DevError::Refused(format!(
             "program '{name}' runs a command and does not accept {flag}"
         )));
     }
     Ok(())
-}
-
-fn peer_flag(flags: &ProgramArgs) -> Option<&'static str> {
-    [
-        (flags.with_commit.is_some(), "--with-commit"),
-        (!flags.with_features.is_empty(), "--with-features"),
-        (flags.with_all_features, "--with-all-features"),
-        (flags.with_no_default_features, "--with-no-default-features"),
-    ]
-    .into_iter()
-    .find_map(|(set, flag)| set.then_some(flag))
 }
 
 fn program_features(program: &ProgramArgs) -> BuildArgs {

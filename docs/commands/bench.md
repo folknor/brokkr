@@ -1469,7 +1469,9 @@ publication leaves its `UUID.pending` entry there. Run
 `brokkr bench --replay UUID` from the same project with the original
 results server configured.
 Replay sends the saved run with its original UUID and removes it after
-the server confirms it. Replay takes the brokkr lock.
+the server confirms it. If a replay fails, the run's outcome stays unknown
+even when the server refused every attempt, since the first send may have
+stored it. Replay takes the brokkr lock.
 
 The complete remote request can be up to 256 MiB. brokkr checks the
 fixed evidence before measuring and charges iterations and newly requested

@@ -248,6 +248,28 @@ pub(crate) fn write<T>(
     subject: &Subject<'_>,
     place: &str,
     policy: Policy,
+    attempt: impl FnMut(Duration) -> Result<T, Failure>,
+) -> Result<T, DevError> {
+    write_from(console, subject, place, policy, Origin::Fresh, attempt)
+}
+
+/// Whether an earlier process may have sent this request already.
+#[derive(Clone, Copy)]
+pub(crate) enum Origin {
+    /// Sent for the first time, so refusals alone prove it was never stored.
+    Fresh,
+    /// Sent again from the outbox, which can't say what became of the first
+    /// send: refusals settle these attempts and nothing before them.
+    Replay,
+}
+
+/// [`write()`], for a request that may be a replay.
+pub(crate) fn write_from<T>(
+    console: &ConsoleSession,
+    subject: &Subject<'_>,
+    place: &str,
+    policy: Policy,
+    origin: Origin,
     mut attempt: impl FnMut(Duration) -> Result<T, Failure>,
 ) -> Result<T, DevError> {
     let named = subject.named;
@@ -304,6 +326,10 @@ pub(crate) fn write<T>(
                 subject.uncertain_hint
             )
         }
+        None if matches!(origin, Origin::Replay) => format!(
+            "{named} may or may not have been stored at {place} (outcome unknown before replay, {attempts}): {last}; {reason}; {}",
+            subject.uncertain_hint
+        ),
         None => format!("{named} was not stored at {place} ({attempts}): {last}; {reason}"),
     }))
 }

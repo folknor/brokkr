@@ -499,9 +499,70 @@ struct StreamState {
     origin: Option<StreamOrigin>,
     stderr_loss: Option<StderrCaptureLoss>,
     kills: Vec<Termination>,
+    /// Number of stops already recorded at the first end or process exit.
+    /// A stream kill is direct evidence even if its record arrives later.
+    stop_limit: Option<usize>,
     reported_unattributed: bool,
     /// A decline record rather than a rustdoc stream: nothing ran on it.
     declined: bool,
+}
+
+impl StreamState {
+    fn allows_stop(&self, position: usize) -> bool {
+        self.stop_limit.is_none_or(|limit| position < limit)
+    }
+
+    fn explained(&self, first_run: Option<usize>, first_lane: Option<usize>) -> bool {
+        !self.kills.is_empty()
+            || first_run.is_some_and(|pos| self.allows_stop(pos))
+            || first_lane.is_some_and(|pos| self.allows_stop(pos))
+    }
+}
+
+type StreamKey<'a> = (usize, Option<&'a str>, &'a BinaryUnit, Option<&'a str>);
+
+/// Shared harnesses and engine streams cover a binary. An isolated stream
+/// covers only its named test. Preserve stream id order across both buckets.
+#[derive(Default)]
+struct StreamIndex<'a> {
+    groups: BTreeMap<StreamKey<'a>, Vec<&'a StreamState>>,
+}
+
+impl<'a> StreamIndex<'a> {
+    fn new(streams: impl Iterator<Item = &'a StreamState>) -> Self {
+        let mut index = Self::default();
+        for stream in streams {
+            let (resolution, unit, test) = match &stream.origin {
+                Some(StreamOrigin::Binary {
+                    resolution,
+                    unit,
+                    one_test,
+                }) => (resolution, unit, one_test.as_deref()),
+                Some(StreamOrigin::Engine { resolution, unit }) => (resolution, unit, None),
+                _ => continue,
+            };
+            index
+                .groups
+                .entry((stream.lane, resolution.as_deref(), unit, test))
+                .or_default()
+                .push(stream);
+        }
+        index
+    }
+
+    fn matching(&self, key: &ExecKey) -> Vec<&'a StreamState> {
+        let mut matches: Vec<_> = [None, Some(key.test.as_str())]
+            .into_iter()
+            .filter_map(|test| {
+                self.groups
+                    .get(&(key.lane.get(), key.resolution.as_option(), &key.unit, test))
+            })
+            .flatten()
+            .copied()
+            .collect();
+        matches.sort_unstable_by_key(|stream| stream.stream_id);
+        matches
+    }
 }
 
 fn reduced<'a>(
@@ -898,6 +959,12 @@ fn reconcile_records(
                 let st = streams.entry(*stream).or_default();
                 st.stream_id = *stream;
                 st.lane = *lane;
+                if matches!(
+                    event,
+                    ObsEvent::StreamEnded { .. } | ObsEvent::Exited { .. }
+                ) {
+                    st.stop_limit.get_or_insert(stops_seen);
+                }
                 if st.origin.is_none() {
                     st.origin = Some(origin.clone());
                 }
@@ -1065,6 +1132,7 @@ fn reconcile_records(
                 let st = streams.entry(*stream).or_default();
                 st.stream_id = *stream;
                 st.lane = *lane;
+                st.stop_limit.get_or_insert(stops_seen);
                 reduce_record(lane_outcomes.entry(*lane).or_default(), rec);
             }
             JournalRecord::SpawnFailed { lane, origin, .. } if !superseded.contains_key(lane) => {
@@ -1089,7 +1157,22 @@ fn reconcile_records(
                         }
                         st.kills.push(t.clone());
                     }
-                    (TerminationScope::Lane, _, Some(l)) => {
+                    (TerminationScope::Lane, killed, Some(l)) => {
+                        // A lane stop naming a stream killed cargo's whole
+                        // group, and is recorded once the group's pipes have
+                        // closed. Cargo runs one harness at a time, so the
+                        // harness it caught is the last this cargo started.
+                        // One that crashed before a later harness began keeps
+                        // its own ending.
+                        if let Some(cargo) = killed
+                            && let Some(st) = streams.values_mut().rev().find(|st| {
+                                st.lane == l
+                                    && st.stream_id > cargo
+                                    && matches!(st.origin, Some(StreamOrigin::Binary { .. }))
+                            })
+                        {
+                            st.kills.push(t.clone());
+                        }
                         lane_terms.entry(l).or_default().push((position, t.clone()));
                     }
                     _ => run_terms.push((position, t.clone())),
@@ -1205,6 +1288,17 @@ fn reconcile_records(
         }
     }
 
+    // Both suite and process anomalies use the same stop horizon.
+    let explained_by_stop = |st: &StreamState| {
+        st.explained(
+            run_terms.first().map(|term| term.0),
+            lane_terms
+                .get(&st.lane)
+                .and_then(|terms| terms.first())
+                .map(|term| term.0),
+        )
+    };
+
     // A libtest stream its writer closed with the suite still open, with
     // nothing recorded to explain it: the harness ended mid-suite on its own.
     // A stream brokkr stopped reading (cancelled) or could not read is
@@ -1214,8 +1308,7 @@ fn reconcile_records(
         let Some(StreamOrigin::Binary { unit, .. }) = &st.origin else {
             continue;
         };
-        let explained =
-            !st.kills.is_empty() || lane_terms.contains_key(&st.lane) || !run_terms.is_empty();
+        let explained = explained_by_stop(st);
         let observed = reduced(st, &lane_outcomes);
         if !explained
             && observed.is_some_and(|outcome| {
@@ -1246,8 +1339,7 @@ fn reconcile_records(
         let Some(observed) = reduced(st, &lane_outcomes) else {
             continue;
         };
-        let explained =
-            !st.kills.is_empty() || lane_terms.contains_key(&st.lane) || !run_terms.is_empty();
+        let explained = explained_by_stop(st);
         let unclean = signal.is_some() || code.is_some_and(|c| c != 0);
         let has_bad_terminal = observed.tests().any(|test| {
             test.terminal
@@ -1360,6 +1452,7 @@ fn reconcile_records(
         });
     }
 
+    let index = StreamIndex::new(streams.values());
     let mut accounted = Vec::with_capacity(expected.len());
     for (key, pair) in &expected {
         let lane = key.lane.get();
@@ -1374,24 +1467,7 @@ fn reconcile_records(
             .and_then(|stream| reduced(stream, &lane_outcomes))
             .and_then(|stream| stream.test(test))
             .and_then(|test| test.terminal);
-        let mine = |s: &StreamState| match &s.origin {
-            Some(StreamOrigin::Binary {
-                resolution: r,
-                unit: u,
-                one_test,
-            }) => {
-                s.lane == lane
-                    && r == &resolution
-                    && u == unit
-                    && one_test.as_ref().is_none_or(|t| t == test)
-            }
-            Some(StreamOrigin::Engine {
-                resolution: r,
-                unit: u,
-            }) => s.lane == lane && r == &resolution && u == unit,
-            _ => false,
-        };
-        let my_streams: Vec<&StreamState> = streams.values().filter(|s| mine(s)).collect();
+        let my_streams = std::cell::LazyCell::new(|| index.matching(key));
         let my_lane_terms = lane_terms.get(&lane).map(Vec::as_slice).unwrap_or_default();
         // The stop that kept this lane from starting more tests: the first to
         // begin, whether it was the lane's or the run's.
@@ -1399,13 +1475,17 @@ fn reconcile_records(
             .first()
             .into_iter()
             .chain(run_terms.first())
-            .min_by_key(|(position, _)| *position)
-            .map(|(_, t)| t);
+            .min_by_key(|(position, _)| *position);
         // Every termination read from this execution's point of view: a
         // per-test deadline charged to it is its own, one charged elsewhere
         // is a sibling's timeout.
         let seen_as = |t: &Termination| t.detail_for(&resolution, unit, test);
-        let wider = || first_stop.map(seen_as);
+        let wider = || first_stop.map(|(_, term)| seen_as(term));
+        let active_stop = || {
+            first_stop
+                .filter(|(position, _)| owner.is_none_or(|s| s.allows_stop(*position)))
+                .map(|(_, term)| seen_as(term))
+        };
         let stream_kill = |s: &StreamState| s.kills.first().map(seen_as);
         let (outcome, detail) = if let Some(result) = terminal {
             match result {
@@ -1432,16 +1512,19 @@ fn reconcile_records(
                     Outcome::Interrupted,
                     match state.and_then(|e| e.end.as_ref()) {
                         Some(ExecutionEnd::Stopped { cause, .. }) => Some(Detail::of_stop(*cause)),
-                        _ => wider(),
+                        _ => active_stop(),
                     },
                 ),
             }
         } else if my_streams
             .iter()
             .any(|s| s.kills.iter().any(|k| k.charges(&resolution, unit, test)))
-            || my_lane_terms
-                .iter()
-                .any(|(_, t)| t.charges(&resolution, unit, test))
+            || my_lane_terms.iter().any(|(pos, t)| {
+                // A deadline charged to this execution is evidence about
+                // it, as a stream kill is, wherever its record falls.
+                (t.charged.is_some() || owner.is_none_or(|s| s.allows_stop(*pos)))
+                    && t.charges(&resolution, unit, test)
+            })
         {
             (Outcome::TimedOut, Some(Detail::PerTestDeadline))
         } else if spawn_failures.iter().any(|(l, o)| {
@@ -1479,7 +1562,7 @@ fn reconcile_records(
             .then_some(Detail::EngineError);
             let detail = lost_by_engine
                 .or_else(|| s.and_then(stream_kill))
-                .or_else(wider)
+                .or_else(active_stop)
                 .or_else(|| {
                     match s
                         .and_then(|s| reduced(s, &lane_outcomes))
@@ -1924,6 +2007,188 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn fallback_merges_shared_and_isolated_streams_in_id_order() {
+        let unit = example_pair("a").unit;
+        let binary = |name: Option<&str>| StreamOrigin::Binary {
+            resolution: None,
+            unit: unit.clone(),
+            one_test: name.map(str::to_owned),
+        };
+        let streams = [
+            binary(Some("a")),
+            binary(None),
+            binary(Some("b")),
+            StreamOrigin::Engine {
+                resolution: None,
+                unit: unit.clone(),
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(id, origin)| StreamState {
+            stream_id: id as u64,
+            origin: Some(origin),
+            ..StreamState::default()
+        })
+        .collect::<Vec<_>>();
+        let index = StreamIndex::new(streams.iter());
+        let ids = |lane, resolution, test| {
+            index
+                .matching(&ExecKey::new(lane, resolution, &unit, test))
+                .into_iter()
+                .map(|s| s.stream_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(0, None, "a"), vec![0, 1, 3]);
+        assert_eq!(ids(0, None, "b"), vec![1, 2, 3]);
+        assert!(ids(1, None, "a").is_empty());
+        assert!(ids(0, Some("example"), "a").is_empty());
+    }
+
+    #[test]
+    fn later_stops_explain_queued_work_but_preserve_an_earlier_crash() {
+        let pair = example_pair("crash");
+        let origin = StreamOrigin::Binary {
+            resolution: None,
+            unit: pair.unit.clone(),
+            one_test: Some("crash".into()),
+        };
+        let plan = AccountingPlan {
+            complete: true,
+            lanes: vec![prepared_lane(
+                0,
+                LaneKind::Serial,
+                vec![pair, example_pair("queued")],
+            )],
+            ..AccountingPlan::default()
+        };
+        let observed = |event| JournalRecord::Observed {
+            lane: 0,
+            stream: 1,
+            origin: origin.clone(),
+            event,
+        };
+        let mut records = vec![
+            observed(ObsEvent::SuiteStarted { test_count: 1 }),
+            observed(ObsEvent::Started {
+                name: "crash".into(),
+            }),
+            observed(ObsEvent::StreamEnded {
+                end: StreamEnd::Eof,
+            }),
+            JournalRecord::ProcessExited {
+                lane: 0,
+                stream: 1,
+                code: None,
+                signal: Some(libc::SIGABRT),
+            },
+        ];
+        let before = reconcile(&plan, &records, true, Vec::new());
+        assert_eq!(
+            account(&before, "crash"),
+            Some((Outcome::Failed, Some(Detail::Signal)))
+        );
+        assert!(
+            before
+                .anomalies
+                .iter()
+                .any(|a| a.kind == AnomalyKind::MissingSuiteClosure)
+        );
+        for stop in [
+            run_stop(TerminationCause::PhaseDeadline),
+            lane_stop(TerminationCause::PhaseDeadline),
+        ] {
+            records.push(stop);
+            let after = reconcile(&plan, &records, true, Vec::new());
+            assert_eq!(after.anomalies, before.anomalies);
+            assert_eq!(account(&after, "crash"), account(&before, "crash"));
+            assert_eq!(
+                account(&after, "queued"),
+                Some((Outcome::Unobserved, Some(Detail::PhaseDeadline)))
+            );
+            records.pop();
+        }
+
+        records.insert(
+            2,
+            observed(ObsEvent::Finished {
+                name: "crash".into(),
+                result: TestResult::Ok,
+            }),
+        );
+        records.push(run_stop(TerminationCause::PhaseDeadline));
+        let report = reconcile(&plan, &records, true, Vec::new());
+        assert!(
+            report
+                .anomalies
+                .iter()
+                .any(|a| a.kind == AnomalyKind::UncleanExit)
+        );
+    }
+
+    /// The serial lane's order: the harness pipe closes before the kill of
+    /// cargo's group is on the record. The kill still explains the harness it
+    /// caught, and not one that crashed before that harness began.
+    #[test]
+    fn a_kill_of_cargos_group_explains_the_harness_it_caught() {
+        let plan = AccountingPlan {
+            complete: true,
+            lanes: vec![prepared_lane(
+                0,
+                LaneKind::Serial,
+                vec![example_pair("crash"), example_pair("caught")],
+            )],
+            ..AccountingPlan::default()
+        };
+        let cargo = 1;
+        let harness = |stream: u64, test: &str| {
+            [
+                ObsEvent::SuiteStarted { test_count: 1 },
+                ObsEvent::Started { name: test.into() },
+                ObsEvent::StreamEnded {
+                    end: StreamEnd::Eof,
+                },
+            ]
+            .map(|event| JournalRecord::Observed {
+                lane: 0,
+                stream,
+                origin: StreamOrigin::Binary {
+                    resolution: None,
+                    unit: example_pair(test).unit,
+                    one_test: None,
+                },
+                event,
+            })
+        };
+        let mut records = Vec::new();
+        records.extend(harness(cargo + 1, "crash"));
+        records.extend(harness(cargo + 2, "caught"));
+        records.push(JournalRecord::Terminated(Termination {
+            scope: TerminationScope::Lane,
+            lane: Some(0),
+            stream: Some(cargo),
+            cause: TerminationCause::Interrupt,
+            test: None,
+            charged: None,
+        }));
+        let report = reconcile(&plan, &records, true, Vec::new());
+        assert_eq!(
+            account(&report, "caught"),
+            Some((Outcome::Interrupted, Some(Detail::Interrupt)))
+        );
+        assert_eq!(
+            account(&report, "crash"),
+            Some((Outcome::Interrupted, Some(Detail::MissingTerminal)))
+        );
+        let open_suites = report
+            .anomalies
+            .iter()
+            .filter(|a| a.kind == AnomalyKind::MissingSuiteClosure)
+            .count();
+        assert_eq!(open_suites, 1, "{:?}", report.anomalies);
     }
 
     fn engine_plan(tests: &[&str]) -> AccountingPlan {

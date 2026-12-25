@@ -181,7 +181,11 @@ impl<'r> Cells<'r> {
                 ));
             };
             if let Some(first) = by_build.get(&build) {
-                if first.doc.build != run.doc.build {
+                if first.doc.build != run.doc.build
+                    || first.doc.commit != run.doc.commit
+                    || first.doc.checkout != run.doc.checkout
+                    || first.doc.dirty != run.doc.dirty
+                {
                     return Err(format!(
                         "runs {} and {} both ran build {} but record different builds, so the \
                          runs are not one invocation's",
@@ -213,6 +217,47 @@ impl<'r> Cells<'r> {
             }
         }
         out
+    }
+
+    /// The commits competitor `c`'s builds came from, `?` when no stored run
+    /// records any of them. Its builds can differ by workload, so several
+    /// commits each name theirs, the numbers the workload headings use.
+    fn commits_of(&self, c: usize) -> String {
+        let records = self.build_records();
+        let builds: std::collections::BTreeSet<u32> = self
+            .plan
+            .builds
+            .iter()
+            .filter_map(|row| row.get(c).copied())
+            .collect();
+        let mut commits: Vec<(String, Vec<String>)> = Vec::new();
+        for build in builds {
+            let Some(run) = records.get(&build) else {
+                continue;
+            };
+            let commit = short_commit(run);
+            let number = (build + 1).to_string();
+            match commits.iter_mut().find(|(seen, _)| *seen == commit) {
+                Some((_, numbers)) => numbers.push(number),
+                None => commits.push((commit, vec![number])),
+            }
+        }
+        match commits.as_slice() {
+            [] => "?".to_owned(),
+            [(commit, _)] => commit.clone(),
+            several => several
+                .iter()
+                .map(|(commit, numbers)| {
+                    let word = if numbers.len() == 1 {
+                        "build"
+                    } else {
+                        "builds"
+                    };
+                    format!("{commit} ({word} {})", numbers.join(", "))
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+        }
     }
 
     /// Each build's `rustflags` recipe, then the lockfile lines.
@@ -344,15 +389,7 @@ impl<'r> Cells<'r> {
         ];
         let uniform = plan.builds.windows(2).all(|pair| pair[0] == pair[1]);
         for (c, competitor) in plan.competitors.iter().enumerate() {
-            let commit = runs
-                .iter()
-                .find(|r| {
-                    r.doc
-                        .schedule
-                        .as_ref()
-                        .is_some_and(|s| s.slot.competitor as usize == c)
-                })
-                .map_or_else(|| "?".to_owned(), |r| short_commit(r));
+            let commit = self.commits_of(c);
             let build = match (uniform, plan.builds.first().and_then(|row| row.get(c))) {
                 (true, Some(b)) => format!("build {} ", b + 1),
                 _ => String::new(),
@@ -438,7 +475,8 @@ impl<'r> Cells<'r> {
                 let value = match self.held(w, round, c) {
                     Held::Run(run) => match read(run) {
                         Ok(value) => {
-                            kinds.push(run.pairing_class());
+                            // The encoder takes the reset from the document too.
+                            kinds.push((run.pairing_class(), run.doc.reset_procedure()));
                             Some(value)
                         }
                         Err(why) => {
@@ -475,7 +513,7 @@ impl<'r> Cells<'r> {
             }
             values.push(row);
         }
-        if kinds.iter().any(Option::is_none) {
+        if kinds.iter().any(|(class, _)| class.is_none()) {
             lines.push(
                 "  an opaque historical pairing key leaves a cell's measurement class unknown, \
                  so none are compared"
@@ -483,8 +521,8 @@ impl<'r> Cells<'r> {
             );
         } else if kinds.iter().any(|k| Some(k) != kinds.first()) {
             lines.push(
-                "  the results are not one kind of number (what was measured, or a measured \
-                 call's wall against the block's, differs between cells), so none are compared"
+                "  the results are not one kind of number (cells differ in reset procedure, \
+                 measurement class or measured call versus block wall), so none are compared"
                     .to_owned(),
             );
         } else {

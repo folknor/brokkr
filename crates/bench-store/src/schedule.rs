@@ -174,7 +174,7 @@ pub struct Slot {
 
 /// Which step of the invocation the run records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub enum Phase {
     /// The up-front build of [`Plan::builds`] index `build` failed or was
     /// interrupted, attributed to the first slot that runs it. No iteration

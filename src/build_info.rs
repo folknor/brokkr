@@ -65,6 +65,7 @@ pub(crate) mod companions {
 pub(crate) fn sample(
     console: &ConsoleSession,
     package_dir: &Path,
+    build_root: &Path,
 ) -> Result<Option<Stamp>, DevError> {
     let Some(toplevel) = git_line(
         console,
@@ -82,7 +83,7 @@ pub(crate) fn sample(
     let Some(sha) = install_head(console, &toplevel)? else {
         return Ok(None);
     };
-    let state = TreeState::read_for_install(console, &toplevel)?;
+    let state = TreeState::read_for_install(console, &toplevel, build_root)?;
     let dirty = state.for_install(console);
     // Install can take action on an inconsistent observation before it
     // publishes a bin. Guard both the status read and the checks of HEAD blobs.
@@ -342,8 +343,8 @@ mod tests {
     fn an_unborn_checkout_has_no_stamp_but_a_failed_probe_is_an_error() {
         let console = &crate::output::ConsoleSession::new();
         let checkout = crate::scope::test_git_tree(console, "build-info", "unborn");
-        assert_eq!(sample(console, &checkout).unwrap(), None);
-        let err = sample(console, &checkout.join("missing-directory")).unwrap_err();
+        assert_eq!(sample(console, &checkout, &checkout).unwrap(), None);
+        let err = sample(console, &checkout.join("missing-directory"), &checkout).unwrap_err();
         assert!(err.to_string().contains("cannot run git"));
     }
 

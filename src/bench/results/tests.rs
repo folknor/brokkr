@@ -927,45 +927,59 @@ fn a_retired_bench_is_hidden_until_asked_for_and_marked_when_shown() {
     );
 }
 
-/// A `--rounds` invocation's summary: each competitor's median, the
-/// per-round signs against the first over the rounds both hold, and the
-/// slots with no run named absent; a second invocation sharing the prefix
-/// asks for more digits.
 #[test]
-fn an_invocation_summary_pairs_rounds_and_names_what_is_missing() {
+fn pinned_answers_must_repeat_both_watermarks_and_the_mark_view() {
+    let first = brokkr_bench_store::Selection {
+        uuids: vec![],
+        revision: Default::default(),
+        marks: Default::default(),
+    };
+    let mut next = first.clone();
+    next.revision.runs += 1;
+    assert!(super::check_snapshot(&first, &next).is_err());
+    next.revision = first.revision;
+    next.revision.marks += 1;
+    assert!(super::check_snapshot(&first, &next).is_err());
+    next.revision = first.revision;
+    next.marks.renames.insert("old".into(), "new".into());
+    assert!(super::check_snapshot(&first, &next).is_err());
+}
+
+/// One measured cell of a three-round, two-competitor, one-build invocation.
+fn rounds_cell(tail: u8, invocation: &str, competitor: u32, round: u32, wall: i64) -> RunDocument {
     use brokkr_bench_store::{Axis, Phase, Plan, Schedule, Slot, position};
-    let path = scratch("rounds");
-    let plan = Plan {
-        axis: Axis::Param {
-            name: "tool".into(),
-        },
-        competitors: vec!["pbfhogg".into(), "osmium".into()],
-        workloads: vec![String::new()],
-        rounds: 3,
-        builds: vec![vec![0, 0]],
-    };
-    let cell = |tail: u8, invocation: &str, competitor: u32, round: u32, wall: i64| {
-        let mut doc = run(tail, "vs", 'a', 1_000 + i64::from(tail), wall);
-        doc.schedule = Some(Schedule {
-            invocation: invocation.into(),
-            plan: plan.clone(),
-            slot: Slot {
-                workload: 0,
-                competitor,
-                round,
-                position: position(competitor, 2, round),
+    let mut doc = run(tail, "vs", 'a', 1_000 + i64::from(tail), wall);
+    doc.schedule = Some(Schedule {
+        invocation: invocation.into(),
+        plan: Plan {
+            axis: Axis::Param {
+                name: "tool".into(),
             },
-            phase: Phase::Measure,
-        });
-        doc
-    };
+            competitors: vec!["pbfhogg".into(), "osmium".into()],
+            workloads: vec![String::new()],
+            rounds: 3,
+            builds: vec![vec![0, 0]],
+        },
+        slot: Slot {
+            workload: 0,
+            competitor,
+            round,
+            position: position(competitor, 2, round),
+        },
+        phase: Phase::Measure,
+    });
+    doc
+}
+
+/// An invocation starting with `ab` that lacks osmium's third round.
+fn rounds_runs() -> [RunDocument; 5] {
     let id = format!("{}{}", "ab", "0".repeat(30));
     let mut runs = [
-        cell(1, &id, 0, 0, 1_000),
-        cell(2, &id, 1, 0, 2_000),
-        cell(3, &id, 1, 1, 2_200),
-        cell(4, &id, 0, 1, 1_100),
-        cell(5, &id, 0, 2, 3_000),
+        rounds_cell(1, &id, 0, 0, 1_000),
+        rounds_cell(2, &id, 1, 0, 2_000),
+        rounds_cell(3, &id, 1, 1, 2_200),
+        rounds_cell(4, &id, 0, 1, 1_100),
+        rounds_cell(5, &id, 0, 2, 3_000),
     ];
     // The first round counts only toward pbfhogg's median. Pairing
     // compacted rows would compare round two's zero with the wrong 3.
@@ -978,7 +992,17 @@ fn an_invocation_summary_pairs_rounds_and_names_what_is_missing() {
     ]) {
         run.iterations[0].record = Some(serde_json::Map::from_iter([("kv".into(), kv)]));
     }
-    publish(&path, &runs);
+    runs
+}
+
+/// A `--rounds` invocation's summary: each competitor's median, the
+/// per-round signs against the first over the rounds both hold, and the
+/// slots with no run named absent; a second invocation sharing the prefix
+/// asks for more digits.
+#[test]
+fn an_invocation_summary_pairs_rounds_and_names_what_is_missing() {
+    let path = scratch("rounds");
+    publish(&path, &rounds_runs());
     let reader = reader(&path);
     let listing = reader.invocation("ab").unwrap();
     let out = super::format_rounds("ab", &listing, None);
@@ -1015,12 +1039,106 @@ fn an_invocation_summary_pairs_rounds_and_names_what_is_missing() {
     assert!(!out.contains(" ms"), "{out}");
 
     let other = format!("{}{}", "ab", "1".repeat(30));
-    publish(&path, &[cell(6, &other, 0, 0, 1_000)]);
+    publish(&path, &[rounds_cell(6, &other, 0, 0, 1_000)]);
     let out = super::format_rounds("ab", &reader.invocation("ab").unwrap(), None);
     assert!(
         out.starts_with("2 --rounds invocations start with ab"),
         "{out}"
     );
+}
+
+/// Every run of an answer belongs to the invocation asked for, the cells of
+/// one build come from one snapshot, and a competitor names the commit of
+/// each of its builds.
+#[test]
+fn an_invocation_holds_its_runs_to_their_invocation_and_build() {
+    let path = scratch("rounds_builds");
+    publish(&path, &rounds_runs());
+    let mut cells = reader(&path).invocation("ab").unwrap();
+    let one = &mut cells.runs[..1];
+    super::check_invocation("AB", one).unwrap();
+    assert!(super::check_invocation("cd", one).is_err());
+    let schedule = one[0].doc.schedule.take();
+    assert!(super::check_invocation("ab", one).is_err());
+    one[0].doc.schedule = schedule;
+
+    let original = cells.runs[0].doc.clone();
+    for field in ["commit", "checkout", "dirty"] {
+        let doc = &mut cells.runs[0].doc;
+        match field {
+            "commit" => doc.commit = "b".repeat(40),
+            "checkout" => doc.checkout.push_str("-other"),
+            _ => doc.dirty = true,
+        }
+        let out = super::format_rounds("ab", &cells, None);
+        assert!(out.contains("record different builds"), "{out}");
+        cells.runs[0].doc = original.clone();
+    }
+
+    // The same artifact can come from different commits on separate builds.
+    for run in &mut cells.runs {
+        let schedule = run.doc.schedule.as_mut().unwrap();
+        schedule.plan.builds[0][1] = 1;
+        if schedule.slot.competitor == 1 {
+            run.doc.commit = "b".repeat(40);
+        }
+    }
+    let out = super::format_rounds("ab", &cells, None);
+    assert!(out.contains("osmium against pbfhogg"), "{out}");
+    let short = |digit: &str| digit.repeat(brokkr_provenance::SHORT_HASH_LEN);
+    assert!(
+        out.contains(&format!(
+            "competitor 2: osmium, build 2 at {}\n",
+            short("b")
+        )),
+        "{out}"
+    );
+
+    // One competitor's builds from two commits: each commit names its build.
+    for run in &mut cells.runs {
+        let schedule = run.doc.schedule.as_mut().unwrap();
+        schedule.plan.workloads = vec!["small".into(), "large".into()];
+        schedule.plan.builds = vec![vec![0, 1], vec![0, 2]];
+        if schedule.slot.competitor == 1 && schedule.slot.round == 1 {
+            schedule.slot.workload = 1;
+            run.doc.commit = "c".repeat(40);
+        }
+    }
+    let out = super::format_rounds("ab", &cells, None);
+    let both = format!(
+        "osmium, at {} (build 2), {} (build 3)",
+        short("b"),
+        short("c")
+    );
+    assert!(out.contains(&both), "{out}");
+    assert!(
+        out.contains(&format!("competitor 1: pbfhogg, at {}\n", short("a"))),
+        "{out}"
+    );
+}
+
+/// Trimmed cells compare with each other and never with untrimmed ones.
+#[test]
+fn an_invocation_compares_no_trimmed_cell_with_an_untrimmed_one() {
+    let mut runs = rounds_runs();
+    let trimmed = scratch("rounds_trim");
+    for (index, doc) in runs.iter_mut().enumerate() {
+        if index != 3 {
+            doc.iterations[0].reset = Some(trimmed_reset());
+        }
+    }
+    publish(&trimmed, &runs);
+    let mixed = reader(&trimmed).invocation("ab").unwrap();
+    runs[3].iterations[0].reset = Some(trimmed_reset());
+    let all = scratch("rounds_all_trim");
+    publish(&all, &runs);
+    let uniform = reader(&all).invocation("ab").unwrap();
+    for metric in [None, Some("bytes")] {
+        let out = super::format_rounds("ab", &mixed, metric);
+        assert!(out.contains("none are compared"), "{out}");
+        let out = super::format_rounds("ab", &uniform, metric);
+        assert!(out.contains("osmium against pbfhogg"), "{out}");
+    }
 }
 
 #[test]
@@ -1067,4 +1185,25 @@ fn the_json_view_names_the_result_iteration_and_each_childs_peaks() {
 
     assert!(super::run_json(&reader, "0000").is_err());
     assert!(super::run_json(&reader, "ffff").is_err());
+}
+
+fn trimmed_reset() -> brokkr_bench_store::Reset {
+    brokkr_bench_store::Reset {
+        procedure: brokkr_bench_store::RESET_TRIM_V1.to_owned(),
+        path: "/scratch/bench-iterations/.brokkr-iteration-x".to_owned(),
+        target: Some("259:2".to_owned()),
+        fsid: Some("0123456789abcdef".to_owned()),
+        lock_seen: true,
+        sync: brokkr_bench_store::ResetStage::Ok { ns: 1_500 },
+        trim: brokkr_bench_store::ResetStage::Ok { ns: 90_000_000_000 },
+        reported_bytes: Some(518 * 1024 * 1024 * 1024),
+        refused: None,
+        malformed: None,
+        output_cut: false,
+        reap_unconfirmed: false,
+        ending: "exit 0".to_owned(),
+        completed: true,
+        started_us: Some(1_000),
+        ended_us: Some(91_000_000),
+    }
 }

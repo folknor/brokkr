@@ -502,8 +502,10 @@ exit, on error, or on a cooperative interrupt. A hard kill
 moved aside as `rust-toolchain.toml.brokkr-disabled`. The next locked command
 that applies tree policy there adopts the leftover if disabling is still on
 and warns that it will restore the pin on exit. If you turn disabling off,
-brokkr restores the leftover before running the command. If you recreate the
-pin, brokkr keeps the current file and discards the saved copy with a warning.
+brokkr restores the leftover before running the command, and refuses the
+command if it can't, since cargo would run on another toolchain. If you
+recreate the pin, brokkr keeps the current file and discards the saved copy
+with a warning.
 
 The routine move aside is identical on every run, so a command
 that keeps a run log (`check`, `test`, measured runs, `crit`) records it only

@@ -389,7 +389,8 @@ so. brokkr refuses these as not one invocation's runs:
 - runs that disagree on the plan
 - two runs for one slot
 - a cell of a build stored as failed
-- cells of one build recording different builds
+- cells of one build recording different builds, including differences in
+  commit, checkout or dirty state
 - a cell after the stop a run records
 - two runs recording a stop
 
@@ -400,7 +401,8 @@ The summary's header names these:
 
 - the benches, start and host, the axis, rounds and workloads
 - each competitor with its commit and, when every workload runs the same
-  builds, its build
+  builds, its build. When a competitor's builds come from different commits,
+  every commit is listed with the builds made from it
 - each build's `rustflags` tokens, as its failed build run or first cell
   recorded them; a build no stored run records, none of its cells having
   run, is named as unknown
@@ -418,9 +420,9 @@ Then, per workload, headed with its builds when they differ by workload:
   a result: how often it was faster, slower and tied, of how many, and the
   median paired difference
 
-When the results aren't one kind, such as a different pairing class or a
-measured call's wall against a block's, nothing is compared and the summary
-says why.
+brokkr skips comparisons within a workload when results differ in pairing
+class, measured call versus block wall, or reset procedure (including
+trimmed against untrimmed). The summary says why.
 
 Use `--metric kv.NAME` to compare a numeric field from each run's result
 iteration in its original units. For example, compare the time per operation

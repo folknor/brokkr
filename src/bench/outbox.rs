@@ -10,6 +10,8 @@ use crate::error::DevError;
 use crate::output::{self, ConsoleSession};
 use brokkr_bench_store as store;
 
+use super::publication::Origin;
+
 const FORMAT: &str = "brokkr-bench-outbox-v1";
 
 pub(super) struct Outbox {
@@ -54,7 +56,7 @@ impl Outbox {
         staged
             .commit_durable()
             .map_err(|error| outbox_error(&path, error))?;
-        self.send(console, client, &document.uuid, &body)
+        self.send(console, client, &document.uuid, &body, Origin::Fresh)
     }
 
     pub(super) fn replay(
@@ -95,7 +97,7 @@ impl Outbox {
             Ok(_) => return Err(outbox_error(&path, "the entry UUID or project differs")),
             Err(error) => return Err(outbox_error(&path, error)),
         }
-        self.send(console, client, uuid, &body)
+        self.send(console, client, uuid, &body, Origin::Replay)
     }
 
     fn entry(&self, uuid: &str) -> PathBuf {
@@ -108,9 +110,10 @@ impl Outbox {
         client: &Client,
         uuid: &str,
         body: &[u8],
+        origin: Origin,
     ) -> Result<(), DevError> {
         let path = self.entry(uuid);
-        if let Err(error) = client.publish_bytes(console, uuid, body) {
+        if let Err(error) = client.publish_bytes(origin, console, uuid, body) {
             console.warn(&format!(
                 "run {uuid} remains in the bench outbox. Replay with `brokkr bench --replay {uuid}`"
             ));

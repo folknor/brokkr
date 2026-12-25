@@ -56,7 +56,7 @@ pub(super) struct ListingRequest<'a> {
     /// The sweep's and the forwarded target selectors.
     pub(super) target_filters: &'a [CargoTargetSelector],
     pub(super) env_refs: &'a [(&'a str, &'a str)],
-    pub(super) runtime: &'a DirectRuntime,
+    pub(super) runtime: &'a dyn Fn(&Option<String>) -> Result<&'a DirectRuntime, DevError>,
     /// Whether to take each binary's unfiltered listing ([`wants_existence`]).
     pub(super) existence: bool,
     pub(super) digests: Digests<'a>,
@@ -103,6 +103,7 @@ pub(super) fn list_resolutions(
         target_exclusions,
     };
     for (resolution, selection, binaries) in built {
+        let runtime = (request.runtime)(&resolution)?;
         listed.enumerated += binaries.len();
         let selected = filter_binaries(&binaries, request.target_filters);
         let selected = match policy {
@@ -119,7 +120,7 @@ pub(super) fn list_resolutions(
                     b,
                     &filter_args,
                     request.env_refs,
-                    request.runtime,
+                    runtime,
                     pkg_skipped,
                     request.existence,
                     request.digests,
@@ -130,7 +131,7 @@ pub(super) fn list_resolutions(
                     b,
                     &filter_args,
                     request.env_refs,
-                    request.runtime,
+                    runtime,
                     pkg_skipped,
                     false,
                     request.digests,
@@ -141,7 +142,7 @@ pub(super) fn list_resolutions(
                     b,
                     &filter_args,
                     request.env_refs,
-                    request.runtime,
+                    runtime,
                     pkg_skipped,
                     request.existence,
                     request.digests,
@@ -436,7 +437,7 @@ mod listing_tests {
             libtest_extra: &[],
             target_filters: &[],
             env_refs: &[],
-            runtime,
+            runtime: &|_| Ok(runtime),
             existence,
             digests,
         };

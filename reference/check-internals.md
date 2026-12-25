@@ -414,7 +414,9 @@ what they can prove, and where each bound is defined. Usage is in
 
 The test and listing runners register the child's group before pinning
 its procfs directory or starting the shim acceptor. The runner owns the
-reap even when the watchdog sends SIGKILL. It uses the first kill attempt
+reap even when the watchdog sends SIGKILL. If a required worker fails to
+start, the runner cancels the workers it started and kills and reaps the
+group before it releases registration. It uses the first kill attempt
 to start the shared 2s reap budget. The pidfd wakes it on exit when
 available. A timed poll covers hosts where the pidfd is unavailable.
 A test that leaves background processes after a normal leader exit
@@ -526,9 +528,18 @@ the handler can interrupt the thread that holds the reap lock.
 The shared-stream, shim and parallel libtest watchdogs use one deadline
 verdict and one collect, stop, collect, kill sequence. The verdict prefers
 per-test expiry, then idle expiry, then wall expiry. The shim measures idle
-time across the whole session, including gaps between harnesses. Parallel
-wall expiry has the same snapshot and in-flight context as serial wall
-expiry. The shim also honors the caller's `WallShape`: a resolved one-test
+time across the whole session, including gaps between harnesses. Each
+stream publishes accepted progress before the watchdog can retire its
+tracker. The last progress still counts if a harness starts and exits
+between samples.
+
+Readers retain an expired clock before they apply the next record. The
+watchdog makes a final decision at the time the waiter observes exit.
+When the waiter reports exit before the verdict, the watchdog records the
+timeout and skips both group signals.
+
+Parallel wall expiry has the same snapshot and in-flight context as serial
+wall expiry. The shim also honors the caller's `WallShape`: a resolved one-test
 invocation uses the caller's name, and a shared wall expiry lists in-flight
 names as context only.
 
@@ -1442,7 +1453,13 @@ environment.
 
 Nextest reads Cargo config files itself. It anchors relative values at the
 canonicalized config path and requires `value` in each `[env]` entry before
-merging. It reads runner variables from brokkr's process environment.
+merging. It looks for a runner in the process environment only after every
+config file, and never in the `[env]` table, so brokkr resolves the host's
+runner variable under the sweep's environment and passes it ahead of the
+files. `NextestPrepared::host_wrapper` hands the engine's answer to
+brokkr's own listing of the lane's policy universe, which runs each host
+binary under it (`DirectRuntime::with_host_wrapper`). A target sweep's own
+binaries take no runner, since preparation refuses one that may apply.
 
 It's a file rather than CLI `--config` expressions because the engine's CLI
 parser accepts neither shape that can express `force`. Inline tables are
@@ -3342,9 +3359,10 @@ identities, in its runtime-index fingerprint and in its support fingerprint,
 nextest lanes included. That's sound because the snapshot was read just before
 the listings and is checked again after them, before the inventory is
 accepted. A path the inventory names that the snapshot doesn't hold is
-refused. A serial lane's merged and per-resolution fingerprints share one
-digest per bin. A lane prepared at lane entry has no snapshot and reads its
-files.
+refused. Each libtest lane shares one digest per bin across its resolutions.
+Each resolution supplies its own runtime index for listing, direct execution
+and rebuild verification. A lane prepared at lane entry has no snapshot and
+reads its files.
 
 Snapshot workers and the shared permit pool use the logical parallelism
 from the CPU snapshot, capped by `MAX_HASH_READERS` in
@@ -3464,7 +3482,7 @@ for that resolution:
 - test executables by path and content hash, under the lane's target
   selectors
 - the resolution's own runtime-index fingerprint. Each resolution is its own
-  `cargo test`, so the plan keeps one per resolution beside the merged one.
+  `cargo test`, so brokkr compares each build stream separately.
 - the support executables, hashed again from their recorded descriptors
 
 The harness shim waits for that verdict before answering direct cargo
@@ -3619,6 +3637,14 @@ answers:
   stop as it begins, so record order is the order the stops happened in. A
   timeout that arrives after another stop began ends only its own test and
   records no lane stop.
+
+Replay considers lane and run stops for a running test only up to the first
+stream end or process exit. The same cutoff applies to open suites and
+unclean exits. A recorded stream kill still explains its own stream even
+when brokkr records the kill after the pipe closes, and a lane deadline
+charged to one execution still explains that execution. brokkr always
+records a kill of the serial lane's Cargo group after the harness pipe
+closes, so it counts as a kill of the last harness that Cargo started.
 
 An engine that fails can lose a running test without finishing it. That test
 is `interrupted` with `engine_error`, whatever stop came first. An

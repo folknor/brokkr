@@ -812,7 +812,8 @@ in place rather than being buffered to find its tag. The kinds:
   as in Marks above.
 - `marks`: a project, answered with its log.
 
-Protocol 16 encodes each `RunFilter.params` entry as a pair of a name and
+Protocol 17 requires object acknowledgements and rejects extra fields in a
+build phase. It encodes each `RunFilter.params` entry as a pair of a name and
 either a JSON string for a scalar or an ordered array of strings for a
 collection. A scalar and a one-key collection are distinct filters.
 
@@ -937,8 +938,10 @@ directory, beside `bench.db`. Each file begins with the outbox format
 and canonical destination, followed by the exact publication request bytes.
 brokkr syncs the file and directory before sending. After a matching
 acknowledgement it removes the entry. A crash after commit can leave an
-entry that replay will safely settle. Replay is explicit, by UUID from the
-same project with the original results server configured.
+entry that replay will safely settle. When every attempt of a replay is
+refused, the error still calls the run's outcome unknown, since the refusals
+say nothing about the first send. Replay is explicit, by UUID from the same
+project with the original results server configured.
 
 The runner budgets the entire encoded publish envelope against
 `MAX_REQUEST_BYTES`. It checks fixed evidence before measurement and

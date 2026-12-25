@@ -247,17 +247,18 @@ mod accounting_tests {
         let r = reconcile(&p, &failing, true, Vec::new());
         assert!(r.anomalies.is_empty(), "{:?}", r.anomalies);
 
-        // So does a stop the run recorded.
-        let mut stopped = clean_run(0, 1, &u, &["a"]);
-        stopped.push(exited(None, Some(9)));
-        stopped.push(JournalRecord::Terminated(Termination {
+        // So does a stop on the record before the stream ended. One recorded
+        // later explains nothing that had already happened.
+        let mut stopped = vec![JournalRecord::Terminated(Termination {
             scope: TerminationScope::Run,
             lane: None,
             stream: None,
             cause: TerminationCause::PhaseDeadline,
             test: None,
             charged: None,
-        }));
+        })];
+        stopped.extend(clean_run(0, 1, &u, &["a"]));
+        stopped.push(exited(None, Some(9)));
         let r = reconcile(&p, &stopped, true, Vec::new());
         assert!(r.anomalies.is_empty(), "{:?}", r.anomalies);
     }

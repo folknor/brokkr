@@ -48,56 +48,6 @@ and the equivalent of `process::ProcDirectory::open_local` for the collector
 root. Exercise a two-entry `NSpid` with a readable `/proc/self/exe`. Expect
 the existing unavailable-shim policy and unavailable root evidence.
 
-## TST-004 - A late result can erase a deadline before the watchdog observes it
-
-Reported from: test-runner.
-
-`docs/commands/check.hygiene.md` says exceeding the cap fails and stops the
-run. In `test_runner/deadline.rs`, expiry is a predicate on the current
-tracker contents. `observe_result` removes a start, records the elapsed
-duration and resets progress without checking whether a deadline passed.
-`observe_start` and `observe_suite_start` can likewise overwrite an expired
-progress clock. Nothing checks the recorded durations for overruns.
-
-For a shared harness, let A run 20.1 seconds while the watchdog is delayed
-at its wakeup. Let the stdout reader take the tracker lock first, record
-A's terminal result and start B. The watchdog now sees only B and fresh
-progress. A can appear as 20.1 seconds in timings beside a green verdict.
-This requires neither forged output nor a lost record. A delayed watchdog
-can also lose a one-test wall expiry. `run.rs::wait_child` returns a ready
-exit without consulting the wall and the caller rings `done`. The watchdog
-returns on that bell even if its deadline has passed. There is no later
-wall check. The shim similarly skips already exited peers.
-
-Separate recording an exceeded budget from delivering signals. Latch the
-first expired clock before mutating tracker state, and arbitrate observed
-exit and wall expiry in one place before retiring the watchdog. Test with
-controlled timestamps and a delayed watchdog, including a child already
-gone at enforcement. A late verdict need not send a signal to a dead child.
-
-## TST-005 - The shim can charge completed work as idle time
-
-Reported from: test-runner.
-
-The idle ceiling in `docs/commands/check.hygiene.md` covers a quiet window,
-including gaps between harnesses. `Session::watchdog` in
-`test_runner/harness_shim.rs` refreshes its session-local `idle_since`
-only on a poll that sees an executing, still-live tracker. It skips exited
-peers before looking at their progress. The drain never publishes a session
-progress timestamp.
-
-Suppose Cargo builds for 298 seconds. A short harness starts, runs tests
-and exits between two 250 ms polls. Cargo then spends three seconds starting
-another harness or preparing rustdoc. With no shared-stream test events,
-the session kills the group at 300 seconds even though it has just observed
-test results and the gap is about two seconds. Multiple short harnesses can
-all disappear from this clock.
-
-Publish validated progress to a session clock independently of the polling
-schedule. Retire a peer's active deadline on exit while preserving the most
-recent activity for the next gap. A deterministic test can put a completed
-tracker between two idle samples just before expiry.
-
 ## TST-006 - Serial admission keeps every exited harness's pidfd until Cargo exits
 
 Reported from: test-runner.
@@ -120,30 +70,6 @@ Keep a live peer set and retire pidfds once exit is known. Drain ownership
 has a different lifetime because descendants can hold a pipe open. Fold
 finished drains into accumulated timings and evidence. Verify bounded open
 descriptors across more sequential harnesses than the soft limit.
-
-## TST-007 - Thread creation failure abandons an already spawned group
-
-Reported from: test-runner.
-
-`reference/check-internals.md` assigns the runner ownership of the reap.
-In `test_runner/run.rs`, after spawning and registering a child, the runner
-uses infallible `thread::spawn` for presentation, readers and the watchdog.
-`procgroup::drain_to_buffer` does the same for listings. The shim watchdog
-also uses this form. Failure to create a thread panics, for example when the
-child consumes the remaining tasks in a constrained cgroup.
-
-The explicit `abandon` path covers missing pipes and a failed acceptor
-start, but unwinding through any of those other starts drops the child
-without waiting. `shutdown::GroupReaper::drop` unregisters the group and
-`LeaderHandle::drop` decrements the counter. Neither reaps it. A caught
-worker panic can thus leave a zombie or a running group without a supervisor.
-Parent-death signaling of the leader supplies no wait and does not cover
-its descendants.
-
-Give the spawned child a cleanup owner until a completed wait disarms it.
-Use fallible worker starts and cancel any workers already started on setup
-failure. Inject failure at each spawn after child creation, including the
-second listing drain, and verify the wait and registration lifetime.
 
 ## TST-008 - Repeated sweep names overwrite preparation failures
 
@@ -186,27 +112,6 @@ operator's requested concurrency.
 Render the compile job setting through a common Cargo argument builder for
 both build types. Check the logged argv for preparation, recheck and a
 drift-triggered re-preparation.
-
-## TST-010 - A timeout drops earlier failures in the same harness
-
-Reported from: test-runner.
-
-`docs/commands/test.md` promises every reported failure in the footer and
-the full failure set for each repeat. Run a shared harness with two matches
-in order. A fails an assertion and B hangs. The reducer already holds A's
-failed terminal event when the watchdog records the kill.
-
-In `test_cmd/verdict.rs::run_one`, the `BudgetBlown` branch returns before
-the call to `failed_tests`. `report_hung` returns a `RunReport::timed_out`
-with just one generic harness failure. `RunReport::merge` can preserve
-earlier harnesses but cannot recover A. The journal can still have A's
-event and the live console may have shown panic text. The footer and
-`-N` failure group omit A, and the group even loses B's available name.
-
-Reduce named failures before adding the terminal cause. Preserve the
-stop decision separately from the roster, including exact versus suspect
-attribution. Check the footer and summary with a failure followed by a
-hang and a third matching test that must never start.
 
 ## TST-011 - Timings lose completed tests on stop and invent unfinished tests on teardown
 
@@ -253,36 +158,6 @@ violations therefore produce three first sightings and three 1x groups.
 Use a structured key containing the harness and protocol issue fields.
 Keep ephemeral stream IDs in the detail shown for an occurrence. This also
 avoids using unescaped pipe and newline delimiters as identity boundaries.
-
-## TST-013 - The no-match message describes the superseded search
-
-Reported from: test-runner.
-
-The closing error documented in `docs/commands/test.md` says how many
-harnesses were searched. `test_cmd/run.rs::run_ready` uses a fresh local
-`ReadySweep` after drift. `run_sweeps` later computes `Searched::of(&ready)`
-from the original vector. If a build input changes during discovery and
-the replacement sweep discovers two harnesses instead of one, with no
-match, the closing message still reports one. The re-preparation narration
-and closing error can disagree in the same run.
-
-Accumulate the effective search counts when each sweep settles, once per
-sweep regardless of repeats. Cover a changed harness count on a superseded
-plan with no matches.
-
-## TST-014 - Doc-only rerun suggestions escape the output filter
-
-Reported from: test-runner.
-
-`docs/commands/test.md` says Cargo's rerun suggestion is stripped from a
-doc-only run. `test_runner/cargo_stderr.rs::CargoLine` distinguishes
-`error: doctest failed, to rerun pass ...` as `DoctestFailed` from
-`TestFailed`. After the `Doc-tests` banner,
-`test_cmd/display.rs::make_stderr_forwarder` suppresses only `TestFailed`
-and forwards the doctest variant. `suppressed_stderr_diagnostics` makes
-the same distinction when recovering diagnostics without a banner.
-Handle both wrapper variants in the Cargo display policy while preserving
-the diagnostic body and direct test output.
 
 ## TST-015 - Orphan retirement can skip the last ancestry check
 

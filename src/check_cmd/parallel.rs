@@ -226,6 +226,7 @@ fn direct_libtest_args(
 
 /// One planned binary of a parallel lane, with the resolution it belongs to.
 struct PlannedRun<'a> {
+    runtime: &'a DirectRuntime,
     resolution: &'a Option<String>,
     planned: &'a PreparedBinary,
     request: &'a ResolutionRun,
@@ -252,7 +253,6 @@ fn run_one_binary(
     sweep: &PlannedSweep,
     run: &PlannedRun<'_>,
     extras: &DirectExtras<'_>,
-    runtime: &DirectRuntime,
     env_refs: &[(&str, &str)],
     slots: u32,
     tap: &LaneTap,
@@ -271,7 +271,7 @@ fn run_one_binary(
     };
     let libtest = test_runner::LibtestArgs::from_argv(launch, &arg_refs)?;
     let repro_args = libtest.render(launch);
-    let (cwd, env) = runtime.envelope(binary, env_refs)?;
+    let (cwd, env) = run.runtime.envelope(binary, env_refs)?;
     let env_pairs: Vec<_> = env
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_os_str()))
@@ -390,12 +390,6 @@ pub(super) fn run_parallel_sweep(
         None,
         commands,
     );
-    let Some(runtime) = prepared.runtime.as_ref() else {
-        return Err(DevError::Build(format!(
-            "sweep '{}' reached the parallel lane unprepared",
-            sweep.label
-        )));
-    };
     let env_refs = prepared.env.refs();
     let mut binaries = Vec::new();
     for resolution in &prepared.resolutions {
@@ -407,7 +401,9 @@ pub(super) fn run_parallel_sweep(
                     sweep.label, resolution.resolution
                 ))
             })?;
+        let runtime = prepared.runtime_for(&resolution.resolution)?;
         binaries.extend(resolution.binaries.iter().map(|planned| PlannedRun {
+            runtime,
             resolution: &resolution.resolution,
             planned,
             request,
@@ -564,8 +560,7 @@ pub(super) fn run_parallel_sweep(
                     ),
                 );
                 run_one_binary(
-                    console, state_root, sweep, run, &extras, runtime, &env_refs, *slots, tap,
-                    &aborted,
+                    console, state_root, sweep, run, &extras, &env_refs, *slots, tap, &aborted,
                 )
             };
             // The blown budget holds back the queued binaries: theirs is a

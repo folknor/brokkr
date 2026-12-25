@@ -38,30 +38,6 @@ Member edits have a second source of stale evidence. `cargo::metadata::ProbeCont
 
 Revalidate the facts behind the plan after scripts, including the per-environment selection and doctest obligations. Refuse a changed plan with a rerun diagnostic if the necessary phases have already passed. Merely checking default membership again will miss this example.
 
-## CHK-003 - Independent package builds share one direct launch environment
-
-Reported from: check-lanes, check-core.
-
-**Claim.** The Direct execution and Package mode contracts require the Cargo launch environment for each binary under its own resolution. The ambiguity refusal in direct_runtime.rs applies when a build does not identify which build-script run belongs to the executable.
-
-**Path.** In prepare.rs build_resolutions saves by_resolution, then merges the indexes. prepare_direct discards by_resolution and creates a single DirectRuntime. prepare_serial also lists against the merged index, even though it fingerprints each resolution separately. Let beta depend on alpha with a feature that alpha's own test build lacks. Have alpha's build script export a different rustc-env value for that feature. Each invocation can have exactly one answer for alpha. The merged index contains two, so DirectRuntime::envelope refuses alpha's harness as ambiguous. The resolution that disambiguated it was available at the merge.
-
-Even without a conflict, all_linked_paths collects every resolution's link-search directories. Package mode deliberately shares an output root, so cargo_search_path's root check keeps unrelated directories from the other build. A test can load the other resolution's same-named shared library. The policy universe, built one resolution at a time, does not have that environment.
-
-**Correction and check.** Own a runtime index and fingerprint per resolution, sharing only invariant metadata and the file digest cache. Use that index for listing and launch and compare it under the same resolution on rebuild. Swap two resolutions' link paths in a verification fixture. The current merged fingerprint cannot distinguish that swap.
-
-From check-core:
-
-**High.** Package mode promises the individual package graph at run time. Direct execution in `reference/check-internals.md` promises Cargo's loader path for each binary.
-
-In a parallel package-mode sweep over unrelated packages a and b, let each build script emit a different native link-search directory below its own OUT_DIR. Both are under the same isolated profile output root. The two Cargo commands each report only their own directory. The prepared direct launches include both.
-
-`prepare::build_resolutions` retains the indexes by resolution but also calls `BuildRuntimeIndex::merge` on all of them. `prepare_direct` discards the per-resolution indexes and constructs one `DirectRuntime` from the union. `artifacts::BuildRuntimeIndex::all_linked_paths` sorts paths across all packages. `direct_runtime::cargo_search_path` filters by output root, which is deliberately shared here. Both listing and execution use that runtime. A test inspecting its loader path can see this directly. Two builds supplying different versions of a library with the same filename can load the wrong one.
-
-The same merge can produce a false refusal. Let a also depend on b with different features from b's own resolution, and let b emit a feature-dependent `rustc-env` value. The two runs for b are distinguishable by Cargo invocation. After the merge, `DirectRuntime::envelope` sees conflicting values for one package ID and refuses b's own test binary as ambiguous.
-
-Carry the per-resolution index through listing, execution and drift verification. Retain the ambiguity check within each invocation. Test that reversing package order leaves each binary with the envelope from its own build.
-
 ## CHK-007 - Failed tests move the coverage audit outside its clock
 
 Reported from: check-core.
@@ -69,22 +45,6 @@ Reported from: check-core.
 **Medium.** The coverage phase has a five-minute ceiling and a phase wall in runtime history. In `phase::finish_build_phases`, a complete run with green tests executes the audit under `in_phase(Phase::Coverage)`. When a test failed, the same closure runs directly after the test phase guard has dropped. It still replays the journal twice, reconciles, classifies policy, builds continuation and prints the worksheets. It has only the whole-run bound, no coverage timer or phase activity, and no coverage phase start in the log. A large failed gate can spend substantially more than five minutes here.
 
 Use the same phase scope on both paths while preserving the original failure for an ordinary completed audit. Test a red lane with a slow replay and verify the phase clock, history row and deadline attribution.
-
-## CHK-008 - Reconciliation scans every stream for each expected execution
-
-Reported from: check-core.
-
-This matters for scale. In `accounting/reconcile.rs::reconcile_records` each expected execution collects all matching streams by scanning every stream, even for an already resolved passing terminal. Process isolation can give N tests N streams and quadratic work. Index by lane, resolution, binary and optional single-test name once, and defer fallback queries until the terminal lookup fails. This is a reading of the cost, not a benchmark.
-
-## CHK-009 - A later stop rewrites earlier stream evidence
-
-Reported from: check-core.
-
-**Medium.** Termination rules and Anomalies in `reference/check-internals.md` distinguish what killed an execution from what prevented later starts. An unexplained EOF with an open suite is an anomaly.
-
-Consider a harness that starts a test and exits by signal with its suite open. Its stream records EOF, the process exit and no kill. Later the run stops, for example when a deadline hits while processing the failed run. A watchdog marker can even add that stop immediately before the journal close. In `reconcile_records` the missing-closure and unclean-exit passes treat *any* run termination or matching lane termination as an explanation, regardless of its position relative to EOF. The started-without-terminal branch likewise selects `wider()` ahead of the stream's read error, truncation or signal. The earlier crash can turn into an interruption attributed to the later deadline. A one-test crash can move from failed to unresolved. A later stop can also suppress the anomaly for a harness that exited badly after reporting every test green.
-
-The carrier logic already snapshots stop state at lane finish. Preserve the corresponding ordering for streams and executions, preferring recorded stream kills and facts at exit. Replay the same failed stream with and without a subsequent run stop. Its original cause and anomalies should agree, while later queued work should reflect the stop.
 
 ## CHK-010 - An early prepare error drops the three promised JSON blocks
 
@@ -106,12 +66,6 @@ In `concurrency::run_grouped`, a chain observing shutdown before calling `work` 
 
 Carry cancellation separately from attempted job results, or mark reach at closure entry. Check the trailer against a list of actual closure entries, including a closure that itself returns Interrupted.
 
-## CHK-014 - Quarantine specificity ignores package scope
-
-Reported from: check-core.
-
-**Medium for overlapping entries.** Policy coverage in `docs/commands/check.test-lanes.md` says the most specific match gets the pair so a narrower entry cannot be starved. Give a and b one non-ignored unselected test each named `tests::roundtrip`. Declare a global pattern `roundtrip` first, then the same pattern scoped to a. Each entry has a distinct issue. The second matches a strict subset of the first. `coverage::classify` filters by package but ranks solely by pattern length and reverse declaration index. It gives both pairs to the global entry and fails the scoped one as stale. Reversing declaration order passes. The source comment explicitly defines that tie rule, which misses the additional specificity supplied by package scope. Test both orders and distinguish identical predicates from strict containment.
-
 ## CHK-015 - The sweep guide promises per-entry quarantine counts that are aggregated by issue
 
 Reported from: check-core.
@@ -123,28 +77,6 @@ There is also a documentation conflict independent of overlap. The quarantine se
 Reported from: check-core.
 
 **Documentation.** The `test_exclude_packages` description in `docs/brokkr.toml.sweeps.md` says Clippy still runs workspace-wide. `Selection::configured` returns Bare outside the test phase when packages is empty. No workspace flag is emitted. In a workspace with default members a and b, another member c and a test exclusion of b, tests select a and c but Clippy selects only a. An independent c can be tested without being linted. The same default-members qualification is missing in the virtual-workspace description of `docs/commands/clippy.md`. The check command guide and reference describe the actual bare selection correctly. Correct the wording without changing existing sweep semantics.
-
-## CHK-019 - Nextest can silently omit or replace a configured host runner
-
-Reported from: check-lanes.
-
-**Claim.** The nextest Division of labour section promises that Cargo's runner is honoured and a resolution failure stops the lane. Host runners retain their usual treatment under docs/brokkr.toml.sweeps.md.
-
-**Path.** On an x86_64 GNU Linux host set CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER only in a nextest sweep's env, with no explicit target and no runner in the parent process or files. prepare/lane_env.rs resolves a host runner, but refuse_target_runner checks only the separate explicit target runner. nextest_lane.rs constructs TargetRunner from engine_cargo_configs. The generated file in nextest_lane/engine_config.rs puts the variable under [env]. In the pinned engine's src/target_runner.rs, PlatformRunner::find_config checks target tables and from_env reads std::env::var_os in the embedding process. A child [env] entry cannot affect that lookup. The engine launches directly even though the variable reaches the child.
-
-There is also a precedence reversal. engine_cargo_configs passes discovered project files as CLI files. The engine's src/cargo_config/discovery.rs places those ahead of process environment. A committed host runner can therefore beat an inherited runner override that brokkr's own CargoLaunchConfig resolves first.
-
-**Correction and check.** Give the engine an explicit runner resolved from the effective lane inputs, or refuse a mismatch before listing. Use distinct marker wrappers for file, parent and sweep settings and check both listing and execution. Include a missing sweep runner that must fail.
-
-## CHK-020 - Complete nextest coverage runs a second set of listings outside the runner
-
-Reported from: check-lanes.
-
-**Claim.** The same runner guarantee covers the binaries nextest is supposed to wrap. The Direct execution reference requires a refusal before bypassing a configured runner. The independent policy universe is required for complete claims.
-
-**Path.** Use a complete nextest lane with a host runner in .cargo/config.toml and no doctest obligation, for example a bin-only package. Even if the engine resolves the correct wrapper, CargoPreparer::universe invokes prepare/universe.rs list_universe, which creates DirectRuntime without direct_preflight. universe_from_binaries calls binary_list twice per harness, and binary_list launches the executable itself. Neither DirectRuntime::load_with_config nor envelope refuses a runner. This can fail a valid wrapped suite or enumerate a different universe if the wrapper supplies required state. A wrapper logging each launch will miss the two universe listings.
-
-**Correction and check.** Preserve the independent, unfiltered universe but apply the same resolved runner to it. If that cannot be represented, refuse before executing any unwrapped harness. Test a harness that requires a marker provided by the runner during discovery.
 
 ## CHK-021 - Cargo-threaded execution enables no-fail-fast without harness isolation
 
@@ -202,23 +134,11 @@ Reported from: check-lanes.
 
 **Runtime history after supersession.** phase.rs calls runtime_budget::inventory once with the original plan. LaneObservations::observe resets the test observations on LaneSuperseded, but the expected count in Measurements.lanes survives. test_phase.rs explicitly says the old inventory is unavailable and can prepare a replacement with a different count. History and describe_growth still use the old expected value alongside replacement observations. Mark expected unknown on supersession or supply the replacement count. A one-case plan replaced by two passing cases exposes this in check-history --details.
 
-## CHK-027 - Loader paths containing an equals sign are truncated
-
-Reported from: check-lanes.
-
-**Loader paths containing equals signs.** artifacts.rs ArtifactStream::artifact strips everything through the first '=' from every linked_paths entry. A bare absolute link-search directory such as /work/target/debug/build/foo/out/lib=v2 becomes v2, which direct_runtime.rs then discards as outside the output root. Strip only a recognized search-kind prefix. Test both bare and native=-prefixed spellings of the same directory.
-
 ## CHK-028 - A silent custom harness lists as empty under nextest
 
 Reported from: check-lanes.
 
 **Nextest's empty listing has weaker evidence than the reference claims.** The reference's Which binaries are listed section says a custom harness without a valid listing fails cleanly on nextest too. The pinned engine's TestList::parse and parse_list_lines consume terse rows with no tally. Two successful silent --list invocations yield an empty list. With one built harness, no skipped binaries and no mismatches, LaneInventory::work returns Empty and run_nextest_sweep passes without starting the engine. This affects a partial run with a silent harness = false executable. Complete coverage has the separate stricter universe check. The terse protocol cannot distinguish genuine emptiness from silence. Require affirmative evidence for that ambiguous case or qualify the documented guarantee.
-
-## CHK-029 - The documented nextest generated filenames do not exist
-
-Reported from: check-lanes.
-
-**Nextest generated filenames.** docs/commands/check.test-lanes.md describes fixed nextest-synth.toml and nextest-sweep-env.toml files rewritten per run. GeneratedEngineConfig uses fresh PID and counter names and removes them after eager reads. Those fixed paths are unsuitable for inspecting a run.
 
 ## CHK-030 - The serialized-claims warning is unreachable
 
@@ -237,3 +157,9 @@ Reported from: a reviewer.
 Reported from: a green agent, observed in a real run.
 
 Clippy's `cloned_ref_to_slice_refs` fired on an argument inside `assert_eq!` in `src/worktree.rs`. `brokkr check` printed its location as `rust/library/core/src/macros/mod.rs:45:24`, with no pointer to the calling line, so the site had to be found by searching the source. When the primary span is inside a macro expansion outside the workspace, the line should name the workspace call site from the span's expansion.
+
+## CHK-033 - A replaced shared library is invisible to rebuild verification
+
+Reported from: a fixer working on per-resolution launch environments.
+
+Independent package-mode builds share an output root and can overwrite each other's files at the same path. Verification reads the final executables after every build, and Cargo's artifact stream names loader directories without naming the libraries in them. If one resolution's build replaces another's shared library at an unchanged path, the fingerprints cannot see it, and a test loads the wrong library. If brokkr cannot detect this, `reference/check-internals.md` should state the limit where it describes the fingerprints.

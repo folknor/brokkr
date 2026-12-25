@@ -589,15 +589,10 @@ fn cmdline(pid: u32) -> Option<String> {
     if buf.is_empty() {
         return None;
     }
-    // This is display text from another process, whose argv may contain
-    // arbitrary bytes. Replace invalid UTF-8 so the sample still has a row.
-    let text = String::from_utf8_lossy(&buf);
-    let joined = text
-        .split('\0')
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    Some(sanitize(&joined).chars().take(MAX_COMMAND_CHARS).collect())
+    // Rendered as a launch label is, so `is_the_launch` can compare them, and
+    // so a row shows no credential the label hides.
+    let text = crate::history::diagnostic_cmdline(&buf);
+    Some(sanitize(&text).chars().take(MAX_COMMAND_CHARS).collect())
 }
 
 fn page_size_kb() -> Option<u64> {
@@ -762,6 +757,20 @@ mod tests {
         ));
         assert!(is_the_launch("/usr/bin/sleep", "sleep"));
         assert!(!is_the_launch("/usr/bin/sleep", ""));
+    }
+
+    /// Quoting and redaction render a row and its launch label alike.
+    #[test]
+    fn a_redacted_launch_still_matches_its_label() {
+        let row = crate::history::diagnostic_cmdline(
+            b"/opt/tool\0--token\0first second\0two words\0tail\0",
+        );
+        assert!(!row.contains("first"), "{row}");
+        let label = ["tool", "--token", "first second", "two words"].map(str::to_owned);
+        assert!(
+            is_the_launch(&row, &crate::history::diagnostic_argv(&label)),
+            "{row}"
+        );
     }
 
     /// A child stamped with a token is found by the token scan even though the

@@ -444,9 +444,17 @@ fn the_same_name_in_a_second_binary_still_counts_as_progress() {
             r#"{"type":"suite","event":"started","test_count":1}"#,
             &tracker,
         );
-        tracker.lock().unwrap().last_progress = Instant::now() - TEST_TIMEOUT;
+        let earlier = Instant::now() - TEST_TIMEOUT / 2;
+        tracker.lock().expect("tracker").last_progress = earlier;
         recon.observe(r#"{"type":"test","event":"started","name":"a"}"#, &tracker);
-        assert!(tracker.lock().unwrap().timed_out(TEST_TIMEOUT).is_none());
+        assert!(tracker.lock().expect("tracker").last_progress > earlier);
+        assert!(
+            tracker
+                .lock()
+                .expect("tracker")
+                .timed_out(TEST_TIMEOUT)
+                .is_none()
+        );
         recon.observe(r#"{"type":"test","event":"ok","name":"a"}"#, &tracker);
         recon.observe(r#"{"type":"suite","event":"ok","passed":1,"failed":0,"ignored":0,"measured":0,"filtered_out":0}"#, &tracker);
     }
@@ -505,20 +513,121 @@ fn sanitize_test_name_for_path_component() {
 }
 
 #[test]
+fn progress_cannot_erase_a_deadline_between_samples() {
+    let now = Instant::now();
+    let old = now - TEST_TIMEOUT;
+    let clock = super::deadline::Activity::shared(old, TEST_TIMEOUT);
+    let mut tracker = TestTracker::tracking(Arc::clone(&clock));
+    tracker.observe_start("first".into());
+    tracker.current.insert("first".into(), old);
+    tracker.observe_result("first", true);
+    tracker.observe_start("second".into());
+    tracker.retire();
+    assert!(matches!(
+        tracker.timed_out(TEST_TIMEOUT),
+        Some(Expiry::Watched { test, elapsed }) if test == "first" && elapsed >= TEST_TIMEOUT
+    ));
+    assert!(tracker.completed[0].1 >= TEST_TIMEOUT);
+
+    for suite in [false, true] {
+        let mut next = TestTracker::tracking(Arc::clone(&clock));
+        next.observe_suite_start();
+        next.last_progress = old;
+        if suite {
+            next.observe_suite_start();
+        } else {
+            next.observe_start("late".into());
+        }
+        assert!(matches!(
+            next.timed_out(TEST_TIMEOUT),
+            Some(Expiry::NoCompletion { .. })
+        ));
+    }
+}
+
+#[test]
+fn a_whole_harness_between_idle_samples_refreshes_the_gap() {
+    use super::deadline::Activity;
+    let now = Instant::now();
+    let gap = Duration::from_secs(3);
+    let clock = Activity::shared(now - IDLE_TIMEOUT + gap, TEST_TIMEOUT);
+    let mut short = TestTracker::tracking(Arc::clone(&clock));
+    short.observe_suite_start();
+    short.observe_start("quick".into());
+    short.observe_result("quick", true);
+    let finished = short.last_progress;
+    short.retire();
+    short.retire();
+    assert_eq!(clock.lock().expect("clock").idle(finished + gap), Some(gap));
+    assert!(short.timed_out(TEST_TIMEOUT).is_none());
+
+    let late = Activity::shared(now - IDLE_TIMEOUT, TEST_TIMEOUT);
+    let mut peer = TestTracker::tracking(Arc::clone(&late));
+    peer.observe_suite_start();
+    assert!(
+        late.lock()
+            .expect("clock")
+            .idle(now)
+            .is_some_and(|d| d >= IDLE_TIMEOUT)
+    );
+}
+
+#[test]
+fn a_delayed_watchdog_uses_the_observed_exit_even_after_reap() {
+    let console = ConsoleSession::new();
+    let root = test_root("exit_deadline");
+    let mut child = Command::new("true").spawn().expect("spawn child");
+    let leader = Arc::new(LeaderHandle::new(&child));
+    while leader.try_reap(&mut child).expect("poll child").is_none() {
+        leader.wait_exit(&console, Duration::from_millis(10));
+    }
+    let finished = Instant::now();
+    for (elapsed, over) in [(Duration::ZERO, false), (TEST_TIMEOUT, true)] {
+        let done = Arc::new(Doorbell::default());
+        done.ring_at(finished);
+        let hung = Arc::new(Mutex::new(None));
+        watchdog_loop_with_timing(
+            &console,
+            root.clone(),
+            Arc::clone(&leader),
+            Leader::TestBinary,
+            Arc::new(Mutex::new(TestTracker::default())),
+            done,
+            Arc::clone(&hung),
+            Ceilings::one_test(TEST_TIMEOUT, "late"),
+            Duration::from_secs(3600),
+            finished - elapsed,
+            None,
+        );
+        let report = hung.lock().expect("report");
+        assert_eq!(report.is_some(), over);
+        if let Some(report) = report.as_ref() {
+            assert_eq!(report.reason, TimeoutReason::OneTestWall);
+            assert!(!report.killed);
+        }
+    }
+}
+
+#[test]
 fn idle_wedge_fires_only_with_nothing_in_flight() {
     let long_ago = Instant::now()
         .checked_sub(IDLE_TIMEOUT + Duration::from_secs(1))
         .unwrap_or_else(Instant::now);
-    let mut tracker = TestTracker {
-        idle_since: long_ago,
-        ..TestTracker::default()
-    };
+    let mut tracker =
+        TestTracker::tracking(super::deadline::Activity::shared(long_ago, TEST_TIMEOUT));
     let Expiry::Idle { elapsed } = tracker.timed_out(TEST_TIMEOUT).expect("idle expiry") else {
         panic!("the idle clock should be identified by type");
     };
     assert!(elapsed >= IDLE_TIMEOUT);
 
-    // A start marker ends the idle window and switches to per-test aging.
+    tracker.observe_start("late".into());
+    assert!(matches!(
+        tracker.timed_out(TEST_TIMEOUT),
+        Some(Expiry::Idle { .. })
+    ));
+
+    // A timely start switches a fresh stream to per-test aging.
+    let mut tracker = TestTracker::default();
     tracker.observe_start("a::fast".to_owned());
     assert!(tracker.timed_out(TEST_TIMEOUT).is_none());
     tracker.observe_result("a::fast", true);
@@ -785,7 +894,7 @@ fn an_expired_per_test_cap_kills_even_with_the_wall_far_away() {
         completed: Vec::new(),
         executing: true,
         last_progress: Instant::now(),
-        idle_since: Instant::now(),
+        ..TestTracker::default()
     }));
     let done = Arc::new(Doorbell::default());
     let hung = Arc::new(Mutex::new(None::<HungTest>));
@@ -864,7 +973,7 @@ fn watchdog_kills_process_group_and_writes_snapshot() {
         completed: Vec::new(),
         executing: true,
         last_progress: Instant::now(),
-        idle_since: started,
+        ..TestTracker::default()
     }));
     let done = Arc::new(Doorbell::default());
     let hung = Arc::new(Mutex::new(None::<HungTest>));

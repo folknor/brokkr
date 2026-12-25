@@ -201,11 +201,14 @@ fn scan_in(
         let synth = state.nextest_synth_file();
         let sweep = state.nextest_sweep_env_file();
         let artifacts = state.artifacts_dir();
+        let ledger = state.build_ledger_dir();
         scan.entries(
             &Location::new(state.root()),
             |name, kind| {
                 if kind.is_dir() {
-                    return artifacts.file_name() == Some(OsStr::new(name));
+                    return [&artifacts, &ledger]
+                        .iter()
+                        .any(|dir| dir.file_name() == Some(OsStr::new(name)));
                 }
                 kind.is_file()
                     && [&synth, &sweep]
@@ -213,7 +216,13 @@ fn scan_in(
                         .any(|base| crate::check_cmd::is_generated_config_name(base, name))
             },
             |scan, path, _, kind| {
-                if kind.is_dir() {
+                if path.report == ledger {
+                    scan.entries(
+                        path,
+                        |name, kind| kind.is_file() && crate::build_ledger::is_stage(name),
+                        |scan, file, _, kind| (scan.candidate)(file, kind, Candidate::Leftover),
+                    );
+                } else if kind.is_dir() {
                     scan_artifacts(scan, path);
                 } else {
                     (scan.candidate)(path, kind, Candidate::Leftover);
@@ -506,9 +515,25 @@ mod tests {
         std::fs::write(state.artifacts_dir().join(".staging-9-tool"), b"x").unwrap();
         std::fs::write(state.root().join("nextest-synth.9-2.toml"), b"x").unwrap();
         std::fs::write(state.root().join("notes.toml"), b"x").unwrap();
+        let ledger = state.build_ledger_dir();
+        fs::create_dir(&ledger).unwrap();
+        let key = crate::preflight::bytes_digest(b"recipe");
+        let old = ledger.join(format!("{key}.tmp-9"));
+        let stage = ledger.join(format!(".{key}.json.tmp-9-0"));
+        for file in [
+            old.clone(),
+            stage.clone(),
+            ledger.join(format!("{key}.json")),
+            ledger.join(format!(".{key}.json.tmp-9-0.extra")),
+            ledger.join("notes.tmp-9"),
+        ] {
+            fs::write(file, b"x").unwrap();
+        }
         let mut found = candidates_in(None, None, Some(&root));
         found.sort();
         let mut expected = vec![
+            old,
+            stage,
             state.artifacts_dir().join(".staging-9-tool"),
             state.root().join("nextest-synth.9-2.toml"),
         ];

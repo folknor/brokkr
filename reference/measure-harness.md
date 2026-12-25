@@ -71,6 +71,20 @@ its log-directed leader. If a syscall filter disallows that exit-only wait,
 the supervisor uses a normal reap and attempts group delivery through the
 retained pidfd. The PID alone is safe only while the child is unreaped.
 
+A group kill brokkr can't confirm warns that processes may be left running
+and leaves the child's own ending alone, whether the signal failed or the
+host gave no way to send it. A signal refused before the reap is handled the
+same way. Failing the command instead would make every command fail on a
+host that filters these syscalls. `kill_reaped_group` in
+`src/process/child_wait.rs` holds the rule for this supervisor and for the
+test runner.
+
+Both supervisors start their threads through `src/process/worker.rs`, which
+returns a refused start as an error. If a reader cannot start, the
+supervisor kills and reaps the child under the same bound and cancels any
+reader already started. It reports the setup failure unless reaping itself
+fails.
+
 Capture readers distinguish EOF, a read or poll error, and cancellation.
 After the settle period, the supervisor requests cancellation and waits
 at most another 250 ms for readers to stop. It joins finished workers and
@@ -79,7 +93,9 @@ that wants the stream shown replays the captured bytes afterwards.
 
 At the end it reads the wall and then the boot clock in one observation, and
 keeps the boot read's error when it fails, so the sidecar's end-read warning
-can name the clock error.
+can name the clock error. An exit wake fixes both times even if the FIFO
+observer finds a stop marker on that wake. The sidecar announces a marker
+ending after supervision returns.
 
 The sidecar supplies only the per-tick `/proc` sampler and the FIFO observer.
 The sampler pins the unreaped child's procfs directory once, after checking

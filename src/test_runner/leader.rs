@@ -42,8 +42,9 @@ pub(crate) enum SignalOutcome {
     Sent,
     /// The group no longer exists.
     Gone,
-    /// The numeric fallback found the leader already reaped, so it had no
-    /// safe target and sent nothing.
+    /// Nothing was sent, because the leader was gone: the numeric fallback
+    /// found it reaped, or the watchdog reached its verdict after the waiter
+    /// had seen the exit.
     SkippedReaped,
     Failed(String),
 }
@@ -54,7 +55,7 @@ impl SignalOutcome {
             Self::Sent => "sent".into(),
             Self::Gone => "the group was already gone".into(),
             Self::SkippedReaped => {
-                "not sent: the leader was already reaped and this kernel cannot signal its group safely".into()
+                "not sent: the leader had already exited, which leaves no safe target".into()
             }
             Self::Failed(e) => format!("failed: {e}"),
         }
@@ -195,12 +196,7 @@ impl LeaderHandle {
     /// A wait failure leaves no safe numeric fallback. The caller must have
     /// observed this child through a successful wait since opening the fd.
     pub(super) fn signal_group_after_wait_error(&self, console: &ConsoleSession) {
-        if let Some(fd) = &self.pidfd {
-            let result = pidfd::signal_group(fd, libc::SIGKILL)
-                .map(|delivery| matches!(delivery, GroupDelivery::Sent))
-                .map_err(io::Error::from_raw_os_error);
-            child_wait::report_signal(console, "process group", self.pgid, libc::SIGKILL, result);
-        }
+        child_wait::kill_reaped_group(console, self.pgid, self.pidfd.as_deref());
     }
 
     /// A nonblocking reap, under the lifecycle lock so the numeric fallback

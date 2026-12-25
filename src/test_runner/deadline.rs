@@ -154,9 +154,9 @@ pub(super) struct DeadlineReading {
 }
 
 impl DeadlineReading {
-    pub(super) fn from_tracker(t: &TestTracker, timeout: Duration) -> Self {
+    pub(super) fn at(t: &TestTracker, timeout: Duration, now: Instant) -> Self {
         Self {
-            expiry: t.timed_out(timeout),
+            expiry: t.expiry_at(timeout, now),
             in_flight: t.current.keys().cloned().collect(),
             harness: None,
         }
@@ -284,6 +284,9 @@ pub(super) fn candidates(
 pub(super) struct Enforcement<'a> {
     /// When the watchdog reached the verdict: both allowances count from here.
     pub(super) verdict_at: Instant,
+    /// The waiter has already seen the leader exit: the overrun is recorded
+    /// and neither signal is sent.
+    pub(super) exited: bool,
     pub(super) state_root: &'a Path,
     pub(super) leader: &'a LeaderHandle,
     pub(super) kind: Leader,
@@ -309,12 +312,20 @@ pub(super) fn enforce_deadline(
 ) {
     let verdict_at = e.verdict_at;
     let unreaped_leaders = super::leader::unreaped_leaders();
-    let dir = e.leader.dir();
+    let dir = if e.exited { None } else { e.leader.dir() };
     let live = evidence::run_pass(dir, Pass::Live, verdict_at + LIVE_ALLOWANCE);
-    let stop = e.leader.signal_group(libc::SIGSTOP);
+    let stop = if e.exited {
+        super::leader::SignalOutcome::SkippedReaped
+    } else {
+        e.leader.signal_group(libc::SIGSTOP)
+    };
     let stop_at = verdict_at.elapsed();
     let post = evidence::run_pass(dir, Pass::PostStop, verdict_at + STOP_ALLOWANCE);
-    let kill = e.leader.kill(console);
+    let kill = if e.exited {
+        super::leader::SignalOutcome::SkippedReaped
+    } else {
+        e.leader.kill(console)
+    };
     let kill_at = verdict_at.elapsed();
 
     if let Some(tap) = e.tap {
@@ -371,7 +382,51 @@ pub(crate) struct HungTest {
     pub(crate) snapshot_error: Option<String>,
 }
 
+/// One quiet window across all streams. Readers publish under their tracker
+/// lock, so a whole harness between watchdog samples still counts.
+pub(super) struct Activity {
+    since: Instant,
+    active: usize,
+    expired: Option<Duration>,
+    timeout: Duration,
+    exit: Option<Instant>,
+}
+
+impl Activity {
+    pub(super) fn shared(since: Instant, timeout: Duration) -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self::new(since, timeout)))
+    }
+
+    fn new(since: Instant, timeout: Duration) -> Self {
+        Self {
+            since,
+            active: 0,
+            expired: None,
+            timeout,
+            exit: None,
+        }
+    }
+
+    fn progress(&mut self, now: Instant, entering: bool) {
+        if let Some(idle) = self.idle(now).filter(|d| *d >= IDLE_TIMEOUT) {
+            self.expired = Some(idle);
+        }
+        if entering {
+            self.active += 1;
+        }
+        self.since = self.since.max(now);
+    }
+
+    pub(super) fn idle(&self, now: Instant) -> Option<Duration> {
+        self.expired
+            .or_else(|| (self.active == 0).then(|| now.saturating_duration_since(self.since)))
+    }
+}
+
 pub(super) struct TestTracker {
+    pub(super) activity: Arc<Mutex<Activity>>,
+    pub(super) expired: Option<Expiry>,
+    pub(super) retired: bool,
     pub(super) current: HashMap<String, Instant>,
     pub(super) completed: Vec<(String, Duration)>,
     /// Whether this stream has reported that execution began. From then
@@ -380,30 +435,71 @@ pub(super) struct TestTracker {
     pub(super) executing: bool,
     /// The last accepted suite start, test start or terminal record.
     pub(super) last_progress: Instant,
-    /// When the in-flight set last changed (or the run began): the start of
-    /// the current no-test-in-flight window, which [`IDLE_TIMEOUT`] bounds.
-    pub(super) idle_since: Instant,
 }
 
 impl Default for TestTracker {
     fn default() -> Self {
-        Self {
-            current: HashMap::new(),
-            completed: Vec::new(),
-            executing: false,
-            last_progress: Instant::now(),
-            idle_since: Instant::now(),
-        }
+        Self::tracking(Activity::shared(Instant::now(), TEST_TIMEOUT))
     }
 }
 
 impl TestTracker {
+    pub(super) fn tracking(activity: Arc<Mutex<Activity>>) -> Self {
+        Self {
+            activity,
+            expired: None,
+            retired: false,
+            current: HashMap::new(),
+            completed: Vec::new(),
+            executing: false,
+            last_progress: Instant::now(),
+        }
+    }
+
+    /// Inspect the old clocks before any accepted record can replace them.
+    fn progress(&mut self) -> Instant {
+        let mut clock = self
+            .activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = clock.exit.unwrap_or_else(Instant::now);
+        if !self.retired && self.expired.is_none() && self.executing {
+            self.expired = self.execution_expiry(clock.timeout, now);
+        }
+        // An exited peer can still have validated records in the drain.
+        // Credit them without adding the peer back to the live set.
+        clock.progress(now, !self.retired && !self.executing);
+        now
+    }
+
+    pub(super) fn observed_live(&self, now: Instant) {
+        if self.executing && !self.retired {
+            let mut clock = self
+                .activity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            clock.since = clock.since.max(now);
+        }
+    }
+
+    /// A dead peer no longer accrues execution time. Keep both the last
+    /// validated activity and any overrun witnessed by its drain.
+    pub(super) fn retire(&mut self) {
+        if !self.retired && self.executing {
+            let mut clock = self
+                .activity
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            clock.active -= 1;
+        }
+        self.retired = true;
+    }
+
     /// The protocol reducer has admitted the start. Age the test from the
     /// observation even if it took the suite time to reach its first test.
     pub(super) fn observe_start(&mut self, name: String) {
-        let now = Instant::now();
+        let now = self.progress();
         self.current.insert(name, now);
-        self.idle_since = now;
         self.last_progress = now;
         self.executing = true;
     }
@@ -416,28 +512,31 @@ impl TestTracker {
     /// timing history - counting it there reported ignored tests as passed and
     /// made an all-`#[ignore]` binary look like it had run something.
     pub(super) fn observe_result(&mut self, name: &str, ran: bool) {
+        let now = self.progress();
         if let Some(started) = self.current.remove(name)
             && ran
         {
-            self.completed.push((name.to_owned(), started.elapsed()));
+            self.completed
+                .push((name.to_owned(), now.saturating_duration_since(started)));
         }
-        let now = Instant::now();
-        self.idle_since = now;
+        self.executing = true;
         self.last_progress = now;
     }
 
     /// A suite began. The no-completion clock applies until this process
     /// exits, including the period between its final summary and exit.
     pub(super) fn observe_suite_start(&mut self) {
-        let now = Instant::now();
+        let now = self.progress();
         self.executing = true;
-        self.idle_since = now;
         self.last_progress = now;
     }
 
     /// How long until the soonest thing this tracker bounds comes due, so the
     /// watchdog can wake exactly then rather than one poll interval late.
     pub(super) fn next_deadline(&self, timeout: Duration) -> Option<Duration> {
+        if self.expired.is_some() {
+            return Some(Duration::ZERO);
+        }
         let now = Instant::now();
         let oldest_in_flight = self
             .current
@@ -457,9 +556,7 @@ impl TestTracker {
     }
 
     fn idle_elapsed_at(&self, now: Instant) -> Option<Duration> {
-        self.current
-            .is_empty()
-            .then(|| now.saturating_duration_since(self.idle_since))
+        self.activity.lock().ok()?.idle(now)
     }
 
     /// What has blown its budget, if anything.
@@ -481,8 +578,24 @@ impl TestTracker {
     /// Before any suite announces itself there is no test to bill, so the idle
     /// ceiling covers that window instead (cargo wedged on a build-directory
     /// lock, say).
+    #[cfg(test)]
     pub(super) fn timed_out(&self, timeout: Duration) -> Option<Expiry> {
-        let now = Instant::now();
+        self.expiry_at(timeout, Instant::now())
+    }
+
+    fn expiry_at(&self, timeout: Duration, now: Instant) -> Option<Expiry> {
+        if self.retired || self.expired.is_some() {
+            return self.expired.clone();
+        }
+        self.execution_expiry(timeout, now).or_else(|| {
+            self.idle_elapsed_at(now)
+                .filter(|elapsed| *elapsed >= IDLE_TIMEOUT)
+                .map(|elapsed| Expiry::Idle { elapsed })
+        })
+    }
+
+    /// Also called while publishing progress under the activity lock.
+    fn execution_expiry(&self, timeout: Duration, now: Instant) -> Option<Expiry> {
         // 1. A test we can see, over budget. Prefer this: it can be named.
         let watched = self
             .current
@@ -503,44 +616,59 @@ impl TestTracker {
                 return Some(Expiry::NoCompletion { elapsed });
             }
         }
-
-        // 3. Nothing running yet: the idle window.
-        self.idle_elapsed_at(now)
-            .filter(|elapsed| *elapsed >= IDLE_TIMEOUT)
-            .map(|elapsed| Expiry::Idle { elapsed })
+        None
     }
 }
 
-/// The watchdog's stop signal. The watchdog sleeps on it to its next deadline,
-/// and ringing it ends that sleep at once, so a run that finished is not held
-/// up to one poll longer while its watchdog is joined. A poisoned bell reads as
-/// rung: a watchdog that cannot tell should stand down, not keep sleeping.
+/// The waiter publishes the observed exit and wakes the watchdog. The last
+/// sample uses this timestamp, so neither a delayed wake nor teardown time
+/// decides whether the run exceeded its wall.
 #[derive(Default)]
 pub(super) struct Doorbell {
-    rung: Mutex<bool>,
+    rung: Mutex<Option<Instant>>,
     bell: Condvar,
 }
 
 impl Doorbell {
+    /// Freeze reader timestamps and publish exit under the same lock.
+    pub(super) fn finish(&self, activity: &Mutex<Activity>) {
+        let mut clock = activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let exit = *clock.exit.get_or_insert_with(Instant::now);
+        self.ring_at(exit);
+    }
+
+    #[cfg(test)]
     pub(super) fn ring(&self) {
-        if let Ok(mut rung) = self.rung.lock() {
-            *rung = true;
-        }
+        self.ring_at(Instant::now());
+    }
+
+    pub(super) fn ring_at(&self, at: Instant) {
+        self.rung
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert(at);
         self.bell.notify_all();
     }
 
-    pub(super) fn is_rung(&self) -> bool {
-        self.rung.lock().map_or(true, |rung| *rung)
+    pub(super) fn exit(&self) -> Option<Instant> {
+        *self
+            .rung
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Sleep up to `wait`, returning early when rung. True when rung.
-    pub(super) fn sleep(&self, wait: Duration) -> bool {
-        let Ok(rung) = self.rung.lock() else {
-            return true;
-        };
-        self.bell
-            .wait_timeout_while(rung, wait, |rung| !*rung)
-            .map_or(true, |(rung, _)| *rung)
+    /// Sleep up to `wait`, returning early when rung.
+    pub(super) fn sleep(&self, wait: Duration) {
+        let rung = self
+            .rung
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        drop(
+            self.bell
+                .wait_timeout_while(rung, wait, |rung| rung.is_none()),
+        );
     }
 }
 
@@ -600,9 +728,6 @@ pub(super) fn watchdog_loop_with_timing(
     // A direct test binary is the harness itself, so its stream maps to it.
     let harness = (kind == Leader::TestBinary).then_some(leader.root());
     loop {
-        if done.is_rung() {
-            return;
-        }
         // Sleep to the nearest known deadline rather than a flat interval, so the
         // wake-up lands ON the ceiling instead of up to one poll past it. A flat
         // 250ms poll meant every cap was really "the ceiling plus up to 250ms",
@@ -615,32 +740,35 @@ pub(super) fn watchdog_loop_with_timing(
             .chain(ceilings.wall.map(|w| w.saturating_sub(started.elapsed())))
             .min();
         presampler.tick(leader.dir(), until_deadline);
-        if done.sleep(until_deadline.map_or(poll, |d| d.min(poll))) {
-            return;
-        }
+        done.sleep(until_deadline.map_or(poll, |d| d.min(poll)));
+        let sample = Instant::now();
+        let exit = done.exit();
+        let now = exit.unwrap_or(sample);
 
         let (readings, idle) = tracker.lock().ok().map_or_else(
             || (Vec::new(), None),
             |t| {
                 (
-                    vec![DeadlineReading::from_tracker(&t, timeout).of(harness)],
-                    t.idle_elapsed_at(Instant::now()),
+                    vec![DeadlineReading::at(&t, timeout, now).of(harness)],
+                    t.idle_elapsed_at(now),
                 )
             },
         );
-        let Some(verdict) = ceilings.verdict(&readings, idle, started.elapsed()) else {
+        let elapsed = now.saturating_duration_since(started);
+        let Some(verdict) = ceilings.verdict(&readings, idle, elapsed) else {
+            if exit.is_some() {
+                return;
+            }
             continue;
         };
         let verdict_at = Instant::now();
-        if done.is_rung() {
-            return;
-        }
         let candidates = candidates(&verdict, &readings);
         enforce_deadline(
             console,
             verdict,
             Enforcement {
                 verdict_at,
+                exited: done.exit().is_some(),
                 state_root: &state_root,
                 leader: &leader,
                 kind,

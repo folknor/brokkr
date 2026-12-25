@@ -49,6 +49,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use super::deadline::Activity;
 #[cfg(test)]
 use super::hash_file;
 use super::plan::FileHash;
@@ -236,6 +237,7 @@ struct SessionState {
     seen: Mutex<HashSet<ProcIdentity>>,
     accepting: Arc<AtomicBool>,
     drain_cancel: AtomicBool,
+    activity: Arc<Mutex<Activity>>,
     watchdog_done: Doorbell,
     stdout: Arc<Mutex<Vec<u8>>>,
     sink: Option<ObservationSink>,
@@ -356,13 +358,17 @@ impl Session {
         strict: Option<StrictPlan>,
         gate: Option<Arc<BuildGate>>,
         context: RunContext,
+        activity: Arc<Mutex<Activity>>,
     ) -> Result<Self, DevError> {
         let base = crate::user_dirs::harness_dir().ok_or_else(|| {
             DevError::Config("$HOME is not set or is empty; no place for the harness socket".into())
         })?;
-        Self::new_in(console, &base, stdout, sink, strict, gate, context)
+        Self::new_in(
+            console, &base, stdout, sink, strict, gate, context, activity,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_in(
         console: &ConsoleSession,
         base: &Path,
@@ -371,6 +377,7 @@ impl Session {
         strict: Option<StrictPlan>,
         gate: Option<Arc<BuildGate>>,
         context: RunContext,
+        activity: Arc<Mutex<Activity>>,
     ) -> Result<Self, DevError> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let base = std::path::absolute(base)?;
@@ -398,6 +405,7 @@ impl Session {
                 seen: Mutex::new(HashSet::new()),
                 accepting: Arc::new(AtomicBool::new(true)),
                 drain_cancel: AtomicBool::new(false),
+                activity,
                 watchdog_done: Doorbell::default(),
                 stdout,
                 sink,
@@ -485,7 +493,7 @@ impl Session {
     }
 
     pub(super) fn stop_watchdog(&self) {
-        self.state.watchdog_done.ring();
+        self.state.watchdog_done.finish(&self.state.activity);
     }
 
     pub(super) fn settle(&self) {
@@ -510,8 +518,9 @@ impl Session {
             .ok_or_else(|| io::Error::other("the harness acceptor already owns the listener"))?;
         let state = Arc::clone(&self.state);
         let console = console.clone();
-        let acceptor =
-            thread::Builder::new().spawn(move || accept_connections(&console, listener, &state))?;
+        let acceptor = crate::process::worker::start("harness accept", move || {
+            accept_connections(&console, listener, &state);
+        })?;
         self.acceptor.set(Some(acceptor));
         Ok(())
     }
@@ -542,27 +551,25 @@ impl Session {
         ceilings: &Ceilings,
         started: Instant,
         primary: Option<StreamTap>,
-    ) -> thread::JoinHandle<()> {
+    ) -> io::Result<thread::JoinHandle<()>> {
         let state = Arc::clone(&self.state);
         let ceilings = ceilings.clone();
         let timeout = ceilings.per_test;
         super::evidence::ensure_dispatcher();
         let console = console.clone();
-        thread::spawn(move || {
-            let mut idle_since = started;
+        crate::process::worker::start("watchdog", move || {
             let mut presampler = super::evidence::Presampler::default();
             let mut reported_pidfd_failure = false;
             loop {
-                if state.watchdog_done.is_rung() {
-                    return;
-                }
+                let sample = Instant::now();
+                let exit = state.watchdog_done.exit();
+                let now = exit.unwrap_or(sample);
                 let mut wait = WATCHDOG_POLL;
                 // The real nearest deadline, apart from the poll-capped sleep:
                 // what the baseline is timed against.
                 let mut nearest: Option<Duration> = None;
                 let mut readings = Vec::new();
                 let mut taps = Vec::new();
-                let mut executing = false;
                 let mut live = 0usize;
                 let harnesses = state
                     .admissions
@@ -570,29 +577,34 @@ impl Session {
                     .map(|admissions| admissions.harnesses.clone())
                     .unwrap_or_default();
                 for h in &harnesses {
-                    if !h.admitted.load(Ordering::Acquire)
-                        || !live_harness(h, |error| {
-                            if !reported_pidfd_failure {
-                                console.detail(&format!(
-                                    "could not poll harness PID {} ({error}), checking its /proc identity",
-                                    h.pid,
-                                ));
-                                reported_pidfd_failure = true;
-                            }
-                        })
-                    {
+                    if !h.admitted.load(Ordering::Acquire) {
                         continue;
                     }
-                    live += 1;
-                    if let Ok(t) = h.tracker.lock() {
-                        executing |= t.executing;
+                    let alive = live_harness(h, |error| {
+                        if !reported_pidfd_failure {
+                            console.detail(&format!(
+                                "could not poll harness PID {} ({error}), checking its /proc identity",
+                                h.pid,
+                            ));
+                            reported_pidfd_failure = true;
+                        }
+                    });
+                    if let Ok(mut t) = h.tracker.lock() {
+                        if !alive {
+                            t.retire();
+                            if t.expired.is_none() {
+                                continue;
+                            }
+                        } else {
+                            live += 1;
+                            t.observed_live(now);
+                        }
                         if let Some(d) = t.next_deadline(timeout) {
                             wait = wait.min(d);
                             nearest = Some(nearest.map_or(d, |n| n.min(d)));
                         }
-                        readings.push(
-                            super::DeadlineReading::from_tracker(&t, timeout).of(Some(h.root())),
-                        );
+                        readings
+                            .push(super::DeadlineReading::at(&t, timeout, now).of(Some(h.root())));
                         taps.push(h.tap.clone());
                     }
                 }
@@ -601,24 +613,18 @@ impl Session {
                 if let Ok(t) = cargo_tracker.lock()
                     && t.executing
                 {
-                    executing = true;
                     if let Some(d) = t.next_deadline(timeout) {
                         wait = wait.min(d);
                         nearest = Some(nearest.map_or(d, |n| n.min(d)));
                     }
                     // Cargo's shared stream maps to no one verified process.
-                    readings.push(super::DeadlineReading::from_tracker(&t, timeout));
+                    readings.push(super::DeadlineReading::at(&t, timeout, now));
                     taps.push(primary.clone());
                 }
-                if executing {
-                    idle_since = Instant::now();
-                }
-                let idle = (!executing).then(|| idle_since.elapsed());
-                if let Some(verdict) = ceilings.verdict(&readings, idle, started.elapsed()) {
+                let idle = state.activity.lock().ok().and_then(|clock| clock.idle(now));
+                let elapsed = now.saturating_duration_since(started);
+                if let Some(verdict) = ceilings.verdict(&readings, idle, elapsed) {
                     let verdict_at = Instant::now();
-                    if state.watchdog_done.is_rung() {
-                        return;
-                    }
                     let charged = verdict
                         .charged
                         .and_then(|index| taps.get(index))
@@ -630,6 +636,7 @@ impl Session {
                         verdict,
                         super::Enforcement {
                             verdict_at,
+                            exited: state.watchdog_done.exit().is_some(),
                             state_root: &state_root,
                             leader: &leader,
                             kind: super::Leader::Cargo,
@@ -640,6 +647,9 @@ impl Session {
                             tap: charged,
                         },
                     );
+                    return;
+                }
+                if exit.is_some() {
                     return;
                 }
                 if let Some(wall) = ceilings.wall {
@@ -654,9 +664,7 @@ impl Session {
                 }
                 // No tracker or harness lock is held here.
                 presampler.tick(leader.dir(), nearest);
-                if state.watchdog_done.sleep(wait) {
-                    return;
-                }
+                state.watchdog_done.sleep(wait);
             }
         })
     }
@@ -1273,7 +1281,7 @@ fn hand_off_pipe(
         admitted: AtomicBool::new(false),
         pid: identity.pid().get(),
         start: identity.start().get(),
-        tracker: Mutex::new(TestTracker::default()),
+        tracker: Mutex::new(TestTracker::tracking(Arc::clone(&s.activity))),
         eof: AtomicBool::new(false),
         tap: s.sink.as_ref().map(|sink| StreamTap::new(sink, source)),
     });
@@ -1932,6 +1940,44 @@ mod tests {
     }
 
     #[test]
+    fn shim_worker_starts_are_fallible() {
+        use crate::process::worker::REFUSE_AFTER;
+        let console = &crate::output::ConsoleSession::new();
+        let context = RunContext::new(super::super::StopSignal::new(|| false), |_| {});
+        let root = crate::test_scratch::SCRATCH.dir("harness_shim", "worker_failure");
+        let session = Session::new_in(
+            console,
+            &root,
+            Arc::new(Mutex::new(Vec::new())),
+            None,
+            None,
+            None,
+            context,
+            Activity::shared(Instant::now(), TEST_TIMEOUT),
+        )
+        .expect("session");
+        REFUSE_AFTER.set(Some(0));
+        assert!(session.run_acceptor(console).is_err());
+        let mut child = std::process::Command::new("true").spawn().expect("child");
+        let leader = Arc::new(super::super::LeaderHandle::new(&child));
+        REFUSE_AFTER.set(Some(0));
+        let monitor = session.watchdog(
+            console,
+            root,
+            Arc::clone(&leader),
+            Arc::new(Mutex::new(TestTracker::default())),
+            Arc::new(Mutex::new(None)),
+            &Ceilings::shared_harness(),
+            Instant::now(),
+            None,
+        );
+        while leader.try_reap(&mut child).expect("poll child").is_none() {
+            leader.wait_exit(console, Duration::from_millis(10));
+        }
+        assert!(monitor.is_err());
+    }
+
+    #[test]
     fn session_has_distinct_socket_and_rustdoc_entrypoint() {
         let console = &crate::output::ConsoleSession::new();
         let stdout = Arc::new(Mutex::new(Vec::new()));
@@ -1945,10 +1991,20 @@ mod tests {
             None,
             None,
             context.clone(),
+            Activity::shared(Instant::now(), TEST_TIMEOUT),
         )
         .expect("first session");
-        let second = Session::new_in(console, &root, stdout, None, None, None, context)
-            .expect("second session");
+        let second = Session::new_in(
+            console,
+            &root,
+            stdout,
+            None,
+            None,
+            None,
+            context,
+            Activity::shared(Instant::now(), TEST_TIMEOUT),
+        )
+        .expect("second session");
         assert_ne!(first.socket(), second.socket());
         assert_eq!(
             fs::read_link(first.rustdoc()).expect("rustdoc symlink"),
@@ -2022,6 +2078,7 @@ mod tests {
             seen: Mutex::new(HashSet::new()),
             accepting: Arc::new(AtomicBool::new(true)),
             drain_cancel: AtomicBool::new(false),
+            activity: Activity::shared(Instant::now(), TEST_TIMEOUT),
             watchdog_done: Doorbell::default(),
             stdout: Arc::new(Mutex::new(Vec::new())),
             sink,

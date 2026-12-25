@@ -74,10 +74,14 @@ pub(crate) fn recover(console: &ConsoleSession, dir: &Directory) -> Result<(), D
     let Some(fence) = crate::tree_policy::fence() else {
         return Err(DevError::Interrupted);
     };
-    for error in recover_fenced(console, dir, &fence) {
+    // Finish both attempts before refusing activation. The watchdog instead
+    // reports every error because it has no command left to stop.
+    let mut errors = recover_fenced(console, dir, &fence).into_iter();
+    let result = errors.next().map_or(Ok(()), Err);
+    for error in errors {
         console.warn(&error.to_string());
     }
-    Ok(())
+    result
 }
 
 /// Restore every leftover pin in the reserved checkout. The caller holds the

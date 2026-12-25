@@ -257,18 +257,13 @@ fn locked_path(process: &ProcDirectory, dev: libc::dev_t, inode: u64) -> Option<
     None
 }
 
-/// Command line with NULs as spaces and credentials redacted.
+/// Command line with credentials redacted and its words quoted as needed.
 fn command_line(process: &ProcDirectory) -> Option<String> {
     let raw = process.read(c"cmdline")?;
-    let text: String = String::from_utf8_lossy(&raw)
-        .split('\0')
-        .filter(|arg| !arg.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    if text.is_empty() {
+    if raw.is_empty() {
         return None;
     }
-    let text = crate::history::redact_secret_text(&text);
+    let text = crate::history::diagnostic_cmdline(&raw);
     Some(crate::lockfile::observe::clip(&text))
 }
 

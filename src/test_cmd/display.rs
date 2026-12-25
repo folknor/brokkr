@@ -235,7 +235,7 @@ pub(super) fn make_stderr_forwarder(
                 true
             }
             CargoLine::BacktraceHint => false,
-            CargoLine::TestFailed if in_test_phase && !direct => false,
+            wrapper if !direct && rerun_wrapper(&wrapper) => false,
             _ if in_test_phase => true,
             _ => keep_stderr_compile_line(line, &mut in_compile_block),
         };
@@ -268,10 +268,8 @@ pub(super) fn suppressed_stderr_diagnostics<'a>(
         let in_diagnostic = in_block || starts_compile_diagnostic(line);
         if !keep_stderr_compile_line(line, &mut in_block)
             && in_diagnostic
-            && !matches!(
-                CargoLine::parse(line),
-                CargoLine::BacktraceHint | CargoLine::TestFailed
-            )
+            && !rerun_wrapper(&CargoLine::parse(line))
+            && CargoLine::parse(line) != CargoLine::BacktraceHint
         {
             diagnostics.push(line);
         }
@@ -338,13 +336,15 @@ pub(super) fn keep_stderr_compile_line(line: &str, in_block: &mut bool) -> bool 
     true
 }
 
+fn rerun_wrapper(kind: &CargoLine) -> bool {
+    matches!(kind, CargoLine::TestFailed | CargoLine::DoctestFailed)
+}
+
 fn starts_compile_diagnostic(line: &str) -> bool {
     let line = line.trim_start();
     line.starts_with("warning:")
-        || matches!(
-            CargoLine::parse(line),
-            CargoLine::Error | CargoLine::TestFailed | CargoLine::DoctestFailed
-        )
+        || CargoLine::parse(line) == CargoLine::Error
+        || rerun_wrapper(&CargoLine::parse(line))
 }
 
 #[cfg(test)]
@@ -363,6 +363,7 @@ mod tests {
             "   Doc-tests example",
             "warning: doctest diagnostic",
             "error[E0425]: cannot find value",
+            "error: doctest failed, to rerun pass `--doc`",
             "error: test failed, to rerun pass `--doc`",
         ] {
             forward(line);
@@ -377,5 +378,27 @@ mod tests {
             sink.lock().expect("stderr buffer").as_slice(),
             expected.as_slice()
         );
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn rerun_wrappers_are_hidden_on_replay_and_visible_on_direct_runs() {
+        let lines = [
+            "error: diagnostic",
+            "  detail",
+            "error: doctest failed, to rerun pass `--doc`",
+            "error: test failed, to rerun pass `--lib`",
+        ];
+        assert_eq!(
+            suppressed_stderr_diagnostics(lines),
+            "error: diagnostic\n  detail"
+        );
+        let console = crate::output::ConsoleSession::new();
+        let sink = LineSink::default();
+        let mut forward = make_stderr_forwarder(&console, Some(std::sync::Arc::clone(&sink)), true);
+        for line in lines {
+            forward(line);
+        }
+        assert_eq!(sink.lock().expect("stderr buffer").len(), lines.len());
     }
 }

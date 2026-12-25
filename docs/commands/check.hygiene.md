@@ -187,7 +187,10 @@ Once execution starts, the no-completion clock stays armed for as long as the
 runner tracks the live process. A test can print a suite summary itself, so
 the summary alone cannot end that clock. It can fire during teardown or
 between suites on Cargo's shared stream. When the shim observes a harness
-exit, the idle ceiling covers a gap with no other active stream.
+exit, the idle ceiling covers a gap with no other active stream. A short
+harness that completes between watchdog samples still refreshes the idle
+clock through its accepted records. A record that arrives after a ceiling
+expires can't clear the timeout.
 
 ### Timeout reports
 
@@ -460,7 +463,8 @@ environment, or work a daemon does on the hold's behalf, isn't in it.
 
 Rows form a tree. A process comes before the processes it started, whose
 commands are indented beneath its own. Programs are shown without their
-directory. A process whose parent isn't in the sample, or was cut by the
+directory, recognized credentials as `<redacted>`, your home directory as `~`
+and an argument with spaces in quotes. A process whose parent isn't in the sample, or was cut by the
 size bound, stands at the top level. Siblings stay busiest first.
 
 The figures on a row follow these rules:

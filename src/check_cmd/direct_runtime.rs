@@ -44,7 +44,10 @@
 //! - Target runners (`[target.<triple>].runner`): a configured runner means
 //!   direct execution would silently bypass a wrapper (qemu, wine, valgrind),
 //!   so the direct-execution lanes REFUSE at resolution time instead - see
-//!   [`refuse_configured_runner_with_config`].
+//!   [`refuse_configured_runner_with_config`]. The one listing taken beside a
+//!   lane that does honour a runner, an engine lane's policy universe, goes
+//!   through the wrapper that lane's engine resolved
+//!   ([`DirectRuntime::with_host_wrapper`]).
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -108,16 +111,20 @@ fn split_semver(version: &str) -> (String, String, String, String) {
     (next(), next(), next(), pre.to_owned())
 }
 
+/// The program and leading arguments an engine lane runs host binaries
+/// under, as the engine resolved them.
+pub(crate) type HostWrapper = std::sync::Arc<[String]>;
+
 /// The assembled per-sweep runtime: everything [`Self::envelope`] needs that
 /// does not vary per binary.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct DirectRuntime {
     /// The fallback manifest/cwd for an artifact whose metadata omitted its
     /// package directory. This is part of the envelope so listing and running
     /// cannot apply different fallback rules.
     project_root: PathBuf,
     /// Full package id -> manifest facts, for `CARGO_PKG_*`.
-    packages: HashMap<String, PkgRuntimeMeta>,
+    packages: std::sync::Arc<HashMap<String, PkgRuntimeMeta>>,
     index: BuildRuntimeIndex,
     /// Union of every build script's link-search dirs, sorted. Filtered per
     /// binary against its output dir, the way cargo filters them.
@@ -131,11 +138,14 @@ pub(crate) struct DirectRuntime {
     /// Validated launch settings from the cargo config chain. Retaining the
     /// snapshot keeps the reconstructed `[env]` values tied to one discovery.
     launch_config: rustflags::CargoLaunchConfig,
+    /// What listings run host binaries under. `None` on every lane that
+    /// executes binaries itself, since those refuse a runner.
+    host_wrapper: Option<HostWrapper>,
 }
 
 /// Where a target sweep's units land, to tell them from the host units cargo
 /// builds alongside (build scripts, a proc-macro's test harness).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct TargetRoots {
     triple: String,
     /// The triple's runtime library dir.
@@ -151,15 +161,7 @@ impl TargetRoots {
     /// platform whose roots contain it, or a refusal when none does or both
     /// do with different libdirs. Never a guess.
     fn libdir_for<'a>(&'a self, root: &Path, host: &'a Path) -> Result<&'a Path, DevError> {
-        let Some(profile) = root.file_name() else {
-            return Err(self.unknown(root));
-        };
-        let is_target = self
-            .bases
-            .iter()
-            .any(|base| root == base.join(&self.triple).join(profile));
-        let is_host = self.bases.iter().any(|base| root == base.join(profile));
-        match (is_target, is_host) {
+        match self.platforms_of(root) {
             (true, false) => Ok(&self.libdir),
             (false, true) => Ok(host),
             (true, true) if self.libdir.as_os_str() == host.as_os_str() => Ok(host),
@@ -167,11 +169,34 @@ impl TargetRoots {
         }
     }
 
+    /// Whether an executable whose output root is `root` was built for the
+    /// host, refused when its place does not say.
+    fn is_host(&self, root: &Path) -> Result<bool, DevError> {
+        match self.platforms_of(root) {
+            (true, false) => Ok(false),
+            (false, true) => Ok(true),
+            _ => Err(self.unknown(root)),
+        }
+    }
+
+    /// Whether `root` is one of the target's roots, and one of the host's.
+    fn platforms_of(&self, root: &Path) -> (bool, bool) {
+        let Some(profile) = root.file_name() else {
+            return (false, false);
+        };
+        let is_target = self
+            .bases
+            .iter()
+            .any(|base| root == base.join(&self.triple).join(profile));
+        let is_host = self.bases.iter().any(|base| root == base.join(profile));
+        (is_target, is_host)
+    }
+
     fn unknown(&self, root: &Path) -> DevError {
         DevError::Config(format!(
             "cannot tell whether the test binaries under {} were built for `{}` or for the host: \
              the directory is not exactly one of the artifact roots cargo reports, so brokkr will \
-             not run them with a guessed loader path",
+             not run them with a guessed loader path or runner",
             output::path(root),
             self.triple
         ))
@@ -203,14 +228,47 @@ impl DirectRuntime {
             .transpose()?;
         Ok(Self {
             project_root: project_root.to_path_buf(),
-            packages: workspace_pkg_meta(console, project_root)?,
+            packages: workspace_pkg_meta(console, project_root)?.into(),
             linked_paths,
             index,
             libdir: toolchain_libdir(console, project_root, env_refs, files)?,
             target,
             cargo: crate::target_platform::cargo_program(console, project_root, effective_env),
             launch_config,
+            host_wrapper: None,
         })
+    }
+
+    /// List host binaries under `wrapper`, the way the lane's engine lists
+    /// and runs them.
+    pub(super) fn with_host_wrapper(self, wrapper: Option<HostWrapper>) -> Self {
+        Self {
+            host_wrapper: wrapper,
+            ..self
+        }
+    }
+
+    /// The wrapper `binary` is listed under, empty when it is launched
+    /// itself. A target sweep's own binaries never take the host's, and a
+    /// runner of their own was refused before anything built.
+    fn wrapper_for(&self, binary: &TestBinary) -> Result<&[String], DevError> {
+        let Some(wrapper) = &self.host_wrapper else {
+            return Ok(&[]);
+        };
+        let host = match &self.target {
+            Some(roots) => roots.is_host(&root_output(Path::new(&binary.executable)))?,
+            None => true,
+        };
+        Ok(if host { &wrapper[..] } else { &[] })
+    }
+
+    /// Reuse the lane's metadata and config with one Cargo invocation's facts.
+    pub(super) fn with_index(&self, index: BuildRuntimeIndex) -> Self {
+        Self {
+            linked_paths: index.all_linked_paths(),
+            index,
+            ..self.clone()
+        }
     }
 
     /// A host runtime over `index` with no package metadata, a fixed
@@ -220,13 +278,14 @@ impl DirectRuntime {
     pub(super) fn for_tests(project_root: &Path, index: BuildRuntimeIndex) -> Self {
         Self {
             project_root: project_root.to_path_buf(),
-            packages: HashMap::new(),
+            packages: Default::default(),
             linked_paths: index.all_linked_paths(),
             index,
             libdir: "/toolchain/lib".into(),
             target: None,
             cargo: "cargo".into(),
             launch_config: rustflags::CargoLaunchConfig::default(),
+            host_wrapper: None,
         }
     }
 
@@ -574,20 +633,38 @@ pub(super) fn binary_list(
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_os_str()))
         .collect();
+    // Under a wrapper the binary is the wrapper's first operand, as cargo and
+    // the engine pass it.
+    let executable = binary.executable.as_str();
+    let (program, leading) = match runtime.wrapper_for(binary)?.split_first() {
+        Some((wrapper, rest)) => (
+            wrapper.as_str(),
+            rest.iter()
+                .map(String::as_str)
+                .chain([executable])
+                .collect::<Vec<_>>(),
+        ),
+        None => (executable, Vec::new()),
+    };
     let command = |args: &[&str]| {
-        let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        let args = leading
+            .iter()
+            .chain(args)
+            .map(|arg| (*arg).to_owned())
+            .collect::<Vec<_>>();
         output::CommandLine {
-            program: binary.executable.as_ref(),
+            program: OsStr::new(program),
             args: &args,
             cwd: &cwd,
         }
         .with_environment(env.iter().map(|&(key, _)| key), &[])
     };
     let launch = |args: &[&str]| {
+        let argv: Vec<&str> = leading.iter().chain(args).copied().collect();
         test_runner::run_listing(
             console,
-            &binary.executable,
-            args,
+            program,
+            &argv,
             &cwd,
             &env,
             LISTING_WALL_TIMEOUT,
@@ -745,13 +822,14 @@ mod tests {
         let linked_paths = index.all_linked_paths();
         DirectRuntime {
             project_root: PathBuf::from("/workspace"),
-            packages,
+            packages: packages.into(),
             linked_paths,
             index,
             libdir: "/toolchain/lib".into(),
             target: None,
             cargo: "/usr/bin/cargo".into(),
             launch_config: rustflags::CargoLaunchConfig::default(),
+            host_wrapper: None,
         }
     }
 
@@ -798,6 +876,42 @@ mod tests {
                 .libdir_for(Path::new("/cache/x86_64-unknown-linux-musl/debug"), host)
                 .is_err()
         );
+    }
+
+    /// The engine puts a host sweep's every binary under the host's runner,
+    /// and of a target sweep's only the ones built for the host.
+    #[test]
+    fn a_host_wrapper_covers_host_binaries_alone() {
+        let wrapper: HostWrapper = vec!["wrap".to_owned(), "--flag".to_owned()].into();
+        let at = |executable: &str| {
+            let mut binary = test_binary();
+            binary.executable = executable.to_owned();
+            binary
+        };
+        let host_sweep = runtime_with(BuildRuntimeIndex::default(), HashMap::new());
+        let suite = at("/t/debug/deps/suite-1");
+        assert!(host_sweep.wrapper_for(&suite).unwrap().is_empty());
+        let host_sweep = host_sweep.with_host_wrapper(Some(wrapper));
+        assert_eq!(host_sweep.wrapper_for(&suite).unwrap(), ["wrap", "--flag"]);
+
+        let target_sweep = DirectRuntime {
+            target: Some(TargetRoots {
+                triple: "x86_64-unknown-linux-musl".into(),
+                libdir: "/sysroot/musl/lib".into(),
+                bases: vec![PathBuf::from("/t")],
+            }),
+            ..host_sweep
+        };
+        let macro_tests = target_sweep.wrapper_for(&suite).unwrap();
+        assert_eq!(macro_tests, ["wrap", "--flag"]);
+        let built_for_target = at("/t/x86_64-unknown-linux-musl/debug/deps/suite-1");
+        assert!(
+            target_sweep
+                .wrapper_for(&built_for_target)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(target_sweep.wrapper_for(&at("/elsewhere/suite-1")).is_err());
     }
 
     /// `cli_sort` of `PKG_ID`, rooted at `/x/pkg-a`.
@@ -915,6 +1029,27 @@ mod tests {
             "/t/debug:/lib:/usr/x"
         );
         assert_eq!(join_dylib_path(&search, None), "/t/debug:/lib");
+    }
+
+    #[test]
+    fn independent_builds_keep_their_own_env_and_loader_paths() {
+        let base = runtime_with(BuildRuntimeIndex::default(), pkg_a_meta());
+        let first = "/t/debug/build/a/out/lib=v2";
+        let second = "/t/debug/build/b/out/lib=v3";
+        for (own, other) in [(first, second), (second, first)] {
+            let run = script_run(own, &[("MODE", own)], &[own]);
+            let runtime = base.with_index(index_from(&[run]));
+            let (_, env) = runtime.envelope(&test_binary(), &[]).unwrap();
+            let get = |key: &str| {
+                env.iter()
+                    .find(|(k, _)| k == key)
+                    .and_then(|(_, v)| v.to_str())
+            };
+            assert_eq!(get("MODE"), Some(own));
+            let paths: Vec<_> = get("LD_LIBRARY_PATH").unwrap().split(':').collect();
+            assert_eq!(paths.first(), Some(&own));
+            assert!(!paths.contains(&other));
+        }
     }
 
     // Two runs of one package's build script that disagree leave the

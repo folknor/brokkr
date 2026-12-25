@@ -16,32 +16,6 @@
 These come from hunters who read the source and ran nothing. The examples are
 cases derived from the code, not observed failures.
 
-## STO-001 - History and bench argv can retain URL userinfo
-
-Reported from: storage-fs.
-
-`docs/commands/results.md` promises to remove both URL credentials and sensitive URL parameters from stored argv. The two rules interfere in `src/history.rs`.
-
-Consider the single argument `https://example-user:sample@host/path?token=value`. In `redact_secret_argv` the first equals sign splits off a supposed assignment name ending in `?token`. The component matcher recognizes `token`. The assignment branch copies the whole left side verbatim and continues, producing `https://example-user:sample@host/path?token=<redacted>`. The URL scrubber never sees the authority. A URL without the query would have had the userinfo removed.
-
-This reaches `record_history` through `redact_argv`, and `child_evidence` in `src/bench/runner/host.rs` uses the same function. History can also travel as the next run's `previous_command`. The problem therefore extends to remote publications. Another case is a normal env value containing two space-separated URLs. `redact_url_credentials` finds only the first authority, so userinfo in a second URL after the first path survives `redact_env_value`.
-
-Recognize the actual flag or assignment key separately from URL syntax. Scrub every URL in retained values, including positional arguments. Test both cases in the serialized history and child records, plus an ordinary URL with an unrelated query that should survive intact.
-
-## STO-002 - Captured diagnostics miss assignments inside other fields
-
-Reported from: storage-fs.
-
-The contract on `redact_secret_text` includes credential-named fields assigned with `=`. In a line such as `env="API_TOKEN=sample"`, `FIELD_VALUE_RE` consumes the entire quoted assignment for the key `env`. `redact_secret_fields` skips that match because the outer key is ordinary. The iterator resumes after the closing quote. No other pass handles the nested assignment. The same happens for `--env=API_TOKEN=sample`, even though the argv renderer handles that spelling.
-
-This matters on the output paths in `src/script_check.rs`, `src/process/inflight.rs` and `src/check_cmd/conventions.rs`. These callers use the returned text for diagnostics. Find candidate keys first and consume a full value only when the key calls for redaction. Test both spellings alongside a plain assignment and an unrelated quoted diagnostic.
-
-## STO-003 - Credential name matching is quadratic on uppercase runs
-
-Reported from: storage-fs.
-
-A separate cost in both redactors is that `sensitive_name` counts the preceding uppercase run by scanning backwards at every uppercase letter. A long uppercase field takes quadratic work even when it is ordinary. Carrying the run length forward gives the same component boundaries in one pass.
-
 ## STO-004 - A writable SQLite handle can be read-only
 
 Reported from: storage-fs.

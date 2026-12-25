@@ -138,6 +138,36 @@ fn require_prefix(value: &str, what: &str) -> Result<(), DevError> {
     Ok(())
 }
 
+fn check_snapshot(first: &store::Selection, next: &store::Selection) -> Result<(), String> {
+    if next.revision != first.revision {
+        return Err(format!(
+            "select returned revision {:?}, requested {:?}",
+            next.revision, first.revision
+        ));
+    }
+    if next.marks != first.marks {
+        return Err(format!(
+            "select returned different marks at {:?}",
+            first.revision
+        ));
+    }
+    Ok(())
+}
+
+fn check_invocation(prefix: &str, runs: &[StoredRun]) -> Result<(), String> {
+    let needle = prefix.to_ascii_lowercase();
+    for run in runs {
+        let invocation = run.doc.schedule.as_ref().map(|s| s.invocation.as_str());
+        if !invocation.is_some_and(|id| id.starts_with(needle.as_str())) {
+            return Err(format!(
+                "run {} has invocation {invocation:?} outside requested prefix {prefix:?}",
+                run.doc.uuid
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn check_run_answer(
     run: &StoredRun,
     uuid: &str,
@@ -255,13 +285,14 @@ impl BenchReader {
         Ok(self.select_at(filter, None)?.uuids)
     }
 
-    /// The runs `filter` selects at revision `at` (the current one when
-    /// `None`), with the revision and the marks in effect at it.
+    /// Select at the first answer's revision and verify its marks, or
+    /// start a new read at the current revision.
     fn select_at(
         &self,
         filter: &RunFilter,
-        at: Option<store::Revision>,
+        pin: Option<&store::Selection>,
     ) -> Result<store::Selection, DevError> {
+        let at = pin.map(|first| first.revision);
         match &self.backend {
             Backend::Local { store, path } => store.select(filter, at).map_err(|e| named(path, &e)),
             Backend::Remote(client) => {
@@ -282,6 +313,14 @@ impl BenchReader {
                                     client.shown()
                                 )));
                             }
+                        }
+                        if let Some(first) = pin {
+                            check_snapshot(first, &selection).map_err(|why| {
+                                DevError::Database(format!(
+                                    "results server {}: {why}",
+                                    client.shown()
+                                ))
+                            })?;
                         }
                         Ok(selection)
                     }
@@ -427,8 +466,11 @@ impl BenchReader {
         )?;
         // With children: a result's wall and its kind (a measured call's or
         // the block's) are read from them.
+        let runs = self.load(&selection.uuids, true)?;
+        check_invocation(prefix, &runs)
+            .map_err(|why| DevError::Database(format!("{}: {why}", self.shown())))?;
         Ok(Listing {
-            runs: self.load(&selection.uuids, true)?,
+            runs,
             marks: selection.marks,
             omitted: 0,
         })
@@ -455,7 +497,7 @@ impl BenchReader {
                     hidden: true,
                     ..self.filter(filter)
                 },
-                Some(unfiltered.revision),
+                Some(&unfiltered),
             )?
             .uuids;
         let omitted = uuids.len().saturating_sub(filter.limit);
@@ -519,7 +561,7 @@ impl BenchReader {
         // The second side is pinned to the first's revision, so both see one
         // history of runs and marks.
         let side = |commit: &str,
-                    at: Option<store::Revision>|
+                    pin: Option<&store::Selection>|
          -> Result<(Vec<StoredRun>, store::Selection), DevError> {
             let selection = self.select_at(
                 &RunFilter {
@@ -528,7 +570,7 @@ impl BenchReader {
                     clean: true,
                     ..self.filter(filter)
                 },
-                at,
+                pin,
             )?;
             // With children, every run: what the pairing key leaves out and
             // a pair names (each child's executable and page-cache
@@ -539,7 +581,7 @@ impl BenchReader {
             Ok((runs, selection))
         };
         let (a, first) = side(commit_a, None)?;
-        let (b, _) = side(commit_b, Some(first.revision))?;
+        let (b, _) = side(commit_b, Some(&first))?;
         Ok(Comparison {
             a,
             b,

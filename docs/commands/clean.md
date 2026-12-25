@@ -140,6 +140,8 @@ them:
 - `.brokkr/nextest-synth.PID-N.toml` and
   `.brokkr/nextest-sweep-env.PID-N.toml`, one private config file per
   nextest-lane read
+- Interrupted build ledger writes in `.brokkr/build-ledger/`, both
+  `.DIGEST.json.tmp-PID-N` and `DIGEST.tmp-PID`. Published records stay.
 - `.brokkr/artifacts/.staging-PID-N`, a `brokkr build` snapshot's partial
   copy. Older names with a file name in place of `N` are also removed.
 - `~/.brokkr/launch/plans/` and `~/.brokkr/launch/probes/` entries, a

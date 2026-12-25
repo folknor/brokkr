@@ -4,7 +4,6 @@ use crate::output::ConsoleSession;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use brokkr_child_env::{HARNESS_GATED_ENV, HARNESS_SOCKET_ENV, HARNESS_STRICT_ENV, RUSTDOC_ENV};
@@ -20,7 +19,7 @@ use super::{
 };
 use crate::error::{DevError, WaitFailure};
 use crate::output::{CapturedOutput, Ending};
-use crate::process::{child_wait, pipe_capture};
+use crate::process::{child_wait, pipe_capture, worker};
 
 brokkr_policy::declare! {
     pub(crate) LISTING_POLICIES in "src/test_runner/run.rs" {
@@ -110,6 +109,63 @@ pub(crate) enum StdoutEvent<'a> {
     Drained { partial: bool },
 }
 
+#[cfg(test)]
+thread_local! {
+    static SETUP_PID: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Keep the group registered until the wait owner has finished. Startup
+/// errors propagate cleanup failures, and unwinding still attempts the reap.
+struct PendingGroup<'a> {
+    console: &'a ConsoleSession,
+    child: &'a mut std::process::Child,
+    handle: &'a LeaderHandle,
+    cancel: &'a AtomicBool,
+    presentation: &'a AtomicBool,
+    session: Option<&'a harness_shim::Session>,
+    armed: bool,
+}
+
+impl PendingGroup<'_> {
+    fn setup<T>(
+        &mut self,
+        program: &str,
+        setup: impl FnOnce(&mut std::process::Child) -> Result<T, DevError>,
+    ) -> Result<T, DevError> {
+        #[cfg(test)]
+        SETUP_PID.set(self.child.id());
+        let result = setup(self.child);
+        if result.is_err() {
+            self.abandon()
+                .map_err(|failure| wait_error(program, failure))?;
+        }
+        result
+    }
+
+    fn abandon(&mut self) -> Result<(), WaitFailure> {
+        self.armed = false;
+        self.cancel.store(true, Ordering::Release);
+        self.presentation.store(true, Ordering::Release);
+        if let Some(session) = self.session {
+            session.cancel_drains();
+        }
+        self.handle
+            .kill_and_reap(self.console, self.child)
+            .map(|_| ())
+    }
+}
+
+impl Drop for PendingGroup<'_> {
+    fn drop(&mut self) {
+        if self.armed
+            && let Err(failure) = self.abandon()
+        {
+            self.console
+                .warn(&wait_error("test runner", failure).to_string());
+        }
+    }
+}
+
 /// Forward presentation in stream order without waiting on its callbacks
 /// from a pipe reader. A stalled callback can fill at most this queue.
 fn present<T, F>(
@@ -117,14 +173,14 @@ fn present<T, F>(
     cancel: &Arc<AtomicBool>,
     overflow: &Arc<AtomicBool>,
     mut callback: F,
-) -> (impl Fn(T) + use<T, F>, Drain<()>)
+) -> std::io::Result<(impl Fn(T) + use<T, F>, Drain<()>)>
 where
     T: Send + 'static,
     F: FnMut(T, &AtomicBool) + Send + 'static,
 {
     let (tx, rx) = mpsc::sync_channel(PRESENTATION_QUEUE);
     let cancelled = Arc::clone(cancel);
-    let thread = thread::spawn(move || {
+    let thread = worker::start("presenter", move || {
         while !cancelled.load(Ordering::Acquire) {
             match rx.recv_timeout(pipe_capture::CANCEL_POLL) {
                 Ok(event) if !cancelled.load(Ordering::Acquire) => callback(event, &cancelled),
@@ -132,7 +188,7 @@ where
                 Ok(_) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
-    });
+    })?;
     let overflow = Arc::clone(overflow);
     let send = move |event| {
         if !overflow.load(Ordering::Acquire)
@@ -141,7 +197,7 @@ where
             overflow.store(true, Ordering::Release);
         }
     };
-    (send, Drain { label, thread })
+    Ok((send, Drain { label, thread }))
 }
 
 enum StdoutPresentation {
@@ -251,7 +307,8 @@ where
     let start = Instant::now();
     let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
     let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
-    let tracker = Arc::new(Mutex::new(TestTracker::default()));
+    let activity = super::deadline::Activity::shared(start, ceilings.per_test);
+    let tracker = Arc::new(Mutex::new(TestTracker::tracking(Arc::clone(&activity))));
     let done = Arc::new(Doorbell::default());
     let hung = Arc::new(Mutex::new(None::<HungTest>));
     let outcome = Arc::new(Mutex::new(ExecutionOutcome::default()));
@@ -282,6 +339,7 @@ where
                 strict.clone(),
                 observe.gate.clone(),
                 context.clone(),
+                Arc::clone(&activity),
             )
         })
         .transpose()?;
@@ -350,132 +408,159 @@ where
     };
     let (handle, reaper) = LeaderHandle::register(console, &child);
     let handle = Arc::new(handle);
-    let abandon = |child: &mut std::process::Child| {
-        handle
-            .kill_and_reap(console, child)
-            .map_err(|failure| wait_error(program, failure))
-    };
-    if crate::shutdown::should_unwind() || context.stop.is_requested() {
-        abandon(&mut child)?;
-        return Err(DevError::Interrupted);
-    }
-    if let Some(session) = &session {
-        session.set_cargo_pid(child.id());
-    }
-    let (Some(stdout_pipe), Some(stderr_pipe)) = (child.stdout.take(), child.stderr.take()) else {
-        abandon(&mut child)?;
-        return Err(DevError::Build(format!("{program} output was not piped")));
-    };
-    if let Some(session) = &session
-        && let Err(error) = session.run_acceptor(console)
-    {
-        abandon(&mut child)?;
-        return Err(error);
-    }
     let cancel = Arc::new(AtomicBool::new(false));
     let presentation_cancel = Arc::new(AtomicBool::new(false));
-    let presentation_overflow = Arc::new(AtomicBool::new(false));
-    let (stdout_forward, stdout_presenter) = present(
-        format!("{program} stdout presentation"),
-        &presentation_cancel,
-        &presentation_overflow,
-        move |event, cancel| match event {
-            StdoutPresentation::Line(line) => forward_stdout_line(StdoutEvent::Line(&line), cancel),
-            StdoutPresentation::Drained { partial } => {
-                forward_stdout_line(StdoutEvent::Drained { partial }, cancel);
-            }
-        },
-    );
-    let mut on_build_finished = Some(on_build_finished);
-    let (stderr_forward, stderr_presenter) = present(
-        format!("{program} stderr presentation"),
-        &presentation_cancel,
-        &presentation_overflow,
-        move |event, _| match event {
-            StderrPresentation::Line(line) => forward_stderr_line(&line),
-            StderrPresentation::Built(elapsed) => {
-                if let Some(callback) = on_build_finished.take() {
-                    callback(elapsed);
-                }
-            }
-        },
-    );
-
-    let stdout_buf_t = Arc::clone(&stdout_buf);
-    let tracker_t = Arc::clone(&tracker);
-    let cancel_t = Arc::clone(&cancel);
-    let stdout_tap = Some(primary.clone());
-    let boundary = observe.gate.clone();
-    let stdout_thread = thread::spawn(move || {
-        drain_libtest_json(
-            stdout_pipe,
-            &stdout_buf_t,
-            &tracker_t,
-            &cancel_t,
-            stdout_tap,
-            boundary.as_deref(),
-            |line| stdout_forward(StdoutPresentation::Line(line.to_owned())),
-            |partial| stdout_forward(StdoutPresentation::Drained { partial }),
-        )
-    });
-
-    let build_elapsed = Arc::new(Mutex::new(None::<Duration>));
-    let build_elapsed_t = Arc::clone(&build_elapsed);
-    let stderr_buf_t = Arc::clone(&stderr_buf);
-    let cancel_t = Arc::clone(&cancel);
-    let cargo_stderr = launch == Launch::Cargo;
-    let stderr_thread = thread::spawn(move || {
-        drain_stderr(
-            stderr_pipe,
-            &stderr_buf_t,
-            &cancel_t,
-            |line| stderr_forward(StderrPresentation::Line(line)),
-            start,
-            cargo_stderr.then_some(|elapsed| {
-                if let Ok(mut slot) = build_elapsed_t.lock() {
-                    *slot = Some(elapsed);
-                }
-                stderr_forward(StderrPresentation::Built(elapsed));
-            }),
-        )
-    });
-
-    let watchdog_thread = if let Some(session) = &session {
-        session.watchdog(
-            console,
-            state_root.to_path_buf(),
-            Arc::clone(&handle),
-            Arc::clone(&tracker),
-            Arc::clone(&hung),
-            &ceilings,
-            start,
-            Some(primary.clone()),
-        )
-    } else {
-        let tap = Some(primary.clone());
-        let state_root = state_root.to_path_buf();
-        let tracker = Arc::clone(&tracker);
-        let done = Arc::clone(&done);
-        let hung = Arc::clone(&hung);
-        let handle = Arc::clone(&handle);
-        let console = console.clone();
-        thread::spawn(move || {
-            watchdog_loop(
-                &console, state_root, handle, leader, tracker, done, hung, ceilings, start, tap,
-            );
-        })
+    let mut pending = PendingGroup {
+        console,
+        child: &mut child,
+        handle: &handle,
+        cancel: &cancel,
+        presentation: &presentation_cancel,
+        session: session.as_ref(),
+        armed: true,
     };
+    let (
+        stdout_presenter,
+        stderr_presenter,
+        stdout_thread,
+        stderr_thread,
+        watchdog_thread,
+        presentation_overflow,
+        build_elapsed,
+    ) = pending.setup(program, |child| {
+        if crate::shutdown::should_unwind() || context.stop.is_requested() {
+            return Err(DevError::Interrupted);
+        }
+        if let Some(session) = &session {
+            session.set_cargo_pid(child.id());
+        }
+        let (Some(stdout_pipe), Some(stderr_pipe)) = (child.stdout.take(), child.stderr.take())
+        else {
+            return Err(DevError::Build(format!("{program} output was not piped")));
+        };
+        if let Some(session) = &session {
+            session.run_acceptor(console)?;
+        }
+        let presentation_overflow = Arc::new(AtomicBool::new(false));
+        let (stdout_forward, stdout_presenter) = present(
+            format!("{program} stdout presentation"),
+            &presentation_cancel,
+            &presentation_overflow,
+            move |event, cancel| match event {
+                StdoutPresentation::Line(line) => {
+                    forward_stdout_line(StdoutEvent::Line(&line), cancel);
+                }
+                StdoutPresentation::Drained { partial } => {
+                    forward_stdout_line(StdoutEvent::Drained { partial }, cancel);
+                }
+            },
+        )?;
+        let mut on_build_finished = Some(on_build_finished);
+        let (stderr_forward, stderr_presenter) = present(
+            format!("{program} stderr presentation"),
+            &presentation_cancel,
+            &presentation_overflow,
+            move |event, _| match event {
+                StderrPresentation::Line(line) => forward_stderr_line(&line),
+                StderrPresentation::Built(elapsed) => {
+                    if let Some(callback) = on_build_finished.take() {
+                        callback(elapsed);
+                    }
+                }
+            },
+        )?;
 
-    let waited = wait_child(console, &mut child, &handle, program, abort, &context);
+        let stdout_buf_t = Arc::clone(&stdout_buf);
+        let tracker_t = Arc::clone(&tracker);
+        let cancel_t = Arc::clone(&cancel);
+        let stdout_tap = Some(primary.clone());
+        let boundary = observe.gate.clone();
+        let stdout_thread = worker::start("stdout", move || {
+            drain_libtest_json(
+                stdout_pipe,
+                &stdout_buf_t,
+                &tracker_t,
+                &cancel_t,
+                stdout_tap,
+                boundary.as_deref(),
+                |line| stdout_forward(StdoutPresentation::Line(line.to_owned())),
+                |partial| stdout_forward(StdoutPresentation::Drained { partial }),
+            )
+        })?;
+
+        let build_elapsed = Arc::new(Mutex::new(None::<Duration>));
+        let build_elapsed_t = Arc::clone(&build_elapsed);
+        let stderr_buf_t = Arc::clone(&stderr_buf);
+        let cancel_t = Arc::clone(&cancel);
+        let cargo_stderr = launch == Launch::Cargo;
+        let stderr_thread = worker::start("stderr", move || {
+            drain_stderr(
+                stderr_pipe,
+                &stderr_buf_t,
+                &cancel_t,
+                |line| stderr_forward(StderrPresentation::Line(line)),
+                start,
+                cargo_stderr.then_some(|elapsed| {
+                    if let Ok(mut slot) = build_elapsed_t.lock() {
+                        *slot = Some(elapsed);
+                    }
+                    stderr_forward(StderrPresentation::Built(elapsed));
+                }),
+            )
+        })?;
+
+        let watchdog_thread = if let Some(session) = &session {
+            session.watchdog(
+                console,
+                state_root.to_path_buf(),
+                Arc::clone(&handle),
+                Arc::clone(&tracker),
+                Arc::clone(&hung),
+                &ceilings,
+                start,
+                Some(primary.clone()),
+            )
+        } else {
+            let tap = Some(primary.clone());
+            let state_root = state_root.to_path_buf();
+            let tracker = Arc::clone(&tracker);
+            let done = Arc::clone(&done);
+            let hung = Arc::clone(&hung);
+            let handle = Arc::clone(&handle);
+            let console = console.clone();
+            worker::start("watchdog", move || {
+                watchdog_loop(
+                    &console, state_root, handle, leader, tracker, done, hung, ceilings, start, tap,
+                );
+            })
+        }?;
+
+        Ok((
+            stdout_presenter,
+            stderr_presenter,
+            stdout_thread,
+            stderr_thread,
+            watchdog_thread,
+            presentation_overflow,
+            build_elapsed,
+        ))
+    })?;
+
+    let waited = wait_child(console, pending.child, &handle, program, abort, &context);
+    pending.armed = false;
+    drop(pending);
     drop(reaper);
+    if let Some(session) = &session {
+        session.stop_watchdog();
+    } else {
+        done.finish(&activity);
+    }
     if waited.is_err() {
         cancel.store(true, Ordering::Release);
         presentation_cancel.store(true, Ordering::Release);
     }
-    done.ring();
     let settled_at = Instant::now();
     let shim_result = session.as_ref().map_or(Ok(()), |session| {
-        session.stop_watchdog();
         if waited.is_ok() {
             session.settle();
         } else {
@@ -819,23 +904,34 @@ pub(crate) fn run_listing(
             .kill_and_reap(console, child)
             .map_err(|failure| wait_error(program, failure))
     };
-    if crate::shutdown::should_unwind() || context.stop.is_requested() {
-        kill_and_reap(&mut child)?;
-        return Err(DevError::Interrupted);
-    }
-    let (Some(stdout_pipe), Some(stderr_pipe)) = (child.stdout.take(), child.stderr.take()) else {
-        kill_and_reap(&mut child)?;
-        return Err(DevError::Build(format!("{program} output was not piped")));
-    };
     let cancel = Arc::new(AtomicBool::new(false));
-    let (out_buf, out_thread) = drain_to_buffer(stdout_pipe, Arc::clone(&cancel));
-    let (err_buf, err_thread) = drain_to_buffer(stderr_pipe, Arc::clone(&cancel));
+    let mut pending = PendingGroup {
+        console,
+        child: &mut child,
+        handle: &handle,
+        cancel: &cancel,
+        presentation: &cancel,
+        session: None,
+        armed: true,
+    };
+    let (out_buf, out_thread, err_buf, err_thread) = pending.setup(program, |child| {
+        if crate::shutdown::should_unwind() || context.stop.is_requested() {
+            return Err(DevError::Interrupted);
+        }
+        let (Some(stdout_pipe), Some(stderr_pipe)) = (child.stdout.take(), child.stderr.take())
+        else {
+            return Err(DevError::Build(format!("{program} output was not piped")));
+        };
+        let (out_buf, out_thread) = drain_to_buffer(stdout_pipe, Arc::clone(&cancel))?;
+        let (err_buf, err_thread) = drain_to_buffer(stderr_pipe, Arc::clone(&cancel))?;
+        Ok((out_buf, out_thread, err_buf, err_thread))
+    })?;
     let mut observed_child = false;
     let polled = poll_listing(
         start,
         wall,
         || {
-            let result = handle.try_reap(&mut child);
+            let result = handle.try_reap(pending.child);
             observed_child |= matches!(result, Ok(None));
             result
         },
@@ -846,17 +942,21 @@ pub(crate) fn run_listing(
     let timed_out = matches!(polled, Ok(ListingExit::TimedOut));
     let waited = match polled {
         Ok(ListingExit::Reaped(status)) => Ok(status),
-        Ok(ListingExit::Interrupted) => kill_and_reap(&mut child).and(Err(DevError::Interrupted)),
-        Ok(ListingExit::TimedOut) => kill_and_reap(&mut child),
+        Ok(ListingExit::Interrupted) => {
+            kill_and_reap(pending.child).and(Err(DevError::Interrupted))
+        }
+        Ok(ListingExit::TimedOut) => kill_and_reap(pending.child),
         Err(error) => Err(cleanup_failed_wait(
             console,
-            &mut child,
+            pending.child,
             &handle,
             program,
             observed_child,
             error,
         )),
     };
+    pending.armed = false;
+    drop(pending);
     drop(reaper);
     if waited.is_err() {
         cancel.store(true, Ordering::Release);
@@ -916,6 +1016,71 @@ mod tests {
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
 
+    #[cfg(target_os = "linux")]
+    fn expect_setup_failure(index: usize, run: impl FnOnce() -> bool) {
+        use crate::process::worker::REFUSE_AFTER;
+        super::SETUP_PID.set(0);
+        REFUSE_AFTER.set(Some(index));
+        let failed = run();
+        let pid = super::SETUP_PID.get();
+        assert_eq!(REFUSE_AFTER.take(), None, "missed worker {index}");
+        assert!(failed && pid != 0, "worker {index} must fail after spawn");
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "worker {index} left a live or zombie leader {pid}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn startup_reaps_at_each_presenter_reader_and_monitor_failure() {
+        use super::super::{
+            Ceilings, Launch, LibtestArgs, LibtestEnv, LibtestInvocation, Observe, RunContext,
+            StopSignal, run_libtest, run_listing,
+        };
+        let console = crate::output::ConsoleSession::new();
+        let root = crate::test_scratch::SCRATCH.dir("test-runner", "worker_failure");
+        let context = RunContext::new(StopSignal::new(|| false), |_| {});
+        for index in 0..5 {
+            expect_setup_failure(index, || {
+                run_libtest(
+                    &console,
+                    Launch::Direct {
+                        program: "/bin/true",
+                    },
+                    LibtestInvocation {
+                        args: LibtestArgs::default(),
+                        cwd: &root,
+                        state_root: &root,
+                        env: LibtestEnv::Direct(&[]),
+                        context: context.clone(),
+                        abort: None,
+                    },
+                    Ceilings::shared_harness(),
+                    &Observe::default(),
+                    |_| {},
+                    |_| {},
+                    |_| {},
+                )
+                .is_err()
+            });
+        }
+        for index in 0..2 {
+            expect_setup_failure(index, || {
+                run_listing(
+                    &console,
+                    "/bin/sleep",
+                    &["30"],
+                    &root,
+                    &[],
+                    Duration::from_secs(1),
+                    &context,
+                )
+                .is_err()
+            });
+        }
+    }
+
     #[test]
     fn a_blocked_presenter_does_not_hold_up_the_reader_or_its_join()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -931,7 +1096,7 @@ mod tests {
                 entered.send(()).ok();
                 blocked.recv().ok();
             },
-        );
+        )?;
         send(());
         started.recv_timeout(Duration::from_secs(5))?;
         // The reader can keep enqueueing, even once the presentation queue fills.

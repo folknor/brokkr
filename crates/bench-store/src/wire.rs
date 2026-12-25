@@ -21,7 +21,7 @@ mod server;
 pub use server::{MAX_REQUEST_BYTES, PATH, Reply, WIRE_SERVER_POLICIES, serve};
 
 /// The protocol both sides speak. A request naming another is refused.
-pub const PROTOCOL_VERSION: u32 = 16;
+pub const PROTOCOL_VERSION: u32 = 17;
 
 /// The header carrying [`PROTOCOL_VERSION`], on every request and on every
 /// answer the server itself writes.
@@ -167,6 +167,7 @@ pub fn publication(document: &RunDocument) -> impl Serialize + '_ {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub enum Answer {
+    #[serde(deserialize_with = "object")]
     Published(Acknowledgement<Published>),
     Selected(Selection),
     /// `children_loaded` says whether the iterations' children were read; a
@@ -175,6 +176,7 @@ pub enum Answer {
     HasRuns(bool),
     /// `(uuid, project)`, newest first.
     Elsewhere(Vec<(String, String)>),
+    #[serde(deserialize_with = "object")]
     Marked(Acknowledgement<Marked>),
     Marks(Vec<MarkRequest>),
 }
@@ -286,7 +288,69 @@ pub struct Failure {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Envelope {
+    #[serde(deserialize_with = "object")]
     error: Failure,
+}
+
+#[derive(Deserialize)]
+struct FailureBody(#[serde(deserialize_with = "object")] Envelope);
+
+/// Require a JSON object before handing fields to a derived struct visitor.
+/// Serde also accepts positional structs and skips repeated extension names.
+/// Keep the original map stream so nested objects see every key too.
+fn object<'de, D, T>(decoder: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Object<T>(std::marker::PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an object with unique fields")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(UniqueFields {
+                map,
+                names: std::collections::BTreeSet::new(),
+            }))
+        }
+    }
+
+    decoder.deserialize_map(Object(std::marker::PhantomData))
+}
+
+struct UniqueFields<M> {
+    map: M,
+    names: std::collections::BTreeSet<String>,
+}
+
+impl<'de, M: serde::de::MapAccess<'de>> serde::de::MapAccess<'de> for UniqueFields<M> {
+    type Error = M::Error;
+
+    fn next_key_seed<K>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error>
+    where
+        K: serde::de::DeserializeSeed<'de>,
+    {
+        let Some(name) = self.map.next_key::<String>()? else {
+            return Ok(None);
+        };
+        if !self.names.insert(name.clone()) {
+            return Err(serde::de::Error::custom("duplicate object field"));
+        }
+        seed.deserialize(serde::de::value::StringDeserializer::new(name))
+            .map(Some)
+    }
+
+    fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value, Self::Error>
+    where
+        V: serde::de::DeserializeSeed<'de>,
+    {
+        self.map.next_value_seed(seed)
+    }
 }
 
 impl Failure {
@@ -294,9 +358,9 @@ impl Failure {
     /// body without one (a proxy's page, a truncated answer) is `None`, and
     /// the answer is then classified by its status alone.
     pub fn decode(body: &[u8]) -> Option<Self> {
-        serde_json::from_slice::<Envelope>(body)
+        serde_json::from_slice::<FailureBody>(body)
             .ok()
-            .map(|envelope| envelope.error)
+            .map(|body| body.0.error)
     }
 
     /// What a client may conclude from this envelope. `applied: true` is no
@@ -370,5 +434,7 @@ pub(crate) const SHIPPED_PROTOCOLS: &[&str] = &[
     "74b2f8d079082cd82de8026d8988a1aa",
     "8126a1d80b1a61905f62ba4c702d55d8",
     "54d4f8158b9e426b61783f1855bc4f7b",
+    "1cc1d83077df7b214cacff9ce8f63be3",
+    // Protocol 17 tightens decoding alone.
     "1cc1d83077df7b214cacff9ce8f63be3",
 ];

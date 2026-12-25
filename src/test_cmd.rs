@@ -1377,6 +1377,30 @@ include_ignored = false
         }
     }
 
+    #[test]
+    fn no_match_counts_the_replacement_search_once() {
+        let console = &crate::output::ConsoleSession::new();
+        let dir = crate::test_scratch::SCRATCH.dir("test_cmd", "replacement_search");
+        let path = dir.join("suite");
+        std::fs::write(&path, b"suite").unwrap();
+        let mut harness = check_cmd::test_binary_for_tests("core", "test", "suite");
+        harness.executable = path.to_string_lossy().into_owned();
+        let sweep = PlannedSweep::from(crate::profile::SweepDecl {
+            label: "core".into(),
+            ..Default::default()
+        });
+        let prepared = ready_sweep(console, &sweep, &harness, &[]);
+        let mut fresh = ready_sweep(console, &sweep, &harness, &[]);
+        fresh.focused.as_mut().unwrap().searched = 2;
+        let mut searched = Searched::default();
+        let settled = Settled::Rebuilt(Box::new(fresh));
+        assert!(matches!(
+            settled.for_search(&prepared, &mut searched),
+            Ok(Some(_))
+        ));
+        assert_eq!(searched.describe(), " (2 harnesses searched in core)");
+    }
+
     /// Validation case: preparing every sweep up front must not let one
     /// sweep's build stand in for another's. Two feature sweeps share one
     /// `build_packages` executable path, so the second sweep's preparation
@@ -1734,6 +1758,9 @@ include_ignored = false
             evidence: Vec::new(),
             snapshot_error: None,
         };
+        let timeout = RunReport::timeout(Vec::new(), "lib", Some(&hung));
+        assert_eq!(timeout.failures[0].kind, FailureKind::Test);
+        assert_eq!(timeout.failures[0].what, "tests::hang");
         // The runner attributes both the resolved test's tracker expiry and
         // its invocation's wall expiry to the caller's name, even without a
         // start event.
@@ -1752,6 +1779,25 @@ include_ignored = false
             hung_test_tag(&shape, &hung).is_none(),
             "a suspect is not a verified name"
         );
+        let earlier = Failure {
+            kind: FailureKind::Test,
+            target: "lib".into(),
+            what: "tests::assertion".into(),
+            loc: Some("lib.rs:12".into()),
+            msg: Some("wrong value".into()),
+        };
+        let report = RunReport::timeout(vec![earlier], "lib", Some(&hung));
+        assert!(report.timed_out);
+        assert_eq!(report.failures.len(), 2);
+        assert_eq!(report.failures[1].kind, FailureKind::Harness);
+        let summary = format_repeat_summary(&[SweepReport {
+            sweep: 0,
+            label: None,
+            report: RunReport::merge(vec![report]),
+        }])
+        .join("\n");
+        assert!(summary.contains("tests::assertion: wrong value @ lib.rs:12"));
+        assert!(summary.contains("hung test exceeded 20s: suspect: tests::hang"));
         shape.ceilings = Ceilings::one_test(Duration::from_secs(20), "tests::hang");
         hung.reason = TimeoutReason::Idle;
         hung.attribution = Attribution::None;

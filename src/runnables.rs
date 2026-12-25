@@ -262,17 +262,22 @@ fn resolve_target<'a>(
         None => {
             // Bare-is-an-index: several candidates and no default is a
             // listing, not an error (the sync/service shape).
-            let mut msg = format!("{} runnable targets:\n", runnables.len());
-            for r in runnables {
-                msg.push_str(&index_line(r));
-                msg.push('\n');
-            }
+            let mut msg = target_index(runnables);
             msg.push_str("run one with `brokkr run <name>`, or set [bin] default");
             console.run_msg(msg.trim_end());
             return Ok(None);
         }
     };
     Ok(Some(target))
+}
+
+fn target_index(runnables: &[Runnable]) -> String {
+    let mut msg = format!("{} runnable targets:\n", runnables.len());
+    for target in runnables {
+        msg.push_str(&index_line(target));
+        msg.push('\n');
+    }
+    msg
 }
 
 fn unique_bin<'a>(discovered: &'a Discovered, name: &str) -> Result<&'a Runnable, DevError> {
@@ -647,7 +652,11 @@ pub fn cmd_build(
     feat: &BuildArgs,
 ) -> Result<PathBuf, DevError> {
     let discovered = discover(console, build_root, &worktree_env(console, build_root)?)?;
-    let Some(target) = resolve_target(console, &discovered, cfg, TargetName::Named(name))? else {
+    let Some(target) = resolve_target(console, &discovered, cfg, TargetName::Named(name))
+        .inspect_err(|_| {
+            console.run_msg(target_index(&discovered.runnables).trim_end());
+        })?
+    else {
         return Err(DevError::Refused(
             "no target chosen: name one (`brokkr build <name>`) or set [bin] default".into(),
         ));
@@ -1257,7 +1266,11 @@ pub fn cmd_install(
     // root's (`crate::build_info`).
     let mut stamps = Vec::with_capacity(selected.len());
     for package in &selected {
-        stamps.push(crate::build_info::sample(console, &package.package_dir)?);
+        stamps.push(crate::build_info::sample(
+            console,
+            &package.package_dir,
+            build_root,
+        )?);
     }
     let plan = crate::install_step::preflight(console, lock, steps, build_root)?;
 
@@ -1802,6 +1815,10 @@ mod tests {
             .map(|r| (r.name.as_str(), r.example))
             .collect();
         assert_eq!(names, [("app", false), ("demo", true)]);
+        let index = target_index(&d.runnables);
+        assert!(index.starts_with("2 runnable targets:\n"));
+        assert!(index.contains("demo"));
+        assert!(!index.contains("plugin"));
 
         let shared = resolve_target(console, &d, None, TargetName::Named(Some("app")))
             .unwrap()

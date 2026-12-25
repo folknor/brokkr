@@ -124,27 +124,6 @@ pub(crate) struct BuildRuntimeIndex {
 }
 
 impl BuildRuntimeIndex {
-    /// Fold another prebuild's stream in (package mode runs one prebuild per
-    /// package; their indexes union and identical facts are deduplicated).
-    pub(super) fn merge(&mut self, other: BuildRuntimeIndex) {
-        for (k, runs) in other.build_scripts {
-            let slot = self.build_scripts.entry(k).or_default();
-            for run in runs {
-                if !slot.contains(&run) {
-                    slot.push(run);
-                }
-            }
-        }
-        for (k, v) in other.bin_exes {
-            let slot = self.bin_exes.entry(k).or_default();
-            for pair in v {
-                if !slot.contains(&pair) {
-                    slot.push(pair);
-                }
-            }
-        }
-    }
-
     /// What the launch envelope is built from, as sorted lines a plan can
     /// hold and compare: every build script run's `out_dir`, a process-keyed
     /// hash of its `rustc-env` pairs and its link-search dirs, and every
@@ -378,6 +357,12 @@ impl ArtifactStream {
                     .iter()
                     .map(|p| {
                         p.split_once('=')
+                            .filter(|(kind, _)| {
+                                matches!(
+                                    *kind,
+                                    "native" | "dependency" | "crate" | "framework" | "all"
+                                )
+                            })
                             .map_or(p.as_str(), |(_, path)| path)
                             .to_owned()
                     })
@@ -666,7 +651,7 @@ mod artifacts_tests {
     #[test]
     fn artifact_stream_fills_the_runtime_index() {
         let stdout = concat!(
-            r#"{"reason":"build-script-executed","package_id":"path+file:///x/a#pkg-a@0.1.0","out_dir":"/t/build/pkg-a/out","env":[["GENERATED_ENDPOINT","svc"]],"linked_paths":["native=/t/build/pkg-a/out","/plain"]}"#,
+            r#"{"reason":"build-script-executed","package_id":"path+file:///x/a#pkg-a@0.1.0","out_dir":"/t/build/pkg-a/out","env":[["GENERATED_ENDPOINT","svc"]],"linked_paths":["native=/t/build/pkg-a/out","/plain/lib=v2","native=/plain/lib=v2","other=value"]}"#,
             "\n",
             r#"{"reason":"compiler-artifact","package_id":"path+file:///x/a#pkg-a@0.1.0","manifest_path":"/x/a/Cargo.toml","target":{"name":"servebin","kind":["bin"]},"profile":{"test":false},"executable":"/t/debug/servebin"}"#,
             "\n",
@@ -685,7 +670,15 @@ mod artifacts_tests {
             vec![("GENERATED_ENDPOINT".to_owned(), "svc".to_owned())]
         );
         // The `native=` prefix is stripped; a bare path passes through.
-        assert_eq!(bs.linked_paths, vec!["/t/build/pkg-a/out", "/plain"]);
+        assert_eq!(
+            bs.linked_paths,
+            vec![
+                "/t/build/pkg-a/out",
+                "/plain/lib=v2",
+                "/plain/lib=v2",
+                "other=value",
+            ]
+        );
         assert_eq!(
             index.bin_exes.get("path+file:///x/a#pkg-a@0.1.0").unwrap(),
             &vec![("servebin".to_owned(), "/t/debug/servebin".to_owned())]

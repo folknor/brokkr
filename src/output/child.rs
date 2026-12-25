@@ -692,12 +692,13 @@ pub(crate) type StdoutSink = Box<dyn FnMut(&[u8]) + Send>;
 /// A sink receives each chunk in place of capture. The capture path keeps
 /// up to `cap` bytes and continues reading after that bound.
 fn drain_stamped<R>(
+    stream: &'static str,
     pipe: R,
     start: Instant,
     last_output_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
     cap: usize,
     mut sink: Option<StdoutSink>,
-) -> Drain
+) -> std::io::Result<Drain>
 where
     R: std::io::Read + std::os::fd::AsRawFd + Send + 'static,
 {
@@ -709,7 +710,7 @@ where
         std::sync::Arc::clone(&cancel),
         std::sync::Arc::clone(&truncated),
     );
-    let handle = std::thread::spawn(move || {
+    let handle = crate::process::worker::start(stream, move || {
         let mut reader = pipe;
         let mut chunk = [0u8; 8192];
         loop {
@@ -736,13 +737,13 @@ where
             // Either drain may publish after the other has sampled a later time.
             last_output_ms.fetch_max(now, Ordering::Relaxed);
         }
-    });
-    Drain {
+    })?;
+    Ok(Drain {
         buf,
         cancel,
         truncated,
         handle,
-    }
+    })
 }
 
 struct Drain {
@@ -926,27 +927,32 @@ fn start_drains(
     options: ChildOptions,
     last_output_ms: &std::sync::Arc<std::sync::atomic::AtomicU64>,
     stdout_sink: Option<StdoutSink>,
-) -> (Option<Drain>, Option<Drain>) {
-    let stdout_thread = child.stdout.take().map(|pipe| {
-        drain_stamped(
+    drains: &mut [Option<Drain>; 2],
+) -> std::io::Result<()> {
+    // Publish each handle before attempting the next spawn.
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    if let Some(pipe) = stdout {
+        drains[0] = Some(drain_stamped(
+            "stdout",
             pipe,
             start,
             std::sync::Arc::clone(last_output_ms),
             options.capture_cap.stdout,
             stdout_sink,
-        )
-    });
-    let stderr_thread = child.stderr.take().map(|pipe| {
-        drain_stamped(
+        )?);
+    }
+    if let Some(pipe) = stderr {
+        drains[1] = Some(drain_stamped(
+            "stderr",
             pipe,
             start,
             std::sync::Arc::clone(last_output_ms),
             options.capture_cap.stderr,
             None,
-        )
-    });
-
-    (stdout_thread, stderr_thread)
+        )?);
+    }
+    Ok(())
 }
 
 /// Why the supervisor is observing: its scheduled tick, or the child's exit
@@ -1007,8 +1013,6 @@ pub(crate) fn supervise_child_with_stdout(
     use std::sync::atomic::AtomicU64;
 
     let last_output_ms = Arc::new(AtomicU64::new(0));
-    let (stdout_thread, stderr_thread) =
-        start_drains(&mut child, start, options, &last_output_ms, stdout_sink);
 
     // An unrepresentable deadline includes the Duration::MAX sentinel used
     // by callers that leave the wall bound to an outer watchdog.
@@ -1052,10 +1056,30 @@ pub(crate) fn supervise_child_with_stdout(
     let mut keep_group_leader = options.cleanup_group_on_exit;
     let mut stop_forwarded = false;
 
-    #[allow(unused_assignments)] // every ending path stamps its observation time
-    let mut child_elapsed = None;
+    let child_elapsed;
     let mut next_tick = Instant::now();
+    let mut drains = [None, None];
+    let mut setup_error = start_drains(
+        &mut child,
+        start,
+        options,
+        &last_output_ms,
+        stdout_sink,
+        &mut drains,
+    )
+    .err();
     let ending = loop {
+        if let Some(error) = setup_error.take() {
+            let failure = child_wait::wait_error("start pipe reader", child_pid, error);
+            let ending = kill_and_reap(
+                console,
+                &mut child,
+                (isolation, group_fd.as_ref()),
+                Ending::WaitFailed(failure),
+            );
+            child_elapsed = RunEnd::now(start);
+            break Some(ending);
+        }
         let wake = if exit_at.is_some() {
             Wake::Exit
         } else {
@@ -1074,7 +1098,7 @@ pub(crate) fn supervise_child_with_stdout(
                 expired(),
                 marker,
             );
-            child_elapsed = Some(RunEnd::now(start));
+            child_elapsed = RunEnd::now(start);
             break Some(ending);
         }
 
@@ -1092,7 +1116,7 @@ pub(crate) fn supervise_child_with_stdout(
                 &options,
                 Ending::Interrupted,
             );
-            child_elapsed = Some(RunEnd::now(start));
+            child_elapsed = RunEnd::now(start);
             break Some(ending);
         }
 
@@ -1103,7 +1127,7 @@ pub(crate) fn supervise_child_with_stdout(
         let (operation, waited) = if keep_group_leader {
             match leader_exited(child_pid) {
                 Ok(true) => {
-                    child_elapsed = Some(exit_at.take().unwrap_or_else(|| RunEnd::now(start)));
+                    child_elapsed = RunEnd::now(start);
                     break None;
                 }
                 Ok(false) => ("waitid", Ok(None)),
@@ -1129,7 +1153,7 @@ pub(crate) fn supervise_child_with_stdout(
         };
         match waited {
             Ok(Some(status)) => {
-                child_elapsed = Some(exit_at.take().unwrap_or_else(|| RunEnd::now(start)));
+                child_elapsed = RunEnd::now(start);
                 break Some(Ending::from_exit_status(&status));
             }
             Ok(None) => {
@@ -1141,7 +1165,7 @@ pub(crate) fn supervise_child_with_stdout(
                         (isolation, group_fd.as_ref()),
                         Ending::Deadline(duration),
                     );
-                    child_elapsed = Some(RunEnd::now(start));
+                    child_elapsed = RunEnd::now(start);
                     break Some(ending);
                 }
             }
@@ -1154,7 +1178,7 @@ pub(crate) fn supervise_child_with_stdout(
                     operation,
                     error,
                 );
-                child_elapsed = Some(RunEnd::now(start));
+                child_elapsed = RunEnd::now(start);
                 break Some(ending);
             }
         }
@@ -1176,8 +1200,7 @@ pub(crate) fn supervise_child_with_stdout(
     } else {
         options.drain_grace
     };
-    let [stdout, stderr] =
-        settle_drains(console, [stdout_thread, stderr_thread], label, drain_grace);
+    let [stdout, stderr] = settle_drains(console, drains, label, drain_grace);
     let ending = ending.unwrap_or_else(|| {
         // Preserve the evaluator's drain grace and incomplete-output verdict.
         // Killing pipe holders first could make an incomplete value look valid.
@@ -1188,11 +1211,11 @@ pub(crate) fn supervise_child_with_stdout(
     if options.cleanup_group_on_exit
         && !keep_group_leader
         && matches!(ending, Ending::Exited(_) | Ending::Signalled(_))
-        && let Some(fd) = &group_fd
     {
-        signal_reaped_group(console, child_pid, fd);
+        child_wait::kill_reaped_group(console, child_pid, group_fd.as_ref());
     }
-    let end = child_elapsed.unwrap_or_else(|| RunEnd::now(start));
+    // The observer can change the ending, but the exit wake already fixed both clocks.
+    let end = exit_at.unwrap_or(child_elapsed);
     SupervisedChild {
         ending,
         stdout: stdout.bytes,
@@ -1533,13 +1556,12 @@ fn finish_wait_failure(
             return Ending::WaitFailed(failure);
         }
     } else if isolation.is_process_group()
-        && let Some(fd) = pidfd
         && (observed_child || retried.as_ref().is_some_and(Result::is_ok))
     {
         // A successful child wait after pidfd_open establishes ownership.
         // With no such evidence, an inherited auto-reap disposition could
         // have recycled the PID before the open, even to another own child.
-        signal_reaped_group(console, pid, fd);
+        child_wait::kill_reaped_group(console, pid, pidfd);
     }
     Ending::WaitFailed(original)
 }
@@ -1643,14 +1665,6 @@ fn signal_owned_group(
         signal,
         crate::process::pidfd::signal_owned_group(pid, pidfd, signal),
     );
-}
-
-fn signal_reaped_group(console: &ConsoleSession, pid: u32, fd: &std::os::fd::OwnedFd) {
-    use crate::process::pidfd::{self, GroupDelivery};
-    let result = pidfd::signal_group(fd, libc::SIGKILL)
-        .map(|delivery| matches!(delivery, GroupDelivery::Sent))
-        .map_err(std::io::Error::from_raw_os_error);
-    child_wait::report_signal(console, "process group", pid, libc::SIGKILL, result);
 }
 
 /// How a supervisor reaches its child's group: the isolation it was spawned
@@ -2611,6 +2625,80 @@ mod tests {
     }
 
     #[test]
+    fn reader_refusal_reaps_the_child_even_after_stdout_started() {
+        let console = &crate::output::ConsoleSession::new();
+        // Readers start stdout first: refuse the first, then the second.
+        for started in [0, 1] {
+            let child = spawn_captured_unsetting(
+                console,
+                "/bin/sleep",
+                &["30"],
+                cwd(),
+                &[],
+                &[],
+                ChildIsolation::Inherit,
+                SpawnProfile::Plain,
+            )
+            .expect("spawn sleep");
+            let pid = child.id();
+            crate::process::worker::REFUSE_AFTER.set(Some(started));
+            let run = supervise_child(
+                console,
+                child,
+                "sleep",
+                Instant::now(),
+                ChildLimit::None,
+                ChildIsolation::Inherit,
+                ChildOptions::DEFAULT,
+                |_| panic!("observer ran after reader refusal"),
+            );
+            assert_eq!(crate::process::worker::REFUSE_AFTER.take(), None);
+            assert!(matches!(
+                run.ending,
+                Ending::WaitFailed(WaitFailure::Syscall {
+                    operation: "start pipe reader",
+                    ..
+                })
+            ));
+            assert_eq!(
+                leader_exited(pid)
+                    .expect_err("already reaped")
+                    .raw_os_error(),
+                Some(libc::ECHILD)
+            );
+        }
+    }
+
+    #[test]
+    fn exit_marker_keeps_the_time_before_the_observer() {
+        let console = &crate::output::ConsoleSession::new();
+        let mut command = crate::process::spawn::ChildPolicy::plain_command("/bin/sleep");
+        command.arg("0.05");
+        let child = crate::process::spawn::spawn(console, command, None).expect("spawn sleep");
+        let start = Instant::now();
+        let mut observed = None;
+        let run = supervise_child(
+            console,
+            child,
+            "sleep",
+            start,
+            ChildLimit::None,
+            ChildIsolation::Inherit,
+            ChildOptions::DEFAULT,
+            |wake| {
+                if wake == Wake::Exit {
+                    observed = Some(start.elapsed());
+                    std::thread::sleep(Duration::from_millis(20));
+                    return Some("done".into());
+                }
+                None
+            },
+        );
+        assert!(matches!(run.ending, Ending::StopMarker(_)));
+        assert!(run.elapsed <= observed.expect("exit wake"));
+    }
+
+    #[test]
     fn the_wall_is_the_exit_not_the_tick_that_reaps_it() {
         let console = &crate::output::ConsoleSession::new();
         // A 60 s tick: on the old grid the wall would be 60 s; the pidfd
@@ -2746,12 +2834,14 @@ mod tests {
         let (faulty, peer) = UnixStream::pair().expect("socket pair");
         drop(peer);
         let drain = drain_stamped(
+            "stderr",
             FaultingReader(faulty, Some(b"DONE\n")),
             Instant::now(),
             Default::default(),
             1024,
             None,
-        );
+        )
+        .expect("start reader");
         let drains = settle_drains(
             console,
             [None, Some(drain)],

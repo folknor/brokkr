@@ -42,6 +42,10 @@ pub(crate) struct LaneEnv {
     pub(crate) target: Option<crate::target_platform::SweepTarget>,
     /// The lint placement for this environment, from the build's own decision.
     pub(crate) allow_placement: Option<TestAllowPlacement>,
+    /// What an engine lane's engine runs host binaries under, set once that
+    /// lane is assembled (`PreparedLane::from_nextest`). brokkr's own listing
+    /// of the lane's policy universe goes through it too.
+    pub(crate) host_wrapper: Option<super::super::direct_runtime::HostWrapper>,
 }
 
 impl LaneEnv {
@@ -183,6 +187,7 @@ pub(crate) fn lane_env(
         chain: std::sync::Arc::new(chain),
         target,
         allow_placement,
+        host_wrapper: None,
     })
 }
 

@@ -46,56 +46,6 @@ them after parsing. Keep the retirement notice and the raw section. Test
 the actual startup sequence with separate stdout and stderr captures. A
 test of `reserves_stdout` alone cannot see this ordering failure.
 
-## CFG-004 - Serve skips live tree policy for a configured peer under --commit
-
-Reported from: config-cli, run-serve-stack.
-
-`docs/commands/serve.md` promises the same configured program resolution as
-run. The config reference promises pin suppression and rustflag edits on
-the tree Cargo uses. Take a checkout with a pinned toolchain and two bins.
-
-```toml
-project = "demo"
-disable_toolchain = true
-[program.api]
-bin = "server"
-with = ["helper"]
-```
-
-Compare `brokkr serve --commit HEAD api` with the same invocation adding
-`--with helper`. The peer is live in both, since neither supplies
-`--with-commit`. The explicit matching peer is accepted by
-`RunRequest::resolve_parts`.
-
-Dispatch resolves only `Command::Run` before deciding whether to call
-`lock.edit_tree` for the live build root. For serve,
-`src/cli/visibility.rs::CommandSpec::uses_worktree` sees a commit and a
-missing CLI `program.with` and returns true. Dispatch skips the live edit.
-It resolves the program later in the serve arm, where the configured peer
-finally appears. In `ProgramTrees::with_build_roots`, the peer's
-`with_root(None)` passes the live root straight through. Only the outer
-commit goes through `context::with_worktree` and gets its own edit.
-`build_peer` now runs with the live pin still in place. It can fail on an
-unavailable toolchain or compile with different flags. Spelling out the
-identical peer makes the early decision false and changes that outcome.
-A peer selected by `command.SUB` has the same issue.
-
-Resolve both start modes once before lock policy selection, reuse the
-resolved request for launch and apply `uses_worktree_only` to its actual
-peer list. Test implicit, explicit, subcommand-selected and cleared peers,
-including both commits supplied. Observe both trees during the build and
-restoration after failure.
-
-From run-serve-stack:
-
-**High for mixed builds.** `docs/brokkr.toml.md` promises toolchain disabling and rustflag filtering in the tree Cargo uses. The program and peer choose commits independently.
-
-Let `[program.api]` select a bin and `with = ["worker"]`. With `serve api --commit REF` and no explicit peer flags, the server is historical and the worker is live. Dispatch resolves programs early only for `run`. For serve, `CommandSpec::uses_worktree` in `src/cli/visibility.rs` sees a commit and no CLI `with`, declares the invocation entirely historical, and dispatch skips the live `lock.edit_tree`.
-
-Later `RunRequest::resolve_parts` adds the configured peer. `ProgramTrees::with_build_roots` calls `with_root(None)` for it, which directly uses the live tree. Only the historical checkout receives an edit. The worker can use the disabled toolchain pin or flags the project explicitly strips. Spelling the same peer explicitly changes the result. A peer selected by `command.SUB` has the same problem.
-
-Resolve the serve request before selecting tree policy and reuse `uses_worktree_only` on that request. Compare implicit and explicit peers, including a subcommand that adds or clears the peer.
-
 ## CFG-005 - A comma in profiling features lets instrumented timing runs pass
 
 Reported from: config-cli.

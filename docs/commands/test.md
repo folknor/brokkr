@@ -379,8 +379,9 @@ or Ctrl-C exits 130 (`brokkr man hygiene`).
   per-test tracker's clock, from libtest's start event to its result, with
   the build excluded. It prints however the run ended, failed or stopped
   included. A test killed at its cap is listed with the time it had run,
-  marked `killed at the ... cap, did not finish`. Under several sweeps, or
-  `-N`, each line names its sweep, and run. With `--timeout`, this finds
+  marked `killed at the ... cap, did not finish`, or `over the ... cap` when
+  brokkr could not confirm a kill, such as when the harness had already
+  exited. Under several sweeps, or `-N`, each line names its sweep, and run. With `--timeout`, this finds
   every test over the standard cap: `brokkr test -p foo --timeout 280
   --timings some_module::`.
 

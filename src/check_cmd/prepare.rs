@@ -213,8 +213,8 @@ pub(crate) struct PreparedLane {
     /// The sweep's `exclude_tests`, removed after `target_filters` narrowed:
     /// the re-verification must hold the same binaries out.
     pub(crate) target_exclusions: Vec<crate::profile::TargetName>,
-    /// The direct-execution lanes' launch envelope.
-    pub(crate) runtime: Option<DirectRuntime>,
+    /// Each Cargo invocation supplies its own launch environment.
+    runtimes: HashMap<Option<String>, DirectRuntime>,
     pub(crate) nextest: Option<NextestPrepared>,
     /// Forwarded cargo options for repro lines. Target selectors are replaced
     /// by the binary's selector, and TESTNAME is in the harness argv.
@@ -227,11 +227,10 @@ pub(crate) struct PreparedLane {
     /// Prepared in the `prepare` phase: verify the artifacts again before
     /// running, since other lanes have built since.
     pub(crate) verify: bool,
-    /// The runtime index's fingerprint ([`BuildRuntimeIndex::fingerprint`])
-    /// the launch envelope was built from, on the lanes that execute binaries
-    /// directly or through the shim. The lane's re-verification compares a
-    /// fresh one, so a launch envelope built from facts that no longer hold
-    /// is caught, not used.
+    /// The fingerprint of a nextest lane's one runtime index
+    /// ([`BuildRuntimeIndex::fingerprint`]), compared with a fresh build's
+    /// when the lane is re-verified. Libtest lanes keep theirs per resolution
+    /// in [`Self::resolution_fingerprints`].
     pub(crate) runtime_fingerprint: Option<Vec<String>>,
     /// The executables the lane's `build_packages` pre-builds produced, by
     /// package, target, path and content ([`super::support::support_fingerprint`]), hashed
@@ -246,7 +245,7 @@ pub(crate) struct PreparedLane {
     /// build finishes, rather than reusing the plan's strings as evidence.
     pub(crate) support: Vec<SupportArtifact>,
     /// Per cargo resolution, the fingerprint of that resolution's own runtime
-    /// index (a serial lane's): each resolution is its own `cargo test`, whose
+    /// index: each resolution is its own `cargo test`, whose
     /// build stream carries only its own facts.
     pub(crate) resolution_fingerprints: HashMap<Option<String>, Vec<String>>,
     /// The cargo resolutions that must each present a rustdoc stream for this
@@ -316,6 +315,7 @@ impl PreparedLane {
     /// what its re-verification holds the build to.
     pub(super) fn from_nextest(env: &LaneEnv, sweep: &PlannedSweep, lane: NextestAssembly) -> Self {
         let mut prepared = Self::bare(env.clone());
+        prepared.env.host_wrapper = lane.engine.host_wrapper();
         prepared.runtime_fingerprint = lane.runtime_fingerprint;
         // The prepared set left the excluded binaries out; the re-verification
         // must too, or a rebuild reads them as artifacts the plan never held.
@@ -354,7 +354,7 @@ impl PreparedLane {
             resolutions: Vec::new(),
             target_filters: Vec::new(),
             target_exclusions: Vec::new(),
-            runtime: None,
+            runtimes: HashMap::new(),
             nextest: None,
             cargo_extra: Vec::new(),
             libtest_extra: Vec::new(),
@@ -378,6 +378,17 @@ impl PreparedLane {
             unavailable: Some(reason),
             ..Self::bare(env)
         }
+    }
+
+    pub(super) fn runtime_for(
+        &self,
+        resolution: &Option<String>,
+    ) -> Result<&DirectRuntime, DevError> {
+        self.runtimes.get(resolution).ok_or_else(|| {
+            DevError::Internal(format!(
+                "missing launch environment for resolution {resolution:?}"
+            ))
+        })
     }
 
     /// The executable path -> unit index of one resolution: how a harness's
@@ -746,11 +757,37 @@ impl ShapeBuild {
 /// `(resolution, selection, binaries)` per cargo resolution of a lane.
 type BuiltResolutions = Vec<(Option<String>, Vec<String>, Vec<TestBinary>)>;
 
-/// The libtest lanes' build: every resolution, and the merged runtime index.
+/// Fingerprint after all builds and before listing. Only file contents and
+/// lane settings are shared across independent Cargo invocations.
+fn prepare_runtimes(
+    console: &ConsoleSession,
+    inputs: &LaneInputs<'_>,
+    prepared: &mut PreparedLane,
+    by_resolution: Vec<(Option<String>, BuildRuntimeIndex)>,
+    digests: Digests<'_>,
+) -> Result<(), DevError> {
+    let env = &prepared.env;
+    let env_refs = env.refs();
+    prepared.resolution_fingerprints =
+        verify::resolution_fingerprints(&by_resolution, digests, HashSite::RuntimeIndex)?;
+    let base = DirectRuntime::load_with_config(
+        console,
+        inputs.project_root,
+        &env_refs,
+        BuildRuntimeIndex::default(),
+        env.launch_config.clone(),
+        env.target.clone(),
+        env.chain.files()?,
+    )?;
+    for (resolution, index) in by_resolution {
+        prepared.runtimes.insert(resolution, base.with_index(index));
+    }
+    Ok(())
+}
+
+/// The libtest lanes' build: every resolution, with its own runtime index.
 pub(crate) struct CargoBuilt {
     built: BuiltResolutions,
-    index: BuildRuntimeIndex,
-    /// Each resolution's own runtime index, before the merge.
     by_resolution: Vec<(Option<String>, BuildRuntimeIndex)>,
 }
 
@@ -761,7 +798,9 @@ impl CargoBuilt {
             .iter()
             .flat_map(|(_, _, bins)| bins.iter().map(|b| b.executable.clone()))
             .collect();
-        out.extend(self.index.bin_exe_paths());
+        for (_, index) in &self.by_resolution {
+            out.extend(index.bin_exe_paths());
+        }
         out
     }
 }
@@ -780,7 +819,6 @@ fn build_resolutions(
     selections: Vec<Option<Vec<String>>>,
 ) -> Result<CargoBuilt, DevError> {
     let mut built: BuiltResolutions = Vec::new();
-    let mut index = BuildRuntimeIndex::default();
     let mut by_resolution = Vec::new();
     // Under package mode one prebuild PER PACKAGE, never a batched multi-`-p`:
     // the batched graph is observably not the N independent resolutions the
@@ -797,13 +835,11 @@ fn build_resolutions(
             inputs.commands,
             warn.map(|sweep| (sweep, inputs.owners)),
         )?;
-        by_resolution.push((run.resolution.clone(), idx.clone()));
-        index.merge(idx);
+        by_resolution.push((run.resolution.clone(), idx));
         built.push((run.resolution.clone(), selection, binaries));
     }
     Ok(CargoBuilt {
         built,
-        index,
         by_resolution,
     })
 }
@@ -917,40 +953,10 @@ fn prepare_serial(
     };
     let CargoBuilt {
         built,
-        index,
         by_resolution,
     } = built;
-    // The merged index and every resolution's are fingerprinted together,
-    // after every resolution was built and before anything is listed: one
-    // observation, so a bin shared between indexes is read once.
-    let mut memo: HashMap<String, String> = HashMap::new();
-    let mut digest = |exe: &str| -> Result<String, DevError> {
-        if let Some(h) = memo.get(exe) {
-            return Ok(h.clone());
-        }
-        let h = digests.of(exe, HashSite::RuntimeIndex)?;
-        memo.insert(exe.to_owned(), h.clone());
-        Ok(h)
-    };
-    let fingerprint = Some(index.fingerprint_with(&mut digest)?);
-    let mut resolution_fingerprints = HashMap::new();
-    for (resolution, index) in &by_resolution {
-        resolution_fingerprints.insert(resolution.clone(), index.fingerprint_with(&mut digest)?);
-    }
-    let runtime = DirectRuntime::load_with_config(
-        console,
-        inputs.project_root,
-        &env_refs,
-        index,
-        env.launch_config.clone(),
-        env.target.clone(),
-        env.chain.files()?,
-    )?;
     let mut prepared = PreparedLane::bare(env.clone());
-    prepared.runtime_fingerprint = fingerprint;
-    prepared
-        .resolution_fingerprints
-        .extend(resolution_fingerprints);
+    prepare_runtimes(console, inputs, &mut prepared, by_resolution, digests)?;
     prepared.doc_required = doc_required;
     prepared.include_ignored = lane_runs_ignored(sweep, libtest_extra);
     prepared.libtest_extra = libtest_extra.to_vec();
@@ -973,7 +979,7 @@ fn prepare_serial(
         libtest_extra,
         target_filters: &prepared.target_filters,
         env_refs: &env_refs,
-        runtime: &runtime,
+        runtime: &|resolution| prepared.runtime_for(resolution),
         existence: wants_existence(inputs.certifying, sweep, libtest_extra) && !runs_doctests,
         digests,
     };
@@ -984,7 +990,6 @@ fn prepare_serial(
     };
     let listed = list_resolutions(console, &request, policy, built)?;
     prepared.record_listing(listed);
-    prepared.runtime = Some(runtime);
     Ok(prepared)
 }
 
@@ -1088,20 +1093,12 @@ fn prepare_direct(
             Digests::READ,
         ),
     };
-    let CargoBuilt { built, index, .. } = built;
-    let fingerprint =
-        Some(index.fingerprint_with(&mut |exe| digests.of(exe, HashSite::RuntimeIndex))?);
-    let runtime = DirectRuntime::load_with_config(
-        console,
-        inputs.project_root,
-        &env_refs,
-        index,
-        env.launch_config.clone(),
-        env.target.clone(),
-        env.chain.files()?,
-    )?;
+    let CargoBuilt {
+        built,
+        by_resolution,
+    } = built;
     let mut prepared = PreparedLane::bare(env.clone());
-    prepared.runtime_fingerprint = fingerprint;
+    prepare_runtimes(console, inputs, &mut prepared, by_resolution, digests)?;
     prepared.include_ignored = lane_runs_ignored(sweep, &libtest_extra);
     // The sweep's own target selectors UNION with any the caller supplied,
     // matching cargo's semantics for repeated selection flags. Under package
@@ -1124,13 +1121,12 @@ fn prepare_direct(
         libtest_extra: &libtest_extra,
         target_filters: &prepared.target_filters,
         env_refs: &env_refs,
-        runtime: &runtime,
+        runtime: &|resolution| prepared.runtime_for(resolution),
         existence: wants_existence(inputs.certifying, sweep, &libtest_extra),
         digests,
     };
     let listed = list_resolutions(console, &request, ListingPolicy::Direct, built)?;
     prepared.record_listing(listed);
-    prepared.runtime = Some(runtime);
     Ok(prepared)
 }
 

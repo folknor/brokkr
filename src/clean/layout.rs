@@ -23,6 +23,10 @@ const SELF_IGNORE_NAME: &str = ".gitignore";
 /// The state directory's own `.gitignore`: everything in it, itself included.
 const SELF_IGNORE: &[u8] = b"# Written by brokkr: per-host state.\n*\n";
 
+/// The build ledger's directory, for [`ProjectState::build_ledger_dir`] and
+/// for a build handed only the executable store it sits beside.
+pub(crate) const BUILD_LEDGER_NAME: &str = "build-ledger";
+
 /// The snapshot writer prunes to this count after a successful capture.
 pub(crate) const TEST_HUNG_SNAPSHOTS_KEPT: usize = 16;
 
@@ -50,6 +54,11 @@ impl ProjectState {
         Self {
             root: project_root.join(PROJECT_STATE_DIR),
         }
+    }
+
+    /// What each build recipe last compiled from (`crate::build_ledger`).
+    pub(crate) fn build_ledger_dir(&self) -> PathBuf {
+        self.root.join(BUILD_LEDGER_NAME)
     }
 
     pub(crate) fn root(&self) -> &Path {

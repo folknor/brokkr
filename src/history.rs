@@ -617,19 +617,76 @@ pub(crate) fn redact_secret_argv(argv: &[String]) -> Vec<String> {
             continue;
         }
         if let Some((name, _)) = arg.split_once('=')
+            && !name.contains("://")
             && sensitive_name(name)
         {
             redacted.push(format!("{name}=<redacted>"));
             continue;
         }
-        if arg.starts_with('-') && arg.len() > 1 && sensitive_name(arg) {
+        if arg.starts_with('-')
+            && arg.len() > 1
+            && !arg.contains('=')
+            && !arg.contains("://")
+            && sensitive_name(arg)
+        {
             redacted.push(arg.clone());
             next_secret = true;
             continue;
         }
-        redacted.push(redact_url_credentials(arg));
+        redacted.push(if is_header_line(arg) {
+            redact_header(arg)
+        } else {
+            redact_url_credentials(arg)
+        });
     }
     redacted
+}
+
+/// Whether a bare argument is an HTTP header line, `Name: value`. The space
+/// is what tells it from a test path such as `auth::login` or an image such
+/// as `session:latest`, which name no credential.
+fn is_header_line(arg: &str) -> bool {
+    arg.split_once(':').is_some_and(|(name, value)| {
+        !name.is_empty()
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && value.starts_with([' ', '\t'])
+    })
+}
+
+/// Render diagnostic words only after consuming flag values as whole arguments.
+pub(crate) fn diagnostic_argv(argv: &[String]) -> String {
+    render_argv(argv, crate::startup::var("HOME").as_deref())
+}
+
+/// [`diagnostic_argv`] over the NUL-terminated words of a `/proc` command
+/// line, with invalid UTF-8 replaced.
+pub(crate) fn diagnostic_cmdline(raw: &[u8]) -> String {
+    let argv: Vec<String> = raw
+        .strip_suffix(&[0])
+        .unwrap_or(raw)
+        .split(|byte| *byte == 0)
+        .map(|word| String::from_utf8_lossy(word).into_owned())
+        .collect();
+    diagnostic_argv(&argv)
+}
+
+fn render_argv(argv: &[String], home: Option<&str>) -> String {
+    redact_secret_argv(argv)
+        .iter()
+        .map(|word| {
+            let text = redact_text(word, home);
+            if text.is_empty()
+                || text.contains(['"', '\\', '\''])
+                || text.contains(char::is_whitespace)
+                || text.contains(char::is_control)
+            {
+                format!("{text:?}")
+            } else {
+                text
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn redact_assignment(value: &str) -> String {
@@ -652,7 +709,14 @@ fn redact_header(value: &str) -> String {
 fn sensitive_name(name: &str) -> bool {
     let mut normalized = String::with_capacity(name.len());
     let chars: Vec<char> = name.trim().trim_start_matches('-').chars().collect();
+    let mut uppercase_run: usize = 0;
     for (index, ch) in chars.iter().copied().enumerate() {
+        let preceding = uppercase_run;
+        uppercase_run = if ch.is_ascii_uppercase() {
+            preceding + 1
+        } else {
+            0
+        };
         if !ch.is_ascii_alphanumeric() {
             if !normalized.is_empty() && !normalized.ends_with('_') {
                 normalized.push('_');
@@ -662,14 +726,9 @@ fn sensitive_name(name: &str) -> bool {
         if ch.is_ascii_uppercase() && !normalized.is_empty() {
             let previous = chars[index - 1];
             let next_is_lower = chars.get(index + 1).is_some_and(char::is_ascii_lowercase);
-            let uppercase_run = chars[..index]
-                .iter()
-                .rev()
-                .take_while(|previous| previous.is_ascii_uppercase())
-                .count();
             if previous.is_ascii_lowercase()
                 || previous.is_ascii_digit()
-                || (previous.is_ascii_uppercase() && next_is_lower && uppercase_run > 1)
+                || (previous.is_ascii_uppercase() && next_is_lower && preceding > 1)
             {
                 normalized.push('_');
             }
@@ -719,16 +778,21 @@ fn sensitive_name(name: &str) -> bool {
 /// credential-named flag, and a credential-named field's value when assigned
 /// with `=` or given as a quoted string after `:`.
 pub(crate) fn redact_secret_text(text: &str) -> String {
+    redact_text(text, crate::startup::var("HOME").as_deref())
+}
+
+fn redact_text(text: &str, home: Option<&str>) -> String {
     static URL_RE: LazyLock<Option<Regex>> =
         LazyLock::new(|| Regex::new(r#"(?i)[a-z][a-z0-9+.-]*://[^\s"'<>]+"#).ok());
     static BEARER_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
         Regex::new(r"(?i)\b(?P<kind>bearer|basic)(?P<space>\s+)[A-Za-z0-9._~+/=-]{16,}").ok()
     });
-    static FIELD_VALUE_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
-        Regex::new(
-            r#"(?i)(?P<key>[a-z0-9][a-z0-9_.-]*)["']?(?:\s*=\s*(?P<value>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)|\s*:\s*(?P<qvalue>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'))"#,
-        )
-        .ok()
+    static FIELD_VALUE_RE: LazyLock<Option<(Regex, Regex)>> = LazyLock::new(|| {
+        let key =
+            Regex::new(r#"(?i)(?P<key>[a-z0-9][a-z0-9_.-]*)["']?\s*(?P<sep>[=:])\s*"#).ok()?;
+        let value =
+            Regex::new(r#"^(?:(?P<quoted>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|[^\s,;]+)"#).ok()?;
+        Some((key, value))
     });
     static HEADER_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
         Regex::new(
@@ -756,10 +820,8 @@ pub(crate) fn redact_secret_text(text: &str) -> String {
     let mut rendered = text.to_owned();
     // Only an absolute UTF-8 home is replaced: this is a text substitution,
     // and a relative spelling such as `h` would rewrite unrelated text.
-    if let Some(home) = crate::startup::var("HOME")
-        .filter(|home| !home.is_empty() && std::path::Path::new(home).is_absolute())
-    {
-        rendered = rendered.replace(&home, "~");
+    if let Some(home) = home.filter(|path| Path::new(path).is_absolute()) {
+        rendered = rendered.replace(home, "~");
     }
 
     rendered
@@ -767,7 +829,7 @@ pub(crate) fn redact_secret_text(text: &str) -> String {
         .map(|line| {
             let urls_redacted = url_re
                 .replace_all(line, |captures: &regex::Captures<'_>| {
-                    redact_url_credentials(&captures[0])
+                    redact_url_word(&captures[0])
                 })
                 .into_owned();
             let bearer_redacted = bearer_re
@@ -877,20 +939,32 @@ fn shell_token_spans(line: &str) -> Vec<(usize, usize)> {
     spans
 }
 
-fn redact_secret_fields(line: &str, field_re: &Regex) -> String {
+fn redact_secret_fields(line: &str, patterns: &(Regex, Regex)) -> String {
     let mut rendered = String::with_capacity(line.len());
     let mut copied_until = 0;
-    for captures in field_re.captures_iter(line) {
+    let (field_re, value_re) = patterns;
+    let mut cursor = 0;
+    while let Some(captures) = field_re.captures_at(line, cursor) {
+        let Some(prefix) = captures.get(0) else {
+            break;
+        };
+        cursor = prefix.end();
         let Some(key) = captures.name("key") else {
             continue;
         };
         if !sensitive_name(key.as_str()) {
             continue;
         }
-        let Some(value) = captures.name("value").or_else(|| captures.name("qvalue")) else {
+        let Some(found) = value_re.captures(&line[cursor..]) else {
             continue;
         };
-        rendered.push_str(&line[copied_until..value.start()]);
+        if &captures["sep"] == ":" && found.name("quoted").is_none() {
+            continue;
+        }
+        let Some(value) = found.get(0) else {
+            continue;
+        };
+        rendered.push_str(&line[copied_until..cursor]);
         let value_text = value.as_str();
         if let Some(quote) = value_text.chars().next().filter(|ch| {
             (*ch == '"' || *ch == '\'') && value_text.len() > 1 && value_text.ends_with(*ch)
@@ -901,7 +975,16 @@ fn redact_secret_fields(line: &str, field_re: &Regex) -> String {
         } else {
             rendered.push_str("<redacted>");
         }
-        copied_until = value.end();
+        cursor += value.end();
+        // A nested unquoted assignment can end at its enclosing field's quote.
+        if let Some(quote) = line[..key.start()].chars().next_back()
+            && matches!(quote, '"' | '\'')
+            && value_text.ends_with(quote)
+            && found.name("quoted").is_none()
+        {
+            cursor -= 1;
+        }
+        copied_until = cursor;
     }
 
     if copied_until == 0 {
@@ -924,6 +1007,33 @@ pub(crate) fn redact_env_value(name: &str, value: &str) -> String {
 }
 
 fn redact_url_credentials(value: &str) -> String {
+    value
+        .split_inclusive(char::is_whitespace)
+        .map(|piece| {
+            // A redacted final parameter must not take the separator with it.
+            let word = piece.trim_end();
+            format!("{}{}", redact_url_word(word), &piece[word.len()..])
+        })
+        .collect()
+}
+
+/// Where a later URL of a list written without spaces (`URL,URL`) begins. A
+/// `?` or `#` before it makes the rest one of the first URL's parameters.
+fn next_listed_url(value: &str) -> Option<usize> {
+    value.match_indices("://").find_map(|(at, _)| {
+        let start = value[..at]
+            .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+            .len();
+        let before = &value[..start];
+        (before.ends_with([',', ';', '|']) && !before.contains(['?', '#'])).then_some(start)
+    })
+}
+
+fn redact_url_word(value: &str) -> String {
+    if let Some(start) = next_listed_url(value) {
+        let (first, others) = value.split_at(start);
+        return format!("{}{}", redact_url_word(first), redact_url_word(others));
+    }
     let Some((scheme, rest)) = value.split_once("://") else {
         return value.to_owned();
     };
@@ -949,7 +1059,8 @@ fn redact_url_parameters(tail: &str) -> String {
                 .split('&')
                 .map(|field| match field.split_once('=') {
                     Some((name, _)) if sensitive_name(name) => format!("{name}=<redacted>"),
-                    _ => field.to_owned(),
+                    // A parameter can hold a URL of its own.
+                    _ => redact_url_word(field),
                 })
                 .collect::<Vec<_>>()
                 .join("&"),
@@ -1062,6 +1173,99 @@ mod tests {
         clippy::useless_vec
     )]
     use super::*;
+
+    #[test]
+    fn stored_urls_scrub_each_authority_and_query() {
+        let plain = "https://host/path?mode=fast";
+        let url = "https://example-user:sample@host/path?token=value";
+        let argv = vec![
+            url.to_owned(),
+            plain.to_owned(),
+            format!("--env=ENDPOINT={url}"),
+        ];
+        let safe = "https://<redacted>@host/path?token=<redacted>";
+        let env = format!("--env=ENDPOINT={safe}");
+        let expected = serde_json::to_string(&[safe, plain, env.as_str()]).unwrap();
+        for words in [redact_argv(&argv), redact_secret_argv(&argv)] {
+            assert_eq!(serde_json::to_string(&words).unwrap(), expected);
+        }
+        assert_eq!(
+            redact_env_value("ENDPOINTS", &format!("{url} https://demo:other@two/path")),
+            format!("{safe} https://<redacted>@two/path")
+        );
+        assert_eq!(
+            redact_env_value(
+                "ENDPOINTS",
+                "https://a:b@one,https://c:d@two/x?next=http://e:f@three"
+            ),
+            "https://<redacted>@one,https://<redacted>@two/x?next=http://<redacted>@three"
+        );
+    }
+
+    #[test]
+    fn ordinary_fields_allow_nested_assignments() {
+        assert_eq!(
+            redact_text(
+                r#"env="API_TOKEN=sample" --env=API_TOKEN=demo password=test note="two words""#,
+                None
+            ),
+            r#"env="API_TOKEN=<redacted>" --env=API_TOKEN=<redacted> password=<redacted> note="two words""#
+        );
+    }
+
+    #[test]
+    fn acronym_boundaries_survive_long_runs() {
+        let run = "X".repeat(100_000);
+        assert!(!sensitive_name(&run));
+        assert!(sensitive_name(&format!("{run}Token")));
+        assert!(!sensitive_name("XToken"));
+        assert!(sensitive_name("id2Token"));
+    }
+
+    #[test]
+    fn diagnostic_words_keep_boundaries_and_hide_whole_values() {
+        let words = [
+            "tool",
+            "--token",
+            "first second",
+            "",
+            "Authorization: fake data",
+            "--password",
+            "fake\ncontinued",
+            "two words",
+            "line\nbreak",
+            "env=API_TOKEN=demo",
+        ]
+        .map(String::from);
+        assert_eq!(
+            render_argv(&words, None),
+            r#"tool --token <redacted> "" "Authorization: <redacted>" --password <redacted> "two words" "line\nbreak" env=API_TOKEN=<redacted>"#
+        );
+    }
+
+    /// A credential word before a colon is a header only when it reads as
+    /// one. Header flags take any spelling of the name.
+    #[test]
+    fn header_arguments_are_hidden_and_test_paths_are_not() {
+        let argv = [
+            "auth::login",
+            "session:latest",
+            "Authorization: demo",
+            "-H",
+            "X_Auth_Token: demo",
+        ]
+        .map(String::from);
+        assert_eq!(
+            redact_secret_argv(&argv),
+            [
+                "auth::login",
+                "session:latest",
+                "Authorization: <redacted>",
+                "-H",
+                "X_Auth_Token: <redacted>",
+            ]
+        );
+    }
 
     #[test]
     fn captured_text_redaction_hides_values_and_spares_locations() {

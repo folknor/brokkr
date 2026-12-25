@@ -16,26 +16,6 @@
 These come from hunters who read the source and ran nothing. The examples are
 cases derived from the code, not observed failures.
 
-## BLD-003 - A failed recovery still admits a build with the toolchain disabled
-
-Reported from: cargo-build.
-
-**High.** Under `disable_toolchain`, `docs/brokkr.toml.md` promises that after disabling is turned off, brokkr restores a leftover pin before running the command.
-
-Start with only `rust-toolchain.toml.brokkr-disabled` after an interrupted hold. Turn disabling off. Make the checkout root readable but unwritable to the invoking user, with writable build and state directories. The rename back can now fail with a permission error. `src/toolchain.rs::restore_pin` returns the error, `recover_fenced` collects it, and `recover` warns for each error and returns success. `src/tree_policy.rs::HeldTree::activate` therefore continues and can publish a hold with the pin missing. Rustup uses its fallback. A warning cannot make a green check apply to the project's selected compiler.
-
-Separate pre-command recovery from best-effort cleanup during drop or watchdog exit. Attempt both restorations and propagate a failed required restore from activation. Test that the handler never starts when an original is missing and restoration fails, and that a later writable invocation can recover. Preserve the documented precedence of a recreated pin.
-
-## BLD-004 - The build ledger writes through a linked state directory
-
-Reported from: cargo-build.
-
-**High.** `docs/commands/clean.md` requires every directory below project state to be real and writers to refuse a symlink anywhere on that chain. `src/clean/layout.rs::ProjectState::store_dir` explicitly covers links supplied by a checkout.
-
-With a real `.brokkr` and `.brokkr/artifacts`, let the sibling `.brokkr/build-ledger` be a symlink to an existing directory. `src/runnables.rs` derives the ledger with `dir_beside`. `Ledger::open` reads through the link. On a compile with readable dep-info and stable executable generation, `Ledger::write` uses `create_dir_all`, `std::fs::write` and `rename` under that path. The baseline is published in the other directory and can replace a same-named record there. The checks in `snapshot_executable` inspect the artifacts chain only. No concurrent replacement is needed.
-
-Make the ledger a named project store. Check its chain before reading and use the checked store creation and atomic publication facilities for writes. Keep a failed ledger operation visible as unavailable verification. A regression fixture should keep the sibling artifacts store valid and verify that the linked directory remains untouched across a compile.
-
 ## BLD-005 - Clippy can silently ignore an explicit environment override
 
 Reported from: cargo-build.
@@ -46,16 +26,6 @@ Reported from: cargo-build.
 - **Computed variables.** Set `[cargo_env] MODE = "printf configured"` and request `--env MODE=probe`. `check_cmd/activation.rs::resolve_sweeps` puts the CLI value in the sweep. `src/process/spawn.rs` sets the pairs on the command before `cargo_env::apply_unsetting`. `src/cargo_env.rs::prepare` then sets MODE to the computed value. A skipped conditional entry removes MODE altogether. The config conflict check looks for Cargo config definitions, so this collision passes through.
 
 The first case needs precedence over a logical flag source, including removal of a shadowing encoded value. The second needs an explicit policy at the boundary between the two documented promises. Preserve mandatory evaluation and make an incompatible request visible if a computed input must remain authoritative. Test the final child environment and the observed cfg or build-script value, beyond asserting that the sweep map contains the CLI pair.
-
-## BLD-006 - Install marks a clean nested build dirty for brokkr's own edits
-
-Reported from: cargo-build.
-
-**Medium.** The build stamp section of `docs/commands/run.md` exempts verified pin moves and Cargo config filtering. It also supports installing from a member directory.
-
-In a clean repository with a tracked `crates/app/rust-toolchain.toml`, run install from `crates/app` under `disable_toolchain = true`. Tree policy moves the pin in the build directory. `cmd_install` calls `src/build_info.rs::sample` with the package directory. It resolves the Git top level, then passes only that top level to `TreeState::read_for_install`. In `src/git/tree_state.rs` this passes an empty edit prefix to `read_at_root`. The parser defers only root edit names for verification. The nested tracked deletion already counts as dirt when `for_install` asks for verified moves. The resulting section says `clean n` even if the saved pin matches HEAD exactly. The filtered member Cargo config has the same problem.
-
-Pass the actual held build directory separately from the package used to locate the checkout. Derive its relative edit prefix when inside that checkout, as the measurement path already does. Keep the top-level status scope. Test the unchanged moved pin, a modified sidecar, and an unrelated tracked change elsewhere in the repository. Only the first should give a clean stamp.
 
 ## BLD-007 - A diagnostic launch error loses the command and its generated environment
 
@@ -91,12 +61,6 @@ Caused by:
 `parse_clippy` removes the failure summary before grouping. The cause becomes a continuation of the warning. The warning projection keeps its location and discards the process failure. One warning makes `sorted.is_empty()` false, so the raw fallback never runs. The operator gets zero errors, one warning and BUILD FAILED. With no warning the summary alone would have triggered raw replay. A nonempty stream with no recognized header also disappears behind the generic empty message.
 
 For a known failed build, retain raw stderr when no error survived, and preserve Cargo cause chains separately from compiler summaries. Test the stream above both with and without the warning and a wrapper-only stderr failure.
-
-## BLD-009 - The build ledger searches quadratically and leaves temporary files
-
-Reported from: cargo-build.
-
-**Ledger cost and leftovers.** `Ledger::baseline` linearly searches the entire pre-build vector for each dep-info path. For N distinct paths in unchanged order this takes N(N+1)/2 path comparisons in addition to hashing. Index the first observation by path and retain the ordered output vector for reuse comparison. The per-PID temporary JSON created by `Ledger::write` also survives a failed rename or interrupted write. I found no ledger cleanup in the store inventory. The staged file can contain the entire dependency list.
 
 ## BLD-011 - Reading a build stamp accepts a missing final newline
 

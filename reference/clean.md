@@ -175,7 +175,10 @@ entry's writer has stopped. The preview removes nothing and records no
 command history. Only `maintenance::run` consumes the fresh hold's phase
 and removes entries.
 
-Atomic-replace temporaries (`.NAME.tmp-PID-N`) are outside maintenance on
+The build ledger has only locked writers. Its scan recognizes interrupted
+atomic replacements and the earlier per-PID stages by recipe digest.
+
+Other atomic-replace temporaries (`.NAME.tmp-PID-N`) are outside maintenance on
 purpose. A fresh global hold can't establish that every writer is gone.
 For example, serve supervisors replace their state under their own
 liveness locks.

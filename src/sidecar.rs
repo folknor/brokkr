@@ -1555,12 +1555,12 @@ fn announce_ending(console: &ConsoleSession, ending: &Ending) {
     }
 }
 
-/// The console line announcing that a stop marker fired and the child is dying.
+/// The console line saying which stop marker ended the child.
 fn stop_marker_message(requested: &str, matched: &str) -> String {
     if matched == requested {
-        format!("stop marker \"{requested}\" received, killing child")
+        format!("stop marker \"{requested}\" received")
     } else {
-        format!("stop marker \"{requested}\" → \"{matched}\" received, killing child")
+        format!("stop marker \"{requested}\" → \"{matched}\" received")
     }
 }
 
@@ -1788,13 +1788,14 @@ pub(crate) fn supervise_sidecar(
 
             let (matched, _) =
                 fifo.drain(console, &mut capture, stop_spec.as_ref(), TICK_DRAIN_BUDGET);
-            let matched = matched?;
-            console.sidecar_msg(&stop_marker_message(&requested_stop, &matched));
-            Some(matched)
+            matched
         },
     );
 
     drop(shutdown_guard);
+    if let Ending::StopMarker(matched) = &run.ending {
+        console.sidecar_msg(&stop_marker_message(&requested_stop, matched));
+    }
     OpenCapture {
         run,
         fifo,

@@ -311,16 +311,12 @@ pub(super) struct Searched {
 }
 
 impl Searched {
-    pub(super) fn of(ready: &[ReadySweep<'_>]) -> Self {
-        let mut s = Self::default();
-        for r in ready {
-            s.labels.push(r.sweep.label.clone());
-            match &r.focused {
-                Some(f) => s.harnesses += f.searched,
-                None => s.doc_only += 1,
-            }
+    pub(super) fn record(&mut self, sweep: &ReadySweep<'_>) {
+        self.labels.push(sweep.sweep.label.clone());
+        match &sweep.focused {
+            Some(plan) => self.harnesses += plan.searched,
+            None => self.doc_only += 1,
         }
-        s
     }
 
     /// ` (44 harnesses searched in default and strategy-features)`, or nothing

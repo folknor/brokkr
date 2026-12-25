@@ -28,6 +28,8 @@
 //! differ only in inherited environment. Without an applicable baseline a
 //! reuse is reported as unverified, never refused.
 
+use std::collections::HashMap;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -38,7 +40,50 @@ use crate::preflight::FileDigest;
 
 /// The ledger's directory beside the executable snapshot store.
 pub(crate) fn dir_beside(store: &Path) -> PathBuf {
-    store.with_file_name("build-ledger")
+    store.with_file_name(crate::clean::layout::BUILD_LEDGER_NAME)
+}
+
+/// The directory holding `path`: the state root of the ledger's directory,
+/// or that directory of a record. A bare name has none to check or create.
+fn parent(path: &Path) -> std::io::Result<&Path> {
+    path.parent()
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))
+}
+
+fn read_record(dir: &Path, file: &Path) -> std::io::Result<Vec<u8>> {
+    use crate::fs_probe::{LeafSymlinks, open_regular};
+
+    let mut bytes = Vec::new();
+    if crate::clean::layout::ProjectState::existing_store_dir_under(parent(dir)?, dir)?
+        && let Some((mut input, _)) = open_regular(file, LeafSymlinks::Reject)?
+    {
+        input.read_to_end(&mut bytes)?;
+    }
+    Ok(bytes)
+}
+
+/// Whether `name` is a ledger write that never finished: the shared atomic
+/// replacement's stage of a record, or the per-PID one written before it.
+pub(crate) fn is_stage(name: &str) -> bool {
+    let Some((key, suffix)) = name.strip_prefix('.').unwrap_or(name).split_once('.') else {
+        return false;
+    };
+    if key.len() != 32
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return false;
+    }
+    if name.starts_with('.') {
+        return suffix
+            .strip_prefix("json.tmp-")
+            .is_some_and(crate::atomic_write::is_stage_counter);
+    }
+    suffix.strip_prefix("tmp-").is_some_and(|pid| {
+        pid.parse::<u32>()
+            .is_ok_and(|value| value != 0 && value.to_string() == pid)
+    })
 }
 
 /// One input as observed at one moment.
@@ -124,7 +169,7 @@ impl Generation {
 pub(crate) struct Ledger {
     file: PathBuf,
     prior: Option<Record>,
-    before: Vec<(PathBuf, Observed)>,
+    before: HashMap<PathBuf, Observed>,
 }
 
 /// What a build's handoff established about the executable it hands out.
@@ -183,7 +228,7 @@ impl Ledger {
             key.extend_from_slice(part.as_bytes());
         }
         let file = dir.join(format!("{}.json", crate::preflight::bytes_digest(&key)));
-        let prior: Option<Record> = std::fs::read(&file)
+        let prior: Option<Record> = read_record(dir, &file)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok());
         let before = prior
@@ -191,11 +236,11 @@ impl Ledger {
             .and_then(|record| depinfo_inputs(&record.executable).ok())
             .unwrap_or_default()
             .into_iter()
-            .map(|path| {
+            .fold(HashMap::new(), |mut index, path| {
                 let observed = Observed::of(&path);
-                (path, observed)
-            })
-            .collect();
+                index.entry(path).or_insert(observed);
+                index
+            });
         Self {
             file,
             prior,
@@ -323,11 +368,7 @@ impl Ledger {
         let inputs = paths
             .into_iter()
             .map(|path| {
-                let before = self
-                    .before
-                    .iter()
-                    .find(|(seen, _)| *seen == path)
-                    .map(|(_, observed)| observed);
+                let before = self.before.get(&path);
                 let coverage = match before {
                     None => Coverage::Excluded(Exclusion::NotObservedBefore),
                     Some(Observed::NotFile) => Coverage::Excluded(Exclusion::NotFile),
@@ -350,14 +391,13 @@ impl Ledger {
 
     fn write(&self, console: &ConsoleSession, record: &Record) -> bool {
         let result = (|| -> std::io::Result<()> {
-            if let Some(dir) = self.file.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            let staged = self
-                .file
-                .with_extension(format!("tmp-{}", std::process::id()));
-            std::fs::write(&staged, serde_json::to_vec(record)?)?;
-            std::fs::rename(&staged, &self.file)
+            let dir = parent(&self.file)?;
+            crate::clean::layout::store_dir_under(parent(dir)?, dir)?;
+            crate::atomic_write::replace_no_follow_logged(
+                console,
+                &self.file,
+                &serde_json::to_vec(record)?,
+            )
         })();
         match result {
             Ok(()) => true,
@@ -467,6 +507,53 @@ mod tests {
         dir: PathBuf,
     }
 
+    #[test]
+    fn linked_ledger_cannot_supply_or_receive_a_baseline() {
+        let f = Fixture::new("linked");
+        let state = crate::clean::layout::ProjectState::new(&f.root);
+        state.store_dir(&state.artifacts_dir()).unwrap();
+        f.compile();
+        let outside = f.root.join("outside");
+        std::fs::rename(&f.dir, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &f.dir).unwrap();
+        let record = std::fs::read_dir(&outside)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let original = std::fs::read(&record).unwrap();
+        assert!(matches!(
+            f.reuse().unwrap(),
+            Verification::ReusedUnverified(_)
+        ));
+        assert!(matches!(
+            f.compile(),
+            Verification::Compiled {
+                recorded: false,
+                ..
+            }
+        ));
+        assert_eq!(std::fs::read(record).unwrap(), original);
+        assert_eq!(std::fs::read_dir(outside).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn baseline_keeps_depinfo_order_and_duplicates() {
+        let f = Fixture::new("ordered");
+        f.compile();
+        let ledger = Ledger::open(&f.dir, &f.root, &["build".into()]);
+        let paths = vec![f.volatile.clone(), f.src.clone(), f.volatile.clone()];
+        let record = ledger.baseline(
+            &f.exe,
+            crate::preflight::compute_file_digest(&f.exe).unwrap(),
+            f.generation().unwrap(),
+            paths.clone(),
+        );
+        assert!(record.inputs.iter().map(|(path, _)| path).eq(&paths));
+        assert_eq!(record.inputs[0].1, record.inputs[2].1);
+    }
+
     impl Fixture {
         fn new(name: &str) -> Self {
             let root = crate::test_scratch::SCRATCH.dir("build_ledger", name);
@@ -479,7 +566,7 @@ mod tests {
             std::fs::write(&volatile, "0").unwrap();
             std::fs::write(&exe, "binary").unwrap();
             let fixture = Self {
-                dir: root.join("ledger"),
+                dir: crate::clean::layout::ProjectState::new(&root).build_ledger_dir(),
                 root,
                 src,
                 volatile,

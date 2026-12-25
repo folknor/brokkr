@@ -8,8 +8,8 @@
 //! `toolchain::moved_paths`, and a filtered cargo config is exempt only when
 //! its v1 marker verifies it as brokkr's untouched install over an original
 //! equal to `HEAD`. Every read recognizes them at the repository root; a
-//! measurement read also recognizes them, and untracked brokkr state, in
-//! the build directory it was asked about and (for state) its ancestors,
+//! measurement or install read also recognizes them and untracked brokkr
+//! state in the build directory and (for state) its ancestors,
 //! since tree policy edits that directory and it can be a workspace member.
 //!
 //! Status is streamed record by record and reduced as it arrives, so a dirty
@@ -63,7 +63,7 @@ const POLICIES: [Policy; 3] = [Policy::Measurement, Policy::Install, Policy::Reu
 impl Policy {
     /// Whether one status occurrence of `path` is dirt for this policy, before
     /// any path-keyed exemption is applied.
-    fn counts(self, path: &Path, class: PathClass, untracked: bool) -> bool {
+    fn counts(self, class: PathClass, untracked: bool) -> bool {
         match self {
             Self::Measurement => {
                 !(untracked && class == PathClass::BrokkrStore)
@@ -75,7 +75,7 @@ impl Policy {
                             | PathClass::ApprovedBaseline
                     )
             }
-            Self::Install => !(untracked && is_brokkr_store(path)),
+            Self::Install => !(untracked && class == PathClass::BrokkrStore),
             Self::Reuse => !(untracked && class == PathClass::CargoLock),
         }
     }
@@ -100,12 +100,13 @@ pub(crate) struct TreeState {
     other: [bool; POLICIES.len()],
     deferred: Vec<Deferred>,
     /// Root-relative directories whose brokkr tree edits are recognized: the
-    /// repository root, and for a measurement read the build directory it
-    /// was asked about, which is where tree policy edits.
+    /// repository root, and for a measurement or install read the build
+    /// directory it was asked about, which is where tree policy edits.
     edit_dirs: Vec<PathBuf>,
     /// Root-relative directories whose untracked `.brokkr` is brokkr state:
-    /// the root, and for a measurement read every directory from the build
-    /// directory up, any of which can hold the detected `brokkr.toml`.
+    /// the root, and for a measurement or install read every directory from
+    /// the build directory up, any of which can hold the detected
+    /// `brokkr.toml`.
     state_dirs: Vec<PathBuf>,
 }
 
@@ -247,7 +248,7 @@ impl Parser {
             &self.state,
         );
         let untracked = (index, worktree) == (b'?', b'?');
-        let dirt = POLICIES.map(|policy| policy.counts(path, class, untracked));
+        let dirt = POLICIES.map(|policy| policy.counts(class, untracked));
         let state = &mut self.state;
         state.any = true;
         state.all_prose &= crate::globs::is_prose_path(path);
@@ -273,6 +274,16 @@ impl Parser {
             .is_none()
             .then_some((self.state, self.unstaged))
     }
+}
+
+// The held directory can differ from the package locating the checkout.
+// Outside that checkout only the usual root exemptions apply.
+fn edit_prefix(root: &Path, build_root: &Path) -> PathBuf {
+    build_root
+        .canonicalize()
+        .ok()
+        .and_then(|dir| dir.strip_prefix(root).ok().map(Path::to_owned))
+        .unwrap_or_default()
 }
 
 impl TreeState {
@@ -352,11 +363,7 @@ impl TreeState {
         // (compiler, Cargo config) is what a measurement's own record holds.
         // A `.cargo` linked elsewhere is seen by status, if at all, at its
         // target's path and stays dirt.
-        let edit_prefix = cwd
-            .canonicalize()
-            .ok()
-            .and_then(|cwd| cwd.strip_prefix(&root).ok().map(Path::to_owned))
-            .unwrap_or_default();
+        let edit_prefix = edit_prefix(&root, cwd);
         Self::read_at_root(
             console,
             &root,
@@ -376,6 +383,7 @@ impl TreeState {
     pub(crate) fn read_for_install(
         console: &ConsoleSession,
         root: &Path,
+        build_root: &Path,
     ) -> Result<Self, DevError> {
         Self::read_at_root(
             console,
@@ -385,7 +393,7 @@ impl TreeState {
             None,
             ReadDeadline::Standard,
             None,
-            Path::new(""),
+            &edit_prefix(root, build_root),
         )
         .map(|(state, _)| state)
     }
@@ -1095,11 +1103,13 @@ mod tests {
     /// the moved pin there and the member's untracked brokkr state, and a
     /// read asked about the root does not.
     #[test]
-    fn a_measurement_read_recognizes_edits_in_the_member_it_was_asked_about() {
+    fn measurement_and_install_recognize_edits_in_the_held_member() {
         let console = &crate::output::ConsoleSession::new();
         let root = test_git_tree(console, "git_tree_state", "member_pin");
         let member = root.join("crates/m");
         std::fs::create_dir_all(&member).expect("member");
+        let sibling = root.join("elsewhere.rs");
+        std::fs::write(&sibling, b"original").expect("tracked sibling");
         let original = member.join("rust-toolchain.toml");
         std::fs::write(&original, b"[toolchain]\nchannel = 'stable'\n").expect("pin");
         std::fs::set_permissions(&original, std::fs::Permissions::from_mode(0o644))
@@ -1119,6 +1129,16 @@ mod tests {
         let read = |cwd: &Path| {
             TreeState::read_for_measurement(console, cwd, &[], None).expect("measurement status")
         };
+        let install_dirty = |build: &Path| {
+            TreeState::read_for_install(console, &root, build)
+                .expect("install status")
+                .for_install(console)
+        };
+        assert!(!install_dirty(&member));
+        assert!(install_dirty(&root));
+        std::fs::write(&sibling, b"change").expect("unrelated change");
+        assert!(install_dirty(&member));
+        std::fs::write(sibling, b"original").expect("restore sibling");
         assert!(!read(&member).for_measurement(console));
         assert!(read(&root).for_measurement(console));
         assert!(
@@ -1133,6 +1153,7 @@ mod tests {
         )
         .expect("edit sidecar");
         assert!(read(&member).for_measurement(console));
+        assert!(install_dirty(&member));
     }
 
     #[test]
@@ -1162,7 +1183,7 @@ mod tests {
         let check = TreeState::read_for_check(console, &root).expect("check status");
         let measurement =
             TreeState::read_for_measurement(console, &root, &[], None).expect("measurement status");
-        let install = TreeState::read_for_install(console, &root).expect("install status");
+        let install = TreeState::read_for_install(console, &root, &root).expect("install status");
         let worktree = TreeState::read_worktree(console, &root).expect("worktree status");
         assert_eq!(check.dirt, Dirt::Clean);
         assert!(measurement.for_measurement(console));

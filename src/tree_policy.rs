@@ -469,6 +469,47 @@ mod tests {
     }
 
     #[test]
+    fn failed_pin_recovery_blocks_activation_until_retry() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let console = &crate::output::ConsoleSession::new();
+        let dir = crate::test_scratch::SCRATCH.dir("tree_policy", "blocked_recovery");
+        let pin = dir.join("rust-toolchain.toml");
+        let saved = dir.join(format!("rust-toolchain.toml{}", toolchain::SUFFIX));
+        std::fs::write(&saved, "saved").unwrap();
+        let lock = hold(console);
+        let policy = TreePolicy::default();
+        let permissions = std::fs::metadata(&dir).unwrap().permissions();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let activation = lock.edit_tree(console, &dir, &policy);
+        std::fs::set_permissions(&dir, permissions).unwrap();
+        if pin.exists() {
+            // A privileged test runner can rename even in a read-only directory.
+            drop(activation.unwrap());
+            std::fs::rename(&pin, &saved).unwrap();
+        } else {
+            assert!(activation.is_err());
+            assert!(!is_reserved(&dir));
+            assert_eq!(std::fs::read_to_string(&saved).unwrap(), "saved");
+        }
+
+        // Force an error even as root. Recovery must still try the second name.
+        std::fs::create_dir(&pin).unwrap();
+        let legacy = dir.join("rust-toolchain");
+        let legacy_saved = dir.join(format!("rust-toolchain{}", toolchain::SUFFIX));
+        std::fs::write(&legacy_saved, "legacy").unwrap();
+        std::fs::remove_file(&saved).unwrap();
+        std::fs::create_dir(&saved).unwrap();
+        assert!(lock.edit_tree(console, &dir, &policy).is_err());
+        assert_eq!(std::fs::read_to_string(legacy).unwrap(), "legacy");
+        std::fs::remove_dir(&pin).unwrap();
+        std::fs::remove_dir(&saved).unwrap();
+        std::fs::write(&saved, "saved").unwrap();
+        let _edit = lock.edit_tree(console, &dir, &policy).unwrap();
+        assert_eq!(std::fs::read_to_string(pin).unwrap(), "saved");
+    }
+
+    #[test]
     fn a_second_edit_of_a_held_directory_is_refused_and_undoes_nothing() {
         let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::SCRATCH.dir("tree_policy", "overlap");

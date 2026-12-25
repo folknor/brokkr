@@ -373,19 +373,40 @@ fn reading_the_answer_body_uses_the_write_deadline() {
 fn an_unconfirmed_run_can_replay_the_same_outbox_entry() {
     let console = &ConsoleSession::new();
     let mut origin = backed_by("outbox_replay");
-    let mut first = true;
+    let doc = run(90, "cat", 'a', 1_000, 500);
+    let uuid = doc.uuid.clone();
+    let mut calls = 0;
     let (server, seen) = serve(move |request| {
-        let reply = origin(request);
-        if std::mem::take(&mut first) {
-            assert!(matches!(reply, Reply::Answer(200, _)));
-            return Reply::Answer(403, b"replaced after commit".to_vec());
+        calls += 1;
+        if calls == 2 {
+            return Reply::Answer(503, wire::Failure::new(wire::Kind::Busy, "full").encode());
         }
+        let reply = origin(request);
+        if calls == 1 {
+            assert!(matches!(reply, Reply::Answer(200, _)));
+            let malformed = serde_json::json!({"published": [uuid, "stored"]});
+            return Reply::Answer(200, malformed.to_string().into_bytes());
+        }
+        let Reply::Answer(200, body) = &reply else {
+            panic!("expected an acknowledgement");
+        };
+        let wire::Answer::Published(ack) = serde_json::from_slice(body).unwrap() else {
+            panic!("expected a publication");
+        };
+        assert_eq!(ack.outcome, store::Published::AlreadyStored);
         reply
     });
-    let client = client(&server);
-    let doc = run(90, "cat", 'a', 1_000, 500);
+    let mut client = client(&server);
+    client.publish.attempts = 1;
     let outbox = super::super::outbox::Outbox::open().unwrap();
-    outbox.publish(console, &client, &doc).unwrap_err();
+    let error = outbox.publish(console, &client, &doc).unwrap_err();
+    assert!(error.to_string().contains("unknown on attempt 1"));
+    let error = outbox
+        .replay(console, &client, &doc.uuid, &doc.project)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("outcome unknown before replay"), "{error}");
+    assert!(!error.contains("was not stored"), "{error}");
     outbox
         .replay(console, &client, &doc.uuid, "other-project")
         .unwrap_err();
@@ -396,7 +417,8 @@ fn an_unconfirmed_run_can_replay_the_same_outbox_entry() {
         .replay(console, &client, &doc.uuid, &doc.project)
         .unwrap_err();
     let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), 2);
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[0].body, seen[2].body);
     assert_eq!(seen[0].body, seen[1].body);
 }
 
@@ -602,6 +624,15 @@ fn an_answer_without_an_envelope_is_classified_by_its_status_alone() {
             failure.application == Application::Uncertain && failure.retry,
             "{status}: {failure:?}"
         );
+    }
+    for malformed in [
+        &br#"[["refused","reason",false,false]]"#[..],
+        &br#"{"error":{"kind":"refused","message":"m","applied":false,"retry":false,"x":1,"x":2}}"#
+            [..],
+    ] {
+        let failure = classify_refusal(503, true, Ok(malformed));
+        assert_eq!(failure.application, Application::Uncertain);
+        assert!(failure.retry);
     }
     // An envelope decides over its status.
     let busy = wire::Failure::new(wire::Kind::Busy, "full").encode();

@@ -285,7 +285,11 @@ pub(super) fn list_universe(
         env.launch_config.clone(),
         env.target.clone(),
         env.chain.files()?,
-    )?;
+    )?
+    // Only an engine lane reaches here with a runner configured: every other
+    // lane was refused in preparation. A harness that needs its wrapper lists
+    // under the one the engine lists and runs it with.
+    .with_host_wrapper(env.host_wrapper.clone());
     universe_from_binaries(console, &built.binaries, &env_refs, &runtime)
 }
 
@@ -477,6 +481,36 @@ mod universe_tests {
             union.values().next().unwrap(),
             &vec![crate::profile::TargetSelector::Lib, manual]
         );
+    }
+
+    /// Both universe listings run the harness under the lane's wrapper, with
+    /// the wrapper's own arguments first. The harness lists only when the
+    /// wrapper set the variable it needs.
+    #[test]
+    fn a_wrapped_lane_lists_its_universe_through_the_wrapper() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let console = &crate::output::ConsoleSession::new();
+        let (root, _, target, runtime) = listing_harness("universe_wrapper");
+        let script = |name: &str, body: &str| {
+            let path = root.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let inner = target.executable.clone();
+        let mut needy = target;
+        needy.executable = script(
+            "needy",
+            &format!("[ \"$UNDER_WRAPPER\" = yes ] || exit 1\nexec '{inner}' \"$@\"\n"),
+        );
+        let binaries = std::slice::from_ref(&needy);
+        assert!(universe_from_binaries(console, binaries, &[], &runtime).is_err());
+
+        let wrapper = script("wrap", "shift\nexport UNDER_WRAPPER=yes\nexec \"$@\"\n");
+        let runtime = runtime.with_host_wrapper(Some(vec![wrapper, "--marker".to_owned()].into()));
+        let u = universe_from_binaries(console, binaries, &[], &runtime).unwrap();
+        assert_eq!(u.binaries[0].1, vec!["alpha".to_owned()]);
+        assert!(u.binaries[0].2.is_empty());
     }
 
     /// The certifying universe lists every binary of the shape, a custom

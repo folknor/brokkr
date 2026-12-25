@@ -29,22 +29,6 @@ Reported from: measurement.
 
 Give all exits one decision point and preserve the first observed end. Exercise both schedules with a controlled observer and a barrier around the wait. An extra drain alone cannot establish which process wrote a line. If the exact distinction is required, the stop protocol needs a leader-specific acknowledgement or equivalent evidence. Otherwise document an observable cutoff and use it consistently for all wait paths. Keep the later evidence drains separate.
 
-## BEN-004 - Stop-marker narration can delay the stop and corrupt the measured wall
-
-Reported from: process-output, measurement.
-
-**High for measurements.** The bench contract says a matching marker stops the group and the deadline bounds a live child. The child supervisor's module contract says a pidfd exit wake timestamps the exit. Both are affected by the same observer ordering.
-
-`sidecar::supervise_sidecar` drains a match, then synchronously calls `console.sidecar_msg` before returning the marker to the supervisor. This takes the renderer, appends to the log and writes stderr. A blocked stderr pipe can park the only thread that will enforce the marker, deadline and cooperative stop. Even a temporary stall can carry a live child across the deadline. The supervisor calls `expired()` after the narration and can return Deadline for a marker already matched in time.
-
-If the pidfd has already reported exit, `wait_for_tick` has saved a paired `RunEnd`. On `Wake::Exit` a queued marker still wins, but the marker branch discards that saved time and takes `RunEnd::now(start)` after the observer and cleanup. The elapsed wall and boot interval now include the blocked print and post-exit work. The ordinary exit branch correctly uses the saved observation.
-
-Return the match immediately, decide and act on it before narration, and retain the exit observation independently of the reason selected for the ending. Test a delayed observer on an exit wake and a matched marker with a stalled console. The stop decision should have no dependency on renderer progress.
-
-From measurement:
-
-**Wall inconsistency.** On the pidfd exit path a normal exit uses the saved `exit_at`. A match on that same wake discards it and takes `RunEnd::now(start)` after draining and stop handling. The reported wall and boot interval then include time after the observed exit, contrary to the sampling section.
-
 ## BEN-006 - JSON size checks happen after potentially exponential allocation
 
 Reported from: bench-run.

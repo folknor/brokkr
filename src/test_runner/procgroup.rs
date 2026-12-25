@@ -16,20 +16,19 @@ use super::{CargoLine, HungTest, RunContext, StreamEnd};
 use crate::error::DevError;
 use crate::process::pipe_capture::{self, PipeRead};
 
+type SharedBuffer = Arc<Mutex<Vec<u8>>>;
+
 /// Read `pipe` into a shared buffer on a new thread until EOF or `cancel`.
 pub(super) fn drain_to_buffer<R>(
     mut pipe: R,
     cancel: Arc<AtomicBool>,
-) -> (
-    Arc<Mutex<Vec<u8>>>,
-    thread::JoinHandle<io::Result<StreamEnd>>,
-)
+) -> io::Result<(SharedBuffer, thread::JoinHandle<io::Result<StreamEnd>>)>
 where
     R: Read + std::os::fd::AsRawFd + Send + 'static,
 {
     let buf = Arc::new(Mutex::new(Vec::<u8>::new()));
     let buf_t = Arc::clone(&buf);
-    let handle = thread::spawn(move || {
+    let handle = crate::process::worker::start("listing drain", move || {
         let mut chunk = [0_u8; 8192];
         loop {
             let n = match pipe_capture::read(&mut pipe, &mut chunk, &cancel)? {
@@ -42,8 +41,8 @@ where
                 .map_err(|_| io::Error::other("listing buffer poisoned"))?;
             b.extend_from_slice(&chunk[..n]);
         }
-    });
-    (buf, handle)
+    })?;
+    Ok((buf, handle))
 }
 
 pub(super) fn spawn_cargo_process_group(

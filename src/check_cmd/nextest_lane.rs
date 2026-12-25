@@ -170,6 +170,21 @@ pub(crate) struct NextestPrepared {
     by_id: HashMap<String, BinaryUnit>,
 }
 
+impl NextestPrepared {
+    /// The wrapper the engine puts host binaries under, or `None` when cargo
+    /// configures no runner for the host. The same resolution the engine
+    /// lists and runs with, so brokkr's own listing can't pick another.
+    pub(super) fn host_wrapper(&self) -> Option<super::direct_runtime::HostWrapper> {
+        let runner = self.target_runner.host()?;
+        Some(
+            std::iter::once(runner.binary())
+                .chain(runner.args())
+                .map(str::to_owned)
+                .collect(),
+        )
+    }
+}
+
 /// The engine lane's build, read as brokkr's artifact index.
 struct NextestArtifacts {
     binaries: Vec<TestBinary>,
@@ -519,6 +534,7 @@ pub(super) fn assemble_nextest_lane(
         inputs.project_root,
         inputs.state_root,
         &env_refs,
+        build_platforms.host.platform.triple_str(),
     )?;
     let mut builder = BinaryListBuilder::new(graph, build_platforms.clone());
     // Use the typed artifact decoder's terminal record for both readers.
@@ -546,8 +562,9 @@ pub(super) fn assemble_nextest_lane(
     // the cost is a narrow unix signal race around spawn, not correctness of
     // results.
     let double_spawn = DoubleSpawnInfo::disabled();
-    // The engine launches through a resolved wrapper. DirectRuntime refuses
-    // wrappers because its direct lanes cannot reproduce that launch contract.
+    // The engine launches through a resolved wrapper. The direct lanes refuse
+    // one, and the policy universe of this lane lists through this same
+    // resolution (`NextestPrepared::host_wrapper`).
     let target_runner = TargetRunner::new(&cargo_configs, &build_platforms)
         .map_err(|e| DevError::Config(format!("nextest target runner resolution failed: {e}")))?;
     let version_env_vars = VersionEnvVars {
@@ -1310,6 +1327,40 @@ mod nextest_lane_tests {
         assert_eq!(inventory.filtered_out(), 2);
         assert_eq!(lane.binaries[0].selected, ["fast", "ignored_live"]);
         assert_eq!(lane.binaries[0].ignored.len(), 1);
+    }
+
+    /// The lane's record carries the runner the engine resolved, arguments
+    /// included, for the listing of its policy universe.
+    #[test]
+    fn a_lane_record_carries_the_engines_runner() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let console = &crate::output::ConsoleSession::new();
+        let root = crate::test_scratch::SCRATCH.dir("nextest_lane", "host_wrapper");
+        let sweep = sweep_with(crate::profile::LaneFilters::default());
+        let record = || {
+            let assembled = assemble(console, &root, &["a"], &sweep).unwrap();
+            PreparedLane::from_nextest(&LaneEnv::default(), &sweep, assembled)
+        };
+
+        let wrapper = root.join("wrap").to_str().unwrap().to_owned();
+        std::fs::write(&wrapper, "#!/bin/sh\nshift\nexec \"$@\"\n").unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let platforms = build_platforms(console, &root, &[], None).unwrap();
+        std::fs::create_dir_all(root.join(".cargo")).unwrap();
+        std::fs::write(
+            root.join(".cargo/config.toml"),
+            format!(
+                "[target.{}]\nrunner = ['{wrapper}', '--marker']\n",
+                platforms.host.platform.triple_str()
+            ),
+        )
+        .unwrap();
+        let wrapped = record();
+        assert_eq!(wrapped.resolutions[0].binaries[0].selected, ["a"]);
+        assert_eq!(
+            wrapped.env.host_wrapper.as_deref().unwrap(),
+            [wrapper, "--marker".to_owned()]
+        );
     }
 
     /// A benchmark function runs once, as a test would, and stays outside the

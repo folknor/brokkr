@@ -262,7 +262,7 @@ fn open_run_log_with(
         console.warn(&format!("{} run log retention: {failure}", kind.prefix()));
     }
     if let Some(argv) = crate::startup::cli_argv() {
-        console.detail(&format!("argv: {}", argv.join(" ")));
+        console.detail(&format!("argv: {}", crate::history::diagnostic_argv(argv)));
     }
     if let Ok(cwd) = crate::startup::cwd() {
         let cwd = crate::output::with_absolute_paths(|| crate::output::path(cwd).to_string());

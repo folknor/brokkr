@@ -77,6 +77,15 @@ pub(crate) fn replace_no_follow(
     write(console, destination, contents, mode, ConsoleSession::warn)
 }
 
+/// Whether `tail` is the `PID-N` a per-process stage's name ends in, spelled
+/// exactly as this module writes it.
+pub(crate) fn is_stage_counter(tail: &str) -> bool {
+    tail.split_once('-').is_some_and(|(pid, n)| {
+        matches!((pid.parse::<u32>(), n.parse::<u64>()),
+            (Ok(pid), Ok(n)) if pid != 0 && tail == format!("{pid}-{n}"))
+    })
+}
+
 /// Remove per-process stages for `target` as spelled, without following its
 /// final component. The caller must exclude all writers to that target for
 /// the duration of the scan and removal. The target itself is kept.
@@ -101,10 +110,7 @@ pub(crate) fn clear_per_process_stages(target: &Path) -> std::io::Result<()> {
         let name = entry.file_name();
         if let Some(tail) = name.as_bytes().strip_prefix(prefix.as_bytes())
             && let Ok(tail) = std::str::from_utf8(tail)
-            && let Some((pid, n)) = tail.split_once('-')
-            && let (Ok(pid), Ok(n)) = (pid.parse::<u32>(), n.parse::<u64>())
-            && pid != 0
-            && tail == format!("{pid}-{n}")
+            && is_stage_counter(tail)
         {
             stages.push(name);
         }

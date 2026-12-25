@@ -16,20 +16,6 @@
 These come from hunters who read the source and ran nothing. The examples are
 cases derived from the code, not observed failures.
 
-## RES-001 - Replay can say a committed run was never stored
-
-Reported from: bench-results.
-
-The publication contract in `reference/bench-store.md` says that a refusal proves non-application of that attempt alone. The outbox explicitly covers a crash after commit. `docs/commands/bench.md` promises to distinguish an unknown publication from a known failure.
-
-Consider this sequence.
-
-1. The server commits U. The connection fails before the acknowledgement arrives, or the client dies before unlinking U.pending.
-2. The operator replays U while the server is down. Each new connection is refused. The same problem occurs if every replay attempt gets a current, well-formed busy reply.
-3. `Outbox::replay` in `src/bench/outbox.rs` calls the same `send` as a fresh publication. `Client::publish_bytes` reaches `publication::write` with a new empty uncertainty latch. The new attempts all prove themselves unapplied. The final error says "run U was not stored at ..." even though U is committed. The accompanying outbox warning encourages another replay but does not correct the claim.
-
-The outbox stores the destination and body alone. An entry can represent a write never attempted, a write still running or a settled write whose unlink failed. There is no way to initialize its replay as known absent. Treat a replay as having an unknown prior outcome until acknowledged, or report only what the replay established. Keep the distinction between uncertainty inherited from the file and a numbered attempt in this process. Test the sequence above, then replay against a working store and require AlreadyStored and removal of the entry.
-
 ## RES-002 - The importer's success tally can acknowledge the wrong publication
 
 Reported from: bench-results.
@@ -39,60 +25,6 @@ Reported from: bench-results.
 The same independent implementation accepts failure envelopes without checking the protocol and forgets earlier transport uncertainty on retry. The dry-run branch counts every store error as refused, including Conflict and CommitUncertain, despite separate conflict and failed columns.
 
 Put acknowledgement verification and the attempt classification shared by both clients in the results client crate. Keep import-specific pacing and reporting separate. Exercise a different UUID, missing and duplicated headers, a lost response followed by a refusal, and a local UUID conflict. None should count as a confirmed import of U.
-
-## RES-003 - Build-phase extensions are silently lost on the wire
-
-Reported from: bench-results.
-
-The strictness rule in `reference/bench-store.md` requires refusal of unknown nested fields in requests and answers. In `crates/bench-store/src/schedule.rs`, Schedule, Plan, Axis and Slot deny unknown fields. Phase only renames variants. Its Build struct variant therefore ignores extra fields inside its payload.
-
-Take a valid failed build at the first slot of build zero, with no iterations. Change its phase to `{"build":{"build":0,"extra":1}}`. The outer Schedule sees its known phase field. Phase reads build zero and skips extra. Schedule validation sees an ordinary build failure. `wire::serve` can acknowledge it and `write::insert_run` reserializes a schedule from which extra has disappeared. Sending the same UUID with a different extra value now compares equal. The same decoder loses the field in a Run answer.
-
-Add this case on both sides of the wire. The existing nested refusal tests cover other variants. The shipped fingerprint covers emitted bytes and cannot detect this decoder change. Apply the documented protocol version rule to the change in accepted input, keeping stored history readable.
-
-## RES-004 - Malformed JSON can supply proof of success or non-application
-
-Reported from: bench-results.
-
-The same wire contract defines an object acknowledgement and an error envelope, says a malformed acknowledgement leaves the outcome unknown, and says a duplicate field makes an envelope unreadable.
-
-In `crates/bench-store/src/wire.rs`, Acknowledgement, Envelope and Failure use ordinary derived struct deserialization. Serde JSON also accepts positional sequences for those structs. With a current header, `{"published":["U","stored"]}` with the actual UUID substituted decodes to the expected acknowledgement in `remote::Client::write_request`. The outbox can then unlink the pending entry. On an error status, `[["refused","reason",false,false]]` decodes as Envelope containing Failure. `classify_refusal` can take this as proof of non-application and end retries. Neither response has the named fields the protocol requires.
-
-There is a second gap in Failure::decode. Derived field tracking rejects duplicate known fields, but unknown extension keys are ignored each time. A refusal with two occurrences of the same extension key alongside the four ordinary fields still supplies proof. The duplicate rule in the reference has no such exception.
-
-Check the object shapes at the wire boundary and track duplicate names while decoding the tolerant envelope, preserving support for unique extensions. Use raw JSON test inputs since constructing a JSON map first loses duplicate names. Test the actual classification and outbox retention as well as the decoder.
-
-## RES-005 - Remote reads accept a different revision or invocation
-
-Reported from: bench-results.
-
-`docs/commands/results.md` promises that a server answering something else fails the command. The revision contract in `reference/bench-store.md` gives both sides of a comparison and both selections of a lookup one history.
-
-In `src/bench/results/mod.rs`, BenchReader::select_at sends the requested revision but checks only the UUID prefix in a Selected reply. Both compare_sides and lookup discard the second selection's revision and marks. For example, A selects at revision R, a retirement becomes effective at R+1, and the second answer erroneously selects at R+1. A run can disappear from B while both sides are displayed under R's marks. Even an explicit differing revision in the reply goes unnoticed. A correct server pins the revision. This is a client contract failure when the response is wrong.
-
-Similarly, invocation requests an invocation prefix but loads the returned UUIDs without checking their schedules against it. `rounds::format_rounds` silently discards unscheduled runs and groups the rest under whatever invocation they name. A request for ab can print a summary for cd. The UUID, project and children checks in check_run_answer all succeed for those documents.
-
-Require equality with the requested revision and one consistent mark view for paired selections. Check the loaded schedules against the requested prefix before grouping. Test wrong but structurally valid answers, including an unscheduled run as the sole match.
-
-## RES-006 - Rounds can compare trimmed and untrimmed cells
-
-Reported from: bench-results.
-
-`docs/commands/bench.md`, Trimming scratch, requires all competitors in one workload to trim alike. Stored runs says a trimmed run pairs only with runs trimmed the same way. `docs/commands/results.md` says different kinds of results are excluded from comparison.
-
-The writer checks the live plan, but the store admits each document separately. Two individually valid completed cells can share an invocation and plan, one with a completed trim-v1 reset and one with no reset. The plan has no reset field. In `crates/bench-store/src/pairing.rs`, Key::class unwraps V4 and drops its procedure. In `src/bench/results/rounds.rs`, Cells::workload checks only this class and the measured-child bit. For two timing blocks both are (Timing, false). The view prints a winner and a paired difference. Ordinary commit comparison correctly keeps the V4 wrapper.
-
-Include recorded reset procedure or absence in the workload comparison check, for both wall and metric summaries. Compare this part of the key independently of the bench and param identities that the competition intentionally varies. Test a mixed pair and an all-trimmed pair.
-
-## RES-007 - Rounds can attribute different commits to one build
-
-Reported from: bench-results.
-
-The build identity in `docs/commands/bench.md`, Rounds, includes the commit. All cells of a build use the same snapshot. `docs/commands/results.md` says the reader refuses different builds recorded for one build index.
-
-Cells::check_builds compares only doc.build. Commit, checkout and dirty state live outside Build. Two rounds of one competitor can record different commits under the same build index with identical Build fields, including an identical artifact when the commits change only documentation. Both documents validate. The header picks the first matching run in newest-first order for the competitor's commit, build_records picks the first cell in map order for the lockfile grouping, and the median includes both. The output can describe the entire series as one commit while using a different one to group its build.
-
-Check the stored snapshot identity together with Build. Test identical bytes under two different commits on one build index and allow them on distinct build indices. This finding concerns inconsistent stored sets, which the reader already checks independently of the runner.
 
 ## RES-008 - Metric comparisons can turn a higher value into a tie
 

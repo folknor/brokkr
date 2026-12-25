@@ -1885,6 +1885,17 @@ pub(crate) struct ProgramArgs {
 }
 
 impl ProgramArgs {
+    pub(crate) fn peer_flag(&self) -> Option<&'static str> {
+        [
+            (self.with_commit.is_some(), "--with-commit"),
+            (!self.with_features.is_empty(), "--with-features"),
+            (self.with_all_features, "--with-all-features"),
+            (self.with_no_default_features, "--with-no-default-features"),
+        ]
+        .into_iter()
+        .find_map(|(set, flag)| set.then_some(flag))
+    }
+
     /// Whether any flag was given: `serve --stop` and bare `serve` take none.
     pub(crate) fn is_empty(&self) -> bool {
         !self.debug
@@ -1895,6 +1906,7 @@ impl ProgramArgs {
             && !self.no_default_features
             && self.commit.is_none()
             && self.with.is_none()
+            && self.peer_flag().is_none()
     }
 }
 

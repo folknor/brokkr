@@ -13,6 +13,7 @@ mod reap;
 pub(crate) use reap::REAP_POLICIES;
 pub(crate) mod spawn;
 mod table;
+pub(crate) mod worker;
 pub(crate) use table::PROCESS_TABLE_POLICIES;
 
 pub(crate) use self::directory::ProcDirectory;

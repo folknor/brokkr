@@ -268,14 +268,8 @@ impl CommandSpec {
         match self.worktree {
             WorktreePolicy::None => Ok(false),
             WorktreePolicy::Direct => match command {
-                // Historical only when no stage builds the live tree: a
-                // `--with` target built from the live tree needs the live
-                // tree's policy even when the program itself is `--commit`.
-                super::Command::Run(super::RunCmd { program, .. })
-                | super::Command::Serve(super::ServeCmd { program, .. }) => {
-                    Ok(program.commit.is_some()
-                        && (program.with.is_none() || program.with_commit.is_some()))
-                }
+                // Dispatch uses the resolved peers for run and serve starts.
+                super::Command::Serve(super::ServeCmd { target: None, .. }) => Ok(false),
                 super::Command::Build(super::BuildCmd { commit, .. })
                 | super::Command::Crit(super::CritCmd { commit, .. }) => Ok(commit.is_some()),
                 // Every build is a worktree's once one commit is given, the

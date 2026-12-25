@@ -120,18 +120,37 @@ impl RunReport {
         }
     }
 
-    /// A run that blew a time budget. Fails, and stops the command.
-    pub(super) fn timed_out(target: &str, msg: String) -> Self {
+    pub(super) fn timeout(
+        mut failures: Vec<Failure>,
+        target: &str,
+        hung: Option<&test_runner::HungTest>,
+    ) -> Self {
+        let reason = hung.map_or_else(
+            || "the runner observed a test budget expiry".to_owned(),
+            |hang| format!("hung test exceeded {}s", hang.ceiling.as_secs()),
+        );
+        let (kind, what, msg) = match hung.map(|hang| &hang.attribution) {
+            Some(test_runner::Attribution::Exact { name }) => {
+                (FailureKind::Test, name.clone(), Some(reason))
+            }
+            Some(test_runner::Attribution::Suspect { name }) => (
+                FailureKind::Harness,
+                reason,
+                Some(format!("suspect: {name}")),
+            ),
+            _ => (FailureKind::Harness, reason, None),
+        };
+        failures.push(Failure {
+            kind,
+            target: target.to_owned(),
+            what,
+            loc: None,
+            msg,
+        });
         Self {
             outcome: Outcome::Fail,
             timed_out: true,
-            failures: vec![Failure {
-                kind: FailureKind::Harness,
-                target: target.to_owned(),
-                what: msg,
-                loc: None,
-                msg: None,
-            }],
+            failures,
         }
     }
 
@@ -383,23 +402,36 @@ pub(super) fn run_one(
             }
         }
     };
+    // Every failure this harness reported, not the first: the footer is how a
+    // mutation check reads which tests went red, and a list cut to one entry
+    // reads as "only this one".
+    let mut failures: Vec<Failure> = run
+        .outcome
+        .failed_tests()
+        .into_iter()
+        .map(|name| {
+            let display = parsed.failures.iter().find(|failure| failure.name == name);
+            Failure {
+                kind: failure_kind(&name, shape.listed),
+                target: target.to_owned(),
+                what: name,
+                loc: display.and_then(|failure| failure.location.clone()),
+                msg: display.and_then(|failure| failure.message.clone()),
+            }
+        })
+        .collect();
     if verdict == LaneVerdict::BudgetBlown {
-        replay_stderr(true);
-        if let Some(hung) = &run.hung {
-            return Ok(report_hung(
-                console,
-                shape,
-                hung,
-                &wall,
-                cwd,
-                repeat_state,
-                sink,
-            ));
-        }
+        // A timeout stops the command, so its diagnostics are always new.
         flush_sink(console, sink, false);
-        let reason = "the runner observed a test budget expiry";
-        console.test_msg(&format!("FAIL {tag} ({wall}) - {reason}"));
-        return Ok(RunReport::timed_out(target, reason.into()));
+        replay_stderr(true);
+        let hung = run.hung.as_ref();
+        if let Some(hang) = hung {
+            console.error(&test_runner::format_hung_test(hang, cwd));
+        }
+        let report = RunReport::timeout(failures, target, hung);
+        let test_tag = hung.and_then(|hang| hung_test_tag(shape, hang));
+        print_fail_footer(console, tag, test_tag, &wall, &report.failures);
+        return Ok(report);
     }
     if verdict == LaneVerdict::Stopped {
         return Err(DevError::Interrupted);
@@ -419,24 +451,6 @@ pub(super) fn run_one(
         return Ok(RunReport::bare(Outcome::BuildFailed));
     }
 
-    // Every failure this harness reported, not the first: the footer is how a
-    // mutation check reads which tests went red, and a list cut to one entry
-    // reads as "only this one".
-    let mut failures: Vec<Failure> = run
-        .outcome
-        .failed_tests()
-        .into_iter()
-        .map(|name| {
-            let display = parsed.failures.iter().find(|failure| failure.name == name);
-            Failure {
-                kind: failure_kind(&name, shape.listed),
-                target: target.to_owned(),
-                what: name,
-                loc: display.and_then(|failure| failure.location.clone()),
-                msg: display.and_then(|failure| failure.message.clone()),
-            }
-        })
-        .collect();
     // A broken record and a signal both belong beside any failed tests.
     // An ordinary unsuccessful exit needs its own diagnosis only when no
     // failed test explains it.
@@ -610,12 +624,15 @@ pub(super) fn record_timings(
     }
     if let Some(hung) = &run.hung {
         let name = hung.attribution.test_name().unwrap_or("<unattributed>");
+        let cap = output::format_duration(hung.ceiling);
         out.push(check_cmd::TestTiming {
             sweep: sweep.to_owned(),
-            name: format!(
-                "{name} (killed at the {} cap, did not finish)",
-                output::format_duration(hung.ceiling)
-            ),
+            // An overrun seen only after the exit was never killed.
+            name: if hung.killed {
+                format!("{name} (killed at the {cap} cap, did not finish)")
+            } else {
+                format!("{name} (over the {cap} cap)")
+            },
             elapsed: hung.elapsed,
         });
     }
@@ -630,44 +647,6 @@ pub(super) fn failure_kind(name: &str, listed: Option<&[String]>) -> FailureKind
     } else {
         FailureKind::Harness
     }
-}
-
-/// Report a run the watchdog killed for blowing its budget. The hang's
-/// diagnosis prints in full: a hang stops the run, so no later iteration or
-/// sweep reaches this with the signature already recorded.
-pub(super) fn report_hung(
-    console: &ConsoleSession,
-    shape: &OneRun<'_>,
-    hung: &test_runner::HungTest,
-    wall: &str,
-    cwd: &Path,
-    repeat_state: &RepeatState,
-    sink: Option<LineSink>,
-) -> RunReport {
-    let named = hung.attribution.test_name().unwrap_or("");
-    let first = repeat_state.first_sighting(&format!("{}|hung {named}", shape.target));
-    flush_sink(console, sink, !first);
-    if first {
-        console.error(&test_runner::format_hung_test(hung, cwd));
-    }
-    let secs = hung.ceiling.as_secs();
-    if let Some(test_tag) = hung_test_tag(shape, hung)
-        && let Some(name) = hung.attribution.test_name()
-    {
-        console.test_msg(&format!(
-            "FAIL {} - hung test exceeded {secs}s",
-            test_tag(name, wall)
-        ));
-    } else {
-        console.test_msg(&format!(
-            "FAIL {} ({wall}) - hung test exceeded {secs}s",
-            shape.tag
-        ));
-    }
-    RunReport::timed_out(
-        shape.target,
-        format!("hung test exceeded {}s", hung.ceiling.as_secs()),
-    )
 }
 
 /// The footer tag renderer a hung test leads with, when its name is a verified

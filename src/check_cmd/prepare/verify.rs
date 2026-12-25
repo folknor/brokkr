@@ -12,7 +12,7 @@
 //! lane; `test_phase` rechecks or rebuilds at lane entry; the serial gate and
 //! `brokkr test` compare the builds they own.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use super::super::artifacts::{BuildRuntimeIndex, TestBinary, drop_excluded, filter_binaries};
@@ -115,12 +115,39 @@ fn lane_drift_with(
     support: &[SupportArtifact],
 ) -> Result<Vec<String>, DevError> {
     let mut rebuilt: Vec<(Option<String>, Vec<TestBinary>)> = Vec::new();
-    let mut index = BuildRuntimeIndex::default();
+    let mut indexes = Vec::new();
     for resolution in &prepared.resolutions {
         let (binaries, idx) = build(resolution)?;
-        index.merge(idx);
+        indexes.push((resolution.resolution.clone(), idx));
         rebuilt.push((resolution.resolution.clone(), binaries));
     }
+    let mut drift = Vec::new();
+    if !prepared.resolution_fingerprints.is_empty() {
+        let current = resolution_fingerprints(&indexes, Digests::READ, HashSite::Compare)?;
+        for (resolution, _) in &indexes {
+            let planned = prepared.resolution_fingerprints.get(resolution);
+            let observed = current.get(resolution);
+            let (Some(planned), Some(observed)) = (planned, observed) else {
+                return Err(DevError::Internal(format!(
+                    "missing runtime fingerprint for resolution {resolution:?}"
+                )));
+            };
+            for detail in runtime_drift(planned, observed) {
+                drift.push(format!("resolution {resolution:?}: {detail}"));
+            }
+        }
+    }
+    // Only nextest holds a lane-wide fingerprint. Its build is unscoped.
+    let empty = BuildRuntimeIndex::default();
+    let engine = match (prepared.runtime_fingerprint.as_ref(), indexes.as_slice()) {
+        (Some(_), [(None, index)]) => index,
+        (Some(_), _) => {
+            return Err(DevError::Internal(
+                "expected one unscoped build for a lane-wide runtime fingerprint".into(),
+            ));
+        }
+        (None, _) => &empty,
+    };
     let check = DriftCheck {
         artifacts: prepared.artifacts(),
         target_filters: &prepared.target_filters,
@@ -128,7 +155,43 @@ fn lane_drift_with(
         runtime_fingerprint: prepared.runtime_fingerprint.as_ref(),
         support_fingerprint: &prepared.support_fingerprint,
     };
-    check.compare_built(&rebuilt, &index, support)
+    drift.extend(check.compare_built(&rebuilt, engine, support)?);
+    Ok(drift)
+}
+
+/// Observe a shared bin once, keeping its membership in each Cargo stream.
+pub(super) fn resolution_fingerprints(
+    indexes: &[(Option<String>, BuildRuntimeIndex)],
+    digests: Digests<'_>,
+    site: HashSite,
+) -> Result<HashMap<Option<String>, Vec<String>>, DevError> {
+    let mut memo = HashMap::<String, String>::new();
+    let mut digest = |exe: &str| -> Result<String, DevError> {
+        if let Some(hash) = memo.get(exe) {
+            return Ok(hash.clone());
+        }
+        let hash = digests.of(exe, site)?;
+        memo.insert(exe.to_owned(), hash.clone());
+        Ok(hash)
+    };
+    let mut fingerprints = HashMap::new();
+    for (resolution, index) in indexes {
+        fingerprints.insert(resolution.clone(), index.fingerprint_with(&mut digest)?);
+    }
+    Ok(fingerprints)
+}
+
+fn runtime_drift(planned: &[String], runtime_now: &[String]) -> Vec<String> {
+    let mut drift = Vec::new();
+    for line in planned.iter().filter(|l| !runtime_now.contains(l)) {
+        let line = BuildRuntimeIndex::fingerprint_label(line);
+        drift.push(format!("the launch envelope's `{line}` no longer holds"));
+    }
+    for line in runtime_now.iter().filter(|l| !planned.contains(l)) {
+        let line = BuildRuntimeIndex::fingerprint_label(line);
+        drift.push(format!("the launch envelope gained `{line}`"));
+    }
+    drift
 }
 
 /// What a lane was planned as, to be held against a fresh build of it: the
@@ -189,14 +252,7 @@ impl DriftCheck<'_> {
     ) -> Vec<String> {
         let mut drift = artifact_drift(&self.artifacts, current);
         if let Some(planned) = self.runtime_fingerprint {
-            for line in planned.iter().filter(|l| !runtime_now.contains(l)) {
-                let line = BuildRuntimeIndex::fingerprint_label(line);
-                drift.push(format!("the launch envelope's `{line}` no longer holds"));
-            }
-            for line in runtime_now.iter().filter(|l| !planned.contains(l)) {
-                let line = BuildRuntimeIndex::fingerprint_label(line);
-                drift.push(format!("the launch envelope gained `{line}`"));
-            }
+            drift.extend(runtime_drift(planned, runtime_now));
         }
         for line in self
             .support_fingerprint
@@ -464,6 +520,46 @@ mod verify_tests {
             &[],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn swapping_link_paths_between_resolutions_is_drift() {
+        let dir = crate::test_scratch::SCRATCH.dir("prepare", "verify_link_swap");
+        let mut lane = prepared_from(&dir, &[("a", b"a"), ("b", b"b")], &[Some("pa"), Some("pb")]);
+        let index = |path: &str| {
+            let record = serde_json::json!({
+                "reason": "build-script-executed",
+                "package_id": "shared",
+                "out_dir": "/t/debug/build/shared/out",
+                "linked_paths": [path],
+            });
+            crate::check_cmd::artifacts::parse_test_binaries(&record.to_string()).1
+        };
+        for name in ["pa", "pb"] {
+            let facts = index(name).fingerprint().unwrap();
+            assert!(!facts.is_empty());
+            lane.resolution_fingerprints
+                .insert(Some(name.into()), facts);
+        }
+        let drift = lane_drift_with(
+            &lane,
+            |r| {
+                let other = match r.resolution.as_deref() {
+                    Some("pa") => "pb",
+                    _ => "pa",
+                };
+                Ok((vec![r.binaries[0].binary.clone()], index(other)))
+            },
+            &[],
+        )
+        .unwrap();
+        for name in ["pa", "pb"] {
+            assert!(
+                drift
+                    .iter()
+                    .any(|line| { line.contains(name) && line.contains("launch envelope") })
+            );
+        }
     }
 
     /// The launch envelope is verified with the executables: a support bin

@@ -37,7 +37,9 @@ releases the lock when your command exits. No brokkr option limits the wait.
 records it.
 
 The command runs in its own process group. When it exits, brokkr sends
-SIGKILL to whatever is left in that group, then releases the lock. Make a
+SIGKILL to whatever is left in that group, then releases the lock. If the
+host doesn't let brokkr send that signal, brokkr warns that processes may
+still be running and returns your command's status as usual. Make a
 script wait for its background jobs, including one that is still writing
 output. A command that reads from a terminal stops, so give it input from a
 pipe or a file.

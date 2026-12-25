@@ -890,6 +890,7 @@ struct CoverageReport {
 fn classify(shapes: &[ShapeCoverage], quarantine: &[QuarantineEntry]) -> CoverageReport {
     let mut stats = CoverageStats::default();
     let mut per_entry = vec![0usize; quarantine.len()];
+    let mut legacy = per_entry.clone();
     let mut orphans: Vec<String> = Vec::new();
     for shape in shapes {
         for pair in &shape.universe {
@@ -912,25 +913,18 @@ fn classify(shapes: &[ShapeCoverage], quarantine: &[QuarantineEntry]) -> Coverag
                 stats.ignored += 1;
                 continue;
             }
-            // Most-specific match wins: the longest matching pattern, ties
-            // broken by declaration order. First-match-wins misattributed a
-            // pair to a broad entry (`test_bar`) that a narrower one
-            // (`test_bar_roundtrip`) was written for, leaving the narrower
-            // entry crediting zero pairs and failing the stale check.
-            let hit = quarantine
-                .iter()
-                .enumerate()
-                .filter(|(_, q)| {
-                    q.pattern.as_deref().is_some_and(|p| test.contains(p))
-                        && q.package.as_deref().is_none_or(|pkg| pkg == unit.package)
-                })
-                .max_by_key(|(i, q)| {
-                    (
-                        q.pattern.as_deref().map_or(0, str::len),
-                        std::cmp::Reverse(*i),
-                    )
-                })
-                .map(|(i, _)| i);
+            // Keep both assignments in one pass. A scoped tie can take the
+            // last pair from a global entry that also owns a shorter match.
+            let matches = quarantine.iter().enumerate().filter_map(|(i, q)| {
+                let pattern = q.pattern.as_deref()?;
+                (test.contains(pattern)
+                    && q.package.as_deref().is_none_or(|pkg| pkg == unit.package))
+                .then_some((pattern.len(), q.package.is_some(), std::cmp::Reverse(i)))
+            });
+            if let Some((_, _, index)) = matches.clone().max_by_key(|&(len, _, i)| (len, i)) {
+                legacy[index.0] += 1;
+            }
+            let hit = matches.max().map(|(_, _, index)| index.0);
             match hit {
                 Some(i) => {
                     per_entry[i] += 1;
@@ -944,6 +938,16 @@ fn classify(shapes: &[ShapeCoverage], quarantine: &[QuarantineEntry]) -> Coverag
                 }
             }
         }
+    }
+    // Preserve a complete assignment under the original declaration ties.
+    let covers_all = |counts: &[usize]| {
+        quarantine
+            .iter()
+            .zip(counts)
+            .all(|(entry, count)| entry.pattern.is_none() || *count > 0)
+    };
+    if !covers_all(&per_entry) && covers_all(&legacy) {
+        per_entry = legacy;
     }
     CoverageReport {
         stats,
@@ -1440,6 +1444,45 @@ mod coverage_tests {
         let q = vec![entry("test_bar", "B50"), entry("roundtrip", "B99")];
         let report = classify(&shapes, &q);
         assert_eq!(report.per_entry, vec![0, 1]);
+    }
+
+    #[test]
+    fn package_scope_breaks_pattern_ties_without_staling_a_live_config() {
+        let mut scoped = entry("roundtrip", "B51");
+        scoped.package = Some("a".into());
+        let broad = entry("roundtrip", "B50");
+        let mut shape = ShapeCoverage {
+            curated: false,
+            label: "default".into(),
+            universe: set(&[
+                (lib("a"), "tests::roundtrip"),
+                (lib("b"), "tests::roundtrip"),
+            ]),
+            ignored: set(&[]),
+            selected: set(&[]),
+        };
+        let counts = |shape: &ShapeCoverage, entries: &[QuarantineEntry]| {
+            classify(std::slice::from_ref(shape), entries).per_entry
+        };
+        // Build each list independently so declaration order is explicit.
+        let mut other = entry("roundtrip", "B52");
+        other.package = Some("a".into());
+        assert_eq!(counts(&shape, &[other, broad]), vec![1, 1]);
+        assert_eq!(
+            counts(&shape, &[entry("roundtrip", "B50"), scoped]),
+            vec![1, 1]
+        );
+        shape.universe = set(&[(lib("a"), "roundtrip"), (lib("a"), "short")]);
+        let mut narrow = entry("short", "B51");
+        narrow.package = Some("a".into());
+        let mut duplicate = entry("short", "B52");
+        duplicate.package = Some("a".into());
+        assert_eq!(counts(&shape, &[narrow, duplicate]), vec![1, 0]);
+
+        shape.universe = set(&[(lib("a"), "ab"), (lib("a"), "b")]);
+        let mut local = entry("b", "B51");
+        local.package = Some("a".into());
+        assert_eq!(counts(&shape, &[entry("a", "B50"), local]), vec![1, 1]);
     }
 
     #[test]

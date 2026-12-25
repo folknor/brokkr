@@ -251,26 +251,6 @@ A short-lived child can then disappear before the first wait, yielding ECHILD in
 
 Establish a waitable SIGCHLD disposition once at startup for processes that supervise children, before spawning or starting workers. Fail explicitly if that invariant cannot be established. Include the detached supervisor in the review. A fake wait backend can exercise loss of ownership before the first poll and between observation and cleanup.
 
-## PRC-020 - Failure to start a pipe reader abandons the child
-
-Reported from: process-output.
-
-**High under resource pressure.** The supervisor in `reference/measure-harness.md` owns waiting, bounded cleanup and reporting incomplete capture. `output/child.rs::start_drains` takes the pipes from an already spawned child. `drain_stamped` uses infallible-looking `std::thread::spawn`, which panics on OS thread creation failure. A task limit can allow the child and first reader but refuse the second.
-
-At that point the first reader's join handle is dropped without setting its cancellation flag. Dropping Rust's Child neither terminates nor waits for it. A plain child such as a script-check shell has no required parent-death setup. A silent process can continue, and a surviving writer can keep the detached reader polling if the panic is caught. `DrainIssue::ReaderPanicked` handles a panic inside an existing worker only.
-
-Give the spawned child a cleanup owner before attempting any worker setup. Use fallible worker creation, cancel and settle any successfully started readers, and route setup failures through the same owned termination and bounded wait as other failed supervision. Test refusal of worker one and worker two separately.
-
-## PRC-021 - The waitid fallback loses group cleanup without reporting it
-
-Reported from: process-output.
-
-**High for restricted hosts.** Project commands and `lock run` promise cleanup of remaining group members on normal leader exit. The supervisor reference describes a retained pidfd fallback if the host rejects WNOWAIT.
-
-In `supervise_child_with_stdout`, a policy error on `leader_exited` clears `keep_group_leader` and uses `try_wait`. Once reaped, the only cleanup is conditional on an open group fd. If opening it failed, there is no attempt, with only an earlier log-only detail. If it opened but the group flag is unsupported, `signal_reaped_group` maps both `GroupDelivery::Unavailable` and `Gone` to `Ok(false)`. `child_wait::report_signal` reports only errors. Thus a successful leader and a surviving same-group worker can yield a clean success with no indication that group cleanup was impossible. This also affects the Cargo environment evaluator. A filter rejecting waitid and pidfd_open suffices for the first case.
-
-Keep unsupported delivery distinct from proven absence. For a contract requiring group cleanup, use an exit observer that preserves ownership or report the inability to perform cleanup. Never substitute a numeric send after reap. Cover both missing-fd and unavailable-flag outcomes with a successful leader.
-
 ## PRC-022 - The run log misses the sole final diagnostic
 
 Reported from: process-output.
@@ -280,20 +260,6 @@ Reported from: process-output.
 For example, the log activates before `drain_compile_leases`. A drain timeout propagates through acquisition and dispatch, closes the log, and prints the timeout only afterwards. A configured project command dying by signal similarly propagates a Subprocess error through `passthrough` and `finish_run` with no normal completion line. The log can contain the invocation and no explanation of how it ended. Already-rendered reports do not have this problem.
 
 Retain the log through final verdict rendering. Separate rendering from process exit so cleanup still runs. Check that a pending error appears once in both destinations, an already printed error stays single, and a command forwarding a numeric status remains silent.
-
-## PRC-023 - Credential handling differs across three representations of one invocation
-
-Reported from: process-output, storage-fs.
-
-**Medium.** `process/inflight.rs::command_line` explicitly claims credential redaction. It joins NUL-separated argv into prose before calling `history::redact_secret_text`. A single argument containing spaces loses its boundary. For the synthetic argv `["tool", "--token", "first second"]`, the text flag pass consumes only `first`, leaving `second` in the watchdog listing. The header regex is anchored to the beginning of a line, so a header argument after a program name can also evade it. The structured argv redactor knows these forms.
-
-Two related exposures are worth flagging separately. `run_log::open_run_log_with` joins raw `startup::cli_argv()` into the log header. That accessor validates UTF-8 only. A forwarded `--token` value is stored literally even though the history row redacts it. `process/spawn.rs::launch_label` takes three raw arguments and `lock/observe.rs::launch` only clips and sanitizes them. The launch label can repeat a value hidden in other diagnostic commands. The docs explicitly promise redaction for history and diagnostic commands. I found no equally explicit guarantee for the entire log header or lock display, so those two are policy inconsistencies.
-
-Redact while argument boundaries are available, then quote, join and clip the redacted words. Retain text redaction for embedded prose. Test multiword arguments, headers, an empty argument and a value containing LF. Keep execution argv unchanged.
-
-From storage-fs:
-
-`src/run_log.rs` writes `startup::cli_argv().join(" ")` to the log header. Startup validates UTF-8 only. A logged run with a forwarded credential flag can leave its value there even when history correctly redacts it. The history and results promises concern their own records, so this is a separate retention observation. Apply the shared argv rule before rendering the header and retain argument boundaries.
 
 ## PRC-024 - Executable path errors lose bytes and can split a diagnostic
 
