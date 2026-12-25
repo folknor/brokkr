@@ -1,11 +1,24 @@
-# Config and CLI defect hunt
+# Defects in config, the CLI, startup and dispatch
 
-This is a static reading. The examples below are reproductions to test, not
-transcripts. I did not run brokkr or cargo. I would prioritize the first
-five findings. They affect what gets installed, which inputs a build uses,
-whether command output can be consumed, and whether a measurement is valid.
+1. An entry is removed entirely when completely resolved. No historical record
+   stays here.
+2. Stable IDs never change and are never reused; removal leaves a gap.
+3. An entry adjudicated against, verified incorrect, or whose outcome is that no
+   action is taken owes comments at the code sites it names - and, where the
+   claim touches a documented contract, the relevant `reference/` or `docs/`
+   page - before the entry is removed, so the finding is not hunted again.
+4. Once all findings are resolved, the file gets deleted.
+5. Finding IDs are never written into the code or other documents. They are
+   stable only until this document is drained; the next hunt writes new ones,
+   and they are never deduplicated through git history. Carry the context
+   inline instead.
 
-## 1. Install can publish from a checkout that has turned installation off
+These come from hunters who read the source and ran nothing. The examples are
+cases derived from the code, not observed failures.
+
+## CFG-001 - Install can publish from a checkout that has turned installation off
+
+Reported from: config-cli, run-serve-stack.
 
 `docs/commands/run.md` promises that install refuses a changed config across
 the lock wait so the plan agrees with the checkout being stamped.
@@ -47,7 +60,17 @@ first read. Refuse a changed selection instead of mixing a newly discovered
 root with the old command context. Test all three transitions above and an
 unchanged parent. Assert no build, publication or post-install step on drift.
 
-## 2. Install can wait forever for a second config writer under the global lock
+From run-serve-stack:
+
+**High.** The build stamp section of `docs/commands/run.md` promises refusal when config changes during the lock wait. The install opt-out is supposed to prevent publication.
+
+Start with a sole-bin workspace without a config, or with the governing config one level above it. While install waits, switch the checkout to one with a local `brokkr.toml` setting `[bin] install_enabled = false`. Startup has already run detection and `install_opt_out`. Under the hold, `run_install` in `src/main_parts/bootstrap.rs` skips revalidation entirely for an initially unconfigured tree. For parent detection it recomposes only the old parent file. The parent still compares equal. `context::reenter_command_lock` rediscovers roots but reuses the held lock and never checks the old selection against the new one.
+
+The new checkout's packages can therefore be installed and stamped with the old policy and steps. Recheck the winning config location, including absence, before using the original plan under the hold. Test both transitions above. Separately, the current equality check compares composed TOML values, so the literal promise about any changed file is stronger than the check even at a stable location.
+
+## CFG-002 - Install can wait forever for a second config writer under the global lock
+
+Reported from: config-cli.
 
 The include contract explicitly supports FIFOs in the project, included
 and user files. `src/config_parts/user.rs` also describes one read per
@@ -67,7 +90,9 @@ FIFO include, plus the user override case. Check that a waiting second
 command can acquire the lock. Rejecting FIFOs at load would break the config
 contract.
 
-## 3. Retired project sections corrupt reserved stdout
+## CFG-003 - Retired project sections corrupt reserved stdout
+
+Reported from: config-cli.
 
 `reference/output.md` says startup applies the stdout policy before reporting
 detection warnings. In a piners checkout with this valid config, inspect
@@ -95,7 +120,9 @@ them after parsing. Keep the retirement notice and the raw section. Test
 the actual startup sequence with separate stdout and stderr captures. A
 test of `reserves_stdout` alone cannot see this ordering failure.
 
-## 4. Serve skips live tree policy for a configured peer under --commit
+## CFG-004 - Serve skips live tree policy for a configured peer under --commit
+
+Reported from: config-cli, run-serve-stack.
 
 `docs/commands/serve.md` promises the same configured program resolution as
 run. The config reference promises pin suppression and rustflag edits on
@@ -133,7 +160,19 @@ peer list. Test implicit, explicit, subcommand-selected and cleared peers,
 including both commits supplied. Observe both trees during the build and
 restoration after failure.
 
-## 5. A comma in profiling features lets instrumented timing runs pass
+From run-serve-stack:
+
+**High for mixed builds.** `docs/brokkr.toml.md` promises toolchain disabling and rustflag filtering in the tree Cargo uses. The program and peer choose commits independently.
+
+Let `[program.api]` select a bin and `with = ["worker"]`. With `serve api --commit REF` and no explicit peer flags, the server is historical and the worker is live. Dispatch resolves programs early only for `run`. For serve, `CommandSpec::uses_worktree` in `src/cli/visibility.rs` sees a commit and no CLI `with`, declares the invocation entirely historical, and dispatch skips the live `lock.edit_tree`.
+
+Later `RunRequest::resolve_parts` adds the configured peer. `ProgramTrees::with_build_roots` calls `with_root(None)` for it, which directly uses the live tree. Only the historical checkout receives an edit. The worker can use the disabled toolchain pin or flags the project explicitly strips. Spelling the same peer explicitly changes the result. A peer selected by `command.SUB` has the same problem.
+
+Resolve the serve request before selecting tree policy and reuse `uses_worktree_only` on that request. Compare implicit and explicit peers, including a subcommand that adds or clears the peer.
+
+## CFG-005 - A comma in profiling features lets instrumented timing runs pass
+
+Reported from: config-cli.
 
 `docs/brokkr.toml.bench.md` describes each profiling entry as one package
 feature. The Build section of `docs/commands/bench.md` promises a timing arm
@@ -162,7 +201,9 @@ the authored strings and the ability to load them. Tightening the schema
 or changing the outcome of existing combined entries needs a compatibility
 decision. An audit diagnostic can identify affected recipes first.
 
-## 6. Unchanged NaN values make install report a fictitious config edit
+## CFG-006 - Unchanged NaN values make install report a fictitious config edit
+
+Reported from: config-cli.
 
 `run_install` uses ordinary TOML table inequality. This file loads in a
 generic project because `bench::parse` only requires `data` to be a table.
@@ -179,30 +220,13 @@ This also affects explicitly preserved nonfinite visual thresholds, as in
 `src/config_parts/project_config/sluggrs.rs::historical_dimensions_and_thresholds_still_load`.
 The stored config comparison in `src/bench/config_snapshot.rs::Value::equal`
 already acknowledges this property. Comparing original project file bytes
-as in finding 1 handles this case too. Test an unchanged NaN, a change from
+as in CFG-001 handles this case too. Test an unchanged NaN, a change from
 NaN to a number and a real install plan change. Do not ban NaNs in opaque
 project data.
 
-## 7. A relative gremlin exclusion can still let the fixer edit that directory
+## CFG-007 - Exact environment matching cannot express values containing equals
 
-`docs/brokkr.toml.conventions.md` says excluded directories are skipped by
-both the scan and the rewrite. `[gremlins] exclude = ["./vendor"]` (with the
-key on the next line) passes `src/config_parts/gremlins.rs::parse`. It is
-relative and contains more than just current-directory components.
-`GremlinsConfig::is_excluded` trims trailing slashes and compares path
-components directly. Rust preserves a leading `CurDir` component, while
-Git reports `vendor/file.rs` without one. Neither equality nor
-`starts_with` matches. The shared selection in `src/gremlins.rs` thus
-admits a tracked vendored source for `--fix-gremlins`. A built-in
-replaceable character in it can be rewritten.
-
-Test `vendor`, `vendor/`, `./vendor` and `vendor-extra` against scan and
-rewrite selection. Removing a leading current-directory marker would change
-the effective scope of existing rules, so first flag the ineffective
-spelling in audit and seek approval for any change of meaning. Do not
-collapse parent components through symlinks.
-
-## 8. Exact environment matching cannot express values containing equals
+Reported from: config-cli.
 
 `docs/commands/results.md` offers exact matching of captured variables and
 `docs/commands/clippy.md` allows overriding the merged environment.
@@ -219,7 +243,9 @@ existing empty-value and command-specific key rules. Exercise a value with
 multiple separators, an empty value and a missing separator through clap
 and dispatch.
 
-## 9. Include errors and identity do not match the stated contract
+## CFG-008 - Include errors stop naming the including file
+
+Reported from: config-cli.
 
 The Include section promises errors naming the including file for malformed
 includes and refuses reaching a file twice.
@@ -230,17 +256,24 @@ includes and refuses reaching a file twice.
   include list. That names only the leaf. The direct parent disappears
   precisely when the operator needs to locate the edge in a shared graph.
   Keep both names and the existing source-free line diagnostic.
-- The walk's `seen` and `active` sets contain canonical paths. Two hard links
-  in one directory to the same file have different canonical paths.
-  Including both admits both copies of an unnamed `[[dependency_rule]]`
-  and joins them in `merge_entries`. The repeat guard's stated reason is
-  preventing exactly this duplication. Preserve existing accepted layouts
-  pending a decision on identity. Document the actual canonical-path rule
-  and consider an audit warning for repeated regular-file identities.
-  Replacing the rule with inode-based rejection would break loading, and
-  hard links in different directories can also have different include bases.
 
-## 10. Bundled project topics leak across projects
+## CFG-009 - The include repeat guard misses hard links to one file
+
+Reported from: config-cli.
+
+The walk's `seen` and `active` sets contain canonical paths. Two hard links
+in one directory to the same file have different canonical paths.
+Including both admits both copies of an unnamed `[[dependency_rule]]`
+and joins them in `merge_entries`. The repeat guard's stated reason is
+preventing exactly this duplication. Preserve existing accepted layouts
+pending a decision on identity. Document the actual canonical-path rule
+and consider an audit warning for repeated regular-file identities.
+Replacing the rule with inode-based rejection would break loading, and
+hard links in different directories can also have different include bases.
+
+## CFG-010 - Bundled project topics leak across projects
+
+Reported from: config-cli.
 
 `src/man.rs` describes project-scoped topics and its
 `scoped_topics_stay_in_their_project` test explicitly claims isolation.
@@ -255,43 +288,75 @@ visibility type. Keep the shared visual page available to both. Check the
 full project-by-topic matrix including an unknown project and no detection,
 and review generic links to project pages before narrowing availability.
 
-## Other contract and maintenance findings
+## CFG-011 - The README's dataset hash examples are rejected
 
-- The README says `sha256` is an alias. `hosts::refuse_retired_sha256`
-  explicitly rejects that pin and the datasets page explains migration.
-  The README's quoted `xxhash` placeholders also fail the required 32-hex
-  parser. Omit optional hashes in the example or supply valid examples.
-- `docs/commands/test.md` promises focused tests in any Cargo project.
-  `Test` has `ConfigNeed::Required` and dispatch calls `require_detection`
-  even with an explicit package. A Cargo checkout with no config cannot
-  follow that introduction. Clarify the prerequisite if deliberate.
-- The core config page says `install_feature_check` requires an explicit
-  `install` list. `programs::parse_bin` uses `selects_install()`, which also
-  accepts just `install_paths`. `member_check::parse` builds the implied
-  gate for that case too. Correct the page and the refusal text without
-  invalidating path-only configs.
-- The core Include section says every path except `include` and
-  `script_file` resolves against the project root. The bench reference and
-  `parse_lib`, `parse_tests` and `parse_registry` resolve `bench_lib`,
-  `bench_tests`, `bench_scripts` and the exemption list beside their own
-  declaring files. A shared file in a sibling directory gives observably
-  different paths. Document these exceptions in the core rule.
-- `CLI_DEFAULT_POLICIES` advertises `litehtml outline --depth`. The command
-  catalogue exposes only top-level `outline`. The broken override reaches
-  both `env --policies` and the generated reference. The index test compares
-  two copies of the same metadata, so it cannot catch a nonexistent CLI
-  path. Check CLI overrides against the clap command tree.
-- `ConfigSources::forget` scans both complete provenance maps even for each
-  first insertion into an empty destination table. A flat `[data]` table
-  with N scalar keys incurs roughly N(N-1)/2 prior value visits on every
-  detection, including help. Skip invalidation on vacant entries and
-  index descendants by prefix for actual replacements. Preserve the tests
-  for table-to-scalar changes, bench script alternatives and user presets.
-- `bench::check_references` recursively calls `visit` and linearly searches
-  the current path on each edge. A flat series of zero-padded params
-  `p00000` through `pNNNNN`, each `from` referencing the next and the last
-  free, consumes stack proportional to the chain and quadratic path
-  comparisons. A sufficiently deep chain can abort detection before help
-  can fail open. Use an explicit traversal stack and active positions,
-  retaining cycle paths and the completed set. This avoids an arbitrary
-  new depth limit on accepted configs.
+Reported from: config-cli.
+
+The README says `sha256` is an alias. `hosts::refuse_retired_sha256`
+explicitly rejects that pin and the datasets page explains migration.
+The README's quoted `xxhash` placeholders also fail the required 32-hex
+parser. Omit optional hashes in the example or supply valid examples.
+
+## CFG-012 - Focused tests need a config the guide says they do not
+
+Reported from: config-cli.
+
+`docs/commands/test.md` promises focused tests in any Cargo project.
+`Test` has `ConfigNeed::Required` and dispatch calls `require_detection`
+even with an explicit package. A Cargo checkout with no config cannot
+follow that introduction. Clarify the prerequisite if deliberate.
+
+## CFG-013 - install_feature_check accepts path-only configs the docs exclude
+
+Reported from: config-cli.
+
+The core config page says `install_feature_check` requires an explicit
+`install` list. `programs::parse_bin` uses `selects_install()`, which also
+accepts just `install_paths`. `member_check::parse` builds the implied
+gate for that case too. Correct the page and the refusal text without
+invalidating path-only configs.
+
+## CFG-014 - The core include rule omits the bench paths that resolve beside their file
+
+Reported from: config-cli.
+
+The core Include section says every path except `include` and
+`script_file` resolves against the project root. The bench reference and
+`parse_lib`, `parse_tests` and `parse_registry` resolve `bench_lib`,
+`bench_tests`, `bench_scripts` and the exemption list beside their own
+declaring files. A shared file in a sibling directory gives observably
+different paths. Document these exceptions in the core rule.
+
+## CFG-015 - A policy names a CLI path that does not exist
+
+Reported from: config-cli.
+
+`CLI_DEFAULT_POLICIES` advertises `litehtml outline --depth`. The command
+catalogue exposes only top-level `outline`. The broken override reaches
+both `env --policies` and the generated reference. The index test compares
+two copies of the same metadata, so it cannot catch a nonexistent CLI
+path. Check CLI overrides against the clap command tree.
+
+## CFG-016 - Config provenance rescans every earlier key on each insertion
+
+Reported from: config-cli.
+
+`ConfigSources::forget` scans both complete provenance maps even for each
+first insertion into an empty destination table. A flat `[data]` table
+with N scalar keys incurs roughly N(N-1)/2 prior value visits on every
+detection, including help. Skip invalidation on vacant entries and
+index descendants by prefix for actual replacements. Preserve the tests
+for table-to-scalar changes, bench script alternatives and user presets.
+
+## CFG-017 - The bench reference check recurses once per chained param
+
+Reported from: config-cli.
+
+`bench::check_references` recursively calls `visit` and linearly searches
+the current path on each edge. A flat series of zero-padded params
+`p00000` through `pNNNNN`, each `from` referencing the next and the last
+free, consumes stack proportional to the chain and quadratic path
+comparisons. A sufficiently deep chain can abort detection before help
+can fail open. Use an explicit traversal stack and active positions,
+retaining cycle paths and the completed set. This avoids an arbitrary
+new depth limit on accepted configs.

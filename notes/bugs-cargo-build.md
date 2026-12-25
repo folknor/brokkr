@@ -1,10 +1,24 @@
-# Cargo build defect hunt
+# Defects in how brokkr drives cargo and describes builds
 
-Static reading only. The examples below are regression cases derived from the code. I did not run brokkr or Cargo.
+1. An entry is removed entirely when completely resolved. No historical record
+   stays here.
+2. Stable IDs never change and are never reused; removal leaves a gap.
+3. An entry adjudicated against, verified incorrect, or whose outcome is that no
+   action is taken owes comments at the code sites it names - and, where the
+   claim touches a documented contract, the relevant `reference/` or `docs/`
+   page - before the entry is removed, so the finding is not hunted again.
+4. Once all findings are resolved, the file gets deleted.
+5. Finding IDs are never written into the code or other documents. They are
+   stable only until this document is drained; the next hunt writes new ones,
+   and they are never deduplicated through git history. Carry the context
+   inline instead.
 
-The highest-impact failures concern which executable a test actually runs, which compiler builds it, and whether the flags on a probe describe the code it checked. Each can leave a successful command with evidence about the wrong build.
+These come from hunters who read the source and ran nothing. The examples are
+cases derived from the code, not observed failures.
 
-## 1. Shared sweeps in a worktree slot discover one target directory and build in another
+## BLD-001 - Shared sweeps in a worktree slot discover one target directory and build in another
+
+Reported from: cargo-build.
 
 **High.** The worktree contract in `docs/commands/run.md` says a command inside a slot checks the slot link and builds using the constructed directory. The test environment contract in `docs/commands/check.test-lanes.md` says `BROKKR_TEST_BIN_DIR` points to the just-built support executables.
 
@@ -18,7 +32,9 @@ The diagnostic passes have the same split. A plain sweep in `run_one_diagnostic_
 
 Carry the actual directory overrides alongside the metadata answer into every build of the lane. Resolve slot placement, sweep isolation and explicit overrides once, then derive scheduling keys, Cargo inputs and runtime paths from that result. Test with different S and T and an old support executable in S. Assert both the Cargo artifact path and the file reached through the test environment.
 
-## 2. An ambient Cargo target leaves the serial lane looking in the host output directory
+## BLD-002 - An ambient Cargo target leaves the serial lane looking in the host output directory
+
+Reported from: cargo-build.
 
 **High.** This breaks the same test environment contract in an ordinary checkout. On an x86_64 Linux host set `[build] target = "x86_64-unknown-linux-gnu"` in Cargo config. Leave the sweep's own `target` absent and use a legacy serial sweep with `build_packages`. An explicit Cargo build target adds the triple directory even when it equals the host.
 
@@ -28,7 +44,9 @@ Carry the actual directory overrides alongside the metadata answer into every bu
 
 Resolve the effective output triple for the support build, including `CARGO_BUILD_TARGET` and Cargo config. Validate the exported directory against the support artifact paths before launching tests. If several output directories exist, one environment variable cannot identify all of them. Exercise a configured host triple with and without a stale tool in the unqualified directory.
 
-## 3. A failed recovery still admits a build with the toolchain disabled
+## BLD-003 - A failed recovery still admits a build with the toolchain disabled
+
+Reported from: cargo-build.
 
 **High.** Under `disable_toolchain`, `docs/brokkr.toml.md` promises that after disabling is turned off, brokkr restores a leftover pin before running the command.
 
@@ -36,7 +54,9 @@ Start with only `rust-toolchain.toml.brokkr-disabled` after an interrupted hold.
 
 Separate pre-command recovery from best-effort cleanup during drop or watchdog exit. Attempt both restorations and propagate a failed required restore from activation. Test that the handler never starts when an original is missing and restoration fails, and that a later writable invocation can recover. Preserve the documented precedence of a recreated pin.
 
-## 4. The build ledger writes through a linked state directory
+## BLD-004 - The build ledger writes through a linked state directory
+
+Reported from: cargo-build.
 
 **High.** `docs/commands/clean.md` requires every directory below project state to be real and writers to refuse a symlink anywhere on that chain. `src/clean/layout.rs::ProjectState::store_dir` explicitly covers links supplied by a checkout.
 
@@ -44,7 +64,9 @@ With a real `.brokkr` and `.brokkr/artifacts`, let the sibling `.brokkr/build-le
 
 Make the ledger a named project store. Check its chain before reading and use the checked store creation and atomic publication facilities for writes. Keep a failed ledger operation visible as unavailable verification. A regression fixture should keep the sibling artifacts store valid and verify that the linked directory remains untouched across a compile.
 
-## 5. Clippy can silently ignore an explicit environment override
+## BLD-005 - Clippy can silently ignore an explicit environment override
+
+Reported from: cargo-build.
 
 **High.** `docs/commands/clippy.md` says `--env` wins over every other source, explicitly including the sweep's composed rustflags. There are two independent ways the apparent winner can lose.
 
@@ -53,7 +75,9 @@ Make the ledger a named project store. Check its chain before reading and use th
 
 The first case needs precedence over a logical flag source, including removal of a shadowing encoded value. The second needs an explicit policy at the boundary between the two documented promises. Preserve mandatory evaluation and make an incompatible request visible if a computed input must remain authoritative. Test the final child environment and the observed cfg or build-script value, beyond asserting that the sweep map contains the CLI pair.
 
-## 6. Install marks a clean nested build dirty for brokkr's own edits
+## BLD-006 - Install marks a clean nested build dirty for brokkr's own edits
+
+Reported from: cargo-build.
 
 **Medium.** The build stamp section of `docs/commands/run.md` exempts verified pin moves and Cargo config filtering. It also supports installing from a member directory.
 
@@ -61,7 +85,9 @@ In a clean repository with a tracked `crates/app/rust-toolchain.toml`, run insta
 
 Pass the actual held build directory separately from the package used to locate the checkout. Derive its relative edit prefix when inside that checkout, as the measurement path already does. Keep the top-level status scope. Test the unchanged moved pin, a modified sidecar, and an unrelated tracked change elsewhere in the repository. Only the first should give a clean stamp.
 
-## 7. Clippy's failure command loses the generated environment on a launch error
+## BLD-007 - A diagnostic launch error loses the command and its generated environment
+
+Reported from: cargo-build, check-core.
 
 **Medium.** `docs/commands/check.md` and `docs/commands/clippy.md` promise the failing command beside the error, including spawn failures. The command display names environment overrides so the operator can supply their values.
 
@@ -69,7 +95,13 @@ For an isolated rustflags sweep, `src/check_cmd/diagnostics.rs::run_one_diagnost
 
 Keep the prepared command display with the launch result on both paths. Test a failure after composition, for example a failing computed environment command, and compare the displayed override names with those on an ordinary failure.
 
-## 8. Text build failures can report zero errors and discard the actual cause
+From check-core:
+
+The failures section promises each failing sweep's shape and command. `run_one_diagnostic_cargo` can propagate a spawn error before creating a SweepResult. `run_one_clippy` calls `Reporter::failed_invocation`, which does nothing for check, and the rustdoc closure has no equivalent. `diagnostic_job_error` adds a label and resolution, without the command. In default check output the earlier command went only to the log. On standalone Clippy, a package-mode replay with one clean and one linting package also loses the clean package's command. `command_after_success` runs only if the entire phase passed, and failure rendering selects only failed results. Keep each attempted command with its outcome and apply the reporter policy per invocation.
+
+## BLD-008 - Text build failures can report zero errors and discard the actual cause
+
+Reported from: cargo-build.
 
 **Medium.** `src/cargo_filter.rs` promises raw fallback for unexplained build failures. `src/test_cmd/plan.rs::build_failed_report` relies on this reader for both captured builds, using `json-render-diagnostics` with the diagnostics on stderr.
 
@@ -88,8 +120,20 @@ Caused by:
 
 For a known failed build, retain raw stderr when no error survived, and preserve Cargo cause chains separately from compiler summaries. Test the stream above both with and without the warning and a wrapper-only stderr failure.
 
-## Other observations
+## BLD-009 - The build ledger searches quadratically and leaves temporary files
 
-- **Ledger cost and leftovers.** `Ledger::baseline` linearly searches the entire pre-build vector for each dep-info path. For N distinct paths in unchanged order this takes N(N+1)/2 path comparisons in addition to hashing. Index the first observation by path and retain the ordered output vector for reuse comparison. The per-PID temporary JSON created by `Ledger::write` also survives a failed rename or interrupted write. I found no ledger cleanup in the store inventory. The staged file can contain the entire dependency list.
-- **Interrupted cache allocation.** `src/isolated_target.rs::publish` writes `CACHEDIR.TAG` before the ownership marker. A stop between writes leaves a nonempty unmarked `.claim-*` that every clean keeps and reports. This is consistent with the ownership rule in `reference/clean.md`, although the comment saying a leftover stage is swept by the next clean overstates recovery. Creating the marker first and publishing only after both writes would shorten this window. Never infer ownership from the tag alone.
-- **Stamp format boundary.** `crates/build-stamp/src/lib.rs::file_stamp` uses the same optional-LF parser as the server identity line. An ELF section missing just its final LF reads as valid even though the install documentation specifies the LF and says malformed stamps are unreadable. Install's exact read-back check catches this during publication. The discrepancy is in later reads. Separate the two framing checks or document that readers accept both historical spellings.
+Reported from: cargo-build.
+
+**Ledger cost and leftovers.** `Ledger::baseline` linearly searches the entire pre-build vector for each dep-info path. For N distinct paths in unchanged order this takes N(N+1)/2 path comparisons in addition to hashing. Index the first observation by path and retain the ordered output vector for reuse comparison. The per-PID temporary JSON created by `Ledger::write` also survives a failed rename or interrupted write. I found no ledger cleanup in the store inventory. The staged file can contain the entire dependency list.
+
+## BLD-010 - An interrupted isolated-target allocation leaves an unmarked stage
+
+Reported from: cargo-build.
+
+**Interrupted cache allocation.** `src/isolated_target.rs::publish` writes `CACHEDIR.TAG` before the ownership marker. A stop between writes leaves a nonempty unmarked `.claim-*` that every clean keeps and reports. This is consistent with the ownership rule in `reference/clean.md`, although the comment saying a leftover stage is swept by the next clean overstates recovery. Creating the marker first and publishing only after both writes would shorten this window. Never infer ownership from the tag alone.
+
+## BLD-011 - Reading a build stamp accepts a missing final newline
+
+Reported from: cargo-build.
+
+**Stamp format boundary.** `crates/build-stamp/src/lib.rs::file_stamp` uses the same optional-LF parser as the server identity line. An ELF section missing just its final LF reads as valid even though the install documentation specifies the LF and says malformed stamps are unreadable. Install's exact read-back check catches this during publication. The discrepancy is in later reads. Separate the two framing checks or document that readers accept both historical spellings.

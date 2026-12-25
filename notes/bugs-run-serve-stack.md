@@ -1,8 +1,24 @@
-# Defect hunt for run, build, install, serve and stack
+# Defects in run, build, install, serve and stack
 
-Static reading only. The examples below describe inputs and execution paths. I ran no builds, installs, servers, stacks or tests. The most consequential findings concern interruption during stack startup, replacement of a working server, and authorization of install cleanup across crashes.
+1. An entry is removed entirely when completely resolved. No historical record
+   stays here.
+2. Stable IDs never change and are never reused; removal leaves a gap.
+3. An entry adjudicated against, verified incorrect, or whose outcome is that no
+   action is taken owes comments at the code sites it names - and, where the
+   claim touches a documented contract, the relevant `reference/` or `docs/`
+   page - before the entry is removed, so the finding is not hunted again.
+4. Once all findings are resolved, the file gets deleted.
+5. Finding IDs are never written into the code or other documents. They are
+   stable only until this document is drained; the next hunt writes new ones,
+   and they are never deduplicated through git history. Carry the context
+   inline instead.
 
-## 1. Ctrl-C during stack readiness can leave the replacement running
+These come from hunters who read the source and ran nothing. The examples are
+cases derived from the code, not observed failures.
+
+## RUN-001 - Ctrl-C during stack readiness can leave the replacement running
+
+Reported from: run-serve-stack.
 
 **High.** The failure and exit contracts in `docs/commands/stack.md` promise cleanup of launches after disruption and exit 130 on interruption. The serve start contract also says Ctrl-C while waiting takes the starting server down.
 
@@ -12,7 +28,9 @@ Plain `serve::start` installs a `shutdown::SigtermGuard` around the replacement 
 
 Cover the entire disruptive operation with cooperative signal handling. Check both the process shutdown state and the stack cancel marker between steps and before commit. A guard alone would leave `once::cancelled` polling only the marker. Test the signal during a ready wait after a prior member has launched, checking both generations and the recorded failure. Keep hard-kill recovery as a distinct test.
 
-## 2. A valid command path containing `..` fails only after the old server stops
+## RUN-002 - A valid command path containing `..` fails only after the old server stops
+
+Reported from: run-serve-stack.
 
 **High.** `docs/commands/run.md` and `docs/commands/serve.md` allow relative command executables from the project root. Stack preparation promises to catch preparation failures before stopping old members.
 
@@ -22,7 +40,9 @@ A plain replacement has already stopped its predecessor. A whole stack restart c
 
 Make the prepared value contain an already validated, encodable intent. Preserve filesystem resolution of command paths, including symlinks before a parent component. The external command path has a different role from paths used to derive directories for deletion. Test direct and PATH-based lookup with a parent component and verify any rejection precedes disruption.
 
-## 3. Recovery can delete the evidence for an exchange before its cleanup decision is durable
+## RUN-003 - Recovery can delete the evidence for an exchange before its cleanup decision is durable
+
+Reported from: run-serve-stack.
 
 **High under repeated failure.** The transaction module promises that each phase is durable before the operation it authorizes. `reference/atomic-replacement.md` explicitly distinguishes a visible rename from confirmed directory sync.
 
@@ -33,25 +53,9 @@ Make the prepared value contain an already validated, encodable intent. Preserve
 
 The same problem applies when resuming `Aborting` from a prepared transaction. Confirm the visible registry phase durably under the hold before resuming irreversible cleanup, even when its contents already match. The existing filesystem fault sweep injects failures before effects and excludes the atomic registry writer. Add a model with separate visible and durable registry snapshots and a second failure during recovery.
 
-## 4. Install can publish under a config that became ineligible while queued
+## RUN-004 - Serve stop can accept forbidden build flags and stop a generation
 
-**High.** The build stamp section of `docs/commands/run.md` promises refusal when config changes during the lock wait. The install opt-out is supposed to prevent publication.
-
-Start with a sole-bin workspace without a config, or with the governing config one level above it. While install waits, switch the checkout to one with a local `brokkr.toml` setting `[bin] install_enabled = false`. Startup has already run detection and `install_opt_out`. Under the hold, `run_install` in `src/main_parts/bootstrap.rs` skips revalidation entirely for an initially unconfigured tree. For parent detection it recomposes only the old parent file. The parent still compares equal. `context::reenter_command_lock` rediscovers roots but reuses the held lock and never checks the old selection against the new one.
-
-The new checkout's packages can therefore be installed and stamped with the old policy and steps. Recheck the winning config location, including absence, before using the original plan under the hold. Test both transitions above. Separately, the current equality check compares composed TOML values, so the literal promise about any changed file is stronger than the check even at a stable location.
-
-## 5. A configured live peer misses tree policy under historical serve
-
-**High for mixed builds.** `docs/brokkr.toml.md` promises toolchain disabling and rustflag filtering in the tree Cargo uses. The program and peer choose commits independently.
-
-Let `[program.api]` select a bin and `with = ["worker"]`. With `serve api --commit REF` and no explicit peer flags, the server is historical and the worker is live. Dispatch resolves programs early only for `run`. For serve, `CommandSpec::uses_worktree` in `src/cli/visibility.rs` sees a commit and no CLI `with`, declares the invocation entirely historical, and dispatch skips the live `lock.edit_tree`.
-
-Later `RunRequest::resolve_parts` adds the configured peer. `ProgramTrees::with_build_roots` calls `with_root(None)` for it, which directly uses the live tree. Only the historical checkout receives an edit. The worker can use the disabled toolchain pin or flags the project explicitly strips. Spelling the same peer explicitly changes the result. A peer selected by `command.SUB` has the same problem.
-
-Resolve the serve request before selecting tree policy and reuse `uses_worktree_only` on that request. Compare implicit and explicit peers, including a subcommand that adds or clears the peer.
-
-## 6. Serve stop can accept forbidden build flags and stop a generation
+Reported from: run-serve-stack.
 
 **High because a malformed request acts.** The CLI's stop path explicitly promises to reject build flags. The run documentation also requires a peer for peer flags.
 
@@ -59,7 +63,9 @@ With a program named `api`, consider `serve --stop api --with-features tracing`.
 
 Check all fields when deciding whether any build flag was supplied. Restrict relaxation to a parsed start target. Exercise the complete preparation and dispatch validation path with each peer option and a stop selector equal to a configured name.
 
-## 7. A naturally ended plain serve survives same-name cleanup on disk
+## RUN-005 - A naturally ended plain serve survives same-name cleanup on disk
+
+Reported from: run-serve-stack.
 
 **Medium.** The Files section in `docs/commands/serve.md` says the next successful start of the same name removes ended generations.
 
@@ -67,7 +73,9 @@ Let a plain server start successfully and later exit with no remaining carriers.
 
 Repeated exits and starts accumulate logs, executable links, private launch files and registry entries until another path such as measurement or clean reconciles them. Each future listing can perform two full process censuses per released generation. Reconcile quiescent generations of the selected identity under the hold before the successful-start sweep. Test two successive natural exits without intervening clean or measurement and retain a separate unrelated generation as a control.
 
-## 8. Copy ownership misses a nested destination under a directory alias
+## RUN-006 - Copy ownership misses a nested destination under a directory alias
+
+Reported from: run-serve-stack.
 
 **Medium.** Post-install steps in `docs/commands/run.md` forbid nesting with any live managed destination and describe checking aliases of the protected directory itself.
 
@@ -75,7 +83,9 @@ Suppose one step owns a directory at `A`. A second spelling `B` is a bind mount 
 
 The second step changes the first step's installed tree. The first step subsequently refuses its own destination as edited. No fingerprint walk crosses a mount inside the tree, and the alias is of the destination itself, outside the documented limitation about aliases of its subdirectories. Compare managed directory identities against the proposed parent chain and check the reverse containment direction as well. The existing user-namespace fixtures can cover this case.
 
-## 9. Gone copy destinations can block unrelated future layouts
+## RUN-007 - Gone copy destinations can block unrelated future layouts
+
+Reported from: run-serve-stack.
 
 **Medium.** The last paragraph on post-install steps promises a gone destination holds no claim even though its receipt remains.
 
@@ -84,7 +94,9 @@ The second step changes the first step's installed tree. The first step subseque
 
 Both are deterministic without concurrent mutation. Distinguish a returning artifact from parents created by the new transaction, preserve the old receipt's restore semantics, and share one absence classification. Test the first install and its unchanged rerun for both layout changes.
 
-## 10. Impossible copy journals can authorize recovery
+## RUN-008 - Impossible copy journals can authorize recovery
+
+Reported from: run-serve-stack.
 
 **Medium, requires damaged state.** The post-install contract says a journal no transaction writes is warned about, blocks copies and is never acted on.
 
@@ -92,7 +104,9 @@ In `src/install_step/registry.rs`, `Pending` is internally tagged and accepts un
 
 Another concrete mismatch is that `check_owner` checks only the fingerprint, even though a blank step name cannot pass `parse_install_steps`. Reject contradictory phase fields and impossible owners at the decoding boundary. Test malformed serialized bytes through `Registry::all` and recovery, since testing typed records alone misses fields lost in decoding.
 
-## 11. A successful stack commit can retain an earlier failure indefinitely
+## RUN-009 - A successful stack commit can retain an earlier failure indefinitely
+
+Reported from: run-serve-stack.
 
 **Medium under interruption.** The stack listing promises the last failed replacement until a later replacement succeeds. The reference defines success by a single durable commit of the planned generations and startup completion.
 
@@ -100,7 +114,9 @@ Another concrete mismatch is that `check_owner` checks only the fingerprint, eve
 
 Clear the previous failure inside the commit update. Test by reopening the store immediately after commit without running any subsequent guard operation.
 
-## 12. Stack peer pins do not sync the whole path they promise
+## RUN-010 - Stack peer pins do not sync the whole path they promise
+
+Reported from: run-serve-stack.
 
 **Medium under power loss.** `src/stack/once.rs` promises a sync of the copy and every directory on the way before handing out the path. The stack docs allow a once step to persist this path for the instance's life.
 
@@ -108,27 +124,37 @@ Clear the previous failure inside the commit update. Test by reopening the store
 
 Confirm the remaining ancestors up to a durable project anchor, including on retry after interrupted directory creation. Verify the sync sequence with an initially absent stack store.
 
-## 13. Stack age includes time spent waiting to launch
+## RUN-011 - Stack age includes time spent waiting to launch
+
+Reported from: run-serve-stack.
 
 **Low.** The serve listing promises generation age, the registry field says seconds at launch, and the renderer labels the duration `up`.
 
 `serve::prepare` sets `Intent::launched` when constructing `Pending`. Stack operations prepare generations before later builds, old-server shutdown, once steps and earlier readiness waits. A server following a twenty-minute setup step can show twenty minutes of uptime immediately after it spawns. Plain replacements also count the old generation's shutdown grace. Set the timestamp immediately before publication in `Pending::launch` and test with a controlled clock between preparation and launch.
 
-## 14. Different accepted readiness timeouts have the same declaration digest
+## RUN-012 - Different accepted readiness timeouts have the same declaration digest
+
+Reported from: run-serve-stack.
 
 **Low, extreme inputs.** The plan digest in `reference/stack.md` covers the resolved readiness settings. `config_parts::stacks` caps grace but accepts `ready_timeout` in seconds without the millisecond bound. `stack::Encoder::duration` saturates milliseconds to `u64::MAX`. Both 18446744073709552 and 18446744073709553 seconds fit a TOML integer and collapse to the same encoding. Changing between them passes the unchanged-declaration check. Use a distinguishable encoding for the overflow range while retaining ordinary declaration bytes.
 
-## 15. Named build errors omit the promised index
+## RUN-013 - Named build errors omit the promised index
+
+Reported from: run-serve-stack.
 
 **Low.** The build section of `docs/commands/run.md` promises the same index as run when NAME fails to pick exactly one target. In `src/runnables.rs`, `cmd_build` propagates the error from `resolve_target` immediately for a typo, a library-only example or an ambiguous explicit name. Only the bare multiple-candidate branch prints the index. A typo in a workspace with two binaries prints a suggestion to run another command to see the list. Share the index renderer with build's refusal path and keep stdout empty.
 
-## Additional discrepancy to verify against the host Cargo
+## RUN-014 - Additional discrepancy to verify against the host Cargo
+
+Reported from: run-serve-stack.
 
 The install path has two competing interpretations of the same publication directory. `check_install_publication` explicitly models Cargo's bin path as `lexical_normalize(root.join("bin"))`. Both the stamp stage sweep and `stamp_installed` use the original `root.join("bin")` through ordinary filesystem lookup. `src/user_dirs.rs` even has a fixture for a link to `storage/nested` with `CARGO_HOME=linked/../registry`. The two bin paths then resolve to `registry/bin` and `storage/registry/bin` respectively.
 
 If Cargo publishes to the modeled normalized path, stamping can fail after publication or stamp a different existing same-named executable. If Cargo uses the preserved spelling, the capacity check can probe the wrong mount. The disagreement in brokkr is visible statically. I did not establish which Cargo versions use which publication path. Resolve the publication directory once per package and use the same decision for capacity, sweeping and binding. Keep the ledger path separate.
 
-## Structural priorities
+## RUN-015 - Structural priorities across launch, stack replacement and the copy journal
+
+Reported from: run-serve-stack.
 
 - Resolve a typed launch request before tree policy, then make preparation produce a publishable generation. Keep time-dependent facts such as launch time at publication. This removes the two different interpretations of peers and the late deterministic intent refusal.
 - Give the entire stack replacement one cancellation scope and one durable success transition. A per-child signal guard and a follow-up success write leave gaps at both ends of that operation.

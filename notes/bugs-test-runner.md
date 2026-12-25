@@ -1,11 +1,24 @@
-# Test runner defect hunt
+# Defects in the test runner and brokkr test
 
-This is a static reading. The scenarios below are regression cases derived
-from the control flow. I did not execute them. The most consequential findings
-concern which program runs, which tests count as passes and which deadlines
-survive concurrent updates.
+1. An entry is removed entirely when completely resolved. No historical record
+   stays here.
+2. Stable IDs never change and are never reused; removal leaves a gap.
+3. An entry adjudicated against, verified incorrect, or whose outcome is that no
+   action is taken owes comments at the code sites it names - and, where the
+   claim touches a documented contract, the relevant `reference/` or `docs/`
+   page - before the entry is removed, so the finding is not hunted again.
+4. Once all findings are resolved, the file gets deleted.
+5. Finding IDs are never written into the code or other documents. They are
+   stable only until this document is drained; the next hunt writes new ones,
+   and they are never deduplicated through git history. Carry the context
+   inline instead.
 
-## 1. The shim can launch the wrong executable in a PID namespace
+These come from hunters who read the source and ran nothing. The examples are
+cases derived from the code, not observed failures.
+
+## TST-001 - The shim can launch the wrong executable in a PID namespace
+
+Reported from: test-runner.
 
 `reference/check-internals.md` promises that Cargo launches brokkr itself
 and that timeout snapshots describe verified processes. Both paths assume
@@ -35,7 +48,9 @@ and the equivalent of `process::ProcDirectory::open_local` for the collector
 root. Exercise a two-entry `NSpid` with a readable `/proc/self/exe`. Expect
 the existing unavailable-shim policy and unavailable root evidence.
 
-## 2. A doc-only filter can become a Cargo flag and run unrelated tests
+## TST-002 - A doc-only filter can become a Cargo flag and run unrelated tests
+
+Reported from: test-runner.
 
 `docs/commands/test.md` promises substring matching within the selected
 package and a failing exit when no sweep matches. Consider a doc-only sweep,
@@ -62,7 +77,9 @@ libtest end-of-options boundary for option-shaped names, including in the
 arguments forwarded through Cargo. Verify that an unmatched option-shaped
 name cannot run all doctests.
 
-## 3. A focused harness can report every selected test ignored and get PASS
+## TST-003 - A focused harness can report every selected test ignored and get PASS
+
+Reported from: test-runner.
 
 `docs/commands/test.md` says the command runs matches including ignored
 tests and requires custom frameworks to account for the selection. The
@@ -84,7 +101,9 @@ Make focused reconciliation check each selected name's disposition against
 the requested ignore mode. Keep ordinary check lanes that deliberately skip
 ignored tests separate. Test both an all-ignored and a mixed response.
 
-## 4. A late result can erase a deadline before the watchdog observes it
+## TST-004 - A late result can erase a deadline before the watchdog observes it
+
+Reported from: test-runner.
 
 `docs/commands/check.hygiene.md` says exceeding the cap fails and stops the
 run. In `test_runner/deadline.rs`, expiry is a predicate on the current
@@ -109,7 +128,9 @@ exit and wall expiry in one place before retiring the watchdog. Test with
 controlled timestamps and a delayed watchdog, including a child already
 gone at enforcement. A late verdict need not send a signal to a dead child.
 
-## 5. The shim can charge completed work as idle time
+## TST-005 - The shim can charge completed work as idle time
+
+Reported from: test-runner.
 
 The idle ceiling in `docs/commands/check.hygiene.md` covers a quiet window,
 including gaps between harnesses. `Session::watchdog` in
@@ -130,7 +151,9 @@ schedule. Retire a peer's active deadline on exit while preserving the most
 recent activity for the next gap. A deterministic test can put a completed
 tracker between two idle samples just before expiry.
 
-## 6. Serial admission keeps every exited harness's pidfd until Cargo exits
+## TST-006 - Serial admission keeps every exited harness's pidfd until Cargo exits
+
+Reported from: test-runner.
 
 The shim is intended to supervise successive harnesses one at a time with
 bounded concurrent admissions. In `harness_shim.rs::hand_off_pipe`, every
@@ -151,7 +174,9 @@ has a different lifetime because descendants can hold a pipe open. Fold
 finished drains into accumulated timings and evidence. Verify bounded open
 descriptors across more sequential harnesses than the soft limit.
 
-## 7. Thread creation failure abandons an already spawned group
+## TST-007 - Thread creation failure abandons an already spawned group
+
+Reported from: test-runner.
 
 `reference/check-internals.md` assigns the runner ownership of the reap.
 In `test_runner/run.rs`, after spawning and registering a child, the runner
@@ -173,7 +198,9 @@ Use fallible worker starts and cancel any workers already started on setup
 failure. Inject failure at each spawn after child creation, including the
 second listing drain, and verify the wait and registration lifetime.
 
-## 8. Repeated sweep names overwrite preparation failures
+## TST-008 - Repeated sweep names overwrite preparation failures
+
+Reported from: test-runner.
 
 `profile.rs::resolve` calls `unique_labels` only when composing `lanes`.
 An ordinary profile with `sweeps = ["all", "all"]` passes
@@ -196,7 +223,9 @@ to every resolved list at its final display boundary. Preserve both
 occurrences in existing configs. Check the two opposite warm-up outcomes
 in both orders.
 
-## 9. Support builds ignore the requested compile concurrency
+## TST-009 - Support builds ignore the requested compile concurrency
+
+Reported from: test-runner.
 
 `docs/commands/test.md` and `cli::schema::TestCmd` describe `-j COUNT` as
 Cargo's parallel compile jobs. For a sweep with `build_packages`, try
@@ -211,7 +240,9 @@ Render the compile job setting through a common Cargo argument builder for
 both build types. Check the logged argv for preparation, recheck and a
 drift-triggered re-preparation.
 
-## 10. A timeout drops earlier failures in the same harness
+## TST-010 - A timeout drops earlier failures in the same harness
+
+Reported from: test-runner.
 
 `docs/commands/test.md` promises every reported failure in the footer and
 the full failure set for each repeat. Run a shared harness with two matches
@@ -230,7 +261,9 @@ stop decision separately from the roster, including exact versus suspect
 attribution. Check the footer and summary with a failure followed by a
 hang and a third matching test that must never start.
 
-## 11. Timings lose completed tests on stop and invent unfinished tests on teardown
+## TST-011 - Timings lose completed tests on stop and invent unfinished tests on teardown
+
+Reported from: test-runner.
 
 `docs/commands/test.md` promises timings even on stopped runs, measured
 from start to result, and a special row for a test killed before finishing.
@@ -257,7 +290,9 @@ Export completed rows independently of the final result. Snapshot the
 in-flight starts at the verdict and distinguish invocation duration from
 test duration. Select the label policy from the plan and requested repeats.
 
-## 12. Identical protocol failures form distinct flake groups
+## TST-012 - Identical protocol failures form distinct flake groups
+
+Reported from: test-runner.
 
 `docs/commands/test.md` promises that the same failure set within one sweep
 prints in full once and groups under one count. Give the same harness the
@@ -272,7 +307,9 @@ Use a structured key containing the harness and protocol issue fields.
 Keep ephemeral stream IDs in the detail shown for an occurrence. This also
 avoids using unescaped pipe and newline delimiters as identity boundaries.
 
-## 13. The no-match message describes the superseded search
+## TST-013 - The no-match message describes the superseded search
+
+Reported from: test-runner.
 
 The closing error documented in `docs/commands/test.md` says how many
 harnesses were searched. `test_cmd/run.rs::run_ready` uses a fresh local
@@ -286,7 +323,9 @@ Accumulate the effective search counts when each sweep settles, once per
 sweep regardless of repeats. Cover a changed harness count on a superseded
 plan with no matches.
 
-## 14. Doc-only rerun suggestions escape the output filter
+## TST-014 - Doc-only rerun suggestions escape the output filter
+
+Reported from: test-runner.
 
 `docs/commands/test.md` says Cargo's rerun suggestion is stripped from a
 doc-only run. `test_runner/cargo_stderr.rs::CargoLine` distinguishes
@@ -298,7 +337,9 @@ the same distinction when recovering diagnostics without a banner.
 Handle both wrapper variants in the Cargo display policy while preserving
 the diagnostic body and direct test output.
 
-## 15. Orphan retirement can skip the last ancestry check
+## TST-015 - Orphan retirement can skip the last ancestry check
+
+Reported from: test-runner.
 
 `docs/commands/check.hygiene.md` and the header of `src/test_orphans.rs`
 say a relevant parent-chain gap keeps claimed registrations for the next
@@ -318,30 +359,47 @@ Validate the census before either using it for signal ordering or committing
 retirement. Exercise the final pass with a gap and an unrelated registration
 to distinguish retaining the whole claim from retaining visible tokens only.
 
-## Other observations
+## TST-016 - A forked child shares its parent's scratch allocator state
 
-- The scratch allocator's PID check is confined to `cleanup`. A fork without
-  exec inherits `BASES`, the initialized run and a private copy of the taken
-  names. In a single-threaded fork after initialization, parent and child can
-  both receive the same vacant `Owner::path` for a previously unused pair.
-  The child can obey the documented lifetime rule by finishing before the
-  parent. The per-process privacy described in `docs/commands/check.test-lanes.md`
-  thus holds across exec but has a fork-only exception. At minimum make the
-  ownership boundary explicit and reject use of an inherited run on PID
-  mismatch. Reinitializing arbitrary inherited locks after multithreaded
-  fork would require a different design.
-- The listing failure precedence in `reference/check-internals.md` covers
-  timeout before incomplete capture. `ListingRun::settled` does that for
-  cancellation, but `run_listing` returns a build error for a read error,
-  panic or unsettled worker before constructing `ListingRun`, losing a
-  simultaneous timeout. Preserve both facts and report the timeout first.
-- The profile filter documentation in `docs/brokkr.toml.sweeps.md` says
-  qualified skips require process isolation. `LaneExec::applies_qualified_skips`
-  also accepts nextest, and `LaneExec::resolve` rejects adding process
-  isolation to nextest. The standalone filter rule gives an impossible
-  instruction for a nextest-only profile.
-- `src/cli/schema.rs::TestCmd` says doctests are not timed. The doc-only
-  branch of `run_iteration` supplies the same timing sink to `run_one` as
-  the direct branch. Valid rustdoc start/result events reach that sink.
-  The help also omits the pre-build refusal of `--timeout` when any eligible
-  sweep is doc-only, as does the timeout section of the command manual.
+Reported from: test-runner.
+
+The scratch allocator's PID check is confined to `cleanup`. A fork without
+exec inherits `BASES`, the initialized run and a private copy of the taken
+names. In a single-threaded fork after initialization, parent and child can
+both receive the same vacant `Owner::path` for a previously unused pair.
+The child can obey the documented lifetime rule by finishing before the
+parent. The per-process privacy described in `docs/commands/check.test-lanes.md`
+thus holds across exec but has a fork-only exception. At minimum make the
+ownership boundary explicit and reject use of an inherited run on PID
+mismatch. Reinitializing arbitrary inherited locks after multithreaded
+fork would require a different design.
+
+## TST-017 - A listing read failure hides a simultaneous timeout
+
+Reported from: test-runner.
+
+The listing failure precedence in `reference/check-internals.md` covers
+timeout before incomplete capture. `ListingRun::settled` does that for
+cancellation, but `run_listing` returns a build error for a read error,
+panic or unsettled worker before constructing `ListingRun`, losing a
+simultaneous timeout. Preserve both facts and report the timeout first.
+
+## TST-018 - The qualified-skip rule gives nextest profiles an impossible instruction
+
+Reported from: test-runner.
+
+The profile filter documentation in `docs/brokkr.toml.sweeps.md` says
+qualified skips require process isolation. `LaneExec::applies_qualified_skips`
+also accepts nextest, and `LaneExec::resolve` rejects adding process
+isolation to nextest. The standalone filter rule gives an impossible
+instruction for a nextest-only profile.
+
+## TST-019 - The test help misdescribes doctest timing and the timeout refusal
+
+Reported from: test-runner.
+
+`src/cli/schema.rs::TestCmd` says doctests are not timed. The doc-only
+branch of `run_iteration` supplies the same timing sink to `run_one` as
+the direct branch. Valid rustdoc start/result events reach that sink.
+The help also omits the pre-build refusal of `--timeout` when any eligible
+sweep is doc-only, as does the timeout section of the command manual.
