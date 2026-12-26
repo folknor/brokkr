@@ -1144,6 +1144,18 @@ fn continuation_of(prepared: &Prepared) -> Option<ContinuationReport> {
     build_continuation(&prepared.prep.plan, &recon, &records)
 }
 
+fn preparation_failure_message(complete: bool, expected: usize) -> String {
+    let detail = if complete {
+        format!(
+            "{} not attempted",
+            output::count(expected, "expected execution")
+        )
+    } else {
+        "execution plan unavailable".to_owned()
+    };
+    format!("accounting: the test phase did not run (preparation failed) - {detail}")
+}
+
 /// The coverage audit for a complete claim: pure reconciliation of the plan
 /// and the journal it reads back from disk. Spawns nothing, builds nothing,
 /// arms no deadline - so it runs after a watchdog kill, where the shutdown
@@ -1187,9 +1199,9 @@ fn audit_coverage(
         // would call every planned execution "unobserved" and every doctest
         // carrier unfinished - failures the run never had. The preparation
         // markers above are the verdict; this says what was held back.
-        console.error(&format!(
-            "accounting: the test phase did not run (preparation failed) - {} not attempted",
-            output::count(accounting.expected_executions, "expected execution")
+        console.error(&preparation_failure_message(
+            plan.complete,
+            accounting.expected_executions,
         ));
     }
 
@@ -1586,6 +1598,15 @@ mod continuation_gate_tests {
             resolve_phase_outcome(&console, Err(failure), Err(DevError::ExitCode(1)), None);
         assert_eq!(phase, Some(Phase::ScriptCheck));
         assert!(matches!(result, Err(DevError::ExitCode(1))));
+    }
+
+    #[test]
+    fn preparation_failure_counts_only_a_complete_plan() {
+        for expected in [0, 3] {
+            assert!(preparation_failure_message(false, expected).ends_with("plan unavailable"));
+        }
+        let empty = preparation_failure_message(true, 0);
+        assert!(empty.ends_with("0 expected executions not attempted"));
     }
 
     #[test]

@@ -276,6 +276,7 @@ struct SessionState {
     drain_cancel: AtomicBool,
     activity: Arc<Mutex<Activity>>,
     watchdog_done: Doorbell,
+    drains_done: Doorbell,
     stdout: Arc<Mutex<Vec<u8>>>,
     sink: Option<ObservationSink>,
     context: RunContext,
@@ -336,8 +337,9 @@ impl Admissions {
             if admitted && !matches!(poll_exit(h), Ok(true)) {
                 return true;
             }
-            // Retiring stops the overrun check, so the drain reads the last
-            // records first. The watchdog retires a peer whose pipe is held.
+            // Folding a peer into the totals drops its tracker, so the drain
+            // reads the last records first: one can still latch an overrun.
+            // The watchdog retires a peer whose pipe is held.
             if !peer.drain.as_ref().is_some_and(|d| d.thread.is_finished()) {
                 return true;
             }
@@ -541,6 +543,7 @@ impl Session {
                 drain_cancel: AtomicBool::new(false),
                 activity,
                 watchdog_done: Doorbell::default(),
+                drains_done: Doorbell::default(),
                 stdout,
                 sink,
                 context,
@@ -572,6 +575,12 @@ impl Session {
             return Ok(());
         }
         self.stop_watchdog();
+        let result = self.finish_drains(console);
+        self.state.drains_done.ring_at(Instant::now());
+        result
+    }
+
+    fn finish_drains(&self, console: &ConsoleSession) -> Result<(), DevError> {
         let mut incomplete = None;
         let mut detached_acceptor = false;
         if let Some(acceptor) = self.acceptor.take() {
@@ -687,6 +696,9 @@ impl Session {
             loop {
                 let sample = Instant::now();
                 let exit = state.watchdog_done.exit();
+                // Snapshot completion before reading peers so the final pass
+                // sees every verdict published during drain settlement.
+                let finished = state.drains_done.exit().is_some();
                 let now = exit.unwrap_or(sample);
                 let mut wait = WATCHDOG_POLL;
                 // The real nearest deadline, apart from the poll-capped sleep:
@@ -721,7 +733,7 @@ impl Session {
                     });
                     if let Ok(mut t) = h.tracker.lock() {
                         // The acceptor can observe exit after our poll.
-                        if !alive || t.retired {
+                        if !alive || t.retired_at.is_some() {
                             t.retire();
                             if t.expired.is_none() {
                                 continue;
@@ -780,8 +792,12 @@ impl Session {
                     );
                     return;
                 }
-                if exit.is_some() {
+                if finished {
                     return;
+                }
+                if exit.is_some() {
+                    state.drains_done.sleep(WATCHDOG_POLL);
+                    continue;
                 }
                 if let Some(wall) = ceilings.wall {
                     let left = wall.saturating_sub(started.elapsed());
@@ -2215,6 +2231,7 @@ mod tests {
             drain_cancel: AtomicBool::new(false),
             activity: Activity::shared(Instant::now(), TEST_TIMEOUT),
             watchdog_done: Doorbell::default(),
+            drains_done: Doorbell::default(),
             stdout: Arc::new(Mutex::new(Vec::new())),
             sink,
             context: RunContext::new(super::super::StopSignal::new(|| false), |_| {}),

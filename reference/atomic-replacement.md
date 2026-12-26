@@ -16,12 +16,21 @@ knows the path to that parent and supplies its durability guarantees.
 
 Brokkr keeps the selected parent directory open through creation, rename,
 directory sync and cleanup. Buffered and streamed writers fill the
-descriptor of an exclusively created sibling file. An abandoned stage is
-removed if its name still identifies the inode this transaction created.
+descriptor of an exclusively created sibling file. Brokkr checks the device
+and inode before removing an abandoned stage. For a per-process symlink
+that brokkr cannot open, it checks the entry directly in the opened directory.
+If metadata lookup fails on an open probe or symlink, brokkr retries on
+the descriptor. If both lookups fail, brokkr leaves the entry in place.
+
 A stable stage uses `.<name>.partial` so a retry can reclaim an interrupted
 write. Brokkr claims the inode before removing any previous stage and claims
 the new inode before writing to it. A competing stable writer gets
 `WouldBlock` while the current writer fills, publishes or cleans up its file.
+
+Brokkr reserves the socket descriptor before creating a stable stage.
+If brokkr cannot identify or claim the new inode, it leaves the name for
+a retry because another writer can already own it. After a successful
+claim, brokkr checks ownership on cleanup while the claim remains live.
 
 The claim binds a Linux abstract Unix socket keyed by device and inode.
 It covers writers that share a network namespace and observe the same inode
@@ -38,8 +47,9 @@ permissions after writing. A caller can select exact bits or inherit the
 destination's bits as observed before writing. Inheritance for
 checkout-owned state applies to regular files. For ordinary creation
 permissions an empty sibling probe observes the umask and the directory's
-default access control list. The private seed journal keeps
-its creation permissions. The destination gets the new inode's ownership,
+default access control list. Brokkr sets and verifies `0o600` before
+publishing seed journals and bench outbox entries so the owner can reopen
+them for recovery. The destination gets the new inode's ownership,
 access control list and extended attributes from the filesystem at
 creation and from the permission change at publication.
 

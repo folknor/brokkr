@@ -1,10 +1,10 @@
 //! Decode one prebuilt harness's listing for focused tests and check inventory.
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use serde_json::Value;
 
-use super::ceilings::LISTING_WALL_TIMEOUT;
 use super::run::ListingRun;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,13 +25,14 @@ pub(crate) enum Format {
     JsonOrText,
 }
 
+pub(super) fn listing_timeout(wall: Duration) -> String {
+    format!("the listing ran past {}s and was killed", wall.as_secs())
+}
+
 impl ListingRun {
     fn settled(&self) -> Result<(), String> {
         if self.timed_out {
-            return Err(format!(
-                "the listing ran past {}s and was killed",
-                LISTING_WALL_TIMEOUT.as_secs()
-            ));
+            return Err(listing_timeout(super::ceilings::LISTING_WALL_TIMEOUT));
         }
         if self.unsettled {
             return Err("the listing's output capture was incomplete".into());

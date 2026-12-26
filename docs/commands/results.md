@@ -31,10 +31,8 @@ fails the command naming the server: an unreachable history is not an empty
 one.
 
 brokkr retries a request that may succeed on a repeat, with a short growing
-pause. A retry starts only within 20s of the first attempt, and there are
-six attempts at most. Each attempt may wait as long as the server's own
-deadline (five minutes plus a proxy's allowance), so a server that accepts
-connections and then stalls holds the command that long.
+pause. Each request has up to six attempts in a shared 20s window.
+Each attempt gets the time left in that window.
 
 For a table, brokkr selects the runs, then requests a summary for each row.
 When a summary has a result and its pairing key cannot establish that the
@@ -45,8 +43,8 @@ Report data goes to stdout. Notices such as omitted matches go to stderr.
 
 ## Filters
 
-Every filter narrows the table, a uuid lookup and both sides of
-`--compare`, and they all AND together. A filter a run can't answer
+Filters combine with AND. Only the table accepts `--commit`; a uuid lookup
+and both sides of `--compare` accept the others. A filter a run can't answer
 excludes it:
 
 - **`--commit HASH`**: a prefix of the run's full commit sha, ASCII case
@@ -123,7 +121,8 @@ so the order is total whatever order runs were stored in, and shows at most
 
 - uuid
 - start (UTC)
-- the commit's first nine digits (`-dirty` for a run of a dirty tree)
+- the commit's first nine digits (`-dirty` for a run of a dirty tree; see
+  Legacy history for `(unresolved)`)
 - the bench, as renamed (`concat (as cat)` for a run stored as `cat`)
 - the result: the fastest iteration's wall at microsecond precision, a
   marked `measured` call's wall for a run that marked one, or `failed` or
@@ -222,9 +221,9 @@ others doesn't raise it.
 Top-level fields:
 
 - **Identity**: `uuid`, `project`, `bench` (as renamed), `stored_bench`,
-  `commit`, `dirty`, `hostname`, `started_unix_ms`, `measurement`.
+  `commit`, `commit_resolved`, `dirty`, `hostname`, `started_unix_ms`, `measurement`.
 - **`build`**: `target`, `profile`, `features`, `default_features`,
-  `resolved`.
+  `resolved`, `artifact`, `artifact_synthetic`.
 - **`outcome`**, **`iterations_requested`**, **`pairing_key`**.
 - **`hidden`**: one entry per mark hiding the run, with `by` (`retired` or
   `invalidated`), `mark`, `at_unix_ms`, `hostname` and `reason`.
@@ -523,6 +522,21 @@ says what it is:
   `features`, `env`), so two typed arms never pair.
 - **Record**: the original row, its key-value pairs, iterations and hotpath
   tables, under `legacy`.
+
+Some old rows recorded an abbreviated commit that the import couldn't
+resolve to a full one. brokkr shows those digits as `ab12cd3 (unresolved)`,
+or `unresolved` alone when the row had none. JSON keeps the zero-padded
+stored key in `commit` with `commit_resolved` false.
+
+`--commit` and both sides of `--compare` match that stored key, so a prefix
+no longer than the recorded digits finds the run and a full sha doesn't. A
+comparison adds an `imported commit on A` (or `B`) line for such a run,
+since nothing confirms that it ran the commit you named.
+
+When the importer substituted
+a digest of `legacy:UUID` for a missing or invalid binary digest, the build
+shows the artifact as unavailable. JSON reports `build.artifact` as `null`
+and `build.artifact_synthetic` as true.
 
 A sidecar capture that had no results row is a `legacy-sidecar-COMMAND` run
 with version `legacy-import (sidecar.db)`, stored as failed: it has

@@ -122,6 +122,7 @@ struct Run {
 /// Every base this process has resolved. Held only to find or add an entry
 /// and by the exit callback, never across a claim, so a blocked flock on one
 /// base stalls no other base and never the exit.
+// A fork without exec shares its parent's allocator state and is unsupported.
 static BASES: Mutex<Vec<&'static Base>> = Mutex::new(Vec::new());
 
 impl Owner {

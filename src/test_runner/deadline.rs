@@ -426,7 +426,7 @@ impl Activity {
 pub(super) struct TestTracker {
     pub(super) activity: Arc<Mutex<Activity>>,
     pub(super) expired: Option<Expiry>,
-    pub(super) retired: bool,
+    pub(super) retired_at: Option<Instant>,
     pub(super) current: HashMap<String, Instant>,
     pub(super) completed: Vec<(String, Duration)>,
     /// Whether this stream has reported that execution began. From then
@@ -448,7 +448,7 @@ impl TestTracker {
         Self {
             activity,
             expired: None,
-            retired: false,
+            retired_at: None,
             current: HashMap::new(),
             completed: Vec::new(),
             executing: false,
@@ -462,18 +462,21 @@ impl TestTracker {
             .activity
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = clock.exit.unwrap_or_else(Instant::now);
-        if !self.retired && self.expired.is_none() && self.executing {
+        let now = match (self.retired_at, clock.exit) {
+            (Some(peer), Some(cargo)) => peer.min(cargo),
+            (peer, cargo) => peer.or(cargo).unwrap_or_else(Instant::now),
+        };
+        if self.expired.is_none() && self.executing {
             self.expired = self.execution_expiry(clock.timeout, now);
         }
         // An exited peer can still have validated records in the drain.
         // Credit them without adding the peer back to the live set.
-        clock.progress(now, !self.retired && !self.executing);
+        clock.progress(now, self.retired_at.is_none() && !self.executing);
         now
     }
 
     pub(super) fn observed_live(&self, now: Instant) {
-        if self.executing && !self.retired {
+        if self.executing && self.retired_at.is_none() {
             let mut clock = self
                 .activity
                 .lock()
@@ -482,17 +485,20 @@ impl TestTracker {
         }
     }
 
-    /// A dead peer no longer accrues execution time. Keep both the last
-    /// validated activity and any overrun witnessed by its drain.
+    /// Freeze this peer alone. Its pipe may outlive it and its last result
+    /// must still check the preceding interval against the execution budget.
     pub(super) fn retire(&mut self) {
-        if !self.retired && self.executing {
+        if self.retired_at.is_some() {
+            return;
+        }
+        if self.executing {
             let mut clock = self
                 .activity
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             clock.active -= 1;
         }
-        self.retired = true;
+        self.retired_at = Some(Instant::now());
     }
 
     /// The protocol reducer has admitted the start. Age the test from the
@@ -584,7 +590,7 @@ impl TestTracker {
     }
 
     fn expiry_at(&self, timeout: Duration, now: Instant) -> Option<Expiry> {
-        if self.retired || self.expired.is_some() {
+        if self.retired_at.is_some() || self.expired.is_some() {
             return self.expired.clone();
         }
         self.execution_expiry(timeout, now).or_else(|| {

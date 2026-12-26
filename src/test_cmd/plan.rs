@@ -191,15 +191,7 @@ pub(super) fn prepare_sweep<'s>(
     // aggregator marks it as failed.
     let mut support: Vec<check_cmd::SupportArtifact> = Vec::new();
     for req in attempt.support() {
-        match run_pre_build(
-            console,
-            project_root,
-            sweep,
-            req,
-            &env_refs,
-            &config_args,
-            profile,
-        )? {
+        match run_pre_build(cx, sweep, req, &env_refs, &config_args, profile)? {
             Some(artifacts) => support.extend(artifacts),
             None => return Ok(SweepOutcome::Done(RunReport::bare(Outcome::BuildFailed))),
         }
@@ -599,16 +591,17 @@ pub(super) fn doc_only_timeout_refusal(sweep: &PlannedSweep) -> DevError {
 /// run's inventory hashes) on build success, `Ok(None)` on build failure
 /// (already reported), `Err` on spawn failure.
 pub(super) fn run_pre_build(
-    console: &ConsoleSession,
-    project_root: &Path,
+    cx: &SweepContext<'_>,
     sweep: &PlannedSweep,
     req: &check_cmd::SupportRequest,
     env: &[(&str, &str)],
     config_args: &[String],
     profile: SweepProfile,
 ) -> Result<Option<Vec<check_cmd::SupportArtifact>>, DevError> {
+    let console = cx.console;
+    let project_root = cx.project_root;
     let package = req.package();
-    let args = pre_build_argv(sweep, req, config_args, profile);
+    let args = pre_build_argv(sweep, req, config_args, profile, cx.jobs);
     let line = CapturedBuild::Support.command_line(&args, &sweep.label);
     console.detail(&line);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -793,6 +786,7 @@ pub(super) fn pre_build_argv(
     req: &check_cmd::SupportRequest,
     config_args: &[String],
     profile: SweepProfile,
+    jobs: Option<u32>,
 ) -> Vec<String> {
     // `json-render-diagnostics`: the artifact stream on stdout names the
     // support executables the run's inventory hashes, while compiler
@@ -804,6 +798,7 @@ pub(super) fn pre_build_argv(
     ];
     args.extend(config_args.iter().cloned());
     args.extend(check_cmd::support_selection_args(sweep, req, profile));
+    append_jobs(&mut args, jobs);
     args
 }
 
@@ -863,11 +858,15 @@ pub(super) fn cargo_head(shape: &BuildShape<'_>, leading: &[&str]) -> Vec<String
         shape.profile,
         check_cmd::CargoSelectionPurpose::Shape,
     ));
-    if let Some(j) = shape.jobs {
+    append_jobs(&mut args, shape.jobs);
+    args
+}
+
+fn append_jobs(args: &mut Vec<String>, jobs: Option<u32>) {
+    if let Some(j) = jobs {
         args.push("-j".into());
         args.push(j.to_string());
     }
-    args
 }
 
 /// The prebuild that compiles a split sweep's test harnesses and lists them.

@@ -32,7 +32,7 @@ pub(super) enum Outcome {
 /// something about the harness itself (a crash, a stream that stopped
 /// reporting, a hang, a disagreement with discovery). Only a `Test` failure
 /// has a name a rerun can select.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum FailureKind {
     Test,
     Harness,
@@ -49,18 +49,37 @@ pub(super) struct Failure {
     /// What failed: a test name, or a harness-level failure (a crash, a stream
     /// that stopped reporting, a hang).
     pub(super) what: String,
+    /// Stable identity for a runner diagnostic, whose text names the stream
+    /// by a number that differs on every invocation.
+    pub(super) record: Option<test_runner::ReasonKey>,
     pub(super) loc: Option<String>,
     pub(super) msg: Option<String>,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) enum FailureKey {
+    Record(String, test_runner::ReasonKey),
+    Report(FailureKind, String, String, String),
+}
+
+pub(super) type FailureSet = Vec<FailureKey>;
 
 impl Failure {
     /// What the `-N` summary groups on: the harness, what failed, and where -
     /// the panic location, falling back to the message. Location first because
     /// a flaky assertion's message often carries the varying value
     /// (`rolled 0`, `rolled 2`) while its location does not move.
-    pub(super) fn key(&self) -> String {
+    pub(super) fn key(&self) -> FailureKey {
+        if let Some(record) = &self.record {
+            return FailureKey::Record(self.target.clone(), record.clone());
+        }
         let site = self.loc.as_deref().or(self.msg.as_deref()).unwrap_or("");
-        format!("{:?}|{}|{}|{site}", self.kind, self.target, self.what)
+        FailureKey::Report(
+            self.kind,
+            self.target.clone(),
+            self.what.clone(),
+            site.to_owned(),
+        )
     }
 
     /// The footer form: the harness is already in the run's tag.
@@ -89,14 +108,27 @@ fn qualify(label: Option<&str>, target: &str, text: &str) -> String {
     }
 }
 
+/// A record or exit diagnostic, shown as the outcome words it and grouped by
+/// what the outcome says caused it.
+fn record_failure(target: &str, reason: test_runner::Reason) -> Failure {
+    Failure {
+        kind: FailureKind::Harness,
+        target: target.to_owned(),
+        what: format!("test record: {}", reason.text),
+        record: Some(reason.key),
+        loc: None,
+        msg: None,
+    }
+}
+
 /// The identity of a whole failure set: every failure's key, sorted. Two runs
 /// failing the same tests the same way share it whatever order their harnesses
 /// reported in; a run failing one test more does not.
-pub(super) fn failure_set_key(failures: &[Failure]) -> String {
-    let mut keys: Vec<String> = failures.iter().map(Failure::key).collect();
+pub(super) fn failure_set_key(failures: &[Failure]) -> FailureSet {
+    let mut keys: FailureSet = failures.iter().map(Failure::key).collect();
     keys.sort();
     keys.dedup();
-    keys.join("\n")
+    keys
 }
 
 /// One run's outcome plus every failure it reported - one sweep's iteration,
@@ -144,6 +176,7 @@ impl RunReport {
             kind,
             target: target.to_owned(),
             what,
+            record: None,
             loc: None,
             msg,
         });
@@ -217,7 +250,7 @@ pub(super) fn format_repeat_summary(reports: &[SweepReport<'_>]) -> Vec<String> 
 
     // (group key, display lines, count) - insertion order, the first-seen
     // run's failures represent the group.
-    let mut groups: Vec<((usize, String), Vec<String>, usize)> = Vec::new();
+    let mut groups: Vec<((usize, FailureSet), Vec<String>, usize)> = Vec::new();
     for SweepReport {
         sweep,
         label,
@@ -278,9 +311,7 @@ pub(super) struct OneRun<'a> {
     /// Where the run's typed observations go (the run's journal), and no
     /// harness isolation: a directly executed harness is already one stream.
     pub(super) observe: test_runner::Observe,
-    /// `--timings`: where every test this invocation ran lands, with its
-    /// wall time, under this sweep label. A test killed at its cap lands too,
-    /// marked, so a hunt for slow tests under `--timeout` still sees it.
+    /// Completed rows and any unfinished test the ceiling caught in flight.
     pub(super) timings: Option<(&'a str, &'a RefCell<Vec<check_cmd::TestTiming>>)>,
 }
 
@@ -334,7 +365,8 @@ pub(super) fn run_one(
     let direct = launch != test_runner::Launch::Cargo;
     let sink: Option<LineSink> = buffered.then(LineSink::default);
     let built_tag = tag.to_owned();
-    let run = test_runner::run_libtest(
+    let mut stdout = test_stdout_forwarder(console, sink.clone(), direct);
+    let run = shape.observe.run_observed(
         console,
         launch,
         test_runner::LibtestInvocation {
@@ -346,8 +378,11 @@ pub(super) fn run_one(
             abort: None,
         },
         shape.ceilings.clone(),
-        &shape.observe,
-        test_stdout_forwarder(console, sink.clone(), direct),
+        move |event, _| {
+            if let test_runner::StdoutEvent::Line(line) = event {
+                stdout(line);
+            }
+        },
         // A direct run has no cargo compile phase: everything on its stderr
         // is the test talking.
         make_stderr_forwarder(console, sink.clone(), direct),
@@ -362,9 +397,17 @@ pub(super) fn run_one(
                 }
             }
         },
+        |completed| {
+            if let Some((sweep, out)) = shape.timings {
+                record_completed(sweep, completed, &mut out.borrow_mut());
+            }
+        },
     )?;
-    if let Some((sweep, out)) = shape.timings {
-        record_timings(sweep, &run, &mut out.borrow_mut());
+    if let Some((sweep, out)) = shape.timings
+        && let Some(hung) = &run.hung
+        && let Some(row) = unfinished_timing(sweep, &run.in_flight, hung)
+    {
+        out.borrow_mut().push(row);
     }
 
     let stdout_text = String::from_utf8_lossy(&run.captured.stdout);
@@ -415,6 +458,7 @@ pub(super) fn run_one(
                 kind: failure_kind(&name, shape.listed),
                 target: target.to_owned(),
                 what: name,
+                record: None,
                 loc: display.and_then(|failure| failure.location.clone()),
                 msg: display.and_then(|failure| failure.message.clone()),
             }
@@ -470,13 +514,7 @@ pub(super) fn run_one(
         record_reasons
             .into_iter()
             .chain(exit_reasons)
-            .map(|reason| Failure {
-                kind: FailureKind::Harness,
-                target: target.to_owned(),
-                what: format!("test record: {reason}"),
-                loc: None,
-                msg: None,
-            }),
+            .map(|reason| record_failure(target, reason)),
     );
     if verdict == LaneVerdict::Fail && (harness_died || (!red && silent)) {
         failures.push(harness_failure(
@@ -608,34 +646,42 @@ fn cargo_launch_banner(line: &str) -> bool {
     CargoLine::parse(line).is_launch()
 }
 
-/// Every completed test's wall, then the test a blown budget killed: its
-/// elapsed is a floor (it never finished), so the name says so.
-pub(super) fn record_timings(
+pub(super) fn record_completed(
     sweep: &str,
-    run: &test_runner::LibtestRun,
+    completed: &[(String, Duration)],
     out: &mut Vec<check_cmd::TestTiming>,
 ) {
-    for (name, elapsed) in &run.completed {
+    for (name, elapsed) in completed {
         out.push(check_cmd::TestTiming {
             sweep: sweep.to_owned(),
             name: name.clone(),
             elapsed: *elapsed,
         });
     }
-    if let Some(hung) = &run.hung {
-        let name = hung.attribution.test_name().unwrap_or("<unattributed>");
-        let cap = output::format_duration(hung.ceiling);
-        out.push(check_cmd::TestTiming {
-            sweep: sweep.to_owned(),
-            // An overrun seen only after the exit was never killed.
-            name: if hung.killed {
-                format!("{name} (killed at the {cap} cap, did not finish)")
-            } else {
-                format!("{name} (over the {cap} cap)")
-            },
-            elapsed: hung.elapsed,
-        });
+}
+
+/// Selection names the process even during startup and teardown. Only
+/// an unmatched start can also supply an unfinished test row.
+pub(super) fn unfinished_timing(
+    sweep: &str,
+    in_flight: &[String],
+    hung: &test_runner::HungTest,
+) -> Option<check_cmd::TestTiming> {
+    let name = hung.attribution.test_name()?;
+    if !in_flight.iter().any(|running| running == name) {
+        return None;
     }
+    let cap = output::format_duration(hung.ceiling);
+    Some(check_cmd::TestTiming {
+        sweep: sweep.to_owned(),
+        // An overrun seen only after the exit was never killed.
+        name: if hung.killed {
+            format!("{name} (killed at the {cap} cap, did not finish)")
+        } else {
+            format!("{name} (over the {cap} cap)")
+        },
+        elapsed: hung.elapsed,
+    })
 }
 
 /// Classify an observation-backed failed test for reporting. A listed harness
@@ -708,6 +754,7 @@ fn discovery_mismatch(
         kind: FailureKind::Harness,
         target: target.to_owned(),
         what: "run disagrees with discovery".to_owned(),
+        record: None,
         loc: None,
         msg: Some(msg),
     })
@@ -811,6 +858,7 @@ pub(super) fn report_incomplete(
             kind: FailureKind::Harness,
             target: target.to_owned(),
             what: "incomplete test stream".to_owned(),
+            record: None,
             loc: None,
             msg: Some(reason.to_owned()),
         }],
@@ -876,6 +924,7 @@ pub(super) fn harness_failure(
         kind: FailureKind::Harness,
         target: target.to_owned(),
         what: format!("test harness failed ({detail})"),
+        record: None,
         loc: None,
         msg,
     }
@@ -947,6 +996,48 @@ mod tests {
     use super::*;
     use crate::error::ProcessVerdict;
     use test_runner::{ExecutionOutcome, ObsEvent, StreamEnd, StreamSource, TestResult};
+
+    #[test]
+    fn duplicate_starts_group_across_streams_and_keep_the_original_detail() {
+        let duplicate = |id, name: &str| {
+            let mut outcome = ExecutionOutcome::default();
+            let mut send = |event| outcome.observe_event(id, StreamSource::Process, &event);
+            send(ObsEvent::SuiteStarted { test_count: 2 });
+            send(ObsEvent::Started { name: name.into() });
+            send(ObsEvent::Started { name: name.into() });
+            outcome
+                .record_reasons()
+                .into_iter()
+                .map(|reason| record_failure("lib", reason))
+                .collect::<Vec<_>>()
+        };
+        let state = RepeatState::default();
+        let name = "a|b\nstream 12 (x)";
+        let first = duplicate(41, name);
+        assert_eq!(first.len(), 1);
+        assert!(first[0].what.contains("stream 41 "));
+        assert!(first[0].record.is_some());
+        let mut reports = Vec::new();
+        for id in 41..44 {
+            let failures = duplicate(id, name);
+            assert_eq!(state.first_sighting(&failure_set_key(&failures)), id == 41);
+            let mut report = RunReport::bare(Outcome::Fail);
+            report.failures = failures;
+            reports.push(SweepReport {
+                sweep: 0,
+                label: None,
+                report,
+            });
+        }
+        let summary = format_repeat_summary(&reports);
+        assert_eq!(summary.len(), 2);
+        assert!(summary[1].contains("3x "));
+        assert!(summary[1].contains("stream 41 "));
+        assert_ne!(
+            failure_set_key(&first),
+            failure_set_key(&duplicate(42, "b"))
+        );
+    }
 
     const E0425: &str = "error[E0425]: cannot find value `x` in this scope\n --> src/lib.rs:3:5\n";
 

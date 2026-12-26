@@ -31,9 +31,10 @@ brokkr clippy --features a,b -p mycrate    # a virtual workspace needs -p
 brokkr clippy --no-default-features
 ```
 
-With no `-p`, cargo's default package selection applies: every member of a
-virtual workspace, or the root package of a package-rooted one. brokkr
-doesn't inject `--workspace`. In a virtual workspace `--features` requires
+With no `-p`, Cargo selects the workspace's `default-members` at the root.
+If you omit that key, Cargo selects every member of a virtual workspace
+or the root package of a package-rooted workspace. brokkr doesn't inject
+`--workspace`. In a virtual workspace `--features` requires
 `-p`, exactly as bare cargo does, since brokkr passes the flag straight
 through.
 

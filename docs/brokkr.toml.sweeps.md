@@ -64,8 +64,8 @@ own sections below:
   cargo rejects `--features` at the workspace root. `build_packages` only
   pre-builds CLI binaries; `packages` scopes the check itself.
 - **`test_exclude_packages`** (default `[]`): packages omitted from the test
-  phase only, emitted as `cargo test --workspace --exclude PKG`. Clippy still
-  runs workspace-wide. Use it for a member whose test binary can't link here,
+  phase only, emitted as `cargo test --workspace --exclude PKG`. Clippy keeps Cargo's
+  default package selection (see `brokkr man clippy`). Use it for a member whose test binary can't link here,
   for example one needing a system library the host lacks. It is mutually
   exclusive with `packages`, since you can't both `-p`-select and
   `--workspace`-exclude; setting both is a parse error.
@@ -1461,5 +1461,6 @@ The keys and rules are:
   whatever `[test] doctests` says. So no combination with that key or with
   `doc_only` entries is a load error. Every complete run under one names the
   carriers it suppressed, or says it suppressed none.
-- Per-entry pair counts print on every complete run, so an entry that grows
-  silently, such as a new test matching an old substring, is visible.
+- The console groups pair counts by `issue` (see `brokkr man test-lanes
+  coverage-policy-coverage`). Two patterns for the same issue can trade
+  matches without changing the reported count.

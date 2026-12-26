@@ -611,9 +611,7 @@ mod tests {
         for name in ["module::case", "--", "-Z", "--list", "--test-threads=8"] {
             for ignored in [false, true] {
                 let args = isolated_args(name, ignored, &["--nocapture"]);
-                let launch = crate::test_runner::Launch::Direct {
-                    program: "harness",
-                };
+                let launch = crate::test_runner::Launch::Direct { program: "harness" };
                 let rendered = crate::test_runner::LibtestArgs::from_argv(launch, &args)
                     .expect("valid isolated invocation")
                     .render(launch);

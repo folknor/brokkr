@@ -213,8 +213,12 @@ fn context(out: &mut String, run: &StoredRun) {
             ),
         );
     }
-    if let Some(artifact) = &b.artifact {
+    let evidence = super::build_evidence(doc);
+    if let Some(artifact) = evidence.artifact {
         put(&mut build, format_args!("; artifact {artifact}"));
+    }
+    if evidence.synthetic {
+        build.push_str("; artifact unavailable (synthetic legacy digest)");
     }
     if let Some(lock) = &b.lockfile {
         put(

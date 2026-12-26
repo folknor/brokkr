@@ -1,8 +1,11 @@
 # brokkr test
 
 `brokkr test [-p PKG] NAME` runs the cargo tests whose names match `NAME`, in
-any cargo project. It shares `brokkr check`'s sweeps and profiles (`brokkr
-man check`), its libtest runner and time ceilings (`brokkr man hygiene`),
+a cargo project with a `brokkr.toml`. Even with `-p`, brokkr requires project
+detection (see `brokkr man config`).
+
+It shares `brokkr check`'s sweeps and profiles (`brokkr man check`),
+its libtest runner and time ceilings (`brokkr man hygiene`),
 and its test lanes (`brokkr man test-lanes`). pbfhogg uses this generic
 command for its tests; its workload benchmarks run through `brokkr bench
 NAME`. This page covers the profile, refused names, how a name is searched
@@ -361,10 +364,12 @@ or Ctrl-C exits 130 (`brokkr man hygiene`).
   (`[LABEL, HARNESS]`), so the same flake in two sweeps is two groups. A failure set
   is every failure of an iteration across all harnesses, each keyed by
   harness, test and panic location, or the message when there is no
-  location. brokkr keys on the whole set rather than the first failure, so
-  an iteration that failed A and B never folds into one that failed A
-  alone.
-- **`-j COUNT`**: cargo `-j COUNT` for parallel compile.
+  location. A broken test record is keyed by harness and by what broke, so
+  the stream number in its text doesn't split a group. brokkr keys on the
+  whole set rather than the first failure, so an iteration that failed A and
+  B never folds into one that failed A alone.
+- **`-j COUNT`**: pass `-j COUNT` to Cargo for parallel compilation,
+  including support builds and their rechecks.
 - **`--debug`**: the dev profile instead of release. It overrides `[test]
   debug` and a sweep's `[[check]] profile`; a sweep with `profile =
   "release"` and `profile_required = true` is left out instead.
@@ -374,18 +379,24 @@ or Ctrl-C exits 130 (`brokkr man hygiene`).
   `--debug`.
 - **`--timeout SECS`**: raise the per-test watchdog ceiling, 1 to 280s
   (see Per-test timeout).
-- **`--timings`**: after the run, print every test that ran, slowest first,
-  with its wall time, as `brokkr check --timings` does. The time is the
-  per-test tracker's clock, from libtest's start event to its result, with
-  the build excluded. It prints however the run ended, failed or stopped
-  included. A test killed at its cap is listed with the time it had run,
-  marked `killed at the ... cap, did not finish`, or `over the ... cap` when
-  brokkr could not confirm a kill, such as when the harness had already
-  exited. Under several sweeps, or `-N`, each line names its sweep, and run. With `--timeout`, this finds
-  every test over the standard cap: `brokkr test -p foo --timeout 280
-  --timings some_module::`.
+- **`--timings`**: print completed tests slowest first, even after a failure
+  or stop. Each time runs from libtest's start event to its result. This
+  includes doctests when rustdoc reports both events. With several sweeps
+  or `-N`, each line names its sweep and, for repeats, its run.
+
+  A test still in flight at its cap gets a row marked
+  `killed at the ... cap, did not finish` or, if brokkr could not confirm
+  a kill, `over the ... cap`. A per-test tracker expiry measures time since
+  the start event. A process cap under `--timeout` measures time since
+  launch. A cap before the start or after the result adds no row.
+
+  To find slow tests, run `brokkr test -p foo --timeout 280 --timings some_module::`.
 
 ## Per-test timeout
+
+If any eligible sweep is doc-only, brokkr refuses `--timeout` before
+building. Brokkr needs discovery to isolate each match and does not list
+doctests. Drop the flag or select a non-doc sweep with `--sweep`.
 
 A per-test watchdog, shared with `brokkr check`'s test phase, names any test
 that runs longer than 20s and reports it as a hung test. `--timeout SECS`

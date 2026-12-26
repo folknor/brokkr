@@ -563,6 +563,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn journal_publication_refusal_precedes_lock_replacement() {
+        let console = &crate::output::ConsoleSession::new();
+        let dir = crate::test_scratch::SCRATCH.dir("fixture_lint", "journal_refusal");
+        let journal = SeedJournal::for_checkout(&dir).unwrap();
+        fs::create_dir_all(journal.path.parent().unwrap()).unwrap();
+        fs::write(&journal.path, b"pending").unwrap();
+        let lock = dir.join("Cargo.lock");
+        fs::write(&lock, b"original").unwrap();
+        let before = fs::metadata(&lock).unwrap();
+        let result = with_seed::<()>(console, &journal, &dir, b"seed", "fixture", |_| {
+            panic!("resolver ran after journal refusal")
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::metadata(&lock).unwrap().ino(), before.ino());
+        assert_eq!(fs::read(lock).unwrap(), b"original");
+        assert_eq!(fs::read(journal.path).unwrap(), b"pending");
+    }
+
+    #[test]
     fn fixture_findings_restore_absence_or_original_file() {
         let console = &crate::output::ConsoleSession::new();
         let dir = crate::test_scratch::SCRATCH.dir("fixture_lint", "seed_rollback");

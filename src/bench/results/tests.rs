@@ -1305,3 +1305,44 @@ fn trimmed_reset() -> brokkr_bench_store::Reset {
         ended_us: Some(91_000_000),
     }
 }
+
+#[test]
+fn legacy_placeholders_are_identified_in_both_reports() {
+    let path = scratch("legacy_evidence");
+    let mut doc = run(1, "legacy-cat", 'a', 1_000, 100);
+    doc.brokkr_version = "legacy-import (results.db)".into();
+    let hash = xxhash_rust::xxh3::xxh3_128(format!("legacy:{}", doc.uuid).as_bytes());
+    doc.build.artifact = Some(format!("{hash:032x}"));
+    doc.iterations[0].record.as_mut().unwrap().insert(
+        "legacy".into(),
+        serde_json::json!({"commit_resolved": false}),
+    );
+    doc.commit = format!("{:0<40}", "ab12cd3");
+    let mut other = run(2, "legacy-cat", 'b', 2_000, 100);
+    other.brokkr_version = doc.brokkr_version.clone();
+    publish(&path, &[doc.clone(), other]);
+    let reader = reader(&path);
+    let block = single(&reader, &doc.uuid);
+    assert!(block.contains("ab12cd3 (unresolved)"), "{block}");
+    assert!(block.contains("artifact unavailable"));
+
+    // The prefix the view shows selects the run, and a comparison says what
+    // that match rests on. A full import stays unmarked without a flag.
+    let listed = reader
+        .table(&BenchFilter {
+            commit: Some("ab12cd3".into()),
+            ..filter()
+        })
+        .unwrap();
+    assert_eq!(benches(&listed.runs), [("legacy-cat".into(), 1_000)]);
+    let sides = reader.compare_sides("ab12cd3", "bbbb", &filter()).unwrap();
+    let shown = compare(&sides, "ab12cd3", "bbbb");
+    assert!(shown.contains("imported commit on A"), "{shown}");
+    assert!(!shown.contains("imported commit on B"), "{shown}");
+    let out: serde_json::Value =
+        serde_json::from_str(&super::run_json(&reader, &doc.uuid).unwrap()).unwrap();
+    assert_eq!(out["commit"], doc.commit);
+    assert_eq!(out["commit_resolved"], false);
+    assert_eq!(out["build"]["artifact"], serde_json::Value::Null);
+    assert_eq!(out["build"]["artifact_synthetic"], true);
+}

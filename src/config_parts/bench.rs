@@ -1269,6 +1269,8 @@ fn check_references(params: &BTreeMap<String, Param>) -> Result<(), String> {
             }
         }
     }
+    // Hand-authored benches have short dependency chains. Accept stack use
+    // proportional to chain length to keep the cycle traversal simple.
     // Depth-first, three colours: a reference back onto the current path is a
     // cycle, reported along that path.
     let mut done: BTreeSet<&str> = BTreeSet::new();

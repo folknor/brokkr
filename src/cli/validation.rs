@@ -2,16 +2,19 @@
 
 use brokkr_bench_store::ParamMatch;
 
-/// Validate `results --env KEY=VALUE`: must contain exactly one `=`. Both
-/// sides may be empty (the empty-value case is legitimate for filtering
-/// runs where the captured value is the empty string).
+/// Results can filter even an empty key. Clippy sets process variables.
 pub(super) fn validate_key_value_filter(s: &str) -> Result<String, String> {
-    if s.matches('=').count() != 1 {
-        return Err(format!(
-            "expected exactly one '=' in key=value, got '{s}' (use --env KEY=VALUE)"
-        ));
+    validate_assignment(s, true)
+}
+
+fn validate_assignment(s: &str, allow_empty_key: bool) -> Result<String, String> {
+    match s.split_once('=') {
+        Some(("", _)) if !allow_empty_key => Err(format!("--env KEY must be non-empty, got '{s}'")),
+        Some(_) => Ok(s.to_owned()),
+        None => Err(format!(
+            "expected KEY=VALUE, got '{s}' (use --env KEY=VALUE)"
+        )),
     }
-    Ok(s.to_owned())
 }
 
 /// Parse an exact bound param match from `results --param NAME=VALUE`.
@@ -31,23 +34,9 @@ pub(super) fn parse_param_filter(s: &str) -> Result<(String, ParamMatch), String
     Ok((name.to_owned(), value))
 }
 
-/// Validate `--env KEY=VALUE` for `brokkr clippy`: exactly one `=`, a
-/// **non-empty** KEY (an env var must be named - unlike `results --meta`, whose
-/// validator deliberately allows an empty key for row filtering), and any VALUE
-/// including empty (`KEY=` legitimately sets an empty variable).
+/// Clippy requires a name even when the value is empty.
 pub(super) fn validate_env_kv(s: &str) -> Result<String, String> {
-    if s.matches('=').count() != 1 {
-        return Err(format!(
-            "expected exactly one '=' in KEY=VALUE, got '{s}' (use --env KEY=VALUE)"
-        ));
-    }
-    match s.split_once('=') {
-        Some((k, _)) if !k.is_empty() => Ok(s.to_owned()),
-        Some(_) => Err(format!("--env KEY must be non-empty, got '{s}'")),
-        None => Err(format!(
-            "expected KEY=VALUE, got '{s}' (use --env KEY=VALUE)"
-        )),
-    }
+    validate_assignment(s, false)
 }
 
 /// Validate `brokkr test <NAME>`: a blank name is refused. libtest treats the
@@ -152,6 +141,29 @@ mod tests {
 
     fn parse(argv: impl IntoIterator<Item = &'static str>) -> Result<Cli, clap::Error> {
         Cli::try_parse_from(argv)
+    }
+
+    #[test]
+    fn env_values_keep_everything_after_the_first_equals() {
+        for command in ["results", "clippy"] {
+            let cli = parse([
+                "brokkr",
+                command,
+                "--env",
+                "APP_OPTS=mode=fast",
+                "--env",
+                "K=",
+            ])
+            .expect("env assignments");
+            let env = match cli.command {
+                Command::Results(args) => args.env,
+                Command::Clippy(args) => args.env,
+                _ => panic!("unexpected command"),
+            };
+            assert_eq!(env, ["APP_OPTS=mode=fast", "K="]);
+            assert!(parse(["brokkr", command, "--env", "K"]).is_err());
+        }
+        assert!(parse(["brokkr", "results", "--env", "=oops"]).is_ok());
     }
 
     #[test]

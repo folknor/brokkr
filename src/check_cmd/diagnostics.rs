@@ -1003,8 +1003,8 @@ struct MergedDiag<'a> {
     sweeps: Vec<String>,
 }
 
-/// The merge identity of one listed diagnostic: code, site and message, at
-/// the level the list renders every entry at. A diagnostic is an error in
+/// The merge identity of one listed diagnostic: code, primary site, displayed
+/// macro caller and message, at the level the list renders every entry at. A diagnostic is an error in
 /// this list whatever level cargo gave it (see [`clippy_parse_from_events`]),
 /// so a capped lint and its uncapped twin from another sweep are one entry.
 fn merge_key(d: &crate::diagnostic::Diagnostic) -> crate::diagnostic::DiagnosticKey {

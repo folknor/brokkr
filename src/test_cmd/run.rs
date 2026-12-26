@@ -53,6 +53,7 @@ pub(crate) fn run(
     // The caller's run log outlives the watchdog's shutdown and join.
     let mut ceiling = check_cmd::CheckWatchdog::arm_for(console, "brokkr test", None)?;
     let collected = std::cell::RefCell::new(Vec::new());
+    let mut label_timings = false;
     let result = run_sweeps(
         console,
         dev_config,
@@ -67,6 +68,7 @@ pub(crate) fn run(
         timeout,
         sweep_filter,
         timings.then_some(&collected),
+        &mut label_timings,
     );
     // What the plan's content hashes cost, per site, however the run ended.
     for line in crate::test_runner::hash_report("test") {
@@ -76,8 +78,7 @@ pub(crate) fn run(
     // timings are exactly the ones a slow-test hunt is after.
     if timings {
         let collected = collected.into_inner();
-        let multi = collected.iter().any(|t| t.sweep != collected[0].sweep);
-        check_cmd::emit_timings(console, &collected, multi);
+        check_cmd::emit_timings(console, &collected, label_timings);
     }
     ceiling.settle()?;
     result
@@ -98,6 +99,7 @@ pub(super) fn run_sweeps(
     timeout: Option<u64>,
     sweep_filter: Option<&str>,
     timings: Option<&std::cell::RefCell<Vec<check_cmd::TestTiming>>>,
+    label_timings: &mut bool,
 ) -> Result<(), DevError> {
     let repeat = repeat.get();
     // The CLI parser bounds `--timeout` before dispatch. Keep the option
@@ -139,6 +141,7 @@ pub(super) fn run_sweeps(
         .filter(|e| !matches!(e, LaneEntry::Deduped(_)))
         .count()
         > 1;
+    *label_timings = multi || repeat > 1;
 
     // `brokkr test` defaults to `cargo test --release` (debug=false ->
     // <target>/release); the dev profile flips both the cargo invocation
@@ -593,8 +596,7 @@ pub(super) fn recheck_sweep(
     let mut support: Vec<check_cmd::SupportArtifact> = Vec::new();
     for req in prepared.attempt.support() {
         match run_pre_build(
-            console,
-            cx.project_root,
+            cx,
             prepared.sweep,
             req,
             &env_refs,

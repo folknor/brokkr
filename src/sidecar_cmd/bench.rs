@@ -183,12 +183,11 @@ impl BenchRun {
     }
 
     /// The provenance header, on stderr: the run, then the selection and,
-    /// for one child, how it ran.
+    /// for each selected child, how it ran.
     pub(super) fn print_header(&self, console: &ConsoleSession) {
         let doc = &self.run.doc;
-        let commit: String = doc.commit.chars().take(8).collect();
-        let dirty = if doc.dirty { "-dirty" } else { "" };
-        // Bench results and the sidecar header use the same UTC formatter.
+        // Bench results and the sidecar header word commits and times alike.
+        let commit = crate::bench::results::short_commit(&self.run);
         let started = crate::bench::results::timestamp(doc.started_unix_ms);
         let result = match &doc.outcome {
             RunOutcome::Completed => "completed".to_owned(),
@@ -196,25 +195,24 @@ impl BenchRun {
             RunOutcome::Interrupted => "interrupted".to_owned(),
         };
         console.sidecar_msg(&format!(
-            "bench {} (project {})  started {started}  commit: {commit}{dirty}  run {result}",
+            "bench {} (project {})  started {started}  commit: {commit}  run {result}",
             doc.bench, doc.project
         ));
         let total = doc.iterations.len();
-        if total == 0 {
-            return;
-        }
-        // `--run all` over several iterations names the child read in each;
-        // one iteration, however selected, is shown as itself.
-        if self.all
-            && let Some(c) = self.child
-            && self.iterations.len() > 1
+        if let Some(c) = self.child
+            && total > 1
+            && self.all
         {
             console.sidecar_msg(&format!("all {total} iterations, child {c} of each"));
-            return;
         }
-        let Some(&i) = self.iterations.first() else {
-            return;
-        };
+        for &i in &self.iterations {
+            self.print_iteration(console, i);
+        }
+    }
+
+    fn print_iteration(&self, console: &ConsoleSession, i: usize) {
+        let doc = &self.run.doc;
+        let total = doc.iterations.len();
         let iteration = &doc.iterations[i];
         let marked = if self.run.best_iteration == Some(i) {
             " (result)"
@@ -240,12 +238,19 @@ impl BenchRun {
             ms(child.origin_offset_us),
             ms(child.wall_us),
         ));
-        if !matches!(
-            child.ending,
-            brokkr_bench_store::ChildEnding::Exited { code: 0 }
-        ) {
-            console.sidecar_error(&crate::bench::results::child_ending(&child.ending));
+        if let Some(message) = self.ending_message(i) {
+            console.sidecar_error(&message);
         }
+    }
+
+    fn ending_message(&self, i: usize) -> Option<String> {
+        let c = self.child?;
+        let ending = &self.child_of(i)?.ending;
+        if matches!(ending, brokkr_bench_store::ChildEnding::Exited { code: 0 }) {
+            return None;
+        }
+        let reason = crate::bench::results::child_ending(ending);
+        Some(format!("iteration {i}, child {c}: {reason}"))
     }
 
     /// What a view says when there is no child: the run attempted nothing,

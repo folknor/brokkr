@@ -58,41 +58,11 @@ Reported from: bench-results.
 
 Also, `legacy-` is only a name prefix. The pairing projection in `crates/bench-store/src/pairing.rs` includes neither origin nor brokkr_version. A timing script with the same name and bound keys can pair, including after a rename. The guarantee is stronger than the separation provided. Account for existing stored keys and rename behavior before changing this projection.
 
-## RES-015 - Synthetic legacy digests read as observed build identities
-
-Reported from: bench-results.
-
-Finally, document::artifact substitutes the hash of `legacy:UUID` when no valid binary digest exists. The Build field promises a digest of the artifact. The single-run view prints this synthetic value as an artifact and the JSON document exposes it without a synthetic marker. Git::resolve similarly pads unresolved prefixes with zeros, although the legacy record at least flags unresolved commits. A consumer cannot treat these values as observed build identities. Represent unavailable legacy evidence explicitly and distinguish it in the views. Do not rewrite existing measurements based on guesses.
-
-## RES-021 - The commit filter is documented where the CLI refuses it
-
-Reported from: bench-results.
-
-**Commit filter.** The Filters section claims every filter applies to a UUID lookup and both compare sides. ResultsCmd in src/cli/schema.rs makes --commit conflict with both query and compare. The compare reader also replaces the filter commit with the side prefix. Document the actual exclusions or define the intersection explicitly.
-
-## RES-022 - The results guide states the wrong read deadline
-
-Reported from: bench-results.
-
-**Read deadline.** The results guide describes five minutes plus proxy allowance per attempt. publication.rs sets a shared 20-second read window and remote.rs passes remaining time to timeout_global on each POST. The five-minute connection deadline belongs to the server. The store reference agrees with the client.
-
-## RES-023 - The results server guide misdescribes the outbox and the startup lines
-
-Reported from: bench-results.
-
-**Outbox and startup documentation.** docs/results-server.md says there is no offline spool. Preflight does require a reachable server, but a later failed remote publication leaves a durable replayable request. The same guide promises a startup I/O worker count. main.rs::serve logs the address, protocol, Limits and reservation permits. The blocking driver uses connection threads and the single store worker, with no such count in those lines.
-
 ## RES-025 - Invocation reads keep a copy of the whole plan per cell
 
 Reported from: bench-results.
 
 Invocation reads also retain every child, sample and duplicated plan. A plan with two competitors, many workloads and one round repeats the entire build matrix in every cell. Both stored plan bytes and decoded plan storage can grow quadratically in workload count. Keep the ability to recover the whole plan from any run, but consider interning the immutable plan and streaming per-cell projections into the summary.
-
-## RES-026 - A mark replay decodes the whole project log to find one row
-
-Reported from: bench-results.
-
-A mark replay in marks.rs::stored looks up its row and then decodes the entire project log through that row just to pop the final request. Share a single row decoder with log and query by UUID directly. Admission still needs the ordered fold for a new request.
 
 ## RES-027 - A malformed importer flag widens the import
 

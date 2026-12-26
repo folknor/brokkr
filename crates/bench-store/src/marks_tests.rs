@@ -284,3 +284,24 @@ fn a_comparison_key_resolves_the_bench_and_keeps_the_algorithm() {
     );
     assert_eq!(view.comparison_key("not json"), "not json");
 }
+
+#[test]
+fn replay_reads_only_the_named_mark() {
+    let mut store = store("indexed_replay");
+    publish(&mut store, 1, "cat");
+    let first = request(1, retire("cat"));
+    assert_eq!(store.mark(&first).unwrap(), Marked::Applied);
+    let second = request(2, Mark::Unretire { name: "cat".into() });
+    assert_eq!(store.mark(&second).unwrap(), Marked::Applied);
+
+    // An unreadable earlier row would fail a full log decode.
+    store
+        .conn
+        .execute(
+            "UPDATE marks SET hostname = CAST(x'ff' AS TEXT) WHERE uuid = ?1",
+            [&first.uuid],
+        )
+        .unwrap();
+    assert_eq!(store.mark(&second).unwrap(), Marked::AlreadyApplied);
+    assert!(store.mark(&first).is_err());
+}

@@ -59,8 +59,8 @@ pub struct BinConfig {
     pub install_profile: Option<crate::build::RustProfile>,
     /// When `brokkr check` compiles the `install` packages' bins under
     /// package-mode feature unification, the way `cargo install` resolves
-    /// them. Unset means `gate`. Only meaningful alongside `install`, and
-    /// only without a `[member_check]` table, which supersedes it.
+    /// them. Unset means `gate`. Requires `install` or `install_paths`
+    /// and conflicts with `[member_check]`, which supersedes it.
     pub install_feature_check: Option<Cadence>,
     /// `false` turns `brokkr install` off for the project: it refuses before
     /// building or running any step, and `--names` lists nothing. Unset
@@ -275,8 +275,8 @@ pub(super) fn parse_bin(
     // that looks armed and can never fire - refused rather than ignored.
     if cfg.install_feature_check.is_some() && !cfg.selects_install() {
         return Err(DevError::Config(
-            "[bin] install_feature_check without [bin] install - the gate \
-             compiles the install packages, so list them."
+            "[bin] install_feature_check without [bin] install or install_paths - \
+             select packages by name or path glob."
                 .into(),
         ));
     }

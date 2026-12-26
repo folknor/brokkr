@@ -73,7 +73,7 @@ enum ShutdownState {
 
 impl ShutdownState {
     fn decode(word: u64) -> Self {
-        match word & STATE_MASK {
+        match word & !COMMAND_ADMITTED & STATE_MASK {
             1 => Self::Guarded,
             2 => Self::Requested,
             3 => Self::RequestPending,
@@ -147,6 +147,8 @@ impl ShutdownState {
 // The low bits encode the stop state and the high bits identify the launch
 // generation. A scoped stop advances the generation so a launch it refused
 // stays refused even after the guard clears the request.
+// The lock command commits admission in the same CAS domain as SIGHUP.
+const COMMAND_ADMITTED: u64 = 8;
 const STATE_MASK: u64 = 0xf;
 const NEXT_GENERATION: u64 = STATE_MASK + 1;
 const USE_SHARED: u64 = u64::MAX;
@@ -186,6 +188,15 @@ impl ShutdownCell {
 
     /// Update the stop state without taking a lock, including in the handler.
     fn transition(&self, update: fn(ShutdownState) -> ShutdownState) -> ShutdownState {
+        self.transition_signal(update, false)
+            .unwrap_or(ShutdownState::Running)
+    }
+
+    fn transition_signal(
+        &self,
+        update: fn(ShutdownState) -> ShutdownState,
+        hangup: bool,
+    ) -> Option<ShutdownState> {
         let mut cell = &self.local;
         let mut word = cell.load(Ordering::SeqCst);
         loop {
@@ -193,9 +204,12 @@ impl ShutdownCell {
                 cell = self.mapped();
                 word = cell.load(Ordering::SeqCst);
             }
+            if hangup && word & COMMAND_ADMITTED != 0 {
+                return None;
+            }
             let old = ShutdownState::decode(word);
             let next = update(old);
-            let mut generation = word & !STATE_MASK;
+            let mut generation = word & (!STATE_MASK | COMMAND_ADMITTED);
             if old.admits_launch() && !next.admits_launch() {
                 generation = generation.wrapping_add(NEXT_GENERATION);
             }
@@ -205,7 +219,7 @@ impl ShutdownCell {
                 Ordering::SeqCst,
                 Ordering::SeqCst,
             ) {
-                Ok(_) => return old,
+                Ok(_) => return Some(old),
                 Err(actual) => word = actual,
             }
         }
@@ -249,8 +263,18 @@ fn current_state() -> ShutdownState {
     ShutdownState::decode(STATE.load())
 }
 
-fn mark_requested() -> bool {
-    STATE.transition(ShutdownState::request).has_request()
+/// Both CLI and detached serve enter here before starting workers. Linux
+/// preserves explicit SIG_IGN across exec, which would release child PIDs
+/// before the supervisor can wait. Clear SA_NOCLDWAIT as well.
+pub(crate) fn require_waitable_children() {
+    // SAFETY: zero initializes the action with no flags or restorer.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = libc::SIG_DFL;
+    if let Err(error) = signal_action(libc::SIGCHLD, Some(&action)) {
+        ConsoleSession::new()
+            .error_now(&format!("cannot restore SIGCHLD for child waits: {error}"));
+        std::process::exit(1);
+    }
 }
 
 /// Set once by a process whose every wait polls the flag, so a repeated
@@ -394,7 +418,20 @@ impl LaunchPermit {
         if self.cleanup {
             return true;
         }
-        let word = self.state.load(Ordering::SeqCst);
+        self.valid(self.state.load(Ordering::SeqCst))
+    }
+
+    /// Last pre-exec check. A competing hangup either closes the gate
+    /// first or sees the admission bit even while the parent is in spawn.
+    pub(crate) fn admit_command(&self) -> bool {
+        self.state
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |word| {
+                self.valid(word).then_some(word | COMMAND_ADMITTED)
+            })
+            .is_ok()
+    }
+
+    fn valid(&self, word: u64) -> bool {
         word & !STATE_MASK == self.generation && ShutdownState::decode(word).admits_launch()
     }
 }
@@ -481,11 +518,15 @@ extern "C" fn shutdown_handler(sig: libc::c_int) {
     if !is_signal_owner() {
         return;
     }
+    let Some(previous) = STATE.transition_signal(ShutdownState::request, sig == libc::SIGHUP)
+    else {
+        return;
+    };
     // Registered test process groups go down at once, not on the next poll:
     // a runner blocked in `wait()` never polls, and a test process has no
     // cooperative-shutdown contract to honour. See [`GroupReaper`].
     kill_registered_groups();
-    if mark_requested() && !NEVER_ESCALATE.load(Ordering::SeqCst) {
+    if previous.has_request() && !NEVER_ESCALATE.load(Ordering::SeqCst) {
         // A second signal is a forced exit, as the CLI documents, and that
         // is a settled policy, not a gap. This state cannot tell a stalled
         // wait from cleanup in progress, so the alternatives both lose:
@@ -588,16 +629,6 @@ impl Drop for SigtermGuard {
 /// the lock, under a command that never saw the signal.
 const COMMAND_SIGNALS: [libc::c_int; 2] = [libc::SIGHUP, libc::SIGQUIT];
 
-/// Set once the command runs: from then on a hangup is not a stop.
-static ABSORB_HANGUP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-extern "C" fn command_handler(sig: libc::c_int) {
-    if sig == libc::SIGHUP && ABSORB_HANGUP.load(Ordering::SeqCst) {
-        return;
-    }
-    shutdown_handler(sig);
-}
-
 /// The signal window of `brokkr lock run` (`crate::lock_run`), from before it
 /// queues until its command has ended. Every covered signal is a stop request
 /// until the command runs. A handler rather than `SIG_IGN` absorbs the hangup,
@@ -618,7 +649,7 @@ impl CommandSignals {
                 if original.sa_sigaction == libc::SIG_IGN {
                     return Ok(None);
                 }
-                signal_action(signum, Some(&handler_action(command_handler)))?;
+                signal_action(signum, Some(&handler_action(shutdown_handler)))?;
                 Ok(Some(original))
             });
             installed.unwrap_or_else(|error| {
@@ -641,10 +672,6 @@ impl CommandSignals {
     /// command can already run while the spawn call has yet to return.
     pub(crate) fn before_launch(&self) {
         never_escalate();
-    }
-
-    pub(crate) fn launched(&self) {
-        ABSORB_HANGUP.store(true, Ordering::SeqCst);
     }
 }
 

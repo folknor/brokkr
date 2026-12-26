@@ -5,7 +5,7 @@
 // behaviors against a generated
 // fixture: author-attr preservation, data-URI normalization, font-family
 // rewriting, inline-run whitespace, and the img background-color hack
-// regex. Run: node scripts/litehtml-prepare/smoke.js. Exits non-zero on failure
+// removal. Run: node scripts/litehtml-prepare/smoke.js. Exits non-zero on failure
 // and keeps the failed run's files under the repository's .brokkr/ scratch
 // directory for inspection; cleans up on success. Nothing is written to the
 // system temporary directory.
@@ -19,6 +19,7 @@ const path = require("path");
 const crypto = require("crypto");
 const { execFileSync } = require("child_process");
 
+const postcss = require("postcss");
 const cheerio = require("cheerio");
 const { PNG } = require("pngjs");
 const { imageSize } = require("image-size");
@@ -76,6 +77,26 @@ img { background-color: #d0d0d0; }
 <style id="blank-style"> \n\t </style>
 </head>
 <body>
+<img id="only-set" srcset="https://example.org/banner.png 1x">
+<img id="relative" src="local.png" srcset="https://example.org/banner.png 2x">
+<img id="upper" src="  ${cacheUrl.replace("http:", "HTTP:")} ">
+<style id="layers">
+@media screen { .x::before {
+	content: "font-family: Literal";
+	--font-family: original;
+	font-family: Serif ! important;
+	background-image: linear-gradient(red,blue), image-set(url("https://example.org/a).png") 1x);
+} }
+</style>
+<style id="commented"><!--
+.o { font-family: Verdana; background-image: url(https://example.org/o.png); }
+img { background-color: #c0c0c0; }
+--></style>
+<div style="display:none; stray"><section id="stray-hidden"></section></div>
+<div id="quoted" style='background-image:url("https://example.org/a).png"); color:red'></div>
+<div style="max-height:0.9em; overflow:hidden"><section id="fraction"></section></div>
+<div style="--display:none"><section id="custom"></section></div>
+<div style="max-height:0px; overflow:hidden"><section id="pruned"></section></div>
 <img id="author-width" src="${redUri}" width="20">
 <img id="natural" src="${redUri}">
 <img id="cache-hit" src="${cacheUrl}">
@@ -91,7 +112,7 @@ img { background-color: #d0d0d0; }
 <img id="oversized-edge" src="${missingIend}" width="1" height="16385">
 <img id="oversized-natural" src="${tallUri}">
 <div id="oversized-svg"><svg viewBox="0 0 4097 1024"></svg></div>
-<div id="raw-fragment"><script id="raw-script">${rawScript}</script></div>
+<div id="raw-fragment"><p id="joined"><span>A</span><!--marker--><span>B</span></p><script id="raw-script">${rawScript}</script></div>
 <table><tr>
 <td background="https://cdn.example.com/banner.jpg">points banner</td>
 <td background="data:image/png;base64,AAAA">stable banner</td>
@@ -275,8 +296,34 @@ check(
 check("plain font decl rewritten", !out.includes("Georgia"));
 check(
 	"inline style font rewritten",
-	!out.includes("Courier") && /style="[^"]*font-family: 'ahem'/.test(out),
+	// Only the value is replaced; the author's spacing around the colon stays.
+	$('td:contains("styled")').attr("style") === "font-family:'ahem'",
 );
+
+check("responsive candidates removed", !$("img[srcset]").length);
+check("relative fallback preserved", $("#relative").attr("src") === "local.png");
+check("mixed case URL normalized", $("#upper").attr("src") === $("#cache-hit").attr("src"));
+const declarations = new Map();
+postcss.parse($("#layers").text()).walkDecls((decl) => {
+	declarations.set(decl.prop, decl);
+});
+check("literal preserved", declarations.get("content")?.value === '"font-family: Literal"');
+check("custom property preserved", declarations.get("--font-family")?.value === "original");
+check("priority preserved", declarations.get("font-family")?.important &&
+	declarations.get("font-family").value === "'ahem'");
+check("nested external image stripped", declarations.get("background-image")?.value === "none");
+const quoted = postcss.parse($("#quoted").attr("style")).nodes;
+check("quoted parenthesis", quoted.length === 2 && quoted[0].value === "none" && quoted[1].value === "red");
+const commented = $("#commented").text();
+check("unparseable stylesheet still normalized", commented.includes("font-family: 'ahem'") &&
+	commented.includes("background-image: none") && !commented.includes("#c0c0c0") &&
+	commented.trimEnd().endsWith("-->"));
+const outline = execFileSync(process.execPath, [
+	path.join(__dirname, "prepare.js"), "outline", inputPath, "--full", "--selectors",
+], { encoding: "utf8" });
+check("visible sections survive", outline.includes("section#fraction") && outline.includes("section#custom"));
+check("zero height clipped", !outline.includes("section#pruned"));
+check("hidden despite a stray word", !outline.includes("section#stray-hidden"));
 
 // Item 13: long inline runs stay verbatim - adjacent spans must not gain
 // a newline between them; the deliberate space between <b> and <i>
@@ -287,6 +334,10 @@ check("inter-inline space survives", out.includes("</b> <i>"));
 // blocks they were split onto their own line, inventing whitespace.
 check("font stays in the inline run", out.includes("</font><span>"));
 for (const [command, html] of [["prepare", out], ["extract", extracted]]) {
+	const siblings = cheerio.load(html)("#joined").contents().toArray();
+	check(`${command} keeps comment without intervening text`, siblings.length === 3 &&
+		siblings[0].name === "span" && siblings[1].type === "comment" &&
+		siblings[1].data === "marker" && siblings[2].name === "span");
 	check(`${command} preserves multiline script text`, html.includes(`<script id="raw-script">${rawScript}</script>`));
 	check(`${command} preserves multiline style text`, html.includes(`<style id="raw-style">${rawStyle}</style>`));
 	check(`${command} preserves whitespace-only style text`, html.includes('<style id="blank-style"> \n\t </style>'));

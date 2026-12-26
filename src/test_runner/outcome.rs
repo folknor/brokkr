@@ -17,7 +17,9 @@ pub(crate) enum LaneVerdict {
     Stopped,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum ProtocolIssue {
     MalformedRecord {
@@ -110,6 +112,28 @@ impl std::fmt::Display for ProtocolIssue {
             }
         }
     }
+}
+
+/// One reason a run failed that no red test states.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Reason {
+    /// The reason as printed, led by the stream's process-wide number.
+    pub(crate) text: String,
+    pub(crate) key: ReasonKey,
+}
+
+/// What identifies a [`Reason`] across runs: everything but the stream's
+/// number, which differs on every invocation.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct ReasonKey {
+    source: String,
+    cause: ReasonCause,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum ReasonCause {
+    Protocol(ProtocolIssue),
+    Other(String),
 }
 
 /// Where on a stream a record sits: inside the suite libtest opened (by
@@ -287,28 +311,29 @@ impl ExecutionOutcome {
     /// Every reason the run failed that no red test states:
     /// [`Self::record_reasons`] and then [`Self::exit_reasons`].
     pub(crate) fn structural_reasons(&self) -> Vec<String> {
-        let mut reasons = self.record_reasons();
-        reasons.extend(self.exit_reasons());
-        reasons
+        self.record_reasons()
+            .into_iter()
+            .chain(self.exit_reasons())
+            .map(|reason| reason.text)
+            .collect()
     }
 
     /// What is wrong with the record itself: protocol issues, attribution
     /// refusals, engine failures.
-    pub(crate) fn record_reasons(&self) -> Vec<String> {
+    pub(crate) fn record_reasons(&self) -> Vec<Reason> {
         let mut reasons = Vec::new();
         for (id, stream) in &self.streams {
-            let label = stream.label(*id);
             for issue in &stream.issues {
-                reasons.push(format!("{label}: {issue}"));
+                reasons.push(stream.reason(*id, ReasonCause::Protocol(issue.clone())));
             }
             for refusal in &stream.refusals {
-                reasons.push(format!("{label}: {}", refusal.detail()));
+                reasons.push(stream.reason(*id, ReasonCause::Other(refusal.detail())));
             }
             for failure in &stream.run_failures {
                 match failure {
-                    ExecutionFailure::EngineError => {
-                        reasons.push(format!("{label}: the test engine failed"));
-                    }
+                    ExecutionFailure::EngineError => reasons.push(
+                        stream.reason(*id, ReasonCause::Other("the test engine failed".into())),
+                    ),
                 }
             }
         }
@@ -320,7 +345,7 @@ impl ExecutionOutcome {
     /// run that saw tests: cargo killed after green suites (its own stream
     /// carries none when harnesses are isolated), an `exit(1)` after the last
     /// test, a death mid-test - naming the tests it left unfinished.
-    pub(crate) fn exit_reasons(&self) -> Vec<String> {
+    pub(crate) fn exit_reasons(&self) -> Vec<Reason> {
         // A run with no test activity anywhere (a build that failed) has its
         // own report. A red test explains its own harness's exit code and
         // cargo's exit code. A signal is a separate failure.
@@ -359,19 +384,16 @@ impl ExecutionOutcome {
                 .filter(|(_, test)| test.started && test.terminal.is_none())
                 .map(|((_, name), _)| name.as_str())
                 .collect();
-            let label = stream.label(*id);
-            into.push(if unfinished.is_empty() {
+            let detail = if unfinished.is_empty() {
                 if has_red {
-                    format!("{label}: the process {how}")
+                    format!("the process {how}")
                 } else {
-                    format!("{label}: the process {how} though no test failed")
+                    format!("the process {how} though no test failed")
                 }
             } else {
-                format!(
-                    "{label}: the process {how} while running {}",
-                    unfinished.join(", ")
-                )
-            });
+                format!("the process {how} while running {}", unfinished.join(", "))
+            };
+            into.push(stream.reason(*id, ReasonCause::Other(detail)));
         }
         // A harness that died is why cargo exited unsuccessfully; cargo's own
         // exit is a reason only when no harness gives one.
@@ -639,8 +661,16 @@ impl StreamOutcome {
         }
     }
 
-    fn label(&self, id: u64) -> String {
-        format!("stream {id} ({})", self.source.describe())
+    fn reason(&self, id: u64, cause: ReasonCause) -> Reason {
+        let source = self.source.describe();
+        let text = match &cause {
+            ReasonCause::Protocol(issue) => format!("stream {id} ({source}): {issue}"),
+            ReasonCause::Other(detail) => format!("stream {id} ({source}): {detail}"),
+        };
+        Reason {
+            text,
+            key: ReasonKey { source, cause },
+        }
     }
 
     pub(crate) fn suite_open(&self) -> bool {
@@ -897,6 +927,10 @@ mod tests {
         assert_eq!(outcome.failed_tests(), vec!["red".to_owned()]);
         let reasons = outcome.exit_reasons();
         assert_eq!(reasons.len(), 1);
-        assert!(reasons[0].contains("killed by signal 6 while running next"));
+        assert!(
+            reasons[0]
+                .text
+                .contains("killed by signal 6 while running next")
+        );
     }
 }

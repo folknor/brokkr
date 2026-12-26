@@ -164,6 +164,7 @@ fn shed_inherited_run_env() {
 }
 
 pub(crate) fn main() {
+    crate::shutdown::require_waitable_children();
     let console = ConsoleSession::new();
     let mode = InvocationMode::from_argv(startup::argv());
     if matches!(mode, InvocationMode::Cli | InvocationMode::Version) {
@@ -363,7 +364,7 @@ pub(super) fn require_detection(
 }
 
 /// Reading the docs must work in a tree brokkr knows nothing about, so a
-/// missing or malformed config gets the project-agnostic topics. No lock:
+/// missing or malformed config lists the project-agnostic topics. No lock:
 /// this reads compiled-in strings and touches nothing on disk.
 pub(super) fn run_man(
     console: &ConsoleSession,
@@ -1225,6 +1226,38 @@ pub(super) fn run_deps(
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::panic)]
+    fn retired_section_preserves_reserved_stdout() {
+        const CHILD: &str = "BROKKR_TEST_RETIRED_SECTION";
+        if std::env::var_os(CHILD).is_some() {
+            let console = ConsoleSession::new();
+            let detection = project::detect_optional(&console, |_, error| panic!("{error}"))
+                .unwrap()
+                .unwrap();
+            let argv = ["brokkr", "lock", "--json"].map(String::from);
+            let (cli, id) = parse_cli(Some(&detection), &argv);
+            assert!(id.spec().reserves_stdout(&cli.command));
+            console.reserve_stdout();
+            return;
+        }
+
+        let root = crate::test_scratch::SCRATCH.dir("bootstrap", "retired_section");
+        std::fs::write(root.join("brokkr.toml"), "project = 'piners'\n[piners]\n").unwrap();
+        let captured = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["retired_section_preserves_reserved_stdout", "--nocapture"])
+            .current_dir(&root)
+            .env("HOME", &root)
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&captured.stdout);
+        let stderr = String::from_utf8_lossy(&captured.stderr);
+        assert!(captured.status.success(), "{stdout} {stderr}");
+        assert!(!stdout.contains("[piners]"), "{stdout}");
+        assert!(stderr.contains("[piners] is retired"), "{stderr}");
+    }
 
     #[test]
     fn data_commands_reserve_stdout() {

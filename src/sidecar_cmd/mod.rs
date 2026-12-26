@@ -226,8 +226,10 @@ fn run_compare(
     let Some(b) = compare_side(console, bench, b)? else {
         return Ok(());
     };
-    a.warn_capture(console);
-    b.warn_capture(console);
+    for side in [&a, &b] {
+        side.print_header(console);
+        side.warn_capture(console);
+    }
     let data_a = side_data(console, &a)?;
     let data_b = side_data(console, &b)?;
     print_compare_timeline(&data_a.side(&a), &data_b.side(&b), human);

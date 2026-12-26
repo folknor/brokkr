@@ -189,11 +189,12 @@ impl Diagnostic {
         self.site.as_ref().map(|site| site.file.as_path())
     }
 
+    fn displayed_caller(&self) -> Option<&Site> {
+        self.display_call.and_then(|i| self.calls.get(i))
+    }
+
     pub fn location(&self) -> Option<String> {
-        let site = self
-            .display_call
-            .and_then(|i| self.calls.get(i))
-            .or(self.site.as_ref())?;
+        let site = self.displayed_caller().or(self.site.as_ref())?;
         let path = crate::output::path(&site.file);
         Some(match (site.line, site.column) {
             (Some(line), Some(column)) => format!("{path}:{line}:{column}"),
@@ -224,7 +225,7 @@ impl Diagnostic {
 
     pub fn classify_owner(&mut self, owners: &OwnerIndex) {
         self.owner = owners.classify(self);
-        // Keep the primary span for ownership, sorting and deduplication.
+        // Keep the primary span for ownership and sorting. Distinguish callers in the merge key.
         let local = |site: &Site| {
             lexical_normalize(&owners.site_root.join(&site.file))
                 .starts_with(&owners.workspace_root)
@@ -266,6 +267,7 @@ impl Diagnostic {
             level,
             code: self.code.clone(),
             site: self.site.clone(),
+            caller: self.displayed_caller().cloned(),
             message: self.message.clone(),
         }
     }
@@ -288,6 +290,7 @@ pub struct DiagnosticKey {
     pub level: Level,
     pub code: Option<LintName>,
     pub site: Option<Site>,
+    caller: Option<Site>,
     pub message: String,
 }
 

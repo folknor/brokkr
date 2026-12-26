@@ -91,8 +91,11 @@ no child` instead.
 
 In JSONL, `run` is the iteration, in sample records too. The provenance
 header on stderr names the bench, project, start, commit and outcome. It
-then names the iteration, the child's argv, PID, start offset in the block,
-wall and any abnormal ending. Each selected child's capture loss is warned
+lists each selected iteration and its child's argv, PID when available,
+start offset in the block, wall and any abnormal ending. `--compare` prints
+a header for each side in argument order.
+
+Each selected child's capture loss is warned
 with its exact causes, and its clock check (see "Clock check"), labelled
 `--run N --child N`.
 

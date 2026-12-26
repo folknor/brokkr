@@ -285,8 +285,70 @@ where
 
 /// Like `run_libtest`, with the presentation cancellation flag available to a
 /// stdout callback that waits for work on another thread.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_libtest_with_stdout_cancel<Out, Err, Fin>(
+    console: &ConsoleSession,
+    launch: Launch<'_>,
+    invocation: LibtestInvocation<'_>,
+    ceilings: Ceilings,
+    observe: &Observe,
+    forward_stdout_line: Out,
+    forward_stderr_line: Err,
+    on_build_finished: Fin,
+) -> Result<LibtestRun, DevError>
+where
+    Out: FnMut(StdoutEvent<'_>, &AtomicBool) + Send + 'static,
+    Err: FnMut(&str) + Send + 'static,
+    Fin: FnOnce(Duration) + Send + 'static,
+{
+    observe.run_observed(
+        console,
+        launch,
+        invocation,
+        ceilings,
+        forward_stdout_line,
+        forward_stderr_line,
+        on_build_finished,
+        |_| {},
+    )
+}
+
+impl Observe {
+    /// Deliver completed tracker rows after the drains settle, even when
+    /// interruption takes precedence over returning the invocation verdict.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_observed<Out, Err, Fin>(
+        &self,
+        console: &ConsoleSession,
+        launch: Launch<'_>,
+        invocation: LibtestInvocation<'_>,
+        ceilings: Ceilings,
+        forward_stdout_line: Out,
+        forward_stderr_line: Err,
+        on_build_finished: Fin,
+        on_completed: impl FnOnce(&[(String, Duration)]),
+    ) -> Result<LibtestRun, DevError>
+    where
+        Out: FnMut(StdoutEvent<'_>, &AtomicBool) + Send + 'static,
+        Err: FnMut(&str) + Send + 'static,
+        Fin: FnOnce(Duration) + Send + 'static,
+    {
+        run_with_completion(
+            console,
+            launch,
+            invocation,
+            ceilings,
+            self,
+            forward_stdout_line,
+            forward_stderr_line,
+            on_build_finished,
+            on_completed,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn run_with_completion<Out, Err, Fin>(
     console: &ConsoleSession,
     launch: Launch<'_>,
     invocation: LibtestInvocation<'_>,
@@ -295,6 +357,7 @@ pub(crate) fn run_libtest_with_stdout_cancel<Out, Err, Fin>(
     mut forward_stdout_line: Out,
     mut forward_stderr_line: Err,
     on_build_finished: Fin,
+    on_completed: impl FnOnce(&[(String, Duration)]),
 ) -> Result<LibtestRun, DevError>
 where
     Out: FnMut(StdoutEvent<'_>, &AtomicBool) + Send + 'static,
@@ -663,6 +726,23 @@ where
         code: ending.exit_code(),
         signal: ending.signal(),
     });
+    let snapshot = tracker
+        .lock()
+        .map(|mut tracker| {
+            let mut in_flight: Vec<String> = tracker.current.keys().cloned().collect();
+            in_flight.sort();
+            (std::mem::take(&mut tracker.completed), in_flight)
+        })
+        .map_err(|_| DevError::Build("test tracker mutex poisoned".into()));
+    let snapshot = snapshot.map(|(mut completed, mut in_flight)| {
+        if let Some(session) = &session {
+            let (harness_completed, harness_in_flight) = session.totals();
+            completed.extend(harness_completed);
+            in_flight.extend(harness_in_flight);
+        }
+        on_completed(&completed);
+        (completed, in_flight)
+    });
     if stopped || context.stop.is_requested() {
         if !stopped {
             primary.emit(ObsEvent::Killed {
@@ -673,6 +753,7 @@ where
         return Err(DevError::Interrupted);
     }
 
+    let (completed, in_flight) = snapshot?;
     let stdout_clean_eof = match stdout_result {
         DrainEnd::Finished(Ok(clean)) => clean,
         DrainEnd::Finished(Err(error)) => {
@@ -704,19 +785,6 @@ where
         .lock()
         .map_err(|_| DevError::Build("build_elapsed mutex poisoned".into()))?
         .take();
-    let (mut completed, mut in_flight) = tracker
-        .lock()
-        .map(|mut tracker| {
-            let mut in_flight: Vec<String> = tracker.current.keys().cloned().collect();
-            in_flight.sort();
-            (std::mem::take(&mut tracker.completed), in_flight)
-        })
-        .map_err(|_| DevError::Build("test tracker mutex poisoned".into()))?;
-    if let Some(session) = &session {
-        let (harness_completed, harness_in_flight) = session.totals();
-        completed.extend(harness_completed);
-        in_flight.extend(harness_in_flight);
-    }
     let outcome = outcome
         .lock()
         .map(|outcome| outcome.clone())
@@ -830,6 +898,20 @@ pub(crate) struct ListingRun {
     pub(crate) stderr: Vec<u8>,
     pub(crate) timed_out: bool,
     pub(crate) unsettled: bool,
+}
+
+fn check_listing_capture(
+    timed_out: bool,
+    wall: Duration,
+    mut faults: Vec<String>,
+) -> Result<(), DevError> {
+    if faults.is_empty() {
+        return Ok(());
+    }
+    if timed_out {
+        faults.insert(0, super::discovery::listing_timeout(wall));
+    }
+    Err(DevError::Build(faults.join("\n")))
 }
 
 impl ListingRun {
@@ -1018,9 +1100,7 @@ pub(crate) fn run_listing(
             DrainEnd::Unsettled => faults.push(format!("{label}: output drain did not stop")),
         }
     }
-    if !faults.is_empty() {
-        return Err(DevError::Build(faults.join("\n")));
-    }
+    check_listing_capture(timed_out, wall, faults)?;
     Ok(ListingRun {
         status,
         stdout: clone_buffer(&out_buf, "listing stdout")?,
@@ -1040,6 +1120,24 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
+
+    #[test]
+    fn listing_timeout_precedes_drain_faults() {
+        let wall = Duration::from_secs(7);
+        let faults = vec![
+            "stdout: read failed".into(),
+            "stderr: output drain panicked".into(),
+        ];
+        let result = super::check_listing_capture(true, wall, faults);
+        assert!(matches!(
+            result,
+            Err(super::DevError::Build(message))
+                if message == concat!(
+                    "the listing ran past 7s and was killed\n",
+                    "stdout: read failed\nstderr: output drain panicked"
+                )
+        ));
+    }
 
     #[cfg(target_os = "linux")]
     fn expect_setup_failure(index: usize, run: impl FnOnce() -> bool) {

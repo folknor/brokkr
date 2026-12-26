@@ -313,7 +313,7 @@ The lane writes its plan and result to the run log:
 
 ```text
 [run]     test fanout: 35 binaries, budget 24 in flight (claims 1-3)
-[run]     test fanout: 4210 passed in 31.2s (35 binaries, built in 48.9s, slowest broadarrow-worker/ba-worker 28.7s)
+[run]     test fanout: 4210 passed in 31.2s (35 binaries, allocation 8ms, slowest broadarrow-worker/ba-worker 28.7s)
 ```
 
 On stdout its tests fold into the grouped test line, which names the slowest
@@ -592,7 +592,10 @@ presentation. A test deadline or stop request gives the process leader
 up to 2s to be reaped after SIGKILL. If the leader still hasn't exited,
 brokkr reports an incomplete reap with the affected process ID.
 
-Brokkr requests JSON test listings and checks the closing counts and unique
+Nextest accepts silent, successful listings as empty. A partial nextest
+lane can therefore pass without running a custom harness's tests.
+
+For its own listings, brokkr requests JSON and checks the closing counts and unique
 names. Custom harnesses may return text listings with matching test and
 benchmark tallies. If a custom harness rejects the JSON options before it
 writes stdout, brokkr retries its listing with plain `--list`.
@@ -1372,7 +1375,9 @@ real directories, not symlinks. Each test process gets one private (mode
   well-formed run directory whose owner is gone; anything else under
   `test-scratch` is left alone.
 - **Subprocesses and threads**: anything using a test's scratch must
-  finish before that test process exits.
+  finish before that test process exits. Don't allocate scratch in a fork
+  that hasn't called exec: it shares its parent's run directory and can be
+  handed the same path.
 
 brokkr doesn't set a variable for the location, and doesn't clear it
 between runs: the allocator itself decides what is safe to remove.

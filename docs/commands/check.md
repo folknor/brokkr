@@ -197,7 +197,7 @@ A green run moves the rest to the run log; "Run log" says what the log
 retains. That covers:
 
 - each sweep's shape and cargo argv
-- per-sweep counts and build and fan-out times
+- per-sweep counts and parallel allocation and fan-out times
 - the parallel plan, and the process-isolated and nextest lanes' line per
   passing test
 - config-derived skips and build-shape dedupes
@@ -326,7 +326,7 @@ narration a green run doesn't print:
   `phase NAME: not configured` when the phase had nothing to run, so an inert
   phase never reads as one that checked something
 - each distinct `[lints]` destination used by a reached test lane
-- per-unit counts, and build and fan-out times
+- per-unit counts and parallel allocation and fan-out times
 - the parallel plan and each sweep's slowest binary
 - the reason for estimated test costs when the timing history can't be read,
   and any failure to record new timings
@@ -362,7 +362,8 @@ even for a deeply nested macro backtrace.
 brokkr replaces line breaks in the diagnostic with spaces. When a macro
 expands outside the workspace, clippy and rustdoc show the nearest call in
 the workspace if the expansion chain names one. Otherwise they show the
-primary span.
+primary span. brokkr lists distinct displayed calls separately even when
+they share a primary span.
 
 A failed nextest pre-build prints the rendered compiler errors instead, with
 their notes and help, and omits that build's warning-level messages. The
@@ -463,7 +464,10 @@ time. Freshness comes from Cargo output brokkr captures for its own builds.
 
 A warning shows the phases, sweeps, scripts and timed tests with the largest
 increases where measurements are available. It also shows changes in
-expected executions. For parallel lanes, look for the last binary, how long
+expected executions. If a lane replaces its plan, history shows an unknown
+expected count and counts observations from the replacement.
+
+For parallel lanes, look for the last binary, how long
 it ran alone, and how many slots it claimed. Comparing its claim with the
 lane budget and available cores shows capacity the lane left unused.
 Those counts describe the scheduler, since other processes can use the
@@ -483,8 +487,12 @@ recorded order, oldest first. Use `--host NAME` to select a hostname,
 `-n COUNT` to change the count per host, and `--details` to show phase and
 sweep wall times, test counts and parallel lane tails. The walls of
 concurrent jobs can overlap. Cargo rebuild timing covers the whole build
-invocation when it rebuilt any unit. Use the accounting run ID in the
-detailed output to find the plan and journal within accounting retention.
+invocation when it rebuilt any unit. The parallel log times history lookup
+and slot allocation separately from fan-out. Look for advance builds in
+the prepare phase and any later rebuilds in the test phase.
+
+Use the accounting run ID in the detailed output to find the plan and
+journal within accounting retention.
 
 The query reads `.brokkr/check-runtime.db` under the config directory. Each
 row shows the code checkout's starting HEAD and whether brokkr could

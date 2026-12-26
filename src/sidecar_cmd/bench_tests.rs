@@ -196,3 +196,18 @@ fn a_call_named_only_by_the_census_is_known() {
     let err = message(selected.check_call(console, None, "other"));
     assert!(err.contains("census of call ids overflowed"), "{err}");
 }
+
+#[test]
+fn all_labels_a_signalled_child_even_with_intact_capture() {
+    use brokkr_bench_store::ChildEnding;
+
+    let mut doc = three();
+    doc.iterations[1].children[0].ending = ChildEnding::Signalled { signal: 9 };
+    let all = select(stored(doc), Some("all"), None).unwrap();
+    let endings: Vec<_> = all
+        .iterations
+        .iter()
+        .filter_map(|&i| all.ending_message(i))
+        .collect();
+    assert_eq!(endings, ["iteration 1, child 0: signal 9"]);
+}

@@ -676,16 +676,68 @@ fn ms(us: i64) -> String {
     format!("{ms:.3} ms")
 }
 
-/// A commit as the views show it: nine hex digits, `-dirty` for a run of a
-/// dirty tree.
-fn short_commit(run: &StoredRun) -> String {
-    // Stored rows and remote replies can reach the renderer without ID validation.
-    let short: String = run.doc.commit.chars().take(SHORT_HASH_LEN).collect();
-    if run.doc.dirty {
-        format!("{short}-dirty")
-    } else {
-        short
+/// The one reading of the importer's placeholders, made only at presentation
+/// time. The stored identities still participate in selection, pairing and
+/// publication replay.
+struct BuildEvidence<'a> {
+    commit_resolved: bool,
+    artifact: Option<&'a str>,
+    synthetic: bool,
+}
+
+fn build_evidence(doc: &store::RunDocument) -> BuildEvidence<'_> {
+    let artifact = doc.build.artifact.as_deref();
+    let imported = matches!(
+        doc.brokkr_version.as_str(),
+        "legacy-import (results.db)" | "legacy-import (sidecar.db)"
+    );
+    let recorded = || {
+        doc.iterations.iter().find_map(|iteration| {
+            iteration
+                .record
+                .as_ref()?
+                .get("legacy")?
+                .get("commit_resolved")?
+                .as_bool()
+        })
+    };
+    // A capture imported without iterations says nothing of its commit, so
+    // only the padding itself tells.
+    let commit_resolved =
+        !imported || recorded().unwrap_or_else(|| !doc.commit.ends_with("00000000"));
+    let synthetic = imported
+        && artifact.is_some_and(|digest| {
+            let hash = xxhash_rust::xxh3::xxh3_128(format!("legacy:{}", doc.uuid).as_bytes());
+            digest == format!("{hash:032x}")
+        });
+    BuildEvidence {
+        commit_resolved,
+        artifact: artifact.filter(|_| !synthetic),
+        synthetic,
     }
+}
+
+/// A commit as the views show it: nine hex digits, `-dirty` for a run of a
+/// dirty tree. An imported run whose commit never resolved shows the digits
+/// its row had, without the importer's padding, and says so: a prefix that
+/// selects the run is then visible in it.
+pub(crate) fn short_commit(run: &StoredRun) -> String {
+    let resolved = build_evidence(&run.doc).commit_resolved;
+    let digits = if resolved {
+        run.doc.commit.as_str()
+    } else {
+        // This can also drop a recorded zero. What is left still names a
+        // prefix of both the row's commit and the stored key.
+        run.doc.commit.trim_end_matches('0')
+    };
+    let dirty = if run.doc.dirty { "-dirty" } else { "" };
+    if digits.is_empty() {
+        return format!("unresolved{dirty}");
+    }
+    // Stored rows and remote replies can reach the renderer without ID validation.
+    let short: String = digits.chars().take(SHORT_HASH_LEN).collect();
+    let mark = if resolved { "" } else { " (unresolved)" };
+    format!("{short}{dirty}{mark}")
 }
 
 /// A run's start as `YYYY-MM-DD HH:MM:SS` UTC.

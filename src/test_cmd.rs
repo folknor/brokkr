@@ -162,15 +162,17 @@ mod tests {
     #[test]
     fn repeat_state_first_sighting_only_once_per_signature() {
         let state = RepeatState::default();
-        assert!(state.first_sighting("src/a.rs:1:1"));
-        assert!(!state.first_sighting("src/a.rs:1:1"));
+        let signature = |site| failure_set_key(&[failure("lib", "a", None, Some(site))]);
+        assert!(state.first_sighting(&signature("src/a.rs:1:1")));
+        assert!(!state.first_sighting(&signature("src/a.rs:1:1")));
         // A different signature is its own first sighting.
-        assert!(state.first_sighting("src/b.rs:2:2"));
+        assert!(state.first_sighting(&signature("src/b.rs:2:2")));
     }
 
     fn failure(target: &str, what: &str, msg: Option<&str>, loc: Option<&str>) -> Failure {
         Failure {
             kind: FailureKind::Test,
+            record: None,
             target: target.to_owned(),
             what: what.to_owned(),
             msg: msg.map(str::to_owned),
@@ -285,6 +287,13 @@ mod tests {
         assert_eq!(lines[2], "  2x [lib:p] a: x @ src/a.rs:1:1");
         assert_eq!(lines[3], "     + [test:cli] b: y @ tests/cli.rs:2:2");
         assert_eq!(lines.len(), 4);
+    }
+
+    #[test]
+    fn separators_in_harness_and_test_names_cannot_move_the_boundary() {
+        let left = failure("a|b", "c", None, None);
+        let right = failure("a", "b|c", None, None);
+        assert_ne!(left.key(), right.key());
     }
 
     /// The same test name failing in two harnesses is two failures.
@@ -1221,6 +1230,7 @@ include_ignored = false
             &support_for(console, &sweep, "daemon", "daemon"),
             &allow,
             crate::config::SweepProfile::Release,
+            Some(1),
         );
         assert!(
             args.iter()
@@ -1231,6 +1241,7 @@ include_ignored = false
             args.iter().any(|a| a == "build.rustflags=[\"-A\",\"x\"]"),
             "{args:?}"
         );
+        assert!(args.windows(2).any(|pair| pair == ["-j", "1"]));
         assert!(args.iter().any(|a| a == "--release"), "{args:?}");
 
         // An unpinned sweep with no allows stays byte-identical to before.
@@ -1240,6 +1251,7 @@ include_ignored = false
             &support_for(console, &plain_sweep, "core", "bin"),
             &[],
             crate::config::SweepProfile::Dev,
+            None,
         );
         assert_eq!(
             plain,
@@ -1329,6 +1341,7 @@ include_ignored = false
             &attempt.support()[0],
             &[],
             crate::config::SweepProfile::Dev,
+            None,
         );
         assert!(
             support
@@ -1727,6 +1740,74 @@ include_ignored = false
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn interruption_keeps_results_from_the_same_process() -> Result<(), Box<dyn std::error::Error>>
+    {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use test_runner::{Ceilings, Launch, LibtestArgs, LibtestEnv, LibtestInvocation};
+        use test_runner::{ObsEvent, Observe, RunContext, StopSignal};
+
+        let root = crate::test_scratch::SCRATCH.dir("test_cmd", "interrupted_timings");
+        let script = root.join("harness");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+cat <<'END'
+{"type":"suite","event":"started","test_count":2}
+{"type":"test","event":"started","name":"a"}
+{"type":"test","event":"ok","name":"a"}
+{"type":"test","event":"started","name":"b"}
+END
+"#,
+        )?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))?;
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = StopSignal::new({
+            let stopped = Arc::clone(&stopped);
+            move || stopped.load(Ordering::Acquire)
+        });
+        // Request the stop at the exit observation so the test does not
+        // depend on scheduling, a sleep or a signal to the test process.
+        let observe = Observe {
+            sink: Some(Arc::new(move |observation| {
+                if matches!(observation.event, ObsEvent::Exited { .. }) {
+                    stopped.store(true, Ordering::Release);
+                }
+                true
+            })),
+            ..Observe::default()
+        };
+        let console = crate::output::ConsoleSession::new();
+        let mut rows = Vec::new();
+        let result = observe.run_observed(
+            &console,
+            Launch::Direct {
+                program: script.to_str().ok_or("non-UTF-8 fixture path")?,
+            },
+            LibtestInvocation {
+                args: LibtestArgs::default(),
+                cwd: &root,
+                state_root: &root,
+                env: LibtestEnv::Direct(&[]),
+                context: RunContext::new(stop, |_| {}),
+                abort: None,
+            },
+            Ceilings::shared_harness(),
+            |_, _| {},
+            |_| {},
+            |_| {},
+            |completed| record_completed("lib run 1/3", completed, &mut rows),
+        );
+        assert!(matches!(result, Err(DevError::Interrupted)));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "a");
+        assert_eq!(rows[0].sweep, "lib run 1/3");
+        Ok(())
+    }
+
     #[test]
     fn hung_test_tag_requires_a_resolved_test_and_a_per_test_reason() {
         use test_runner::{Attribution, Ceilings, HungTest, TimeoutReason};
@@ -1758,6 +1839,22 @@ include_ignored = false
             evidence: Vec::new(),
             snapshot_error: None,
         };
+        hung.reason = TimeoutReason::OneTestWall;
+        let active = ["tests::hang".to_owned()];
+        assert!(unfinished_timing("lib", &[], &hung).is_none());
+        assert!(unfinished_timing("lib", &["other".into()], &hung).is_none());
+        assert!(
+            unfinished_timing("lib", &active, &hung).is_some_and(|t| t.name.contains("killed"))
+        );
+        hung.killed = false;
+        assert!(
+            unfinished_timing("lib", &active, &hung).is_some_and(|t| t.name.contains("over the"))
+        );
+        hung.killed = true;
+        hung.attribution = Attribution::None;
+        assert!(unfinished_timing("lib", &active, &hung).is_none());
+        hung.attribution = exact();
+        hung.reason = TimeoutReason::Watched;
         let timeout = RunReport::timeout(Vec::new(), "lib", Some(&hung));
         assert_eq!(timeout.failures[0].kind, FailureKind::Test);
         assert_eq!(timeout.failures[0].what, "tests::hang");
@@ -1781,6 +1878,7 @@ include_ignored = false
         );
         let earlier = Failure {
             kind: FailureKind::Test,
+            record: None,
             target: "lib".into(),
             what: "tests::assertion".into(),
             loc: Some("lib.rs:12".into()),

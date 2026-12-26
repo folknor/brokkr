@@ -772,7 +772,7 @@ mod tests {
     }
 
     #[test]
-    fn expanded_message_renders_one_tagged_line_and_keeps_its_identity() {
+    fn expanded_message_merges_only_at_the_same_displayed_caller() {
         let console = &crate::output::ConsoleSession::new();
         let input = serde_json::json!({
             "reason": "compiler-message",
@@ -792,7 +792,7 @@ mod tests {
         });
         let mut events = parse_cargo_diagnostics(console, &input.to_string());
         let diagnostic = &mut events[0];
-        let key = diagnostic.key_as(Level::Error);
+        let primary = diagnostic.site.clone();
         let owners = crate::diagnostic::OwnerIndex::from_metadata_at(
             std::path::Path::new("/ws"),
             std::path::Path::new("/ws"),
@@ -804,7 +804,15 @@ mod tests {
             format!("[consumer] {}\n", diagnostic.format_as(Level::Error)),
             "[consumer] error src/main.rs:9:3 first second third last\n"
         );
-        assert_eq!(diagnostic.key_as(Level::Error), key);
+        assert_eq!(diagnostic.site, primary);
+        let key = diagnostic.key_as(Level::Error);
+        let mut other = diagnostic.clone();
+        other.calls[0].line = Some(7);
+        other.classify_owner(&owners);
+        assert_eq!(other.key_as(Level::Error), key);
+        other.calls[1].line = Some(10);
+        other.classify_owner(&owners);
+        assert_ne!(other.key_as(Level::Error), key);
         assert_eq!(diagnostic.message, "first\r\nsecond\nthird\rlast");
     }
 

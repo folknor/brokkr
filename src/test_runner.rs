@@ -59,7 +59,7 @@ pub(crate) use hung::{format_hung_test, is_bare_status_line};
 pub(crate) use invocation::LibtestArgs;
 use libtest_json::JsonReconstructor;
 pub(crate) use outcome::{
-    ExecutionOutcome, LaneVerdict, ProtocolIssue, StreamOutcome, lane_verdict,
+    ExecutionOutcome, LaneVerdict, ProtocolIssue, Reason, ReasonKey, StreamOutcome, lane_verdict,
 };
 #[cfg(test)]
 pub(crate) use output::parse_test_output;

@@ -599,6 +599,19 @@ fn hidden_lines(marks: &MarkView, run: Option<&StoredRun>, side: &str) -> Vec<St
     .unwrap_or_default()
 }
 
+/// A compared run that a side's prefix matched on an imported commit no
+/// repository resolved, so nothing confirms it is the commit asked for.
+fn unresolved_line(run: Option<&StoredRun>, side: &str) -> Option<String> {
+    let run = run?;
+    (!super::build_evidence(&run.doc).commit_resolved).then(|| {
+        format!(
+            "  imported commit on {side}, {}: {}",
+            short(run),
+            super::short_commit(run)
+        )
+    })
+}
+
 /// Render the selected pairs and report how many keys fell past the cap.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn format_compare(
@@ -673,6 +686,8 @@ pub(crate) fn format_compare(
         let mut lines = hidden_lines(marks, x, "A");
         lines.extend(hidden_lines(marks, y, "B"));
         lines.extend(stored_line(marks, x, y));
+        lines.extend(unresolved_line(x, "A"));
+        lines.extend(unresolved_line(y, "B"));
         match (x, y) {
             (Some(x), Some(y)) => {
                 let a = Snapshot::decode(&x.doc.config);

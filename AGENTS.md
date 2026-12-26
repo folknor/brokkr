@@ -10,7 +10,7 @@ Invoked as `brokkr` from any project root. Reads `brokkr.toml` for project detec
 
 These files are not auto-loaded - read them on demand based on what the user asks. Don't `wc` them before reading - just Read them.
 
-The `docs/` files are also compiled into the binary as `brokkr man <topic>` (bare `brokkr man` lists the current project's topics), project-filtered by the CLI's `Visibility`; the `reference/` files are not. When editing this list, update `TOPICS` to match. A doc with 8+ `##` sections is section-addressed (`brokkr man conventions script_check`; bare `brokkr man conventions` lists them), slugs derived from the headings (`src/man/sections.rs`), so keep one subject per `##`.
+The `docs/` files are also compiled into the binary as `brokkr man <topic>` (bare `brokkr man` lists the current project's topics, filtered by the CLI's `Visibility`; every topic opens by name anywhere); the `reference/` files are not. When editing this list, update `TOPICS` to match. A doc with 8+ `##` sections is section-addressed (`brokkr man conventions script_check`; bare `brokkr man conventions` lists them), slugs derived from the headings (`src/man/sections.rs`), so keep one subject per `##`.
 
 - `reference/how-to-write-docs.md` - house rules for prose and headings in `docs/` and `reference/`. Read before editing either tree.
 - `reference/output.md` - operator output channel conventions.

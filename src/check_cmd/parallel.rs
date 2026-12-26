@@ -397,7 +397,7 @@ pub(super) fn run_parallel_sweep(
     // The cache domain supplies a slot count. Workers and test binaries
     // inherit affinity so a sweep keeps the CPU placement set by its caller.
     let (budget, budget_provenance) = lane_budget.resolve();
-    let sweep_started = Instant::now();
+    let allocation_started = Instant::now();
     announce_sweep(
         console,
         &format!(
@@ -489,12 +489,9 @@ pub(super) fn run_parallel_sweep(
         )));
     }
 
-    // Split here on purpose. Everything above is cargo building and listing;
-    // everything below is tests actually running. Reporting one number for
-    // both would have said "1429 passed in 40.5s" for a fan-out that took
-    // half a second, which is the opposite of what a lane sold on wall time
-    // should tell its reader.
-    let build_elapsed = sweep_started.elapsed();
+    // Preparation and any drift rebuild finished before this sweep entered
+    // the allocator. History lookup and slot planning precede the fan-out.
+    let allocation_elapsed = allocation_started.elapsed();
     let plan_line = format!(
         "test {}: {} {}, budget {}{} in flight (claims {}-{})",
         sweep.label,
@@ -658,7 +655,7 @@ pub(super) fn run_parallel_sweep(
         runs,
         winner.as_ref(),
         fanout_started,
-        build_elapsed,
+        allocation_elapsed,
         timings,
     )
 }
@@ -776,7 +773,7 @@ fn report_runs(
     runs: Vec<Result<BinaryRun, DevError>>,
     winner: Option<&FirstTimeout<'_>>,
     started: Instant,
-    build_elapsed: Duration,
+    allocation_elapsed: Duration,
     mut timings: Option<&mut Vec<TestTiming>>,
 ) -> Result<bool, DevError> {
     let binaries = runs.len();
@@ -939,8 +936,8 @@ fn report_runs(
         return Err(e);
     }
 
-    // The summary carries what no other line can: the wall time, the build
-    // time kept apart from it, and WHICH binary was the critical path. A
+    // The summary carries what no other line can: the fan-out wall time,
+    // allocation time, and WHICH binary was the critical path. A
     // parallel sweep finishes when its slowest binary finishes, so that name
     // is the answer to "what do I do next" - split it, or move it to the
     // serial lane, or leave it alone because it is already the floor. The
@@ -958,15 +955,13 @@ fn report_runs(
         } else {
             String::new()
         };
-        console.detail(&format!(
-            "test {}: {} passed in {} ({} {}, built in {}{})",
-            sweep.label,
+        console.detail(&parallel_summary(
+            &sweep.label,
             passed,
-            output::format_duration(started.elapsed()),
+            started.elapsed(),
             binaries,
-            if binaries == 1 { "binary" } else { "binaries" },
-            output::format_duration(build_elapsed),
-            critical,
+            allocation_elapsed,
+            &critical,
         ));
         note_tests(console, passed, ignored, 0);
         if binaries > 1 {
@@ -985,10 +980,41 @@ fn report_runs(
     Ok(ok)
 }
 
+fn parallel_summary(
+    label: &str,
+    passed: usize,
+    fanout: Duration,
+    binaries: usize,
+    allocation: Duration,
+    critical: &str,
+) -> String {
+    let unit = if binaries == 1 { "binary" } else { "binaries" };
+    format!(
+        "test {label}: {passed} passed in {} ({binaries} {unit}, allocation {}{critical})",
+        output::format_duration(fanout),
+        output::format_duration(allocation),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn summary_labels_planning_separately_from_execution() {
+        assert_eq!(
+            parallel_summary(
+                "suite",
+                2,
+                Duration::from_secs(3),
+                1,
+                Duration::from_millis(8),
+                ""
+            ),
+            "test suite: 2 passed in 3.0s (1 binary, allocation 8ms)"
+        );
+    }
 
     #[test]
     fn reservation_precedes_execution() {

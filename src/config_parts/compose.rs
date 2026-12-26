@@ -244,8 +244,22 @@ impl ConfigSources {
     /// Forget every table and value at or below `prefix`: a higher-precedence
     /// file replaced that value outright.
     fn forget(&mut self, prefix: &[String]) {
-        self.tables.retain(|path, _| !path.starts_with(prefix));
-        self.values.retain(|path, _| !path.starts_with(prefix));
+        // Component-wise ordering groups the entire subtree at its root.
+        fn remove_subtree<T>(map: &mut BTreeMap<Vec<String>, T>, prefix: &[String]) {
+            let paths: Vec<_> = map
+                .range::<[String], _>((
+                    std::ops::Bound::Included(prefix),
+                    std::ops::Bound::Unbounded,
+                ))
+                .take_while(|(path, _)| path.starts_with(prefix))
+                .map(|(path, _)| path.clone())
+                .collect();
+            for path in paths {
+                map.remove(&path);
+            }
+        }
+        remove_subtree(&mut self.tables, prefix);
+        remove_subtree(&mut self.values, prefix);
     }
 }
 
@@ -630,7 +644,7 @@ impl Walk<'_> {
         } else {
             canonical.clone()
         };
-        let at = |msg: &str| DevError::Config(format!("{}: {msg}", crate::output::path(&shown)));
+        let at = |msg: &str| named_by(msg.to_owned());
         let mut table: toml::Table =
             toml::from_str(&text).map_err(|e| at(&toml_syntax_error(&text, &e)))?;
 
@@ -701,7 +715,7 @@ fn merge_into(
                 // branch below, which clears their origin.
                 merge_entries(b, o, user_count);
             }
-            (_, value) => {
+            (previous, value) => {
                 if let Some(count) = user_count {
                     *count = if idx == 0 {
                         value.as_array().map_or(0, Vec::len)
@@ -709,7 +723,9 @@ fn merge_into(
                         0
                     };
                 }
-                sources.forget(path);
+                if previous.is_some() {
+                    sources.forget(path);
+                }
                 match value {
                     toml::Value::Table(o) => {
                         let mut fresh = toml::Table::new();
@@ -1227,6 +1243,53 @@ mod compose_tests {
             &[("brokkr.toml", "project = \"p\"\ninclude = \"a.toml\"\n")],
         );
         assert!(err_of(&shape).contains("must be an array"));
+    }
+
+    #[test]
+    fn forgetting_a_subtree_stops_at_component_boundaries() {
+        let mut sources = ConfigSources::default();
+        let root = vec![String::from("data")];
+        let branch = vec![String::from("data"), String::from("a")];
+        let mut child = branch.clone();
+        child.push(String::from("key"));
+        let sibling = vec![String::from("data"), String::from("a.key")];
+        sources.tables.insert(root.clone(), BTreeSet::from([0]));
+        sources.tables.insert(branch.clone(), BTreeSet::from([0]));
+        sources.values.insert(child, 0);
+        sources.values.insert(sibling.clone(), 1);
+
+        sources.forget(&branch);
+        assert_eq!(
+            sources.tables,
+            BTreeMap::from([(root, BTreeSet::from([0]))])
+        );
+        assert_eq!(sources.values, BTreeMap::from([(sibling, 1)]));
+    }
+
+    #[test]
+    fn malformed_leaf_names_its_direct_includer() {
+        for (name, leaf, reason) in [
+            ("syntax", "secret = @", "invalid TOML at line 1"),
+            ("identity", "project = 'p'", "'project' belongs"),
+            ("list", "include = 1", "'include' must be an array"),
+            (
+                "entry",
+                "include = ['']",
+                "'include' entries must be non-empty path strings",
+            ),
+        ] {
+            let dir = tree(
+                name,
+                &[
+                    ("brokkr.toml", "project = 'p'\ninclude = ['common.toml']"),
+                    ("common.toml", "include = ['bad.toml']"),
+                    ("bad.toml", leaf),
+                ],
+            );
+            let error = err_of(&dir);
+            assert!(error.contains("common.toml: include "), "{error}");
+            assert!(error.contains(&format!("bad.toml: {reason}")), "{error}");
+        }
     }
 
     #[test]

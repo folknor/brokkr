@@ -1,11 +1,11 @@
 //! External programs: what a `binary_with({program = NAME})` call runs
 //! instead of the built snapshot.
 //!
-//! A name without a `/` is looked up on the child's own `PATH` (the call's
-//! `env` override, else brokkr's), each entry relative to the child's working
-//! directory when it is not absolute, an empty entry meaning that directory,
-//! as a shell's lookup goes; a name with a `/` is a path, relative to the
-//! working directory. The first regular file this process may execute wins,
+//! A name without a `/` uses the child's `PATH` (the call's `env` override,
+//! else brokkr's). Preflight and measured calls resolve relative and empty
+//! entries and relative paths containing `/` from the project root before
+//! launching the child in its private directory.
+//! The first regular file this process may execute wins,
 //! and the child is launched by that absolute path through
 //! `crate::process::spawn::spawn_exact`, which calls `execve` itself, so there
 //! is no second PATH lookup or shell fallback for a file in no executable

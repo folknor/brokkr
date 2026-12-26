@@ -108,9 +108,10 @@ The litehtml code is split across these modules:
   identity checks.
 - **`src/litehtml/compare.rs`**: element geometry comparison.
 - **`scripts/litehtml-prepare/`**: Node.js fixture preprocessing (cheerio,
-  image-size and pngjs) and the pinned Puppeteer dependency that reference
-  capture uses. `prepare.js` handles the `prepare`, `extract` and `outline`
-  subcommands.
+  image-size, pngjs and PostCSS) and the pinned Puppeteer dependency that
+  reference capture uses. `prepare.js` handles the `prepare`, `extract` and
+  `outline` subcommands. It edits styles through PostCSS and falls back to
+  patterns for CSS that PostCSS refuses, since raw email often holds some.
 
 Brokkr bundles `capture-policy.json` and `prepare-policy.json` beside their
 scripts. Their defaults are part of the runtime cache key and appear in

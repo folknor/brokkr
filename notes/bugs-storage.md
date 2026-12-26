@@ -16,30 +16,6 @@
 These come from hunters who read the source and ran nothing. The examples are
 cases derived from the code, not observed failures.
 
-## STO-006 - Private publications can be impossible to recover
-
-Reported from: storage-fs.
-
-`reference/atomic-replacement.md` accurately says the private seed journal keeps its creation permissions. That choice breaks the recovery promise in `src/check_cmd/fixture_lint/lock.rs` and the replay instructions in `docs/commands/bench.md` under restrictive owner masks.
-
-In an existing accessible directory without a default ACL, a umask of 0277 turns the requested 0600 into 0400. The newly created read-write descriptor still permits writing and locking. `Staged::new` checks only group and other bits, and `Mode::Private` leaves the mode unchanged. The seed journal can be committed and the fixture changed. After a hard exit, `SeedJournal::recover` opens the journal with both read and write access and fails before it can restore the fixture. Resetting the umask does not repair the published inode.
-
-With a mask of 0477 the private file is write-only. An outbox entry can be durably published and left pending after a failed send, but `Outbox::replay` cannot reopen it for reading. Use pre-existing accessible directories in the tests to isolate the file mode effect.
-
-Require the owner access each recovery reader needs before publication. Either establish and verify private owner permissions on the staged descriptor or fail while the old state is intact. Test the recovery open after dropping all original descriptors. For the journal, also check that refusal precedes changing Cargo.lock.
-
-## STO-007 - Some staging failures leave entries before cleanup takes ownership
-
-Reported from: storage-fs.
-
-The atomic replacement reference promises removal of an abandoned stage still identified by its inode. The cleanup guard starts too late in several paths in `src/atomic_write.rs`.
-
-- In `create_stable_stage`, let the exclusive open consume the last available descriptor. The file metadata lookup works, then creating the Unix datagram socket fails with EMFILE. The function returns before constructing `Staged`. The descriptor closes and the empty partial entry remains. A later stable attempt can reclaim it.
-- In `replace_symlink`, `symlink_at` can succeed and the following `O_PATH` open fail with EMFILE. Only rename failure has explicit cleanup. The per-process symlink remains. The same gap exists at the metadata and identity checks before rename.
-- The ordinary creation-mode probe has no cleanup guard if its metadata lookup fails.
-
-Arrange fallible resource acquisition before namespace mutation where possible. Give the newly created entry cleanup ownership as early as its identity can be established. For stable stages retain the competing claimant rule, since a failed bind due to a live claimant cannot justify unconditional unlink. Exercise failures after creation and check both leftover names and preservation of substituted entries.
-
 ## STO-010 - The trim parser credits noncanonical success lines
 
 Reported from: storage-fs.
@@ -60,12 +36,6 @@ Use canonical decimal decoding for live fields and stop crediting stages at a mi
 Reported from: storage-fs.
 
 The long help in `src/cli/schema.rs` and module description in `src/history.rs` say every invocation is recorded. `run_cli` in `src/main_parts/bootstrap.rs` deliberately excludes history itself, check history, check audit, clean dry runs, bare lock, kill and bare guard. Early exits such as version output also bypass recording. A successful history lookup followed by another lookup therefore never shows the first one. The recovery and inspection exclusions have explicit reasons. Describe the best-effort coverage and exclusions in help and keep those commands independent of recording.
-
-## STO-012 - Read-only opens do not check for WAL as the reference says
-
-Reported from: storage-fs.
-
-`reference/bench-store.md` says opening refuses a file where WAL does not take. Only writable preparation requests and verifies WAL. In `crates/bench-store/src/schema.rs`, a current stamped store in DELETE mode passes the read-only fast path without any journal-mode check. This demonstrates the narrower check, without establishing whether that filesystem supports WAL. Clarify that the requirement is enforced on writable opens and migrations if current read-only access is intentional.
 
 ## STO-013 - Civil dates render negative years with a short width
 

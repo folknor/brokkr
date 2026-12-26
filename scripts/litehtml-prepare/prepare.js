@@ -633,43 +633,113 @@ function stripBackgroundAttrs($) {
 	$("[background]").each(function () {
 		const el = $(this);
 		const bg = el.attr("background");
-		if (!bg || bg.startsWith("data:")) return;
+		if (!bg || /^data:/i.test(bg.trim())) return;
 		warn(`stripped background attribute: ${bg.slice(0, 80)}`);
 		el.removeAttr("background");
 	});
 }
 
-function stripBackgroundImages($) {
-	// Inline styles
-	$("[style]").each(function () {
-		const el = $(this);
-		const style = el.attr("style");
-		if (!style) return;
-		const replaced = style.replace(
-			/background-image\s*:\s*url\([^)]+\)/gi,
-			(match) => {
-				// Only replace external URLs, not data URIs.
-				if (/url\(\s*['"]?data:/i.test(match)) return match;
-				warn(`stripped inline background-image: ${match.slice(0, 80)}`);
-				return "background-image: none";
-			},
-		);
-		if (replaced !== style) el.attr("style", replaced);
-	});
+const postcss = require("postcss");
+const parseValue = require("postcss-value-parser");
 
-	// <style> blocks
-	$("style").each(function () {
+function parseCss(css) {
+	try {
+		return postcss.parse(css, { from: undefined });
+	} catch (error) {
+		if (error.name !== "CssSyntaxError") throw error;
+		warn(`matching unparseable CSS by pattern: ${error.reason}`);
+		return null;
+	}
+}
+
+// Email stylesheets often do not parse: an HTML comment around the whole
+// sheet is enough. Rewrite the common spellings there, so such a fixture
+// still loses its external backgrounds, img background-color hack and author
+// fonts.
+function rewriteUnparsedCss(css, useAhem) {
+	let result = css.replace(
+		/(?<![-\w])background-image\s*:\s*url\(\s*(?!['"]?\s*data:)(?:"[^"]*"|'[^']*'|[^)'"]*)\s*\)/gi,
+		(match) => {
+			warn(`stripped background-image: ${match.slice(0, 80)}`);
+			return "background-image: none";
+		},
+	);
+	// Anchored to a rule boundary, so `.desktop img {` and `.bigimg {` and a
+	// shared selector list never match.
+	result = result.replace(/(?<=^|[{}]\s*)img\s*\{([^{}]*)\}/gi, (rule, body) => {
+		const kept = body
+			.split(";")
+			.filter((decl) => !/^\s*background-color\s*:/i.test(decl))
+			.join(";");
+		if (kept === body) return rule;
+		return /[^\s;]/.test(kept) ? `img {${kept}}` : "";
+	});
+	if (useAhem) {
+		result = result
+			.replace(/@font-face\s*\{[^}]*\}/gi, "")
+			.replace(/(?<![-\w])font-family\s*:\s*[^;}]+/gi, (match) =>
+				/!\s*important/i.test(match)
+					? "font-family: 'ahem' !important"
+					: "font-family: 'ahem'",
+			);
+	}
+	return result;
+}
+
+function hasExternalImage(value) {
+	let external = false;
+	parseValue(value).walk((node) => {
+		if (node.type !== "function") return;
+		if (decodeCssEscapes(node.value).toLowerCase() === "url") {
+			const url = parseValue.stringify(node.nodes).trim().replace(/^["']/, "").trimStart();
+			if (!/^data:/i.test(url)) external = true;
+			return false;
+		}
+		if (/^(?:-webkit-)?image-set$/i.test(node.value)) {
+			if (node.nodes.some((part) => part.type === "string" && !/^data:/i.test(part.value.trim())))
+				external = true;
+		}
+	});
+	return external;
+}
+
+function rewriteCss(root, useAhem) {
+	if (useAhem) root.walkAtRules(/^font-face$/i, (rule) => {
+		rule.remove();
+	});
+	root.walkDecls((decl) => {
+		const property = decl.prop.toLowerCase();
+		if (property === "background-image" && hasExternalImage(decl.value)) {
+			warn(`stripped background-image: ${decl.value.slice(0, 80)}`);
+			decl.value = "none";
+		} else if (useAhem && property === "font-family") {
+			decl.value = "'ahem'";
+		} else if (property === "background-color" && decl.parent.type === "rule" &&
+			/^img$/i.test(decl.parent.selector)) {
+			const rule = decl.parent;
+			decl.remove();
+			if (!rule.nodes.length) rule.remove();
+		}
+	});
+	return root.toString();
+}
+
+// Keep the author's original spelling, comments and priority outside edits.
+// Rewriting author font declarations wins the cascade by not entering it: a
+// zero-specificity `* { font-family: 'ahem' !important }` loses to any author
+// `!important` font rule. Residual gap: a `font:` shorthand with !important
+// (rare in email HTML; the universal rule still catches the ordinary one).
+function rewriteStyles($, useAhem) {
+	$("style, [style]").each(function () {
 		const el = $(this);
-		const css = el.html();
+		const block = this.name === "style";
+		const css = block ? el.html() : el.attr("style");
 		if (!css) return;
-		const replaced = css.replace(
-			/background-image\s*:\s*url\(\s*(['"]?)(?!data:)([^)'"]+)\1\s*\)/gi,
-			(match) => {
-				warn(`stripped CSS background-image: ${match.slice(0, 80)}`);
-				return "background-image: none";
-			},
-		);
-		if (replaced !== css) el.html(replaced);
+		const root = parseCss(css);
+		const result = root ? rewriteCss(root, useAhem) : rewriteUnparsedCss(css, useAhem);
+		if (result === css) return;
+		if (block) el.html(result);
+		else el.attr("style", result);
 	});
 }
 
@@ -785,83 +855,11 @@ function stripExternalStylesheets($) {
 }
 
 // ---------------------------------------------------------------------------
-// img { background-color } hack removal
-// ---------------------------------------------------------------------------
-
-function stripImgBackgroundColorHack($) {
-	$("style").each(function () {
-		const el = $(this);
-		const css = el.html();
-		if (!css) return;
-		// Remove rules like: img { background-color: #d0d0d0; }
-		// Best-effort for the specific hack pattern. The selector is
-		// anchored to start-of-stylesheet or a brace so it can never
-		// match mid-selector: an unanchored /img\s*\{/ matched
-		// `.desktop img {` (leaving an orphaned `.desktop ` prefix that
-		// corrupts the following rule) and `.bigimg {`. Deliberately
-		// narrower than matching after whitespace/comma - whitespace is
-		// indistinguishable from a descendant combinator, and a comma
-		// means a shared selector list whose other selectors the rule
-		// must keep serving.
-		const replaced = css.replace(
-			/(^|[{}]\s*)img\s*\{[^}]*background-color\s*:[^;}]+;?\s*\}/gi,
-			(match, prefix) => {
-				const rule = match.slice(prefix.length);
-				// Only strip the whole rule if its body is just background-color.
-				const body = rule
-					.replace(/^img\s*\{/i, "")
-					.replace(/\}$/, "")
-					.trim();
-				if (/^background-color\s*:[^;]+;?\s*$/i.test(body)) {
-					return prefix;
-				}
-				// If there are other properties, just strip the background-color declaration.
-				return prefix + rule.replace(/background-color\s*:[^;}]+;?\s*/gi, "");
-			},
-		);
-		if (replaced !== css) el.html(replaced);
-	});
-}
-
-// ---------------------------------------------------------------------------
 // Ahem font injection
 // ---------------------------------------------------------------------------
 
-// Rewrite every author font-family declaration to 'ahem' and remove
-// author @font-face rules. The old approach - a zero-specificity
-// `* { font-family: 'ahem' !important }` - loses to any author
-// `!important` font rule; since prepare already rewrites style text,
-// editing the declarations wins the cascade by not entering it. The
-// `!important` flag is preserved on rewritten declarations so their
-// standing against inline styles doesn't change. Residual gap: `font:`
-// shorthand with !important (rare in email HTML; the universal rule
-// still catches the non-important case).
-function rewriteFontFamilies($) {
-	const rewriteDecls = (css) =>
-		css.replace(/font-family\s*:\s*[^;}]+/gi, (m) =>
-			/!important/i.test(m)
-				? "font-family: 'ahem' !important"
-				: "font-family: 'ahem'",
-		);
-
-	$("style").each(function () {
-		const el = $(this);
-		const css = el.html();
-		if (!css) return;
-		let replaced = css.replace(/@font-face\s*\{[^}]*\}/gi, "");
-		replaced = rewriteDecls(replaced);
-		if (replaced !== css) el.html(replaced);
-	});
-
-	$("[style]").each(function () {
-		const el = $(this);
-		const style = el.attr("style");
-		if (!style) return;
-		const replaced = rewriteDecls(style);
-		if (replaced !== style) el.attr("style", replaced);
-	});
-}
-
+// The caller has already rewritten the author's font declarations and faces
+// (rewriteStyles).
 function injectAhemFont($, ahemFontPath) {
 	const fontData = fs.readFileSync(ahemFontPath);
 	const b64 = fontData.toString("base64");
@@ -874,10 +872,6 @@ function injectAhemFont($, ahemFontPath) {
 			: ext === ".woff"
 				? "font/woff"
 				: "font/ttf";
-
-	// Author declarations first (also clears author @font-face), then our
-	// @font-face goes in - order matters, or the rewrite pass would strip it.
-	rewriteFontFamilies($);
 
 	const styleContent = `
 @font-face {
@@ -985,7 +979,7 @@ function prettyPrint($) {
 }
 
 function isInlineLevelNode(node) {
-	if (node.type === "text") return true;
+	if (node.type === "text" || node.type === "comment") return true;
 	return node.type === "tag" && INLINE_ELEMENTS.has(node.name);
 }
 
@@ -1026,21 +1020,7 @@ function serializeNode(node, depth, lines, $) {
 		return;
 	}
 
-	if (type === "comment") {
-		const text = node[0].data || "";
-		lines.push(`${indent}<!--${text}-->`);
-		return;
-	}
-
-	if (type === "text") {
-		const text = node.text();
-		const trimmed = text.trim();
-		if (!trimmed) return;
-		// Short text on one line, longer text indented.
-		lines.push(`${indent}${trimmed}`);
-		return;
-	}
-
+	// Text and comments never get here: serializeChildren emits them in runs.
 	// htmlparser2 uses type 'script'/'style' for those elements, not 'tag'.
 	if (type !== "tag" && type !== "script" && type !== "style") return;
 
@@ -1082,15 +1062,7 @@ function serializeNode(node, depth, lines, $) {
 }
 
 function isAllInlineContent(children) {
-	let allInline = true;
-	children.each(function () {
-		const type = this.type;
-		if (type === "text") return;
-		if (type === "tag" && INLINE_ELEMENTS.has(this.name)) return;
-		allInline = false;
-		return false; // break
-	});
-	return allInline;
+	return children.toArray().every(isInlineLevelNode);
 }
 
 function serializeAttributes(node) {
@@ -1200,12 +1172,16 @@ async function cmdPrepare(input, output, opts) {
 	const imgs = $("img").toArray();
 	for (const imgEl of imgs) {
 		const el = $(imgEl);
-		const src = el.attr("src");
+		el.removeAttr("srcset");
+		// The cache key is a hash of this spelling, so only the scheme's case
+		// is normalized: anything more would orphan existing cache entries.
+		const src = el.attr("src")?.trim().replace(/[\t\n\r]/g, "")
+			.replace(/^https?:/i, (scheme) => scheme.toLowerCase());
 		if (!src) continue;
 
 		let dims = null;
 
-		if (src.startsWith("data:")) {
+		if (/^data:/i.test(src)) {
 			// Pre-existing data-URI images get normalized too: a JPEG/GIF
 			// data URI left as-is means Chrome renders the real image while
 			// the pipeline cannot even read its dimensions (it only parses
@@ -1219,7 +1195,7 @@ async function cmdPrepare(input, output, opts) {
 			} catch (e) {
 				warn(`could not read dimensions from data URI: ${e.message}`);
 			}
-		} else if (src.startsWith("http://") || src.startsWith("https://")) {
+		} else if (/^https?:\/\//i.test(src)) {
 			// Try to fetch and read natural dimensions.
 			if (cacheDir) {
 				try {
@@ -1262,9 +1238,6 @@ async function cmdPrepare(input, output, opts) {
 			el.attr("width", String(dims.width));
 			el.attr("height", String(dims.height));
 		}
-
-		// Remove srcset if present.
-		el.removeAttr("srcset");
 	}
 
 	// 3. Replace inline <svg> elements.
@@ -1285,19 +1258,17 @@ async function cmdPrepare(input, output, opts) {
 	// 4. Strip external stylesheets before rewriting the remaining CSS.
 	stripExternalStylesheets($);
 
-	// 5. Strip CSS background-images and legacy `background` attributes.
+	// 5. Strip legacy `background` attributes, then rewrite the CSS: external
+	// background images, the img background-color hack and, with Ahem, fonts.
 	stripBackgroundAttrs($);
-	stripBackgroundImages($);
+	rewriteStyles($, Boolean(ahemFont));
 
-	// 6. Strip img { background-color } CSS hacks.
-	stripImgBackgroundColorHack($);
-
-	// 7. Inject Ahem font.
+	// 6. Inject Ahem, only after removing author font faces.
 	if (ahemFont) {
 		injectAhemFont($, ahemFont);
 	}
 
-	// 8. Pretty-print and write output.
+	// 7. Pretty-print and write output.
 	writeFixtureHtml(output, prettyPrint($));
 }
 
@@ -1448,10 +1419,22 @@ const ZERO_WIDTH_RE =
 function isHiddenElement(el) {
 	const style = el.attr("style");
 	if (!style) return false;
-	if (/display\s*:\s*none/i.test(style)) return true;
-	if (/max-height\s*:\s*0/i.test(style) && /overflow\s*:\s*hidden/i.test(style))
-		return true;
-	return false;
+	const root = parseCss(style);
+	if (!root) {
+		return /(?<![-\w])display\s*:\s*none/i.test(style) ||
+			(/(?<![-\w])max-height\s*:\s*0(?:px|em|rem|%)?\s*(?:[;!]|$)/i.test(style) &&
+				/(?<![-\w])overflow\s*:\s*hidden/i.test(style));
+	}
+	const values = new Map();
+	for (const decl of root.nodes) {
+		if (decl.type !== "decl") continue;
+		const key = decl.prop.toLowerCase();
+		if (!decl.important && values.get(key)?.important) continue;
+		values.set(key, decl);
+	}
+	const value = (key) => values.get(key)?.value.trim().toLowerCase();
+	return value("display") === "none" ||
+		(/^0(?:px|em|rem|%)?$/.test(value("max-height")) && value("overflow") === "hidden");
 }
 
 function isTrackingImg(el) {

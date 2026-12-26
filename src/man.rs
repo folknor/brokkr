@@ -11,11 +11,12 @@
 //! dumping the whole file (`--full` forces the dump). Slugs come from the
 //! headings themselves - see [`sections`].
 //!
-//! Topics are filtered by the detected project, the same way `--help` filters
-//! subcommands: a pbfhogg tree has no use for the litehtml reference. The
-//! project-agnostic topics - the ones about `check`, `deps`, `clippy`,
+//! The listing is filtered by the detected project, the same way `--help`
+//! filters subcommands: a pbfhogg tree has no use for the litehtml reference.
+//! The project-agnostic topics - the ones about `check`, `deps`, `clippy`,
 //! measurement and config - are always listed, because they describe machinery
-//! that runs everywhere.
+//! that runs everywhere. A topic opens by name in any tree: shared pages link
+//! to project pages, and a reader who types a name has already chosen it.
 //!
 //! CLAUDE.md carries a parallel list of these files annotated "**read when**
 //! ...". That list is prose and nothing verifies it; [`TOPICS`] is the executable
@@ -26,16 +27,32 @@ use crate::output::ConsoleSession;
 mod render;
 mod sections;
 
-use crate::cli::CommandId;
+use crate::cli::{CommandId, Visibility};
 use crate::project::Project;
 
 /// One bundled doc: the name typed on the command line, a one-line summary for
-/// the listing, the compiled-in markdown, and which projects it applies to.
+/// the listing, the compiled-in markdown, and which projects list it.
 struct Topic {
     name: &'static str,
     summary: &'static str,
     content: &'static str,
-    commands: &'static [CommandId],
+    scope: Scope,
+}
+
+enum Scope {
+    Command(CommandId),
+    Project(Visibility),
+}
+
+impl Topic {
+    /// Whether a bare `brokkr man` in `project` lists this topic.
+    fn listed(&self, project: Option<&Project>) -> bool {
+        let visibility = match &self.scope {
+            Scope::Command(id) => &id.spec().applies,
+            Scope::Project(visibility) => visibility,
+        };
+        visible_to_project(visibility, project)
+    }
 }
 
 /// Every bundled doc, in listing order: the project-agnostic ones first, then
@@ -48,133 +65,133 @@ const TOPICS: &[Topic] = &[
         name: "config",
         summary: "brokkr.toml: location, include, host sections, [lints], [bin], [stack]",
         content: include_str!("../docs/brokkr.toml.md"),
-        commands: &[CommandId::Env],
+        scope: Scope::Command(CommandId::Env),
     },
     Topic {
         name: "conventions",
         summary: "brokkr.toml convention gates: gremlins, textlint, script_check, manifest",
         content: include_str!("../docs/brokkr.toml.conventions.md"),
-        commands: &[CommandId::Env],
+        scope: Scope::Command(CommandId::Env),
     },
     Topic {
         name: "sweeps",
         summary: "brokkr.toml [[check]] sweeps, parallel, [test] profiles, quarantine",
         content: include_str!("../docs/brokkr.toml.sweeps.md"),
-        commands: &[CommandId::Env],
+        scope: Scope::Command(CommandId::Env),
     },
     Topic {
         name: "bench-config",
         summary: "brokkr.toml script benches: [bench.*], params, [bench_params], [data]",
         content: include_str!("../docs/brokkr.toml.bench.md"),
-        commands: &[CommandId::Env],
+        scope: Scope::Command(CommandId::Env),
     },
     Topic {
         name: "check",
         summary: "the check/test validation pipeline, sweeps, profiles, the gate",
         content: include_str!("../docs/commands/check.md"),
-        commands: &[CommandId::Env],
+        scope: Scope::Command(CommandId::Env),
     },
     Topic {
         name: "test-lanes",
         summary: "check's test phase: lanes, nextest, coverage, continuation",
         content: include_str!("../docs/commands/check.test-lanes.md"),
-        commands: &[CommandId::Env],
+        scope: Scope::Command(CommandId::Env),
     },
     Topic {
         name: "test",
         summary: "brokkr test: run the tests matching one name",
         content: include_str!("../docs/commands/test.md"),
-        commands: &[CommandId::Env],
+        scope: Scope::Command(CommandId::Env),
     },
     Topic {
         name: "hygiene",
         summary: "time ceilings, the per-test cap, lock status, kill's scope, strays, the rustc guard",
         content: include_str!("../docs/commands/check.hygiene.md"),
-        commands: &[CommandId::Env],
+        scope: Scope::Command(CommandId::Env),
     },
     Topic {
         name: "clippy",
         summary: "the investigative single-phase clippy runner",
         content: include_str!("../docs/commands/clippy.md"),
-        commands: &[CommandId::Env],
+        scope: Scope::Command(CommandId::Env),
     },
     Topic {
         name: "deps",
         summary: "the dependency audit: duplicate versions, git/path deps, staleness",
         content: include_str!("../docs/commands/deps.md"),
-        commands: &[CommandId::Env],
+        scope: Scope::Command(CommandId::Env),
     },
     Topic {
         name: "bench",
         summary: "brokkr bench: running a script bench, its builtins, what a run stores",
         content: include_str!("../docs/commands/bench.md"),
-        commands: &[CommandId::Env],
+        scope: Scope::Command(CommandId::Env),
     },
     Topic {
         name: "crit",
         summary: "the criterion runner: baselines, the environment gate, --compare",
         content: include_str!("../docs/commands/crit.md"),
-        commands: &[CommandId::Env],
+        scope: Scope::Command(CommandId::Env),
     },
     Topic {
         name: "run",
         summary: "run + build + install: target discovery, the bare index, [bin], snapshots",
         content: include_str!("../docs/commands/run.md"),
-        commands: &[CommandId::Env],
+        scope: Scope::Command(CommandId::Env),
     },
     Topic {
         name: "serve",
         summary: "serve: background dev servers without the lock, the bench-lock, stopping",
         content: include_str!("../docs/commands/serve.md"),
-        commands: &[CommandId::Serve],
+        scope: Scope::Command(CommandId::Serve),
     },
     Topic {
         name: "stack",
         summary: "stack: a project's development stack up, restarted and down in one command",
         content: include_str!("../docs/commands/stack.md"),
-        commands: &[CommandId::Stack],
+        scope: Scope::Command(CommandId::Stack),
     },
     Topic {
         name: "lock-run",
         summary: "lock run: any command under the global lock, its exit statuses and stopping it",
         content: include_str!("../docs/commands/lock-run.md"),
-        commands: &[CommandId::Lock],
+        scope: Scope::Command(CommandId::Lock),
     },
     Topic {
         name: "fstrim",
         summary: "fstrim: sync and trim under the lock, the brokkr-fstrim helper and its install",
         content: include_str!("../docs/commands/fstrim.md"),
-        commands: &[CommandId::Fstrim],
+        scope: Scope::Command(CommandId::Fstrim),
     },
     Topic {
         name: "clean",
         summary: "what clean removes, what is permanently out of scope",
         content: include_str!("../docs/commands/clean.md"),
-        commands: &[CommandId::Env],
+        scope: Scope::Command(CommandId::Env),
     },
     Topic {
         name: "results",
         summary: "query script-bench runs: filters, --grep, --compare pairing, marks",
         content: include_str!("../docs/commands/results.md"),
-        commands: &[CommandId::Results],
+        scope: Scope::Command(CommandId::Results),
     },
     Topic {
         name: "results-server",
         summary: "brokkr-results-server: the bench store over HTTP, running and deploying it",
         content: include_str!("../docs/results-server.md"),
-        commands: &[CommandId::Env],
+        scope: Scope::Command(CommandId::Env),
     },
     Topic {
         name: "measure",
         summary: "the sidecar profiler, marker FIFOs, sidecar queries",
         content: include_str!("../docs/commands/measure.md"),
-        commands: &[CommandId::Env],
+        scope: Scope::Command(CommandId::Env),
     },
     Topic {
         name: "output-channels",
         summary: "where a run's output goes: stores, console, output streams, FIFO markers",
         content: include_str!("../docs/commands/output-channels.md"),
-        commands: &[CommandId::Env],
+        scope: Scope::Command(CommandId::Env),
     },
     Topic {
         name: "datasets",
@@ -182,47 +199,50 @@ const TOPICS: &[Topic] = &[
         content: include_str!("../docs/brokkr.toml.datasets.md"),
         // Dataset tables are read by `brokkr env` and the script-bench
         // resolved view in every project, so the topic is everyone's.
-        commands: &[CommandId::Env],
+        scope: Scope::Command(CommandId::Env),
     },
     Topic {
         name: "pbfhogg",
         summary: "pbfhogg script benches and generic commands",
         content: include_str!("../docs/projects/pbfhogg.md"),
-        commands: &[CommandId::Bench],
+        scope: Scope::Project(Visibility::Only(&[Project::Pbfhogg])),
     },
     Topic {
         name: "visual",
         summary: "visual reference testing: visual, list, approve, report, prepare",
         content: include_str!("../docs/commands/visual.md"),
-        commands: &[CommandId::Visual],
+        scope: Scope::Command(CommandId::Visual),
     },
     Topic {
         name: "litehtml",
         summary: "litehtml config: the visual store, fixtures, Node runtime, test runner",
         content: include_str!("../docs/projects/litehtml.md"),
-        commands: &[CommandId::Visual],
+        scope: Scope::Project(Visibility::Only(&[Project::Litehtml])),
     },
     Topic {
         name: "sluggrs",
         summary: "sluggrs config, snapshot outputs and the snapshot store",
         content: include_str!("../docs/projects/sluggrs.md"),
-        commands: &[CommandId::Visual],
+        scope: Scope::Project(Visibility::Only(&[Project::Sluggrs])),
     },
 ];
 
-/// The topics available in `project`, in table order. A repository-wide
-/// citation check needs the unfiltered catalogue and the relevant project's
-/// visibility. A `man` invocation in the current project answers only what
-/// that project's reader can open.
+/// The topics listed in `project`, in table order.
 fn visible(project: Option<&Project>) -> Vec<&'static Topic> {
     TOPICS
         .iter()
-        .filter(|t| {
-            t.commands
-                .iter()
-                .any(|id| visible_to_project(&id.spec().applies, project))
-        })
+        .filter(|topic| topic.listed(project))
         .collect()
+}
+
+/// The topic `name` names, whichever projects list it.
+fn lookup(name: &str) -> Result<&'static Topic, crate::error::DevError> {
+    TOPICS.iter().find(|t| t.name == name).ok_or_else(|| {
+        crate::error::DevError::Config(format!(
+            "unknown man topic '{name}'. Run `brokkr man` to list this \
+             project's topics."
+        ))
+    })
 }
 
 fn visible_to_project(visibility: &crate::cli::Visibility, project: Option<&Project>) -> bool {
@@ -253,9 +273,8 @@ brokkr_policy::declare! {
 /// Render `topic` (or one `section` of it) to the terminal, or list the
 /// available topics when `None`.
 ///
-/// An unknown topic is an error rather than a silent listing, and one that
-/// exists but belongs to another project says so, using the same command
-/// specification that filters help and dispatch.
+/// An unknown topic is an error rather than a silent listing. `project` only
+/// filters the listing.
 pub fn run(
     console: &ConsoleSession,
     topic: Option<&str>,
@@ -268,25 +287,7 @@ pub fn run(
         return Ok(());
     };
 
-    let Some(found) = TOPICS.iter().find(|t| t.name == name) else {
-        return Err(crate::error::DevError::Config(format!(
-            "unknown man topic '{name}'. Run `brokkr man` to list the topics \
-             available in this project."
-        )));
-    };
-
-    if !found
-        .commands
-        .iter()
-        .any(|id| visible_to_project(&id.spec().applies, project.as_ref()))
-    {
-        let current = project.map_or_else(|| "no detected project".to_owned(), |p| p.to_string());
-        return Err(crate::error::DevError::Config(format!(
-            "man topic '{name}' documents another project's surface (current: \
-             {current}). Run `brokkr man` to list this project's topics."
-        )));
-    }
-
+    let found = lookup(name)?;
     let secs = sections::sections(found.content);
 
     if !queries.is_empty() {
@@ -371,7 +372,7 @@ fn list_topics(project: Option<Project>) -> String {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
-    use super::{TOPICS, list_topics, visible};
+    use super::{TOPICS, list_topics, lookup, visible};
     use crate::project::Project;
 
     /// Topic names are what the user types; a duplicate would make one of them
@@ -405,21 +406,37 @@ mod tests {
         }
     }
 
-    /// And the project-scoped ones must not leak across.
+    /// A topic the listing leaves out still opens when named.
     #[test]
-    fn scoped_topics_stay_in_their_project() {
-        let sluggrs: Vec<&str> = visible(Some(&Project::Sluggrs))
-            .iter()
-            .map(|t| t.name)
-            .collect();
-        assert!(sluggrs.contains(&"sluggrs"));
+    fn every_topic_opens_by_name() {
+        for topic in TOPICS {
+            assert_eq!(lookup(topic.name).unwrap().name, topic.name);
+        }
+        assert!(lookup("no-such-topic").is_err());
+    }
 
-        let pbfhogg: Vec<&str> = visible(Some(&Project::Pbfhogg))
+    /// And the project-scoped ones are listed only in their project.
+    #[test]
+    fn scoped_topics_are_listed_only_in_their_project() {
+        let unknown = Project::Other("foreign".into());
+        for project in Project::ALL
             .iter()
-            .map(|t| t.name)
-            .collect();
-        assert!(pbfhogg.contains(&"pbfhogg"));
-        assert!(!pbfhogg.contains(&"sluggrs"));
+            .map(|(_, project)| Some(project))
+            .chain([Some(&unknown), None])
+        {
+            let topics: Vec<_> = visible(project)
+                .into_iter()
+                .filter(|topic| matches!(topic.name, "visual" | "pbfhogg" | "litehtml" | "sluggrs"))
+                .map(|topic| topic.name)
+                .collect();
+            let expected: &[&str] = match project {
+                Some(Project::Litehtml) => &["visual", "litehtml"],
+                Some(Project::Sluggrs) => &["visual", "sluggrs"],
+                Some(Project::Pbfhogg) => &["pbfhogg"],
+                _ => &[],
+            };
+            assert_eq!(topics, expected, "{project:?}");
+        }
     }
 
     /// An unrecognised project still gets a usable listing rather than an empty

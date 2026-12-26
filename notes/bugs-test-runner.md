@@ -41,116 +41,6 @@ to every resolved list at its final display boundary. Preserve both
 occurrences in existing configs. Check the two opposite warm-up outcomes
 in both orders.
 
-## TST-009 - Support builds ignore the requested compile concurrency
-
-Reported from: test-runner.
-
-`docs/commands/test.md` and `cli::schema::TestCmd` describe `-j COUNT` as
-Cargo's parallel compile jobs. For a sweep with `build_packages`, try
-`-j 1` with a cold support binary. `test_cmd/plan.rs::cargo_head` adds the
-limit to the harness build and doc invocation. Neither `run_pre_build` nor
-`pre_build_argv` receives the value. Both initial preparation and
-`test_cmd/run.rs::recheck_sweep` therefore run the support compile at
-Cargo's ambient job count. A large part of the build can exceed the
-operator's requested concurrency.
-
-Render the compile job setting through a common Cargo argument builder for
-both build types. Check the logged argv for preparation, recheck and a
-drift-triggered re-preparation.
-
-## TST-011 - Timings lose completed tests on stop and invent unfinished tests on teardown
-
-Reported from: test-runner.
-
-`docs/commands/test.md` promises timings even on stopped runs, measured
-from start to result, and a special row for a test killed before finishing.
-Three paths contradict that description.
-
-- In `test_runner/run.rs::run_libtest_with_stdout_cancel`, a stop returns
-  `DevError::Interrupted` after recording exit but before extracting the
-  completed tracker rows. `test_cmd/verdict.rs::run_one` propagates the
-  error before `record_timings`. Interrupt during B after A passed in the
-  same harness and the closing output can say `timings: no tests ran`.
-- `record_timings` appends a did-not-finish row for every `HungTest`.
-  Under `--timeout`, let A pass, summarize and then hang in process teardown.
-  A is already in `completed`. The wall expiry names A by selection and
-  appends a second row saying it never finished. A constructor hang likewise
-  creates a test timing before any start, and an idle Cargo timeout can add
-  an unattributed test. These are real invocation failures but do not
-  measure unfinished test bodies.
-- `test_cmd/run.rs::run` decides whether to show labels by comparing the
-  collected rows with each other. Under `-N 3`, a cap in iteration one
-  leaves a single label and `check_cmd::emit_timings` drops it. The same
-  happens if only one of several sweeps has matches.
-
-Export completed rows independently of the final result. Snapshot the
-in-flight starts at the verdict and distinguish invocation duration from
-test duration. Select the label policy from the plan and requested repeats.
-
-## TST-012 - Identical protocol failures form distinct flake groups
-
-Reported from: test-runner.
-
-`docs/commands/test.md` promises that the same failure set within one sweep
-prints in full once and groups under one count. Give the same harness the
-same duplicate start on every iteration of `-N 3`. `events.rs::StreamTap`
-allocates a fresh process-wide stream number each time.
-`outcome.rs::record_reasons` embeds that number in the diagnostic through
-`StreamOutcome::label`. `test_cmd/verdict.rs` copies the rendered diagnostic
-into `Failure.what`, which `Failure::key` uses verbatim. The three identical
-violations therefore produce three first sightings and three 1x groups.
-
-Use a structured key containing the harness and protocol issue fields.
-Keep ephemeral stream IDs in the detail shown for an occurrence. This also
-avoids using unescaped pipe and newline delimiters as identity boundaries.
-
-## TST-015 - Orphan retirement can skip the last ancestry check
-
-Reported from: test-runner.
-
-`docs/commands/check.hygiene.md` and the header of `src/test_orphans.rs`
-say a relevant parent-chain gap keeps claimed registrations for the next
-hold. In `reap_in`, the loop breaks on an empty selection or an exhausted
-pass count before `order_targets` calls `require_ancestry`. This includes
-the final census used to delete registrations.
-
-For a deterministic fixture, claim two dead tokens. On the last census
-give one a visible, nonexempt carrier whose parent is absent, and give the
-other no visible carrier. Even though that census would fail
-`require_ancestry`, the latter file is removed and no scan error is reported.
-The empty-selection case also bypasses the reaper's own ancestry check.
-This is separate from the documented choice to retire tokens whose
-environments are unreadable. A visible carrier still protects its own file.
-
-Validate the census before either using it for signal ordering or committing
-retirement. Exercise the final pass with a gap and an unrelated registration
-to distinguish retaining the whole claim from retaining visible tokens only.
-
-## TST-016 - A forked child shares its parent's scratch allocator state
-
-Reported from: test-runner.
-
-The scratch allocator's PID check is confined to `cleanup`. A fork without
-exec inherits `BASES`, the initialized run and a private copy of the taken
-names. In a single-threaded fork after initialization, parent and child can
-both receive the same vacant `Owner::path` for a previously unused pair.
-The child can obey the documented lifetime rule by finishing before the
-parent. The per-process privacy described in `docs/commands/check.test-lanes.md`
-thus holds across exec but has a fork-only exception. At minimum make the
-ownership boundary explicit and reject use of an inherited run on PID
-mismatch. Reinitializing arbitrary inherited locks after multithreaded
-fork would require a different design.
-
-## TST-017 - A listing read failure hides a simultaneous timeout
-
-Reported from: test-runner.
-
-The listing failure precedence in `reference/check-internals.md` covers
-timeout before incomplete capture. `ListingRun::settled` does that for
-cancellation, but `run_listing` returns a build error for a read error,
-panic or unsettled worker before constructing `ListingRun`, losing a
-simultaneous timeout. Preserve both facts and report the timeout first.
-
 ## TST-018 - The qualified-skip rule gives nextest profiles an impossible instruction
 
 Reported from: test-runner.
@@ -160,16 +50,6 @@ qualified skips require process isolation. `LaneExec::applies_qualified_skips`
 also accepts nextest, and `LaneExec::resolve` rejects adding process
 isolation to nextest. The standalone filter rule gives an impossible
 instruction for a nextest-only profile.
-
-## TST-019 - The test help misdescribes doctest timing and the timeout refusal
-
-Reported from: test-runner.
-
-`src/cli/schema.rs::TestCmd` says doctests are not timed. The doc-only
-branch of `run_iteration` supplies the same timing sink to `run_one` as
-the direct branch. Valid rustdoc start/result events reach that sink.
-The help also omits the pre-build refusal of `--timeout` when any eligible
-sweep is doc-only, as does the timeout section of the command manual.
 
 ## TST-020 - A bench rounds test fails while a real server is running
 
@@ -181,12 +61,3 @@ the host's real serve registry. With a `brokkr serve` generation up on the
 machine, the test fails for a reason unrelated to what it covers. Isolate the
 serve state it reads, and check the neighbouring runner tests for the same
 dependency.
-
-## TST-021 - The shim watchdog can retire a harness before its last records are read
-
-Reported from: a reviewer.
-
-In `src/test_runner/harness_shim.rs`, retiring an exited peer turns off its
-overrun check. The listener now retires a peer only once its drain has
-finished, but the watchdog can still do so earlier. A test that ran over its
-limit, with its result still in the pipe when the harness exits, can then pass.

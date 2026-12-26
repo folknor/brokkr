@@ -663,7 +663,7 @@ impl LaunchGuard {
                 if adjust_oom {
                     adjust_child_oom(signal);
                 }
-                check_launch_permit(&permit, signal)
+                check_launch_permit(permit.allowed(), signal)
             });
         }
         Ok(Self { reader })
@@ -720,11 +720,8 @@ fn gate_parts(
     Ok((permit, reader, writer))
 }
 
-fn check_launch_permit(
-    permit: &crate::shutdown::LaunchPermit,
-    writer: std::os::fd::RawFd,
-) -> std::io::Result<()> {
-    if permit.allowed() {
+fn check_launch_permit(allowed: bool, writer: std::os::fd::RawFd) -> std::io::Result<()> {
+    if allowed {
         return Ok(());
     }
     write_marker(writer, GATE_REFUSED)?;
@@ -1059,6 +1056,22 @@ pub(crate) fn spawn_exact(
     console: &ConsoleSession,
     command: ExactCommand,
 ) -> Result<std::process::Child, ExactSpawnError> {
+    spawn_exact_inner(console, command, false)
+}
+
+/// Only the lock command commits the hangup policy at final admission.
+pub(crate) fn spawn_lock_command(
+    console: &ConsoleSession,
+    command: ExactCommand,
+) -> Result<std::process::Child, ExactSpawnError> {
+    spawn_exact_inner(console, command, true)
+}
+
+fn spawn_exact_inner(
+    console: &ConsoleSession,
+    command: ExactCommand,
+    lock_command: bool,
+) -> Result<std::process::Child, ExactSpawnError> {
     use std::os::unix::process::CommandExt as _;
 
     let ExactCommand {
@@ -1091,7 +1104,12 @@ pub(crate) fn spawn_exact(
     unsafe {
         command.pre_exec(move || {
             adjust_child_oom(signal);
-            check_launch_permit(&permit, signal)?;
+            let allowed = if lock_command {
+                permit.admit_command()
+            } else {
+                permit.allowed()
+            };
+            check_launch_permit(allowed, signal)?;
             write_marker(signal, EXEC_REACHED)?;
             libc::execve(exact.path(), exact.argv(), exact.envp());
             Err(std::io::Error::last_os_error())

@@ -23,10 +23,12 @@ history. The file's housekeeping:
 - `brokkr check`'s free-space probe covers it.
 - `brokkr clean` never removes it, and nothing prunes it.
 
-The file must be on a local filesystem: opening it refuses a file where WAL
-(write-ahead logging) doesn't take. SQLite on a network mount isn't
-supported. A results server owns its file locally, and you reach it over the
-network instead.
+Keep the file on a local filesystem. Every writable open, including a
+migration, requests WAL (write-ahead logging) and fails if SQLite returns
+another journal mode. Read-only queries on the current schema accept the
+existing journal mode. SQLite on a network mount isn't supported.
+A results server owns its file locally, and you reach it over the network
+instead.
 
 When the user-wide config names a server (`results_server`,
 `docs/brokkr.toml.md`), brokkr uses it in place of this file for every

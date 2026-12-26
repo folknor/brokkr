@@ -36,11 +36,13 @@ records the selected route, including when a bypass rule matches or the
 selected proxy protocol is unavailable in this build.
 
 A configured server that can't be reached fails the command after retrying
-for a bounded time; there is no offline spool. Before building anything,
+for a bounded time. Before building anything,
 `brokkr bench` checks that the endpoint identifies itself as a
 `brokkr-results-server` speaking this brokkr's protocol. A server lost during
-the run fails the publication, and the error says whether the run may still
-have been stored. `brokkr results UUID`, from the same project, then finds
+the run can leave a failed or uncertain publication in the local outbox.
+Use `brokkr bench --replay UUID` to resend it. See Destination in
+`brokkr man bench`. The error says whether the server may have stored the run.
+From the same project, `brokkr results UUID` finds
 the run if a document under its uuid has committed; finding none settles
 nothing, since an uncertain attempt may still commit.
 
@@ -78,7 +80,7 @@ The server binds its listen address before it creates the database directory
 or opens the store. It takes the file lock and migrates before answering
 requests. It checks the schema before requesting WAL mode. A second server
 on the same file exits at once naming the lock. On startup stderr shows
-the bound address, protocol, effective admission limits and I/O worker count.
+the bound address, protocol, effective limits and byte reservation permits.
 Failure logs carry a server-local request ID where a connection was accepted.
 Busy replies and connection-cap refusals have separate cumulative counts.
 The server can drop log messages if stderr stalls and the queue fills.

@@ -313,6 +313,42 @@ mod tests {
     }
 
     #[test]
+    fn hangup_at_final_admission() {
+        if !isolated("hangup_at_final_admission") {
+            return;
+        }
+        let signals = CommandSignals::install(&ConsoleSession::new());
+        signals.before_launch();
+        let permit = crate::shutdown::launch_permit().unwrap().unwrap();
+        assert!(permit.admit_command());
+        // Model the parent still inside spawn, before registration.
+        // SAFETY: these signals target this isolated process with handlers installed.
+        unsafe {
+            assert_eq!(libc::raise(libc::SIGHUP), 0);
+            assert!(permit.allowed());
+            assert_eq!(libc::raise(libc::SIGTERM), 0);
+            assert!(!permit.allowed());
+        }
+    }
+
+    #[test]
+    fn inherited_auto_reap_is_cleared_before_supervision() {
+        if !isolated("inherited_auto_reap_is_cleared_before_supervision") {
+            return;
+        }
+        // SAFETY: this isolated test owns the disposition.
+        unsafe {
+            assert_ne!(libc::signal(libc::SIGCHLD, libc::SIG_IGN), libc::SIG_ERR);
+        }
+        crate::shutdown::require_waitable_children();
+        // SAFETY: query the disposition by replacing it with the same default.
+        assert_eq!(
+            unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) },
+            libc::SIG_DFL
+        );
+    }
+
+    #[test]
     fn a_stop_before_the_launch_starts_nothing() {
         if !isolated("a_stop_before_the_launch_starts_nothing") {
             return;

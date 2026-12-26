@@ -26,6 +26,10 @@ A two-competitor invocation with two independent 300-key scalar fans creates 180
 
 FIFO creation and the child environment carry native filesystem bytes, but `Resource` in `src/reservations/store.rs` serializes `PathBuf` fields as JSON. A UTF-8 scratch alias resolving to a non-UTF-8 directory therefore fails record serialization before the FIFO is created, and so does a mutation claim on a non-UTF-8 entry. A lossless native path representation would support them end to end, and would need to keep reading the existing records.
 
+## External images in the background shorthand
+
+`litehtml prepare` removes external URLs from `background-image`, which is all its page promises. The `background:` shorthand keeps them, so a prepared fixture can still fetch a remote image that way. Covering the shorthand would make the promise that prepared fixtures never fetch a background image. In a stylesheet PostCSS refuses, the pattern fallback also keeps layered backgrounds with an external URL. Site: `rewriteStyles` in `scripts/litehtml-prepare/prepare.js`.
+
 ## A target option for deps
 
 `deps` audit and focus always project the metadata graph for the host. A target option would project for another platform, through the same filter `cargo metadata --filter-platform` applies, which the live differential test already pins. Feature resolution would stay one unfiltered snapshot. Sites: `src/deps/mod.rs`, `src/cargo/metadata.rs`, `src/deps/focus.rs`, `docs/commands/deps.md`.

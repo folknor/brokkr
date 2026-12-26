@@ -88,8 +88,9 @@ not add up to the run wall.
 The recorder consumes the accounting plan for expected counts and the same
 typed events that `LaneTap` journals for observed counts and test times.
 It pairs start and completion on a stream and keys comparisons by lane,
-resolution, binary identity and test name. It drops observations when a
-lane's plan is superseded, then accepts observations from the replacement.
+resolution, binary identity and test name. When a replacement supersedes a lane's
+plan, the recorder drops the old observations and clears the expected count.
+It accepts replacement observations with an unknown expected count.
 Unattributed test terminals contribute counts. Only attributable passing
 tests with both observations contribute durations. Event arrival times
 include observer and transport delay. The plan and journal wire formats
@@ -542,6 +543,10 @@ between samples.
 
 Readers retain an expired clock before they apply the next record. The
 watchdog makes a final decision at the time the waiter observes exit.
+A harness that exits under the shim can leave its last records in the pipe,
+so its clocks freeze when brokkr observes that exit and those records are
+still held to the cap. After cargo exits, the shim watchdog keeps deciding,
+with every clock frozen, until the harness drains settle.
 When the waiter reports exit before the verdict, the watchdog records the
 timeout and skips both group signals.
 
@@ -1907,7 +1912,7 @@ caps, and script budgets at call sites covered by the index.
 | Litehtml browser install deadline | 600s | Fixed | `src/litehtml/runtime.rs` |
 | Litehtml runtime probe deadline | 15s | Fixed | `src/litehtml/runtime.rs` |
 | Litehtml placeholder fallback aspect ratio | 2:1 | `litehtml.fallback_aspect_ratio` | `src/config_parts/project_config/litehtml.rs` |
-| Litehtml outline depth | 4 | `litehtml outline --depth` | `src/cli/schema.rs` |
+| Litehtml outline depth | 4 | `outline --depth` | `src/cli/schema.rs` |
 | Results listing count | 20 | `results -n` | `src/cli/schema.rs` |
 | History listing count | 25 | `history -n` | `src/cli/schema.rs` |
 | Line count threshold | 800 lines | `wc THRESHOLD` | `src/wc.rs` |
@@ -3131,7 +3136,7 @@ The lane writes two lines to the run log, however many binaries run:
 
 ```text
 [run]     test fanout: 35 binaries, budget 24 in flight (claims 1-3)
-[run]     test fanout: 4210 passed in 31.2s (35 binaries, built in 48.9s,
+[run]     test fanout: 4210 passed in 31.2s (35 binaries, allocation 8ms,
           slowest broadarrow-worker/ba-worker 28.7s)
 ```
 
@@ -3149,8 +3154,8 @@ what the summary says, and a reader who learns to scroll past the normal case
 scrolls past the abnormal one too. To watch one run, run it:
 `brokkr test NAME` streams a single test's output live.
 
-Build time and fan-out time are logged separately, because a lane judged on
-wall time must not fold the compile into that number. **The slowest binary is
+The parallel summary times allocation (including history lookup) and
+fan-out separately. Preparation and any drift rebuild precede both timers. **The slowest binary is
 named because it is the sweep's floor**: the sweep finishes when it does, so
 it is the one to split, or to move to the serial lane. The grouped line has
 the slowest across sweeps; each sweep's own floor is in the run log, which is
@@ -3255,6 +3260,12 @@ The plan records:
   package outside the test selection reaches the tests through
   `BROKKR_TEST_BIN_DIR`, which no test build's artifact stream names.
 - an explicit marker for anything that couldn't be prepared
+
+The runtime index records loader search directories by path. It doesn't
+hash the shared libraries inside them. Package resolutions can share an
+output directory, so a later build can replace a library before brokkr
+hashes the final executables. If the recorded inputs match, verification
+can pass while an earlier resolution loads the replacement.
 
 A lane's ignored-only listing is its filter argv with `--ignored` in place of
 any `--include-ignored`, since libtest refuses the two together.
@@ -3913,7 +3924,7 @@ suspect, with no binary, as for an unavailable lane.
 ### Which binaries are listed
 
 Which binaries preparation executes with `--list` follows what listed them
-before preparation existed. The parallel, isolated and nextest lanes, a
+before preparation existed. The parallel and isolated lanes, a
 complete profile's serial lanes, and its policy universe list **every** binary
 by executing it, a `harness = false` target included. A custom harness that
 answers with a valid libtest listing (libtest-mimic and its kin) is enumerated,
@@ -3921,7 +3932,13 @@ and its tests run like any other. One that doesn't fails the lane or the
 enumeration cleanly ("did not produce a complete libtest listing"), never
 contributing an empty set.
 
-Check inventory and focused discovery share a UTF-8 listing decoder.
+Nextest lists binaries through its own terse protocol. It accepts zero rows
+without a closing tally. A custom harness that exits successfully with no
+output for both listings looks empty. On a partial run, if that's the only
+binary and no filter excludes anything, the lane can pass without running
+tests. Complete claims also check the policy universe with brokkr's decoder.
+
+Outside nextest, check inventory and focused discovery share a UTF-8 listing decoder.
 A JSON listing opens with `suite/discovery` and closes with
 `suite/completed`. The decoder requires a unique name and boolean ignore
 flag on each entry. It checks the final test, benchmark, total and ignored

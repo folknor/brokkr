@@ -33,7 +33,7 @@
 
 use std::collections::BTreeMap;
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use super::StoreError;
@@ -317,45 +317,39 @@ pub(super) fn pinned(conn: &Connection, at: Option<Revision>) -> Result<Revision
     Ok(at)
 }
 
+/// Both the ordered fold and an indexed replay read this projection.
+const MARK_SELECT: &str =
+    "SELECT uuid, project, at_unix_ms, hostname, kind, name, target, run, reason FROM marks";
+
+fn decode_mark(row: &rusqlite::Row<'_>) -> Result<MarkRequest, StoreError> {
+    let kind: String = row.get(4)?;
+    let columns = (row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?);
+    let mark = Mark::from_columns(&kind, columns)
+        .ok_or_else(|| StoreError::Failed("stored mark does not read back".into()))?;
+    Ok(MarkRequest {
+        uuid: row.get(0)?,
+        project: row.get(1)?,
+        at_unix_ms: row.get(2)?,
+        hostname: row.get(3)?,
+        mark,
+    })
+}
+
 /// Every mark request of `project` up to mark row `through`, in apply order.
 pub(super) fn log(
     conn: &Connection,
     project: &str,
     through: i64,
 ) -> Result<Vec<MarkRequest>, StoreError> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT uuid, at_unix_ms, hostname, kind, name, target, run, reason FROM marks
-         WHERE project = ?1 AND id <= ?2 ORDER BY id",
-    )?;
-    let rows = stmt
-        .query_map(params![project, through], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, Option<String>>(6)?,
-                row.get::<_, Option<String>>(7)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    rows.into_iter()
-        .map(
-            |(uuid, at_unix_ms, hostname, kind, name, target, run, reason)| {
-                let mark = Mark::from_columns(&kind, (name, target, run, reason))
-                    .ok_or_else(|| StoreError::Failed("stored mark does not read back".into()))?;
-                Ok(MarkRequest {
-                    uuid,
-                    project: project.to_owned(),
-                    at_unix_ms,
-                    hostname,
-                    mark,
-                })
-            },
-        )
-        .collect()
+    let mut stmt = conn.prepare_cached(&format!(
+        "{MARK_SELECT} WHERE project = ?1 AND id <= ?2 ORDER BY id"
+    ))?;
+    let mut rows = stmt.query(params![project, through])?;
+    let mut requests = Vec::new();
+    while let Some(row) = rows.next()? {
+        requests.push(decode_mark(row)?);
+    }
+    Ok(requests)
 }
 
 /// `project`'s marks in effect at mark row `through`.
@@ -373,21 +367,9 @@ pub(super) fn view(conn: &Connection, project: &str, through: i64) -> Result<Mar
 
 /// The stored request under `uuid`, with its project.
 fn stored(conn: &Connection, uuid: &str) -> Result<Option<MarkRequest>, StoreError> {
-    let found: Option<(i64, String)> = conn
-        .query_row(
-            "SELECT id, project FROM marks WHERE uuid = ?1",
-            [uuid],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    let Some((id, project)) = found else {
-        return Ok(None);
-    };
-    let request = log(conn, &project, id)?
-        .pop()
-        .filter(|request| request.uuid == uuid)
-        .ok_or_else(|| StoreError::Failed("a stored mark vanished mid-read".to_owned()))?;
-    Ok(Some(request))
+    let mut stmt = conn.prepare_cached(&format!("{MARK_SELECT} WHERE uuid = ?1"))?;
+    let mut rows = stmt.query([uuid])?;
+    rows.next()?.map(decode_mark).transpose()
 }
 
 /// Whether `project` has a run literally named `bench`.

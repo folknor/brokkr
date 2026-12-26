@@ -206,9 +206,10 @@ The bundled topics come from a fixed list, not a directory scan:
 - Every `docs/` file is compiled into the binary, and each topic is listed
   in `TOPICS` and in AGENTS.md's detailed docs list. Adding, renaming or
   removing a page updates both.
-- Topics are filtered by project, so a page about one project's command is
-  shown only in that project. Don't write a shared page that assumes one
-  project's config.
+- The listing is filtered by project, so a page about one project's command is
+  listed only in that project. Every topic opens by name in any tree, so a
+  shared page may link to a project page if it says whose page it is. Don't
+  write a shared page that assumes one project's config.
 - `reference/` files are not man topics; the terminal rules still apply to
   their headings, since they are read in the same editors and pagers.
 

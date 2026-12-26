@@ -223,7 +223,6 @@ bbox = "8.0,54.5,13.0,58.0"
 
 [plantasjen.datasets.denmark.pbf.indexed]
 file = "denmark-with-indexdata.osm.pbf"
-xxhash = "a1b2c3d4e5f6..."
 seq = 4704
 
 [plantasjen.datasets.denmark.pbf.raw]
@@ -232,7 +231,6 @@ seq = 4704
 
 [plantasjen.datasets.denmark.osc.4705]
 file = "denmark-4705.osc.gz"
-xxhash = "f1e2d3c4b5a6..."
 
 # Optional historical snapshots - additional point-in-time captures of the
 # same dataset, registered by hand or by pbfhogg's `pbfhogg-datasets` tool.
@@ -244,18 +242,15 @@ seq = 4969
 
 [plantasjen.datasets.denmark.snapshot.20260411.pbf.raw]
 file = "denmark-20260411.osm.pbf"
-xxhash = "..."
 
 [plantasjen.datasets.denmark.snapshot.20260411.pbf.indexed]
 file = "denmark-20260411-with-indexdata.osm.pbf"
-xxhash = "..."
-
 ```
 
 - `project` - which supported project this config belongs to
 - `[hostname.datasets.*]` - named datasets with PBF variants, OSC diffs, PMTiles entries, bounding box, and (pbfhogg) named GeoJSON extract polygons under `polygon.<name>`
 - `[hostname.datasets.*.snapshot.<key>]` - additional historical snapshots of the dataset (different point-in-time PBFs of the same region). Each snapshot has its own `pbf` and optional `osc` tables. The legacy top-level data is implicitly snapshot `base` (a reserved name). Snapshot keys must match `[a-zA-Z0-9_-]+`. Snapshots are available to script benches in the resolved config. Download and promotion into snapshot blocks is pbfhogg's `pbfhogg-datasets` tool (`brokkr run --with pbfhogg pbfhogg-datasets -- download ...`), not a brokkr command.
-- `xxhash` - optional XXH128 hash for file integrity checks (`sha256` accepted as alias during migration). Run `brokkr env --hash` to see computed hashes for updating config
+- `xxhash` - optional XXH128 hash for file integrity checks. Run `brokkr env --hash` and copy the 32 hexadecimal digits for each file you want to pin. brokkr rejects `sha256` pins. See `brokkr man datasets` for migration
 - `[hostname]` - per-host path overrides, port, drive configuration, and default cargo features; defaults to `data/`, `data/scratch/`, and cargo target dir
 - `features` - host Cargo feature defaults, inherited according to the command's build path. See `docs/brokkr.toml.md` for the policy. CLI `--features` are additive where host features apply.
 - `[[check]]` - top-level array of tables (not host-scoped). Each entry is one (clippy + test) sweep with the entry's feature flags. Fields: `name` (required, unique label - referenced by name from `[test.profiles.*].sweeps`), `features = [...]` (explicit list; the `features = "all"` sentinel is rejected so adding a new feature to `Cargo.toml` doesn't silently broaden coverage), `no_default_features = true|false`, `build_packages = ["pbfhogg-cli", ...]` (rebuilt with the entry's features before the test phase, keeping `tests/cli_*.rs` `CliInvoker` calls honest). Multiple entries catch lints that feature-gated proc-macro rewrites mask under any single feature set. The legacy `[check]` table form (with `consumer_features`) is rejected at parse time

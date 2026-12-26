@@ -482,12 +482,12 @@ fn reap_in(
             }
         };
         let mut remaining = select(&table, &tokens, me);
-        if remaining.is_empty() || pass == MARKER_REAP_PASSES {
-            break (table, remaining);
-        }
         if let Err(error) = order_targets(&table, &mut remaining, me) {
             report.scan_error = Some(error);
             return report;
+        }
+        if remaining.is_empty() || pass == MARKER_REAP_PASSES {
+            break (table, remaining);
         }
         let this_pass = signal_targets(&remaining, &mut signalled, &mut report);
         settle_identified(&this_pass, MARKER_SETTLE_BUDGET);
@@ -810,6 +810,33 @@ mod tests {
         complete.insert(40, row(30, "parent", 4, None));
         assert!(require_ancestry(&complete, [30, 50]).is_ok());
         assert!(select(&complete, &dead_set(), 30).is_empty());
+    }
+
+    #[test]
+    fn retirement_requires_complete_ancestry_even_on_the_last_scan() {
+        let dir = crate::test_scratch::SCRATCH.dir("test_orphans", "last_scan");
+        let paths = [DEAD, LIVE].map(|token| dir.join(format!("{token}.{LIVE_EXT}")));
+        for path in &paths {
+            std::fs::write(path, "").unwrap();
+        }
+        // Above the kernel PID limit so no real process can be signalled.
+        let mut scans = 0;
+        let report = reap_in(&dir, u32::MAX, || {
+            scans += 1;
+            let parent = if scans > MARKER_REAP_PASSES { 40 } else { 0 };
+            Ok(HashMap::from([(
+                2_147_483_646,
+                row(parent, "carrier", 1, Some(DEAD)),
+            )]))
+        });
+        assert!(report.scan_error.is_some());
+        assert!(paths.iter().all(|path| path.exists()));
+
+        let report = reap_in(&dir, 30, || {
+            Ok(HashMap::from([(30, row(40, "me", 1, None))]))
+        });
+        assert!(report.scan_error.is_some());
+        assert!(paths.iter().all(|path| path.exists()));
     }
 
     #[test]

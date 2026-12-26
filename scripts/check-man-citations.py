@@ -5,8 +5,8 @@ Scans docs/, reference/, src/, README.md and AGENTS.md. Runs each distinct
 command and prints the ones that fail. Pass --brokkr with a binary built
 from this checkout to verify its docs. The default is brokkr on PATH.
 Exit status is the number of failures, capped.
-Topics are project-filtered, so a citation of another project's topic fails
-here as unavailable; the failure reason says which kind of failure it is.
+Every topic opens by name in any tree, so a citation of another project's
+topic resolves here too.
 """
 
 import argparse
@@ -54,9 +54,8 @@ def main():
             seen.setdefault(command, []).append(f"{path}:{lineno}")
 
     failures = 0
-    # The installed binary can lag the checkout, and one project cannot see
-    # every topic. Keep this opt-in until brokkr can resolve current-tree
-    # citations across its topic catalogue without rendering them.
+    # The installed binary can lag the checkout. Keep this opt-in until brokkr
+    # can resolve current-tree citations without rendering them.
     for command, sites in sorted(seen.items()):
         proc = subprocess.run(
             [args.brokkr, "man", *command],

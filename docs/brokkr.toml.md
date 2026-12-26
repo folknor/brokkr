@@ -18,13 +18,14 @@ The rest of the universal schema is split by subject:
 - **Script benches** (`[bench.*]`, `[bench_params.*]`, `[data]`):
   `brokkr man bench-config`
 
-Project-specific config blocks live in their own docs, so a checkout only
-reads the ones that apply to it:
+Project-specific config blocks live in their own docs. Bare `brokkr man`
+lists a project's page only in that project's tree, but the page opens by
+name in any tree:
 
 - **Datasets** (`[HOST.datasets.*]` pbf, osc, pmtiles and polygon):
   `brokkr man datasets`
-- **`[litehtml]`**: `docs/projects/litehtml.md`
-- **`[sluggrs]`**: `docs/projects/sluggrs.md`
+- **`[litehtml]`**: `brokkr man litehtml`
+- **`[sluggrs]`**: `brokkr man sluggrs`
 - **`[mogwai]`**: retired with the `brokkr mogwai` command. It still loads
   in a mogwai project, whatever it holds, unvalidated and with a warning,
   and stays in the composed config a script's `config()` sees. mogwai
@@ -43,7 +44,7 @@ reads the ones that apply to it:
   a script's `config()` sees. ratatoskr runs its harness, sync benches and
   gates through its own in-tree tools.
 
-pbfhogg uses script benches and generic commands (`docs/projects/pbfhogg.md`).
+pbfhogg uses script benches and generic commands (`brokkr man pbfhogg`).
 
 ## Location
 
@@ -209,21 +210,28 @@ later include overrides an earlier one. Merging is key by key:
 | an array of tables (`[[check]]`, `[[textlint]]`, `[[script_check]]`, ...) | joined, included entries first; an included entry whose `name` the including side reuses is dropped (the user layer's shadowing rule). A bench's `changelog` and `before` are replaced whole instead |
 | anything else | the including side's value replaces the included one |
 
-**Paths.** `include` paths resolve against the directory of the file naming
-them, and so does a bench's `script_file` (`brokkr man bench-config`): both
-name a piece of the config's own file layout. Every other path in an included
-file (dataset files, `[[script_check]]` commands, globs) means what it means
-in `brokkr.toml` and resolves against the project root. An included file is
-config for the project that includes it, not a project of its own. The
-directory is the file's real one: a file reached through a symlink resolves
-beside its target.
+**Paths.** brokkr resolves these relative paths beside the config file
+that sets each key, following symlinks to the config file's real directory:
+
+- `include` entries
+- a bench's `script_file`
+- `bench_lib` and `bench_tests`
+- `bench_scripts` and each `bench_scripts_exempt` entry
+
+See `brokkr man bench-config` for the bench keys. Other paths keep the
+meaning they have in `brokkr.toml`. For example, relative dataset paths
+resolve against the including project's root.
+
+**Repeats.** brokkr compares canonical paths. Two hard links to the same
+file have distinct canonical paths, so brokkr merges both if you include
+both. Unnamed entries such as `[[dependency_rule]]` then appear twice.
 
 **Errors, not skips.** Each of these is an error naming the file that
 included it:
 
 - a missing, unreadable or malformed include
 - a cycle
-- a file reached twice, whose `[[array]]` entries would be counted twice
+- a second visit to the same canonical path
 
 A file is read to its end, so `brokkr.toml`, an include or the user-wide file
 may be a link to `/dev/null` (an empty file) or a FIFO, which brokkr waits on
@@ -237,7 +245,8 @@ config but never writes them. The project's own dataset tool owns
 registration: in pbfhogg, `pbfhogg-datasets`, run through
 `brokkr run --with pbfhogg pbfhogg-datasets`, writes registrations during
 dataset download and snapshot promotion, and its locking and publication
-rules are pbfhogg's to document. See `brokkr man pbfhogg`. Such a tool may
+rules are pbfhogg's to document. See `brokkr man pbfhogg`, which only a
+pbfhogg tree lists but any tree opens. Such a tool may
 leave `.NAME.registry.lock` files beside the config files it composed.
 brokkr never reads them, but one inside the checkout that Git doesn't ignore
 makes a measured run dirty like any other untracked file.
@@ -814,7 +823,7 @@ The keys:
   `install`, which follows them when it is unset. `run`, `serve` and
   `build` never read it, so `debug = true` with `install_profile =
   "release"` develops on dev and deploys release with no flag to remember.
-- **`install_feature_check`**: when `brokkr check` compiles the `install`
+- **`install_feature_check`**: when `brokkr check` compiles the selected
   packages' bins under package-mode feature unification. See
   "install_feature_check" below.
 - **`install_enabled`**: `false` in the composed config turns `brokkr
@@ -840,8 +849,8 @@ profile. Package-mode unification is how `cargo install` resolves the bins,
 without the features sibling workspace members contribute. The check runs at
 the install profile, or release for a custom one: the check runs under dev
 or release only, and the feature resolve it verifies doesn't depend on the
-profile. The key requires an explicit `install` list; without one it is a
-load error. This is the member-check phase run over the install set: a
+profile. If you set `install_feature_check`, supply a nonempty `install` or
+`install_paths` list. This is the member-check phase over the install set. A
 `[member_check]` table supersedes it, and setting both is a load error. See
 `brokkr man test-lanes member_check`.
 

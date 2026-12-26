@@ -6,6 +6,7 @@ use crate::test_runner;
 use crate::test_runner::CargoLine;
 
 use super::run::SweepPlan;
+use super::verdict::FailureSet;
 
 /// What one sweep has already shown in full, shared across its `-N`
 /// iterations: failure sets, reproduction lines and doc-only build failures.
@@ -16,7 +17,7 @@ use super::run::SweepPlan;
 #[derive(Default)]
 pub(super) struct RepeatState {
     /// Failure sets (`failure_set_key`) whose streamed block has printed.
-    pub(super) seen_failures: std::sync::Mutex<std::collections::HashSet<String>>,
+    pub(super) seen_failures: std::sync::Mutex<std::collections::HashSet<FailureSet>>,
     /// Reproduction lines already printed, so a harness failing on every
     /// iteration names its command once.
     pub(super) seen_hints: std::sync::Mutex<std::collections::HashSet<String>>,
@@ -35,10 +36,10 @@ impl RepeatState {
     }
 
     /// Record a signature; true if this is its first occurrence.
-    pub(super) fn first_sighting(&self, sig: &str) -> bool {
+    pub(super) fn first_sighting(&self, sig: &FailureSet) -> bool {
         self.seen_failures
             .lock()
-            .map(|mut s| s.insert(sig.to_owned()))
+            .map(|mut s| s.insert(sig.clone()))
             .unwrap_or(true)
     }
 

@@ -156,11 +156,20 @@ pub(super) fn lane_tail(label: &str, tail: Tail) {
 
 fn lane_tests(label: &str, observations: LaneObservations) {
     record(|metrics| {
-        let lane = metrics.lanes.entry(label.into()).or_default();
-        lane.observed = observations.completed;
-        lane.timed = observations.tests.len() as u64;
-        metrics.tests.extend(observations.tests.into_values());
+        observations.collect_into(metrics, label);
     });
+}
+
+impl LaneObservations {
+    fn collect_into(self, metrics: &mut Measurements, label: &str) {
+        let lane = metrics.lanes.entry(label.into()).or_default();
+        if self.superseded {
+            lane.expected = None;
+        }
+        lane.observed = self.completed;
+        lane.timed = self.tests.len() as u64;
+        metrics.tests.extend(self.tests.into_values());
+    }
 }
 
 /// Use Cargo's compiler-artifact freshness field, from the build output
@@ -228,6 +237,7 @@ pub(super) fn cargo(
 /// Stream ids disambiguate concurrent harnesses and recurring test names.
 #[derive(Default)]
 struct LaneObservations {
+    superseded: bool,
     started: HashMap<(u64, String), Instant>,
     tests: HashMap<(Option<String>, String, String), TestWall>,
     completed: u64,
@@ -276,7 +286,10 @@ impl LaneObservations {
                 ..
             } => (*stream, origin, event),
             JournalRecord::LaneSuperseded { .. } => {
-                *self = Self::default();
+                *self = Self {
+                    superseded: true,
+                    ..Self::default()
+                };
                 return;
             }
             _ => return,
@@ -511,5 +524,43 @@ mod tests {
             .map(|test| (test.name.as_str(), test.micros))
             .collect();
         assert_eq!(timed, [("passed", 5_000)]);
+    }
+
+    #[test]
+    fn replacement_counts_have_no_planned_denominator() {
+        let mut metrics = Measurements::default();
+        metrics.lanes.entry("suite".into()).or_default().expected = Some(1);
+        let mut seen = LaneObservations::default();
+        let now = Instant::now();
+        let finish = |name: &str| JournalRecord::Observed {
+            lane: 0,
+            stream: 1,
+            origin: StreamOrigin::Engine {
+                resolution: None,
+                unit: BinaryUnit {
+                    package_id: "pkg".into(),
+                    package: "pkg".into(),
+                    kind: "test".into(),
+                    target: "suite".into(),
+                },
+            },
+            event: ObsEvent::Finished {
+                name: name.into(),
+                result: TestResult::Ok,
+            },
+        };
+        seen.observe("suite", &finish("old"), now);
+        let replacement = JournalRecord::LaneSuperseded {
+            lane: 0,
+            reason: "changed artifacts".into(),
+        };
+        seen.observe("suite", &replacement, now);
+        for name in ["first", "second"] {
+            seen.observe("suite", &finish(name), now);
+        }
+        seen.collect_into(&mut metrics, "suite");
+        let lane = &metrics.lanes["suite"];
+        assert_eq!(lane.expected, None);
+        assert_eq!(lane.observed, 2);
     }
 }

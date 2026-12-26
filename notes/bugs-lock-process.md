@@ -18,30 +18,6 @@ cases derived from the code, not observed failures.
 
 `notes/later.md` covers the wider terminal width and escaping policy.
 
-## PRC-005 - A hangup after exec can still terminate the lock command
-
-Reported from: lock-guard.
-
-**Medium.** The lock-run contract absorbs SIGHUP once the command runs.
-In `src/output/child.rs`, `run_lock_command` calls
-`CommandSignals::before_launch`, then `spawn_exact`, then `launched`.
-Only the last call sets `ABSORB_HANGUP` in `src/shutdown.rs`. The first
-disables escalation only. In `src/process/spawn.rs` the child performs
-`execve` while the parent is still in the spawn call. The parent also
-processes the launch pipe before returning.
-
-The child can already have printed its start marker while the parent is
-descheduled. A terminal hangup delivered to the parent in this interval
-sets the ordinary shutdown request. Setting the absorption flag later
-leaves that request pending. The first supervisor poll then forwards
-SIGTERM to the group, precisely the outcome the hangup rule excludes.
-
-Make the transition coincide with the last launch admission decision.
-For example, give hangup a separate pending state and have the child
-commit launch against it through the shared gate. A deterministic test
-can pause the parent after successful exec but before spawn returns and
-model the hangup there. Also check the pre-admission cancellation case.
-
 ## PRC-011 - Queue wait accounting starts after the join
 
 Reported from: lock-guard.
@@ -79,16 +55,6 @@ page promises. The hygiene guard section also says guards reached only
 by a lane's own build are unchecked, then says preflight checks them
 without a query. `target_platform::check_cargo_guards` is the explicit
 preflight path. Both general statements need qualification.
-
-## PRC-019 - Inherited child auto-reaping breaks the supervisor's ownership assumption
-
-Reported from: process-output.
-
-**High impact under an unusual parent disposition.** The ownership contract on `pidfd::open_own`, the numeric stop paths and the exit-status contract for `run` and `lock run` all depend on an unreaped child remaining waitable. A launcher with SIGCHLD explicitly ignored can pass that disposition through exec on Linux. I found no reset in startup or the signal controller. This differs from the ordinary default disposition.
-
-A short-lived child can then disappear before the first wait, yielding ECHILD instead of its exit status. More seriously, `supervise_child_with_stdout` opens an own pidfd before any successful wait. `forward_stop` runs before the first poll, and a marker without grace can go straight to `kill_and_reap`. Even a successful nonblocking observation of a running child does not keep its number allocated after auto-reap. The special caution about inherited auto-reap in `finish_wait_failure` comes too late for those paths.
-
-Establish a waitable SIGCHLD disposition once at startup for processes that supervise children, before spawning or starting workers. Fail explicitly if that invariant cannot be established. Include the detached supervisor in the review. A fake wait backend can exercise loss of ownership before the first poll and between observation and cleanup.
 
 ## PRC-022 - The run log misses the sole final diagnostic
 
@@ -137,12 +103,6 @@ The cached helper comparison in `launch/helper.rs::install_at` reads the entire 
 Reported from: process-output.
 
 The helper's `probe` checks every write but ignores the result of closing the record and exits zero. The record grammar accepts any complete prefix ending after the identity or an environment assignment. A delayed write failure reported only on close is discarded, and a shortened record ending on a field boundary has no completeness check. Check the close result and include a required terminal field or count for the probe environment. This is a partial-I/O concern, separate from the executable digest verification.
-
-## PRC-030 - A failed capture copies its stderr to build an error it discards
-
-Reported from: process-output.
-
-`output/child.rs::collect_captured` calls `verdict` for every captured command solely to recognize interruption and wait failure. For an ordinary nonzero exit or signal it creates an owned lossy copy of all retained stderr and immediately discards that error. The caller still owns the original bytes and often formats them again. This is avoidable work on a failure path with a 128 MiB Cargo stream allowance. Match the two relevant endings directly.
 
 ## PRC-031 - Child lifecycle ownership is solved twice, in two different ways
 

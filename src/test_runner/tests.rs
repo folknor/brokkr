@@ -546,6 +546,30 @@ fn progress_cannot_erase_a_deadline_between_samples() {
 }
 
 #[test]
+fn buffered_results_check_the_budget_at_peer_exit_only_once() {
+    let mut peer = TestTracker::default();
+    peer.observe_start("late".into());
+    let started = Instant::now() - TEST_TIMEOUT;
+    peer.current.insert("late".into(), started);
+    peer.retire();
+    let exit = peer.retired_at.expect("exit");
+    assert!(peer.timed_out(TEST_TIMEOUT).is_none());
+    peer.retire();
+    peer.observe_result("late", true);
+    assert_eq!(peer.completed[0].1, exit.duration_since(started));
+    assert!(matches!(
+        peer.timed_out(TEST_TIMEOUT),
+        Some(Expiry::Watched { test, .. }) if test == "late"
+    ));
+    let mut held = TestTracker::default();
+    held.retire();
+    held.observe_start("buffered".into());
+    held.observe_result("buffered", true);
+    assert_eq!(held.completed[0].1, Duration::ZERO);
+    assert!(held.timed_out(TEST_TIMEOUT).is_none());
+}
+
+#[test]
 fn a_whole_harness_between_idle_samples_refreshes_the_gap() {
     use super::deadline::Activity;
     let now = Instant::now();
@@ -1414,7 +1438,9 @@ fn an_unexplained_exit_after_green_suites_names_itself() {
     let exits = outcome.exit_reasons();
     assert_eq!(exits.len(), 1, "{exits:?}");
     assert!(
-        exits[0].contains("killed by signal 9 though no test failed"),
+        exits[0]
+            .text
+            .contains("killed by signal 9 though no test failed"),
         "{exits:?}"
     );
 }
@@ -1454,7 +1480,9 @@ fn exit_reasons_cover_cargo_and_name_a_mid_test_suspect() {
     let exits = outcome.exit_reasons();
     assert_eq!(exits.len(), 1, "{exits:?}");
     assert!(
-        exits[0].contains("cargo's shared stream): the process exited with code 101"),
+        exits[0]
+            .text
+            .contains("cargo's shared stream): the process exited with code 101"),
         "{exits:?}"
     );
 
@@ -1475,7 +1503,7 @@ fn exit_reasons_cover_cargo_and_name_a_mid_test_suspect() {
     let exits = outcome.exit_reasons();
     assert_eq!(exits.len(), 1, "{exits:?}");
     assert!(
-        exits[0].contains("killed by signal 6 while running b"),
+        exits[0].text.contains("killed by signal 6 while running b"),
         "{exits:?}"
     );
 
@@ -1503,7 +1531,7 @@ fn exit_reasons_cover_cargo_and_name_a_mid_test_suspect() {
     }
     let exits = outcome.exit_reasons();
     assert_eq!(exits.len(), 1, "{exits:?}");
-    assert!(exits[0].contains("while running b"), "{exits:?}");
+    assert!(exits[0].text.contains("while running b"), "{exits:?}");
 }
 
 /// Within one suite the old rules hold on every stream, cargo's included.

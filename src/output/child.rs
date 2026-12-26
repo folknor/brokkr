@@ -1349,10 +1349,14 @@ fn collect_captured(
         options,
         |_| None,
     );
-    let classification = verdict(&run.ending, program, &run.stderr, Exits::SUCCESS);
-    match (&run.ending, classification) {
-        (_, IterationVerdict::Interrupted) => return Err(DevError::Interrupted),
-        (Ending::WaitFailed(_), IterationVerdict::Failed(error)) => return Err(error),
+    match &run.ending {
+        Ending::Interrupted => return Err(DevError::Interrupted),
+        Ending::WaitFailed(failure) => {
+            return Err(DevError::Wait {
+                program: program.to_owned(),
+                failure: failure.clone(),
+            });
+        }
         _ => {}
     }
     if !allow_capture_truncation {
@@ -1916,8 +1920,7 @@ pub(crate) fn run_lock_command(
     command.die_with_parent();
     signals.before_launch();
     let start = Instant::now();
-    let child = spawn::spawn_exact(console, command)?;
-    signals.launched();
+    let child = spawn::spawn_lock_command(console, command)?;
     let registration = lock.register_child(console, child.id());
     let run = supervise_child(
         console,

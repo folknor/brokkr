@@ -1157,8 +1157,8 @@ stores what it found on the child:
   serialized size for reports it keeps.
 
 The budget bounds the reports alone. Records, evidence and a report a script
-copies into `record` count separately, and nothing bounds a whole run
-against the 256 MiB a results server takes in one publication.
+copies into `record` count separately. See Destination for the remote
+request limit and which iterations brokkr keeps when a run exceeds it.
 
 The result has `hotpath_status`, the report as Lua values in `hotpath` when
 captured, and `hotpath_error` for invalid and unreadable. A returned result includes

@@ -41,6 +41,7 @@ pub(crate) fn run_json(reader: &BenchReader, prefix: &str) -> Result<String, Dev
 
 fn document(run: &StoredRun, marks: &store::MarkView) -> Value {
     let doc = &run.doc;
+    let evidence = super::build_evidence(doc);
     let hidden: Vec<Value> = hidden_by(marks, run)
         .into_iter()
         .map(|(by, origin)| {
@@ -91,6 +92,7 @@ fn document(run: &StoredRun, marks: &store::MarkView) -> Value {
         "bench": bench_name(marks, run),
         "stored_bench": doc.bench,
         "commit": doc.commit,
+        "commit_resolved": evidence.commit_resolved,
         "dirty": doc.dirty,
         "hostname": doc.hostname,
         "started_unix_ms": doc.started_unix_ms,
@@ -101,6 +103,8 @@ fn document(run: &StoredRun, marks: &store::MarkView) -> Value {
             "features": doc.build.features,
             "default_features": doc.build.default_features,
             "resolved": doc.build.resolved,
+            "artifact": evidence.artifact,
+            "artifact_synthetic": evidence.synthetic,
         },
         "outcome": doc.outcome,
         "iterations_requested": doc.iterations_requested,

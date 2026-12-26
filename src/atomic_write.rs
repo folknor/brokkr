@@ -42,12 +42,12 @@ use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::linux::net::SocketAddrExt as _;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::{SocketAddr, UnixDatagram};
+use std::os::unix::net::UnixDatagram;
 use std::path::{Component, Path, PathBuf};
 
+const PRIVATE_MODE: u32 = 0o600;
 const PER_PROCESS_STAGE_PREFIX: &str = "tmp-";
 
 /// Resolve an existing target before replacing it and carry over its mode.
@@ -161,16 +161,16 @@ pub(crate) fn replace_symlink(
     let name = stage_name(&destination.name, &per_process_suffix());
     clear_at(dir, &name)?;
     symlink_at(link, dir, &name)?;
-    let symlink = open_at(dir, &name, libc::O_PATH | libc::O_NOFOLLOW)?;
-    let meta = symlink.metadata()?;
-    if !meta.is_symlink() || !same_entry(dir, &name, &meta)? {
-        return Err(changed_stage(&destination.path.with_file_name(name)));
-    }
-    let renamed = rename_at(dir, &name, &destination.name);
-    if renamed.is_err() {
-        drop(clear_owned_at(dir, &name, &meta));
-    }
-    renamed?;
+    let symlink = pin_symlink(dir, &name, || {
+        open_at(dir, &name, libc::O_PATH | libc::O_NOFOLLOW)
+    })?;
+    let meta = process_metadata(dir, &name, &symlink, symlink.metadata())?;
+    with_cleanup(dir, &name, &meta, || {
+        if !meta.is_symlink() || !same_entry(dir, &name, &meta)? {
+            return Err(changed_stage(&destination.path.with_file_name(&name)));
+        }
+        rename_at(dir, &name, &destination.name)
+    })?;
     DirSync::sync(dir).report_if_failed(console, &destination, ConsoleSession::warn);
     Ok(())
 }
@@ -322,7 +322,7 @@ impl Destination {
     fn creation_mode(&self) -> io::Result<u32> {
         let name = stage_name(&self.name, &per_process_suffix());
         let empty = create_at(&self.dir, &name, 0o666)?;
-        let meta = empty.metadata()?;
+        let meta = process_metadata(&self.dir, &name, &empty, empty.metadata())?;
         clear_owned_at(&self.dir, &name, &meta)?;
         Ok(meta.mode() & 0o7777)
     }
@@ -336,7 +336,7 @@ pub(crate) struct Staged {
     name: OsString,
     _claim: Option<UnixDatagram>,
     file: File,
-    mode: Option<u32>,
+    mode: u32,
     committed: bool,
 }
 
@@ -357,8 +357,6 @@ enum Mode {
     Create,
     /// Exact permission bits, after writing.
     Exact(u32),
-    /// Keep the private creation permissions.
-    Private,
 }
 
 /// What the directory fsync after a publication came to.
@@ -430,7 +428,12 @@ impl Staged {
     /// Stage private brokkr state at its spelled entry.
     pub(crate) fn stable_private(console: &ConsoleSession, path: &Path) -> io::Result<Self> {
         let destination = Destination::open(path, Leaf::Replace)?;
-        Self::new(console, destination, StageName::Stable, Mode::Private)
+        Self::new(
+            console,
+            destination,
+            StageName::Stable,
+            Mode::Exact(PRIVATE_MODE),
+        )
     }
 
     fn new(
@@ -448,7 +451,7 @@ impl Staged {
             }
             StageName::PerProcess => {
                 let name = stage_name(&destination.name, &per_process_suffix());
-                let file = create_at(&destination.dir, &name, 0o600)?;
+                let file = create_at(&destination.dir, &name, PRIVATE_MODE)?;
                 (name, file, None)
             }
         };
@@ -458,7 +461,7 @@ impl Staged {
             name,
             _claim: claim,
             file,
-            mode: None,
+            mode: PRIVATE_MODE,
             committed: false,
         };
         if staged.file.metadata()?.mode() & 0o077 != 0 {
@@ -477,14 +480,13 @@ impl Staged {
                         libc::S_IFLNK => false,
                         _ => matches!(mode, Mode::Inherit),
                     });
-                Some(match existing {
+                match existing {
                     Some(st) => st.st_mode & 0o7777,
                     None => destination.creation_mode()?,
-                })
+                }
             }
-            Mode::Create => Some(destination.creation_mode()?),
-            Mode::Exact(bits) => Some(bits),
-            Mode::Private => None,
+            Mode::Create => destination.creation_mode()?,
+            Mode::Exact(bits) => bits,
         };
         Ok(staged)
     }
@@ -532,14 +534,15 @@ impl Staged {
         let path = self.path();
         // Check before changing the inode's permissions as well as after sync.
         check_stage(dir, &self.name, &meta, &path)?;
-        if let Some(mode) = self.mode
-            && mode != meta.mode() & 0o7777
-        {
+        if self.mode != meta.mode() & 0o7777 {
             self.file
-                .set_permissions(std::fs::Permissions::from_mode(mode))?;
+                .set_permissions(std::fs::Permissions::from_mode(self.mode))?;
         }
         crate::fs_sync::sync_all(&self.file)?;
-        check_stage(dir, &self.name, &meta, &path)?;
+        let published_mode = check_stage(dir, &self.name, &meta, &path)?;
+        if self.mode == PRIVATE_MODE && published_mode != PRIVATE_MODE {
+            return Err(io::Error::other("could not establish private owner access"));
+        }
         rename_at(dir, &self.name, &self.destination.name)?;
         self.committed = true;
         Ok(DirSync::sync(dir))
@@ -654,29 +657,56 @@ fn create_stable_stage(dir: &File, name: &OsStr, path: &Path) -> io::Result<(Fil
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    let file = create_exclusive_at(dir, name, 0o600).map_err(|e| match e.kind() {
+    // Reserve the claim descriptor before the exclusive open can consume
+    // the last available descriptor.
+    let claim = UnixDatagram::unbound()?;
+    let file = create_exclusive_at(dir, name, PRIVATE_MODE).map_err(|e| match e.kind() {
         io::ErrorKind::AlreadyExists => busy_stage(path),
         _ => e,
     })?;
     let meta = file.metadata()?;
-    let claim = claim_stable_stage(&meta, path)?;
-    // A contender can reclaim a newly created entry before its creator binds
-    // the claim. Verify the name after binding, before returning the file.
-    if !same_entry(dir, name, &meta)? {
-        return Err(busy_stage(path));
-    }
+    bind_claim(&claim, &meta, path)?;
+    // Only the successful claimant can clean up a stable name.
+    with_cleanup(dir, name, &meta, || {
+        if !same_entry(dir, name, &meta)? {
+            return Err(busy_stage(path));
+        }
+        Ok(())
+    })?;
     Ok((file, claim))
 }
 
 fn claim_stable_stage(meta: &std::fs::Metadata, path: &Path) -> io::Result<UnixDatagram> {
+    let claim = UnixDatagram::unbound()?;
+    bind_claim(&claim, meta, path)?;
+    Ok(claim)
+}
+
+fn bind_claim(claim: &UnixDatagram, meta: &std::fs::Metadata, path: &Path) -> io::Result<()> {
     // The kernel releases an abstract address on close, including on process
     // exit. Key by inode so aliases of a directory or stage contend together.
     let name = format!("brokkr-atomic-stage-{:x}-{:x}", meta.dev(), meta.ino());
-    let address = SocketAddr::from_abstract_name(name)?;
-    UnixDatagram::bind_addr(&address).map_err(|e| match e.kind() {
-        io::ErrorKind::AddrInUse => busy_stage(path),
-        _ => e,
-    })
+    // SAFETY: zero initializes the abstract namespace prefix and padding.
+    let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    address.sun_family = libc::sa_family_t::try_from(libc::AF_UNIX).map_err(io::Error::other)?;
+    for (slot, byte) in address.sun_path[1..].iter_mut().zip(name.bytes()) {
+        *slot = libc::c_char::from_ne_bytes([byte]);
+    }
+    let len = libc::socklen_t::try_from(
+        std::mem::offset_of!(libc::sockaddr_un, sun_path) + 1 + name.len(),
+    )
+    .map_err(io::Error::other)?;
+    // SAFETY: the two hexadecimal u64s and prefix fit Linux's 108-byte
+    // sun_path. Bind borrows the initialized address and the live socket.
+    let result = unsafe { libc::bind(claim.as_raw_fd(), std::ptr::from_ref(&address).cast(), len) };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() == io::ErrorKind::AddrInUse {
+        return Err(busy_stage(path));
+    }
+    Err(error)
 }
 
 fn busy_stage(path: &Path) -> io::Error {
@@ -756,6 +786,49 @@ fn clear_at(dir: &File, name: &OsStr) -> std::io::Result<()> {
     Ok(())
 }
 
+fn pin_symlink(
+    dir: &File,
+    name: &OsStr,
+    open: impl FnOnce() -> io::Result<File>,
+) -> io::Result<File> {
+    open().inspect_err(|_| cleanup_unpinned_symlink(dir, name))
+}
+
+// Per-process names exclude competing creators. If descriptor acquisition
+// fails, try to identify the new entry without another descriptor.
+// Stable names cannot use this fallback because another writer can claim them.
+fn cleanup_unpinned_symlink(dir: &File, name: &OsStr) {
+    if let Ok(st) = stat_at(dir, name)
+        && st.st_mode & libc::S_IFMT == libc::S_IFLNK
+        && let Ok(current) = stat_at(dir, name)
+        && (current.st_dev, current.st_ino) == (st.st_dev, st.st_ino)
+    {
+        drop(clear_at(dir, name));
+    }
+}
+
+fn process_metadata(
+    dir: &File,
+    name: &OsStr,
+    file: &File,
+    result: io::Result<std::fs::Metadata>,
+) -> io::Result<std::fs::Metadata> {
+    result.inspect_err(|_| {
+        if let Ok(meta) = file.metadata() {
+            drop(clear_owned_at(dir, name, &meta));
+        }
+    })
+}
+
+fn with_cleanup<T>(
+    dir: &File,
+    name: &OsStr,
+    meta: &std::fs::Metadata,
+    operation: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    operation().inspect_err(|_| drop(clear_owned_at(dir, name, meta)))
+}
+
 fn same_entry(dir: &File, name: &OsStr, meta: &std::fs::Metadata) -> io::Result<bool> {
     match stat_at(dir, name) {
         Ok(at_name) => Ok((at_name.st_dev, at_name.st_ino) == (meta.dev(), meta.ino())),
@@ -826,7 +899,7 @@ fn changed_stage(path: &Path) -> io::Error {
     ))
 }
 
-fn check_stage(dir: &File, name: &OsStr, meta: &std::fs::Metadata, path: &Path) -> io::Result<()> {
+fn check_stage(dir: &File, name: &OsStr, meta: &std::fs::Metadata, path: &Path) -> io::Result<u32> {
     let st = match stat_at(dir, name) {
         Ok(st) => st,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(changed_stage(path)),
@@ -841,7 +914,7 @@ fn check_stage(dir: &File, name: &OsStr, meta: &std::fs::Metadata, path: &Path) 
             crate::output::path(path)
         )));
     }
-    Ok(())
+    Ok(st.st_mode & 0o7777)
 }
 
 #[cfg(test)]
@@ -959,6 +1032,117 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "two");
         assert_eq!(std::fs::read_to_string(&other).unwrap(), "theirs");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn private_publications_reopen_after_owner_bits_were_masked() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let console = &crate::output::ConsoleSession::new();
+        let dir = crate::test_scratch::SCRATCH.dir("atomic_write", "private_reopen");
+        for bits in [0o400, 0o200, 0] {
+            let path = dir.join(format!("entry-{bits:o}"));
+            let mut stage = Staged::stable_private(console, &path).unwrap();
+            // Reproduce the effective creation mode without changing the
+            // process-wide umask of concurrent tests.
+            stage
+                .file()
+                .set_permissions(std::fs::Permissions::from_mode(bits))
+                .unwrap();
+            stage.file().write_all(b"pending").unwrap();
+            if bits == 0o200 {
+                stage.commit_durable().unwrap();
+            } else {
+                stage.commit().unwrap();
+            }
+            assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o7777, 0o600);
+            assert_eq!(std::fs::read(&path).unwrap(), b"pending");
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn probe_cleanup_after_metadata_failure_preserves_a_substitute() {
+        let root = crate::test_scratch::SCRATCH.dir("atomic_write", "probe_cleanup");
+        let dir = super::open_dir(&root).unwrap();
+        let name = std::ffi::OsStr::new("probe");
+        let path = root.join(name);
+        let probe = super::create_at(&dir, name, 0o666).unwrap();
+        let fail = || Err(std::io::Error::other("probe failed"));
+        assert!(super::process_metadata(&dir, name, &probe, fail()).is_err());
+        assert!(!path.exists());
+        let probe = super::create_at(&dir, name, 0o666).unwrap();
+        super::clear_at(&dir, name).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        let failure = super::process_metadata(&dir, name, &probe, fail());
+        assert!(failure.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+    }
+
+    #[test]
+    fn failed_symlink_pin_and_later_errors_clean_only_the_owned_entry() {
+        let root = crate::test_scratch::SCRATCH.dir("atomic_write", "link_cleanup");
+        let dir = super::open_dir(&root).unwrap();
+        let name = std::ffi::OsStr::new("stage");
+        let path = root.join(name);
+        symlink("missing", &path).unwrap();
+        let error = super::pin_symlink(&dir, name, || {
+            Err(std::io::Error::from_raw_os_error(libc::EMFILE))
+        })
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
+        assert_eq!(
+            std::fs::symlink_metadata(&path).unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+
+        for substitute in [false, true] {
+            symlink("original", &path).unwrap();
+            let file = super::open_at(&dir, name, libc::O_PATH | libc::O_NOFOLLOW).unwrap();
+            let meta = file.metadata().unwrap();
+            let result = super::with_cleanup(&dir, name, &meta, || {
+                if substitute {
+                    super::clear_at(&dir, name)?;
+                    symlink("replacement", &path)?;
+                }
+                Err::<(), _>(std::io::Error::other("identity lookup failed"))
+            });
+            assert!(result.is_err());
+            if substitute {
+                assert_eq!(
+                    std::fs::read_link(&path).unwrap(),
+                    std::path::Path::new("replacement")
+                );
+            } else {
+                assert!(std::fs::symlink_metadata(&path).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_second_bind_preserves_the_claimants_entry() {
+        let root = crate::test_scratch::SCRATCH.dir("atomic_write", "bind_race");
+        let dir = super::open_dir(&root).unwrap();
+        let name = std::ffi::OsStr::new(".target.partial");
+        let path = root.join(name);
+        let mut file = super::create_exclusive_at(&dir, name, super::PRIVATE_MODE).unwrap();
+        let meta = file.metadata().unwrap();
+        let claim = super::claim_stable_stage(&meta, &path).unwrap();
+        let loser = super::UnixDatagram::unbound().unwrap();
+        let error = super::bind_claim(&loser, &meta, &path).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::WouldBlock);
+        file.write_all(b"owned").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"owned");
+        let failure = super::with_cleanup(&dir, name, &meta, || {
+            Err::<(), _>(std::io::Error::other("verification failed"))
+        });
+        assert!(failure.is_err());
+        assert!(!path.exists());
+        drop(claim);
     }
 
     #[test]

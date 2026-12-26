@@ -38,30 +38,6 @@ Reported from: deps-visual.
 
 `reference/output.md` explicitly lists the JSON form for checked delivery. The broader command documentation overpromises. Give audit text a fallible tagged writer or specify the narrower guarantee consistently. Test both forms against a failing writer.
 
-## VIS-014 - Prepared HTML can retain remote images and corrupt CSS
-
-Reported from: deps-visual.
-
-**Medium.** The prepare contract promises self-contained placeholders, removal of external background images, and preservation of author font priority. In `scripts/litehtml-prepare/prepare.js`:
-
-- `cmdPrepare` skips an img with only `srcset="https://example.org/banner.png 1x"` before the srcset removal. The same happens with a relative fallback src and remote srcset. The browser can still fetch and render the remote image. Uppercase HTTPS and surrounding URL whitespace also miss the literal prefix tests.
-- `stripBackgroundImages` matches one url immediately after the property name. A valid `background-image: linear-gradient(red,blue), url(https://example.org/a.png)` survives intact. In inline CSS a quoted URL containing a closing parenthesis can instead be cut in the middle.
-- `rewriteFontFamilies` matches declaration-like text inside strings. In `.x::before { content: "font-family: Arial"; }` it consumes the closing quote and corrupts the rule. A valid `font-family: Arial ! important` loses its priority. The same pattern can rewrite part of a custom property name.
-
-Handle responsive image candidates before early returns. Use CSS tokens and declaration boundaries for the style rewrites, with strings, comments, nested functions and priority preserved. Add offline cases that inspect the resulting attributes and parsed CSS.
-
-## VIS-015 - Pretty printing adds whitespace around inline comments
-
-Reported from: deps-visual.
-
-**Medium.** `serializeChildren` treats comments as block boundaries. Given `<p><span>A</span><!--marker--><span>B</span></p>`, the original displays AB. The comment makes `isAllInlineContent` false, so the printer puts each span and the comment on separate indented lines. The result displays A B under ordinary whitespace collapse. Both prepare and extraction call this printer. Preserve comments within inline runs and compare the intervening text nodes after reparsing.
-
-## VIS-016 - Outline filtering drops visible elements
-
-Reported from: deps-visual.
-
-Separately, `isHiddenElement` accepts any max-height starting with zero. A visible container with `max-height:0.9em; overflow:hidden` loses its entire subtree from `outline --full --selectors`, including a nested section. The display test also treats `--display:none` as a real display declaration. Match complete property names and values before pruning descendants.
-
 ## VIS-017 - env reports the config root's Git revision
 
 Reported from: deps-visual.

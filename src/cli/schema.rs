@@ -26,7 +26,7 @@ brokkr_policy::declare! {
         /// `brokkr outline --depth` when the flag is absent; clap renders it in the
         /// help text, so the doc comment does not repeat it.
         const DEFAULT_OUTLINE_DEPTH: Count(usize) = 4;
-        "Litehtml outline depth" => "litehtml outline --depth";
+        "Litehtml outline depth" => "outline --depth";
         const DEFAULT_RESULTS_LIMIT: Count(usize) = 20;
         "Results listing count" => "results -n";
         const DEFAULT_HISTORY_LIMIT: Count(usize) = 25;
@@ -239,9 +239,9 @@ In depth: `brokkr man clippy`."
     /// Read the bundled documentation (`brokkr man` lists the topics).
     ///
     /// The `docs/**.md` files are compiled into the binary and rendered to the
-    /// terminal. Topics are filtered by the detected project, except the
-    /// project-agnostic topics (such as check, clean, crit, config and
-    /// measure), which are listed everywhere. A long topic lists its
+    /// terminal. The list leaves out other projects' topics, and project-agnostic
+    /// ones (such as check, clean, crit, config and measure) are listed
+    /// everywhere. Every topic opens by name in any tree. A long topic lists its
     /// sections instead of dumping the file: `brokkr man conventions script_check`
     /// reads one, `--full` reads the lot.
     #[command(display_order = 0)]
@@ -750,6 +750,7 @@ pub(crate) struct ClippyCmd {
 
     /// Extra env var KEY=VALUE (repeatable, non-empty KEY). Overrides the
     /// merged `[[check]]` env (ad-hoc) or the entry env (`--sweep`).
+    /// Only the first equals sign separates KEY from VALUE.
     #[arg(long, value_parser = validate_env_kv)]
     pub(crate) env: Vec<String>,
 }
@@ -1240,7 +1241,7 @@ pub(crate) struct ResultsCmd {
     pub(crate) command: Option<String>,
 
     /// Filter by captured env var KEY=VALUE (multiple allowed, AND
-    /// semantics). Keys are bare env var names, e.g.
+    /// semantics). VALUE may contain equals signs. Keys are bare env var names, e.g.
     /// `--env PBFHOGG_USE_NEW_PATH=1`. Runs without the key are excluded -
     /// use an explicit baseline value (e.g. `=0`) on the off runs rather
     /// than relying on absence.
@@ -1742,7 +1743,8 @@ pub(crate) struct TestCmd {
     /// it matches, and each runs as its own process with libtest
     /// `--exact`, so the process is the unit of one test. Note it bounds
     /// that whole process - startup, the test, teardown - not the test
-    /// body alone.
+    /// body alone. If any eligible sweep is doc-only, brokkr refuses
+    /// --timeout before building. Use --sweep to select a non-doc sweep.
     #[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u64).range(1..=crate::test_runner::ceilings::MAX_TEST_TIMEOUT.as_secs()))]
     pub(crate) timeout: Option<u64>,
     /// Run only the named sweep from the resolved `default_profile`
@@ -1753,7 +1755,7 @@ pub(crate) struct TestCmd {
     /// After the run, print every test that ran in descending order by
     /// wall-clock time, as `brokkr check --timings` does. Build time is
     /// excluded - timing starts when libtest emits the per-test start
-    /// marker. Doctests are not timed.
+    /// marker. This includes doctests when rustdoc reports start and result events.
     #[arg(long)]
     pub(crate) timings: bool,
 }

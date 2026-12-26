@@ -151,6 +151,41 @@ fn write_script_policies(out: &mut impl Write, owner: &str, json: &'static str) 
 #[cfg(test)]
 mod tests {
     #[test]
+    fn cli_overrides_name_real_options() {
+        use clap::CommandFactory;
+
+        let root = crate::cli::Cli::command();
+        for policy in super::CATALOGUES.iter().copied().flatten() {
+            let Some(option) = policy.override_option else {
+                continue;
+            };
+            // A policy can also offer a config key alongside the command.
+            for alternative in option.split(" or ") {
+                let words = alternative.split_whitespace();
+                let Some(flag) = words.clone().find(|word| word.starts_with('-')) else {
+                    continue;
+                };
+                let mut command = &root;
+                for name in words.take_while(|word| *word != flag) {
+                    if name != "brokkr" {
+                        command = command
+                            .find_subcommand(name)
+                            .unwrap_or_else(|| panic!("unknown command in {alternative}"));
+                    }
+                }
+                let exists = command.get_arguments().any(|arg| {
+                    arg.get_long()
+                        .is_some_and(|long| flag.strip_prefix("--") == Some(long))
+                        || arg
+                            .get_short()
+                            .is_some_and(|short| flag == format!("-{short}"))
+                });
+                assert!(exists, "unknown option in {alternative}");
+            }
+        }
+    }
+
+    #[test]
     fn reference_index_matches_catalogues() {
         let reference = include_str!("../reference/check-internals.md");
         let (_, generated) = reference

@@ -54,7 +54,7 @@ impl ProjectConfig {
                 // Raw values, even non-tables, stay visible through config()
                 // and from paths. The warning is the only action on this key.
                 if value.is_some() {
-                    console.warn(warning);
+                    console.startup_warn(warning);
                 }
                 Ok(Self::Generic)
             }

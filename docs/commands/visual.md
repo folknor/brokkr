@@ -23,6 +23,8 @@ left by an interrupted write.
 
 For project-specific fixture conventions, the prepare pipeline and each
 project's config block, see `brokkr man litehtml` and `brokkr man sluggrs`.
+Bare `brokkr man` lists each only in its own project, but both open by name
+in either tree.
 
 ## visual
 
@@ -415,6 +417,9 @@ for inline SVGs.
 The prepared fixture should lay out like the raw email, so `prepare` follows
 these fidelity rules:
 
+- It drops `srcset` even when an image lacks `src` or uses a relative path.
+  It replaces a whole `background-image` value if any layer uses an external
+  URL. It keeps data URLs when all layers use local data or gradients.
 - It never overwrites author `width` and `height` attributes. The fetched
   natural size fills in only when the author provided neither, since the
   placeholder PNG itself has the natural size.
@@ -423,9 +428,14 @@ these fidelity rules:
 - It rewrites every author `font-family` declaration to `'ahem'`, keeping
   `!important`, and removes author `@font-face` rules, rather than fighting
   the cascade with a zero-specificity universal rule.
-- The pretty-printer keeps runs of inline siblings verbatim on one line
-  regardless of length, so it can't invent or drop whitespace between inline
-  elements. It also preserves script and style text after CSS rewriting.
+- In a stylesheet or `style` attribute that doesn't parse, such as one
+  wrapped in `<!-- -->`, it matches `font-family`, `url()` backgrounds and
+  the `background-color` of a bare `img` rule by pattern instead, and says so
+  on stderr. It leaves layered backgrounds there
+  as they are.
+- The pretty-printer keeps runs of inline siblings and comments verbatim
+  on one line regardless of length. It also preserves script and style text
+  after CSS rewriting.
 
 The manual `scripts/litehtml-prepare/smoke.js` helper exercises these rules
 offline (`node scripts/litehtml-prepare/smoke.js`) once that package's
@@ -464,3 +474,6 @@ suggested CSS selectors for `html-extract`. `--depth` limits ordinary rows.
 Deeper sections still appear, with their selectors when you pass
 `--selectors`. The outline goes to stdout and operator messages go to stderr.
 The command fails if writing or flushing the outline fails.
+
+Brokkr skips subtrees with inline `display: none` or a zero `max-height`
+and `overflow: hidden`. Fractional heights such as `0.9em` stay visible.
