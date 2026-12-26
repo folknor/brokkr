@@ -765,6 +765,8 @@ The audit prints each finding as a warning:
 - Gate-only `[member_check]`, `[bin] install_feature_check`,
   `[[fixture_lint]]`, `[[lint_sweep]]` and user-wide `[[script_check]]`
   entries when no `[test.profiles]` entry certifies `complete`.
+- A `test_exclude_packages` entry in any `[[check]]` sweep that matches no
+  workspace member.
 - Every `[[dependency_rule]]` `from` name that isn't a workspace package,
   every `from_paths` glob that selects no member, and every `except` name
   that `from` and `from_paths` don't select, and every root of a `sweep` rule

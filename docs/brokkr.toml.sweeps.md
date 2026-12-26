@@ -119,8 +119,9 @@ spell one package differently count as two builds, so a `doc_only` entry stands
 in for a lane only when both spell their packages alike.
 
 An entry in `packages` that selects nothing is cargo's error. For
-`test_exclude_packages` cargo only warns, and the package you meant to leave
-out is tested.
+`test_exclude_packages`, cargo only warns and the tests can run. A passing
+check can hide that warning. Run `brokkr check --audit` to find each
+exclusion that matches no workspace member.
 
 ### features
 

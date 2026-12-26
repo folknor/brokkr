@@ -846,17 +846,7 @@ pub(crate) fn cmd_check_audit(
     ));
     report_unreachable_gate_entries(plan_inputs, &mut findings);
     let packages = audit_branch(&mut findings, "package selectors", || {
-        workspace_selector_findings(
-            console,
-            root,
-            a.dependency_rules,
-            &crate::dependency_rules::SweepScopes::new(
-                plan_inputs.check_entries,
-                plan_inputs.lint_sweeps,
-            ),
-            plan_inputs.quarantine,
-            policy_block,
-        )
+        workspace_selector_findings(console, plan_inputs, a.dependency_rules, policy_block)
     })?;
     findings.extend(packages.into_iter().flatten());
     findings.extend(absent_allow_exact_paths(root, a.lints));
@@ -1259,21 +1249,23 @@ fn report_unreachable_gate_entries(i: &PlanInputs<'_>, findings: &mut Vec<String
     }
 }
 
-/// Package selectors that name no workspace package: every
-/// `[[dependency_rule]]` `from` and `except` the dependency-rules phase would
-/// refuse, and every `[[quarantine]] package` - which, naming no member,
-/// can justify no pair. Reads one `cargo metadata --no-deps`, only when some
-/// selector needs it. A resolved rule's roots are judged against its sweep's
-/// packages here too, without asking cargo for the graph.
+/// Judge rule roots, quarantine package names and test exclusions against
+/// one workspace snapshot. A rule's sweep scope needs no dependency graph.
 fn workspace_selector_findings(
     console: &ConsoleSession,
-    root: &Path,
+    inputs: &PlanInputs<'_>,
     rules: &[DependencyRule],
-    scopes: &crate::dependency_rules::SweepScopes,
-    quarantine: &[QuarantineEntry],
     policy_block: Option<&str>,
 ) -> Result<Vec<String>, DevError> {
-    if rules.is_empty() && quarantine.iter().all(|q| q.package.is_none()) {
+    let mut exclusions = inputs
+        .check_entries
+        .iter()
+        .filter(|entry| !entry.test_exclude_packages.is_empty())
+        .peekable();
+    if rules.is_empty()
+        && inputs.quarantine.iter().all(|q| q.package.is_none())
+        && exclusions.peek().is_none()
+    {
         return Ok(Vec::new());
     }
     if let Some(reason) = policy_block {
@@ -1281,24 +1273,38 @@ fn workspace_selector_findings(
     }
     let metadata = crate::cargo::metadata::load(
         console,
-        root,
+        inputs.project_root,
         crate::cargo::metadata::Query::workspace(),
         &[],
         None,
     )?;
-    let mut out = crate::dependency_rules::selector_findings(&metadata, rules, scopes);
+    let scopes =
+        crate::dependency_rules::SweepScopes::new(inputs.check_entries, inputs.lint_sweeps);
+    let mut out = crate::dependency_rules::selector_findings(&metadata, rules, &scopes);
     let members: std::collections::BTreeSet<&str> = metadata
         .packages
         .iter()
         .filter(|p| metadata.is_member(&p.id))
         .map(|p| p.name.as_str())
         .collect();
-    for q in quarantine {
+    for q in inputs.quarantine {
         if let Some(pkg) = q.package.as_deref().filter(|p| !members.contains(p)) {
             out.push(format!(
                 "[[quarantine]] {} (issue {}): package {pkg:?} is not a workspace package, so the entry justifies nothing",
                 q.pattern.as_deref().unwrap_or("?"),
                 q.issue
+            ));
+        }
+    }
+    let workspace = crate::cargo::packages::WorkspaceMembers::of(&metadata);
+    for entry in exclusions {
+        for operand in workspace
+            .matching_any(&entry.test_exclude_packages)
+            .unmatched
+        {
+            out.push(format!(
+                "[[check]] {:?}: test_exclude_packages entry {operand:?} matches no workspace member",
+                entry.name
             ));
         }
     }
@@ -2215,6 +2221,21 @@ mod replan_tests {
 
     fn tested<'a>(plan: &'a CheckPlan<'_>) -> Vec<&'a str> {
         labels(&plan.tests.sweeps)
+    }
+
+    #[test]
+    fn audit_checks_test_exclusions_even_without_rules_or_quarantine() {
+        let ws = Workspace::new("audit-exclusions", &[("foo", false)]);
+        let cfg = complete(&["default"]);
+        let mut entries = [entry("default", &[])];
+        entries[0].test_exclude_packages = ["foo@0.1", "fo*", "foo@1", "gone-*"]
+            .map(String::from)
+            .to_vec();
+        let i = inputs(&ws, &entries, &cfg);
+        let found = workspace_selector_findings(&ConsoleSession::new(), &i, &[], None).unwrap();
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(found[0].contains("default") && found[0].contains("foo@1"));
+        assert!(found[1].contains("gone-*"));
     }
 
     #[test]
