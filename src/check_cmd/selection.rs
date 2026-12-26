@@ -1137,11 +1137,13 @@ impl SelectionPhase {
 pub(crate) enum Resolutions {
     /// One resolution over the whole selection.
     Combined,
-    /// One resolution per package (`feature_unification = "package"`):
+    /// One resolution per operand (`feature_unification = "package"`):
     /// a batched multi-`-p` run resolves a graph none of them install
     /// under. Always EQUAL to the selection's operand list - same set,
     /// same order, no duplicates - so a configured glob is one resolution
-    /// over every member it selects.
+    /// over every member it selects. That is accepted and documented, not
+    /// an oversight: splitting the glob would change what a passing config
+    /// runs, and a config that names its packages gets the split.
     PerPackage(Vec<String>),
 }
 

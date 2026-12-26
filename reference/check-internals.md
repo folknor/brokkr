@@ -317,9 +317,13 @@ Each lane entry records three facts:
   the selection spells the package flags.
 - **Resolutions**: one combined resolution, or one per package operand under
   `feature_unification = "package"`. Package mode always yields exactly the
-  selection's operands, in order, each once. Package mode over a selection
-  that names no packages is a configuration error raised before anything runs
-  (no `--json` trailer). brokkr never repairs it into one unscoped resolution.
+  selection's operands, in order, each once. A configured glob is therefore one
+  resolution over several members. That is accepted: splitting it would change
+  what a config that passes today runs, and naming the packages gives the split.
+  The test lanes page says what the shared resolution costs. Package mode over a
+  selection that names no packages is a configuration error raised before
+  anything runs (no `--json` trailer). brokkr never repairs it into one unscoped
+  resolution.
 - **Disposition**: *eligible* (an attempt); *excluded* (the rules admit none
   of the `-p` packages); *deduped* onto an earlier eligible sweep of the same
   phase; *not applicable* (rustdoc's `doc_only` doctest carriers); or

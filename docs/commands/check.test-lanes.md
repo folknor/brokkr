@@ -959,10 +959,16 @@ are different questions, and only the first could be derived.
 
 `feature_unification = "package"` has these consequences:
 
-- **One cargo invocation per package**, never a batched multi-`-p`, for the
-  same measured reason as the member_check phase (see "member_check"). This
-  applies to clippy, the prebuild, the test run, the parallel fan-out and the
-  `prepare` phase's enumeration alike.
+- **One cargo invocation per `packages` entry**, never a batched multi-`-p`,
+  for the same measured reason as the member_check phase (see
+  "member_check"). This applies to clippy, the prebuild, the test run, the
+  parallel fan-out and the `prepare` phase's enumeration alike.
+- **A glob in `packages` is one entry**, so the members it matches share an
+  invocation. That invocation can fail with the type errors "member_check"
+  describes, on code that is fine. A parallel or isolated lane can also leave
+  out a configured target whose manifest sets `test = false`. List the packages
+  by name to give each its own invocation. A glob you pass with `-p` is split
+  into one invocation per member.
 - **Its own target dir** (`TARGET/.brokkr-targets/.unify-package[-v1-sweep-HASH]`). A
   different resolution re-fingerprints units and would otherwise rebuild
   against every ordinary sweep on every run, in both directions. The lane's

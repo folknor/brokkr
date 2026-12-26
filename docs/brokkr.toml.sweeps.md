@@ -225,7 +225,9 @@ eligible whole-workspace fan-out to `workspace`.
 
 `"package"` is the `cargo install` boundary and the only mode that catches a
 crate depending on features a sibling member donates. It requires a
-non-empty `packages` and resolves one cargo invocation per package. It
+non-empty `packages` and resolves one cargo invocation per entry in it. List
+each package by name: a glob is one entry, so its members share an invocation
+(see `brokkr man test-lanes feature-unification-package-mode`). The mode
 auto-isolates the sweep into `target/.brokkr-targets/.unify-package` (with a
 `-v1-sweep-HASH` suffix for a sweep with `rustflags`), for the same
 fingerprint reason as `rustflags`.
