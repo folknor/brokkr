@@ -97,7 +97,7 @@ pub(crate) fn recover_fenced(
         .collect()
 }
 
-fn aside_name(name: &str) -> PathBuf {
+pub(crate) fn aside_name(name: &str) -> PathBuf {
     PathBuf::from(format!("{name}{SUFFIX}"))
 }
 
@@ -187,6 +187,11 @@ pub struct DisabledToolchain {
 }
 
 impl DisabledToolchain {
+    /// The pins this guard moved or adopted, by their own names.
+    pub(crate) fn moved(&self) -> &[&'static str] {
+        &self.moved
+    }
+
     /// Move any toolchain file in the reserved checkout `dir` aside,
     /// returning a guard that restores it on drop. `dir` is the code tree
     /// where cargo runs (the build root).

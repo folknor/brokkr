@@ -49,8 +49,15 @@
 //! hand-typed cargo) can see them; a read-only checkout refuses at
 //! activation.
 //!
+//! What judges the project's own files reads through the edits instead
+//! ([`View`]), and a repair of a Cargo config that has a filtered copy
+//! installed goes through [`begin_repair`].
+//!
 //! [`restore_active_hold`] is the watchdog backstop's restore of every
 //! reserved directory.
+
+mod view;
+pub(crate) use view::{Edit, View};
 
 use crate::output::ConsoleSession;
 brokkr_policy::declare! {
@@ -112,21 +119,26 @@ fn take_over(budget: std::time::Duration) -> Option<Fence> {
     Some(guard)
 }
 
-/// One live reservation: the descriptors its edits act through.
+/// One live reservation: the descriptors its edits act through, the flags
+/// stripped from its Cargo config, and the edits it made. A name that merely
+/// looks edited is somebody else's.
 struct Entry {
     token: u64,
     path: PathBuf,
     checkout: Arc<Directory>,
     cargo: Option<Arc<Directory>>,
+    strip: Vec<cargo_config_strip::StripSpec>,
+    pins: Vec<&'static str>,
+    config: Option<&'static str>,
     ids: Vec<(u64, u64)>,
 }
 
 /// The reservations of this process. Lock order: this table before the
 /// fence, never the reverse. A foreground thread takes the table only to
-/// claim or release, holding no fence; the watchdog holds the table across
-/// its takeover and restore, so a release (which comes before the hold's
-/// descriptor closes) waits for it, and the watchdog never mutates after the
-/// flock is gone.
+/// claim, release, record edits or copy entries out, holding no fence; the
+/// watchdog holds the table across its takeover and restore, so a release
+/// (which comes before the hold's descriptor closes) waits for it, and the
+/// watchdog never mutates after the flock is gone.
 static TABLE: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(0);
 
@@ -143,7 +155,7 @@ struct Reservation {
 }
 
 impl Reservation {
-    fn claim(dir: &Path) -> Result<Self, DevError> {
+    fn claim(dir: &Path, strip: &[cargo_config_strip::StripSpec]) -> Result<Self, DevError> {
         let inspect = |path: &Path, error: io::Error| {
             DevError::Io(io::Error::new(
                 error.kind(),
@@ -177,6 +189,9 @@ impl Reservation {
             path: dir.to_owned(),
             checkout: Arc::clone(&checkout),
             cargo: cargo.clone(),
+            strip: strip.to_vec(),
+            pins: Vec::new(),
+            config: None,
             ids,
         });
         Ok(Self {
@@ -209,11 +224,55 @@ pub(crate) fn is_reserved(checkout: &Path) -> bool {
 /// reuse, under a reservation, so a live edit of the same directory is
 /// refused rather than undone.
 pub(crate) fn recover_checkout(_: HoldAuthority, dir: &Path) -> Result<(), DevError> {
-    let reservation = Reservation::claim(dir)?;
+    let reservation = Reservation::claim(dir, &[])?;
     if let Some(cargo) = &reservation.cargo {
         cargo_config_strip::recover_at(cargo)?;
     }
     Ok(())
+}
+
+/// Prepare for rewriting the file with this identity in place, from `before`
+/// to `after`. Where a filtered copy of it is installed, a copy filtered from
+/// `after` is put in its place first, so Cargo reads what the repair leaves
+/// and the copy verifies whether the repair completes or not. An error means
+/// the file must not be rewritten.
+///
+/// Hold the returned fence until the rewrite is over: the watchdog must not
+/// restore the config halfway through. `None` for a file no copy depends on.
+pub(crate) fn begin_repair(
+    console: &ConsoleSession,
+    file: (u64, u64),
+    before: &[u8],
+    after: &str,
+) -> Result<Option<Fence>, DevError> {
+    let configs: Vec<_> = table()
+        .iter()
+        .filter_map(|entry| {
+            let cargo = Arc::clone(entry.cargo.as_ref()?);
+            Some((cargo, entry.strip.clone(), entry.config))
+        })
+        .collect();
+    if configs.is_empty() {
+        return Ok(None);
+    }
+    let Some(fence) = fence() else {
+        return Err(DevError::Interrupted);
+    };
+    // Hard links can make one file the config of several directories. Every
+    // copy has to be replaceable before the first one is.
+    let mut plans = Vec::new();
+    for (dir, strip, installed) in &configs {
+        plans.extend(cargo_config_strip::plan_repair(
+            dir, strip, *installed, file, before, after,
+        )?);
+    }
+    if plans.is_empty() {
+        return Ok(None);
+    }
+    for plan in plans {
+        plan.publish(console, &fence)?;
+    }
+    Ok(Some(fence))
 }
 
 /// The edits a project's config asks for.
@@ -332,7 +391,7 @@ impl HeldTree {
         dir: &Path,
         policy: &TreePolicy,
     ) -> Result<Self, DevError> {
-        let reservation = Reservation::claim(dir)?;
+        let reservation = Reservation::claim(dir, &policy.strip_rustflags)?;
         if let Some(cargo) = &reservation.cargo {
             cargo_config_strip::recover_at(cargo)?;
         }
@@ -355,7 +414,22 @@ impl HeldTree {
             held.reservation.cargo.as_ref(),
             &policy.strip_rustflags,
         )?;
+        held.record();
         Ok(held)
+    }
+
+    /// Tell [`View`] and [`begin_repair`] which edits are this hold's.
+    fn record(&self) {
+        if let Some(entry) = table()
+            .iter_mut()
+            .find(|entry| entry.token == self.reservation.token)
+        {
+            entry.pins = self
+                .toolchain
+                .as_ref()
+                .map_or_else(Vec::new, |pins| pins.moved().to_vec());
+            entry.config = self.cargo.as_ref().and_then(Installed::base);
+        }
     }
 }
 

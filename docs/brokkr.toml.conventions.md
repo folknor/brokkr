@@ -121,6 +121,9 @@ hard links. When brokkr needs to reread a file, it checks for changes
 against its earlier observation. A successful gremlin repair updates the
 observation for later scans.
 
+A toolchain pin or Cargo config that brokkr itself edits for the run is
+scanned as the project has it (see `brokkr man config disable_toolchain`).
+
 The selectors and what each does:
 
 | Selector | Effect |

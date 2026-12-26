@@ -218,7 +218,9 @@ fn pending(path: &Path, error: &io::Error) -> io::Error {
     io::Error::other(format!("{error}. Repair backup at {}", output::path(path)))
 }
 
-pub(super) fn recover(path: &Path) -> io::Result<()> {
+/// Finish or undo an interrupted repair of the file `path` names now. `Ok`
+/// also when there is nothing to recover. An error names the backup.
+pub(crate) fn recover(path: &Path) -> io::Result<()> {
     let meta = match fs::metadata(path) {
         Ok(meta) if meta.is_file() => meta,
         Ok(_) => return Ok(()),
@@ -527,5 +529,90 @@ mod tests {
         assert!(tree.verify_prose(console).is_err());
         assert!(recover(&path).is_err());
         fs::remove_file(backup).unwrap();
+    }
+
+    /// The config's repair failing, or cut short by a death, under a filtered
+    /// copy that was already replaced for it.
+    #[test]
+    fn an_unfinished_repair_of_a_stripped_config_restores() {
+        use crate::cargo_config_strip::StripSpec;
+
+        let console = &ConsoleSession::new();
+        let (project, build) = crate::project::detect_roots().unwrap();
+        let lock = crate::lockfile::test_hold(console, &project, &build);
+        let policy = crate::tree_policy::TreePolicy {
+            strip_rustflags: vec![
+                StripSpec::parse(&toml::Value::String("-Copt-level=2".into())).unwrap(),
+            ],
+            ..Default::default()
+        };
+        let before = "# one\n[build]\nrustflags = ['-Copt-level=2']\n";
+        let after = before.replace("one", "three");
+        let rel = Path::new(".cargo/config.toml");
+        for ending in ["failed", "died", "died_unlocked"] {
+            let name = format!("strip_repair_{ending}");
+            let root = crate::scope::test_git_tree(console, "scope", &name);
+            fs::create_dir(root.join(".cargo")).unwrap();
+            fs::write(root.join(rel), before).unwrap();
+            let edit = lock.edit_tree(console, &root, &policy).unwrap();
+            let tree = TreeSnapshot::load(console, &root).unwrap();
+            let source = tree.read_for_edit(rel).unwrap().unwrap();
+            let backup = journal(source.stamp).unwrap();
+            let stored = source.observed.canonical.clone();
+            let result = tree.write_with(rel, source, after.clone().into_bytes(), |file, bytes| {
+                file.write_all(&bytes[..4])?;
+                Err(io::Error::other("short write"))
+            });
+            assert!(result.is_err());
+            assert_eq!(fs::read_to_string(&stored).unwrap(), before);
+            let live = fs::read_to_string(root.join(rel)).unwrap();
+            assert!(live.contains("three"), "{live}");
+            if ending != "failed" {
+                let name = stored.as_os_str().as_encoded_bytes();
+                let versions = Versions::new(name, before.as_bytes(), after.as_bytes());
+                save(&backup, name, &versions).unwrap();
+                let mut torn = before.as_bytes().to_vec();
+                torn.resize(versions.end(), 0);
+                torn[..4].copy_from_slice(&after.as_bytes()[..4]);
+                fs::write(&stored, [torn.as_slice(), &versions.marker].concat()).unwrap();
+            }
+            if ending == "died_unlocked" {
+                // What a later process does, knowing no policy.
+                crate::cargo_config_strip::transaction::recover(&root).unwrap();
+                assert_eq!(fs::read_to_string(root.join(rel)).unwrap(), before);
+            }
+            drop(edit);
+            assert_eq!(fs::read_to_string(root.join(rel)).unwrap(), before);
+            assert_eq!(fs::read_dir(root.join(".cargo")).unwrap().count(), 1);
+            assert!(!backup.exists());
+            drop(lock.edit_tree(console, &root, &policy).unwrap());
+        }
+
+        // With nothing stripped the torn file is the live one. Activation has
+        // to read it, so it mends it first.
+        let plain = "# one\n[build]\n";
+        let root = crate::scope::test_git_tree(console, "scope", "strip_repair_live");
+        let path = root.join(rel);
+        fs::create_dir(root.join(".cargo")).unwrap();
+        fs::write(&path, plain).unwrap();
+        let backup = journal(Stamp::from(&fs::metadata(&path).unwrap())).unwrap();
+        let versions = Versions::new(b"/name", plain.as_bytes(), b"# two\n[build]\n");
+        save(&backup, b"/name", &versions).unwrap();
+        fs::write(&path, [plain.as_bytes(), &versions.marker].concat()).unwrap();
+        drop(lock.edit_tree(console, &root, &policy).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), plain);
+        assert!(!backup.exists());
+
+        // A config brokkr refuses to edit is not mended through its link.
+        let target = root.join("target.toml");
+        fs::rename(&path, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        save(&backup, b"/name", &versions).unwrap();
+        let torn = [plain.as_bytes(), &versions.marker].concat();
+        fs::write(&target, &torn).unwrap();
+        assert!(lock.edit_tree(console, &root, &policy).is_err());
+        assert_eq!(fs::read(&target).unwrap(), torn);
+        assert!(backup.exists());
+        discard(&backup).unwrap();
     }
 }

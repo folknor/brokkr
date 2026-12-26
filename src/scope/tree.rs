@@ -1,8 +1,13 @@
 //! One check's Git inventory and per-file convention inputs. Selectors,
 //! scanners and the Rust source graph share the first observation of a path.
 //! A shortened check verifies its observations again before it can pass.
+//!
+//! The snapshot is of the project's own files. Under a tree policy it reads
+//! and repairs through `tree_policy::View`, so a name here can be stored
+//! under another one on disk. Diagnostics keep the project's name.
 
 mod repair;
+pub(crate) use repair::recover as recover_repair;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -18,6 +23,7 @@ use crate::error::DevError;
 use crate::fs_probe::{self, LeafSymlinks};
 use crate::output::{self, ConsoleSession};
 use crate::test_code::Source;
+use crate::tree_policy::View;
 
 use super::{Dirt, log_status_failure};
 
@@ -25,7 +31,9 @@ const MAX_FILE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_CACHED_BYTES: usize = 128 * 1024 * 1024;
 
 pub(crate) struct TreeSnapshot {
+    console: ConsoleSession,
     root: PathBuf,
+    view: View,
     files: Vec<PathBuf>,
     dirt: Dirt,
     unstaged: Option<HashSet<PathBuf>>,
@@ -96,8 +104,9 @@ impl TreeSnapshot {
         let root = project_root
             .canonicalize()
             .map_err(|e| DevError::io_at("cannot resolve", project_root, e))?;
-        let files = crate::git::visible_paths(console, &root)?;
-        let (dirt, unstaged) = match crate::git::TreeState::read_for_check(console, &root) {
+        let view = View::current()?;
+        let files = inventory(console, &root, &view)?;
+        let (dirt, unstaged) = match crate::git::TreeState::read_for_check(console, &root, &view) {
             Ok(status) => (status.dirt, status.unstaged),
             Err(DevError::Interrupted) => return Err(DevError::Interrupted),
             Err(error) => {
@@ -116,7 +125,9 @@ impl TreeSnapshot {
             })
             .ok();
         Ok(Self {
+            console: console.clone(),
             root,
+            view,
             files,
             dirt,
             unstaged,
@@ -151,7 +162,7 @@ impl TreeSnapshot {
                 "markdown-only check: {reason}. Rerun brokkr check on the current tree."
             ))
         };
-        if crate::git::visible_paths(console, &self.root)? != self.files {
+        if inventory(console, &self.root, &self.view)? != self.files {
             return Err(changed("the Git file inventory changed during the run"));
         }
         // The snapshot is used only on the convention thread. Keep the map
@@ -177,7 +188,7 @@ impl TreeSnapshot {
                 }
             }
         }
-        let dirt = crate::git::TreeState::read_for_check(console, &self.root)?.dirt;
+        let dirt = crate::git::TreeState::read_for_check(console, &self.root, &self.view)?.dirt;
         if !matches!(dirt, Dirt::Clean | Dirt::ProseOnly) {
             return Err(changed("the checkout has non-markdown changes"));
         }
@@ -195,10 +206,7 @@ impl TreeSnapshot {
         let result = (|| -> io::Result<_> {
             // Resolve the name without opening a device or pipe for I/O.
             // The path and the stamp describe the same opened inode.
-            let pin = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_PATH)
-                .open(&path)?;
+            let pin = self.view.open(&path)?;
             let canonical = opened_path(&pin).map_err(io::Error::other)?;
             Ok((canonical, pin.metadata().map_err(io::Error::other)?))
         })();
@@ -426,8 +434,10 @@ impl TreeSnapshot {
     }
 
     pub(crate) fn read_for_edit(&self, rel: &Path) -> Result<Option<EditSource>, DevError> {
-        let path = self.root.join(rel);
-        repair::recover(&path).map_err(|e| DevError::io_at("cannot recover repair", &path, e))?;
+        if let Some((stored, _)) = self.inspect(rel)? {
+            repair::recover(&stored)
+                .map_err(|e| DevError::io_at("cannot recover repair", &self.root.join(rel), e))?;
+        }
         let Some(observed) = self.observe(rel)? else {
             return Ok(None);
         };
@@ -476,6 +486,14 @@ impl TreeSnapshot {
         write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
     ) -> Result<(), DevError> {
         let error = |e| DevError::io_at("cannot rewrite", &self.root.join(rel), e);
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|e| error(io::Error::new(io::ErrorKind::InvalidData, e)))?;
+        let _fence = crate::tree_policy::begin_repair(
+            &self.console,
+            (source.stamp.dev, source.stamp.ino),
+            &source.bytes,
+            text,
+        )?;
         let repaired = self.repair(rel, &source, &bytes, write);
         // One source allows one write, whether or not it succeeded.
         let EditSource { observed, .. } = source;
@@ -502,6 +520,46 @@ impl ObservedPath {
             Err(input_changed())
         }
     }
+}
+
+/// Git's list of the project's files, as it would be without the tree
+/// policy's edits: no sidecars, and every edited file under its own name.
+fn inventory(console: &ConsoleSession, root: &Path, view: &View) -> Result<Vec<PathBuf>, DevError> {
+    let listed = crate::git::visible_paths(console, root)?;
+    if view.is_plain() {
+        return Ok(listed);
+    }
+    // Git lists a tracked name whether or not the file is there. Moving an
+    // untracked one leaves its sidecar listed, or nothing.
+    let mut lost = Vec::new();
+    for edit in view.edits()? {
+        let (live, aside) = edit.names();
+        let (Ok(live), Ok(aside)) = (live.strip_prefix(root), aside.strip_prefix(root)) else {
+            continue;
+        };
+        if !listed.iter().any(|rel| rel == live)
+            && !crate::git::is_ignored(console, root, live, crate::git::ReadDeadline::Standard)?
+        {
+            lost.push((live.to_owned(), aside.to_owned()));
+        }
+    }
+    let mut files = Vec::with_capacity(listed.len() + lost.len());
+    for rel in listed {
+        let path = root.join(&rel);
+        if let Some(at) = lost.iter().position(|(_, aside)| *aside == rel) {
+            files.push(lost.swap_remove(at).0);
+        } else if !view
+            .hides(&path)
+            .map_err(|e| DevError::io_at("cannot resolve", &path, e))?
+        {
+            files.push(rel);
+        }
+    }
+    // Git lists untracked files first. Where among them is lost with the
+    // sidecar's own entry. The order decides which finding prints first and
+    // which file is repaired first, never what is scanned.
+    files.splice(0..0, lost.into_iter().map(|(live, _)| live));
+    Ok(files)
 }
 
 fn opened_path(file: &File) -> io::Result<PathBuf> {

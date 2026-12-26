@@ -532,6 +532,18 @@ that doesn't take the lock, such as an editor, Git or a hand-typed `cargo`,
 sees the pin missing while brokkr works. A checkout brokkr can't write
 refuses at the move.
 
+**What a check reads.** Cargo and rustup see the edited checkout during a
+check, and so does every `[[script_check]]` command. A script that lists the
+tracked files finds a tracked pin's name in Git and no file there. The `gremlins`,
+`header`, `textlint` and `manifest` phases read the project's own files
+instead, under this key and `strip_rustflags` alike:
+
+- An edited file has its own name, contents and line numbers, also through a
+  symlink. The names brokkr moves files to aren't scanned.
+- `--fix-gremlins` repairs the file you get back when the lock is released.
+- The markdown-only shortcut ignores brokkr's edits. An uncommitted change
+  of yours to the pin or the Cargo config still counts as code.
+
 **A newer host toolchain.** When the host toolchain is newer than the pin,
 brokkr builds with lints the pinned toolchain doesn't have. That is often the
 point, since it lints ahead of the pin, but the failure mode presents three
@@ -609,8 +621,8 @@ interpretation of rustc's command line. The values are `build.rustflags`,
   instead.
 - When a removal empties every matching target table, cargo falls through to
   `build.rustflags`. brokkr doesn't report such a switch: which table a host
-  build matches is the compiler's answer, and the edit happens while the
-  lock is being taken, when no compiler may run.
+  build matches is the compiler's answer, and for some commands the edit
+  happens while the lock is being taken, when no compiler may run.
 
 **Config errors.** brokkr rejects a non-array value, empty entries, entries
 that aren't strings or string arrays, and two entries naming the same flag.
@@ -619,13 +631,32 @@ key. Under `include`, the including file's list replaces an included one,
 like any plain value.
 
 **What is promised about the file.** brokkr moves the original, never copies
-it, and every move is a rename that won't replace an existing file. brokkr
+it, and every move is a rename that won't replace an existing file. The one
+exception swaps two files and keeps both until brokkr has checked what it
+took off the live path (see "Repairing the file" below). brokkr
 preserves a concurrent replacement of the live path. A recovery conflict lists
 the paths that remain. The temporary copy preserves mode bits and inherits
 other new-file metadata. The installed copy starts with a
-`# brokkr strip_rustflags v1` line naming hashes of the original and of
+`# brokkr strip_rustflags` line naming hashes of the original and of
 itself. That line is how a later run tells its own untouched install from an
-edit.
+edit. If you settle a conflict by keeping the installed copy, delete that
+line.
+
+**Repairing the file.** When `--fix-gremlins` repairs a Cargo config that
+has a filtered copy installed, brokkr first swaps in a copy filtered from the
+repaired text, so cargo builds with what the repair leaves. It then repairs
+the original in place. If the run dies in between, the next one puts back the
+original, repaired or not. brokkr refuses the repair and leaves the file as it
+was in these cases, and you make the change by hand:
+
+- The repaired file isn't valid TOML, or holds a value brokkr refuses to
+  edit. A curly apostrophe inside a single-quoted string does this.
+- No flag was stripped before, and the repaired file has one to strip.
+- The first line would turn into brokkr's own marker line.
+- A filtered copy is installed, and the file has a set-user-ID or
+  set-group-ID bit, which a write clears.
+- A filtered copy is installed, and the filesystem can't swap two files in
+  one step.
 
 The next brokkr run in that tree puts back a run that died mid-window,
 whatever `brokkr.toml` says by then. brokkr puts a `--commit` worktree back

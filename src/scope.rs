@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::error::DevError;
 
 mod tree;
-pub(crate) use tree::TreeSnapshot;
+pub(crate) use tree::{TreeSnapshot, recover_repair};
 
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::panic)]
@@ -36,7 +36,9 @@ pub(crate) fn test_git_tree(console: &ConsoleSession, module: &str, name: &str) 
 /// `None` when git cannot be asked (not a repository); callers then treat
 /// every error as a candidate.
 pub fn unstaged_files(console: &ConsoleSession, project_root: &Path) -> Option<HashSet<PathBuf>> {
-    match crate::git::TreeState::read_for_check(console, project_root).and_then(|s| s.unstaged) {
+    let status = crate::tree_policy::View::current()
+        .and_then(|view| crate::git::TreeState::read_for_check(console, project_root, &view));
+    match status.and_then(|s| s.unstaged) {
         Ok(paths) => Some(paths),
         Err(error) => {
             log_status_failure(

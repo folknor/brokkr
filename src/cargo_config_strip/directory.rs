@@ -91,7 +91,24 @@ impl Directory {
             .is_some_and(|stat| same_inode(&stat, meta)))
     }
 
-    pub(super) fn open_file(&self, path: &Path, flags: libc::c_int) -> io::Result<File> {
+    /// The path the directory has now, whatever path opened it.
+    pub(crate) fn current_path(&self) -> io::Result<PathBuf> {
+        std::fs::read_link(self.pinned())
+    }
+
+    /// `name`'s last component below this descriptor, for std calls that
+    /// take a path. It keeps naming this directory if the checkout is moved
+    /// or its spelling redirected, and is no spelling to show anyone.
+    pub(crate) fn pinned_entry(&self, name: &Path) -> io::Result<PathBuf> {
+        let name = name.file_name().ok_or_else(no_name)?;
+        Ok(self.pinned().join(name))
+    }
+
+    fn pinned(&self) -> PathBuf {
+        PathBuf::from(format!("/proc/thread-self/fd/{}", self.fd.as_raw_fd()))
+    }
+
+    pub(crate) fn open_file(&self, path: &Path, flags: libc::c_int) -> io::Result<File> {
         self.open_at(&name(path)?, flags)
     }
 
@@ -114,7 +131,22 @@ impl Directory {
     }
 
     pub(crate) fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-        rename_noreplace_at(self.fd.as_raw_fd(), &name(from)?, &name(to)?)
+        rename_at(
+            self.fd.as_raw_fd(),
+            &name(from)?,
+            &name(to)?,
+            libc::RENAME_NOREPLACE,
+        )
+    }
+
+    /// Swap two existing names in one step, so neither is ever missing.
+    pub(super) fn exchange(&self, one: &Path, other: &Path) -> io::Result<()> {
+        rename_at(
+            self.fd.as_raw_fd(),
+            &name(one)?,
+            &name(other)?,
+            libc::RENAME_EXCHANGE,
+        )
     }
 
     pub(crate) fn remove(&self, path: &Path) -> io::Result<()> {
@@ -143,13 +175,14 @@ pub(super) fn same_inode(stat: &libc::stat, meta: &Metadata) -> bool {
 }
 
 fn name(path: &Path) -> io::Result<CString> {
-    let name = path.file_name().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Cargo config path has no file name",
-        )
-    })?;
-    c_path(name.as_bytes())
+    c_path(path.file_name().ok_or_else(no_name)?.as_bytes())
+}
+
+fn no_name() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "tree policy path has no file name",
+    )
 }
 
 fn c_path(path: &[u8]) -> io::Result<CString> {
@@ -157,17 +190,17 @@ fn c_path(path: &[u8]) -> io::Result<CString> {
 }
 
 pub(super) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
-    rename_noreplace_at(
+    rename_at(
         libc::AT_FDCWD,
         &c_path(from.as_os_str().as_bytes())?,
         &c_path(to.as_os_str().as_bytes())?,
+        libc::RENAME_NOREPLACE,
     )
 }
 
-fn rename_noreplace_at(dir: RawFd, from: &CStr, to: &CStr) -> io::Result<()> {
+fn rename_at(dir: RawFd, from: &CStr, to: &CStr, flags: libc::c_uint) -> io::Result<()> {
     // SAFETY: both names are live and dir is an open descriptor or AT_FDCWD.
-    let rc =
-        unsafe { libc::renameat2(dir, from.as_ptr(), dir, to.as_ptr(), libc::RENAME_NOREPLACE) };
+    let rc = unsafe { libc::renameat2(dir, from.as_ptr(), dir, to.as_ptr(), flags) };
     if rc == 0 {
         Ok(())
     } else {

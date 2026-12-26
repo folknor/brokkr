@@ -30,6 +30,7 @@ use crate::output;
 
 pub(crate) use directory::Directory;
 pub use matching::StripSpec;
+pub(crate) use transaction::Refresh;
 pub use transaction::{Installed, has_leftovers};
 pub(crate) use transaction::{open_dir, recover_at, recover_fenced};
 
@@ -66,8 +67,15 @@ pub(crate) fn activate(
     };
     let names = transaction::Names::new(&cargo_dir.path, base);
     let file = output::path(&names.live).to_string();
-    let text = transaction::read_config(&cargo_dir, &names.live)?;
-    let mut scan = matching::filter_document(&text, specs, &file)?;
+    // A repair cut short leaves a file no filter can read, and only a locked
+    // command can undo it. A stale journal beside a config that filters is
+    // left for the fixer to report.
+    let mended = transaction::mend_live(&cargo_dir, &names.live);
+    let read = transaction::read_config(&cargo_dir, &names.live).and_then(|text| {
+        let scan = matching::filter_document(&text, specs, &file)?;
+        Ok((text, scan))
+    });
+    let (text, mut scan) = read.map_err(|error| mended.err().unwrap_or(error))?;
     if scan.text.is_none() {
         warn_unmatched(console, specs, &scan, &file);
         return Ok(None);
@@ -99,6 +107,41 @@ pub(crate) fn activate(
         ));
     }
     Ok(installed)
+}
+
+/// Plan the copies to replace before a repair rewrites the file with this
+/// identity from `before` to `after`. Empty when the file is not a config of
+/// the reserved `cargo_dir`, or when it is and no copy of it is installed.
+/// `installed` is the name this hold installed one at. It keeps its filter
+/// even if Cargo would now select the other name.
+pub(crate) fn plan_repair(
+    cargo_dir: &Arc<Directory>,
+    specs: &[StripSpec],
+    installed: Option<&'static str>,
+    file: (u64, u64),
+    before: &[u8],
+    after: &str,
+) -> Result<Vec<Refresh>, DevError> {
+    let filtered = installed
+        .or_else(|| cargo_dir.selected_config())
+        .filter(|_| !specs.is_empty());
+    let mut plans = Vec::new();
+    for base in transaction::BASES {
+        let names = transaction::Names::new(&cargo_dir.path, base);
+        let label = output::path(&names.live).to_string();
+        let filter = (filtered == Some(base))
+            .then_some(|text: &str| Ok(matching::filter_document(text, specs, &label)?.text));
+        plans.extend(transaction::plan_refresh(
+            cargo_dir,
+            names,
+            installed == Some(base),
+            file,
+            before,
+            after,
+            filter,
+        )?);
+    }
+    Ok(plans)
 }
 
 fn warn_unmatched(

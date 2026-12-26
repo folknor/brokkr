@@ -6,11 +6,13 @@
 //! prose-only test and its unstaged diagnostic priority. brokkr's own edits
 //! are recognized, not counted as dirt: toolchain sidecar names come from
 //! `toolchain::moved_paths`, and a filtered cargo config is exempt only when
-//! its v1 marker verifies it as brokkr's untouched install over an original
-//! equal to `HEAD`. Every read recognizes them at the repository root; a
-//! measurement or install read also recognizes them and untracked brokkr
-//! state in the build directory and (for state) its ancestors,
+//! its marker verifies it as brokkr's untouched install over an original
+//! equal to `HEAD`. Every read but check's recognizes them at the repository
+//! root; a measurement or install read also recognizes them and untracked
+//! brokkr state in the build directory and (for state) its ancestors,
 //! since tree policy edits that directory and it can be a workspace member.
+//! Those go by shape, whoever moved the file. Check's shortcut skips the
+//! build on the answer, so it excuses only the edits this process holds.
 //!
 //! Status is streamed record by record and reduced as it arrives, so a dirty
 //! listing of any size reaches its policy answer rather than a capture limit.
@@ -20,12 +22,15 @@
 
 use crate::output::ConsoleSession;
 use std::collections::HashSet;
+use std::io::Read as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use super::command::{checkout_root_with_deadline, relative_path};
 use super::{ReadDeadline, checkout_root, fold_nul_records, is_ignored, run_read};
+use crate::cargo_config_strip::transaction::{Names, verified_original};
 use crate::error::{ChildFailureKind, DevError};
+use crate::tree_policy::Edit;
 
 /// Charged per retained priority path on top of its name, so the budget also
 /// covers the set's own storage.
@@ -91,6 +96,67 @@ struct Deferred {
     dirt: [bool; POLICIES.len()],
 }
 
+/// The root-relative places a read recognizes brokkr's tree edits at.
+#[derive(Default)]
+struct TreeEdits {
+    /// Toolchain pins with their sidecars.
+    pins: Vec<(PathBuf, PathBuf)>,
+    /// Cargo config directories with a config name.
+    configs: Vec<(PathBuf, &'static str)>,
+}
+
+impl TreeEdits {
+    /// Every name tree policy could edit in the repository root, and in the
+    /// build directory at `prefix`, which is where it edits.
+    fn possible(prefix: &Path) -> Self {
+        let mut dirs = vec![Path::new("")];
+        if !prefix.as_os_str().is_empty() {
+            dirs.push(prefix);
+        }
+        let mut edits = Self::default();
+        for dir in dirs {
+            edits.pins.extend(moved_paths_in(dir));
+            edits.configs.extend(
+                crate::cargo_config_strip::transaction::BASES
+                    .into_iter()
+                    .map(|base| (dir.join(".cargo"), base)),
+            );
+        }
+        edits
+    }
+
+    /// The edits `view` finds in force. One outside the checkout has no
+    /// status record there.
+    fn held(root: &Path, view: &crate::tree_policy::View) -> std::io::Result<Self> {
+        let mut edits = Self::default();
+        for edit in view.edits()? {
+            match edit {
+                Edit::Pin { dir, name, aside } => {
+                    if let Ok(dir) = dir.strip_prefix(root) {
+                        edits.pins.push((dir.join(name), dir.join(aside)));
+                    }
+                }
+                Edit::Config { dir, base } => {
+                    if let Ok(dir) = dir.strip_prefix(root) {
+                        edits.configs.push((dir.to_owned(), base));
+                    }
+                }
+            }
+        }
+        Ok(edits)
+    }
+
+    fn names(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        self.pins
+            .iter()
+            .flat_map(|(original, sidecar)| [original.clone(), sidecar.clone()])
+            .chain(self.configs.iter().flat_map(|(dir, base)| {
+                let names = Names::new(dir, base);
+                [names.live, names.original]
+            }))
+    }
+}
+
 /// The reduced status for one repository root. Each read runs porcelain once.
 pub(crate) struct TreeState {
     root: PathBuf,
@@ -99,10 +165,7 @@ pub(crate) struct TreeState {
     /// Dirt from every path outside `deferred`, per policy.
     other: [bool; POLICIES.len()],
     deferred: Vec<Deferred>,
-    /// Root-relative directories whose brokkr tree edits are recognized: the
-    /// repository root, and for a measurement or install read the build
-    /// directory it was asked about, which is where tree policy edits.
-    edit_dirs: Vec<PathBuf>,
+    edits: TreeEdits,
     /// Root-relative directories whose untracked `.brokkr` is brokkr state:
     /// the root, and for a measurement or install read every directory from
     /// the build directory up, any of which can hold the detected
@@ -152,6 +215,9 @@ struct Parser {
     state: TreeState,
     included_configs: HashSet<PathBuf>,
     baseline_prefix: Option<PathBuf>,
+    /// Keep the edits' worktree changes out of the check verdict, for
+    /// [`settle_held_edits`] to judge after the read.
+    withhold_edits: bool,
     /// The status of an R or C record whose origin path is the next record.
     origin_of: Option<(u8, u8)>,
     unstaged: Option<Unstaged>,
@@ -163,31 +229,18 @@ impl Parser {
         included_configs: HashSet<PathBuf>,
         baseline_prefix: Option<PathBuf>,
         unstaged_prefix: Option<PathBuf>,
-        edit_prefix: &Path,
+        scope: EditScope,
     ) -> Self {
-        let mut edit_dirs = vec![PathBuf::new()];
-        if !edit_prefix.as_os_str().is_empty() {
-            edit_dirs.push(edit_prefix.to_owned());
-        }
-        let state_dirs = edit_prefix.ancestors().map(Path::to_owned).collect();
-        let deferred = edit_dirs
-            .iter()
-            .flat_map(|dir| {
-                moved_paths_in(dir)
-                    .flat_map(|(original, sidecar)| [original, sidecar])
-                    .chain(
-                        crate::cargo_config_strip::transaction::BASES
-                            .into_iter()
-                            .flat_map(|base| {
-                                let names = crate::cargo_config_strip::transaction::Names::new(
-                                    &dir.join(".cargo"),
-                                    base,
-                                );
-                                [names.live, names.original]
-                            }),
-                    )
-                    .collect::<Vec<_>>()
-            })
+        let (edits, state_dirs, withhold_edits) = match scope {
+            EditScope::Possible(prefix) => (
+                TreeEdits::possible(&prefix),
+                prefix.ancestors().map(Path::to_owned).collect(),
+                false,
+            ),
+            EditScope::Held(edits) => (edits, vec![PathBuf::new()], true),
+        };
+        let deferred = edits
+            .names()
             .map(|path| Deferred {
                 path,
                 first: None,
@@ -201,11 +254,12 @@ impl Parser {
                 all_prose: true,
                 other: [false; POLICIES.len()],
                 deferred,
-                edit_dirs,
+                edits,
                 state_dirs,
             },
             included_configs,
             baseline_prefix,
+            withhold_edits,
             origin_of: None,
             unstaged: unstaged_prefix.map(|prefix| Unstaged {
                 prefix,
@@ -250,8 +304,12 @@ impl Parser {
         let untracked = (index, worktree) == (b'?', b'?');
         let dirt = POLICIES.map(|policy| policy.counts(class, untracked));
         let state = &mut self.state;
-        state.any = true;
-        state.all_prose &= crate::globs::is_prose_path(path);
+        let held = self.withhold_edits && state.deferred.iter().any(|slot| slot.path == path);
+        // Tree policy never touches the index, so a staged change is real.
+        if !held || !matches!(index, b' ' | b'?') {
+            state.any = true;
+            state.all_prose &= crate::globs::is_prose_path(path);
+        }
         let target = match state.deferred.iter_mut().find(|slot| slot.path == path) {
             Some(slot) => {
                 slot.first.get_or_insert((index, worktree));
@@ -263,6 +321,7 @@ impl Parser {
             *seen |= now;
         }
         if worktree != b' '
+            && !held
             && let Some(unstaged) = &mut self.unstaged
         {
             unstaged.retain(path);
@@ -274,6 +333,14 @@ impl Parser {
             .is_none()
             .then_some((self.state, self.unstaged))
     }
+}
+
+/// Which tree edits a read recognizes, and how.
+enum EditScope {
+    /// By shape, in the root and at this root-relative build directory.
+    Possible(PathBuf),
+    /// Exactly these, with their worktree changes left for the caller.
+    Held(TreeEdits),
 }
 
 // The held directory can differ from the package locating the checkout.
@@ -289,10 +356,13 @@ fn edit_prefix(root: &Path, build_root: &Path) -> PathBuf {
 impl TreeState {
     /// Classify the whole checkout and retain diagnostic priority below
     /// `scope` from the same porcelain stream. A priority set over budget
-    /// loses ordering only. The classification still sees every record.
+    /// loses ordering only. The classification still sees every record. The
+    /// answer is about the checkout without the tree edits `view` sees
+    /// through.
     pub(crate) fn read_for_check(
         console: &ConsoleSession,
         scope: &Path,
+        view: &crate::tree_policy::View,
     ) -> Result<CheckStatus, DevError> {
         let root = checkout_root(console, scope)?;
         let scope = scope.canonicalize()?;
@@ -303,7 +373,7 @@ impl TreeState {
                 crate::output::path(&root)
             ))
         })?;
-        let (state, unstaged) = Self::read_at_root(
+        let (mut state, mut unstaged) = Self::read_at_root(
             console,
             &root,
             Submodules::Configured,
@@ -311,8 +381,17 @@ impl TreeState {
             None,
             ReadDeadline::Standard,
             Some(prefix.to_owned()),
-            Path::new(""),
+            EditScope::Held(TreeEdits::held(&root, view)?),
         )?;
+        for changed in settle_held_edits(console, &state, ReadDeadline::Standard) {
+            state.any = true;
+            state.all_prose = false;
+            if changed.unstaged
+                && let Some(unstaged) = &mut unstaged
+            {
+                unstaged.retain(&changed.path);
+            }
+        }
         Ok(CheckStatus {
             dirt: state.for_check(),
             unstaged: unstaged_paths(&root, unstaged),
@@ -372,7 +451,7 @@ impl TreeState {
             baseline_prefix.as_deref(),
             deadline,
             None,
-            &edit_prefix,
+            EditScope::Possible(edit_prefix),
         )
         .map(|(state, _)| state)
     }
@@ -393,7 +472,7 @@ impl TreeState {
             None,
             ReadDeadline::Standard,
             None,
-            &edit_prefix(root, build_root),
+            EditScope::Possible(edit_prefix(root, build_root)),
         )
         .map(|(state, _)| state)
     }
@@ -416,7 +495,7 @@ impl TreeState {
             None,
             ReadDeadline::Standard,
             None,
-            Path::new(""),
+            EditScope::Possible(PathBuf::new()),
         )
         .map(|(state, _)| state)
     }
@@ -433,7 +512,7 @@ impl TreeState {
         baseline_prefix: Option<&Path>,
         deadline: ReadDeadline,
         unstaged_prefix: Option<PathBuf>,
-        edit_prefix: &Path,
+        edits: EditScope,
     ) -> Result<(Self, Option<Unstaged>), DevError> {
         let message = format!(
             "git status returned invalid porcelain in {}",
@@ -462,7 +541,7 @@ impl TreeState {
                 included_configs.clone(),
                 baseline_prefix.map(Path::to_owned),
                 unstaged_prefix,
-                edit_prefix,
+                edits,
             ),
             move |parser: &mut Parser, record| {
                 parser
@@ -618,7 +697,7 @@ fn parse_porcelain_z(
         included_configs.clone(),
         baseline_prefix.map(Path::to_owned),
         unstaged_prefix,
-        edit_prefix,
+        EditScope::Possible(edit_prefix.to_owned()),
     );
     if !bytes.is_empty() {
         for field in bytes.strip_suffix(b"\0")?.split(|byte| *byte == 0) {
@@ -693,6 +772,29 @@ fn moved_paths_in(dir: &Path) -> impl Iterator<Item = (PathBuf, PathBuf)> + '_ {
         .map(|(original, sidecar)| (dir.join(original), dir.join(sidecar)))
 }
 
+/// The mode and bytes Git would record for a file: a link's own target, and
+/// nothing for what Git cannot store, which is never opened for reading.
+fn as_git_blob(path: &Path) -> Option<(&'static str, Vec<u8>)> {
+    let meta = path.symlink_metadata().ok()?;
+    if meta.is_symlink() {
+        let target = std::fs::read_link(path).ok()?;
+        return Some(("120000", target.into_os_string().into_encoded_bytes()));
+    }
+    let (mut file, meta) =
+        crate::fs_probe::open_regular(path, crate::fs_probe::LeafSymlinks::Reject).ok()??;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    Some((git_mode(meta.permissions().mode()), bytes))
+}
+
+fn git_mode(mode: u32) -> &'static str {
+    if mode & 0o100 != 0 {
+        "100755"
+    } else {
+        "100644"
+    }
+}
+
 /// Compare a moved file with the original's committed bytes and Git mode.
 /// Read the blob by object id so a concurrent HEAD change cannot pair one
 /// commit's mode with another commit's contents.
@@ -703,28 +805,9 @@ fn matches_head_blob(
     moved: &Path,
     deadline: ReadDeadline,
 ) -> bool {
-    let moved = root.join(moved);
-    let Ok(meta) = moved.symlink_metadata() else {
-        return false;
-    };
-    let (mode, actual) = if meta.is_file() {
-        let mode = if meta.permissions().mode() & 0o100 != 0 {
-            "100755"
-        } else {
-            "100644"
-        };
-        (mode, std::fs::read(&moved))
-    } else if meta.is_symlink() {
-        let target =
-            std::fs::read_link(&moved).map(|path| path.as_os_str().as_encoded_bytes().to_vec());
-        ("120000", target)
-    } else {
-        return false;
-    };
-    let Ok(actual) = actual else {
-        return false;
-    };
-    matches_head_bytes(console, root, original, mode, &actual, deadline)
+    as_git_blob(&root.join(moved)).is_some_and(|(mode, actual)| {
+        matches_head_bytes(console, root, original, mode, &actual, deadline)
+    })
 }
 
 fn matches_head_bytes(
@@ -735,44 +818,65 @@ fn matches_head_bytes(
     actual: &[u8],
     deadline: ReadDeadline,
 ) -> bool {
-    let Ok(tree) = run_read(
-        console,
-        root,
-        "ls-tree HEAD",
-        ["--literal-pathspecs", "ls-tree", "-z", "HEAD", "--"]
-            .map(std::ffi::OsStr::new)
-            .into_iter()
-            .chain([original.as_os_str()]),
-        &[],
-        deadline,
-    ) else {
+    let args = ["--literal-pathspecs", "ls-tree", "-z", "HEAD", "--"];
+    listed_object(console, root, "ls-tree HEAD", &args, original, deadline)
+        .as_deref()
+        .and_then(|listed| listed.strip_prefix(mode)?.strip_prefix(" blob "))
+        .is_some_and(|oid| blob_is(console, root, oid, actual, deadline))
+}
+
+/// Whether the file stored at `stored` is what the index has for `path`.
+fn matches_index(
+    console: &ConsoleSession,
+    root: &Path,
+    path: &Path,
+    stored: &Path,
+    deadline: ReadDeadline,
+) -> bool {
+    let args = ["--literal-pathspecs", "ls-files", "--stage", "-z", "--"];
+    let Some(listed) = listed_object(console, root, "ls-files --stage", &args, path, deadline)
+    else {
         return false;
     };
-    let Some((metadata, name)) = tree.strip_suffix(b"\0").and_then(|line| {
-        let tab = line.iter().position(|byte| *byte == b'\t')?;
-        Some((&line[..tab], &line[tab + 1..]))
-    }) else {
-        return false;
-    };
-    if name != original.as_os_str().as_encoded_bytes() {
-        return false;
+    as_git_blob(&root.join(stored)).is_some_and(|(mode, actual)| {
+        listed
+            .strip_prefix(mode)
+            .and_then(|rest| rest.strip_prefix(' ')?.strip_suffix(" 0"))
+            .is_some_and(|oid| blob_is(console, root, oid, &actual, deadline))
+    })
+}
+
+/// What a Git listing says of exactly this path, before the tab.
+fn listed_object(
+    console: &ConsoleSession,
+    root: &Path,
+    operation: &str,
+    args: &[&str],
+    path: &Path,
+    deadline: ReadDeadline,
+) -> Option<String> {
+    let args = args
+        .iter()
+        .map(std::ffi::OsStr::new)
+        .chain([path.as_os_str()]);
+    let listing = run_read(console, root, operation, args, &[], deadline).ok()?;
+    let line = listing.strip_suffix(b"\0")?;
+    let tab = line.iter().position(|byte| *byte == b'\t')?;
+    if line[tab + 1..] != *path.as_os_str().as_encoded_bytes() {
+        return None;
     }
-    let Ok(metadata) = std::str::from_utf8(metadata) else {
-        return false;
-    };
-    let prefix = format!("{mode} blob ");
-    let Some(oid) = metadata.strip_prefix(&prefix) else {
-        return false;
-    };
-    run_read(
-        console,
-        root,
-        "cat-file blob",
-        ["cat-file", "blob", oid],
-        &[],
-        deadline,
-    )
-    .is_ok_and(|head| head == actual)
+    String::from_utf8(line[..tab].to_vec()).ok()
+}
+
+fn blob_is(
+    console: &ConsoleSession,
+    root: &Path,
+    oid: &str,
+    actual: &[u8],
+    deadline: ReadDeadline,
+) -> bool {
+    let args = ["cat-file", "blob", oid];
+    run_read(console, root, "cat-file blob", args, &[], deadline).is_ok_and(|blob| blob == actual)
 }
 
 /// The first status porcelain gave a deferred name. Every name an exemption
@@ -814,16 +918,11 @@ fn unchanged_cargo_config_strips(
     state: &TreeState,
     deadline: ReadDeadline,
 ) -> HashSet<PathBuf> {
-    use crate::cargo_config_strip::transaction::{BASES, Names, verified_original};
     let (root, deferred) = (state.root.as_path(), state.deferred.as_slice());
     let mut unchanged = HashSet::new();
-    for (dir, base) in state
-        .edit_dirs
-        .iter()
-        .flat_map(|dir| BASES.into_iter().map(move |base| (dir, base)))
-    {
-        let relative = Names::new(&dir.join(".cargo"), base);
-        let cargo_dir = root.join(dir).join(".cargo");
+    for (dir, base) in &state.edits.configs {
+        let relative = Names::new(dir, base);
+        let cargo_dir = root.join(dir);
         if entry_status(deferred, &relative.live) != Some((b' ', b'M'))
             || !untracked_sidecar(console, root, deferred, &relative.original, deadline)
         {
@@ -832,12 +931,8 @@ fn unchanged_cargo_config_strips(
         let Some((bytes, mode)) = verified_original(&Names::new(&cargo_dir, base)) else {
             continue;
         };
-        let git_mode = if mode & 0o100 != 0 {
-            "100755"
-        } else {
-            "100644"
-        };
-        if matches_head_bytes(console, root, &relative.live, git_mode, &bytes, deadline) {
+        let mode = git_mode(mode);
+        if matches_head_bytes(console, root, &relative.live, mode, &bytes, deadline) {
             unchanged.insert(relative.live);
             unchanged.insert(relative.original);
         }
@@ -855,16 +950,58 @@ fn unchanged_toolchain_moves(
 ) -> HashSet<PathBuf> {
     let (root, deferred) = (state.root.as_path(), state.deferred.as_slice());
     let mut unchanged = HashSet::new();
-    for (original, sidecar) in state.edit_dirs.iter().flat_map(|dir| moved_paths_in(dir)) {
-        if entry_status(deferred, &original) == Some((b' ', b'D'))
-            && untracked_sidecar(console, root, deferred, &sidecar, deadline)
-            && matches_head_blob(console, root, &original, &sidecar, deadline)
+    for (original, sidecar) in &state.edits.pins {
+        if entry_status(deferred, original) == Some((b' ', b'D'))
+            && untracked_sidecar(console, root, deferred, sidecar, deadline)
+            && matches_head_blob(console, root, original, sidecar, deadline)
         {
-            unchanged.insert(original);
-            unchanged.insert(sidecar);
+            unchanged.insert(original.clone());
+            unchanged.insert(sidecar.clone());
         }
     }
     unchanged
+}
+
+/// A held edit's file that is not as committed, by the project's name.
+struct HeldChange {
+    path: PathBuf,
+    /// Whether it also differs from the index.
+    unstaged: bool,
+}
+
+/// The held edits whose files are changed, as Git would say with the edits
+/// undone. Everything not shown to be unchanged is listed: porcelain can be
+/// silent about a real change, since a new pin leaves no record once it is
+/// moved to an ignored sidecar.
+fn settle_held_edits(
+    console: &ConsoleSession,
+    state: &TreeState,
+    deadline: ReadDeadline,
+) -> Vec<HeldChange> {
+    let unchanged = brokkr_tree_edits(console, state, deadline);
+    let pins = state.edits.pins.iter().map(|(live, aside)| {
+        let recreated = state.root.join(live).symlink_metadata().is_ok();
+        let stored = if recreated { live } else { aside };
+        (live.clone(), stored.clone(), !recreated)
+    });
+    let configs = state.edits.configs.iter().map(|(dir, base)| {
+        let names = Names::new(dir, base);
+        let ours = verified_original(&Names::new(&state.root.join(dir), base)).is_some();
+        (names.live, names.original, ours)
+    });
+    pins.chain(configs)
+        .filter(|(live, _, ours)| {
+            // Git ignores an untracked file by its own name, which its
+            // sidecar need not match. That excuses brokkr's own files at the
+            // two names and nothing else.
+            !unchanged.contains(live)
+                && !(*ours && is_ignored(console, &state.root, live, deadline).unwrap_or(false))
+        })
+        .map(|(path, stored, _)| HeldChange {
+            unstaged: !matches_index(console, &state.root, &path, &stored, deadline),
+            path,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1180,7 +1317,8 @@ mod tests {
         .expect("configure Git status to ignore the submodule");
         std::fs::write(vendor.join("file"), b"working copy edit").expect("edit submodule");
 
-        let check = TreeState::read_for_check(console, &root).expect("check status");
+        let view = crate::tree_policy::View::current().expect("tree view");
+        let check = TreeState::read_for_check(console, &root, &view).expect("check status");
         let measurement =
             TreeState::read_for_measurement(console, &root, &[], None).expect("measurement status");
         let install = TreeState::read_for_install(console, &root, &root).expect("install status");
