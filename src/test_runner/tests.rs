@@ -642,10 +642,8 @@ fn a_delayed_watchdog_uses_the_observed_exit_even_after_reap() {
     let console = ConsoleSession::new();
     let root = test_root("exit_deadline");
     let mut child = Command::new("true").spawn().expect("spawn child");
-    let leader = Arc::new(LeaderHandle::new(&child));
-    while leader.try_reap(&mut child).expect("poll child").is_none() {
-        leader.wait_exit(&console, Duration::from_millis(10));
-    }
+    let leader = LeaderHandle::of(&child);
+    child.wait().expect("reap child");
     let finished = Instant::now();
     for (elapsed, over) in [(Duration::ZERO, false), (TEST_TIMEOUT, true)] {
         let done = Arc::new(Doorbell::default());
@@ -734,7 +732,7 @@ fn ringing_the_doorbell_wakes_a_sleeping_watchdog() {
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn sleep");
-    let leader = Arc::new(LeaderHandle::new(&child));
+    let leader = LeaderHandle::of(&child);
     let watchdog = {
         let done = Arc::clone(&done);
         let hung = Arc::clone(&hung);
@@ -834,7 +832,7 @@ fn the_wall_deadline_fires_with_no_events_at_all() {
     watchdog_loop_with_timing(
         console,
         root.clone(),
-        Arc::new(LeaderHandle::new(&child)),
+        LeaderHandle::of(&child),
         Leader::Cargo,
         Arc::clone(&tracker),
         Arc::clone(&done),
@@ -987,7 +985,7 @@ fn an_expired_per_test_cap_kills_even_with_the_wall_far_away() {
     watchdog_loop_with_timing(
         console,
         root.clone(),
-        Arc::new(LeaderHandle::new(&child)),
+        LeaderHandle::of(&child),
         Leader::Cargo,
         Arc::clone(&tracker),
         Arc::clone(&done),
@@ -1065,7 +1063,7 @@ fn watchdog_kills_process_group_and_writes_snapshot() {
     watchdog_loop_with_timing(
         console,
         root.clone(),
-        Arc::new(LeaderHandle::new(&child)),
+        LeaderHandle::of(&child),
         Leader::Cargo,
         Arc::clone(&tracker),
         Arc::clone(&done),
@@ -1130,7 +1128,7 @@ fn hung_shell(console: &ConsoleSession, name: &str, kind: Leader) -> (u32, HungT
     watchdog_loop_with_timing(
         console,
         root,
-        Arc::new(LeaderHandle::new(&child)),
+        LeaderHandle::of(&child),
         kind,
         Arc::new(Mutex::new(TestTracker::default())),
         Arc::new(Doorbell::default()),

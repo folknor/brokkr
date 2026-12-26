@@ -1070,7 +1070,13 @@ naming the marker and how the child ended, so a renamed marker never turns a
 phase run into a full one. brokkr stores that child as it came.
 
 What counts is that the stop fired, not that the marker text appears in the
-evidence: a marker a descendant writes after the child exited stops nothing.
+evidence. Once the child has exited, brokkr takes one last look at the FIFO,
+and a marker a descendant writes after that look stops nothing. One written
+between the exit and that look still does, since brokkr can't tell it from the
+child's own (`brokkr man measure run-lifecycle-stop-markers`). A child whose
+failure must never be read as a stop has to end its descendants before it
+exits.
+
 A script that wants no stop passes no `stop_at`. Runs pair on params, never
 call options, so a stopped run and a full one are different arms only when
 the stop is a bound param.
@@ -1080,8 +1086,9 @@ it stops the child once it recognizes the marker, with no bound on how long
 after. A retained marker's stamp gives the phase end in `brokkr sidecar`.
 The stop can still fire once the run's retention budget is spent
 (`brokkr man measure capture-limits`). Beside `hotpath`, brokkr sends the
-child's process group one SIGTERM and waits up to 30 seconds, never past
-the call's `deadline`, for it to exit before the SIGKILL. A build that
+process group of a child still running one SIGTERM and waits up to 30
+seconds, never past the call's `deadline`, for it to exit before the SIGKILL.
+A build that
 cancels on SIGTERM can then unwind and write its report (see Hotpath
 capture). brokkr SIGKILLs the group once the child
 exits too, so the report is the child's to write before it exits, and a
@@ -1177,8 +1184,8 @@ marked calls so far in the iteration, counted from 1 whatever became of
 them. `brokkr results` shows and compares captures by both, so a call one
 side makes only conditionally shifts the later occurrences of its stage.
 
-When its marker arrives, a marked call with `stop_at` is stopped by one
-SIGTERM, then SIGKILLed if it hasn't exited within 30 seconds or by its
+When its marker arrives while it runs, a marked call with `stop_at` is stopped
+by one SIGTERM, then SIGKILLed if it hasn't exited within 30 seconds or by its
 call's `deadline`, whichever comes first. A program that treats SIGTERM as
 cancellation and drops its hotpath guard on the way out, as pbfhogg's CLI
 does, writes a report covering its run up to the marker plus the

@@ -9,17 +9,18 @@ use std::time::{Duration, Instant};
 use brokkr_child_env::{HARNESS_GATED_ENV, HARNESS_SOCKET_ENV, HARNESS_STRICT_ENV, RUSTDOC_ENV};
 
 use super::harness_shim;
+use super::leader::TestLeader;
 use super::procgroup::{Drain, DrainEnd, settle_workers};
 use super::{
-    BuildGate, Ceilings, Doorbell, ExecutionOutcome, HungTest, KillCause, LeaderHandle, LibtestEnv,
-    ObsEvent, Observation, ObservationSink, RunContext, StderrCaptureLoss, StreamEnd, StreamSource,
+    BuildGate, Ceilings, Doorbell, ExecutionOutcome, HungTest, KillCause, LibtestEnv, ObsEvent,
+    Observation, ObservationSink, RunContext, StderrCaptureLoss, StreamEnd, StreamSource,
     StreamTap, StrictPlan, TestTracker, WATCHDOG_POLL, clone_buffer, clone_hung,
     drain_libtest_json, drain_stderr, drain_to_buffer, join_drains, spawn_cargo_process_group,
     spawn_direct_process_group, watchdog_loop,
 };
 use crate::error::{DevError, WaitFailure};
 use crate::output::{CapturedOutput, Ending};
-use crate::process::{child_wait, pipe_capture, worker};
+use crate::process::{owned_child::OwnedChild, pipe_capture, worker};
 
 brokkr_policy::declare! {
     pub(crate) LISTING_POLICIES in "src/test_runner/run.rs" {
@@ -134,12 +135,12 @@ thread_local! {
     static SETUP_PID: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-/// Keep the group registered until the wait owner has finished. Startup
-/// errors propagate cleanup failures, and unwinding still attempts the reap.
+/// The leader while its workers start and it runs. Startup errors propagate
+/// cleanup failures, and unwinding still attempts the reap, both after the
+/// workers were told to stop.
 struct PendingGroup<'a> {
     console: &'a ConsoleSession,
-    child: &'a mut std::process::Child,
-    handle: &'a LeaderHandle,
+    leader: TestLeader,
     cancel: &'a AtomicBool,
     presentation: &'a AtomicBool,
     session: Option<&'a harness_shim::Session>,
@@ -150,11 +151,11 @@ impl PendingGroup<'_> {
     fn setup<T>(
         &mut self,
         program: &crate::error::Program,
-        setup: impl FnOnce(&mut std::process::Child) -> Result<T, DevError>,
+        setup: impl FnOnce(&mut TestLeader) -> Result<T, DevError>,
     ) -> Result<T, DevError> {
         #[cfg(test)]
-        SETUP_PID.set(self.child.id());
-        let result = setup(self.child);
+        SETUP_PID.set(self.leader.id());
+        let result = setup(&mut self.leader);
         if result.is_err() {
             self.abandon()
                 .map_err(|failure| wait_error(program, failure))?;
@@ -169,9 +170,7 @@ impl PendingGroup<'_> {
         if let Some(session) = self.session {
             session.cancel_drains();
         }
-        self.handle
-            .kill_and_reap(self.console, self.child)
-            .map(|_| ())
+        self.leader.kill_and_reap().map(|_| ())
     }
 }
 
@@ -481,8 +480,8 @@ where
     if abort.is_some_and(ParallelAbort::sibling_expired) {
         return Err(DevError::Interrupted);
     }
-    let _signals = crate::shutdown::SigtermGuard::install(console);
-    let (mut child, leader, program) = match (launch, env) {
+    let signals = crate::shutdown::SigtermGuard::install(console);
+    let (child, leader, program) = match (launch, env) {
         (Launch::Cargo, LibtestEnv::Cargo(_)) => (
             spawn_cargo_process_group(console, args, cwd, &cargo_env, &context)?,
             Leader::Cargo,
@@ -499,14 +498,13 @@ where
             ));
         }
     };
-    let (handle, reaper) = LeaderHandle::register(console, &child);
-    let handle = Arc::new(handle);
+    let owner = TestLeader::register(console, child, &signals, start);
+    let handle = Arc::clone(owner.handle());
     let cancel = Arc::new(AtomicBool::new(false));
     let presentation_cancel = Arc::new(AtomicBool::new(false));
     let mut pending = PendingGroup {
         console,
-        child: &mut child,
-        handle: &handle,
+        leader: owner,
         cancel: &cancel,
         presentation: &presentation_cancel,
         session: session.as_ref(),
@@ -520,15 +518,14 @@ where
         watchdog_thread,
         presentation_overflow,
         build_elapsed,
-    ) = pending.setup(&program, |child| {
+    ) = pending.setup(&program, |owner| {
         if crate::shutdown::should_unwind() || context.stop.is_requested() {
             return Err(DevError::Interrupted);
         }
         if let Some(session) = &session {
-            session.set_cargo_pid(child.id());
+            session.set_cargo_pid(owner.id());
         }
-        let (Some(stdout_pipe), Some(stderr_pipe)) = (child.stdout.take(), child.stderr.take())
-        else {
+        let (Some(stdout_pipe), Some(stderr_pipe)) = owner.take_pipes() else {
             return Err(DevError::Build(format!("{program} output was not piped")));
         };
         if let Some(session) = &session {
@@ -641,15 +638,20 @@ where
         ))
     })?;
 
-    let waited = wait_child(console, pending.child, &handle, &program, abort, &context);
+    // The run ends for its clocks when the exit is found, before the reap and
+    // the teardown can take time a watchdog would still charge to it.
+    let publish_exit = || {
+        if let Some(session) = &session {
+            session.stop_watchdog();
+        } else {
+            done.finish(&activity);
+        }
+    };
+    let waited = wait_child(&mut pending.leader, &program, abort, &context, publish_exit);
     pending.armed = false;
     drop(pending);
-    drop(reaper);
-    if let Some(session) = &session {
-        session.stop_watchdog();
-    } else {
-        done.finish(&activity);
-    }
+    // A kill or a failed wait ends the run too. The first call stands.
+    publish_exit();
     if waited.is_err() {
         cancel.store(true, Ordering::Release);
         presentation_cancel.store(true, Ordering::Release);
@@ -813,81 +815,35 @@ where
     })
 }
 
-/// Every reap and every runner-side group signal of this leader goes through
-/// `handle`, so a watchdog on the numeric fallback never signals a reaped
-/// leader's number.
+/// Wait for the leader to end, for a stop or for a sibling's abort. `exited`
+/// runs as soon as its status is found to be available, before the reap where
+/// the host can tell without one. While a tracer holds the status back it does
+/// not run, so the watchdog keeps its hold on the run.
+///
+/// The exit wakes the wait through the leader's pidfd; the poll interval only
+/// bounds how late a stop or a sibling's abort is noticed.
 fn wait_child(
-    console: &ConsoleSession,
-    child: &mut std::process::Child,
-    handle: &LeaderHandle,
+    leader: &mut OwnedChild,
     program: &crate::error::Program,
     abort: Option<&ParallelAbort>,
     context: &RunContext,
+    exited: impl Fn(),
 ) -> Result<(std::process::ExitStatus, bool, bool), DevError> {
-    // Exit wakes the wait through the leader's pidfd; the poll interval only
-    // bounds how late a stop or a sibling's abort is noticed. Without a pidfd
-    // (an old kernel) the wait falls back to sleeping the interval.
-    let mut observed_child = false;
+    let failed = |failure| wait_error(program, failure);
     loop {
-        match handle.try_reap(child) {
-            Ok(Some(status)) => return Ok((status, context.stop.is_requested(), false)),
-            Ok(None) => {
-                observed_child = true;
-                let stopped = context.stop.is_requested();
-                let cancelled = abort.is_some_and(ParallelAbort::sibling_expired);
-                if stopped || cancelled {
-                    return handle
-                        .kill_and_reap(console, child)
-                        .map(|status| (status, stopped, cancelled && !stopped))
-                        .map_err(|failure| wait_error(program, failure));
-                }
-                let wait = handle
-                    .reap_wait(WATCHDOG_POLL)
-                    .map_err(|failure| wait_error(program, failure))?;
-                handle.wait_exit(console, wait);
-            }
-            Err(error) => {
-                return Err(cleanup_failed_wait(
-                    console,
-                    child,
-                    handle,
-                    program,
-                    observed_child,
-                    error,
-                ));
-            }
+        if leader.ended().map_err(failed)? {
+            exited();
+            let status = leader.reap().map_err(failed)?;
+            return Ok((status, context.stop.is_requested(), false));
         }
+        let stopped = context.stop.is_requested();
+        let cancelled = abort.is_some_and(ParallelAbort::sibling_expired);
+        if stopped || cancelled {
+            let status = leader.kill_and_reap().map_err(failed)?;
+            return Ok((status, stopped, cancelled && !stopped));
+        }
+        leader.wait(WATCHDOG_POLL);
     }
-}
-
-fn cleanup_failed_wait(
-    console: &ConsoleSession,
-    child: &mut std::process::Child,
-    handle: &LeaderHandle,
-    program: &crate::error::Program,
-    observed_child: bool,
-    error: std::io::Error,
-) -> DevError {
-    // ECHILD ends ownership of the number. For other faults, get a fresh
-    // ownership observation before using the handle's numeric fallback.
-    let retried = (error.raw_os_error() != Some(libc::ECHILD)).then(|| handle.try_reap(child));
-    match retried {
-        Some(Ok(None)) => {
-            if let Err(failure) = handle.kill_and_reap(console, child) {
-                console.detail(&format!("previous wait for {program} failed: {error}"));
-                return wait_error(program, failure);
-            }
-        }
-        Some(Ok(Some(_))) => handle.signal_group_after_wait_error(console),
-        _ if observed_child => handle.signal_group_after_wait_error(console),
-        _ => {
-            // The orphan sweep can still find survivors through the run token.
-        }
-    }
-    wait_error(
-        program,
-        child_wait::wait_error("try_wait", child.id(), error),
-    )
 }
 
 /// The program of a direct launch, rendered as a path. It is text already:
@@ -900,7 +856,8 @@ fn harness_program(program: &str) -> crate::error::Program {
 
 #[test]
 fn direct_wait_escapes_the_harness_path() {
-    let failure = child_wait::wait_error("try_wait", 42, std::io::Error::other("failed"));
+    let failure =
+        crate::process::child_wait::wait_error("try_wait", 42, std::io::Error::other("failed"));
     let error = wait_error(&harness_program("/target\n/test"), failure);
     assert!(error.to_string().contains(r"/target\n/test"), "{error}");
 }
@@ -951,16 +908,17 @@ enum ListingExit {
 
 // Poll the exit first so an already reaped child wins the wall deadline.
 // The start includes spawn and stream setup. Signal and reap stay with the caller.
-fn poll_listing(
+fn poll_listing<C, E>(
+    child: &mut C,
     started: Instant,
     wall: Duration,
-    mut try_wait: impl FnMut() -> std::io::Result<Option<std::process::ExitStatus>>,
+    try_wait: impl Fn(&mut C) -> Result<Option<std::process::ExitStatus>, E>,
     stopped: impl Fn() -> bool,
     now: impl Fn() -> Instant,
-    sleep: impl Fn(Duration),
-) -> std::io::Result<ListingExit> {
+    sleep: impl Fn(&mut C, Duration),
+) -> Result<ListingExit, E> {
     loop {
-        if let Some(status) = try_wait()? {
+        if let Some(status) = try_wait(child)? {
             return Ok(ListingExit::Reaped(status));
         }
         if stopped() {
@@ -970,7 +928,7 @@ fn poll_listing(
         if left.is_zero() {
             return Ok(ListingExit::TimedOut);
         }
-        sleep(LISTING_POLL.min(left));
+        sleep(child, LISTING_POLL.min(left));
     }
 }
 
@@ -984,12 +942,13 @@ fn listing_polls_until_its_wall_and_prefers_a_ready_exit() -> std::io::Result<()
     let now = Cell::new(start + LISTING_POLL);
     let wall = LISTING_POLL * 2;
     let result = poll_listing(
+        &mut (),
         start,
         wall,
-        || Ok(None),
+        |()| Ok::<_, std::io::Error>(None),
         || false,
         || now.get(),
-        |wait| {
+        |(), wait| {
             assert_eq!(wait, LISTING_POLL);
             now.set(now.get() + wait);
         },
@@ -999,12 +958,13 @@ fn listing_polls_until_its_wall_and_prefers_a_ready_exit() -> std::io::Result<()
 
     let status = std::process::ExitStatus::from_raw(0);
     let result = poll_listing(
+        &mut (),
         start,
         wall,
-        || Ok(Some(status)),
+        |()| Ok::<_, std::io::Error>(Some(status)),
         || true,
         || now.get(),
-        |_| {
+        |(), _| {
             unreachable!("the child has already exited");
         },
     )?;
@@ -1025,69 +985,60 @@ pub(crate) fn run_listing(
 ) -> Result<ListingRun, DevError> {
     let start = Instant::now();
     // As in run_libtest, keep a request that lands before registration.
-    let _signals = crate::shutdown::SigtermGuard::install(console);
-    let mut child = spawn_direct_process_group(console, program, args, cwd, env, context)?;
+    let signals = crate::shutdown::SigtermGuard::install(console);
+    let child = spawn_direct_process_group(console, program, args, cwd, env, context)?;
     let program = harness_program(program);
-    let (handle, reaper) = LeaderHandle::register(console, &child);
-    let kill_and_reap = |child: &mut std::process::Child| {
-        handle
-            .kill_and_reap(console, child)
-            .map_err(|failure| wait_error(&program, failure))
-    };
+    let failed = |failure| wait_error(&program, failure);
     let cancel = Arc::new(AtomicBool::new(false));
     let mut pending = PendingGroup {
         console,
-        child: &mut child,
-        handle: &handle,
+        leader: TestLeader::register(console, child, &signals, start),
         cancel: &cancel,
         presentation: &cancel,
         session: None,
         armed: true,
     };
-    let (out_buf, out_thread, err_buf, err_thread) = pending.setup(&program, |child| {
+    let (out_buf, out_thread, err_buf, err_thread) = pending.setup(&program, |owner| {
         if crate::shutdown::should_unwind() || context.stop.is_requested() {
             return Err(DevError::Interrupted);
         }
-        let (Some(stdout_pipe), Some(stderr_pipe)) = (child.stdout.take(), child.stderr.take())
-        else {
+        let (Some(stdout_pipe), Some(stderr_pipe)) = owner.take_pipes() else {
             return Err(DevError::Build(format!("{program} output was not piped")));
         };
         let (out_buf, out_thread) = drain_to_buffer(stdout_pipe, Arc::clone(&cancel))?;
         let (err_buf, err_thread) = drain_to_buffer(stderr_pipe, Arc::clone(&cancel))?;
         Ok((out_buf, out_thread, err_buf, err_thread))
     })?;
-    let mut observed_child = false;
+    let leader: &mut OwnedChild = &mut pending.leader;
     let polled = poll_listing(
+        leader,
         start,
         wall,
-        || {
-            let result = handle.try_reap(pending.child);
-            observed_child |= matches!(result, Ok(None));
-            result
+        |leader| {
+            if leader.ended()? {
+                leader.reap().map(Some)
+            } else {
+                Ok(None)
+            }
         },
         || context.stop.is_requested(),
         Instant::now,
-        |wait| handle.wait_exit(console, wait),
+        |leader, wait| {
+            leader.wait(wait);
+        },
     );
     let timed_out = matches!(polled, Ok(ListingExit::TimedOut));
     let waited = match polled {
         Ok(ListingExit::Reaped(status)) => Ok(status),
-        Ok(ListingExit::Interrupted) => {
-            kill_and_reap(pending.child).and(Err(DevError::Interrupted))
-        }
-        Ok(ListingExit::TimedOut) => kill_and_reap(pending.child),
-        Err(error) => Err(cleanup_failed_wait(
-            console,
-            pending.child,
-            &handle,
-            &program,
-            observed_child,
-            error,
-        )),
+        Ok(ListingExit::Interrupted) => leader
+            .kill_and_reap()
+            .map_err(failed)
+            .and(Err(DevError::Interrupted)),
+        Ok(ListingExit::TimedOut) => leader.kill_and_reap().map_err(failed),
+        Err(failure) => Err(failed(failure)),
     };
     pending.armed = false;
     drop(pending);
-    drop(reaper);
     if waited.is_err() {
         cancel.store(true, Ordering::Release);
     }
@@ -1160,6 +1111,31 @@ mod tests {
                     "stdout: read failed\nstderr: output drain panicked"
                 )
         ));
+    }
+
+    #[test]
+    fn the_exit_is_published_while_the_leader_is_unreaped() {
+        use crate::process::{child_wait::leader_exited, owned_child::OwnedChild};
+        let console = crate::output::ConsoleSession::new();
+        let child = std::process::Command::new("true").spawn().expect("child");
+        let pid = child.id();
+        let mut owner = OwnedChild::adopt(
+            &console,
+            child,
+            "true",
+            crate::shutdown::ChildIsolation::Inherit,
+            std::time::Instant::now(),
+        );
+        let context =
+            super::super::RunContext::new(super::super::StopSignal::new(|| false), |_| {});
+        let published = std::cell::Cell::new(0);
+        let waited = super::wait_child(&mut owner, &"true".into(), None, &context, || {
+            assert!(leader_exited(pid).expect("still ours"));
+            published.set(published.get() + 1);
+        });
+        assert!(waited.expect("waited").0.success());
+        assert_eq!(published.get(), 1);
+        assert!(leader_exited(pid).is_err());
     }
 
     #[cfg(target_os = "linux")]

@@ -98,8 +98,8 @@ impl Declared {
     /// call measures; a renamed marker never turns a phase run into a full
     /// one. What is judged is whether the requested stop fired, never
     /// whether the marker text appears in the evidence: a marker a
-    /// descendant writes after the child exited is drained into the
-    /// evidence without stopping anything. An interrupted call never gets
+    /// descendant writes after the last look at the exit is drained
+    /// into the evidence without stopping anything. An interrupted call never gets
     /// here. A stop that may or may not fire is not offered; it would be an
     /// option of its own.
     pub(crate) fn ended(&self, program: &str, outcome: &CallOutcome) -> Result<(), Abort> {

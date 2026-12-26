@@ -25,10 +25,9 @@
 //!    would leave behind is a test runner's detached process group, and while
 //!    one is live a [`GroupReaper`] handler SIGKILLs it and re-raises, so
 //!    brokkr still dies by the signal.
-//! 3. The sidecar loop polls [`should_unwind`] on every sample tick
-//!    (alongside `try_wait` and the stop marker check). When set, it
-//!    `SIGKILL`s the child and breaks out of the loop with
-//!    `stopped_by_signal = true`.
+//! 3. The child supervisor (`crate::output::child`) polls [`should_unwind`]
+//!    on every tick. When set, it forwards `SIGTERM`, gives the child its
+//!    grace, `SIGKILL`s what is left and ends the child as interrupted.
 //! 4. The script-bench runner propagates that up as
 //!    [`crate::error::DevError::Interrupted`], keeping the partial sidecar
 //!    data, discards the interrupted attempt's own scratch output as it
@@ -50,11 +49,10 @@
 use crate::output::ConsoleSession;
 use std::collections::HashSet;
 use std::io;
-use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::process::pidfd::{self, GroupDelivery, ProcessGroup};
+use crate::process::owned_child::ChildHandle;
 
 /// The shutdown protocol's complete state. The guard-scoped request is reset
 /// when the outermost guard leaves; a committed stop survives that transition.
@@ -755,55 +753,10 @@ impl ChildIsolation<'_> {
 static REAP_GROUPS: AtomicPtr<RegisteredGroup> = AtomicPtr::new(std::ptr::null_mut());
 static REAP_READERS: AtomicUsize = AtomicUsize::new(0);
 
-/// A handler must never wait for the thread it interrupted. The waiter
-/// closes admission and drains earlier sends before releasing the number.
-/// If it then finds the leader unreaped, it owes any send refused meanwhile.
-/// Once the leader is reaped a refused send stays unsent: the number may
-/// name another group, as it would for a signal arriving after the reap.
-#[derive(Default)]
-pub(crate) struct NumericDelivery {
-    closed: std::sync::atomic::AtomicBool,
-    missed: std::sync::atomic::AtomicBool,
-    readers: AtomicUsize,
-}
-
-impl NumericDelivery {
-    fn deliver(&self, send: impl FnOnce()) {
-        self.readers.fetch_add(1, Ordering::SeqCst);
-        if self.closed.load(Ordering::SeqCst) {
-            self.missed.store(true, Ordering::SeqCst);
-        } else {
-            send();
-        }
-        self.readers.fetch_sub(1, Ordering::SeqCst);
-    }
-
-    pub(crate) fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
-        self.drain();
-    }
-
-    /// Restore delivery, answering whether a handler was refused since the
-    /// close. The caller must then send, while the number is still pinned.
-    #[must_use]
-    pub(crate) fn reopen(&self) -> bool {
-        self.closed.store(false, Ordering::SeqCst);
-        // A handler that read the closed gate may not have recorded it yet.
-        self.drain();
-        self.missed.swap(false, Ordering::SeqCst)
-    }
-
-    fn drain(&self) {
-        while self.readers.load(Ordering::SeqCst) != 0 {
-            std::thread::yield_now();
-        }
-    }
-}
-
+/// One registered group. The handle is the supervisor's own, so what may be
+/// signalled, and since when the child is being killed, has one account.
 struct RegisteredGroup {
-    numeric: Arc<NumericDelivery>,
-    group: ProcessGroup,
-    pidfd: Option<Arc<OwnedFd>>,
+    child: Arc<ChildHandle>,
     next: AtomicPtr<Self>,
 }
 
@@ -932,21 +885,11 @@ fn kill_registered_groups() {
     REAP_READERS.fetch_add(1, Ordering::SeqCst);
     let mut current = REAP_GROUPS.load(Ordering::SeqCst);
     while !current.is_null() {
-        // SAFETY: the reader count keeps this node and its fd alive. The
+        // SAFETY: the reader count keeps this node and its handle alive. The
         // SeqCst announcement precedes any read of a link to this node.
+        // Borrow the handle only: dropping an Arc here could free memory.
         let entry = unsafe { &*current };
-        let delivery = entry
-            .pidfd
-            .as_deref()
-            .map(|fd| pidfd::signal_group(fd, libc::SIGKILL));
-        if !matches!(
-            delivery,
-            Some(Ok(GroupDelivery::Sent | GroupDelivery::Gone))
-        ) {
-            entry
-                .numeric
-                .deliver(|| entry.group.kill_numeric_in_handler());
-        }
+        entry.child.kill_in_handler();
         current = entry.next.load(Ordering::SeqCst);
     }
     REAP_READERS.fetch_sub(1, Ordering::SeqCst);
@@ -975,51 +918,37 @@ extern "C" fn reap_and_die(sig: libc::c_int) {
 pub struct GroupReaper {
     console: ConsoleSession,
     entry: *mut RegisteredGroup,
-    numeric: Arc<NumericDelivery>,
 }
 
 impl GroupReaper {
-    pub(crate) fn numeric(&self) -> Arc<NumericDelivery> {
-        Arc::clone(&self.numeric)
-    }
-
     /// Register a child spawned with `process_group(0)` while it is unreaped.
-    /// Pass the supervisor's pidfd when it already opened one.
+    /// Keep the registration until the child's owner is done with it.
     ///
     /// Command::spawn supplies neither PID nor pidfd before exec, so the
     /// caller must guard the fork and check for a pending stop on handoff.
     /// Parent-death signalling and the orphan token cover parent loss before
     /// handoff. Publishing a guessed or unverified group could kill unrelated
     /// processes.
-    pub(crate) fn register(
-        console: &ConsoleSession,
-        pgid: u32,
-        pidfd: Option<Arc<OwnedFd>>,
-    ) -> Self {
-        let numeric = Arc::default();
-        let Some(group) = ProcessGroup::new(pgid) else {
+    pub(crate) fn register(console: &ConsoleSession, child: Arc<ChildHandle>) -> Self {
+        if !child.leads_group() {
             return Self {
                 console: console.clone(),
                 entry: std::ptr::null_mut(),
-                numeric,
             };
-        };
+        }
         let mut signals = signal_controller();
         signals.groups += 1;
         if signals.groups == 1 && signals.guards == 0 {
             signals.apply(console);
         }
         let entry = Box::into_raw(Box::new(RegisteredGroup {
-            group,
-            numeric: Arc::clone(&numeric),
-            pidfd,
+            child,
             next: AtomicPtr::new(REAP_GROUPS.load(Ordering::SeqCst)),
         }));
         REAP_GROUPS.store(entry, Ordering::SeqCst);
         Self {
             console: console.clone(),
             entry,
-            numeric,
         }
     }
 }
@@ -1293,6 +1222,10 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
+    fn numbered(pgid: u32) -> Arc<ChildHandle> {
+        Arc::new(ChildHandle::numbered(pgid))
+    }
+
     fn tree(rows: &[(u32, u32, u64)]) -> crate::process::ProcTable {
         let entries = rows
             .iter()
@@ -1454,7 +1387,7 @@ mod tests {
             let reap = reap_and_die as *const () as usize;
             // Use an out-of-kernel-range PGID so this test owns no real group.
             let guard = SigtermGuard::install(console);
-            let group = GroupReaper::register(console, 0x3fff_fff1, None);
+            let group = GroupReaper::register(console, numbered(0x3fff_fff1));
             let inner = SigtermGuard::install(console);
             assert_eq!(disposition(libc::SIGINT), coop);
             assert_eq!(disposition(libc::SIGTERM), coop);
@@ -1601,36 +1534,6 @@ mod tests {
         drop(guard);
     }
 
-    #[test]
-    fn withdrawal_waits_for_a_suspended_numeric_sender() {
-        let delivery = super::NumericDelivery::default();
-        let pause = std::sync::Barrier::new(2);
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                delivery.deliver(|| {
-                    pause.wait();
-                    pause.wait();
-                });
-            });
-            pause.wait();
-            let closer = scope.spawn(|| delivery.close());
-            while !delivery.closed.load(std::sync::atomic::Ordering::SeqCst) {
-                std::thread::yield_now();
-            }
-            let waiting = !closer.is_finished();
-            pause.wait();
-            assert!(waiting);
-        });
-        delivery.deliver(|| panic!("number released"));
-        // The empty wait hands that refused send to the owner, once.
-        assert!(delivery.reopen());
-        let mut sent = false;
-        delivery.deliver(|| sent = true);
-        assert!(sent);
-        delivery.close();
-        assert!(!delivery.reopen());
-    }
-
     /// A registration stays linked for exactly its guard's lifetime, and
     /// ids that would turn the handler's `kill(-pgid)` into a broadcast are
     /// refused outright.
@@ -1640,14 +1543,13 @@ mod tests {
         // Use a group number outside the kernel PID range so other tests'
         // live children cannot match it.
         let pgid = 0x3fff_fff0;
-        let target = ProcessGroup::new(pgid).unwrap();
         let contains = || {
             let _signals = signal_controller();
             let mut current = REAP_GROUPS.load(Ordering::SeqCst);
             while !current.is_null() {
                 // SAFETY: the controller mutex pins the nodes in the list.
                 let entry = unsafe { &*current };
-                if entry.group == target {
+                if entry.child.pid() == pgid {
                     return true;
                 }
                 current = entry.next.load(Ordering::SeqCst);
@@ -1655,16 +1557,16 @@ mod tests {
             false
         };
         {
-            let _registration = GroupReaper::register(console, pgid, None);
+            let _registration = GroupReaper::register(console, numbered(pgid));
             assert!(contains());
         }
         assert!(!contains());
-        assert!(GroupReaper::register(console, 0, None).entry.is_null());
-        assert!(GroupReaper::register(console, 1, None).entry.is_null());
-        assert!(
-            GroupReaper::register(console, u32::MAX, None)
-                .entry
-                .is_null()
-        );
+        for refused in [0, 1, u32::MAX] {
+            assert!(
+                GroupReaper::register(console, numbered(refused))
+                    .entry
+                    .is_null()
+            );
+        }
     }
 }

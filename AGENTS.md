@@ -50,6 +50,7 @@ A workspace rooted at the `brokkr` package: the `brokkr` binary, plus the `brokk
 - `src/check_cmd/`, `src/test_runner/`, `src/test_cmd/`, `src/build_purpose/` - the check/test/clippy pipeline.
 - `src/config.rs`, `src/config_parts/` - config schema, composition, project sections.
 - `src/output/` - console and child-process runners; every spawn goes through `process/spawn.rs`'s `ChildPolicy`.
+- `src/process/owned_child.rs` - the one owner of a spawned child: exit observation, reaping, signals. Both supervisors (`src/output/child.rs`, `src/test_runner/`) build on it.
 - `src/launch/` - how `run` launches a program: cargo runs it through the embedded static `brokkr-launch` helper (`helper_main.rs`, compiled by `build.rs`, not a cargo target).
 - `src/lock/`, `src/hold.rs`, `src/guard.rs`, `src/stray.rs`, `src/test_orphans.rs` - the global lock, compile capability, rustc guard and reapers. `crates/lock/` (`brokkr_lock`) is the protocol the holder and the guard share: wire literals, tokens, the `auth` line codec and its read budget, the flock probe, the lock layout and the HOME rules.
 - `crates/policy/` (`brokkr_policy`) - the `declare!` macro and the `Policy` and `Value` types every policy catalogue uses; `src/policy.rs` is the CLI's index over the catalogues.

@@ -1,9 +1,9 @@
 //! Linux pidfd syscalls, exit waits and process-group signalling.
 //!
 //! A pidfd turns readable when its process exits, so a waiter wakes at the
-//! exit rather than at the next poll. The child supervisor uses it between
-//! ticks so a measured wall is taken at the exit, not on the tick grid; the
-//! test runner uses it to stop billing a dead harness.
+//! exit rather than at the next poll. `owned_child` uses it for both
+//! supervisors, so a measured wall is taken at the exit, not on the tick
+//! grid, and the harness shim uses it to stop billing a dead harness.
 
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -81,22 +81,6 @@ pub(crate) fn signal_group(
         // Check each call because a syscall filter can differ across threads.
         Err(libc::EINVAL | libc::ENOSYS) => Ok(GroupDelivery::Unavailable),
         Err(error) => Err(error),
-    }
-}
-
-/// Signal a group whose leader the caller still holds unreaped. Preserve the
-/// numeric send if the pidfd path is missing or the sandbox rejects it.
-pub(crate) fn signal_owned_group(
-    pgid: u32,
-    fd: Option<&OwnedFd>,
-    signal: libc::c_int,
-) -> io::Result<bool> {
-    let group =
-        ProcessGroup::new(pgid).ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
-    match fd.map(|fd| signal_group(fd, signal)) {
-        Some(Ok(GroupDelivery::Sent)) => Ok(true),
-        Some(Ok(GroupDelivery::Gone)) => Ok(false),
-        _ => group.signal_numeric(signal),
     }
 }
 

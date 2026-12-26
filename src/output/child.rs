@@ -3,10 +3,14 @@
 //!
 //! `Exits` is the one statement of which exit codes complete a run. It is the
 //! full accepted set, with 0 not implied, so an answer command expected to
-//! answer no can fail on 0. Between ticks the supervisor waits on the child's
-//! pidfd, so the recorded elapsed is the exit, not the next tick; that wake
-//! still observes once more as `Wake::Exit` before reaping, so a stop marker
-//! still wins. Every spawn names its `SpawnProfile`: the plain runners use
+//! answer no can fail on 0. The child belongs to an `OwnedChild`, which says
+//! whether it runs, has exited or can be reaped, and does every wait and kill.
+//! What this file owns is the policy: when to observe, when to stop, how long
+//! a stop may take and which ending that makes. An exit found while the
+//! ending is still open is observed once as `Wake::Exit` before anything is
+//! decided about it, so a stop marker the observer finds there still wins.
+//! Every spawn
+//! names its `SpawnProfile`: the plain runners use
 //! `Plain`, `run_cargo` and the profile-taking passthrough, idle and sidecar
 //! spawns `Cargo { phase }`. `supervise_group_leader` is the supervisor
 //! without capture, for a served process-group leader.
@@ -20,12 +24,13 @@ use std::process::ExitStatus;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use crate::boot_clock::{BootInstant, RunEnd};
+use crate::boot_clock::BootInstant;
 pub use crate::cargo_env::SpawnProfile;
 use crate::error::{DevError, Program, WaitFailure};
 use crate::lockfile::{ChildRegistration, LockGuard};
 use crate::process::{
-    child_wait::{self, leader_exited},
+    child_wait,
+    owned_child::{OwnedChild, Phase},
     pipe_capture::{self, PipeRead},
 };
 use crate::shutdown::ChildIsolation;
@@ -590,6 +595,10 @@ pub(crate) struct SupervisedChild {
     /// caller whose child clock is the boot clock; the read's error when it
     /// failed, kept so the caller can say why.
     pub ended_boot: Result<BootInstant, DevError>,
+    /// The leader's own status when it was already seen to have exited as the
+    /// supervisor took a stop marker. `ending` is the marker then, and the
+    /// marker may have come from a descendant after that exit.
+    pub own_exit: Option<ExitStatus>,
     pub output_cut: bool,
     pub stdout_drain_issue: Option<DrainIssue>,
     pub stderr_drain_issue: Option<DrainIssue>,
@@ -748,15 +757,25 @@ where
     })?;
     Ok(Drain {
         buf,
-        cancel,
+        cancel: CancelOnDrop(cancel),
         truncated,
         handle,
     })
 }
 
+/// Stops the reader when dropped, so a supervisor that unwinds leaves no
+/// thread on a pipe a descendant still holds.
+struct CancelOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 struct Drain {
     buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cancel: CancelOnDrop,
     truncated: std::sync::Arc<std::sync::atomic::AtomicBool>,
     handle: std::thread::JoinHandle<std::io::Result<Option<DrainIssue>>>,
 }
@@ -784,7 +803,7 @@ fn settle_drains(
         },
         || {
             for drain in drains.iter().flatten() {
-                drain.cancel.store(true, Ordering::Release);
+                drain.cancel.0.store(true, Ordering::Release);
             }
         },
     );
@@ -831,9 +850,9 @@ fn settle_drains(
     outputs
 }
 
-/// Supervise a spawned child. The observer runs once before each child poll and
-/// may request an intentional stop-marker ending. All other endings, kills,
-/// waiting, and pipe draining stay here.
+/// Supervise a spawned child. The observer runs after each look at the child
+/// (see [`Wake`]) and may request an intentional stop-marker ending. All other
+/// endings, kills, waiting, and pipe draining stay here.
 #[allow(
     clippy::too_many_arguments,
     reason = "The caller supplies the launch time, child policy and optional marker observer."
@@ -930,7 +949,7 @@ impl ChildOptions {
 
 /// Start the two captured pipe readers under one capture policy.
 fn start_drains(
-    child: &mut std::process::Child,
+    child: &mut OwnedChild,
     start: Instant,
     options: ChildOptions,
     last_output_ms: &std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -938,8 +957,7 @@ fn start_drains(
     drains: &mut [Option<Drain>; 2],
 ) -> std::io::Result<()> {
     // Publish each handle before attempting the next spawn.
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
+    let (stdout, stderr) = child.take_pipes();
     if let Some(pipe) = stdout {
         drains[0] = Some(drain_stamped(
             "stdout",
@@ -963,52 +981,27 @@ fn start_drains(
     Ok(())
 }
 
-/// Why the supervisor is observing: its scheduled tick, or the child's exit
-/// reported between ticks. An observer that samples on cadence (the sidecar)
-/// skips its sample on `Exit` and only checks for a stop marker.
+/// Why the supervisor is observing. An observer that measures the child is
+/// done after `Exit`; one that watches for an outside request (a stack's
+/// cancel) answers on every wake until supervision ends.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Wake {
+    /// The child was running when the supervisor looked.
     Tick,
+    /// The child has exited. Given at most once, before the supervisor
+    /// settles on how it ended. A child already being ended, by a marker or a
+    /// stop, exits without it.
     Exit,
-}
-
-/// Wait until `next_tick`, waking early if the pidfd reports the exit, and
-/// return the exit observation ([`RunEnd::now`]) when it does. A wait already
-/// past its tick still checks the pidfd once. A pidfd that fails is dropped
-/// from waiting, and the rest of the wait, and every later one, is a plain
-/// sleep. The caller keeps the descriptor itself for group signals.
-fn wait_for_tick(
-    console: &ConsoleSession,
-    pidfd: &mut Option<&std::os::fd::OwnedFd>,
-    who: (&str, u32),
-    next_tick: Instant,
-    start: Instant,
-) -> Option<RunEnd> {
-    use crate::process::pidfd::{PidfdWait, wait};
-    while let Some(fd) = *pidfd {
-        match wait(fd, next_tick.saturating_duration_since(Instant::now())) {
-            PidfdWait::Exited => return Some(RunEnd::now(start)),
-            PidfdWait::TimedOut => return None,
-            PidfdWait::Interrupted => {}
-            PidfdWait::Failed(error) => {
-                let (label, pid) = who;
-                console.warn(&format!(
-                    "pidfd wait failed for {label} (PID {pid}): {error}; checking exit on the \
-                     next tick"
-                ));
-                *pidfd = None;
-            }
-        }
-    }
-    std::thread::sleep(next_tick.saturating_duration_since(Instant::now()));
-    None
+    /// The exit was observed, but the kernel holds the status back, as it
+    /// does while a tracer has it.
+    Withheld,
 }
 
 #[allow(clippy::too_many_arguments)] // the supervisor's whole contract, one call
 #[allow(clippy::too_many_lines)] // one tick loop; its endings share the loop's locals
 pub(crate) fn supervise_child_with_stdout(
     console: &ConsoleSession,
-    mut child: std::process::Child,
+    child: std::process::Child,
     label: &str,
     start: Instant,
     limit: ChildLimit,
@@ -1045,162 +1038,121 @@ pub(crate) fn supervise_child_with_stdout(
         _ => None,
     };
 
-    // Our own unreaped child, so its pid cannot be recycled under the open.
-    // Without a pidfd, exit is found on the tick, as before. The owned
-    // descriptor outlives a failed wait so group signals can still use it.
-    let child_pid = child.id();
-    let group_fd = crate::process::pidfd::open_own(child_pid)
-        .inspect_err(|error| {
-            console.detail(&format!(
-                "could not open a pidfd for {label} (PID {child_pid}): {error}"
-            ));
-        })
-        .ok();
-    let mut pidfd = group_fd.as_ref();
-    // When the pidfd reported the exit: the wall, rather than the tick that
-    // reaps it.
-    let mut exit_at = None;
-    let mut observed_child = false;
-    let mut keep_group_leader = options.cleanup_group_on_exit;
-    let mut stop_forwarded = false;
-
-    let child_elapsed;
-    let mut next_tick = Instant::now();
+    // Dropped after the drains, so an unwind cancels the readers first.
+    let mut owned = OwnedChild::adopt(console, child, label, isolation, start);
     let mut drains = [None, None];
-    let mut setup_error = start_drains(
-        &mut child,
+    let setup = start_drains(
+        &mut owned,
         start,
         options,
         &last_output_ms,
         stdout_sink,
         &mut drains,
-    )
-    .err();
+    );
+
+    let mut own_exit = None;
+    let mut exit_observed = false;
+    let mut stop_forwarded = false;
+    let mut next_tick = Instant::now();
+    // A look taken at the end of a round, so its answer is not lost.
+    let mut seen = None;
     let ending = loop {
-        if let Some(error) = setup_error.take() {
-            let failure = child_wait::wait_error("start pipe reader", child_pid, error);
-            let ending = kill_and_reap(
-                console,
-                &mut child,
-                (isolation, group_fd.as_ref()),
-                Ending::WaitFailed(failure),
-            );
-            child_elapsed = RunEnd::now(start);
-            break Some(ending);
+        if let Err(error) = setup {
+            let failure = child_wait::wait_error("start pipe reader", owned.id(), error);
+            break Some(Ending::WaitFailed(
+                owned.kill_and_reap().err().unwrap_or(failure),
+            ));
         }
-        let wake = if exit_at.is_some() {
-            Wake::Exit
-        } else {
-            Wake::Tick
+        let phase = match seen.take().map_or_else(|| owned.poll(), Ok) {
+            Ok(phase) => phase,
+            Err(failure) => break Some(Ending::WaitFailed(failure)),
         };
+        let wake = match phase {
+            Phase::Running => Wake::Tick,
+            Phase::Exited | Phase::Ended if exit_observed => Wake::Withheld,
+            Phase::Exited | Phase::Ended => Wake::Exit,
+        };
+        exit_observed |= wake == Wake::Exit;
         if let Some(marker) = observe(wake) {
-            let ending = stop_at_marker(
+            let wall = wall_deadline.zip(match limit {
+                ChildLimit::Wall(duration) => Some(duration),
+                ChildLimit::None | ChildLimit::Idle(_) => None,
+            });
+            let (ending, exit) = stop_at_marker(
                 console,
-                &mut child,
-                (isolation, group_fd.as_ref()),
+                &mut owned,
+                phase,
                 &options,
-                wall_deadline.zip(match limit {
-                    ChildLimit::Wall(duration) => Some(duration),
-                    ChildLimit::None | ChildLimit::Idle(_) => None,
-                }),
+                wall,
                 expired(),
                 marker,
             );
-            child_elapsed = RunEnd::now(start);
+            own_exit = exit;
             break Some(ending);
         }
 
-        if options.stop_waits {
-            if !stop_forwarded && crate::shutdown::should_unwind() {
-                stop_forwarded = true;
-                forward_stop(console, child_pid, label, (isolation, group_fd.as_ref()));
+        if crate::shutdown::should_unwind() {
+            if !options.stop_waits {
+                break Some(terminate_and_wait(
+                    console,
+                    &mut owned,
+                    phase,
+                    wall_deadline,
+                    &options,
+                    Ending::Interrupted,
+                ));
             }
-        } else if crate::shutdown::should_unwind() {
-            let ending = terminate_and_wait(
-                console,
-                &mut child,
-                (isolation, group_fd.as_ref()),
-                wall_deadline,
-                &options,
-                Ending::Interrupted,
-            );
-            child_elapsed = RunEnd::now(start);
-            break Some(ending);
+            if !stop_forwarded && phase != Phase::Ended {
+                stop_forwarded = true;
+                forward_stop(console, &owned, label);
+            }
         }
 
-        // Exit is checked before the expiry test on purpose: a wall limit is
-        // a kill ceiling, and a child found exited after the limit (brokkr
-        // descheduled across it) may well have exited before it, which no
-        // later reading can rule out. Its own ending stands.
-        let (operation, waited) = if keep_group_leader {
-            match leader_exited(child_pid) {
-                Ok(true) => {
-                    child_elapsed = RunEnd::now(start);
-                    break None;
-                }
-                Ok(false) => ("waitid", Ok(None)),
-                Err(error)
-                    if matches!(
-                        error.raw_os_error(),
-                        Some(libc::ENOSYS | libc::EINVAL | libc::EPERM | libc::EACCES)
-                    ) =>
-                {
-                    // Some syscall filters allow a normal wait but reject
-                    // WNOWAIT. Keep evaluating and only use a pidfd to
-                    // reach the group after the normal reap.
-                    console.detail(&format!(
-                        "waitid failed for {label} (PID {child_pid}): {error}"
-                    ));
-                    keep_group_leader = false;
-                    ("try_wait", child.try_wait())
-                }
-                Err(error) => ("waitid", Err(error)),
+        // The exit was observed and nothing claimed it: from here on the
+        // status may be taken.
+        let phase = if phase == Phase::Exited {
+            match owned.poll() {
+                Ok(phase) => phase,
+                Err(failure) => break Some(Ending::WaitFailed(failure)),
             }
         } else {
-            ("try_wait", child.try_wait())
+            phase
         };
-        match waited {
-            Ok(Some(status)) => {
-                child_elapsed = RunEnd::now(start);
-                break Some(Ending::from_exit_status(&status));
-            }
-            Ok(None) => {
-                observed_child = true;
-                if let Some(duration) = expired() {
-                    let ending = kill_and_reap(
-                        console,
-                        &mut child,
-                        (isolation, group_fd.as_ref()),
+        // The limit is a kill ceiling, and a child found exited after it
+        // (brokkr descheduled across it) may well have exited before it,
+        // which no later reading can rule out. So its own ending stands.
+        let overdue = expired();
+        match (phase, overdue) {
+            // With `cleanup_group_on_exit` the leader stays unreaped through
+            // drain settling.
+            (Phase::Ended, _) if options.cleanup_group_on_exit => break None,
+            (Phase::Ended, _) => break Some(own_ending(owned.reap())),
+            // The limit bounds the wait for a status held back, not the
+            // ending.
+            (Phase::Exited, Some(_)) => break Some(own_ending(owned.kill_and_reap())),
+            (Phase::Running, Some(duration)) => match owned.poll() {
+                Ok(Phase::Running) => {
+                    break Some(ending_after(
+                        owned.kill_and_reap(),
                         Ending::Deadline(duration),
-                    );
-                    child_elapsed = RunEnd::now(start);
-                    break Some(ending);
+                    ));
                 }
-            }
-            Err(error) => {
-                let ending = finish_wait_failure(
-                    console,
-                    &mut child,
-                    (isolation, group_fd.as_ref()),
-                    observed_child,
-                    operation,
-                    error,
-                );
-                child_elapsed = RunEnd::now(start);
-                break Some(ending);
-            }
+                // Exited since the last look: it gets its exit observation.
+                Ok(phase) => {
+                    seen = Some(phase);
+                    continue;
+                }
+                Err(failure) => break Some(Ending::WaitFailed(failure)),
+            },
+            (Phase::Running | Phase::Exited, None) => {}
         }
 
-        if exit_at.is_some() {
-            // Exited yet not reaped is not expected; fall back to the ticks
-            // rather than spin on a readable pidfd.
-            pidfd = None;
-        }
         if Instant::now() >= next_tick {
             next_tick += options.poll_interval;
         }
         let wake_at = limit_deadline().map_or(next_tick, |limit| next_tick.min(limit));
-        exit_at = wait_for_tick(console, &mut pidfd, (label, child_pid), wake_at, start);
+        // A signal cuts the wait short, but the tick keeps its cadence.
+        while !owned.wait(wake_at.saturating_duration_since(Instant::now())) {}
     };
 
     let drain_grace = if matches!(ending, Some(Ending::WaitFailed(_))) {
@@ -1209,33 +1161,38 @@ pub(crate) fn supervise_child_with_stdout(
         options.drain_grace
     };
     let [stdout, stderr] = settle_drains(console, drains, label, drain_grace);
-    let ending = ending.unwrap_or_else(|| {
-        // Preserve the evaluator's drain grace and incomplete-output verdict.
-        // Killing pipe holders first could make an incomplete value look valid.
-        let kill_at = Instant::now();
-        signal_owned_group(console, child_pid, group_fd.as_ref(), libc::SIGKILL);
-        reap_with_ending(&mut child, group_fd.as_ref(), kill_at, None)
-    });
-    if options.cleanup_group_on_exit
-        && !keep_group_leader
-        && matches!(ending, Ending::Exited(_) | Ending::Signalled(_))
-    {
-        child_wait::kill_reaped_group(console, child_pid, group_fd.as_ref());
-    }
-    // The observer can change the ending, but the exit wake already fixed both clocks.
-    let end = exit_at.unwrap_or(child_elapsed);
+    // Preserve the evaluator's drain grace and incomplete-output verdict.
+    // Killing pipe holders first could make an incomplete value look valid.
+    let ending = ending.unwrap_or_else(|| own_ending(owned.kill_and_reap()));
+    // The first observation of the exit fixed both clocks, whatever the
+    // observer, a grace or the drains took after it.
+    let end = owned.take_end();
     SupervisedChild {
         ending,
         stdout: stdout.bytes,
         stderr: stderr.bytes,
         elapsed: end.elapsed,
         ended_boot: end.boot,
+        own_exit,
         output_cut: stdout.issue.is_some() || stderr.issue.is_some(),
         stdout_drain_issue: stdout.issue,
         stderr_drain_issue: stderr.issue,
         stdout_truncated: stdout.truncated,
         stderr_truncated: stderr.truncated,
     }
+}
+
+/// The child's own ending, from the status its owner took.
+fn own_ending(status: Result<ExitStatus, WaitFailure>) -> Ending {
+    match status {
+        Ok(status) => Ending::from_exit_status(&status),
+        Err(failure) => Ending::WaitFailed(failure),
+    }
+}
+
+/// The ending the supervisor chose, unless the child could not be reaped.
+fn ending_after(status: Result<ExitStatus, WaitFailure>, chosen: Ending) -> Ending {
+    status.map_or_else(Ending::WaitFailed, |_| chosen)
 }
 
 /// [`run_cargo`], with `unset` removed from the inherited environment - for a
@@ -1437,199 +1394,112 @@ fn deadline_capture_without_incomplete_output(
     Ok(capture)
 }
 
+/// End the child at a marker. `phase` is what the supervisor saw before it
+/// asked the observer, and `late` whether the limit had passed when it
+/// answered.
+///
 /// A queued marker keeps its ending after the deadline only if the leader
 /// has already exited. Otherwise the wall limit cuts the marker's SIGTERM
-/// grace short and a still-running leader is overdue.
+/// grace short and a still-running leader is overdue. The second value is the
+/// status of a leader that had already exited.
 fn stop_at_marker(
     console: &ConsoleSession,
-    child: &mut std::process::Child,
-    isolation: Signalling<'_>,
+    owned: &mut OwnedChild,
+    phase: Phase,
     options: &ChildOptions,
     wall: Option<(Instant, Duration)>,
-    expired: Option<Duration>,
+    late: Option<Duration>,
     marker: String,
-) -> Ending {
-    if let Some(duration) = expired {
-        match leader_exited(child.id()) {
-            Ok(true) => {}
-            Ok(false) => {
-                return kill_and_reap(console, child, isolation, Ending::Deadline(duration));
-            }
-            Err(error) => {
-                return finish_wait_failure(console, child, isolation, false, "waitid", error);
-            }
-        }
+) -> (Ending, Option<ExitStatus>) {
+    let phase = match look_again(owned, phase) {
+        Ok(phase) => phase,
+        Err(failure) => return (Ending::WaitFailed(failure), None),
+    };
+    if phase != Phase::Running {
+        return match owned.kill_and_reap() {
+            Ok(status) => (Ending::StopMarker(marker), Some(status)),
+            Err(failure) => (Ending::WaitFailed(failure), None),
+        };
     }
-    let Some(grace) = options.stop_grace else {
-        return kill_and_reap(console, child, isolation, Ending::StopMarker(marker));
-    };
-    let grace_ended = forward_sigterm(
-        console,
-        child.id(),
-        isolation,
-        false,
-        grace,
-        options.poll_interval,
-        wall.map(|(deadline, _)| deadline),
-    );
-    let ending = match (grace_ended, wall) {
-        (Grace::Ceiling, Some((_, duration))) => Ending::Deadline(duration),
-        (
-            Grace::WaitFailed {
-                error,
-                observed_child,
-            },
-            _,
-        ) => {
-            return finish_wait_failure(console, child, isolation, observed_child, "waitid", error);
+    let ending = match (late, options.stop_grace) {
+        (Some(duration), _) => Ending::Deadline(duration),
+        (None, None) => Ending::StopMarker(marker),
+        (None, Some(grace)) => {
+            let ceiling = wall.map(|(deadline, _)| deadline);
+            let ended =
+                forward_sigterm(console, owned, false, grace, options.poll_interval, ceiling);
+            match (ended, wall) {
+                (Grace::WaitFailed(failure), _) => return (Ending::WaitFailed(failure), None),
+                (Grace::Ceiling, Some((_, duration))) => Ending::Deadline(duration),
+                _ => Ending::StopMarker(marker),
+            }
         }
-        _ => Ending::StopMarker(marker),
     };
-    kill_and_reap(console, child, isolation, ending)
+    (ending_after(owned.kill_and_reap(), ending), None)
+}
+
+/// Look at a child last seen running once more before signalling it. An exit
+/// already seen is not looked at again: that can take the status, and with it
+/// the group's number.
+fn look_again(owned: &mut OwnedChild, phase: Phase) -> Result<Phase, WaitFailure> {
+    match phase {
+        Phase::Running => owned.poll(),
+        Phase::Exited | Phase::Ended => Ok(phase),
+    }
 }
 
 /// Terminate the child, wait for it, and report `ending` unless the wait
-/// itself failed.
+/// itself failed. A child that has exited gets no grace.
 fn terminate_and_wait(
     console: &ConsoleSession,
-    child: &mut std::process::Child,
-    isolation: Signalling<'_>,
+    owned: &mut OwnedChild,
+    phase: Phase,
     ceiling: Option<Instant>,
     options: &ChildOptions,
     ending: Ending,
 ) -> Ending {
-    if let Grace::WaitFailed {
-        error,
-        observed_child,
-    } = forward_sigterm(
-        console,
-        child.id(),
-        isolation,
-        options.sigterm_leader_only,
-        options.sigterm_grace,
-        options.poll_interval,
-        ceiling,
-    ) {
-        return finish_wait_failure(console, child, isolation, observed_child, "waitid", error);
-    }
-    kill_and_reap(console, child, isolation, ending)
-}
-
-fn kill_and_reap(
-    console: &ConsoleSession,
-    child: &mut std::process::Child,
-    (isolation, pidfd): Signalling<'_>,
-    ending: Ending,
-) -> Ending {
-    let pid = child.id();
-    let kill_at = Instant::now();
-    let group = isolation
-        .is_process_group()
-        .then(|| crate::process::pidfd::signal_owned_group(pid, pidfd, libc::SIGKILL));
-    // Also target the leader in case it left the group or group delivery failed.
-    let leader = child.kill().map(|()| true);
-    let ending = reap_with_ending(child, pidfd, kill_at, Some(ending));
-    if let Some(result) = group {
-        child_wait::report_signal(console, "process group", pid, libc::SIGKILL, result);
-    }
-    child_wait::report_signal(console, "PID", pid, libc::SIGKILL, leader);
-    ending
-}
-
-fn reap_with_ending(
-    child: &mut std::process::Child,
-    pidfd: Option<&std::os::fd::OwnedFd>,
-    kill_at: Instant,
-    ending: Option<Ending>,
-) -> Ending {
-    match child_wait::reap_child(child, pidfd, kill_at) {
-        Ok(status) => ending.unwrap_or_else(|| Ending::from_exit_status(&status)),
-        Err(failure) => Ending::WaitFailed(failure),
-    }
-}
-
-/// Keep the first wait error even if cleanup reaps the leader successfully.
-/// A wait failure invalidates numeric group signalling. A fresh successful
-/// nonblocking wait can establish that leader-only cleanup is still safe.
-fn finish_wait_failure(
-    console: &ConsoleSession,
-    child: &mut std::process::Child,
-    (isolation, pidfd): Signalling<'_>,
-    observed_child: bool,
-    operation: &'static str,
-    error: std::io::Error,
-) -> Ending {
-    let pid = child.id();
-    let retried = (error.raw_os_error() != Some(libc::ECHILD)).then(|| child.try_wait());
-    let original = child_wait::wait_error(operation, pid, error);
-    if matches!(retried, Some(Ok(None))) {
-        let cleaned = kill_and_reap(console, child, (isolation, pidfd), Ending::Interrupted);
-        if let Ending::WaitFailed(failure) = cleaned {
-            console.detail(&format!("previous child wait failed: {original}"));
-            return Ending::WaitFailed(failure);
-        }
-    } else if isolation.is_process_group()
-        && (observed_child || retried.as_ref().is_some_and(Result::is_ok))
+    let phase = match look_again(owned, phase) {
+        Ok(phase) => phase,
+        Err(failure) => return Ending::WaitFailed(failure),
+    };
+    if phase == Phase::Running
+        && let Grace::WaitFailed(failure) = forward_sigterm(
+            console,
+            owned,
+            options.sigterm_leader_only,
+            options.sigterm_grace,
+            options.poll_interval,
+            ceiling,
+        )
     {
-        // A successful child wait after pidfd_open establishes ownership.
-        // With no such evidence, an inherited auto-reap disposition could
-        // have recycled the PID before the open, even to another own child.
-        child_wait::kill_reaped_group(console, pid, pidfd);
+        return Ending::WaitFailed(failure);
     }
-    Ending::WaitFailed(original)
+    ending_after(owned.kill_and_reap(), ending)
 }
 
-/// Forward SIGTERM and wait within its allowance. Observe exit without
-/// reaping so the lifecycle owner can still signal the group afterwards.
-/// A wall deadline shortens the allowance. `leader_only` sends it to the
-/// leader alone even when it leads a group; the caller's SIGKILL after still
-/// takes the group.
+/// Forward SIGTERM and wait within its allowance. The exit is observed
+/// without reaping where the host allows it, so the group can still be
+/// signalled afterwards. A wall deadline shortens the allowance.
+/// `leader_only` sends it to the leader alone even when it leads a group; the
+/// caller's SIGKILL after still takes the group.
 fn forward_sigterm(
     console: &ConsoleSession,
-    pid: u32,
-    (isolation, pidfd): Signalling<'_>,
+    owned: &mut OwnedChild,
     leader_only: bool,
     grace: Duration,
     poll_interval: Duration,
     ceiling: Option<Instant>,
 ) -> Grace {
-    match leader_exited(pid) {
-        Ok(true) => return Grace::Exited,
-        Ok(false) => {}
-        Err(error) => {
-            return Grace::WaitFailed {
-                error,
-                observed_child: false,
-            };
-        }
-    }
     let term_at = Instant::now();
-    // The leader is unreaped (checked just above without reaping), so its
-    // PID cannot have been reused.
-    if isolation.is_process_group() && !leader_only {
-        signal_owned_group(console, pid, pidfd, libc::SIGTERM);
-    } else {
-        child_wait::report_signal(
-            console,
-            "PID",
-            pid,
-            libc::SIGTERM,
-            crate::process::signal_pid(pid, libc::SIGTERM),
-        );
-    }
+    owned.handle().send(console, libc::SIGTERM, leader_only);
     let room = ceiling.map_or(Duration::MAX, |deadline| {
         deadline.saturating_duration_since(term_at)
     });
     loop {
-        match leader_exited(pid) {
-            Ok(true) => return Grace::Exited,
-            Ok(false) => {}
-            Err(error) => {
-                return Grace::WaitFailed {
-                    error,
-                    observed_child: true,
-                };
-            }
+        match owned.poll() {
+            Ok(Phase::Running) => {}
+            Ok(Phase::Exited | Phase::Ended) => return Grace::Exited,
+            Err(failure) => return Grace::WaitFailed(failure),
         }
         let left = grace.min(room).saturating_sub(term_at.elapsed());
         if left.is_zero() {
@@ -1639,50 +1509,21 @@ fn forward_sigterm(
                 Grace::Elapsed
             };
         }
-        std::thread::sleep(poll_interval.min(left));
+        owned.wait(poll_interval.min(left));
     }
 }
 
-/// Pass a stop on to a child that decides for itself when to end. The caller
-/// has not reaped it, so its PID is still its own. SIGCONT follows, since a
-/// group stopped by a terminal read would never act on the SIGTERM.
-fn forward_stop(
-    console: &ConsoleSession,
-    pid: u32,
-    label: &str,
-    (isolation, pidfd): Signalling<'_>,
-) {
+/// Pass a stop on to a child that decides for itself when to end. SIGCONT
+/// follows, since a group stopped by a terminal read would never act on the
+/// SIGTERM.
+fn forward_stop(console: &ConsoleSession, owned: &OwnedChild, label: &str) {
     for signal in [libc::SIGTERM, libc::SIGCONT] {
-        if isolation.is_process_group() {
-            signal_owned_group(console, pid, pidfd, signal);
-        } else {
-            let sent = crate::process::signal_pid(pid, signal);
-            child_wait::report_signal(console, "PID", pid, signal, sent);
-        }
+        owned.handle().send(console, signal, false);
     }
     console.lock_msg(&format!(
         "stop requested: sent SIGTERM to {label} and waiting for it to exit"
     ));
 }
-
-fn signal_owned_group(
-    console: &ConsoleSession,
-    pid: u32,
-    pidfd: Option<&std::os::fd::OwnedFd>,
-    signal: libc::c_int,
-) {
-    child_wait::report_signal(
-        console,
-        "process group",
-        pid,
-        signal,
-        crate::process::pidfd::signal_owned_group(pid, pidfd, signal),
-    );
-}
-
-/// How a supervisor reaches its child's group: the isolation it was spawned
-/// under, and the leader's pidfd when one could be opened.
-type Signalling<'a> = (ChildIsolation<'a>, Option<&'a std::os::fd::OwnedFd>);
 
 /// Supervise the serve leader with its output already directed to a log.
 /// Its group is killed before the leader is reaped.
@@ -1719,10 +1560,7 @@ enum Grace {
     Elapsed,
     /// The wall limit cut it short with the leader still running.
     Ceiling,
-    WaitFailed {
-        error: std::io::Error,
-        observed_child: bool,
-    },
+    WaitFailed(WaitFailure),
 }
 
 /// Spawn a subprocess with captured stdio, returning the `Child` handle.
@@ -2283,9 +2121,237 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::process::owned_child::fault;
 
     fn cwd() -> &'static Path {
         Path::new(".")
+    }
+
+    /// A shell with piped streams, and an owner's view of when it exited that
+    /// does not go through the supervisor.
+    fn shell(isolation: ChildIsolation<'_>, script: &str) -> std::process::Child {
+        spawn_captured(
+            &ConsoleSession::new(),
+            "sh",
+            &["-c", script],
+            cwd(),
+            &[],
+            isolation,
+            SpawnProfile::Plain,
+        )
+        .expect("spawn sh")
+    }
+
+    fn await_zombie(pid: u32) {
+        let started = Instant::now();
+        while !child_wait::leader_exited(pid).expect("probe") {
+            assert!(started.elapsed() < Duration::from_secs(10), "never exited");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The observer's tick finds nothing, then the child writes its marker
+    /// and exits before the supervisor looks again. Every way the host can
+    /// report that exit gives it one observation before the reap.
+    #[test]
+    fn a_child_that_exits_after_the_tick_is_observed_before_the_reap() {
+        let console = &ConsoleSession::new();
+        let dir = crate::test_scratch::SCRATCH.dir("child", "exit_after_tick");
+        for (index, (no_probe, no_pidfd, overdue)) in [
+            (false, false, false),
+            (false, true, false),
+            (true, false, false),
+            (true, true, false),
+            // The limit passes in the same tick: the exit still counts.
+            (false, false, true),
+            (true, false, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            fault::NO_PROBE.set(no_probe);
+            fault::NO_PIDFD.set(no_pidfd);
+            let _reset = fault::Reset;
+            let go = dir.join(format!("go-{index}"));
+            let marker = dir.join(format!("marker-{index}"));
+            let child = shell(
+                ChildIsolation::Inherit,
+                &format!(
+                    "while [ ! -e '{}' ]; do sleep 0.01; done; echo M > '{}'; exit 7",
+                    go.display(),
+                    marker.display()
+                ),
+            );
+            let pid = child.id();
+            let wall = Duration::from_millis(1);
+            let limit = if overdue {
+                ChildLimit::Wall(wall)
+            } else {
+                ChildLimit::None
+            };
+            let start = Instant::now();
+            // With neither probe nor pidfd, only taking the status shows the
+            // exit.
+            let unreaped = !(no_probe && no_pidfd);
+            let mut wakes = Vec::new();
+            let run = supervise_child(
+                console,
+                child,
+                "sh",
+                start,
+                limit,
+                ChildIsolation::Inherit,
+                ChildOptions::DEFAULT,
+                |wake| {
+                    wakes.push(wake);
+                    if wake == Wake::Tick {
+                        assert!(!marker.exists());
+                        std::fs::write(&go, "").expect("release the child");
+                        await_zombie(pid);
+                        while start.elapsed() <= wall {
+                            std::thread::yield_now();
+                        }
+                        return None;
+                    }
+                    assert_eq!(child_wait::leader_exited(pid).is_ok(), unreaped);
+                    marker.exists().then(|| "M".to_owned())
+                },
+            );
+            let case = format!("case {index}: {wakes:?}");
+            assert_eq!(wakes, [Wake::Tick, Wake::Exit], "{case}");
+            assert!(
+                matches!(&run.ending, Ending::StopMarker(m) if m == "M"),
+                "{case}"
+            );
+            assert_eq!(run.own_exit.and_then(|s| s.code()), Some(7), "{case}");
+        }
+    }
+
+    /// A marker read while the child ran was written before any exit, so
+    /// there is no earlier exit to report.
+    #[test]
+    fn a_running_child_stopped_at_a_marker_has_no_exit_of_its_own() {
+        let console = &ConsoleSession::new();
+        let run = supervise_child(
+            console,
+            shell(ChildIsolation::Inherit, "exec sleep 30"),
+            "sh",
+            Instant::now(),
+            ChildLimit::None,
+            ChildIsolation::Inherit,
+            ChildOptions::DEFAULT,
+            |_| Some("M".into()),
+        );
+        assert!(matches!(run.ending, Ending::StopMarker(_)));
+        assert!(run.own_exit.is_none());
+    }
+
+    /// The host refuses the exit-only wait: a marker found at the exit still
+    /// kills the group by number, before the status is taken.
+    #[test]
+    fn a_marker_at_the_exit_kills_the_group_before_the_reap() {
+        let console = &ConsoleSession::new();
+        let guard = crate::shutdown::SigtermGuard::install(console);
+        let isolation = ChildIsolation::ProcessGroup(&guard);
+        fault::NO_PROBE.set(true);
+        // Only the number can reach the group, so only before the reap.
+        fault::NO_GROUP_PIDFD.set(true);
+        let _reset = fault::Reset;
+        let child = shell(isolation, "sleep 30 >/dev/null 2>&1 & exit 0");
+        let pgid = child.id();
+        let run = supervise_child(
+            console,
+            child,
+            "sh",
+            Instant::now(),
+            ChildLimit::None,
+            isolation,
+            ChildOptions::DEFAULT,
+            |wake| (wake == Wake::Exit).then(|| "M".to_owned()),
+        );
+        assert!(matches!(run.ending, Ending::StopMarker(_)));
+        let started = Instant::now();
+        while crate::process::signal_process_group(pgid, 0).unwrap_or(false) {
+            assert!(started.elapsed() < Duration::from_secs(5), "group survived");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A tracer can hold the status back after the exit. The measurement ends
+    /// at the exit, and an outside request is still answered.
+    #[test]
+    fn a_withheld_status_ends_the_measurement_but_not_the_watch() {
+        let console = &ConsoleSession::new();
+        fault::WITHHOLD.set(true);
+        let _reset = fault::Reset;
+        let mut wakes = Vec::new();
+        let run = supervise_child(
+            console,
+            shell(ChildIsolation::Inherit, "exit 0"),
+            "sh",
+            Instant::now(),
+            ChildLimit::None,
+            ChildIsolation::Inherit,
+            ChildOptions {
+                poll_interval: Duration::from_millis(5),
+                ..ChildOptions::DEFAULT
+            },
+            |wake| {
+                wakes.push(wake);
+                assert!(wakes.len() < 2000, "the exit was never seen");
+                let withheld = wakes.iter().filter(|w| **w == Wake::Withheld).count();
+                if withheld < 3 {
+                    return None;
+                }
+                fault::WITHHOLD.set(false);
+                Some("cancelled".into())
+            },
+        );
+        assert!(matches!(run.ending, Ending::StopMarker(_)));
+        let exit = wakes.iter().position(|w| *w == Wake::Exit).expect("exit");
+        assert!(wakes[..exit].iter().all(|w| *w == Wake::Tick));
+        assert!(wakes[exit + 1..].iter().all(|w| *w == Wake::Withheld));
+    }
+
+    /// A panic in the observer reaps the child and stops the readers, though
+    /// something outside the group still holds the pipes.
+    #[test]
+    fn an_unwinding_supervisor_leaves_no_child_and_no_reader() {
+        let console = &ConsoleSession::new();
+        let guard = crate::shutdown::SigtermGuard::install(console);
+        let isolation = ChildIsolation::ProcessGroup(&guard);
+        let child = shell(isolation, "exec sleep 30");
+        let pid = child.id();
+        let (watch, held) = std::sync::mpsc::channel::<()>();
+        // The sink lives on the reader thread, so its drop is the thread's
+        // end. This process keeps a writer of the same pipe open.
+        let writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(format!("/proc/{pid}/fd/1"))
+            .expect("hold the stdout pipe");
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            supervise_child_with_stdout(
+                console,
+                child,
+                "sh",
+                Instant::now(),
+                ChildLimit::None,
+                isolation,
+                ChildOptions::DEFAULT,
+                |_| panic!("observer failed"),
+                Some(Box::new(move |_| watch.send(()).unwrap())),
+            )
+        }));
+        assert!(unwound.is_err());
+        assert!(
+            child_wait::leader_exited(pid).is_err(),
+            "the child was reaped"
+        );
+        assert!(matches!(
+            held.recv_timeout(Duration::from_secs(5)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        ));
+        drop(writer);
     }
 
     #[test]
@@ -2485,7 +2551,7 @@ mod tests {
         let console = &crate::output::ConsoleSession::new();
         let signal_guard = crate::shutdown::SigtermGuard::install(console);
         let isolation = ChildIsolation::ProcessGroup(&signal_guard);
-        let mut child = spawn_captured_unsetting(
+        let child = spawn_captured_unsetting(
             console,
             "sh",
             &["-c", "(trap '' TERM; exec sleep 30) & wait"],
@@ -2496,13 +2562,17 @@ mod tests {
             SpawnProfile::Plain,
         )
         .unwrap();
+        // The numeric path, as on a host without pidfds.
+        fault::NO_PIDFD.set(true);
+        let _reset = fault::Reset;
+        let mut child = OwnedChild::adopt(console, child, "sh", isolation, Instant::now());
         let pgid = child.id();
         std::thread::sleep(Duration::from_millis(300));
         let started = Instant::now();
         let ending = terminate_and_wait(
             console,
             &mut child,
-            (isolation, None),
+            Phase::Running,
             None,
             &ChildOptions {
                 sigterm_grace: Duration::from_secs(20),
@@ -2549,7 +2619,7 @@ mod tests {
             );
             let signal_guard = crate::shutdown::SigtermGuard::install(console);
             let isolation = ChildIsolation::ProcessGroup(&signal_guard);
-            let mut child = spawn_captured_unsetting(
+            let child = spawn_captured_unsetting(
                 console,
                 "sh",
                 &["-c", &script],
@@ -2560,6 +2630,7 @@ mod tests {
                 SpawnProfile::Plain,
             )
             .unwrap();
+            let mut child = OwnedChild::adopt(console, child, "sh", isolation, Instant::now());
             let pgid = child.id();
             let started = Instant::now();
             while !ready.exists() {
@@ -2569,7 +2640,7 @@ mod tests {
             terminate_and_wait(
                 console,
                 &mut child,
-                (isolation, None),
+                Phase::Running,
                 None,
                 &ChildOptions {
                     sigterm_grace: Duration::from_secs(20),
@@ -2692,7 +2763,7 @@ mod tests {
                 })
             ));
             assert_eq!(
-                leader_exited(pid)
+                child_wait::leader_exited(pid)
                     .expect_err("already reaped")
                     .raw_os_error(),
                 Some(libc::ECHILD)

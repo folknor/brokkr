@@ -941,9 +941,7 @@ impl IterationHost {
                     fifo,
                     self.children.len(),
                     start,
-                    call.stop_at
-                        .as_deref()
-                        .map(crate::sidecar::StopRequest::exact),
+                    call.stop_at.as_deref(),
                     // A marked call stopped at a marker is asked to stop, so an
                     // instrumented build unwinds and writes its report.
                     call.hotpath.is_some().then_some(STOP_REPORT_GRACE),

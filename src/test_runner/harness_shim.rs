@@ -2111,21 +2111,19 @@ mod tests {
         REFUSE_AFTER.set(Some(0));
         assert!(session.run_acceptor(console).is_err());
         let mut child = std::process::Command::new("true").spawn().expect("child");
-        let leader = Arc::new(super::super::LeaderHandle::new(&child));
+        let leader = super::super::LeaderHandle::of(&child);
         REFUSE_AFTER.set(Some(0));
         let monitor = session.watchdog(
             console,
             root,
-            Arc::clone(&leader),
+            leader,
             Arc::new(Mutex::new(TestTracker::default())),
             Arc::new(Mutex::new(None)),
             &Ceilings::shared_harness(),
             Instant::now(),
             None,
         );
-        while leader.try_reap(&mut child).expect("poll child").is_none() {
-            leader.wait_exit(console, Duration::from_millis(10));
-        }
+        child.wait().expect("reap child");
         assert!(monitor.is_err());
     }
 

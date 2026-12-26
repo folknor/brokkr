@@ -583,10 +583,11 @@ shared supervisor schedules each tick against monotonic time, so the roughly
 The wall is the exit, not a tick. Between ticks the supervisor waits on the
 child's pidfd, so a natural exit wakes it at once and the wall is taken
 there. A short run's wall isn't rounded up to the next multiple of the sample
-interval. The exit wake still drains the FIFO, so a stop marker written
-before the exit still wins. It takes no `/proc` sample, so no sample
-postdates the wall. Where a pidfd can't be opened, the exit is found on the
-next tick.
+interval. Where a pidfd can't be opened, the exit is found on the next tick.
+
+The first time brokkr observes the exit, it fixes the wall and takes no more
+samples, so no sample postdates the wall. A child that exits by itself gets
+one last look for a stop marker then (see "Stop markers").
 
 ### Stop markers
 
@@ -594,6 +595,27 @@ A stop marker sends SIGKILL to the child's process group. Brokkr waits
 for the leader's reap and records the marker as the ending, so you can
 bench one phase in isolation. A script bench asks for one per call
 (`brokkr man bench`).
+
+A marker counts when its whole line, newline included, reached the FIFO in
+time. For a child that exits by itself, the cutoff is the moment brokkr has
+observed the exit and counts the bytes the FIFO still holds. So a marker the
+child writes just before it exits counts, however the exit is found. A child
+brokkr is already ending, at its deadline or on a stop, gets no such look.
+
+A line that reaches the FIFO after that count never does. Such a line can only
+come from a descendant, and brokkr treats it as any other record (see "Capture
+limits"). If the count fails, brokkr warns, marks the capture incomplete and
+matches nothing.
+
+Between the exit and that count, a descendant's marker can't be told from the
+child's own, so it counts too. A line in the FIFO names no writer, and its
+stamp is the writer's own claim. When the child had already exited by itself,
+the `stop marker ... received` line adds its exit code or signal, which the
+recorded ending leaves out.
+
+The count relies on brokkr being the FIFO's only reader. A program that also
+reads from `BROKKR_MARKER_FIFO` takes records away from the capture and can
+make a later marker count.
 
 ### Deadlines
 
@@ -722,7 +744,8 @@ FIFO record through its newline without growing the line buffer.
 Reading the FIFO is bounded too. Each supervisor tick consumes at most 4 MiB
 of it, discarded bytes included, so a child writing without pause can't hold
 off its deadline or a stop. A record the budget cuts resumes on the next
-tick. After the child ends, one last drain reads at most 16 MiB. A child's
+tick. When brokkr observes the exit, it reads whatever the FIFO holds at
+that moment. After the child ends, one last drain reads at most 16 MiB. A child's
 descendant still writing past that leaves records possibly unread, which
 counts as an omission like the limits above.
 

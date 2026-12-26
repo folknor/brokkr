@@ -13,6 +13,8 @@ modules.
 The plumbing is spread over these modules:
 
 - `src/output/child.rs`: the shared child supervisor.
+- `src/process/owned_child.rs`: the owner of a spawned child, under that
+  supervisor and the test runner's.
 - `src/sidecar.rs`: the `/proc` sampler, `SidecarFifo` and
   `MeasurementTunables`.
 - `crates/marker-fifo/`: the FIFO record codec and its frozen corpora.
@@ -53,31 +55,49 @@ the full selection so it can align columns across the listing.
 
 ## Child supervisor
 
-The shared supervisor in `src/output/child.rs` uses pidfd exit notifications
-between ticks. Without a usable pidfd it checks exit on timed wakes. It
-handles stop markers, deadlines and interrupts and reports an `Ending`.
-After SIGKILL, the supervisor uses only nonblocking reaps for up to 2s.
-It reports `WaitFailed` with the PID when the kernel still hasn't released
-the child. Linux can accept SIGKILL while a process remains in
-uninterruptible sleep. The kernel reparents any unreaped child when
-brokkr exits. The supervisor also reports signal delivery errors.
+The shared supervisor in `src/output/child.rs` decides when a child is
+observed, when it is stopped, how long a stop may take and which `Ending`
+that makes. The test runner has a supervisor of its own, with a watchdog
+thread. Neither waits for, signals or reaps a child itself. Both leave that
+to the owner in `src/process/owned_child.rs`, described under "Child
+ownership".
+
+Each round of the shared supervisor looks at the child and then calls the
+observer with what it saw, a `Wake`:
+
+- `Tick`: the child was running.
+- `Exit`: it has exited. An exit found while the ending is still open gets
+  this once, before the supervisor settles on one, whether a pidfd wake, a
+  tick or the deadline's own check found it. A child already being ended by a
+  marker or a stop exits without it.
+- `Withheld`: the exit was observed and the kernel still holds the status
+  back, as it does while a tracer has it.
+
+The sidecar measures on the first two only. A stack's once step watches for a
+cancel on all three.
+
+After the observer the supervisor weighs, in this order: a stop marker, a
+stop request, the child's own exit, the deadline. A marker or a deadline is
+weighed against a fresh look at the child. So a leader still running past its
+limit is overdue even with a marker queued. One found exited past its limit
+ends at a marker if there is one, else with its own ending. A limit that
+passes while a status is withheld bounds that wait and changes no ending.
 
 The supervisor normally reaps the leader on exit and gives the pipes
 2s to reach EOF. It leaves background children alone on a normal command
 exit, since some commands intentionally start them. The Cargo environment
 evaluator keeps the leader unreaped through pipe settling to detect inherited
 writers before killing the group. Serve sends the group kill before reaping
-its log-directed leader. If a syscall filter disallows that exit-only wait,
-the supervisor uses a normal reap and attempts group delivery through the
-retained pidfd. The PID alone is safe only while the child is unreaped.
+its log-directed leader. Where a syscall filter disallows the exit-only wait,
+both can find the leader reaped already and reach the group through its pidfd
+alone.
 
 A group kill brokkr can't confirm warns that processes may be left running
 and leaves the child's own ending alone, whether the signal failed or the
 host gave no way to send it. A signal refused before the reap is handled the
 same way. Failing the command instead would make every command fail on a
-host that filters these syscalls. `kill_reaped_group` in
-`src/process/child_wait.rs` holds the rule for this supervisor and for the
-test runner.
+host that filters these syscalls. `ChildHandle::kill_orphans` holds the rule
+for both supervisors.
 
 Both supervisors start their threads through `src/process/worker.rs`, which
 returns a refused start as an error. If a reader cannot start, the
@@ -91,11 +111,12 @@ at most another 250 ms for readers to stop. It joins finished workers and
 reports incomplete capture for a worker that has yet to return. A caller
 that wants the stream shown replays the captured bytes afterwards.
 
-At the end it reads the wall and then the boot clock in one observation, and
+The first observation of the exit reads the wall and then the boot clock, and
 keeps the boot read's error when it fails, so the sidecar's end-read warning
-can name the clock error. An exit wake fixes both times even if the FIFO
-observer finds a stop marker on that wake. The sidecar announces a marker
-ending after supervision returns.
+can name the clock error. Nothing later moves either time, whichever ending is
+chosen. The sidecar announces a marker ending after supervision returns. A
+leader that had already exited when its marker was taken is reported beside
+that ending (`SupervisedChild::own_exit`). The store keeps the marker alone.
 
 The sidecar supplies only the per-tick `/proc` sampler and the FIFO observer.
 The sampler pins the unreaped child's procfs directory once, after checking
@@ -114,8 +135,52 @@ The bench store saves it once per child with the raw ticks.
 
 A tick whose clock or metrics cannot be read is skipped, and the run log
 counts the skipped samples. A stop marker SIGKILLs the child's process
-group. The supervisor prefers the group pidfd and uses a group number
-while the leader is still unreaped.
+group.
+
+## Child ownership
+
+`OwnedChild` holds a spawned child for one supervising thread and is its only
+reaper. `ChildHandle`, which it shares, is what a watchdog thread and the
+shutdown handler may do to the same child: signal it. A new supervisor builds
+on these two and keeps only its own policy.
+
+The owner keeps apart facts that can hold without each other: the process has
+exited, its status can be taken, and its status was taken. `poll` answers with
+one of three phases:
+
+- `Running`.
+- `Exited`: the pidfd reported the exit, but no wait has found the status.
+- `Ended`: `waitid` with `WNOWAIT` sees the status, or it was already taken.
+
+A tracer can keep a child in `Exited`. Its pidfd stays readable then, so the
+owner stops polling it and sleeps between looks. Where a syscall filter
+refuses `WNOWAIT`, the first poll to find the exit takes nothing and the next
+one uses a normal wait. The supervisor can still reach the group by number in
+between. With no pidfd either, the normal wait is the first sign of the exit.
+
+A child's number is safe to signal only while the child is unreaped.
+`ChildHandle` prefers the group pidfd and falls back to the number under a
+lock every reap takes. After the status was taken, or a wait returned
+`ECHILD`, it sends nothing by number and only the pidfd reaches the group. The
+handler can take no lock, so a gate holds its numeric sends off around each
+wait. If the wait came back empty, the owner makes good a send that was
+refused meanwhile. A child in brokkr's own group never gets a group signal.
+
+After SIGKILL the owner uses only nonblocking waits, for up to 2s from the
+first kill, whichever of the owner, the watchdog or the handler sent it. It
+then reports an incomplete reap with the PID and does not try again. Linux can
+accept SIGKILL while a process remains in uninterruptible sleep. The kernel
+reparents any unreaped child when brokkr exits. An owner dropped by an unwind
+kills and reaps its child under the same bound.
+
+A failed wait is reported with its first error, even if cleanup then succeeds.
+The owner kills the child if a fresh wait shows it is still there, or the rest
+of its group through the pidfd if an earlier wait proved whose it is. If the
+killed child can't be reaped, that failure is reported and the first one goes
+to the run log.
+
+Taking the status and cleaning up the group are separate steps. An owner whose
+status a poll took still owes the group its kill, and an unwind pays it.
 
 ## Sidecar FIFO
 
@@ -135,6 +200,15 @@ limit, `max_fifo_line_bytes` in `MeasurementTunables`, is a defence in body
 bytes; the codec's `LINE_MAX`, newline included, is the producer contract.
 `drain_after_exit` and `drain_final` run the post-exit drains under their
 byte budgets.
+
+Only two drains can match a stop marker: a tick's, and `drain_at_exit` on the
+one `Exit` wake. The latter is limited to the bytes `held` counted as the
+supervisor turned to the exit: those queued in the pipe and those in the
+reader's own buffer. The kernel gives no order between a leader's exit and a
+descendant's write, and a record names no writer. So this count is the
+earliest cutoff brokkr can apply, not the exit itself. `brokkr man measure`,
+"Stop markers", states what that means for a run. Pumping and the last drain
+keep records and match nothing.
 
 The FIFO getter returns a native path. The runner sends its filesystem
 bytes in the child environment, including any non-UTF-8 bytes.

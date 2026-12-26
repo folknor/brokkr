@@ -6,6 +6,7 @@ mod facts;
 mod helpers;
 mod identity;
 pub(crate) mod inflight;
+pub(crate) mod owned_child;
 pub(crate) mod pidfd;
 pub(crate) mod pipe_capture;
 mod pipe_read;

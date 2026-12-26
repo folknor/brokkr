@@ -531,6 +531,40 @@ fn a_stop_that_never_fires_fails_the_iteration() {
     );
 }
 
+/// A descendant's marker after the leader's exit stops nothing: the call
+/// fails with the leader's own ending, and the marker is still evidence. The
+/// descendant writes once the leader is reaped. Where the host has a pidfd or
+/// an exit-only wait, that is after brokkr's last look for a marker.
+#[test]
+fn a_descendants_late_stop_marker_does_not_pass_a_failed_child() {
+    let console = &ConsoleSession::new();
+    let _lock = crate::test_scratch::process_global_lock();
+    let root = crate::test_scratch::SCRATCH.dir("bench_runner", "stop-late");
+    let container = root.join("iterations");
+    let script = script(
+        "function bench()\n\
+           binary_with({stop_at = 'LOADED'}, '-c',\n\
+             '(while kill -0 $$ 2>/dev/null; do sleep 0.01; done; echo \"1 LOADED\" > \"$BROKKR_MARKER_FIFO\") >/dev/null 2>&1 & \
+              exit 3')\n\
+           record.after = true\n\
+         end",
+    );
+    let (iteration, _, _, _) = run_iteration(console, setup(&script, &root, &container));
+    let reason = failure(&iteration);
+    assert!(reason.contains("exited 3"), "{reason}");
+    assert!(reason.contains("stop_at marker LOADED"), "{reason}");
+    let child = &iteration.children[0];
+    assert_eq!(child.ending, store::ChildEnding::Exited { code: 3 });
+    assert!(
+        matches!(
+            child.evidence.records.as_slice(),
+            [store::Record::Marker { name, .. }] if name == "LOADED"
+        ),
+        "{:?}",
+        child.evidence.records
+    );
+}
+
 /// A call's `deadline` kills a child that outlives it, its group with it,
 /// and fails the iteration naming the bound; the child is stored with its
 /// deadline ending, and a child inside its bound runs as any other.

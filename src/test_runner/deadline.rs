@@ -12,6 +12,7 @@ use super::evidence::{self, LIVE_ALLOWANCE, Pass, Presampler, Root, STOP_ALLOWAN
 use super::hung::{Candidate, Filed, Gathered, record_hung_test};
 use super::leader::LeaderHandle;
 use super::{KillCause, Leader, ObsEvent, StreamTap};
+use crate::process::owned_child::SignalOutcome;
 
 /// Why the shared deadline machinery declared a run over budget. This carries
 /// the clock that fired; test naming and confidence live in `Attribution`.
@@ -315,14 +316,14 @@ pub(super) fn enforce_deadline(
     let dir = if e.exited { None } else { e.leader.dir() };
     let live = evidence::run_pass(dir, Pass::Live, verdict_at + LIVE_ALLOWANCE);
     let stop = if e.exited {
-        super::leader::SignalOutcome::SkippedReaped
+        SignalOutcome::SkippedReaped
     } else {
         e.leader.signal_group(libc::SIGSTOP)
     };
     let stop_at = verdict_at.elapsed();
     let post = evidence::run_pass(dir, Pass::PostStop, verdict_at + STOP_ALLOWANCE);
     let kill = if e.exited {
-        super::leader::SignalOutcome::SkippedReaped
+        SignalOutcome::SkippedReaped
     } else {
         e.leader.kill(console)
     };
@@ -636,13 +637,29 @@ pub(super) struct Doorbell {
 }
 
 impl Doorbell {
-    /// Freeze reader timestamps and publish exit under the same lock.
+    /// Freeze reader timestamps and publish the exit as one step: both locks
+    /// are held before the clock is read. A watchdog reads its own clock
+    /// before it asks for the exit, so if it finds none, its reading is the
+    /// earlier one and no verdict can charge the run for time after its exit.
+    /// Lock order: the activity, then the bell. The first call stands.
     pub(super) fn finish(&self, activity: &Mutex<Activity>) {
+        self.finish_with(activity, Instant::now);
+    }
+
+    fn finish_with(&self, activity: &Mutex<Activity>, now: impl FnOnce() -> Instant) {
         let mut clock = activity
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let exit = *clock.exit.get_or_insert_with(Instant::now);
-        self.ring_at(exit);
+        let mut rung = self.rung();
+        let exit = *clock.exit.get_or_insert_with(now);
+        rung.get_or_insert(exit);
+        self.bell.notify_all();
+    }
+
+    fn rung(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
+        self.rung
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     #[cfg(test)]
@@ -651,31 +668,40 @@ impl Doorbell {
     }
 
     pub(super) fn ring_at(&self, at: Instant) {
-        self.rung
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_or_insert(at);
+        self.rung().get_or_insert(at);
         self.bell.notify_all();
     }
 
     pub(super) fn exit(&self) -> Option<Instant> {
-        *self
-            .rung
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        *self.rung()
     }
 
     /// Sleep up to `wait`, returning early when rung.
     pub(super) fn sleep(&self, wait: Duration) {
-        let rung = self
-            .rung
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rung = self.rung();
         drop(
             self.bell
                 .wait_timeout_while(rung, wait, |rung| rung.is_none()),
         );
     }
+}
+
+/// Neither a reader nor a watchdog can look between the exit's clock reading
+/// and its publication, and a later call moves nothing.
+#[cfg(test)]
+#[test]
+fn an_exit_is_timed_and_published_as_one_step() {
+    let activity = Activity::shared(Instant::now(), TEST_TIMEOUT);
+    let done = Doorbell::default();
+    let at = Instant::now();
+    done.finish_with(&activity, || {
+        assert!(activity.try_lock().is_err());
+        assert!(done.rung.try_lock().is_err());
+        at
+    });
+    done.finish(&activity);
+    assert_eq!(done.exit(), Some(at));
+    assert_eq!(activity.lock().expect("activity").exit, Some(at));
 }
 
 #[allow(clippy::needless_pass_by_value)] // The Arcs are moved into a spawned thread.
