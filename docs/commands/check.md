@@ -263,13 +263,17 @@ Two more warnings fire on otherwise green runs:
 A failure prints what the green run left out. Each failing sweep prints its
 shape (`test threaded/default: default selection, unification workspace,
 parallel`) and its `failing command:` beside its diagnostics. The shape's
-package part says what the run selected:
+package part describes the package flags for this run:
 
-- `-p NAME` for a single package or once per package in an override
-- `N pkgs` for a sweep's own list of two or more packages
-- `workspace -N pkgs` for `test_exclude_packages`
+- `-p SPEC` for a single entry or once per entry in an override
+- `N package entries` for a sweep with two or more entries in `packages`
+- `workspace -N package entries` for `test_exclude_packages`
 - `default selection` when no package flag is passed: cargo's default
   members, which is not a claim about the whole workspace
+
+The sweep and coverage lines count list entries. A glob counts once even
+when it matches five members. `foo` and `foo@1.2.3` count twice even when
+they select the same member.
 
 Every failure site has its own context. The diagnostic phases report after
 all their sweeps ran, and a parallel lane after its join, so no ambient
@@ -1496,8 +1500,8 @@ terminal:
 [run]     profile tier1: 3 sweeps (default, ffi, live)
 [run]     clippy default: default selection
 [run]     cargo clippy --keep-going --all-targets ...
-[run]     clippy ffi: 4 pkgs, +ffi
-[run]     test default: workspace -2 pkgs, 14 skips, parallel
+[run]     clippy ffi: 4 package entries, +ffi
+[run]     test default: workspace -2 package entries, 14 skips, parallel
 ```
 
 The package part of a shape is the phase's selection for that sweep (see

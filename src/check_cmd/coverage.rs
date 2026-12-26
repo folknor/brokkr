@@ -162,7 +162,7 @@ fn declared_narrowing(sweeps: &[PlannedSweep], curated_pairs: usize) -> Vec<Stri
 
     if !excluding.is_empty() {
         out.push(format!(
-            "packages excluded from tests in {}",
+            "test_exclude_packages entries in {}",
             excluding.join(", ")
         ));
     }
@@ -966,6 +966,19 @@ mod coverage_tests {
 
     fn planned(declaration: SweepDecl) -> PlannedSweep {
         PlannedSweep::resolve(declaration, false)
+    }
+
+    #[test]
+    fn narrowing_counts_declared_exclusions_even_when_they_overlap() {
+        let sweep = planned(SweepDecl {
+            label: "default".into(),
+            test_exclude_packages: vec!["foo*".into(), "foo@1".into()],
+            ..SweepDecl::default()
+        });
+        assert_eq!(
+            declared_narrowing(&[sweep], 0),
+            ["test_exclude_packages entries in default (2)"]
+        );
     }
 
     fn filter(kind: FilterKind, pattern: &str) -> DeclaredFilter {

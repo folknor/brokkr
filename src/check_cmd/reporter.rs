@@ -129,8 +129,8 @@ fn describe_features(args: &[String]) -> Option<String> {
 ///
 /// `selection` is what this run of the sweep selects (the phase's selection,
 /// or one resolution of it), so the shape says what actually runs, not what
-/// the config declares: an override names its packages, a one-package
-/// selection names its package, a bare selection is cargo's default one - not
+/// the config declares: an override names its packages, a single entry
+/// appears as written, a bare selection is cargo's default one - not
 /// a claim about the workspace. `features` is the matching feature argv: one
 /// request's projection, or for a lane-level line the tokens some run of the
 /// lane carries ([`super::selection::Attempt::described_features`]).
@@ -148,10 +148,13 @@ pub(crate) fn describe_sweep(
             .join(" "),
         Selection::Explicit(packages) => match packages.as_slice() {
             [one] => format!("-p {one}"),
-            _ => output::count(packages.len(), "pkg"),
+            _ => output::count(packages.len(), "package entry"),
         },
         Selection::WorkspaceExcluding(excluded) => {
-            format!("workspace -{}", output::count(excluded.len(), "pkg"))
+            format!(
+                "workspace -{}",
+                output::count(excluded.len(), "package entry")
+            )
         }
         Selection::Bare => "default selection".into(),
     }];
@@ -352,16 +355,16 @@ mod describe_sweep_tests {
             "default selection"
         );
 
-        // The sweep's own `packages` list; one package is named.
+        // The sweep's own `packages` list; a single entry is printed as written.
         let scoped = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
-            packages: s(&["nautilus-core", "nautilus-model"]),
+            packages: s(&["nautilus-*", "nautilus-model"]),
             ..sweep("ffi").declaration().clone()
         });
         let own = Selection::configured(&scoped, SelectionPhase::Clippy);
-        assert_eq!(describe(&scoped, false, &own), "2 pkgs");
+        assert_eq!(describe(&scoped, false, &own), "2 package entries");
         assert_eq!(
-            describe(&scoped, false, &Selection::Explicit(s(&["nautilus-core"]))),
-            "-p nautilus-core"
+            describe(&scoped, false, &Selection::Explicit(s(&["nautilus-*"]))),
+            "-p nautilus-*"
         );
 
         // `--workspace --exclude` is a test-phase-only shape; the clippy line
@@ -372,10 +375,18 @@ mod describe_sweep_tests {
         });
         let clippy = Selection::configured(&excluded, SelectionPhase::Clippy);
         assert_eq!(describe(&excluded, false, &clippy), "default selection");
+        assert_eq!(
+            describe(
+                &excluded,
+                true,
+                &Selection::WorkspaceExcluding(s(&["nautilus-*"]))
+            ),
+            "workspace -1 package entry, serial"
+        );
         let test = Selection::configured(&excluded, SelectionPhase::Test);
         assert_eq!(
             describe(&excluded, true, &test),
-            "workspace -2 pkgs, serial"
+            "workspace -2 package entries, serial"
         );
     }
 
@@ -563,7 +574,7 @@ mod describe_sweep_tests {
     #[test]
     fn describe_sweep_reports_cli_package_scope() {
         // The nautilus bug shape: an exclude-carrying sweep under CLI `-p`
-        // must say `-p x`, not `workspace -2 pkgs` - the shape describes
+        // must say `-p x`, not `workspace -2 package entries` - the shape describes
         // what runs, and the CLI scope replaced the sweep's selection.
         let excluded = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
             test_exclude_packages: s(&["a", "b"]),
