@@ -676,9 +676,9 @@ fn ms(us: i64) -> String {
     format!("{ms:.3} ms")
 }
 
-/// The one reading of the importer's placeholders, made only at presentation
-/// time. The stored identities still participate in selection, pairing and
-/// publication replay.
+/// The one reading of the placeholders stored with the typed history's
+/// one-time import, made only at presentation time. The stored identities
+/// still participate in selection, pairing and publication replay.
 struct BuildEvidence<'a> {
     commit_resolved: bool,
     artifact: Option<&'a str>,
@@ -719,7 +719,7 @@ fn build_evidence(doc: &store::RunDocument) -> BuildEvidence<'_> {
 
 /// A commit as the views show it: nine hex digits, `-dirty` for a run of a
 /// dirty tree. An imported run whose commit never resolved shows the digits
-/// its row had, without the importer's padding, and says so: a prefix that
+/// its row had, without the stored zero padding, and says so: a prefix that
 /// selects the run is then visible in it.
 pub(crate) fn short_commit(run: &StoredRun) -> String {
     let resolved = build_evidence(&run.doc).commit_resolved;

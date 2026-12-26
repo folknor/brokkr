@@ -16,56 +16,14 @@
 These come from hunters who read the source and ran nothing. The examples are
 cases derived from the code, not observed failures.
 
-## RES-002 - The importer's success tally can acknowledge the wrong publication
+## RES-014 - Legacy and script runs can pair
 
 Reported from: bench-results.
 
-`reference/bench-store.md`, On the wire, requires a current protocol header, the expected answer kind and the request UUID to settle a write. `examples/legacy_import/main.rs::post` checks only status 200 and the Published variant. It discards the response headers and returns just ack.outcome. It never receives the expected UUID separately. For a request for U, a valid Stored reply naming V, even without a protocol header, increments U's stored count and stops retries. The import log contains no discrepancy.
-
-The same independent implementation accepts failure envelopes without checking the protocol and forgets earlier transport uncertainty on retry. The dry-run branch counts every store error as refused, including Conflict and CommitUncertain, despite separate conflict and failed columns.
-
-Put acknowledgement verification and the attempt classification shared by both clients in the results client crate. Keep import-specific pacing and reporting separate. Exercise a different UUID, missing and duplicated headers, a lost response followed by a refusal, and a local UUID conflict. None should count as a confirmed import of U.
-
-## RES-011 - Legacy deduplication can discard an entire side of a comparison
-
-Reported from: bench-results.
-
-`examples/legacy_import/main.rs` explicitly handles a legacy UUID shared by both sides of a compare. Its by_identity key includes project, lowercased UUID, timestamp, command and both wall columns. It omits commit, arm and input. Two sides with the same timestamp and equal recorded wall, particularly millisecond walls, but different commits produce the same identity. At equal score the first row wins. The second is gone before per_legacy counts identities, so the survivor also gets the original UUID and potentially the shared capture that the code says belongs to neither side. No conflict reaches the store.
-
-The reverse mismatch is also possible. The results index lowercases UUIDs while `source.rs::capture_index` keeps original spellings. A results row and its capture with the same uppercase hex UUID fail to join. The capture is treated as an orphan, and document::run_uuid normalizes it back to the already published run's UUID, causing a conflict if dated. With dashed and undashed spellings across results copies, distinct chosen entries can even overwrite one another at chosen.insert after normalization.
-
-Separate canonical UUID identity from source lookup spelling. Match copies using a structured identity that distinguishes simultaneous equal-wall sides, and report unresolved collisions before choosing a winner. Exercise equal-wall different-commit rows plus two copies of the same row and an uppercase capture.
-
-## RES-012 - Legacy import can omit evidence without reporting loss
-
-Reported from: bench-results.
-
-`docs/commands/results.md`, Legacy history, describes sidecar evidence thinned to the run budget with loss flags. In `examples/legacy_import/document.rs::from_result`, the aggregate fallback keeps only the capture at best_run_idx or a sole capture. With two captures and no usable best index it creates one iteration with no children. With a usable best index the other capture disappears. Even the full series path only attaches indices with a corresponding wall. In all cases main.rs has already put the UUID in owned, excluding it from orphan handling. No evidence thinning or loss accounting runs for omitted indices. This occurs even with one sample in each capture.
-
-A related source of silent omission is `source.rs`. staged_files drops directory and entry errors, and Staged::has_table treats a failed schema query as absence. An unreadable staged host can leave an apparently successful import of the other hosts. A failed optional table check can produce a shorter document that conflicts with a complete retry.
-
-Track source capture indices through the mapping and account for each one. Preserve the aggregate wall separately from capture attribution, and explicitly report any unmapped evidence. Propagate discovery and schema inspection failures with their source paths. Test a two-capture aggregate with and without a best index.
-
-## RES-013 - Legacy env parameters join ambiguously
-
-Reported from: bench-results.
-
-The legacy documentation says distinct typed arms never pair and imported history cannot pair with script benches. The importer joins sorted env entries with newlines. A single A value containing `x\nB=y` and two variables A=x and B=y give the same env param. With the other pairing inputs equal, the ordinary pairing key ignores the actual captured environment and the two arms pair. Use a structured encoding and test newline-bearing values.
-
-## RES-014 - Legacy and script runs can pair despite the documented separation
-
-Reported from: bench-results.
-
-Also, `legacy-` is only a name prefix. The pairing projection in `crates/bench-store/src/pairing.rs` includes neither origin nor brokkr_version. A timing script with the same name and bound keys can pair, including after a rename. The guarantee is stronger than the separation provided. Account for existing stored keys and rename behavior before changing this projection.
+`legacy-` is only a name prefix. The pairing projection in `crates/bench-store/src/pairing.rs` includes neither origin nor brokkr_version. A timing script with the same name and bound keys can pair, including after a rename. `docs/commands/results.md`, Legacy history, says they can. Account for existing stored keys and rename behavior before changing this projection.
 
 ## RES-025 - Invocation reads keep a copy of the whole plan per cell
 
 Reported from: bench-results.
 
 Invocation reads also retain every child, sample and duplicated plan. A plan with two competitors, many workloads and one round repeats the entire build matrix in every cell. Both stored plan bytes and decoded plan storage can grow quadratically in workload count. Keep the ability to recover the whole plan from any run, but consider interning the immutable plan and streaming per-cell projections into the summary.
-
-## RES-027 - A malformed importer flag widens the import
-
-Reported from: bench-results.
-
-The import CLI's flag lookup treats a trailing --project without a value as no restriction, so a malformed restricted import can publish every project. A trailing --dry-run without a path can likewise fall through to a supplied --server. Parse the documented mutually exclusive destinations and optional project before opening a target or creating the log.

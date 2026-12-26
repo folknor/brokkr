@@ -512,16 +512,33 @@ measurement commands, which wrote per-project `.brokkr/results.db` and
 says what it is:
 
 - **Bench**: `legacy-COMMAND`, or `legacy-COMMAND-MODE` for a `hotpath` or
-  `alloc` run, so no imported run pairs with a script bench's.
+  `alloc` run. Pairing doesn't look at where a run came from, so an imported
+  run can pair with a script bench's if that bench has the same name and
+  params.
 - **Version**: its brokkr version is `legacy-import (results.db)`.
 - **Date**: it lists at its original time.
 - **Result**: the wall the typed reader showed. A run whose iteration series
   doesn't give that wall has one aggregate iteration; the series is in the
   record.
 - **Params**: the typed pairing inputs (`mode`, `input`, `arm`, `profile`,
-  `features`, `env`), so two typed arms never pair.
+  `features`, `env`), so typed arms that differ in one don't pair. `env` can
+  be ambiguous, as described after this list.
 - **Record**: the original row, its key-value pairs, iterations and hotpath
   tables, under `legacy`.
+
+The `env` param is the run's `NAME=VALUE` pairs joined with newlines. If a
+value has a newline in it, two different environments can give the same
+`env`, and their runs can pair. The captured env keeps each variable apart,
+so `--compare` still shows the difference on its `env:` line.
+
+Several old runs could share one UUID, such as the two sides of a compare.
+The import told them apart by timestamp, command and wall, and gave each a
+new UUID. The old one is in the record.
+
+Old runs with one UUID that also agreed on timestamp, command and wall
+counted as copies of one run. The store can therefore have one side of a
+compare without the other. The stored side can keep the old UUID, and a
+sidecar capture under it may be from the missing side.
 
 Some old rows recorded an abbreviated commit that the import couldn't
 resolve to a full one. brokkr shows those digits as `ab12cd3 (unresolved)`,
@@ -533,13 +550,28 @@ no longer than the recorded digits finds the run and a full sha doesn't. A
 comparison adds an `imported commit on A` (or `B`) line for such a run,
 since nothing confirms that it ran the commit you named.
 
-When the importer substituted
-a digest of `legacy:UUID` for a missing or invalid binary digest, the build
-shows the artifact as unavailable. JSON reports `build.artifact` as `null`
-and `build.artifact_synthetic` as true.
+When the import substituted a digest of `legacy:UUID` for a missing or
+invalid binary digest, the build shows the artifact as unavailable. JSON
+reports `build.artifact` as `null` and `build.artifact_synthetic` as true.
 
 A sidecar capture that had no results row is a `legacy-sidecar-COMMAND` run
 with version `legacy-import (sidecar.db)`, stored as failed: it has
-evidence, but no result, and never pairs. Sidecar evidence was thinned to
-the run-wide budget a script bench has, with terminals and the stop marker
-kept first; the loss flags say where.
+evidence, but no result, and never pairs. A capture with neither a results
+row nor a start time was not imported.
+
+Sidecar evidence was thinned to the run-wide budget a script bench has,
+split evenly between the run's children, with terminals and the stop marker
+kept first. The loss flags cover that thinning and a capture the old store
+marked as truncated. They don't show a capture the import left out whole,
+which can be the case when:
+
+- The run has one aggregate iteration, which keeps the capture of the
+  recorded best iteration, or the only capture there was. Captures of its
+  other iterations are left out. With several captures and no usable best
+  iteration, all of them are.
+- The run has its iteration series, and a capture belonged to an iteration
+  with no recorded wall.
+- Several old runs shared the capture's UUID, so it belonged to no one run.
+
+An imported run with no children, or with fewer than it had iterations, may
+therefore have had more sidecar evidence than the store shows.

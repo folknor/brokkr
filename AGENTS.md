@@ -99,7 +99,7 @@ New keys and tables are fine as long as every existing config behaves identicall
 
 ### Older brokkr binaries
 
-Never guard against one running, or caveat a gap only one could open. What one left on disk is ordinary state: sweep it if it's big and nameable by construction. Stored data is a different matter too: `brokkr.toml` (the config contract above) and the stored history in bench.db and history.db keep reading as they do. The typed results.db and sidecar.db are retired: nothing reads them, their history is in the bench store as `legacy-` benches, and the files are yours to archive or delete.
+Never guard against one running, or caveat a gap only one could open. What one left on disk is ordinary state: sweep it if it's big and nameable by construction. Stored data is a different matter too: `brokkr.toml` (the config contract above) and the stored history in bench.db and history.db keep reading as they do. The typed results.db and sidecar.db are retired: nothing reads them, their history is in the bench store as `legacy-` benches, and the files are yours to archive or delete. The importer that moved it there has been removed; commit `0f16e14c` is the last one that has it, at `examples/legacy_import/`.
 
 ### Bash rules
 
