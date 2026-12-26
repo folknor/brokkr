@@ -395,8 +395,10 @@ changed with its entry counts, any edit to an entry counting. A field
 brokkr would refuse today is named `(invalid: why)` whenever either side
 holds one, the same on both sides or not. A side whose stored config can't
 be read is named unreadable, with what the other side holds. The line is
-descriptive only: brokkr claims no cause for the numbers from it. The same
-changes still count among the `config differs:` paths.
+descriptive only: brokkr claims no cause for the numbers from it. When both
+runs share a stored bench name, the same changes count among the
+`config differs:` paths. Across different stored names, that line can show
+the removal of one bench table and the addition of another instead.
 
 The `executables differ or were not read:` line names, by path, each
 external program a `program` call ran (`brokkr man bench`, `binary_with()`)
@@ -408,8 +410,9 @@ both digests. brokkr compares a path as resolved, its `.` components
 dropped, so a program reached through a different directory on `PATH` is a
 different path.
 
-A run on one side only gets a line naming the other side's latest run of
-the same resolved bench, with the name it was stored as when that differs.
+A run on one side only gets a row. If the other side has a run of the same
+resolved bench, a line names its latest such run and any differing stored
+name.
 The line lists every identity difference from that run: a param bound on one
 side only, a collection against a scalar, values differing in key, order or
 digest, a different measurement class, or keys of different pairing
@@ -611,10 +614,11 @@ When the import substituted a digest of `legacy:UUID` for a missing or
 invalid binary digest, the build shows the artifact as unavailable. JSON
 reports `build.artifact` as `null` and `build.artifact_synthetic` as true.
 
-A sidecar capture that had no results row is a `legacy-sidecar-COMMAND` run
-with version `legacy-import (sidecar.db)`, stored as failed: it has
-evidence, but no result, and never pairs. A capture with neither a results
-row nor a start time was not imported.
+For a sidecar capture without a results row, the importer used
+`legacy-sidecar-COMMAND-MODE`. It left off `-MODE` for `bench` or a missing
+mode. The importer marked the run as failed with version
+`legacy-import (sidecar.db)`. It has evidence but no result and never pairs.
+The importer skipped captures without either a results row or a start time.
 
 Sidecar evidence was thinned to the run-wide budget a script bench has,
 split evenly between the run's children, with terminals and the stop marker
