@@ -795,6 +795,63 @@ fn captures_render_per_stage_and_compare_by_stage() {
 }
 
 #[test]
+fn compare_explains_missing_hotpath_diffs_under_the_pair() {
+    let path = scratch("missing_diffs");
+    let mut a = profiled(1, 'a', 1_000, 12, true);
+    let mut b = profiled(2, 'b', 2_000, 20, true);
+    let threads = serde_json::json!({"threads": {"rss_bytes": "20 MB", "data": []}});
+    for doc in [&mut a, &mut b] {
+        let it = &mut doc.iterations[0];
+        it.children[1].hotpath.as_mut().unwrap().outcome = CaptureOutcome::Captured {
+            report: threads.clone(),
+        };
+        it.record
+            .as_mut()
+            .unwrap()
+            .insert("hotpath".into(), threads.clone());
+    }
+    b.iterations[0].children[0]
+        .hotpath
+        .as_mut()
+        .unwrap()
+        .outcome = CaptureOutcome::Captured {
+        report: serde_json::json!({"unknown": true}),
+    };
+    publish(&path, &[a, b]);
+    let (out, _) = compared(&path);
+    assert!(out.contains("hotpath decode #1: unreadable on B"), "{out}");
+    assert!(
+        out.contains("hotpath write #1: no function rows on A or B"),
+        "{out}"
+    );
+    assert!(
+        out.contains("record.hotpath: no function rows on A or B"),
+        "{out}"
+    );
+}
+
+#[test]
+fn compare_distinguishes_unreadable_records_from_absent_reports() {
+    let path = scratch("record_diffs");
+    let mut a = run(1, "cat", 'a', 1_000, 900);
+    let mut b = run(2, "cat", 'b', 2_000, 800);
+    for doc in [&mut a, &mut b] {
+        doc.iterations[0]
+            .record
+            .as_mut()
+            .unwrap()
+            .insert("hotpath".into(), serde_json::json!({}));
+    }
+    publish(&path, &[a, b, run(3, "cat", 'c', 3_000, 700)]);
+    let (out, _) = compared(&path);
+    assert!(out.contains("record.hotpath: unreadable on A"), "{out}");
+    assert!(out.contains("record.hotpath: unreadable on B"), "{out}");
+    let sides = reader(&path).compare_sides("c", "b", &filter()).unwrap();
+    let out = compare(&sides, "c", "b");
+    assert!(out.contains("record.hotpath: on B only"), "{out}");
+}
+
+#[test]
 fn flag_additions_select_the_older_arm_even_when_placement_differs() {
     use brokkr_bench_store::{Placement, Rustflags};
 

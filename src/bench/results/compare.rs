@@ -269,28 +269,67 @@ fn result_captures(run: &StoredRun) -> BTreeMap<String, &serde_json::Value> {
         .collect()
 }
 
-/// The function diff of every capture both result iterations hold under one
-/// stage and occurrence, and a line naming those only one side holds. The
-/// correspondence is by name and count: a call one side made conditionally
-/// shifts the later occurrences of its stage.
-fn capture_diffs(
+/// A readable report can contain only thread data. Keep any loss counts
+/// the formatter prints even when there's no function diff.
+fn report_diff(
+    label: &str,
+    x: &serde_json::Value,
+    y: &serde_json::Value,
+    top: usize,
+    lines: &mut Vec<String>,
+) -> Option<String> {
+    use crate::hotpath::hotpath_data_from_json;
+    use crate::hotpath_fmt::{HotpathView, format_hotpath_diff};
+
+    let a = hotpath_data_from_json(x);
+    let b = hotpath_data_from_json(y);
+    for (side, report) in [("A", &a), ("B", &b)] {
+        if report.is_none() {
+            lines.push(format!("  {label}: unreadable on {side}"));
+        }
+    }
+    let (a, b) = (
+        HotpathView::from(a.as_ref()?),
+        HotpathView::from(b.as_ref()?),
+    );
+    if a.data.functions.is_empty() && b.data.functions.is_empty() {
+        lines.push(format!("  {label}: no function rows on A or B"));
+    }
+    format_hotpath_diff(a, b, top)
+}
+
+/// Compare the record separately from captures. Captures correspond by
+/// stage and occurrence, so a conditional call shifts later occurrences.
+fn hotpath_diffs(
     a: &StoredRun,
     b: &StoredRun,
+    heading: &str,
     top: usize,
-) -> (Vec<(String, String)>, Option<String>) {
+    lines: &mut Vec<String>,
+    diffs: &mut Vec<String>,
+) {
+    match (
+        result_record(a).and_then(|r| r.get("hotpath")),
+        result_record(b).and_then(|r| r.get("hotpath")),
+    ) {
+        (Some(x), Some(y)) => {
+            if let Some(diff) = report_diff("record.hotpath", x, y, top, lines) {
+                diffs.push(format!("{heading}\n{diff}"));
+            }
+        }
+        (Some(_), None) => lines.push("  record.hotpath: on A only".to_owned()),
+        (None, Some(_)) => lines.push("  record.hotpath: on B only".to_owned()),
+        (None, None) => {}
+    }
     let (ca, cb) = (result_captures(a), result_captures(b));
-    let mut diffs = Vec::new();
     let mut unmatched = Vec::new();
     let names: BTreeSet<&String> = ca.keys().chain(cb.keys()).collect();
     for name in names {
         match (ca.get(name), cb.get(name)) {
             (Some(x), Some(y)) => {
-                let parsed = crate::hotpath::hotpath_data_from_json(x)
-                    .zip(crate::hotpath::hotpath_data_from_json(y));
-                if let Some((hx, hy)) = parsed
-                    && let Some(diff) = crate::hotpath_fmt::format_hotpath_diff(&hx, &hy, top)
-                {
-                    diffs.push((name.clone(), diff));
+                let label = format!("hotpath {name}");
+                if let Some(diff) = report_diff(&label, x, y, top, lines) {
+                    diffs.push(format!("{heading}, {label}\n{diff}"));
                 }
             }
             (Some(_), None) => unmatched.push(format!("{name} on A only")),
@@ -298,9 +337,12 @@ fn capture_diffs(
             (None, None) => {}
         }
     }
-    let line = (!unmatched.is_empty())
-        .then(|| format!("  hotpath captures unpaired: {}", unmatched.join(", ")));
-    (diffs, line)
+    if !unmatched.is_empty() {
+        lines.push(format!(
+            "  hotpath captures unpaired: {}",
+            unmatched.join(", ")
+        ));
+    }
 }
 
 /// Every external executable a run's children ran, by path, with each
@@ -770,28 +812,12 @@ pub(crate) fn format_compare(
                 lines.extend(partial.then(|| partial_line(x, y)));
                 lines.extend(row.collapsed.clone());
                 lines.extend(row.pointer.as_ref().map(|p| pointer_line(p, [x, y])));
-                let parse = |run: &StoredRun| {
-                    result_record(run)
-                        .and_then(|r| r.get("hotpath"))
-                        .and_then(crate::hotpath::hotpath_data_from_json)
-                };
                 let heading = format!(
                     "{} {} - {commit_a} vs {commit_b}",
-                    marks.name(&x.doc.bench),
-                    params_summary(&x.doc.params)
+                    table[i + 1][0],
+                    table[i + 1][1]
                 );
-                if let (Some(ha), Some(hb)) = (parse(x), parse(y))
-                    && let Some(diff) = crate::hotpath_fmt::format_hotpath_diff(&ha, &hb, top)
-                {
-                    diffs.push(format!("{heading}\n{diff}"));
-                }
-                let (stage_diffs, unmatched) = capture_diffs(x, y, top);
-                diffs.extend(
-                    stage_diffs
-                        .into_iter()
-                        .map(|(stage, diff)| format!("{heading}, hotpath {stage}\n{diff}")),
-                );
-                lines.extend(unmatched);
+                hotpath_diffs(x, y, &heading, top, &mut lines, &mut diffs);
             }
             (Some(_), None) => lines.extend(unpaired_line(marks, row.opposite.as_ref(), "B")),
             (None, Some(_)) => lines.extend(unpaired_line(marks, row.opposite.as_ref(), "A")),

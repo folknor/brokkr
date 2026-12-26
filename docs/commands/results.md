@@ -344,9 +344,12 @@ rather than splitting it:
   UUIDs of the compared runs, when the `config differs:` or `record:` line
   leaves out part of what differs.
 - **`hotpath captures unpaired:`**: a stage and occurrence one result
-  iteration captured and the other didn't. Every capture both sides have
-  gets its function diff after the comparison, as `record.hotpath` held on
-  both sides does.
+  iteration captured and the other didn't.
+- **`record.hotpath:`**: which side has the report if only one does.
+- **Reports on both sides**: brokkr prints a function diff after the
+  comparison for each matching capture and for `record.hotpath`. If brokkr
+  can't read a report, it names the report and side under the pair instead.
+  It also names the report there if neither side has function rows.
 - **`other runs under this key with a different env, build or origin:`**:
   how many runs each side holds under the key whose captured env, requested
   build or origin (imported, or a script bench's) differ from the compared
