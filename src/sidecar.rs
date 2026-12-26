@@ -35,16 +35,10 @@
 //! [`supervise_sidecar`] kills the child's process group once it has run
 //! longer than the given limit, and the run records `Ending::Deadline`.
 //!
-//! # Pipe draining
+//! # Child output
 //!
-//! The child's stdout and stderr are piped (for error reporting). To avoid
-//! deadlock when the child fills the OS pipe buffer (~64 KiB), we take
-//! ownership of the pipe handles and drain them in background threads while
-//! the shared child supervisor polls. A sidecar observer supplies `/proc`
-//! samples and marker checks on each supervisor tick.
-//! After the child exits, drains get a bounded grace period to reach EOF. If
-//! a descendant still holds a pipe open, capture is stopped and its end is
-//! closed so the sidecar cannot hang waiting for that descendant.
+//! The child writes stdout and stderr directly to spool files brokkr opened
+//! before launch, so neither stream can block the child on a full pipe.
 //!
 //! # Timing
 //!
@@ -55,8 +49,7 @@
 //! interval; the exit wake drains the FIFO for a stop marker but takes no
 //! sample, so every sample precedes the wall. Without a pidfd the exit is
 //! found on a tick, as are the stop-marker, deadline and interrupt endings,
-//! whose wall is taken after the kill and wait. Pipe drains settle after the
-//! wall is taken.
+//! whose wall is taken after the kill and wait.
 
 use crate::output::{ConsoleSession, format_duration};
 use std::fs::{self, File};
@@ -556,7 +549,8 @@ pub(crate) struct CaptureLoss {
     pub records_capped: bool,
     /// The sample budget dropped a sample.
     pub samples_capped: bool,
-    /// stdout or stderr went past its cap, or did not close in time.
+    /// Only imported runs can set this. Their stdout or stderr exceeded
+    /// its cap or did not close in time.
     pub output_truncated: bool,
 }
 
@@ -807,9 +801,6 @@ pub(crate) enum SinkEndKind {
 }
 
 /// Result of a sidecar-monitored child process run.
-///
-/// Contains the child's wall-clock time and the sidecar profile data; a
-/// truncated output stream is a capture loss in the data's summary.
 pub struct SidecarRunResult {
     pub elapsed: Duration,
     /// The child's capture interval on its own (boot) clock.
@@ -1633,8 +1624,8 @@ fn warn_if_suspended(console: &ConsoleSession, label: &str, wall: Duration, inte
 }
 
 /// A sidecar-observed child whose supervision is over but whose FIFO capture
-/// is still open: the child has ended and its wall, ending, `/proc` samples
-/// and output are fixed, while records a surviving descendant writes may
+/// is still open: the child has ended and its wall, ending and `/proc` samples
+/// are fixed, while records a surviving descendant writes may
 /// still arrive. [`pump`](Self::pump) drains them on the way (a script-bench
 /// call keeps draining while its borrow's release waits for descendants), and
 /// [`finish`](Self::finish) closes the capture.
@@ -1670,10 +1661,8 @@ impl OpenCapture {
             self.capture.loss.fifo_unread = true;
         }
         drop(self.fifo);
-        let mut capture = self.capture;
+        let capture = self.capture;
         let samples = self.samples;
-        capture.loss.output_truncated =
-            run.stdout_truncated || run.stderr_truncated || run.output_cut;
         warn_if_truncated(console, &capture);
         let (marker_total, counter_total) = capture.kept_counts();
         let label = format!("sidecar run {}", run_idx + 1);
