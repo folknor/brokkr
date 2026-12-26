@@ -644,7 +644,7 @@ fn the_single_view_shows_verdicts_children_records_and_the_hotpath_report() {
 }
 
 #[test]
-fn param_keys_stay_on_one_line_in_tables_and_diff_headings() {
+fn param_keys_stay_on_one_line_in_all_views() {
     let path = scratch("multiline_params");
     let mut a = profiled(1, 'a', 1_000, 12, false);
     let mut b = profiled(2, 'b', 2_000, 20, false);
@@ -661,6 +661,37 @@ fn param_keys_stay_on_one_line_in_tables_and_diff_headings() {
     let escaped = r"env=A=1\nB=2\t\r";
     assert_eq!(table.matches(escaped).count(), 2, "{table}");
     assert_eq!(out.matches(escaped).count(), 2, "{out}");
+    let shown = single(&reader(&path), &listing.runs[0].uuid);
+    assert!(shown.contains(escaped), "{shown}");
+}
+
+#[test]
+fn captured_env_stays_on_one_line_in_all_views() {
+    let path = scratch("multiline_env");
+    let mut a = run(1, "cat", 'a', 1_000, 100);
+    let mut b = run(2, "cat", 'b', 2_000, 100);
+    let name = "BUILD\tLABEL";
+    a.conditions.captured_env.insert(name.into(), "a\nb".into());
+    b.conditions
+        .captured_env
+        .insert(name.into(), r"a\nb".into());
+    publish(&path, &[a, b]);
+
+    let reader = reader(&path);
+    let listing = reader.table(&filter()).unwrap();
+    let table = format_table(&listing.runs, &listing.marks);
+    assert_eq!(table.lines().count(), 3, "{table}");
+    for (run, raw, escaped) in [
+        (&listing.runs[0], r"a\nb", r"BUILD\tLABEL=a\\nb"),
+        (&listing.runs[1], "a\nb", r"BUILD\tLABEL=a\nb"),
+    ] {
+        assert_eq!(run.captured_env[name], raw);
+        assert!(table.contains(escaped), "{table}");
+        let shown = single(&reader, &run.uuid);
+        assert!(shown.contains(escaped), "{shown}");
+    }
+    let (out, _) = compared(&path);
+    assert!(out.contains(r"env: BUILD\tLABEL=a\nb vs a\\nb"), "{out}");
 }
 
 #[test]

@@ -59,8 +59,12 @@ fn params(out: &mut String, doc: &RunDocument) {
             .values
             .iter()
             .map(|v| match &v.digest {
-                Some(digest) => format!("{}@{}", v.key, digest.chars().take(8).collect::<String>()),
-                None => v.key.clone(),
+                Some(digest) => format!(
+                    "{}@{}",
+                    super::one_line(&v.key),
+                    digest.chars().take(8).collect::<String>()
+                ),
+                None => super::one_line(&v.key),
             })
             .collect();
         let (open, close) = if param.many { ("[", "]") } else { ("", "") };
@@ -190,7 +194,7 @@ fn context(out: &mut String, run: &StoredRun) {
         field(
             out,
             if i == 0 { "env" } else { "" },
-            &format!("{name}={value}"),
+            &format!("{}={}", super::one_line(name), super::one_line(value)),
         );
     }
     let b = &doc.build;

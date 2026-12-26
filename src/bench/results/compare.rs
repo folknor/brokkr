@@ -228,9 +228,12 @@ fn env_line(a: &BTreeMap<String, String>, b: &BTreeMap<String, String>) -> Optio
         .filter(|n| a.get(*n) != b.get(*n))
         .map(|n| {
             format!(
-                "{n}={} vs {}",
-                a.get(n).map_or("(unset)", String::as_str),
-                b.get(n).map_or("(unset)", String::as_str)
+                "{}={} vs {}",
+                super::one_line(n),
+                a.get(n)
+                    .map_or_else(|| "(unset)".to_owned(), |v| super::one_line(v)),
+                b.get(n)
+                    .map_or_else(|| "(unset)".to_owned(), |v| super::one_line(v))
             )
         })
         .collect();
@@ -622,10 +625,10 @@ fn unpaired_line(
             .map(|v| match &v.digest {
                 Some(d) => format!(
                     "{}@{}",
-                    super::param_key(&v.key),
+                    super::one_line(&v.key),
                     d.chars().take(8).collect::<String>()
                 ),
-                None => super::param_key(&v.key),
+                None => super::one_line(&v.key),
             })
             .collect::<Vec<_>>()
             .join(",")

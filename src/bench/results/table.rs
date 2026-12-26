@@ -34,7 +34,7 @@ fn env_cell(run: &RunSummary) -> String {
     let env = &run.captured_env;
     cut(env
         .iter()
-        .map(|(k, v)| format!("{k}={v}"))
+        .map(|(k, v)| format!("{}={}", super::one_line(k), super::one_line(v)))
         .collect::<Vec<_>>()
         .join(","))
 }
