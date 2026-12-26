@@ -1517,9 +1517,10 @@ mod tests {
             "diagnostic-paths-use-output" => ("crates/example/src/lib.rs", "path\n    .display()"),
             "standard-streams-use-output" => (rust, "std::io::stdout()"),
             "warnings-use-output-levels" => (rust, concat!("let _ = \"WARN", "ING: example\";")),
-            "preserve-io-error-causes" => {
-                ("src/error.rs", "io::Error::new(e.kind(), e.to_string())")
-            }
+            "preserve-io-error-causes" => (
+                "src/scope/tree/repair.rs",
+                "io::Error::new(e.kind(), e.to_string())",
+            ),
             "catalogued-time-budgets-have-one-owner" => {
                 ("src/bench/lua.rs", "Duration::from_secs(2)")
             }

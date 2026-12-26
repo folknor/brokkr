@@ -370,6 +370,7 @@ paths = [
     "src/reservations/launch.rs",
     "src/runnables.rs",
     "src/scope.rs",
+    "src/scope/**/*.rs",
 ]
 region = "code"
 multiline = true
