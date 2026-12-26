@@ -1261,8 +1261,6 @@ fn no_written_alias(
     Ok(())
 }
 
-/// Finish a call that never spawned: the borrow has no holder to wait for.
-/// A failed finish is warned about; the caller's abort stays the result.
 /// The descriptors a call's child writes its stdout and stderr through, and
 /// its stderr spool, kept apart from the call so it is read whether or not
 /// the borrow's release succeeds.

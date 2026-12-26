@@ -1557,11 +1557,11 @@ fn monotonic_ns() -> i64 {
 fn announce_ending(console: &ConsoleSession, ending: &Ending) {
     if let Ending::Deadline(limit) = ending {
         console.sidecar_msg(&format!(
-            "child exceeded its {} deadline, killing it",
+            "killed child after it exceeded its {} deadline",
             format_duration(*limit)
         ));
     } else if matches!(ending, Ending::Interrupted) {
-        console.sidecar_msg("shutdown requested, killing child");
+        console.sidecar_msg("shutdown request interrupted the run");
     }
 }
 

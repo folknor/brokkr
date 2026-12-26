@@ -68,7 +68,8 @@ fn supervise(
             Ok(ChildEnding::StopMarker(marker))
         }
         Ending::StoppedAt(marker) => Err(format!(
-            "stops at {marker:?}, and the call asked to stop at {}: a child ends at a marker              only when its call names it in stop_at",
+            "stops at {marker:?}, and the call asked to stop at {}: a child ends at a marker \
+             only when its call names it in stop_at",
             stop_at.map_or_else(|| "no marker".to_owned(), |m| format!("{m:?}"))
         )),
         Ending::Deadline => deadline
