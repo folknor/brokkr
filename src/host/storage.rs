@@ -19,6 +19,17 @@ pub(crate) struct Space {
     pub total: std::num::NonZeroU64,
 }
 
+impl Space {
+    /// Whether two probes of one mount saw the same space. Writes move the
+    /// figures between probes, while a directory under a quota of its own
+    /// reports its own limit. One percent of the capacity tells them apart.
+    pub(crate) fn agrees_with(self, other: Self) -> bool {
+        let (total, other_total) = (self.total.get(), other.total.get());
+        let slack = total.max(other_total) / 100;
+        total.abs_diff(other_total) <= slack && self.available.abs_diff(other.available) <= slack
+    }
+}
+
 /// The same mount can have several source or path spellings. Linux's mount
 /// ID also distinguishes stacked mounts and separate bind mounts.
 #[derive(Debug, Clone)]

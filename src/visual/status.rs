@@ -74,6 +74,13 @@ impl Status {
     }
 }
 
+/// Allow for binary rounding in the operands and their subtraction. Carry
+/// the original scale when cancellation can leave a much smaller delta.
+pub(crate) fn exceeds(value: f64, limit: f64, scale: f64) -> bool {
+    let magnitude = scale.max(value.abs()).max(limit.abs());
+    value > limit && value - limit > 4.0 * f64::EPSILON * magnitude
+}
+
 /// Require at least one improvement beyond tolerance and no worsening
 /// beyond tolerance among the metrics that have a baseline.
 fn improved(
@@ -86,9 +93,11 @@ fn improved(
         return false;
     };
     let element_delta = element_delta.unwrap_or(0.0);
-    current <= approved + tolerance
-        && element_delta >= -tolerance
-        && (current < approved - tolerance || element_delta > tolerance)
+    // The element column supplies only the difference of two percentages.
+    !exceeds(current - approved, tolerance, approved)
+        && !exceeds(-element_delta, tolerance, 100.0)
+        && (exceeds(approved - current, tolerance, approved)
+            || exceeds(element_delta, tolerance, 100.0))
 }
 
 impl fmt::Display for Status {
@@ -189,9 +198,9 @@ pub(crate) struct StatusInput {
 }
 
 pub(crate) fn determine_status(input: &StatusInput) -> Status {
-    let pixel_exceeds = input.pixel_diff_pct > input.thresholds.pixel;
+    let pixel_exceeds = exceeds(input.pixel_diff_pct, input.thresholds.pixel, 0.0);
     let element_below = match (input.element_match_pct, input.thresholds.element) {
-        (Some(match_pct), Some(threshold)) => match_pct < threshold,
+        (Some(match_pct), Some(threshold)) => exceeds(threshold, match_pct, 0.0),
         _ => false,
     };
     let threshold_exceeded = pixel_exceeds || element_below;
@@ -204,12 +213,20 @@ pub(crate) fn determine_status(input: &StatusInput) -> Status {
         return Status::FailThreshold;
     }
     if let Some(approved) = input.approved.pixel
-        && input.pixel_diff_pct > approved + input.thresholds.regression_tolerance
+        && exceeds(
+            input.pixel_diff_pct - approved,
+            input.thresholds.regression_tolerance,
+            approved,
+        )
     {
         return Status::Regression;
     }
     if let (Some(current), Some(approved)) = (input.element_match_pct, input.approved.element)
-        && current < approved - input.thresholds.regression_tolerance
+        && exceeds(
+            approved - current,
+            input.thresholds.regression_tolerance,
+            approved,
+        )
     {
         return Status::Regression;
     }
@@ -303,6 +320,36 @@ mod tests {
         assert_eq!(columns.status, "STALE");
         assert!(columns.status.parse::<Status>().is_err());
         assert_eq!(columns.annotation, " (reference replaced)");
+    }
+
+    #[test]
+    fn inclusive_limits_survive_percentage_rounding() {
+        let mut input = StatusInput {
+            pixel_diff_pct: 0.7_f64.next_up(),
+            element_match_pct: Some(99.3_f64.next_down()),
+            thresholds: ComparisonThresholds {
+                pixel: 0.7,
+                element: Some(99.3),
+                regression_tolerance: 0.5,
+            },
+            expected_fail: false,
+            approved: ApprovedScores {
+                pixel: Some(0.2),
+                element: Some(99.8),
+            },
+        };
+        assert_eq!(determine_status(&input), Status::Pass);
+        input.pixel_diff_pct = 0.700001;
+        assert_eq!(determine_status(&input), Status::FailThreshold);
+        input.thresholds.pixel = 1.0;
+        assert_eq!(determine_status(&input), Status::Regression);
+        input.pixel_diff_pct = 0.7;
+        input.element_match_pct = Some(99.299999);
+        assert_eq!(determine_status(&input), Status::FailThreshold);
+        input.thresholds.element = None;
+        assert_eq!(determine_status(&input), Status::Regression);
+        assert!(!improved(Some(0.2), Some(0.7_f64.next_up()), None, 0.5));
+        assert!(improved(Some(0.2), Some(0.700001), None, 0.5));
     }
 
     #[test]

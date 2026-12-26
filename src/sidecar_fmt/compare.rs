@@ -21,7 +21,7 @@ use std::num::NonZeroU32;
 
 use super::{
     HostProjection, HostWindow, PhaseStats, Process, avg_cores_f64, build_phases, host_human,
-    host_json, phase_stats,
+    host_json, phase_readings, phase_stats,
 };
 use crate::sidecar;
 
@@ -135,6 +135,7 @@ fn delta_pct(a_us: i64, b_us: i64) -> Option<f64> {
 }
 
 /// One side of a row: the segment's position in its run and its readings.
+#[derive(Clone, Copy)]
 struct Side<'a> {
     index: usize,
     name: &'a str,
@@ -145,22 +146,22 @@ struct Side<'a> {
     host: Option<HostWindow>,
 }
 
-fn side<'a>(
-    phases: &'a [(String, i64, i64)],
-    from: &CompareSide<'_>,
-    index: Option<usize>,
-) -> Option<Side<'a>> {
-    let index = index?;
-    let (name, start_us, end_us) = phases.get(index)?;
-    Some(Side {
-        index,
-        name,
-        start_us: *start_us,
-        end_us: *end_us,
-        duration_us: end_us.saturating_sub(*start_us),
-        stats: phase_stats(from.samples, *start_us, *end_us),
-        host: from.host.map(|h| h.window(*start_us, *end_us)),
-    })
+fn sides<'a>(phases: &'a [(String, i64, i64)], from: &CompareSide<'_>) -> Vec<Side<'a>> {
+    let (summaries, hosts) = phase_readings(phases, from.samples, from.host);
+    summaries
+        .iter()
+        .zip(hosts)
+        .enumerate()
+        .map(|(index, (summary, host))| Side {
+            index,
+            name: &phases[index].0,
+            start_us: summary.start_us,
+            end_us: summary.end_us,
+            duration_us: summary.end_us.saturating_sub(summary.start_us),
+            stats: phase_stats(summary),
+            host,
+        })
+        .collect()
 }
 
 /// Print the comparison of two sidecar timelines. Default is JSONL (a
@@ -172,12 +173,14 @@ pub(crate) fn print_compare_timeline(a: &CompareSide<'_>, b: &CompareSide<'_>, h
     let names_a: Vec<&str> = phases_a.iter().map(|(n, _, _)| n.as_str()).collect();
     let names_b: Vec<&str> = phases_b.iter().map(|(n, _, _)| n.as_str()).collect();
     let pairs = pair_by_ordinal(&names_a, &names_b);
+    let sides_a = sides(&phases_a, a);
+    let sides_b = sides(&phases_b, b);
     let rows: Vec<CompareRow> = pairs
         .iter()
         .map(|pair| CompareRow {
             pair,
-            a: side(&phases_a, a, pair.a),
-            b: side(&phases_b, b, pair.b),
+            a: pair.a.map(|i| sides_a[i]),
+            b: pair.b.map(|i| sides_b[i]),
         })
         .collect();
 
@@ -391,7 +394,7 @@ mod tests {
             host: None,
         };
         let phases = [("work".to_owned(), 0, 100_001)];
-        let captured = side(&phases, &source, Some(0));
+        let captured = sides(&phases, &source).pop();
         assert_eq!(
             human_cell(captured.as_ref(), &source)
                 .split_whitespace()

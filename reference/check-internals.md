@@ -507,7 +507,9 @@ Three details decide whether "20 seconds" means 20 seconds:
   names no thread. A thread is named when its `comm` bytes equal the
   first 15 bytes of a test name that process's own stream had in flight.
   A shim peer's process must also show its admitted start time in the
-  live pass. The leader's rows come through its own handle.
+  live pass. The leader's rows come through its own handle. If brokkr
+  cannot verify that procfs uses local PIDs, it skips opening the leader
+  and reports process evidence as unavailable.
   That makes it a candidate, not an identification. The lines are
   observations. No counter can say why a test hung: a thread parked in a
   futex may wait on a starved worker.
@@ -522,8 +524,13 @@ The shutdown reaper shares the leader's pidfd where the runner already owns
 one. The handler walks the registered groups without locking or allocation.
 Removing a registration keeps its descriptor open until active readers
 leave. If opening or signalling through the pidfd fails, the handler keeps
-the numeric group send. That fallback can race a reap and PID reuse because
-the handler can interrupt the thread that holds the reap lock.
+the numeric group send until the waiter closes it. The waiter observes exit
+with `waitid(WNOWAIT)`, closes numeric delivery and waits for earlier sends
+before reaping. If the probe fails, it closes delivery around each nonblocking
+wait. An empty wait restores delivery, and the waiter itself sends SIGKILL to
+the group if a handler was refused meanwhile. A handler refused before a
+successful reap stays unsent even if descendants survive, exactly like a
+signal arriving after the reap: the number may already name another group.
 
 The shared-stream, shim and parallel libtest watchdogs use one deadline
 verdict and one collect, stop, collect, kill sequence. The verdict prefers
@@ -2387,9 +2394,11 @@ brokkr authenticates each connection from the kernel, once per process
 identity. It checks the UID and parent from `SO_PEERCRED` and procfs before
 reading the hello. A direct cargo child's executable must be brokkr, and its
 process generation is bound to a pidfd. The watchdog bills a harness until
-the pidfd reports exit, even if the test closes stdout early or a descendant
+the listener or watchdog observes exit, even if stdout closes early or a descendant
 keeps the pipe open after exit. If polling fails, it logs the first error
-and checks the process generation in procfs. A run-level idle clock covers
+and checks the process generation in procfs. Exit releases the pidfd.
+Once the drain also finishes, the listener folds its timings and outstanding
+names into the session totals and joins the drain. A run-level idle clock covers
 the gaps between harnesses, including rustdoc compiling doctests after the
 last one.
 
@@ -2510,8 +2519,12 @@ and rustdoc settings. These conditions prevent installation.
 - any ambient target, including the host triple (`CARGO_BUILD_TARGET`,
   `build.target`) on a sweep without its own `target`
 - a forwarded `--config` or `--target`
+- a procfs whose PID namespace brokkr cannot verify as its own
 - unreadable `/proc/self/exe`, an undetermined host triple, or a kernel
   confirmed to lack `pidfd_open`
+
+A sweep with cargo-mediated threads (`test_threads` 0 or above 1) runs
+without the shim by design and follows the same rule.
 
 Such a sweep drops `--no-fail-fast` instead, warns why, and stops at the
 first failing harness: an honest short list rather than a wrong name. A
@@ -3125,14 +3138,11 @@ The lane writes two lines to the run log, however many binaries run:
 On stdout its tests fold into the grouped test line, which names the slowest
 parallel binary across every sweep, with the sweep it came from.
 
-The `claims N-M` spread is the diagnostic for whether the sweep actually
-overlapped. Two binaries that each claim the full budget can't overlap. That
-is the failure the proportional claim rule exists to prevent, and it otherwise
-reports success, so that case alone prints a warning naming the binaries
-(`N binaries each claimed the full budget (B) and could not overlap`). The
-warning is worded as what the claims prove: smaller binaries may still overlap
-around them, so it doesn't claim the lane ran serially. A budget of 1
-serializes by design and never warns.
+The `claims N-M` spread describes planned concurrency. Above a budget of
+one, all grants wider than one slot fit together. Proportional rounding
+down and the test count cap can only reduce their sum. Raising a small
+grant to one slot can make that binary wait. A budget of one serializes
+by design. Actual overlap depends on worker availability and run times.
 
 A passing binary prints nothing of its own. Thirty-five green lines say only
 what the summary says, and a reader who learns to scroll past the normal case

@@ -719,7 +719,53 @@ impl ChildIsolation<'_> {
 static REAP_GROUPS: AtomicPtr<RegisteredGroup> = AtomicPtr::new(std::ptr::null_mut());
 static REAP_READERS: AtomicUsize = AtomicUsize::new(0);
 
+/// A handler must never wait for the thread it interrupted. The waiter
+/// closes admission and drains earlier sends before releasing the number.
+/// If it then finds the leader unreaped, it owes any send refused meanwhile.
+/// Once the leader is reaped a refused send stays unsent: the number may
+/// name another group, as it would for a signal arriving after the reap.
+#[derive(Default)]
+pub(crate) struct NumericDelivery {
+    closed: std::sync::atomic::AtomicBool,
+    missed: std::sync::atomic::AtomicBool,
+    readers: AtomicUsize,
+}
+
+impl NumericDelivery {
+    fn deliver(&self, send: impl FnOnce()) {
+        self.readers.fetch_add(1, Ordering::SeqCst);
+        if self.closed.load(Ordering::SeqCst) {
+            self.missed.store(true, Ordering::SeqCst);
+        } else {
+            send();
+        }
+        self.readers.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.drain();
+    }
+
+    /// Restore delivery, answering whether a handler was refused since the
+    /// close. The caller must then send, while the number is still pinned.
+    #[must_use]
+    pub(crate) fn reopen(&self) -> bool {
+        self.closed.store(false, Ordering::SeqCst);
+        // A handler that read the closed gate may not have recorded it yet.
+        self.drain();
+        self.missed.swap(false, Ordering::SeqCst)
+    }
+
+    fn drain(&self) {
+        while self.readers.load(Ordering::SeqCst) != 0 {
+            std::thread::yield_now();
+        }
+    }
+}
+
 struct RegisteredGroup {
+    numeric: Arc<NumericDelivery>,
     group: ProcessGroup,
     pidfd: Option<Arc<OwnedFd>>,
     next: AtomicPtr<Self>,
@@ -861,12 +907,9 @@ fn kill_registered_groups() {
             delivery,
             Some(Ok(GroupDelivery::Sent | GroupDelivery::Gone))
         ) {
-            // Preserve kill(2) coverage if pidfd open or send is blocked,
-            // including by a syscall filter. Without a group-capable fd,
-            // the handler cannot lock against reap: it can interrupt the
-            // thread performing the wait. The numeric path retains the race
-            // between reap, unregister and a handler that read the old link.
-            entry.group.kill_numeric_in_handler();
+            entry
+                .numeric
+                .deliver(|| entry.group.kill_numeric_in_handler());
         }
         current = entry.next.load(Ordering::SeqCst);
     }
@@ -892,14 +935,18 @@ extern "C" fn reap_and_die(sig: libc::c_int) {
 }
 
 /// A registered test process group, killed if brokkr is interrupted while it
-/// lives. Drop it as soon as the leader has been reaped to keep the numeric
-/// fallback window short on hosts that cannot signal the group by pidfd.
+/// lives. The waiter withdraws numeric delivery before consuming exit status.
 pub struct GroupReaper {
     console: ConsoleSession,
     entry: *mut RegisteredGroup,
+    numeric: Arc<NumericDelivery>,
 }
 
 impl GroupReaper {
+    pub(crate) fn numeric(&self) -> Arc<NumericDelivery> {
+        Arc::clone(&self.numeric)
+    }
+
     /// Register a child spawned with `process_group(0)` while it is unreaped.
     /// Pass the supervisor's pidfd when it already opened one.
     ///
@@ -913,10 +960,12 @@ impl GroupReaper {
         pgid: u32,
         pidfd: Option<Arc<OwnedFd>>,
     ) -> Self {
+        let numeric = Arc::default();
         let Some(group) = ProcessGroup::new(pgid) else {
             return Self {
                 console: console.clone(),
                 entry: std::ptr::null_mut(),
+                numeric,
             };
         };
         let mut signals = signal_controller();
@@ -926,6 +975,7 @@ impl GroupReaper {
         }
         let entry = Box::into_raw(Box::new(RegisteredGroup {
             group,
+            numeric: Arc::clone(&numeric),
             pidfd,
             next: AtomicPtr::new(REAP_GROUPS.load(Ordering::SeqCst)),
         }));
@@ -933,6 +983,7 @@ impl GroupReaper {
         Self {
             console: console.clone(),
             entry,
+            numeric,
         }
     }
 }
@@ -1512,6 +1563,36 @@ mod tests {
         assert!(launch_permit().unwrap().is_none());
         assert!(should_unwind());
         drop(guard);
+    }
+
+    #[test]
+    fn withdrawal_waits_for_a_suspended_numeric_sender() {
+        let delivery = super::NumericDelivery::default();
+        let pause = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                delivery.deliver(|| {
+                    pause.wait();
+                    pause.wait();
+                });
+            });
+            pause.wait();
+            let closer = scope.spawn(|| delivery.close());
+            while !delivery.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            let waiting = !closer.is_finished();
+            pause.wait();
+            assert!(waiting);
+        });
+        delivery.deliver(|| panic!("number released"));
+        // The empty wait hands that refused send to the owner, once.
+        assert!(delivery.reopen());
+        let mut sent = false;
+        delivery.deliver(|| sent = true);
+        assert!(sent);
+        delivery.close();
+        assert!(!delivery.reopen());
     }
 
     /// A registration stays linked for exactly its guard's lifetime, and

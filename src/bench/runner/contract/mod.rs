@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use super::freeze_with_library;
-use crate::bench::library::Library;
+use crate::bench::library;
 use crate::bench::lua::{self, Abort, Value};
 use crate::bench::{FindingOwner, ScriptFinding, json, params, registry, view};
 use crate::config::bench::Bench;
@@ -86,7 +86,7 @@ impl CachePaths {
 #[derive(Default)]
 struct Sources {
     scripts: BTreeMap<String, Result<Arc<lua::Script>, Arc<DevError>>>,
-    libraries: BTreeMap<PathBuf, Result<Arc<Library>, Arc<DevError>>>,
+    libraries: library::Libraries,
 }
 
 impl Sources {
@@ -99,13 +99,7 @@ impl Sources {
         self.scripts
             .entry(bench.name.clone())
             .or_insert_with(|| {
-                freeze_with_library(console, bench, |dir| {
-                    libraries
-                        .entry(dir.to_path_buf())
-                        .or_insert_with(|| Library::read(dir).map(Arc::new).map_err(Arc::new))
-                        .clone()
-                })
-                .map(|frozen| Arc::new(frozen.script))
+                freeze_with_library(console, bench, libraries).map(|frozen| Arc::new(frozen.script))
             })
             .as_ref()
             .map(Arc::clone)

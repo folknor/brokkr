@@ -94,6 +94,7 @@ fn investigate(
     env_overrides: &[(String, String)],
     lints: &LintsConfig,
 ) -> Result<(), PhaseFailure> {
+    crate::cargo_env::yield_to(env_overrides);
     let mut declaration = build_clippy_sweep(
         check_entries,
         lint_sweeps,

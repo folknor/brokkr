@@ -1,8 +1,7 @@
 //! Shared parsing and classification for rustc-shaped text.
 //!
 //! `rustc_blocks` opens a block at each column-zero `error` or `warning`
-//! header, and `classify_block`, `classify_line` and `classify_diagnostic`
-//! sort a block into finding, failure summary, cargo status (warning
+//! header, and `classify_block` and `classify_diagnostic` sort a block into finding, failure summary, cargo status (warning
 //! tallies, `build failed`) or progress. Script-check failure excerpts,
 //! `cargo_json`'s summary filter and manifest-lint discovery, `cargo_filter`
 //! and `check`'s failed-run reports all read through here, so they share one
@@ -92,6 +91,7 @@ pub fn classify_block(block: &Block) -> BlockKind {
 }
 
 /// Classify one ungrouped line through the same block rules.
+#[cfg(test)]
 pub fn classify_line(line: &str) -> BlockKind {
     let level = header_level(line).unwrap_or(Level::Other);
     classify_block(&Block {

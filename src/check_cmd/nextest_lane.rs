@@ -15,7 +15,7 @@
 //!
 //! What the engine is FOR: dissolving per-test serialization. A sweep that
 //! needs process isolation (the `isolation = "process"` semantics) is N
-//! sequential `cargo test -- --exact` spawns on the libtest path; here it is
+//! sequential launches of the prebuilt binaries on the libtest path; here it is
 //! the same guarantee executed concurrently. The in-process libtest lanes
 //! remain the default everywhere else - a shared-process lane is the only
 //! detector for the process-global-state class, and this lane deliberately

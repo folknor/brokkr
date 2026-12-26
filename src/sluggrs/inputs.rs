@@ -79,6 +79,7 @@ impl SnapshotFonts {
         let mut fonts = Vec::with_capacity(self.required.len() + self.optional.len());
         for (required, paths) in [(true, &self.required), (false, &self.optional)] {
             for path in paths {
+                crate::visual::engine::check_stop().ok()?;
                 match font_digest(path, deadline) {
                     FontRead::Digest(digest) => fonts.push(Some(digest)),
                     FontRead::Unavailable if !required => fonts.push(None),
@@ -160,7 +161,7 @@ impl SnapshotFonts {
 // apart from a denial on the /proc route, so a mode-000 font is not
 // approvable, deliberately, rather than risk matching a stored absence.
 fn font_digest(path: &Path, deadline: Instant) -> FontRead {
-    let expired = || Instant::now() >= deadline;
+    let expired = || crate::shutdown::should_unwind() || Instant::now() >= deadline;
     let pinned = PathPin::open(path, LeafSymlinks::Follow);
     if expired() {
         return FontRead::Expired;

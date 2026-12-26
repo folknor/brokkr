@@ -330,7 +330,8 @@ fn run_arms(
         detection.project_root.as_path(),
     );
     let config = Arc::new(view.lua());
-    let mut entry = prepare_bench(console, target, &view, |error| error)?;
+    let mut libraries = super::library::Libraries::new();
+    let mut entry = prepare_bench(console, target, &view, &mut libraries, |error| error)?;
     prepare_pure(console, std::slice::from_mut(&mut entry), &config)?;
     let bench = entry.bench;
     let name = &bench.name;
@@ -812,10 +813,12 @@ fn prepare_bench<'a>(
     console: &ConsoleSession,
     Target { bench, given }: Target<'a>,
     view: &view::View,
+    libraries: &mut super::library::Libraries,
     bind_error: impl FnOnce(DevError) -> DevError,
 ) -> Result<PreparedBench<'a>, DevError> {
     let mut arms = params::bind(bench, &given, view).map_err(bind_error)?;
-    let frozen = freeze(console, bench)?;
+    let frozen = freeze_with_library(console, bench, libraries)
+        .map_err(|error| Arc::try_unwrap(error).unwrap_or_else(|e| DevError::from_shared(&e)))?;
     require_validation(bench, &frozen.script)?;
     let labels = params::arm_labels(&arms);
     resolve_flags(bench, &mut arms, &labels)?;
@@ -1493,22 +1496,12 @@ fn read_script_file(name: &str, path: &Path, declared_in: &Path) -> Result<Vec<u
     })
 }
 
-fn freeze(console: &ConsoleSession, bench: &Bench) -> Result<Frozen, DevError> {
-    freeze_with_library(console, bench, |dir| {
-        super::library::Library::read(dir).map(std::sync::Arc::new)
-    })
-}
-
-/// Compile the bench before asking for its library. Real runs read the
-/// library here, and contract suites can reuse the library's first result.
-fn freeze_with_library<E>(
+/// Compile the bench before asking for its library.
+fn freeze_with_library(
     console: &ConsoleSession,
     bench: &Bench,
-    read_library: impl FnOnce(&Path) -> Result<std::sync::Arc<super::library::Library>, E>,
-) -> Result<Frozen, E>
-where
-    E: From<DevError>,
-{
+    libraries: &mut super::library::Libraries,
+) -> Result<Frozen, Arc<DevError>> {
     let (bytes, origin, chunk, lines) = match &bench.script {
         BenchScript::Inline {
             source,
@@ -1556,7 +1549,11 @@ where
             bench.name
         ));
     }
-    let library = bench.library.as_deref().map(read_library).transpose()?;
+    let library = bench
+        .library
+        .as_deref()
+        .map(|dir| super::library::snapshot(libraries, dir))
+        .transpose()?;
     let script = match &library {
         Some(library) => script.with_library(std::sync::Arc::clone(library)),
         None => script,

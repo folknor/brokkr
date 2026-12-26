@@ -33,9 +33,20 @@ known exit code or signal. It holds at most 8 KiB of text. Older rows still
 read without a reason. Live output and `report` render failures through
 `VisualConsole`.
 
+Litehtml store version 8 and sluggrs store version 7 assign each run a
+sequence number. Migration ranks existing runs by timestamp and breaks
+ties by rowid, preserving their order. Status and approval use the highest
+eligible sequence even if the clock moves backwards.
+
+Both scorers multiply counts by 100 before dividing. Inclusive limits and
+improvement checks allow four times machine epsilon at the scale of the
+operands to cover floating-point rounding.
+
 Visual runs store the full commit ID. Both runners use
 `visual_checkout_changed` to repeat the measurement check for a clean start.
 `VisualDb::finish_run` records completion and any final dirt in one update.
+The engine checks for a stop before each item and before finishing.
+The store checks again after the checkout sample, just before the update.
 Approval propagates Git status errors and checks `HEAD` on either side of
 the cleanliness read. The measurement policy exempts config files.
 

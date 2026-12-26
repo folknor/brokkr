@@ -231,6 +231,22 @@ fn serial_sweep_end(
     SerialSweepEnd::Failed { errors, result }
 }
 
+/// A crash can leave a test clock open on a shared stream. Only an isolated
+/// stream lets Cargo continue to another harness after that failure.
+fn serial_cargo_args(isolated: bool, selection: &[String]) -> Vec<String> {
+    let mut args: Vec<String> = vec!["test".into(), "--message-format=json".into()];
+    if isolated {
+        args.push("--no-fail-fast".into());
+    }
+    args.extend(
+        selection
+            .iter()
+            .filter(|arg| *arg != "--no-fail-fast")
+            .cloned(),
+    );
+    args
+}
+
 /// Whether a serial lane's `cargo test` runs its harnesses through the shim.
 /// Decided once per lane, before it runs: the lane's route (whether its own
 /// build can be verified at the shim, see `run_test_lane`) and every one of
@@ -244,6 +260,16 @@ pub(crate) enum SerialShim {
     CargoThreaded,
     /// The shim cannot be installed, for this reason.
     Unavailable(String),
+}
+
+impl SerialShim {
+    fn installation(&self) -> Result<&str, &str> {
+        match self {
+            Self::Attach { host } => Ok(host.as_str()),
+            Self::CargoThreaded => Err("Cargo runs threaded harnesses directly"),
+            Self::Unavailable(reason) => Err(reason.as_str()),
+        }
+    }
 }
 
 /// Why a serial sweep cannot isolate its harnesses, or `None` when it can.
@@ -790,15 +816,8 @@ pub(super) fn run_one_test_sweep(
     // (Under a complete profile neither escape exists: preparation refused
     // both, since neither can be attributed.)
     let parallel_threads = *shim == SerialShim::CargoThreaded;
-    let shim_reason = match shim {
-        SerialShim::Unavailable(reason) => Some(reason.clone()),
-        SerialShim::Attach { .. } | SerialShim::CargoThreaded => None,
-    };
-    let shim_host = match shim {
-        SerialShim::Attach { host } => Some(host.clone()),
-        _ => None,
-    };
-    let use_shim = shim_host.is_some();
+    let installation = shim.installation();
+    let use_shim = installation.is_ok();
     let sink = observe.sink();
     // A run whose own build is held to the plan: the shim holds every
     // connection until the build stream says what was built and it has been
@@ -827,7 +846,7 @@ pub(super) fn run_one_test_sweep(
             (_, true) => crate::test_runner::ShimMode::Permissive,
         },
         gate: gate.clone(),
-        shim_host,
+        shim_host: installation.ok().map(str::to_owned),
     };
     // Outside a certifying claim a connection that waited out the bound runs
     // anyway: the lane is superseded right then, before it does, so an
@@ -857,29 +876,7 @@ pub(super) fn run_one_test_sweep(
     )));
     let drain_verifier = std::sync::Arc::clone(&verifier);
 
-    let mut args: Vec<String> = vec!["test".into(), "--message-format=json".into()];
-    // Without this, cargo stops after the FIRST test binary that fails, so a
-    // red run reports the failures of one target and stays silent about every
-    // later one. The exit code is honest either way, which is what made the
-    // under-report invisible: an agent doing mutation verification reads the
-    // list, sees one entry, and concludes the wrong test carried the coverage.
-    // `brokkr check` is a whole-tree gate - it must enumerate every failure it
-    // can reach in one run. Skipped when the caller already asked for it.
-    //
-    // But only with harness isolation. Without it every harness shares one
-    // libtest stream, a harness that dies mid-test leaves its suite open, and
-    // the next harness would be billed for the dead test - so a sweep that
-    // cannot isolate stops at the first failing harness instead, and says so
-    // below. Dropping a forwarded --no-fail-fast too, for the same reason.
-    if shim_reason.is_none() && !selection.iter().any(|c| c == "--no-fail-fast") {
-        args.push("--no-fail-fast".into());
-    }
-    for c in selection {
-        if shim_reason.is_some() && c == "--no-fail-fast" {
-            continue;
-        }
-        args.push(c.clone());
-    }
+    let mut args = serial_cargo_args(use_shim, selection);
 
     // Thread policy comes from the resolved lane; every policy uses the
     // same JSON tracker and hard per-test watchdog.
@@ -936,7 +933,7 @@ pub(super) fn run_one_test_sweep(
     );
     // Once per sweep: a package-mode sweep resolves once per package, and the
     // reason is a property of the sweep's launch shape, not of a resolution.
-    if let Some(reason) = &shim_reason
+    if let Err(reason) = installation
         && first_isolation_notice(&sweep.label)
     {
         console.warn(&format!(
@@ -1188,7 +1185,35 @@ fn built_line(console: &ConsoleSession, unit: &str, elapsed: std::time::Duration
 
 #[cfg(test)]
 mod serial_shim_tests {
-    use super::{ForwardedArgs, serial_shim_fallback};
+    use super::{ForwardedArgs, SerialShim, serial_cargo_args, serial_shim_fallback};
+
+    #[test]
+    fn only_isolated_harnesses_continue_after_failure() {
+        for shim in [
+            SerialShim::Attach {
+                host: "host".into(),
+            },
+            SerialShim::CargoThreaded,
+            SerialShim::Unavailable("runner configured".into()),
+        ] {
+            let installation = shim.installation();
+            let isolated = matches!(shim, SerialShim::Attach { .. });
+            assert_eq!(installation.is_ok(), isolated);
+            for forwarded in [false, true] {
+                let mut selection = vec!["--tests".to_owned()];
+                if forwarded {
+                    selection.push("--no-fail-fast".into());
+                }
+                let args = serial_cargo_args(installation.is_ok(), &selection);
+                let expected = if isolated {
+                    vec!["test", "--message-format=json", "--no-fail-fast", "--tests"]
+                } else {
+                    vec!["test", "--message-format=json", "--tests"]
+                };
+                assert_eq!(args, expected);
+            }
+        }
+    }
 
     #[test]
     fn forwarded_target_and_config_force_first_failure_mode() {

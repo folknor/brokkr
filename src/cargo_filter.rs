@@ -32,29 +32,32 @@ pub struct ClippyParse {
 }
 
 /// Parse cargo clippy text output into structured diagnostics.
-pub fn parse_clippy(output: &str) -> ClippyParse {
+#[cfg(test)]
+fn parse_clippy(output: &str) -> ClippyParse {
+    parse_text(output).0
+}
+
+fn parse_text(output: &str) -> (ClippyParse, Vec<String>) {
     let mut diagnostics: Vec<Diagnostic> = Vec::new();
     let mut saw_header = false;
-    let mut kept: Vec<&str> = Vec::new();
-    for line in output.lines() {
-        let kind = rustc_text::classify_line(line);
-        if matches!(
-            kind,
-            BlockKind::Finding | BlockKind::FailureSummary | BlockKind::CargoStatus
-        ) {
-            saw_header = true;
-        }
-        if !matches!(
-            kind,
-            BlockKind::FailureSummary | BlockKind::CargoStatus | BlockKind::Progress
-        ) {
-            kept.push(line);
-        }
-    }
-    let filtered_output = kept.join("\n");
-    for block in rustc_text::rustc_blocks(&filtered_output) {
-        if rustc_text::classify_block(&block) != BlockKind::Finding {
-            continue;
+    let mut causes = Vec::new();
+    // Group before dropping status lines. Otherwise Cargo's explanation
+    // becomes a continuation of the previous (possibly unrelated) warning.
+    for block in rustc_text::rustc_blocks(output) {
+        match rustc_text::classify_block(&block) {
+            BlockKind::FailureSummary => {
+                saw_header = true;
+                if block.text.lines().any(|line| line.trim() == "Caused by:") {
+                    causes.push(block.text);
+                }
+                continue;
+            }
+            BlockKind::CargoStatus => {
+                saw_header = true;
+                continue;
+            }
+            BlockKind::Finding => saw_header = true,
+            BlockKind::Progress | BlockKind::Other => continue,
         }
         let lines = block.text.lines().map(str::to_owned).collect::<Vec<_>>();
         diagnostics.push(parse_block(&lines, block.level));
@@ -68,18 +71,21 @@ pub fn parse_clippy(output: &str) -> ClippyParse {
 
     let parse_failed = sorted.is_empty() && saw_header;
 
-    ClippyParse {
+    let parsed = ClippyParse {
         diagnostics: sorted,
         parse_failed,
-    }
+    };
+    (parsed, causes)
 }
 
 /// Format diagnostics for a cargo command. `None` means there was no finding;
 /// parse failures retain the raw stream so the caller never loses an
 /// unexplained build failure.
-fn format_clippy_for(output: &str, tool: &str) -> Option<String> {
-    let parsed = parse_clippy(output);
-    if parsed.parse_failed {
+fn format_clippy_for(output: &str, tool: &str, failed: bool) -> Option<String> {
+    let (parsed, causes) = parse_text(output);
+    let unexplained =
+        failed && !output.trim().is_empty() && !parsed.diagnostics.iter().any(Diagnostic::is_error);
+    if unexplained || parsed.parse_failed {
         return Some(output.to_string());
     }
     if parsed.diagnostics.is_empty() {
@@ -97,6 +103,10 @@ fn format_clippy_for(output: &str, tool: &str) -> Option<String> {
     for d in &parsed.diagnostics {
         result.push_str("  ");
         result.push_str(&d.format_one());
+        result.push('\n');
+    }
+    for cause in causes {
+        result.push_str(&cause);
         result.push('\n');
     }
     Some(result.trim_end().to_string())
@@ -125,7 +135,8 @@ pub(crate) fn filter_cargo_build_failure(stderr: &str) -> String {
 }
 
 fn format_cargo_build_failure(stderr: &str, tool: &str, empty_message: &str) -> String {
-    let mut filtered = format_clippy_for(stderr, tool).unwrap_or_else(|| empty_message.to_owned());
+    let mut filtered =
+        format_clippy_for(stderr, tool, true).unwrap_or_else(|| empty_message.to_owned());
     if let Some(extra) = linker_failure_detail(stderr) {
         filtered.push('\n');
         filtered.push_str(&extra);
@@ -403,8 +414,25 @@ mod tests {
     use super::*;
 
     fn formatted_clippy(output: &str) -> String {
-        format_clippy_for(output, "cargo clippy")
+        format_clippy_for(output, "cargo clippy", false)
             .unwrap_or_else(|| "cargo clippy: no issues".into())
+    }
+
+    #[test]
+    fn unexplained_build_replays_the_stream_with_or_without_a_warning() {
+        let cause = "error: could not compile `app` (bin \"app\")\n\nCaused by:\n  process died (SIGKILL)\n";
+        for stderr in [
+            cause.to_owned(),
+            format!("warning: unused variable: x\n --> src/main.rs:2:9\n{cause}"),
+            "wrapper: failed to start compiler\n".to_owned(),
+        ] {
+            assert_eq!(filter_test_build_failure(&stderr), stderr);
+            assert_eq!(filter_cargo_build_failure(&stderr), stderr);
+        }
+        let mixed = format!("error[E0308]: mismatched types\nwarning: unused\n{cause}");
+        let rendered = filter_test_build_failure(&mixed);
+        assert!(rendered.starts_with("cargo test: 1 error, 1 warning"));
+        assert_eq!(rendered.matches("SIGKILL").count(), 1);
     }
 
     #[test]

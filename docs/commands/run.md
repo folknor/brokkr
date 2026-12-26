@@ -307,6 +307,10 @@ retains, least recently used first out, and `brokkr clean --worktrees`
 removes them. brokkr then runs the binary from the directory you invoked
 `brokkr run` in.
 
+When you invoke brokkr in a subdirectory of the repository, the build uses
+the same subdirectory of the worktree. brokkr refuses a commit that has no
+such directory.
+
 Worktrees live in `~/.brokkr/worktrees/CHECKOUT_KEY/SLOT_ID/`. New slots use
 the full commit ID. For new and reused checkouts, including abbreviated
 slots, brokkr checks that the checkout links to your repository and that
@@ -790,7 +794,8 @@ objcopy --dump-section .brokkr.build_info=OUT BIN /dev/null
 `OUT` holds one line, `sha FULL_COMMIT_ID clean Y_OR_N`, followed by a
 newline. The commit has 40 or 64 hex digits, and the clean flag is `y` or
 `n`. `readelf -p .brokkr.build_info BIN` shows the line too. A file without
-this section has no recorded commit.
+this section has no recorded commit. brokkr's own readers also accept a stamp
+without the final newline.
 
 A script reading the stamp should know two `objcopy` traps:
 

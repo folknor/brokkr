@@ -64,18 +64,6 @@ Reported from: bench-results.
 
 Finally, document::artifact substitutes the hash of `legacy:UUID` when no valid binary digest exists. The Build field promises a digest of the artifact. The single-run view prints this synthetic value as an artifact and the JSON document exposes it without a synthetic marker. Git::resolve similarly pads unresolved prefixes with zeros, although the legacy record at least flags unresolved commits. A consumer cannot treat these values as observed build identities. Represent unavailable legacy evidence explicitly and distinguish it in the views. Do not rewrite existing measurements based on guesses.
 
-## RES-019 - Rounds views do not disclose a renamed bench consistently
-
-Reported from: bench-results.
-
-**Rename disclosure.** The marks reference says every view resolves the name and discloses a differing stored name. In rounds.rs, the ambiguous prefix list prints the first run's literal bench. The unique invocation header resolves and deduplicates names but drops their stored spellings. After a rename these two views can disagree about the same invocation. Use the same name projection as the table in both.
-
-## RES-020 - An empty project answers differently depending on whether a store exists
-
-Reported from: bench-results.
-
-**Empty project.** results_cmd.rs handles a missing store and an existing store with no runs for the project differently. A comparison in the first case prints `(no results)` on stdout. In the second, the has_runs shortcut prints the table's first-run notice on stderr and returns. The compare contract promises the former when neither side has runs. A UUID lookup with an empty string also returns success when no store exists because require_prefix is reached only after the missing-store return. Validate operands independently of backend availability.
-
 ## RES-021 - The commit filter is documented where the CLI refuses it
 
 Reported from: bench-results.
@@ -93,12 +81,6 @@ Reported from: bench-results.
 Reported from: bench-results.
 
 **Outbox and startup documentation.** docs/results-server.md says there is no offline spool. Preflight does require a reachable server, but a later failed remote publication leaves a durable replayable request. The same guide promises a startup I/O worker count. main.rs::serve logs the address, protocol, Limits and reservation permits. The blocking driver uses connection threads and the single store worker, with no such count in those lines.
-
-## RES-024 - Comparison loads full evidence for every candidate
-
-Reported from: bench-results.
-
-BenchReader::compare_sides retains full evidence for every candidate on both sides before grouping or applying the cap. A long history under one key can retain thousands of runs to show one pair. pointer_line then searches the Cartesian product if the newest contexts differ. Read compact comparison metadata under the pinned revision, group by resolved key, index the newest member of each context and load full evidence only for displayed pairs and their selected pointers. Preserve the exact counts and newest-first tie break.
 
 ## RES-025 - Invocation reads keep a copy of the whole plan per cell
 

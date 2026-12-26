@@ -282,7 +282,23 @@ struct Probe<'s> {
     unavailable: Vec<(&'s Store, std::sync::Arc<io::Error>)>,
 }
 
-/// Probe each store's filesystem and group readings by mount ID.
+/// Quotas can differ on one mount, so only agreeing readings share a line.
+/// It shows the lowest, so drift across the threshold still warns once and
+/// names every store.
+fn group<'s>(filesystems: &mut Vec<Filesystem<'s>>, reading: Filesystem<'s>) {
+    if let Some(fs) = filesystems
+        .iter_mut()
+        .find(|fs| fs.id == reading.id && fs.space.agrees_with(reading.space))
+    {
+        if reading.space.available < fs.space.available {
+            fs.space = reading.space;
+        }
+        fs.stores.extend(reading.stores);
+    } else {
+        filesystems.push(reading);
+    }
+}
+
 fn probe(stores: &[Store]) -> Probe<'_> {
     let paths: Vec<_> = stores.iter().map(|s| s.path.as_path()).collect();
     let found = crate::host::storage::probe_paths(&paths);
@@ -297,15 +313,15 @@ fn probe(stores: &[Store]) -> Probe<'_> {
                     continue;
                 }
             };
-        match filesystems.iter_mut().find(|fs| fs.id == info.mount_id) {
-            Some(fs) => fs.stores.push(store),
-            None => filesystems.push(Filesystem {
+        group(
+            &mut filesystems,
+            Filesystem {
                 id: info.mount_id,
                 mount_point: info.mount_point,
                 space,
                 stores: vec![store],
-            }),
-        }
+            },
+        );
     }
     Probe {
         filesystems,
@@ -320,7 +336,7 @@ fn pressure<'a, 's>(probe: &'a Probe<'s>) -> impl Iterator<Item = &'a Filesystem
         .filter(|fs| below(fs.space, PRESSURE_FREE_PERCENT))
 }
 
-/// The finding's lines include each store on the mount and its remedy.
+/// The finding's lines include each store with that reading and its remedy.
 fn describe(pressure: &Filesystem<'_>) -> Vec<String> {
     let space = pressure.space;
     let mut lines = vec![format!(
@@ -504,11 +520,22 @@ mod tests {
             },
             stores,
         };
+        let mut filesystems = Vec::new();
+        // The figures drift by a hundredth across the threshold, and a
+        // directory with a quota of its own keeps its own line.
+        group(
+            &mut filesystems,
+            filesystem(1, "/full", 10, vec![&stores[0]]),
+        );
+        group(
+            &mut filesystems,
+            filesystem(1, "/full", 9, vec![&stores[1]]),
+        );
+        group(&mut filesystems, filesystem(1, "/full", 50, vec![]));
+        group(&mut filesystems, filesystem(2, "/roomy", 10, vec![]));
+        assert_eq!(filesystems.len(), 3);
         let probe = Probe {
-            filesystems: vec![
-                filesystem(1, "/full", 9, vec![&stores[0], &stores[1]]),
-                filesystem(2, "/roomy", 10, vec![]),
-            ],
+            filesystems,
             unavailable: vec![],
         };
         let found: Vec<_> = pressure(&probe).collect();

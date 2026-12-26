@@ -16,61 +16,6 @@
 These come from hunters who read the source and ran nothing. The examples are
 cases derived from the code, not observed failures.
 
-## TST-001 - The shim can launch the wrong executable in a PID namespace
-
-Reported from: test-runner.
-
-`reference/check-internals.md` promises that Cargo launches brokkr itself
-and that timeout snapshots describe verified processes. Both paths assume
-that local PIDs are valid indices into the mounted procfs.
-
-Run inside a child PID namespace with the ancestor's procfs still mounted.
-For example, brokkr can see its own PID as 2 while the mount lists it as
-9001. In `src/test_runner/harness_shim.rs`, `unavailable_on_host` checks
-`/proc/self/exe` and probes a local pidfd. Both can succeed. `own_exe` then
-hands Cargo `/proc/2/exe` and `bind_session` uses it for the rustdoc symlink.
-That path belongs to the ancestor namespace's PID 2. The runner either fails
-to launch or executes whatever accessible program that path names. Peer
-authentication happens only if the program actually connects. The long-path
-socket fallback makes the same assumption for `/proc/PID/fd`. Peer PIDs from
-the socket and the Cargo PID are also compared against that mount's stat rows.
-
-Independently, `LeaderHandle::with_pidfd` in `src/test_runner/leader.rs`
-calls `evidence::ProcDir::open` with the local child ID. The collector pins
-the wrong directory if the number exists there. `hung::evidence_lines`
-trusts the direct root without checking start time. Even a direct focused
-test can therefore leave a snapshot of an unrelated process and its tree.
-The group signal path uses local kernel IDs and pidfds. This finding concerns
-execution and evidence, not misdirected group signals.
-
-Use the existing `process::procfs_is_own_namespace` check at shim eligibility
-and the equivalent of `process::ProcDirectory::open_local` for the collector
-root. Exercise a two-entry `NSpid` with a readable `/proc/self/exe`. Expect
-the existing unavailable-shim policy and unavailable root evidence.
-
-## TST-006 - Serial admission keeps every exited harness's pidfd until Cargo exits
-
-Reported from: test-runner.
-
-The shim is intended to supervise successive harnesses one at a time with
-bounded concurrent admissions. In `harness_shim.rs::hand_off_pipe`, every
-accepted peer adds an `Arc<Harness>` owning an `OwnedFd` to
-`Admissions::harnesses`. Nothing removes it during the session. The
-watchdog clones the entire vector and polls even already retired pidfds
-on every pass. The session also keeps every drain join handle until
-`finish`, and `totals` needs the trackers afterward.
-
-With a low soft descriptor limit and many integration targets, a succession
-of tiny, correctly exiting binaries consumes the descriptor allowance even
-with only one live peer. A later accept, pidfd open or pipe creation fails.
-Strict admission then fails the sweep. The permissive path can lose isolation
-or its listener. The cost of polling also grows with past work.
-
-Keep a live peer set and retire pidfds once exit is known. Drain ownership
-has a different lifetime because descendants can hold a pipe open. Fold
-finished drains into accumulated timings and evidence. Verify bounded open
-descriptors across more sequential harnesses than the soft limit.
-
 ## TST-008 - Repeated sweep names overwrite preparation failures
 
 Reported from: test-runner.
@@ -236,3 +181,12 @@ the host's real serve registry. With a `brokkr serve` generation up on the
 machine, the test fails for a reason unrelated to what it covers. Isolate the
 serve state it reads, and check the neighbouring runner tests for the same
 dependency.
+
+## TST-021 - The shim watchdog can retire a harness before its last records are read
+
+Reported from: a reviewer.
+
+In `src/test_runner/harness_shim.rs`, retiring an exited peer turns off its
+overrun check. The listener now retires a peer only once its drain has
+finished, but the watchdog can still do so earlier. A test that ran over its
+limit, with its result still in the pipe when the harness exits, can then pass.

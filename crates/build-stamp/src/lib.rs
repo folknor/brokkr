@@ -80,6 +80,7 @@ pub fn own_stamp() -> Result<Option<BuildStamp>, String> {
 
 /// Decode a stamp from a file without executing it.
 pub fn file_stamp(path: &Path) -> Result<Option<BuildStamp>, String> {
+    // Readers intentionally accept stamps both with and without the final LF.
     read_stamp_section(path)?
         .as_deref()
         .map(BuildStamp::parse)

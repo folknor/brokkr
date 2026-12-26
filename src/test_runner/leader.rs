@@ -77,6 +77,7 @@ pub(crate) struct LeaderHandle {
     /// Whether the leader has been reaped. Taken by the numeric signal path and
     /// by every reap; never by the group-pidfd path.
     reaped: Mutex<bool>,
+    numeric: Arc<crate::shutdown::NumericDelivery>,
 }
 
 impl LeaderHandle {
@@ -85,7 +86,11 @@ impl LeaderHandle {
     #[cfg(test)]
     pub(crate) fn new(child: &Child) -> Self {
         let pgid = child.id();
-        Self::with_pidfd(pgid, pidfd::open_own(pgid).ok().map(Arc::new))
+        Self::with_pidfd(
+            pgid,
+            pidfd::open_own(pgid).ok().map(Arc::new),
+            Arc::default(),
+        )
     }
 
     pub(super) fn register(
@@ -96,17 +101,23 @@ impl LeaderHandle {
         let pidfd = pidfd::open_own(pgid).ok().map(Arc::new);
         let reaper =
             crate::shutdown::GroupReaper::register(console, pgid, pidfd.as_ref().map(Arc::clone));
-        (Self::with_pidfd(pgid, pidfd), reaper)
+        let leader = Self::with_pidfd(pgid, pidfd, reaper.numeric());
+        (leader, reaper)
     }
 
-    fn with_pidfd(pgid: u32, pidfd: Option<Arc<OwnedFd>>) -> Self {
+    fn with_pidfd(
+        pgid: u32,
+        pidfd: Option<Arc<OwnedFd>>,
+        numeric: Arc<crate::shutdown::NumericDelivery>,
+    ) -> Self {
         UNREAPED_LEADERS.fetch_add(1, Ordering::Relaxed);
         Self {
             pgid,
-            dir: ProcDir::open(pgid).ok().map(Arc::new),
+            dir: ProcDir::open_local(pgid, crate::process::procfs_is_own_namespace()).map(Arc::new),
             pidfd,
             poll_failed: AtomicBool::new(false),
             kill_at: Mutex::new(None),
+            numeric,
             reaped: Mutex::new(false),
         }
     }
@@ -209,6 +220,12 @@ impl LeaderHandle {
         if *reaped {
             return Err(io::Error::other("leader already reaped"));
         }
+        // Keep handler coverage throughout execution. If waitid is
+        // filtered, protect each try_wait directly, including empty polls.
+        if matches!(child_wait::leader_exited(self.pgid), Ok(false)) {
+            return Ok(None);
+        }
+        self.numeric.close();
         let status = child.try_wait();
         if status.as_ref().is_ok_and(Option::is_some)
             || status
@@ -219,6 +236,13 @@ impl LeaderHandle {
             // that before unlocking so a watchdog cannot use it as a fallback.
             *reaped = true;
             UNREAPED_LEADERS.fetch_sub(1, Ordering::Relaxed);
+        } else if self.numeric.reopen()
+            && let Some(group) = ProcessGroup::new(self.pgid)
+        {
+            // A stop arrived while delivery was closed. The leader is still
+            // unreaped, so its number is ours to signal. The handler has no
+            // way to report a failed send either.
+            group.signal_numeric(libc::SIGKILL).ok();
         }
         status
     }
@@ -288,6 +312,7 @@ mod tests {
             pidfd: Some(Arc::new(writer.into())),
             poll_failed: AtomicBool::new(false),
             kill_at: Mutex::new(None),
+            numeric: Arc::default(),
             reaped: Mutex::new(true), // There is no child to count or reap.
         };
         let deadline = Instant::now() + Duration::from_secs(5);

@@ -159,7 +159,7 @@ pub(crate) fn compare_elements(
 ) -> Result<ElementMatchResult, DevError> {
     let pipeline_elems = read_layout(pipeline_json)?;
     let reference_elems = read_reference_layout(reference_json)?;
-    let result = compare_element_sets_with_policy(&pipeline_elems, &reference_elems, policy);
+    let result = compare_element_sets_with_policy(&pipeline_elems, &reference_elems, policy)?;
     if result.total_elements == 0 {
         return Err(DevError::Verify("no layout boxes to score".into()));
     }
@@ -222,6 +222,7 @@ fn read_layout_file(
     })?;
     let mut paths = HashSet::new();
     for element in &elements {
+        crate::visual::engine::check_stop()?;
         if element.path.is_empty() || !paths.insert(element.path.as_str()) {
             return Err(DevError::Verify(format!(
                 "{} has an empty or duplicate layout path: {:?}",
@@ -236,11 +237,13 @@ fn read_layout_file(
 /// The comparison core at the default policy, for tests that feed
 /// synthetic element sets directly.
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 fn compare_element_sets(
     pipeline_elems: &[LayoutElement],
     reference_elems: &[LayoutElement],
 ) -> ElementMatchResult {
     compare_element_sets_with_policy(pipeline_elems, reference_elems, DEFAULT_ELEMENT_POLICY)
+        .expect("score")
 }
 
 /// The comparison core, split from the file I/O.
@@ -248,7 +251,7 @@ fn compare_element_sets_with_policy(
     pipeline_elems: &[LayoutElement],
     reference_elems: &[LayoutElement],
     policy: ElementComparisonPolicy,
-) -> ElementMatchResult {
+) -> Result<ElementMatchResult, DevError> {
     let pipeline_by_path: HashMap<&str, &LayoutElement> = pipeline_elems
         .iter()
         .filter(|e| !is_head_path(&e.path) && !is_br(e))
@@ -266,6 +269,7 @@ fn compare_element_sets_with_policy(
     let mut offenders: Vec<Offender> = Vec::new();
 
     for (path, ref_el) in &reference_by_path {
+        crate::visual::engine::check_stop()?;
         // Zero-height reference elements (empty tbody/tr) differ only in
         // an invisible convention: Chrome reports container width at
         // h=0, the pipeline reports 0x0. Skip them from scoring; they
@@ -289,7 +293,7 @@ fn compare_element_sets_with_policy(
         scored += 1;
 
         let d = geometry_deltas(ref_el, pipe_el, &reference_by_path, &pipeline_by_path);
-        if d.within_tolerance(policy) {
+        if d.within_tolerance(policy, ref_el, pipe_el) {
             passing += 1;
         } else {
             offenders.push(Offender {
@@ -302,6 +306,7 @@ fn compare_element_sets_with_policy(
     // The pipeline emitted these boxes, so rich-text folding cannot explain
     // a missing path in Chrome's dump.
     for (path, pipe_el) in &pipeline_by_path {
+        crate::visual::engine::check_stop()?;
         if !reference_by_path.contains_key(path) && pipe_el.h.abs() >= policy.zero_height_threshold
         {
             scored += 1;
@@ -321,15 +326,15 @@ fn compare_element_sets_with_policy(
     });
 
     #[allow(clippy::cast_precision_loss)]
-    let match_pct = (passing as f64 / scored.max(1) as f64) * 100.0;
+    let match_pct = (passing as f64 * 100.0) / scored.max(1) as f64;
 
-    ElementMatchResult {
+    Ok(ElementMatchResult {
         match_pct,
         total_elements: scored,
         #[cfg(test)]
         passing_elements: passing,
         offenders,
-    }
+    })
 }
 
 pub(crate) struct GeometryDeltas {
@@ -340,11 +345,20 @@ pub(crate) struct GeometryDeltas {
 }
 
 impl GeometryDeltas {
-    fn within_tolerance(&self, policy: ElementComparisonPolicy) -> bool {
-        self.dx.abs() <= policy.position_tolerance
-            && self.dy.abs() <= policy.position_tolerance
-            && self.dw.abs() <= policy.size_tolerance
-            && self.dh.abs() <= policy.size_tolerance
+    fn within_tolerance(
+        &self,
+        policy: ElementComparisonPolicy,
+        reference: &LayoutElement,
+        pipeline: &LayoutElement,
+    ) -> bool {
+        use crate::visual::status::exceeds;
+
+        let within =
+            |delta: f64, limit, a: f64, b: f64| !exceeds(delta.abs(), limit, a.abs().max(b.abs()));
+        within(self.dx, policy.position_tolerance, reference.x, pipeline.x)
+            && within(self.dy, policy.position_tolerance, reference.y, pipeline.y)
+            && within(self.dw, policy.size_tolerance, reference.w, pipeline.w)
+            && within(self.dh, policy.size_tolerance, reference.h, pipeline.h)
     }
 }
 
@@ -522,6 +536,22 @@ mod tests {
     }
 
     #[test]
+    fn fractional_positions_include_the_boundary_in_both_directions() {
+        let reference = [el("html", 2.4, 0.0, 800.0, 100.0)];
+        for (x, passing) in [(4.4, 1), (4.400001, 0)] {
+            let pipeline = [el("html", x, 0.0, 800.0, 100.0)];
+            assert_eq!(
+                compare_element_sets(&pipeline, &reference).passing_elements,
+                passing
+            );
+            assert_eq!(
+                compare_element_sets(&reference, &pipeline).passing_elements,
+                passing
+            );
+        }
+    }
+
+    #[test]
     fn geometry_thresholds_are_injected_into_the_comparison() {
         let reference = vec![el("html", 0.0, 0.0, 800.0, 100.0)];
         let pipeline = vec![el("html", 1.0, 0.0, 803.0, 100.0)];
@@ -537,7 +567,8 @@ mod tests {
                 size_tolerance: 1.0,
                 zero_height_threshold: 0.0,
             },
-        );
+        )
+        .unwrap();
         assert_eq!(strict.passing_elements, 0);
         assert_eq!(strict.offenders.len(), 1);
         assert_eq!(strict.offenders[0].geometry().dx, 1.0);

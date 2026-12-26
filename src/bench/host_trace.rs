@@ -470,13 +470,12 @@ pub(crate) fn window(trace: &brokkr_bench_store::HostTrace, from_us: i64, to_us:
     readings_in(trace, from_us..=to_us)
 }
 
-/// A phase owns its start and excludes its successor's start, even for deltas.
-pub(crate) fn phase_window(
+/// Include the iteration endpoints in the same order as the results view.
+pub(crate) fn phase_cursor(
     trace: &brokkr_bench_store::HostTrace,
-    from_us: i64,
-    to_us: i64,
-) -> Window {
-    readings_in(trace, from_us..to_us)
+) -> crate::sidecar_fmt::PhaseCursor<'_, Reading> {
+    let all = trace.start.iter().chain(&trace.readings).chain(&trace.end);
+    crate::sidecar_fmt::PhaseCursor::new(all, |r| r.at_us)
 }
 
 fn readings_in(
@@ -650,9 +649,11 @@ mod tests {
             release_completed: false,
             capped: false,
         };
-        assert_eq!(phase_window(&trace, 10, 20).peak_dirty_kb, Some(10));
-        assert_eq!(phase_window(&trace, 20, 20).readings, 0);
-        assert_eq!(phase_window(&trace, 20, 30).readings, 1);
+        let mut cursor = phase_cursor(&trace);
+        let mut phase = |start, end| summarize(cursor.take_window(start, end).iter().copied());
+        assert_eq!(phase(10, 20).peak_dirty_kb, Some(10));
+        assert_eq!(phase(20, 20).readings, 0);
+        assert_eq!(phase(20, 30).readings, 1);
         assert_eq!(window(&trace, 10, 20).readings, 2);
     }
 

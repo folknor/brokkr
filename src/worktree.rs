@@ -373,8 +373,10 @@ fn cold_origin(container: &Path, checkout: &Path) -> Result<Option<PathBuf>, Dev
 /// Created on demand by `Worktree::create` and reused on subsequent runs at
 /// the same commit. Use `brokkr clean --worktrees` to garbage collect.
 pub struct Worktree {
-    /// Absolute path to the git worktree (inside its slot).
+    /// Historical build directory inside the Git checkout.
     pub path: PathBuf,
+    /// Git registration root immediately below the slot.
+    pub checkout: PathBuf,
     /// Fixed-width commit abbreviation.
     pub commit: crate::git::ShortCommit,
     /// First line of the commit message.
@@ -387,6 +389,30 @@ pub struct Worktree {
     /// Where the checkout's root `Cargo.lock` came from, settled at admission
     /// ([`crate::worktree_lock::seed`]).
     pub lockfile: crate::worktree_lock::Source,
+}
+
+/// Map the live invocation into the verified checkout without following
+/// historical symlinks out of the tree or falling back to an ancestor package.
+fn historical_build(
+    live_repo: &Path,
+    live_build: &Path,
+    checkout: &Path,
+) -> Result<Option<PathBuf>, DevError> {
+    let live = live_build.canonicalize()?;
+    let relative = live.strip_prefix(live_repo).map_err(|_| {
+        DevError::Config(format!(
+            "{} lies outside its Git checkout",
+            output::path(&live)
+        ))
+    })?;
+    let mut build = checkout.to_owned();
+    for component in relative {
+        build.push(component);
+        if !directory_present(&build)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(build))
 }
 
 impl Worktree {
@@ -457,6 +483,12 @@ impl Worktree {
         let has_checkout = directory_present(&checkout)?;
         if has_checkout {
             lock.recover_tree(&checkout)?;
+            let repo = crate::git::checkout_root(console, git_root)?;
+            if let Some(build) = historical_build(&repo, git_root, &checkout)?
+                && build != checkout
+            {
+                lock.recover_tree(&build)?;
+            }
         }
 
         // Reuse path: if a worktree already exists here and its HEAD matches
@@ -692,16 +724,25 @@ impl Worktree {
             )));
         }
         // Derive links only after checking that the manifests belong to this cut.
-        furnish(console, git_root, slot, checkout)?;
+        let live_repo = crate::git::checkout_root(console, git_root)?;
+        let build = historical_build(&live_repo, git_root, checkout)?.ok_or_else(|| {
+            DevError::Config(format!(
+                "no directory corresponding to {} in {}",
+                output::path(git_root),
+                output::path(checkout)
+            ))
+        })?;
+        furnish(console, git_root, slot, checkout, &live_repo, &build)?;
         let pointers = crate::worktree_lfs::inspect(console, checkout)?;
         if let Some(line) = crate::worktree_lfs::warning(checkout, short.as_str(), &pointers) {
             console.warn(&line);
         }
-        let lockfile = seed_lock(console, git_root, slot, checkout)?;
+        let lockfile = seed_lock(console, git_root, slot, &build)?;
         verify_checkout(console, git_root, checkout, expected)?;
         admitted(checkout, git_root);
         Ok(Self {
-            path,
+            checkout: path,
+            path: build,
             commit: short,
             subject,
             record_name,
@@ -751,8 +792,10 @@ fn furnish(
     git_root: &Path,
     slot: &Path,
     checkout: &Path,
+    live_repo: &Path,
+    build: &Path,
 ) -> Result<(), DevError> {
-    let siblings = sibling_links(console, git_root, slot, checkout)?;
+    let siblings = sibling_links(console, live_repo, slot, checkout, build)?;
     let target_link = slot.join(TARGET_LINK);
     let linked = match std::fs::read_link(&target_link) {
         Ok(path) => Some(path),
@@ -801,12 +844,13 @@ fn sibling_links(
     git_root: &Path,
     slot: &Path,
     checkout: &Path,
+    build: &Path,
 ) -> Result<Vec<(PathBuf, PathBuf)>, DevError> {
     let live_parent = git_root
         .parent()
         .ok_or_else(|| DevError::Config("project root has no parent directory".into()))?;
     let mut missing = Vec::new();
-    for dep in outside_path_deps(console, checkout)? {
+    for dep in outside_path_deps(console, checkout, build)? {
         if checkout.file_name() == Some(dep.as_os_str()) {
             // Re-entering the checkout by its own name uses the requested cut.
             continue;
@@ -869,7 +913,11 @@ fn sibling_link_present(slot: &Path, link: &Path, destination: &Path) -> Result<
 /// one level above the repo root, the first component out there (`pbfhogg` for
 /// `../pbfhogg/crates/x`). A dependency climbing further than one level is an
 /// error: the slot is the only level brokkr controls.
-fn outside_path_deps(console: &ConsoleSession, checkout: &Path) -> Result<Vec<OsString>, DevError> {
+fn outside_path_deps(
+    console: &ConsoleSession,
+    checkout: &Path,
+    build: &Path,
+) -> Result<Vec<OsString>, DevError> {
     // Cargo config path overrides can come from outside the commit and use
     // Cargo's config-relative paths. This scan supplies links for manifest
     // declarations only.
@@ -901,7 +949,7 @@ fn outside_path_deps(console: &ConsoleSession, checkout: &Path) -> Result<Vec<Os
     )?;
     let mut out = Vec::new();
     for rel in manifests {
-        collect_sibling_deps(checkout, &mut out, &rel)?;
+        collect_sibling_deps(checkout, &mut out, &rel, build)?;
     }
     Ok(out)
 }
@@ -925,11 +973,10 @@ fn collect_sibling_deps(
     checkout: &Path,
     out: &mut Vec<OsString>,
     rel: &Path,
+    build: &Path,
 ) -> Result<(), DevError> {
-    // Cargo starts at the checkout root and applies source overrides
-    // only from the workspace root.
-    let root_manifest = rel == Path::new("Cargo.toml");
     let path = checkout.join(rel);
+    let root_manifest = path == build.join("Cargo.toml") || rel == Path::new("Cargo.toml");
     let manifest = match crate::manifest::read_manifest(&path) {
         Ok(manifest) => manifest,
         Err(error) if root_manifest && !path.is_symlink() => {
@@ -2374,6 +2421,27 @@ mod tests {
     }
 
     #[test]
+    fn historical_package_stays_nested_even_with_a_matching_root_target() {
+        let root = crate::test_scratch::SCRATCH.dir("worktree", "nested_build");
+        let live = root.join("live");
+        let checkout = root.join("cut");
+        let nested = checkout.join("tools/client");
+        std::fs::create_dir_all(live.join("tools/client")).expect("live package");
+        std::fs::create_dir_all(&nested).expect("historical package");
+        let repo = live.canonicalize().expect("repo");
+        let select = || super::historical_build(&repo, &live.join("tools/client"), &checkout);
+        let manifest = "[package]\nname = 'client'\nversion = '1.0.0'\n";
+        std::fs::write(nested.join("Cargo.toml"), manifest).expect("nested manifest");
+        assert_eq!(select().expect("standalone"), Some(nested.clone()));
+        std::fs::write(checkout.join("Cargo.toml"), manifest).expect("root manifest");
+        assert_eq!(select().expect("same name"), Some(nested.clone()));
+        std::fs::rename(&nested, root.join("away")).expect("remove package");
+        assert_eq!(select().expect("absent"), None);
+        std::os::unix::fs::symlink(root.join("away"), &nested).expect("redirect");
+        assert!(select().is_err());
+    }
+
+    #[test]
     fn path_deps_resolve_lexically_against_the_manifest_dir() {
         let root = Path::new("");
         assert_eq!(escape_of(root, "crates/x"), Escape::Inside);
@@ -2413,7 +2481,7 @@ mod tests {
         crate::git::run(console, &root, "add", ["add", "--force", "--all"])
             .expect("stage manifest");
         assert_eq!(
-            super::outside_path_deps(console, &root).expect("path deps"),
+            super::outside_path_deps(console, &root, &root).expect("path deps"),
             ["peer"]
         );
     }

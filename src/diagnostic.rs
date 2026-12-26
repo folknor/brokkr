@@ -24,6 +24,9 @@ pub struct Diagnostic {
     pub code: Option<LintName>,
     pub message: String,
     pub site: Option<Site>,
+    /// Expansion spans in order from the innermost invocation out.
+    pub(crate) calls: Vec<Site>,
+    display_call: Option<usize>,
     /// A compact explanatory detail such as `expected T, found U`.
     pub detail: Option<String>,
     /// Cargo's package id, when the JSON event carried one.
@@ -159,6 +162,8 @@ impl Diagnostic {
             code: code.map(|code| LintName::parse(&code)),
             message,
             site: None,
+            calls: Vec::new(),
+            display_call: None,
             detail: None,
             package_id: None,
             stale_hint: None,
@@ -185,7 +190,10 @@ impl Diagnostic {
     }
 
     pub fn location(&self) -> Option<String> {
-        let site = self.site.as_ref()?;
+        let site = self
+            .display_call
+            .and_then(|i| self.calls.get(i))
+            .or(self.site.as_ref())?;
         let path = crate::output::path(&site.file);
         Some(match (site.line, site.column) {
             (Some(line), Some(column)) => format!("{path}:{line}:{column}"),
@@ -216,6 +224,15 @@ impl Diagnostic {
 
     pub fn classify_owner(&mut self, owners: &OwnerIndex) {
         self.owner = owners.classify(self);
+        // Keep the primary span for ownership, sorting and deduplication.
+        let local = |site: &Site| {
+            lexical_normalize(&owners.site_root.join(&site.file))
+                .starts_with(&owners.workspace_root)
+        };
+        self.display_call = match &self.site {
+            Some(primary) if !local(primary) => self.calls.iter().position(local),
+            _ => None,
+        };
     }
 
     pub fn format_one(&self) -> String {
@@ -237,10 +254,11 @@ impl Diagnostic {
             Some(location) => format!("{header} {location} {}", self.message),
             None => format!("{header} {}", self.message),
         };
-        match &self.detail {
+        let line = match &self.detail {
             Some(detail) => format!("{base} - {detail}"),
             None => base,
-        }
+        };
+        line.replace("\r\n", " ").replace(['\r', '\n'], " ")
     }
 
     pub fn key_as(&self, level: Level) -> DiagnosticKey {

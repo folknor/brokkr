@@ -10,7 +10,7 @@ use crate::config::{
 };
 use crate::error::DevError;
 use crate::output::ConsoleSession;
-use crate::rustc_text::{self, Block, BlockKind, Level};
+use crate::rustc_text::{self, Block, Level};
 use crate::{dependency_rules, globs, gremlins, output, scope};
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
@@ -653,8 +653,8 @@ fn script_failure_reason(check: &ScriptCheck, outcome: &crate::script_check::Out
 /// redacts recognized credentials and the current home path; matching still
 /// uses the original bytes. Two paths:
 ///
-/// - `diagnostics = "rustc"` with at least one error finding: the error
-///   findings alone, with a trailer counting the warning findings withheld.
+/// - `diagnostics = "rustc"` with at least one error block: the error
+///   blocks alone, with a trailer counting the warning blocks withheld.
 ///   Measured on the consuming config (a `cargo doc --workspace` gate): 27 denied
 ///   `broken-intra-doc-links` errors against several hundred
 ///   `private-intra-doc-links` warnings from every other crate - a 1:20
@@ -685,14 +685,7 @@ fn append_script_failure(
             ("stdout", rustc_text::rustc_blocks(&stdout)),
             ("stderr", rustc_text::rustc_blocks(&stderr)),
         ];
-        if streams.iter().any(|(_, blocks)| {
-            blocks.iter().any(|b| {
-                b.level == Level::Error && rustc_text::classify_block(b) == BlockKind::Finding
-            })
-        }) {
-            append_rustc_errors(msg, &streams);
-            rendered_rustc = true;
-        }
+        rendered_rustc = append_rustc_errors(msg, &streams);
     }
     for (stream, bytes, truncated, issue) in [
         (
@@ -720,30 +713,22 @@ fn append_script_failure(
     }
 }
 
-/// Append every error finding of a rustc-shaped failure, then one trailer
-/// counting the warning findings that were not printed.
+/// Append every error block of a rustc-shaped failure, then one trailer
+/// counting the warning blocks that were not printed.
 ///
 /// The trailer exists because the omission is a choice brokkr made, not one the
 /// command made: a reader who sees only errors must be told the warnings were
 /// there, or a `warning:`-shaped cause reads as absent rather than withheld.
-fn append_rustc_errors(msg: &mut String, streams: &[(&str, Vec<Block>)]) {
+fn append_rustc_errors(msg: &mut String, streams: &[(&str, Vec<Block>)]) -> bool {
+    let mut rendered = false;
     let mut warnings = 0usize;
     for (label, blocks) in streams {
-        let errors: Vec<&Block> = blocks
-            .iter()
-            .filter(|b| {
-                b.level == Level::Error && rustc_text::classify_block(b) == BlockKind::Finding
-            })
-            .collect();
-        warnings += blocks
-            .iter()
-            .filter(|b| {
-                b.level == Level::Warning && rustc_text::classify_block(b) == BlockKind::Finding
-            })
-            .count();
+        let errors: Vec<&Block> = blocks.iter().filter(|b| b.level == Level::Error).collect();
+        warnings += blocks.iter().filter(|b| b.level == Level::Warning).count();
         if errors.is_empty() {
             continue;
         }
+        rendered = true;
         msg.push_str(&format!("    --- {label} (errors) ---\n"));
         for block in errors {
             let text = crate::history::redact_secret_text(&block.text);
@@ -755,12 +740,13 @@ fn append_rustc_errors(msg: &mut String, streams: &[(&str, Vec<Block>)]) {
         }
     }
 
-    if warnings > 0 {
+    if rendered && warnings > 0 {
         msg.push_str(&format!(
             "    {} not shown\n",
             output::count(warnings, "warning")
         ));
     }
+    rendered
 }
 
 /// The stream(s) a script-check matched against, for its failure line.
@@ -1040,6 +1026,25 @@ mod script_failure_render_tests {
         assert!(msg.contains("from stdout"));
         assert!(msg.contains("from stderr"));
         assert!(!msg.contains("not shown"));
+    }
+
+    #[test]
+    fn script_headers_count_even_when_they_resemble_cargo_status() {
+        for prefix in ["", "error: first failure\n"] {
+            let mut msg = String::new();
+            let body = format!("{prefix}error: could not compile helper\n  additional context\n");
+            append_script_failure(
+                &mut msg,
+                &check(Diagnostics::Rustc),
+                &outcome(
+                    &body,
+                    "warning: 2 warnings emitted\nwarning: build failed\n",
+                ),
+            );
+            assert!(msg.contains("--- stdout (errors) ---"));
+            assert!(msg.contains("error: could not compile helper\n      additional context"));
+            assert!(msg.contains("2 warnings not shown"));
+        }
     }
 
     #[test]

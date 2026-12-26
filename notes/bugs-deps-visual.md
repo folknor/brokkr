@@ -16,42 +16,11 @@
 These come from hunters who read the source and ran nothing. The examples are
 cases derived from the code, not observed failures.
 
-## VIS-004 - A stop during scoring can produce a completed run
-
-Reported from: deps-visual.
-
-**High.** The completion contract says an interrupted run never gets the completion stamp. Visual dispatch installs a `SigtermGuard` in `src/main_parts/dispatch.rs`. The guard turns a stop into a pending request. Neither `src/visual/engine.rs::run` nor either runner's `finish` checks that request. In particular, `visual_checkout_changed` returns immediately for an initially dirty checkout. There is then no final Git child to observe the stop.
-
-Send a stop after the last renderer exits, during a large diff on a dirty checkout. The score, result and `completed = 1` can all be written and a passing summary returned. The row replaces the last completed result in status and can displace a previously approvable clean result. Dropping the guard ignores the return from `release` in `src/shutdown.rs`. The same gap spans multiple items if the remaining items fail setup before spawning a child.
-
-Have the engine check cancellation between items and at a shared completion boundary after the optional checkout check. Poll long comparison and sampling loops too. Test with a pending stop injected by the last item on a dirty run. Its rows should remain visible only through report.
-
 ## VIS-005 - A stop during the deps focus walk can be lost
 
 Reported from: deps-visual.
 
 There is a related gap in `src/deps/mod.rs::run_for_target`. Its comment promises interruption, but after the probes, focus can enumerate exponentially many routes in `visit_normal_paths_to_members`, sort and emit them without polling. A stop during this walk can be lost altogether. Make the route visitor fallible and propagate cancellation through collection and rendering.
-
-## VIS-006 - Clock rollback selects an older result for approval
-
-Reported from: deps-visual.
-
-**High.** Both commands promise the latest eligible result. In `src/visual/db.rs`, `latest_result_for_subject` orders by `runs.timestamp DESC, runs.rowid DESC`. The first field defaults to SQLite's wall clock. The second breaks ties only.
-
-Run a clean passing comparison at 12:10, correct the clock to 12:00 and complete another run of the same item with ERROR. Both status and approval still select the pass. With unchanged commit and inputs, approval can publish the older image or scores despite the newer failed result. This affects both stores and needs no concurrent writers.
-
-Give new runs a durable monotonic insertion order under the existing command lock. Preserve historical ordering explicitly during migration and use timestamps for display. Test equal and decreasing timestamps, an intervening incomplete run, and a newer completed error.
-
-## VIS-008 - Rounding changes pass and regression decisions at inclusive boundaries
-
-Reported from: deps-visual.
-
-**Medium.** The comparison policy permits a difference equal to the tolerance. Two independent calculations violate this at ordinary values.
-
-- In `src/visual/compare.rs::compare_decoded`, 7 different pixels out of 1,000 yield `0.7000000000000001` from division followed by multiplication by 100. A pixel threshold of 0.7 therefore fails. With a higher absolute threshold, an approved 2 out of 1,000 gives 0.2 and the default 0.5 slack gives 0.7. `src/visual/status.rs::determine_status` reports REGRESSION for exactly the allowed increase.
-- In `src/litehtml/compare.rs::geometry_deltas`, a root at x = 2.4 in Chrome and x = 4.4 in the pipeline yields `2.0000000000000004`. The default 2px position tolerance rejects it. The offender prints +2.0. This can fail the entire fixture at a 100% element threshold.
-
-Keep counts through threshold comparisons where possible and use a consistent, precision-aware boundary rule for stored percentages, improvement annotations and coordinate differences. Test equality and genuine excess on each side. Rounding to the dashboard's one decimal would lose real differences.
 
 ## VIS-012 - ccu loses distinct manifest locations
 
@@ -128,15 +97,3 @@ Reported from: deps-visual.
 Reported from: deps-visual.
 
 The dataset guide still mentions registration editing the defining file without identifying a current command. Its PMTiles paragraph says no built-in command opens an archive, but inventory opens regular files even for cache lookup and `env --hash` reads their bytes. The useful distinction is between digesting a file and interpreting its format.
-
-## VIS-024 - A failed input sample approves like a historical row without one
-
-Reported from: deps-visual.
-
-The visual reference explicitly permits new litehtml rows with failed or disagreeing input samples to approve like old rows without a digest. This can remove the input check precisely when a change was observed. Distinguish historical absence from failed sampling if that policy is revisited. Likewise, non-UTF-8 sluggrs font paths survive launch but cannot match a string receipt, as the reference acknowledges. Neither is counted above as an undisclosed implementation defect.
-
-## VIS-025 - Approval samples cleanliness only at the start
-
-Reported from: deps-visual.
-
-Both approval paths recheck HEAD after preparing a batch but sample cleanliness only at the start. A same-commit edit during preparation can leave the tree dirty at publication. A final measurement check would narrow this window, especially for a large batch of fonts. It would still be a sample, not a filesystem transaction.

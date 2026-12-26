@@ -164,8 +164,8 @@ before the runner publishes the run.
 
 ## Rendering
 
-`--stat` percentiles come from `sidecar::linear_percentile`, which bench and
-sidecar summaries share so they can't disagree on one sample set. The phase
+`sidecar::linear_percentile` computes `--stat` percentiles in exact hundredths
+and rounds ties away from zero. The phase
 summary and the phase comparison share `compute_phase_summary` in
 `src/sidecar_fmt.rs`. It clamps the user and system CPU deltas to zero
 independently before adding them, because a cumulative `/proc` counter can

@@ -13,7 +13,7 @@ use crate::config::ResolvedPaths;
 use crate::datasets::status::DatasetStatus;
 use crate::error::{ChildFailureKind, DevError, ProcessEnding};
 use crate::git::{self, ReadDeadline};
-use crate::host::storage::{Space, StorageInfo, StorageProbe};
+use crate::host::storage::{MountId, Space, StorageInfo, StorageProbe};
 use crate::output;
 use crate::output::child::{CaptureCap, ProbeFailure, run_probe};
 use crate::preflight::digest::CacheMiss;
@@ -465,7 +465,8 @@ fn write_storage(out: &mut impl Write, info: &EnvInfo) -> io::Result<()> {
 }
 
 /// The `storage:` rows. A row repeating the previous row's mount folds to
-/// `(same mount)`, but only after a row that showed that mount's figures: an
+/// `(same mount)`, but only after a row that showed that mount's figures and
+/// where its own agree, since quotas can differ on one mount. An
 /// unreadable row, a mount not identified or a `statvfs` that failed, never
 /// folds and resets the fold, so the next readable row prints in full.
 fn storage_lines(storage: &[(&str, Option<StorageProbe>)]) -> Vec<String> {
@@ -474,11 +475,11 @@ fn storage_lines(storage: &[(&str, Option<StorageProbe>)]) -> Vec<String> {
         .map(|(label, _)| label.len())
         .max()
         .unwrap_or(0);
-    let mut previous_mount = None;
+    let mut previous: Option<(MountId, Space)> = None;
     let mut lines = Vec::with_capacity(storage.len());
     for (i, (label, info)) in storage.iter().enumerate() {
         let header = if i == 0 { "storage:" } else { "" };
-        let mut shown_mount = None;
+        let mut shown = None;
         let body = match info {
             None => "filesystem could not be read".to_owned(),
             Some(Err(error)) => format!("filesystem could not be read ({error})"),
@@ -489,8 +490,11 @@ fn storage_lines(storage: &[(&str, Option<StorageProbe>)]) -> Vec<String> {
                     s.device
                 ),
                 Ok(space) => {
-                    shown_mount = Some(s.mount_id);
-                    if previous_mount == shown_mount {
+                    let same =
+                        previous.filter(|(id, seen)| *id == s.mount_id && seen.agrees_with(*space));
+                    // Compare later rows with the figures that were printed.
+                    shown = same.or(Some((s.mount_id, *space)));
+                    if same.is_some() {
                         "(same mount)".to_owned()
                     } else {
                         format_storage_row(s, *space)
@@ -498,7 +502,7 @@ fn storage_lines(storage: &[(&str, Option<StorageProbe>)]) -> Vec<String> {
                 }
             },
         };
-        previous_mount = shown_mount;
+        previous = shown;
         lines.push(format!(
             "{:<12} {:<width$}  {}",
             header,
@@ -822,7 +826,7 @@ expected = "pass"
 
     fn mounted(label: &'static str, id: u64, total: u64) -> (&'static str, Option<StorageProbe>) {
         let info = StorageInfo {
-            mount_id: crate::host::storage::MountId(id),
+            mount_id: MountId(id),
             mount_point: "/m".into(),
             device: "/dev/x".to_owned(),
             fstype: "ext4".to_owned(),
@@ -872,6 +876,12 @@ expected = "pass"
     #[test]
     fn storage_rows_keep_distinct_mounts_with_the_same_path_and_source() {
         let lines = storage_lines(&[mounted("data", 1, 100), mounted("scratch", 2, 100)]);
+        assert!(lines[1].contains("50B free / 100B"), "{lines:?}");
+    }
+
+    #[test]
+    fn storage_rows_show_a_differing_quota_on_the_same_mount() {
+        let lines = storage_lines(&[mounted("data", 1, 1000), mounted("scratch", 1, 100)]);
         assert!(lines[1].contains("50B free / 100B"), "{lines:?}");
     }
 

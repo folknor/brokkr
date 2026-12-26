@@ -28,6 +28,36 @@ pub(crate) fn wait_error(operation: &'static str, pid: u32, source: io::Error) -
     }
 }
 
+/// Whether the child `pid` has exited, observed with `WNOWAIT` so it stays
+/// an unreaped zombie for the caller's later `wait`. `Err` means its state
+/// could not be read. Both supervisors probe through here before a reap
+/// releases the group number.
+pub(crate) fn leader_exited(pid: u32) -> io::Result<bool> {
+    let id = libc::id_t::from(pid);
+    loop {
+        // SAFETY: an all-zero siginfo_t is a valid value; waitid writes into it.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is a valid, writable siginfo_t for the call.
+        let ret = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                id,
+                &raw mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if ret == 0 {
+            // SAFETY: waitid succeeded, so si_pid is initialised (zero when
+            // WNOHANG found no state change).
+            return Ok(unsafe { info.si_pid() } != 0);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
 pub(crate) fn reap_wait(pid: u32, kill_at: Instant) -> Result<Duration, WaitFailure> {
     wait_remaining(pid, kill_at, REAP_GRACE)
 }

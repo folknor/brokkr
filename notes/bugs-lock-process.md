@@ -80,16 +80,6 @@ by a lane's own build are unchecked, then says preflight checks them
 without a query. `target_platform::check_cargo_guards` is the explicit
 preflight path. Both general statements need qualification.
 
-## PRC-018 - The test signal handler can use a group number after reap
-
-Reported from: process-output.
-
-**High impact, narrow race.** `process::pidfd::ProcessGroup` requires the caller to establish that the number still names the owned group. The fallback in `shutdown::kill_registered_groups` explicitly acknowledges that it cannot do so. This path applies when pidfd opening fails, group delivery is unsupported or a filter rejects the syscall.
-
-The handler on one thread can load the registration and pause. On another thread `test_runner/leader.rs::try_reap` reaps the last member and publishes the reaped state under its mutex. Dropping `GroupReaper` unlinks the node and waits for readers, keeping the allocation alive. The number has already become reusable. A handler resuming after reuse calls `kill_numeric_in_handler` without consulting the lifecycle mutex. The reader count protects memory and descriptors only. Even checking a reaped flag immediately before delivery would leave the same race.
-
-Move numeric delivery to an owner that serializes it with reap, or observe exit without reaping, withdraw the registration and drain pre-existing readers before releasing the number. Model a suspended reader across unregister and require the numeric lifetime to cover its last possible use.
-
 ## PRC-019 - Inherited child auto-reaping breaks the supervisor's ownership assumption
 
 Reported from: process-output.
@@ -135,14 +125,6 @@ Reported from: process-output.
 **Medium.** The console reference says focused lines keep their bytes and gain LF. The console's own comment explicitly includes trailing CR. The live and repeat interfaces accept only strings. In `test_runner/procgroup.rs::drain_stderr`, a CR before LF is popped and invalid UTF-8 is replaced before the forwarder gets the line. The stdout presentation code in `test_runner/libtest_json.rs` also converts ordinary lines lossily. `test_cmd/display.rs` buffers strings, so replay and the tee cannot recover the original bytes even when a line survives every filter.
 
 For a direct harness emitting bytes `61 ff 0d 0a` on stderr, the capture buffer retains the original sequence while presentation yields `61 ef bf bd 0a`. Keep a text view for framing decisions and a byte slice for forwarding retained lines. Test both streams, live and repeated, separately from intentionally discarded harness framing.
-
-## PRC-027 - One compiler diagnostic can occupy several output lines
-
-Reported from: process-output.
-
-**Low.** The Diagnostic lines section of the check docs promises one line per ordinary diagnostic. `cargo_json::project_diagnostic` retains the decoded message string. `Diagnostic::format_as` interpolates it unchanged and `check_cmd/diagnostics.rs` adds a single sweep tag and trailing newline. A compiler message containing an escaped newline in JSON, such as a multiline compile_error message, becomes multiple physical lines with only the first carrying the severity and location. Prefix framing later cannot restore that association.
-
-Normalize line breaks at the one-line presentation boundary while retaining the original structured message for identity and full reports. Test an ordinary two-line message with a site and sweep tag. Leave the explicitly multiline pre-build report alone.
 
 ## PRC-028 - The cached helper comparison reads an unbounded file
 

@@ -27,9 +27,11 @@ The test phase runs after clippy, one lane per selected sweep:
   stops at the first failing harness; a complete profile refuses such a
   lane. The shim can't be installed under a configured runner or rustdoc, an
   ambient build target (including the host triple), or a forwarded `--config` or `--target`.
-  It also needs procfs, a known host triple and kernel support for process
-  file descriptors. A `[[check]] target` sweep uses the shim for both the
-  triple's runner and the host's when the shim can be installed.
+  It also needs procfs mounted for brokkr's own PID namespace, a known host
+  triple and kernel support for process file descriptors. A sweep whose
+  profile sets `test_threads` to anything but 1 never uses the shim. A `[[check]] target`
+  sweep uses the shim for both the triple's runner and the host's when the
+  shim can be installed.
 - **A failing sweep ends the run** before later sweeps test, so their results
   are absent from a red run.
 - **Warnings** from a passing sweep's build, on every lane, and from its

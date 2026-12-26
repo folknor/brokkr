@@ -555,7 +555,7 @@ pub(super) fn direct_libtest_args(filter: &str, exact: bool) -> Vec<String> {
 }
 
 fn append_selection(args: &mut Vec<String>, filter: &str, exact: bool, cargo: bool) {
-    let needs_separator = filter.starts_with('-');
+    let needs_separator = test_runner::LibtestArgs::needs_separator(filter);
     if !needs_separator {
         args.push(filter.into());
     }

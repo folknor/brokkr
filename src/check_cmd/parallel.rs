@@ -511,11 +511,6 @@ pub(super) fn run_parallel_sweep(
     );
     console.detail(&plan_line);
     console.status(&plan_line);
-    let claims: Vec<(&TestBinary, u32)> = planned
-        .iter()
-        .map(|(b, c)| (&b.planned.binary, *c))
-        .collect();
-    warn_serialized_claims(console, sweep, budget, &claims);
     let fanout_started = Instant::now();
 
     let pool = Budget::new(budget);
@@ -734,40 +729,6 @@ fn run_parallel_workers(
         }
         errors
     })
-}
-
-/// Warn when the plan put binaries beyond each other's reach: two binaries
-/// that each claimed the whole budget cannot overlap, however the rest of the
-/// lane schedules. That is the failure the claims spread exists to expose, and
-/// it otherwise reports success - so it is the one part of the plan that
-/// prints on a green run. A budget of one serializes by design, so it never
-/// warns.
-///
-/// Worded as what the claims prove and no more: smaller binaries may still
-/// overlap around the full-budget ones, so this does not say the lane ran
-/// serially.
-fn warn_serialized_claims(
-    console: &ConsoleSession,
-    sweep: &PlannedSweep,
-    budget: u32,
-    planned: &[(&TestBinary, u32)],
-) {
-    if budget <= 1 {
-        return;
-    }
-    let full: Vec<String> = planned
-        .iter()
-        .filter(|(_, c)| *c >= budget)
-        .map(|(b, _)| format!("{}/{}", b.package, b.target))
-        .collect();
-    if full.len() >= 2 {
-        console.warn(&format!(
-            "test {}: {} binaries each claimed the full budget ({budget}) and could not overlap: {}",
-            sweep.label,
-            full.len(),
-            full.join(", ")
-        ));
-    }
 }
 
 /// An error's message without its variant prefix, for a line that names the

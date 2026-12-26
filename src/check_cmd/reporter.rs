@@ -38,20 +38,6 @@ impl Reporter {
         }
     }
 
-    pub(super) fn failed_invocation(
-        self,
-        console: &ConsoleSession,
-        phase: Phase,
-        label: &str,
-        shape: &str,
-        command: &str,
-    ) {
-        if matches!(self, Self::Clippy) {
-            console.error(&format!("{}: {shape}", phase_sweep_tag(phase, label)));
-            console.error(&format!("failing command: {command}"));
-        }
-    }
-
     pub(super) fn allow_notice(
         self,
         console: &ConsoleSession,
@@ -84,7 +70,7 @@ impl Reporter {
         }
     }
 
-    pub(super) fn command_after_success(self, console: &ConsoleSession, command: &str) {
+    pub(super) fn completed_command(self, console: &ConsoleSession, command: &str) {
         if matches!(self, Self::Clippy) {
             console.run_msg(command);
         }

@@ -16,18 +16,6 @@
 These come from hunters who read the source and ran nothing. The examples are
 cases derived from the code, not observed failures.
 
-## WTC-004 - Historical commands lose the invoking directory inside a repository
-
-Reported from: worktree-clean.
-
-**High, wrong build or failed discovery.** The worktree section of `docs/commands/run.md` explicitly says that running with `--commit` from the original checkout works when the slot was cut from a repository subdirectory. `src/worktree.rs::isolated_target_dir` repeats this distinction for direct commands inside slots.
-
-`Detection::load` uses cwd as the build root. `context::with_worktree` passes it through `BuildRoot::at_commit`. Git checks out the entire repository at `checkout_in(git_root, slot)`, and both returns from `Worktree::create` set `path` to that top level. `BuildRoot::as_path` returns it unchanged. Nothing carries the original repo-relative suffix into the closure or tree policy. The basename used to name the checkout directory does not select a subtree within it.
-
-For a repository with a standalone Rust package in `tools/client` and no root manifest, live discovery from that package works. Historical discovery looks for a manifest at the Git root of the slot. A root package with a target of the same name can instead silently supply the wrong program. The slot also derives external siblings from the live build directory's parent, while the manifest scan reasons from the repository root.
-
-Represent the Git checkout root, build directory relative to it, and live origin separately. Keep Git operations and registration at the checkout root. Apply Cargo discovery, lockfile layout checks and tree policy to the corresponding historical build directory. Test a nested standalone package and a root package sharing its target name.
-
 ## WTC-006 - The rustdoc validation lane bypasses capacity admission
 
 Reported from: worktree-clean.
@@ -55,12 +43,6 @@ Reported from: worktree-clean.
 **Low, configuration contract.** `docs/brokkr.toml.datasets.md` requires exactly 32 hex digits. `src/preflight/digest.rs::parse_hex` checks byte count and calls `u8::from_str_radix` separately on each two-byte string. That parser accepts a leading plus. Sixteen repetitions of `+f` therefore parse as sixteen bytes of value 15 and serialize as sixteen repetitions of `0f`. The same helper also reads cache digests.
 
 Check each input byte for ASCII hexadecimal membership before decoding. Cover a sign at the beginning and in a later pair alongside valid mixed case. Tightening config admission would affect previously accepted values, so account for the config compatibility contract before changing the reader.
-
-## WTC-014 - The retention overage notice is narrower than documented
-
-Reported from: worktree-clean.
-
-**Retention's overage notice is narrower than documented.** `docs/brokkr.toml.md` says overage is reported on every run where it is exceeded. `context::with_worktree` calls `enforce` exclusively from the cut hook. A pinned slot that prevented eviction on one cut can leave the checkout over limit through arbitrarily many reuses with no further notice. The same document correctly limits actual eviction to growth. Clarify the notice frequency separately from removal policy. The comment in `enforce` saying zero maps to the default also disagrees with the documented load error.
 
 ## WTC-015 - Crit discovery rescans every target per target
 

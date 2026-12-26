@@ -82,7 +82,23 @@ fn file_digest(path: &Path) -> io::Result<Option<u128>> {
         ));
     }
     let mut hash = Xxh3::new();
-    let bytes = io::copy(&mut file.take(info.len().saturating_add(1)), &mut hash)?;
+    let mut limited = file.take(info.len().saturating_add(1));
+    let mut bytes = 0_u64;
+    let mut buffer = vec![0_u8; 64 * 1024];
+    loop {
+        if crate::shutdown::should_unwind() {
+            return Err(io::Error::other("input sampling stopped"));
+        }
+        match limited.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => {
+                hash.update(&buffer[..count]);
+                bytes += count as u64;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
     if bytes != info.len() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

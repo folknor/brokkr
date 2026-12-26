@@ -294,10 +294,19 @@ impl IsolatedPlan {
 }
 
 /// One prebuilt binary with one exact test, under the standard per-test cap.
-fn isolated_args(name: &str, include_ignored: bool) -> Vec<&str> {
-    let mut args = vec!["--exact", name, "--test-threads=1"];
+fn isolated_args<'a>(name: &'a str, include_ignored: bool, options: &[&'a str]) -> Vec<&'a str> {
+    let needs_separator = test_runner::LibtestArgs::needs_separator(name);
+    let mut args = Vec::new();
+    if !needs_separator {
+        args.push(name);
+    }
+    args.extend(["--exact", "--test-threads=1"]);
     if include_ignored {
         args.push("--include-ignored");
+    }
+    args.extend_from_slice(options);
+    if needs_separator {
+        args.extend(["--", name]);
     }
     args
 }
@@ -323,8 +332,7 @@ fn run_one_isolated_test(
     sweep_label: &str,
 ) -> Result<IsolatedOutcome, DevError> {
     let name = &case.name;
-    let mut args = isolated_args(name, add_include_ignored);
-    args.extend_from_slice(options);
+    let args = isolated_args(name, add_include_ignored, options);
 
     let launch = test_runner::Launch::Direct {
         program: &case.binary.executable,
@@ -600,13 +608,31 @@ mod tests {
 
     #[test]
     fn one_case_selects_exactly_one_test_in_its_binary() {
-        assert_eq!(
-            isolated_args("module::case", false),
-            ["--exact", "module::case", "--test-threads=1"]
-        );
-        assert_eq!(
-            isolated_args("module::case", true).last(),
-            Some(&"--include-ignored")
-        );
+        for name in ["module::case", "--", "-Z", "--list", "--test-threads=8"] {
+            for ignored in [false, true] {
+                let args = isolated_args(name, ignored, &["--nocapture"]);
+                let launch = crate::test_runner::Launch::Direct {
+                    program: "harness",
+                };
+                let rendered = crate::test_runner::LibtestArgs::from_argv(launch, &args)
+                    .expect("valid isolated invocation")
+                    .render(launch);
+                let tokens: Vec<_> = rendered.iter().map(String::as_str).collect();
+                let (options, selected) = if name.starts_with('-') {
+                    let at = tokens
+                        .iter()
+                        .position(|arg| *arg == "--")
+                        .expect("separator");
+                    (&tokens[..at], &tokens[at + 1..])
+                } else {
+                    (&tokens[1..], &tokens[..1])
+                };
+                assert!(options.contains(&"--exact"));
+                assert!(options.contains(&"--test-threads=1"));
+                assert!(options.contains(&"--nocapture"));
+                assert_eq!(options.contains(&"--include-ignored"), ignored);
+                assert_eq!(selected, [name]);
+            }
+        }
     }
 }

@@ -60,14 +60,23 @@ pub(crate) trait Subject {
     }
 }
 
+pub(crate) fn check_stop() -> Result<(), DevError> {
+    if crate::shutdown::should_unwind() {
+        return Err(DevError::Interrupted);
+    }
+    Ok(())
+}
+
 /// Execute and present a selected set using the common tally and stop policy.
 pub(crate) fn run<S: Subject>(subject: &mut S, items: &[&S::Item]) -> Result<(), DevError> {
     let mut tally = StatusTally::default();
     for item in items {
+        check_stop()?;
         let outcome = subject.run_item(*item)?;
         subject.print_result(*item, &outcome);
         tally.record(S::status(&outcome), S::is_unexpected_pass(&outcome));
     }
+    check_stop()?;
     subject.finish(&tally)
 }
 

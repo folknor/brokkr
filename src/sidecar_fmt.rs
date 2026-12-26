@@ -69,18 +69,39 @@ pub(crate) struct HostProjection<'a> {
     pub child_zero: crate::boot_clock::BootInstant,
 }
 
-impl HostProjection<'_> {
-    /// The readings stamped inside a window of the child's clock, and
-    /// whether the run's reading budget ran out in its iteration, so the
-    /// window may lack later readings. The bounds are child-clock stamps,
-    /// decoded from stored markers.
-    fn window(&self, from_us: i64, to_us: i64) -> HostWindow {
-        use crate::boot_clock::ChildUs;
-        let on_trace = |us: i64| self.child_zero.offset_by(ChildUs::decoded(us)).as_us();
-        (
-            crate::bench::host_trace::phase_window(self.trace, on_trace(from_us), on_trace(to_us)),
-            self.trace.capped,
-        )
+/// Stable ordering keeps arrival order at ties without touching raw output.
+/// Each successive segment consumes its prefix, including gaps before it.
+pub(crate) struct PhaseCursor<'a, T> {
+    ordered: Vec<&'a T>,
+    next: usize,
+    stamp: fn(&T) -> i64,
+}
+
+impl<'a, T> PhaseCursor<'a, T> {
+    pub(crate) fn new(stream: impl Iterator<Item = &'a T>, stamp: fn(&T) -> i64) -> Self {
+        let mut ordered: Vec<_> = stream.collect();
+        ordered.sort_by_key(|item| stamp(item));
+        Self {
+            ordered,
+            next: 0,
+            stamp,
+        }
+    }
+
+    pub(crate) fn take_window(&mut self, start: i64, end: i64) -> &[&'a T] {
+        let before = |item: &&T| (self.stamp)(item) < start;
+        while self.ordered.get(self.next).is_some_and(before) {
+            self.next += 1;
+        }
+        let first = self.next;
+        while self
+            .ordered
+            .get(self.next)
+            .is_some_and(|item| (self.stamp)(item) < end)
+        {
+            self.next += 1;
+        }
+        &self.ordered[first..self.next]
     }
 }
 
@@ -217,17 +238,30 @@ pub(crate) fn stream_markers(
         .collect()
 }
 
-/// `(run, call)` stream keys in first-appearance order.
+/// Stream keys in first-appearance order across the call document and FIFO.
 fn stream_keys<'a>(
     calls: impl Iterator<Item = (usize, Option<&'a str>)>,
 ) -> Vec<(usize, Option<&'a str>)> {
-    let mut keys = Vec::new();
-    for key in calls {
-        if !keys.contains(&key) {
-            keys.push(key);
-        }
+    let mut seen = std::collections::HashSet::new();
+    calls.filter(|key| seen.insert(*key)).collect()
+}
+
+/// Group by stream in first-appearance order, retaining arrival order inside it.
+fn streams_by_key<'a, T: Clone>(
+    records: &'a [T],
+    key: impl Fn(&'a T) -> (usize, Option<&'a str>),
+) -> Vec<(usize, Option<&'a str>, Vec<T>)> {
+    let mut slots = std::collections::HashMap::new();
+    let mut groups: Vec<(_, _, Vec<T>)> = Vec::new();
+    for record in records {
+        let stream = key(record);
+        let slot = slots.entry(stream).or_insert_with(|| {
+            groups.push((stream.0, stream.1, Vec::new()));
+            groups.len() - 1
+        });
+        groups[*slot].2.push(record.clone());
     }
-    keys
+    groups
 }
 
 /// The JSON spelling of a stream: `run` always, `call` only when tagged.
@@ -602,11 +636,39 @@ impl Running {
     }
 }
 
+/// Compute both views before comparison reorders phases by occurrence.
+fn phase_readings(
+    phases: &[(String, i64, i64)],
+    samples: &[sidecar::Sample],
+    host: Option<HostProjection<'_>>,
+) -> (Vec<PhaseSummary>, Vec<Option<HostWindow>>) {
+    use crate::boot_clock::ChildUs;
+
+    let mut points = PhaseCursor::new(samples.iter(), |s| s.timestamp_us);
+    let mut trace = host.map(|h| (h, crate::bench::host_trace::phase_cursor(h.trace)));
+    phases
+        .iter()
+        .map(|(name, start, end)| {
+            let summary =
+                compute_phase_summary(name, *start, *end, points.take_window(*start, *end));
+            let window = trace.as_mut().map(|(h, readings)| {
+                let stamp = |us| h.child_zero.offset_by(ChildUs::decoded(us)).as_us();
+                let rows = readings.take_window(stamp(*start), stamp(*end));
+                (
+                    crate::bench::host_trace::summarize(rows.iter().copied()),
+                    h.trace.capped,
+                )
+            });
+            (summary, window)
+        })
+        .unzip()
+}
+
 fn compute_phase_summary(
     name: &str,
     start_us: i64,
     end_us: i64,
-    samples: &[sidecar::Sample],
+    samples: &[&sidecar::Sample],
 ) -> PhaseSummary {
     let mut peak_rss: i64 = 0;
     let mut peak_anon: i64 = 0;
@@ -622,15 +684,7 @@ fn compute_phase_summary(
     let mut vol_cs = Running::default();
     let mut nonvol_cs = Running::default();
     let mut ts = Running::default();
-    let mut count: usize = 0;
-
-    // Keep the same half-open interval as `--phase` filtering. A sample
-    // stamped i64::MAX lies beyond any measured run and has no representable
-    // exclusive successor. Special-casing it here would split those views.
-    for s in samples
-        .iter()
-        .filter(|s| s.timestamp_us >= start_us && s.timestamp_us < end_us)
-    {
+    for s in samples {
         peak_rss = peak_rss.max(s.rss_kb);
         peak_anon = peak_anon.max(s.anon_kb);
         peak_threads = peak_threads.max(s.num_threads);
@@ -647,7 +701,6 @@ fn compute_phase_summary(
         vol_cs.observe(s.vol_cs);
         nonvol_cs.observe(s.nonvol_cs);
         ts.observe(s.timestamp_us);
-        count += 1;
     }
 
     let utime_delta = utime.delta();
@@ -657,7 +710,7 @@ fn compute_phase_summary(
         start_us,
         end_us,
         duration_ms: end_us.saturating_sub(start_us) / 1_000,
-        samples: count,
+        samples: samples.len(),
         peak_rss_kb: peak_rss,
         peak_anon_kb: peak_anon,
         peak_majflt,
@@ -690,14 +743,7 @@ pub(crate) fn print_phase_summary(
     // marker, regardless of its name.
     let phases = build_phases(markers, samples, process);
 
-    let summaries: Vec<PhaseSummary> = phases
-        .iter()
-        .map(|(name, start, end)| compute_phase_summary(name, *start, *end, samples))
-        .collect();
-    let hosts: Vec<Option<HostWindow>> = phases
-        .iter()
-        .map(|(_, start, end)| host.map(|h| h.window(*start, *end)))
-        .collect();
+    let (summaries, hosts) = phase_readings(&phases, samples, host);
 
     if human {
         print_phase_summary_human(&summaries, &hosts, process, cpu_tick_hz);
@@ -887,14 +933,9 @@ fn print_phase_summary_jsonl(
 /// operation ended.
 #[allow(clippy::print_stdout)] // Data output; preserve its bytes and stdout stream.
 pub(crate) fn print_marker_durations(markers: &[sidecar::Marker], human: bool) {
-    let keys = stream_keys(markers.iter().map(|m| (m.run_idx, m.call.as_deref())));
-    let headed = keys.len() > 1 || keys.iter().any(|(_, call)| call.is_some());
-    for (n, (run_idx, call)) in keys.into_iter().enumerate() {
-        let stream: Vec<sidecar::Marker> = markers
-            .iter()
-            .filter(|m| m.run_idx == run_idx && m.call.as_deref() == call)
-            .cloned()
-            .collect();
+    let groups = streams_by_key(markers, |m| (m.run_idx, m.call.as_deref()));
+    let headed = groups.len() > 1 || groups.iter().any(|(_, call, _)| call.is_some());
+    for (n, (run_idx, call, stream)) in groups.into_iter().enumerate() {
         let timeline = sidecar::Timeline::open(&stream);
         let (spans, standalone) = timeline.durations();
         if human {
@@ -1117,6 +1158,7 @@ fn print_marker_durations_human(
     }
 }
 
+#[derive(Clone, Copy)]
 struct PhaseStats {
     /// Samples inside the phase; with none, every reading below is absent,
     /// not zero.
@@ -1162,8 +1204,7 @@ fn avg_cores_f64(
     Some(((cpu_secs / wall_secs) * 100.0).round() / 100.0)
 }
 
-fn phase_stats(samples: &[sidecar::Sample], start_us: i64, end_us: i64) -> PhaseStats {
-    let summary = compute_phase_summary("", start_us, end_us, samples);
+fn phase_stats(summary: &PhaseSummary) -> PhaseStats {
     PhaseStats {
         samples: summary.samples,
         peak_anon: summary.peak_anon_kb,
@@ -1225,6 +1266,8 @@ fn stall_totals_ns(counters: &[sidecar::Counter]) -> std::collections::BTreeMap<
         let Some(category) = c.name.strip_suffix("_wait_ns") else {
             continue;
         };
+        // Waits accumulate elapsed time from zero. Signed FIFO values below
+        // zero cannot represent elapsed waits, so they never raise the peak.
         let entry = totals_ns.entry(category.to_owned()).or_insert(0);
         *entry = (*entry).max(c.value);
     }
@@ -1243,15 +1286,9 @@ pub(crate) fn print_stalls(
     calls: &[sidecar::CallSpan],
     human: bool,
 ) {
-    let keys = stream_keys(counters.iter().map(|c| (c.run_idx, c.call.as_deref())));
-    let streams: Vec<_> = keys
+    let streams: Vec<_> = streams_by_key(counters, |c| (c.run_idx, c.call.as_deref()))
         .into_iter()
-        .filter_map(|(run_idx, call)| {
-            let stream: Vec<sidecar::Counter> = counters
-                .iter()
-                .filter(|c| c.run_idx == run_idx && c.call.as_deref() == call)
-                .cloned()
-                .collect();
+        .filter_map(|(run_idx, call, stream)| {
             let totals = stall_totals_ns(&stream);
             (!totals.is_empty()).then_some((run_idx, call, totals))
         })
@@ -1454,8 +1491,8 @@ mod timeline_arg_tests {
                 ..zero_sample()
             },
         ];
-        let summary = compute_phase_summary("work", 0, 100_001, &samples);
-        let compare = phase_stats(&samples, 0, 100_001);
+        let summary = compute_phase_summary("work", 0, 100_001, &[&samples[0], &samples[1]]);
+        let compare = phase_stats(&summary);
         assert_eq!(summary.utime_delta_jiffies, 0);
         assert_eq!(summary.stime_delta_jiffies, 5);
         assert_eq!(summary.cpu_delta_jiffies, 5);
@@ -1480,7 +1517,8 @@ mod timeline_arg_tests {
                 ..zero_sample()
             },
         ];
-        let summary = compute_phase_summary("work", i64::MIN, i64::MAX, &samples);
+        let summary =
+            compute_phase_summary("work", i64::MIN, i64::MAX, &[&samples[0], &samples[1]]);
         assert_eq!(summary.sample_span_us, i64::MAX);
         assert_eq!(summary.cpu_delta_jiffies, i64::MAX);
         assert_eq!(summary.peak_majflt, i64::MAX);
@@ -1502,17 +1540,49 @@ mod timeline_arg_tests {
         ];
         let phases = build_phases(&[], &samples, Process::Sampled);
         assert_eq!(phases, [("(all)".to_owned(), i64::MAX - 1, i64::MAX)]);
-        let (name, start, end) = &phases[0];
-        let summary = compute_phase_summary(name, *start, *end, &samples);
-        let compare = phase_stats(&samples, *start, *end);
+        let (rows, _) = phase_readings(&phases, &samples, None);
+        let summary = &rows[0];
+        let compare = phase_stats(summary);
         assert_eq!((summary.samples, summary.peak_anon_kb), (1, 20));
         assert_eq!((compare.samples, compare.peak_anon), (1, 20));
 
         let lone = &samples[1..];
         let phases = build_phases(&[], lone, Process::Sampled);
         assert_eq!(phases, [("(all)".to_owned(), i64::MAX, i64::MAX)]);
-        let (name, start, end) = &phases[0];
-        assert_eq!(compute_phase_summary(name, *start, *end, lone).samples, 0);
+        assert_eq!(phase_readings(&phases, lone, None).0[0].samples, 0);
+    }
+
+    #[test]
+    fn phase_windows_keep_ties_in_arrival_order_and_skip_empty_segments() {
+        let samples =
+            [(20, 9000), (10, 1000), (10, 3048), (9, 0)].map(|(timestamp_us, read_bytes)| {
+                sidecar::Sample {
+                    timestamp_us,
+                    read_bytes,
+                    ..zero_sample()
+                }
+            });
+        let phases = [
+            ("a".into(), 10, 20),
+            ("b".into(), 20, 20),
+            ("c".into(), 20, 21),
+        ];
+        let (rows, _) = phase_readings(&phases, &samples, None);
+        assert_eq!((rows[0].samples, rows[0].disk_read_kb), (2, 2));
+        assert_eq!(rows[1].samples, 0);
+        assert_eq!(rows[2].samples, 1);
+        assert_eq!(samples[0].timestamp_us, 20);
+    }
+
+    #[test]
+    fn percentile_rounds_signed_ties_away_from_zero() {
+        assert_eq!(sidecar::linear_percentile(&[0, 0, 0, 10], 95), 9);
+        assert_eq!(sidecar::linear_percentile(&[-10, 0, 0, 0], 5), -9);
+        assert_eq!(sidecar::linear_percentile(&[i64::MIN, i64::MAX], 50), -1);
+        assert_eq!(
+            sidecar::linear_percentile(&[i64::MAX - 2, i64::MAX], 50),
+            i64::MAX - 1
+        );
     }
 
     #[test]

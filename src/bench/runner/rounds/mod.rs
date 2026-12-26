@@ -233,9 +233,14 @@ fn plan_invocation<'a>(
         detection.project_root.as_path(),
     );
     let config = std::sync::Arc::new(view.lua());
+    let mut libraries = crate::bench::library::Libraries::new();
     let mut entries = targets
         .into_iter()
-        .map(|target| prepare_bench(console, target, &view, |error| shared_params(error, &axis)))
+        .map(|target| {
+            prepare_bench(console, target, &view, &mut libraries, |error| {
+                shared_params(error, &axis)
+            })
+        })
         .collect::<Result<Vec<_>, _>>()?;
     prepare_pure(console, &mut entries, &config)?;
     let revisions = Revisions::resolve(console, args, detection)?;

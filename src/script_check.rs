@@ -268,17 +268,39 @@ fn render_note(line: &str) -> String {
     let mut plain = String::with_capacity(line.len());
     let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\u{1b}' {
-            // A CSI sequence runs to its final byte in `@`..=`~`; any other
-            // escape takes the one character after it.
-            if chars.next_if_eq(&'[').is_some() {
-                for c in chars.by_ref() {
-                    if ('@'..='~').contains(&c) {
-                        break;
+        if c == '\u{1b}' || matches!(c, '\u{80}'..='\u{9f}') {
+            let control = if c == '\u{1b}' {
+                chars.next().map(|next| match next {
+                    '@'..='_' => char::from(next as u8 + 0x40),
+                    other => other,
+                })
+            } else {
+                Some(c)
+            };
+            match control {
+                Some('\u{9b}') => {
+                    for byte in chars.by_ref() {
+                        if ('@'..='~').contains(&byte) {
+                            break;
+                        }
                     }
                 }
-            } else {
-                chars.next();
+                // OSC also accepts BEL. All control strings end at ST.
+                Some(kind @ ('\u{90}' | '\u{98}' | '\u{9d}'..='\u{9f}')) => {
+                    while let Some(ch) = chars.next() {
+                        if ch == '\u{9c}'
+                            || (kind == '\u{9d}' && ch == '\u{7}')
+                            || (ch == '\u{1b}' && chars.next_if_eq(&'\\').is_some())
+                        {
+                            break;
+                        }
+                    }
+                }
+                Some(' '..='/') => {
+                    while chars.next_if(|ch| (' '..='/').contains(ch)).is_some() {}
+                    chars.next();
+                }
+                _ => {}
             }
         } else if c == '\t' {
             plain.push(' ');
@@ -305,7 +327,7 @@ fn last_non_empty_line(text: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{collect_notes, evaluate, run_one};
+    use super::{collect_notes, evaluate, render_note, run_one};
     use crate::config::{Diagnostics, MatchMode, ScriptCheck, Stage, Stream};
     use crate::rustc_text::{Level, rustc_blocks};
 
@@ -568,6 +590,17 @@ errors are bad prose
             notes,
             vec!["note: cross-check did not run", "note: from stderr"]
         );
+    }
+
+    #[test]
+    fn note_control_strings_leave_room_for_the_label() {
+        for end in ["\x07", "\x1b\\"] {
+            let url = "x".repeat(300);
+            let line = format!("n: \x1b]8;;https://example.org/{url}{end}label\x1b]8;;{end} done");
+            assert_eq!(render_note(&line), "n: label done");
+        }
+        assert_eq!(render_note("n: \x1bPdata\x1b\\ok"), "n: ok");
+        assert_eq!(render_note("n: \u{9d}title\u{9c}ok"), "n: ok");
     }
 
     #[test]

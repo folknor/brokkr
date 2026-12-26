@@ -197,7 +197,7 @@ fn decode_png_window(input: impl BufRead + Seek, path: &Path) -> Result<DecodedP
         )));
     }
     reader.finish().map_err(decode_error)?;
-    expand_rgba(&mut rgba, frame.color_type);
+    expand_rgba(&mut rgba, frame.color_type)?;
 
     Ok(DecodedPng {
         width,
@@ -209,12 +209,15 @@ fn decode_png_window(input: impl BufRead + Seek, path: &Path) -> Result<DecodedP
 
 /// The decoder wrote packed 8-bit samples at the start of a full RGBA buffer.
 /// Expand from the end so writes cannot overwrite samples still to be read.
-fn expand_rgba(buf: &mut [u8], color: png::ColorType) {
+fn expand_rgba(buf: &mut [u8], color: png::ColorType) -> Result<(), DevError> {
     if color == png::ColorType::Rgba {
-        return;
+        return Ok(());
     }
     let samples = color.samples();
     for pixel in (0..buf.len() / 4).rev() {
+        if pixel.is_multiple_of(16384) {
+            super::engine::check_stop()?;
+        }
         let start = pixel * samples;
         let rgba = match color {
             png::ColorType::Rgb => [buf[start], buf[start + 1], buf[start + 2], 255],
@@ -224,6 +227,7 @@ fn expand_rgba(buf: &mut [u8], color: png::ColorType) {
         };
         buf[pixel * 4..][..4].copy_from_slice(&rgba);
     }
+    Ok(())
 }
 
 fn padded_row(image: &DecodedPng, y: usize) -> impl Iterator<Item = [u8; 4]> + '_ {
@@ -297,7 +301,7 @@ pub(crate) fn compare_decoded(
     }
     let diff_pixels = result?;
     let total_pixels = width * height;
-    let diff_pct = f64::from(diff_pixels) / f64::from(total_pixels) * 100.0;
+    let diff_pct = f64::from(diff_pixels) * 100.0 / f64::from(total_pixels);
     Ok(PixelDiffResult { diff_pct })
 }
 
@@ -327,6 +331,7 @@ fn write_diff_png(
     let mut row = zeroed_bytes(width as usize * 4, path)?;
     let mut diff_pixels = 0;
     for y in 0..height as usize {
+        super::engine::check_stop()?;
         let pairs = padded_row(pipeline, y).zip(padded_row(reference, y));
         for (out, (pipe, reference)) in row.as_chunks_mut::<4>().0.iter_mut().zip(pairs) {
             let [r, g, b, _] = reference;
@@ -367,11 +372,11 @@ mod tests {
     #[test]
     fn rgba_expansion_preserves_rgb_and_grayscale_alpha() {
         let mut rgb = [255, 0, 0, 0, 255, 0, 0, 0];
-        expand_rgba(&mut rgb, png::ColorType::Rgb);
+        expand_rgba(&mut rgb, png::ColorType::Rgb).expect("RGB");
         assert_eq!(rgb, [255, 0, 0, 255, 0, 255, 0, 255]);
 
         let mut gray = [128, 64, 32, 16, 0, 0, 0, 0];
-        expand_rgba(&mut gray, png::ColorType::GrayscaleAlpha);
+        expand_rgba(&mut gray, png::ColorType::GrayscaleAlpha).expect("gray");
         assert_eq!(gray, [128, 128, 128, 64, 32, 32, 32, 16]);
     }
 
@@ -481,6 +486,29 @@ mod tests {
         };
         assert!(error.to_string().contains("diff canvas"));
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn seven_differences_in_a_thousand_meet_the_decimal_limit() -> Result<(), DevError> {
+        let image = |rgba| DecodedPng {
+            width: 1000,
+            height: 1,
+            rgba,
+            text: Vec::new(),
+        };
+        let reference = image(vec![0; 4000]);
+        let mut pipeline = image(vec![0; 4000]);
+        pipeline.rgba[..28].fill(255);
+        let dir = crate::test_scratch::SCRATCH.dir("visual_compare", "percentage");
+        let diff = compare_decoded(
+            &crate::output::ConsoleSession::new(),
+            &pipeline,
+            &reference,
+            &dir.join("diff.png"),
+            0,
+        )?;
+        assert_eq!(diff.diff_pct.to_bits(), 0.7_f64.to_bits());
+        Ok(())
     }
 
     #[test]

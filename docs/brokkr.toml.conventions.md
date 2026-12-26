@@ -239,7 +239,9 @@ section; the rest are local to the rule:
 - **`in_toml_section`**: only consider lines while the last-seen `[section]`
   header equals this value. Match the header's spelling inside the brackets,
   including any quotes around keys.
-- **`table_row_only`**: only consider markdown table rows.
+- **`table_row_only`**: only consider lines whose first non-whitespace
+  character is `|`. This includes lines in fenced examples and skips table
+  rows without a leading pipe.
 - **`skip_after`**: a regex; once a line in a file matches it, every
   *following* line in that file is exempt, though brokkr still checks the
   matching line itself. Use `skip_after = '^#\[cfg\(test\)\]'` to stop a rule
@@ -863,7 +865,9 @@ The keys:
   underscore aliases and target-cfg variants. The same ordering applies to
   inline tables. brokkr checks package, target and workspace dependency
   tables and ignores similarly named tables under package metadata. A blank
-  line resets the ordering, so intentionally grouped manifests pass.
+  line resets the ordering, so intentionally grouped manifests pass. Dotted
+  assignments such as `serde.workspace = true` sort with the ordinary ones.
+  Full headers such as `[dependencies.serde]` sort among themselves.
 - **`section_order`** (a list; empty means off): the required relative order
   of top-level sections. Only sections both present and listed are
   constrained; a listed section before an earlier-listed one is a violation.
@@ -946,6 +950,11 @@ every enabled check on a file none of them read. It isn't a phase error
 either, which would let one broken fixture kill the phase. Exempt a
 deliberately non-manifest file, such as a `cargo-generate` template or a
 fixture, with `exclude`.
+
+If any selected manifest fails to parse, brokkr keeps findings from the
+other files and reports inherited versions it can't resolve per file.
+It checks known adapter groups and packages, but defers missing marker,
+table and package errors until every selected manifest parses.
 
 ## rustdoc
 

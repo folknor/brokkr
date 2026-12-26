@@ -124,7 +124,11 @@ fn open_dir(dirfd: Option<&OwnedFd>, path: &str) -> std::io::Result<OwnedFd> {
 }
 
 impl ProcDir {
-    pub(crate) fn open(pid: u32) -> std::io::Result<Self> {
+    pub(crate) fn open_local(pid: u32, local: bool) -> Option<Self> {
+        local.then(|| Self::open(pid).ok()).flatten()
+    }
+
+    fn open(pid: u32) -> std::io::Result<Self> {
         Ok(Self {
             pid,
             fd: open_dir(None, &format!("/proc/{pid}"))?,
@@ -907,6 +911,12 @@ mod tests {
         assert_eq!(row.pgid, Some(42));
         assert_eq!(row.start, Some(12345));
         assert!(!row.comm_text().contains('\t'));
+    }
+
+    #[test]
+    fn ancestor_procfs_cannot_supply_a_leader_even_when_the_number_exists() {
+        let local = crate::process::nspid_is_own("NSpid:\t9001\t2\n", 2);
+        assert!(ProcDir::open_local(std::process::id(), local).is_none());
     }
 
     fn own_root() -> Arc<ProcDir> {

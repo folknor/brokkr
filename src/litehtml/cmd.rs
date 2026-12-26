@@ -1115,6 +1115,7 @@ pub(crate) fn approve(
         )?);
     }
 
+    // Accept the initial cleanliness sample. Another scan cannot pin edits through publication.
     if git::head(console, build_root, git::ReadDeadline::Standard)? != git_info.commit {
         return Err(DevError::Verify(
             "the checkout moved while preparing litehtml approvals; retry approval".into(),

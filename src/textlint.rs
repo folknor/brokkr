@@ -1878,10 +1878,11 @@ mod tests {
     }
 
     #[test]
-    fn table_row_only_gates_to_markdown_rows() {
+    fn table_row_only_checks_the_first_non_whitespace_character() {
         let mut r = rule("foo-bar");
         r.table_row_only = true;
-        // Only the table-row occurrence is flagged; the prose line is not.
+        let fenced = "```sh\n  | foo-bar\n```\na | foo-bar\n";
+        assert_eq!(run(r.clone(), fenced), vec![(2, "r".into())]);
         let src = "a foo-bar in prose\n| cell | foo-bar |\n";
         assert_eq!(run(r, src), vec![(2, "r".into())]);
     }
@@ -1892,6 +1893,22 @@ mod tests {
         r.require_below = Some(win(usize::MAX, "c"));
         assert_eq!(run(r.clone(), "bad\na\nb\n"), vec![(1, "r".into())]);
         assert!(run(r, "bad\nb\nc\n").is_empty());
+    }
+
+    #[test]
+    fn header_shaped_values_keep_the_enclosing_section() {
+        for delimiter in ["\"\"\"", "'''"] {
+            let src = format!(
+                "[package]\ndescription = {delimiter}\n[dependencies]\n{delimiter}\n\
+                 forbidden = true\nitems = [ # ]\n[1]\n]\nforbidden = false\n\
+                 [dependencies]\nforbidden = true"
+            );
+            let mut r = rule("forbidden");
+            r.in_toml_section = Some("package".into());
+            assert_eq!(run(r.clone(), &src), vec![(5, "r".into()), (9, "r".into())]);
+            r.in_toml_section = Some("dependencies".into());
+            assert_eq!(run(r, &src), vec![(11, "r".into())]);
+        }
     }
 
     #[test]

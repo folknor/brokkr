@@ -348,13 +348,13 @@ impl<'a> WorkspacePackages<'a> {
         }
     }
 
-    /// One rule's `from` and `from_paths` set with `except` applied, or every
+    /// One rule's `from` and `from_paths` set with `except` applied, alongside every
     /// selector error.
     fn resolve(
         &self,
         rule: &'a DependencyRule,
         label: &str,
-    ) -> Result<Vec<&'a CargoPackage>, Vec<String>> {
+    ) -> (Vec<&'a CargoPackage>, Vec<String>) {
         let mut errors = Vec::new();
         let mut selected = BTreeSet::new();
         // The union with "*" already contains the entire workspace. Preserve
@@ -410,15 +410,8 @@ impl<'a> WorkspacePackages<'a> {
                 ));
             }
         }
-        if !errors.is_empty() {
-            return Err(errors);
-        }
-        // A valid exception set may exhaust the scope, for example when a
-        // shared wildcard rule exempts the only package in this workspace.
-        Ok(candidates
-            .into_iter()
-            .filter(|pkg| !except.contains(pkg.name.as_str()))
-            .collect())
+        candidates.retain(|pkg| !except.contains(pkg.name.as_str()));
+        (candidates, errors)
     }
 
     /// [`Self::resolve`], then, for a resolved rule, every root its sweep
@@ -430,32 +423,33 @@ impl<'a> WorkspacePackages<'a> {
         label: &str,
         scopes: &SweepScopes,
     ) -> Result<Vec<&'a CargoPackage>, Vec<String>> {
-        let packages = self.resolve(rule, label)?;
-        let Some(sweep) = &rule.sweep else {
-            return Ok(packages);
-        };
-        let Some(selected) = scopes.selected(sweep, self.metadata) else {
-            return Err(vec![format!(
-                "[[dependency_rule]] {label} names sweep {sweep:?}, which is no [[check]] or [[lint_sweep]]"
-            )]);
-        };
-        let outside: Vec<String> = packages
-            .iter()
-            .filter(|p| !selected.contains(&p.name))
-            .map(|p| format!(
-                "[[dependency_rule]] {label} roots package '{}' outside sweep {sweep:?}, which selects {}",
-                p.name,
-                if selected.is_empty() {
+        let (packages, mut errors) = self.resolve(rule, label);
+        if let Some(sweep) = &rule.sweep {
+            let Some(selected) = scopes.selected(sweep, self.metadata) else {
+                errors.push(format!(
+                    "[[dependency_rule]] {label} names sweep {sweep:?}, which is no [[check]] or [[lint_sweep]]"
+                ));
+                return Err(errors);
+            };
+            for package in &packages {
+                if selected.contains(&package.name) {
+                    continue;
+                }
+                let selection = if selected.is_empty() {
                     "no package".to_owned()
                 } else {
                     selected.iter().cloned().collect::<Vec<_>>().join(", ")
-                }
-            ))
-            .collect();
-        if outside.is_empty() {
+                };
+                errors.push(format!(
+                    "[[dependency_rule]] {label} roots package '{}' outside sweep {sweep:?}, which selects {selection}",
+                    package.name
+                ));
+            }
+        }
+        if errors.is_empty() {
             Ok(packages)
         } else {
-            Err(outside)
+            Err(errors)
         }
     }
 }
@@ -616,6 +610,20 @@ mod tests {
             )]
         );
         assert_eq!(report.checked_packages, 1);
+    }
+
+    #[test]
+    fn audit_checks_remaining_roots_after_selector_errors() {
+        let mut rule = resolved_rule(&["lib-a", "missing", "lib-b"], "core");
+        rule.from_paths = vec!["absent/*".into()];
+        rule.except = vec!["lib-b".into(), "unknown".into()];
+        let scopes = sweeps(&[("core", &["tool"])]);
+        let findings = selector_findings(&path_metadata(), &[rule], &scopes);
+        assert!(findings.iter().any(|f| f.contains("missing")));
+        assert!(findings.iter().any(|f| f.contains("absent/*")));
+        assert!(findings.iter().any(|f| f.contains("unknown")));
+        assert!(findings.iter().any(|f| f.contains("'lib-a' outside sweep")));
+        assert!(!findings.iter().any(|f| f.contains("'lib-b' outside sweep")));
     }
 
     #[test]

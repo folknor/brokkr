@@ -210,7 +210,7 @@ impl std::fmt::Display for Percentile {
 #[derive(Clone)]
 pub struct HotpathFunction {
     pub section: String,
-    pub description: Option<String>,
+    pub description: Option<std::sync::Arc<str>>,
     /// The function's position in its section of the report.
     #[cfg_attr(not(test), allow(dead_code))]
     pub ordinal: i64,
@@ -307,9 +307,12 @@ fn parse_functions_section(
         report.loss.sections += 1;
         return;
     };
-    let description = obj.get("description").and_then(Value::as_str);
+    let description = obj
+        .get("description")
+        .and_then(Value::as_str)
+        .map(std::sync::Arc::<str>::from);
     for (ordinal, entry) in entries.iter().enumerate() {
-        if let Some(function) = parse_function(entry, ordinal, section, description, kind) {
+        if let Some(function) = parse_function(entry, ordinal, section, &description, kind) {
             report.data.functions.push(function);
         } else {
             report.loss.entries += 1;
@@ -321,13 +324,13 @@ fn parse_function(
     entry: &Value,
     ordinal: usize,
     section: &str,
-    description: Option<&str>,
+    description: &Option<std::sync::Arc<str>>,
     kind: QuantityKind,
 ) -> Option<HotpathFunction> {
     let name = string_field(entry, "name")?;
     let function = HotpathFunction {
         section: section.to_owned(),
-        description: description.map(str::to_owned),
+        description: description.clone(),
         ordinal: i64::try_from(ordinal).ok()?,
         name: name.to_owned(),
         calls: entry
@@ -478,6 +481,25 @@ mod tests {
             "unrelated": "value",
         });
         assert!(hotpath_data_from_json(&json).is_none());
+    }
+
+    #[test]
+    fn retained_rows_share_the_section_description() {
+        let json = serde_json::json!({
+            "functions_timing": {
+                "description": "x".repeat(4096),
+                "data": [null, {"name": "a", "calls": 1}, {"name": "b", "calls": 1}]
+            }
+        });
+        let rows = hotpath_data_from_json(&json)
+            .expect("report")
+            .data
+            .functions;
+        assert_eq!(rows.len(), 2);
+        assert!(std::sync::Arc::ptr_eq(
+            rows[0].description.as_ref().expect("first"),
+            rows[1].description.as_ref().expect("second"),
+        ));
     }
 
     #[test]

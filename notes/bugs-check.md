@@ -50,16 +50,6 @@ Reported from: check-core.
 
 **Documentation.** The `test_exclude_packages` description in `docs/brokkr.toml.sweeps.md` says Clippy still runs workspace-wide. `Selection::configured` returns Bare outside the test phase when packages is empty. No workspace flag is emitted. In a workspace with default members a and b, another member c and a test exclusion of b, tests select a and c but Clippy selects only a. An independent c can be tested without being linted. The same default-members qualification is missing in the virtual-workspace description of `docs/commands/clippy.md`. The check command guide and reference describe the actual bare selection correctly. Correct the wording without changing existing sweep semantics.
 
-## CHK-021 - Cargo-threaded execution enables no-fail-fast without harness isolation
-
-Reported from: check-lanes.
-
-**Claim.** The No fail fast section of reference/check-internals.md explains why a shared stream must stop at the first failed harness. A crash leaves the previous suite's test clock live. docs/commands/check.test-lanes.md promises the fallback warning and removal of --no-fail-fast.
-
-**Path.** Set test_threads = 2 on a plain partial profile. test_phase.rs chooses SerialShim::CargoThreaded. In serial_lane.rs this gives shim_host = None and ShimMode::Off, but also shim_reason = None. The latter enables automatic --no-fail-fast, preserves a caller's copy and suppresses the warning. If the first harness aborts after a start event, Cargo can start a second harness on the still-open stream. The reference's cross-harness attribution failure is reachable by ordinary configuration.
-
-**Correction and check.** Tie the flag and warning to actual isolation. Test the rendered Cargo invocation for all three SerialShim variants with and without a forwarded flag. Exercise a crashing first harness and a second harness that records whether it started.
-
 ## CHK-025 - The parallel log's build duration measures scheduling work
 
 Reported from: check-lanes.
@@ -82,24 +72,6 @@ Reported from: check-lanes.
 
 **Nextest's empty listing has weaker evidence than the reference claims.** The reference's Which binaries are listed section says a custom harness without a valid listing fails cleanly on nextest too. The pinned engine's TestList::parse and parse_list_lines consume terse rows with no tally. Two successful silent --list invocations yield an empty list. With one built harness, no skipped binaries and no mismatches, LaneInventory::work returns Empty and run_nextest_sweep passes without starting the engine. This affects a partial run with a silent harness = false executable. Complete coverage has the separate stricter universe check. The terse protocol cannot distinguish genuine emptiness from silence. Require affirmative evidence for that ambiguous case or qualify the documented guarantee.
 
-## CHK-030 - The serialized-claims warning is unreachable
-
-Reported from: check-lanes.
-
-**Unreachable serialization warning.** For budget greater than one, two positive weights cannot each take the whole budget under allocate's proportional floor division. With no history the parallel caller has already removed empty name lists. With history every weight is at least one. The count cap only reduces claims. warn_serialized_claims therefore cannot diagnose actual serialization under ordinary inputs. Measuring overlap from the start and finish intervals would expose it, including the admission race in CHK-023.
-
-## CHK-031 - The isolated lane passes a dash-prefixed test name as an option
-
-Reported from: a reviewer.
-
-`isolated_args` in `src/check_cmd/isolate.rs` puts the test name before libtest's `--`. A custom harness test whose name starts with `-` is then read as an option on the process-isolated lane. From reading, the likely result is a failed test, not a false pass. `brokkr test` had the same problem, and `append_selection` in `src/test_cmd/plan.rs` now places such names after the separator.
-
-## CHK-032 - A lint inside a macro expansion is reported at the standard library
-
-Reported from: a green agent, observed in a real run.
-
-Clippy's `cloned_ref_to_slice_refs` fired on an argument inside `assert_eq!` in `src/worktree.rs`. `brokkr check` printed its location as `rust/library/core/src/macros/mod.rs:45:24`, with no pointer to the calling line, so the site had to be found by searching the source. When the primary span is inside a macro expansion outside the workspace, the line should name the workspace call site from the span's expansion.
-
 ## CHK-033 - A replaced shared library is invisible to rebuild verification
 
 Reported from: a fixer working on per-resolution launch environments.
@@ -111,3 +83,9 @@ Independent package-mode builds share an output root and can overwrite each othe
 Reported from: a reconciler working on early preparation errors.
 
 When preparation fails before listing, the coverage audit prints "0 expected executions not attempted", which reads as if nothing was planned. The JSON summary correctly calls the plan incomplete. The console line should say the plan is unavailable instead of counting it.
+
+## CHK-035 - Two call sites of one macro lint merge into one line
+
+Reported from: a reviewer.
+
+A diagnostic whose primary span lies in a macro outside the workspace is shown at the nearest workspace call site, but diagnostics are still merged on the primary span. Two call sites that trigger the same lint with the same message inside one standard library macro therefore print as one line naming only the first caller. A comment and a test in `src/diagnostic.rs` pin the merge deliberately, so either the identity should include the call site or the line should say how many callers it stands for.

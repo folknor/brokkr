@@ -21,32 +21,8 @@ use super::{
 };
 use brokkr_bench_store::{Build, CaptureOutcome, MarkView, StoredRun};
 
-/// The order "latest" means everywhere: start time, then uuid.
-fn order(run: &StoredRun) -> (i64, &str) {
-    (run.doc.started_unix_ms, run.doc.uuid.as_str())
-}
-
 fn short(run: &StoredRun) -> String {
     run.doc.uuid.chars().take(8).collect()
-}
-
-/// What was asked of the build, which the pairing key leaves out.
-fn same_request(a: &Build, b: &Build) -> bool {
-    fn additions(build: &Build) -> &[String] {
-        build.rustflags.as_ref().map_or(&[], |f| &f.additions)
-    }
-
-    a.target == b.target
-        && a.profile == b.profile
-        && a.features == b.features
-        && a.default_features == b.default_features
-        && additions(a) == additions(b)
-}
-
-/// Same captured environment and same requested build.
-fn same_context(a: &StoredRun, b: &StoredRun) -> bool {
-    a.doc.conditions.captured_env == b.doc.conditions.captured_env
-        && same_request(&a.doc.build, &b.doc.build)
 }
 
 fn change(a: Option<i64>, b: Option<i64>) -> String {
@@ -477,20 +453,10 @@ fn record_line(a: &StoredRun, b: &StoredRun) -> Option<String> {
 
 /// Runs under the key other than the shown one whose captured environment
 /// or requested build differ from it: comparable arms the pair collapsed.
-fn collapsed_line(
-    shown: (&StoredRun, &StoredRun),
-    a: &[&StoredRun],
-    b: &[&StoredRun],
+pub(super) fn collapsed_line(
+    (na, newest_a): (usize, Option<String>),
+    (nb, newest_b): (usize, Option<String>),
 ) -> Option<String> {
-    let others = |runs: &[&StoredRun], shown: &StoredRun| -> (usize, Option<String>) {
-        let differing: Vec<&&StoredRun> = runs[1..]
-            .iter()
-            .filter(|r| !same_context(r, shown))
-            .collect();
-        (differing.len(), differing.first().map(|r| short(r)))
-    };
-    let (na, newest_a) = others(a, shown.0);
-    let (nb, newest_b) = others(b, shown.1);
     if na + nb == 0 {
         return None;
     }
@@ -509,29 +475,7 @@ fn collapsed_line(
 /// the pair under the key whose older run is newest among pairs equal in
 /// both, with its own walls and remaining differences. A pointer, never
 /// substituted for the shown pair.
-fn pointer_line(
-    shown: (&StoredRun, &StoredRun),
-    a: &[&StoredRun],
-    b: &[&StoredRun],
-) -> Option<String> {
-    if same_context(shown.0, shown.1) {
-        return None;
-    }
-    fn older<'r>(p: (&'r StoredRun, &'r StoredRun)) -> (i64, &'r str) {
-        order(p.0).min(order(p.1))
-    }
-    let mut best: Option<(&StoredRun, &StoredRun)> = None;
-    for x in a {
-        for y in b {
-            if !same_context(x, y) {
-                continue;
-            }
-            if best.is_none_or(|current| older((x, y)) > older(current)) {
-                best = Some((x, y));
-            }
-        }
-    }
-    let (x, y) = best?;
+fn pointer_line((x, y): &(StoredRun, StoredRun)) -> String {
     let mut line = format!(
         "  older pair with equal captured env and requested build: {} vs {} ({} -> {}, {})",
         short(x),
@@ -549,7 +493,7 @@ fn pointer_line(
     if let Some(host) = host_line(x, y) {
         line.push_str(&format!("; {}", host.trim_start()));
     }
-    Some(line)
+    line
 }
 
 /// Why a one-sided run may have no partner: every identity difference from
@@ -559,14 +503,11 @@ fn pointer_line(
 fn unpaired_line(
     marks: &MarkView,
     run: &StoredRun,
-    other: &[StoredRun],
+    latest: Option<&StoredRun>,
     other_side: &str,
 ) -> Option<String> {
     let name = bench_name(marks, run);
-    let latest = other
-        .iter()
-        .filter(|r| bench_name(marks, r) == name)
-        .max_by(|x, y| order(x).cmp(&order(y)))?;
+    let latest = latest?;
     let (tag, other_tag) = (run.pairing_algorithm(), latest.pairing_algorithm());
     let mut parts = Vec::new();
     let (class, other_class) = (run.pairing_description(), latest.pairing_description());
@@ -658,46 +599,24 @@ fn hidden_lines(marks: &MarkView, run: Option<&StoredRun>, side: &str) -> Vec<St
     .unwrap_or_default()
 }
 
-/// Render the comparison of two commits' runs, capped at `limit` pairs after
-/// pairing. Both sides hold completed runs of a clean tree, newest first,
-/// selected under the comparison's one set of marks.
+/// Render the selected pairs and report how many keys fell past the cap.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn format_compare(
     commit_a: &str,
     commit_b: &str,
     comparison: &super::Comparison,
     top: usize,
-    limit: usize,
 ) -> String {
-    let (runs_a, runs_b, marks) = (&comparison.a, &comparison.b, &comparison.marks);
-    // Grouped by resolved name and comparison key, so runs stored under any
-    // name of one rename chain pair; the stored key is never rewritten.
-    let mut a: BTreeMap<(&str, String), Vec<&StoredRun>> = BTreeMap::new();
-    let mut b: BTreeMap<(&str, String), Vec<&StoredRun>> = BTreeMap::new();
-    for (runs, map) in [(runs_a, &mut a), (runs_b, &mut b)] {
-        for run in runs {
-            map.entry((
-                bench_name(marks, run),
-                marks.comparison_key(&run.pairing_key),
-            ))
-            .or_default()
-            .push(run);
-        }
-        for list in map.values_mut() {
-            list.sort_by(|x, y| order(y).cmp(&order(x)));
-        }
-    }
-    let keys: BTreeSet<&(&str, String)> = a.keys().chain(b.keys()).collect();
-    let total = keys.len();
+    let marks = &comparison.marks;
+    let total = comparison.total;
     if total == 0 {
         return "(no results)".to_owned();
     }
-    let none: Vec<&StoredRun> = Vec::new();
-    let rows: Vec<(&Vec<&StoredRun>, &Vec<&StoredRun>)> = keys
-        .iter()
-        .take(limit)
-        .map(|k| (a.get(*k).unwrap_or(&none), b.get(*k).unwrap_or(&none)))
-        .collect();
+    let rows = comparison.rows.iter().map(|row| {
+        let x = row.a.map(|index| &comparison.a[index]);
+        let y = row.b.map(|index| &comparison.b[index]);
+        (row, x, y)
+    });
 
     let mut table: Vec<[String; 5]> = vec![[
         "bench".to_owned(),
@@ -706,8 +625,7 @@ pub(crate) fn format_compare(
         commit_b.to_owned(),
         "change".to_owned(),
     ]];
-    for (ra, rb) in &rows {
-        let (x, y) = (ra.first().copied(), rb.first().copied());
+    for (_, x, y) in rows.clone() {
         // Every key came from a run on some side.
         let Some(any) = x.or(y) else { continue };
         table.push([
@@ -749,13 +667,13 @@ pub(crate) fn format_compare(
     let mut out = render(&table[0]);
     out.push('\n');
     let mut diffs = Vec::new();
-    for (i, (ra, rb)) in rows.iter().enumerate() {
+    for (i, (row, x, y)) in rows.enumerate() {
         out.push_str(render(&table[i + 1]).trim_end());
         out.push('\n');
-        let mut lines = hidden_lines(marks, ra.first().copied(), "A");
-        lines.extend(hidden_lines(marks, rb.first().copied(), "B"));
-        lines.extend(stored_line(marks, ra.first().copied(), rb.first().copied()));
-        match (ra.first().copied(), rb.first().copied()) {
+        let mut lines = hidden_lines(marks, x, "A");
+        lines.extend(hidden_lines(marks, y, "B"));
+        lines.extend(stored_line(marks, x, y));
+        match (x, y) {
             (Some(x), Some(y)) => {
                 let a = Snapshot::decode(&x.doc.config);
                 let b = Snapshot::decode(&y.doc.config);
@@ -784,8 +702,8 @@ pub(crate) fn format_compare(
                 ));
                 lines.extend(verdict_line(x, y));
                 lines.extend(record_line(x, y));
-                lines.extend(collapsed_line((x, y), ra, rb));
-                lines.extend(pointer_line((x, y), ra, rb));
+                lines.extend(row.collapsed.clone());
+                lines.extend(row.pointer.as_ref().map(pointer_line));
                 let parse = |run: &StoredRun| {
                     result_record(run)
                         .and_then(|r| r.get("hotpath"))
@@ -809,8 +727,8 @@ pub(crate) fn format_compare(
                 );
                 lines.extend(unmatched);
             }
-            (Some(x), None) => lines.extend(unpaired_line(marks, x, runs_b, "B")),
-            (None, Some(y)) => lines.extend(unpaired_line(marks, y, runs_a, "A")),
+            (Some(x), None) => lines.extend(unpaired_line(marks, x, row.opposite.as_ref(), "B")),
+            (None, Some(y)) => lines.extend(unpaired_line(marks, y, row.opposite.as_ref(), "A")),
             (None, None) => {}
         }
         for line in lines {
@@ -823,7 +741,7 @@ pub(crate) fn format_compare(
         out.push_str(diff.trim_end());
         out.push('\n');
     }
-    let withheld = total.saturating_sub(limit);
+    let withheld = total.saturating_sub(comparison.rows.len());
     if withheld > 0 {
         out.push_str(&format!(
             "\n({withheld} more pair{} not shown - raise --limit)\n",

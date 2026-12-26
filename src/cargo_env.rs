@@ -65,18 +65,21 @@
 //!   (whose `force = true` would replace what brokkr hands cargo, and whose
 //!   plain form would mean two sources for one input) is refused, checked
 //!   against each invocation's own config chain and `--config` arguments.
+//! - **`brokkr clippy --env` wins.** The investigative runner lets the operator
+//!   replace a computed value, a guarded entry's removal included. That entry
+//!   is not evaluated where the caller's pair reaches cargo.
 //! - **Atomic across layers.** Composition replaces an entry whole
 //!   (`compose::is_atomic`), so a redefined command never inherits another
 //!   layer's `if_exists` guard.
 
 use crate::output::ConsoleSession;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Instant;
 
 pub use crate::check_cmd::Phase;
@@ -122,6 +125,8 @@ pub struct Entry {
 /// retain the same state so they can check it even after freezing their env.
 pub(crate) struct Invocation {
     entries: BTreeMap<String, Entry>,
+    /// Names the operator set through `brokkr clippy --env`.
+    overridden: OnceLock<BTreeSet<String>>,
     failed: FailureState,
 }
 
@@ -161,12 +166,33 @@ impl Invocation {
     pub(crate) fn activate(entries: &BTreeMap<String, Entry>) -> Arc<Self> {
         let invocation = Arc::new(Self {
             entries: entries.clone(),
+            overridden: OnceLock::new(),
             failed: FailureState::default(),
         });
         *ACTIVE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(&invocation);
         invocation
+    }
+
+    /// Whether the operator's pair stands in for this entry. Only a pair
+    /// this cargo receives can.
+    fn yields(&self, name: &str, env: &[(&str, &str)]) -> bool {
+        env.iter().any(|&(key, _)| key == name)
+            && self
+                .overridden
+                .get()
+                .is_some_and(|names| names.contains(name))
+    }
+}
+
+/// Let the operator's `--env` pairs replace the entries they name. The
+/// caller still passes each pair to cargo itself. Called once, before the
+/// command's first build.
+pub(crate) fn yield_to(overrides: &[(String, String)]) {
+    if let Some(active) = active_invocation() {
+        let names = overrides.iter().map(|(name, _)| name.clone()).collect();
+        active.overridden.set(names).ok();
     }
 }
 
@@ -306,6 +332,13 @@ fn prepare(
     for (name, entry) in &invocation.entries {
         if crate::shutdown::should_unwind() {
             return Err(DevError::Interrupted);
+        }
+        if invocation.yields(name, env) {
+            console.detail(&format!(
+                "cargo_env {name} not computed: --env sets it (for cargo {})",
+                prefix.subcommand.unwrap_or("?")
+            ));
+            continue;
         }
         let command = &entry.command;
         match applies(entry, &dir) {
@@ -1003,6 +1036,61 @@ mod tests {
     }
 
     #[test]
+    fn an_operator_pair_replaces_a_computed_value_or_a_guarded_removal() {
+        let console = &crate::output::ConsoleSession::new();
+        let dir = crate::test_scratch::SCRATCH.dir("cargo_env", "operator_pair");
+        let entry = |command: &str, guard: Option<&str>| Entry {
+            command: command.into(),
+            if_exists: guard.map(PathBuf::from),
+        };
+        let args = ["clippy"];
+        for guard in [None, Some("absent")] {
+            let value = |overridden: &[&str]| {
+                let invocation = Invocation {
+                    // FX_OTHER must not read the pair either way.
+                    entries: BTreeMap::from([
+                        ("FX_MODE".into(), entry("printf computed", guard)),
+                        (
+                            "FX_OTHER".into(),
+                            entry("printf '%s' \"${FX_MODE:-unset}\"", None),
+                        ),
+                    ]),
+                    overridden: OnceLock::from(
+                        overridden
+                            .iter()
+                            .map(|name| (*name).to_owned())
+                            .collect::<BTreeSet<_>>(),
+                    ),
+                    failed: FailureState::default(),
+                };
+                let mut cmd = Command::new("cargo");
+                cmd.env("FX_MODE", "probe");
+                prepare(
+                    console,
+                    &mut cmd,
+                    &invocation,
+                    &CargoPrefix::parse(&args),
+                    Some(&dir),
+                    &[("FX_MODE", "probe")],
+                    &[],
+                    None,
+                )
+                .unwrap();
+                let get = |name: &str| {
+                    cmd.get_envs()
+                        .find(|(key, _)| *key == name)
+                        .and_then(|(_, value)| value.map(std::ffi::OsStr::to_owned))
+                };
+                assert_eq!(get("FX_OTHER").unwrap(), "unset");
+                get("FX_MODE")
+            };
+            assert_eq!(value(&["FX_MODE"]).unwrap(), "probe");
+            let computed: Option<std::ffi::OsString> = guard.is_none().then(|| "computed".into());
+            assert_eq!(value(&[]), computed);
+        }
+    }
+
+    #[test]
     fn an_if_exists_entry_applies_only_where_its_path_exists() {
         let dir = crate::test_scratch::SCRATCH.dir("cargo_env", "if_exists");
         let guarded = |path: &str| Entry {
@@ -1166,6 +1254,7 @@ mod tests {
 
         let invocation = Arc::new(Invocation {
             entries: BTreeMap::new(),
+            overridden: OnceLock::new(),
             failed: FailureState::default(),
         });
         let admission = Admission(Some(Arc::clone(&invocation)));

@@ -54,7 +54,7 @@ pub fn procfs_is_own_namespace() -> bool {
         .is_ok_and(|status| nspid_is_own(&status, std::process::id()))
 }
 
-fn nspid_is_own(status: &str, pid: u32) -> bool {
+pub(crate) fn nspid_is_own(status: &str, pid: u32) -> bool {
     let Some(line) = status.lines().find_map(|l| l.strip_prefix("NSpid:")) else {
         return false;
     };

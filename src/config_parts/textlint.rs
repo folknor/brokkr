@@ -91,8 +91,8 @@ textlint_schema! {
     /// header (`[section]`) equals this. Optional; for `Cargo.toml` rules.
     #[serde(default)]
     Scalar in_toml_section: Option<String>,
-    /// Line predicate: only consider markdown table rows (trimmed line starts
-    /// with `|`). Off by default.
+    /// Line predicate: only consider lines whose first non-whitespace
+    /// character is `|`. Off by default.
     #[serde(default)]
     Scalar table_row_only: bool,
     /// Region predicate: once a line in a file matches this regex, every

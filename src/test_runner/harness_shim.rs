@@ -70,7 +70,7 @@ use brokkr_child_env::{
 };
 
 pub(super) struct Harness {
-    pidfd: OwnedFd,
+    pidfd: Mutex<Option<OwnedFd>>,
     admitted: AtomicBool,
     /// The verified peer's pid and start time, bound to `pidfd` at admission.
     /// A timeout report names its threads only where a reading's process
@@ -95,17 +95,45 @@ impl Harness {
 }
 
 fn live_harness(harness: &Harness, on_error: impl FnOnce(io::Error)) -> bool {
-    // EOF alone is not a process boundary: a live test can close stdout.
-    match pidfd_exited(&harness.pidfd) {
+    match poll_exit(harness) {
         Ok(exited) => !exited,
         Err(error) => {
             on_error(error);
-            Pid::new(harness.pid)
+            let alive = Pid::new(harness.pid)
                 .and_then(|pid| ProcStat::read(pid).ok())
                 // A present generation may still have running threads.
-                .is_some_and(|stat| stat.start().get() == harness.start)
+                .is_some_and(|stat| stat.start().get() == harness.start);
+            if !alive {
+                release_pidfd(harness);
+            }
+            alive
         }
     }
+}
+
+fn release_pidfd(harness: &Harness) {
+    harness
+        .pidfd
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+}
+
+/// EOF alone is not a process boundary. Conversely, a descendant can
+/// keep stdout open long after the pidfd has served its purpose.
+fn poll_exit(harness: &Harness) -> io::Result<bool> {
+    let mut slot = harness
+        .pidfd
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(fd) = slot.as_ref() else {
+        return Ok(true);
+    };
+    if !pidfd_exited(fd)? {
+        return Ok(false);
+    }
+    slot.take();
+    Ok(true)
 }
 
 /// The argv marker cargo's runner invocation carries.
@@ -173,8 +201,17 @@ pub(crate) fn scan_leftovers(scan: &mut Scan<'_>, dir: &Location) {
     });
 }
 
-/// Return conclusive evidence that this host lacks a required facility.
+fn runner_procfs(local: bool) -> Result<(), &'static str> {
+    local
+        .then_some(())
+        .ok_or("cannot verify that /proc uses local PIDs for the cargo runner")
+}
+
+/// Check the prerequisites for using numeric procfs paths.
 pub(crate) fn unavailable_on_host() -> Option<&'static str> {
+    if let Err(reason) = runner_procfs(crate::process::procfs_is_own_namespace()) {
+        return Some(reason);
+    }
     if fs::metadata("/proc/self/exe").is_err() {
         return Some("/proc/self/exe is unreadable, so cargo cannot exec brokkr as the runner");
     }
@@ -256,8 +293,102 @@ struct SessionState {
 
 #[derive(Default)]
 struct Admissions {
-    harnesses: Vec<Arc<Harness>>,
-    drains: Vec<Drain<io::Result<()>>>,
+    peers: Vec<Peer>,
+    totals: HarnessTotals,
+    incomplete: Option<String>,
+}
+
+#[derive(Default)]
+struct HarnessTotals {
+    completed: Vec<(String, Duration)>,
+    in_flight: Vec<String>,
+}
+
+impl HarnessTotals {
+    fn include(&mut self, tracker: &mut TestTracker) {
+        self.completed.append(&mut tracker.completed);
+        self.in_flight.extend(tracker.current.keys().cloned());
+    }
+}
+
+/// Kept until the process has exited, its drain has finished and no latched
+/// verdict still waits for the watchdog.
+struct Peer {
+    harness: Arc<Harness>,
+    drain: Option<Drain<io::Result<()>>>,
+}
+
+impl Admissions {
+    fn take_drains(&mut self) -> Vec<Drain<io::Result<()>>> {
+        self.peers
+            .iter_mut()
+            .filter_map(|p| p.drain.take())
+            .collect()
+    }
+
+    fn collect_finished(&mut self) -> Vec<Drain<io::Result<()>>> {
+        let mut drains = Vec::new();
+        self.peers.retain_mut(|peer| {
+            let h = &peer.harness;
+            // Cargo can run many short peers between watchdog polls.
+            // Leave poll errors to the watchdog's identity fallback.
+            let admitted = h.admitted.load(Ordering::Acquire);
+            if admitted && !matches!(poll_exit(h), Ok(true)) {
+                return true;
+            }
+            // Retiring stops the overrun check, so the drain reads the last
+            // records first. The watchdog retires a peer whose pipe is held.
+            if !peer.drain.as_ref().is_some_and(|d| d.thread.is_finished()) {
+                return true;
+            }
+            let Ok(mut tracker) = h.tracker.try_lock() else {
+                return true;
+            };
+            if admitted {
+                tracker.retire();
+                // Even a finished drain can owe the watchdog a verdict.
+                if tracker.expired.is_some() {
+                    return true;
+                }
+            }
+            self.totals.include(&mut tracker);
+            drains.extend(peer.drain.take());
+            false
+        });
+        drains
+    }
+}
+
+fn collect_finished(state: &SessionState, console: &ConsoleSession) {
+    let Ok(mut admissions) = state.admissions.lock() else {
+        return;
+    };
+    let drains = admissions.collect_finished();
+    drop(admissions);
+    for drain in drains {
+        let (label, end) = drain.finish(console);
+        if let Ok(mut admissions) = state.admissions.lock() {
+            record_capture(console, &label, end, &mut admissions.incomplete);
+        }
+    }
+}
+
+fn record_capture(
+    console: &ConsoleSession,
+    label: &str,
+    end: super::procgroup::DrainEnd<io::Result<()>>,
+    incomplete: &mut Option<String>,
+) {
+    use super::procgroup::DrainEnd;
+    match end {
+        DrainEnd::Finished(Ok(())) => {}
+        DrainEnd::Finished(Err(error)) => {
+            console.detail(&format!("{label} read failed: {error}"));
+        }
+        DrainEnd::Panicked | DrainEnd::Unsettled => {
+            incomplete.get_or_insert_with(|| format!("{label} capture did not finish"));
+        }
+    }
 }
 
 fn accept_connections(console: &ConsoleSession, listener: UnixListener, state: &Arc<SessionState>) {
@@ -282,6 +413,9 @@ fn accept_scoped<'scope>(
         {
             join_admission(console, state, workers.swap_remove(index));
         }
+        // Joining belongs to the acceptor so it cannot delay a deadline
+        // verdict. Finish joins the acceptor before taking remaining drains.
+        collect_finished(state, console);
         if workers.len() == MAX_ADMISSIONS {
             thread::sleep(ADMISSION_POLL);
             continue;
@@ -470,20 +604,12 @@ impl Session {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
             };
-            std::mem::take(&mut admissions.drains)
+            incomplete = incomplete.or_else(|| admissions.incomplete.take());
+            admissions.take_drains()
         };
         for (label, end) in super::procgroup::join_drains(console, drains, &self.state.drain_cancel)
         {
-            use super::procgroup::DrainEnd;
-            match end {
-                DrainEnd::Finished(Ok(())) => {}
-                DrainEnd::Finished(Err(error)) => {
-                    console.detail(&format!("{label} read failed: {error}"));
-                }
-                DrainEnd::Panicked | DrainEnd::Unsettled => {
-                    incomplete.get_or_insert_with(|| format!("{label} capture did not finish"));
-                }
-            }
+            record_capture(console, &label, end, &mut incomplete);
         }
         incomplete.map_or(Ok(()), |message| Err(DevError::Build(message)))
     }
@@ -499,12 +625,11 @@ impl Session {
     pub(super) fn settle(&self) {
         let until = Instant::now() + SHIM_SETTLE_BUDGET;
         while Instant::now() < until {
-            if self
-                .state
-                .admissions
-                .try_lock()
-                .is_ok_and(|all| all.harnesses.iter().all(|h| h.eof.load(Ordering::Acquire)))
-            {
+            if self.state.admissions.try_lock().is_ok_and(|all| {
+                all.peers
+                    .iter()
+                    .all(|p| p.harness.eof.load(Ordering::Acquire))
+            }) {
                 break;
             }
             thread::sleep(SHIM_SETTLE_POLL);
@@ -526,18 +651,17 @@ impl Session {
     }
 
     pub(super) fn totals(&self) -> (Vec<(String, Duration)>, Vec<String>) {
-        let mut completed = Vec::new();
-        let mut in_flight = Vec::new();
-        if let Ok(admissions) = self.state.admissions.lock() {
-            for h in &admissions.harnesses {
-                if let Ok(mut t) = h.tracker.lock() {
-                    completed.append(&mut t.completed);
-                    in_flight.extend(t.current.keys().cloned());
-                }
+        let Ok(mut admissions) = self.state.admissions.lock() else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut totals = std::mem::take(&mut admissions.totals);
+        for peer in &admissions.peers {
+            if let Ok(mut tracker) = peer.harness.tracker.lock() {
+                totals.include(&mut tracker);
             }
         }
-        in_flight.sort();
-        (completed, in_flight)
+        totals.in_flight.sort();
+        (totals.completed, totals.in_flight)
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -574,7 +698,13 @@ impl Session {
                 let harnesses = state
                     .admissions
                     .lock()
-                    .map(|admissions| admissions.harnesses.clone())
+                    .map(|admissions| {
+                        admissions
+                            .peers
+                            .iter()
+                            .map(|p| Arc::clone(&p.harness))
+                            .collect::<Vec<_>>()
+                    })
                     .unwrap_or_default();
                 for h in &harnesses {
                     if !h.admitted.load(Ordering::Acquire) {
@@ -590,7 +720,8 @@ impl Session {
                         }
                     });
                     if let Ok(mut t) = h.tracker.lock() {
-                        if !alive {
+                        // The acceptor can observe exit after our poll.
+                        if !alive || t.retired {
                             t.retire();
                             if t.expired.is_none() {
                                 continue;
@@ -697,6 +828,8 @@ struct SessionPaths {
 }
 
 fn bind_session(dir: &Path) -> io::Result<(SessionPaths, UnixListener)> {
+    // Also guard direct session construction outside lane selection.
+    runner_procfs(crate::process::procfs_is_own_namespace()).map_err(io::Error::other)?;
     let direct_socket = dir.join(SOCKET_NAME);
     let use_direct =
         direct_socket.to_str().is_some() && SocketAddr::from_pathname(&direct_socket).is_ok();
@@ -1277,7 +1410,7 @@ fn hand_off_pipe(
     let (reader, writer) = pipe().map_err(Refusal::SessionIo)?;
     let label = format!("{} stdout", source.describe());
     let harness = Arc::new(Harness {
-        pidfd,
+        pidfd: Mutex::new(Some(pidfd)),
         admitted: AtomicBool::new(false),
         pid: identity.pid().get(),
         start: identity.start().get(),
@@ -1314,10 +1447,12 @@ fn hand_off_pipe(
                 }
             })
             .map_err(Refusal::SessionIo)?;
-        admissions.harnesses.push(Arc::clone(&harness));
-        admissions.drains.push(Drain {
-            label,
-            thread: handle,
+        admissions.peers.push(Peer {
+            harness: Arc::clone(&harness),
+            drain: Some(Drain {
+                label,
+                thread: handle,
+            }),
         });
     }
     if admits_nothing(s) {
@@ -2227,7 +2362,7 @@ mod tests {
 
     fn release(console: &crate::output::ConsoleSession, state: &SessionState) {
         state.accepting.store(false, Ordering::Release);
-        let drains = std::mem::take(&mut state.admissions.lock().expect("admissions").drains);
+        let drains = state.admissions.lock().expect("admissions").take_drains();
         super::super::procgroup::join_drains(console, drains, &state.drain_cancel);
     }
 
@@ -2639,12 +2774,19 @@ mod tests {
     }
 
     #[test]
+    fn readable_self_exe_does_not_prove_numeric_runner_paths() {
+        assert!(fs::metadata("/proc/self/exe").is_ok());
+        let local = crate::process::nspid_is_own("NSpid:\t9001\t2\n", 2);
+        assert!(runner_procfs(local).is_err());
+    }
+
+    #[test]
     fn closing_stdout_does_not_retire_a_live_harness() {
         let mut healthy = TestTracker::default();
         healthy.observe_suite_start();
         healthy.observe_start("healthy".into());
         let healthy = Harness {
-            pidfd: open_pidfd(std::process::id()).expect("pidfd"),
+            pidfd: Mutex::new(Some(open_pidfd(std::process::id()).expect("pidfd"))),
             admitted: AtomicBool::new(true),
             pid: std::process::id(),
             start: 0,
@@ -2669,6 +2811,72 @@ mod tests {
     }
 
     #[test]
+    fn sequential_peers_outnumber_the_descriptor_limit() {
+        const CHILD: &str = "BROKKR_TEST_SERIAL_PIDFDS";
+        if std::env::var_os(CHILD).is_none() {
+            // Lower the limit only in a fresh copy of this one test.
+            let status = Command::new("sh")
+                .args(["-c", r#"ulimit -n 48 && exec "$@""#, "sh"])
+                .arg(std::env::current_exe().expect("test binary"))
+                .arg("sequential_peers_outnumber_the_descriptor_limit")
+                .env(CHILD, "1")
+                .status()
+                .expect("limited test process");
+            assert!(status.success());
+            return;
+        }
+
+        let console = &ConsoleSession::new();
+        let state = strict_state(&[], false, None);
+        for n in 0..96 {
+            let mut child = Command::new("true").spawn().expect("peer");
+            let fd = open_pidfd(child.id()).expect("peer pidfd");
+            let pid = Pid::new(child.id()).expect("pid");
+            let identity = ProcStat::read(pid).expect("peer stat").identity();
+            child.wait().expect("exit");
+            let (parent, shim) = UnixStream::pair().expect("socket pair");
+            assert!(hand_off_pipe(&parent, &state, StreamSource::Rustdoc, fd, identity).is_ok());
+            let Verdict::Accept(writer) = recv_verdict(&shim).expect("verdict") else {
+                panic!("peer refused");
+            };
+            drop(writer);
+            let deadline = Instant::now() + HELLO_TIMEOUT;
+            let h = loop {
+                let admissions = state.admissions.lock().expect("admissions");
+                let peer = &admissions.peers[0];
+                if peer.drain.as_ref().is_some_and(|d| d.thread.is_finished()) {
+                    break Arc::clone(&peer.harness);
+                }
+                drop(admissions);
+                assert!(Instant::now() < deadline, "drain did not finish");
+                thread::yield_now();
+            };
+            {
+                let mut tracker = h.tracker.lock().expect("tracker");
+                tracker.observe_start(format!("case-{n}"));
+                tracker.observe_result(&format!("case-{n}"), true);
+                tracker.observe_start("unfinished".into());
+            }
+            if n == 0 {
+                // A finished drain may still carry a latched verdict.
+                h.tracker.lock().expect("tracker").expired =
+                    Some(super::super::deadline::Expiry::NoCompletion {
+                        elapsed: TEST_TIMEOUT,
+                    });
+                collect_finished(&state, console);
+                assert!(h.pidfd.lock().expect("pidfd").is_none());
+                assert_eq!(state.admissions.lock().expect("admissions").peers.len(), 1);
+                h.tracker.lock().expect("tracker").expired = None;
+            }
+            collect_finished(&state, console);
+            let admissions = state.admissions.lock().expect("admissions");
+            assert!(admissions.peers.is_empty());
+            assert_eq!(admissions.totals.completed.len(), n + 1);
+            assert_eq!(admissions.totals.in_flight.len(), n + 1);
+        }
+    }
+
+    #[test]
     fn exited_harness_is_retired_even_if_stdout_is_held_open() {
         let mut child = Command::new("sh")
             .arg("-c")
@@ -2682,7 +2890,7 @@ mod tests {
         tracker.observe_start("crashed".into());
         tracker.last_progress = Instant::now() - TEST_TIMEOUT;
         let harness = Harness {
-            pidfd,
+            pidfd: Mutex::new(Some(pidfd)),
             admitted: AtomicBool::new(true),
             pid: 0,
             start: 0,
@@ -2691,6 +2899,7 @@ mod tests {
             tap: None,
         };
         assert!(!live_harness(&harness, |_| {}));
+        assert!(harness.pidfd.lock().expect("pidfd").is_none());
         assert!(!harness.eof.load(Ordering::Acquire));
     }
 }

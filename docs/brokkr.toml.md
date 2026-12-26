@@ -429,9 +429,8 @@ Eviction obeys four rules:
   unreadable one fails the run with its path rather than being force-removed.
 - **Failures skip and continue**, because housekeeping must not fail the
   measurement you asked for. Skips can hold the count above the limit, so
-  brokkr reports the overage on every run where it is exceeded, not once
-  when a removal fails. You should learn that the damper stopped working
-  before the volume fills.
+  brokkr reports any remaining overage each time it runs eviction before a
+  cut. Reusing a slot skips both eviction and the overage check.
 
 **Bookkeeping.** brokkr records worktrees in `.brokkr/worktrees.toml` at the
 project root, written on both create and reuse. The file is safe to delete;
@@ -682,6 +681,8 @@ The rules for entries:
   before evaluation, so no command reads a stale value of itself or another
   entry.
   brokkr evaluates entries in name order, independently.
+- **`brokkr clippy --env NAME=VALUE` wins.** For that run brokkr skips the
+  entry's command, and any removal by `if_exists`, and passes your value.
 - **Where it applies.** The table form names a path that must exist for the
   entry to apply. See "Conditional entries" below.
 - **Failure is fatal.** Any of these fails that cargo spawn: a non-zero exit,

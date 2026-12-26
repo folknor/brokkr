@@ -8,7 +8,7 @@ use crate::sidecar_fmt::{TimelineFilters, sample_field};
 
 /// Refuse an empty (or all-whitespace) prefix: as a `LIKE` pattern it would
 /// match every run. `what` names the thing ("uuid") in the error.
-fn require_prefix(prefix: &str, what: &str) -> Result<(), DevError> {
+pub(crate) fn require_prefix(prefix: &str, what: &str) -> Result<(), DevError> {
     if prefix.trim().is_empty() {
         return Err(DevError::Config(format!(
             "empty {what} prefix would match every row - give at least one character"

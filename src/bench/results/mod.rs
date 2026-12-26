@@ -20,6 +20,7 @@ pub(crate) use config_diff::CONFIG_DIFF_POLICIES;
 mod host;
 mod json;
 mod rounds;
+mod selection;
 mod single;
 mod table;
 pub(crate) use table::RESULT_TABLE_POLICIES;
@@ -31,6 +32,7 @@ pub(crate) use single::{ending as child_ending, format_single};
 pub(crate) use table::format_table;
 
 use crate::error::DevError;
+use crate::request::require_prefix;
 use brokkr_bench_store::{self as store, RunFilter, StoredRun, wire};
 use brokkr_provenance::SHORT_HASH_LEN;
 
@@ -68,6 +70,8 @@ pub(crate) struct Comparison {
     pub(crate) a: Vec<StoredRun>,
     pub(crate) b: Vec<StoredRun>,
     pub(crate) marks: store::MarkView,
+    rows: Vec<selection::Row>,
+    total: usize,
 }
 
 /// The per-user bench store, opened for reading on behalf of one project:
@@ -125,17 +129,6 @@ fn mismatched(client: &super::remote::Client, asked: &str, answer: &wire::Answer
         "results server {}: a {asked} request was answered {kind}",
         client.shown()
     ))
-}
-
-fn require_prefix(value: &str, what: &str) -> Result<(), DevError> {
-    // A literal that cannot name a stored identifier gets an empty result.
-    // Empty CLI input is special because it would select every identifier.
-    if value.is_empty() {
-        return Err(DevError::Usage(format!(
-            "an empty {what} prefix would match every run; give at least one digit"
-        )));
-    }
-    Ok(())
 }
 
 fn check_snapshot(first: &store::Selection, next: &store::Selection) -> Result<(), String> {
@@ -548,8 +541,7 @@ impl BenchReader {
 
     /// Each side of a comparison: the completed runs of a clean tree whose
     /// commit starts with that side's prefix and pass the filters, newest
-    /// first and uncapped (pairs are formed before `--limit` applies).
-    /// All runs are read with their children for comparison evidence.
+    /// first per key. Only displayed keys load comparison evidence.
     pub(crate) fn compare_sides(
         &self,
         commit_a: &str,
@@ -560,10 +552,8 @@ impl BenchReader {
         require_prefix(commit_b, "commit")?;
         // The second side is pinned to the first's revision, so both see one
         // history of runs and marks.
-        let side = |commit: &str,
-                    pin: Option<&store::Selection>|
-         -> Result<(Vec<StoredRun>, store::Selection), DevError> {
-            let selection = self.select_at(
+        let side = |commit: &str, pin: Option<&store::Selection>| {
+            self.select_at(
                 &RunFilter {
                     commit_prefix: Some(commit.to_owned()),
                     with_result: true,
@@ -571,22 +561,11 @@ impl BenchReader {
                     ..self.filter(filter)
                 },
                 pin,
-            )?;
-            // With children, every run: what the pairing key leaves out and
-            // a pair names (each child's executable and page-cache
-            // preparation) lives on them, whatever the run's class. Loading
-            // one run at a time reuses the same revision-independent read
-            // for immutable runs on both backends.
-            let runs = self.load(&selection.uuids, true)?;
-            Ok((runs, selection))
+            )
         };
-        let (a, first) = side(commit_a, None)?;
-        let (b, _) = side(commit_b, Some(&first))?;
-        Ok(Comparison {
-            a,
-            b,
-            marks: first.marks,
-        })
+        let first = side(commit_a, None)?;
+        let second = side(commit_b, Some(&first))?;
+        selection::select(self, first, second.uuids, filter.limit)
     }
 }
 
@@ -618,6 +597,13 @@ fn bench_name<'m>(marks: &'m store::MarkView, run: &'m StoredRun) -> &'m str {
 /// discloses it.
 fn stored_as<'r>(marks: &store::MarkView, run: &'r StoredRun) -> Option<&'r str> {
     (bench_name(marks, run) != run.doc.bench).then_some(run.doc.bench.as_str())
+}
+
+fn display_bench(marks: &store::MarkView, run: &StoredRun) -> String {
+    match stored_as(marks, run) {
+        Some(stored) => format!("{} (as {stored})", bench_name(marks, run)),
+        None => run.doc.bench.clone(),
+    }
 }
 
 /// A hiding mark as the single view and `--compare` word it: `retired at

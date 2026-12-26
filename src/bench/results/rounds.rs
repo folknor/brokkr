@@ -12,6 +12,15 @@ use std::collections::BTreeMap;
 use super::{Listing, StoredRun, ms, result_wall, short_commit, timestamp};
 use brokkr_bench_store as store;
 
+fn benches(runs: &[&StoredRun], marks: &store::MarkView) -> String {
+    runs.iter()
+        .map(|run| super::display_bench(marks, run))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// The summary of the invocation `prefix` names, or why there is none.
 pub(crate) fn format_rounds(prefix: &str, listing: &Listing, metric: Option<&str>) -> String {
     let mut by_invocation: BTreeMap<&str, Vec<&StoredRun>> = BTreeMap::new();
@@ -37,7 +46,7 @@ pub(crate) fn format_rounds(prefix: &str, listing: &Listing, metric: Option<&str
             lines.push(format!(
                 "  {id}  {}  {}",
                 timestamp(started),
-                runs.first().map_or("", |r| r.doc.bench.as_str())
+                benches(runs, &listing.marks)
             ));
         }
         return lines.join("\n");
@@ -369,13 +378,10 @@ impl<'r> Cells<'r> {
             .map(|r| r.doc.started_unix_ms)
             .min()
             .unwrap_or(0);
-        let mut benches: Vec<&str> = runs.iter().map(|r| marks.name(&r.doc.bench)).collect();
-        benches.sort_unstable();
-        benches.dedup();
         let mut lines = vec![
             format!(
                 "invocation {id}: {} started {} on {}",
-                benches.join(", "),
+                benches(runs, marks),
                 timestamp(started),
                 runs[0].doc.hostname
             ),

@@ -279,6 +279,8 @@ impl HistoryDb {
         let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
 
         if let Some(cmd) = filter.command.as_ref().filter(|cmd| !cmd.is_empty()) {
+            // Accept SQLite's LIKE limit: an oversized escaped command filter
+            // is an exceptional interactive query and reports the error to its caller.
             params.push(Box::new(contains_pattern(cmd)));
             clauses.push(Substring::AsciiInsensitive(params.len()).argv_or_joined("command"));
         }
@@ -298,16 +300,15 @@ impl HistoryDb {
             clauses.push(format!("timestamp >= ?{}", params.len()));
         }
         if let Some(ref until) = filter.until {
-            params.push(Box::new(until.clone()));
-            // A bare date means "through the end of that day". Compared as a
-            // string against 'YYYY-MM-DD HH:MM:SS', '2026-03-05' sorts before
-            // every timestamp on the 5th, so `<=` would exclude the whole day;
-            // compare against the start of the next day instead.
-            if until.len() == 10 {
-                clauses.push(format!("timestamp < datetime(?{}, '+1 day')", params.len()));
+            // History stores whole seconds. The midnight after 9999-12-31
+            // is outside SQLite's date range.
+            let end = if until.len() == 10 {
+                format!("{until} 23:59:59")
             } else {
-                clauses.push(format!("timestamp <= ?{}", params.len()));
-            }
+                until.clone()
+            };
+            params.push(Box::new(end));
+            clauses.push(format!("timestamp <= ?{}", params.len()));
         }
         if let Some(slow_ms) = filter.slow_ms {
             params.push(Box::new(slow_ms));
@@ -1326,6 +1327,67 @@ mod tests {
     }
 
     #[test]
+    fn current_wal_requires_write_access_for_both_disk_constructors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = crate::test_scratch::SCRATCH.path("history", "readonly_wal");
+        drop(HistoryDb::open_recording_path(&path).unwrap());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        HistoryDb::open_query_path(&path).unwrap();
+        if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+            // A privileged account can still write mode 0444.
+            return;
+        }
+        for result in [
+            store::Writable::create(&path).map(Some),
+            store::Writable::existing(&path),
+        ] {
+            let Err(brokkr_sqlite::Error::Sqlite(error)) = result else {
+                panic!("expected a typed read-only failure");
+            };
+            assert_eq!(
+                error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::ReadOnly)
+            );
+        }
+        let Err(error) = HistoryDb::open_recording_path(&path) else {
+            panic!("recording opened a read-only store");
+        };
+        assert!(error.is_environmental());
+    }
+
+    #[test]
+    fn history_fifo_without_writer_is_rejected() {
+        const CHILD: &str = "BROKKR_HISTORY_FIFO_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let path = crate::test_scratch::SCRATCH.path("history", "fifo");
+            let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: name is a live, nul-terminated scratch pathname.
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            // SAFETY: this isolated process runs only this test.
+            unsafe { libc::alarm(10) };
+            assert!(matches!(
+                store::read_existing(&path),
+                Err(brokkr_sqlite::Error::Invalid(_))
+            ));
+            assert!(matches!(
+                store::Writable::existing(&path),
+                Err(brokkr_sqlite::Error::Invalid(_))
+            ));
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "history::tests::history_fifo_without_writer_is_rejected",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{status}");
+    }
+
+    #[test]
     fn migration_initialises_once_and_is_idempotent() {
         let writable = store::Writable::memory().unwrap();
         writable.migrate(SCHEMA, apply_schema).unwrap();
@@ -1625,6 +1687,16 @@ mod tests {
             .map(|e| e.command)
             .collect();
         assert_eq!(got, vec!["before"]);
+
+        insert_at(&db, "last", "9999-12-31 23:59:59");
+        let filter = HistoryFilter {
+            until: Some("9999-12-31".into()),
+            limit: 25,
+            ..Default::default()
+        };
+        let rows = db.query(&filter).unwrap();
+        assert_eq!(rows.len(), 4);
+        assert!(rows.iter().any(|row| row.command == "last"));
     }
 
     #[test]

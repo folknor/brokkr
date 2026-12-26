@@ -159,6 +159,7 @@ impl Receipt {
         }
         for (font, (path, optional)) in self.fonts.iter().zip(arguments) {
             // A path that is not UTF-8 cannot be named in the receipt.
+            // Fail closed for non-UTF-8 paths. Lossy text could attest a different font.
             if path.to_str() != Some(font.path.as_str()) || font.optional != optional {
                 return Err(format!("receipt font '{}' is out of order", font.path));
             }

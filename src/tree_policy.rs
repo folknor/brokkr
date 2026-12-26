@@ -193,15 +193,16 @@ impl Drop for Reservation {
     }
 }
 
-/// Whether `checkout` is a directory a live edit of this process holds, by
-/// identity, with the path as given as a fallback. Worktree retention skips
+/// Whether a live edit of this process holds `checkout`, by identity, or a
+/// path in it as given: a `--commit` run from a repository subdirectory
+/// edits its build directory inside the checkout. Worktree retention skips
 /// these.
 pub(crate) fn is_reserved(checkout: &Path) -> bool {
     use std::os::unix::fs::MetadataExt as _;
     let id = std::fs::metadata(checkout).ok().map(|m| (m.dev(), m.ino()));
     table()
         .iter()
-        .any(|entry| entry.path == checkout || id.is_some_and(|id| entry.ids[0] == id))
+        .any(|entry| entry.path.starts_with(checkout) || id.is_some_and(|id| entry.ids[0] == id))
 }
 
 /// Recover interrupted Cargo config edits in a checkout brokkr is about to
@@ -448,6 +449,9 @@ mod tests {
         let edit = lock.edit_tree(console, &dir, &pin_policy()).unwrap();
         assert!(!pin.exists());
         assert!(is_reserved(&dir));
+        // Retention asks about the checkout around a nested build directory.
+        assert!(is_reserved(dir.parent().unwrap()));
+        assert!(!is_reserved(&dir.join("inside")));
         drop(edit);
         assert_eq!(std::fs::read_to_string(&pin).unwrap(), "pinned");
         assert!(!is_reserved(&dir));

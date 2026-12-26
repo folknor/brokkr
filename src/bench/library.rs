@@ -16,9 +16,24 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use super::{lua, registry};
 use crate::error::DevError;
+
+/// One snapshot per configured directory, including failures for suites
+/// that continue after an error. Real preparation stops at the first error.
+pub(super) type Libraries = BTreeMap<PathBuf, Result<Arc<Library>, Arc<DevError>>>;
+
+pub(super) fn snapshot(
+    libraries: &mut Libraries,
+    dir: &Path,
+) -> Result<Arc<Library>, Arc<DevError>> {
+    libraries
+        .entry(dir.to_owned())
+        .or_insert_with(|| Library::read(dir).map(Arc::new).map_err(Arc::new))
+        .clone()
+}
 
 /// The library as one run sees it.
 pub(crate) struct Library {
@@ -264,6 +279,20 @@ fn collect(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn competitors_share_modules_until_the_next_invocation() {
+        let root = crate::test_scratch::SCRATCH.dir("bench_library", "snapshot");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut libraries = Libraries::new();
+        let first = snapshot(&mut libraries, &root).unwrap();
+        std::fs::write(root.join("late.lua"), b"return {}").unwrap();
+        let second = snapshot(&mut libraries, &root).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(!second.modules.contains_key("late"));
+        let fresh = snapshot(&mut Libraries::new(), &root).unwrap();
+        assert!(fresh.modules.contains_key("late"));
+    }
 
     #[test]
     fn every_lua_file_with_a_module_name_is_a_module_and_nothing_else_is() {

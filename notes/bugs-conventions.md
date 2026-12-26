@@ -33,71 +33,6 @@ This extends beyond the fixer. A textlint rule forbidding the stripped token in 
 
 Separate the checkout used as convention input from the temporary Cargo view. Plan repairs against the original names under the hold, before publishing derived files, and regenerate derived files from the repaired input. Keep recovery's refusal to discard a changed copy. Test both policies with an assertion on the final file bytes, sidecars and a second lock acquisition, in addition to the gate result.
 
-## CNV-006 - Manifest sorting drops entire classes of declarations
-
-Reported from: conventions.
-
-**Medium.** `docs/commands/check.md` describes full dependency sections as their own sorting group, and the conventions table requires alphabetical dependency keys within blank-line groups. `check_sorted_table` in `src/manifest.rs` calls `dependency_groups(table, false)`. That function skips every `Item::Table` before considering whether it is dotted. Both examples below pass the ordering loop with zero keys:
-
-```toml
-[dependencies]
-zebra.workspace = true
-alpha.workspace = true
-```
-
-```toml
-[dependencies.zebra]
-version = "1"
-[dependencies.alpha]
-version = "1"
-```
-
-The first form is especially relevant in a workspace. Dotted assignments can also sit between ordinary values, where dropping the key drops its leading blank-line boundary too. The existing test for a full section following inline declarations only establishes that those two sequences are independent.
-
-Retain dotted assignments in their physical group and give explicit section headers a separate ordered sequence. Check inversions within each, mixed forms and resets across blank lines. Preserve the existing exemption across the two sequences.
-
-## CNV-007 - The TOML section gate reads data as headers
-
-Reported from: conventions.
-
-**Medium.** `in_toml_section` promises to use the last section header. `FileText::new` in `src/textlint/matcher.rs` calls `toml_section(line.trim())` independently on every physical line. The helper recognizes quotes within a candidate header but carries no state from earlier lines.
-
-```toml
-[package]
-description = """
-[dependencies]
-"""
-forbidden = true
-```
-
-A rule for `package` misses the last line and a rule for `dependencies` can flag it. There is only one table. Likewise a nested array element on its own line can look like a header. The incorrect state lasts until another recognized header. Preserve the textual key spelling and partial-snippet support while tracking multiline strings and unfinished values. Test both directions, including a literal multiline string.
-
-## CNV-008 - The table_row_only filter is a pipe-prefix test
-
-Reported from: conventions.
-
-The adjacent `table_row_only` filter is simply `trim_start().starts_with('|')`. It accepts a line of a fenced shell example beginning with a pipe and misses data rows such as `a | forbidden` under a Markdown table header and delimiter with optional outer pipes. The documentation promises Markdown table rows. Align the predicate and the stated scope, accounting for existing users of the prefix behavior.
-
-## CNV-009 - A bad dependency selector conceals other audit findings
-
-Reported from: conventions.
-
-**Medium.** The audit section of `docs/commands/check.md` explicitly lists every invalid name, dead glob, invalid exception and root outside its sweep. In `src/dependency_rules.rs`, `WorkspacePackages::resolve` collects selector errors but throws away the valid candidates whenever there is any error. `resolve_scoped` uses `?` before comparing candidates with the sweep. `selector_findings` consequently cannot emit both categories for one rule.
-
-In a workspace with `app` and `db`, use a sweep selecting only `app` and a rule with `from = ["db", "missing"]`, that sweep and a forbidden package. Audit reports the missing name. The independent finding that `db` is outside the sweep appears only after the first correction. The same happens with a dead `from_paths` sibling.
-
-Return the resolved subset and diagnostics together, apply valid exclusions, check the remaining known roots, then let the phase refuse invalid jobs and the audit print all errors. Combine the existing outside-sweep and mixed-invalid-selector tests.
-
-## CNV-010 - One malformed manifest can erase the promised per-file report
-
-Reported from: conventions.
-
-**Medium.** The manifest contract says a parse failure yields one `unparseable` violation and allows other manifests to be judged. `scan_report` accumulates that finding locally, then uses `?` on both `check_document` and `check_adapter_group`. Either can discard the whole vector.
-
-For example, enable an adapter group, keep its marked workspace root valid, and introduce a TOML syntax error in the only manifest declaring a package in `forbidden_in`. The package disappears from `manifests`. The subsequent name validation returns a config error saying no scanned manifest declares it. The operator gets neither the file's parse error nor any sort violations already found elsewhere. A malformed selected workspace root plus a member inheriting an aligned dependency likewise becomes a missing-workspace error in `resolved_dep_version`.
-
-Keep file findings and incomplete cross-file checks in one report, following the textlint phase's treatment of classifier failures. A failed parse is insufficient evidence that a package or marker was removed. Test that both the malformed file and an independent finding survive.
-
 ## CNV-011 - Filtering one Cargo value changes unrelated CRLF values
 
 Reported from: conventions.
@@ -106,37 +41,11 @@ Reported from: conventions.
 
 Use a CRLF config with a matching single-line `build.rustflags` and a separate, unmatched multiline `target.'cfg(unix)'.rustflags` array. The newlines inside the second array become LF in the installed copy. The original is normally restored byte-for-byte. This discrepancy matters during the hold, including to checks that inspect the temporary config. Apply replacements to the matched value spans in the original bytes and verify the other slices unchanged.
 
-## CNV-012 - Script diagnostics suppress some error blocks
-
-Reported from: conventions.
-
-**Lower impact.** The script diagnostics table promises every column-zero error block and a count of suppressed warnings. `append_script_failure` and `append_rustc_errors` in `src/check_cmd/conventions.rs` filter again by `BlockKind::Finding`. With a failing sentinel and these three lines on one stream:
-
-```text
-error: first failure
-error: could not compile helper because the input file was missing
-  additional context from the script
-```
-
-The first error selects the rustc view. `src/rustc_text.rs::is_failure_summary` drops the second block and its context solely on the prefix `could not compile `. A lone second block would instead get the opaque fallback. Warning tallies and status blocks are excluded from the count too. Either preserve all declared blocks for this view or specify the extra filtering. Compiler accounting has a different reason to discard summaries.
-
-## CNV-013 - Script-check notes retain terminal escape payloads
-
-Reported from: conventions.
-
-Separately, `src/script_check.rs::render_note` removes CSI sequences but consumes only the introducer for other escape families. A note carrying an OSC 8 hyperlink (ESC, `]8;;https://example.org`, BEL, visible label, closing OSC) prints the control payload including the URL and delimiters as text. That can displace the actual disclosure beyond the 240-character cut. The note contract says terminal escapes are stripped. Test OSC terminated by BEL and by ESC plus backslash, alongside the existing CSI cases.
-
 ## CNV-014 - The promised source nesting limit is not enforced
 
 Reported from: conventions.
 
 The test-code section promises a source nesting limit and the module documentation of `src/test_code/facts.rs` says the graph checks token nesting before parsing. `Sources::analyze` and `facts::analyze` explicitly say the pre-scan was removed after it rejected an ordinary wide match arm. The enforced limits are source bytes, paths, edge visits and analysis bytes. Deeply nested token groups can reach recursive `macro_tokens_in` without any depth check. A selected standalone source also goes through this path even if Cargo never compiles it. Correct the stale promise. If a bounded failure is required, measure actual depth or isolate the parser, preserving the wide-arm case.
-
-## CNV-015 - Multiline textlint excerpts trim the whole line once per match
-
-Reported from: conventions.
-
-`span_excerpt` in `src/textlint/matcher.rs` caps copied characters, but it trims the entire line anew for each reported multiline match. A line with 3 MiB of leading spaces and 20,000 consecutive `x` characters, matched by multiline `x`, stays under both source and finding limits. It induces about 59 GiB of repeated whitespace inspection. The one-second repeat-search clock deliberately excludes reporting. Cache trim offsets once per physical line and reuse them when producing excerpts. The source and regex limits alone do not bound this cost.
 
 ## CNV-016 - Gremlin findings use far more memory than the input limit suggests
 
@@ -205,3 +114,15 @@ file that later reuses the inode number is then refused by `--fix-gremlins`
 until the backup is deleted by hand. The error names the original path. Only
 `--fix-gremlins` looks for interrupted repairs, so a plain check never says
 that one is pending.
+
+## CNV-023 - The adapter group misses a marker above a dotted assignment
+
+Reported from: a reconciler working on the manifest gate.
+
+`[manifest.adapter_group]` cannot see a marker comment or a blank line directly
+above a dotted assignment such as `foo.workspace = true`, because
+`dependency_groups` in `src/manifest.rs` reads the wrong decoration there for
+the adapter lookup. The sort check now reads the leading whitespace from the
+final key component. Reading the marker the same way could change what an
+existing config matches, so establish whether any project would be affected
+before changing it, and document the limit if it stays.

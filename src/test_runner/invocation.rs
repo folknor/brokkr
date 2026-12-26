@@ -185,6 +185,13 @@ impl LibtestArgs {
         libtest_args(args).any(LibtestArg::ignored_mode)
     }
 
+    /// Whether a literal filter must follow libtest's separator to avoid
+    /// being read as an option. Other names lead the options, the position a
+    /// custom harness without separator support also accepts.
+    pub(crate) fn needs_separator(filter: &str) -> bool {
+        filter.starts_with('-')
+    }
+
     /// The prepared test name replaces the positional filters for an exact
     /// isolated run. Keep whole options, including their original operands.
     pub(crate) fn isolated_options(args: &[String]) -> Result<(Vec<&str>, bool), DevError> {

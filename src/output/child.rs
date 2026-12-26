@@ -25,7 +25,7 @@ pub use crate::cargo_env::SpawnProfile;
 use crate::error::{DevError, WaitFailure};
 use crate::lockfile::{ChildRegistration, LockGuard};
 use crate::process::{
-    child_wait,
+    child_wait::{self, leader_exited},
     pipe_capture::{self, PipeRead},
 };
 use crate::shutdown::ChildIsolation;
@@ -1710,35 +1710,6 @@ enum Grace {
         error: std::io::Error,
         observed_child: bool,
     },
-}
-
-/// Whether the child `pid` has exited, observed with `WNOWAIT` so it stays
-/// an unreaped zombie for the caller's later `wait`. `Err` means its state
-/// could not be read. Preserve the syscall error for the caller's ending.
-fn leader_exited(pid: u32) -> std::io::Result<bool> {
-    let id = libc::id_t::from(pid);
-    loop {
-        // SAFETY: an all-zero siginfo_t is a valid value; waitid writes into it.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        // SAFETY: `info` is a valid, writable siginfo_t for the call.
-        let ret = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                id,
-                &raw mut info,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            )
-        };
-        if ret == 0 {
-            // SAFETY: waitid succeeded, so si_pid is initialised (zero when
-            // WNOHANG found no state change).
-            return Ok(unsafe { info.si_pid() } != 0);
-        }
-        let error = std::io::Error::last_os_error();
-        if error.kind() != std::io::ErrorKind::Interrupted {
-            return Err(error);
-        }
-    }
 }
 
 /// Spawn a subprocess with captured stdio, returning the `Child` handle.

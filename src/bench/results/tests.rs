@@ -163,8 +163,8 @@ fn single(reader: &BenchReader, uuid: &str) -> String {
     format_single(&lookup.runs[0], &lookup.marks, 10)
 }
 
-fn compare(c: &super::Comparison, a: &str, b: &str, limit: usize) -> String {
-    format_compare(a, b, c, 10, limit)
+fn compare(c: &super::Comparison, a: &str, b: &str) -> String {
+    format_compare(a, b, c, 10)
 }
 
 fn benches(runs: &[super::StoredRun]) -> Vec<(String, i64)> {
@@ -211,6 +211,10 @@ fn a_read_only_open_creates_nothing_and_refuses_what_a_writer_refuses() {
     std::fs::write(&empty, b"").unwrap();
     let store = Store::open_read_only(&empty).unwrap().unwrap();
     assert!(!store.has_runs("pbfhogg").unwrap());
+    let empty_reader = BenchReader::at(&empty, "pbfhogg").unwrap().unwrap();
+    let comparison = empty_reader.compare_sides("a", "b", &filter()).unwrap();
+    assert_eq!(compare(&comparison, "a", "b"), "(no results)");
+    assert!(empty_reader.lookup("", &filter()).is_err());
 }
 
 #[test]
@@ -648,7 +652,7 @@ fn compare_pairs_the_latest_result_per_key_and_names_what_the_key_leaves_out() {
         2,
         "dirty and failed runs never stand for a commit"
     );
-    let out = compare(&c, "aaaa", "bbbb", 20);
+    let out = compare(&c, "aaaa", "bbbb");
     assert!(out.contains("1.000 ms  0.900 ms  -10.0%"), "{out}");
     assert!(
         out.contains("config differs: datasets.denmark.bbox \"1,2,3,4\" -> \"1,2,3,5\""),
@@ -670,7 +674,19 @@ fn compare_pairs_the_latest_result_per_key_and_names_what_the_key_leaves_out() {
         "{out}"
     );
 
-    let capped = compare(&c, "aaaa", "bbbb", 1);
+    let capped = reader
+        .compare_sides(
+            "aaaa",
+            "bbbb",
+            &BenchFilter {
+                limit: 1,
+                ..filter()
+            },
+        )
+        .unwrap();
+    assert_eq!(capped.rows.len(), 1);
+    assert!(capped.a.len() + capped.b.len() <= 2);
+    let capped = compare(&capped, "aaaa", "bbbb");
     assert!(
         capped.contains("(2 more pairs not shown - raise --limit)"),
         "{capped}"
@@ -739,7 +755,7 @@ fn captures_render_per_stage_and_compare_by_stage() {
         c.b.iter().all(|r| r.children_loaded),
         "a timing run too: its children's executables and page-cache preparations are named"
     );
-    let out = compare(&c, "a", "b", 20);
+    let out = compare(&c, "a", "b");
     assert!(out.contains("hotpath decode #1"), "{out}");
     assert!(
         out.contains("hotpath captures unpaired: write #1 on A only"),
@@ -774,7 +790,10 @@ fn flag_additions_select_the_older_arm_even_when_placement_differs() {
     );
     let reader = reader(&path);
     let sides = reader.compare_sides("a", "b", &filter()).unwrap();
-    let out = compare(&sides, "a", "b", 20);
+    assert_eq!(sides.a.len(), 1);
+    assert_eq!(sides.b.len(), 1);
+    assert!(sides.rows[0].pointer.is_some());
+    let out = compare(&sides, "a", "b");
     assert!(out.contains("different env or build: A 1"), "{out}");
     let pointer = out.lines().find(|l| l.contains("older pair")).unwrap();
     assert!(pointer.contains("rustflags differ"), "{pointer}");
@@ -793,6 +812,7 @@ fn a_collapsed_arm_is_disclosed_and_an_equal_context_pair_pointed_at() {
     publish(
         &path,
         &[
+            with(run(5, "cat", 'a', 500, 1_500), "0"),
             with(run(1, "cat", 'a', 1_000, 1_000), "0"),
             with(run(2, "cat", 'a', 2_000, 1_100), "1"),
             with(run(3, "cat", 'b', 1_500, 1_200), "1"),
@@ -800,15 +820,16 @@ fn a_collapsed_arm_is_disclosed_and_an_equal_context_pair_pointed_at() {
         ],
     );
     let reader = reader(&path);
-    let out = compare(
-        &reader.compare_sides("a", "b", &filter()).unwrap(),
-        "a",
-        "b",
-        20,
+    let sides = reader.compare_sides("a", "b", &filter()).unwrap();
+    let (older_a, older_b) = sides.rows[0].pointer.as_ref().unwrap();
+    assert_eq!(
+        (older_a.doc.started_unix_ms, older_b.doc.started_unix_ms),
+        (2_000, 1_500)
     );
+    let out = compare(&sides, "a", "b");
     assert!(out.contains("env: FEATURE=1 vs 0"), "{out}");
     assert!(
-        out.contains("other runs under this key with a different env or build: A 1 (newest"),
+        out.contains("other runs under this key with a different env or build: A 2 (newest"),
         "{out}"
     );
     // The pair whose older run is newest among equal-context pairs: A run 1
@@ -835,7 +856,7 @@ fn a_collapsed_arm_is_disclosed_and_an_equal_context_pair_pointed_at() {
             },
         )
         .unwrap();
-    let out = compare(&filtered, "a", "b", 20);
+    let out = compare(&filtered, "a", "b");
     assert!(!out.contains("older pair"), "{out}");
     assert!(!out.contains("other runs"), "{out}");
 }
@@ -886,7 +907,6 @@ fn a_renamed_bench_lists_filters_and_pairs_as_its_new_name() {
         &reader.compare_sides("a", "b", &filter()).unwrap(),
         "a",
         "b",
-        20,
     );
     assert_eq!(
         out.lines().filter(|l| l.starts_with("concat")).count(),
@@ -941,12 +961,7 @@ fn a_retired_bench_is_hidden_until_asked_for_and_marked_when_shown() {
 
     let c = reader.compare_sides("a", "b", &filter()).unwrap();
     assert!(c.a.iter().chain(&c.b).all(|r| r.doc.bench == "cat"));
-    let out = compare(
-        &reader.compare_sides("a", "b", &hidden).unwrap(),
-        "a",
-        "b",
-        20,
-    );
+    let out = compare(&reader.compare_sides("a", "b", &hidden).unwrap(), "a", "b");
     assert!(
         out.contains("hidden on A, 00000000: retired at 2025-11-01 12:26:40 on bygg: replaced by cat (mark eeeeeeee)"),
         "{out}"
@@ -1104,9 +1119,26 @@ fn an_invocation_summary_pairs_rounds_and_names_what_is_missing() {
     }
     assert!(!out.contains(" ms"), "{out}");
 
+    evidence::open_store(&path)
+        .unwrap()
+        .mark(&brokkr_bench_store::MarkRequest {
+            uuid: "e".repeat(32),
+            project: "pbfhogg".into(),
+            at_unix_ms: 1_762_000_000_000,
+            hostname: "bygg".into(),
+            mark: brokkr_bench_store::Mark::Rename {
+                from: "vs".into(),
+                to: "duel".into(),
+            },
+        })
+        .unwrap();
+    let renamed = super::format_rounds("ab", &reader.invocation("ab").unwrap(), None);
+    assert_eq!(renamed.matches("duel (as vs)").count(), 1);
+
     let other = format!("{}{}", "ab", "1".repeat(30));
     publish(&path, &[rounds_cell(6, &other, 0, 0, 1_000)]);
     let out = super::format_rounds("ab", &reader.invocation("ab").unwrap(), None);
+    assert_eq!(out.matches("duel (as vs)").count(), 2);
     assert!(
         out.starts_with("2 --rounds invocations start with ab"),
         "{out}"

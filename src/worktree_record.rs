@@ -312,7 +312,7 @@ impl Store {
 /// watchdog may recover into one).
 ///
 /// Because skips can hold the count above `keep`, this reports the overage
-/// **every** run it persists, not once when a removal fails. A damper that has
+/// on every cut attempt that reaches retention, not once when a removal fails. A damper that has
 /// quietly stopped working is the original problem, and you should not learn
 /// about it from the volume filling up.
 pub fn enforce(
@@ -344,7 +344,7 @@ pub fn enforce(
         .collect();
 
     // Room for the one about to be cut. `keep` is at least 1 in practice
-    // (config maps 0 to the default), and saturating keeps 0 meaning "evict
+    // (config rejects 0), and saturating keeps 0 meaning "evict
     // every other one" rather than wrapping.
     let allowed = keep.saturating_sub(1);
     if existing.len() <= allowed {

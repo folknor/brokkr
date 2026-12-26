@@ -152,11 +152,23 @@ pub fn column_exists(conn: &Connection, table: &str, column: &str) -> rusqlite::
 const CONNECTION_FLAGS: OpenFlags =
     OpenFlags::SQLITE_OPEN_URI.union(OpenFlags::SQLITE_OPEN_NO_MUTEX);
 
-/// Absence means SQLite could not open the file and metadata confirms it is
-/// missing. Inspection and SQLite failures keep their original causes.
+/// Follow symlinks as SQLite does. Under stable names this keeps a FIFO
+/// from blocking in open(2), before SQLite's busy handler can run.
 fn open_existing(path: &Path, access: OpenFlags) -> Result<Option<Connection>, Error> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            return Err(Error::Invalid(format!(
+                "expected a regular SQLite file at {}",
+                brokkr_paths::path(path)
+            )));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(Error::Inaccessible(path.to_owned(), source)),
+    }
     match Connection::open_with_flags(path, CONNECTION_FLAGS | access) {
         Ok(conn) => Ok(Some(configure(conn)?)),
+        // The file may have disappeared between inspection and open.
         Err(error) => match std::fs::metadata(path) {
             Err(missing) if missing.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(source) => Err(Error::Inaccessible(path.to_owned(), source)),
@@ -188,11 +200,24 @@ pub struct Writable(Connection);
 
 impl Writable {
     pub fn create(path: &Path) -> Result<Self, Error> {
-        Ok(Self(configure(Connection::open(path)?)?))
+        Self::disk(configure(Connection::open(path)?)?)
     }
 
     pub fn existing(path: &Path) -> Result<Option<Self>, Error> {
-        Ok(open_existing(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?.map(Self))
+        open_existing(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?
+            .map(Self::disk)
+            .transpose()
+    }
+
+    fn disk(conn: Connection) -> Result<Self, Error> {
+        // The Unix VFS can retry a failed read-write open as read-only.
+        if conn.is_readonly("main")? {
+            return Err(Error::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY),
+                Some("SQLite opened the main database read-only".into()),
+            )));
+        }
+        Ok(Self(conn))
     }
 
     pub fn memory() -> Result<Self, Error> {

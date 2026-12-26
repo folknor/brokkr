@@ -170,6 +170,14 @@ impl CargoLine<'_> {
     }
 }
 
+fn span_site(span: &serde_json::Value) -> Option<crate::diagnostic::Site> {
+    Some(crate::diagnostic::Site {
+        file: span.get("file_name")?.as_str()?.into(),
+        line: span.get("line_start").and_then(serde_json::Value::as_u64),
+        column: span.get("column_start").and_then(serde_json::Value::as_u64),
+    })
+}
+
 #[allow(clippy::too_many_lines)] // Keep the compiler-message projection together.
 fn project_diagnostic(
     console: &ConsoleSession,
@@ -245,21 +253,7 @@ fn project_diagnostic(
                 .find(|s| s.get("is_primary") == Some(&serde_json::Value::Bool(true)))
         });
 
-    let site = match primary_span {
-        Some(span) => (
-            span.get("file_name")
-                .and_then(|v| v.as_str())
-                .map(std::path::PathBuf::from),
-            span.get("line_start").and_then(serde_json::Value::as_u64),
-            span.get("column_start").and_then(serde_json::Value::as_u64),
-        ),
-        None => (None, None, None),
-    };
-    let site = site.0.map(|file| crate::diagnostic::Site {
-        file,
-        line: site.1,
-        column: site.2,
-    });
+    let site = primary_span.and_then(span_site);
     let primary_label = primary_span.and_then(|span| {
         span.get("label")
             .and_then(|v| v.as_str())
@@ -322,6 +316,11 @@ fn project_diagnostic(
     };
     let mut diagnostic = Diagnostic::new(level, code, message.to_owned());
     diagnostic.site = site;
+    diagnostic.calls =
+        std::iter::successors(primary_span, |span| span.get("expansion")?.get("span"))
+            .skip(1)
+            .filter_map(span_site)
+            .collect();
     diagnostic.detail = detail;
     diagnostic.package_id = message_record.package_id.map(str::to_owned);
     diagnostic.stale_hint = stale_hint;
@@ -770,6 +769,43 @@ mod tests {
         format!(
             r#"{{"reason":"compiler-message","message":{{"rendered":"rendered text","level":"{level}","code":{{"code":"{code}"}},"message":"{message}","spans":[{{"file_name":"{file}","line_start":{line},"column_start":5,"line_end":{line},"column_end":10,"is_primary":true}}],"children":[{{"level":"help","message":"try this","spans":[]}}]}}}}"#
         )
+    }
+
+    #[test]
+    fn expanded_message_renders_one_tagged_line_and_keeps_its_identity() {
+        let console = &crate::output::ConsoleSession::new();
+        let input = serde_json::json!({
+            "reason": "compiler-message",
+            "message": {
+                "level": "error", "message": "first\r\nsecond\nthird\rlast",
+                "spans": [{
+                    "is_primary": true, "file_name": "/rust/library/core/macros.rs",
+                    "line_start": 45, "column_start": 24,
+                    "expansion": {"span": {
+                        "file_name": "../ws-other/lib.rs",
+                        "expansion": {"span": {
+                            "file_name": "src/main.rs", "line_start": 9, "column_start": 3
+                        }}
+                    }}
+                }]
+            }
+        });
+        let mut events = parse_cargo_diagnostics(console, &input.to_string());
+        let diagnostic = &mut events[0];
+        let key = diagnostic.key_as(Level::Error);
+        let owners = crate::diagnostic::OwnerIndex::from_metadata_at(
+            std::path::Path::new("/ws"),
+            std::path::Path::new("/ws"),
+            &Default::default(),
+            &Default::default(),
+        );
+        diagnostic.classify_owner(&owners);
+        assert_eq!(
+            format!("[consumer] {}\n", diagnostic.format_as(Level::Error)),
+            "[consumer] error src/main.rs:9:3 first second third last\n"
+        );
+        assert_eq!(diagnostic.key_as(Level::Error), key);
+        assert_eq!(diagnostic.message, "first\r\nsecond\nthird\rlast");
     }
 
     #[test]

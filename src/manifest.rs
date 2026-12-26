@@ -325,9 +325,6 @@ pub(crate) fn scan_report(
     validate_granularity(cfg)?;
 
     // Dead globs are audit findings, not refusals.
-    // The adapter group's own references below stay hard errors: they name
-    // packages and a marker, not paths, and a dead one silently disables the
-    // rule rather than guarding against a file that may come back.
     let included = tree
         .files()
         .iter()
@@ -356,6 +353,7 @@ pub(crate) fn scan_report(
         }
     }
 
+    let incomplete = scanned != manifests.len();
     let workspaces = (!cfg.version_align.is_empty() || cfg.adapter_group.is_some())
         .then(|| WorkspaceRoots::new(&manifests, |path| WorkspaceContext::read(tree, path)));
     for (rel, doc) in &manifests {
@@ -367,18 +365,27 @@ pub(crate) fn scan_report(
                 .and_then(|roots| roots.find(rel))
                 .and_then(workspace_dependencies)
         };
-        check_document(
+        if let Err(error) = check_document(
             rel,
             doc,
             cfg,
             selectors.shape_exclude.matches(rel),
             workspace_deps,
             &mut out,
-        )?;
+        ) {
+            if !incomplete {
+                return Err(error);
+            }
+            out.push(ManifestViolation {
+                file: rel.clone(),
+                rule: "version-align",
+                message: format!("check incomplete: {error}"),
+            });
+        }
     }
     // Adapter groups are declared in workspace roots and checked in members.
     if let (Some(ag), Some(workspaces)) = (&cfg.adapter_group, &workspaces) {
-        check_adapter_group(&manifests, workspaces, ag, &mut out)?;
+        check_adapter_group(&manifests, workspaces, ag, incomplete, &mut out)?;
     }
     Ok(ManifestScan {
         violations: out,
@@ -521,6 +528,7 @@ fn check_adapter_group(
     manifests: &[(PathBuf, DocumentMut)],
     workspaces: &WorkspaceRoots<'_>,
     ag: &AdapterGroup,
+    incomplete: bool,
     out: &mut Vec<ManifestViolation>,
 ) -> Result<(), DevError> {
     let mut groups = BTreeMap::new();
@@ -543,38 +551,23 @@ fn check_adapter_group(
                 })
                 .collect();
             if packages.is_empty() {
-                return Err(DevError::Config(format!(
+                let message = format!(
                     "[manifest.adapter_group].marker {:?} matched a group with no dependencies",
                     ag.marker
-                )));
+                );
+                if !incomplete {
+                    return Err(DevError::Config(message));
+                }
+                out.push(ManifestViolation {
+                    file: root.to_path_buf(),
+                    rule: "adapter-group",
+                    message,
+                });
+                continue;
             }
             groups.insert(root, (deps, packages));
         }
     }
-    if !has_workspace_deps {
-        return Err(DevError::Config(
-            "[manifest.adapter_group] has no scanned [workspace.dependencies] table".into(),
-        ));
-    }
-    if groups.is_empty() {
-        return Err(DevError::Config(format!(
-            "[manifest.adapter_group].marker {:?} matches no comment-labelled group in [workspace.dependencies]",
-            ag.marker
-        )));
-    }
-
-    let package_names: BTreeSet<&str> = manifests
-        .iter()
-        .filter_map(|(_, doc)| package_name(doc))
-        .collect();
-    for name in &ag.forbidden_in {
-        if !package_names.contains(name.as_str()) {
-            return Err(DevError::Config(format!(
-                "[manifest.adapter_group].forbidden_in names {name:?}, but no scanned manifest declares that package"
-            )));
-        }
-    }
-
     for (rel, doc) in manifests {
         let Some(name) = package_name(doc) else {
             continue;
@@ -600,6 +593,34 @@ fn check_adapter_group(
             });
         }
     }
+    // Only a complete scan can prove the marker or a package is absent.
+    if incomplete {
+        return Ok(());
+    }
+    if !has_workspace_deps {
+        return Err(DevError::Config(
+            "[manifest.adapter_group] has no scanned [workspace.dependencies] table".into(),
+        ));
+    }
+    if groups.is_empty() {
+        return Err(DevError::Config(format!(
+            "[manifest.adapter_group].marker {:?} matches no comment-labelled group in [workspace.dependencies]",
+            ag.marker
+        )));
+    }
+
+    let package_names: BTreeSet<&str> = manifests
+        .iter()
+        .filter_map(|(_, doc)| package_name(doc))
+        .collect();
+    for name in &ag.forbidden_in {
+        if !package_names.contains(name.as_str()) {
+            return Err(DevError::Config(format!(
+                "[manifest.adapter_group].forbidden_in names {name:?}, but no scanned manifest declares that package"
+            )));
+        }
+    }
+
     Ok(())
 }
 
@@ -649,7 +670,7 @@ fn effective_package_name(
 fn labelled_group(table: &dyn TableLike, marker: &str) -> Option<DepGroup> {
     // The configured marker is a substring. Keep the first match so broad
     // legacy markers still select the same group within a workspace.
-    dependency_groups(table, true)
+    dependency_groups(table, Grouping::Adapter)
         .into_iter()
         .find(|group| group.labels.iter().any(|label| label.contains(marker)))
 }
@@ -669,16 +690,19 @@ fn check_document(
     if cfg.cargo_machete_ignored_declared {
         check_cargo_machete(rel, doc, out);
     }
-    if !cfg.version_align.is_empty() {
-        check_version_align(rel, doc, &cfg.version_align, workspace_deps, out)?;
-    }
+    // Finish independent checks even if inheritance cannot be resolved.
+    let alignment = if cfg.version_align.is_empty() {
+        Ok(())
+    } else {
+        check_version_align(rel, doc, &cfg.version_align, workspace_deps, out)
+    };
     // The section/target-shape checks (2-6) describe a crate's own structure,
     // which is moot for a cargo-fuzz stub (its own tiny standalone workspace) -
     // the hook exempts those, as does an explicit `shape_exclude` glob (a
     // placeholder crate whose layout is deliberately non-conventional but whose
     // deps still sort).
     if is_cargo_fuzz(doc) || shape_excluded {
-        return Ok(());
+        return alignment;
     }
     if !cfg.section_order.is_empty() {
         for (name, before) in order_violations(top_level_keys(doc), &cfg.section_order) {
@@ -705,7 +729,7 @@ fn check_document(
         check_lints_workspace(rel, doc, out);
     }
     check_bin_example_flags(rel, doc, cfg, out);
-    Ok(())
+    alignment
 }
 
 /// Project the first written Cargo comparator onto the requested granularity.
@@ -1022,7 +1046,10 @@ fn check_sorted_table(
     table: &dyn TableLike,
     out: &mut Vec<ManifestViolation>,
 ) {
-    for group in dependency_groups(table, false) {
+    for group in dependency_groups(table, Grouping::Assignments)
+        .into_iter()
+        .chain(dependency_groups(table, Grouping::Headers))
+    {
         // Compare case-insensitively, but report the original spelling.
         let mut prev: Option<(String, &str)> = None;
         for key in &group.keys {
@@ -1050,30 +1077,41 @@ struct DepGroup {
     keys: Vec<String>,
 }
 
-/// Segment a dependency table into blank-line-separated groups, reading key
-/// order and the comment/whitespace decorations `toml_edit` preserves. The one
-/// reader behind both `sort_dependencies` (order within a group) and
-/// `adapter_group` (find a group by its header comment).
-fn dependency_groups(table: &dyn TableLike, include_subtables: bool) -> Vec<DepGroup> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Grouping {
+    Assignments,
+    Headers,
+    Adapter,
+}
+
+// The parser stores the line prefix on the last component of a dotted
+// assignment. The first assignment introduces the dependency key.
+fn assignment_prefix<'a>(table: &'a dyn TableLike, key: &str, item: &'a Item) -> Option<&'a str> {
+    if let Some(fields) = item.as_table_like().filter(|t| t.is_dotted()) {
+        let (field, value) = fields.iter().next()?;
+        return assignment_prefix(fields, field, value);
+    }
+    table.key(key)?.leaf_decor().prefix()?.as_str()
+}
+
+/// Segment declarations once for both sorting and marker lookup.
+fn dependency_groups(table: &dyn TableLike, grouping: Grouping) -> Vec<DepGroup> {
     let mut groups: Vec<DepGroup> = Vec::new();
     let mut cur = DepGroup::default();
     for (key, item) in table.iter() {
-        // Sorting compares the inline declaration sequence. The adapter
-        // group also reads comments attached to full dependency table headers.
-        let prefix = if let Some(subtable) = item.as_table() {
-            if !include_subtables {
-                continue;
-            }
-            if subtable.is_dotted() {
-                table.key(key).and_then(|key| key.dotted_decor().prefix())
-            } else {
-                subtable.decor().prefix()
-            }
-        } else {
-            table.key(key).and_then(|key| key.leaf_decor().prefix())
-        };
-        let prefix = prefix.and_then(|p| p.as_str()).unwrap_or("");
-        let labelled_subtable = item.is_table()
+        let header = item.as_table().filter(|t| !t.is_dotted());
+        let prefix = match (grouping, header) {
+            (Grouping::Assignments, Some(_)) | (Grouping::Headers, None) => continue,
+            (_, Some(section)) => section.decor().prefix().and_then(|p| p.as_str()),
+            (Grouping::Adapter, None) if item.is_table() => table
+                .key(key)
+                .and_then(|key| key.dotted_decor().prefix())
+                .and_then(|p| p.as_str()),
+            (_, None) => assignment_prefix(table, key, item),
+        }
+        .unwrap_or("");
+        let labelled_subtable = grouping == Grouping::Adapter
+            && item.is_table()
             && prefix
                 .lines()
                 .any(|line| line.trim_start().starts_with('#'));
@@ -1163,6 +1201,38 @@ mod tests {
     }
 
     #[test]
+    fn broken_manifest_keeps_independent_and_incomplete_findings() {
+        let console = &crate::output::ConsoleSession::new();
+        let root = crate::scope::test_git_tree(console, "manifest", "partial_scan");
+        std::fs::write(root.join("Cargo.toml"), "[workspace").unwrap();
+        let member = root.join("member");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(
+            member.join("Cargo.toml"),
+            "[package]\nname = 'member'\n[dependencies]\nz.workspace = true\na = '1'\n",
+        )
+        .unwrap();
+        let cfg = ManifestConfig {
+            sort_dependencies: true,
+            version_align: vec![VersionAlign {
+                crates: vec!["z".into(), "a".into()],
+                granularity: "major".into(),
+            }],
+            adapter_group: Some(AdapterGroup {
+                marker: "Adapters".into(),
+                forbidden_in: vec!["missing".into()],
+            }),
+            ..ManifestConfig::default()
+        };
+        let tree = crate::scope::TreeSnapshot::load(console, &root).unwrap();
+        let findings = scan(&tree, &cfg).unwrap();
+        assert_eq!(findings.len(), 3, "{findings:?}");
+        for rule in ["unparseable", "sort-dependencies", "version-align"] {
+            assert!(findings.iter().any(|v| v.rule == rule), "{findings:?}");
+        }
+    }
+
+    #[test]
     fn unparseable_manifest_is_one_single_line_violation() {
         let err = "[dependencies\nfoo = 1"
             .parse::<DocumentMut>()
@@ -1171,6 +1241,20 @@ mod tests {
         let v = unparseable(PathBuf::from("t/Cargo.toml"), &err);
         assert_eq!(v.rule, "unparseable");
         assert!(!format_one(&v).contains('\n'), "{}", format_one(&v));
+    }
+
+    #[test]
+    fn assignments_and_headers_sort_independently_with_blank_line_resets() {
+        for body in [
+            "[dependencies]\nz.workspace = true\na.workspace = true\n",
+            "[dependencies]\nz = '1'\n# comment\na.workspace = true\n",
+            "[dependencies.z]\nversion = '1'\n[dependencies.a]\nversion = '1'\n",
+        ] {
+            assert_eq!(violations(body).len(), 1, "{body}");
+        }
+        let mixed = "[dependencies]\nz = '1'\n\nm.workspace = true\nn = '1'\n\
+                     [dependencies.b]\nversion = '1'\n\n[dependencies.a]\nversion = '1'\n";
+        assert!(violations(mixed).is_empty());
     }
 
     #[test]
@@ -1519,7 +1603,7 @@ ignored = ["ant", "ant_build", "metadata_dep"]
             .unwrap()
             .as_table()
             .unwrap();
-        let groups = dependency_groups(t, false);
+        let groups = dependency_groups(t, Grouping::Assignments);
         assert_eq!(groups.len(), 2);
         assert!(groups[1].labels.iter().any(|l| l == "Adapter dependencies"));
         assert_eq!(groups[1].keys, vec!["dydx-proto", "foo"]);
@@ -1620,7 +1704,8 @@ not-a-cargo-dependency = \"1\"\n";
         ];
         let mut out = Vec::new();
         if let Some(ag) = &cfg.adapter_group {
-            check_adapter_group(&manifests, &scanned_roots(&manifests), ag, &mut out).unwrap();
+            check_adapter_group(&manifests, &scanned_roots(&manifests), ag, false, &mut out)
+                .unwrap();
         }
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].rule, "adapter-group");
@@ -1649,10 +1734,39 @@ not-a-cargo-dependency = \"1\"\n";
             &manifests2,
             &scanned_roots(&manifests2),
             cfg.adapter_group.as_ref().unwrap(),
+            false,
             &mut out2,
         )
         .unwrap();
         assert!(out2.is_empty(), "{out2:?}");
+    }
+
+    #[test]
+    fn partial_scan_checks_known_packages_despite_a_missing_package() {
+        let manifests = [
+            (
+                PathBuf::from("Cargo.toml"),
+                "[workspace.dependencies]\n# Adapters\nfoo = '1'"
+                    .parse()
+                    .unwrap(),
+            ),
+            (
+                PathBuf::from("core/Cargo.toml"),
+                "[package]\nname = 'core'\n[dependencies]\nfoo = '1'"
+                    .parse()
+                    .unwrap(),
+            ),
+        ];
+        let ag = AdapterGroup {
+            marker: "Adapters".into(),
+            forbidden_in: vec!["missing".into(), "core".into()],
+        };
+        let roots = scanned_roots(&manifests);
+        let mut out = Vec::new();
+        check_adapter_group(&manifests, &roots, &ag, true, &mut out).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].rule, "adapter-group");
+        assert!(check_adapter_group(&manifests, &roots, &ag, false, &mut out).is_err());
     }
 
     #[test]
@@ -1668,8 +1782,14 @@ not-a-cargo-dependency = \"1\"\n";
             marker: "Adapter dependencies".into(),
             forbidden_in: Vec::new(),
         };
-        let err = check_adapter_group(&manifests, &scanned_roots(&manifests), &ag, &mut Vec::new())
-            .unwrap_err();
+        let err = check_adapter_group(
+            &manifests,
+            &scanned_roots(&manifests),
+            &ag,
+            false,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
         assert!(matches!(
             err,
             DevError::Config(message) if message.contains("matched a group with no dependencies")
@@ -1899,6 +2019,7 @@ alias = { workspace = true }
             &manifests,
             &scanned_roots(&manifests),
             cfg.adapter_group.as_ref().unwrap(),
+            false,
             &mut out,
         )
         .unwrap();

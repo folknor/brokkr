@@ -655,7 +655,7 @@ mod tests {
         let functions: Vec<HotpathFunction> = (0..n)
             .map(|i| HotpathFunction {
                 section: "timing".to_string(),
-                description: Some("wall clock".to_string()),
+                description: Some("wall clock".into()),
                 ordinal: i as i64,
                 name: format!("fn_{i}"),
                 calls: Some((i + 1) as i64),
@@ -736,7 +736,7 @@ mod tests {
     fn make_diff_fn(name: &str, total: &str) -> HotpathFunction {
         HotpathFunction {
             section: "timing".to_string(),
-            description: Some("wall clock".to_string()),
+            description: Some("wall clock".into()),
             ordinal: 0,
             name: name.to_string(),
             calls: None,
@@ -903,7 +903,7 @@ mod tests {
         let mut fn_a = make_diff_fn("f", "1 ms");
         fn_a.description = None;
         let mut fn_b = make_diff_fn("f", "1 ms");
-        fn_b.description = Some("fallback desc".to_string());
+        fn_b.description = Some("fallback desc".into());
         let data_a = vec![fn_a];
         let data_b = vec![fn_b];
         let refs_a: Vec<&HotpathFunction> = data_a.iter().collect();
@@ -997,7 +997,7 @@ mod tests {
         let long_name = format!("bad\n\x1b{}\u{754c}tail", "a".repeat(71));
         let long_value = "v".repeat(MAX_CELL_BYTES * 2);
         let mut data = make_timing_data(1);
-        data.functions[0].description = Some(long_value.clone());
+        data.functions[0].description = Some(long_value.clone().into());
         data.functions[0].calls = None;
         data.functions[0].avg = None;
         data.functions[0].total = Some(Quantity::DisplayText("1.2ms".to_owned()));

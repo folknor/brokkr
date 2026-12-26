@@ -354,10 +354,10 @@ sweeps = ["timing"]
 ```
 
 The profile reaches every cargo run that compiles the sweep: clippy, the
-test-phase pre-build, the test run, the process-isolated per-test
-invocations, and the coverage enumeration. `BROKKR_TEST_BIN_DIR` points at
-the matching `target/` subdirectory, so a test that spawns its just-rebuilt
-binary finds the one this sweep built.
+test-phase pre-build, the test run and the coverage enumeration. The
+process-isolated lane executes the binaries that pre-build produced.
+`BROKKR_TEST_BIN_DIR` points at the matching `target/` subdirectory, so a
+test that spawns its just-rebuilt binary finds the one this sweep built.
 
 Unlike `curated` and `test_exclude_packages`, the profile is part of the
 build shape. `cfg(debug_assertions)` decides which code exists, so a dev and
@@ -416,11 +416,10 @@ parallel = {}
 ```
 
 Like `profile`, the triple reaches every cargo run of the sweep as
-`--target`: clippy, rustdoc, the pre-builds, the test run, process-isolated
-runs, nextest and the coverage enumeration. It is build shape, so a host and
-a musl sweep of the same features never dedupe in clippy and keep separate
-coverage universes. `BROKKR_TEST_BIN_DIR` points at
-`TARGET_DIR/TRIPLE/PROFILE`.
+`--target`: clippy, rustdoc, the pre-builds, the test run, nextest and the
+coverage enumeration. It is build shape, so a host and a musl sweep of the
+same features never dedupe in clippy and keep separate coverage universes.
+`BROKKR_TEST_BIN_DIR` points at `TARGET_DIR/TRIPLE/PROFILE`.
 
 A triple may open with `{host_arch}` in place of its architecture, naming
 the host's own member of a target family:
@@ -842,10 +841,10 @@ one.
 > across at least two runs after the store has warmed, or a single sample
 > can read as a regression when it is only warm-up.
 
-When several binaries each claim the whole budget, they can't have
-overlapped. brokkr prints that case as a warning on an otherwise green run,
-and the full `claims N-M` plan line is in the run log (`.brokkr/check-logs/`,
-see `brokkr man check`).
+The run log records the smallest and largest grants as `claims N-M`
+(see `brokkr man check`). A budget of one runs binaries in sequence.
+Larger budgets allow overlap, but the grants alone cannot tell you whether
+two binaries ran at the same time.
 
 ### Default budget
 
@@ -1311,18 +1310,19 @@ sibling `only` hides a dead one from that refusal. More is in
 
 ### isolation
 
-`isolation = "process"` on a profile runs each of its tests in its own
-`cargo test ... -- --exact NAME` process. `--test-threads=1` serializes
+`isolation = "process"` on a profile runs each of its tests in a process of
+its own. brokkr builds the sweep once, then executes the prebuilt test binary
+directly for each selected test, as `BINARY NAME --exact --test-threads=1`
+under the environment cargo would give it. `--test-threads=1` serializes
 tests inside one process per test binary, but it doesn't isolate them. Tests
 touching process-global state, such as a global logger, need the
 fresh-process guarantee that CI's nextest gives.
 
-brokkr reuses the sweep's selection argv verbatim per test, so the build
-fingerprint is identical and cargo provides the test env. The cost is one
-cargo spawn per test, sized for a serial family of a dozen tests, not
-thousands. Process isolation requires `test_threads` unset or 1, never runs
-doctests, and merges through `extends`. brokkr rejects `brokkr check -- ...`
-extra args on an isolated sweep.
+The cost is one process per test, one at a time, so size it for a serial
+family of a dozen tests, not thousands. Process isolation requires
+`test_threads` unset or 1, never runs doctests, and merges through
+`extends`. Name filters and libtest options forwarded with
+`brokkr check -- ...` apply, as `brokkr man test-lanes` describes.
 
 ### test_threads
 

@@ -359,6 +359,11 @@ a Cargo record it can't decode as an error naming its stdout line number and
 the parser's reason, without echoing the line, so a failure is never silent
 even for a deeply nested macro backtrace.
 
+brokkr replaces line breaks in the diagnostic with spaces. When a macro
+expands outside the workspace, clippy and rustdoc show the nearest call in
+the workspace if the expansion chain names one. Otherwise they show the
+primary span.
+
 A failed nextest pre-build prints the rendered compiler errors instead, with
 their notes and help, and omits that build's warning-level messages. The
 one-line form keeps a thirty-error run readable; a gate that turns into a
@@ -930,9 +935,9 @@ check; it's off by default. It parses each `Cargo.toml` matching
 configured manifest conventions.
 
 When `sort_dependencies` is enabled, dependency keys must be sorted within
-each blank-line group. `[dependencies.NAME]` dotted sections, which TOML
-forces after the inline table, are their own group and never ordered against
-it.
+each blank-line group. Sort dotted assignments like `serde.workspace = true`
+alongside ordinary assignments. Sort full headers like `[dependencies.serde]`
+separately, with the same blank-line rule.
 
 `shape_exclude` globs excuse a manifest from the structural checks only,
 while still sort-checking it. The structural checks are section, crate-type
@@ -1405,6 +1410,10 @@ has under 10% free. That state is the project's `.brokkr` stores,
 store on that filesystem and what shrinks it, or that nothing does, and never
 changes the exit code.
 
+Stores on one mount share a warning that shows their lowest reading. If
+their free or total space differs by more than 1% of the capacity, as under
+separate quotas, brokkr reports them apart.
+
 Check probes the nearest existing ancestor of a store root it has yet to
 create. It warns when it cannot read free space. `brokkr env` lists store
 sizes. See `brokkr man clean` for the admission gate.
@@ -1472,7 +1481,8 @@ environment overrides, supply their values in your shell.
 
 These lines appear for the following failures.
 
-- clippy and rustdoc failures and test failures
+- clippy and rustdoc failures, a Cargo that could not be launched included,
+  and test failures
 - hung tests and parallel-sweep timeouts
 - zero-test runs and `build_packages` pre-build failures
 - any error leaving a test lane, the nextest lane's `cargo metadata` call

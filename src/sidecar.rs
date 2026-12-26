@@ -111,28 +111,24 @@ pub(crate) const DEFAULT_MEASUREMENT_TUNABLES: MeasurementTunables = Measurement
 };
 
 /// Compute a percentile from a sorted sample using linear interpolation.
-/// Benchmark and sidecar summaries share this calculation so they cannot
-/// disagree for the same sample set.
-#[allow(clippy::cast_possible_truncation)]
+/// Keep hundredths exact until rounding the signed value, ties away from zero.
 pub(crate) fn linear_percentile(sorted: &[i64], pct: usize) -> i64 {
     if sorted.is_empty() {
         return 0;
     }
-    let len = sorted.len();
-    if len == 1 {
-        return sorted[0];
-    }
-    #[allow(clippy::cast_precision_loss)]
-    let pos = (pct as f64 / 100.0) * (len - 1) as f64;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let lo = pos as usize;
-    let hi = (lo + 1).min(len - 1);
-    #[allow(clippy::cast_precision_loss)]
-    let frac = pos - lo as f64;
-    #[allow(clippy::cast_precision_loss)]
-    let result =
-        sorted[lo] as f64 + frac * (i128::from(sorted[hi]) - i128::from(sorted[lo])) as f64;
-    result.round() as i64
+    let last = sorted.len() - 1;
+    let position = last as u128 * pct.min(100) as u128;
+    // The quotient is at most last and the remainder at most 99.
+    #[allow(clippy::cast_possible_truncation)]
+    let lo = (position / 100) as usize;
+    #[allow(clippy::cast_possible_wrap)]
+    let weight = (position % 100) as i128;
+    let sum =
+        i128::from(sorted[lo]) * (100 - weight) + i128::from(sorted[(lo + 1).min(last)]) * weight;
+    // A rounded convex combination stays within the two i64 endpoints.
+    #[allow(clippy::cast_possible_truncation)]
+    let rounded = ((sum + sum.signum() * 50) / 100) as i64;
+    rounded
 }
 
 // ---------------------------------------------------------------------------
@@ -425,33 +421,35 @@ impl<'a> Timeline<'a> {
     /// Derive completed `_START`/`_END` spans and the point markers that do
     /// not participate in one. Unmatched starts remain standalone points.
     pub(crate) fn durations(&self) -> (Vec<TimelineSpan>, Vec<&'a Marker>) {
-        let mut spans = Vec::new();
+        use std::collections::{HashMap, VecDeque};
+
+        let mut pending: HashMap<&str, VecDeque<usize>> = HashMap::new();
         let mut consumed = vec![false; self.markers.len()];
-
+        // Emit in start order even when different names finish out of order.
+        let mut ends = vec![None; self.markers.len()];
         for (i, marker) in self.markers.iter().enumerate() {
-            if consumed[i] {
-                continue;
-            }
-            let Some(base) = marker.name.strip_suffix("_START") else {
-                continue;
-            };
-
-            let end_name = format!("{base}_END");
-            if let Some((j, candidate)) = self.markers[i + 1..]
-                .iter()
-                .enumerate()
-                .find(|(j, candidate)| !consumed[i + 1 + *j] && candidate.name == end_name)
+            if let Some(base) = marker.name.strip_suffix("_START") {
+                pending.entry(base).or_default().push_back(i);
+            } else if let Some(base) = marker.name.strip_suffix("_END")
+                && let Some(start) = pending.get_mut(base).and_then(VecDeque::pop_front)
             {
+                consumed[start] = true;
                 consumed[i] = true;
-                consumed[i + 1 + j] = true;
-                let end_us = candidate.timestamp_us;
-                spans.push(TimelineSpan {
-                    name: base.to_owned(),
-                    start_us: marker.timestamp_us,
-                    end_us,
-                });
+                ends[start] = Some((base, marker.timestamp_us));
             }
         }
+        let spans = ends
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, end)| {
+                let (base, end_us) = end?;
+                Some(TimelineSpan {
+                    name: base.to_owned(),
+                    start_us: self.markers[i].timestamp_us,
+                    end_us,
+                })
+            })
+            .collect();
 
         let standalone = self
             .markers
@@ -910,6 +908,11 @@ fn read_proc_status(pid: u32) -> Option<ProcStatus> {
     let path = format!("/proc/{pid}/status");
     let contents = fs::read_to_string(&path).ok()?;
     parse_proc_status(&contents)
+}
+
+fn observe_hwm(peak: &mut i64, reading: i64) -> i64 {
+    *peak = (*peak).max(reading);
+    *peak
 }
 
 fn parse_proc_status(contents: &str) -> Option<ProcStatus> {
@@ -1739,6 +1742,7 @@ pub(crate) fn supervise_sidecar(
     let cpu_tick_hz = crate::process::clock_ticks_per_second();
 
     let mut samples = Vec::new();
+    let mut peak_hwm = 0;
     let mut capture = FifoCapture::default();
     let mut sample_idx = 0;
     let mut skipped_samples = 0usize;
@@ -1778,7 +1782,8 @@ pub(crate) fn supervise_sidecar(
                     .stamp(start.boot)
                     .and_then(|at| sampler.sample(sample_idx, at));
                 match sample {
-                    Some(sample) => {
+                    Some(mut sample) => {
+                        sample.vm_hwm_kb = observe_hwm(&mut peak_hwm, sample.vm_hwm_kb);
                         fifo.keep_sample();
                         samples.push(sample);
                         sample_idx = sample_idx.saturating_add(1);
@@ -1835,6 +1840,38 @@ mod tests {
         clippy::useless_vec
     )]
     use super::*;
+
+    #[test]
+    fn high_water_survives_missing_fields_and_resets_per_child() {
+        let missing = parse_proc_status("VmRSS: 42 kB").unwrap().vm_hwm_kb;
+        let capture = |values: [i64; 4]| {
+            let mut peak = 0;
+            values.map(|value| observe_hwm(&mut peak, value))
+        };
+        assert_eq!(
+            capture([8192, missing, 1024, 9000]),
+            [8192, 8192, 8192, 9000]
+        );
+        assert_eq!(capture([missing, 2, 1, 3]), [0, 2, 2, 3]);
+    }
+
+    #[test]
+    fn spans_pair_fifo_and_render_in_start_order() {
+        let markers = [
+            marker(0, 0, "a_START"),
+            marker(1, 1, "b_START"),
+            marker(2, 2, "a_START"),
+            marker(3, 3, "b_END"),
+            marker(4, 4, "a_END"),
+            marker(5, 5, "a_END"),
+            marker(6, 6, "a_START"),
+        ];
+        let (spans, points) = Timeline::new(&markers, &[]).durations();
+        let times: Vec<_> = spans.iter().map(|s| (s.start_us, s.end_us)).collect();
+        assert_eq!(times, [(0, 4), (1, 3), (2, 5)]);
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].timestamp_us, 6);
+    }
 
     #[test]
     fn parse_proc_stat_self() {

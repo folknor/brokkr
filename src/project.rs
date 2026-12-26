@@ -162,7 +162,7 @@ impl BuildRoot {
     /// the live checkout.
     pub(crate) fn worktree_slot(&self) -> Option<&Path> {
         match &self.checkout {
-            Checkout::Worktree(wt) => wt.path.parent(),
+            Checkout::Worktree(wt) => wt.checkout.parent(),
             Checkout::Live(_) => None,
         }
     }

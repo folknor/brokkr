@@ -231,6 +231,8 @@ impl View {
 /// A span's lines, trimmed and joined by single spaces, built only as far as
 /// [`cap`] shows, so many matches on one long line copy no more than that.
 pub(super) fn span_excerpt(span: &[&str]) -> String {
+    // Accept rescanning padding per match to avoid a per-line trim index
+    // for excerpts that usually occur only once on a line.
     cap(span
         .iter()
         .map(|line| line.trim())
@@ -281,10 +283,13 @@ impl<'a> FileText<'a> {
             .then(|| lex::classify(content));
         let sections = if rules.iter().any(|r| r.in_toml_section.is_some()) {
             let mut current = None;
+            let mut value = TomlValue::default();
             lines
                 .iter()
                 .map(|line| {
-                    current = toml_section(line.trim()).or(current);
+                    if let Some(header) = value.header(line) {
+                        current = Some(header);
+                    }
                     current
                 })
                 .collect()
@@ -650,6 +655,72 @@ fn thread_cpu_time() -> Option<Duration> {
         time.tv_sec.try_into().ok()?,
         time.tv_nsec.try_into().ok()?,
     ))
+}
+
+/// Track only what can span lines so incomplete snippets still have headers.
+#[derive(Default)]
+struct TomlValue {
+    depth: usize,
+    multiline: Option<u8>,
+}
+
+impl TomlValue {
+    fn header<'a>(&mut self, line: &'a str) -> Option<&'a str> {
+        if self.depth == 0 && self.multiline.is_none() {
+            if let Some(name) = toml_section(line.trim()) {
+                return Some(name);
+            }
+            // Ignore unrelated snippet text until a possible assignment.
+            if !line.contains('=') {
+                return None;
+            }
+        }
+        let mut bytes = line.bytes().peekable();
+        let mut assigned = self.depth > 0 || self.multiline.is_some();
+        let mut quote = self.multiline;
+        while let Some(b) = bytes.next() {
+            if let Some(delimiter) = quote {
+                if b == b'\\' && delimiter == b'"' {
+                    bytes.next();
+                } else if b == delimiter {
+                    if self.multiline.is_none() {
+                        quote = None;
+                    } else if triple_quote(&mut bytes, b) {
+                        // One or two extra quotes belong to the string.
+                        bytes.next_if_eq(&b);
+                        bytes.next_if_eq(&b);
+                        self.multiline = None;
+                        quote = None;
+                    }
+                }
+                continue;
+            }
+            match b {
+                b'#' => break,
+                b'=' => assigned = true,
+                b'"' | b'\'' => {
+                    quote = Some(b);
+                    if assigned && triple_quote(&mut bytes, b) {
+                        self.multiline = quote;
+                    }
+                }
+                b'[' | b'{' if assigned => self.depth += 1,
+                b']' | b'}' => self.depth = self.depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
+/// The caller consumed the first quote. A pair alone is an empty string.
+fn triple_quote(bytes: &mut std::iter::Peekable<std::str::Bytes<'_>>, quote: u8) -> bool {
+    let mut look = bytes.clone();
+    if look.next() == Some(quote) && look.next() == Some(quote) {
+        *bytes = look;
+        return true;
+    }
+    false
 }
 
 /// Recognize the header's closing bracket outside quoted keys. Keep the

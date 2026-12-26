@@ -16,28 +16,6 @@
 These come from hunters who read the source and ran nothing. The examples are
 cases derived from the code, not observed failures.
 
-## STO-004 - A writable SQLite handle can be read-only
-
-Reported from: storage-fs.
-
-`crates/sqlite/src/lib.rs` calls `Writable` an explicit write capability. `Store::open_existing` in `crates/bench-store/src/lib.rs` promises an open for writing. Neither disk constructor checks the access SQLite actually obtained.
-
-In bundled SQLite's `unixOpen`, a failed read-write open can retry with `O_RDONLY`. The read-only fallback is a successful open. rusqlite's `InnerConnection::open_with_flags` accepts that success. Consider a readable, mode 0444, already stamped current WAL database in a writable directory, with readable WAL state, opened by an ordinary user. Connection setup changes connection settings, the requested journal mode is already in effect, and `Writable::migrate` returns after inspection. None of these needs to change the main file.
-
-`src/bench/runner/mod.rs` opens the local destination in `prepare` and can now carry out the measurement before discovering at publication that the connection cannot write. The local path has no remote replay outbox. The results server's `owner::own` can likewise hand this connection to the worker at startup.
-
-Check SQLite's main database read-only flag in both disk constructors before constructing `Writable`. Preserve a typed read-only error for the history recorder. Test both constructors on a current WAL file under a nonprivileged account and keep the ordinary read path working. This check establishes the connection's actual access at open time. Later write failures still need their existing handling.
-
-## STO-005 - A FIFO at a database name hangs a reader before the busy timeout
-
-Reported from: storage-fs.
-
-The shared existing-file open promises absence for a missing file and propagation of inspection or SQLite errors. `HistoryDb::at_bench_start` specifically promises a warning and a start time when history cannot be read. A static FIFO at `history.db` without a writer defeats that fallback.
-
-`open_existing` passes the path straight to SQLite. It consults metadata only after an open error. For a fresh read-only connection the bundled Unix VFS uses `O_RDONLY` without `O_NONBLOCK` in `unixOpen` and `robust_open`. Linux waits for a writer. The SQLite busy handler handles database contention and cannot time out that open. The bench start clock is sampled after the attempted open. The same problem reaches `brokkr history`, local results and `VisualDb::open_read_only`. The visual writable path already rejects a nonregular database, as does check runtime history.
-
-Check the resolved file type before opening an existing main file, preserving each caller's symlink policy and the distinction between absence and inspection failure. Do not substitute a procfs descriptor path for SQLite's database name without accounting for side files and locking. Test a static FIFO with no writer in an isolated, time-bounded process. A precheck covers this case under stable names and does not provide exclusion against concurrent replacement.
-
 ## STO-006 - Private publications can be impossible to recover
 
 Reported from: storage-fs.
@@ -61,18 +39,6 @@ The atomic replacement reference promises removal of an abandoned stage still id
 - The ordinary creation-mode probe has no cleanup guard if its metadata lookup fails.
 
 Arrange fallible resource acquisition before namespace mutation where possible. Give the newly created entry cleanup ownership as early as its identity can be established. For stable stages retain the competing claimant rule, since a failed bind due to a live claimant cannot justify unconditional unlink. Exercise failures after creation and check both leftover names and preservation of substituted entries.
-
-## STO-008 - A history end date of 9999-12-31 matches nothing
-
-Reported from: storage-fs.
-
-**Inclusive end date.** `HistoryCmd::until` promises the entire UTC day. `validate_since` accepts `9999-12-31`. `HistoryDb::query` compares timestamps against `datetime(?N, '+1 day')` for bare dates. The following midnight exceeds SQLite's maximum Julian day in `validJulianDay`. The result is NULL, so every comparison fails, even for a row from 2026. The explicit upper bound `9999-12-31 23:59:59` works. Bind that day's inclusive last second for bare dates, matching the stored precision. Extend `until_date_includes_that_whole_day` with the final representable date.
-
-## STO-009 - A long literal command filter exceeds SQLite's pattern limit
-
-Reported from: storage-fs.
-
-**Literal command substring.** `HistoryCmd::command` accepts a string without a length restriction. `contains_pattern` doubles each underscore, percent sign and backslash and adds two wildcards. A term of 25,000 underscores becomes 50,002 bytes. Bundled SQLite's default `SQLITE_MAX_LIKE_PATTERN_LENGTH` is 50,000 bytes and `likeFunc` raises a pattern complexity error when evaluating it. The original term fits comfortably in one Linux argument. The failure applies to both historical joined text and JSON elements. Use a literal substring predicate with ASCII folding on both operands, preserving the existing JSON element boundaries. Test a long match and miss and keep the current wildcard and case tests.
 
 ## STO-010 - The trim parser credits noncanonical success lines
 

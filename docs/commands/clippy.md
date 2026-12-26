@@ -84,8 +84,15 @@ deliberately partial view belongs in the investigative runner.
 ## Environment
 
 `--env KEY=VALUE` (repeatable) sets extra env on the cargo invocation and
-wins over every other source. KEY must be non-empty; `KEY=` with an empty
-value is legal.
+wins over every other source. If `[cargo_env]` has an entry for KEY, brokkr
+skips that entry's command and keeps your value, even where the entry's
+`if_exists` would have removed the variable. A cargo config `[env]` entry
+for the same name is still refused. KEY must be non-empty. `KEY=` with an
+empty value is legal.
+
+Passing `--env RUSTFLAGS=...` clears inherited and composed
+`CARGO_ENCODED_RUSTFLAGS` for the run. If you supply both names, Cargo
+uses the encoded value.
 
 The base env depends on the mode:
 
@@ -126,7 +133,7 @@ cargo clippy --keep-going --all-targets --message-format=json SEL FEAT
 
 `--lib` replaces `--all-targets` in that line when you pass it.
 
-brokkr prints the command exactly once, after the run, including after a
+brokkr prints each resolution's command once, after its run, including after a
 spawn failure, an interrupt or a deadline. A green run prints the line
 above, since showing it is the point of an investigative runner. A failing
 run prints the shape and `failing command:` pair beside its diagnostics and

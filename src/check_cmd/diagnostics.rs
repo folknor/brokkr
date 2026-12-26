@@ -97,7 +97,7 @@ fn run_one_clippy(
     reporter: Reporter,
 ) -> Result<SweepResult, DevError> {
     let args = clippy_args(sweep, run, lints);
-    let result = run_one_diagnostic_cargo(
+    run_one_diagnostic_cargo(
         console,
         Phase::Clippy,
         project_root,
@@ -106,20 +106,7 @@ fn run_one_clippy(
         run,
         output_dir,
         reporter,
-    );
-    // No SweepResult reaches the normal reporter on a spawn error, interrupt
-    // or captured-run deadline. Preserve the investigative command there too.
-    if result.is_err() {
-        reporter.failed_invocation(
-            console,
-            Phase::Clippy,
-            &sweep.label,
-            &describe_sweep(sweep, false, &run.selection, run.feature_args()),
-            &output::CommandLine::cargo(project_root, &args)
-                .with_environment(sweep.env.keys().map(String::as_str), &[]),
-        );
-    }
-    result
+    )
 }
 
 /// `cargo doc` argv for one sweep resolution. The selection half is clippy's -
@@ -158,6 +145,63 @@ pub(super) fn doc_args(
     args
 }
 
+/// Config reserves both rustflags names, so only an investigative override
+/// can replace the composed source. Cargo prefers even an empty encoded value
+/// over plain flags. Remove it from both the generated and inherited layers.
+fn diagnostic_environment(
+    sweep: &PlannedSweep,
+    generated: &[(String, String)],
+) -> (Vec<(String, String)>, &'static [&'static str]) {
+    use brokkr_cargo_flags::{ENCODED_RUSTFLAGS, RUSTFLAGS};
+
+    let mut env = merged_env(&sweep.env, generated);
+    if sweep.env.contains_key(RUSTFLAGS) && !sweep.env.contains_key(ENCODED_RUSTFLAGS) {
+        env.retain(|(key, _)| key != ENCODED_RUSTFLAGS);
+        (env, &[ENCODED_RUSTFLAGS])
+    } else {
+        (env, &[])
+    }
+}
+
+fn report_failed_command(console: &ConsoleSession, line_shape: &str, command: &str) {
+    console.error(line_shape);
+    console.error(&format!("failing command: {command}"));
+}
+
+/// Render and launch from the same final arguments and environment.
+fn launch_diagnostic(
+    console: &ConsoleSession,
+    phase: Phase,
+    project_root: &Path,
+    args: &[String],
+    (env, unset): (&[(String, String)], &[&str]),
+    line_shape: &str,
+    reporter: Reporter,
+) -> Result<(output::CapturedOutput, String), DevError> {
+    let command = output::CommandLine::cargo(project_root, args)
+        .with_environment(env.iter().map(|(key, _)| key.as_str()), unset);
+    reporter.diagnostic_invocation(console, line_shape, &command);
+
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let env_refs: Vec<_> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let captured = output::run_cargo_unsetting(
+        console,
+        &arg_refs,
+        project_root,
+        &env_refs,
+        unset,
+        Some(phase),
+    )
+    .inspect_err(|error| {
+        // Stopping `check` fails no command. The investigative runner names
+        // the one it was running either way.
+        if matches!(reporter, Reporter::Clippy) || !matches!(error, DevError::Interrupted) {
+            report_failed_command(console, line_shape, &command);
+        }
+    })?;
+    Ok((captured, command))
+}
+
 /// One cargo run whose stdout is a `--message-format=json` diagnostic stream:
 /// the sweep's env, and its isolated target dir when it has one, so the run
 /// reuses the artifacts its test phase builds rather than rebuilding beside
@@ -185,13 +229,7 @@ fn run_one_diagnostic_cargo(
         claim_sweep_target(console, sweep, &target_dir)?;
     }
     let brokkr_env = sweep_cargo_env(console, project_root, sweep)?;
-    // Composed through `merged_env`, the test phase's rule, so every phase
-    // agrees on who wins a collision: the sweep's env. Config loading refuses
-    // the colliding keys (`RUSTFLAGS`, `CARGO_TARGET_DIR`, ...) in `[[check]]`
-    // and profile env, so a collision only arises from `brokkr clippy --env`,
-    // which is documented to win over every other source - appending brokkr's
-    // pair after it used to silently undo the override.
-    let mut env_owned = merged_env(&sweep.env, &brokkr_env);
+    let (mut env_owned, unset) = diagnostic_environment(sweep, &brokkr_env);
     let mut args = args.to_vec();
     // rustdoc's flags: the sweep's cfg rustflags, which cargo never hands
     // rustdoc on its own, and the lint-only mode when the toolchain has it -
@@ -224,18 +262,17 @@ fn run_one_diagnostic_cargo(
         )?;
     }
     let shape = describe_sweep(sweep, false, selection, run.feature_args());
-    let command = output::CommandLine::cargo(project_root, &args)
-        .with_environment(env_owned.iter().map(|(key, _)| key.as_str()), &[]);
     let line_shape = format!("{}: {shape}", phase_sweep_tag(phase, &sweep.label));
-    reporter.diagnostic_invocation(console, &line_shape, &command);
-
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let env_refs: Vec<(&str, &str)> = env_owned
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
     let started = std::time::SystemTime::now();
-    let captured = output::run_cargo(console, &arg_refs, project_root, &env_refs, Some(phase))?;
+    let (captured, command) = launch_diagnostic(
+        console,
+        phase,
+        project_root,
+        &args,
+        (&env_owned, unset),
+        &line_shape,
+        reporter,
+    )?;
     runtime_budget::cargo(&captured, Some(phase), Some(captured.elapsed), false);
     let stdout = String::from_utf8_lossy(&captured.stdout).into_owned();
     if doc_check && captured.success() {
@@ -346,7 +383,7 @@ pub(super) fn run_clippy_phase(
     // Cargo's manifest lints never saw clippy's `-A` flags, so `[lints] allow`
     // reaches them here.
     let keep = |d: &Diagnostic| clippy_keeps(d, allow, allow_exact);
-    let outcome = ran.verdict(|failed| {
+    ran.verdict(|failed| {
         report_diagnostic_phase(
             console,
             Phase::Clippy,
@@ -358,13 +395,7 @@ pub(super) fn run_clippy_phase(
             active_sweep_count,
             failed,
         )
-    });
-    if outcome.is_ok() {
-        for r in &results {
-            reporter.command_after_success(console, &r.command);
-        }
-    }
-    outcome
+    })
 }
 
 /// Cargo's manifest lints from a clippy run's stderr, classified by the same
@@ -542,7 +573,18 @@ fn report_diagnostic_phase(
     already_failed: bool,
 ) -> Result<(), PhaseFailure> {
     let run_failed = |r: &SweepResult| !r.success || r.diagnostics.iter().any(keep);
-    if !results.iter().any(run_failed) {
+    // Package resolutions can have different outcomes within one sweep.
+    let mut any_failed = false;
+    for r in results {
+        if run_failed(r) {
+            any_failed = true;
+            let line_shape = format!("{}: {}", phase_sweep_tag(phase, &r.label), r.shape);
+            report_failed_command(console, &line_shape, &r.command);
+        } else {
+            reporter.completed_command(console, &r.command);
+        }
+    }
+    if !any_failed {
         // The phase's one green line. Only inside `check`: `brokkr clippy`
         // closes with its own `clippy clean` verdict.
         if !already_failed {
@@ -559,18 +601,6 @@ fn report_diagnostic_phase(
         return Ok(());
     }
 
-    // A green run printed neither the shape nor the command; a failing sweep
-    // is exactly where both earn their place - under `--commands` too, whose
-    // streamed line is neither beside the failure nor attributable among runs.
-    for r in results.iter().filter(|r| run_failed(r)) {
-        console.error(&format!(
-            "{}: {}",
-            phase_sweep_tag(phase, &r.label),
-            r.shape
-        ));
-        console.error(&format!("failing command: {}", r.command));
-    }
-
     console.error(&format_clippy_multi(
         console,
         &format!("cargo {}", phase.cargo_verb().unwrap_or(phase.as_str())),
@@ -581,6 +611,25 @@ fn report_diagnostic_phase(
         keep,
     ));
     Err(PhaseFailure::Findings(phase))
+}
+
+/// An interrupt bypasses phase rendering. Completed siblings still owe the
+/// investigative runner their commands, even if their lints are lost.
+fn report_completed_on_interrupt(
+    console: &ConsoleSession,
+    reporter: Reporter,
+    outcomes: &[(usize, Option<Result<SweepResult, DevError>>)],
+) {
+    if outcomes
+        .iter()
+        .any(|(_, outcome)| matches!(outcome, None | Some(Err(DevError::Interrupted))))
+    {
+        for (_, outcome) in outcomes {
+            if let Some(Ok(result)) = outcome {
+                reporter.completed_command(console, &result.command);
+            }
+        }
+    }
 }
 
 /// Run `run_one` once per cargo resolution of every lane the phase's selection
@@ -684,6 +733,7 @@ fn run_per_build_shape(
             (!dir.as_os_str().is_empty()).then_some(dir),
         )
     });
+    report_completed_on_interrupt(console, reporter, &outcomes);
     let mut reached = vec![false; sweeps.len()];
     let mut ran = PhaseRuns {
         results: Vec::with_capacity(jobs.len()),
@@ -1611,6 +1661,108 @@ mod tests {
         clippy::useless_vec
     )]
     use super::*;
+
+    #[test]
+    fn plain_override_reaches_the_compiler_in_an_isolated_build() {
+        let console = ConsoleSession::new();
+        let root = crate::test_scratch::cargo_fixture("diagnostic_flags");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\n[package]\nname = 'probe'\nversion = '0.1.0'\nedition = '2021'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "#[cfg(any(hooks, not(probe)))] compile_error!(\"wrong flags\");\n",
+        )
+        .unwrap();
+        let sweep = PlannedSweep::from(crate::profile::SweepDecl {
+            rustflags: vec![
+                "--cfg".into(),
+                "hooks".into(),
+                "--check-cfg=cfg(mode, values(\"a\"))".into(),
+            ],
+            env: [("RUSTFLAGS".into(), "--cfg probe".into())].into(),
+            ..Default::default()
+        });
+        let generated = sweep_cargo_env(&console, &root, &sweep).unwrap();
+        assert!(
+            generated
+                .iter()
+                .any(|(k, _)| k == "CARGO_ENCODED_RUSTFLAGS")
+        );
+        let (env, unset) = diagnostic_environment(&sweep, &generated);
+        assert_eq!(unset, &["CARGO_ENCODED_RUSTFLAGS"]);
+        assert!(!env.iter().any(|(k, _)| k == "CARGO_ENCODED_RUSTFLAGS"));
+        let (captured, command) = launch_diagnostic(
+            &console,
+            Phase::Clippy,
+            &root,
+            &["check".into(), "--offline".into()],
+            (&env, unset),
+            "clippy probe",
+            Reporter::Clippy,
+        )
+        .unwrap();
+        assert!(command.contains("unset CARGO_ENCODED_RUSTFLAGS"));
+        assert!(
+            captured.success(),
+            "{}",
+            String::from_utf8_lossy(&captured.stderr)
+        );
+    }
+
+    #[test]
+    fn launch_and_exit_failures_show_the_same_prepared_environment() {
+        let console = ConsoleSession::new();
+        let root = crate::test_scratch::cargo_fixture("diagnostic_launch");
+        // A workspace of its own: without a manifest cargo would find this
+        // repository's above the scratch directory and document it.
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\n[package]\nname = 'probe'\nversion = '0.1.0'\nedition = '2021'\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/lib.rs"), "").unwrap();
+        let args = vec!["doc".to_owned(), "--package=absent".to_owned()];
+        let env = vec![
+            ("CARGO_TARGET_DIR".to_owned(), "target".to_owned()),
+            ("CARGO_BUILD_BUILD_DIR".to_owned(), "build".to_owned()),
+            (
+                "CARGO_ENCODED_RUSTFLAGS".to_owned(),
+                "--cfg=private".to_owned(),
+            ),
+        ];
+        let shape = "rustdoc probe: combined";
+        let launch = |dir: &Path| {
+            launch_diagnostic(
+                &console,
+                Phase::Rustdoc,
+                dir,
+                &args,
+                (&env, &[]),
+                shape,
+                Reporter::Check { commands: false },
+            )
+        };
+        // An unknown package gives a regular nonzero exit. A missing cwd
+        // instead fails the spawn, after the command has been assembled.
+        let (captured, command) = launch(&root).unwrap();
+        assert!(!captured.success());
+        let missing = root.join("absent");
+        let (failed, lines) = console.capture_errors(|| launch(&missing));
+        assert!(failed.is_err());
+        assert_eq!(lines[0], shape);
+        let (_, expected) = command.split_once(" # ").unwrap();
+        assert!(lines[1].ends_with(expected));
+        for (name, _) in env {
+            assert!(lines[1].contains(&name));
+        }
+        assert!(!lines[1].contains("private"));
+    }
+
     #[test]
     fn sweep_tag_formats() {
         assert_eq!(sweep_tag(&[], 1), None);

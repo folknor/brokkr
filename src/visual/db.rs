@@ -23,8 +23,9 @@ use super::status::Status;
 // 5 records the declared inputs of each sluggrs render; older rows keep NULL.
 // 6 records structured failures and litehtml capture stderr.
 // Litehtml 7 adds nullable input digests to results and approvals.
-const LITEHTML_SCHEMA_VERSION: i64 = 7;
-const SLUGGRS_SCHEMA_VERSION: i64 = 6;
+// Litehtml 8 and sluggrs 7 number runs in insertion order.
+const LITEHTML_SCHEMA_VERSION: i64 = 8;
+const SLUGGRS_SCHEMA_VERSION: i64 = 7;
 
 #[derive(Clone, Copy)]
 pub(crate) enum DbSubject {
@@ -270,22 +271,23 @@ impl VisualDb {
         dirty: bool,
         adapter_name: Option<&str>,
     ) -> Result<(), DevError> {
-        if self.layout.is_sluggrs() {
-            self.conn.execute(
-                "INSERT INTO snapshot_runs (run_id, [commit], dirty, adapter_name, completed)
-                 VALUES (?1, ?2, ?3, ?4, 0)",
-                rusqlite::params![run_id, commit, dirty as i32, adapter_name],
-            )?;
+        let runs = self.layout.runs;
+        let (column, value) = if self.layout.is_sluggrs() {
+            (", adapter_name", ", ?4")
         } else {
-            self.conn.execute(
-                &format!(
-                    "INSERT INTO {} (run_id, [commit], dirty, completed)
-                     VALUES (?1, ?2, ?3, 0)",
-                    self.layout.runs,
-                ),
-                rusqlite::params![run_id, commit, dirty as i32],
-            )?;
+            ("", "")
+        };
+        let mut stmt = self.conn.prepare(&format!(
+            "INSERT INTO {runs} (run_id, [commit], dirty, completed, run_order{column})
+             SELECT ?1, ?2, ?3, 0, COALESCE(MAX(run_order), 0) + 1{value} FROM {runs}"
+        ))?;
+        stmt.raw_bind_parameter(1, run_id)?;
+        stmt.raw_bind_parameter(2, commit)?;
+        stmt.raw_bind_parameter(3, dirty)?;
+        if self.layout.is_sluggrs() {
+            stmt.raw_bind_parameter(4, adapter_name)?;
         }
+        stmt.raw_execute()?;
         Ok(())
     }
 
@@ -297,6 +299,7 @@ impl VisualDb {
 
     /// Publish completion and any dirt discovered during the run together.
     pub(crate) fn finish_run(&self, run_id: &str, dirty: bool) -> Result<(), DevError> {
+        super::engine::check_stop()?;
         self.conn.execute(
             &format!(
                 "UPDATE {} SET completed = 1, dirty = dirty OR ?2 WHERE run_id = ?1",
@@ -711,7 +714,7 @@ impl VisualDb {
             "SELECT r.run_id, r.{}, r.pixel_diff_pct, {}, r.status, {}, NULL, NULL \
              FROM {} r JOIN {} runs ON runs.run_id = r.run_id \
              WHERE r.{} = ?1 AND (runs.completed IS NULL OR runs.completed = 1) \
-             ORDER BY runs.timestamp DESC, runs.rowid DESC LIMIT 1",
+             ORDER BY runs.run_order DESC LIMIT 1",
             self.layout.id,
             self.layout.qualified_element_column("r"),
             self.layout.comparison_columns("r"),
@@ -849,6 +852,19 @@ fn initialize(conn: &Connection, layout: &Layout) -> Result<(), DevError> {
 
 /// Adds every column and table a store created by an older layout lacks.
 fn add_missing_columns(conn: &Connection, layout: &Layout) -> Result<(), DevError> {
+    let runs = layout.runs;
+    if !crate::sqlite_store::column_exists(conn, runs, "run_order")? {
+        // Freeze the old ordering before the first new insertion, including ties.
+        conn.execute_batch(&format!(
+            "ALTER TABLE {runs} ADD COLUMN run_order INTEGER;
+             WITH ranked AS MATERIALIZED (
+                 SELECT rowid AS id, row_number() OVER (ORDER BY timestamp, rowid) AS ordinal
+                 FROM {runs}
+             )
+             UPDATE {runs} SET run_order = ranked.ordinal FROM ranked WHERE {runs}.rowid = ranked.id;
+             CREATE UNIQUE INDEX {runs}_order ON {runs}(run_order);"
+        ))?;
+    }
     if !crate::sqlite_store::column_exists(conn, layout.results, "failure")? {
         conn.execute_batch(&format!(
             "ALTER TABLE {} ADD COLUMN failure TEXT",
@@ -1067,25 +1083,98 @@ mod tests {
     }
 
     #[test]
+    fn stop_on_last_dirty_item_keeps_the_run_report_only() -> Result<(), DevError> {
+        // Shutdown state belongs to the process, including parallel tests.
+        const CHILD: &str = "BROKKR_VISUAL_STOP_CHILD";
+        const CASE: &str = "visual::db::tests::stop_on_last_dirty_item_keeps_the_run_report_only";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", CASE])
+                .env(CHILD, "1")
+                .status()?;
+            assert!(status.success());
+            return Ok(());
+        }
+
+        use crate::visual::engine::{self, Subject};
+        use crate::visual::status::StatusTally;
+
+        struct Runner(VisualDb);
+        impl Subject for Runner {
+            type Item = ();
+            type Outcome = Status;
+
+            fn run_item(&mut self, _: &()) -> Result<Status, DevError> {
+                self.0
+                    .insert_result("partial", "item", Some(0.0), None, Status::Pass, None)?;
+                crate::shutdown::request_shutdown();
+                Ok(Status::Pass)
+            }
+
+            fn status(status: &Status) -> Status {
+                *status
+            }
+
+            fn print_result(&mut self, _: &(), _: &Status) {}
+
+            fn finish(&mut self, _: &StatusTally) -> Result<(), DevError> {
+                self.0.finish_run("partial", true)
+            }
+        }
+
+        let console = crate::output::ConsoleSession::new();
+        let _guard = crate::shutdown::SigtermGuard::install(&console);
+        let conn = Connection::open_in_memory()?;
+        let layout = Layout::for_subject(DbSubject::Litehtml);
+        initialize(&conn, &layout)?;
+        let db = VisualDb { conn, layout };
+        db.insert_run("partial", "abc", true, None)?;
+        let mut runner = Runner(db);
+        assert!(matches!(
+            engine::run(&mut runner, &[&()]),
+            Err(DevError::Interrupted)
+        ));
+        // A stop during the final checkout sample also vetoes publication.
+        assert!(matches!(
+            runner.finish(&StatusTally::default()),
+            Err(DevError::Interrupted)
+        ));
+        let report = runner.0.run_report("partial")?;
+        assert_eq!(report.completion, RunCompletion::Incomplete);
+        assert_eq!(report.results.len(), 1);
+        assert!(runner.0.latest_result_for_subject("item")?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn latest_result_accepts_legacy_completion_and_skips_open_runs() -> Result<(), DevError> {
         for subject in [DbSubject::Litehtml, DbSubject::Sluggrs] {
             let conn = Connection::open_in_memory()?;
             let layout = Layout::for_subject(subject);
-            initialize(&conn, &layout)?;
+            conn.execute_batch(&format!(
+                "CREATE TABLE {} (run_id TEXT PRIMARY KEY, timestamp TEXT DEFAULT CURRENT_TIMESTAMP,
+                 [commit] TEXT, dirty INTEGER DEFAULT 0)",
+                layout.runs
+            ))?;
             conn.execute(
                 &format!(
                     "INSERT INTO {} (run_id, timestamp, [commit])
-                     VALUES ('legacy', '2000-01-01', 'abc')",
+                     VALUES ('first', '2000-01-01', 'abc'), ('legacy', '2000-01-01', 'abc'),
+                            ('rollback', '1999-01-01', 'abc')",
                     layout.runs,
                 ),
                 [],
             )?;
+            initialize(&conn, &layout)?;
             let db = VisualDb { conn, layout };
+            for id in ["first", "rollback"] {
+                db.insert_result(id, "item", Some(1.0), None, Status::Regression, None)?;
+            }
             db.insert_result("legacy", "item", Some(0.0), None, Status::Pass, None)?;
             db.insert_run("current", "abc", false, None)?;
             db.conn.execute(
                 &format!(
-                    "UPDATE {} SET timestamp = '2000-01-02' WHERE run_id = 'current'",
+                    "UPDATE {} SET timestamp = '1998-01-01' WHERE run_id = 'current'",
                     db.layout.runs,
                 ),
                 [],
@@ -1099,6 +1188,9 @@ mod tests {
                 matches!(latest, Some(row) if row.run_id == "legacy" && row.status == Status::Pass)
             );
 
+            assert_eq!(db.run_report("current")?.results.len(), 1);
+            db.insert_run("unfinished", "abc", false, None)?;
+            db.insert_result("unfinished", "item", Some(0.0), None, Status::Pass, None)?;
             db.mark_run_complete("current")?;
             assert_eq!(db.run_completion("current")?, RunCompletion::Complete);
             let latest = db.latest_result_for_subject("item")?;

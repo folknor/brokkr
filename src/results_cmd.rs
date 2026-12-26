@@ -9,13 +9,30 @@ use crate::output::ConsoleSession;
 use crate::bench::results::{BenchReader, Lookup};
 use crate::config::DevConfig;
 use crate::error::DevError;
-use crate::request::{ResultsQuery, ResultsView};
+use crate::request::{ResultsQuery, ResultsView, require_prefix};
+
+fn validate_operands(q: &ResultsQuery) -> Result<(), DevError> {
+    match &q.view {
+        ResultsView::Uuid { prefix } => require_prefix(prefix, "uuid")?,
+        ResultsView::Invocation { prefix, .. } => require_prefix(prefix, "invocation")?,
+        ResultsView::Compare { commits: (a, b) } => {
+            require_prefix(a, "commit")?;
+            require_prefix(b, "commit")?;
+        }
+        ResultsView::Table => {}
+    }
+    if let Some(commit) = &q.filter.commit {
+        require_prefix(commit, "commit")?;
+    }
+    Ok(())
+}
 
 pub(crate) fn cmd_results(
     console: &ConsoleSession,
     dev_config: &DevConfig,
     q: &ResultsQuery,
 ) -> Result<(), DevError> {
+    validate_operands(q)?;
     // A store that exists but cannot be read, or a server that cannot be
     // reached, fails the command: an unanswerable query is not an empty
     // answer.
@@ -35,7 +52,7 @@ pub(crate) fn cmd_results(
     };
     // UUID lookups have their own empty answer. Probe for an empty project
     // only when listing.
-    if !matches!(&q.view, ResultsView::Uuid { .. }) && !bench.has_runs()? {
+    if matches!(&q.view, ResultsView::Table) && !bench.has_runs()? {
         console.result_msg("no results yet (run a benchmark first)");
         return Ok(());
     }
@@ -48,17 +65,12 @@ pub(crate) fn cmd_results(
             commits: (commit_a, commit_b),
         } => {
             let comparison = bench.compare_sides(commit_a, commit_b, &q.filter)?;
-            if comparison.a.is_empty() && comparison.b.is_empty() {
-                console.try_data_stdout("(no results)")?;
-            } else {
-                console.try_data_stdout(&crate::bench::results::format_compare(
-                    commit_a,
-                    commit_b,
-                    &comparison,
-                    q.top,
-                    q.filter.limit,
-                ))?;
-            }
+            console.try_data_stdout(&crate::bench::results::format_compare(
+                commit_a,
+                commit_b,
+                &comparison,
+                q.top,
+            ))?;
         }
         ResultsView::Invocation { .. } => {}
         ResultsView::Table => show_table(console, &bench.table(&q.filter)?)?,
@@ -73,6 +85,7 @@ pub(crate) fn cmd_results_json(
     project: &str,
     prefix: &str,
 ) -> Result<(), DevError> {
+    require_prefix(prefix, "uuid")?;
     let Some(bench) = BenchReader::open(project, dev_config.results_server.as_ref())? else {
         return Err(DevError::Usage(format!(
             "no script-bench run of this project starts with {prefix}: there is no bench store"
@@ -160,4 +173,37 @@ fn show_uuid(console: &ConsoleSession, lookup: &Lookup, top: usize) -> Result<()
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ResultsQuery, ResultsView, validate_operands};
+
+    #[test]
+    fn empty_operands_fail_before_opening_a_store() {
+        let mut query = ResultsQuery {
+            project: "pbfhogg".into(),
+            view: ResultsView::Table,
+            filter: Default::default(),
+            top: 10,
+        };
+        for view in [
+            ResultsView::Uuid {
+                prefix: String::new(),
+            },
+            ResultsView::Invocation {
+                prefix: String::new(),
+                metric: None,
+            },
+            ResultsView::Compare {
+                commits: ("a".into(), String::new()),
+            },
+        ] {
+            query.view = view;
+            assert!(validate_operands(&query).is_err());
+        }
+        query.view = ResultsView::Table;
+        query.filter.commit = Some(String::new());
+        assert!(validate_operands(&query).is_err());
+    }
 }

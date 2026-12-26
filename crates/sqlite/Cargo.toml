@@ -14,6 +14,7 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
+brokkr-paths = { path = "../paths" }
 brokkr-policy = { path = "../policy" }
 rusqlite = { workspace = true, features = ["bundled"] }
 

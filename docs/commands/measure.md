@@ -212,7 +212,8 @@ A few fields need more than the table says:
   rules"). Sample, marker and counter JSONL records print `t` with six decimal
   places so you can recover each microsecond.
 - `anon` is the usual "real memory" signal.
-- `hwm` is carried monotonically.
+- `hwm` starts at zero for each child and keeps the highest value seen.
+  A missing field contributes zero and preserves any earlier peak.
 - `utime` and `stime` are raw CPU ticks. See "Rendering" for conversion.
 - `minflt`, `majflt`, `rchar` and `wchar` are cumulative.
 - `vcs` and `nvcs` are cumulative over every thread the sampler has read,
