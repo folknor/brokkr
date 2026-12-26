@@ -16,12 +16,6 @@
 These come from hunters who read the source and ran nothing. The examples are
 cases derived from the code, not observed failures.
 
-## RES-014 - Legacy and script runs can pair
-
-Reported from: bench-results.
-
-`legacy-` is only a name prefix. The pairing projection in `crates/bench-store/src/pairing.rs` includes neither origin nor brokkr_version. A timing script with the same name and bound keys can pair, including after a rename. `docs/commands/results.md`, Legacy history, says they can. Account for existing stored keys and rename behavior before changing this projection.
-
 ## RES-025 - Invocation reads keep a copy of the whole plan per cell
 
 Reported from: bench-results.

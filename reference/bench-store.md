@@ -615,10 +615,22 @@ tagged by what the run measured:
   evidence of an untrimmed device, but it never pairs with a trimmed run.
 
 Collection order, a digest change, whether a param is bound, and the class
-all split the key. The commit, the config text, the build and the record
-don't. The key is a projection of the stored params and children: a later
-algorithm is a new projection computed from them. Two rows compare only
-under one algorithm, never by matching one tag's string against another's.
+all split the key. The commit, the config text, the build, the record and
+the brokkr version don't. The key is a projection of the stored params and
+children: a later algorithm is a new projection computed from them. Two rows
+compare only under one algorithm, never by matching one tag's string against
+another's.
+
+The key can't tell a run imported from the typed history from a script
+bench's: `legacy-` is a bench name like any other. Every imported run is
+keyed `bench-pair-v1`. One pairs with a script run also keyed
+`bench-pair-v1` when their resolved names and params agree, so a rename can
+continue an imported history in a script bench. A new tag can't part pairs
+already stored, since a key is computed at insertion. On future script runs
+it would also part them from the script history keyed `bench-pair-v1`. A
+comparison instead names a version difference under the pair. It recognizes
+an imported run by its brokkr version, and points only at older pairs that
+agree on being imported or not.
 
 ## Publication
 
@@ -712,10 +724,11 @@ and class kept, so two algorithms' keys still never meet. A
 `bench-pair-v4` key has its inner key projected and its reset procedure
 kept. The versioned codec preserves opaque historical keys as exact text.
 A key with an opaque class cannot establish the wall kind for a summary or
-the measurement class for rounds. `brokkr results --compare` groups a side's runs by resolved name and
-comparison key under its selection's one view. Every view shows the
-resolved name and discloses a differing stored one. Anything read out of a
-run's stored config (its annotations) is read under the stored name.
+the measurement class for rounds. `brokkr results --compare` groups a side's
+runs by resolved name and comparison key under its selection's one view.
+Every view shows the resolved name and discloses a differing stored one.
+Anything read out of a run's stored config (its annotations) is read under
+the stored name.
 
 **Revisions.** Runs are inserted whole and never deleted, and marks are only
 appended, so a `Revision` fixes one history. A revision is the highest mark

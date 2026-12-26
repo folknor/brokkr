@@ -3,8 +3,9 @@
 //! each side is compared, and what the key leaves out (the config, the
 //! build, the host, the captured environment, the verdict, the record) is
 //! named under the pair rather than splitting it, the external executables
-//! each side ran among it. The key paired on is the resolved name and
-//! `MarkView::comparison_key`; the stored key is never rewritten.
+//! each side ran and the brokkr version among it. The key paired on is the
+//! resolved name and `MarkView::comparison_key`; the stored key is never
+//! rewritten.
 //!
 //! Each side's stored config is read on its own, under the name that side
 //! was stored as, and an unreadable side is named. Every compared run is
@@ -71,9 +72,14 @@ fn lfs_line(run: &StoredRun, side: &str) -> Option<String> {
     ))
 }
 
-/// Both sides recorded a root `Cargo.lock` digest and the bytes differ. Says
-/// only that the file differs: a workspace package entry changes it as well
-/// as a dependency version does.
+/// The sides' brokkr versions differ: two releases, or an imported run
+/// (`legacy-import (results.db)`) against a script bench's, whose walls two
+/// different harnesses measured.
+fn brokkr_line(a: &StoredRun, b: &StoredRun) -> Option<String> {
+    let (x, y) = (&a.doc.brokkr_version, &b.doc.brokkr_version);
+    (x != y).then(|| format!("  brokkr differs: A {x} -> B {y}"))
+}
+
 /// A bench `rustflags` recipe or its placement that differs between the
 /// sides: a layout pin against no pin, say. Pairing stays on params, since a
 /// flags change can be the treatment itself; this names it. A side without
@@ -105,6 +111,9 @@ fn rustflags_line(a: &StoredRun, b: &StoredRun) -> Option<String> {
     ))
 }
 
+/// Both sides recorded a root `Cargo.lock` digest and the bytes differ. Says
+/// only that the file differs: a workspace package entry changes it as well
+/// as a dependency version does.
 fn lockfile_line(a: &StoredRun, b: &StoredRun) -> Option<String> {
     let (x, y) = (
         a.doc.build.lockfile.as_ref()?,
@@ -451,8 +460,9 @@ fn record_line(a: &StoredRun, b: &StoredRun) -> Option<String> {
     (!moved.is_empty()).then(|| format!("    record: {}", moved.join(", ")))
 }
 
-/// Runs under the key other than the shown one whose captured environment
-/// or requested build differ from it: comparable arms the pair collapsed.
+/// Runs under the key other than the shown one whose captured environment,
+/// requested build or origin (imported or a script bench's) differ from it:
+/// arms the pair collapsed.
 pub(super) fn collapsed_line(
     (na, newest_a): (usize, Option<String>),
     (nb, newest_b): (usize, Option<String>),
@@ -465,33 +475,43 @@ pub(super) fn collapsed_line(
         None => "0".to_owned(),
     };
     Some(format!(
-        "  other runs under this key with a different env or build: A {}, B {}",
+        "  other runs under this key with a different env, build or origin: A {}, B {}",
         side(na, newest_a),
         side(nb, newest_b)
     ))
 }
 
-/// When the shown pair differs in captured environment or requested build:
-/// the pair under the key whose older run is newest among pairs equal in
-/// both, with its own walls and remaining differences. A pointer, never
-/// substituted for the shown pair.
-fn pointer_line((x, y): &(StoredRun, StoredRun)) -> String {
+/// When the shown pair differs in captured environment, requested build or
+/// origin: the pair under the key whose older run is newest among pairs equal
+/// in all three, with its own walls and remaining differences. Its origin is
+/// named when it is imported or a shown run is. A pointer, never substituted
+/// for the shown pair.
+fn pointer_line((x, y): &(StoredRun, StoredRun), shown: [&StoredRun; 2]) -> String {
+    let origin = if super::imported(&x.doc) {
+        ", both imported"
+    } else if shown.iter().any(|run| super::imported(&run.doc)) {
+        ", both script runs"
+    } else {
+        ""
+    };
     let mut line = format!(
-        "  older pair with equal captured env and requested build: {} vs {} ({} -> {}, {})",
+        "  older pair with equal captured env and requested build{origin}: {} vs {} ({} -> {}, {})",
         short(x),
         short(y),
         wall(Some(x)),
         wall(Some(y)),
         change(result_wall(x), result_wall(y))
     );
-    if let Some(build) = build_line(&x.doc.build, &y.doc.build) {
-        line.push_str(&format!("; {}", build.trim_start()));
-    }
-    if let Some(flags) = rustflags_line(x, y) {
-        line.push_str(&format!("; {}", flags.trim_start()));
-    }
-    if let Some(host) = host_line(x, y) {
-        line.push_str(&format!("; {}", host.trim_start()));
+    let differences = [
+        unresolved_line(Some(x), "A"),
+        unresolved_line(Some(y), "B"),
+        brokkr_line(x, y),
+        build_line(&x.doc.build, &y.doc.build),
+        rustflags_line(x, y),
+        host_line(x, y),
+    ];
+    for difference in differences.into_iter().flatten() {
+        line.push_str(&format!("; {}", difference.trim_start()));
     }
     line
 }
@@ -690,6 +710,8 @@ pub(crate) fn format_compare(
         lines.extend(unresolved_line(y, "B"));
         match (x, y) {
             (Some(x), Some(y)) => {
+                // Ahead of the config line, which is long for an imported run.
+                lines.extend(brokkr_line(x, y));
                 let a = Snapshot::decode(&x.doc.config);
                 let b = Snapshot::decode(&y.doc.config);
                 lines.extend(config_diff::describe(
@@ -718,7 +740,7 @@ pub(crate) fn format_compare(
                 lines.extend(verdict_line(x, y));
                 lines.extend(record_line(x, y));
                 lines.extend(row.collapsed.clone());
-                lines.extend(row.pointer.as_ref().map(pointer_line));
+                lines.extend(row.pointer.as_ref().map(|p| pointer_line(p, [x, y])));
                 let parse = |run: &StoredRun| {
                     result_record(run)
                         .and_then(|r| r.get("hotpath"))

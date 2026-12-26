@@ -1,5 +1,14 @@
 //! Versioned pairing projections. The tuple layouts preserve the stored
 //! bytes, including the JSON string inside a reset wrapper.
+//!
+//! The key leaves out the run's brokkr version, and with it whether the run
+//! was imported from the retired typed history: a `legacy-` bench name is a
+//! name like any other. So an imported run, always v1, pairs with a script
+//! bench's v1 run when their names (after renames) and params agree, which is
+//! what lets a rename continue an old history. A key is computed at insertion
+//! and nothing imports any more, so a new tag could only go on future script
+//! runs: it would leave the stored pairs and part those runs from the script
+//! history too. `brokkr results --compare` names the difference instead.
 
 use serde::{Deserialize, Serialize};
 

@@ -794,7 +794,7 @@ fn flag_additions_select_the_older_arm_even_when_placement_differs() {
     assert_eq!(sides.b.len(), 1);
     assert!(sides.rows[0].pointer.is_some());
     let out = compare(&sides, "a", "b");
-    assert!(out.contains("different env or build: A 1"), "{out}");
+    assert!(out.contains("different env, build or origin: A 1"), "{out}");
     let pointer = out.lines().find(|l| l.contains("older pair")).unwrap();
     assert!(pointer.contains("rustflags differ"), "{pointer}");
     assert!(!pointer.contains("opt-level=2"), "{pointer}");
@@ -829,7 +829,9 @@ fn a_collapsed_arm_is_disclosed_and_an_equal_context_pair_pointed_at() {
     let out = compare(&sides, "a", "b");
     assert!(out.contains("env: FEATURE=1 vs 0"), "{out}");
     assert!(
-        out.contains("other runs under this key with a different env or build: A 2 (newest"),
+        out.contains(
+            "other runs under this key with a different env, build or origin: A 2 (newest"
+        ),
         "{out}"
     );
     // The pair whose older run is newest among equal-context pairs: A run 1
@@ -859,6 +861,143 @@ fn a_collapsed_arm_is_disclosed_and_an_equal_context_pair_pointed_at() {
     let out = compare(&filtered, "a", "b");
     assert!(!out.contains("older pair"), "{out}");
     assert!(!out.contains("other runs"), "{out}");
+}
+
+fn imported(mut doc: RunDocument, resolved: bool) -> RunDocument {
+    doc.brokkr_version = "legacy-import (results.db)".into();
+    doc.iterations[0].record.as_mut().unwrap().insert(
+        "legacy".into(),
+        serde_json::json!({ "commit_resolved": resolved }),
+    );
+    doc
+}
+
+/// Commits a and b compared over one key: the output, and the start of each
+/// run the older pair names.
+fn compared(path: &std::path::Path) -> (String, Option<(i64, i64)>) {
+    let sides = reader(path).compare_sides("a", "b", &filter()).unwrap();
+    assert_eq!(sides.rows.len(), 1);
+    let pointed = sides.rows[0]
+        .pointer
+        .as_ref()
+        .map(|(a, b)| (a.doc.started_unix_ms, b.doc.started_unix_ms));
+    (compare(&sides, "a", "b"), pointed)
+}
+
+fn pointer(out: &str) -> &str {
+    out.lines()
+        .find(|l| l.contains("older pair"))
+        .unwrap_or_else(|| panic!("{out}"))
+}
+
+/// An imported run and a script bench's pair when a rename joins their names
+/// and their params agree. The comparison says so, and points at the newest
+/// pair one harness made.
+#[test]
+fn an_imported_run_pairs_with_a_script_run_and_the_comparison_says_so() {
+    use brokkr_bench_store::{Mark, MarkRequest};
+    let path = scratch("imported_pairs");
+    publish(
+        &path,
+        &[
+            imported(run(1, "legacy-cat", 'a', 1_000, 100), false),
+            imported(run(2, "legacy-cat", 'b', 1_100, 100), true),
+        ],
+    );
+    evidence::open_store(&path)
+        .unwrap()
+        .mark(&MarkRequest {
+            uuid: "e".repeat(32),
+            project: "pbfhogg".into(),
+            at_unix_ms: 1_762_000_000_000,
+            hostname: "plantasjen".into(),
+            mark: Mark::Rename {
+                from: "legacy-cat".into(),
+                to: "cat".into(),
+            },
+        })
+        .unwrap();
+    let (out, pointed) = compared(&path);
+    assert!(!out.contains("brokkr differs"), "{out}");
+    assert_eq!(pointed, None);
+
+    // The newest pair crosses harnesses; the imported pair is pointed at.
+    publish(&path, &[run(3, "cat", 'a', 2_000, 150)]);
+    let (out, pointed) = compared(&path);
+    assert_eq!(pointed, Some((1_000, 1_100)));
+    assert!(
+        out.contains("  brokkr differs: A 0.1.0 -> B legacy-import (results.db)\n"),
+        "{out}"
+    );
+    assert!(out.contains("build or origin: A 1 (newest"), "{out}");
+    let line = pointer(&out);
+    assert!(line.contains("requested build, both imported: "), "{line}");
+    assert!(line.contains(", +0.0%)"), "{line}");
+    assert!(line.contains("; imported commit on A"), "{line}");
+    assert!(!line.contains("imported commit on B"), "{line}");
+    assert!(!line.contains("brokkr differs"), "{line}");
+
+    // A script pair of two builds: the pointer names its own harness.
+    let mut other = run(4, "cat", 'b', 3_000, 140);
+    other.build.features.push("extra".into());
+    publish(&path, &[other]);
+    let (out, pointed) = compared(&path);
+    assert_eq!(pointed, Some((1_000, 1_100)));
+    assert!(!out.contains("brokkr differs"), "{out}");
+    assert!(pointer(&out).contains(", both imported: "), "{out}");
+
+    // Back across harnesses, with a script pair to point at.
+    let late = imported(run(5, "cat", 'b', 4_000, 100), true);
+    publish(&path, &[run(6, "cat", 'b', 2_500, 145), late]);
+    let (out, pointed) = compared(&path);
+    assert_eq!(pointed, Some((2_000, 2_500)));
+    assert!(pointer(&out).contains(", both script runs: "), "{out}");
+}
+
+/// A version difference is named without making an arm, and an imported run
+/// is an arm of its own even with a script run's env and build.
+#[test]
+fn an_older_pair_never_crosses_origins_but_may_cross_versions() {
+    // Two brokkr versions are one arm, and the version is still named.
+    let path = scratch("version_pairs");
+    let mut newer = run(6, "cat", 'b', 2_000, 100);
+    newer.brokkr_version = "0.2.0".into();
+    let old = run(5, "cat", 'b', 1_500, 100);
+    publish(&path, &[run(7, "cat", 'a', 1_000, 100), old, newer]);
+    let (out, pointed) = compared(&path);
+    assert_eq!(pointed, None);
+    assert!(
+        out.contains("  brokkr differs: A 0.1.0 -> B 0.2.0\n"),
+        "{out}"
+    );
+    assert!(!out.contains("other runs"), "{out}");
+
+    // The only run like B's in env and build is imported: counted, and never
+    // pointed at.
+    let path = scratch("cross_pairs");
+    let mut other = run(9, "cat", 'a', 1_500, 100);
+    other.build.features.push("extra".into());
+    let old = imported(run(8, "cat", 'a', 1_000, 100), true);
+    publish(&path, &[old, other, run(10, "cat", 'b', 2_000, 100)]);
+    let (out, pointed) = compared(&path);
+    assert!(out.contains("build or origin: A 1 (newest"), "{out}");
+    assert_eq!(pointed, None);
+
+    // A pointed pair names its own version difference.
+    let mut newer = run(11, "cat", 'a', 1_600, 100);
+    newer.brokkr_version = "0.2.0".into();
+    newer.build.features.push("other".into());
+    let mut like = run(12, "cat", 'b', 1_700, 100);
+    like.build.features.push("other".into());
+    let mut latest = run(13, "cat", 'a', 1_800, 100);
+    latest.build.features.push("extra".into());
+    publish(&path, &[newer, like, latest]);
+    let (out, pointed) = compared(&path);
+    assert_eq!(pointed, Some((1_600, 1_700)));
+    assert!(
+        pointer(&out).contains("; brokkr differs: A 0.2.0 -> B 0.1.0"),
+        "{out}"
+    );
 }
 
 /// Runs stored under an earlier name list, filter, pair and compare as the

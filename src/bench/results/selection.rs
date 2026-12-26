@@ -7,8 +7,13 @@ use super::{BenchReader, Comparison, StoredRun, bench_name};
 use crate::error::DevError;
 use brokkr_bench_store::Selection;
 
+/// What makes two runs under one key like for like. The brokkr version is
+/// not part of it, or a version bump would make every older run another
+/// arm; whether the run was imported is, since the typed commands measured
+/// their walls differently from a script bench.
 #[derive(Eq, PartialEq, Ord, PartialOrd)]
 struct Context {
+    imported: bool,
     env: BTreeMap<String, String>,
     target: Option<String>,
     profile: String,
@@ -80,8 +85,10 @@ pub(super) fn select(
             if id > *best {
                 *best = id.clone();
             }
+            let imported = super::imported(&run.doc);
             let build = run.doc.build;
             let context = Context {
+                imported,
                 env: run.doc.conditions.captured_env,
                 target: build.target,
                 profile: build.profile,

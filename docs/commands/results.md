@@ -266,8 +266,13 @@ stands for a commit, and a run without a result never pairs or compares.
 Two runs pair when their stored pairing keys are equal, and brokkr compares
 the latest run per key on each side. The key is the project, the bench,
 every bound param with its keys and file digests in bound order, and what
-was measured: timing, `--hotpath`, `--alloc`, or incidental, a timing run
-that captured a report anyway.
+was measured:
+
+- the class: timing, `--hotpath`, `--alloc`, or incidental, a timing run
+  that captured a report anyway
+- whether the result is a marked `measured` call's wall or the block's
+- the procedure of a managed reset (`brokkr man bench`, Trimming scratch), if
+  the run recorded one
 
 Across a rename (see Marks), runs pair under the name the chain resolves
 to: brokkr compares the stored key with its bench replaced by that name.
@@ -279,6 +284,10 @@ Pairs are ordered by resolved bench and formed before `--limit` applies, and
 brokkr announces the cap. What the key leaves out is named under the pair
 rather than splitting it:
 
+- **`brokkr differs:`**: the versions of brokkr that made the runs. For an
+  imported run that is `legacy-import (results.db)` (see Legacy history),
+  so the line also names a pair whose walls two different harnesses
+  measured.
 - **`config differs:`**: the dotted paths of the stored config added (`+`),
   removed (`-`) or changed, at most six, then counted. A config that reads
   as neither TOML nor JSON is named by digest. The stored config is what the
@@ -332,17 +341,21 @@ rather than splitting it:
   iteration captured and the other didn't. Every capture both sides have
   gets its function diff after the comparison, as `record.hotpath` held on
   both sides does.
-- **`other runs under this key with a different env or build:`**: how many
-  runs each side holds under the key whose captured env or requested build
-  differ from the compared one, naming the newest: an arm the pair
-  collapsed. The requested build includes the resolved `rustflags` additions
-  in order. An empty recipe adds the same flags as a plain build. The
-  comparison reports placement differences separately.
+- **`other runs under this key with a different env, build or origin:`**:
+  how many runs each side holds under the key whose captured env, requested
+  build or origin (imported, or a script bench's) differ from the compared
+  one, naming the newest: an arm the pair collapsed. Two brokkr versions of
+  script runs are one origin. The requested build includes the resolved
+  `rustflags` additions in order. An empty recipe adds the same flags as a
+  plain build. The comparison reports placement differences separately.
 - **`older pair with equal captured env and requested build:`**: when the
-  compared pair differs in either, the pair under the key whose older run is
-  latest among pairs equal in both, with its walls and its own build and
-  host differences. A pointer within the query, never a substitute for the
-  pair shown.
+  compared pair differs in either or in origin, the pair under the key whose
+  older run is latest among pairs equal in all three. It says `both
+  imported` for an imported pair, and `both script runs` when a compared
+  run is imported and this pair isn't. The line has the pair's walls and
+  its own brokkr, build and host differences, and names an imported commit
+  that never resolved. A pointer within the query, never a substitute for
+  the pair shown.
 
 The `annotations:` line reads each side's stored config on its own, under
 the name that side was stored as: `version 2 -> 3`, `date ... -> ...`, a
@@ -513,8 +526,9 @@ says what it is:
 
 - **Bench**: `legacy-COMMAND`, or `legacy-COMMAND-MODE` for a `hotpath` or
   `alloc` run. Pairing doesn't look at where a run came from, so an imported
-  run can pair with a script bench's if that bench has the same name and
-  params.
+  run can pair with a script bench's timing run if that bench has the same
+  name, or a rename joins the two, and the same params. `--compare` then
+  prints `brokkr differs:`.
 - **Version**: its brokkr version is `legacy-import (results.db)`.
 - **Date**: it lists at its original time.
 - **Result**: the wall the typed reader showed. A run whose iteration series
@@ -525,6 +539,15 @@ says what it is:
   be ambiguous, as described after this list.
 - **Record**: the original row, its key-value pairs, iterations and hotpath
   tables, under `legacy`.
+
+A `hotpath` or `alloc` run is stored as a timing run, so its class doesn't
+say that its build was instrumented, in `--compare` or in JSON's
+`measurement`. Its bench name and `mode` param do. A script bench it pairs
+with may have timed an ordinary build.
+
+The old rows recorded no requested target, and the import assumed default
+features. Equal requested builds on two imported runs are therefore equal
+only as far as the rows recorded them.
 
 The `env` param is the run's `NAME=VALUE` pairs joined with newlines. If a
 value has a newline in it, two different environments can give the same

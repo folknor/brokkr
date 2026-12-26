@@ -676,6 +676,16 @@ fn ms(us: i64) -> String {
     format!("{ms:.3} ms")
 }
 
+/// Whether a run was imported from the retired typed history rather than
+/// made by a script bench. Not part of the pairing key: a comparison names it,
+/// and an older pair it points at always agrees on it.
+fn imported(doc: &store::RunDocument) -> bool {
+    matches!(
+        doc.brokkr_version.as_str(),
+        "legacy-import (results.db)" | "legacy-import (sidecar.db)"
+    )
+}
+
 /// The one reading of the placeholders stored with the typed history's
 /// one-time import, made only at presentation time. The stored identities
 /// still participate in selection, pairing and publication replay.
@@ -687,10 +697,7 @@ struct BuildEvidence<'a> {
 
 fn build_evidence(doc: &store::RunDocument) -> BuildEvidence<'_> {
     let artifact = doc.build.artifact.as_deref();
-    let imported = matches!(
-        doc.brokkr_version.as_str(),
-        "legacy-import (results.db)" | "legacy-import (sidecar.db)"
-    );
+    let imported = imported(doc);
     let recorded = || {
         doc.iterations.iter().find_map(|iteration| {
             iteration
