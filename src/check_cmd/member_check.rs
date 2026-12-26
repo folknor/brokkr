@@ -62,6 +62,7 @@ use super::selection::MemberSelection;
 use super::{
     Phase, PhaseFailure, cargo_line, is_feature_unification_refusal, phase_elapsed, run_check_cargo,
 };
+use crate::cargo::packages::WorkspaceMembers;
 use crate::config::{InstallMembers, MemberCheckConfig, MemberProfile, MemberSkip, MemberTarget};
 use crate::diagnostic::Diagnostic;
 use crate::error::DevError;
@@ -90,6 +91,22 @@ fn member_target_dir(meta_target_dir: &std::path::Path) -> std::path::PathBuf {
         rustflags_hash: None,
     })
     .target_dir(meta_target_dir)
+}
+
+/// The names of the members the `-p` operands select. An operand that selects
+/// none stays as written, for its note.
+fn named_members(metadata: &crate::cargo::metadata::CargoMetadata, cli: &[String]) -> Vec<String> {
+    let members = WorkspaceMembers::of(metadata);
+    cli.iter()
+        .flat_map(|operand| {
+            let matched = members.matching(operand);
+            if matched.is_empty() {
+                vec![operand.clone()]
+            } else {
+                matched.iter().map(|m| m.name.clone()).collect()
+            }
+        })
+        .collect()
 }
 
 /// The members the phase checks, and a note per `-p` name it did not admit.
@@ -741,7 +758,7 @@ pub(super) fn run_member_check_phase(
         crate::cargo::metadata::load(console, project_root, query, &[], Some(Phase::MemberCheck))?;
     let members = member_set(&metadata, cfg.only.as_ref())?;
     let configured = members.len() - cfg.skip.len().min(members.len());
-    let (admitted, notes) = admit_members(&members, &cfg.skip, cli)?;
+    let (admitted, notes) = admit_members(&members, &cfg.skip, &named_members(&metadata, cli))?;
     for note in &notes {
         console.detail(&format!("member-check: {note}"));
     }
@@ -912,6 +929,25 @@ mod tests {
         assert_eq!(kept, s(&["c"]));
         assert_eq!(notes.len(), 2);
         assert!(notes[0].contains("skipped") && notes[1].contains("not a workspace member"));
+    }
+
+    // `-p` takes cargo's operands here as in every other phase.
+    #[test]
+    fn a_cli_spec_or_glob_names_the_members_it_selects() {
+        let metadata: crate::cargo::metadata::CargoMetadata =
+            serde_json::from_value(serde_json::json!({
+                "packages": [
+                    { "name": "a", "version": "1.2.3", "id": "a-id" },
+                    { "name": "ab", "version": "0.1.0", "id": "ab-id" },
+                ],
+                "workspace_members": ["a-id", "ab-id"],
+            }))
+            .unwrap();
+        assert_eq!(named_members(&metadata, &s(&["a@1"])), s(&["a"]));
+        assert_eq!(
+            named_members(&metadata, &s(&["a*", "a@2"])),
+            s(&["a", "ab", "a@2"])
+        );
     }
 
     // A narrowed invocation must not hide a stale skip entry.

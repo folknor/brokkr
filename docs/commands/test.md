@@ -164,9 +164,10 @@ brokkr resolves the package in this order, first match wins:
 3. the project's CLI package (pbfhogg-cli, nidhogg)
 
 A workspace such as ratatoskr must pass `-p` or set `default_package`.
-Whatever the source, it must name one package. brokkr refuses a glob (`*`,
-`?`, `[`), since cargo could expand it to several packages: several
-packages' harnesses in one invocation, and a different feature graph.
+Whatever the source, it must name one package. A package ID spec such as
+`foo@1.2.3` does. brokkr refuses a glob (`foo-*`), since cargo could expand
+it to several packages: several packages' harnesses in one invocation, and a
+different feature graph.
 
 brokkr selects sweeps in this order:
 

@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::cargo::metadata::{self, PackageId, Query};
+use crate::cargo::packages::WorkspaceMembers;
 use crate::error::DevError;
 use crate::executable_artifact::{Packages, Selector, Target};
 use crate::lockfile::LockGuard;
@@ -250,8 +251,8 @@ pub struct ProjectInfo {
     /// workspace diagnostic from a dependency's, and names the package a
     /// diagnostic belongs to.
     pub workspace_members: std::collections::HashMap<String, String>,
-    /// Package ids a bare (no `-p`) selection builds.
-    pub default_members: std::collections::HashSet<String>,
+    /// The same members, for which of them a package selection builds.
+    pub(crate) members: WorkspaceMembers,
     /// The workspace root: what cargo's manifest-lint paths are relative to,
     /// whichever directory it ran in.
     pub workspace_root: PathBuf,
@@ -277,7 +278,7 @@ pub fn project_info(
     Ok(ProjectInfo {
         target_dir: PathBuf::from(&metadata.target_directory),
         workspace_members: metadata.workspace_member_name_map(),
-        default_members: metadata.default_member_ids().into_iter().collect(),
+        members: WorkspaceMembers::of(&metadata),
         workspace_root: PathBuf::from(&metadata.workspace_root),
         member_manifests: metadata.member_manifests(),
     })

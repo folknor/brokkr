@@ -1337,8 +1337,9 @@ How the keys read under `sweep`:
   either way, and the graph shows what cargo did. Empty `kinds` follows all
   three.
 - **`from`**, **`from_paths`** and **`except`** select roots as above. Every
-  root must be a package the sweep selects: the ones it names, or cargo's
-  default members when it names none. The selection resolves as in the
+  root must be a package the sweep selects: the members its `packages` select
+  (`brokkr man sweeps check-package-operands`), or cargo's default members
+  when it has none. The selection resolves as in the
   sweep's own build: together, or one package at a time under
   `feature_unification = "package"`.
 - A path of length zero is the root itself and never matches. Another

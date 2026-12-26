@@ -729,7 +729,8 @@ impl TargetSelector {
         package.targets.iter().any(|t| match self {
             Self::Lib => t.kind.iter().any(|k| LIB_KINDS.contains(&k.as_str())),
             Self::Test(name) => {
-                t.kind.iter().any(|k| k == "test") && target_glob_matches(name.as_str(), &t.name)
+                t.kind.iter().any(|k| k == "test")
+                    && target_selector_matches(name.as_str(), &t.name)
             }
         })
     }
@@ -743,8 +744,17 @@ impl TargetSelector {
     }
 }
 
-/// Whether `target` matches a target-name `pattern`, with cargo's glob
-/// support. A pattern that is not a valid glob is compared literally.
+/// Whether cargo's `--test PATTERN` (and `--bin`, `--example`, `--bench`)
+/// selects `target`. Cargo gets the pattern too, so this has to be its own
+/// matcher: globset reads `{a,b}` and `[^a]` otherwise. A pattern that is not
+/// a valid glob is compared literally.
+pub(crate) fn target_selector_matches(pattern: &str, target: &str) -> bool {
+    glob::Pattern::new(pattern).map_or(pattern == target, |glob| glob.matches(target))
+}
+
+/// Whether an `exclude_tests` `pattern` covers `target`. Exclusions never
+/// reach cargo, so they keep the grammar of brokkr's other globs. A pattern
+/// that is not a valid glob is compared literally.
 pub(crate) fn target_glob_matches(pattern: &str, target: &str) -> bool {
     globset::Glob::new(pattern).map_or(pattern == target, |g| g.compile_matcher().is_match(target))
 }

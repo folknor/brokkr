@@ -15,6 +15,7 @@ use super::super::selection::{
     cargo_selection_args, lane_kind,
 };
 use super::super::shape_id;
+use super::super::targets::resolution_packages;
 use super::{LaneEnv, LaneInputs, PreparedLane, Preparer};
 use crate::error::DevError;
 use crate::output::ConsoleSession;
@@ -230,32 +231,32 @@ pub(super) fn build_universe(
     // selector beside it, cargo unions the two.
     bare.push("--tests".into());
     if let Some(selectors) = union {
-        match run.resolution.as_deref() {
-            None => bare.extend(
-                selectors
-                    .iter()
-                    .flat_map(crate::profile::TargetSelector::cargo_args),
-            ),
-            // A package-mode resolution takes only the selectors its package
-            // has, as its lanes' own prebuilds do.
-            Some(package) => {
-                let metadata = crate::cargo::metadata::load(
-                    console,
-                    inputs.project_root,
-                    crate::cargo::metadata::Query::workspace(),
-                    &[],
-                    None,
-                )?;
-                if let Some(pkg) = metadata.packages.iter().find(|p| p.name == package) {
-                    bare.extend(
-                        selectors
-                            .iter()
-                            .filter(|s| s.selects_in(pkg))
-                            .flat_map(crate::profile::TargetSelector::cargo_args),
-                    );
-                }
-            }
-        }
+        // A package-mode resolution takes only the selectors its packages
+        // have, as its lanes' own prebuilds do and from the same metadata.
+        // Where cargo has to judge the selection it takes none.
+        let metadata = match &run.resolution {
+            None => None,
+            Some(_) => Some(crate::cargo::metadata::load(
+                console,
+                inputs.project_root,
+                crate::cargo::metadata::Query::workspace(),
+                &env.refs(),
+                None,
+            )?),
+        };
+        let packages = metadata
+            .as_deref()
+            .map(|meta| resolution_packages(&run.selection, meta).unwrap_or_default());
+        bare.extend(
+            selectors
+                .iter()
+                .filter(|s| {
+                    packages
+                        .as_ref()
+                        .is_none_or(|packages| packages.iter().any(|p| s.selects_in(p)))
+                })
+                .flat_map(crate::profile::TargetSelector::cargo_args),
+        );
     }
     let (binaries, index) = test_binaries_as_selected(
         console,

@@ -396,6 +396,9 @@ mod tests {
         assert!(single_package("*".into()).is_err());
         assert!(single_package("pkg-?".into()).is_err());
         assert!(single_package("pkg-[ab]".into()).is_err());
+        assert!(single_package("pkg]".into()).is_err());
+        let spec = "file:///w/a[b]/pkg#pkg@1.2.3";
+        assert_eq!(single_package(spec.into()).unwrap(), spec);
         assert_eq!(single_package("pkg".into()).unwrap(), "pkg");
     }
 
@@ -472,7 +475,7 @@ mod tests {
         let json = format!(
             r#"{{
                 "packages": [
-                    {{"name": "a", "id": "path+file:///w/a#0.1.0", "targets": [{}, {}]}},
+                    {{"name": "a", "version": "0.1.0", "id": "path+file:///w/a#0.1.0", "targets": [{}, {}]}},
                     {{"name": "b", "id": "path+file:///w/b#0.1.0", "targets": [{}]}}
                 ],
                 "workspace_members": ["path+file:///w/a#0.1.0", "path+file:///w/b#0.1.0"],
@@ -522,6 +525,14 @@ mod tests {
             [test_target("native_*")]
         );
         assert!(projected[0].lane_filters().targets.is_empty());
+
+        // The sweep's operands and the run's can be specs, and the sweep's globs.
+        for operand in ["a@0.1.0", "a*"] {
+            let sweeps = vec![selecting("s", &[operand], vec![test_target("native_*")])];
+            let (projected, untargeted) = project_targets_with(sweeps, "a@0.1", &meta).unwrap();
+            assert_eq!(untargeted, [false], "{operand}");
+            assert_eq!(projected[0].lane_filters().targets.len(), 1, "{operand}");
+        }
     }
 
     /// A selector live only in a package outside the sweep's own selection is

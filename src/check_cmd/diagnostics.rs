@@ -15,6 +15,7 @@ use super::{
     phase_elapsed, phase_inert, runtime_budget, sweep_target_facts,
 };
 use crate::build_purpose::environment::{claim_sweep_target, merged_env, sweep_cargo_env};
+use crate::cargo::packages::PackageSelection;
 use crate::config::{LintsConfig, RustdocConfig, SitedAllow};
 use crate::diagnostic::{Diagnostic, Owner, OwnerIndex};
 use crate::error::DevError;
@@ -303,7 +304,7 @@ fn run_one_diagnostic_cargo(
         stdout,
         stderr,
         success: captured.success(),
-        selected: selection.packages().map(<[String]>::to_vec),
+        selection: selection.build_selection(),
         diagnostics,
         suppressed_manifest_blocks,
         listed_manifest_errors: Vec::new(),
@@ -967,10 +968,9 @@ struct SweepResult {
     stdout: String,
     stderr: String,
     success: bool,
-    /// The packages this run selected by name; `None` for a bare selection,
-    /// which builds the workspace's default members. What the run covered,
-    /// for deciding whether a diagnostic it did not report is news.
-    selected: Option<Vec<String>>,
+    /// The packages this run asked cargo for. What the run covered, for
+    /// deciding whether a diagnostic it did not report is news.
+    selection: PackageSelection,
     /// Structured diagnostics parsed once from cargo JSON. Clippy appends its
     /// stderr-only manifest lints here after assigning their owners.
     diagnostics: Vec<Diagnostic>,
@@ -987,13 +987,9 @@ struct SweepResult {
 impl SweepResult {
     /// Whether this run selected the package `id`.
     fn selects(&self, id: &str, info: &build::ProjectInfo) -> bool {
-        match &self.selected {
-            None => info.default_members.contains(id),
-            Some(names) => info
-                .workspace_members
-                .get(id)
-                .is_some_and(|n| names.contains(n)),
-        }
+        info.workspace_members
+            .get(id)
+            .is_some_and(|name| info.members.selected(&self.selection).contains(name))
     }
 }
 
@@ -1796,7 +1792,9 @@ mod tests {
             stdout: String::new(),
             stderr: String::new(),
             success: true,
-            selected: selected.map(|s| s.iter().map(|p| (*p).to_owned()).collect()),
+            selection: selected.map_or(PackageSelection::Bare, |s| {
+                PackageSelection::Packages(s.iter().map(|p| (*p).to_owned()).collect())
+            }),
             diagnostics: Vec::new(),
             suppressed_manifest_blocks: Vec::new(),
             listed_manifest_errors: Vec::new(),
@@ -2237,7 +2235,7 @@ warning: `b` (manifest) generated 1 warning
                 ("id-daemon".to_owned(), "daemon".to_owned()),
             ]
             .into(),
-            default_members: ["id-core".to_owned(), "id-daemon".to_owned()].into(),
+            members: crate::cargo::packages::WorkspaceMembers::named(&["core", "daemon"]),
             workspace_root: std::path::PathBuf::from("/ws"),
             member_manifests: [
                 (
@@ -2258,8 +2256,18 @@ warning: `b` (manifest) generated 1 warning
     #[test]
     fn no_tag_when_every_covering_sweep_reported_it() {
         let info = two_member_info();
-        let results = [run("default", None), run("daemon-shape", Some(&["daemon"]))];
         let both = ["default".to_owned(), "daemon-shape".to_owned()];
+        // A sweep covers the members its operand selects, however it is spelt:
+        // one that stayed silent on a daemon diagnostic is news.
+        for operand in ["daemon@0.1.0", "dae*"] {
+            let results = [run("default", None), run("daemon-shape", Some(&[operand]))];
+            assert_eq!(
+                coverage_tag(&both[..1], Some("id-daemon"), &results, Some(&info), 2),
+                Some("[default]".to_owned()),
+                "{operand}"
+            );
+        }
+        let results = [run("default", None), run("daemon-shape", Some(&["daemon"]))];
         assert_eq!(
             coverage_tag(&both, Some("id-daemon"), &results, Some(&info), 2),
             None

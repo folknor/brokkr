@@ -3,11 +3,12 @@
 //! serial lane's doctests to them, and the planner reads them to derive a
 //! complete claim's doctest carriers.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use super::super::selection::{Attempt, Resolution, Selection};
 use super::super::watchdog::current_phase;
+use crate::cargo::packages::WorkspaceMembers;
 use crate::error::DevError;
 use crate::output::ConsoleSession;
 use crate::profile::PlannedSweep;
@@ -20,8 +21,8 @@ use crate::profile::PlannedSweep;
 /// no library harness.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DocFacts {
-    members: Vec<String>,
-    default_members: Vec<String>,
+    /// Which members a lane's package operands select.
+    members: WorkspaceMembers,
     /// Member names with a target cargo doctests: `doctest = true` on a
     /// library of crate type `lib`, `rlib` or `proc-macro` (cargo's
     /// `Target::doctestable`; a `cdylib`/`staticlib`/`dylib`-only library has
@@ -44,24 +45,6 @@ pub(super) fn rustdoc_testable(target: &crate::cargo::metadata::CargoTarget) -> 
 
 impl DocFacts {
     pub(crate) fn from_metadata(meta: &crate::cargo::metadata::CargoMetadata) -> Self {
-        let by_id: HashMap<_, _> = meta
-            .packages
-            .iter()
-            .map(|pkg| (pkg.id.clone(), pkg))
-            .collect();
-        let names_of = |ids: &[crate::cargo::metadata::PackageId]| {
-            ids.iter()
-                .filter_map(|id| by_id.get(id).map(|pkg| pkg.name.clone()))
-                .collect::<Vec<_>>()
-        };
-        let members = names_of(&meta.workspace_members);
-        // An older cargo omits the default set; the whole workspace is then
-        // the conservative reading (it can only add an obligation).
-        let default_members = names_of(
-            meta.workspace_default_members
-                .as_deref()
-                .unwrap_or(&meta.workspace_members),
-        );
         let doctestable = meta
             .packages
             .iter()
@@ -90,20 +73,19 @@ impl DocFacts {
             })
             .collect();
         Self {
-            members,
-            default_members,
+            members: WorkspaceMembers::of(meta),
             doctestable,
             libraries,
         }
     }
 
     /// Facts for a workspace of library members, each `(name, doctested)`,
-    /// all default members, each at `/ws/<name>`.
+    /// all default members, each at `/ws/<name>` and version 0.1.0.
     #[cfg(test)]
     pub(crate) fn for_members(members: &[(&str, bool)]) -> Self {
+        let names: Vec<&str> = members.iter().map(|(n, _)| *n).collect();
         Self {
-            members: members.iter().map(|(n, _)| (*n).to_owned()).collect(),
-            default_members: members.iter().map(|(n, _)| (*n).to_owned()).collect(),
+            members: WorkspaceMembers::named(&names),
             doctestable: members
                 .iter()
                 .filter(|(_, d)| *d)
@@ -139,29 +121,17 @@ impl DocFacts {
         self.libraries.clone()
     }
 
-    /// The members one resolution of a serial lane runs `cargo test` over -
-    /// the same selection `package_args` in `build_purpose/requests.rs` spells.
-    fn selected<'a>(&'a self, selection: &'a Selection) -> Vec<&'a str> {
-        match selection {
-            Selection::Explicit(p) | Selection::Override { packages: p, .. } => {
-                p.iter().map(String::as_str).collect()
-            }
-            Selection::WorkspaceExcluding(excluded) => self
-                .members
-                .iter()
-                .map(String::as_str)
-                .filter(|m| !excluded.iter().any(|x| x == m))
-                .collect(),
-            Selection::Bare => self.default_members.iter().map(String::as_str).collect(),
-        }
-    }
-
     /// Whether this resolution's `cargo test` is obliged to run a rustdoc
-    /// pass: some selected member has a doctested target.
+    /// pass: some selected member has a doctested target. The lane's package
+    /// operands are cargo's to read, so what they select is never judged by
+    /// their spelling: a spec or a glob would then owe nothing, and doctests
+    /// that never ran leave no trace a later step could find.
     pub(crate) fn obliges(&self, selection: &Selection) -> bool {
-        self.selected(selection)
+        self.members
+            .selected(&selection.build_selection())
+            .names()
             .iter()
-            .any(|p| self.doctestable.contains(*p))
+            .any(|name| self.doctestable.contains(*name))
     }
 
     /// The resolutions of a lane that are obliged to present a rustdoc stream.
@@ -279,5 +249,27 @@ mod doc_facts_tests {
             &["doc_only"],
         );
         assert!(facts.obliges(narrowed.attempt(LaneIdx::new(0)).unwrap().selection()));
+    }
+
+    /// Cargo runs `foo@0.1.0` and `fo*` as it runs `foo`, so they owe the same
+    /// doctests, and an exclusion takes away what cargo excludes.
+    #[test]
+    fn a_spec_or_a_glob_owes_the_doctests_of_the_members_it_selects() {
+        let facts = DocFacts::for_members(&[("foo", true), ("tool", false)]);
+        for (operands, foo) in [
+            (
+                &["foo", "foo@0.1", "foo:0.1.0", "fo*", "file:///ws/foo#0.1.0"][..],
+                true,
+            ),
+            (&["tool@0.1.0", "t*", "foo@9", "nope*"], false),
+        ] {
+            for operand in operands {
+                let list = vec![(*operand).to_owned()];
+                let selected = facts.obliges(&Selection::Explicit(list.clone()));
+                assert_eq!(selected, foo, "{operand}");
+                let left = facts.obliges(&Selection::WorkspaceExcluding(list));
+                assert_eq!(left, !foo, "{operand}");
+            }
+        }
     }
 }

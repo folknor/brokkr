@@ -1,11 +1,12 @@
 //! Cargo target selectors against workspace packages: which packages a sweep's
 //! own selection reaches, whether every selector names a target there, and the
-//! share of them one package's resolution carries. `check`'s package-mode
-//! lanes and `brokkr test` both scope cargo to one package at a time, and cargo
-//! refuses a selector naming a target that package lacks.
+//! share of them one resolution carries. `check`'s package-mode lanes and
+//! `brokkr test` both scope cargo to one `packages` entry at a time, and cargo
+//! refuses a selector naming a target that nothing it selected has.
 
 use super::selection::{CargoTargetSelector, ForwardedArgs, Selection, SelectionPhase};
 use crate::cargo::metadata::{CargoMetadata, CargoPackage};
+use crate::cargo::packages::WorkspaceMembers;
 use crate::error::DevError;
 use crate::profile::{PlannedSweep, TargetSelector};
 
@@ -16,30 +17,28 @@ pub(crate) fn configured_domain<'m>(
     sweep: &PlannedSweep,
     metadata: &'m CargoMetadata,
 ) -> Vec<&'m CargoPackage> {
-    let members: Vec<&CargoPackage> = metadata
-        .packages
-        .iter()
-        .filter(|p| metadata.is_member(&p.id))
-        .collect();
-    match Selection::configured(sweep, SelectionPhase::Test) {
-        Selection::Explicit(names) => members
-            .into_iter()
-            .filter(|p| names.contains(&p.name))
-            .collect(),
-        Selection::WorkspaceExcluding(excluded) => members
-            .into_iter()
-            .filter(|p| !excluded.contains(&p.name))
-            .collect(),
-        // Cargo's default selection, as metadata reports it: the default
-        // members, which encode the root-package rule too.
-        _ => {
-            let defaults = metadata.default_member_ids();
-            members
-                .into_iter()
-                .filter(|p| defaults.contains(&p.id.to_string()))
-                .collect()
-        }
-    }
+    // Cargo's default selection is the default members metadata reports, which
+    // encode the root-package rule too.
+    let configured = Selection::configured(sweep, SelectionPhase::Test).build_selection();
+    WorkspaceMembers::of(metadata)
+        .selected(&configured)
+        .packages(metadata)
+}
+
+/// The members one resolution selects, or `None` when an operand of it
+/// selects none: cargo then has to judge the resolution, so nothing may be
+/// projected onto it.
+pub(super) fn resolution_packages<'m>(
+    selection: &Selection,
+    metadata: &'m CargoMetadata,
+) -> Option<Vec<&'m CargoPackage>> {
+    let request = selection.build_selection();
+    let members = WorkspaceMembers::of(metadata);
+    let selected = members.selected(&request);
+    selected
+        .unmatched
+        .is_empty()
+        .then(|| selected.packages(metadata))
 }
 
 /// Whether `package` has a target `selector` names.
@@ -48,7 +47,7 @@ fn target_present(selector: &CargoTargetSelector, package: &CargoPackage) -> boo
         CargoTargetSelector::Kind("lib") => TargetSelector::Lib.selects_in(package),
         CargoTargetSelector::Named { kind, name } => package.targets.iter().any(|target| {
             target.kind.iter().any(|k| k == *kind)
-                && crate::profile::target_glob_matches(name, &target.name)
+                && crate::profile::target_selector_matches(name, &target.name)
         }),
         // Plural flags can legitimately select zero harnesses.
         CargoTargetSelector::Kind(_)
@@ -82,18 +81,19 @@ pub(crate) fn require_targets(
     Ok(())
 }
 
-/// The configured and forwarded cargo arguments one package's resolution
-/// carries, or `None` when none of the selectors names a target it has.
+/// The configured and forwarded cargo arguments one resolution carries, or
+/// `None` when none of the selectors names a target one of its packages has.
+/// Cargo accepts a selector that only some of the selected packages have.
 pub(super) fn package_selectors(
     sweep: &PlannedSweep,
     forwarded: &ForwardedArgs,
-    package: &CargoPackage,
+    packages: &[&CargoPackage],
 ) -> Option<Vec<String>> {
     let mut args: Vec<_> = sweep
         .lane_filters()
         .targets
         .iter()
-        .filter(|selector| selector.selects_in(package))
+        .filter(|selector| packages.iter().any(|p| selector.selects_in(p)))
         .flat_map(TargetSelector::cargo_args)
         .collect();
     // A forwarded selector that lost its operand names no target to look for.
@@ -102,7 +102,7 @@ pub(super) fn package_selectors(
         forwarded.has_target_selector() && forwarded.target_selectors().next().is_none();
     let mut selected = !args.is_empty() || malformed;
     args.extend(forwarded.projected_cargo(|selector| {
-        let present = target_present(selector, package);
+        let present = packages.iter().any(|p| target_present(selector, p));
         selected |= present;
         present
     }));
@@ -163,33 +163,45 @@ mod tests {
         ]);
         require_targets(&plain, forwarded.target_selectors().cloned(), &domain).unwrap();
         assert_eq!(
-            package_selectors(&plain, &forwarded, domain[0]).unwrap(),
+            package_selectors(&plain, &forwarded, &domain[..1]).unwrap(),
             ["--test=stack", "filter"]
         );
         assert_eq!(
-            package_selectors(&plain, &forwarded, domain[1]).unwrap(),
+            package_selectors(&plain, &forwarded, &domain[1..]).unwrap(),
             ["--test", "cli", "filter"]
         );
-        let lib = ForwardedArgs::parse(&["--lib".into()]);
-        assert_eq!(package_selectors(&plain, &lib, domain[1]), None);
+        // A resolution over both carries what either has, each argument once.
         assert_eq!(
-            package_selectors(&plain, &lib, domain[0]).unwrap(),
+            package_selectors(&plain, &forwarded, &domain).unwrap(),
+            ["--test=stack", "--test", "cli", "filter"]
+        );
+        let lib = ForwardedArgs::parse(&["--lib".into()]);
+        assert_eq!(package_selectors(&plain, &lib, &domain[1..]), None);
+        assert_eq!(
+            package_selectors(&plain, &lib, &domain[..1]).unwrap(),
             ["--lib"]
         );
         let malformed = ForwardedArgs::parse(&["--test".into()]);
         assert_eq!(
-            package_selectors(&plain, &malformed, domain[1]).unwrap(),
+            package_selectors(&plain, &malformed, &domain[1..]).unwrap(),
             ["--test"]
         );
         let stale = ForwardedArgs::parse(&["--tests".into(), "--test=deleted".into()]);
         assert!(require_targets(&plain, stale.target_selectors().cloned(), &domain).is_err());
         assert_eq!(
-            package_selectors(&sweep, &none, domain[0]).unwrap(),
+            package_selectors(&sweep, &none, &domain[..1]).unwrap(),
             ["--lib", "--test", "st*"]
         );
         assert_eq!(
-            package_selectors(&sweep, &none, domain[1]).unwrap(),
+            package_selectors(&sweep, &none, &domain[1..]).unwrap(),
             ["--test", "cli"]
         );
+        // Cargo gets the selector as written, so its grammar decides: `^` in a
+        // class is a character, and braces are no alternation.
+        for (pattern, found) in [("[^c]li", true), ("[!c]li", false), ("{cli}", false)] {
+            let forwarded = ForwardedArgs::parse(&["--test".into(), pattern.into()]);
+            let selected = package_selectors(&plain, &forwarded, &domain).is_some();
+            assert_eq!(selected, found, "{pattern}");
+        }
     }
 }

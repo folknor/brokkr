@@ -92,7 +92,7 @@ use super::serial_lane::serial_shim_fallback_with_config;
 use super::support::{
     SupportArtifact, run_sweep_pre_build, support_fingerprint_with, verify_support_paths,
 };
-use super::targets::{configured_domain, package_selectors, require_targets};
+use super::targets::{configured_domain, package_selectors, require_targets, resolution_packages};
 use super::{
     AccountingPlan, BinaryId, BinaryUnit, DeadFilterRecord, Inventory, LaneIdx, LaneKind,
     LaneRecord, Lanes, NextestAssembly, NextestBuilt, NextestPrepared, PairId, PlannedArtifact,
@@ -499,18 +499,14 @@ fn project_selections(
     defaults: &[String],
     untargeted: Untargeted,
 ) -> Result<Vec<Option<Vec<String>>>, DevError> {
-    // One package per run. A `packages` entry that metadata lists under
-    // another name (a package ID spec) cannot be projected here, so a direct
-    // lane narrows the default set and a serial one leaves it to cargo.
+    // Each run's members. When one run's operand selects no member, cargo has
+    // to judge the lane: a direct one narrows the default set, and a serial one
+    // leaves the selectors as they are.
     let packages = metadata.and_then(|meta| {
         attempt
             .runs()
             .iter()
-            .map(|run| {
-                meta.packages.iter().find(|p| {
-                    run.resolution.as_deref() == Some(p.name.as_str()) && meta.is_member(&p.id)
-                })
-            })
+            .map(|run| resolution_packages(&run.selection, meta))
             .collect::<Option<Vec<_>>>()
     });
     if let (Some(meta), Some(packages)) = (metadata, &packages) {
@@ -520,7 +516,11 @@ fn project_selections(
             configured.map(CargoTargetSelector::from),
             &configured_domain(sweep, meta),
         )?;
-        require_targets(sweep, forwarded.target_selectors().cloned(), packages)?;
+        require_targets(
+            sweep,
+            forwarded.target_selectors().cloned(),
+            &packages.concat(),
+        )?;
     }
     let builds_untargeted = untargeted == Untargeted::Build && !forwarded.has_target_selector();
     let mut selections = Vec::with_capacity(attempt.runs().len());
@@ -533,7 +533,11 @@ fn project_selections(
             CargoSelectionPurpose::Shape,
         ));
         let targets = match packages.as_ref().and_then(|found| found.get(index)) {
-            Some(package) => package_selectors(sweep, forwarded, package),
+            // A glob can put a package that has the targets and one that has
+            // none in a single run. Only the default set still builds the
+            // second, which `Untargeted::Build` promises.
+            Some(packages) if builds_untargeted && packages.len() > 1 => None,
+            Some(packages) => package_selectors(sweep, forwarded, packages),
             None if metadata.is_some() && builds_untargeted => None,
             None => {
                 let mut whole = sweep.lane_filters().cargo_args();
@@ -2809,5 +2813,76 @@ mod package_prebuild_tests {
         assert!(project(&["b"], &[], Untargeted::Build).is_ok());
         assert!(project(&["b"], &[], Untargeted::Skip).is_err());
         assert!(project(&[], &["--test", "gone"], Untargeted::Build).is_err());
+    }
+
+    /// A package-mode lane over package specs and globs projects its selectors
+    /// onto the members they select, as it does for names.
+    #[test]
+    fn a_package_mode_operand_carries_the_selectors_its_members_have() {
+        let console = &ConsoleSession::new();
+        let package = |name: &str, target: &str| {
+            serde_json::json!({
+                "name": name, "version": "1.2.3", "id": format!("path+file:///w/{name}#1.2.3"),
+                "manifest_path": format!("/w/{name}/Cargo.toml"),
+                "targets": [{ "name": target, "kind": ["test"] }],
+            })
+        };
+        let meta: crate::cargo::metadata::CargoMetadata =
+            serde_json::from_value(serde_json::json!({
+                "packages": [package("foo", "stack"), package("foo-srv", "other"), package("bar", "other")],
+                "workspace_members": [
+                    "path+file:///w/foo#1.2.3", "path+file:///w/foo-srv#1.2.3", "path+file:///w/bar#1.2.3",
+                ],
+            }))
+            .unwrap();
+        // The target arguments of each run, after its package and unification.
+        let project = |packages: &[&str], untargeted| -> Vec<Option<Vec<String>>> {
+            let sweep = PlannedSweep::from(SweepDecl {
+                label: "pkg".into(),
+                packages: packages.iter().map(|p| (*p).to_owned()).collect(),
+                feature_unification: crate::config::FeatureUnification::Package,
+                filters: LaneFilters {
+                    targets: vec![TargetSelector::Test(TargetName::new("stack"))],
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            let selection = PhaseSelection::for_check(
+                console,
+                SelectionPhase::Test,
+                std::slice::from_ref(&sweep),
+                &[],
+                &FeatureOracle::unavailable(),
+            )
+            .unwrap();
+            let attempt = selection.attempt(LaneIdx::new(0)).unwrap();
+            let none = ForwardedArgs::parse(&[]);
+            project_selections(&sweep, attempt, &none, &[], Some(&meta), &[], untargeted)
+                .unwrap()
+                .into_iter()
+                .map(|args| {
+                    let args = args?;
+                    let from = args.iter().position(|a| a.starts_with("--test"))?;
+                    Some(args[from..].to_vec())
+                })
+                .collect()
+        };
+        let targeted = || Some(vec!["--test".to_owned(), "stack".to_owned()]);
+        let default = || Some(vec!["--tests".to_owned()]);
+
+        let lane = ["foo@1.2", "ba*"];
+        assert_eq!(project(&lane, Untargeted::Build), [targeted(), default()]);
+        assert_eq!(project(&lane, Untargeted::Skip), [targeted(), None]);
+        // `foo-srv` has no such target, and a direct lane owes its compile.
+        assert_eq!(project(&["foo*"], Untargeted::Build), [default()]);
+        assert_eq!(project(&["foo*"], Untargeted::Skip), [targeted()]);
+        // An operand that selects no member leaves the lane to cargo, so the
+        // run beside it is not projected away.
+        let unknown = ["foo", "bar@9"];
+        assert_eq!(
+            project(&unknown, Untargeted::Skip),
+            [targeted(), targeted()]
+        );
+        assert_eq!(project(&unknown, Untargeted::Build), [default(), default()]);
     }
 }

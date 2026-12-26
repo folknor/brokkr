@@ -104,6 +104,10 @@ regex = "1"
 # assertions still read the whole file. Kept on the line `regex` links.
 regex-automata = "0.4"
 globset = "0.4"
+# Cargo's own matcher for package and target operands. Its grammar differs from
+# globset's, which every path glob uses (src/globs.rs).
+glob = "0.3"
+percent-encoding = "2"
 # The rust-lang tokenizer, as rust-analyzer republishes it: tracks current
 # token syntax (raw C strings, guarded string prefixes), which textlint's
 # region masking and `skip_test` admission must not misread.

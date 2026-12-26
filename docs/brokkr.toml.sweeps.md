@@ -96,6 +96,32 @@ own sections below:
   spelled `tests = ["lib"]`, which names an integration test called `lib`.
 - **`profile_required`** (default `false`): see profile below.
 
+### Package operands
+
+`packages`, `build_packages` and `test_exclude_packages` reach cargo as you
+write them. So an entry is whatever cargo takes after `-p` or `--exclude`:
+
+- a package name: `foo`
+- a package ID spec: `foo@1.2.3`, `foo@1.2`, or a URL such as
+  `path+file:///ws/foo#1.2.3`
+- a glob over the names of the workspace's members: `foo-*`
+
+brokkr asks cargo's metadata which members such an entry selects wherever that
+decides something:
+
+- the doctests a complete claim owes (see doctests below)
+- the sweeps a `-p` on the command line reaches
+- the features and target selectors a narrowed run carries
+- the packages a `[[dependency_rule]]` with this `sweep` may start from
+
+A new member that a glob matches joins the sweep by itself. Two entries that
+spell one package differently count as two builds, so a `doc_only` entry stands
+in for a lane only when both spell their packages alike.
+
+An entry in `packages` that selects nothing is cargo's error. For
+`test_exclude_packages` cargo only warns, and the package you meant to leave
+out is tested.
+
 ### features
 
 A `features` entry may be package-qualified (`piners-vm/opcode-counts`), and

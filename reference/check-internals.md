@@ -315,9 +315,9 @@ Each lane entry records three facts:
   resolved package (from `-p`, `[test] default_package` or the project
   default), holding the packages the sweep's rules admitted. One function of
   the selection spells the package flags.
-- **Resolutions**: one combined resolution, or one per package under
+- **Resolutions**: one combined resolution, or one per package operand under
   `feature_unification = "package"`. Package mode always yields exactly the
-  selection's packages, in order, each once. Package mode over a selection
+  selection's operands, in order, each once. Package mode over a selection
   that names no packages is a configuration error raised before anything runs
   (no `--json` trailer). brokkr never repairs it into one unscoped resolution.
 - **Disposition**: *eligible* (an attempt); *excluded* (the rules admit none
@@ -328,6 +328,39 @@ Each lane entry records three facts:
   Nothing is computed or validated for a disabled phase. Admission is exactly
   the package rules above, with the exclusion list checked before the
   packages list.
+
+### Package operands
+
+A configured `packages` entry, a `test_exclude_packages` or `build_packages`
+entry and a `-p` are cargo operands: a name, a package ID spec or a glob over
+member names. A selection keeps them as written, and that is what cargo gets.
+
+Which members an operand selects is asked of `WorkspaceMembers`
+(`src/cargo/packages.rs`), the one reading of a metadata snapshot. No other
+code compares an operand with a package name. The doctest obligation,
+admission, feature and target projection, the diagnostics' coverage tags,
+member-check's `-p` and the dependency rules' sweep scopes all ask it. An
+operand compared by its spelling fails silently: a lane over `foo@1.2.3` would
+owe no doctests, and nothing later could notice.
+
+The answer names the operands that select no member apart from the members.
+What cargo makes of such an operand is unknown, so a projection leaves the
+request alone and cargo judges it.
+
+Selections never hold resolved members. A plan is an identity that stands
+while the workspace facts behind it change, and preparation reads those facts
+itself. Equality is by spelling for the same reason. `foo` and `foo@1.2.3` are
+two builds, which can cost a redundant doctest pass and never loses one.
+
+Admission reads the workspace only when a rule exists and some operand is more
+than a plain name. Names compare exactly as strings, so an ordinary `-p` run
+pays nothing. An operand admitted whole stays as you wrote it and isn't
+replaced by the sweep's spelling, so sweeps narrowed to one package still
+dedupe. Where the rules split a glob, or package mode needs one resolution per
+member, brokkr passes each member's package ID. A bare name could be ambiguous
+beside a dependency of the same name, which the glob never was. In a combined
+resolution an overlapping operand stays, since cargo judges each one. Package
+mode drops it, since its resolution would run twice.
 
 ### Cargo requests
 
@@ -353,7 +386,9 @@ resolution, so a rebuild before the lane runs exactly what the plan built.
 onto packages, for `check`'s package-mode libtest lanes and for `brokkr test`.
 A configured selector is held to the sweep's own packages, so a `-p` that
 leaves its package out doesn't make it stale. A forwarded one is held to the
-packages the run selected.
+packages the run selected. Selectors match by cargo's own glob grammar, because
+cargo gets them too. `exclude_tests` never reaches cargo and keeps the grammar
+of brokkr's other globs.
 
 `prepare::lane_selections` then gives each resolution its share, configured and
 forwarded together. In a direct lane a package with none of the configured
@@ -362,6 +397,12 @@ on that compile, and the binary filters keep its harnesses from running. A
 serial lane executes whatever it hands cargo, so there the resolution has no
 request. Serial runs replay the saved selection, or use the same projection
 when they have no inventory.
+
+A resolution whose operand is a glob can select several packages. It gets every
+selector that one of them has. In a direct lane with only configured selectors
+it keeps the default prebuild instead: narrowing it would drop the compile of a
+package that has none of the targets. When an operand of the lane selects no
+member, nothing is projected and cargo judges the lane.
 
 The parallel lane's repro line for a failing binary is the whole request that
 built it, its full package selection and projected features, plus the

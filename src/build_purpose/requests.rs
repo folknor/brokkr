@@ -4,55 +4,10 @@
 use crate::output::ConsoleSession;
 use std::collections::BTreeSet;
 
-use super::features::{DroppedToken, FeatureOracle, Projected, WorkspaceFeatures, project};
+use super::features::{DroppedToken, FeatureOracle, Projected, project};
+use crate::cargo::packages::{PackageSelection, package_args};
 use crate::error::DevError;
 use crate::profile::PlannedSweep;
-
-/// Cargo's package set, without lane eligibility or invocation provenance.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum PackageSelection {
-    Packages(Vec<String>),
-    WorkspaceExcluding(Vec<String>),
-    Bare,
-}
-
-impl PackageSelection {
-    fn packages(&self) -> Option<&[String]> {
-        match self {
-            Self::Packages(p) => Some(p),
-            Self::WorkspaceExcluding(_) | Self::Bare => None,
-        }
-    }
-
-    fn concrete(&self, ws: &WorkspaceFeatures) -> Vec<String> {
-        match self {
-            Self::Packages(p) => p.clone(),
-            Self::WorkspaceExcluding(excluded) => ws
-                .member_names()
-                .into_iter()
-                .filter(|p| !excluded.contains(p))
-                .collect(),
-            Self::Bare => ws.default_members().to_vec(),
-        }
-    }
-}
-
-pub(crate) fn package_args(selection: &PackageSelection) -> Vec<String> {
-    match selection {
-        PackageSelection::Packages(p) => p
-            .iter()
-            .flat_map(|p| ["-p".to_owned(), p.clone()])
-            .collect(),
-        PackageSelection::WorkspaceExcluding(excluded) => {
-            let mut args = vec!["--workspace".to_owned()];
-            for p in excluded {
-                args.extend(["--exclude".to_owned(), p.clone()]);
-            }
-            args
-        }
-        PackageSelection::Bare => Vec::new(),
-    }
-}
 
 /// One cargo resolution of an attempted lane: the request one cargo
 /// invocation runs with - its package selection and the sweep's features
@@ -162,7 +117,9 @@ impl SupportRequest {
 /// no tokens, invocation-explicit features (`brokkr check --features`
 /// names exactly what the user asked cargo for), or a selection that is
 /// the domain itself. Otherwise both sides are resolved to concrete
-/// members through the invocation's one metadata snapshot.
+/// members through the invocation's one metadata snapshot, support packages
+/// included. A selected operand that names no member leaves the identity too:
+/// nothing about it can be judged, and cargo rejects the selection itself.
 fn projected_features(
     console: &ConsoleSession,
     sweep: &PlannedSweep,
@@ -194,13 +151,16 @@ fn projected_features(
         }
     }
     let ws = oracle.get(console)?;
-    let p = selected.concrete(ws);
-    let mut s = domain.concrete(ws);
-    for x in extra_domain {
-        if !s.contains(x) {
-            s.push(x.clone());
+    let selected = ws.roster().selected(selected);
+    if !selected.unmatched.is_empty() {
+        return Ok(identity);
+    }
+    let mut domain = ws.roster().selected(domain).names();
+    for name in ws.roster().matching_any(extra_domain).names() {
+        if !domain.contains(&name) {
+            domain.push(name);
         }
     }
-    let Projected { kept, dropped } = project(&cfg.tokens, &p, &s, ws);
+    let Projected { kept, dropped } = project(&cfg.tokens, &selected.names(), &domain, ws);
     Ok((cfg.argv_with(&kept), dropped))
 }

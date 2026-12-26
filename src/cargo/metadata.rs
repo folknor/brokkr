@@ -800,15 +800,6 @@ impl CargoMetadata {
             .collect()
     }
 
-    pub(crate) fn default_member_ids(&self) -> Vec<String> {
-        self.workspace_default_members
-            .as_ref()
-            .unwrap_or(&self.workspace_members)
-            .iter()
-            .map(ToString::to_string)
-            .collect()
-    }
-
     pub(crate) fn members_are_all_default(&self) -> bool {
         let Some(defaults) = &self.workspace_default_members else {
             return false;
@@ -1941,6 +1932,5 @@ windows_dep = { path = "../windows_dep" }
         }))
         .unwrap();
         assert!(!metadata.members_are_all_default());
-        assert_eq!(metadata.default_member_ids(), vec!["id-a"]);
     }
 }

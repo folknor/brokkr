@@ -447,12 +447,6 @@ fn selector_kind(binary: &TestBinary) -> &str {
     selector_kind_of(&binary.kind)
 }
 
-/// Whether `target` matches a selector's `name`, with cargo's glob support.
-/// A name that is not a valid glob is compared literally.
-fn target_name_matches(name: &str, target: &str) -> bool {
-    crate::profile::target_glob_matches(name, target)
-}
-
 /// Restrict the binary set to a lane's target selectors, with cargo's
 /// semantics: selectors UNION (`--lib --test cli` is the lib harness plus
 /// `cli`), and any selector at all drops the targets none of them name. An
@@ -481,7 +475,8 @@ pub(super) fn filter_binaries<'a>(
         .filter(|b| {
             selectors.iter().any(|s| match s {
                 CargoTargetSelector::Named { kind, name } => {
-                    selector_kind(b) == *kind && target_name_matches(name, &b.target)
+                    selector_kind(b) == *kind
+                        && crate::profile::target_selector_matches(name, &b.target)
                 }
                 CargoTargetSelector::Kind(kind) => selector_kind(b) == *kind,
                 CargoTargetSelector::Everything => true,
@@ -529,7 +524,7 @@ pub(crate) fn refuse_stale_exclusions<'a>(
         .filter(|pattern| {
             !tests
                 .iter()
-                .any(|b| target_name_matches(pattern, &b.target))
+                .any(|b| crate::profile::target_glob_matches(pattern, &b.target))
         })
         .collect();
     if stale.is_empty() {

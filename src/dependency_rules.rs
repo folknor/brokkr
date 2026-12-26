@@ -21,15 +21,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::cargo::metadata::{CargoMetadata, CargoPackage};
+use crate::cargo::packages::{PackageSelection, WorkspaceMembers};
 use crate::config::DependencyRule;
 use crate::error::DevError;
 
 pub use crate::deps::DependencyKind;
 
-/// Each configured sweep's own package selection, by name: the packages it
-/// names, or empty for cargo's default members. Resolved rules' roots must
-/// lie inside it.
-pub struct SweepScopes(BTreeMap<String, Vec<String>>);
+/// Each configured sweep's own package selection, by sweep name: its
+/// `packages`, or cargo's default members. Resolved rules' roots must lie
+/// inside it.
+pub struct SweepScopes(BTreeMap<String, PackageSelection>);
 
 impl SweepScopes {
     pub fn new(
@@ -45,58 +46,25 @@ impl SweepScopes {
                         .iter()
                         .map(|l| (l.name.clone(), l.as_check_entry().packages)),
                 )
+                .map(|(sweep, packages)| (sweep, scope(packages)))
                 .collect(),
         )
     }
 
-    /// The package names `sweep` selects in `metadata`'s workspace.
+    /// The names of the members `sweep` selects in `metadata`'s workspace.
     fn selected(&self, sweep: &str, metadata: &CargoMetadata) -> Option<BTreeSet<String>> {
-        let packages = self.0.get(sweep)?;
-        if !packages.is_empty() {
-            return Some(
-                packages
-                    .iter()
-                    .map(|spec| spec_name(spec).to_owned())
-                    .collect(),
-            );
-        }
-        let defaults: BTreeSet<String> = metadata.default_member_ids().into_iter().collect();
-        Some(
-            metadata
-                .packages
-                .iter()
-                .filter(|p| defaults.contains(&p.id.to_string()))
-                .map(|p| p.name.clone())
-                .collect(),
-        )
+        let members = WorkspaceMembers::of(metadata);
+        let selected = members.selected(self.0.get(sweep)?);
+        Some(selected.names().into_iter().map(str::to_owned).collect())
     }
 }
 
-/// The package name a sweep's `packages` entry selects. An entry is a cargo
-/// package ID spec, passed to cargo as `-p`: `name`, `name@version`, or a
-/// URL whose fragment is `name@version`, or only the version when the name
-/// is the URL's last path segment.
-fn spec_name(spec: &str) -> &str {
-    let Some((url, fragment)) = spec.rsplit_once('#') else {
-        if spec.contains("://") {
-            return last_segment(spec);
-        }
-        return spec.split_once('@').map_or(spec, |(name, _)| name);
-    };
-    if let Some((name, _)) = fragment.split_once('@') {
-        return name;
+fn scope(packages: Vec<String>) -> PackageSelection {
+    if packages.is_empty() {
+        PackageSelection::Bare
+    } else {
+        PackageSelection::Packages(packages)
     }
-    if fragment.starts_with(|c: char| c.is_ascii_digit()) {
-        return last_segment(url);
-    }
-    fragment
-}
-
-/// A URL's last path segment, query dropped.
-fn last_segment(url: &str) -> &str {
-    let path = url.split('?').next().unwrap_or(url);
-    let path = path.trim_end_matches('/');
-    path.rsplit('/').next().unwrap_or(path)
 }
 
 /// A resolved rule whose selectors resolved: what the check-side driver
@@ -507,6 +475,8 @@ mod tests {
   "packages": [
     {
       "name": "app",
+      "version": "0.1.0",
+      "manifest_path": "/repo/crates/app/Cargo.toml",
       "id": "path+file:///repo/crates/app#0.1.0",
       "dependencies": [
         {
@@ -578,7 +548,7 @@ mod tests {
                 .map(|(name, packages)| {
                     (
                         (*name).to_owned(),
-                        packages.iter().map(|p| (*p).to_owned()).collect(),
+                        scope(packages.iter().map(|p| (*p).to_owned()).collect()),
                     )
                 })
                 .collect(),
@@ -641,23 +611,22 @@ mod tests {
     }
 
     #[test]
-    fn a_sweep_package_spec_selects_its_package_by_name() {
-        for (spec, name) in [
-            ("app", "app"),
-            ("app@0.1.0", "app"),
-            (
-                "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.0",
-                "serde",
-            ),
-            ("path+file:///repo/crates/app#0.1.0", "app"),
-            ("https://github.com/x/app", "app"),
-            ("git+https://github.com/x/repo?rev=abc#app", "app"),
-        ] {
-            assert_eq!(spec_name(spec), name, "{spec}");
-        }
+    fn a_sweeps_package_specs_and_globs_scope_a_rule_to_the_members_they_select() {
         let rules = [resolved_rule(&["app"], "core")];
-        let scopes = sweeps(&[("core", &["app@0.1.0"])]);
-        assert!(selector_findings(&metadata(), &rules, &scopes).is_empty());
+        for inside in ["app@0.1.0", "ap*", "path+file:///repo/crates/app#0.1.0"] {
+            let scopes = sweeps(&[("core", &[inside])]);
+            let findings = selector_findings(&metadata(), &rules, &scopes);
+            assert!(findings.is_empty(), "{inside}: {findings:?}");
+        }
+        // Another version, another source: cargo would not build the member.
+        for outside in ["app@2", "git+https://github.com/x/repo?rev=abc#app"] {
+            let scopes = sweeps(&[("core", &[outside])]);
+            let findings = selector_findings(&metadata(), &rules, &scopes);
+            assert!(
+                findings[0].contains("which selects no package"),
+                "{outside}: {findings:?}"
+            );
+        }
     }
 
     #[test]

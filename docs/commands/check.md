@@ -139,6 +139,16 @@ excluded sweep builds nothing for that phase, its `build_packages` support
 binaries included. If every applicable sweep is excluded, the phase fails
 rather than reading as green (see "Invocation selection" for when).
 
+`-p` takes a package name, a package ID spec or a glob, as cargo's does (see
+`brokkr man sweeps check-package-operands`). brokkr compares the workspace
+members the two sides select, not how they are spelled. So `-p foo` reaches a
+sweep that lists `foo@1.2.3` or `fo*`.
+
+A sweep that admits everything you named runs with your `-p` as you wrote it.
+When it admits only some of the members your glob selects, brokkr passes cargo
+the package ID of each one it admits. A package-mode sweep gets one cargo run
+per member your glob selects.
+
 The `invocation:` line up front shows `-p PKG ...`. When the sweeps' package
 rules narrow the selection, one `package rules narrow this selection`
 announcement follows the phase announcements. It groups the sweeps by what

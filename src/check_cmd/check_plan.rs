@@ -2243,6 +2243,39 @@ mod replan_tests {
         assert_eq!(plan.linted.all().len(), 2);
     }
 
+    /// Whatever cargo reads in `packages` and `test_exclude_packages` owes the
+    /// doctests of the members it selects, judged on cargo's own metadata.
+    #[test]
+    fn a_lane_owes_doctests_by_the_members_its_operands_select() {
+        let console = &ConsoleSession::new();
+        let ws = Workspace::new("plan-operands", &[("docs", true), ("quiet", false)]);
+        let id = format!("path+file://{}#0.1.0", ws.0.join("docs").display());
+        let entries = [
+            entry("default", &[]),
+            entry("spec", &["docs@0.1.0"]),
+            entry("glob", &["d*"]),
+            entry("id", &[&id]),
+            entry("quiet", &["quiet@0.1.0", "q*"]),
+            CheckEntry {
+                test_exclude_packages: vec!["d*".into()],
+                ..entry("rest", &[])
+            },
+        ];
+        let cfg = complete(&["default", "spec", "glob", "id", "quiet", "rest"]);
+        let i = inputs(&ws, &entries, &cfg);
+        let tree = LazyTree::new(&ws.0);
+        let plan = plan_check(console, &i, &tree, &Narrator::collecting()).unwrap();
+        assert_eq!(
+            tested(&plan)[entries.len()..],
+            [
+                "default (doctests)",
+                "spec (doctests)",
+                "glob (doctests)",
+                "id (doctests)"
+            ]
+        );
+    }
+
     #[test]
     fn the_hold_refuses_a_build_that_came_to_owe_doctests() {
         let console = &ConsoleSession::new();

@@ -30,10 +30,11 @@
 
 use crate::output::ConsoleSession;
 use std::cell::OnceCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::cargo::metadata::{CargoMetadata, Query};
+use crate::cargo::packages::WorkspaceMembers;
 use crate::error::DevError;
 
 /// A dependency a member declares, as feature routing sees it.
@@ -53,70 +54,42 @@ struct MemberFeatures {
     deps: Vec<DeclaredDep>,
 }
 
-/// The routing surface of every workspace member, from one
+/// The workspace's members and the routing surface of each, from one
 /// `cargo metadata --no-deps` snapshot.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct WorkspaceFeatures {
+    roster: WorkspaceMembers,
     members: Vec<MemberFeatures>,
-    default_members: Vec<String>,
 }
 
 impl WorkspaceFeatures {
     pub(crate) fn from_metadata(meta: &CargoMetadata) -> Self {
-        let mut by_id: HashMap<String, MemberFeatures> = HashMap::new();
-        for pkg in &meta.packages {
-            if !meta.is_member(&pkg.id) {
-                continue;
-            }
-            let features = pkg.features.keys().cloned().collect();
-            let deps = pkg
-                .dependencies
-                .iter()
-                .map(|dep| DeclaredDep {
-                    name: dep.rename.as_ref().unwrap_or(&dep.name).clone(),
-                    optional: dep.optional,
-                })
-                .collect();
-            by_id.insert(
-                pkg.id.to_string(),
-                MemberFeatures {
-                    name: pkg.name.clone(),
-                    features,
-                    deps,
-                },
-            );
-        }
-        let names_of = |list: &[crate::cargo::metadata::PackageId]| -> Vec<String> {
-            list.iter()
-                .filter_map(|id| by_id.get(&id.to_string()).map(|m| m.name.clone()))
-                .collect()
-        };
-        // An older cargo omits the default set; the whole workspace is
-        // then cargo's own default for a virtual manifest.
-        let default_members = names_of(
-            meta.workspace_default_members
-                .as_deref()
-                .unwrap_or(&meta.workspace_members),
-        );
         let members = meta
             .workspace_members
             .iter()
-            .filter_map(|id| by_id.remove(&id.to_string()))
+            .filter_map(|id| meta.package(id))
+            .map(|pkg| MemberFeatures {
+                name: pkg.name.clone(),
+                features: pkg.features.keys().cloned().collect(),
+                deps: pkg
+                    .dependencies
+                    .iter()
+                    .map(|dep| DeclaredDep {
+                        name: dep.rename.as_ref().unwrap_or(&dep.name).clone(),
+                        optional: dep.optional,
+                    })
+                    .collect(),
+            })
             .collect();
         Self {
+            roster: WorkspaceMembers::of(meta),
             members,
-            default_members,
         }
     }
 
-    /// Every member's name, in metadata order.
-    pub(crate) fn member_names(&self) -> Vec<String> {
-        self.members.iter().map(|m| m.name.clone()).collect()
-    }
-
-    /// The members a bare (no package flags) cargo selection selects.
-    pub(crate) fn default_members(&self) -> &[String] {
-        &self.default_members
+    /// The members, for what a package operand or selection reaches.
+    pub(crate) fn roster(&self) -> &WorkspaceMembers {
+        &self.roster
     }
 
     fn member(&self, name: &str) -> Option<&MemberFeatures> {
@@ -179,41 +152,23 @@ pub(crate) struct Projected {
     pub(crate) dropped: Vec<DroppedToken>,
 }
 
-impl Projected {
-    /// Every token kept: no projection was needed.
-    pub(crate) fn identity(tokens: &[String]) -> Self {
-        Self {
-            kept: tokens.to_vec(),
-            dropped: Vec::new(),
-        }
-    }
-}
-
-/// Project `tokens` onto the concrete package set `selected`, with
-/// `domain` the packages the tokens were written against.
+/// Project `tokens` onto the members `selected`, with `domain` the members the
+/// tokens were written against. Both are member names, never package
+/// operands: [`WorkspaceMembers`] says what an operand selects.
 ///
 /// Kept: a token some selected package routes, a malformed token, and a
 /// token no domain member routes either (cargo's error, unchanged).
-/// Dropped: a token only domain members outside the selection route. A
-/// selected package the snapshot does not know (not a member) makes the
-/// whole projection the identity - nothing about it can be judged, and
-/// cargo will reject the selection on its own.
-pub(crate) fn project(
+/// Dropped: a token only domain members outside the selection route.
+pub(crate) fn project<S: AsRef<str>>(
     tokens: &[String],
-    selected: &[String],
-    domain: &[String],
+    selected: &[S],
+    domain: &[S],
     ws: &WorkspaceFeatures,
 ) -> Projected {
-    let Some(selected) = selected
-        .iter()
-        .map(|n| ws.member(n))
-        .collect::<Option<Vec<_>>>()
-    else {
-        // An invalid `-p` selection has no workspace package set to
-        // project against. Preserve the tokens so Cargo can reject the
-        // selection, and do not announce unverified feature drops.
-        return Projected::identity(tokens);
+    let members = |names: &[S]| -> Vec<&MemberFeatures> {
+        names.iter().filter_map(|n| ws.member(n.as_ref())).collect()
     };
+    let (selected, domain) = (members(selected), members(domain));
     let mut out = Projected::default();
     for raw in tokens {
         let token = parse(raw);
@@ -223,7 +178,6 @@ pub(crate) fn project(
         }
         let routed_by: Vec<String> = domain
             .iter()
-            .filter_map(|n| ws.member(n))
             .filter(|m| routes(m, token))
             .map(|m| m.name.clone())
             .collect();
@@ -240,8 +194,8 @@ pub(crate) fn project(
 }
 
 /// The invocation's one metadata snapshot, fetched on first need and
-/// cached - a run whose projections are all the identity never pays the
-/// subprocess.
+/// cached - a run whose projections are all the identity, and whose package
+/// rules compare plain names, never pays the subprocess.
 pub(crate) struct FeatureOracle<'a> {
     root: Option<&'a Path>,
     snapshot: OnceCell<WorkspaceFeatures>,
@@ -323,6 +277,8 @@ pub(crate) mod fixture {
         serde_json::json!({
             "id": format!("path+file:///ws/{name}#0.1.0"),
             "name": name,
+            "version": "0.1.0",
+            "manifest_path": format!("/ws/{name}/Cargo.toml"),
             "features": features,
             "dependencies": deps,
         })
@@ -513,14 +469,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_selected_package_leaves_the_tokens_alone() {
-        let ws = workspace(&[member("a", &["f"], &[])]);
-        let p = project(&s(&["a/f"]), &s(&["not-a-member"]), &s(&["a"]), &ws);
-        assert_eq!(p, Projected::identity(&s(&["a/f"])));
-    }
-
-    #[test]
-    fn metadata_names_members_and_default_members() {
+    fn a_dev_dependency_read_from_metadata_routes_like_any_other() {
         let meta: CargoMetadata = serde_json::from_value(serde_json::json!({
             "packages": [
                 { "id": "a-id", "name": "a", "features": { "f": [] }, "dependencies": [] },
@@ -533,9 +482,6 @@ mod tests {
         }))
         .unwrap();
         let ws = WorkspaceFeatures::from_metadata(&meta);
-        assert_eq!(ws.member_names(), s(&["a", "b"]));
-        assert_eq!(ws.default_members(), s(&["b"]).as_slice());
-        // A dev-dependency routes `a/f` too: any kind counts.
         assert_eq!(
             project(&s(&["a/f"]), &s(&["b"]), &s(&["a", "b"]), &ws).kept,
             s(&["a/f"])
@@ -547,7 +493,9 @@ mod tests {
         let console = &crate::output::ConsoleSession::new();
         assert!(FeatureOracle::unavailable().get(console).is_err());
         let ws = workspace(&[member("a", &[], &[])]);
-        assert_eq!(FeatureOracle::fixed(ws.clone()).get(console).unwrap(), &ws);
+        let oracle = FeatureOracle::fixed(ws);
+        let roster = oracle.get(console).unwrap().roster();
+        assert_eq!(roster.matching("a").len(), 1);
     }
 }
 

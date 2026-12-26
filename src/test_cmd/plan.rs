@@ -3,6 +3,7 @@
 use crate::output::ConsoleSession;
 use std::path::{Path, PathBuf};
 
+use crate::cargo::packages::{PackageSelection, WorkspaceMembers, is_glob};
 use crate::cargo_filter;
 use crate::check_cmd::{self, LaneEntry};
 use crate::config::{self, DevConfig, SweepProfile};
@@ -1209,9 +1210,9 @@ pub(super) fn resolve_package(
     Ok((single_package(spec)?, source))
 }
 
-/// Refuse a package spec cargo would treat as a glob.
+/// Refuse a package operand cargo would treat as a glob.
 pub(super) fn single_package(pkg: String) -> Result<String, DevError> {
-    if pkg.contains(['*', '?', '[']) {
+    if is_glob(&pkg) {
         return Err(DevError::Config(format!(
             "'brokkr test' runs one package, and `{pkg}` is a glob that cargo may expand to \
              several. Name the package."
@@ -1342,6 +1343,9 @@ pub(super) fn project_targets_with(
     pkg: &str,
     metadata: &crate::cargo::metadata::CargoMetadata,
 ) -> Result<(Vec<PlannedSweep>, Vec<bool>), DevError> {
+    let members = WorkspaceMembers::of(metadata);
+    let run = PackageSelection::Packages(vec![pkg.to_owned()]);
+    let packages = members.selected(&run).packages(metadata);
     let mut out = Vec::with_capacity(sweeps.len());
     let mut emptied = Vec::with_capacity(sweeps.len());
     for sweep in sweeps {
@@ -1357,8 +1361,11 @@ pub(super) fn project_targets_with(
         // running here while `check` refuses the config. It is not projected
         // - excluding another package's target is simply nothing to do here.
         for excluded in &filters.exclude {
-            let selector = crate::profile::TargetSelector::Test(excluded.clone());
-            if !domain.iter().any(|p| selector.selects_in(p)) {
+            let covers = |target: &crate::cargo::metadata::CargoTarget| {
+                target.kind.iter().any(|kind| kind == "test")
+                    && crate::profile::target_glob_matches(excluded.as_str(), &target.name)
+            };
+            if !domain.iter().any(|p| p.targets.iter().any(covers)) {
                 return Err(DevError::Config(format!(
                     "sweep '{}' has `exclude_tests` entry {}, which matches no integration-test \
                      target in its own selection. Fix the name, or drop the entry.",
@@ -1373,11 +1380,10 @@ pub(super) fn project_targets_with(
             continue;
         }
         check_cmd::require_targets(&sweep, filters.targets.iter().map(Into::into), &domain)?;
-        let package = metadata.packages.iter().find(|p| p.name == pkg);
         let kept: Vec<_> = filters
             .targets
             .iter()
-            .filter(|selector| package.is_some_and(|p| selector.selects_in(p)))
+            .filter(|selector| packages.iter().any(|p| selector.selects_in(p)))
             .cloned()
             .collect();
         emptied.push(kept.is_empty());
