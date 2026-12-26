@@ -632,7 +632,7 @@ impl Plan<'_> {
                 ),
             ));
         }
-        for (_, record) in scan.records {
+        for (record_file, record) in scan.records {
             if record.destination == dest.key {
                 continue;
             }
@@ -641,7 +641,7 @@ impl Plan<'_> {
             if record.owner.is_none() && record.pending.is_none() {
                 continue;
             }
-            if Self::live_overlap(step, dest, ids, &record)? {
+            if Self::live_overlap(step, dest, ids, &record, &record_file)? {
                 let nested = other.starts_with(&dest.path) || dest.path.starts_with(other);
                 let relation = if ids.dest.is_some() && !nested {
                     "aliases or nests with the managed destination"
@@ -781,15 +781,27 @@ impl Plan<'_> {
         dest: &Resolved,
         ids: &Identities,
         record: &registry::Record,
+        record_file: &Path,
     ) -> Result<bool, DevError> {
         use std::os::unix::fs::MetadataExt as _;
         let other = Path::new(&record.destination);
         let below = dest.path.starts_with(other);
         let nested = below || other.starts_with(&dest.path);
         let inspect = |e: std::io::Error| {
+            // A pending record also tracks a staging directory, so removing
+            // it is no remedy; recovery already warned about that one.
+            let hint = if record.pending.is_some() {
+                String::new()
+            } else {
+                format!(
+                    "; brokkr installed that path, so make it readable, or remove the record \
+                     {} if that install is gone for good",
+                    crate::output::path(record_file)
+                )
+            };
             refused(
                 step,
-                &format!("cannot inspect {}: {e}", crate::output::path(other)),
+                &format!("cannot inspect {}: {e}{hint}", crate::output::path(other)),
             )
         };
         let metadata = match std::fs::symlink_metadata(other) {
@@ -802,6 +814,10 @@ impl Plan<'_> {
             {
                 return Ok(nested && record.pending.is_some());
             }
+            // Settled receipts retain no artifact inode. An unreadable
+            // spelling gives no evidence of an alias. Pending claims in
+            // the same parent were checked separately before this probe.
+            Err(_) if !nested => return Ok(false),
             Err(e) => return Err(inspect(e)),
         };
         let object = (metadata.dev(), metadata.ino());
@@ -819,6 +835,19 @@ impl Plan<'_> {
         let (Some(parent), Some(name)) = (other.parent(), other.file_name()) else {
             return Ok(true);
         };
+        if !nested && !inside {
+            // A bind of the proposed directory may contain the other claim.
+            // As with the probe above, a chain that cannot be read gives no
+            // evidence that it does.
+            let contained = ids.dest.is_some_and(|id| {
+                Dir::open(parent)
+                    .and_then(|dir| dir.ancestry())
+                    .is_ok_and(|chain| chain.contains(&id))
+            });
+            if !contained {
+                return Ok(false);
+            }
+        }
         let dir = Dir::open(parent).map_err(inspect)?;
         if metadata.is_dir()
             && record.pending.is_none()
@@ -843,14 +872,7 @@ impl Plan<'_> {
                 }
             }
         }
-        if nested || inside {
-            return Ok(true);
-        }
-        // A bind of the proposed directory may contain the other claim.
-        Ok(match ids.dest {
-            Some(id) => dir.ancestry().map_err(inspect)?.contains(&id),
-            None => false,
-        })
+        Ok(true)
     }
 }
 
@@ -1513,6 +1535,30 @@ mod tests {
     }
 
     #[test]
+    fn an_unreachable_claim_only_blocks_nested_spellings() {
+        let console = &crate::output::ConsoleSession::new();
+        let w = world("unreachable");
+        let old = w.home.join("old");
+        w.install(console, "p", &[copy("first", "mod", "~/old/item")])
+            .unwrap();
+        std::fs::rename(&old, w.home.join("away")).unwrap();
+        std::os::unix::fs::symlink(&old, &old).unwrap();
+        assert!(std::fs::symlink_metadata(old.join("item")).is_err());
+        w.install(console, "p", &[copy("second", "mod", "~/new")])
+            .unwrap();
+        // Above the claim's spelling the refusal stays, and says how to end it.
+        let msg = message(w.install(console, "p", &[copy("outer", "mod", "~/old")]));
+        let registry = w.home().registry;
+        let file = registry.file_for(old.join("item").to_str().unwrap());
+        assert!(msg.contains("cannot inspect"), "{msg}");
+        assert!(msg.contains("remove the record"), "{msg}");
+        assert!(
+            msg.contains(file.file_name().unwrap().to_str().unwrap()),
+            "{msg}"
+        );
+    }
+
+    #[test]
     fn a_bind_of_a_managed_directory_refuses_nested_writes_in_both_directions() {
         if !userns::inside(
             module_path!(),
@@ -1539,6 +1585,23 @@ mod tests {
         let outer = [copy("outer", "mod", "~/a")];
         assert!(message(w.install(console, "p", &outer)).contains("nests with"));
         userns::unmount(&a).unwrap();
+
+        // A claim whose directory is now only a parent for another copy does
+        // not count through a bind either.
+        let w = world("managed_bind_parent");
+        let x = w.home.join("x");
+        let b = w.home.join("b");
+        w.install(console, "p", &[copy("a", "mod", "~/x/a")])
+            .unwrap();
+        std::fs::remove_dir_all(x.join("a")).unwrap();
+        w.install(console, "p", &[copy("child", "mod", "~/x/a/new")])
+            .unwrap();
+        std::fs::remove_dir_all(x.join("a/new")).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        userns::bind(&x, &b).unwrap();
+        let msg = message(w.install(console, "p", &[copy("outer", "mod", "~/b")]));
+        assert!(msg.contains("brokkr did not install it"), "{msg}");
+        userns::unmount(&b).unwrap();
     }
 
     #[test]

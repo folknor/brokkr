@@ -1123,10 +1123,17 @@ and ownership registry before creating any missing parents.
 
 brokkr judges these rules on canonical paths, and also by the identity of
 the destination and its ancestors, so a bind mount or other alias of a
-protected directory, or of another destination brokkr holds, is refused. A
-bind mount of one of its subdirectories isn't seen. That can't make brokkr replace anything it
-didn't install: a replaced destination must match its fingerprint, and a
-fingerprint never crosses a mount.
+protected directory, or of another destination brokkr holds, is refused.
+
+When brokkr can't inspect a destination it holds, such as one on a stale
+network mount, it refuses only a copy whose path lies above or below that
+destination's path. Unless that destination's own install was interrupted,
+the refusal names the ownership record to remove if it is gone for good.
+
+brokkr misses two kinds of alias: one of a destination it can't inspect, and
+a bind mount of a protected directory's subdirectory. Missing one can't make
+brokkr replace anything it didn't install: a replaced destination must match
+its fingerprint, and a fingerprint never crosses a mount.
 
 brokkr stages the new copy in a private `.brokkr-install-RANDOM` directory
 beside the destination and swaps it in with one atomic rename, so the

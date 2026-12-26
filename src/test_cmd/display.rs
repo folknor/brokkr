@@ -360,7 +360,10 @@ mod tests {
     #[allow(clippy::expect_used)]
     fn live_and_repeated_lines_keep_bytes_on_both_streams() {
         let raw = b"a\xff\r";
-        for (buffered, name) in [(false, "display-bytes-live"), (true, "display-bytes-buffered")] {
+        for (buffered, name) in [
+            (false, "display-bytes-live"),
+            (true, "display-bytes-buffered"),
+        ] {
             let console = ConsoleSession::new();
             let path = crate::test_scratch::SCRATCH.path("test", name);
             console.open_run_log(std::fs::File::create(&path).expect("create log"));

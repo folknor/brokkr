@@ -149,7 +149,7 @@ struct PendingGroup<'a> {
 impl PendingGroup<'_> {
     fn setup<T>(
         &mut self,
-        program: &str,
+        program: &crate::error::Program,
         setup: impl FnOnce(&mut std::process::Child) -> Result<T, DevError>,
     ) -> Result<T, DevError> {
         #[cfg(test)]
@@ -181,7 +181,7 @@ impl Drop for PendingGroup<'_> {
             && let Err(failure) = self.abandon()
         {
             self.console
-                .warn(&wait_error("test runner", failure).to_string());
+                .warn(&wait_error(&"test runner".into(), failure).to_string());
         }
     }
 }
@@ -486,12 +486,12 @@ where
         (Launch::Cargo, LibtestEnv::Cargo(_)) => (
             spawn_cargo_process_group(console, args, cwd, &cargo_env, &context)?,
             Leader::Cargo,
-            "cargo",
+            "cargo".into(),
         ),
         (Launch::Direct { program }, LibtestEnv::Direct(pairs)) => (
             spawn_direct_process_group(console, program, args, cwd, pairs, &context)?,
             Leader::TestBinary,
-            program,
+            harness_program(program),
         ),
         _ => {
             return Err(DevError::Internal(
@@ -520,7 +520,7 @@ where
         watchdog_thread,
         presentation_overflow,
         build_elapsed,
-    ) = pending.setup(program, |child| {
+    ) = pending.setup(&program, |child| {
         if crate::shutdown::should_unwind() || context.stop.is_requested() {
             return Err(DevError::Interrupted);
         }
@@ -641,7 +641,7 @@ where
         ))
     })?;
 
-    let waited = wait_child(console, pending.child, &handle, program, abort, &context);
+    let waited = wait_child(console, pending.child, &handle, &program, abort, &context);
     pending.armed = false;
     drop(pending);
     drop(reaper);
@@ -820,7 +820,7 @@ fn wait_child(
     console: &ConsoleSession,
     child: &mut std::process::Child,
     handle: &LeaderHandle,
-    program: &str,
+    program: &crate::error::Program,
     abort: Option<&ParallelAbort>,
     context: &RunContext,
 ) -> Result<(std::process::ExitStatus, bool, bool), DevError> {
@@ -864,7 +864,7 @@ fn cleanup_failed_wait(
     console: &ConsoleSession,
     child: &mut std::process::Child,
     handle: &LeaderHandle,
-    program: &str,
+    program: &crate::error::Program,
     observed_child: bool,
     error: std::io::Error,
 ) -> DevError {
@@ -890,9 +890,24 @@ fn cleanup_failed_wait(
     )
 }
 
-fn wait_error(program: &str, failure: WaitFailure) -> DevError {
+/// The program of a direct launch, rendered as a path. It is text already:
+/// cargo reports a harness path as a JSON string, and a listing's wrapper
+/// comes from config. So no invalid byte reaches here, but a control
+/// character can, and must not split a diagnostic.
+fn harness_program(program: &str) -> crate::error::Program {
+    crate::error::Program::Executable(program.into())
+}
+
+#[test]
+fn direct_wait_escapes_the_harness_path() {
+    let failure = child_wait::wait_error("try_wait", 42, std::io::Error::other("failed"));
+    let error = wait_error(&harness_program("/target\n/test"), failure);
+    assert!(error.to_string().contains(r"/target\n/test"), "{error}");
+}
+
+fn wait_error(program: &crate::error::Program, failure: WaitFailure) -> DevError {
     DevError::Wait {
-        program: program.into(),
+        program: program.clone(),
         failure,
     }
 }
@@ -1012,11 +1027,12 @@ pub(crate) fn run_listing(
     // As in run_libtest, keep a request that lands before registration.
     let _signals = crate::shutdown::SigtermGuard::install(console);
     let mut child = spawn_direct_process_group(console, program, args, cwd, env, context)?;
+    let program = harness_program(program);
     let (handle, reaper) = LeaderHandle::register(console, &child);
     let kill_and_reap = |child: &mut std::process::Child| {
         handle
             .kill_and_reap(console, child)
-            .map_err(|failure| wait_error(program, failure))
+            .map_err(|failure| wait_error(&program, failure))
     };
     let cancel = Arc::new(AtomicBool::new(false));
     let mut pending = PendingGroup {
@@ -1028,7 +1044,7 @@ pub(crate) fn run_listing(
         session: None,
         armed: true,
     };
-    let (out_buf, out_thread, err_buf, err_thread) = pending.setup(program, |child| {
+    let (out_buf, out_thread, err_buf, err_thread) = pending.setup(&program, |child| {
         if crate::shutdown::should_unwind() || context.stop.is_requested() {
             return Err(DevError::Interrupted);
         }
@@ -1064,7 +1080,7 @@ pub(crate) fn run_listing(
             console,
             pending.child,
             &handle,
-            program,
+            &program,
             observed_child,
             error,
         )),
