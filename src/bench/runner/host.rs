@@ -956,7 +956,7 @@ impl IterationHost {
             },
             // Drain while descendants may still write, up to the borrow's
             // release window. A failed release marks possible unread records.
-            |admitted, (_, open)| admitted.finish_observed(console, &mut || open.pump(console)),
+            |admitted, (_, open)| admitted.finish_observed(console, &mut || open.pump()),
         );
         let run = open.finish(console, finished.is_ok());
         let recorded_env = env.recorded();

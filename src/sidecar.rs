@@ -1078,6 +1078,9 @@ struct FifoCapture {
     records: Vec<Record>,
     next_marker_idx: i32,
     loss: CaptureLoss,
+    // Keep one diagnostic even if every tick fails. Console output here
+    // could delay a stop marker or deadline and extend the child's wall.
+    first_read_error: Option<std::io::Error>,
     calls_seen: CallCensus,
 }
 
@@ -1239,7 +1242,6 @@ impl SidecarFifo {
     ///   tag - a call sink's sealing emission and terminal record
     fn drain(
         &mut self,
-        console: &ConsoleSession,
         capture: &mut FifoCapture,
         stop_at: Option<&str>,
         budget: usize,
@@ -1288,19 +1290,12 @@ impl SidecarFifo {
                 Err(e) => {
                     // Records may be lost with the read: damage, not data.
                     capture.loss.fifo_unread = true;
-                    console.warn(&format!("sidecar FIFO read failed: {e}"));
+                    capture.first_read_error.get_or_insert(e);
                     break DrainStop::Failed;
                 }
             }
         };
-        if rejected_lines > 0 {
-            // Stored, so a later query still says the trajectory is damaged.
-            capture.loss.rejected_lines =
-                capture.loss.rejected_lines.saturating_add(rejected_lines);
-            console.warn(&format!(
-                "sidecar FIFO rejected {rejected_lines} malformed lines"
-            ));
-        }
+        capture.loss.rejected_lines = capture.loss.rejected_lines.saturating_add(rejected_lines);
         if let Some(name) = last_name {
             self.activity.note(&name);
         }
@@ -1343,7 +1338,7 @@ impl SidecarFifo {
         held: std::io::Result<usize>,
     ) -> bool {
         match held {
-            Ok(held) => self.drain(console, capture, stop_at, held).0,
+            Ok(held) => self.drain(capture, stop_at, held).0,
             Err(error) => {
                 capture.loss.fifo_unread = true;
                 console.warn(&format!(
@@ -1359,13 +1354,13 @@ impl SidecarFifo {
     /// exhausted budget may leave records unread (possible, not proven
     /// drops: nothing is read past it to find out), which marks the capture
     /// incomplete.
-    fn drain_after_exit(&mut self, console: &ConsoleSession, capture: &mut FifoCapture) {
-        self.drain_final(console, capture, FINAL_DRAIN_BUDGET);
+    fn drain_after_exit(&mut self, capture: &mut FifoCapture) {
+        self.drain_final(capture, FINAL_DRAIN_BUDGET);
     }
 
     /// [`drain_after_exit`](Self::drain_after_exit) under `budget`.
-    fn drain_final(&mut self, console: &ConsoleSession, capture: &mut FifoCapture, budget: usize) {
-        let (_, stop) = self.drain(console, capture, None, budget);
+    fn drain_final(&mut self, capture: &mut FifoCapture, budget: usize) {
+        let (_, stop) = self.drain(capture, None, budget);
         // A line still pending (a writer holds the FIFO open mid-line) is
         // never read: the reader is dropped or reopened next.
         let pending = !self.pending_line.is_empty() || self.pending_line_too_long;
@@ -1587,6 +1582,9 @@ fn run_summary_line(run_idx: usize, counts: [usize; 3], wall: Duration) -> Strin
 fn warn_if_truncated(console: &ConsoleSession, capture: &FifoCapture) {
     if capture.loss.any() || capture.calls_seen.overflowed {
         let mut causes = capture.loss.causes();
+        if let Some(error) = &capture.first_read_error {
+            causes.push(format!("sidecar FIFO read failed: {error}"));
+        }
         if capture.calls_seen.overflowed {
             causes.push("the call-id census limit dropped ids".to_owned());
         }
@@ -1644,9 +1642,8 @@ pub(crate) struct OpenCapture {
 impl OpenCapture {
     /// Drain what the FIFO holds now, under the per-tick budget. Records
     /// only: no sample is taken and the wall does not move.
-    pub(crate) fn pump(&mut self, console: &ConsoleSession) {
-        self.fifo
-            .drain(console, &mut self.capture, None, TICK_DRAIN_BUDGET);
+    pub(crate) fn pump(&mut self) {
+        self.fifo.drain(&mut self.capture, None, TICK_DRAIN_BUDGET);
     }
 
     /// Close the capture. With `complete`, the last drain reads what is left;
@@ -1656,7 +1653,7 @@ impl OpenCapture {
         let run_idx = self.run_idx;
         let run = self.run;
         if complete {
-            self.fifo.drain_after_exit(console, &mut self.capture);
+            self.fifo.drain_after_exit(&mut self.capture);
         } else {
             self.capture.loss.fifo_unread = true;
         }
@@ -1803,8 +1800,7 @@ pub(crate) fn supervise_sidecar(
                             None => skipped_samples = skipped_samples.saturating_add(1),
                         }
                     }
-                    fifo.drain(console, &mut capture, stop_at, TICK_DRAIN_BUDGET)
-                        .0
+                    fifo.drain(&mut capture, stop_at, TICK_DRAIN_BUDGET).0
                 }
             };
             stop_at.filter(|_| stopped).map(str::to_owned)
@@ -1983,7 +1979,11 @@ mod tests {
         drop(writer);
 
         let mut capture = FifoCapture::default();
-        fifo.drain(console, &mut capture, None, TICK_DRAIN_BUDGET);
+        let (stopped, _) = fifo.drain(&mut capture, Some("PASS1_END"), TICK_DRAIN_BUDGET);
+        assert!(
+            stopped,
+            "malformed lines in the same drain do not mask a stop"
+        );
 
         let [Record::Marker(marker), Record::Counter(counter)] = capture.records.as_slice() else {
             panic!("{:?}", capture.records);
@@ -2021,7 +2021,7 @@ mod tests {
             .unwrap();
         drop(writer);
         let mut capture = FifoCapture::default();
-        fifo.drain(console, &mut capture, None, TICK_DRAIN_BUDGET);
+        fifo.drain(&mut capture, None, TICK_DRAIN_BUDGET);
         let kept: Vec<(&str, i64)> = capture
             .records
             .iter()
@@ -2078,8 +2078,12 @@ mod tests {
         // Reading a directory fails with EISDIR.
         fifo.reader = BufReader::new(File::open(&dir).unwrap());
         let mut capture = FifoCapture::default();
-        let (_, stop) = fifo.drain(console, &mut capture, None, TICK_DRAIN_BUDGET);
+        let (_, stop) = fifo.drain(&mut capture, None, TICK_DRAIN_BUDGET);
         assert_eq!(stop, DrainStop::Failed);
+        assert_eq!(
+            capture.first_read_error.unwrap().raw_os_error(),
+            Some(libc::EISDIR)
+        );
         assert!(capture.loss.fifo_unread && capture.loss.stream_lost());
     }
 
@@ -2100,7 +2104,7 @@ mod tests {
         drop(writer);
 
         let mut capture = FifoCapture::default();
-        fifo.drain(console, &mut capture, None, TICK_DRAIN_BUDGET);
+        fifo.drain(&mut capture, None, TICK_DRAIN_BUDGET);
         assert_eq!(capture.records.len(), 1);
         assert!(matches!(
             &capture.records[0],
@@ -2142,7 +2146,7 @@ mod tests {
             let mut capture = FifoCapture::default();
             writer.write_all(b"1 START\n").unwrap();
             writer.write_all(before.as_bytes()).unwrap();
-            fifo.drain(console, &mut capture, Some("M"), 3);
+            fifo.drain(&mut capture, Some("M"), 3);
 
             let held = fifo.held();
             writer.write_all(after.as_bytes()).unwrap();
@@ -2153,7 +2157,7 @@ mod tests {
                 "{case}"
             );
             drop(writer);
-            fifo.drain_after_exit(console, &mut capture);
+            fifo.drain_after_exit(&mut capture);
             let written = [before, after].concat().matches('\n').count();
             assert_eq!(marker_names(capture).len(), 1 + written, "{case}");
         }
@@ -2208,14 +2212,13 @@ mod tests {
     /// One budgeted drain: the marker names it parsed, why it stopped, and
     /// whether it marked a loss.
     fn drain_names(
-        console: &crate::output::ConsoleSession,
         fifo: &mut SidecarFifo,
         budget: usize,
         max_line: usize,
     ) -> (Vec<String>, DrainStop, bool) {
         let mut capture = FifoCapture::default();
         fifo.tunables.max_fifo_line_bytes = max_line;
-        let (_, stop) = fifo.drain(console, &mut capture, None, budget);
+        let (_, stop) = fifo.drain(&mut capture, None, budget);
         let lost = capture.loss.stream_lost();
         (marker_names(capture), stop, lost)
     }
@@ -2238,7 +2241,7 @@ mod tests {
         let mut writer = fs::OpenOptions::new().write(true).open(&fifo.path).unwrap();
         writer.write_all(b"1 A\n2 B\n").unwrap();
         let mut capture = FifoCapture::default();
-        fifo.drain_final(console, &mut capture, 4);
+        fifo.drain_final(&mut capture, 4);
         assert_eq!(capture.records.len(), 1);
         assert!(
             capture.loss.fifo_unread,
@@ -2249,7 +2252,7 @@ mod tests {
         // never read either.
         writer.write_all(b"3 C").unwrap();
         let mut capture = FifoCapture::default();
-        fifo.drain_after_exit(console, &mut capture);
+        fifo.drain_after_exit(&mut capture);
         assert_eq!(capture.records.len(), 1, "B is read");
         assert!(capture.loss.fifo_unread, "the pending 3 C is lost");
 
@@ -2259,7 +2262,7 @@ mod tests {
         writer.write_all(b"4 D\n").unwrap();
         drop(writer);
         let mut capture = FifoCapture::default();
-        fifo.drain_after_exit(console, &mut capture);
+        fifo.drain_after_exit(&mut capture);
         assert_eq!(capture.records.len(), 1);
         assert!(!capture.loss.any(), "an emptied FIFO is complete");
     }
@@ -2286,34 +2289,34 @@ mod tests {
 
         // Budget ending on the first newline: one line, then stop.
         assert_eq!(
-            drain_names(console, &mut fifo, 4, line),
+            drain_names(&mut fifo, 4, line),
             (vec!["A".to_owned()], DrainStop::Budget, false)
         );
         // Budget ending just before the next newline: nothing completes.
         assert_eq!(
-            drain_names(console, &mut fifo, 4, line),
+            drain_names(&mut fifo, 4, line),
             (vec![], DrainStop::Budget, false)
         );
         // The cut line resumes; a budget past its newline completes it and
         // the next, and stops inside the third.
         assert_eq!(
-            drain_names(console, &mut fifo, 3, line),
+            drain_names(&mut fifo, 3, line),
             (vec!["BB".to_owned()], DrainStop::Budget, false)
         );
         assert_eq!(
-            drain_names(console, &mut fifo, 100, line),
+            drain_names(&mut fifo, 100, line),
             (vec!["CCC".to_owned()], DrainStop::Drained, false)
         );
 
         // A partial line pending at WouldBlock is kept, not a fragment.
         writer.write_all(b"4 DD").unwrap();
         assert_eq!(
-            drain_names(console, &mut fifo, 100, line),
+            drain_names(&mut fifo, 100, line),
             (vec![], DrainStop::Drained, false)
         );
         writer.write_all(b"DD\n").unwrap();
         assert_eq!(
-            drain_names(console, &mut fifo, 100, line),
+            drain_names(&mut fifo, 100, line),
             (vec!["DDDD".to_owned()], DrainStop::Drained, false)
         );
 
@@ -2322,20 +2325,20 @@ mod tests {
             .write_all(format!("5 {}\n6 E\n", "x".repeat(40)).as_bytes())
             .unwrap();
         assert_eq!(
-            drain_names(console, &mut fifo, 10, 16),
+            drain_names(&mut fifo, 10, 16),
             (vec![], DrainStop::Budget, false)
         );
         assert_eq!(
-            drain_names(console, &mut fifo, 10, 16),
+            drain_names(&mut fifo, 10, 16),
             (vec![], DrainStop::Budget, false)
         );
-        let (names, stop, truncated) = drain_names(console, &mut fifo, 100, 16);
+        let (names, stop, truncated) = drain_names(&mut fifo, 100, 16);
         assert_eq!((names, stop), (vec!["E".to_owned()], DrainStop::Drained));
         assert!(truncated, "the overlong line marks the capture damaged");
 
         drop(writer);
         assert_eq!(
-            drain_names(console, &mut fifo, 100, line),
+            drain_names(&mut fifo, 100, line),
             (vec![], DrainStop::Closed, false)
         );
     }
