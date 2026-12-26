@@ -1740,7 +1740,8 @@ caps, and script budgets at call sites covered by the index.
 | Diagnostic argument preview count | 8 | Fixed | `src/check_cmd/check_plan.rs` |
 | Diagnostic argument preview width | 80 chars | Fixed | `src/check_cmd/check_plan.rs` |
 | Partial check result preview count | 6 | Fixed | `src/check_cmd/verdict.rs` |
-| Console status width | 100 chars | Fixed | `src/output/console.rs` |
+| Console status width | 100 | Fixed | `src/output/console.rs` |
+| Console status columns when the terminal reports none | 80 | Fixed | `src/output/console.rs` |
 | Check plan byte cap | 67108864 bytes | Fixed | `src/check_cmd/accounting/journal.rs` |
 | Check journal byte cap | 134217728 bytes | Fixed | `src/check_cmd/accounting/journal.rs` |
 | Check journal line cap | 1048576 bytes | Fixed | `src/check_cmd/accounting/journal.rs` |

@@ -33,7 +33,18 @@ fn store() -> io::Result<(PathBuf, PathBuf)> {
 
 fn journal(stamp: Stamp) -> io::Result<PathBuf> {
     let (_, dir) = store()?;
-    Ok(dir.join(format!("{}-{}", stamp.dev, stamp.ino)))
+    // Creation survives writes, renames and hard links. A path or ctime
+    // would lose the backup during exactly the recovery we need to support.
+    let key = format!("{}-{}", stamp.dev, stamp.ino);
+    let Some(created) = stamp.created else {
+        return Ok(dir.join(key));
+    };
+    let epoch = std::time::UNIX_EPOCH;
+    let suffix = match created.duration_since(epoch) {
+        Ok(age) => age.as_nanos().to_string(),
+        Err(before) => format!("minus-{}", before.duration().as_nanos()),
+    };
+    Ok(dir.join(format!("{key}-{suffix}")))
 }
 
 fn writer(path: &Path) -> io::Result<File> {
@@ -223,9 +234,23 @@ pub(super) fn recover(path: &Path) -> io::Result<()> {
     };
     let stamp = Stamp::from(&meta);
     let backup = journal(stamp)?;
-    if !backup.try_exists()? {
-        return Ok(());
-    }
+    let backup = if backup.try_exists()? {
+        backup
+    } else {
+        // Backups without creation evidence can still belong to an edited
+        // alias. Keep the conservative refusal for those ambiguous files.
+        if stamp.created.is_none() {
+            return Ok(());
+        }
+        let backup = journal(Stamp {
+            created: None,
+            ..stamp
+        })?;
+        if !backup.try_exists()? {
+            return Ok(());
+        }
+        backup
+    };
     let resume = || {
         let canonical = path.canonicalize()?;
         let target = writer(&canonical)?;
@@ -417,6 +442,44 @@ mod tests {
             edited[0] = b'#';
             assert_eq!(versions.state(&edited), State::Foreign);
         }
+    }
+
+    #[test]
+    fn reused_inode_leaves_the_previous_files_backup_alone() {
+        let root = crate::test_scratch::SCRATCH.dir("scope", "repair_reuse");
+        let path = root.join("other");
+        fs::write(&path, b"unrelated").unwrap();
+        let stamp = Stamp::from(&fs::metadata(&path).unwrap());
+        // Model reuse deterministically, even on a filesystem without btime.
+        let previous = Stamp {
+            created: Some(if stamp.created == Some(std::time::UNIX_EPOCH) {
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1)
+            } else {
+                std::time::UNIX_EPOCH
+            }),
+            ..stamp
+        };
+        let stale = journal(previous).unwrap();
+        let name = b"/old";
+        save(&stale, name, &Versions::new(name, b"before", b"after")).unwrap();
+        recover(&path).unwrap();
+        assert!(stale.exists());
+        assert_eq!(fs::read(&path).unwrap(), b"unrelated");
+        discard(&stale).unwrap();
+
+        let legacy = journal(Stamp {
+            created: None,
+            ..stamp
+        })
+        .unwrap();
+        save(&legacy, name, &Versions::new(name, b"before", b"after")).unwrap();
+        assert!(
+            recover(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("saved for")
+        );
+        discard(&legacy).unwrap();
     }
 
     #[test]

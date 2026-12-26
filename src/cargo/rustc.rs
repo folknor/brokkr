@@ -42,11 +42,11 @@ pub(crate) fn load_chain(
                 DevError::Build(format!("{message} in {}", output::path(root)))
             }
             DevError::Spawn { program, error } => DevError::Spawn {
-                program: format!("{program} in {}", output::path(root)),
+                program: crate::error::Program::InDirectory(Box::new(program), root.into()),
                 error,
             },
             DevError::Wait { program, failure } => DevError::Wait {
-                program: format!("{program} in {}", output::path(root)),
+                program: crate::error::Program::InDirectory(Box::new(program), root.into()),
                 failure,
             },
             other => other,

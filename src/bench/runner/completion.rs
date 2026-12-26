@@ -81,7 +81,8 @@ pub(super) fn exact_spawn_error(program: &Path, error: ExactSpawnError) -> DevEr
         ExactSpawnError::Exec(error) => DevError::Spawn {
             program: crate::output::with_absolute_paths(|| {
                 format!("{} (execute)", crate::output::path(program))
-            }),
+            })
+            .into(),
             error,
         },
     }

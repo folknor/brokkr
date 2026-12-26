@@ -35,7 +35,9 @@ The keys:
   git-relative path: `docs/manual` covers `docs/manual/` and below, but not a
   sibling `docs/manual-extra`. brokkr rejects empty and absolute entries at
   parse time. `exclude` wins over `include` and over the built-in extension
-  list.
+  list. Write `vendor` to skip that directory. A leading `./` or any `..`
+  component prevents a match, so both the scan and the fixer still visit
+  those files. `brokkr check --audit` flags these spellings.
 - **`include`** (default empty): globs, in the syntax of the path selectors
   section, naming files to scan beyond the built-in extension list. That list
   is `.rs`, `.toml`, `.md`, `.markdown`, `.js`, `.sh`, `.py`, `.yml` and
@@ -918,7 +920,9 @@ granularity = "minor"
 
 `[manifest.adapter_group]` names a comment-labelled group inside each
 scanned workspace's `[workspace.dependencies]`. brokkr selects the first
-group whose header comment contains the `marker` substring. Full dependency
+group whose header comment contains the `marker` substring. For a dotted
+dependency such as `foo.workspace = true`, brokkr reads comments and blank
+lines above the first assignment to that dependency. Full dependency
 subtables can provide a header comment above the table header. A matching
 group must contain at least one dependency declaration.
 

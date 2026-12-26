@@ -79,7 +79,7 @@ impl SnapshotFonts {
         let mut fonts = Vec::with_capacity(self.required.len() + self.optional.len());
         for (required, paths) in [(true, &self.required), (false, &self.optional)] {
             for path in paths {
-                crate::visual::engine::check_stop().ok()?;
+                crate::shutdown::check_stop().ok()?;
                 match font_digest(path, deadline) {
                     FontRead::Digest(digest) => fonts.push(Some(digest)),
                     FontRead::Unavailable if !required => fonts.push(None),

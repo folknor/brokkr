@@ -312,6 +312,8 @@ impl Encoder {
         }
     }
 
+    // Accept collisions past 584 million years: no stack can observe those
+    // deadlines, and changing the encoding would break existing digests.
     fn duration(&mut self, value: Duration) {
         self.0.extend_from_slice(
             &u64::try_from(value.as_millis())

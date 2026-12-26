@@ -299,7 +299,7 @@ impl VisualDb {
 
     /// Publish completion and any dirt discovered during the run together.
     pub(crate) fn finish_run(&self, run_id: &str, dirty: bool) -> Result<(), DevError> {
-        super::engine::check_stop()?;
+        crate::shutdown::check_stop()?;
         self.conn.execute(
             &format!(
                 "UPDATE {} SET completed = 1, dirty = dirty OR ?2 WHERE run_id = ?1",

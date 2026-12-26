@@ -416,9 +416,7 @@ fn account(console: &ConsoleSession, guard: &mut Guard<'_>, op: &str) -> Option<
 }
 
 pub(super) fn cancelled(guard: &Guard<'_>) -> Result<(), DevError> {
-    if crate::shutdown::should_unwind() {
-        return Err(DevError::Interrupted);
-    }
+    crate::shutdown::check_stop()?;
     match guard.cancel_requested() {
         Ok(false) => Ok(()),
         Ok(true) => Err(DevError::Interrupted),
@@ -488,6 +486,20 @@ impl Pins {
     /// The copy and every directory on the way are synced before its path
     /// is handed out.
     fn pin(&self, member: &str, slot: usize, snapshot: &Path) -> Result<PathBuf, DevError> {
+        self.pin_with_sync(member, slot, snapshot, |path| {
+            std::fs::File::open(path)
+                .and_then(|file| crate::fs_sync::sync_all(&file))
+                .map_err(|e| DevError::io_at("cannot sync the peer pin", path, e))
+        })
+    }
+
+    fn pin_with_sync(
+        &self,
+        member: &str,
+        slot: usize,
+        snapshot: &Path,
+        mut sync: impl FnMut(&Path) -> Result<(), DevError>,
+    ) -> Result<PathBuf, DevError> {
         let name = snapshot
             .file_name()
             .ok_or_else(|| DevError::Internal("a peer snapshot has no file name".into()))?;
@@ -503,19 +515,18 @@ impl Pins {
             std::fs::copy(snapshot, &pinned)
                 .map_err(|e| DevError::io_at("cannot pin the peer snapshot at", &pinned, e))?;
         }
-        let sync = |path: &Path| {
-            std::fs::File::open(path)
-                .and_then(|file| crate::fs_sync::sync_all(&file))
-                .map_err(|e| DevError::io_at("cannot sync the peer pin", path, e))
-        };
-        sync(&pinned)?;
-        for dir in [
-            slot_dir.as_path(),
-            member_dir.as_path(),
-            self.instance.as_path(),
-            self.stack.as_path(),
-        ] {
-            sync(dir)?;
+        // A previous attempt may have created any prefix without syncing
+        // its parent. Confirm every entry up to the checkout on every pin.
+        let project = self
+            .state
+            .root()
+            .parent()
+            .ok_or_else(|| DevError::Internal("stack state has no project directory".into()))?;
+        for path in pinned.ancestors() {
+            sync(path)?;
+            if path == project {
+                break;
+            }
         }
         Ok(std::path::absolute(pinned)?)
     }
@@ -639,12 +650,43 @@ mod tests {
             instance: stack.join(instance.as_str()),
             stack: stack.clone(),
         };
-        let first = pins.pin("layout", 0, &snapshot).unwrap();
-        let second = pins.pin("layout", 1, &snapshot).unwrap();
+        assert!(!stack.exists());
+        for slot in 0..2 {
+            let mut synced = Vec::new();
+            let result = pins.pin_with_sync("layout", slot, &snapshot, |path| {
+                synced.push(path.to_path_buf());
+                if slot == 0 && path == stack {
+                    return Err(DevError::Internal("interrupted sync".into()));
+                }
+                Ok(())
+            });
+            let member = pins.instance.join("layout");
+            let dir = member.join(format!("peer-{}", slot + 1));
+            let mut expected = vec![
+                dir.join("svg"),
+                dir,
+                member,
+                pins.instance.clone(),
+                stack.clone(),
+            ];
+            if slot == 0 {
+                assert!(result.is_err());
+            } else {
+                assert!(result.is_ok());
+                expected.extend([
+                    pins.state.stack_dir(),
+                    pins.state.root().to_path_buf(),
+                    root.clone(),
+                ]);
+            }
+            assert_eq!(synced, expected);
+        }
+        let first = pins.pin("layout", 2, &snapshot).unwrap();
+        let second = pins.pin("layout", 3, &snapshot).unwrap();
         assert_ne!(first, second);
         assert_eq!(std::fs::read(&second).unwrap(), b"exe");
         // A slot is never reused within an instance.
-        assert!(pins.pin("layout", 0, &snapshot).is_err());
+        assert!(pins.pin("layout", 2, &snapshot).is_err());
 
         let retired = brokkr_lock::RunToken::try_mint().unwrap();
         std::fs::create_dir_all(stack.join(retired.as_str())).unwrap();

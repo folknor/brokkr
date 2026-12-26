@@ -88,7 +88,7 @@ pub(super) fn run(
         init_project_state(console, state_root.map(project::ProjectRoot::as_path));
     }
     let lock_policy = spec.lock_for(reads_only);
-    // Dispatch owns the log through handler and lock cleanup. The first
+    // Dispatch owns the reservation through handler and lock cleanup. The first
     // fresh hold that carries this reservation opens and prunes the log.
     let run_log = match spec.run_log_for(reads_only) {
         Some(kind) => {
@@ -137,17 +137,19 @@ pub(super) fn run(
     // A fresh hold's maintenance phase, before the command does anything:
     // what killed brokkr commands left goes now, and nothing this one makes
     // can be swept.
-    let maintenance_reported = lock
+    let maintenance = lock
         .as_mut()
         .and_then(lockfile::LockGuard::take_maintenance)
-        .is_some_and(|phase| {
+        .map(|phase| {
             crate::maintenance::run(
                 console,
                 phase,
                 state_root.map(project::ProjectRoot::as_path),
                 matches!(&cli.command, Command::Clean(_)),
             )
-        });
+        })
+        .transpose()?
+        .unwrap_or_default();
     // Another checkout can be in place once the lock wait ends. Nothing below
     // may act on the plan read before it: the tree policy already edits the
     // checkout, and install stamps and publishes from it.
@@ -476,7 +478,7 @@ pub(super) fn run(
             console,
             cli.command,
             require_detection(detection)?,
-            maintenance_reported,
+            maintenance,
         ),
     }
 }
@@ -571,7 +573,7 @@ fn run_project(
     console: &ConsoleSession,
     command: Command,
     detection: &project::Detection,
-    maintenance_reported: bool,
+    maintenance: crate::maintenance::Outcome,
 ) -> Result<(), DevError> {
     let project = &detection.project;
     let dev_config = &detection.config;
@@ -768,7 +770,7 @@ fn run_project(
                 CleanOpts {
                     hold: lock.as_ref(),
                     cargo_swept,
-                    maintenance_reported,
+                    maintenance,
                     worktrees: worktrees || all,
                     dry_run,
                 },

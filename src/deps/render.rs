@@ -15,7 +15,7 @@ use crate::output;
 use crate::output::ConsoleSession;
 
 trait Render {
-    fn render(&self, console: &ConsoleSession);
+    fn render(&self, console: &ConsoleSession) -> Result<(), DevError>;
 }
 
 pub(super) fn render_json(console: &ConsoleSession, events: &[DepsEvent]) -> Result<(), DevError> {
@@ -42,9 +42,9 @@ fn outdated_phase_ran(events: &[DepsEvent]) -> bool {
         .unwrap_or(false)
 }
 
-pub(super) fn render_text(console: &ConsoleSession, events: &[DepsEvent]) {
+pub(super) fn render_text(console: &ConsoleSession, events: &[DepsEvent]) -> Result<(), DevError> {
     if let Some(DepsEvent::Summary(summary)) = events.last() {
-        render_projection(console, &summary.projection);
+        render_projection(console, &summary.projection)?;
     }
     let mut dups = Vec::new();
     let mut gits = Vec::new();
@@ -84,9 +84,9 @@ pub(super) fn render_text(console: &ConsoleSession, events: &[DepsEvent]) {
     let outdated_incomplete = incomplete.iter().any(|gap| gap.phase == Phase::Outdated);
     for phase in Phase::ALL {
         match phase {
-            Phase::DuplicateVersion => render_dup_section(console, &dups),
+            Phase::DuplicateVersion => render_dup_section(console, &dups)?,
             Phase::GitDependency => {
-                render_section(console, &gits, "git dependency", "git dependencies", "");
+                render_section(console, &gits, "git dependency", "git dependencies", "")?;
             }
             Phase::PathDependency => render_section(
                 console,
@@ -94,7 +94,7 @@ pub(super) fn render_text(console: &ConsoleSession, events: &[DepsEvent]) {
                 "path dependency",
                 "path dependencies",
                 "outside workspace",
-            ),
+            )?,
             Phase::PublishCycle => {
                 render_section(
                     console,
@@ -102,9 +102,9 @@ pub(super) fn render_text(console: &ConsoleSession, events: &[DepsEvent]) {
                     "cargo publication cycle",
                     "cargo publication cycles",
                     "",
-                );
+                )?;
                 if !cycles.is_empty() {
-                    console.deps_msg(&format!("  {}", publish_cycle::INVENTORY_CAVEAT));
+                    console.try_deps_msg(&format!("  {}", publish_cycle::INVENTORY_CAVEAT))?;
                 }
             }
             Phase::WorkspaceDep => render_section(
@@ -113,16 +113,16 @@ pub(super) fn render_text(console: &ConsoleSession, events: &[DepsEvent]) {
                 "unused workspace dependency",
                 "unused workspace dependencies",
                 "not inherited by any member",
-            ),
+            )?,
             Phase::NativeCode => render_section(
                 console,
                 &native,
                 "dependency with native code",
                 "dependencies with native code",
                 "",
-            ),
+            )?,
             Phase::Outdated => {
-                render_outdated_section(console, &outdated, outdated_ran, outdated_incomplete);
+                render_outdated_section(console, &outdated, outdated_ran, outdated_incomplete)?;
             }
             Phase::Stale => render_section(
                 console,
@@ -130,18 +130,23 @@ pub(super) fn render_text(console: &ConsoleSession, events: &[DepsEvent]) {
                 "stale dependency",
                 "stale dependencies",
                 "",
-            ),
+            )?,
         }
     }
-    render_footer(console, events, &incomplete, &skipped);
+    render_footer(console, events, &incomplete, &skipped)?;
+    Ok(())
 }
 
-pub(super) fn render_projection(console: &ConsoleSession, projection: &Projection) {
+pub(super) fn render_projection(
+    console: &ConsoleSession,
+    projection: &Projection,
+) -> Result<(), DevError> {
     if !projection.undecided_selectors.is_empty() {
         let target = projection.target.as_deref().unwrap_or("unknown host");
         let count = output::count(projection.undecided_selectors.len(), "undecided selector");
-        console.deps_msg(&format!("target projection for {target} retained {count}"));
+        console.try_deps_msg(&format!("target projection for {target} retained {count}"))?;
     }
+    Ok(())
 }
 
 fn render_footer(
@@ -149,13 +154,13 @@ fn render_footer(
     events: &[DepsEvent],
     incomplete: &[&IncompleteEvent],
     skipped: &[&ToolSkipEvent],
-) {
+) -> Result<(), DevError> {
     for gap in incomplete {
-        console.deps_msg(&format!(
+        console.try_deps_msg(&format!(
             "{} incomplete (ccu): {}",
             gap.phase.as_str(),
             gap.reason
-        ));
+        ))?;
     }
     for tool_skip in skipped {
         let phases = tool_skip
@@ -164,35 +169,40 @@ fn render_footer(
             .map(|phase| phase.as_str())
             .collect::<Vec<_>>()
             .join(" and ");
-        console.deps_msg(&format!(
+        console.try_deps_msg(&format!(
             "{} skipped ({}): {}",
             phases, tool_skip.tool, tool_skip.reason,
-        ));
+        ))?;
     }
 
     if let Some(DepsEvent::Summary(s)) = events.last() {
         if s.findings == 0 {
-            console.deps_msg(&format!("ran {} phases, no findings", s.phases_run.len()));
+            console.try_deps_msg(&format!("ran {} phases, no findings", s.phases_run.len()))?;
         } else {
-            console.deps_msg(&format!(
+            console.try_deps_msg(&format!(
                 "ran {} phases, {} finding{}",
                 s.phases_run.len(),
                 s.findings,
                 if s.findings == 1 { "" } else { "s" },
-            ));
+            ))?;
         }
     }
+    Ok(())
 }
 
-fn render_dup_section(console: &ConsoleSession, items: &[&DuplicateVersionEvent]) {
+fn render_dup_section(
+    console: &ConsoleSession,
+    items: &[&DuplicateVersionEvent],
+) -> Result<(), DevError> {
     if items.is_empty() {
-        return;
+        return Ok(());
     }
     let noun = if items.len() == 1 { "crate" } else { "crates" };
-    console.deps_msg(&format!("{} {noun} with multiple versions:", items.len()));
+    console.try_deps_msg(&format!("{} {noun} with multiple versions:", items.len()))?;
     for item in items {
-        item.render(console);
+        item.render(console)?;
     }
+    Ok(())
 }
 
 fn render_outdated_section(
@@ -200,23 +210,24 @@ fn render_outdated_section(
     items: &[&OutdatedEvent],
     ran: bool,
     incomplete: bool,
-) {
+) -> Result<(), DevError> {
     if !ran {
-        return;
+        return Ok(());
     }
     if items.is_empty() {
         if !incomplete {
-            console.deps_msg("ccu reported no upgrades.");
+            console.try_deps_msg("ccu reported no upgrades.")?;
         }
-        return;
+        return Ok(());
     }
-    console.deps_msg(&format!(
+    console.try_deps_msg(&format!(
         "{} reported by ccu:",
         output::count(items.len(), "upgrade")
-    ));
+    ))?;
     for item in items {
-        item.render(console);
+        item.render(console)?;
     }
+    Ok(())
 }
 
 fn render_section<T: Render>(
@@ -225,9 +236,9 @@ fn render_section<T: Render>(
     singular: &str,
     plural: &str,
     suffix: &str,
-) {
+) -> Result<(), DevError> {
     if items.is_empty() {
-        return;
+        return Ok(());
     }
     let noun = if items.len() == 1 { singular } else { plural };
     let header = if suffix.is_empty() {
@@ -235,14 +246,18 @@ fn render_section<T: Render>(
     } else {
         format!("{} {noun} {suffix}:", items.len())
     };
-    console.deps_msg(&header);
+    console.try_deps_msg(&header)?;
     for item in items {
-        item.render(console);
+        item.render(console)?;
     }
+    Ok(())
 }
 
-fn render_duplicate_text(console: &ConsoleSession, dup: &DuplicateVersionEvent) {
-    console.deps_msg(&format!("  {}: {} versions", dup.krate, dup.pins.len()));
+fn render_duplicate_text(
+    console: &ConsoleSession,
+    dup: &DuplicateVersionEvent,
+) -> Result<(), DevError> {
+    console.try_deps_msg(&format!("  {}: {} versions", dup.krate, dup.pins.len()))?;
     for pin in &dup.pins {
         let picked_by: Vec<String> = pin
             .picked_by
@@ -259,11 +274,12 @@ fn render_duplicate_text(console: &ConsoleSession, dup: &DuplicateVersionEvent) 
         } else {
             format!("  [via {}]", pin.via_workspace.join(", "))
         };
-        console.deps_msg(&format!("    {}  picked by {picked}{suffix}", pin.version));
+        console.try_deps_msg(&format!("    {}  picked by {picked}{suffix}", pin.version))?;
     }
+    Ok(())
 }
 
-fn render_git_text(console: &ConsoleSession, git: &GitDependencyEvent) {
+fn render_git_text(console: &ConsoleSession, git: &GitDependencyEvent) -> Result<(), DevError> {
     let ref_part = match &git.requested_ref {
         GitRef::Branch(branch) => format!("branch={branch}"),
         GitRef::Tag(tag) => format!("tag={tag}"),
@@ -275,19 +291,21 @@ fn render_git_text(console: &ConsoleSession, git: &GitDependencyEvent) {
         .as_deref()
         .map(|rev| format!(" # {rev}"))
         .unwrap_or_default();
-    console.deps_msg(&format!(
+    console.try_deps_msg(&format!(
         "  {} {}  {} @ {}{}",
         git.krate, git.version, git.url, ref_part, resolved
-    ));
+    ))?;
+    Ok(())
 }
 
-fn render_path_text(console: &ConsoleSession, path: &PathDependencyEvent) {
-    console.deps_msg(&format!(
+fn render_path_text(console: &ConsoleSession, path: &PathDependencyEvent) -> Result<(), DevError> {
+    console.try_deps_msg(&format!(
         "  {} {}  {}",
         path.krate,
         path.version,
         output::path(&path.manifest_path)
-    ));
+    ))?;
+    Ok(())
 }
 
 /// Prints the loop as a chain, then - when the cycle is closed by a
@@ -295,17 +313,19 @@ fn render_path_text(console: &ConsoleSession, path: &PathDependencyEvent) {
 /// edge is removable without restructuring anything. The lines themselves
 /// come from `publish_cycle`, shared with the `brokkr check` phase so the
 /// two commands describe an identical cycle identically.
-fn render_cycle_text(console: &ConsoleSession, c: &PublishCycleEvent) {
+fn render_cycle_text(console: &ConsoleSession, c: &PublishCycleEvent) -> Result<(), DevError> {
     for line in publish_cycle::render_lines(c) {
-        console.deps_msg(&format!("  {line}"));
+        console.try_deps_msg(&format!("  {line}"))?;
     }
+    Ok(())
 }
 
-fn render_ws_text(console: &ConsoleSession, w: &UnusedWorkspaceDepEvent) {
-    console.deps_msg(&format!("  {}", w.krate));
+fn render_ws_text(console: &ConsoleSession, w: &UnusedWorkspaceDepEvent) -> Result<(), DevError> {
+    console.try_deps_msg(&format!("  {}", w.krate))?;
+    Ok(())
 }
 
-fn render_native_text(console: &ConsoleSession, n: &NativeDependencyEvent) {
+fn render_native_text(console: &ConsoleSession, n: &NativeDependencyEvent) -> Result<(), DevError> {
     let mut parts = Vec::new();
     if !n.toolchains.is_empty() {
         parts.push(format!("compiles ({})", n.toolchains.join(", ")));
@@ -313,16 +333,17 @@ fn render_native_text(console: &ConsoleSession, n: &NativeDependencyEvent) {
     if let Some(lib) = &n.links {
         parts.push(format!("links {lib}"));
     }
-    console.deps_msg(&format!(
+    console.try_deps_msg(&format!(
         "  {} {}  {}",
         n.krate,
         n.version,
         parts.join(" + ")
-    ));
+    ))?;
+    Ok(())
 }
 
-fn render_outdated_text(console: &ConsoleSession, o: &OutdatedEvent) {
-    console.deps_msg(&format!(
+fn render_outdated_text(console: &ConsoleSession, o: &OutdatedEvent) -> Result<(), DevError> {
+    console.try_deps_msg(&format!(
         "  {}: {} {} -> {}  ({}:{})",
         o.severity.as_str(),
         o.krate,
@@ -330,63 +351,65 @@ fn render_outdated_text(console: &ConsoleSession, o: &OutdatedEvent) {
         o.target,
         o.source_file,
         o.line_number,
-    ));
+    ))?;
+    Ok(())
 }
 
-fn render_stale_text(console: &ConsoleSession, s: &StaleEvent) {
-    console.deps_msg(&format!(
+fn render_stale_text(console: &ConsoleSession, s: &StaleEvent) -> Result<(), DevError> {
+    console.try_deps_msg(&format!(
         "  {}: {} (last release {} ago)",
         s.severity.as_str(),
         s.krate,
         human_age(s.age_days),
-    ));
+    ))?;
+    Ok(())
 }
 
 impl Render for DuplicateVersionEvent {
-    fn render(&self, console: &ConsoleSession) {
-        render_duplicate_text(console, self);
+    fn render(&self, console: &ConsoleSession) -> Result<(), DevError> {
+        render_duplicate_text(console, self)
     }
 }
 
 impl Render for GitDependencyEvent {
-    fn render(&self, console: &ConsoleSession) {
-        render_git_text(console, self);
+    fn render(&self, console: &ConsoleSession) -> Result<(), DevError> {
+        render_git_text(console, self)
     }
 }
 
 impl Render for PathDependencyEvent {
-    fn render(&self, console: &ConsoleSession) {
-        render_path_text(console, self);
+    fn render(&self, console: &ConsoleSession) -> Result<(), DevError> {
+        render_path_text(console, self)
     }
 }
 
 impl Render for PublishCycleEvent {
-    fn render(&self, console: &ConsoleSession) {
-        render_cycle_text(console, self);
+    fn render(&self, console: &ConsoleSession) -> Result<(), DevError> {
+        render_cycle_text(console, self)
     }
 }
 
 impl Render for UnusedWorkspaceDepEvent {
-    fn render(&self, console: &ConsoleSession) {
-        render_ws_text(console, self);
+    fn render(&self, console: &ConsoleSession) -> Result<(), DevError> {
+        render_ws_text(console, self)
     }
 }
 
 impl Render for NativeDependencyEvent {
-    fn render(&self, console: &ConsoleSession) {
-        render_native_text(console, self);
+    fn render(&self, console: &ConsoleSession) -> Result<(), DevError> {
+        render_native_text(console, self)
     }
 }
 
 impl Render for OutdatedEvent {
-    fn render(&self, console: &ConsoleSession) {
-        render_outdated_text(console, self);
+    fn render(&self, console: &ConsoleSession) -> Result<(), DevError> {
+        render_outdated_text(console, self)
     }
 }
 
 impl Render for StaleEvent {
-    fn render(&self, console: &ConsoleSession) {
-        render_stale_text(console, self);
+    fn render(&self, console: &ConsoleSession) -> Result<(), DevError> {
+        render_stale_text(console, self)
     }
 }
 
@@ -405,7 +428,47 @@ fn human_age(days: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::human_age;
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn reports_reject_a_closed_pipe() {
+        use std::io::{BufRead, Read};
+        use std::process::{Command, Stdio};
+
+        const CHILD: &str = "BROKKR_DEPS_CLOSED_PIPE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let console = ConsoleSession::new();
+            console.try_data_stdout("ready").unwrap();
+            let mut byte = [0];
+            std::io::stdin().read_exact(&mut byte).unwrap();
+            let events = [DepsEvent::OutdatedComplete];
+            assert!(render_json(&console, &events).is_err());
+            let finding = DepsEvent::UnusedWorkspaceDep(UnusedWorkspaceDepEvent {
+                krate: "sample".into(),
+            });
+            assert!(render_text(&console, &[finding]).is_err());
+            // The test harness would write its own result to the closed pipe.
+            std::process::exit(0);
+        }
+
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "deps::render::tests::reports_reject_a_closed_pipe",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let reader = std::io::BufReader::new(child.stdout.take().unwrap());
+        let ready = reader.lines().any(|line| line.unwrap().ends_with("ready"));
+        assert!(ready);
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), b"x").unwrap();
+        assert!(child.wait().unwrap().success());
+    }
 
     #[test]
     fn human_age_never_prints_twelve_months() {

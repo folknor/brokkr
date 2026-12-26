@@ -60,7 +60,7 @@ const INSTALL_HINT: &str = concat!(
 /// This is an integration contract, not a per-project setting.
 const SUPPORTED_SCHEMA: u32 = 1;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum OutdatedSeverity {
     Major,
     Minor,
@@ -345,6 +345,9 @@ fn events_from_output(parsed: CcuOutput, now_day: Option<i64>) -> (Vec<DepsEvent
                     event.installed.clone(),
                     event.latest.clone(),
                     event.target.clone(),
+                    event.severity,
+                    event.source_file.clone(),
+                    event.line_number,
                 )) =>
             {
                 outdated.push(DepsEvent::Outdated(event));
@@ -708,11 +711,11 @@ mod tests {
 
     #[test]
     fn output_conversion_deduplicates_findings_and_keeps_the_completion_marker() {
-        let check = || CcuCheck {
+        let check = |file: &str, line_number| CcuCheck {
             dependency: CcuDependency {
                 name: "sample".into(),
-                source_file: "Cargo.toml".into(),
-                line_number: 7,
+                source_file: file.into(),
+                line_number,
             },
             installed: Some("1.0.0".into()),
             latest: Some("2.0.0".into()),
@@ -723,12 +726,33 @@ mod tests {
         };
         let parsed = CcuOutput {
             schema_version: SUPPORTED_SCHEMA,
-            checks: vec![check(), check()],
+            checks: vec![
+                check("Cargo.toml", 7),
+                check("Cargo.toml", 7),
+                check("member/Cargo.toml", 7),
+                check("Cargo.toml", 9),
+            ],
             errors: Vec::new(),
         };
         let outcomes =
             outcomes_from_output(parsed, UNIX_EPOCH + Duration::from_secs(1_672_531_200));
-        assert_eq!(outcomes[0].events.len(), 1);
+        assert_eq!(outcomes[0].events.len(), 3);
+        let locations: Vec<_> = outcomes[0]
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                DepsEvent::Outdated(event) => Some((event.source_file.as_str(), event.line_number)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            locations,
+            [
+                ("Cargo.toml", 7),
+                ("member/Cargo.toml", 7),
+                ("Cargo.toml", 9)
+            ]
+        );
         assert_eq!(outcomes[1].events.len(), 2);
         assert!(matches!(
             outcomes[1].events.last(),

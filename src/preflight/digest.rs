@@ -154,6 +154,7 @@ fn parse_hex<const N: usize>(value: &str, algorithm: &str) -> Result<[u8; N], St
     for (index, pair) in pairs.iter().enumerate() {
         let pair = std::str::from_utf8(pair)
             .map_err(|_| format!("{algorithm} digest must contain only hexadecimal characters"))?;
+        // Keep leading + in a pair: rejecting it would break existing dataset configs.
         bytes[index] = u8::from_str_radix(pair, 16)
             .map_err(|_| format!("{algorithm} digest must contain only hexadecimal characters"))?;
     }

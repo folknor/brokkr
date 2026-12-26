@@ -610,11 +610,13 @@ fn test_stdout_forwarder(
     console: &ConsoleSession,
     sink: Option<LineSink>,
     direct: bool,
-) -> impl FnMut(&str) + Send + 'static {
+) -> impl FnMut(&[u8]) + Send + 'static {
     let mut forward = make_stdout_forwarder(console, sink);
     let mut reading_build = !direct;
     move |line| {
-        if reading_build && let Some(record) = check_cmd::CargoRecord::parse(line) {
+        if reading_build
+            && let Some(record) = check_cmd::CargoRecord::parse(&test_runner::line_text(line))
+        {
             reading_build = !matches!(record, check_cmd::CargoRecord::BuildFinished(_));
         } else {
             forward(line);
@@ -1130,13 +1132,15 @@ mod tests {
             let sink = LineSink::default();
             let mut forward = test_stdout_forwarder(console, Some(LineSink::clone(&sink)), direct);
             for line in [artifact, "build note", finished, artifact] {
-                forward(line);
+                forward(line.as_bytes());
             }
             assert!(sink.lock().is_ok_and(|lines| {
                 lines
                     .iter()
-                    .map(|(stream, line)| (*stream, line.as_str()))
-                    .eq(expected.into_iter().map(|line| (output::Stream::Out, line)))
+                    .map(|(stream, line)| (*stream, line.as_slice()))
+                    .eq(expected
+                        .into_iter()
+                        .map(|line| (output::Stream::Out, line.as_bytes())))
             }));
         }
     }

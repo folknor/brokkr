@@ -516,12 +516,8 @@ pub enum Certifies {
 
 /// One entry in a profile's `skip` list: either a bare test-name
 /// substring (libtest `--skip` semantics, applied by libtest itself) or a
-/// package-qualified skip, filtered out of the
-/// enumerated set rather than expressed as cargo selection - the only way
-/// to distinguish identical module paths in different packages
-/// (integration-test paths carry no crate prefix). Qualified entries
-/// require `isolation = "process"`: the enumerated set only exists on
-/// the isolated path.
+/// package-qualified skip. See `LaneExec::applies_qualified_skips` for the
+/// execution modes that can distinguish identical paths across packages.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub enum SkipSpec {
@@ -674,8 +670,7 @@ pub struct ProfileDef {
     pub only: Option<Vec<String>>,
     /// Skip entries: bare substrings become libtest `--skip` flags;
     /// `{ package, pattern }` tables are package-qualified skips filtered
-    /// out of the enumerated set (see [`SkipSpec`]; requires
-    /// `isolation = "process"`). Cumulative with a `[[check]]` entry's
+    /// by package (see [`SkipSpec`]). Cumulative with a `[[check]]` entry's
     /// own `skip`.
     pub skip: Option<Vec<SkipSpec>>,
     /// `--include-ignored` (run `#[ignore]`d tests too).

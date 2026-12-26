@@ -50,7 +50,9 @@ SRC_PATH = re.compile(r"\bsrc/([A-Za-z0-9_]+)((?:/[A-Za-z0-9_.-]+)*)")
 CRATES_PATH = re.compile(r"\bcrates/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_.-]+)*")
 # brokkr owns a Rust syntax view, but its standalone script checks have no
 # access to it. The type-name heuristic reads raw source until that view is
-# available. A second Rust lexer here would create a separate language policy.
+# available. Strings can contribute names and underscores can leave prefixes.
+# Accept those false positives in this prose gate. A second Rust lexer here
+# would create a separate language policy.
 TYPE_DEF = re.compile(r"\b(?:struct|enum|trait|type)\s+([A-Z][A-Za-z0-9]*[a-z0-9][A-Z][A-Za-z0-9]*)")
 TICKED_TYPE = re.compile(r"`([A-Z][A-Za-z0-9]*)(?:::\w+)*`")
 

@@ -875,7 +875,9 @@ doesn't refuse, since none of its sections takes part in an install.
 
 To know where the bins land, brokkr passes the Cargo home as `--root`.
 It anchors a relative `CARGO_HOME` at Cargo's working directory and keeps its
-path components. If `CARGO_HOME` is empty or unset, brokkr uses `.cargo` under
+path components for the ledger. For binaries, brokkr follows Cargo's
+publication rule and collapses `..` in `ROOT/bin` before following symlinks.
+If `CARGO_HOME` is empty or unset, brokkr uses `.cargo` under
 the home directory. Cargo takes `--path` and `--root` as UTF-8 text, so brokkr
 reports a path that can't be passed to either option.
 
@@ -1121,8 +1123,8 @@ and ownership registry before creating any missing parents.
 
 brokkr judges these rules on canonical paths, and also by the identity of
 the destination and its ancestors, so a bind mount or other alias of a
-protected directory itself is refused. A bind mount of one of its
-subdirectories isn't seen. That can't make brokkr replace anything it
+protected directory, or of another destination brokkr holds, is refused. A
+bind mount of one of its subdirectories isn't seen. That can't make brokkr replace anything it
 didn't install: a replaced destination must match its fingerprint, and a
 fingerprint never crosses a mount.
 
@@ -1168,7 +1170,12 @@ artifact stays, and brokkr refuses a later step that targets the same path
 until you remove it. The step's ownership record stays too, even once the
 artifact is gone: brokkr can't tell an artifact deleted for good from one
 moved aside, and an unchanged one that comes back is still that step's to
-replace. A gone destination holds no claim, so the record blocks nothing.
+replace. A gone destination holds no claim. If brokkr creates that path
+as a parent for another copy, it records the directory's device and inode.
+While they match, brokkr treats it as a parent unless its contents and modes
+match the original fingerprint again. An empty directory at that path counts
+as a parent too, so an install that died before recording the one it created
+doesn't block its retry.
 
 ## Profile
 

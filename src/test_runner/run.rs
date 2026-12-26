@@ -119,9 +119,9 @@ pub(crate) struct LibtestRun {
 }
 
 /// What a run's stdout drain hands its caller.
-pub(crate) enum StdoutEvent<'a> {
+pub(crate) enum StdoutEvent<'a, T: ?Sized = str> {
     /// One forwarded line.
-    Line(&'a str),
+    Line(&'a T),
     /// The build stream is complete: a shim arrived on the run's gate and
     /// the pipe was then found empty, so every line cargo wrote before
     /// spawning it came first. Delivered at most once, only with a gate.
@@ -221,12 +221,12 @@ where
 }
 
 enum StdoutPresentation {
-    Line(String),
+    Line(Vec<u8>),
     Drained { partial: bool },
 }
 
 enum StderrPresentation {
-    Line(String),
+    Line(Vec<u8>),
     Built(Duration),
 }
 
@@ -292,8 +292,8 @@ pub(crate) fn run_libtest_with_stdout_cancel<Out, Err, Fin>(
     invocation: LibtestInvocation<'_>,
     ceilings: Ceilings,
     observe: &Observe,
-    forward_stdout_line: Out,
-    forward_stderr_line: Err,
+    mut forward_stdout_line: Out,
+    mut forward_stderr_line: Err,
     on_build_finished: Fin,
 ) -> Result<LibtestRun, DevError>
 where
@@ -306,8 +306,15 @@ where
         launch,
         invocation,
         ceilings,
-        forward_stdout_line,
-        forward_stderr_line,
+        move |event, cancel| match event {
+            StdoutEvent::Line(line) => {
+                forward_stdout_line(StdoutEvent::Line(&super::line_text(line)), cancel);
+            }
+            StdoutEvent::Drained { partial } => {
+                forward_stdout_line(StdoutEvent::Drained { partial }, cancel);
+            }
+        },
+        move |line| forward_stderr_line(&super::line_text(line)),
         on_build_finished,
         |_| {},
     )
@@ -329,8 +336,8 @@ impl Observe {
         on_completed: impl FnOnce(&[(String, Duration)]),
     ) -> Result<LibtestRun, DevError>
     where
-        Out: FnMut(StdoutEvent<'_>, &AtomicBool) + Send + 'static,
-        Err: FnMut(&str) + Send + 'static,
+        Out: FnMut(StdoutEvent<'_, [u8]>, &AtomicBool) + Send + 'static,
+        Err: FnMut(&[u8]) + Send + 'static,
         Fin: FnOnce(Duration) + Send + 'static,
     {
         run_with_completion(
@@ -360,8 +367,8 @@ fn run_with_completion<Out, Err, Fin>(
     on_completed: impl FnOnce(&[(String, Duration)]),
 ) -> Result<LibtestRun, DevError>
 where
-    Out: FnMut(StdoutEvent<'_>, &AtomicBool) + Send + 'static,
-    Err: FnMut(&str) + Send + 'static,
+    Out: FnMut(StdoutEvent<'_, [u8]>, &AtomicBool) + Send + 'static,
+    Err: FnMut(&[u8]) + Send + 'static,
     Fin: FnOnce(Duration) + Send + 'static,
 {
     let LibtestInvocation {

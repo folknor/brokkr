@@ -1498,7 +1498,7 @@ fn drain_harness(
     let mut reader = fs::File::from(reader);
     let mut recon = JsonReconstructor::new(tap);
     let mut pending = Vec::new();
-    let mut block: Vec<String> = Vec::new();
+    let mut block = Vec::new();
     let mut bytes = [0_u8; 4096];
     let end = loop {
         match pipe_capture::read(&mut reader, &mut bytes, &state.drain_cancel) {
@@ -1519,16 +1519,20 @@ fn drain_harness(
         }
     };
     if !pending.is_empty() {
-        block.extend(recon.unframed(&pending));
+        block.extend(recon.unframed_bytes(&pending));
     }
     // Display only: the closure is synthesized text, so it goes to the
     // rendered block and never to the sink - the reconstructor reports only
     // records it parsed, and this one is detached from the tap.
     let tap = recon.tap.take();
-    block.extend(close_unfinished_suite(&mut recon, tracker));
+    block.extend(
+        close_unfinished_suite(&mut recon, tracker)
+            .into_iter()
+            .map(String::into_bytes),
+    );
     if let Ok(mut buf) = state.stdout.lock() {
         for line in block {
-            buf.extend_from_slice(line.as_bytes());
+            buf.extend_from_slice(&line);
             buf.push(b'\n');
         }
     }
@@ -1545,11 +1549,8 @@ fn render_line(
     pending: &mut Vec<u8>,
     recon: &mut JsonReconstructor,
     tracker: &Mutex<TestTracker>,
-) -> Vec<String> {
-    if pending.last() == Some(&b'\r') {
-        pending.pop();
-    }
-    let rendered = recon.observe(&*pending, tracker);
+) -> Vec<Vec<u8>> {
+    let rendered = recon.observe_bytes(pending, tracker);
     pending.clear();
     rendered
 }

@@ -158,6 +158,8 @@ fn a_pinned_unification_reaches_every_compiling_path() {
     );
 
     let doc = doc_args(&pkg, &daemon, &crate::config::RustdocConfig::default());
+    crate::disk_gate::assert_diagnostic_admission(&clippy);
+    crate::disk_gate::assert_diagnostic_admission(&doc);
     assert!(doc.iter().any(|a| a == pin), "rustdoc: {doc:?}");
 
     // The pin is a cargo option, so it must land before the `--` split or

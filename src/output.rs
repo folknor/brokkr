@@ -29,4 +29,4 @@ pub(crate) use child::{
 };
 pub(crate) use command::CommandLine;
 pub(crate) use console::*;
-pub(crate) use paths::{path, set_path_anchor, with_absolute_paths};
+pub(crate) use paths::{path, program, set_path_anchor, with_absolute_paths};

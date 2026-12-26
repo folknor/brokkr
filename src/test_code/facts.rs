@@ -8,8 +8,8 @@
 //! (test-only, dead in test builds) and resolution `Entry` (directory plus
 //! pending non-mod-rs stem). It yields module and literal-`include!` edges,
 //! masked and test-dead spans, bare-`#[test]` spans and their shadowing
-//! sites, refusals and tripwire evidence. The graph checks token nesting
-//! before parsing or traversing a source file.
+//! sites, refusals and tripwire evidence. Parsing and visiting can recurse without a
+//! source nesting limit.
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -294,6 +294,9 @@ impl Collector {
                 s.stem = saved_stem;
                 return;
             }
+            // An only rule covers any possible test build. Keep both the
+            // plain file and an uncertain alternative even when this host
+            // loads just one, as for inline directories below.
             let replaced_in_production =
                 ordinary && conditional.iter().any(|alt| alt.always_in_production);
             for dir in s.dirs.clone() {

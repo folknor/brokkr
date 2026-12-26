@@ -59,6 +59,8 @@ impl ElementIdList {
         let mut ids: Vec<ElementId> = Vec::with_capacity(entries.len());
         for entry in entries {
             let id = ElementId::parse(entry.as_ref())?;
+            // These hand-picked bench samples are short. A linear scan keeps
+            // parsed order without a second collection for duplicate checks.
             if ids.contains(&id) {
                 return Err(format!("element ID '{id}' is listed twice"));
             }

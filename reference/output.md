@@ -50,7 +50,9 @@ for its verdict.
 Dispatch owns one typed log reservation for the command. The fresh hold
 that receives it opens and prunes logs under the flock. Directory work
 runs before the console attaches the file, outside both output mutexes.
-Dispatch closes the log after command cleanup, including any watchdog join.
+The log stays open past dispatch and its cleanup, including any watchdog
+join. `ProcessVerdict::render` prints the final diagnostic and closes it, so
+an error first printed at the end of the command reaches the log too.
 
 The console session keeps stream reservation and status state under the
 renderer mutex. Output sent to both sinks holds the renderer while it
@@ -111,10 +113,11 @@ and direct `stdout()` or `stderr()` calls outside the console and
 standalone executable adapters. The prefix check also scans intermediate
 strings for padded tags.
 
-`build`, `env`, `history`, `check-history`, `outline`, `results`,
-`deps --json` and `lock --json` fail if a data write or flush fails, including on a broken
-pipe. `man` treats a
-broken pipe as successful completion for readers such as pagers that may
+`build`, `env`, `history`, `check-history`, `outline`, `results`, `deps`
+(text and JSON), the `wc` table and `lock --json` fail if a data write or
+flush fails, including on a broken pipe. The `wc` table prints a file name as
+it is, or quoted when it holds a control character or invalid UTF-8, so each
+file takes one row. `man` treats a broken pipe as successful completion for readers such as pagers that may
 close early. The guard's handshake and decision fixtures use stdout and
 exit 2 on a failed write or flush. Guard diagnostics use one best-effort
 stderr writer.
@@ -151,6 +154,12 @@ their spelling. The renderer escapes invalid UTF-8 bytes as `\xNN` and
 escapes control characters and backslashes. Standalone results-server and
 rustc-guard diagnostics share the renderer and keep the supplied spelling
 because those executables have no project anchor.
+
+An executable in a diagnostic goes through `output::program`. It escapes the
+same way, and leaves a name with no `/` bare in every mode, since that name
+was looked up on `PATH`. `error::Program` keeps the executable's bytes in a
+`DevError` until the message is rendered. The launch helper has no allocator
+and escapes its own details, a control character byte by byte.
 
 Textlint checks production Rust code throughout `src/` for calls to
 `display`. Use a `display-contract` comment on a call that must preserve

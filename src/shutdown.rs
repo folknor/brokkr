@@ -504,6 +504,15 @@ pub fn should_unwind() -> bool {
     !in_cleanup() && current_state().should_unwind()
 }
 
+/// [`should_unwind`] as an error to propagate: the poll between two steps
+/// of work that a stop must not wait for.
+pub(crate) fn check_stop() -> Result<(), crate::error::DevError> {
+    if should_unwind() {
+        return Err(crate::error::DevError::Interrupted);
+    }
+    Ok(())
+}
+
 /// Request shutdown without delivering a signal. The `check` watchdog uses
 /// it before killing the run's processes, so every polling runner returns
 /// `Interrupted`, no new test group is spawned, and the command unwinds

@@ -1152,6 +1152,7 @@ pub(crate) trait Preparer {
     fn prepare(
         &mut self,
         console: &ConsoleSession,
+        lane_idx: LaneIdx,
         sweep: &PlannedSweep,
         attempt: &Attempt,
     ) -> Result<PreparedLane, DevError>;
@@ -1188,9 +1189,9 @@ type UniverseWarmed = std::collections::HashSet<(ShapeId, Resolution)>;
 /// What the build step produced, consumed by the listing step's preparer.
 #[derive(Default)]
 pub(crate) struct ProfileBuilds {
-    /// By sweep label: the warm-up verdict, with the errors its attempt held
+    /// By invocation lane index: the warm-up verdict, with the errors its attempt held
     /// back (replayed when the lane is prepared).
-    lanes: HashMap<String, (Result<(), DevError>, Vec<String>)>,
+    lanes: HashMap<LaneIdx, Warmup>,
 }
 
 /// The prepare phase's build step, a warm-up: every attempted lane's
@@ -1253,13 +1254,21 @@ pub(crate) fn build_profile(
         }
         Ok((built.map(drop), held))
     });
-    let mut out = ProfileBuilds::default();
-    for (i, outcome) in outcomes {
-        if let Some(Ok(entry)) = outcome {
-            out.lanes.insert(sweeps[i].label.clone(), entry);
+    ProfileBuilds::from_outcomes(outcomes)
+}
+
+type Warmup = (Result<(), DevError>, Vec<String>);
+
+impl ProfileBuilds {
+    fn from_outcomes(outcomes: Vec<(usize, Option<Result<Warmup, DevError>>)>) -> Self {
+        let mut out = Self::default();
+        for (i, outcome) in outcomes {
+            if let Some(Ok(entry)) = outcome {
+                out.lanes.insert(LaneIdx::new(i), entry);
+            }
         }
+        out
     }
-    out
 }
 
 /// One lane's build: support builds, then the shape. With `warm_universes`
@@ -1395,12 +1404,13 @@ impl Preparer for CargoPreparer<'_> {
     fn prepare(
         &mut self,
         console: &ConsoleSession,
+        lane_idx: LaneIdx,
         sweep: &PlannedSweep,
         attempt: &Attempt,
     ) -> Result<PreparedLane, DevError> {
         let _timer =
             runtime_budget::measure(runtime_budget::Work::Sweep, Phase::Prepare, &sweep.label);
-        if let Some((warmed, held)) = self.builds.lanes.remove(&sweep.label) {
+        if let Some((warmed, held)) = self.builds.lanes.remove(&lane_idx) {
             // What the build step's attempt would have printed, printed
             // now - where this lane's preparation is reported.
             for line in &held {
@@ -1598,7 +1608,7 @@ pub(crate) fn prepare_profile(
         // snapshot where it has one, which was read after that build and
         // accepted after the listings, so the plan never records a later read.
         let attempt = |preparer: &mut dyn Preparer| {
-            let mut prepared = preparer.prepare(console, sweep, lane_attempt)?;
+            let mut prepared = preparer.prepare(console, lane_idx, sweep, lane_attempt)?;
             let digests = prepared
                 .snapshot
                 .as_ref()
@@ -1839,6 +1849,28 @@ mod prepare_tests {
     }
 
     #[test]
+    fn warm_up_keeps_both_occurrences_in_either_failure_order() {
+        for failed in 0..2 {
+            let outcomes = (0..2)
+                .map(|i| {
+                    let result = if i == failed {
+                        Err(DevError::Build("failed".into()))
+                    } else {
+                        Ok(())
+                    };
+                    (i, Some(Ok((result, vec![i.to_string()]))))
+                })
+                .collect();
+            let mut builds = ProfileBuilds::from_outcomes(outcomes);
+            for i in 0..2 {
+                let (result, held) = builds.lanes.remove(&LaneIdx::new(i)).unwrap();
+                assert_eq!(result.is_err(), i == failed);
+                assert_eq!(held, vec![i.to_string()]);
+            }
+        }
+    }
+
+    #[test]
     fn profile_plan_records_forwarded_doctests_without_binary_inventory() {
         let console = &crate::output::ConsoleSession::new();
         let sweep = planned(crate::profile::SweepDecl::default());
@@ -1859,6 +1891,7 @@ mod prepare_tests {
         fn prepare(
             &mut self,
             _console: &crate::output::ConsoleSession,
+            _: LaneIdx,
             sweep: &PlannedSweep,
             _: &Attempt,
         ) -> Result<PreparedLane, DevError> {
@@ -2037,10 +2070,11 @@ mod prepare_tests {
             fn prepare(
                 &mut self,
                 console: &crate::output::ConsoleSession,
+                lane_idx: LaneIdx,
                 s: &PlannedSweep,
                 a: &Attempt,
             ) -> Result<PreparedLane, DevError> {
-                Fake::new(None).prepare(console, s, a)
+                Fake::new(None).prepare(console, lane_idx, s, a)
             }
             fn universe(
                 &mut self,
@@ -2222,6 +2256,7 @@ mod prepare_tests {
             fn prepare(
                 &mut self,
                 console: &crate::output::ConsoleSession,
+                _: LaneIdx,
                 _: &PlannedSweep,
                 _: &Attempt,
             ) -> Result<PreparedLane, DevError> {
@@ -2415,10 +2450,11 @@ mod prepare_tests {
             fn prepare(
                 &mut self,
                 console: &crate::output::ConsoleSession,
+                lane_idx: LaneIdx,
                 s: &PlannedSweep,
                 a: &Attempt,
             ) -> Result<PreparedLane, DevError> {
-                let mut p = self.0.prepare(console, s, a)?;
+                let mut p = self.0.prepare(console, lane_idx, s, a)?;
                 for b in p.resolutions.iter_mut().flat_map(|r| r.binaries.iter_mut()) {
                     b.existence = Some(Ok(Existence {
                         all: vec!["a".into(), "slow".into()],
@@ -2470,6 +2506,7 @@ mod prepare_tests {
         fn prepare(
             &mut self,
             _console: &crate::output::ConsoleSession,
+            _: LaneIdx,
             _: &PlannedSweep,
             _: &Attempt,
         ) -> Result<PreparedLane, DevError> {
@@ -2503,10 +2540,11 @@ mod prepare_tests {
             fn prepare(
                 &mut self,
                 console: &crate::output::ConsoleSession,
+                lane_idx: LaneIdx,
                 s: &PlannedSweep,
                 a: &Attempt,
             ) -> Result<PreparedLane, DevError> {
-                self.0.prepare(console, s, a)
+                self.0.prepare(console, lane_idx, s, a)
             }
             fn universe(
                 &mut self,
@@ -2592,6 +2630,7 @@ mod prepare_tests {
             fn prepare(
                 &mut self,
                 console: &crate::output::ConsoleSession,
+                _: LaneIdx,
                 _: &PlannedSweep,
                 _: &Attempt,
             ) -> Result<PreparedLane, DevError> {
@@ -2643,10 +2682,11 @@ mod prepare_tests {
             fn prepare(
                 &mut self,
                 console: &crate::output::ConsoleSession,
+                lane_idx: LaneIdx,
                 s: &PlannedSweep,
                 a: &Attempt,
             ) -> Result<PreparedLane, DevError> {
-                let mut p = Fake::new(None).prepare(console, s, a)?;
+                let mut p = Fake::new(None).prepare(console, lane_idx, s, a)?;
                 let b = test_binary_for_tests("core", "test", "custom");
                 p.resolutions[0].binaries.push(PreparedBinary {
                     unit: BinaryUnit::of(&b),

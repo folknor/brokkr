@@ -478,7 +478,11 @@ could not be placed in or out of the scope."
         long_about = "\
 Browse the global command history log in brokkr's XDG data directory.
 
-Every brokkr invocation is recorded with timing and exit status. Each line
+brokkr tries to record timing and exit status after dispatch. Early exits
+such as help and version skip recording. So do history, check-history,
+check --audit, clean dry runs, lock status, kill and guard inspection.
+
+Each line
 starts with the entry's id, which `brokkr history <id>` takes. Timestamps
 are UTC, and so are the --since/--until dates they are compared against.
 

@@ -82,10 +82,27 @@ impl GremlinsConfig {
     /// excluded directory. A bare match on the directory itself counts,
     /// as does anything beneath it; sibling paths sharing a prefix do not.
     pub fn is_excluded(&self, rel: &Path) -> bool {
-        self.exclude.iter().any(|dir| {
-            let dir = Path::new(dir.trim_end_matches('/'));
-            rel == dir || rel.starts_with(dir)
-        })
+        self.exclude
+            .iter()
+            .any(|entry| Self::matches_exclusion(entry, rel))
+    }
+
+    /// Keep the authored leading dot component for both audit and repair.
+    pub(crate) fn matches_exclusion(entry: &str, rel: &Path) -> bool {
+        rel.starts_with(entry.trim_end_matches('/'))
+    }
+
+    /// Git never lists a leading current directory or a parent traversal.
+    pub(crate) fn exclusion_issue(entry: &str) -> Option<&'static str> {
+        use std::path::Component;
+        for part in Path::new(entry).components() {
+            match part {
+                Component::CurDir => return Some("starts with ./"),
+                Component::ParentDir => return Some("contains .."),
+                _ => {}
+            }
+        }
+        None
     }
 }
 

@@ -24,7 +24,7 @@ mod tree;
 #[cfg(test)]
 mod userns;
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use crate::config::{InstallAction, InstallStep};
@@ -397,7 +397,8 @@ impl Plan<'_> {
             )?;
             // Created from the very base the first pass checked, then
             // judged again on what was created.
-            resolved = create_parents(&resolved, &home.home).map_err(|msg| refused(step, &msg))?;
+            resolved =
+                create_parents(&resolved, home, console).map_err(|msg| refused(step, &msg))?;
             admission = judge(&resolved)?;
         }
         Ok(Admitted {
@@ -637,31 +638,23 @@ impl Plan<'_> {
             }
             let other = Path::new(&record.destination);
             Self::refuse_aliased_claim(step, dest, ids, &record)?;
-            if !(other.starts_with(&dest.path) || dest.path.starts_with(other)) {
+            if record.owner.is_none() && record.pending.is_none() {
                 continue;
             }
-            // Only a destination that is really gone releases its claim; one
-            // that cannot be inspected still holds it.
-            let held = record.pending.is_some()
-                || (record.owner.is_some()
-                    && match std::fs::symlink_metadata(other) {
-                        Ok(_) => true,
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-                        Err(e) => {
-                            return Err(refused(
-                                step,
-                                &format!("cannot inspect {}: {e}", crate::output::path(other)),
-                            ));
-                        }
-                    });
-            if held {
+            if Self::live_overlap(step, dest, ids, &record)? {
+                let nested = other.starts_with(&dest.path) || dest.path.starts_with(other);
+                let relation = if ids.dest.is_some() && !nested {
+                    "aliases or nests with the managed destination"
+                } else {
+                    "nests with the managed destination"
+                };
                 let by = record.owner.as_ref().map_or_else(String::new, |o| {
                     format!(", installed by project {} step '{}'", o.project, o.step)
                 });
                 return Err(refused(
                     step,
                     &format!(
-                        "{} nests with the managed destination {}{by}",
+                        "{} {relation} {}{by}",
                         crate::output::path(&dest.path),
                         crate::output::path(other)
                     ),
@@ -719,8 +712,7 @@ impl Plan<'_> {
 
     /// Refuse `dest` when `record`, another destination's, may name the same
     /// slot under another spelling (a case-folding filesystem, a bind mount):
-    /// an existing destination that is the object another live claim names,
-    /// or, while an interrupted install of another name in the same parent
+    /// while an interrupted install of another name in the same parent
     /// is unresolved, any absent destination there, since whether the two
     /// names fold together cannot be told without the object.
     fn refuse_aliased_claim(
@@ -768,30 +760,97 @@ impl Plan<'_> {
                 return held("is the unresolved interrupted install of");
             }
         }
-        if let Some(dest_obj) = ids.dest
-            && (record.owner.is_some() || record.pending.is_some())
+        Ok(())
+    }
+
+    /// Whether what `record` claims is still there and overlaps `dest`, by
+    /// spelling or through another mount of one of the directories.
+    ///
+    /// A settled claim outlives its artifact, so a directory at its path can
+    /// be only a parent made for another copy. Two things tell, and an
+    /// artifact that is back, whole, overrides both:
+    ///
+    /// - the record names the directory's identity ([`create_parents`])
+    /// - the directory is empty and lies above `dest`. A crash between
+    ///   creating a parent and recording it leaves exactly that, since a
+    ///   parent is recorded before anything is made inside it.
+    ///
+    /// Writing below an empty directory changes nobody's artifact.
+    fn live_overlap(
+        step: &str,
+        dest: &Resolved,
+        ids: &Identities,
+        record: &registry::Record,
+    ) -> Result<bool, DevError> {
+        use std::os::unix::fs::MetadataExt as _;
+        let other = Path::new(&record.destination);
+        let below = dest.path.starts_with(other);
+        let nested = below || other.starts_with(&dest.path);
+        let inspect = |e: std::io::Error| {
+            refused(
+                step,
+                &format!("cannot inspect {}: {e}", crate::output::path(other)),
+            )
+        };
+        let metadata = match std::fs::symlink_metadata(other) {
+            Ok(m) => m,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(nested && record.pending.is_some());
+            }
+            Err(e) => return Err(inspect(e)),
+        };
+        let object = (metadata.dev(), metadata.ino());
+        let inside = ids
+            .parent_chain
+            .as_ref()
+            .is_some_and(|chain| chain.contains(&object));
+        if !nested && !inside && ids.dest.is_none() {
+            return Ok(false);
+        }
+        if ids.dest == Some(object) {
+            return Ok(true);
+        }
+        // The registry refuses a record whose destination has neither.
+        let (Some(parent), Some(name)) = (other.parent(), other.file_name()) else {
+            return Ok(true);
+        };
+        let dir = Dir::open(parent).map_err(inspect)?;
+        if metadata.is_dir()
+            && record.pending.is_none()
+            && let Some(owner) = &record.owner
         {
-            use std::os::unix::fs::MetadataExt as _;
-            let other_obj = match std::fs::symlink_metadata(other) {
-                Ok(m) => Some((m.dev(), m.ino())),
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::NotFound
-                        || e.raw_os_error() == Some(libc::ENOTDIR) =>
-                {
-                    None
-                }
-                Err(e) => {
-                    return Err(refused(
-                        step,
-                        &format!("cannot inspect {}: {e}", crate::output::path(other)),
-                    ));
-                }
+            let recorded = record.created_parent
+                == Some(DirId {
+                    dev: object.0,
+                    ino: object.1,
+                });
+            let is_empty = || {
+                dir.child(name)
+                    .and_then(|found| found.entries())
+                    .is_ok_and(|entries| entries.is_empty())
             };
-            if other_obj == Some(dest_obj) {
-                return held("is the same object as the managed destination");
+            // Inode numbers can be reused. A restored artifact always wins,
+            // even when it happens to have the created parent's identity.
+            if recorded || (below && is_empty()) {
+                let live = tree::observe(&dir, name).map_err(inspect)?;
+                if !matches!(live, Observed::Tree(hash) if hash == owner.fingerprint) {
+                    return Ok(false);
+                }
             }
         }
-        Ok(())
+        if nested || inside {
+            return Ok(true);
+        }
+        // A bind of the proposed directory may contain the other claim.
+        Ok(match ids.dest {
+            Some(id) => dir.ancestry().map_err(inspect)?.contains(&id),
+            None => false,
+        })
     }
 }
 
@@ -902,6 +961,7 @@ fn extend(
     missing: &[OsString],
     home: &Path,
     create: bool,
+    mut created: impl FnMut(&Dir, &OsStr) -> Result<(), String>,
 ) -> Result<(PathBuf, Option<Dir>), String> {
     if !create {
         let dir = if missing.is_empty() {
@@ -940,7 +1000,10 @@ fn extend(
         .map_err(|e| format!("cannot open {}: {e}", crate::output::path(&parent)))?;
     for component in missing.iter().rev() {
         match dir.mkdir(component, 0o777) {
-            Ok(()) => sync(&dir)?,
+            Ok(()) => {
+                created(&dir, component)?;
+                sync(&dir)?;
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 if anchored {
                     sync(&dir)?;
@@ -1003,13 +1066,38 @@ fn sync_home_prefix(home: &Path, base_path: &Path, base: &Dir) -> Result<(), Str
 
 /// Create the missing parents of an admitted destination from the base its
 /// first check read, and resolve it again from there.
-fn create_parents(resolved: &Resolved, home: &Path) -> Result<Resolved, String> {
+///
+/// Each parent that sits where a settled claim's artifact was is recorded as
+/// a parent before anything is made inside it, starting with the base: one an
+/// earlier install created and died before recording is there, still empty.
+fn create_parents(
+    resolved: &Resolved,
+    home: &Home,
+    console: &ConsoleSession,
+) -> Result<Resolved, String> {
+    let base = resolved.base.stat().map_err(|e| {
+        format!(
+            "cannot inspect {}: {e}",
+            crate::output::path(&resolved.base_path)
+        )
+    })?;
+    record_parent(home, console, &resolved.base_path, base.object())?;
     let (parent, dir) = extend(
         &resolved.base,
         resolved.base_path.clone(),
         &resolved.missing,
-        home,
+        &home.home,
         true,
+        |dir, component| {
+            let path = dir.join(component);
+            let stat = dir
+                .stat_at(component)
+                .map_err(|e| format!("cannot inspect {}: {e}", crate::output::path(&path)))?
+                .ok_or_else(|| {
+                    format!("created parent {} disappeared", crate::output::path(&path))
+                })?;
+            record_parent(home, console, &path, stat.object())
+        },
     )?;
     let path = parent.join(&resolved.name);
     let key = registry_key(&path)?;
@@ -1029,6 +1117,32 @@ fn create_parents(resolved: &Resolved, home: &Path) -> Result<Resolved, String> 
         base_path: resolved.base_path.clone(),
         missing: Vec::new(),
     })
+}
+
+/// Record that the directory `object` at `path` is a parent of another copy,
+/// when a settled claim names that path. The checks have passed, so what the
+/// claim installed there is gone.
+fn record_parent(
+    home: &Home,
+    console: &ConsoleSession,
+    path: &Path,
+    object: (u64, u64),
+) -> Result<(), String> {
+    let key = registry_key(path)?;
+    let Some(mut record) = home.registry.load(&key).map_err(|e| e.to_string())? else {
+        return Ok(());
+    };
+    let id = Some(DirId {
+        dev: object.0,
+        ino: object.1,
+    });
+    if record.pending.is_some() || record.owner.is_none() || record.created_parent == id {
+        return Ok(());
+    }
+    record.created_parent = id;
+    home.registry
+        .store(console, &record)
+        .map_err(|e| e.to_string())
 }
 
 fn registry_key(path: &Path) -> Result<String, String> {
@@ -1102,7 +1216,7 @@ fn resolve(to: &str, home: &Path) -> Result<Resolved, String> {
     let base = Dir::open(&parent)
         .map_err(|e| format!("cannot open {}: {e}", crate::output::path(&parent)))?;
     let base_path = parent.clone();
-    let (parent, dir) = extend(&base, parent, &missing, home, false)?;
+    let (parent, dir) = extend(&base, parent, &missing, home, false, |_, _| Ok(()))?;
     let path = parent.join(&name);
     let key = registry_key(&path)?;
     Ok(Resolved {
@@ -1282,7 +1396,12 @@ mod tests {
             !canonical_real.join("skills").exists(),
             "resolution alone creates nothing"
         );
-        let created = create_parents(&resolved, &root).unwrap();
+        let home = Home {
+            home: root.clone(),
+            state_dir: root.join("state"),
+            registry: Registry::at(root.clone(), root.join("state/install")),
+        };
+        let created = create_parents(&resolved, &home, &ConsoleSession::new()).unwrap();
         assert_eq!(created.path, resolved.path);
         assert!(canonical_real.join("skills").is_dir());
     }
@@ -1337,6 +1456,89 @@ mod tests {
         assert!(msg.contains("installed by project p step 'a'"), "{msg}");
         let msg = message(w.install(console, "q", &[copy("a", "mod", "~/shared")]));
         assert!(msg.contains("installed by project p step 'a'"), "{msg}");
+    }
+
+    #[test]
+    fn a_gone_destination_can_become_a_parent_or_lose_its_parent() {
+        let console = &ConsoleSession::new();
+        let w = world("gone_layout");
+        let original = [copy("original", "mod", "~/a")];
+        w.install(console, "p", &original).unwrap();
+        let a = w.home.join("a");
+        let saved = w.home.join("saved");
+        std::fs::rename(&a, &saved).unwrap();
+        let child = [copy("child", "mod", "~/a/new")];
+        w.install(console, "p", &child).unwrap();
+        w.install(console, "p", &child).unwrap();
+        std::fs::remove_dir_all(&a).unwrap();
+        std::fs::rename(&saved, &a).unwrap();
+        assert!(message(w.install(console, "p", &child)).contains("nests with"));
+        w.install(console, "p", &original).unwrap();
+
+        let w = world("gone_child");
+        w.install(console, "p", &child).unwrap();
+        std::fs::remove_dir_all(w.home.join("a")).unwrap();
+        let file = [copy("file", "mod/SKILL.md", "~/a")];
+        w.install(console, "p", &file).unwrap();
+        w.install(console, "p", &file).unwrap();
+        assert_eq!(std::fs::read(w.home.join("a")).unwrap(), b"v1");
+    }
+
+    #[test]
+    fn a_parent_left_unrecorded_by_a_crash_does_not_block_the_retry() {
+        let console = &ConsoleSession::new();
+        let w = world("unrecorded_parent");
+        let original = [copy("original", "mod", "~/a")];
+        w.install(console, "p", &original).unwrap();
+        let a = w.home.join("a");
+        std::fs::remove_dir_all(&a).unwrap();
+        // What a crash right after creating the parent leaves.
+        std::fs::create_dir(&a).unwrap();
+        let child = [copy("child", "mod", "~/a/deep/new")];
+        w.install(console, "p", &child).unwrap();
+        assert!(a.join("deep/new/SKILL.md").exists());
+        // Recorded by the retry, so it stays a parent once it has content.
+        w.install(console, "p", &child).unwrap();
+        // The parent is still not the original step's to replace.
+        assert!(message(w.install(console, "p", &original)).contains("nests with"));
+
+        // A directory with content that no install recorded is not ours to
+        // tell from an edited artifact. The recorded one is moved, not
+        // removed, so the new one cannot get its inode number.
+        std::fs::rename(&a, w.home.join("moved")).unwrap();
+        std::fs::create_dir(&a).unwrap();
+        std::fs::write(a.join("mine"), "keep").unwrap();
+        assert!(message(w.install(console, "p", &child)).contains("nests with"));
+        assert_eq!(std::fs::read_dir(&a).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_bind_of_a_managed_directory_refuses_nested_writes_in_both_directions() {
+        if !userns::inside(
+            module_path!(),
+            "a_bind_of_a_managed_directory_refuses_nested_writes_in_both_directions",
+        ) {
+            return;
+        }
+        let console = &ConsoleSession::new();
+        let w = world("managed_bind");
+        let a = w.home.join("a");
+        let b = w.home.join("b");
+        std::fs::create_dir(&b).unwrap();
+        w.install(console, "p", &[copy("a", "mod", "~/a")]).unwrap();
+        userns::bind(&a, &b).unwrap();
+        let child = [copy("child", "mod", "~/b/new")];
+        assert!(message(w.install(console, "p", &child)).contains("nests with"));
+        assert!(!a.join("new").exists());
+        userns::unmount(&b).unwrap();
+
+        std::fs::remove_dir_all(&a).unwrap();
+        w.install(console, "p", &child).unwrap();
+        std::fs::create_dir(&a).unwrap();
+        userns::bind(&b, &a).unwrap();
+        let outer = [copy("outer", "mod", "~/a")];
+        assert!(message(w.install(console, "p", &outer)).contains("nests with"));
+        userns::unmount(&a).unwrap();
     }
 
     #[test]
@@ -1486,7 +1688,7 @@ mod tests {
         );
         let msg = message(w.install(console, "p", &[copy("b", "mod", "~/cf/d/skill")]));
         assert!(
-            msg.contains("is the same object as the managed destination"),
+            msg.contains("aliases or nests with the managed destination"),
             "{msg}"
         );
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);

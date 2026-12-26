@@ -522,6 +522,9 @@ fn parse(stdout: &str, ending: Ending, output_cut: bool, expected: Option<u64>) 
             }
             (Next::Version, Some(Line::Version(v))) => {
                 trim.protocol = Some(v);
+                if v != PROTOCOL {
+                    break;
+                }
                 Some(Next::Lock)
             }
             (Next::Lock, Some(Line::LockHeld)) => {
@@ -1020,6 +1023,34 @@ mod tests {
         assert!(!skipped.completed());
     }
 
+    #[test]
+    fn live_numbers_must_match_the_helper_spelling() {
+        for line in [
+            "sync ok +1",
+            "sync ok 01",
+            "sync failed +5",
+            "sync failed 05",
+        ] {
+            let t = run(&format!("{line}\ntrim ok 1 1\n"), Ending::Exited(0));
+            assert_eq!(t.malformed.as_deref(), Some(line));
+            assert_eq!(t.sync, Stage::Unreported);
+            assert_eq!(t.trim, Stage::Unreported);
+        }
+        for line in [
+            "trim ok 0002 +3",
+            "trim ok 2 +3",
+            "trim ok 02 3",
+            "trim failed 05",
+        ] {
+            let t = run(&format!("sync ok 0\n{line}\n"), Ending::Exited(0));
+            assert_eq!(t.sync, Stage::Ok { ns: 0 });
+            assert_eq!(t.trim, Stage::Unreported);
+            assert_eq!(t.reported_bytes, None);
+        }
+        assert!(parse_dev("01:2").is_none());
+        assert!(parse_dev("1:02").is_none());
+    }
+
     /// Exit zero alone proves nothing: another protocol, a cut capture, or
     /// no trim line all fail completion.
     #[test]
@@ -1032,6 +1063,9 @@ mod tests {
             None,
         );
         assert!(other.malformed.is_none());
+        assert_eq!(other.protocol, Some(2));
+        assert_eq!(other.sync, Stage::Unreported);
+        assert_eq!(other.trim, Stage::Unreported);
         assert!(!other.completed());
         let cut = parse(
             &format!("{HEAD}sync ok 1\ntrim ok 1 1\n"),

@@ -4,6 +4,7 @@
 use crate::output::ConsoleSession;
 use std::borrow::Cow;
 use std::error::Error as StdError;
+use std::ffi::OsString;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -46,13 +47,23 @@ impl<'a> ProcessVerdict<'a> {
         }
     }
 
-    pub(crate) fn finish(self, console: &ConsoleSession) {
-        match &self {
-            Self::Success => return,
-            Self::SilentExit(_) => {}
-            Self::Failure(error) => console.error(&error.to_string()),
+    /// Finish both output destinations before process exit skips destructors.
+    pub(crate) fn render(self, console: &ConsoleSession) -> RenderedVerdict {
+        if let Self::Failure(error) = &self {
+            console.error(&error.to_string());
         }
-        std::process::exit(self.code());
+        console.close_run_log();
+        RenderedVerdict((!matches!(self, Self::Success)).then(|| self.code()))
+    }
+}
+
+pub(crate) struct RenderedVerdict(Option<i32>);
+
+impl RenderedVerdict {
+    pub(crate) fn exit(self) {
+        if let Some(code) = self.0 {
+            std::process::exit(code);
+        }
     }
 }
 
@@ -441,6 +452,40 @@ impl StdError for WaitFailure {
     }
 }
 
+/// Keep executable bytes until the destination chooses its path mode.
+/// Descriptions such as a Git operation already have their own formatting.
+#[derive(Clone, Debug)]
+pub enum Program {
+    /// The word the child was started with: a path, or a name found on `PATH`.
+    Executable(OsString),
+    Label(String),
+    InDirectory(Box<Self>, PathBuf),
+}
+
+impl From<&str> for Program {
+    fn from(label: &str) -> Self {
+        Self::Label(label.to_owned())
+    }
+}
+
+impl From<String> for Program {
+    fn from(label: String) -> Self {
+        Self::Label(label)
+    }
+}
+
+impl fmt::Display for Program {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Executable(program) => write!(f, "{}", crate::output::program(program)),
+            Self::Label(label) => f.write_str(label),
+            Self::InDirectory(program, root) => {
+                write!(f, "{program} in {}", crate::output::path(root))
+            }
+        }
+    }
+}
+
 /// A command failure. Cached failures can share their original error.
 #[derive(Debug)]
 pub enum DevError {
@@ -477,14 +522,14 @@ pub enum DevError {
     /// A subprocess ran and ended unsuccessfully, with how it ended carried
     /// explicitly so rendering never has to guess from the captured stderr.
     Subprocess {
-        program: String,
+        program: Program,
         ending: ProcessEnding,
         stderr: String,
     },
     /// A child exceeded a runtime deadline, capture limit, or output-drain
     /// grace. These are execution failures, not configuration errors.
     ChildFailure {
-        program: String,
+        program: Program,
         failure: ChildFailureKind,
     },
     /// A subprocess could not be started - `program` is
@@ -492,10 +537,10 @@ pub enum DevError {
     /// [`DevError::Subprocess`] because a spawn failure also has no exit code,
     /// and rendering the two alike made a missing `curl` read as
     /// `curl killed by signal: No such file or directory`.
-    Spawn { program: String, error: io::Error },
+    Spawn { program: Program, error: io::Error },
     /// A child started, but brokkr could not confirm how it ended.
     Wait {
-        program: String,
+        program: Program,
         failure: WaitFailure,
     },
     /// A command diagnostic awaiting its first rendering.
@@ -766,11 +811,60 @@ impl From<rusqlite::Error> for DevError {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::{ChildFailureKind, DevError, ProcessEnding, ProcessVerdict};
     use std::io;
     use std::os::unix::process::ExitStatusExt;
     use std::process::ExitStatus;
     use std::time::Duration;
+
+    #[test]
+    fn verdict_tees_only_pending_errors_and_closes_the_log() {
+        const CHILD: &str = "BROKKR_VERDICT_LOG_CHILD";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let console = crate::output::ConsoleSession::new();
+            console.reserve_stdout();
+            console.open_run_log(std::fs::File::create(&path).unwrap());
+            let error = match std::env::var("BROKKR_VERDICT_CASE").unwrap().as_str() {
+                "forwarded" => DevError::ExitCode(42),
+                "reported" => {
+                    DevError::ReportedDiagnostic(console.report_error("already shown".into()))
+                }
+                _ => DevError::Usage("pending detail".into()),
+            };
+            let rendered = ProcessVerdict::from_error(&error).render(&console);
+            console.detail("after log close");
+            rendered.exit();
+            return;
+        }
+
+        for (case, code, expected) in [
+            ("pending", 1, "pending detail"),
+            ("reported", 1, "already shown"),
+            ("forwarded", 42, ""),
+        ] {
+            let path = crate::test_scratch::SCRATCH.path("output", case);
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "error::tests::verdict_tees_only_pending_errors_and_closes_the_log",
+                    "--nocapture",
+                ])
+                .env(CHILD, &path)
+                .env("BROKKR_VERDICT_CASE", case)
+                .output()
+                .unwrap();
+            assert_eq!(child.status.code(), Some(code));
+            let stderr = String::from_utf8(child.stderr).unwrap();
+            let log = std::fs::read_to_string(path).unwrap();
+            assert_eq!(stderr, log);
+            if expected.is_empty() {
+                assert!(log.is_empty());
+            } else {
+                assert_eq!(log.matches(expected).count(), 1);
+            }
+        }
+    }
 
     #[test]
     fn process_verdict_preserves_codes_and_diagnostics() {

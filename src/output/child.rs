@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use crate::boot_clock::{BootInstant, RunEnd};
 pub use crate::cargo_env::SpawnProfile;
-use crate::error::{DevError, WaitFailure};
+use crate::error::{DevError, Program, WaitFailure};
 use crate::lockfile::{ChildRegistration, LockGuard};
 use crate::process::{
     child_wait::{self, leader_exited},
@@ -142,25 +142,34 @@ pub enum IterationVerdict {
 /// Classify an ended child once, retaining its typed ending and captured
 /// stderr in a subprocess failure.
 pub fn verdict(ending: &Ending, program: &str, stderr: &[u8], exits: Exits) -> IterationVerdict {
+    program_verdict(ending, program.into(), stderr, exits)
+}
+
+fn program_verdict(
+    ending: &Ending,
+    program: Program,
+    stderr: &[u8],
+    exits: Exits,
+) -> IterationVerdict {
     match ending {
         Ending::Interrupted => IterationVerdict::Interrupted,
         Ending::WaitFailed(failure) => IterationVerdict::Failed(DevError::Wait {
-            program: program.to_owned(),
+            program,
             failure: failure.clone(),
         }),
         Ending::Deadline(limit) => IterationVerdict::Failed(DevError::ChildFailure {
-            program: program.to_owned(),
+            program,
             failure: crate::error::ChildFailureKind::Deadline(*limit),
         }),
         Ending::StopMarker(_) => IterationVerdict::Counted,
         Ending::Exited(code) if exits.accepts(*code) => IterationVerdict::Counted,
         Ending::Exited(code) => IterationVerdict::Failed(DevError::Subprocess {
-            program: program.to_owned(),
+            program,
             ending: crate::error::ProcessEnding::Code(*code),
             stderr: String::from_utf8_lossy(stderr).into_owned(),
         }),
         Ending::Signalled(signal) => IterationVerdict::Failed(DevError::Subprocess {
-            program: program.to_owned(),
+            program,
             ending: crate::error::ProcessEnding::Signal(*signal),
             stderr: String::from_utf8_lossy(stderr).into_owned(),
         }),
@@ -266,7 +275,7 @@ pub fn run_cargo(
         ChildOptions::CARGO,
         false,
     )?;
-    captured_without_incomplete_output("cargo", dc, ChildOptions::CARGO)
+    captured_without_incomplete_output(OsStr::new("cargo"), dc, ChildOptions::CARGO)
 }
 
 /// Capture a Cargo build and publish its child for the duration of supervision.
@@ -291,7 +300,7 @@ pub(crate) fn run_cargo_locked(
     let dc = collect_captured(
         console,
         child,
-        "cargo",
+        OsStr::new("cargo"),
         start,
         ChildLimit::Wall(NO_WALL_DEADLINE),
         isolation,
@@ -299,7 +308,7 @@ pub(crate) fn run_cargo_locked(
         false,
     );
     drop(registration);
-    captured_without_incomplete_output("cargo", dc?, ChildOptions::CARGO)
+    captured_without_incomplete_output(OsStr::new("cargo"), dc?, ChildOptions::CARGO)
 }
 
 /// Capture Cargo clean with its destination claim inherited by Cargo.
@@ -316,14 +325,14 @@ pub(crate) fn capture_reserved_cargo_clean(
     let captured = collect_captured(
         console,
         child,
-        "cargo",
+        OsStr::new("cargo"),
         start,
         ChildLimit::Wall(NO_WALL_DEADLINE),
         ChildIsolation::Inherit,
         ChildOptions::CARGO,
         false,
     )?;
-    captured_without_incomplete_output("cargo", captured, ChildOptions::CARGO)
+    captured_without_incomplete_output(OsStr::new("cargo"), captured, ChildOptions::CARGO)
 }
 
 /// Capture a command with an already prepared, complete environment.
@@ -334,7 +343,7 @@ pub(crate) fn run_captured_full_env(
     isolation: ChildIsolation<'_>,
     options: ChildOptions,
 ) -> Result<CapturedOutput, DevError> {
-    let program = command.inner.get_program().to_string_lossy().into_owned();
+    let program = command.inner.get_program().to_owned();
     let start = Instant::now();
     crate::process::spawn::capture_stdio(&mut command.inner);
     let (child, registration) = spawn_tracked(console, hold, |notify| {
@@ -379,7 +388,7 @@ pub fn run_captured_with_env(
         None,
         ChildIsolation::Inherit,
     )?;
-    captured_without_incomplete_output(program, dc, ChildOptions::DEFAULT)
+    captured_without_incomplete_output(OsStr::new(program), dc, ChildOptions::DEFAULT)
 }
 
 /// Capture a bounded command in its own process group. Keep a shutdown guard
@@ -418,7 +427,6 @@ pub(crate) fn run_captured_in_group_unsetting(
     use crate::process::spawn::{self, ChildPolicy};
 
     let program = program.as_ref();
-    let label = program.to_string_lossy();
     let guard = crate::shutdown::SigtermGuard::install(console);
     let isolation = ChildIsolation::ProcessGroup(&guard);
     let run = (|| {
@@ -440,7 +448,7 @@ pub(crate) fn run_captured_in_group_unsetting(
         collect_captured(
             console,
             child,
-            &label,
+            program,
             start,
             ChildLimit::Wall(deadline),
             isolation,
@@ -451,7 +459,7 @@ pub(crate) fn run_captured_in_group_unsetting(
     if guard.leave() {
         return Err(DevError::Interrupted);
     }
-    captured_without_incomplete_output(&label, run?, options)
+    captured_without_incomplete_output(program, run?, options)
 }
 
 /// [`run_captured_with_env_and_deadline`] keeping at most `cap` bytes of each
@@ -649,7 +657,7 @@ pub(crate) fn run_captured_with_env_and_deadline_with_options(
         options,
         false,
     )?;
-    deadline_capture_without_incomplete_output(program, capture, options)
+    deadline_capture_without_incomplete_output(OsStr::new(program), capture, options)
 }
 
 /// As run_captured_with_env_and_deadline, but the limit is on inactivity, and
@@ -1255,7 +1263,7 @@ pub(crate) fn run_cargo_unsetting(
         ChildOptions::CARGO,
         false,
     )?;
-    captured_without_incomplete_output("cargo", dc, ChildOptions::CARGO)
+    captured_without_incomplete_output(OsStr::new("cargo"), dc, ChildOptions::CARGO)
 }
 
 /// Shared body of the captured runners.
@@ -1316,7 +1324,7 @@ fn run_captured_limited_unsetting(
     collect_captured(
         console,
         child,
-        program,
+        OsStr::new(program),
         start,
         limit,
         isolation,
@@ -1332,7 +1340,7 @@ fn run_captured_limited_unsetting(
 fn collect_captured(
     console: &ConsoleSession,
     child: std::process::Child,
-    program: &str,
+    program: &OsStr,
     start: Instant,
     limit: ChildLimit,
     isolation: ChildIsolation<'_>,
@@ -1342,7 +1350,7 @@ fn collect_captured(
     let run = supervise_child(
         console,
         child,
-        program,
+        &crate::output::program(program).to_string(),
         start,
         limit,
         isolation,
@@ -1353,7 +1361,7 @@ fn collect_captured(
         Ending::Interrupted => return Err(DevError::Interrupted),
         Ending::WaitFailed(failure) => {
             return Err(DevError::Wait {
-                program: program.to_owned(),
+                program: Program::Executable(program.into()),
                 failure: failure.clone(),
             });
         }
@@ -1375,7 +1383,7 @@ fn collect_captured(
         };
         if let Some(failure) = failure {
             return Err(DevError::ChildFailure {
-                program: program.to_owned(),
+                program: Program::Executable(program.into()),
                 failure,
             });
         }
@@ -1394,7 +1402,7 @@ fn collect_captured(
 }
 
 fn captured_without_incomplete_output(
-    program: &str,
+    program: &OsStr,
     capture: DeadlineCapture,
     options: ChildOptions,
 ) -> Result<CapturedOutput, DevError> {
@@ -1402,7 +1410,7 @@ fn captured_without_incomplete_output(
 }
 
 fn deadline_capture_without_incomplete_output(
-    program: &str,
+    program: &OsStr,
     capture: DeadlineCapture,
     options: ChildOptions,
 ) -> Result<DeadlineCapture, DevError> {
@@ -1412,14 +1420,15 @@ fn deadline_capture_without_incomplete_output(
     ] {
         if let Some(issue @ (DrainIssue::ReadFailed | DrainIssue::ReaderPanicked)) = issue {
             return Err(DevError::Io(std::io::Error::other(format!(
-                "{program}: {stream} capture incomplete ({})",
+                "{}: {stream} capture incomplete ({})",
+                crate::output::program(program),
                 issue.description()
             ))));
         }
     }
     if capture.output_cut {
         return Err(DevError::ChildFailure {
-            program: program.to_owned(),
+            program: Program::Executable(program.into()),
             failure: crate::error::ChildFailureKind::OutputDrain {
                 grace: options.drain_grace,
             },
@@ -1779,16 +1788,12 @@ pub fn run_passthrough_in(
     profile: SpawnProfile,
     lock: Option<&crate::lockfile::LockGuard>,
 ) -> Result<PassthroughOutput, DevError> {
-    // The program is spawned as given, a path that is not UTF-8 included; only
-    // the label in messages is lossy.
     let program = program.as_ref();
-    let label = program.to_string_lossy();
-    let label: &str = &label;
     // Install before the `[cargo_env]` evaluation, which polls the flag too.
     let _guard = crate::shutdown::SigtermGuard::install(console);
     let policy = crate::process::spawn::ChildPolicy::from_cargo_profile(profile);
     let cmd = policy.command(console, program, args, dir, env, ChildIsolation::Inherit)?;
-    passthrough(console, label, lock, ChildIsolation::Inherit, |notify| {
+    passthrough(console, program, lock, ChildIsolation::Inherit, |notify| {
         crate::process::spawn::spawn(console, cmd, notify)
     })
 }
@@ -1806,9 +1811,13 @@ pub(crate) fn run_passthrough_group(
     let guard = crate::shutdown::SigtermGuard::install(console);
     let isolation = ChildIsolation::ProcessGroup(&guard);
     let cmd = ChildPolicy::plain().command(console, program, args, Some(dir), &[], isolation)?;
-    passthrough(console, program, Some(lock), isolation, |notify| {
-        spawn::spawn(console, cmd, notify)
-    })
+    passthrough(
+        console,
+        OsStr::new(program),
+        Some(lock),
+        isolation,
+        |notify| spawn::spawn(console, cmd, notify),
+    )
 }
 
 pub(crate) fn run_passthrough_full_env(
@@ -1832,7 +1841,7 @@ pub(crate) fn run_passthrough_full_env(
     );
     passthrough(
         console,
-        &program.to_string_lossy(),
+        program.as_os_str(),
         Some(lock),
         ChildIsolation::Inherit,
         |notify| crate::process::spawn::spawn_full_env(console, cmd, notify),
@@ -1867,7 +1876,6 @@ pub(crate) fn run_passthrough_observed(
     if crate::shutdown::should_unwind() {
         return Err(DevError::Interrupted);
     }
-    let label = program.to_string_lossy();
     let start = Instant::now();
     let (child, registration) = spawn_tracked(console, Some(lock), |notify| {
         crate::process::spawn::spawn_full_env(console, cmd, notify)
@@ -1875,7 +1883,7 @@ pub(crate) fn run_passthrough_observed(
     let run = supervise_child(
         console,
         child,
-        &label,
+        &crate::output::program(program.as_os_str()).to_string(),
         start,
         ChildLimit::None,
         isolation,
@@ -1942,7 +1950,7 @@ pub(crate) fn run_lock_command(
 
 fn passthrough(
     console: &ConsoleSession,
-    label: &str,
+    program: &OsStr,
     lock: Option<&LockGuard>,
     isolation: ChildIsolation<'_>,
     spawn: impl FnOnce(Option<&dyn Fn(u32)>) -> Result<std::process::Child, DevError>,
@@ -1967,7 +1975,7 @@ fn passthrough(
     let run = supervise_child(
         console,
         child,
-        label,
+        &crate::output::program(program).to_string(),
         start,
         ChildLimit::None,
         isolation,
@@ -1984,7 +1992,12 @@ fn passthrough(
             elapsed: run.elapsed,
         }),
         Ending::Interrupted => Err(DevError::Interrupted),
-        ending => match verdict(&ending, label, &run.stderr, Exits::SUCCESS) {
+        ending => match program_verdict(
+            &ending,
+            Program::Executable(program.into()),
+            &run.stderr,
+            Exits::SUCCESS,
+        ) {
             IterationVerdict::Failed(error) => Err(error),
             IterationVerdict::Interrupted => Err(DevError::Interrupted),
             IterationVerdict::Counted => Ok(PassthroughOutput {
@@ -2211,7 +2224,7 @@ fn run_prepared_plain(
     use std::os::unix::process::ExitStatusExt;
     let _guard = crate::shutdown::SigtermGuard::install(console);
     let start = Instant::now();
-    let label = command.get_program().to_string_lossy().into_owned();
+    let label = command.get_program().to_owned();
     crate::process::spawn::ChildPolicy::plain().apply_runtime_policy(console, command);
     // Move the configured command out: the spawn choke point owns it.
     let command = std::mem::replace(
@@ -2228,6 +2241,7 @@ fn run_prepared_plain(
             }
             error => std::io::Error::other(error.to_string()),
         })?;
+    let label = crate::output::program(&label).to_string();
     let run = supervise_child(
         console,
         child,
@@ -2266,13 +2280,55 @@ fn run_prepared_plain(
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use std::path::Path;
     use std::time::Duration;
 
     use super::*;
 
     fn cwd() -> &'static Path {
         Path::new(".")
+    }
+
+    #[test]
+    fn native_spawn_and_wait_errors_keep_each_byte_until_display() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let console = ConsoleSession::new();
+        let program = OsStr::from_bytes(b"./missing\n\\\xfe\xff");
+        let spawn = run_captured_in_group(
+            &console,
+            program,
+            &[] as &[&str],
+            cwd(),
+            &[],
+            Duration::from_secs(5),
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(spawn, DevError::Spawn { .. }));
+        let ending = Ending::WaitFailed(WaitFailure::Syscall {
+            operation: "waitid",
+            pid: 42,
+            source: std::sync::Arc::new(std::io::Error::from_raw_os_error(libc::ECHILD)),
+        });
+        let IterationVerdict::Failed(wait) = program_verdict(
+            &ending,
+            Program::Executable(program.into()),
+            b"",
+            Exits::SUCCESS,
+        ) else {
+            panic!("expected a wait error");
+        };
+        for error in [spawn, wait] {
+            let text = error.to_string();
+            assert_eq!(text.lines().count(), 1);
+            assert!(text.contains(r"missing\n\\\xfe\xff"), "{text}");
+            let stored = crate::output::with_absolute_paths(|| error.to_string());
+            let absolute = crate::output::with_absolute_paths(|| {
+                crate::output::path(Path::new(program)).to_string()
+            });
+            assert!(Path::new(&absolute).is_absolute());
+            assert!(stored.contains(&absolute));
+        }
     }
 
     #[test]
@@ -2285,7 +2341,7 @@ mod tests {
             ),
         ] {
             let error = DevError::Spawn {
-                program: "tool".to_owned(),
+                program: "tool".into(),
                 error: kind.into(),
             };
             assert_eq!(ProbeFailure::from_launch(error), failure);
@@ -2309,7 +2365,7 @@ mod tests {
             IterationVerdict::Failed(DevError::Wait {
                 program,
                 failure: WaitFailure::Syscall { operation: "waitid", pid: 42, source },
-            }) if program == "example" && source.raw_os_error() == Some(libc::ECHILD)
+            }) if program.to_string() == "example" && source.raw_os_error() == Some(libc::ECHILD)
         ));
     }
 

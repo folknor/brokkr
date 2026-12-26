@@ -127,7 +127,7 @@ pub(super) fn drain_stderr<F, G>(
     mut on_build_finished: Option<G>,
 ) -> io::Result<StreamEnd>
 where
-    F: FnMut(String),
+    F: FnMut(Vec<u8>),
     G: FnOnce(Duration),
 {
     let mut read_buf = [0_u8; 4096];
@@ -147,18 +147,13 @@ where
         drop(out);
         for &byte in &read_buf[..n] {
             if byte == b'\n' {
-                if line.last() == Some(&b'\r') {
-                    line.pop();
-                }
-                let text = String::from_utf8_lossy(&line).into_owned();
                 if on_build_finished.is_some()
-                    && CargoLine::parse(&text) == CargoLine::Finished
+                    && CargoLine::parse(&super::line_text(&line)) == CargoLine::Finished
                     && let Some(cb) = on_build_finished.take()
                 {
                     cb(start.elapsed());
                 }
-                forward_line(text);
-                line.clear();
+                forward_line(std::mem::take(&mut line));
             } else {
                 line.push(byte);
             }
@@ -166,8 +161,7 @@ where
     };
 
     if !line.is_empty() {
-        let text = String::from_utf8_lossy(&line).into_owned();
-        forward_line(text);
+        forward_line(line);
     }
     result
 }

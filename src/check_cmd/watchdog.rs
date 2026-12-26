@@ -524,7 +524,7 @@ impl CheckWatchdog {
                 }
             })
             .map_err(|error| DevError::Spawn {
-                program: format!("{command} time-limit watchdog thread"),
+                program: format!("{command} time-limit watchdog thread").into(),
                 error,
             })?;
         run.worker.set(thread.thread().clone()).ok();

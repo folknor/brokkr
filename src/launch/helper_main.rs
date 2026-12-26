@@ -307,6 +307,84 @@ mod helper {
         unsafe { syscall3(nr::CLOSE, fd, 0, 0) };
     }
 
+    /// The length of the printable character `bytes` starts with, or 0 when
+    /// its first byte has to be escaped: a control character, a backslash or
+    /// anything that is not well-formed UTF-8. Written out so the helper
+    /// links nothing from core's text handling.
+    fn printable(bytes: &[u8]) -> usize {
+        let Some(&first) = bytes.first() else {
+            return 0;
+        };
+        // The second byte's range excludes the C1 controls, overlong forms,
+        // surrogates and values past the last code point.
+        let (len, low, high) = match first {
+            b'\\' => return 0,
+            b' '..=b'~' => return 1,
+            0xc2 => (2, 0xa0, 0xbf),
+            0xc3..=0xdf => (2, 0x80, 0xbf),
+            0xe0 => (3, 0xa0, 0xbf),
+            0xed => (3, 0x80, 0x9f),
+            0xe1..=0xef => (3, 0x80, 0xbf),
+            0xf0 => (4, 0x90, 0xbf),
+            0xf1..=0xf3 => (4, 0x80, 0xbf),
+            0xf4 => (4, 0x80, 0x8f),
+            _ => return 0,
+        };
+        let mut at = 1;
+        while at < len {
+            let (low, high) = if at == 1 { (low, high) } else { (0x80, 0xbf) };
+            match bytes.get(at) {
+                Some(&byte) if byte >= low && byte <= high => at += 1,
+                _ => return 0,
+            }
+        }
+        len
+    }
+
+    /// Write `detail` on one line. Printable text stays readable, as in
+    /// brokkr's own path renderer, and the rest is escaped byte by byte. No
+    /// allocator, so it goes out in fixed-size batches, however long it is.
+    fn write_detail(mut detail: &[u8]) {
+        const HEX: &[u8] = b"0123456789abcdef";
+        let mut buf = [0u8; 256];
+        let mut used = 0;
+        while let Some(&byte) = detail.first() {
+            // No character or escape takes more than four bytes.
+            if used + 4 > buf.len() {
+                if !write_all(2, &buf[..used]) {
+                    return;
+                }
+                used = 0;
+            }
+            let plain = printable(detail);
+            if plain > 0 {
+                buf[used..used + plain].copy_from_slice(&detail[..plain]);
+                used += plain;
+                detail = &detail[plain..];
+                continue;
+            }
+            detail = &detail[1..];
+            let short = match byte {
+                b'\n' => b'n',
+                b'\r' => b'r',
+                b'\t' => b't',
+                b'\\' => b'\\',
+                _ => 0,
+            };
+            buf[used] = b'\\';
+            if short != 0 {
+                buf[used + 1] = short;
+                used += 2;
+                continue;
+            }
+            buf[used + 1] = b'x';
+            buf[used + 2] = HEX[usize::from(byte >> 4)];
+            buf[used + 3] = HEX[usize::from(byte & 15)];
+            used += 4;
+        }
+        write_all(2, &buf[..used]);
+    }
+
     /// Record the failure where possible, explain it on stderr and exit 127.
     ///
     /// The receipt and the socket report come before any stderr write: a
@@ -342,7 +420,7 @@ mod helper {
         write_all(2, what);
         if !detail.is_empty() {
             write_all(2, b": ");
-            write_all(2, detail);
+            write_detail(detail);
         }
         if errno < 0 {
             let mut buf = [0; 20];
@@ -851,11 +929,14 @@ mod helper {
             ok = write_field(fd, protocol::ENV, unsafe { cstr(entry) });
             i += 1;
         }
-        if !ok {
+        if !ok || !write_all(fd, protocol::PROBE_END) || !write_all(fd, b"\0") {
             die(b"cannot write the probe record", b"", 0);
         }
         // SAFETY: `fd` is open.
-        unsafe { syscall3(nr::CLOSE, fd, 0, 0) };
+        let result = unsafe { syscall3(nr::CLOSE, fd, 0, 0) };
+        if result < 0 {
+            die(b"cannot close the probe record", b"", result);
+        }
         exit(0)
     }
 

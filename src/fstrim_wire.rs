@@ -72,7 +72,10 @@ impl fmt::Display for Line<'_> {
     }
 }
 
-pub(crate) fn decimal(text: &str) -> Option<u32> {
+pub(crate) fn decimal<T: std::str::FromStr>(text: &str) -> Option<T> {
+    if text.len() > 1 && text.starts_with('0') {
+        return None;
+    }
     if !text.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -91,13 +94,10 @@ impl<'a> Line<'a> {
             _ => {}
         }
         if let Some(version) = line.strip_prefix(HEADER) {
-            if version.len() > 1 && version.starts_with('0') {
-                return None;
-            }
             return decimal(version).map(Self::Version);
         }
         if let Some(errno) = line.strip_prefix(CAP_UNKNOWN) {
-            return i32::try_from(decimal(errno)?).ok().map(Self::CapUnknown);
+            return decimal(errno).map(Self::CapUnknown);
         }
         if let Some(why) = line.strip_prefix(REFUSED) {
             return Some(Self::Refused(why));
@@ -105,13 +105,13 @@ impl<'a> Line<'a> {
         let mut words = line.split(' ');
         match (words.next()?, words.next()?, words.next()?, words.next()) {
             (TARGET, device, fsid, None) => Some(Self::Target { device, fsid }),
-            (SYNC, OK, ns, None) => Some(Self::SyncOk(ns.parse().ok()?)),
-            (SYNC, FAILED, errno, None) => Some(Self::Failed(Stage::Sync, errno.parse().ok()?)),
+            (SYNC, OK, ns, None) => Some(Self::SyncOk(decimal(ns)?)),
+            (SYNC, FAILED, errno, None) => Some(Self::Failed(Stage::Sync, decimal(errno)?)),
             (DISCARD, OK, bytes, Some(ns)) if words.next().is_none() => Some(Self::TrimOk {
-                bytes: bytes.parse().ok()?,
-                ns: ns.parse().ok()?,
+                bytes: decimal(bytes)?,
+                ns: decimal(ns)?,
             }),
-            (DISCARD, FAILED, errno, None) => Some(Self::Failed(Stage::Trim, errno.parse().ok()?)),
+            (DISCARD, FAILED, errno, None) => Some(Self::Failed(Stage::Trim, decimal(errno)?)),
             _ => None,
         }
     }

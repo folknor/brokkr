@@ -33,7 +33,7 @@ use brokkr_child_env::{CAPABILITY_ENV, EXEC_ENV, HOLD_CWD_ENV, HOLD_HOME_ENV, de
 
 /// The capability's entries, replaced or removed as one unit.
 const CAPABILITY_KEYS: [&str; 3] = [CAPABILITY_ENV, HOLD_HOME_ENV, HOLD_CWD_ENV];
-use crate::error::DevError;
+use crate::error::{DevError, Program};
 use crate::shutdown::ChildIsolation;
 
 #[derive(Clone, Copy)]
@@ -612,7 +612,7 @@ fn spawn_command(
     admission: &Admission,
     on_spawn: Option<&dyn Fn(u32)>,
 ) -> Result<std::process::Child, DevError> {
-    let program = command.get_program().to_string_lossy().into_owned();
+    let program = Program::Executable(command.get_program().into());
     let gate = LaunchGuard::arm(&mut command, &program, true)?;
     let child = match admission.at_spawn(|| command.spawn())? {
         Ok(child) => child,
@@ -649,7 +649,7 @@ struct LaunchGuard {
 impl LaunchGuard {
     /// Refuse a launch during a stop, else register the child's gate
     /// as the command's last `pre_exec` step.
-    fn arm(command: &mut Command, program: &str, adjust_oom: bool) -> Result<Self, DevError> {
+    fn arm(command: &mut Command, program: &Program, adjust_oom: bool) -> Result<Self, DevError> {
         use std::os::unix::process::CommandExt as _;
         let (permit, reader, writer) = gate_parts(program)?;
         let signal = writer.as_raw_fd();
@@ -691,7 +691,7 @@ impl LaunchGuard {
 /// Non-blocking: a child another thread forks meanwhile may inherit the write
 /// end, so a closed write end in this process is no promise of EOF.
 fn gate_parts(
-    program: &str,
+    program: &Program,
 ) -> Result<
     (
         crate::shutdown::LaunchPermit,
@@ -703,7 +703,7 @@ fn gate_parts(
     use std::os::fd::{FromRawFd as _, OwnedFd};
     let permit = crate::shutdown::launch_permit()
         .map_err(|error| DevError::Spawn {
-            program: program.to_owned(),
+            program: program.clone(),
             error,
         })?
         .ok_or(DevError::Interrupted)?;
@@ -711,7 +711,7 @@ fn gate_parts(
     // SAFETY: a valid two-element buffer for the call's duration.
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
         return Err(DevError::Spawn {
-            program: program.to_owned(),
+            program: program.clone(),
             error: std::io::Error::last_os_error(),
         });
     }
@@ -742,7 +742,7 @@ fn adjust_child_oom(writer: RawFd) {
 fn read_launch_marker(
     console: &ConsoleSession,
     reader: &std::os::fd::OwnedFd,
-    program: &str,
+    program: &Program,
 ) -> std::io::Result<Option<u8>> {
     let marker = read_marker(reader)?;
     if marker != Some(OOM_FAILED) {
@@ -757,7 +757,11 @@ fn read_launch_marker(
             )
         })?;
     }
-    crate::oom::report_failure(console, program, libc::c_int::from_ne_bytes(bytes));
+    crate::oom::report_failure(
+        console,
+        &program.to_string(),
+        libc::c_int::from_ne_bytes(bytes),
+    );
     read_marker(reader)
 }
 
@@ -828,7 +832,7 @@ pub(crate) fn spawn_detached(
 ) -> Result<std::process::Child, DevError> {
     use std::os::unix::process::CommandExt as _;
 
-    let program = command.get_program().to_string_lossy().into_owned();
+    let program = Program::Executable(command.get_program().into());
     // The supervisor outlives the make job whose tokens jobserver variables
     // name, so it gets none, like the server's saved map.
     for name in detached_keys().chain(brokkr_child_env::JOBSERVER_KEYS) {
@@ -1083,7 +1087,7 @@ fn spawn_exact_inner(
         inner: mut command,
         admission,
     } = command;
-    let program = command.get_program().to_string_lossy().into_owned();
+    let program = Program::Executable(command.get_program().into());
     let setup = |error: std::io::Error| {
         ExactSpawnError::Setup(DevError::Spawn {
             program: program.clone(),

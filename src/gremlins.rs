@@ -270,6 +270,8 @@ const INVALID_UTF8: &str = "INVALID UTF-8";
 /// [`scan_chars`] over raw bytes: valid UTF-8 runs scan as usual, and every
 /// byte of an invalid sequence is reported as an [`INVALID_UTF8`] gremlin at
 /// its own column, so a legacy-encoded file fails loudly at the exact spot.
+/// The input limit bounds reads only. Accept the dense-file memory cost to
+/// retain every location for the ordered report, including every bad byte.
 /// Returns the number of repairs available for this file. One invalid byte
 /// makes the entire file manual repair.
 fn scan_bytes(

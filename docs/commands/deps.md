@@ -363,7 +363,8 @@ the others, is invisible unless it also sets `links`.
 `outdated` shells out to `ccu --json`, the check-updates tool, pinned at
 `schema_version=1`. If `ccu` is missing, install it and put it on `PATH`.
 The phase emits one outdated event per direct dependency that isn't up to
-date, with its name, installed version, source file and line number. The
+date at each distinct source file and line. Each event names the dependency,
+installed version, source file and line number. The
 upgrade arrow points to the version ccu selected, and the severity describes
 that upgrade as `patch`, `minor` or `major`. JSON includes that version in
 `target` and the newest registry release in `latest`.

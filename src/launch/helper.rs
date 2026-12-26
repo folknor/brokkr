@@ -120,12 +120,16 @@ fn install_at(console: &ConsoleSession, base: &Path, bytes: &[u8]) -> Result<Pat
     ensure_cache_dir(&dir)?;
     let file = dir.join(HELPER_NAME);
     let matches = || {
-        let Ok(Some((mut installed, meta))) = open_regular(&file, LeafSymlinks::Reject) else {
+        let Ok(Some((installed, meta))) = open_regular(&file, LeafSymlinks::Reject) else {
             return false;
         };
         let mut on_disk = Vec::new();
         meta.permissions().mode() & 0o7777 == 0o755
-            && installed.read_to_end(&mut on_disk).is_ok()
+            && meta.len() == bytes.len() as u64
+            && installed
+                .take(meta.len() + 1)
+                .read_to_end(&mut on_disk)
+                .is_ok()
             && on_disk == bytes
     };
     let publication = match Publication::lock(&helpers) {
@@ -188,6 +192,14 @@ mod tests {
         let first = install_at(console, &base, b"helper bytes").unwrap();
         assert_eq!(first.file_name().unwrap(), HELPER_NAME);
         assert_eq!(install_at(console, &base, b"helper bytes").unwrap(), first);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&first)
+            .unwrap()
+            .set_len(1 << 30)
+            .unwrap();
+        assert_eq!(install_at(console, &base, b"helper bytes").unwrap(), first);
+        assert_eq!(std::fs::read(&first).unwrap(), b"helper bytes");
         // A truncated copy is rewritten rather than run.
         std::fs::write(&first, b"helper").unwrap();
         assert_eq!(install_at(console, &base, b"helper bytes").unwrap(), first);

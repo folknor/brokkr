@@ -24,8 +24,8 @@ pub(crate) struct CleanOpts<'g> {
     pub(crate) hold: Option<&'g crate::lockfile::LockGuard>,
     /// The dispatch site already reported the cargo sweep.
     pub(crate) cargo_swept: bool,
-    /// The fresh-hold maintenance pass reported removals or an incomplete scan.
-    pub(crate) maintenance_reported: bool,
+    /// What the fresh-hold maintenance pass reported and failed to remove.
+    pub(crate) maintenance: crate::maintenance::Outcome,
     pub(crate) worktrees: bool,
     pub(crate) dry_run: bool,
 }
@@ -82,15 +82,6 @@ impl Cleaner {
         }
     }
 
-    /// An interrupt stops the clean before its next step or removal.
-    fn stop(&self) -> Result<(), DevError> {
-        if crate::shutdown::should_unwind() {
-            Err(DevError::Interrupted)
-        } else {
-            Ok(())
-        }
-    }
-
     /// Print a failure where it happened and count it.
     fn fail(&self, console: &ConsoleSession, error: &dyn std::fmt::Display) {
         console.warn(&format!("clean failed: {error}"));
@@ -100,7 +91,7 @@ impl Cleaner {
     /// Whether `path`, present, may go: an interrupt stops the clean, and a
     /// configured input keeps it, named.
     fn admitted(&self, console: &ConsoleSession, path: &Path) -> Result<bool, DevError> {
-        self.stop()?;
+        crate::shutdown::check_stop()?;
         if self.inputs.blocked() {
             return Ok(false);
         }
@@ -335,7 +326,7 @@ pub(crate) fn cmd_clean(
     let CleanOpts {
         hold,
         cargo_swept,
-        maintenance_reported,
+        maintenance,
         worktrees,
         dry_run,
     } = opts;
@@ -361,6 +352,7 @@ pub(crate) fn cmd_clean(
     let paths = bootstrap_config(dev_config, project_root)?;
     let project_root = project_root.as_path();
     let c = Cleaner::new(dry_run, inputs::Inputs::of(console, &paths, project_root));
+    c.failures.set(maintenance.failures);
     let target_dir =
         if dry_run {
             None
@@ -389,7 +381,7 @@ pub(crate) fn cmd_clean(
         crate::maintenance::preview(console, project_root);
     }
     if let Some(target_dir) = target_dir.as_deref() {
-        c.stop()?;
+        crate::shutdown::check_stop()?;
         // Keep reclaiming the retired verify harness's output at its exact
         // path under Cargo's resolved target. The host `target` key gives
         // no evidence of that location.
@@ -403,11 +395,11 @@ pub(crate) fn cmd_clean(
                 ));
             }
         }
-        c.stop()?;
+        crate::shutdown::check_stop()?;
         clean_isolated_targets(console, target_dir, &c);
     }
 
-    c.stop()?;
+    crate::shutdown::check_stop()?;
     c.absorb(console, clean_scratch(console, project, &paths, &c))?;
     c.absorb(console, clean_project_state(console, project, &state, &c))?;
 
@@ -425,7 +417,7 @@ pub(crate) fn cmd_clean(
     let (slots, legacy) = c.absorb(console, worktree_inventory)?.unwrap_or_default();
     let found = slots.len() + legacy.len();
     if !cargo_swept
-        && !maintenance_reported
+        && !maintenance.reported
         && !worktrees
         && !dry_run
         && c.hits.get() == 0
@@ -446,7 +438,7 @@ pub(crate) fn cmd_clean(
         ));
     }
 
-    c.stop()?;
+    crate::shutdown::check_stop()?;
     // Each failure was printed where it happened; this is the summary.
     match c.failures.get() {
         0 => Ok(()),
@@ -1030,7 +1022,7 @@ fn clean_snapshots(
     let mut ended = 0usize;
     let serve = state.serve_dir();
     // Listing the ended generations retires their registry entries.
-    c.stop()?;
+    crate::shutdown::check_stop()?;
     for dir in crate::serve::ended_generations(console, &serve, c.dry_run) {
         ended += usize::from(c.dir(console, &dir)?);
     }
@@ -1191,7 +1183,7 @@ mod tests {
             CleanOpts {
                 hold: None,
                 cargo_swept: false,
-                maintenance_reported: false,
+                maintenance: crate::maintenance::Outcome::default(),
                 worktrees: false,
                 dry_run: true,
             },

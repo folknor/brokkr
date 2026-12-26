@@ -40,14 +40,14 @@ pub(super) fn drain_libtest_json<R, F, D>(
 ) -> io::Result<bool>
 where
     R: Read + std::os::fd::AsRawFd,
-    F: FnMut(&str),
+    F: FnMut(&[u8]),
     D: FnMut(bool),
 {
     let mut recon = JsonReconstructor::new(tap);
-    let emit = |out: &[String], buf: &Mutex<Vec<u8>>, forward_line: &mut F| {
+    let emit = |out: &[Vec<u8>], buf: &Mutex<Vec<u8>>, forward_line: &mut F| {
         for text in out {
             if let Ok(mut b) = buf.lock() {
-                b.extend_from_slice(text.as_bytes());
+                b.extend_from_slice(text);
                 b.push(b'\n');
             }
             forward_line(text);
@@ -76,10 +76,7 @@ where
         };
         for &byte in &read_buf[..n] {
             if byte == b'\n' {
-                if line.last() == Some(&b'\r') {
-                    line.pop();
-                }
-                let out = recon.observe(&line, tracker);
+                let out = recon.observe_bytes(&line, tracker);
                 emit(&out, buf, &mut forward_line);
                 line.clear();
             } else {
@@ -89,7 +86,7 @@ where
     };
     let framed = line.is_empty();
     if !framed {
-        let out = recon.unframed(&line);
+        let out = recon.unframed_bytes(&line);
         emit(&out, buf, &mut forward_line);
     }
     recon.report(ObsEvent::StreamEnded {
@@ -309,9 +306,9 @@ impl JsonReconstructor {
         self.state.suite_open()
     }
 
-    pub(super) fn unframed(&self, line: &[u8]) -> Vec<String> {
+    pub(super) fn unframed_bytes(&self, line: &[u8]) -> Vec<Vec<u8>> {
         self.report_malformed_candidate(line, "record ended before its newline");
-        vec![String::from_utf8_lossy(line).into_owned()]
+        vec![line.to_vec()]
     }
 
     fn report_malformed_candidate(&self, line: &[u8], message: &str) {
@@ -327,19 +324,30 @@ impl JsonReconstructor {
     }
 
     /// Decode and reduce one framed line before updating clocks or rendering.
+    #[cfg(test)]
     pub(super) fn observe(
         &mut self,
         line: impl AsRef<[u8]>,
         tracker: &Mutex<TestTracker>,
     ) -> Vec<String> {
-        let line = line.as_ref();
+        self.observe_bytes(line.as_ref(), tracker)
+            .into_iter()
+            .map(|line| String::from_utf8_lossy(&line).into_owned())
+            .collect()
+    }
+
+    pub(super) fn observe_bytes(
+        &mut self,
+        line: &[u8],
+        tracker: &Mutex<TestTracker>,
+    ) -> Vec<Vec<u8>> {
         let Some((prefix, value)) =
             trailing_record(line).filter(|(_, value)| is_execution_record(value))
         else {
             if std::str::from_utf8(line).is_err() {
                 self.report_malformed_candidate(line, "record was not valid UTF-8");
             }
-            return vec![String::from_utf8_lossy(line).into_owned()];
+            return vec![line.to_vec()];
         };
         let record = match Record::decode(&value) {
             Ok(record) => record,
@@ -347,22 +355,24 @@ impl JsonReconstructor {
                 self.report(ObsEvent::RejectedLibtest {
                     issue: ProtocolIssue::MalformedRecord { detail },
                 });
-                return vec![String::from_utf8_lossy(line).into_owned()];
+                return vec![line.to_vec()];
             }
         };
         let accepted = self.state.accept(&record.event);
         let mut out = Vec::new();
         if !prefix.is_empty() {
-            out.push(String::from_utf8_lossy(prefix).into_owned());
+            out.push(prefix.to_vec());
         }
         match accepted {
             Ok(()) => {
                 if matches!(record.event, ObsEvent::Measured { .. }) {
                     // Keep libtest's measurement and optional throughput
                     // fields in the display output.
-                    out.push(String::from_utf8_lossy(&line[prefix.len()..]).into_owned());
+                    out.push(line[prefix.len()..].to_vec());
                 }
-                self.apply(record, tracker, &mut out);
+                let mut generated = Vec::new();
+                self.apply(record, tracker, &mut generated);
+                out.extend(generated.into_iter().map(String::into_bytes));
             }
             Err(issue) => self.report(ObsEvent::RejectedLibtest { issue }),
         }
@@ -466,4 +476,14 @@ impl JsonReconstructor {
         ));
         out
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ordinary_output_keeps_invalid_bytes_and_cr() {
+    let mut recon = JsonReconstructor::default();
+    let tracker = Mutex::new(TestTracker::default());
+    let raw = b"a\xff\r";
+    assert_eq!(recon.observe_bytes(raw, &tracker), [raw.to_vec()]);
+    assert_eq!(recon.unframed_bytes(raw), [raw.to_vec()]);
 }

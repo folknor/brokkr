@@ -30,7 +30,7 @@ use crate::error::DevError;
 /// Invocation-specific decisions are added by [`PlannedSweep`].
 #[derive(Debug, Clone, Default)]
 pub struct SweepDecl {
-    /// Display label - the `[[check]]` entry's `name`.
+    /// Display label, possibly lane-qualified or numbered.
     pub label: String,
     /// The sweep's feature configuration, structured. Deliberately NOT an
     /// argv: what cargo is handed depends on the package selection each run
@@ -1092,7 +1092,7 @@ pub fn resolve(
     // same `[[check]]` entry apart. Both names may hold a `/`, so two lanes
     // can qualify to one label (lane `a` with `b/c`, lane `a/b` with `c`);
     // `unique_labels` numbers the later ones.
-    if let Some(def) = cfg.profiles.get(name)
+    let mut out = if let Some(def) = cfg.profiles.get(name)
         && let Some(lanes) = &def.lanes
     {
         let mut out = Vec::new();
@@ -1103,37 +1103,77 @@ pub fn resolve(
             }
             out.extend(lane_sweeps);
         }
-        unique_labels(&mut out);
-        return Ok(out);
-    }
-    resolve_single(cfg, checks, name)
+        out
+    } else {
+        resolve_single(cfg, checks, name)?
+    };
+    unique_labels(&mut out, checks);
+    Ok(out)
 }
 
-/// Make a lanes profile's qualified labels unique, since preparation hands
-/// builds over by label, `brokkr test --sweep` selects by it and every report
-/// names a sweep by it. The first sweep with a label keeps it; a later one
-/// becomes `LABEL (N)`, the lowest N from 2 that no sweep's natural label and
-/// no earlier assignment holds. Every natural label is reserved first, so a
-/// suffix never takes a label another sweep already answers to.
-fn unique_labels(sweeps: &mut [SweepDecl]) {
-    let mut taken: std::collections::HashSet<String> =
-        sweeps.iter().map(|s| s.label.clone()).collect();
+/// Number collisions after qualification. Reports, the `--json` trailer and
+/// `brokkr test --sweep` identify a sweep by its label, so a repeat is
+/// numbered everywhere rather than only where two of them print together.
+/// State that belongs to the entry is keyed by `entry_name` and shared.
+///
+/// The first sweep with a label keeps it; a later one becomes `LABEL (N)`,
+/// the lowest N from 2 that no sweep's natural label, no `[[check]]` entry
+/// and no earlier assignment holds. Every natural label is reserved first, so
+/// a suffix never takes a label another sweep already answers to.
+fn unique_labels(sweeps: &mut [SweepDecl], checks: &[CheckEntry]) {
+    let mut taken: std::collections::HashSet<String> = sweeps
+        .iter()
+        .map(|s| s.label.clone())
+        .chain(checks.iter().map(|entry| entry.name.clone()))
+        .collect();
     let mut kept = std::collections::HashSet::new();
     for s in sweeps {
         if kept.insert(s.label.clone()) {
             continue;
         }
-        let mut n = 2;
-        let label = loop {
-            let candidate = format!("{} ({n})", s.label);
-            if !taken.contains(&candidate) {
-                break candidate;
-            }
-            n += 1;
-        };
+        let label = numbered(&s.label, &taken);
         taken.insert(label.clone());
         kept.insert(label.clone());
         s.label = label;
+    }
+}
+
+/// `LABEL (N)` for the lowest N from 2 that is not taken.
+fn numbered(label: &str, taken: &std::collections::HashSet<String>) -> String {
+    let mut n = 2;
+    loop {
+        let candidate = format!("{label} ({n})");
+        if !taken.contains(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Move a repeat off a number that is a `[[lint_sweep]]`'s own name. The
+/// profile resolver does not see lint sweeps, and a run refuses a lint label
+/// equal to a tested one, so without this a config naming both would stop
+/// running. A label the config itself wrote is left for that refusal.
+pub(crate) fn yield_numbers_to(
+    sweeps: &mut [PlannedSweep],
+    checks: &[CheckEntry],
+    reserved: &[&str],
+) {
+    let mut taken: std::collections::HashSet<String> = sweeps
+        .iter()
+        .map(|s| s.label.clone())
+        .chain(checks.iter().map(|entry| entry.name.clone()))
+        .chain(reserved.iter().map(|name| (*name).to_owned()))
+        .collect();
+    for sweep in sweeps {
+        // Load refuses a `/` in a lint sweep's name, so no lane-qualified
+        // label can meet one and the entry's name is the repeat's base.
+        let repeat = !sweep.entry_name.is_empty() && sweep.label != sweep.entry_name;
+        if repeat && reserved.contains(&sweep.label.as_str()) {
+            let label = numbered(&sweep.entry_name, &taken);
+            taken.insert(label.clone());
+            sweep.declaration.label = label;
+        }
     }
 }
 
@@ -1147,19 +1187,18 @@ pub(crate) fn resolve_profiles_for_validation(
 ) -> Result<BTreeMap<String, Vec<SweepDecl>>, DevError> {
     let mut resolved = BTreeMap::new();
     for name in cfg.profiles.keys() {
-        let sweeps = if cfg
+        let composed = cfg
             .profiles
             .get(name)
-            .is_some_and(|def| def.lanes.is_some())
-        {
-            resolve(cfg, checks, name)?
-        } else if resolve_profile_chain(&cfg.profiles, name)?
-            .sweeps
-            .is_empty()
+            .is_some_and(|def| def.lanes.is_some());
+        let sweeps = if !composed
+            && resolve_profile_chain(&cfg.profiles, name)?
+                .sweeps
+                .is_empty()
         {
             Vec::new()
         } else {
-            resolve_single(cfg, checks, name)?
+            resolve(cfg, checks, name)?
         };
         resolved.insert(name.clone(), sweeps);
     }
@@ -1195,11 +1234,6 @@ fn resolve_single(
         out.push(build_sweep_decl(entry, &merged, name)?);
     }
 
-    // Package-qualified skips are filtered out of the enumerated set, and
-    // the enumerated set only exists where there is per-package attribution:
-    // the process-isolated path, and the nextest lane (whose filterset
-    // translation carries the package scope natively). A shared-process
-    // libtest run has neither.
     if out.iter().any(|s| {
         s.lane_filters()
             .skips()
@@ -1208,8 +1242,8 @@ fn resolve_single(
     }) {
         return Err(DevError::Config(format!(
             "[test.profiles.{name}] has package-qualified skip entries; these \
-             filter the enumerated set and require `isolation = \"process\"` \
-             on this profile."
+             require `isolation = \"process\"` on the profile for libtest sweeps. \
+             Nextest handles package scope directly."
         )));
     }
     Ok(out)
@@ -2207,6 +2241,61 @@ only = ["profile_only"]
             vec!["--test", "profile_test", "--test", "entry_test"]
         );
         assert_eq!(s.filters.name_filters(), vec!["profile_only", "entry_only"]);
+    }
+
+    #[test]
+    fn repeated_sweeps_are_numbered_after_qualification() {
+        let (checks, cfg) = parse_fragment(
+            r#"
+[[check]]
+name = "all"
+[[check]]
+name = "all (2)"
+[test.profiles.base]
+sweeps = ["all", "all", "all (2)"]
+[test.profiles.child]
+extends = "base"
+[test.profiles.composed]
+lanes = ["child"]
+"#,
+        );
+        for (name, prefix) in [("base", ""), ("child", ""), ("composed", "child/")] {
+            let resolved = resolve(&cfg, &checks, name).unwrap();
+            let labels: Vec<_> = resolved.into_iter().map(|s| s.label).collect();
+            assert_eq!(
+                labels,
+                ["all", "all (3)", "all (2)"].map(|label| format!("{prefix}{label}"))
+            );
+        }
+    }
+
+    #[test]
+    fn a_repeat_takes_no_number_another_entry_is_named_by() {
+        let (checks, cfg) = parse_fragment(
+            r#"
+[[check]]
+name = "all"
+[[check]]
+name = "all (2)"
+[test.profiles.twice]
+sweeps = ["all", "all"]
+"#,
+        );
+        let resolved = resolve(&cfg, &checks, "twice").unwrap();
+        let mut planned: Vec<_> = resolved
+            .into_iter()
+            .map(|decl| PlannedSweep::resolve(decl, false))
+            .collect();
+        let labels = |sweeps: &[PlannedSweep]| -> Vec<String> {
+            sweeps.iter().map(|s| s.label.clone()).collect()
+        };
+        assert_eq!(labels(&planned), ["all", "all (3)"]);
+        // A lint sweep named like the repeat keeps its name too.
+        yield_numbers_to(&mut planned, &checks, &["all (3)"]);
+        assert_eq!(labels(&planned), ["all", "all (4)"]);
+        // A name the config wrote is not renamed.
+        yield_numbers_to(&mut planned, &checks, &["all"]);
+        assert_eq!(labels(&planned), ["all", "all (4)"]);
     }
 
     #[test]

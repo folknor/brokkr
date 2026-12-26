@@ -135,9 +135,10 @@ pub(crate) const PEER_PLAN_SUFFIX: &str = ".brokkr-plan";
 pub(crate) const RECEIPT_SUFFIX: &str = ".receipt";
 
 pub(crate) const PLAN_MAGIC: &[u8] = b"brokkr-launch-plan-v1\0";
-pub(crate) const PROBE_MAGIC: &[u8] = b"brokkr-launch-probe-v2\0";
+pub(crate) const PROBE_MAGIC: &[u8] = b"brokkr-launch-probe-v3\0";
 pub(crate) const CWD: &[u8] = b"cwd";
 pub(crate) const EXE: &[u8] = b"exe";
+pub(crate) const PROBE_END: &[u8] = b"end";
 pub(crate) const PROBE_IDENTITY: &[u8] = b"identity";
 pub(crate) const ENV: &[u8] = b"env";
 pub(crate) const SET: &[u8] = b"set";

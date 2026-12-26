@@ -1,7 +1,9 @@
 //! Command history database.
 //!
 //! Global SQLite database at `$XDG_DATA_HOME/brokkr/history.db` that records
-//! every brokkr invocation with timing, exit status, and sanitized system context.
+//! timing, exit status and sanitized system context on a best-effort basis.
+//! Startup skips early exits and exempts inspection and recovery commands
+//! in `run_cli` before recording dispatch results.
 
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;

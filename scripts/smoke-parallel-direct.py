@@ -28,7 +28,7 @@ import sys
 
 # Importing the shared fixture must not leave a __pycache__ in the checkout.
 sys.dont_write_bytecode = True
-from smoke_fixture import finish, setup
+from smoke_fixture import expected_failure, finish, setup
 
 FILES = {
     "Cargo.toml": """\
@@ -154,7 +154,7 @@ FAILING_DOCTEST = '''\
 /// Adds.
 ///
 /// ```
-/// assert_eq!(psmoke::add(2, 2), 5); // deliberately wrong: proves doctests run
+/// assert_eq!(psmoke::add(2, 2), 5, "deliberate docs failure");
 /// ```
 pub fn add(a: u64, b: u64) -> u64 {
     a + b
@@ -183,11 +183,14 @@ def main() -> int:
     green_lib = lib.read_text()
     lib.write_text(green_lib.replace(green_lib.split("pub fn add")[0],
                                      FAILING_DOCTEST.split("pub fn add")[0], 1))
-    proc = subprocess.run([str(BROKKR), "check"], cwd=SMOKE)
-    lib.write_text(green_lib)
-    if proc.returncode != 1:
-        print(f"FAIL smoke-parallel-direct: a broken doctest must fail the check "
-              f"(want exit 1, got {proc.returncode})")
+    try:
+        failed = expected_failure(
+            BROKKR, SMOKE, r'failing command: .*# sweep "docs"',
+            r"FAILED src/lib\.rs - add \(line [0-9]+\)", "deliberate docs failure",
+        )
+    finally:
+        lib.write_text(green_lib)
+    if not failed:
         return 1
 
     print("smoke-parallel-direct: all lanes passed (fanout, doc twin, red doctest)")

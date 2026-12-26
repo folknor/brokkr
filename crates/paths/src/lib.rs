@@ -17,6 +17,7 @@
 //! diagnostic can distinguish filenames and keep them on one line. Data
 //! records and argv have their own encodings.
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Component, Path, PathBuf};
@@ -63,11 +64,22 @@ fn anchor_for(cwd: &Path, project_root: &Path) -> Option<Anchor> {
 /// `path` for an operator line: relative to the invocation directory when it
 /// lies inside the project, absolute otherwise.
 pub fn path(path: &Path) -> PathDisplay<'_> {
-    PathDisplay { path }
+    PathDisplay { path, bare: false }
+}
+
+/// An executable as it was asked for. A name with no `/` is looked up on
+/// `PATH`, so it stays bare even in stored text; anything else is a [`path`].
+pub fn program(program: &OsStr) -> PathDisplay<'_> {
+    PathDisplay {
+        path: Path::new(program),
+        bare: !program.as_bytes().contains(&b'/'),
+    }
 }
 
 pub struct PathDisplay<'a> {
     path: &'a Path,
+    /// Escape only: the text names no location to anchor.
+    bare: bool,
 }
 
 thread_local! {
@@ -91,6 +103,9 @@ pub fn with_absolute_paths<T>(f: impl FnOnce() -> T) -> T {
 
 impl fmt::Display for PathDisplay<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.bare {
+            return write_path(f, self.path);
+        }
         let anchor = ANCHOR.get();
         if ABSOLUTE.get() {
             if self.path.is_relative() {
@@ -200,6 +215,14 @@ mod tests {
     }
 
     #[test]
+    fn a_program_found_on_path_is_never_given_a_directory() {
+        let shown = |name: &str| with_absolute_paths(|| program(OsStr::new(name)).to_string());
+        assert_eq!(shown("cargo"), "cargo");
+        assert_eq!(shown("car\ngo"), r"car\ngo");
+        assert!(Path::new(&shown("./tool")).is_absolute());
+    }
+
+    #[test]
     fn absolute_path_scope_restores_after_unwinding() {
         with_absolute_paths(|| {
             let panic = std::panic::catch_unwind(|| with_absolute_paths(|| panic!("test unwind")));
@@ -211,8 +234,6 @@ mod tests {
 
     #[test]
     fn operator_paths_preserve_non_utf8_bytes_and_escape_controls() {
-        use std::ffi::OsStr;
-
         let native = Path::new(OsStr::from_bytes(b"raw-\xff\n"));
         assert_eq!(path(native).to_string(), r"raw-\xff\n");
         assert_eq!(path(Path::new(r"raw-\xff\n")).to_string(), r"raw-\\xff\\n");

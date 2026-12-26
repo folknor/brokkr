@@ -115,6 +115,7 @@ ra-ap-rustc_lexer = "0.192.0"
 # after an update, move this requirement (a floor or a cap) to the matching
 # release rather than reverting the update.
 unicode-ident = "1.0.25"
+unicode-width = "0.2.3"
 # `[[textlint]] skip_test`: the test-code classifier (src/test_code/) parses
 # every reachable workspace file to find attributed nodes and module edges.
 # Spans must map back to byte offsets in the file outside a proc-macro

@@ -179,7 +179,7 @@ pub(crate) fn run_for_target(
     if args.json {
         render::render_json(console, &events)?;
     } else {
-        render::render_text(console, &events);
+        render::render_text(console, &events)?;
     }
 
     // Only a completed audit's findings are advisory under --no-fail.

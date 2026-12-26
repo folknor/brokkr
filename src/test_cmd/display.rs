@@ -56,7 +56,7 @@ impl RepeatState {
 /// Display destination for the streamed test output: live (run 1) or
 /// buffered (repeats), where the buffer is flushed - or dropped for an
 /// already-seen failure - once the outcome is known.
-pub(super) type LineSink = std::sync::Arc<std::sync::Mutex<Vec<(Stream, String)>>>;
+pub(super) type LineSink = std::sync::Arc<std::sync::Mutex<Vec<(Stream, Vec<u8>)>>>;
 
 /// Print a failed run's invocation on the console: the reproduction line. A
 /// passing run's goes to the run log only. Once per distinct line per sweep,
@@ -134,7 +134,7 @@ pub(super) fn flush_sink(console: &ConsoleSession, sink: Option<LineSink>, suppr
 pub(super) fn make_stdout_forwarder(
     console: &ConsoleSession,
     sink: Option<LineSink>,
-) -> impl FnMut(&str) + Send + 'static {
+) -> impl FnMut(&[u8]) + Send + 'static {
     let mut cond = StdoutCondenser::new();
     let console = console.clone();
     move |line| {
@@ -168,7 +168,7 @@ pub(super) fn make_stdout_forwarder(
 /// - leading blanks and runs of consecutive blanks collapse to one.
 pub(super) struct StdoutCondenser {
     pub(super) prev_blank: bool,
-    pub(super) pending_failures: bool,
+    pending_failures: Option<Vec<u8>>,
 }
 
 impl StdoutCondenser {
@@ -178,32 +178,34 @@ impl StdoutCondenser {
             // eaten - that gets rid of the gap cargo leaves between
             // "Finished ..." and the test output.
             prev_blank: true,
-            pending_failures: false,
+            pending_failures: None,
         }
     }
 
-    pub(super) fn next(&mut self, line: &str) -> Vec<String> {
+    pub(super) fn next(&mut self, raw: &[u8]) -> Vec<Vec<u8>> {
+        let text = crate::test_runner::line_text(raw);
+        let line = text.as_ref();
         if !keep_stdout_line(line) {
             return Vec::new();
         }
         if line.trim() == "failures:" {
-            self.pending_failures = true;
+            self.pending_failures = Some(raw.to_vec());
             return Vec::new();
         }
         let is_blank = line.trim().is_empty();
-        if self.pending_failures {
+        if let Some(header) = self.pending_failures.take() {
             if is_blank {
+                self.pending_failures = Some(header);
                 return Vec::new();
             }
-            self.pending_failures = false;
             self.prev_blank = false;
-            return vec!["failures:".to_owned(), line.to_owned()];
+            return vec![header, raw.to_vec()];
         }
         if is_blank && self.prev_blank {
             return Vec::new();
         }
         self.prev_blank = is_blank;
-        vec![line.to_owned()]
+        vec![raw.to_vec()]
     }
 }
 
@@ -215,7 +217,7 @@ pub(super) fn make_stderr_forwarder(
     console: &ConsoleSession,
     sink: Option<LineSink>,
     direct: bool,
-) -> impl FnMut(&str) + Send + 'static {
+) -> impl FnMut(&[u8]) + Send + 'static {
     // Cargo and its children share stderr. Cargo's launch marker ends
     // compile filtering before the child writes its own diagnostics. The
     // `Doc-tests` banner stays visible and starts the test phase even when
@@ -224,7 +226,9 @@ pub(super) fn make_stderr_forwarder(
     let mut in_compile_block = false;
     let mut prev_blank = true;
     let console = console.clone();
-    move |line| {
+    move |raw| {
+        let text = crate::test_runner::line_text(raw);
+        let line = text.as_ref();
         let kind = CargoLine::parse(line);
         let want = match kind {
             CargoLine::Running if !direct => {
@@ -246,11 +250,11 @@ pub(super) fn make_stderr_forwarder(
                 prev_blank = is_blank;
                 if let Some(s) = &sink {
                     if let Ok(mut v) = s.lock() {
-                        v.push((Stream::Err, line.to_owned()));
+                        v.push((Stream::Err, raw.to_vec()));
                     }
                     return;
                 }
-                console.child_line(Stream::Err, line);
+                console.child_line(Stream::Err, raw);
             }
         }
     }
@@ -354,6 +358,30 @@ mod tests {
 
     #[test]
     #[allow(clippy::expect_used)]
+    fn live_and_repeated_lines_keep_bytes_on_both_streams() {
+        let raw = b"a\xff\r";
+        for (buffered, name) in [(false, "display-bytes-live"), (true, "display-bytes-buffered")] {
+            let console = ConsoleSession::new();
+            let path = crate::test_scratch::SCRATCH.path("test", name);
+            console.open_run_log(std::fs::File::create(&path).expect("create log"));
+            let sink = buffered.then(LineSink::default);
+            let mut out = make_stdout_forwarder(&console, sink.clone());
+            let mut err = make_stderr_forwarder(&console, sink.clone(), true);
+            out(b"running 1 test\r");
+            out(b"failures:\r");
+            out(raw);
+            err(b"b\xfe\r");
+            flush_sink(&console, sink, false);
+            console.close_run_log();
+            assert_eq!(
+                std::fs::read(path).expect("read log"),
+                b"failures:\r\na\xff\r\nb\xfe\r\n"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
     fn cargo_doctest_banner_ends_compile_stderr_filtering() {
         let console = &crate::output::ConsoleSession::new();
         let sink = LineSink::default();
@@ -367,14 +395,14 @@ mod tests {
             "error: doctest failed, to rerun pass `--doc`",
             "error: test failed, to rerun pass `--doc`",
         ] {
-            forward(line);
+            forward(line.as_bytes());
         }
         let expected = [
             "   Doc-tests example",
             "warning: doctest diagnostic",
             "error[E0425]: cannot find value",
         ]
-        .map(|line| (Stream::Err, line.to_owned()));
+        .map(|line| (Stream::Err, line.as_bytes().to_vec()));
         assert_eq!(
             sink.lock().expect("stderr buffer").as_slice(),
             expected.as_slice()
@@ -398,7 +426,7 @@ mod tests {
         let sink = LineSink::default();
         let mut forward = make_stderr_forwarder(&console, Some(std::sync::Arc::clone(&sink)), true);
         for line in lines {
-            forward(line);
+            forward(line.as_bytes());
         }
         assert_eq!(sink.lock().expect("stderr buffer").len(), lines.len());
     }

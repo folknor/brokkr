@@ -26,7 +26,6 @@ struct Entry {
     lines: usize,
 }
 
-#[allow(clippy::print_stdout)] // Data output; preserve its bytes and stdout stream.
 pub fn run(
     console: &ConsoleSession,
     project_root: &Path,
@@ -89,14 +88,9 @@ pub fn run(
         .unwrap_or(0)
         .max("lines".len());
 
-    println!("{:>width$}  file", "lines");
-    for e in &entries {
-        if let Some(path) = e.path.to_str() {
-            println!("{:>width$}  {path}", e.lines);
-        } else {
-            // Path's debug format quotes the name and escapes invalid bytes.
-            println!("{:>width$}  {:?}", e.lines, e.path);
-        }
+    console.try_data_stdout(&format!("{:>width$}  file", "lines"))?;
+    for entry in &entries {
+        console.try_data_stdout(&table_row(entry, width))?;
     }
     console.wc_msg(&format!(
         "{} over {threshold} lines",
@@ -104,6 +98,14 @@ pub fn run(
     ));
 
     Ok(())
+}
+
+fn table_row(entry: &Entry, width: usize) -> String {
+    let lines = entry.lines;
+    match entry.path.to_str() {
+        Some(path) if !path.contains(char::is_control) => format!("{lines:>width$}  {path}"),
+        _ => format!("{lines:>width$}  {:?}", entry.path),
+    }
 }
 
 fn count_digits(n: usize) -> usize {
@@ -147,6 +149,24 @@ fn count_lines(path: &Path) -> io::Result<Option<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_stay_on_one_row() {
+        for name in ["a\n99999  fake.rs", "a\r.rs", "a\x1b.rs", "a\t.rs"] {
+            let entry = Entry {
+                path: name.into(),
+                lines: 42,
+            };
+            let row = table_row(&entry, 5);
+            assert!(!row.contains(char::is_control));
+            assert_eq!(row, format!("   42  {name:?}"));
+        }
+        let entry = Entry {
+            path: "a b.rs".into(),
+            lines: 42,
+        };
+        assert_eq!(table_row(&entry, 5), "   42  a b.rs");
+    }
 
     #[test]
     fn count_digits_matches_decimal_length() {

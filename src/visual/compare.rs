@@ -216,7 +216,7 @@ fn expand_rgba(buf: &mut [u8], color: png::ColorType) -> Result<(), DevError> {
     let samples = color.samples();
     for pixel in (0..buf.len() / 4).rev() {
         if pixel.is_multiple_of(16384) {
-            super::engine::check_stop()?;
+            crate::shutdown::check_stop()?;
         }
         let start = pixel * samples;
         let rgba = match color {
@@ -331,7 +331,7 @@ fn write_diff_png(
     let mut row = zeroed_bytes(width as usize * 4, path)?;
     let mut diff_pixels = 0;
     for y in 0..height as usize {
-        super::engine::check_stop()?;
+        crate::shutdown::check_stop()?;
         let pairs = padded_row(pipeline, y).zip(padded_row(reference, y));
         for (out, (pipe, reference)) in row.as_chunks_mut::<4>().0.iter_mut().zip(pairs) {
             let [r, g, b, _] = reference;

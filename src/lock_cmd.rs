@@ -49,12 +49,7 @@ pub(crate) fn cmd_lock_json(console: &ConsoleSession) -> Result<(), DevError> {
         })?,
         None => Vec::new(),
     };
-    let held = holder
-        .as_ref()
-        .and_then(|info| match crate::lock_service::request_status(info) {
-            crate::lock_service::Reply::Status(status) => Some(status.held),
-            _ => None,
-        });
+    let held = holder.as_ref().and_then(crate::lock_service::request_held);
     let report = lock_json(holder.as_ref(), held, &queue, SystemTime::now());
     console.try_data_stdout(&report.to_string())?;
     Ok(())

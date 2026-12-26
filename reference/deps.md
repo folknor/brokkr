@@ -115,6 +115,10 @@ response emits `ToolFailed` with the cause. A decoded response can carry
 `CcuIncomplete` events alongside usable results. An unusable wall clock
 skips only `stale`. deps delegates network checks to ccu.
 
+brokkr deduplicates identical upgrade observations by all outdated event
+fields, including manifest path and line. The stale phase counts each crate
+and latest version once.
+
 An outdated event uses ccu's `target` for the version associated with
 `severity`. Its `latest` field keeps the registry version, which also
 supplies the release date lookup for `stale`.

@@ -383,10 +383,15 @@ pub(super) fn gremlins_scope(files: &[PathBuf], config: &GremlinsConfig) -> Vec<
         .filter(|path| gremlins::is_candidate(path, Some(config)))
         .collect();
     for entry in &config.exclude {
-        // The config matcher only answers whether any prefix applies. Audit
-        // needs the same component-prefix comparison for each authored entry.
-        let dir = Path::new(entry.trim_end_matches('/'));
-        if !candidates.iter().any(|path| path.starts_with(dir)) {
+        if let Some(reason) = GremlinsConfig::exclusion_issue(entry) {
+            out.push(format!(
+                "[gremlins].exclude entry {entry:?} {reason} and cannot match a Git path. \
+                 Use a project-relative directory such as vendor"
+            ));
+        } else if !candidates
+            .iter()
+            .any(|path| GremlinsConfig::matches_exclusion(entry, path))
+        {
             out.push(format!(
                 "[gremlins].exclude entry {entry:?} matches no scannable present path"
             ));
@@ -1143,6 +1148,17 @@ mod gremlins_scope_tests {
         let out = findings(&["src/lib.rs", "legal/LICENSE"], &config(&[], &["legal"]));
         assert_eq!(out.len(), 1, "{out:?}");
         assert!(out[0].contains("matches no scannable present path"));
+    }
+
+    #[test]
+    fn ineffective_components_have_one_specific_finding_each() {
+        let cfg = config(&[], &["./vendor", "other/../vendor", "src/./nested"]);
+        let out = findings(&["vendor/a.rs", "src/nested/b.rs"], &cfg);
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(out[0].contains("starts with ./"));
+        assert!(out[1].contains("contains .."));
+        assert!(!cfg.is_excluded(Path::new("vendor/a.rs")));
+        assert!(cfg.is_excluded(Path::new("src/nested/b.rs")));
     }
 
     #[test]

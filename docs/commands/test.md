@@ -257,7 +257,8 @@ Like `check`, `test` opens a run log under `.brokkr/check-logs/`, named
 `test-MS.log`. brokkr prunes these on their own, keeping only the newest, so a burst
 of `test` runs never prunes the `check` log you are investigating. brokkr
 reserves the log before the lock and opens it once the lock is held. It
-closes the log after the watchdog joins on a normal unwind. See "Run log"
+closes the log after the watchdog joins and the final diagnostic prints on
+a normal unwind. See "Run log"
 in `brokkr man check` for the byte limit and what survives a watchdog exit.
 
 The cargo commands (the support builds, the test prebuild) and each

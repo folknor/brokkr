@@ -168,9 +168,7 @@ pub fn stamp_outputs(
     {
         Ok(root) => root,
         Err(error) => {
-            if outputs.any(|output| matches!(output, DocOutput::Inferred(_))) {
-                warn_stamp(console, &shown, &error);
-            }
+            warn_stamp(console, target_dir, &error);
             return;
         }
     };
@@ -209,8 +207,10 @@ pub fn stamp_outputs(
                     .strip_prefix(target_dir)
                     .ok()
                     .or_else(|| path.strip_prefix(resolved_root.as_deref()?).ok());
-                if let Some(relative) = relative {
-                    refresh_placeholder(console, &root, relative, started);
+                if let Some(relative) = relative
+                    && let Err(error) = refresh_placeholder(&root, relative, started)
+                {
+                    warn_stamp(console, &path, &error);
                 }
             }
         }
@@ -254,12 +254,7 @@ fn descriptor_path(dir: &File) -> PathBuf {
     format!("/proc/self/fd/{}", dir.as_raw_fd()).into()
 }
 
-fn refresh_placeholder(
-    console: &ConsoleSession,
-    root: &File,
-    relative: &Path,
-    started: SystemTime,
-) {
+fn refresh_placeholder(root: &File, relative: &Path, started: SystemTime) -> io::Result<()> {
     // A reported index may be a rendered page. Only regular, single-link
     // files with the complete marker are eligible, and inspection must not
     // create paths or follow symlinks. The descriptor pins the inspected
@@ -299,13 +294,18 @@ fn refresh_placeholder(
         let current = file.metadata()?;
         Ok(current.nlink() == 1 && current.modified()? == modified)
     };
-    if let Ok(file) = open()
-        && matches!(is_placeholder(&file), Ok(true))
-        && let Err(error) = file.set_modified(started)
-    {
-        // Keep diagnostics for existing-output inspection out of the console.
-        console.detail(&format!("could not refresh rustdoc placeholder ({error})"));
+    let file = match open() {
+        Ok(file) => file,
+        // What refusing to follow a symlink reports: ineligible, not failed.
+        Err(error) if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    if is_placeholder(&file)? {
+        file.set_modified(started)?;
     }
+    Ok(())
 }
 
 fn stamp_index(dir: &File, started: SystemTime) -> io::Result<()> {
@@ -464,6 +464,21 @@ mod tests {
             documented_targets(stdout),
             vec!["brokkr-rustc-guard".to_owned()]
         );
+    }
+
+    #[test]
+    fn reported_page_inspection_distinguishes_missing_and_rendered_pages() {
+        let dir = crate::test_scratch::SCRATCH.dir("rustdoc_check", "reported_page");
+        let root = File::open(&dir).expect("open fixture");
+        let page = Path::new("index.html");
+        let started = SystemTime::now();
+        let error = refresh_placeholder(&root, page, started).expect_err("missing page");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        fs::write(dir.join(page), "rendered").expect("write page");
+        refresh_placeholder(&root, page, started).expect("skip rendered page");
+        fs::remove_file(dir.join(page)).expect("remove page");
+        std::os::unix::fs::symlink("elsewhere", dir.join(page)).expect("link page");
+        refresh_placeholder(&root, page, started).expect("skip symlink");
     }
 
     #[test]

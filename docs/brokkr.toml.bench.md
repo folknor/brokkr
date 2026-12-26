@@ -168,6 +168,11 @@ The build keys:
   --alloc` in place of `hotpath_features`. Absent or empty, the bench can't
   be alloc-profiled. The same rules apply, and a timing run that resolves one
   fails its arm too.
+  For both lists, write one name per string, such as `["trace", "metrics"]`.
+  brokkr accepts commas for compatibility. Cargo splits those entries but
+  brokkr compares them whole, so timing can pass with profiling enabled.
+  `brokkr check --audit` warns about commas in each affected recipe,
+  including inherited entries in `before`.
 - **`rustflags`**: rustc flags added to the bench's build, described below.
 - **`before`**: the build keys an older commit takes instead, an array of
   tables (before).

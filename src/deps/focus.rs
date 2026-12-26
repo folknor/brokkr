@@ -12,13 +12,14 @@
 //! matches what people kept hand-rolling against `cargo metadata`.
 
 use crate::output::ConsoleSession;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
 use super::{CargoMetadata, CargoPackage, PackageId, load_metadata, project_metadata, render};
 use crate::cargo::metadata::Projection;
 use crate::error::DevError;
 use crate::output;
+use crate::shutdown::check_stop;
 
 pub(super) fn run_focus(
     console: &ConsoleSession,
@@ -93,19 +94,20 @@ fn emit_traces(
     let reachable = md.normal_reachable_from_members();
     if !json {
         if let Some(note) = prefix_note {
-            console.deps_msg(note);
+            console.try_deps_msg(note)?;
         }
         if let Some(projection) = projection {
-            render::render_projection(console, projection);
+            render::render_projection(console, projection)?;
         }
     }
     for p in targets {
+        check_stop()?;
         let source = md.source(&p.id).ok_or_else(|| {
             DevError::Internal(format!("dependency focus found no source for {}", p.id))
         })?;
         let source = source.label();
         let manifest_path = Path::new(&p.manifest_path);
-        let chains = chains_to_workspace(md, &p.id, &reachable);
+        let chains = chains_to_workspace(md, &p.id, &reachable)?;
         if json {
             let t = ChainTrace {
                 krate: &p.name,
@@ -126,25 +128,26 @@ fn emit_traces(
                     "could not serialize dependency focus result: {error}"
                 ))
             })?;
+            check_stop()?;
             console.try_data_stdout(&line)?;
             continue;
         }
         // Keep the source and manifest complete. Long URLs and paths remain
         // distinguishable in redirected reports without a terminal width.
         let chain_label = output::count(chains.len(), "chain");
-        console.deps_msg(&format!(
+        console.try_deps_msg(&format!(
             "{} {}  source={}  manifest={}  ({chain_label})",
             p.name,
             p.version,
             source,
             output::path(manifest_path),
-        ));
+        ))?;
         if chains.is_empty() {
-            console.deps_msg("  (no Normal-kind path from a workspace member)");
+            console.try_deps_msg("  (no Normal-kind path from a workspace member)")?;
         }
-        render_chains(console, &chains);
+        render_chains(console, &chains)?;
     }
-    Ok(())
+    check_stop()
 }
 
 #[derive(serde::Serialize)]
@@ -206,23 +209,31 @@ fn chains_to_workspace<'a>(
     metadata: &'a CargoMetadata,
     target_id: &'a PackageId,
     reachable: &HashSet<&PackageId>,
-) -> Vec<Chain<'a>> {
-    let mut chains = Vec::new();
-    metadata.visit_normal_paths_to_members(target_id, reachable, |path| {
-        chains.push(Chain {
+) -> Result<Vec<Chain<'a>>, DevError> {
+    // Keep ordering incremental so a stop never waits for a whole route sort.
+    let mut chains = BTreeSet::new();
+    metadata.visit_normal_paths_to_members(target_id, reachable, check_stop, |path| {
+        chains.insert(Chain {
             labels: path.iter().rev().map(|id| metadata.label(id)).collect(),
             package_ids: path.iter().rev().copied().collect(),
         });
-    });
-    chains.sort_unstable();
+        Ok(())
+    })?;
     chains
+        .into_iter()
+        .map(|chain| {
+            check_stop()?;
+            Ok(chain)
+        })
+        .collect()
 }
 
-fn render_chains(console: &ConsoleSession, chains: &[Chain<'_>]) {
+fn render_chains(console: &ConsoleSession, chains: &[Chain<'_>]) -> Result<(), DevError> {
     for group in chains.chunk_by(|a, b| a.labels == b.labels) {
+        check_stop()?;
         let [first, rest @ ..] = group else { continue };
         if rest.is_empty() {
-            console.deps_msg(&format!("  {}", first.labels.join(" -> ")));
+            console.try_deps_msg(&format!("  {}", first.labels.join(" -> ")))?;
             continue;
         }
 
@@ -235,6 +246,7 @@ fn render_chains(console: &ConsoleSession, chains: &[Chain<'_>]) {
             .map(|(i, id)| rest.iter().any(|chain| chain.package_ids[i] != *id))
             .collect();
         for chain in group {
+            check_stop()?;
             let labels: Vec<_> = chain
                 .labels
                 .iter()
@@ -248,9 +260,10 @@ fn render_chains(console: &ConsoleSession, chains: &[Chain<'_>]) {
                     }
                 })
                 .collect();
-            console.deps_msg(&format!("  {}", labels.join(" -> ")));
+            console.try_deps_msg(&format!("  {}", labels.join(" -> ")))?;
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -296,8 +309,36 @@ mod tests {
         }))
         .unwrap();
         let reachable = md.normal_reachable_from_members();
+        let mut visits = 0;
+        let stopped = md.visit_normal_paths_to_members(
+            &PackageId::from("leaf"),
+            &reachable,
+            || Ok(()),
+            |_| {
+                visits += 1;
+                Err(DevError::Interrupted)
+            },
+        );
+        assert!(matches!(stopped, Err(DevError::Interrupted)));
+        assert_eq!(visits, 1);
+
+        let mut polls = 0;
+        let stopped = md.visit_normal_paths_to_members(
+            &PackageId::from("leaf"),
+            &reachable,
+            || {
+                polls += 1;
+                if polls == 2 {
+                    return Err(DevError::Interrupted);
+                }
+                Ok(())
+            },
+            |_| panic!("stop before the first completed route"),
+        );
+        assert!(matches!(stopped, Err(DevError::Interrupted)));
         assert_eq!(
             chains_to_workspace(&md, &PackageId::from("leaf"), &reachable)
+                .unwrap()
                 .into_iter()
                 .map(|chain| chain.labels)
                 .collect::<Vec<_>>(),

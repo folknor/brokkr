@@ -170,7 +170,12 @@ fn the_build_stream_ends_at_the_first_idle_pipe_after_an_arrival() {
             &c,
             None,
             Some(&g),
-            |line| lines.lock().unwrap().push(line.to_owned()),
+            |line| {
+                lines
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(line).into_owned());
+            },
             |partial| drained.lock().unwrap().push(format!("drained {partial}")),
         )
     });
@@ -199,6 +204,42 @@ fn the_build_stream_ends_at_the_first_idle_pipe_after_an_arrival() {
         *events.lock().unwrap(),
         ["early", "late", "drained true", "tailafter"]
     );
+}
+
+#[test]
+fn drains_keep_cr_and_non_utf8_before_lf() {
+    let mut child = Command::new("sh")
+        .args(["-c", r"printf 'a\377\r\n'; printf 'a\377\r\n' >&2"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start fixture");
+    let cancel = AtomicBool::new(false);
+    let capture = Mutex::new(Vec::new());
+    let mut lines = Vec::new();
+    drain_libtest_json(
+        child.stdout.take().expect("stdout"),
+        &capture,
+        &Mutex::new(TestTracker::default()),
+        &cancel,
+        None,
+        None,
+        |line| lines.push(line.to_vec()),
+        |_| {},
+    )
+    .expect("read stdout");
+    drain_stderr(
+        child.stderr.take().expect("stderr"),
+        &Mutex::new(Vec::new()),
+        &cancel,
+        |line| lines.push(line),
+        Instant::now(),
+        None::<fn(Duration)>,
+    )
+    .expect("read stderr");
+    assert!(child.wait().expect("wait for fixture").success());
+    assert_eq!(lines, [b"a\xff\r".to_vec(), b"a\xff\r".to_vec()]);
+    assert_eq!(*capture.lock().expect("stdout capture"), b"a\xff\r\n");
 }
 
 fn collecting_sink() -> (ObservationSink, Arc<Mutex<Vec<Observation>>>) {

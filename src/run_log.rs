@@ -159,8 +159,8 @@ impl RunLogKind {
     }
 }
 
-/// Dispatch owns the reservation. The fresh hold that borrows it can
-/// open and prune files, and dispatch drops it after command cleanup.
+/// Dispatch reserves the log and the first fresh hold opens it.
+/// Bootstrap owns the session through the final diagnostic.
 pub(crate) struct RunLog<'a> {
     console: &'a ConsoleSession,
     root: &'a Path,
@@ -189,14 +189,6 @@ impl<'a> RunLog<'a> {
                 &DEFAULT_RUN_LOG_TUNABLES,
                 SystemTime::now,
             );
-        }
-    }
-}
-
-impl Drop for RunLog<'_> {
-    fn drop(&mut self) {
-        if *self.attempted.get_mut() {
-            self.console.close_run_log();
         }
     }
 }

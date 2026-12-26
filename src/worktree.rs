@@ -1331,22 +1331,15 @@ pub(crate) fn purge_all(
     removed: &mut usize,
 ) -> Result<(), DevError> {
     // A stop lets the removal in hand finish and starts no other.
-    let stop = || {
-        if crate::shutdown::should_unwind() {
-            Err(DevError::Interrupted)
-        } else {
-            Ok(())
-        }
-    };
     for slot in slots {
-        stop()?;
+        crate::shutdown::check_stop()?;
         let name = record_name(slot).unwrap_or_else(|| crate::output::path(slot).to_string());
         if reported(console, remove_one(console, lock, git_root, slot), &name)? {
             *removed += 1;
         }
     }
     for path in legacy {
-        stop()?;
+        crate::shutdown::check_stop()?;
         let name = path
             .file_name()
             .and_then(|n| n.to_str())

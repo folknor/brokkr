@@ -1342,16 +1342,20 @@ pub fn cmd_install(
         needs_objcopy |= stamp.is_some()
             && matches!(root, crate::build_info::InstallRoot::Default(_))
             && package.bins.as_ref().is_ok_and(|bins| !bins.is_empty());
-        planned.push((package, stamp, root, cargo_args, shape.env));
+        let publication = Publication::new(root);
+        planned.push((package, stamp, publication, cargo_args, shape.env));
     }
-    check_install_publication(console, planned.iter().map(|(_, _, root, _, _)| root))?;
+    check_install_publication(
+        console,
+        planned.iter().map(|(_, _, publication, _, _)| publication),
+    )?;
     let mut objcopy = if needs_objcopy {
         Some(crate::build_info::objcopy()?)
     } else {
         None
     };
 
-    for (package, stamp, root, cargo_args, env) in planned {
+    for (package, stamp, publication, cargo_args, env) in planned {
         if !unlocked && !has_lock {
             console.run_msg(&format!(
                 "no Cargo.lock for {} - installing with cargo's own \
@@ -1372,12 +1376,36 @@ pub fn cmd_install(
             console,
             &package,
             stamp.as_ref(),
-            &root,
+            &publication,
             &stdout,
             &mut objcopy,
         )?;
     }
     plan.execute(console, lock)
+}
+
+enum Publication {
+    Known {
+        ledger: PathBuf,
+        bin: PathBuf,
+        stamp: bool,
+    },
+    Unknown(String),
+}
+
+impl Publication {
+    fn new(root: InstallRoot) -> Self {
+        let (ledger, stamp) = match root {
+            InstallRoot::Default(path) => (path, true),
+            InstallRoot::Environment(path) => (path, false),
+            InstallRoot::Overridden(why) => return Self::Unknown(why),
+        };
+        // Cargo 39eba940b: InstallTracker::load opens the ledger under the
+        // spelled root. install_one normalizes root/bin
+        // lexically before staging and renaming, even across symlink/..
+        let bin = crate::rustflags::lexical_normalize(&ledger.join("bin"));
+        Self::Known { ledger, bin, stamp }
+    }
 }
 
 /// Check each known publication root before the first package installs.
@@ -1386,46 +1414,28 @@ pub fn cmd_install(
 /// for the effective publication root of an install recipe.
 fn check_install_publication<'a>(
     console: &ConsoleSession,
-    planned: impl Iterator<Item = &'a InstallRoot>,
+    planned: impl Iterator<Item = &'a Publication>,
 ) -> Result<(), DevError> {
-    let mut roots = Vec::new();
-    for root in planned {
-        let (path, sweep) = match root {
-            InstallRoot::Default(path) => (path, true),
-            InstallRoot::Environment(path) => (path, false),
-            InstallRoot::Overridden(why) => {
-                console.warn(&format!(
-                    "could not resolve Cargo install publication directories ({why})"
-                ));
-                continue;
+    let mut paths = Vec::new();
+    for publication in planned {
+        match publication {
+            Publication::Unknown(why) => console.warn(&format!(
+                "could not resolve Cargo install publication directories ({why})"
+            )),
+            Publication::Known { ledger, bin, stamp } => {
+                let binaries = ("Cargo install binaries", bin.as_path());
+                if *stamp && !paths.contains(&binaries) {
+                    // Reclaim killed stamps' stages before checking space.
+                    crate::build_info::sweep_stages(console, bin);
+                }
+                for entry in [("Cargo install ledger", ledger.as_path()), binaries] {
+                    if !paths.contains(&entry) {
+                        paths.push(entry);
+                    }
+                }
             }
-        };
-        if !roots.contains(&path) {
-            if sweep {
-                // A killed stamp's stage can hold whole binaries. Reclaim
-                // it under the hold before checking available space.
-                crate::build_info::sweep_stages(console, &path.join("bin"));
-            }
-            roots.push(path);
         }
     }
-    let dirs: Vec<_> = roots
-        .into_iter()
-        .flat_map(|root| {
-            [
-                ("Cargo install ledger", root.clone()),
-                // Cargo normalizes its bin destination before publishing.
-                (
-                    "Cargo install binaries",
-                    crate::rustflags::lexical_normalize(&root.join("bin")),
-                ),
-            ]
-        })
-        .collect();
-    let paths: Vec<_> = dirs
-        .iter()
-        .map(|(label, path)| (*label, path.as_path()))
-        .collect();
     crate::disk_gate::check_paths(console, &paths)
 }
 
@@ -1435,7 +1445,7 @@ fn check_install_publication<'a>(
 /// unknown, so the failure has to be as loud as a failed build.
 ///
 /// The bins are the ones Cargo's own artifact records name for the package's
-/// ID, at `ROOT/bin/` under the executable's file name, which is what Cargo
+/// ID, at the normalized `ROOT/bin/` under the executable's file name, which is what Cargo
 /// copies; the feature model behind `--names` is only compared, never
 /// trusted. Every destination is bound, opened and checked, before the first
 /// is stamped, and each is replaced only while its name still holds the
@@ -1447,7 +1457,7 @@ fn stamp_installed(
     console: &ConsoleSession,
     package: &InstallPackage,
     stamp: Option<&crate::build_info::Stamp>,
-    root: &crate::build_info::InstallRoot,
+    publication: &Publication,
     cargo_stdout: &[u8],
     objcopy: &mut Option<PathBuf>,
 ) -> Result<(), DevError> {
@@ -1458,19 +1468,21 @@ fn stamp_installed(
         ));
         return Ok(());
     };
-    let why = match root {
-        InstallRoot::Default(_) => None,
-        InstallRoot::Environment(_) => Some("CARGO_INSTALL_ROOT is set"),
-        InstallRoot::Overridden(why) => Some(why.as_str()),
-    };
-    if let Some(why) = why {
-        console.warn(&format!(
-            "{why}, so cargo chose where {}'s bins went - they carry no build stamp",
-            package.name
-        ));
-    }
-    let InstallRoot::Default(root) = root else {
-        return Ok(());
+    let bin_path = match publication {
+        Publication::Known {
+            bin, stamp: true, ..
+        } => bin,
+        other => {
+            let why = match other {
+                Publication::Known { .. } => "CARGO_INSTALL_ROOT is set",
+                Publication::Unknown(why) => why.as_str(),
+            };
+            console.warn(&format!(
+                "{why}, so cargo chose where {}'s bins went - they carry no build stamp",
+                package.name
+            ));
+            return Ok(());
+        }
     };
     let built = crate::executable_artifact::package_bins(cargo_stdout, &package.id)?;
     let mut names: Vec<&str> = built.iter().map(|a| a.target.as_str()).collect();
@@ -1489,11 +1501,10 @@ fn stamp_installed(
             ));
         }
     }
-    let bin_path = root.join("bin");
     let bin_dir = if built.is_empty() {
         None
     } else {
-        crate::build_info::BinDir::open(&bin_path)?
+        crate::build_info::BinDir::open(bin_path)?
     };
     let mut targets = Vec::with_capacity(built.len());
     for artifact in &built {
@@ -1591,6 +1602,33 @@ pub(crate) fn run_cargo(
 mod tests {
     use super::*;
     use crate::error::ProcessVerdict;
+
+    #[test]
+    fn publication_keeps_the_ledger_spelling_and_normalizes_only_bins() -> std::io::Result<()> {
+        let cwd = crate::test_scratch::SCRATCH.dir("runnables", "publication");
+        std::fs::create_dir_all(cwd.join("storage/nested"))?;
+        std::fs::create_dir_all(cwd.join("storage/registry/bin"))?;
+        std::fs::create_dir_all(cwd.join("registry/bin"))?;
+        std::os::unix::fs::symlink("storage/nested", cwd.join("linked"))?;
+        let root = cwd.join("linked/../registry");
+        for (choice, expected_stamp) in [
+            (InstallRoot::Default(root.clone()), true),
+            (InstallRoot::Environment(root.clone()), false),
+        ] {
+            let Publication::Known { ledger, bin, stamp } = Publication::new(choice) else {
+                panic!("known install root");
+            };
+            assert_eq!(stamp, expected_stamp);
+            assert_eq!(ledger, root);
+            assert_eq!(
+                ledger.canonicalize()?,
+                cwd.join("storage/registry").canonicalize()?
+            );
+            assert_eq!(bin, cwd.join("registry/bin"));
+            assert_ne!(bin.canonicalize()?, ledger.join("bin").canonicalize()?);
+        }
+        Ok(())
+    }
 
     #[test]
     fn plain_and_confirmed_launches_forward_the_program_exit() {

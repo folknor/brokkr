@@ -2,6 +2,7 @@
 
 import os
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -36,3 +37,15 @@ def finish(fixture, code):
     else:
         print(f"smoke: kept {fixture}", file=sys.stderr)
     sys.exit(code)
+
+
+def expected_failure(binary, workspace, *patterns):
+    """Require the failing lane and its test verdict in the same check."""
+    proc = subprocess.run([str(binary), "check"], cwd=workspace, capture_output=True, text=True)
+    output = proc.stdout + proc.stderr
+    print(output, end="")
+    missing = [pattern for pattern in patterns if not re.search(pattern, output)]
+    if proc.returncode == 1 and not missing:
+        return True
+    print(f"FAIL wanted exit 1 and the fixture failure, got {proc.returncode}, missing {missing}")
+    return False

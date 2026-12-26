@@ -457,7 +457,8 @@ pub(super) fn cargo_line(console: &ConsoleSession, commands: bool, line: &str) {
     }
 }
 
-/// Holds a check's report and status line open. Dispatch owns the run log.
+/// Holds a check's report and status line open. The run log outlives it, up
+/// to the final diagnostic.
 pub(super) struct RunScope {
     console: ConsoleSession,
     run: Arc<CheckRun>,

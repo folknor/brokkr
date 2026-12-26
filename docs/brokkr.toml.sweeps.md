@@ -1245,7 +1245,13 @@ unreadable or invalid config files when the build runs.
 A `[test.profiles.NAME]` table declares a test selection layered onto one or
 more `[[check]]` entries. Its fields are:
 
-- `sweeps` (required): a list of `[[check]]` entry names
+- `sweeps` (required): a list of `[[check]]` entry names.
+  The test phase runs each occurrence in order, including inherited repeats.
+  A repeat gets a numbered label such as `all (2)`, after any lane
+  qualification. Reports, the `--json` trailer and `brokkr test --sweep` all
+  use it. A repeat never takes the name of a `[[check]]` entry or of a
+  `[[lint_sweep]]` the run includes. Repeats share the entry's recorded test
+  times.
 - `tests`: `--test NAME`
 - `lib_tests`: `--lib`
 - `exclude_tests`
@@ -1268,11 +1274,10 @@ translate directly into cargo substring filters and `--skip`.
 A `skip` entry is either a bare substring (libtest `--skip`) or a
 package-qualified table, such as
 `{ package = "nautilus-infrastructure", pattern = "serial_tests::" }`.
-brokkr filters a qualified entry out of the enumerated set instead of
-expressing it as cargo selection. That is the only way to tell identical
-module paths in different packages apart, since integration-test paths have
-no crate prefix. Qualified entries require `isolation = "process"`, enforced
-at resolve time. A test name existing in both a skipped and an unskipped
+Libtest sweeps require `isolation = "process"` on the profile so brokkr can
+filter the enumerated tests by package. Sweeps with `harness = "nextest"`
+apply package filters directly. Leave `isolation` unset for those sweeps.
+A test name existing in both a skipped and an unskipped
 package is a reported collision, never half-obeyed.
 
 `skip` and `only` substrings must be at least four characters, in a profile
@@ -1365,7 +1370,8 @@ resolves independently, and the test phase runs every lane's sweeps in order,
 with lane-qualified labels such as `tier1/default`. Either name may hold a
 `/`, so two lanes can qualify to one label (lane `a` with entry `b/c`, lane
 `a/b` with entry `c`). The first sweep keeps it and each later one gets
-`LABEL (N)`, the lowest N from 2 that no other sweep's label holds. The clippy phase dedupes
+`LABEL (N)`, the lowest N from 2 that no other sweep's label and no
+`[[check]]` entry's name holds. The clippy phase dedupes
 on build shape, so two lanes sharing a `[[check]]` entry are linted once.
 
 Lanes are the opposite of `extends`: tier1's `skip` and serial's `only`

@@ -55,27 +55,40 @@ fn helper_lines(console: &ConsoleSession, local: Option<&BuildStamp>) {
             ));
             continue;
         };
-        let shown = path.display(); // display-contract: version banner data
-        if !path.exists() {
-            console.data_stdout(&format!("{label} {name}: not installed at {shown}"));
-            continue;
-        }
-        let mut line = match elf_section::file_stamp(&path) {
-            Ok(Some(stamp)) => {
-                let mut line = format!("{label} {name} {}", short_stamp(&stamp));
-                if different_commit(local, &stamp) {
-                    line.push_str(" - built from a different commit than this brokkr");
-                }
-                line
-            }
-            Ok(None) => format!("{label} {name}: unstamped"),
-            Err(e) => format!("{label} {name}: stamp unreadable: {e}"),
-        };
-        if name == companions::FSTRIM {
-            line.push_str(&format!(" ({shown})"));
-        }
-        console.data_stdout(&line);
+        console.data_stdout(&helper_line(label, name, &path, local));
     }
+}
+
+fn helper_line(
+    label: &str,
+    name: &str,
+    path: &std::path::Path,
+    local: Option<&BuildStamp>,
+) -> String {
+    let stamp = match path.try_exists() {
+        Ok(false) => {
+            let shown = path.display(); // display-contract: version banner data
+            return format!("{label} {name}: not installed at {shown}");
+        }
+        Ok(true) => elf_section::file_stamp(path),
+        Err(error) => Err(format!("{}: {error}", crate::output::path(path))),
+    };
+    let mut line = match stamp {
+        Ok(Some(stamp)) => {
+            let mut line = format!("{label} {name} {}", short_stamp(&stamp));
+            if different_commit(local, &stamp) {
+                line.push_str(" - built from a different commit than this brokkr");
+            }
+            line
+        }
+        Ok(None) => format!("{label} {name}: unstamped"),
+        Err(e) => format!("{label} {name}: stamp unreadable: {e}"),
+    };
+    if name == companions::FSTRIM {
+        let shown = path.display(); // display-contract: version banner data
+        line.push_str(&format!(" ({shown})"));
+    }
+    line
 }
 
 fn server_line(console: &ConsoleSession, local: Option<&BuildStamp>) {
@@ -135,4 +148,19 @@ fn short_stamp(stamp: &BuildStamp) -> String {
 
 fn different_commit(local: Option<&BuildStamp>, other: &BuildStamp) -> bool {
     local.is_some_and(|local| !local.commit().eq_ignore_ascii_case(other.commit()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn helper_lookup_distinguishes_absence_from_a_loop() -> std::io::Result<()> {
+        let root = crate::test_scratch::SCRATCH.dir("version", "lookup");
+        let path = root.join("helper");
+        assert!(helper_line("helper:", "test", &path, None).contains("not installed at"));
+        std::os::unix::fs::symlink("helper", &path)?;
+        assert!(helper_line("helper:", "test", &path, None).contains("stamp unreadable"));
+        Ok(())
+    }
 }

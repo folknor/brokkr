@@ -93,6 +93,35 @@ pub struct BuildRecipe {
     pub alloc_features: Vec<String>,
 }
 
+/// Cargo splits commas, but the instrumentation guard compares whole entries.
+/// Inspect effective recipes so inherited entries also identify affected builds.
+pub(crate) fn profiling_feature_findings(benches: &BTreeMap<String, Bench>) -> Vec<String> {
+    let mut findings = Vec::new();
+    for (name, bench) in benches {
+        let older = bench.before.iter().enumerate().map(|(index, before)| {
+            (
+                format!("bench.{name}.before[{index}] ({:?})", before.commit),
+                &before.recipe,
+            )
+        });
+        let current = (format!("bench.{name}"), &bench.recipe);
+        for (site, recipe) in std::iter::once(current).chain(older) {
+            for (key, entries) in [
+                ("hotpath_features", &recipe.hotpath_features),
+                ("alloc_features", &recipe.alloc_features),
+            ] {
+                for entry in entries.iter().filter(|entry| entry.contains(',')) {
+                    findings.push(format!(
+                        "{site}: {key} entry {entry:?} contains a comma. Cargo splits it but \
+                         the profiling checks compare the whole entry. List each feature separately."
+                    ));
+                }
+            }
+        }
+    }
+    findings
+}
+
 /// One `[[bench.NAME.before]]` entry: the recipe a commit builds when it
 /// does not contain `commit`, its keys absent from the entry taken from the
 /// table's own.
@@ -1454,6 +1483,30 @@ mod tests {
             cat.recipe.default_features,
             "default features unless the table says otherwise"
         );
+    }
+
+    #[test]
+    fn audit_names_combined_profiling_entries_in_effective_recipes() {
+        let console = &crate::output::ConsoleSession::new();
+        let benches = single(
+            console,
+            "combined_features",
+            r#"[bench.cat]
+script = "x = 1"
+hotpath_features = ["trace,metrics"]
+alloc_features = ["heap"]
+[[bench.cat.before]]
+commit = "abc"
+alloc_features = ["heap,"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(benches["cat"].recipe.hotpath_features, ["trace,metrics"]);
+        let findings = super::profiling_feature_findings(&benches);
+        assert_eq!(findings.len(), 3);
+        assert!(findings[0].contains("bench.cat: hotpath_features"));
+        assert!(findings[1].contains("before[0]"));
+        assert!(findings[2].contains(r#"before[0] ("abc"): alloc_features entry "heap,""#));
     }
 
     #[test]

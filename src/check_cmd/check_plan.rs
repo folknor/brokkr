@@ -284,6 +284,8 @@ pub(super) fn plan_check<'a>(
     } else {
         lint_lanes_for_claim(console, i.lint_sweeps, claim, invocation, narrate)?
     };
+    let lint_labels: Vec<&str> = lint_lanes.iter().map(|l| l.label.as_str()).collect();
+    profile::yield_numbers_to(&mut active_sweeps, i.check_entries, &lint_labels);
 
     // Each planned cargo request carries the sweep's features projected onto
     // its packages; the metadata snapshot that takes is read at most once,
@@ -305,11 +307,10 @@ pub(super) fn plan_check<'a>(
     let mut doc_facts = ambient_doc_metadata.as_deref().map(DocFacts::from_metadata);
     if let Some(ambient_facts) = &doc_facts {
         let mut lane_workspace_facts = None;
-        let reserved: Vec<&str> = lint_lanes.iter().map(|l| l.label.as_str()).collect();
         let derived = derive_doctest_carriers(
             console,
             &active_sweeps,
-            &reserved,
+            &lint_labels,
             |sweep, attempt| {
                 let owes = |facts: &DocFacts| {
                     attempt
@@ -555,6 +556,9 @@ pub(crate) fn cmd_check_audit(
     })?;
     findings.extend(packages.into_iter().flatten());
     findings.extend(absent_allow_exact_paths(root, a.lints));
+    findings.extend(crate::config::bench::profiling_feature_findings(
+        a.benches.benches,
+    ));
     if crate::shutdown::should_unwind() {
         return Err(DevError::Interrupted);
     }

@@ -1103,10 +1103,6 @@ fn dependency_groups(table: &dyn TableLike, grouping: Grouping) -> Vec<DepGroup>
         let prefix = match (grouping, header) {
             (Grouping::Assignments, Some(_)) | (Grouping::Headers, None) => continue,
             (_, Some(section)) => section.decor().prefix().and_then(|p| p.as_str()),
-            (Grouping::Adapter, None) if item.is_table() => table
-                .key(key)
-                .and_then(|key| key.dotted_decor().prefix())
-                .and_then(|p| p.as_str()),
             (_, None) => assignment_prefix(table, key, item),
         }
         .unwrap_or("");
@@ -1587,6 +1583,17 @@ ignored = ["ant", "ant_build", "metadata_dep"]
                 *rule == "cargo-machete-ignored" && msg.contains("`metadata_dep`")
             }));
         }
+    }
+
+    #[test]
+    fn dotted_assignment_starts_and_ends_an_adapter_group() {
+        let doc: DocumentMut = "[workspace.dependencies]\nbase = '1'\n\n\
+                                # Adapters\nfoo.workspace = true\nfoo.optional = true\n\
+                                bar = '1'\n\nbaz.version = '2'\n"
+            .parse()
+            .unwrap();
+        let group = labelled_group(workspace_dependencies(&doc).unwrap(), "Adapters").unwrap();
+        assert_eq!(group.keys, ["foo", "bar"]);
     }
 
     #[test]

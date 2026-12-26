@@ -765,6 +765,12 @@ default or through another feature, since that build is instrumented. A
 `--hotpath` run fails the same way on an `alloc_features` entry its
 `hotpath_features` doesn't share.
 
+These checks compare whole entries, including in older `before` recipes.
+Cargo splits `"trace,metrics"` into two features. Neither resolved name
+matches that entry, so an instrumented timing run can pass. Even `"trace,"`
+misses `trace`. brokkr also compares whole entries when deciding which
+features the two lists share. Use one name per string in both lists.
+
 brokkr adds a bench's `rustflags` (`brokkr man bench-config`), resolved
 under the arm, at the rustflags layer cargo will read for the build root, so
 the project's own flags stay. It appends them to a set `RUSTFLAGS` or

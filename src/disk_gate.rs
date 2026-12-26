@@ -67,10 +67,10 @@ pub(crate) fn check_cargo(
     args: &[&str],
     env: &FullEnv,
 ) -> Result<(), DevError> {
-    if matches!(
-        args.first().copied(),
-        Some("build" | "run" | "check" | "test" | "clippy" | "doc" | "rustdoc" | "bench")
-    ) {
+    let Some(build) = cargo_build(args) else {
+        return Ok(());
+    };
+    if build == CargoBuild::Workspace {
         // This is the final Cargo environment, including lane overrides and
         // evaluated [cargo_env]. An advisory handshake may use it even when
         // preparing this build never needed to query the compiler.
@@ -79,7 +79,7 @@ pub(crate) fn check_cargo(
             console, cwd, effective,
         ));
     }
-    if !is_cargo_build(args) {
+    if !crate::cli::invocation().is_ok_and(|id| id.spec().disk_gate) {
         return Ok(());
     }
 
@@ -87,7 +87,7 @@ pub(crate) fn check_cargo(
     let mut metadata_args: Vec<_> = query.iter().map(String::as_str).collect();
     let placement = forward_placement_args(args, &mut metadata_args);
     let explicit_target = placement.target_dir.map(|dir| cwd.join(dir));
-    if args.first() == Some(&"install") {
+    if build == CargoBuild::Install {
         let Some(package) = placement.install_path else {
             return Ok(());
         };
@@ -189,14 +189,20 @@ pub(crate) fn cargo_metadata_for_env(
     Ok(metadata)
 }
 
-fn is_cargo_build(args: &[&str]) -> bool {
-    if !crate::cli::invocation().is_ok_and(|id| id.spec().disk_gate) {
-        return false;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CargoBuild {
+    Workspace,
+    Install,
+}
+
+fn cargo_build(args: &[&str]) -> Option<CargoBuild> {
+    match args.first().copied()? {
+        "build" | "run" | "check" | "test" | "clippy" | "doc" | "rustdoc" | "bench" => {
+            Some(CargoBuild::Workspace)
+        }
+        "install" => Some(CargoBuild::Install),
+        _ => None,
     }
-    matches!(
-        args.first().copied(),
-        Some("build" | "run" | "check" | "test" | "clippy" | "rustdoc" | "bench" | "install")
-    )
 }
 
 fn env_target_dir(cwd: &Path, env: &FullEnv) -> Option<PathBuf> {
@@ -253,6 +259,14 @@ pub(crate) fn check_paths(
     console: &ConsoleSession,
     paths: &[(&str, &Path)],
 ) -> Result<(), DevError> {
+    check_with_probe(console, paths, probe_paths)
+}
+
+fn check_with_probe(
+    console: &ConsoleSession,
+    paths: &[(&str, &Path)],
+    probe: impl FnOnce(&[&Path]) -> Vec<crate::host::storage::StorageProbe>,
+) -> Result<(), DevError> {
     if paths.is_empty() {
         return Ok(());
     }
@@ -260,7 +274,7 @@ pub(crate) fn check_paths(
     let mut low_bytes = std::collections::HashSet::new();
     let mut no_inodes = std::collections::HashSet::new();
     let mut failures = Vec::new();
-    for ((label, path), probe) in paths.iter().zip(probe_paths(&destinations)) {
+    for ((label, path), probe) in paths.iter().zip(probe(&destinations)) {
         let fs = match probe {
             Ok(fs) => fs,
             Err(error) => {
@@ -306,6 +320,44 @@ pub(crate) fn check_paths(
             .into(),
     );
     Err(DevError::Preflight(failures))
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+pub(crate) fn assert_diagnostic_admission(args: &[String]) {
+    let refs: Vec<_> = args.iter().map(String::as_str).collect();
+    assert!(cargo_build(&refs) == Some(CargoBuild::Workspace));
+    let paths = [
+        ("Cargo target directory", Path::new("/target")),
+        ("Cargo build directory", Path::new("/intermediate")),
+    ];
+    let result = check_with_probe(&ConsoleSession::new(), &paths, |destinations| {
+        use crate::host::storage::{MountId, StorageInfo};
+
+        assert_eq!(destinations, &[paths[0].1, paths[1].1]);
+        let mount = |id, path: &Path, available, inodes| {
+            Ok(StorageInfo {
+                mount_id: MountId(id),
+                mount_point: path.to_owned(),
+                device: String::new(),
+                fstype: String::new(),
+                options: String::new(),
+                model: None,
+                rotational: None,
+                space: Ok(Space {
+                    available,
+                    total: std::num::NonZeroU64::new(100).expect("positive capacity"),
+                }),
+                available_inodes: Some(inodes),
+            })
+        };
+        vec![mount(1, paths[0].1, 4, 1), mount(2, paths[1].1, 100, 0)]
+    });
+    let Err(DevError::Preflight(errors)) = result else {
+        panic!("diagnostic build admitted");
+    };
+    assert!(errors.iter().any(|e| e.contains("Cargo target directory")));
+    assert!(errors.iter().any(|e| e.contains("Cargo build directory")));
 }
 
 #[cfg(test)]

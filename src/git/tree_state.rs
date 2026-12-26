@@ -591,7 +591,7 @@ fn unstaged_paths(root: &Path, unstaged: Option<Unstaged>) -> Result<HashSet<Pat
     })?;
     if unstaged.overflowed {
         return Err(DevError::ChildFailure {
-            program: format!("git status in {}", crate::output::path(root)),
+            program: format!("git status in {}", crate::output::path(root)).into(),
             failure: ChildFailureKind::CaptureLimit {
                 stream: "unstaged path",
                 limit: crate::output::child::ChildOptions::DEFAULT

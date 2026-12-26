@@ -363,21 +363,21 @@ fn metadata_command_error(error: DevError, invocation: &str, locked: bool) -> De
                 );
             }
             DevError::Subprocess {
-                program: invocation.to_owned(),
+                program: invocation.to_owned().into(),
                 ending,
                 stderr,
             }
         }
         DevError::Spawn { error, .. } => DevError::Spawn {
-            program: invocation.to_owned(),
+            program: invocation.to_owned().into(),
             error,
         },
         DevError::Wait { failure, .. } => DevError::Wait {
-            program: invocation.to_owned(),
+            program: invocation.to_owned().into(),
             failure,
         },
         DevError::ChildFailure { failure, .. } => DevError::ChildFailure {
-            program: invocation.to_owned(),
+            program: invocation.to_owned().into(),
             failure,
         },
         other => other,
@@ -914,20 +914,22 @@ impl CargoMetadata {
     /// Converging routes can produce exponentially many paths. Keep ancestry
     /// per route because focus promises every chain through a shared node.
     /// Only the active route and its parent iterators are held by the walk.
-    pub(crate) fn visit_normal_paths_to_members<'a>(
+    pub(crate) fn visit_normal_paths_to_members<'a, E>(
         &'a self,
         target: &'a PackageId,
         reachable: &HashSet<&PackageId>,
-        mut visit: impl FnMut(&[&'a PackageId]),
-    ) {
+        mut poll: impl FnMut() -> Result<(), E>,
+        mut visit: impl FnMut(&[&'a PackageId]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        poll()?;
         if self.is_member(target) {
-            visit(&[target]);
-            return;
+            return visit(&[target]);
         }
         let mut path = vec![target];
         let mut active = HashSet::from([target]);
         let mut parents = vec![self.normal_parents(target).iter()];
         while let Some(frame) = parents.last_mut() {
+            poll()?;
             let Some(parent) = frame.next() else {
                 parents.pop();
                 if let Some(id) = path.pop() {
@@ -940,13 +942,14 @@ impl CargoMetadata {
             }
             path.push(parent);
             if self.is_member(parent) {
-                visit(&path);
+                visit(&path)?;
                 path.pop();
             } else {
                 active.insert(parent);
                 parents.push(self.normal_parents(parent).iter());
             }
         }
+        Ok(())
     }
 }
 
@@ -1845,11 +1848,17 @@ windows_dep = { path = "../windows_dep" }
             Some(&PackageSource::Path)
         );
         let mut paths = Vec::new();
-        metadata.visit_normal_paths_to_members(
-            &PackageId::from("leaf"),
-            &metadata.normal_reachable_from_members(),
-            |path| paths.push(path.iter().map(|&id| id.clone()).collect::<Vec<_>>()),
-        );
+        metadata
+            .visit_normal_paths_to_members(
+                &PackageId::from("leaf"),
+                &metadata.normal_reachable_from_members(),
+                || Ok::<(), ()>(()),
+                |path| {
+                    paths.push(path.iter().map(|&id| id.clone()).collect::<Vec<_>>());
+                    Ok(())
+                },
+            )
+            .unwrap();
         assert_eq!(
             paths,
             vec![vec![

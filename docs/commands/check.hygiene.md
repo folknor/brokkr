@@ -578,7 +578,8 @@ In the scope, kill does three things, in order:
    lock is recorded in the lock queue before it prints its wait line. A kill
    marks the scope's records cancelled, without a signal, so it reaches a
    waiter in any PID namespace. The waiter prints that it was cancelled and
-   didn't run, and exits 130. A cancelled waiter never runs, even one that was
+   didn't run, and exits 130 (`lock run` exits 125 before launch, see
+   `brokkr man lock-run`). A cancelled waiter never runs, even one that was
    stopped or had just won the lock. Kill waits up to two seconds for the
    cancelled waiters to let go and says which haven't. A kill covers every
    command that had printed its wait line before it started; one starting at
@@ -706,8 +707,7 @@ acquisition, `brokkr guard`, and every compiler query brokkr itself sends
 through Cargo's wrapper chain also check a brokkr guard that chain selects
 some other way: by `RUSTC_WRAPPER` or `RUSTC_WORKSPACE_WRAPPER`, a project
 `.cargo` config or a sweep's `env`. Each warning names the selection and is
-said once. A guard reached only by a lane's own Cargo build, with no brokkr
-query through the same chain, isn't checked.
+said once. Lane preflight also checks guards as described below.
 
 The guard follows these rules:
 
@@ -795,7 +795,7 @@ fills in:
 | `lock: compilation leases did not drain within Ns` | A compile admitted before this hold still holds its lease (see "guard"). | Run `brokkr strays` to find it, stop it, and rerun. |
 | `lock: cannot record this command in the brokkr lock queue` | brokkr couldn't join the queue. Later queue failures include a failed heartbeat, admission update or claim. | Fix the cause in the parenthesized error, then rerun. |
 | `cancelled by brokkr kill while waiting for the brokkr lock; this command did not run` | A `brokkr kill` in this command's scope cancelled it while it was queued (see "kill"). | Rerun the command. |
-| `stopped by brokkr kill; this command starts no new work` | A `brokkr kill` stopped this command, and it then tried to take the lock or start work under it. It exits 130, as an interrupt does. | Rerun the command. |
+| `stopped by brokkr kill; this command starts no new work` | A `brokkr kill` stopped this command, and it then tried to take the lock or start work under it. It exits 130, except that `lock run` exits 125 before launch. | Rerun the command. |
 | `strays: cannot verify the local PID namespace` | `brokkr strays` couldn't verify that procfs numbers its own PID namespace. | Rerun from a shell with procfs mounted for its own PID namespace. |
 | `strays: cannot scan processes (REASON)` | The process scan failed or couldn't trace this command's parent chain. | Fix the reported cause and rerun. |
 | `strays: cannot verify the brokkr lock holder` | The holder couldn't be verified, or changed during the scan. | Run `brokkr lock` to inspect the holder, then rerun. |

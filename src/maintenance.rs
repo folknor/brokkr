@@ -23,28 +23,33 @@ use crate::launch;
 use crate::lockfile::MaintenancePhase;
 use crate::output;
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Outcome {
+    pub(crate) reported: bool,
+    pub(crate) failures: usize,
+}
+
 /// Run every store's maintenance, consuming the phase. `state_root` is the
 /// project whose `.brokkr` is maintained; the per-user stores are maintained
-/// regardless. Explicit clean also reclaims obsolete helper copies. Return
-/// whether anything was reported: a removal, or for explicit clean an
-/// incomplete scan.
+/// regardless. Explicit clean also reclaims obsolete helper copies. Only explicit
+/// clean counts removal errors toward its exit status.
 pub(crate) fn run(
     console: &ConsoleSession,
     _phase: MaintenancePhase<'_>,
     state_root: Option<&Path>,
     clean: bool,
-) -> bool {
+) -> Result<Outcome, DevError> {
+    crate::shutdown::check_stop()?;
     // Run the explicit lease sweep before a maintenance mutation can reclaim
     // a lease incidentally. Count this output in clean's final summary.
     let leases_reported = clean && crate::reservations::reclaim(console);
-    let mut removed = 0;
-    let mut obsolete_helpers = 0;
-    let mut kept = false;
-    let scan = scan_stores(state_root, clean, &mut |path, kind, candidate| {
-        // Removing these paths after the hold drops would permit another
-        // writer to reuse a name. Moving deletion outside the hold needs a
-        // separate disposal namespace. Skip a second walk for byte accounting.
-        let result = (|| {
+    sweep(
+        console,
+        clean,
+        leases_reported,
+        |visit| scan_stores(state_root, clean, visit),
+        crate::shutdown::should_unwind,
+        |path, kind| {
             let claim = crate::reservations::Mutation::claim(console, &[&path.report], &[])?;
             claim.check_entry_at(&path.report, &path.lookup)?;
             if kind.is_dir() {
@@ -52,8 +57,32 @@ pub(crate) fn run(
             } else {
                 claim.remove_file(&path.report)
             }
-        })();
-        match result {
+        },
+    )
+}
+
+fn sweep(
+    console: &ConsoleSession,
+    clean: bool,
+    leases_reported: bool,
+    enumerate: impl FnOnce(VisitCandidate<'_>) -> ScanErrors,
+    mut stopping: impl FnMut() -> bool,
+    mut remove: impl FnMut(&Location, FileType) -> io::Result<()>,
+) -> Result<Outcome, DevError> {
+    let mut interrupted = false;
+    let mut failures = 0;
+    let mut removed = 0;
+    let mut obsolete_helpers = 0;
+    let mut kept = false;
+    let scan = enumerate(&mut |path, kind, candidate| {
+        if interrupted || stopping() {
+            interrupted = true;
+            return;
+        }
+        // Removing these paths after the hold drops would permit another
+        // writer to reuse a name. Moving deletion outside the hold needs a
+        // separate disposal namespace. Skip a second walk for byte accounting.
+        match remove(path, kind) {
             Ok(()) => match candidate {
                 Candidate::Leftover => removed += 1,
                 Candidate::ObsoleteHelper => obsolete_helpers += 1,
@@ -68,10 +97,13 @@ pub(crate) fn run(
                     console.detail(&message);
                 }
             }
-            Err(e) => console.warn(&format!(
-                "could not remove {}: {e}",
-                output::path(&path.report),
-            )),
+            Err(e) => {
+                failures += 1;
+                console.warn(&format!(
+                    "could not remove {}: {e}",
+                    output::path(&path.report),
+                ));
+            }
         }
     });
     if clean {
@@ -94,7 +126,16 @@ pub(crate) fn run(
             output::count(obsolete_helpers, "obsolete launch helper directory"),
         ));
     }
-    leases_reported || removed > 0 || obsolete_helpers > 0 || (clean && (kept || scan.incomplete()))
+    if interrupted || stopping() {
+        return Err(DevError::Interrupted);
+    }
+    Ok(Outcome {
+        reported: leases_reported
+            || removed > 0
+            || obsolete_helpers > 0
+            || (clean && (kept || scan.incomplete())),
+        failures,
+    })
 }
 
 /// Count entries maintenance would inspect. A fresh hold is what proves the
@@ -472,6 +513,48 @@ pub(crate) fn is_number_pair(text: &str) -> bool {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maintenance_stops_after_one_removal_and_counts_unlink_errors() {
+        let root = crate::test_scratch::SCRATCH.dir("maintenance", "removals");
+        let state = ProjectState::new(&root);
+        fs::create_dir_all(state.root()).unwrap();
+        let first = state.root().join("nextest-synth.9-2.toml");
+        let second = state.root().join("nextest-synth.9-3.toml");
+        for file in [&first, &second] {
+            fs::write(file, b"x").unwrap();
+        }
+        let console = &ConsoleSession::new();
+        let stopped = std::cell::Cell::new(false);
+        let result = sweep(
+            console,
+            true,
+            false,
+            |visit| scan_in(None, None, Some(&root), true, visit),
+            || stopped.get(),
+            |path, _| {
+                fs::remove_file(&path.lookup)?;
+                stopped.set(true);
+                Ok(())
+            },
+        );
+        assert!(matches!(result, Err(DevError::Interrupted)));
+        assert_ne!(first.exists(), second.exists());
+
+        for clean in [true, false] {
+            let outcome = sweep(
+                console,
+                clean,
+                false,
+                |visit| scan_in(None, None, Some(&root), clean, visit),
+                || false,
+                |_, _| Err(io::ErrorKind::PermissionDenied.into()),
+            )
+            .unwrap();
+            assert_eq!(outcome.failures, 1);
+            assert!(!outcome.reported);
+        }
+    }
 
     fn candidates_in(
         harness: Option<&Path>,

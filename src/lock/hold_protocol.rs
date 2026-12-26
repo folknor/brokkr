@@ -675,8 +675,8 @@ pub(super) fn wait_for_flock(
                 DevError::Lock(LockError::acquisition(AcquireRefusal::QueueJoin { source }))
             }
         })?;
-    // Counted however the wait ends - admitted, cancelled or interrupted - so
-    // a command killed in the queue still reports the time it spent there.
+    // History counts queue contention through admission or cancellation.
+    // Start after join so a first-try win is zero even if joining took time.
     let mut wait_clock = WaitClock {
         joined: std::time::Instant::now(),
         waited: false,

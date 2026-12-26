@@ -242,7 +242,7 @@ fn run_cli(console: &ConsoleSession) {
             }) => crate::lock_run::refuse(console, error),
             _ => error,
         };
-        ProcessVerdict::from_error(&error).finish(console);
+        ProcessVerdict::from_error(&error).render(console).exit();
         return;
     }
     let audit = match &cli.command {
@@ -303,7 +303,7 @@ fn run_cli(console: &ConsoleSession) {
     // A measured attempt discards its scratch on interrupt under its hold.
     // A sweep here would run after the lock dropped and remove retained
     // hung-test snapshots, failure artefacts and caches.
-    verdict.finish(console);
+    verdict.render(console).exit();
 }
 
 fn run_audit_command(

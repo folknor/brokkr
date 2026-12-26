@@ -1749,7 +1749,7 @@ pub(crate) fn derive_doctest_carriers(
         }
         carried.push(build);
         // The display label only: identity is the typed origin. Kept unique
-        // because preparation hands builds over by label.
+        // because every report names a sweep by its label.
         let mut label = format!("{} (doctests)", sweep.label);
         let mut n = 2;
         while labels.contains(&label) {
@@ -3047,8 +3047,8 @@ mod tests {
         assert!(derive(console, &all, &facts).is_empty());
     }
 
-    /// The derived label never collides with a configured one - preparation
-    /// hands builds over by label - and identity is the typed origin either way.
+    /// The derived label never collides with a configured one, since reports
+    /// name sweeps by label, and identity is the typed origin either way.
     #[test]
     fn a_derived_carrier_label_never_collides() {
         let console = &crate::output::ConsoleSession::new();

@@ -1015,6 +1015,8 @@ fn alloc_runs_profile_with_their_alloc_features() {
 
 #[test]
 fn rounds_report_every_refusing_bench_and_commit() {
+    // Like the other in-process runner fixtures, this reaches the measurement
+    // gate through serve::registry::dir, which uses scratch under cfg(test).
     let console = &ConsoleSession::new();
     let _serial = crate::test_scratch::process_global_lock();
     let body = r#"

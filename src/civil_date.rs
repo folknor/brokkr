@@ -84,6 +84,7 @@ impl CivilDate {
 
 impl fmt::Display for CivilDate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Four columns include the sign. Only contemporary dates need fixed-width output.
         write!(f, "{:04}-{:02}-{:02}", self.year, self.month, self.day)
     }
 }

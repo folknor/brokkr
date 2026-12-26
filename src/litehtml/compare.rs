@@ -222,7 +222,7 @@ fn read_layout_file(
     })?;
     let mut paths = HashSet::new();
     for element in &elements {
-        crate::visual::engine::check_stop()?;
+        crate::shutdown::check_stop()?;
         if element.path.is_empty() || !paths.insert(element.path.as_str()) {
             return Err(DevError::Verify(format!(
                 "{} has an empty or duplicate layout path: {:?}",
@@ -269,7 +269,7 @@ fn compare_element_sets_with_policy(
     let mut offenders: Vec<Offender> = Vec::new();
 
     for (path, ref_el) in &reference_by_path {
-        crate::visual::engine::check_stop()?;
+        crate::shutdown::check_stop()?;
         // Zero-height reference elements (empty tbody/tr) differ only in
         // an invisible convention: Chrome reports container width at
         // h=0, the pipeline reports 0x0. Skip them from scoring; they
@@ -306,7 +306,7 @@ fn compare_element_sets_with_policy(
     // The pipeline emitted these boxes, so rich-text folding cannot explain
     // a missing path in Chrome's dump.
     for (path, pipe_el) in &pipeline_by_path {
-        crate::visual::engine::check_stop()?;
+        crate::shutdown::check_stop()?;
         if !reference_by_path.contains_key(path) && pipe_el.h.abs() >= policy.zero_height_threshold
         {
             scored += 1;

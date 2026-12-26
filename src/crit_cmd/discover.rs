@@ -120,6 +120,7 @@ pub fn resolve<'a>(targets: &'a [BenchTarget], wanted: &str) -> Result<&'a Bench
 pub fn index(targets: &[BenchTarget]) -> String {
     let mut msg = format!("{} bench targets:\n", targets.len());
     for t in targets {
+        // Bench lists are small. Rescanning keeps this correct for unsorted callers too.
         let shared = targets.iter().filter(|o| o.name == t.name).count() > 1;
         if shared {
             msg.push_str(&format!("  {}\n", t.selector()));

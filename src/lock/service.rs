@@ -17,12 +17,13 @@
 //! across PID namespaces, so private directory and socket permissions gate
 //! access and the acquisition ID identifies the request target.
 //!
-//! Two requests, one line each: `status <id>` and `stop <id>`.
+//! Three requests, one line each:
 //!
-//! - **status** answers from `/proc/self` and the same acquisition snapshot
+//! - `held <id>` returns whole seconds for JSON without scheduling a report.
+//! - `status <id>` answers from `/proc/self` and the same acquisition snapshot
 //!   used by file readers. If the acquisition no longer has a readable
 //!   owner record, the reply is `busy`. Only the flock proves a live hold.
-//! - **stop** commits the process to stopping: under the service's `live`
+//! - `stop <id>` commits the process to stopping: under the service's `live`
 //!   mutex it sets the sticky stop flag (`crate::shutdown::commit_stop`, which
 //!   no guard clears and which every acquisition and admission path checks),
 //!   releases the mutex, writes `accepted`, and then sends this process a
@@ -88,6 +89,7 @@ brokkr_policy::declare! {
     }
 }
 
+const HELD: &str = "held";
 const STATUS: &str = "status";
 const STOP: &str = "stop";
 const OK: &str = "ok";
@@ -98,6 +100,7 @@ const SIGNAL_ERROR: &str = "signal_error=";
 
 #[derive(Clone, Copy)]
 enum Verb {
+    Held,
     Status,
     Stop,
 }
@@ -105,6 +108,7 @@ enum Verb {
 impl Verb {
     fn parse(wire: &str) -> Option<Self> {
         match wire {
+            HELD => Some(Self::Held),
             STATUS => Some(Self::Status),
             STOP => Some(Self::Stop),
             _ => None,
@@ -113,6 +117,7 @@ impl Verb {
 
     fn wire(self) -> &'static str {
         match self {
+            Self::Held => HELD,
             Self::Status => STATUS,
             Self::Stop => STOP,
         }
@@ -366,6 +371,10 @@ fn handle(stream: UnixStream, line: &str, shared: &Shared, reports: &SyncSender<
         return;
     }
     match Verb::parse(verb) {
+        Some(Verb::Held) => {
+            let answer = format!("{STATUS_HELD_SECS}={}", shared.started.elapsed().as_secs());
+            write_head(&stream, &answer, deadline).ok();
+        }
         Some(Verb::Status) => {
             if let Err(TrySendError::Full(job) | TrySendError::Disconnected(job)) =
                 reports.try_send(StatusJob { stream, deadline })
@@ -791,16 +800,48 @@ pub(crate) fn request_stop(id: &AcqId) -> Reply {
 }
 
 fn request(id: &AcqId, verb: Verb, limit: usize) -> Reply {
-    let state = match crate::lockfile::layout().and_then(|layout| Ok(layout.directory(false)?)) {
-        Ok(state) => state,
-        Err(error) => {
-            return Reply::NoAnswer(format!("cannot open the holder's state directory: {error}"));
-        }
-    };
-    request_in(&state, id, verb, limit)
+    match state_directory() {
+        Ok(state) => request_in(&state, id, verb, limit),
+        Err(error) => error,
+    }
+}
+
+fn state_directory() -> Result<PrivateDir, Reply> {
+    crate::lockfile::layout()
+        .and_then(|layout| Ok(layout.directory(false)?))
+        .map_err(|error| {
+            Reply::NoAnswer(format!("cannot open the holder's state directory: {error}"))
+        })
+}
+
+pub(crate) fn request_held(info: &LockInfo) -> Option<Duration> {
+    let id = info.acq_id.as_ref()?;
+    held_in(&state_directory().ok()?, id)
+}
+
+fn held_in(state: &PrivateDir, id: &AcqId) -> Option<Duration> {
+    let text = exchange(state, id, Verb::Held, REPLY_ALLOWANCE).ok()?;
+    let (key, seconds) = text.strip_suffix('\n')?.split_once('=')?;
+    if key != STATUS_HELD_SECS {
+        return None;
+    }
+    Some(Duration::from_secs(seconds.parse().ok()?))
 }
 
 fn request_in(state: &PrivateDir, id: &AcqId, verb: Verb, limit: usize) -> Reply {
+    let text = match exchange(state, id, verb, limit) {
+        Ok(text) => text,
+        Err(error) => return error,
+    };
+    match (verb, parse_reply(&text)) {
+        (Verb::Stop, Reply::Status(_) | Reply::InvalidStatus(_) | Reply::Busy) => {
+            Reply::Unconfirmed("the holder returned status to a stop request".into())
+        }
+        (_, reply) => reply,
+    }
+}
+
+fn exchange(state: &PrivateDir, id: &AcqId, verb: Verb, limit: usize) -> Result<String, Reply> {
     let deadline = Instant::now() + CLIENT_DEADLINE;
     let connect_in = |directory: PrivateDir| connect(&socket_path(&directory, id), deadline);
     let stream = LockLayout::runtime(state, false)
@@ -808,22 +849,21 @@ fn request_in(state: &PrivateDir, id: &AcqId, verb: Verb, limit: usize) -> Reply
         .or_else(|_| LockLayout::socket_fallback(state, false).and_then(connect_in));
     let stream = match stream {
         Ok(stream) => stream,
-        Err(error) => return Reply::NoAnswer(format!("cannot reach the holder's socket: {error}")),
+        Err(error) => {
+            return Err(Reply::NoAnswer(format!(
+                "cannot reach the holder's socket: {error}"
+            )));
+        }
     };
     let line = format!("{} {}\n", verb.wire(), id.as_str());
     if let Err(e) = write_all(&stream, line.as_bytes(), deadline) {
-        return Reply::NoAnswer(format!("cannot send the holder's request: {e}"));
+        return Err(Reply::NoAnswer(format!(
+            "cannot send the holder's request: {e}"
+        )));
     }
-    match read_reply(&stream, deadline, limit) {
-        Ok(text) => match (verb, parse_reply(&text)) {
-            (Verb::Stop, Reply::Status(_) | Reply::InvalidStatus(_) | Reply::Busy) => {
-                Reply::Unconfirmed("the holder returned status to a stop request".into())
-            }
-            (_, reply) => reply,
-        },
-        // For a stop, a lost reply means the outcome is unknown, not refused.
-        Err(e) => Reply::Unconfirmed(format!("cannot read the holder's reply: {e}")),
-    }
+    // For a stop, a lost reply means the outcome is unknown, not refused.
+    read_reply(&stream, deadline, limit)
+        .map_err(|e| Reply::Unconfirmed(format!("cannot read the holder's reply: {e}")))
 }
 
 /// Linux pathname sockets return EAGAIN when a nonblocking connect finds a
@@ -1127,6 +1167,25 @@ mod tests {
         assert!(matches!(parse_reply(&text), Reply::Gone));
     }
 
+    #[test]
+    fn held_bypasses_the_report_worker_and_checks_the_acquisition() {
+        let shared = shared();
+        let (reports, pending) = std::sync::mpsc::sync_channel(1);
+        let other = mint_id().unwrap();
+        for id in [&shared.id, &other] {
+            let (server, mut client) = UnixStream::pair().unwrap();
+            handle(server, &format!("held {}", id.as_str()), &shared, &reports);
+            assert!(pending.try_recv().is_err());
+            let mut answer = String::new();
+            client.read_to_string(&mut answer).unwrap();
+            if id == &other {
+                assert_eq!(answer, "gone\n");
+            } else {
+                assert!(answer.starts_with("held_secs="));
+            }
+        }
+    }
+
     /// A status request is answered over a real socket, a request naming
     /// another acquisition is told `gone`, and once the service drops the
     /// same id is no longer reachable. Scratch state also covers a long home.
@@ -1150,6 +1209,7 @@ mod tests {
             })
         })
         .unwrap();
+        assert!(held_in(&state, &id).is_some());
         let Reply::Status(s) = request_in(&state, &id, Verb::Status, REPLY_ALLOWANCE) else {
             panic!("status")
         };

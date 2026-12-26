@@ -15,9 +15,9 @@ host-scoped: they live under `[HOSTNAME.datasets.NAME]`, never in a global
 `[datasets]` table. `brokkr man config` has the host example.
 
 You can keep host dataset blocks in a file shared between projects and pull
-them in with `include` (`brokkr man config include`). Registration edits the
-file that defines the dataset, not necessarily `brokkr.toml`. The `data` and
-plain dataset `path` values resolve against each including project's root.
+them in with `include` (`brokkr man config include`). Edit shared entries
+in the file that defines them. The `data` and plain dataset `path` values
+resolve against each including project's root.
 Relative `file` paths resolve against the host's `data` directory. brokkr
 keeps spaces in filenames and accepts absolute paths and parent components
 (`..`), including paths that reach outside `data`.
@@ -55,8 +55,9 @@ fields:
   `base` snapshot.
 - **`pmtiles.VARIANT`**: PMTiles archive entries keyed by variant name
   (`elivagar`, for example). Each has `file` and an optional `xxhash`
-  (XXH128). brokkr validates them at load and `brokkr env` lists them, but
-  no built-in command opens one. A project's own tools read them from the
+  (XXH128). brokkr validates the entries at load. `brokkr env` opens archives
+  to check for cached digests and `--hash` can read the bytes to compute a
+  digest. Neither operation interprets the PMTiles format. A project's own tools read them from the
   composed config (nidhogg's server wrapper does), and a script bench sees
   them in the resolved view.
 - **`polygon.NAME`** (pbfhogg, optional): GeoJSON extract regions keyed by a
@@ -99,13 +100,13 @@ entries by kind, such as `DATASET/pbf.VARIANT`, `DATASET/polygon.NAME` and
 such as `.` or `/`. A plain `path` appears under the dataset name alone.
 
 Each input row shows its presence and pin status. A `file` must point to
-a regular file. A plain `path` may also point to a directory. If an input
-has no pin, `brokkr env` prints its digest (`no hash configured,
-actual: ...`). A dataset with no inputs shows `(no files configured)`.
+a regular file. A plain `path` may also point to a directory. When a digest is available,
+`brokkr env` compares it with the pin or shows `no hash configured, actual: ...`
+for an unpinned input. A dataset with no inputs shows `(no files configured)`.
 Inspection errors are reported separately from missing inputs.
 
-Plain `brokkr env` reads no dataset contents. It checks pins against cached
-digests, and an input without one shows `(present, not hashed)`.
+Plain `brokkr env` reads no dataset contents. An input without a cached
+digest shows `(present, not hashed)`.
 `brokkr env --hash` reads those inputs in full, which can take minutes for
 large datasets, and caches each digest. Interrupting it keeps the digests
 it finished. The cache covers settled files on supported local filesystems

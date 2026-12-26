@@ -676,7 +676,11 @@ mod tests {
 
     fn drive_condenser(lines: &[&str]) -> Vec<String> {
         let mut cond = StdoutCondenser::new();
-        lines.iter().flat_map(|l| cond.next(l)).collect()
+        lines
+            .iter()
+            .flat_map(|l| cond.next(l.as_bytes()))
+            .map(|line| String::from_utf8_lossy(&line).into_owned())
+            .collect()
     }
 
     #[test]

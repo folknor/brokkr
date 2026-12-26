@@ -114,7 +114,7 @@ pub(crate) fn fold_nul_records<T: Send + 'static>(
             let len = end.unwrap_or(chunk.len());
             if len >= record_cap - pending.len() {
                 *result = Err(DevError::ChildFailure {
-                    program: sink_label.clone(),
+                    program: sink_label.clone().into(),
                     failure: ChildFailureKind::CaptureLimit {
                         stream: "stdout record",
                         limit: record_cap,
@@ -215,7 +215,7 @@ fn capture(
         ReadDeadline::Budget { start, duration } => {
             if deadline.expired() {
                 return Err(DevError::ChildFailure {
-                    program: label,
+                    program: label.into(),
                     failure: ChildFailureKind::Deadline(duration),
                 });
             }
@@ -239,7 +239,7 @@ fn capture(
     };
     let child = spawned.map_err(|error| match error {
         DevError::Spawn { error, .. } => DevError::Spawn {
-            program: label.clone(),
+            program: label.clone().into(),
             error,
         },
         error => error,
@@ -288,7 +288,7 @@ fn capture(
     ] {
         if truncated {
             return Err(DevError::ChildFailure {
-                program: label,
+                program: label.into(),
                 failure: ChildFailureKind::CaptureLimit {
                     stream,
                     limit: bound,
@@ -304,7 +304,7 @@ fn capture(
     }
     if child.output_cut {
         return Err(DevError::ChildFailure {
-            program: label,
+            program: label.into(),
             failure: ChildFailureKind::OutputDrain {
                 grace: options.drain_grace,
             },
@@ -449,7 +449,7 @@ mod tests {
         assert!(matches!(
             result,
             Err(DevError::Spawn { program, error })
-                if program.starts_with("git status in ")
+                if program.to_string().starts_with("git status in ")
                     && error.kind() == std::io::ErrorKind::NotFound
         ));
     }

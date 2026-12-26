@@ -151,7 +151,7 @@ impl ConsoleSession {
     /// whether a log took it.
     pub(crate) fn error_in_log(&self, msg: &str) -> bool {
         let text = Message::Tagged(Tag::Error, msg).frame();
-        let logged = self.append_log(text.as_bytes(), LogPriority::Error, MutexWait::Block);
+        let logged = self.append_log(&text, LogPriority::Error, MutexWait::Block);
         let taken = matches!(logged, Ok(true));
         self.report_log_failure(None, logged);
         taken
@@ -180,11 +180,13 @@ fn write_data(bytes: &[u8]) -> io::Result<()> {
 
 brokkr_policy::declare! {
     pub(crate) CONSOLE_POLICIES in "src/output/console.rs" {
-        /// The longest status line drawn, in chars. The line is transient and is
-        /// never read back, so a fixed cap is enough to keep it from wrapping on an
-        /// ordinary terminal (a wrapped line cannot be cleared with one `\r`).
-        const STATUS_WIDTH: Chars(usize) = 100;
+        /// Maximum display cells including the status tag.
+        const STATUS_WIDTH: Count(usize) = 100;
         "Console status width";
+        /// Columns assumed when the terminal does not say how wide it is, as
+        /// some serial and container terminals do not.
+        const FALLBACK_COLUMNS: Count(usize) = 80;
+        "Console status columns when the terminal reports none";
     }
 }
 
@@ -196,6 +198,10 @@ pub(crate) fn stdout_is_terminal() -> bool {
 /// The columns left for a message after its tag, or `None` when stdout is not
 /// a terminal or does not say how wide it is.
 pub(crate) fn message_columns() -> Option<usize> {
+    terminal_columns().map(|cols| cols.saturating_sub(tag_prefix("").len()))
+}
+
+fn terminal_columns() -> Option<usize> {
     if !stdout_is_terminal() {
         return None;
     }
@@ -207,8 +213,49 @@ pub(crate) fn message_columns() -> Option<usize> {
     };
     // SAFETY: TIOCGWINSZ writes one winsize through a pointer valid for it.
     let read = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &raw mut size) };
-    (read == 0 && size.ws_col > 0)
-        .then(|| usize::from(size.ws_col).saturating_sub(tag_prefix("").len()))
+    (read == 0 && size.ws_col > 0).then(|| usize::from(size.ws_col))
+}
+
+// Refit the original on every redraw. Leave the last cell free even on
+// terminals that wrap immediately when the cursor reaches the margin. Only a
+// terminal has a status line, so no width means one that does not report it.
+fn status_row(status: &str, columns: Option<usize>) -> Option<String> {
+    use unicode_width::UnicodeWidthChar;
+
+    let columns = columns.unwrap_or(FALLBACK_COLUMNS);
+    let mut left = STATUS_WIDTH.min(columns.saturating_sub(1));
+    let mut row = String::new();
+    for ch in status.chars() {
+        let ch = if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+            '?'
+        } else {
+            ch
+        };
+        let width = ch.width().unwrap_or(1);
+        if width > left {
+            break;
+        }
+        left -= width;
+        row.push(ch);
+    }
+    (!row.is_empty()).then_some(row)
+}
+
+#[cfg(test)]
+#[test]
+fn status_refits_the_whole_row_on_redraw() {
+    let line = "[status]  \u{754c}\r\n\x1b[2K";
+    assert_eq!(status_row(line, Some(12)).as_deref(), Some("[status]  "));
+    assert_eq!(
+        status_row(line, Some(16)).as_deref(),
+        Some("[status]  \u{754c}???")
+    );
+    assert_eq!(status_row(line, Some(4)).as_deref(), Some("[st"));
+    assert_eq!(status_row(line, Some(1)), None);
+    let long = "x".repeat(200);
+    let width = |columns| status_row(&long, columns).map(|row| row.len());
+    assert_eq!(width(None), Some(FALLBACK_COLUMNS - 1));
+    assert_eq!(width(Some(300)), Some(STATUS_WIDTH));
 }
 
 fn clear_status_line(renderer: &mut Renderer) {
@@ -288,7 +335,8 @@ fn render(r: &mut Renderer, stream: Stream, text: &[u8]) {
         }
     }
     if r.status_enabled
-        && let Some(s) = &r.status
+        && let Some(status) = &r.status
+        && let Some(s) = status_row(status, terminal_columns())
     {
         out.write_all(s.as_bytes()).ok();
         r.drawn = true;
@@ -317,17 +365,17 @@ fn render_stderr(text: &[u8]) {
 enum Message<'a> {
     Tagged(Tag, &'a str),
     Plain(&'a str),
-    ChildLine(&'a str),
+    ChildLine(&'a [u8]),
 }
 
 impl Message<'_> {
-    fn frame(&self) -> String {
+    fn frame(&self) -> Vec<u8> {
         match self {
-            Self::Tagged(tag, msg) => prefixed(&tag.prefix(), msg),
-            Self::Plain(msg) => prefixed("", msg),
+            Self::Tagged(tag, msg) => prefixed(&tag.prefix(), msg).into_bytes(),
+            Self::Plain(msg) => prefixed("", msg).into_bytes(),
             // Child callbacks supply a single line. Keep its bytes, including
             // any trailing CR, and append the line terminator.
-            Self::ChildLine(line) => format!("{line}\n"),
+            Self::ChildLine(line) => [*line, b"\n"].concat(),
         }
     }
 }
@@ -385,32 +433,26 @@ impl ConsoleSession {
             } => {
                 let text = message.frame();
                 let mut renderer = lock(&self.state.renderer);
-                let logged = self.append_log(text.as_bytes(), priority, MutexWait::Block);
+                let logged = self.append_log(&text, priority, MutexWait::Block);
                 self.report_log_failure(Some(&mut renderer), logged);
-                render(&mut renderer, stream, text.as_bytes());
+                render(&mut renderer, stream, &text);
             }
             ConsoleEvent::LogOnly(msg) => {
                 let text = Message::Tagged(Tag::Run, msg).frame();
-                let logged =
-                    self.append_log(text.as_bytes(), LogPriority::Normal, MutexWait::Block);
+                let logged = self.append_log(&text, LogPriority::Normal, MutexWait::Block);
                 self.report_log_failure(None, logged);
             }
             ConsoleEvent::ScreenOnlyError(msg) => {
                 let text = Message::Tagged(Tag::Error, msg).frame();
-                render(
-                    &mut lock(&self.state.renderer),
-                    Stream::Out,
-                    text.as_bytes(),
-                );
+                render(&mut lock(&self.state.renderer), Stream::Out, &text);
             }
             ConsoleEvent::LogOrConsole(msg) => {
                 let text = Message::Tagged(Tag::Run, msg).frame();
                 let mut renderer = lock(&self.state.renderer);
-                let logged =
-                    self.append_log(text.as_bytes(), LogPriority::Normal, MutexWait::Block);
+                let logged = self.append_log(&text, LogPriority::Normal, MutexWait::Block);
                 if !matches!(logged, Ok(true)) {
                     self.report_log_failure(Some(&mut renderer), logged);
-                    render(&mut renderer, Stream::Out, text.as_bytes());
+                    render(&mut renderer, Stream::Out, &text);
                 }
             }
             ConsoleEvent::ShutdownWarning(msg) => {
@@ -429,11 +471,7 @@ impl ConsoleSession {
         if !renderer.status_enabled {
             return;
         }
-        let line = format!("{}{msg}", Tag::Status.prefix())
-            .chars()
-            .take(STATUS_WIDTH)
-            .collect();
-        renderer.status = Some(line);
+        renderer.status = Some(format!("{}{msg}", Tag::Status.prefix()));
         render(&mut renderer, Stream::Out, b"");
     }
 
@@ -464,9 +502,9 @@ impl ConsoleSession {
             let warning = format!("could not write run log: {error}. Continuing without a run log");
             let text = Message::Tagged(Tag::Warn, &warning).frame();
             if let Some(renderer) = renderer {
-                render(renderer, Stream::Err, text.as_bytes());
+                render(renderer, Stream::Err, &text);
             } else {
-                self.render_shutdown_warning(text.as_bytes());
+                self.render_shutdown_warning(&text);
             }
         }
     }
@@ -474,11 +512,11 @@ impl ConsoleSession {
     fn emit_shutdown(&self, message: Message<'_>, priority: LogPriority) {
         let text = message.frame();
         let mut renderer = lock_patiently(&self.state.renderer);
-        let logged = self.append_log(text.as_bytes(), priority, MutexWait::Bounded);
+        let logged = self.append_log(&text, priority, MutexWait::Bounded);
         self.report_log_failure(renderer.as_deref_mut(), logged);
         match renderer {
-            Some(mut renderer) => render(&mut renderer, Stream::Err, text.as_bytes()),
-            None if matches!(priority, LogPriority::Normal) => render_stderr(text.as_bytes()),
+            Some(mut renderer) => render(&mut renderer, Stream::Err, &text),
+            None if matches!(priority, LogPriority::Normal) => render_stderr(&text),
             None => {}
         }
     }
@@ -579,7 +617,7 @@ impl ConsoleSession {
     }
 
     /// Forward one displayed child line with its stream and without a prefix.
-    pub(crate) fn child_line(&self, stream: Stream, line: &str) {
+    pub(crate) fn child_line(&self, stream: Stream, line: &[u8]) {
         self.tee(stream, Message::ChildLine(line), LogPriority::Normal);
     }
 
@@ -664,8 +702,11 @@ impl ConsoleSession {
         self.emit_tag(Tag::Install, msg);
     }
 
-    pub fn deps_msg(&self, msg: &str) {
-        self.emit_tag(Tag::Deps, msg);
+    /// Deps owns stdout for its report and requires checked delivery, so
+    /// this is its only printer.
+    pub(crate) fn try_deps_msg(&self, msg: &str) -> io::Result<()> {
+        let text = Message::Tagged(Tag::Deps, msg).frame();
+        self.write_data_record(text.strip_suffix(b"\n").unwrap_or(&text))
     }
 
     pub fn wc_msg(&self, msg: &str) {
@@ -990,15 +1031,15 @@ mod count_tests {
         assert_eq!(super::tag_prefix("[dry-run]"), "[dry-run] ");
         assert_eq!(
             super::Message::Tagged(super::Tag::Lock, "a\nb").frame(),
-            "[lock]    a\n[lock]    b\n"
+            b"[lock]    a\n[lock]    b\n"
         );
         assert_eq!(
             super::Message::Tagged(super::Tag::Sidecar, "a\nb").frame(),
-            "[sidecar] a\n[sidecar] b\n"
+            b"[sidecar] a\n[sidecar] b\n"
         );
         assert_eq!(
             super::Message::Tagged(super::Tag::Error, "").frame(),
-            "[error]\n"
+            b"[error]\n"
         );
     }
 }
@@ -1203,7 +1244,6 @@ mod channel_tests {
                 ConsoleSession::guard_msg,
                 ConsoleSession::litehtml_msg,
                 ConsoleSession::sluggrs_msg,
-                ConsoleSession::deps_msg,
                 ConsoleSession::install_msg,
                 ConsoleSession::wc_msg,
                 ConsoleSession::run_msg,
@@ -1211,14 +1251,15 @@ mod channel_tests {
             ] {
                 printer(&console, "logged action");
             }
+            console.try_deps_msg("logged action").unwrap();
             // Simulate a drawn terminal status line even though stdout is a pipe.
             lock(&console.state.renderer).drawn = true;
-            console.child_line(Stream::Out, "child stdout");
-            console.child_line(Stream::Err, "child stderr");
+            console.child_line(Stream::Out, b"child stdout");
+            console.child_line(Stream::Err, b"child stderr");
             console.test_msg("test footer");
             console.run_msg("tagged one\r\ntagged two");
             console.plain("plain one\r\nplain two");
-            console.child_line(Stream::Out, "child with CR\r");
+            console.child_line(Stream::Out, b"child with CR\r");
             console.sidecar_msg("query provenance");
             console.warn_forced("late bookkeeping");
             {

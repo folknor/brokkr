@@ -83,7 +83,7 @@ pub(crate) fn collect(
         memory: crate::host::memory::collect(),
         drives: collect_drives(paths),
         storage,
-        tools: collect_tools(console, project, project_root, invocation_dir),
+        tools: collect_tools(console, project, invocation_dir),
         datasets: paths.dataset_status(console, project_root, on_miss),
         user_config: collect_user_config(sources),
     }
@@ -630,7 +630,6 @@ const TOOL_PROBE_LIMIT: Duration = Duration::from_secs(3);
 fn collect_tools(
     console: &ConsoleSession,
     project: &Project,
-    project_root: &Path,
     invocation_dir: &Path,
 ) -> Vec<(String, String)> {
     let mut tools: Vec<(String, String)> = crate::cli::tools_in(project)
@@ -642,7 +641,7 @@ fn collect_tools(
         .collect();
     tools.push((
         project.name().to_owned(),
-        read_git_rev(console, project_root),
+        read_git_rev(console, invocation_dir),
     ));
     tools
 }
@@ -701,8 +700,8 @@ fn extract_version(bytes: &[u8]) -> Option<String> {
 }
 
 /// Get the current fixed-width git short rev for the project.
-fn read_git_rev(console: &ConsoleSession, project_root: &Path) -> String {
-    match git::head(console, project_root, ReadDeadline::after(TOOL_PROBE_LIMIT)) {
+fn read_git_rev(console: &ConsoleSession, build_root: &Path) -> String {
+    match git::head(console, build_root, ReadDeadline::after(TOOL_PROBE_LIMIT)) {
         Ok(commit) => commit.short().to_string(),
         Err(DevError::Config(_)) => "no commit".to_owned(),
         Err(DevError::ContractViolation(_)) => "unrecognised revision output".to_owned(),
@@ -751,6 +750,46 @@ mod tests {
     use super::*;
     use crate::host::cpu::{format_ghz, parse_cpuinfo};
     use crate::host::kernel::extract_kernel_version;
+
+    #[test]
+    fn revision_follows_the_checkout_under_a_parent_config()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let console = &ConsoleSession::new();
+        let parent = crate::test_scratch::SCRATCH.dir("env", "nested-revision");
+        let child = parent.join("child");
+        std::fs::create_dir(&child)?;
+        std::fs::write(parent.join("brokkr.toml"), "project = \"brokkr\"\n")?;
+        for (dir, message) in [(&parent, "parent"), (&child, "child")] {
+            for args in [
+                &["init", "--quiet", "--template="][..],
+                &[
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.org",
+                    "commit",
+                    "--allow-empty",
+                    "--no-gpg-sign",
+                    "-m",
+                    message,
+                ],
+            ] {
+                let result = crate::output::child::command_output(
+                    console,
+                    crate::process::spawn::ChildPolicy::plain_command("git")
+                        .args(args)
+                        .current_dir(dir),
+                )?;
+                assert!(result.status.success(), "{result:?}");
+            }
+        }
+        let (project, _, _, _) = crate::config::load_with_sources(console, &parent)?;
+        let tools = collect_tools(console, &project, &child);
+        let revision = read_git_rev(console, &child);
+        assert_ne!(revision, read_git_rev(console, &parent));
+        assert_eq!(tools.last(), Some(&(project.name().to_owned(), revision)));
+        Ok(())
+    }
 
     #[test]
     fn effective_policies_use_the_named_hosts_and_composed_project_values()

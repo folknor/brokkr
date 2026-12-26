@@ -7,8 +7,8 @@ Generates a throwaway workspace under scratch/nextest-lane-smoke.* and drives
 1. green: a passing suite, the sweep's `skip` filter honoured -> exit 0;
 2. red: a failing test -> exit 1;
 3. foreign config gets no vote: a `.config/nextest.toml` whose
-   default-filter would exclude the failing test (and whose retries would
-   mask it) is written into the checkout - brokkr must ignore the file
+   default-filter would exclude the failing test and whose retries would
+   repeat it is written into the checkout - brokkr must ignore the file
    entirely, so the run stays red. This is the load-bearing scenario: the
    engine runs under brokkr's synthesized config, and everything the lane
    runs comes from brokkr.toml;
@@ -33,7 +33,7 @@ import sys
 
 # Importing the shared fixture must not leave a __pycache__ in the checkout.
 sys.dont_write_bytecode = True
-from smoke_fixture import finish, setup
+from smoke_fixture import expected_failure, finish, setup
 
 FILES = {
     # `crate-type = ["rlib", ...]` on purpose: cargo then reports the lib
@@ -121,14 +121,31 @@ FAILING_TEST = """\
 mod red {
     #[test]
     fn goes_red() {
-        assert_eq!(1, 2, "deliberate failure for the smoke");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("attempts");
+        let mut log = std::fs::OpenOptions::new().append(true).create(true).open(path).unwrap();
+        std::io::Write::write_all(&mut log, b"x").unwrap();
+        panic!("deliberate failure for the smoke");
     }
 }
 """
 
-# A foreign config that, if consulted, would hide the failure twice over:
-# the default-filter deselects the failing test and retries would need it to
-# fail three times. Brokkr must never open this file.
+
+def expect_red():
+    attempts = SMOKE / "attempts"
+    attempts.unlink(missing_ok=True)
+    failed = expected_failure(
+        BROKKR, SMOKE, r"FAIL nx: nsmoke \[[^]]+\]::red::goes_red \(",
+        "deliberate failure for the smoke",
+    )
+    if attempts.is_file() and attempts.read_bytes() == b"x":
+        attempts.unlink()
+        return 0 if failed else 1
+    print("FAIL expected exactly one execution of red::goes_red")
+    return 1
+
+
+# The filter hides the failure. Retries repeat this permanent failure, so
+# expect_red checks the attempt count independently of the verdict.
 FOREIGN_CONFIG = """\
 [profile.default]
 default-filter = "not test(~goes_red)"
@@ -213,22 +230,13 @@ def main() -> int:
     lib = SMOKE / "src/lib.rs"
     green_lib = lib.read_text()
     lib.write_text(green_lib + FAILING_TEST)
-    rc = run_check()
-    if rc != 1:
-        print(f"FAIL red scenario: want exit 1, got {rc}")
-        fail = 1
+    fail |= expect_red()
 
     print("=== foreign .config/nextest.toml gets no vote: still red ===")
     foreign = SMOKE / ".config/nextest.toml"
     foreign.parent.mkdir(parents=True, exist_ok=True)
     foreign.write_text(FOREIGN_CONFIG)
-    rc = run_check()
-    if rc != 1:
-        print(
-            f"FAIL foreign-config scenario: want exit 1, got {rc} - the checkout's "
-            "nextest config influenced a brokkr run"
-        )
-        fail = 1
+    fail |= expect_red()
     shutil.rmtree(foreign.parent)
     lib.write_text(green_lib)
 

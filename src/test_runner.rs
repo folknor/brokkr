@@ -105,6 +105,11 @@ use procgroup::{
     spawn_cargo_process_group, spawn_direct_process_group,
 };
 
+/// The framing view of a child line. Keep the original for presentation.
+pub(crate) fn line_text(line: &[u8]) -> std::borrow::Cow<'_, str> {
+    String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(line))
+}
+
 #[cfg(test)]
 #[path = "test_runner/tests.rs"]
 mod tests;

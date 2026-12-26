@@ -62,6 +62,7 @@ struct ObservedFile {
 struct Stamp {
     dev: u64,
     ino: u64,
+    created: Option<std::time::SystemTime>,
     mode: u32,
     size: u64,
     modified: (i64, i64),
@@ -73,6 +74,7 @@ impl From<&Metadata> for Stamp {
         Self {
             dev: meta.dev(),
             ino: meta.ino(),
+            created: meta.created().ok(),
             mode: meta.mode(),
             size: meta.len(),
             modified: (meta.mtime(), meta.mtime_nsec()),

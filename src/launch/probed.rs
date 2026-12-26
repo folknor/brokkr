@@ -271,7 +271,14 @@ impl Record {
             .ok_or("field 3: invalid executable identity")?;
         let mut env = FullEnv::new();
         let mut field = 4;
-        while let Some(tag) = tokens.next() {
+        loop {
+            let tag = tokens.next().ok_or("missing probe terminator")?;
+            if tag == protocol::PROBE_END {
+                if tokens.next().is_some() {
+                    return Err("data after probe terminator".into());
+                }
+                break;
+            }
             if tag != protocol::ENV {
                 return Err(format!(
                     "field {field}: expected env, got {:?}",
@@ -619,11 +626,16 @@ mod tests {
             digest: [23; 32],
         };
         let bytes = [
-            b"brokkr-launch-probe-v2\0cwd\0/root/\xff\0exe\0target/a\0identity\0".as_slice(),
+            b"brokkr-launch-probe-v3\0cwd\0/root/\xff\0exe\0target/a\0identity\0".as_slice(),
             &identity.encode(),
-            b"\0env\0K\xff=v\xff=2\0env\0EMPTY=\0",
+            b"\0env\0K\xff=v\xff=2\0env\0EMPTY=\0end\0",
         ]
         .concat();
+        for end in 0..bytes.len() {
+            assert!(Record::parse(&bytes[..end]).is_err());
+        }
+        let body = bytes.strip_suffix(b"end\0").unwrap();
+        assert!(Record::parse(&[bytes.as_slice(), b"end\0"].concat()).is_err());
         let record = Record::parse(&bytes).unwrap();
         assert_eq!(
             record.cwd.join(record.exe).as_os_str().as_bytes(),
@@ -655,18 +667,18 @@ mod tests {
             (b"bad\0x\0", "expected env, got \"bad\""),
         ] {
             assert_eq!(
-                Record::parse(&[bytes.as_slice(), invalid].concat()).err(),
+                Record::parse(&[body, invalid].concat()).err(),
                 Some(format!("field 6: {reason}"))
             );
         }
         assert_eq!(
-            Record::parse(b"brokkr-launch-probe-v2\0cwd\0relative\0exe\0a\0")
+            Record::parse(b"brokkr-launch-probe-v3\0cwd\0relative\0exe\0a\0")
                 .err()
                 .as_deref(),
             Some("field 1: cwd must be absolute")
         );
         assert_eq!(
-            Record::parse(b"brokkr-launch-probe-v2\0cwd\0/root\0")
+            Record::parse(b"brokkr-launch-probe-v3\0cwd\0/root\0")
                 .err()
                 .as_deref(),
             Some("field 2: expected exe")
@@ -775,7 +787,7 @@ mod tests {
                     && path == probe.record
                     && source.raw_os_error() == Some(libc::ENOENT)
         ));
-        std::fs::write(&probe.record, b"brokkr-launch-probe-v2\0cwd\0/root\0").unwrap();
+        std::fs::write(&probe.record, b"brokkr-launch-probe-v3\0cwd\0/root\0").unwrap();
         assert!(matches!(finish(), Err(DevError::Refused(reason))
             if reason.contains("unwritten") && reason.contains("field 2: expected exe")));
     }

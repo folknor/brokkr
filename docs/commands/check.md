@@ -349,6 +349,10 @@ On a terminal, one transient status line under the output names what is
 running: the phase, the sweep, the process-isolated test in flight. brokkr
 clears it from under every persistent line and at exit, and never draws it
 when stdout is a pipe or a file, so captured output doesn't change.
+Each redraw fits the tag and message into at most 100 display cells, leaving
+the last column free. Control characters print as `?`. If the terminal
+doesn't report its width, brokkr assumes 80 columns. With only one column it
+skips the status line.
 
 ### Diagnostic lines
 
@@ -641,7 +645,9 @@ workspace-wide gate.
 `brokkr check --audit` explains the check this invocation would run, then
 reports configuration findings. The audit reads the live checkout without
 taking the global lock or creating a run log or history row. It skips all
-check phases, builds and convention content scans.
+check phases, builds and convention content scans. It warns about commas
+in profiling feature lists even when the bench phase would skip a recipe
+(see `brokkr man bench-config`).
 
 Planning can query `cargo metadata --no-deps` and the compiler's target
 information. It reads the Cargo config chain and uses Git status without
@@ -856,8 +862,12 @@ brokkr checks for its backup under `~/.brokkr/repairs`:
   a saved version, so brokkr leaves it alone, fails and prints the backup's
   path
 
-In the last case, reconcile the file by hand, then delete the backup. The
-backup starts with two little-endian 64-bit unsigned lengths, for the
+In the last case, reconcile the file by hand, then delete the backup.
+When the filesystem reports creation time, brokkr includes it in the backup
+name so a new file can reuse the inode number. Backups without that time
+can still cause a refusal after reuse. Only the fixer checks for backups.
+
+The backup starts with two little-endian 64-bit unsigned lengths, for the
 original contents and the resolved path. The path bytes follow, then the
 original contents and the intended output.
 
@@ -1626,6 +1636,6 @@ surfaces, so brokkr lints them separately.
   the first, since with filters dropped lane duplicates are identical runs. A
   sweep and its `doc_only` twin never fold, nor do two sweeps with different
   `build_packages` (see "Invocation selection").
-- `--sweep` applies before that fold, and its labels under a lanes profile
-  are the lane-qualified form, numbered where qualified labels collide
-  (`'a/b/c (2)'`; see `brokkr man sweeps test-lanes`).
+- `--sweep` applies before that fold. Its labels are lane-qualified under a
+  lanes profile, and numbered in any profile where two sweeps share a label
+  (`'all (2)'`, `'a/b/c (2)'`; see `brokkr man sweeps test-lanes`).

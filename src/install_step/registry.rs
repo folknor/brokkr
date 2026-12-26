@@ -34,7 +34,7 @@ pub(super) struct Owner {
     pub fingerprint: String,
 }
 
-/// A directory's identity, recorded for the private container only. It
+/// A directory's identity, used for parent and container checks. It
 /// authenticates a directory brokkr created exclusively under a random name;
 /// it is never ownership evidence for a published artifact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +112,10 @@ pub(super) struct Record {
     /// parent path still names it, since a container missing from a
     /// replaced parent is not gone, only elsewhere.
     pub parent: Option<DirId>,
+    /// A missing destination recreated as a parent. Keep the receipt for
+    /// restoration, but this directory is not the installed artifact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_parent: Option<DirId>,
 }
 
 impl Record {
@@ -122,11 +126,13 @@ impl Record {
             owner,
             pending: None,
             parent: None,
+            created_parent: None,
         }
     }
 
     /// End the transaction with `owner` holding the destination.
     pub(super) fn settle(&mut self, owner: Option<Owner>) {
+        self.created_parent = None;
         self.owner = owner;
         self.pending = None;
         self.parent = None;
@@ -349,6 +355,9 @@ impl Record {
         // checks the container is not the destination before acting.
         if let Some(owner) = &self.owner {
             check_owner("the owner's", owner)?;
+        }
+        if self.created_parent.is_some() && (self.pending.is_some() || self.owner.is_none()) {
+            return Err("a created parent requires a settled owner".into());
         }
         if self.parent.is_some() != self.pending.is_some() {
             return Err("the parent identity and the journal are not recorded together".into());

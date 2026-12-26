@@ -542,6 +542,34 @@ mod tests {
 
     #[cfg(launch_helper)]
     #[test]
+    fn missing_plan_is_one_escaped_line() {
+        let root = crate::test_scratch::SCRATCH.dir("launch", "missing-plan");
+        let helper = root.join("brokkr-launch");
+        write_test_helper(&helper).unwrap();
+        let output = std::process::Command::new(helper)
+            .current_dir(&root)
+            .env_clear()
+            .arg("--plan")
+            // Two- to four-byte characters, then an escaped C1 control, a
+            // surrogate, an overlong form and a cut-off character.
+            .arg(OsStr::from_bytes(
+                b"missing\n\\\xfe\xff\xc3\xb8\xe7\x95\x8c\xf0\x9f\xa6\x80\
+                  \xc2\x9b\xed\xa0\x80\xc0\xaf\xe7\x95",
+            ))
+            .arg("/bin/true")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(127));
+        assert_eq!(
+            output.stderr,
+            b"brokkr-launch: cannot open the plan: missing\\n\\\\\\xfe\\xff\
+              \xc3\xb8\xe7\x95\x8c\xf0\x9f\xa6\x80\
+              \\xc2\\x9b\\xed\\xa0\\x80\\xc0\\xaf\\xe7\\x95 (errno 2)\n"
+        );
+    }
+
+    #[cfg(launch_helper)]
+    #[test]
     fn the_helper_distinguishes_setup_failure_exec_failure_and_program_exit() {
         let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::SCRATCH.dir("launch", "plan-round-trip");

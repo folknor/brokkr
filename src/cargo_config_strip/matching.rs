@@ -246,20 +246,24 @@ pub fn filter_document(
     specs: &[StripSpec],
     file: &str,
 ) -> Result<DocumentEdit, DevError> {
-    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|error| {
+    let doc = toml_edit::Document::parse(text).map_err(|error| {
         DevError::Config(format!("could not parse Cargo config {file}: {error}"))
     })?;
     let mut counts = vec![0; specs.len()];
     let mut has_response_file = false;
-    let mut changed = false;
-    let has_include = doc.contains_key("include");
+    let mut edits = Vec::new();
+    let has_include = doc.as_table().contains_key("include");
 
     let mut tables: Vec<(String, Vec<String>)> = vec![
         ("build".into(), vec!["build".into()]),
         ("host".into(), vec!["host".into()]),
     ];
     for parent in ["host", "target"] {
-        if let Some(table) = doc.get(parent).and_then(toml_edit::Item::as_table_like) {
+        if let Some(table) = doc
+            .as_table()
+            .get(parent)
+            .and_then(toml_edit::Item::as_table_like)
+        {
             for (name, item) in table.iter() {
                 if item.is_table_like() {
                     tables.push((format!("{parent}.{name}"), vec![parent.into(), name.into()]));
@@ -268,7 +272,19 @@ pub fn filter_document(
         }
     }
 
-    for (label, path) in tables {
+    // into_mut resolves the raw formatting but drops source spans. Keep
+    // both: rendering the whole document would normalize unrelated CRLFs.
+    let values = tables.into_iter().filter_map(|(label, path)| {
+        let mut item = doc.as_item();
+        for segment in &path {
+            item = item.as_table_like()?.get(segment)?;
+        }
+        let value = item.as_table_like()?.get("rustflags")?.as_value()?;
+        Some((label, path, value.span()))
+    });
+    let values: Vec<_> = values.collect();
+    let mut doc = doc.into_mut();
+    for (label, path, span) in values {
         let key = format!("{label}.rustflags in {file}");
         let Some(value) = rustflags_value(&mut doc, &path) else {
             continue;
@@ -311,14 +327,26 @@ pub fn filter_document(
             }
             _ => continue,
         };
-        changed |= !edit.removed.is_empty();
+        if !edit.removed.is_empty() {
+            let span = span.ok_or_else(|| DevError::Config(format!("missing span for {key}")))?;
+            *value.decor_mut() = toml_edit::Decor::default();
+            edits.push((span, value.to_string()));
+        }
         for (total, count) in counts.iter_mut().zip(&edit.counts) {
             *total += count;
         }
     }
 
+    edits.sort_by_key(|(span, _)| span.start);
+    let filtered = (!edits.is_empty()).then(|| {
+        let mut result = text.to_owned();
+        for (span, replacement) in edits.into_iter().rev() {
+            result.replace_range(span, &replacement);
+        }
+        result
+    });
     Ok(DocumentEdit {
-        text: changed.then(|| doc.to_string()),
+        text: filtered,
         counts,
         has_include,
         has_response_file,
@@ -408,6 +436,14 @@ rustflags = [
             edit.text.unwrap(),
             "[build]\nrustflags = [ \"-Cx\" ,\"-Cy\" ]\n[target.a]\nrustflags = []\n"
         );
+    }
+
+    #[test]
+    fn edits_preserve_unmatched_crlf_and_outer_decoration() {
+        let other = "[target.'cfg(unix)']\r\nrustflags = [\r\n  '-Cg',\r\n]\r\n";
+        let text = format!("[build]\r\nrustflags = '-Cx -O' # keep\r\n{other}");
+        let edit = filter_document(&text, &[spec("-Cx")], "c").unwrap();
+        assert_eq!(edit.text.unwrap(), text.replace("'-Cx -O'", "\"-O\""));
     }
 
     #[test]
