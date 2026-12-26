@@ -49,7 +49,8 @@ pub struct SweepDecl {
     pub packages: Vec<String>,
     /// Packages to omit from the test invocation, emitted as
     /// `--workspace --exclude <pkg>`. From the `[[check]]` entry's
-    /// `test_exclude_packages`. Test phase only; clippy stays workspace-wide.
+    /// `test_exclude_packages`. Clippy keeps Cargo's default selection
+    /// unless you pass `-p`.
     pub test_exclude_packages: Vec<String>,
     /// Canonical typed selection. Launchers render argv only at the boundary.
     pub filters: LaneFilters,

@@ -255,8 +255,8 @@ shape (`test threaded/default: default selection, unification workspace,
 parallel`) and its `failing command:` beside its diagnostics. The shape's
 package part says what the run selected:
 
-- `-p a -p b` for an override or a one-package selection
-- `N pkgs` for a sweep's own list
+- `-p NAME` for a single package or once per package in an override
+- `N pkgs` for a sweep's own list of two or more packages
 - `workspace -N pkgs` for `test_exclude_packages`
 - `default selection` when no package flag is passed: cargo's default
   members, which is not a claim about the whole workspace
@@ -1508,9 +1508,9 @@ varies is package scope and features, which is what the shape shows.
 
 The shape is `PACKAGE-SCOPE[, FEATURES][, rustflags ...][, TEST-BITS]`:
 
-- **Package scope**: `workspace`, `N pkgs` (a `packages` list, emitted as
-  `-p`), or `workspace -N pkgs` (`test_exclude_packages`; test phase only,
-  since clippy stays workspace-wide).
+- **Package scope**: see [Failures](#failures) for the labels.
+  `test_exclude_packages` affects only tests. Clippy uses Cargo's default
+  members unless you pass `-p` or set `packages`.
 - **Features**: read back out of the request's feature argv, so it can't
   drift from what cargo is handed: `all-features`, `no-default`, `+ffi,live`.
   This is the projection, not the configured list (see "Feature

@@ -161,8 +161,8 @@ pub struct CheckEntry {
     #[serde(default)]
     pub packages: Vec<String>,
     /// Packages to omit from the **test phase** of this sweep, emitted as
-    /// `cargo test --workspace --exclude <pkg>`. Clippy is left workspace-wide
-    /// (unscoped) - only tests are trimmed. For workspace members that can't
+    /// `cargo test --workspace --exclude <pkg>`. Clippy keeps Cargo's default
+    /// selection unless you pass `-p`. For workspace members that can't
     /// link a test binary in this environment (e.g. a crate whose test
     /// executable needs a system library absent on the build host), which
     /// would otherwise fail the whole test phase. Mutually exclusive with

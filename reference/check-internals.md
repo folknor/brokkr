@@ -523,7 +523,7 @@ and watchdog workers, which can wait on journal or filesystem I/O.
 
 ### Deadline precision
 
-Three details decide whether "20 seconds" means 20 seconds:
+These details determine how closely the runner keeps to a deadline:
 
 - **The watchdog wakes on the deadline**, not on a fixed interval. It sleeps
   to the soonest thing it bounds: the oldest in-flight test's ceiling, the
