@@ -189,9 +189,9 @@ impl TargetClass {
     }
 }
 
-/// One member as the phase sees it: its exact package id (artifact
-/// attribution keys on it, never the name) and the production targets the
-/// selection expects.
+/// Use the same exact package ID for selection and artifact attribution.
+/// A dependency can share the member's name and even its version. The
+/// cargos supporting package unification accept metadata IDs as specs.
 #[derive(Debug, Clone)]
 struct MemberPlan {
     name: String,
@@ -339,7 +339,7 @@ fn scan_artifacts(stdout: &str, package_id: &str) -> ArtifactScan {
 fn explain_lost_features(
     console: &ConsoleSession,
     project_root: &Path,
-    package: &str,
+    member: &MemberPlan,
     env: &[(&str, &str)],
     commands: bool,
 ) {
@@ -357,7 +357,7 @@ fn explain_lost_features(
     let unify = package_unification_args();
     let mut scoped: Vec<&str> = base.to_vec();
     scoped.push("-p");
-    scoped.push(package);
+    scoped.push(&member.id);
     scoped.extend(unify.iter().map(String::as_str));
 
     let features_of = |args: &[&str]| -> Option<
@@ -413,9 +413,10 @@ fn explain_lost_features(
         return;
     }
     console.error(&format!(
-        "candidate explanation: {package} resolved alone loses features a sibling \
+        "candidate explanation: {} resolved alone loses features a sibling \
          workspace member enables in the workspace resolve (normal+build graph, \
          default features - approximate) -",
+        member.name
     ));
     for l in lost {
         console.error(&format!("  {l}"));
@@ -431,7 +432,7 @@ fn explain_lost_features(
 /// answer a question about a different build than the one that asked it:
 /// same unification config, same profile, same allows, same package.
 fn member_check_args(
-    package: &str,
+    member: &MemberPlan,
     target_selector: &[String],
     profile: MemberProfile,
     allow_args: &[String],
@@ -448,7 +449,7 @@ fn member_check_args(
         } else {
             crate::build_purpose::Profile::Release
         },
-        packages: vec!["-p".into(), package.to_owned()],
+        packages: vec!["-p".into(), member.id.clone()],
         features: crate::build_purpose::Features::default(),
         unification: Vec::new(),
         targets: target_selector.to_vec(),
@@ -538,7 +539,7 @@ fn probe_missing_bin(
     commands: bool,
 ) -> Result<BinVerdict, DevError> {
     let selector = vec!["--bin".to_owned(), bin.to_owned()];
-    let args = member_check_args(&member.name, &selector, profile, allow_args);
+    let args = member_check_args(member, &selector, profile, allow_args);
     let command = output::CommandLine::cargo(project_root, &args)
         .with_environment(env_refs.iter().map(|&(key, _)| key), &[]);
     cargo_line(console, commands, &command);
@@ -619,7 +620,7 @@ fn check_one_member(
         ));
         return Ok(None);
     }
-    let args = member_check_args(&member.name, &member.selectors(), profile, allow_args);
+    let args = member_check_args(member, &member.selectors(), profile, allow_args);
     let command = output::CommandLine::cargo(project_root, &args)
         .with_environment(env_refs.iter().map(|&(key, _)| key), &[]);
     cargo_line(console, commands, &command);
@@ -665,7 +666,7 @@ fn check_one_member(
                 scan.multi_variant.join(", "),
             ));
         }
-        explain_lost_features(console, project_root, &member.name, env_refs, commands);
+        explain_lost_features(console, project_root, member, env_refs, commands);
         return Ok(None);
     }
 
@@ -1085,6 +1086,19 @@ mod tests {
             member_counts(&plans, 3, 0, MemberProfile::Release),
             "2 of 3 members, 2 libs, 1 bin, release"
         );
+    }
+
+    #[test]
+    fn check_and_probe_select_the_member_even_with_a_namesake_dependency() {
+        let member = MemberPlan {
+            name: "foo".into(),
+            id: "path+file:///workspace/foo#1.2.3".into(),
+            expected: vec![(TargetClass::Bin, "cli".into())],
+        };
+        for targets in [member.selectors(), s(&["--bin", "cli"])] {
+            let args = member_check_args(&member, &targets, MemberProfile::Dev, &[]);
+            assert!(args.windows(2).any(|pair| pair == ["-p", &member.id]));
+        }
     }
 
     #[test]
