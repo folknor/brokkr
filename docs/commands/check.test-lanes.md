@@ -657,6 +657,7 @@ A complete run is green only when all of these hold:
 
 `ignored` and `interrupted` both fail it. Exit codes are unchanged: a fired
 ceiling exits 124, an interrupt 130.
+
 ### Policy coverage
 
 Classification reads the plan: a shape resolution's selection is the union of
@@ -810,6 +811,7 @@ inventory has three degraded states:
 Outside a complete claim, brokkr records preparation failures and the lane
 runs as it always does. A `harness = false` target in a partial profile's
 serial lane is never executed to ask for a listing.
+
 ### Report
 
 On the final reporting path, after the failure verdict and before the `--json`

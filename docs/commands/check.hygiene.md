@@ -770,6 +770,7 @@ capability and refuses at once, naming the holder.
 Run the inner command outside the outer one; for brokkr itself, invoke the
 built `target/debug/brokkr` directly. A brokkr started from inside an
 admitted compile (a proc macro shelling out to cargo) refuses the same way.
+
 ## Refusals
 
 The table lists what the lock, `kill`, `strays` and `guard` refuse, with the text
