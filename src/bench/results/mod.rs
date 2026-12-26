@@ -761,13 +761,27 @@ fn hidden_detail(kind: &str, origin: &store::MarkOrigin) -> String {
     )
 }
 
+/// Imported environment keys can contain newlines. Keep the display on
+/// one line without changing the keys used for pairing.
+fn param_key(key: &str) -> String {
+    let mut shown = String::new();
+    for ch in key.chars() {
+        if ch.is_control() || ch == '\\' {
+            shown.extend(ch.escape_debug());
+        } else {
+            shown.push(ch);
+        }
+    }
+    shown
+}
+
 /// A param's value as the table lists it and the summary prints it: its keys
 /// joined by `,` in bound order.
 pub(crate) fn param_value(param: &store::BoundParam) -> String {
     param
         .values
         .iter()
-        .map(|v| v.key.as_str())
+        .map(|v| param_key(&v.key))
         .collect::<Vec<_>>()
         .join(",")
 }

@@ -620,8 +620,12 @@ fn unpaired_line(
         p.values
             .iter()
             .map(|v| match &v.digest {
-                Some(d) => format!("{}@{}", v.key, d.chars().take(8).collect::<String>()),
-                None => v.key.clone(),
+                Some(d) => format!(
+                    "{}@{}",
+                    super::param_key(&v.key),
+                    d.chars().take(8).collect::<String>()
+                ),
+                None => super::param_key(&v.key),
             })
             .collect::<Vec<_>>()
             .join(",")

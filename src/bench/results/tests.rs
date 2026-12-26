@@ -644,6 +644,26 @@ fn the_single_view_shows_verdicts_children_records_and_the_hotpath_report() {
 }
 
 #[test]
+fn param_keys_stay_on_one_line_in_tables_and_diff_headings() {
+    let path = scratch("multiline_params");
+    let mut a = profiled(1, 'a', 1_000, 12, false);
+    let mut b = profiled(2, 'b', 2_000, 20, false);
+    let key = "A=1\nB=2\t\r";
+    for doc in [&mut a, &mut b] {
+        doc.params
+            .insert("env".into(), param(false, &[(key, None)]));
+    }
+    publish(&path, &[a, b]);
+    let listing = reader(&path).table(&filter()).unwrap();
+    assert_eq!(listing.runs[0].params["env"].values[0].key, key);
+    let table = format_table(&listing.runs, &listing.marks);
+    let (out, _) = compared(&path);
+    let escaped = r"env=A=1\nB=2\t\r";
+    assert_eq!(table.matches(escaped).count(), 2, "{table}");
+    assert_eq!(out.matches(escaped).count(), 2, "{out}");
+}
+
+#[test]
 fn compare_pairs_the_latest_result_per_key_and_names_what_the_key_leaves_out() {
     let path = scratch("compare");
     // A: an older run, then the latest, published out of order.
