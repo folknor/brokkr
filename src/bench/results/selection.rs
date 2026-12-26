@@ -3,9 +3,9 @@
 
 use std::collections::BTreeMap;
 
-use super::{BenchReader, Comparison, StoredRun, bench_name};
+use super::{BenchReader, Comparison, StoredRun};
 use crate::error::DevError;
-use brokkr_bench_store::Selection;
+use brokkr_bench_store::{RunSummary, Selection};
 
 /// What makes two runs under one key like for like. The brokkr version is
 /// not part of it, or a version bump would make every older run another
@@ -31,7 +31,8 @@ pub(super) struct Row {
     pub b: Option<usize>,
     pub collapsed: Option<String>,
     pub pointer: Option<(StoredRun, StoredRun)>,
-    pub opposite: Option<StoredRun>,
+    /// A one-sided run, then the other side's latest of its bench.
+    pub opposite: Option<(RunSummary, RunSummary)>,
 }
 
 fn newest(side: &Side) -> Option<(&Context, &Id)> {
@@ -74,22 +75,20 @@ pub(super) fn select(
     let mut groups: BTreeMap<(String, String), [Side; 2]> = BTreeMap::new();
     let mut latest: [BTreeMap<String, Id>; 2] = Default::default();
     for (side, ids) in [first.uuids, second].into_iter().enumerate() {
-        for uuid in ids {
-            let run = reader.load_one(&uuid, false)?;
-            let name = bench_name(&result.marks, &run).to_owned();
+        reader.summaries(&ids, None, |run| {
+            let name = result.marks.name(&run.bench).to_owned();
             let key = result.marks.comparison_key(&run.pairing_key);
-            let id = (run.doc.started_unix_ms, uuid);
+            let id = (run.started_unix_ms, run.uuid);
             let best = latest[side]
                 .entry(name.clone())
                 .or_insert_with(|| id.clone());
             if id > *best {
                 *best = id.clone();
             }
-            let imported = super::imported(&run.doc);
-            let build = run.doc.build;
+            let build = run.build;
             let context = Context {
-                imported,
-                env: run.doc.conditions.captured_env,
+                imported: brokkr_bench_store::imported(&run.brokkr_version),
+                env: run.captured_env,
                 target: build.target,
                 profile: build.profile,
                 features: build.features,
@@ -105,7 +104,7 @@ pub(super) fn select(
             if id > *head {
                 *head = id;
             }
-        }
+        })?;
     }
     result.total = groups.len();
     for ((name, _), [a, b]) in groups.into_iter().take(limit) {
@@ -114,21 +113,27 @@ pub(super) fn select(
         let right = newest(&b);
         if let Some((_, id)) = left {
             row.a = Some(result.a.len());
-            result.a.push(reader.load_one(&id.1, true)?);
+            result.a.push(reader.whole(&id.1)?);
         }
         if let Some((_, id)) = right {
             row.b = Some(result.b.len());
-            result.b.push(reader.load_one(&id.1, true)?);
+            result.b.push(reader.whole(&id.1)?);
         }
         if let (Some((x, _)), Some((y, _))) = (left, right) {
             row.collapsed = super::compare::collapsed_line(others(&a, x), others(&b, y));
             if x != y
                 && let Some((u, v)) = pointer(&a, &b)
             {
-                row.pointer = Some((reader.load_one(&u.1, true)?, reader.load_one(&v.1, true)?));
+                row.pointer = Some((reader.whole(&u.1)?, reader.whole(&v.1)?));
             }
-        } else if let Some(id) = latest[usize::from(left.is_some())].get(&name) {
-            row.opposite = Some(reader.load_one(&id.1, false)?);
+        } else if let (Some((_, own)), Some(id)) = (
+            left.or(right),
+            latest[usize::from(left.is_some())].get(&name),
+        ) {
+            let mut pair = reader
+                .summarized(&[own.1.clone(), id.1.clone()], None)?
+                .into_iter();
+            row.opposite = pair.next().zip(pair.next());
         }
         result.rows.push(row);
     }

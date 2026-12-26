@@ -23,7 +23,11 @@ fn execute(store: &mut Store, request: Request) -> Result<Answer, StoreError> {
             uuid: document.uuid,
         }),
         Request::Select { filter, at } => Answer::Selected(store.select(&filter, at)?),
-        Request::Run { uuid, children } => Answer::Run(store.run(&uuid, children)?.map(Box::new)),
+        Request::Run { uuid } => Answer::Run(store.run(&uuid)?.map(Box::new)),
+        Request::Summaries { uuids, metric } => {
+            Answer::Summaries(store.summaries(&uuids, metric.as_deref())?)
+        }
+        Request::Plan { id } => Answer::Plan(store.plan(id)?),
         Request::HasRuns { project } => Answer::HasRuns(store.has_runs(&project)?),
         Request::Elsewhere { project, prefix } => {
             Answer::Elsewhere(store.elsewhere(&project, &prefix)?)

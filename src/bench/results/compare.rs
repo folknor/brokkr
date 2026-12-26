@@ -9,7 +9,7 @@
 //!
 //! Each side's stored config is read on its own, under the name that side
 //! was stored as, and an unreadable side is named. Every compared run is
-//! read with its children, so captures diff by stage and occurrence and each
+//! read whole, so captures diff by stage and occurrence and each
 //! child's executable and page-cache preparation are seen whatever the
 //! run's class.
 
@@ -17,10 +17,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::config_snapshot::Snapshot;
 use super::{
-    bench_name, config_diff, ms, params_summary, result_record, result_verdict, result_wall,
-    stored_as, verdict,
+    config_diff, ms, params_summary, result_record, result_verdict, result_wall, stored_as, verdict,
 };
-use brokkr_bench_store::{Build, CaptureOutcome, MarkView, StoredRun};
+use brokkr_bench_store::{Build, CaptureOutcome, MarkView, RunSummary, StoredRun, imported};
 
 fn short(run: &StoredRun) -> String {
     run.doc.uuid.chars().take(8).collect()
@@ -487,9 +486,9 @@ pub(super) fn collapsed_line(
 /// named when it is imported or a shown run is. A pointer, never substituted
 /// for the shown pair.
 fn pointer_line((x, y): &(StoredRun, StoredRun), shown: [&StoredRun; 2]) -> String {
-    let origin = if super::imported(&x.doc) {
+    let origin = if imported(&x.doc.brokkr_version) {
         ", both imported"
-    } else if shown.iter().any(|run| super::imported(&run.doc)) {
+    } else if shown.iter().any(|run| imported(&run.doc.brokkr_version)) {
         ", both script runs"
     } else {
         ""
@@ -522,12 +521,11 @@ fn pointer_line((x, y): &(StoredRun, StoredRun), shown: [&StoredRun; 2]) -> Stri
 /// proof of the cause.
 fn unpaired_line(
     marks: &MarkView,
-    run: &StoredRun,
-    latest: Option<&StoredRun>,
+    pair: Option<&(RunSummary, RunSummary)>,
     other_side: &str,
 ) -> Option<String> {
-    let name = bench_name(marks, run);
-    let latest = latest?;
+    let (run, latest) = pair?;
+    let name = marks.name(&run.bench);
     let (tag, other_tag) = (run.pairing_algorithm(), latest.pairing_algorithm());
     let mut parts = Vec::new();
     let (class, other_class) = (run.pairing_description(), latest.pairing_description());
@@ -543,12 +541,7 @@ fn unpaired_line(
     if tag.is_none() && other_tag.is_none() && run.pairing_key != latest.pairing_key {
         parts.push("opaque historical pairing keys differ".to_owned());
     }
-    let names: BTreeSet<&String> = run
-        .doc
-        .params
-        .keys()
-        .chain(latest.doc.params.keys())
-        .collect();
+    let names: BTreeSet<&String> = run.params.keys().chain(latest.params.keys()).collect();
     let values = |p: &brokkr_bench_store::BoundParam| {
         p.values
             .iter()
@@ -560,7 +553,7 @@ fn unpaired_line(
             .join(",")
     };
     for name in names {
-        match (run.doc.params.get(name), latest.doc.params.get(name)) {
+        match (run.params.get(name), latest.params.get(name)) {
             (Some(_), None) => parts.push(format!("{name} bound here, unbound there")),
             (None, Some(_)) => parts.push(format!("{name} unbound here, bound there")),
             (Some(p), Some(q)) => {
@@ -578,10 +571,11 @@ fn unpaired_line(
     if parts.is_empty() && tag == other_tag && class == other_class {
         parts.push("equal identity but a different stored key (an inconsistent key)".to_owned());
     }
-    let stored = stored_as(marks, latest).map_or_else(String::new, |s| format!(" (stored as {s})"));
+    let stored =
+        stored_as(marks, &latest.bench).map_or_else(String::new, |s| format!(" (stored as {s})"));
     Some(format!(
         "  latest {name} run on {other_side}, {}{stored}: {}",
-        short(latest),
+        crate::uuid::short_uuid(&latest.uuid),
         parts.join("; ")
     ))
 }
@@ -590,7 +584,8 @@ fn unpaired_line(
 /// either differ from the name the row shows: their configs, and so the
 /// annotations and config paths, are read under the stored names.
 fn stored_line(marks: &MarkView, a: Option<&StoredRun>, b: Option<&StoredRun>) -> Option<String> {
-    let renamed = |run: Option<&StoredRun>| run.is_some_and(|r| stored_as(marks, r).is_some());
+    let renamed =
+        |run: Option<&StoredRun>| run.is_some_and(|r| stored_as(marks, &r.doc.bench).is_some());
     if !renamed(a) && !renamed(b) {
         return None;
     }
@@ -605,7 +600,7 @@ fn stored_line(marks: &MarkView, a: Option<&StoredRun>, b: Option<&StoredRun>) -
 /// `--hidden` does a selection hold such a run.
 fn hidden_lines(marks: &MarkView, run: Option<&StoredRun>, side: &str) -> Vec<String> {
     run.map(|run| {
-        super::hidden_by(marks, run)
+        super::hidden_by(marks, &run.doc.uuid, &run.doc.bench)
             .into_iter()
             .map(|(kind, origin)| {
                 format!(
@@ -662,8 +657,8 @@ pub(crate) fn format_compare(
         // Every key came from a run on some side.
         let Some(any) = x.or(y) else { continue };
         table.push([
-            bench_name(marks, any).to_owned(),
-            params_summary(any),
+            marks.name(&any.doc.bench).to_owned(),
+            params_summary(&any.doc.params),
             wall(x),
             wall(y),
             change(x.and_then(result_wall), y.and_then(result_wall)),
@@ -748,8 +743,8 @@ pub(crate) fn format_compare(
                 };
                 let heading = format!(
                     "{} {} - {commit_a} vs {commit_b}",
-                    bench_name(marks, x),
-                    params_summary(x)
+                    marks.name(&x.doc.bench),
+                    params_summary(&x.doc.params)
                 );
                 if let (Some(ha), Some(hb)) = (parse(x), parse(y))
                     && let Some(diff) = crate::hotpath_fmt::format_hotpath_diff(&ha, &hb, top)
@@ -764,8 +759,8 @@ pub(crate) fn format_compare(
                 );
                 lines.extend(unmatched);
             }
-            (Some(x), None) => lines.extend(unpaired_line(marks, x, row.opposite.as_ref(), "B")),
-            (None, Some(y)) => lines.extend(unpaired_line(marks, y, row.opposite.as_ref(), "A")),
+            (Some(_), None) => lines.extend(unpaired_line(marks, row.opposite.as_ref(), "B")),
+            (None, Some(_)) => lines.extend(unpaired_line(marks, row.opposite.as_ref(), "A")),
             (None, None) => {}
         }
         for line in lines {

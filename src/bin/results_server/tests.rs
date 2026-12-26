@@ -350,25 +350,17 @@ fn publication_replay_conflict_and_reads_answer_over_http() {
         }})
     );
 
-    let run = post(
-        server.addr,
-        &wire::Request::Run {
-            uuid: UUID.into(),
-            children: false,
-        },
-    );
+    let run = post(server.addr, &wire::Request::Run { uuid: UUID.into() });
     let answer: wire::Answer = serde_json::from_slice(&run.body).unwrap();
     let wire::Answer::Run(Some(stored)) = answer else {
         panic!("not a run: {answer:?}");
     };
     assert_eq!(stored.doc, doc);
-    assert!(!stored.children_loaded);
 
     let missing = post(
         server.addr,
         &wire::Request::Run {
             uuid: "1".repeat(32),
-            children: true,
         },
     );
     assert_eq!(missing.json(), serde_json::json!({"run": null}));

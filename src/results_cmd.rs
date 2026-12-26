@@ -6,7 +6,7 @@
 
 use crate::output::ConsoleSession;
 
-use crate::bench::results::{BenchReader, Lookup};
+use crate::bench::results::{BenchReader, Found, Lookup};
 use crate::config::DevConfig;
 use crate::error::DevError;
 use crate::request::{ResultsQuery, ResultsView, require_prefix};
@@ -105,8 +105,7 @@ fn show_invocation(
     match bench {
         Some(bench) => console.try_data_stdout(&crate::bench::results::format_rounds(
             prefix,
-            &bench.invocation(prefix)?,
-            metric,
+            &bench.invocation(prefix, metric)?,
         ))?,
         None => console.try_data_stdout(&format!(
             "no --rounds invocation of this project starts with {prefix}"
@@ -141,28 +140,29 @@ fn show_table(
 /// A uuid lookup: one run's block when the prefix named exactly one run,
 /// the table otherwise.
 fn show_uuid(console: &ConsoleSession, lookup: &Lookup, top: usize) -> Result<(), DevError> {
-    if !lookup.runs.is_empty() {
-        if lookup.runs.len() == 1 && lookup.candidates == 1 {
+    let shown = match &lookup.found {
+        Found::One(run) => {
             console.try_data_stdout(&crate::bench::results::format_single(
-                &lookup.runs[0],
+                run,
                 &lookup.marks,
                 top,
             ))?;
-        } else {
-            console.try_data_stdout(&crate::bench::results::format_table(
-                &lookup.runs,
-                &lookup.marks,
-            ))?;
+            true
         }
-    }
+        Found::Listed(runs) if !runs.is_empty() => {
+            console.try_data_stdout(&crate::bench::results::format_table(runs, &lookup.marks))?;
+            true
+        }
+        Found::Listed(_) => false,
+    };
     if lookup.omitted > 0 {
-        let more = if lookup.runs.is_empty() { "" } else { " more" };
+        let more = if shown { " more" } else { "" };
         console.result_msg(&format!(
             "{}{more} matching script-bench run(s) not shown - raise --limit",
             lookup.omitted
         ));
     }
-    let found = !lookup.runs.is_empty() || lookup.omitted > 0;
+    let found = shown || lookup.omitted > 0;
     if !found && lookup.elsewhere.is_empty() {
         console.result_msg("no matching results");
     }

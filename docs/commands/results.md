@@ -34,10 +34,10 @@ brokkr retries a request that may succeed on a repeat, with a short growing
 pause. Each request has up to six attempts in a shared 20s window.
 Each attempt gets the time left in that window.
 
-For a table, brokkr selects the runs, then requests a summary for each row.
-When a summary has a result and its pairing key cannot establish that the
-result times the whole iteration block, brokkr requests the run again with
-its children to read the result's wall time.
+For a table, a comparison or an invocation, brokkr selects the runs, then
+requests their summaries, many in one request. A summary has what a row
+shows and none of a run's samples, records or stored config. brokkr reads a
+run whole only to show it in full or to compare it.
 
 Report data goes to stdout. Notices such as omitted matches go to stderr.
 
@@ -291,7 +291,7 @@ rather than splitting it:
 - **`config differs:`**: the dotted paths of the stored config added (`+`),
   removed (`-`) or changed, at most six, then counted. A config that reads
   as neither TOML nor JSON is named by digest. The stored config is what the
-  run was made from (`brokkr man bench`, What a run stores), so a moved
+  run was made from (`brokkr man bench`, Stored runs), so a moved
   setting shows as `config.PATH`, an edited script as `script.source` and a
   moved project root as `run.project_root`.
 - **`annotations:`**: how the bench's `description`, `version`, `date` and
@@ -328,7 +328,7 @@ rather than splitting it:
   captured variables. The same numbers mean something different across a
   governor change, and a comparison that hides that is worse than none. A
   `host:` line also names, from each side's result iteration (`brokkr man
-  bench`, What a run stores), where its starting `Dirty` and `Writeback`
+  bench`, Stored runs), where its starting `Dirty` and `Writeback`
   differ and where its gap from the cell before it differs: the
   predecessor, the elapsed time, and what the device wrote and discarded in
   the gap. The comparison shows differing gauges in KiB and elapsed times

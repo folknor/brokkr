@@ -8,6 +8,7 @@ use super::document::{
     CachePreparation, Child, Evidence, Executable, ExecutableIdentity, HostTrace, HotpathCapture,
     Iteration, Record, RunDocument, Sample, StderrCapture, StderrTail,
 };
+use super::schedule::{Placed, Schedule};
 
 /// A count or index in SQLite's integer domain.
 fn int(value: usize) -> i64 {
@@ -38,6 +39,22 @@ fn insert_config(tx: &Connection, text: &str) -> Result<String, StoreError> {
         )));
     }
     Ok(digest)
+}
+
+/// Store a schedule's plan once per text: the plan's row id, and what the
+/// run's own column keeps of the schedule.
+fn insert_schedule(tx: &Connection, schedule: &Schedule) -> Result<(i64, String), StoreError> {
+    let text = serde_json::to_string(&schedule.plan)?;
+    tx.execute("INSERT OR IGNORE INTO plans (text) VALUES (?1)", [&text])?;
+    let plan = tx.query_row("SELECT id FROM plans WHERE text = ?1", [&text], |row| {
+        row.get(0)
+    })?;
+    let placed = Placed {
+        invocation: schedule.invocation.clone(),
+        slot: schedule.slot,
+        phase: schedule.phase,
+    };
+    Ok((plan, serde_json::to_string(&placed)?))
 }
 
 /// Insert the whole document; returns the run's row id.
@@ -80,11 +97,12 @@ fn insert_run(tx: &Connection, doc: &RunDocument, config_digest: &str) -> Result
         .as_ref()
         .map(serde_json::to_string)
         .transpose()?;
-    let schedule = doc
+    let (plan, schedule) = doc
         .schedule
         .as_ref()
-        .map(serde_json::to_string)
-        .transpose()?;
+        .map(|schedule| insert_schedule(tx, schedule))
+        .transpose()?
+        .unzip();
     let invocation = doc.schedule.as_ref().map(|s| s.invocation.as_str());
     tx.execute(
         "INSERT INTO runs (
@@ -93,10 +111,11 @@ fn insert_run(tx: &Connection, doc: &RunDocument, config_digest: &str) -> Result
             captured_env, target, profile, features, default_features, resolved_bin,
             resolved_features, artifact, config_digest, iterations_requested, outcome,
             failure, best_iteration, pairing_key, measurement, alloc, lfs_pointers,
-            lockfile, previous_command, fstrim_timer_unix_ms, schedule, invocation, rustflags
+            lockfile, previous_command, fstrim_timer_unix_ms, schedule, invocation, rustflags,
+            plan
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
                    ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31,
-                   ?32, ?33, ?34, ?35, ?36, ?37, ?38)",
+                   ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39)",
         params![
             doc.uuid,
             doc.format,
@@ -136,6 +155,7 @@ fn insert_run(tx: &Connection, doc: &RunDocument, config_digest: &str) -> Result
             schedule,
             invocation,
             rustflags,
+            plan,
         ],
     )?;
     Ok(tx.last_insert_rowid())

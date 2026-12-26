@@ -2,8 +2,8 @@
 //!
 //! [`MIGRATIONS`] owns the schema: step N takes `user_version` N to N + 1,
 //! and a step once shipped never changes, since every store and the results
-//! server replay the same chain. A new column or table is a new step. The
-//! golden test in `tests.rs` fails when a shipped step's product changes.
+//! server replay the same chain. A new column or table is a new step. A
+//! test in `lib.rs` fails when a shipped step's text changes.
 
 use std::path::Path;
 
@@ -401,9 +401,33 @@ ALTER TABLE children ADD COLUMN cpu_tick_hz INTEGER
     CHECK (cpu_tick_hz BETWEEN 1 AND 4294967295);
 ";
 
+/// Version 17: a plan stored once. Every run of a `--rounds` invocation held
+/// the whole plan in `schedule`; each distinct text moves to `plans` and the
+/// run refers to it, its `schedule` keeping `{invocation, slot, phase}`. The
+/// text moves as it was, the build list of a run stored before builds were
+/// per cell included, since the reader owns every shape a plan was stored in:
+/// every published run reads back as the document it was. A row no publication
+/// made may hold no plan object, and is left alone rather than failing the
+/// step, so a CHECK cannot tie `plan` to `schedule`.
+const V17: &str = "
+CREATE TABLE plans (
+    id   INTEGER PRIMARY KEY,
+    text TEXT NOT NULL UNIQUE CHECK (json_type(text) = 'object')
+) STRICT;
+ALTER TABLE runs ADD COLUMN plan INTEGER REFERENCES plans(id);
+INSERT INTO plans (text)
+    SELECT json_extract(schedule, '$.plan') FROM runs
+    WHERE json_type(schedule, '$.plan') = 'object'
+    GROUP BY json_extract(schedule, '$.plan') ORDER BY min(id);
+UPDATE runs SET
+    plan = (SELECT p.id FROM plans p WHERE p.text = json_extract(runs.schedule, '$.plan')),
+    schedule = json_remove(schedule, '$.plan')
+    WHERE json_type(schedule, '$.plan') = 'object';
+";
+
 /// The chain. Shipped steps are frozen; append only.
 pub(super) const MIGRATIONS: &[&str] = &[
-    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16,
+    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17,
 ];
 
 fn schema() -> Schema {

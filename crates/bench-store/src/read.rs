@@ -14,12 +14,13 @@ use super::document::{
     StderrCapture, StderrTail,
 };
 use super::list::StoredRun;
+use super::schedule::Plan;
 
-fn unreadable(what: &str) -> StoreError {
+pub(super) fn unreadable(what: &str) -> StoreError {
     StoreError::Failed(format!("stored {what} does not read back"))
 }
 
-fn json<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, StoreError> {
+pub(super) fn json<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, StoreError> {
     Ok(serde_json::from_str(text)?)
 }
 
@@ -29,41 +30,35 @@ fn index(value: i64) -> Result<usize, StoreError> {
 
 /// The run stored under `uuid`, or `None`.
 pub(super) fn load(conn: &Connection, uuid: &str) -> Result<Option<RunDocument>, StoreError> {
-    Ok(load_run(conn, uuid, true)?.map(|run| run.doc))
+    Ok(load_run(conn, uuid)?.map(|run| run.doc))
 }
 
-/// The run stored under `uuid` with what the store derived from it, its
-/// children loaded only when `children` is set.
-pub(super) fn load_run(
-    conn: &Connection,
-    uuid: &str,
-    children: bool,
-) -> Result<Option<StoredRun>, StoreError> {
+/// The run stored under `uuid` whole, with what the store derived from it.
+pub(super) fn load_run(conn: &Connection, uuid: &str) -> Result<Option<StoredRun>, StoreError> {
+    let sql = format!(
+        "SELECT r.id, r.format, r.project, r.bench, r.checkout, r.hostname, r.git_commit,
+                r.dirty, r.subject, r.started_unix_ms, r.brokkr_version, r.argv, r.kernel,
+                r.cpu_governor, r.avail_memory_mb, r.captured_env, c.text,
+                r.iterations_requested, r.outcome, r.failure, r.config_digest, r.pairing_key,
+                r.best_iteration, r.measurement, r.alloc, r.previous_command,
+                r.fstrim_timer_unix_ms, r.schedule, p.text, {}
+         FROM runs r JOIN configs c ON c.digest = r.config_digest
+         LEFT JOIN plans p ON p.id = r.plan
+         WHERE r.uuid = ?1",
+        BuildColumns::SQL
+    );
     let Some((run_id, columns, derived)) = conn
-        .query_row(
-            "SELECT r.id, r.format, r.project, r.bench, r.checkout, r.hostname, r.git_commit,
-                    r.dirty, r.subject, r.started_unix_ms, r.brokkr_version, r.argv, r.kernel,
-                    r.cpu_governor, r.avail_memory_mb, r.captured_env, r.target, r.profile,
-                    r.features, r.default_features, r.resolved_bin, r.resolved_features,
-                    r.artifact, c.text, r.iterations_requested, r.outcome, r.failure,
-                    r.config_digest, r.pairing_key, r.best_iteration, r.measurement, r.alloc,
-                    r.lfs_pointers, r.lockfile, r.previous_command, r.fstrim_timer_unix_ms,
-                    r.schedule, r.rustflags
-             FROM runs r JOIN configs c ON c.digest = r.config_digest
-             WHERE r.uuid = ?1",
-            [uuid],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    run_columns(row)?,
-                    (
-                        row.get::<_, String>(27)?,
-                        row.get::<_, String>(28)?,
-                        row.get::<_, Option<i64>>(29)?,
-                    ),
-                ))
-            },
-        )
+        .query_row(&sql, [uuid], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                run_columns(row)?,
+                (
+                    row.get::<_, String>(20)?,
+                    row.get::<_, String>(21)?,
+                    row.get::<_, Option<i64>>(22)?,
+                ),
+            ))
+        })
         .optional()?
     else {
         return Ok(None);
@@ -71,33 +66,23 @@ pub(super) fn load_run(
     let RunColumns {
         mut doc,
         json: cols,
+        build,
     } = columns.ok_or_else(|| unreadable("run outcome"))?;
     doc.uuid = uuid.to_owned();
     doc.measurement = Measurement::from_columns(&cols.measurement, cols.alloc)
         .ok_or_else(|| unreadable("run measurement"))?;
     doc.argv = json(&cols.argv)?;
     doc.conditions.captured_env = json(&cols.captured_env)?;
-    doc.build.features = json(&cols.features)?;
-    doc.build.resolved = match (cols.resolved_bin, cols.resolved_features) {
-        (Some(bin), Some(features)) => Some(ResolvedBuild {
-            bin,
-            features: json(&features)?,
-        }),
-        (None, None) => None,
-        _ => return Err(unreadable("resolved build")),
-    };
-    doc.build.lfs_pointers = cols.lfs_pointers.as_deref().map(json).transpose()?;
-    doc.build.lockfile = cols.lockfile.as_deref().map(json).transpose()?;
+    doc.build = build.decode()?;
     doc.conditions.previous_command = cols.previous_command.as_deref().map(json).transpose()?;
-    doc.build.rustflags = cols.rustflags.as_deref().map(json).transpose()?;
     doc.schedule = cols
         .schedule
         .as_deref()
-        .map(super::schedule::from_stored)
+        .map(|schedule| super::schedule::from_stored(schedule, cols.plan.as_deref()))
         .transpose()
         .map_err(|why| unreadable(&format!("run schedule: {why}")))?;
     doc.params = load_params(conn, run_id)?;
-    doc.iterations = load_iterations(conn, run_id, children)?;
+    doc.iterations = load_iterations(conn, run_id)?;
     let (config_digest, pairing_key, best) = derived;
     let best_iteration = best.map(index).transpose()?;
     // Readers use this index to select evidence directly. The remote
@@ -110,8 +95,75 @@ pub(super) fn load_run(
         config_digest,
         pairing_key,
         best_iteration,
-        children_loaded: children,
     }))
+}
+
+/// The plan `runs.plan` names, or `None`.
+pub(super) fn load_plan(conn: &Connection, id: i64) -> Result<Option<Plan>, StoreError> {
+    conn.query_row("SELECT text FROM plans WHERE id = ?1", [id], |row| {
+        row.get::<_, String>(0)
+    })
+    .optional()?
+    .map(|text| super::schedule::plan_from_stored(&text))
+    .transpose()
+    .map_err(|why| unreadable(&format!("plan: {why}")))
+}
+
+/// A run row's build, shared by the whole read and the summary.
+pub(super) struct BuildColumns {
+    target: Option<String>,
+    profile: String,
+    features: String,
+    default_features: bool,
+    resolved_bin: Option<String>,
+    resolved_features: Option<String>,
+    artifact: Option<String>,
+    lfs_pointers: Option<String>,
+    lockfile: Option<String>,
+    rustflags: Option<String>,
+}
+
+impl BuildColumns {
+    /// The columns of `runs r`, in the order [`Self::read`] takes them.
+    pub(super) const SQL: &str = "r.target, r.profile, r.features, r.default_features, \
+         r.resolved_bin, r.resolved_features, r.artifact, r.lfs_pointers, r.lockfile, r.rustflags";
+
+    /// The columns starting at `first`.
+    pub(super) fn read(row: &Row<'_>, first: usize) -> rusqlite::Result<Self> {
+        Ok(Self {
+            target: row.get(first)?,
+            profile: row.get(first + 1)?,
+            features: row.get(first + 2)?,
+            default_features: row.get(first + 3)?,
+            resolved_bin: row.get(first + 4)?,
+            resolved_features: row.get(first + 5)?,
+            artifact: row.get(first + 6)?,
+            lfs_pointers: row.get(first + 7)?,
+            lockfile: row.get(first + 8)?,
+            rustflags: row.get(first + 9)?,
+        })
+    }
+
+    pub(super) fn decode(self) -> Result<Build, StoreError> {
+        Ok(Build {
+            target: self.target,
+            profile: self.profile,
+            features: json(&self.features)?,
+            default_features: self.default_features,
+            resolved: match (self.resolved_bin, self.resolved_features) {
+                (Some(bin), Some(features)) => Some(ResolvedBuild {
+                    bin,
+                    features: json(&features)?,
+                }),
+                (None, None) => None,
+                _ => return Err(unreadable("resolved build")),
+            },
+            artifact: self.artifact,
+            lfs_pointers: self.lfs_pointers.as_deref().map(json).transpose()?,
+            lockfile: self.lockfile.as_deref().map(json).transpose()?,
+            rustflags: self.rustflags.as_deref().map(json).transpose()?,
+        })
+    }
 }
 
 /// The JSON-encoded and paired columns of a run row, decoded after the row
@@ -119,27 +171,23 @@ pub(super) fn load_run(
 struct RunJson {
     argv: String,
     captured_env: String,
-    features: String,
-    resolved_bin: Option<String>,
-    resolved_features: Option<String>,
     measurement: String,
     alloc: bool,
-    lfs_pointers: Option<String>,
-    lockfile: Option<String>,
     previous_command: Option<String>,
     schedule: Option<String>,
-    rustflags: Option<String>,
+    plan: Option<String>,
 }
 
 struct RunColumns {
     doc: RunDocument,
     json: RunJson,
+    build: BuildColumns,
 }
 
-/// The run row, its JSON columns left for [`load`] to decode; `None` for an
-/// outcome and failure that do not agree.
+/// The run row, its JSON columns left for [`load_run`] to decode; `None` for
+/// an outcome and failure that do not agree.
 fn run_columns(row: &Row<'_>) -> rusqlite::Result<Option<RunColumns>> {
-    let Some(outcome) = RunOutcome::from_columns(&row.get::<_, String>(25)?, row.get(26)?) else {
+    let Some(outcome) = RunOutcome::from_columns(&row.get::<_, String>(18)?, row.get(19)?) else {
         return Ok(None);
     };
     let doc = RunDocument {
@@ -161,23 +209,23 @@ fn run_columns(row: &Row<'_>) -> rusqlite::Result<Option<RunColumns>> {
             avail_memory_mb: row.get(14)?,
             captured_env: BTreeMap::new(),
             previous_command: None,
-            fstrim_timer_unix_ms: row.get(35)?,
+            fstrim_timer_unix_ms: row.get(26)?,
         },
         build: Build {
-            target: row.get(16)?,
-            profile: row.get(17)?,
+            target: None,
+            profile: String::new(),
             features: Vec::new(),
-            default_features: row.get(19)?,
+            default_features: true,
             resolved: None,
-            artifact: row.get(22)?,
+            artifact: None,
             lfs_pointers: None,
             lockfile: None,
             rustflags: None,
         },
         measurement: Measurement::Timing,
         params: BTreeMap::new(),
-        config: row.get(23)?,
-        iterations_requested: row.get(24)?,
+        config: row.get(16)?,
+        iterations_requested: row.get(17)?,
         outcome,
         iterations: Vec::new(),
         schedule: None,
@@ -187,21 +235,20 @@ fn run_columns(row: &Row<'_>) -> rusqlite::Result<Option<RunColumns>> {
         json: RunJson {
             argv: row.get(11)?,
             captured_env: row.get(15)?,
-            features: row.get(18)?,
-            resolved_bin: row.get(20)?,
-            resolved_features: row.get(21)?,
-            measurement: row.get(30)?,
-            alloc: row.get(31)?,
-            lfs_pointers: row.get(32)?,
-            lockfile: row.get(33)?,
-            previous_command: row.get(34)?,
-            schedule: row.get(36)?,
-            rustflags: row.get(37)?,
+            measurement: row.get(23)?,
+            alloc: row.get(24)?,
+            previous_command: row.get(25)?,
+            schedule: row.get(27)?,
+            plan: row.get(28)?,
         },
+        build: BuildColumns::read(row, 29)?,
     }))
 }
 
-fn load_params(conn: &Connection, run_id: i64) -> Result<BTreeMap<String, BoundParam>, StoreError> {
+pub(super) fn load_params(
+    conn: &Connection,
+    run_id: i64,
+) -> Result<BTreeMap<String, BoundParam>, StoreError> {
     let mut params = BTreeMap::new();
     let mut headers =
         conn.prepare_cached("SELECT name, many, from_path FROM run_params WHERE run_id = ?1")?;
@@ -237,11 +284,7 @@ fn load_params(conn: &Connection, run_id: i64) -> Result<BTreeMap<String, BoundP
     Ok(params)
 }
 
-fn load_iterations(
-    conn: &Connection,
-    run_id: i64,
-    children: bool,
-) -> Result<Vec<Iteration>, StoreError> {
+fn load_iterations(conn: &Connection, run_id: i64) -> Result<Vec<Iteration>, StoreError> {
     let mut stmt = conn.prepare_cached(
         "SELECT idx, outcome, verdict, failure, wall_us, record, host, reset FROM iterations
          WHERE run_id = ?1 ORDER BY idx",
@@ -265,7 +308,7 @@ fn load_iterations(
         let ((idx, outcome, verdict, failure), wall_us, record, host, reset) = row?;
         let reset: Option<Reset> = reset.as_deref().map(json).transpose()?;
         let mut host: Option<HostTrace> = host.as_deref().map(json).transpose()?;
-        if children && let Some(host) = &mut host {
+        if let Some(host) = &mut host {
             host.readings = load_readings(conn, run_id, idx)?;
         }
         if index(idx)? != iterations.len() {
@@ -277,11 +320,7 @@ fn load_iterations(
             outcome,
             wall_us,
             record: record.as_deref().map(json).transpose()?,
-            children: if children {
-                load_children(conn, run_id, idx)?
-            } else {
-                Vec::new()
-            },
+            children: load_children(conn, run_id, idx)?,
             host,
             reset,
         });

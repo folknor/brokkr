@@ -527,7 +527,7 @@ pub struct HostTrace {
     /// Whether the release completed: when not, the directory was left to a
     /// later scan, so cleanup I/O may still follow `released`.
     pub release_completed: bool,
-    /// The periodic readings in between, in order; read with children only.
+    /// The periodic readings in between, in order.
     pub readings: Vec<Reading>,
     /// The run's reading budget ran out: periodic readings were dropped.
     pub capped: bool,
@@ -1221,6 +1221,16 @@ pub(super) fn is_lower_hex(text: &str, lengths: &[usize]) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// Whether a run was imported from the retired typed history rather than
+/// made by a script bench. Not part of the pairing key: a comparison names it,
+/// and an older pair it points at always agrees on it.
+pub fn imported(brokkr_version: &str) -> bool {
+    matches!(
+        brokkr_version,
+        "legacy-import (results.db)" | "legacy-import (sidecar.db)"
+    )
+}
+
 impl RunDocument {
     /// Check the current runner's capture policy before publication. Format
     /// 1 also represents runs captured with per-child budgets, so general
@@ -1566,8 +1576,7 @@ impl Iteration {
     }
 
     /// What the iteration is ranked on: its measured child's wall when it
-    /// marked one, else the block's wall. A store summary omits children,
-    /// so callers need the full iteration to use this for a child-ranked run.
+    /// marked one, else the block's wall. A summary carries its result's.
     pub fn result_wall_us(&self) -> Option<i64> {
         match self.measured_child() {
             Some(child) => Some(child.wall_us),

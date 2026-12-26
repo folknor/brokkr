@@ -311,8 +311,6 @@ fn frozen_rustflags() -> crate::Rustflags {
     }
 }
 
-/// The protocol's host trace fixture: an ended predecessor, and each
-/// reading part present and absent. Frozen with the protocol.
 /// A completed `trim-v1` reset, every stage shape but `failed` (which the
 /// stage enum's encoding covers the same way).
 fn frozen_reset() -> crate::Reset {
@@ -336,6 +334,8 @@ fn frozen_reset() -> crate::Reset {
     }
 }
 
+/// The protocol's host trace fixture: an ended predecessor, and each
+/// reading part present and absent. Frozen with the protocol.
 fn frozen_host() -> crate::HostTrace {
     use crate::{Cell, Cursor, Device, DeviceCounters, DeviceLayer, Reading};
     let counters = DeviceCounters {
@@ -467,21 +467,64 @@ fn ack<T>(uuid: &str, outcome: T) -> wire::Acknowledgement<T> {
     }
 }
 
-/// Every request and answer kind, encoded canonically, one per line.
-fn frozen_encoding() -> String {
-    let document = frozen_document();
-    let filter = frozen_filter();
-    let (view, marks) = frozen_marks();
-    let revision = Revision { marks: 3, runs: 7 };
-    let stored = StoredRun {
-        doc: document.clone(),
-        config_digest: "ffeeddccbbaa99887766554433221100".into(),
+/// The protocol's summaries: a failed run that says nothing optional, and a
+/// scheduled result with each metric answer. Frozen with the protocol.
+fn frozen_summaries(document: &RunDocument) -> Vec<crate::RunSummary> {
+    let schedule = document.schedule.as_ref().unwrap();
+    let bare = crate::RunSummary {
+        uuid: "02".repeat(16),
+        project: document.project.clone(),
+        bench: document.bench.clone(),
+        checkout: document.checkout.clone(),
+        hostname: document.hostname.clone(),
+        commit: document.commit.clone(),
+        dirty: true,
+        commit_resolved: None,
+        started_unix_ms: document.started_unix_ms,
+        brokkr_version: document.brokkr_version.clone(),
+        captured_env: BTreeMap::new(),
+        build: document.build.clone(),
+        params: BTreeMap::new(),
+        outcome: RunOutcome::Failed {
+            reason: "exit 2".into(),
+        },
         pairing_key: "[\"bench-pair-v1\"]".into(),
-        best_iteration: Some(0),
-        children_loaded: true,
+        reset: None,
+        result: None,
+        scheduled: None,
     };
-    let borrowed = serde_json::to_string(&wire::publication(&document)).unwrap();
-    let requests = [
+    let metrics = [
+        None,
+        Some(crate::Metric::Missing),
+        Some(crate::Metric::NonNumeric),
+        Some(crate::Metric::Number(u64::MAX.into())),
+    ];
+    let results = metrics.into_iter().map(|metric| crate::RunSummary {
+        commit_resolved: Some(false),
+        captured_env: BTreeMap::from([("A".into(), "1".into())]),
+        params: document.params.clone(),
+        outcome: RunOutcome::Completed,
+        reset: Some(crate::RESET_TRIM_V1.into()),
+        result: Some(crate::RunResult {
+            wall_us: 2_000,
+            verdict: Some(String::new()),
+            metric,
+        }),
+        scheduled: Some(crate::Scheduled {
+            invocation: schedule.invocation.clone(),
+            plan: 5,
+            slot: schedule.slot,
+            phase: schedule.phase,
+        }),
+        ..bare.clone()
+    });
+    std::iter::once(bare.clone()).chain(results).collect()
+}
+
+/// Every request kind.
+fn frozen_requests(document: RunDocument, revision: Revision, mark: &MarkRequest) -> Vec<Request> {
+    let filter = frozen_filter();
+    vec![
         Request::Publish {
             document: Box::new(document),
         },
@@ -492,8 +535,16 @@ fn frozen_encoding() -> String {
         Request::Select { filter, at: None },
         Request::Run {
             uuid: "01".repeat(16),
-            children: true,
         },
+        Request::Summaries {
+            uuids: vec!["01".repeat(16), "02".repeat(16)],
+            metric: None,
+        },
+        Request::Summaries {
+            uuids: vec!["01".repeat(16)],
+            metric: Some("bytes".into()),
+        },
+        Request::Plan { id: 5 },
         Request::HasRuns {
             project: "pbfhogg".into(),
         },
@@ -502,12 +553,29 @@ fn frozen_encoding() -> String {
             prefix: "ab".into(),
         },
         Request::Mark {
-            request: marks[0].clone(),
+            request: mark.clone(),
         },
         Request::Marks {
             project: "pbfhogg".into(),
         },
-    ];
+    ]
+}
+
+/// Every request and answer kind, encoded canonically, one per line.
+fn frozen_encoding() -> String {
+    let document = frozen_document();
+    let (view, marks) = frozen_marks();
+    let revision = Revision { marks: 3, runs: 7 };
+    let stored = StoredRun {
+        doc: document.clone(),
+        config_digest: "ffeeddccbbaa99887766554433221100".into(),
+        pairing_key: "[\"bench-pair-v1\"]".into(),
+        best_iteration: Some(0),
+    };
+    let summaries = frozen_summaries(&document);
+    let plan = document.schedule.as_ref().unwrap().plan.clone();
+    let borrowed = serde_json::to_string(&wire::publication(&document)).unwrap();
+    let requests = frozen_requests(document, revision, &marks[0]);
     assert_eq!(serde_json::to_string(&requests[0]).unwrap(), borrowed);
     let published = |outcome| Answer::Published(ack(&stored.doc.uuid, outcome));
     let marked = |outcome| Answer::Marked(ack(&marks[0].uuid, outcome));
@@ -521,6 +589,9 @@ fn frozen_encoding() -> String {
         }),
         Answer::Run(Some(Box::new(stored))),
         Answer::Run(None),
+        Answer::Summaries(summaries),
+        Answer::Plan(Some(plan)),
+        Answer::Plan(None),
         Answer::HasRuns(true),
         Answer::Elsewhere(vec![("ab".repeat(16), "elivagar".into())]),
         marked(Marked::Applied),
@@ -588,11 +659,11 @@ fn the_shipped_protocol_encodes_as_it_was_frozen() {
          a shipped fingerprint never changes. Encoding:\n{encoding}"
     );
     // Every frozen line decodes back to what made it.
-    for line in encoding.lines().take(8) {
+    for line in encoding.lines().take(11) {
         let request: Request = serde_json::from_str(line).unwrap();
         assert_eq!(serde_json::to_string(&request).unwrap(), line);
     }
-    for line in encoding.lines().skip(8).take(10) {
+    for line in encoding.lines().skip(11).take(13) {
         let answer: Answer = serde_json::from_str(line).unwrap();
         assert_eq!(serde_json::to_string(&answer).unwrap(), line);
     }
@@ -619,7 +690,6 @@ fn the_protocol_refuses_what_it_does_not_define() {
         config_digest: "ffeeddccbbaa99887766554433221100".into(),
         pairing_key: "[\"bench-pair-v1\"]".into(),
         best_iteration: Some(0),
-        children_loaded: true,
     };
     stored.doc.schedule.as_mut().unwrap().phase = crate::Phase::Build { build: 0 };
     let mut run = serde_json::json!({"run": stored});
@@ -668,8 +738,20 @@ fn the_protocol_refuses_what_it_does_not_define() {
 
     refuses::<Request>(r#"{"publish": {"document": null}, "select": {}}"#);
     refuses::<Request>(r#"{"invalidate": {"uuid": "ab"}}"#);
-    refuses::<Request>(r#"{"run": {"uuid": "ab"}}"#);
-    refuses::<Request>(r#"{"run": {"uuid": "ab", "children": true, "deep": true}}"#);
+    refuses::<Request>(r#"{"run": {}}"#);
+    refuses::<Request>(r#"{"run": {"uuid": "ab", "children": true}}"#);
+    refuses::<Request>(r#"{"summaries": {"metric": null}}"#);
+    refuses::<Request>(r#"{"plan": {"id": "5"}}"#);
+    let mut summary = serde_json::to_value(&frozen_summaries(&frozen_document())[4]).unwrap();
+    let answer = |summary: &serde_json::Value| serde_json::json!({"summaries": [summary]});
+    assert!(serde_json::from_value::<Answer>(answer(&summary)).is_ok());
+    for bad in [
+        serde_json::json!({"number": "1"}),
+        serde_json::json!("gone"),
+    ] {
+        summary["result"]["metric"] = bad;
+        refuses::<Answer>(&answer(&summary).to_string());
+    }
     refuses::<Request>(r#"{"select": {"filter": {"project": "p"}}}"#);
     let mark = |mark: &str| {
         format!(
@@ -748,18 +830,40 @@ fn serve_answers_every_store_outcome_with_its_kind() {
         &mut store,
         &Request::Run {
             uuid: document.uuid.clone(),
-            children: true,
         },
     );
     let Answer::Run(Some(run)) = serde_json::from_slice::<Answer>(&run.body).unwrap() else {
         panic!("no run");
     };
-    assert!(run.children_loaded);
     assert_eq!(
         run.doc, document,
         "the document survives the wire both ways"
     );
     assert_eq!(run.best_iteration, Some(0));
+
+    let asked = [document.uuid.clone(), "f".repeat(32), document.uuid.clone()];
+    let ask = |store: &mut Store, uuids: &[String]| {
+        let reply = serve(
+            store,
+            &Request::Summaries {
+                uuids: uuids.to_vec(),
+                metric: None,
+            },
+        );
+        match serde_json::from_slice::<Answer>(&reply.body).unwrap() {
+            Answer::Summaries(runs) => runs,
+            other => panic!("not summaries: {other:?}"),
+        }
+    };
+    let read = ask(&mut store, &asked);
+    assert_eq!(read.len(), 1, "the answer ends at a run not held");
+    assert!(ask(&mut store, &asked[1..]).is_empty());
+    let id = read[0].scheduled.as_ref().unwrap().plan;
+    let plan = serve(&mut store, &Request::Plan { id });
+    assert_eq!(
+        serde_json::from_slice::<Answer>(&plan.body).unwrap(),
+        Answer::Plan(document.schedule.map(|s| s.plan))
+    );
     assert!(!store.in_transaction());
 }
 

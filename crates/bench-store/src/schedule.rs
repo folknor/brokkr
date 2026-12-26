@@ -1,10 +1,14 @@
 //! Where a run sits in a `--rounds` invocation: the plan every run of one
 //! invocation carries whole, and the run's own slot in it.
 //!
-//! The plan is in every run rather than in a record of its own, so one
-//! stored run is enough to name every planned slot that never stored. What a
-//! reader derives from the runs of one invocation (blocked, absent) is not
-//! stored.
+//! The plan is in every run document, so one stored run is enough to name
+//! every planned slot that never stored. A plan has an entry per workload
+//! and an invocation has a run per cell, so the store keeps each distinct
+//! plan text once and a run refers to it: a copy per run would grow with the
+//! square of the workloads. No record says an invocation has one plan. Runs
+//! that disagree are stored, each with its own, and the reader refuses them.
+//! What a reader derives from the runs of one invocation (blocked, absent)
+//! is not stored.
 
 use serde::{Deserialize, Serialize};
 
@@ -86,54 +90,83 @@ impl Plan {
     }
 }
 
-/// Decode a schedule as the store holds it. A run stored before a plan's
-/// builds were per cell holds one build per competitor; that list is checked
-/// against the plan's competitors and slot bound and read as the same row in
-/// every workload. Only stored history takes that shape: the wire and every
-/// new write carry the matrix, and nothing else decodes the legacy one.
-/// The stored-run reader also uses this path when checking a replay.
-pub(crate) fn from_stored(text: &str) -> Result<Schedule, String> {
-    let mut value: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
-    if let Some(plan) = value
-        .get_mut("plan")
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        let flat: Option<Vec<u64>> = plan
-            .get("builds")
-            .and_then(serde_json::Value::as_array)
-            .filter(|items| items.iter().all(serde_json::Value::is_u64))
-            .filter(|items| !items.is_empty())
-            .map(|items| items.iter().filter_map(serde_json::Value::as_u64).collect());
-        if let Some(flat) = flat {
-            let competitors = plan
-                .get("competitors")
-                .and_then(serde_json::Value::as_array)
-                .map_or(0, Vec::len);
-            let workloads = plan
-                .get("workloads")
-                .and_then(serde_json::Value::as_array)
-                .map_or(0, Vec::len);
-            if flat.len() != competitors {
-                return Err(format!(
-                    "{} builds named for {competitors} competitors",
-                    flat.len()
-                ));
-            }
-            if (workloads as u64).saturating_mul(competitors as u64) > MAX_SLOTS {
-                return Err(format!("a plan holds at most {MAX_SLOTS} slots"));
-            }
-            let row = serde_json::Value::from(flat);
-            plan.insert(
-                "builds".into(),
-                serde_json::Value::Array(vec![row; workloads]),
-            );
-        }
+/// The slot and phase of a scheduled run as `runs.schedule` holds them, the
+/// plan taken out: [`write`](super::write) stores that once per text.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Placed {
+    pub(crate) invocation: String,
+    pub(crate) slot: Slot,
+    pub(crate) phase: Phase,
+}
+
+/// Decode a run's schedule from its own column and the plan text it refers
+/// to. Without one the column is read as it stands, so a row the interning
+/// step could not take a plan object out of still reads as it did.
+pub(crate) fn from_stored(schedule: &str, plan: Option<&str>) -> Result<Schedule, String> {
+    let mut value: serde_json::Value = serde_json::from_str(schedule).map_err(|e| e.to_string())?;
+    if let (Some(plan), Some(schedule)) = (plan, value.as_object_mut()) {
+        let plan = serde_json::from_str(plan).map_err(|e| e.to_string())?;
+        schedule.insert("plan".into(), plan);
+    }
+    if let Some(plan) = value.get_mut("plan") {
+        per_cell_builds(plan)?;
     }
     let schedule: Schedule = serde_json::from_value(value).map_err(|e| e.to_string())?;
     // Held to what publication held it to, rounds and the slot bound
     // included, whichever shape it was stored in.
     schedule.validate()?;
     Ok(schedule)
+}
+
+/// Decode a stored plan on its own.
+pub(crate) fn plan_from_stored(text: &str) -> Result<Plan, String> {
+    let mut value: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    per_cell_builds(&mut value)?;
+    let plan: Plan = serde_json::from_value(value).map_err(|e| e.to_string())?;
+    plan.validate()?;
+    Ok(plan)
+}
+
+/// A plan stored before builds were per cell holds one build per competitor;
+/// that list is checked against the plan's competitors and slot bound and
+/// read as the same row in every workload. Only stored history takes that
+/// shape: the wire and every new write carry the matrix, and nothing else
+/// decodes the legacy one. A replay is compared through this path too.
+fn per_cell_builds(plan: &mut serde_json::Value) -> Result<(), String> {
+    let Some(plan) = plan.as_object_mut() else {
+        return Ok(());
+    };
+    let flat: Option<Vec<u64>> = plan
+        .get("builds")
+        .and_then(serde_json::Value::as_array)
+        .filter(|items| items.iter().all(serde_json::Value::is_u64))
+        .filter(|items| !items.is_empty())
+        .map(|items| items.iter().filter_map(serde_json::Value::as_u64).collect());
+    let Some(flat) = flat else {
+        return Ok(());
+    };
+    let len = |field: &str| {
+        plan.get(field)
+            .and_then(serde_json::Value::as_array)
+            .map_or(0, Vec::len)
+    };
+    let (competitors, workloads) = (len("competitors"), len("workloads"));
+    if flat.len() != competitors {
+        return Err(format!(
+            "{} builds named for {competitors} competitors",
+            flat.len()
+        ));
+    }
+    if (workloads as u64).saturating_mul(competitors as u64) > MAX_SLOTS {
+        return Err(format!("a plan holds at most {MAX_SLOTS} slots"));
+    }
+    let row = serde_json::Value::from(flat);
+    plan.insert(
+        "builds".into(),
+        serde_json::Value::Array(vec![row; workloads]),
+    );
+    Ok(())
 }
 
 /// What the competitors differ in. Externally tagged, as the document's
@@ -203,48 +236,55 @@ impl Schedule {
                 self.invocation
             ));
         }
-        let plan = &self.plan;
-        let count = u32::try_from(plan.competitors.len()).map_err(|_| "too many competitors")?;
+        self.plan.validate()?;
+        self.plan.admits(self.slot, self.phase)
+    }
+}
+
+impl Plan {
+    /// Refuse a plan no invocation can have.
+    pub fn validate(&self) -> Result<(), String> {
+        let count = u32::try_from(self.competitors.len()).map_err(|_| "too many competitors")?;
         if count < 2 {
             return Err("a plan has at least two competitors".into());
         }
-        if plan.workloads.is_empty() {
+        if self.workloads.is_empty() {
             return Err("a plan has at least one workload".into());
         }
-        if plan.rounds == 0 || plan.rounds > MAX_ROUNDS {
+        if self.rounds == 0 || self.rounds > MAX_ROUNDS {
             return Err(format!(
                 "a plan has 1 to {MAX_ROUNDS} rounds, not {}",
-                plan.rounds
+                self.rounds
             ));
         }
-        if plan.slots().is_none_or(|n| n > MAX_SLOTS) {
+        if self.slots().is_none_or(|n| n > MAX_SLOTS) {
             return Err(format!(
                 "a plan holds at most {MAX_SLOTS} slots (workloads, competitors and rounds \
                  multiplied)"
             ));
         }
-        if plan.builds.len() != plan.workloads.len() {
+        if self.builds.len() != self.workloads.len() {
             return Err(format!(
                 "builds named for {} workloads of {}",
-                plan.builds.len(),
-                plan.workloads.len()
+                self.builds.len(),
+                self.workloads.len()
             ));
         }
-        if let Some(row) = plan
+        if let Some(row) = self
             .builds
             .iter()
-            .find(|row| row.len() != plan.competitors.len())
+            .find(|row| row.len() != self.competitors.len())
         {
             return Err(format!(
                 "{} builds named for {} competitors",
                 row.len(),
-                plan.competitors.len()
+                self.competitors.len()
             ));
         }
         // Numbered from 0 in the order the cells first need them, workload
         // by workload, competitors in order.
         let mut next = 0u32;
-        for &build in plan.builds.iter().flatten() {
+        for &build in self.builds.iter().flatten() {
             if build > next {
                 return Err(format!(
                     "build {build} is named before build {next}: builds are numbered in the \
@@ -255,15 +295,20 @@ impl Schedule {
                 next += 1;
             }
         }
-        if let Axis::Param { name } = &plan.axis
+        if let Axis::Param { name } = &self.axis
             && name.is_empty()
         {
             return Err("a param axis names no param".into());
         }
-        let slot = self.slot;
+        Ok(())
+    }
+
+    /// Refuse a run this plan, itself valid, has no place for.
+    pub fn admits(&self, slot: Slot, phase: Phase) -> Result<(), String> {
+        let count = u32::try_from(self.competitors.len()).map_err(|_| "too many competitors")?;
         if slot.competitor >= count
-            || usize::try_from(slot.workload).map_or(true, |w| w >= plan.workloads.len())
-            || slot.round >= plan.rounds
+            || usize::try_from(slot.workload).map_or(true, |w| w >= self.workloads.len())
+            || slot.round >= self.rounds
         {
             return Err(format!("slot {slot:?} lies outside the plan"));
         }
@@ -272,8 +317,8 @@ impl Schedule {
                 "slot {slot:?} is not where its round puts that competitor"
             ));
         }
-        if let Phase::Build { build } = self.phase {
-            let first = plan.first_cell_of(build);
+        if let Phase::Build { build } = phase {
+            let first = self.first_cell_of(build);
             if first != Some((slot.workload, slot.competitor)) || slot.round != 0 {
                 return Err(format!(
                     "a build-phase run for build {build} is not attributed to the first slot \
@@ -316,14 +361,25 @@ mod tests {
         };
         let mut text = serde_json::to_value(&legacy).unwrap();
         text["plan"]["builds"] = serde_json::json!([0, 1]);
-        let read = from_stored(&text.to_string()).unwrap();
+        // As the interning step leaves it, and a row it left alone.
+        let mut placed = text.clone();
+        let plan = placed.as_object_mut().unwrap().remove("plan").unwrap();
+        let plan = plan.to_string();
+        let read = from_stored(&placed.to_string(), Some(&plan)).unwrap();
         assert_eq!(read, legacy);
+        assert_eq!(plan_from_stored(&plan).unwrap(), legacy.plan);
+        assert_eq!(from_stored(&text.to_string(), None).unwrap(), legacy);
+        assert!(from_stored(&placed.to_string(), None).is_err());
         text["plan"]["builds"] = serde_json::json!([0]);
-        assert!(
-            from_stored(&text.to_string())
-                .unwrap_err()
-                .contains("1 builds named for 2 competitors")
-        );
+        for refused in [
+            from_stored(&text.to_string(), None).unwrap_err(),
+            plan_from_stored(&text["plan"].to_string()).unwrap_err(),
+        ] {
+            assert!(
+                refused.contains("1 builds named for 2 competitors"),
+                "{refused}"
+            );
+        }
         // The wire takes only the matrix.
         text["plan"]["builds"] = serde_json::json!([0, 1]);
         assert!(serde_json::from_value::<Schedule>(text).is_err());

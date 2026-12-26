@@ -9,12 +9,12 @@
 
 use std::collections::BTreeMap;
 
-use super::{Listing, StoredRun, ms, result_wall, short_commit, timestamp};
-use brokkr_bench_store as store;
+use super::{Invocations, Plans, ms, summary_commit, timestamp};
+use brokkr_bench_store::{self as store, RunSummary};
 
-fn benches(runs: &[&StoredRun], marks: &store::MarkView) -> String {
+fn benches(runs: &[&RunSummary], marks: &store::MarkView) -> String {
     runs.iter()
-        .map(|run| super::display_bench(marks, run))
+        .map(|run| super::display_bench(marks, &run.bench))
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>()
@@ -22,10 +22,10 @@ fn benches(runs: &[&StoredRun], marks: &store::MarkView) -> String {
 }
 
 /// The summary of the invocation `prefix` names, or why there is none.
-pub(crate) fn format_rounds(prefix: &str, listing: &Listing, metric: Option<&str>) -> String {
-    let mut by_invocation: BTreeMap<&str, Vec<&StoredRun>> = BTreeMap::new();
+pub(crate) fn format_rounds(prefix: &str, listing: &Invocations) -> String {
+    let mut by_invocation: BTreeMap<&str, Vec<&RunSummary>> = BTreeMap::new();
     for run in &listing.runs {
-        if let Some(schedule) = &run.doc.schedule {
+        if let Some(schedule) = &run.scheduled {
             by_invocation
                 .entry(schedule.invocation.as_str())
                 .or_default()
@@ -38,11 +38,7 @@ pub(crate) fn format_rounds(prefix: &str, listing: &Listing, metric: Option<&str
             by_invocation.len()
         )];
         for (id, runs) in &by_invocation {
-            let started = runs
-                .iter()
-                .map(|r| r.doc.started_unix_ms)
-                .min()
-                .unwrap_or(0);
+            let started = runs.iter().map(|r| r.started_unix_ms).min().unwrap_or(0);
             lines.push(format!(
                 "  {id}  {}  {}",
                 timestamp(started),
@@ -53,8 +49,10 @@ pub(crate) fn format_rounds(prefix: &str, listing: &Listing, metric: Option<&str
     }
     match by_invocation.into_iter().next() {
         None => format!("no --rounds invocation of this project starts with {prefix}"),
-        Some((id, runs)) => match Cells::of(id, &runs) {
-            Ok(cells) => cells.render(id, &runs, &listing.marks, metric).join("\n"),
+        Some((id, runs)) => match Cells::of(id, listing.plans.as_ref(), &runs) {
+            Ok(cells) => cells
+                .render(id, &runs, &listing.marks, listing.metric.as_deref())
+                .join("\n"),
             Err(why) => format!("invocation {id}: {why}"),
         },
     }
@@ -64,11 +62,11 @@ pub(crate) fn format_rounds(prefix: &str, listing: &Listing, metric: Option<&str
 struct Cells<'r> {
     plan: &'r store::Plan,
     /// By (workload, round, competitor).
-    measured: BTreeMap<(u32, u32, u32), &'r StoredRun>,
-    failed_builds: BTreeMap<u32, &'r StoredRun>,
+    measured: BTreeMap<(u32, u32, u32), &'r RunSummary>,
+    failed_builds: BTreeMap<u32, &'r RunSummary>,
     /// The stored stop: the interrupted run, and the run order it stopped
     /// at, `None` for a stop during the builds, before any cell ran.
-    stopped: Option<(&'r StoredRun, Option<Order>)>,
+    stopped: Option<(&'r RunSummary, Option<Order>)>,
 }
 
 /// A slot's place in the order cells run: workload, round, position.
@@ -76,12 +74,12 @@ type Order = (u32, u32, u32);
 
 /// What one slot holds.
 enum Held<'r> {
-    Run(&'r StoredRun),
+    Run(&'r RunSummary),
     Blocked {
         build: u32,
     },
     /// After the stop a stored interrupted run records.
-    Stopped(&'r StoredRun),
+    Stopped(&'r RunSummary),
     Absent,
 }
 
@@ -93,12 +91,8 @@ fn run_order(slot: store::Slot) -> Order {
 impl<'r> Cells<'r> {
     /// The runs laid out on their plan: refused when they disagree on it or
     /// two claim one slot, since they are then not one invocation's.
-    fn of(id: &str, runs: &[&'r StoredRun]) -> Result<Self, String> {
-        let Some(plan) = runs
-            .first()
-            .and_then(|r| r.doc.schedule.as_ref())
-            .map(|s| &s.plan)
-        else {
+    fn of(id: &str, plans: Option<&'r Plans>, runs: &[&'r RunSummary]) -> Result<Self, String> {
+        let Some(Plans { shown: plan, other }) = plans else {
             return Err(format!("no run of {id} holds a schedule"));
         };
         let mut cells = Self {
@@ -108,18 +102,20 @@ impl<'r> Cells<'r> {
             stopped: None,
         };
         for run in runs {
-            let Some(schedule) = &run.doc.schedule else {
+            let Some(schedule) = &run.scheduled else {
                 continue;
             };
-            if schedule.plan != *plan {
+            if *other == Some(schedule.plan) {
                 return Err(format!(
                     "its runs disagree on the plan (run {} against run {}), so no summary can \
                      trust either",
-                    crate::uuid::short_uuid(&run.doc.uuid),
-                    crate::uuid::short_uuid(&runs[0].doc.uuid)
+                    crate::uuid::short_uuid(&run.uuid),
+                    crate::uuid::short_uuid(&runs[0].uuid)
                 ));
             }
             let slot = schedule.slot;
+            plan.admits(slot, schedule.phase)
+                .map_err(|why| format!("run {}: {why}", crate::uuid::short_uuid(&run.uuid)))?;
             let twice = match schedule.phase {
                 store::Phase::Build { build } => cells.failed_builds.insert(build, run).is_some(),
                 store::Phase::Measure => cells
@@ -130,10 +126,10 @@ impl<'r> Cells<'r> {
             if twice {
                 return Err(format!(
                     "one slot is stored twice (run {}), so the runs are not one invocation's",
-                    crate::uuid::short_uuid(&run.doc.uuid)
+                    crate::uuid::short_uuid(&run.uuid)
                 ));
             }
-            if run.doc.outcome == store::RunOutcome::Interrupted {
+            if run.outcome == store::RunOutcome::Interrupted {
                 let at = match schedule.phase {
                     store::Phase::Build { .. } => None,
                     store::Phase::Measure => Some(run_order(slot)),
@@ -150,7 +146,7 @@ impl<'r> Cells<'r> {
         // Nothing runs after the stop.
         if let Some((stop, at)) = cells.stopped
             && let Some(run) = cells.measured.values().find(|run| {
-                run.doc.schedule.as_ref().is_some_and(|s| match at {
+                run.scheduled.as_ref().is_some_and(|s| match at {
                     None => true,
                     Some(at) => run_order(s.slot) > at,
                 })
@@ -159,8 +155,8 @@ impl<'r> Cells<'r> {
             return Err(format!(
                 "run {} measured a slot after the stop run {} records, so the runs are not one \
                  invocation's",
-                crate::uuid::short_uuid(&run.doc.uuid),
-                crate::uuid::short_uuid(&stop.doc.uuid)
+                crate::uuid::short_uuid(&run.uuid),
+                crate::uuid::short_uuid(&stop.uuid)
             ));
         }
         cells.check_builds()?;
@@ -177,29 +173,29 @@ impl<'r> Cells<'r> {
             return Err(format!(
                 "run {} measured a slot whose build is stored as failed, so the runs are not one \
                  invocation's",
-                crate::uuid::short_uuid(&run.doc.uuid)
+                crate::uuid::short_uuid(&run.uuid)
             ));
         }
-        let mut by_build: BTreeMap<u32, &StoredRun> = BTreeMap::new();
+        let mut by_build: BTreeMap<u32, &RunSummary> = BTreeMap::new();
         for run in self.measured.values() {
             let Some(build) = self.build_of_run(run) else {
                 return Err(format!(
                     "run {} sits outside its plan's builds, so the runs are not one \
                      invocation's",
-                    crate::uuid::short_uuid(&run.doc.uuid)
+                    crate::uuid::short_uuid(&run.uuid)
                 ));
             };
             if let Some(first) = by_build.get(&build) {
-                if first.doc.build != run.doc.build
-                    || first.doc.commit != run.doc.commit
-                    || first.doc.checkout != run.doc.checkout
-                    || first.doc.dirty != run.doc.dirty
+                if first.build != run.build
+                    || first.commit != run.commit
+                    || first.checkout != run.checkout
+                    || first.dirty != run.dirty
                 {
                     return Err(format!(
                         "runs {} and {} both ran build {} but record different builds, so the \
                          runs are not one invocation's",
-                        crate::uuid::short_uuid(&first.doc.uuid),
-                        crate::uuid::short_uuid(&run.doc.uuid),
+                        crate::uuid::short_uuid(&first.uuid),
+                        crate::uuid::short_uuid(&run.uuid),
                         build + 1
                     ));
                 }
@@ -211,14 +207,14 @@ impl<'r> Cells<'r> {
     }
 
     /// The build a stored run's slot runs.
-    fn build_of_run(&self, run: &StoredRun) -> Option<u32> {
-        let slot = run.doc.schedule.as_ref()?.slot;
+    fn build_of_run(&self, run: &RunSummary) -> Option<u32> {
+        let slot = run.scheduled.as_ref()?.slot;
         self.plan.build_of(slot.workload, slot.competitor)
     }
 
     /// Each build's stored record, in build order: its failed build-phase
     /// run, else its first measured cell. A build with neither is absent.
-    fn build_records(&self) -> BTreeMap<u32, &'r StoredRun> {
+    fn build_records(&self) -> BTreeMap<u32, &'r RunSummary> {
         let mut out = self.failed_builds.clone();
         for run in self.measured.values() {
             if let Some(build) = self.build_of_run(run) {
@@ -244,7 +240,7 @@ impl<'r> Cells<'r> {
             let Some(run) = records.get(&build) else {
                 continue;
             };
-            let commit = short_commit(run);
+            let commit = summary_commit(run);
             let number = (build + 1).to_string();
             match commits.iter_mut().find(|(seen, _)| *seen == commit) {
                 Some((_, numbers)) => numbers.push(number),
@@ -277,7 +273,7 @@ impl<'r> Cells<'r> {
         for build in planned {
             match records.get(&build) {
                 Some(run) => {
-                    if let Some(flags) = &run.doc.build.rustflags {
+                    if let Some(flags) = &run.build.rustflags {
                         lines.push(format!(
                             "  build {}: rustflags [{}]",
                             build + 1,
@@ -312,7 +308,6 @@ impl<'r> Cells<'r> {
         let mut unknown = Vec::new();
         for (build, run) in &records {
             let digest = run
-                .doc
                 .build
                 .lockfile
                 .as_ref()
@@ -321,7 +316,7 @@ impl<'r> Cells<'r> {
                 unknown.push((build + 1).to_string());
                 continue;
             };
-            let tree = (run.doc.checkout.as_str(), run.doc.commit.as_str());
+            let tree = (run.checkout.as_str(), run.commit.as_str());
             match reference.get(&tree) {
                 None => {
                     reference.insert(tree, (*build, digest));
@@ -368,22 +363,18 @@ impl<'r> Cells<'r> {
     fn render(
         &self,
         id: &str,
-        runs: &[&StoredRun],
+        runs: &[&RunSummary],
         marks: &store::MarkView,
         metric: Option<&str>,
     ) -> Vec<String> {
         let plan = self.plan;
-        let started = runs
-            .iter()
-            .map(|r| r.doc.started_unix_ms)
-            .min()
-            .unwrap_or(0);
+        let started = runs.iter().map(|r| r.started_unix_ms).min().unwrap_or(0);
         let mut lines = vec![
             format!(
                 "invocation {id}: {} started {} on {}",
                 benches(runs, marks),
                 timestamp(started),
-                runs[0].doc.hostname
+                runs[0].hostname
             ),
             format!(
                 "  {} rounds of {} competitors by {}, {}",
@@ -407,7 +398,7 @@ impl<'r> Cells<'r> {
         }
         self.build_lines(&mut lines);
         for (build, run) in &self.failed_builds {
-            let why = match &run.doc.outcome {
+            let why = match &run.outcome {
                 store::RunOutcome::Failed { reason } => {
                     format!("failed: {reason}; every cell of it is blocked")
                 }
@@ -416,7 +407,7 @@ impl<'r> Cells<'r> {
             lines.push(format!(
                 "  build {} {why} (run {})",
                 build + 1,
-                crate::uuid::short_uuid(&run.doc.uuid)
+                crate::uuid::short_uuid(&run.uuid)
             ));
         }
         lines.push(
@@ -426,7 +417,7 @@ impl<'r> Cells<'r> {
         );
         let hidden = runs
             .iter()
-            .filter(|r| marks.hidden(&r.doc.uuid, &r.doc.bench))
+            .filter(|r| marks.hidden(&r.uuid, &r.bench))
             .count();
         if hidden > 0 {
             lines.push(format!(
@@ -434,7 +425,7 @@ impl<'r> Cells<'r> {
                 crate::output::count(hidden, "run")
             ));
         }
-        if runs.iter().any(|r| r.doc.dirty) {
+        if runs.iter().any(|r| r.dirty) {
             lines.push("  some cells ran a dirty tree".to_owned());
         }
         if let Some(key) = metric {
@@ -455,7 +446,10 @@ impl<'r> Cells<'r> {
             }
             match metric {
                 None => self.workload(w, &mut lines, |run| {
-                    result_wall(run).ok_or_else(|| without_result(run))
+                    run.result
+                        .as_ref()
+                        .map(|result| result.wall_us)
+                        .ok_or_else(|| without_result(run))
                 }),
                 Some(key) => self.workload(w, &mut lines, |run| metric_value(run, key)),
             }
@@ -469,7 +463,7 @@ impl<'r> Cells<'r> {
         &self,
         w: u32,
         lines: &mut Vec<String>,
-        read: impl Fn(&StoredRun) -> Result<T, String>,
+        read: impl Fn(&RunSummary) -> Result<T, String>,
     ) {
         let plan = self.plan;
         let mut values = Vec::with_capacity(plan.competitors.len());
@@ -482,14 +476,14 @@ impl<'r> Cells<'r> {
                     Held::Run(run) => match read(run) {
                         Ok(value) => {
                             // The encoder takes the reset from the document too.
-                            kinds.push((run.pairing_class(), run.doc.reset_procedure()));
+                            kinds.push((run.pairing_class(), run.reset.as_deref()));
                             Some(value)
                         }
                         Err(why) => {
                             gaps.push(format!(
                                 "{competitor} round {}: {why} (run {})",
                                 round + 1,
-                                crate::uuid::short_uuid(&run.doc.uuid)
+                                crate::uuid::short_uuid(&run.uuid)
                             ));
                             None
                         }
@@ -506,7 +500,7 @@ impl<'r> Cells<'r> {
                         gaps.push(format!(
                             "{competitor} round {}: not run, the invocation stopped (run {})",
                             round + 1,
-                            crate::uuid::short_uuid(&run.doc.uuid)
+                            crate::uuid::short_uuid(&run.uuid)
                         ));
                         None
                     }
@@ -542,7 +536,7 @@ impl<'r> Cells<'r> {
     /// whose files or `from` path differ is named, the competing param aside.
     fn inputs(&self, w: u32, lines: &mut Vec<String>) {
         let plan = self.plan;
-        let firsts: Vec<Option<&StoredRun>> = (0..plan.competitors.len())
+        let firsts: Vec<Option<&RunSummary>> = (0..plan.competitors.len())
             .map(|c| {
                 (0..plan.rounds).find_map(|round| match self.held(w, round, c) {
                     Held::Run(run) => Some(run),
@@ -571,19 +565,15 @@ impl<'r> Cells<'r> {
         };
         for (c, other) in firsts.iter().enumerate().skip(b + 1) {
             let Some(other) = other else { continue };
-            let names: std::collections::BTreeSet<&String> = base
-                .doc
-                .params
-                .keys()
-                .chain(other.doc.params.keys())
-                .collect();
+            let names: std::collections::BTreeSet<&String> =
+                base.params.keys().chain(other.params.keys()).collect();
             let differing: Vec<String> = names
                 .into_iter()
                 .filter(|name| {
                     !matches!(&plan.axis, store::Axis::Param { name: axis } if axis == *name)
                 })
                 .filter_map(|name| {
-                    let (ours, theirs) = (base.doc.params.get(name), other.doc.params.get(name));
+                    let (ours, theirs) = (base.params.get(name), other.params.get(name));
                     match (ours, theirs) {
                         (Some(_), None) | (None, Some(_)) => {
                             Some(format!("{name} (bound on one side)"))
@@ -605,28 +595,31 @@ impl<'r> Cells<'r> {
 }
 
 /// Why a stored cell has no result.
-fn without_result(run: &StoredRun) -> String {
-    match &run.doc.outcome {
+fn without_result(run: &RunSummary) -> String {
+    match &run.outcome {
         store::RunOutcome::Failed { reason } => format!("failed: {reason}"),
         store::RunOutcome::Interrupted => "interrupted".to_owned(),
         store::RunOutcome::Completed => "no result".to_owned(),
     }
 }
 
-fn metric_value(run: &StoredRun, key: &str) -> Result<Metric, String> {
-    if run.best_iteration.is_none() {
+fn metric_value(run: &RunSummary, key: &str) -> Result<Metric, String> {
+    let Some(result) = &run.result else {
         return Err(without_result(run));
-    }
-    let value = super::result_record(run)
-        .and_then(|record| record.get("kv")?.get(key))
-        .ok_or_else(|| format!("missing kv.{key}"))?;
-    if let Some(n) = value.as_i64() {
+    };
+    let number = match &result.metric {
+        Some(store::Metric::Number(number)) => number,
+        Some(store::Metric::NonNumeric) => return Err(format!("non-numeric kv.{key}")),
+        Some(store::Metric::Missing) => return Err(format!("missing kv.{key}")),
+        None => return Err(format!("kv.{key} was not read")),
+    };
+    if let Some(n) = number.as_i64() {
         return Ok(Metric::integer(n));
     }
-    if let Some(n) = value.as_u64() {
+    if let Some(n) = number.as_u64() {
         return Ok(Metric::integer(n));
     }
-    value
+    number
         .as_f64()
         .map(Metric::number)
         .ok_or_else(|| format!("non-numeric kv.{key}"))

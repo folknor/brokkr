@@ -97,11 +97,11 @@ uncertainty latch in `src/bench/publication.rs`.
 
 ## The run document
 
-The unit of every write and read is one `RunDocument`: one attempted run,
-whole. Attempted means an identity and a persisted outcome whether or not a
-result came of it. A build that failed, a run interrupted before its first
-iteration and a run whose iterations disagreed are all stored. The
-subsections below describe each part of the document.
+The unit of a publication and of a whole read is one `RunDocument`: one
+attempted run, whole. Attempted means an identity and a persisted outcome
+whether or not a result came of it. A build that failed, a run interrupted
+before its first iteration and a run whose iterations disagreed are all
+stored. The subsections below describe each part of the document.
 
 ### Identity and conditions
 
@@ -242,17 +242,33 @@ Publication refuses:
 - a slot outside the plan, or not at the position its round gives
 - a build-phase run that ran an iteration or completed
 
-The `runs` columns are `schedule` and `invocation`, the latter indexed and
-NULL exactly when `schedule` is (schema step 12). Keeping one invocation's
-runs agreed on the plan, each slot held once, is the writer's job. The
-reader (`brokkr results --invocation`) refuses runs that don't.
+The document holds the plan whole, so one stored run is enough to name
+every slot planned. At rest the store keeps one copy of each plan text in
+`plans`, and a run refers to it (schema step 17). A plan has an entry per
+workload and an invocation a run per cell, so a copy in each run would grow
+with the square of the workload count. Reading a run whole puts the plan
+back, and a replay compares against that.
+
+The `runs` columns are `invocation`, `schedule` and `plan`:
+
+- **`invocation`** is indexed, and NULL exactly when `schedule` is (schema
+  step 12).
+- **`schedule`** holds the invocation, slot and phase as JSON.
+- **`plan`** is the row of `plans`. Every scheduled run a publication wrote
+  has one, and a summary fails without it.
+
+Keeping one invocation's runs agreed on the plan, each slot held once, is
+the writer's job. The store accepts runs that disagree, each with its own
+plan. The reader (`brokkr results --invocation`) refuses them. Runs with one
+`plan` row have one plan. Two rows can still hold two spellings of one plan,
+so a reader that finds two compares the decoded plans.
 
 Protocols before 11 stored `builds` as one index per competitor. A run
 stored that way still reads: its list is checked against the competitors
 and the slot bound, taken as the row of every workload, and the result is
 validated as a published schedule is. The store accepts that shape only
-when it decodes its own `schedule` column: the wire and every new write use
-the matrix.
+when it decodes a plan it stored: the wire and every new write use the
+matrix.
 
 ### Iterations and the host trace
 
@@ -344,9 +360,7 @@ predecessor that would be refused, and doesn't store a trace still refused,
 so no cursor file costs a run its publication.
 
 The `iterations` column `host` holds the trace without its periodic
-readings. Those are `host_readings` rows by ordinal (schema step 11), read
-only with children: a summary's traces keep their device, cursor and
-boundary readings, and have no periodic ones.
+readings. Those are `host_readings` rows by ordinal (schema step 11).
 
 ### The cell cursor
 
@@ -779,14 +793,40 @@ set under one revision without a separate pagination contract.
 
 Every listing is in one total order, newest first by `started_unix_ms` then
 uuid, never by insertion, since a publication may arrive late or be
-replayed from another client. `Store::run` returns a run with what the
-store derived (config digest, pairing key, result iteration), its children
-read only on request.
+replayed from another client.
+
+**Whole runs and summaries.** `Store::run` returns one run's document whole
+with what the store derived (config digest, pairing key, result iteration).
+A view of many runs reads summaries instead. A `RunSummary` is a projection
+of the stored rows and never a document. It holds:
+
+- identity, captured environment, build and params
+- the outcome and the stored pairing key
+- the procedure of the first recorded reset, and for an imported run the
+  first `record.legacy.commit_resolved`
+- for a completed run, its **result**: the wall it is ranked on (its
+  measured child's or its block's), the verdict, and one `record.kv` entry
+  when the read named one
+- for a scheduled run, its invocation, slot, phase and `plan` row
+
+It leaves out the config text and the plan, which many runs share, and all
+evidence. A summary checks only the rows it reads: it fails without its
+result's iteration, while a gap elsewhere fails only the whole read.
+`Store::plan` returns the plan of a `plans` row.
+
+`Store::summaries` takes uuids and answers a leading part of them, in that
+order. It stops at 256 runs, at a uuid the store doesn't hold, and before
+the run that would take the encoded answer past 8 MiB. The first run is
+answered whatever its size, since a verdict or failure reason has no bound
+of its own. A reader asks again from where the answer ended. An empty answer
+means the store doesn't hold the first run asked for. The count bounds the
+runs one request reads, not the time they take. Runs are immutable and the
+uuids come from one selection, so the requests need no pin.
 
 Two runs pair when their stored pairing keys are equal. The algorithm tag is
 inside the key, so rows of two algorithms never match; a reader that needs
-the tag reads it from the key. Comparison reads one immutable run at a time
-through the same local or remote run lookup, including child evidence.
+the tag reads it from the key. Comparison folds the candidates' summaries as
+they arrive and reads whole only the runs it shows.
 
 ## On the wire
 
@@ -820,8 +860,12 @@ in place rather than being buffered to find its tag. The kinds:
   Publication above.
 - `select`: a `RunFilter` and an optional revision to pin it to, answered
   `selected` with a `Selection`.
-- `run`: a uuid and whether to read children, answered with a `StoredRun`
-  or null.
+- `run`: a uuid, answered with a `StoredRun`, always whole, or null.
+- `summaries`: uuids and a `record.kv` name or null, answered with the
+  `RunSummary` of a leading part of them (Reading, above). A result's
+  `metric` is null when no name was given. Otherwise it is `missing`,
+  `non_numeric` or the `number`.
+- `plan`: the `plan` of a scheduled summary, answered with the plan or null.
 - `has_runs` and `elsewhere`: each answered by the variant of its name.
 - `mark`: a `MarkRequest`, answered `marked`. Its uuid is the request id,
   as in Marks above.
@@ -831,15 +875,17 @@ Protocol 17 requires object acknowledgements and rejects extra fields in a
 build phase. It encodes each `RunFilter.params` entry as a pair of a name and
 either a JSON string for a scalar or an ordered array of strings for a
 collection. A scalar and a one-key collection are distinct filters.
+Protocol 18 adds `summaries` and `plan`, and `run` no longer reads a run
+without its children.
 
 The server answers a successful publication with
 `{"published":{"uuid":UUID,"outcome":"stored"}}`, or `already_stored` on
 replay. The `marked` answer uses the same shape with the mark UUID and
 `applied` or `already_applied`.
 
-A run read without children (`children_loaded` false) is a summary. Its
-iterations' children are empty because they weren't read, so it's never a
-document to republish, and a client checks the flag is what it asked for.
+A client checks that a `summaries` answer names the runs it asked for, in
+order and of its project, that a run has a result exactly when it completed,
+and that a result has a metric exactly when the client named one.
 `wire::serve` decodes a body, executes the request on a `Store` and encodes
 the reply.
 
@@ -942,11 +988,11 @@ keeps its cause in the diagnostic.
   200 whose body doesn't decode as the expected answer is final. For a
   `select` with a UUID prefix, brokkr refuses the reply if any UUID falls
   outside that literal prefix, with ASCII case ignored in the prefix.
-- **Table reads** use one summary request per listed run after selection.
-  If the pairing key can't establish that a result uses block wall, brokkr
-  requests the run again with children. The selection gives only UUIDs for
-  the runs, and the summary gives the result index and pairing key without
-  the measured child's wall.
+- **Table, comparison and invocation reads** ask for the summaries of what
+  they selected, up to 256 runs in each request. An invocation read then
+  asks for the plan of its first run, and for each other plan a run refers
+  to until one disagrees. It asks for none when its prefix matched several
+  invocations.
 
 **The remote outbox** stores private files under the per-user data
 directory, beside `bench.db`. Each file begins with the outbox format
@@ -1001,6 +1047,10 @@ write connection before reopening read-only.
 Tables are `STRICT`. The checks that tie an outcome to its result,
 failure and verdict columns are in the schema as well as in validation.
 
-The stored schedule reader expands a flat build list into one row per
-workload. The wire and new writes use the build matrix. Both reads and
-publication replays use the stored-run reader.
+Step 17 is the one step that rewrites rows. It moves each run's plan text to
+`plans` as it was written, without reading what the text means. The stored
+plan reader expands a flat build list into one row per workload, while the
+wire and new writes use the build matrix. Reads and publication replays both
+go through that reader, so every published run reads back and replays as the
+document it was. A row with no plan object to move stays as it was, and only
+a read of that run can fail.

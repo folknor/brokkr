@@ -7,8 +7,7 @@ use std::fmt::Write;
 
 use super::super::evidence::{STDERR_DISPLAY_CHARS, stderr_diagnostic_line};
 use super::{
-    bench_name, hidden_by, hidden_detail, hotpath_report, ms, short_commit, stored_as, timestamp,
-    verdict,
+    hidden_by, hidden_detail, hotpath_report, ms, short_commit, stored_as, timestamp, verdict,
 };
 use brokkr_bench_store::{
     CaptureOutcome, Child, ChildEnding, ExecutableIdentity, IterationOutcome, MarkView,
@@ -91,16 +90,19 @@ fn identity(out: &mut String, run: &StoredRun, marks: &MarkView) {
     field(
         out,
         "bench",
-        &match stored_as(marks, run) {
+        &match stored_as(marks, &doc.bench) {
             Some(stored) => format!(
                 "{} (stored as {stored}; project {})",
-                bench_name(marks, run),
+                marks.name(&doc.bench),
                 doc.project
             ),
             None => format!("{} (project {})", doc.bench, doc.project),
         },
     );
-    for (i, (kind, origin)) in hidden_by(marks, run).into_iter().enumerate() {
+    for (i, (kind, origin)) in hidden_by(marks, &doc.uuid, &doc.bench)
+        .into_iter()
+        .enumerate()
+    {
         field(
             out,
             if i == 0 { "hidden" } else { "" },
@@ -252,7 +254,7 @@ fn context(out: &mut String, run: &StoredRun) {
         &format!("{} {}", doc.brokkr_version, doc.argv.join(" ")),
     );
     // Use the full ID for the sidecar lookup across both stores.
-    if run.children_loaded && doc.iterations.iter().any(|i| !i.children.is_empty()) {
+    if doc.iterations.iter().any(|i| !i.children.is_empty()) {
         field(
             out,
             "sidecar",
@@ -468,10 +470,8 @@ fn iterations(out: &mut String, run: &StoredRun) {
         for line in super::host::iteration_lines(iteration) {
             putln(out, format_args!("  {line}"));
         }
-        if run.children_loaded {
-            for (c, each) in iteration.children.iter().enumerate() {
-                child(out, c, each);
-            }
+        for (c, each) in iteration.children.iter().enumerate() {
+            child(out, c, each);
         }
     }
 }
@@ -502,7 +502,7 @@ fn record(out: &mut String, label: &str, record: &Record, top: usize, reports: &
 }
 
 /// Render one run in full, resolved against `marks`, the marks it was
-/// selected under. Its children must be loaded to be shown.
+/// selected under.
 pub(crate) fn format_single(run: &StoredRun, marks: &MarkView, top: usize) -> String {
     let doc = &run.doc;
     let mut out = String::new();
@@ -533,13 +533,11 @@ pub(crate) fn format_single(run: &StoredRun, marks: &MarkView, top: usize) -> St
     for (label, each) in records {
         record(&mut out, &label, each, top, &mut reports);
     }
-    if run.children_loaded {
-        let shown: Vec<usize> = match run.best_iteration {
-            Some(best) => vec![best],
-            None => (0..doc.iterations.len()).collect(),
-        };
-        captures(&mut reports, run, &shown, top);
-    }
+    let shown: Vec<usize> = match run.best_iteration {
+        Some(best) => vec![best],
+        None => (0..doc.iterations.len()).collect(),
+    };
+    captures(&mut reports, run, &shown, top);
     for report in reports {
         out.push('\n');
         out.push_str(&report);

@@ -15,13 +15,15 @@ use serde::{Deserialize, Serialize};
 use super::document::RunDocument;
 use super::list::{RunFilter, Selection, StoredRun};
 use super::marks::{MarkRequest, Marked, Revision};
+use super::schedule::Plan;
+use super::summary::RunSummary;
 use super::{Published, StoreError};
 
 mod server;
 pub use server::{MAX_REQUEST_BYTES, PATH, Reply, WIRE_SERVER_POLICIES, serve};
 
 /// The protocol both sides speak. A request naming another is refused.
-pub const PROTOCOL_VERSION: u32 = 17;
+pub const PROTOCOL_VERSION: u32 = 18;
 
 /// The header carrying [`PROTOCOL_VERSION`], on every request and on every
 /// answer the server itself writes.
@@ -140,8 +142,16 @@ pub enum Request {
         filter: RunFilter,
         at: Option<Revision>,
     },
-    /// One run with what the store derived, children on request.
-    Run { uuid: String, children: bool },
+    /// One run whole, with what the store derived.
+    Run { uuid: String },
+    /// The summaries of these runs, each with its result's `record.kv` entry
+    /// `metric` unless that is null.
+    Summaries {
+        uuids: Vec<String>,
+        metric: Option<String>,
+    },
+    /// The plan a scheduled summary refers to.
+    Plan { id: i64 },
     /// Whether a project has any run.
     HasRuns { project: String },
     /// Runs of other projects whose uuid starts with `prefix`.
@@ -170,9 +180,11 @@ pub enum Answer {
     #[serde(deserialize_with = "object")]
     Published(Acknowledgement<Published>),
     Selected(Selection),
-    /// `children_loaded` says whether the iterations' children were read; a
-    /// run without them is a summary, never a document to republish.
     Run(Option<Box<StoredRun>>),
+    /// A leading part of the runs asked for, in that order, empty only when
+    /// the store does not hold the first. The client asks again for the rest.
+    Summaries(Vec<RunSummary>),
+    Plan(Option<Plan>),
     HasRuns(bool),
     /// `(uuid, project)`, newest first.
     Elsewhere(Vec<(String, String)>),
@@ -437,4 +449,5 @@ pub(crate) const SHIPPED_PROTOCOLS: &[&str] = &[
     "1cc1d83077df7b214cacff9ce8f63be3",
     // Protocol 17 tightens decoding alone.
     "1cc1d83077df7b214cacff9ce8f63be3",
+    "abc1ffa5a30d80f954bc2dc73d61a958",
 ];

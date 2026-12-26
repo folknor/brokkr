@@ -17,7 +17,6 @@ fn stored(doc: RunDocument) -> StoredRun {
         best_iteration: doc.best_iteration(),
         pairing_key: doc.pairing_key(),
         config_digest: "0".repeat(32),
-        children_loaded: true,
         doc,
     }
 }

@@ -1,10 +1,10 @@
 //! The bench store: every attempted script-bench run, with its iterations,
 //! their children and each child's full sidecar evidence, in one SQLite file.
 //!
-//! This crate depends only on rusqlite, serde, serde_json, xxhash-rust and
-//! the brokkr-policy, brokkr-sqlite and brokkr-cargo-flags crates, so brokkr
-//! and the results server share the same document, validation, migration
-//! chain and transaction. Path resolution, directory creation and credential
+//! This crate depends only on rusqlite, serde, serde_json, toml, xxhash-rust
+//! and the brokkr-policy, brokkr-sqlite and brokkr-cargo-flags crates, so
+//! brokkr and the results server share the same document, validation,
+//! migration chain and transaction. Path resolution, directory creation and credential
 //! redaction stay with the caller.
 //!
 //! Two write kinds, each in one `BEGIN IMMEDIATE` transaction whose request
@@ -33,6 +33,7 @@ mod schema;
 mod sql_codec;
 #[cfg(test)]
 mod store_tests;
+mod summary;
 pub mod wire;
 #[cfg(test)]
 mod wire_tests;
@@ -52,12 +53,13 @@ pub use document::{
     HotpathCapture, Iteration, IterationOutcome, LfsPointer, LockSource, Lockfile, Loss,
     Measurement, PairingClass, ParamValue, Placement, PreviousCommand, RESET_TRIM_V1, Reading,
     Record, Reset, ResetStage, ResolvedBuild, RunDocument, RunOutcome, Rustflags, STDERR_RUN_BYTES,
-    STDERR_TAIL_BYTES, Sample, SidecarCounts, SinkEnd, StderrCapture, StderrTail,
+    STDERR_TAIL_BYTES, Sample, SidecarCounts, SinkEnd, StderrCapture, StderrTail, imported,
 };
 pub use error::StoreError;
 pub use list::{ParamMatch, RunFilter, Selection, StoredRun};
 pub use marks::{Mark, MarkOrigin, MarkRequest, MarkView, Marked, Revision};
 pub use schedule::{Axis, MAX_ROUNDS, MAX_SLOTS, Phase, Plan, Schedule, Slot, position};
+pub use summary::{Metric, RunResult, RunSummary, SUMMARY_RUNS, Scheduled};
 
 brokkr_policy::declare! {
     pub STORE_POLICIES in "crates/bench-store/src/lib.rs" {
@@ -145,10 +147,27 @@ impl Store {
         Ok(schema::open_read_only(path)?.map(|conn| Self { conn }))
     }
 
-    /// The run stored under `uuid` with what the store derived from it,
-    /// its children read only when `children` is set.
-    pub fn run(&self, uuid: &str, children: bool) -> Result<Option<StoredRun>, StoreError> {
-        read::load_run(&self.conn, uuid, children)
+    /// The run stored under `uuid` whole, with what the store derived from
+    /// it.
+    pub fn run(&self, uuid: &str) -> Result<Option<StoredRun>, StoreError> {
+        read::load_run(&self.conn, uuid)
+    }
+
+    /// The summaries of a leading part of `uuids`, in that order, each with
+    /// its result's `record.kv` entry `metric` when one is asked for. The
+    /// read stops at a bound on runs and one on size, and at a uuid the store
+    /// does not hold; it answers none only when that is the first.
+    pub fn summaries(
+        &self,
+        uuids: &[String],
+        metric: Option<&str>,
+    ) -> Result<Vec<RunSummary>, StoreError> {
+        summary::summaries(&self.conn, uuids, metric)
+    }
+
+    /// The plan a [`Scheduled`] run refers to.
+    pub fn plan(&self, id: i64) -> Result<Option<Plan>, StoreError> {
+        read::load_plan(&self.conn, id)
     }
 
     /// The uuids `filter` selects, newest first by start time, then uuid, at
@@ -216,6 +235,7 @@ const SHIPPED_STEPS: &[&str] = &[
     "467eec9e51c35c71d56adf56d732aa97",
     "fc9de35ad223c3a7f68578f09b9d62e3",
     "e11af4a924d7d0f41078d09ec1d86cd5",
+    "40092c04ebfea96475b332656b3a5676",
 ];
 
 #[cfg(test)]

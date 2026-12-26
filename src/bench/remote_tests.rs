@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::super::publication::{Application, Policy};
-use super::super::results::BenchReader;
 use super::super::results::tests::{filter, run};
+use super::super::results::{BenchReader, Found};
 use super::{Client, classify_refusal};
 use crate::config::ResultsServer;
 use brokkr_bench_store::{self as store, wire};
@@ -208,14 +208,14 @@ fn a_run_publishes_and_reads_back_through_the_wire_with_the_protocol_on_every_re
     assert!(reader.has_runs().unwrap());
     let table = reader.table(&filter()).unwrap().runs;
     assert_eq!(
-        table.iter().map(|r| r.doc.uuid.clone()).collect::<Vec<_>>(),
+        table.iter().map(|r| r.uuid.clone()).collect::<Vec<_>>(),
         [documents[1].uuid.clone(), documents[0].uuid.clone()]
     );
-    assert!(table.iter().all(|r| !r.children_loaded));
     let found = reader.lookup(&documents[0].uuid[..], &filter()).unwrap();
-    assert_eq!(found.runs.len(), 1);
-    assert!(found.runs[0].children_loaded);
-    assert_eq!(found.runs[0].doc, documents[0]);
+    let Found::One(whole) = &found.found else {
+        panic!("a full uuid names one run");
+    };
+    assert_eq!(whole.doc, documents[0]);
     let c = reader.compare_sides("a", "b", &filter()).unwrap();
     assert_eq!((c.a.len(), c.b.len()), (1, 1));
 
@@ -550,55 +550,94 @@ fn an_unreachable_server_fails_reads_probes_and_publications_without_uncertainty
 }
 
 #[test]
-fn the_probe_refuses_another_protocol_and_a_run_answer_must_load_what_was_asked() {
+fn the_probe_refuses_another_protocol() {
     let console = &ConsoleSession::new();
     let (server, _) = serve(|_| identity(wire::PROTOCOL_VERSION + 1));
     let error = client(&server).probe(console).unwrap_err().to_string();
     assert!(error.contains("upgrade them together"), "{error}");
+}
 
-    // A server answering a summary where the whole run was asked for.
-    let mut stored = None;
-    let (server, _) = serve(move |seen| {
-        let request: wire::Request = serde_json::from_slice(&seen.body).unwrap();
-        match request {
-            wire::Request::Select { .. } => Reply::Answer(
-                200,
-                serde_json::to_vec(&wire::Answer::Selected(store::Selection {
-                    uuids: vec![run(7, "cat", 'a', 1, 2).uuid],
-                    revision: store::Revision::default(),
-                    marks: store::MarkView::default(),
-                }))
-                .unwrap(),
-            ),
-            wire::Request::Run { .. } => {
-                let run = stored.get_or_insert_with(|| {
-                    let path = crate::test_scratch::SCRATCH
-                        .dir("bench_remote", "summary")
-                        .join("bench.db");
-                    let mut store = super::super::evidence::open_store(&path).unwrap();
-                    store.publish(&run(7, "cat", 'a', 1, 2)).unwrap();
-                    store
-                        .run(&run(7, "cat", 'a', 1, 2).uuid, false)
-                        .unwrap()
-                        .unwrap()
-                });
-                Reply::Answer(
-                    200,
-                    serde_json::to_vec(&wire::Answer::Run(Some(Box::new(run.clone())))).unwrap(),
-                )
+/// An invocation is read in one selection, its summaries and its plan,
+/// whatever its number of cells, and an answer that ends early is asked on
+/// from where it ended.
+#[test]
+fn an_invocation_reads_its_cells_together_and_its_plan_once() {
+    let console = &ConsoleSession::new();
+    let mut origin = backed_by("invocation");
+    let mut kinds = Vec::new();
+    let (server, seen) = serve(move |request| {
+        let mut reply = origin(request);
+        let decoded = serde_json::from_slice::<wire::Request>(&request.body);
+        if let (Ok(wire::Request::Summaries { .. }), Reply::Answer(200, body)) =
+            (decoded, &mut reply)
+        {
+            let wire::Answer::Summaries(mut runs) = serde_json::from_slice(body).unwrap() else {
+                panic!("expected summaries");
+            };
+            kinds.push(runs.len());
+            if kinds.len() == 1 {
+                runs.truncate(2);
             }
-            _ => panic!("unexpected request"),
+            *body = serde_json::to_vec(&wire::Answer::Summaries(runs)).unwrap();
         }
+        reply
     });
-    let reader = BenchReader::remote(client(&server), "pbfhogg");
-    let Err(error) = reader.lookup(&run(7, "cat", 'a', 1, 2).uuid[..], &filter()) else {
-        panic!("a summary answering a whole-run read must be refused");
-    };
-    let error = error.to_string();
+    let client = client(&server);
+    let invocation = "ab".repeat(16);
+    let documents: Vec<_> = (0..6_u32)
+        .map(|n| {
+            let (competitor, round) = (n % 2, n / 2);
+            let tail = u8::try_from(n).unwrap() + 1;
+            let mut doc = run(tail, "vs", 'a', 1_000 + i64::from(n), 500);
+            doc.schedule = Some(store::Schedule {
+                invocation: invocation.clone(),
+                plan: store::Plan {
+                    axis: store::Axis::Param {
+                        name: "tool".into(),
+                    },
+                    competitors: vec!["pbfhogg".into(), "osmium".into()],
+                    workloads: vec![String::new()],
+                    rounds: 3,
+                    builds: vec![vec![0, 0]],
+                },
+                slot: store::Slot {
+                    workload: 0,
+                    competitor,
+                    round,
+                    position: store::position(competitor, 2, round),
+                },
+                phase: store::Phase::Measure,
+            });
+            doc
+        })
+        .collect();
+    for document in &documents {
+        client.publish(console, document).unwrap();
+    }
+    let before = seen.lock().unwrap().len();
+    let cells = BenchReader::remote(client, "pbfhogg")
+        .invocation("AB", None)
+        .unwrap();
+    let out = super::super::results::format_rounds("AB", &cells);
     assert!(
-        error.contains("children_loaded false, asked true"),
-        "{error}"
+        out.contains("osmium: median 0.500 ms of 3, 3 planned"),
+        "{out}"
     );
+    let asked: Vec<wire::Request> = seen.lock().unwrap()[before..]
+        .iter()
+        .map(|request| serde_json::from_slice(&request.body).unwrap())
+        .collect();
+    let [
+        wire::Request::Select { .. },
+        wire::Request::Summaries { uuids: all, .. },
+        wire::Request::Summaries { uuids: rest, .. },
+        wire::Request::Plan { .. },
+    ] = asked.as_slice()
+    else {
+        panic!("{asked:?}");
+    };
+    assert_eq!(all.len(), 6);
+    assert_eq!(rest, &all[2..]);
 }
 
 #[test]

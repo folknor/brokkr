@@ -6,7 +6,7 @@
 
 use serde_json::{Value, json};
 
-use super::{BenchFilter, BenchReader, bench_name, hidden_by, result_verdict};
+use super::{BenchFilter, BenchReader, Found, hidden_by, result_verdict};
 use crate::error::DevError;
 use brokkr_bench_store::{self as store, ChildEnding, StoredRun};
 
@@ -24,8 +24,8 @@ pub(crate) fn run_json(reader: &BenchReader, prefix: &str) -> Result<String, Dev
         ..BenchFilter::default()
     };
     let lookup = reader.lookup(prefix, &filter)?;
-    match (lookup.candidates, lookup.runs.as_slice()) {
-        (1, [run]) => Ok(serde_json::to_string_pretty(&document(run, &lookup.marks))
+    match (lookup.candidates, &lookup.found) {
+        (_, Found::One(run)) => Ok(serde_json::to_string_pretty(&document(run, &lookup.marks))
             .map_err(|e| DevError::Database(format!("encoding run {}: {e}", run.doc.uuid)))?),
         (0, _) => Err(DevError::Usage(match lookup.elsewhere.first() {
             Some((uuid, project)) => format!(
@@ -42,7 +42,7 @@ pub(crate) fn run_json(reader: &BenchReader, prefix: &str) -> Result<String, Dev
 fn document(run: &StoredRun, marks: &store::MarkView) -> Value {
     let doc = &run.doc;
     let evidence = super::build_evidence(doc);
-    let hidden: Vec<Value> = hidden_by(marks, run)
+    let hidden: Vec<Value> = hidden_by(marks, &doc.uuid, &doc.bench)
         .into_iter()
         .map(|(by, origin)| {
             json!({
@@ -89,7 +89,7 @@ fn document(run: &StoredRun, marks: &store::MarkView) -> Value {
         "version": VERSION,
         "uuid": doc.uuid,
         "project": doc.project,
-        "bench": bench_name(marks, run),
+        "bench": marks.name(&doc.bench),
         "stored_bench": doc.bench,
         "commit": doc.commit,
         "commit_resolved": evidence.commit_resolved,

@@ -8,9 +8,12 @@
 //! in a `Listing`, `Lookup` or `Comparison`. A hidden run is shown with what
 //! hid it, and every run under the name its rename chain resolves to, a
 //! differing stored name disclosed. A remote selection must honor a requested
-//! uuid prefix. A remote run answer must match the requested identity and child
-//! loading, with an in-bounds result index. An elsewhere answer must name
-//! matching runs of other projects.
+//! uuid prefix. A remote run answer must match the requested identity, with
+//! an in-bounds result index. An elsewhere answer must name matching runs of
+//! other projects.
+//!
+//! A run is read whole (`StoredRun`) only where a view shows its evidence.
+//! Every view of many runs reads them as `RunSummary`, several per request.
 //! [`BenchReader::resolve`] is `brokkr sidecar`'s lookup, one run read whole.
 
 mod annotations;
@@ -31,9 +34,11 @@ pub(crate) use rounds::format_rounds;
 pub(crate) use single::{ending as child_ending, format_single};
 pub(crate) use table::format_table;
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::error::DevError;
 use crate::request::require_prefix;
-use brokkr_bench_store::{self as store, RunFilter, StoredRun, wire};
+use brokkr_bench_store::{self as store, RunFilter, RunSummary, StoredRun, wire};
 use brokkr_provenance::SHORT_HASH_LEN;
 
 /// `results`' row filters as they apply to bench runs.
@@ -57,10 +62,28 @@ pub(crate) struct BenchFilter {
 /// default is no runs and no marks.
 #[derive(Default)]
 pub(crate) struct Listing {
-    pub(crate) runs: Vec<StoredRun>,
+    pub(crate) runs: Vec<RunSummary>,
     pub(crate) marks: store::MarkView,
     /// Matching runs past `--limit`.
     pub(crate) omitted: usize,
+}
+
+/// The `--rounds` invocations an id prefix matched, with the metric their
+/// runs were read for: a summary cannot show a number under another name.
+pub(crate) struct Invocations {
+    runs: Vec<RunSummary>,
+    marks: store::MarkView,
+    metric: Option<String>,
+    /// Read only when one invocation matched, since several are only listed.
+    plans: Option<Plans>,
+}
+
+/// What the runs of one invocation say it planned.
+struct Plans {
+    /// The first run's.
+    shown: store::Plan,
+    /// The first plan met that isn't equal to it.
+    other: Option<i64>,
 }
 
 /// Both sides of a comparison, the second pinned to the first's revision,
@@ -92,8 +115,7 @@ enum Backend {
 
 /// What a uuid prefix found among the project's bench runs.
 pub(crate) struct Lookup {
-    /// The matching runs within `--limit`, newest first; children loaded.
-    pub(crate) runs: Vec<StoredRun>,
+    pub(crate) found: Found,
     /// Matching runs past `--limit`.
     pub(crate) omitted: usize,
     /// Every matching run before the filters, for the candidate count.
@@ -104,9 +126,17 @@ pub(crate) struct Lookup {
     pub(crate) marks: store::MarkView,
 }
 
+pub(crate) enum Found {
+    /// The one run the prefix names, whole, when the filters keep it.
+    One(Box<StoredRun>),
+    /// The matching runs within `--limit`, newest first: possibly one or
+    /// none left of several the prefix names.
+    Listed(Vec<RunSummary>),
+}
+
 /// What a uuid prefix names among the project's runs ([`BenchReader::resolve`]).
 pub(crate) enum Resolved {
-    /// Exactly one run, its children loaded.
+    /// Exactly one run, whole.
     One(Box<StoredRun>),
     /// Several runs' uuids, in the store's order.
     Ambiguous(Vec<String>),
@@ -147,26 +177,71 @@ fn check_snapshot(first: &store::Selection, next: &store::Selection) -> Result<(
     Ok(())
 }
 
-fn check_invocation(prefix: &str, runs: &[StoredRun]) -> Result<(), String> {
+fn check_invocation(prefix: &str, runs: &[RunSummary]) -> Result<(), String> {
     let needle = prefix.to_ascii_lowercase();
     for run in runs {
-        let invocation = run.doc.schedule.as_ref().map(|s| s.invocation.as_str());
+        let invocation = run.scheduled.as_ref().map(|s| s.invocation.as_str());
         if !invocation.is_some_and(|id| id.starts_with(needle.as_str())) {
             return Err(format!(
                 "run {} has invocation {invocation:?} outside requested prefix {prefix:?}",
-                run.doc.uuid
+                run.uuid
             ));
         }
     }
     Ok(())
 }
 
-fn check_run_answer(
-    run: &StoredRun,
-    uuid: &str,
+/// Summaries answer a leading part of the runs asked for, in that order. A
+/// completed run has a result and no other does, or a cell would read as
+/// having none, and a result has a metric exactly when one was asked for.
+fn check_summaries(
+    runs: &[RunSummary],
+    asked: &[String],
     project: &str,
-    children: bool,
+    metric: bool,
 ) -> Result<(), String> {
+    if runs.len() > asked.len() {
+        return Err(format!(
+            "{} summaries came back, asked {}",
+            runs.len(),
+            asked.len()
+        ));
+    }
+    for (run, uuid) in runs.iter().zip(asked) {
+        if run.uuid != *uuid {
+            return Err(format!(
+                "the summary of run {uuid} came back with UUID {:?}",
+                run.uuid
+            ));
+        }
+        if run.project != project {
+            return Err(format!(
+                "the summary of run {uuid} came back with project {:?}, asked {project:?}",
+                run.project
+            ));
+        }
+        if run.result.is_some() != (run.outcome == store::RunOutcome::Completed) {
+            return Err(format!(
+                "the summary of run {uuid} came back with a result its outcome denies, or without \
+                 one it has"
+            ));
+        }
+        if run
+            .result
+            .as_ref()
+            .is_some_and(|result| result.metric.is_some() != metric)
+        {
+            return Err(format!(
+                "the summary of run {uuid} came back {} a metric, asked {} one",
+                if metric { "without" } else { "with" },
+                if metric { "for" } else { "without" }
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_run_answer(run: &StoredRun, uuid: &str, project: &str) -> Result<(), String> {
     if run.doc.uuid != uuid {
         return Err(format!("came back with UUID {:?}", run.doc.uuid));
     }
@@ -174,12 +249,6 @@ fn check_run_answer(
         return Err(format!(
             "came back with project {:?}, asked {project:?}",
             run.doc.project
-        ));
-    }
-    if run.children_loaded != children {
-        return Err(format!(
-            "came back with children_loaded {}, asked {children}",
-            run.children_loaded
         ));
     }
     let count = run.doc.iterations.len();
@@ -323,27 +392,22 @@ impl BenchReader {
         }
     }
 
-    /// One run, children on request, checked before rendering evidence.
-    fn run(&self, uuid: &str, children: bool) -> Result<Option<StoredRun>, DevError> {
+    /// One run whole, checked before rendering evidence.
+    fn run(&self, uuid: &str) -> Result<Option<StoredRun>, DevError> {
         match &self.backend {
-            Backend::Local { store, path } => {
-                store.run(uuid, children).map_err(|e| named(path, &e))
-            }
+            Backend::Local { store, path } => store.run(uuid).map_err(|e| named(path, &e)),
             Backend::Remote(client) => {
                 match client.request(&wire::Request::Run {
                     uuid: uuid.to_owned(),
-                    children,
                 })? {
                     wire::Answer::Run(run) => {
                         if let Some(run) = &run {
-                            check_run_answer(run, uuid, &self.project, children).map_err(
-                                |why| {
-                                    DevError::Database(format!(
-                                        "results server {}: run {uuid} {why}",
-                                        client.shown()
-                                    ))
-                                },
-                            )?;
+                            check_run_answer(run, uuid, &self.project).map_err(|why| {
+                                DevError::Database(format!(
+                                    "results server {}: run {uuid} {why}",
+                                    client.shown()
+                                ))
+                            })?;
                         }
                         Ok(run.map(|run| *run))
                     }
@@ -351,6 +415,80 @@ impl BenchReader {
                 }
             }
         }
+    }
+
+    /// The summary of every run in `uuids`, handed to `each` in that order as
+    /// the answers arrive. A stored run never changes, so nothing pins one
+    /// answer to the next.
+    fn summaries(
+        &self,
+        uuids: &[String],
+        metric: Option<&str>,
+        mut each: impl FnMut(RunSummary),
+    ) -> Result<(), DevError> {
+        let mut rest = uuids;
+        while let Some(next) = rest.first() {
+            let asked = &rest[..rest.len().min(store::SUMMARY_RUNS)];
+            let runs = match &self.backend {
+                Backend::Local { store, path } => store
+                    .summaries(asked, metric)
+                    .map_err(|e| named(path, &e))?,
+                Backend::Remote(client) => {
+                    match client.request(&wire::Request::Summaries {
+                        uuids: asked.to_vec(),
+                        metric: metric.map(str::to_owned),
+                    })? {
+                        wire::Answer::Summaries(runs) => runs,
+                        other => return Err(mismatched(client, "summaries", &other)),
+                    }
+                }
+            };
+            check_summaries(&runs, asked, &self.project, metric.is_some())
+                .map_err(|why| DevError::Database(format!("{}: {why}", self.shown())))?;
+            if runs.is_empty() {
+                return Err(self.vanished(next));
+            }
+            rest = &rest[runs.len()..];
+            runs.into_iter().for_each(&mut each);
+        }
+        Ok(())
+    }
+
+    /// The plan a scheduled summary refers to, held to what publication held
+    /// it to.
+    fn plan(&self, id: i64) -> Result<store::Plan, DevError> {
+        let plan = match &self.backend {
+            Backend::Local { store, path } => store.plan(id).map_err(|e| named(path, &e))?,
+            Backend::Remote(client) => match client.request(&wire::Request::Plan { id })? {
+                wire::Answer::Plan(plan) => plan,
+                other => return Err(mismatched(client, "plan", &other)),
+            },
+        };
+        plan.ok_or_else(|| "not stored".to_owned())
+            .and_then(|plan| plan.validate().map(|()| plan))
+            .map_err(|why| DevError::Database(format!("{}: plan {id}: {why}", self.shown())))
+    }
+
+    /// The plan `runs`, one invocation's, were made on, and the first that
+    /// disagrees with it. One plan is read for each reference met, and none
+    /// after a disagreement.
+    fn plans(&self, runs: &[RunSummary]) -> Result<Option<Plans>, DevError> {
+        let mut ids = runs.iter().filter_map(|r| Some(r.scheduled.as_ref()?.plan));
+        let Some(first) = ids.next() else {
+            return Ok(None);
+        };
+        let shown = self.plan(first)?;
+        let mut equal = BTreeSet::from([first]);
+        for id in ids {
+            // Two references can still name one plan, so the plans decide.
+            if equal.insert(id) && self.plan(id)? != shown {
+                return Ok(Some(Plans {
+                    shown,
+                    other: Some(id),
+                }));
+            }
+        }
+        Ok(Some(Plans { shown, other: None }))
     }
 
     /// Other projects' runs `prefix` names, as `(uuid, project)`.
@@ -401,20 +539,25 @@ impl BenchReader {
         }
     }
 
-    fn load_one(&self, uuid: &str, children: bool) -> Result<StoredRun, DevError> {
-        self.run(uuid, children)?.ok_or_else(|| {
-            DevError::Database(format!(
-                "{}: bench run {uuid} vanished while reading",
-                self.shown()
-            ))
-        })
+    fn vanished(&self, uuid: &str) -> DevError {
+        DevError::Database(format!(
+            "{}: bench run {uuid} vanished while reading",
+            self.shown()
+        ))
     }
 
-    fn load(&self, uuids: &[String], children: bool) -> Result<Vec<StoredRun>, DevError> {
-        uuids
-            .iter()
-            .map(|uuid| self.load_one(uuid, children))
-            .collect()
+    fn whole(&self, uuid: &str) -> Result<StoredRun, DevError> {
+        self.run(uuid)?.ok_or_else(|| self.vanished(uuid))
+    }
+
+    fn summarized(
+        &self,
+        uuids: &[String],
+        metric: Option<&str>,
+    ) -> Result<Vec<RunSummary>, DevError> {
+        let mut runs = Vec::with_capacity(uuids.len());
+        self.summaries(uuids, metric, |run| runs.push(run))?;
+        Ok(runs)
     }
 
     /// The newest runs the filter selects, at most `filter.limit`.
@@ -425,18 +568,8 @@ impl BenchReader {
         let mut selection = self.select_at(&self.filter(filter), None)?;
         let omitted = selection.uuids.len().saturating_sub(filter.limit);
         selection.uuids.truncate(filter.limit);
-        let mut runs = self.load(&selection.uuids, false)?;
-        for run in &mut runs {
-            // The wire's selection has no wall kind, and its summary has
-            // no child wall. Fetching children up front would also read full
-            // evidence for block-ranked runs that only need their summary.
-            if run.best_iteration.is_some() && !run.pairing_class().is_some_and(|(_, child)| !child)
-            {
-                *run = self.load_one(&run.doc.uuid, true)?;
-            }
-        }
         Ok(Listing {
-            runs,
+            runs: self.summarized(&selection.uuids, None)?,
             marks: selection.marks,
             omitted,
         })
@@ -445,8 +578,17 @@ impl BenchReader {
     /// Every run of the `--rounds` invocations whose id starts with `prefix`,
     /// hidden or not and uncapped, read at one revision: a summary needs
     /// every cell to say which are missing. `results`' filters do not apply,
-    /// since a filtered cell would read as absent.
-    pub(crate) fn invocation(&self, prefix: &str) -> Result<Listing, DevError> {
+    /// since a filtered cell would read as absent. With `metric`, each
+    /// result comes with that `record.kv` entry.
+    ///
+    /// Each run comes as a summary, which refers to the plan it carries, so
+    /// what is read and held grows with the cells and not with the cells
+    /// times the plan. The plan itself is read apart.
+    pub(crate) fn invocation(
+        &self,
+        prefix: &str,
+        metric: Option<&str>,
+    ) -> Result<Invocations, DevError> {
         require_prefix(prefix, "invocation")?;
         let selection = self.select_at(
             &RunFilter {
@@ -457,15 +599,16 @@ impl BenchReader {
             },
             None,
         )?;
-        // With children: a result's wall and its kind (a measured call's or
-        // the block's) are read from them.
-        let runs = self.load(&selection.uuids, true)?;
+        let runs = self.summarized(&selection.uuids, metric)?;
         check_invocation(prefix, &runs)
             .map_err(|why| DevError::Database(format!("{}: {why}", self.shown())))?;
-        Ok(Listing {
+        let id = |run: &RunSummary| run.scheduled.as_ref().map(|s| s.invocation.clone());
+        let one = runs.windows(2).all(|pair| id(&pair[0]) == id(&pair[1]));
+        Ok(Invocations {
+            plans: if one { self.plans(&runs)? } else { None },
             runs,
             marks: selection.marks,
-            omitted: 0,
+            metric: metric.map(str::to_owned),
         })
     }
 
@@ -500,8 +643,12 @@ impl BenchReader {
         } else {
             Vec::new()
         };
+        let found = match uuids.as_slice() {
+            [uuid] if candidates == 1 => Found::One(Box::new(self.whole(uuid)?)),
+            _ => Found::Listed(self.summarized(&uuids, None)?),
+        };
         Ok(Lookup {
-            runs: self.load(&uuids, true)?,
+            found,
             omitted,
             candidates,
             elsewhere,
@@ -532,9 +679,7 @@ impl BenchReader {
             0 => Ok(Resolved::Missing {
                 elsewhere: self.elsewhere(prefix)?,
             }),
-            1 => Ok(Resolved::One(Box::new(
-                self.load_one(&uuids.remove(0), true)?,
-            ))),
+            1 => Ok(Resolved::One(Box::new(self.whole(&uuids.remove(0))?))),
             _ => Ok(Resolved::Ambiguous(uuids)),
         }
     }
@@ -573,36 +718,32 @@ impl BenchReader {
 /// `invalidated`, in that order, empty for a visible run.
 fn hidden_by<'m>(
     marks: &'m store::MarkView,
-    run: &StoredRun,
+    uuid: &str,
+    bench: &str,
 ) -> Vec<(&'static str, &'m store::MarkOrigin)> {
     let mut by = Vec::new();
-    if let Some(origin) = marks.retired(&run.doc.bench) {
+    if let Some(origin) = marks.retired(bench) {
         by.push(("retired", origin));
     }
-    if let Some(origin) = marks.invalidated(&run.doc.uuid) {
+    if let Some(origin) = marks.invalidated(uuid) {
         by.push(("invalidated", origin));
     }
     by
 }
 
-/// The name a run lists, filters, pairs and compares under: the end of its
-/// stored bench's rename chain in `marks`.
-fn bench_name<'m>(marks: &'m store::MarkView, run: &'m StoredRun) -> &'m str {
-    marks.name(&run.doc.bench)
-}
-
-/// The run's stored bench name when a rename makes it differ from
-/// [`bench_name`]: the stored name is evidence (its config table is
+/// A run's stored bench name when a rename makes it differ from the name the
+/// run lists, filters, pairs and compares under, the end of its rename chain
+/// (`MarkView::name`). The stored name is evidence (its config table is
 /// `config.bench.STORED`), so every view that shows the resolved name
 /// discloses it.
-fn stored_as<'r>(marks: &store::MarkView, run: &'r StoredRun) -> Option<&'r str> {
-    (bench_name(marks, run) != run.doc.bench).then_some(run.doc.bench.as_str())
+fn stored_as<'r>(marks: &store::MarkView, bench: &'r str) -> Option<&'r str> {
+    (marks.name(bench) != bench).then_some(bench)
 }
 
-fn display_bench(marks: &store::MarkView, run: &StoredRun) -> String {
-    match stored_as(marks, run) {
-        Some(stored) => format!("{} (as {stored})", bench_name(marks, run)),
-        None => run.doc.bench.clone(),
+fn display_bench(marks: &store::MarkView, bench: &str) -> String {
+    match stored_as(marks, bench) {
+        Some(stored) => format!("{} (as {stored})", marks.name(bench)),
+        None => bench.to_owned(),
     }
 }
 
@@ -630,9 +771,8 @@ pub(crate) fn param_value(param: &store::BoundParam) -> String {
 }
 
 /// Every bound param as `NAME=VALUE`, by name.
-fn params_summary(run: &StoredRun) -> String {
-    run.doc
-        .params
+fn params_summary(params: &BTreeMap<String, store::BoundParam>) -> String {
+    params
         .iter()
         .map(|(name, param)| format!("{name}={}", param_value(param)))
         .collect::<Vec<_>>()
@@ -676,16 +816,6 @@ fn ms(us: i64) -> String {
     format!("{ms:.3} ms")
 }
 
-/// Whether a run was imported from the retired typed history rather than
-/// made by a script bench. Not part of the pairing key: a comparison names it,
-/// and an older pair it points at always agrees on it.
-fn imported(doc: &store::RunDocument) -> bool {
-    matches!(
-        doc.brokkr_version.as_str(),
-        "legacy-import (results.db)" | "legacy-import (sidecar.db)"
-    )
-}
-
 /// The one reading of the placeholders stored with the typed history's
 /// one-time import, made only at presentation time. The stored identities
 /// still participate in selection, pairing and publication replay.
@@ -695,23 +825,26 @@ struct BuildEvidence<'a> {
     synthetic: bool,
 }
 
-fn build_evidence(doc: &store::RunDocument) -> BuildEvidence<'_> {
-    let artifact = doc.build.artifact.as_deref();
-    let imported = imported(doc);
-    let recorded = || {
-        doc.iterations.iter().find_map(|iteration| {
-            iteration
-                .record
-                .as_ref()?
-                .get("legacy")?
-                .get("commit_resolved")?
-                .as_bool()
-        })
-    };
+/// Whether a run's commit is one a repository resolved, from what its first
+/// iteration to say so `recorded`.
+fn commit_resolved(brokkr_version: &str, commit: &str, recorded: Option<bool>) -> bool {
     // A capture imported without iterations says nothing of its commit, so
     // only the padding itself tells.
-    let commit_resolved =
-        !imported || recorded().unwrap_or_else(|| !doc.commit.ends_with("00000000"));
+    !store::imported(brokkr_version) || recorded.unwrap_or_else(|| !commit.ends_with("00000000"))
+}
+
+fn build_evidence(doc: &store::RunDocument) -> BuildEvidence<'_> {
+    let artifact = doc.build.artifact.as_deref();
+    let imported = store::imported(&doc.brokkr_version);
+    let recorded = doc.iterations.iter().find_map(|iteration| {
+        iteration
+            .record
+            .as_ref()?
+            .get("legacy")?
+            .get("commit_resolved")?
+            .as_bool()
+    });
+    let commit_resolved = commit_resolved(&doc.brokkr_version, &doc.commit, recorded);
     let synthetic = imported
         && artifact.is_some_and(|digest| {
             let hash = xxhash_rust::xxh3::xxh3_128(format!("legacy:{}", doc.uuid).as_bytes());
@@ -730,14 +863,24 @@ fn build_evidence(doc: &store::RunDocument) -> BuildEvidence<'_> {
 /// selects the run is then visible in it.
 pub(crate) fn short_commit(run: &StoredRun) -> String {
     let resolved = build_evidence(&run.doc).commit_resolved;
+    commit_text(&run.doc.commit, run.doc.dirty, resolved)
+}
+
+/// [`short_commit`] of a summary.
+fn summary_commit(run: &RunSummary) -> String {
+    let resolved = commit_resolved(&run.brokkr_version, &run.commit, run.commit_resolved);
+    commit_text(&run.commit, run.dirty, resolved)
+}
+
+fn commit_text(commit: &str, dirty: bool, resolved: bool) -> String {
     let digits = if resolved {
-        run.doc.commit.as_str()
+        commit
     } else {
         // This can also drop a recorded zero. What is left still names a
         // prefix of both the row's commit and the stored key.
-        run.doc.commit.trim_end_matches('0')
+        commit.trim_end_matches('0')
     };
-    let dirty = if run.doc.dirty { "-dirty" } else { "" };
+    let dirty = if dirty { "-dirty" } else { "" };
     if digits.is_empty() {
         return format!("unresolved{dirty}");
     }

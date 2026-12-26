@@ -493,7 +493,7 @@ fn documents(store: &store::Store, project: &str) -> Vec<store::RunDocument> {
         .unwrap()
         .uuids
         .iter()
-        .map(|uuid| store.run(uuid, true).unwrap().unwrap().doc)
+        .map(|uuid| store.run(uuid).unwrap().unwrap().doc)
         .collect();
     runs.sort_by_key(|run| (run.bench.clone(), mode(run).to_owned()));
     runs

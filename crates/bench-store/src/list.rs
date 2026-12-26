@@ -67,9 +67,8 @@ pub struct Selection {
     pub marks: MarkView,
 }
 
-/// One stored run with what the store derived from it. A summary has
-/// `children_loaded` false and leaves every iteration's `children` empty
-/// regardless of which children ran.
+/// One stored run whole, with what the store derived from it. What a listing
+/// needs is a [`RunSummary`](super::RunSummary) instead.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoredRun {
@@ -78,22 +77,6 @@ pub struct StoredRun {
     pub pairing_key: String,
     /// The result's iteration; `None` unless the run completed.
     pub best_iteration: Option<usize>,
-    pub children_loaded: bool,
-}
-
-impl StoredRun {
-    /// The stored pairing key's algorithm, when brokkr recognizes its layout.
-    pub fn pairing_algorithm(&self) -> Option<&'static str> {
-        super::pairing::Key::decode(&self.pairing_key).algorithm()
-    }
-
-    pub fn pairing_class(&self) -> Option<(super::PairingClass, bool)> {
-        super::pairing::Key::decode(&self.pairing_key).class()
-    }
-
-    pub fn pairing_description(&self) -> String {
-        super::pairing::Key::decode(&self.pairing_key).describe()
-    }
 }
 
 /// One `--grep` term's match: true when the term appears in any invocation
@@ -122,7 +105,7 @@ pub(super) fn select(
     at: Option<Revision>,
 ) -> Result<Selection, StoreError> {
     // Select returns the complete UUID set for lookup counts and pairing.
-    // The reader caps display and loads children only for the view it needs.
+    // The reader caps display and reads whole only the runs it shows whole.
     // Omitted prefixes deliberately select across the project. Present
     // prefixes are literal strings, including those that match no identifier.
     // A deferred transaction: its first read fixes the snapshot every later
@@ -173,8 +156,13 @@ fn candidates(
     }
     if let Some(prefix) = &filter.invocation_prefix {
         let n = bind(&mut params, prefix.to_ascii_lowercase());
+        // The range is what the index on `invocation` can answer: ids are
+        // lowercase hex, so every one with this prefix sorts below it with a
+        // `g` added. The substring is the filter, for any prefix at all.
         clauses.push(format!(
-            "invocation IS NOT NULL AND substr(invocation, 1, length(?{n})) = ?{n}"
+            "id IN (SELECT i.id FROM runs i WHERE i.invocation IS NOT NULL
+                    AND i.invocation >= ?{n} AND i.invocation < ?{n} || 'g'
+                    AND substr(i.invocation, 1, length(?{n})) = ?{n})"
         ));
     }
     if let Some(prefix) = &filter.commit_prefix {

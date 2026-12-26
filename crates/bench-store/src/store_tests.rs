@@ -24,7 +24,7 @@ trait LoadDocument {
 
 impl LoadDocument for Store {
     fn load(&self, uuid: &str) -> Result<Option<RunDocument>, StoreError> {
-        Ok(self.run(uuid, true)?.map(|run| run.doc))
+        Ok(self.run(uuid)?.map(|run| run.doc))
     }
 }
 
@@ -519,6 +519,290 @@ fn a_scheduled_run_reads_back_whole_and_its_invocation_selects_it() {
         )
         .unwrap();
     assert_eq!(selected.uuids, vec![doc.uuid.clone()]);
+}
+
+/// A scheduled document of its own uuid, cell by cell of one plan.
+fn cell(tail: u8, invocation: &str, competitor: u32, round: u32) -> RunDocument {
+    let mut doc = document(&format!("{tail:032x}"));
+    doc.schedule = Some(schedule(invocation, competitor, round));
+    doc
+}
+
+/// Runs of one plan share its one stored text, a run that disagrees keeps
+/// its own, and each still reads back, and replays, whole.
+#[test]
+fn a_plan_is_stored_once_and_recovered_from_any_run() {
+    let mut store = store("plans");
+    let invocation = "fedcba9876543210fedcba9876543210";
+    let mut docs = vec![
+        cell(1, invocation, 0, 0),
+        cell(2, invocation, 1, 0),
+        cell(3, &"ab".repeat(16), 1, 1),
+        cell(4, invocation, 0, 1),
+    ];
+    docs[3].schedule.as_mut().unwrap().plan.rounds = 3;
+    for doc in &docs {
+        assert_eq!(store.publish(doc).unwrap(), Published::Stored);
+    }
+    let copies: i64 = store
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM runs WHERE instr(schedule, 'competitors') > 0",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(copies, 0);
+    let uuids: Vec<String> = docs.iter().map(|doc| doc.uuid.clone()).collect();
+    let summaries = store.summaries(&uuids, None).unwrap();
+    let mut plans = BTreeSet::new();
+    for (doc, summary) in docs.iter().zip(&summaries) {
+        assert_eq!(store.load(&doc.uuid).unwrap().as_ref(), Some(doc));
+        assert_eq!(store.publish(doc).unwrap(), Published::AlreadyStored);
+        let (expected, got) = (
+            doc.schedule.as_ref().unwrap(),
+            summary.scheduled.as_ref().unwrap(),
+        );
+        assert_eq!(
+            (&got.invocation, got.slot, got.phase),
+            (&expected.invocation, expected.slot, expected.phase)
+        );
+        assert_eq!(store.plan(got.plan).unwrap().as_ref(), Some(&expected.plan));
+        plans.insert(got.plan);
+    }
+    assert_eq!(plans.len(), 2);
+    assert_eq!(store.plan(99).unwrap(), None);
+}
+
+/// Runs stored with the whole plan in each, one of them from before builds
+/// were per cell, move to the plans table and still read back and replay as
+/// the documents they were. A row the step can take no plan from is left as
+/// it was and unreadable alone.
+#[test]
+fn a_version_sixteen_store_moves_each_plan_out_of_its_runs() {
+    let path = crate::SCRATCH
+        .dir("bench_store", "plan_upgrade")
+        .join("bench.db");
+    let mut docs = vec![
+        cell(1, &"ab".repeat(16), 0, 0),
+        cell(2, &"ab".repeat(16), 1, 0),
+        cell(3, &"cd".repeat(16), 1, 1),
+        cell(4, &"ef".repeat(16), 0, 0),
+        document(&"5".repeat(32)),
+    ];
+    // Text that must keep its spelling, on a plan stored before builds were
+    // per cell, and builds told apart by workload.
+    let plan = &mut docs[2].schedule.as_mut().unwrap().plan;
+    plan.workloads = vec!["w=a \"b\" \\ \u{1} \u{e5}".into(), "w=b".into()];
+    plan.builds = vec![vec![0, 1], vec![0, 1]];
+    let mut apart = docs[2].clone();
+    apart.uuid = format!("{:032x}", 7);
+    apart.schedule.as_mut().unwrap().plan.builds = vec![vec![0, 1], vec![2, 1]];
+    docs.push(apart);
+    {
+        let mut store = Store::open(&path).unwrap();
+        for doc in &docs {
+            store.publish(doc).unwrap();
+        }
+    }
+    {
+        let conn = sql(&path);
+        for doc in &docs {
+            let Some(schedule) = &doc.schedule else {
+                continue;
+            };
+            // As the writer spelled it, one plan with a build per competitor.
+            let text = serde_json::to_string(schedule)
+                .unwrap()
+                .replace("[[0,1],[0,1]]", "[0,1]");
+            conn.execute(
+                "UPDATE runs SET schedule = ?1 WHERE uuid = ?2",
+                [&text, &doc.uuid],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "UPDATE runs SET schedule = json_set(schedule, '$.plan', 7) WHERE uuid = ?1",
+            [&docs[3].uuid],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "ALTER TABLE runs DROP COLUMN plan;
+             DROP TABLE plans;
+             PRAGMA user_version = 16;",
+        )
+        .unwrap();
+    }
+    let mut store = Store::open(&path).unwrap();
+    let counts: (i64, i64) = sql(&path)
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM plans),
+                    (SELECT COUNT(*) FROM runs WHERE plan IS NOT NULL
+                     AND json_type(schedule, '$.plan') IS NULL)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(counts, (3, 4), "each plan once, and none left in its runs");
+    let damaged = docs.remove(3);
+    assert!(store.load(&damaged.uuid).is_err());
+    assert!(store.summaries(&[damaged.uuid], None).is_err());
+    for doc in &docs {
+        assert_eq!(store.load(&doc.uuid).unwrap().as_ref(), Some(doc));
+        assert_eq!(store.publish(doc).unwrap(), Published::AlreadyStored);
+        let summary = store
+            .summaries(std::slice::from_ref(&doc.uuid), None)
+            .unwrap()
+            .remove(0);
+        let plan = summary
+            .scheduled
+            .map(|s| store.plan(s.plan).unwrap().unwrap());
+        assert_eq!(plan.as_ref(), doc.schedule.as_ref().map(|s| &s.plan));
+    }
+    // A cell of the same invocation published after the step shares the
+    // plan its earlier cells were moved to.
+    let late = cell(6, &"ab".repeat(16), 1, 1);
+    store.publish(&late).unwrap();
+    let summaries = store
+        .summaries(&[docs[0].uuid.clone(), late.uuid.clone()], None)
+        .unwrap();
+    let plan = |at: usize| summaries[at].scheduled.as_ref().unwrap().plan;
+    assert_eq!(plan(0), plan(1));
+}
+
+/// A summary says of a run what the whole document says, in every shape its
+/// result, reset, metric and commit evidence take.
+#[test]
+fn a_summary_agrees_with_the_whole_run() {
+    use crate::Metric;
+    let mut store = store("summary");
+    let mut doc = child_measured("00000000000000000000000000000001", [500, 900, 400]);
+    doc.brokkr_version = "legacy-import (results.db)".into();
+    let mut other = doc.iterations[2].record.clone().unwrap();
+    other.insert(
+        "kv".into(),
+        serde_json::json!({
+            "a.b": u64::MAX, "real": 1.25, "flag": true, "nil": null, "text": "{\"n\":1}",
+        }),
+    );
+    doc.iterations[2].record = Some(other);
+    for iteration in &mut doc.iterations {
+        iteration.reset = Some(trimmed_reset());
+    }
+    // The first boolean speaks, whichever iteration holds it.
+    for (at, said) in [
+        (0, serde_json::json!("no")),
+        (1, serde_json::json!(false)),
+        (2, serde_json::json!(true)),
+    ] {
+        let record = doc.iterations[at].record.as_mut().unwrap();
+        record.insert(
+            "legacy".into(),
+            serde_json::json!({ "commit_resolved": said }),
+        );
+    }
+    store.publish(&doc).unwrap();
+    let one = |metric| {
+        let mut read = store
+            .summaries(std::slice::from_ref(&doc.uuid), metric)
+            .unwrap();
+        assert_eq!(read.len(), 1);
+        read.remove(0)
+    };
+    let summary = one(None);
+    assert_eq!(
+        (&summary.uuid, &summary.project, &summary.bench),
+        (&doc.uuid, &doc.project, &doc.bench)
+    );
+    assert_eq!(
+        (&summary.checkout, &summary.hostname, &summary.commit),
+        (&doc.checkout, &doc.hostname, &doc.commit)
+    );
+    assert_eq!(
+        (summary.dirty, summary.started_unix_ms),
+        (doc.dirty, doc.started_unix_ms)
+    );
+    assert_eq!(summary.brokkr_version, doc.brokkr_version);
+    assert_eq!(summary.captured_env, doc.conditions.captured_env);
+    assert_eq!(summary.build, doc.build);
+    assert_eq!(summary.params, doc.params);
+    assert_eq!(summary.outcome, doc.outcome);
+    assert_eq!(summary.pairing_key, doc.pairing_key());
+    assert_eq!(summary.reset.as_deref(), doc.reset_procedure());
+    assert_eq!(summary.commit_resolved, Some(false));
+    assert_eq!(summary.scheduled, None);
+    let result = summary.result.unwrap();
+    assert_eq!(Some(result.wall_us), doc.result_wall_us());
+    assert_eq!(result.verdict.as_deref(), Some(""));
+    assert_eq!(result.metric, None);
+    let number = |json: serde_json::Value| Metric::Number(json.as_number().unwrap().clone());
+    for (name, expected) in [
+        ("a.b", number(serde_json::json!(u64::MAX))),
+        ("real", number(serde_json::json!(1.25))),
+        ("flag", Metric::NonNumeric),
+        ("nil", Metric::NonNumeric),
+        ("text", Metric::NonNumeric),
+        ("n", Metric::Missing),
+        ("a", Metric::Missing),
+    ] {
+        let result = one(Some(name)).result.unwrap();
+        assert_eq!(result.metric, Some(expected), "{name}");
+    }
+
+    // A run without a result has none, and still says what it recorded.
+    let mut failed = document("00000000000000000000000000000002");
+    failed.brokkr_version = "legacy-import (sidecar.db)".into();
+    failed.outcome = RunOutcome::Failed { reason: "x".into() };
+    failed.iterations[1].record = Some(serde_json::Map::from_iter([
+        ("kv".into(), serde_json::json!("{\"n\":1}")),
+        (
+            "legacy".into(),
+            serde_json::json!({"commit_resolved": true}),
+        ),
+    ]));
+    store.publish(&failed).unwrap();
+    let mut bare = document("00000000000000000000000000000003");
+    for iteration in &mut bare.iterations {
+        iteration.record = Some(serde_json::Map::from_iter([(
+            "kv".into(),
+            serde_json::json!("{\"n\":1}"),
+        )]));
+    }
+    store.publish(&bare).unwrap();
+    let read = store
+        .summaries(&[failed.uuid, bare.uuid], Some("n"))
+        .unwrap();
+    assert_eq!(read[0].result, None);
+    assert_eq!(read[0].commit_resolved, Some(true));
+    let bare = read[1].result.as_ref().unwrap();
+    assert_eq!(bare.metric, Some(Metric::Missing));
+    assert_eq!(Some(bare.wall_us), Some(200));
+}
+
+/// The range the index answers drops no id a prefix names, and a prefix that
+/// is not hex stays literal text that names none.
+#[test]
+fn an_invocation_prefix_is_literal() {
+    let mut store = store("invocation_prefix");
+    let ids = ["ab".repeat(16), "abf".to_owned() + &"0".repeat(29)];
+    for (tail, id) in (1..).zip(&ids) {
+        store.publish(&cell(tail, id, 0, 0)).unwrap();
+    }
+    let count = |prefix: &str| {
+        let filter = crate::RunFilter {
+            project: "pbfhogg".into(),
+            invocation_prefix: Some(prefix.to_owned()),
+            ..crate::RunFilter::default()
+        };
+        store.select(&filter, None).unwrap().uuids.len()
+    };
+    assert_eq!(count("AB"), 2);
+    assert_eq!(count("abf"), 1);
+    assert_eq!(count(&ids[0]), 1);
+    assert_eq!(count(""), 2);
+    for none in ["ab_", "ab%", "abg", "b", "a-", "abfg"] {
+        assert_eq!(count(none), 0, "{none}");
+    }
 }
 
 #[test]
@@ -1200,7 +1484,9 @@ fn a_version_one_store_upgrades_and_its_runs_read_as_timing() {
         // column.
         sql(&path)
             .execute_batch(
-                "ALTER TABLE iterations DROP COLUMN reset;
+                "ALTER TABLE runs DROP COLUMN plan;
+                 DROP TABLE plans;
+                 ALTER TABLE iterations DROP COLUMN reset;
                  ALTER TABLE children DROP COLUMN cpu_tick_hz;
                  ALTER TABLE children DROP COLUMN boot_interval_us;
                  ALTER TABLE children DROP COLUMN boot_launch_us;
@@ -1232,7 +1518,7 @@ fn a_version_one_store_upgrades_and_its_runs_read_as_timing() {
     let version: i64 = sql(&path)
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 16);
+    assert_eq!(version, 17);
     assert!(store.marks(&doc.project).unwrap().is_empty());
     assert_eq!(store.load(&doc.uuid).unwrap(), Some(doc));
 }

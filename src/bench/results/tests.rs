@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use super::super::evidence;
-use super::{BenchFilter, BenchReader, format_compare, format_single, format_table};
+use super::{BenchFilter, BenchReader, Found, format_compare, format_single, format_table};
 use brokkr_bench_store::{
     BoundParam, Build, CaptureOutcome, Child, ChildEnding, Clock, Conditions, DOCUMENT_FORMAT,
     Evidence, HotpathCapture, Iteration, IterationOutcome, Loss, Measurement, ParamValue,
@@ -160,16 +160,19 @@ fn reader(path: &std::path::Path) -> BenchReader {
 /// The single view of the run `uuid` names, under its lookup's marks.
 fn single(reader: &BenchReader, uuid: &str) -> String {
     let lookup = reader.lookup(uuid, &filter()).unwrap();
-    format_single(&lookup.runs[0], &lookup.marks, 10)
+    let Found::One(run) = &lookup.found else {
+        panic!("{uuid} names no one run");
+    };
+    format_single(run, &lookup.marks, 10)
 }
 
 fn compare(c: &super::Comparison, a: &str, b: &str) -> String {
     format_compare(a, b, c, 10)
 }
 
-fn benches(runs: &[super::StoredRun]) -> Vec<(String, i64)> {
+fn benches(runs: &[super::RunSummary]) -> Vec<(String, i64)> {
     runs.iter()
-        .map(|r| (r.doc.bench.clone(), r.doc.started_unix_ms))
+        .map(|r| (r.bench.clone(), r.started_unix_ms))
         .collect()
 }
 
@@ -237,13 +240,13 @@ fn the_table_counts_matching_runs_omitted_by_the_limit() {
     };
     let capped = reader.table(&filter).unwrap();
     assert_eq!((capped.runs.len(), capped.omitted), (20, 1));
-    assert_eq!(capped.runs[0].doc.uuid, docs[20].uuid);
-    assert_eq!(capped.runs[19].doc.uuid, docs[1].uuid);
+    assert_eq!(capped.runs[0].uuid, docs[20].uuid);
+    assert_eq!(capped.runs[19].uuid, docs[1].uuid);
 
     filter.limit = 100;
     let full = reader.table(&filter).unwrap();
     assert_eq!((full.runs.len(), full.omitted), (21, 0));
-    assert_eq!(full.runs[20].doc.uuid, docs[0].uuid);
+    assert_eq!(full.runs[20].uuid, docs[0].uuid);
 }
 
 #[test]
@@ -259,19 +262,9 @@ fn the_table_shows_the_wall_used_to_pick_the_result() {
         iteration.children[0].wall_us = wall;
     }
     let plain = run(2, "plain", 'a', 1_000, 4_000);
-    let measured_uuid = measured.uuid.clone();
     publish(&path, &[measured, plain]);
 
-    let reader = reader(&path);
-    let summary = reader.run(&measured_uuid, false).unwrap().unwrap();
-    assert_eq!(summary.best_iteration, Some(1));
-    assert_eq!(summary.doc.iterations[1].wall_us, Some(5_000));
-    assert!(summary.doc.iterations[1].children.is_empty());
-
-    let listing = reader.table(&filter()).unwrap();
-    assert_eq!(listing.runs[0].best_iteration, Some(1));
-    assert!(listing.runs[0].children_loaded);
-    assert!(!listing.runs[1].children_loaded);
+    let listing = reader(&path).table(&filter()).unwrap();
     let rendered = format_table(&listing.runs, &listing.marks);
     assert!(rendered.contains("0.250 ms"), "{rendered}");
     assert!(rendered.contains("4.000 ms"), "{rendered}");
@@ -279,13 +272,13 @@ fn the_table_shows_the_wall_used_to_pick_the_result() {
 }
 
 #[test]
-fn the_table_finds_the_wall_kind_inside_a_reset_pairing_key() {
+fn a_reset_pairing_key_gives_the_wall_kind_of_the_key_inside_it() {
     let path = scratch("reset_pairing_wall");
     let doc = run(1, "cat", 'a', 1_000, 500);
     let uuid = doc.uuid.clone();
     publish(&path, &[doc]);
     let mut stored = reader(&path).table(&filter()).unwrap().runs.remove(0);
-    assert_eq!(stored.doc.uuid, uuid);
+    assert_eq!(stored.uuid, uuid);
     let wrapped = |key: &str| serde_json::json!(["bench-pair-v4", "trim-v1", key]).to_string();
     stored.pairing_key = wrapped(r#"["bench-pair-v2","hotpath","pbfhogg","cat",[]]"#);
     assert!(stored.pairing_class().is_some_and(|(_, child)| !child));
@@ -302,20 +295,57 @@ fn a_remote_run_answer_must_match_the_request_and_have_a_valid_result_index() {
     let doc = run(1, "cat", 'a', 1_000, 500);
     let uuid = doc.uuid.clone();
     publish(&path, &[doc]);
-    let mut stored = reader(&path).table(&filter()).unwrap().runs.remove(0);
-    let check = |run: &super::StoredRun| super::check_run_answer(run, &uuid, "pbfhogg", false);
+    let mut stored = reader(&path).run(&uuid).unwrap().unwrap();
+    let check = |run: &super::StoredRun| super::check_run_answer(run, &uuid, "pbfhogg");
     check(&stored).unwrap();
     stored.best_iteration = Some(stored.doc.iterations.len());
     assert!(check(&stored).unwrap_err().contains("best iteration"));
     stored.best_iteration = Some(0);
-    stored.children_loaded = true;
-    assert!(check(&stored).unwrap_err().contains("children_loaded"));
-    stored.children_loaded = false;
     stored.doc.project = "dellingr".into();
     assert!(check(&stored).unwrap_err().contains("project"));
     stored.doc.project = "pbfhogg".into();
     stored.doc.uuid = "00000000000000000000000000000002".into();
     assert!(check(&stored).unwrap_err().contains("UUID"));
+}
+
+/// A summaries answer is a leading part of what was asked, in that order, of
+/// this project, with a metric exactly when one was asked for.
+#[test]
+fn a_summaries_answer_must_be_a_leading_part_of_what_was_asked() {
+    let path = scratch("summaries_answer");
+    let docs = [
+        run(1, "cat", 'a', 1_000, 500),
+        run(2, "cat", 'a', 2_000, 500),
+    ];
+    publish(&path, &docs);
+    let asked: Vec<String> = docs.iter().map(|doc| doc.uuid.clone()).collect();
+    let reader = reader(&path);
+    let runs = reader.summarized(&asked, None).unwrap();
+    let check = |runs: &[super::RunSummary], metric| {
+        super::check_summaries(runs, &asked, "pbfhogg", metric)
+    };
+    check(&runs, false).unwrap();
+    check(&runs[..1], false).unwrap();
+    check(&[], false).unwrap();
+    assert!(check(&runs[1..], false).unwrap_err().contains("UUID"));
+    let more = [runs.clone(), runs.clone()].concat();
+    assert!(check(&more, false).unwrap_err().contains("4 summaries"));
+    assert!(check(&runs, true).unwrap_err().contains("without a metric"));
+    let named = reader.summarized(&asked, Some("n")).unwrap();
+    assert!(check(&named, false).unwrap_err().contains("with a metric"));
+    let mut other = runs.clone();
+    other[1].project = "dellingr".into();
+    assert!(check(&other, false).unwrap_err().contains("project"));
+    let mut denied = runs.clone();
+    denied[1].outcome = RunOutcome::Interrupted;
+    assert!(check(&denied, false).unwrap_err().contains("denies"));
+    let mut lost = runs;
+    lost[1].result = None;
+    assert!(check(&lost, false).unwrap_err().contains("without one"));
+
+    let gone = [asked[0].clone(), "f".repeat(32)];
+    let error = reader.summarized(&gone, None).unwrap_err().to_string();
+    assert!(error.contains("ffffffff vanished"), "{error}");
 }
 
 #[test]
@@ -534,14 +564,14 @@ fn a_uuid_prefix_counts_its_candidates_and_names_another_projects_run() {
             },
         )
         .unwrap();
-    assert_eq!(
-        (found.runs.len(), found.omitted, found.candidates),
-        (1, 1, 2)
-    );
-    assert!(found.runs[0].children_loaded);
+    // One row of an ambiguous prefix is still a listing.
+    let Found::Listed(runs) = &found.found else {
+        panic!("one of two candidates was read whole");
+    };
+    assert_eq!((runs.len(), found.omitted, found.candidates), (1, 1, 2));
 
     let elsewhere = reader.lookup("FFFF", &filter()).unwrap();
-    assert!(elsewhere.runs.is_empty());
+    assert!(matches!(&elsewhere.found, Found::Listed(runs) if runs.is_empty()));
     assert_eq!(
         elsewhere.elsewhere,
         vec![("f".repeat(32), "dellingr".to_owned())]
@@ -748,11 +778,11 @@ fn captures_render_per_stage_and_compare_by_stage() {
 
     let c = reader.compare_sides("a", "b", &filter()).unwrap();
     assert!(
-        c.a[0].children_loaded,
+        !c.a[0].doc.iterations[0].children.is_empty(),
         "a profiled run is read with its children"
     );
     assert!(
-        c.b.iter().all(|r| r.children_loaded),
+        c.b.iter().all(|r| !r.doc.iterations[0].children.is_empty()),
         "a timing run too: its children's executables and page-cache preparations are named"
     );
     let out = compare(&c, "a", "b");
@@ -1196,14 +1226,17 @@ fn metric_summary_keeps_wide_integer_signs_and_reports_float_overflow() {
     }
     publish(&path, &runs);
     let reader = reader(&path);
-    let listing = reader.invocation("ab").unwrap();
-    let wide = super::format_rounds("ab", &listing, Some("wide"));
+    let metric = |name| {
+        let listing = reader.invocation("ab", Some(name)).unwrap();
+        super::format_rounds("ab", &listing)
+    };
+    let wide = metric("wide");
     assert!(wide.contains("median 9007199254740993.5 of 2"), "{wide}");
     assert!(
         wide.contains("higher in 2, tied in 0 of 2 paired rounds, median paired difference +1.5"),
         "{wide}"
     );
-    let huge = super::format_rounds("ab", &listing, Some("huge"));
+    let huge = metric("huge");
     assert!(
         huge.contains("lower in 1, higher in 1, tied in 0 of 2 paired rounds"),
         "{huge}"
@@ -1224,8 +1257,11 @@ fn an_invocation_summary_pairs_rounds_and_names_what_is_missing() {
     let path = scratch("rounds");
     publish(&path, &rounds_runs());
     let reader = reader(&path);
-    let listing = reader.invocation("ab").unwrap();
-    let out = super::format_rounds("ab", &listing, None);
+    let summary = |metric| {
+        let listing = reader.invocation("ab", metric).unwrap();
+        super::format_rounds("ab", &listing)
+    };
+    let out = summary(None);
     assert!(
         out.contains("3 rounds of 2 competitors by param tool, 1 workload"),
         "{out}"
@@ -1244,7 +1280,7 @@ fn an_invocation_summary_pairs_rounds_and_names_what_is_missing() {
     );
     assert!(out.contains("osmium round 3: absent"), "{out}");
 
-    let out = super::format_rounds("ab", &listing, Some("bytes"));
+    let out = summary(Some("bytes"));
     for expected in [
         "metric: record.kv.bytes",
         "pbfhogg: median 2.125 of 2, 3 planned",
@@ -1271,12 +1307,12 @@ fn an_invocation_summary_pairs_rounds_and_names_what_is_missing() {
             },
         })
         .unwrap();
-    let renamed = super::format_rounds("ab", &reader.invocation("ab").unwrap(), None);
+    let renamed = summary(None);
     assert_eq!(renamed.matches("duel (as vs)").count(), 1);
 
     let other = format!("{}{}", "ab", "1".repeat(30));
     publish(&path, &[rounds_cell(6, &other, 0, 0, 1_000)]);
-    let out = super::format_rounds("ab", &reader.invocation("ab").unwrap(), None);
+    let out = summary(None);
     assert_eq!(out.matches("duel (as vs)").count(), 2);
     assert!(
         out.starts_with("2 --rounds invocations start with ab"),
@@ -1291,36 +1327,35 @@ fn an_invocation_summary_pairs_rounds_and_names_what_is_missing() {
 fn an_invocation_holds_its_runs_to_their_invocation_and_build() {
     let path = scratch("rounds_builds");
     publish(&path, &rounds_runs());
-    let mut cells = reader(&path).invocation("ab").unwrap();
+    let mut cells = reader(&path).invocation("ab", None).unwrap();
     let one = &mut cells.runs[..1];
     super::check_invocation("AB", one).unwrap();
     assert!(super::check_invocation("cd", one).is_err());
-    let schedule = one[0].doc.schedule.take();
+    let scheduled = one[0].scheduled.take();
     assert!(super::check_invocation("ab", one).is_err());
-    one[0].doc.schedule = schedule;
+    one[0].scheduled = scheduled;
 
-    let original = cells.runs[0].doc.clone();
+    let original = cells.runs[0].clone();
     for field in ["commit", "checkout", "dirty"] {
-        let doc = &mut cells.runs[0].doc;
+        let run = &mut cells.runs[0];
         match field {
-            "commit" => doc.commit = "b".repeat(40),
-            "checkout" => doc.checkout.push_str("-other"),
-            _ => doc.dirty = true,
+            "commit" => run.commit = "b".repeat(40),
+            "checkout" => run.checkout.push_str("-other"),
+            _ => run.dirty = true,
         }
-        let out = super::format_rounds("ab", &cells, None);
+        let out = super::format_rounds("ab", &cells);
         assert!(out.contains("record different builds"), "{out}");
-        cells.runs[0].doc = original.clone();
+        cells.runs[0] = original.clone();
     }
 
     // The same artifact can come from different commits on separate builds.
+    cells.plans.as_mut().unwrap().shown.builds[0][1] = 1;
     for run in &mut cells.runs {
-        let schedule = run.doc.schedule.as_mut().unwrap();
-        schedule.plan.builds[0][1] = 1;
-        if schedule.slot.competitor == 1 {
-            run.doc.commit = "b".repeat(40);
+        if run.scheduled.as_ref().unwrap().slot.competitor == 1 {
+            run.commit = "b".repeat(40);
         }
     }
-    let out = super::format_rounds("ab", &cells, None);
+    let out = super::format_rounds("ab", &cells);
     assert!(out.contains("osmium against pbfhogg"), "{out}");
     let short = |digit: &str| digit.repeat(brokkr_provenance::SHORT_HASH_LEN);
     assert!(
@@ -1332,16 +1367,17 @@ fn an_invocation_holds_its_runs_to_their_invocation_and_build() {
     );
 
     // One competitor's builds from two commits: each commit names its build.
+    let plan = &mut cells.plans.as_mut().unwrap().shown;
+    plan.workloads = vec!["small".into(), "large".into()];
+    plan.builds = vec![vec![0, 1], vec![0, 2]];
     for run in &mut cells.runs {
-        let schedule = run.doc.schedule.as_mut().unwrap();
-        schedule.plan.workloads = vec!["small".into(), "large".into()];
-        schedule.plan.builds = vec![vec![0, 1], vec![0, 2]];
-        if schedule.slot.competitor == 1 && schedule.slot.round == 1 {
-            schedule.slot.workload = 1;
-            run.doc.commit = "c".repeat(40);
+        let slot = &mut run.scheduled.as_mut().unwrap().slot;
+        if slot.competitor == 1 && slot.round == 1 {
+            slot.workload = 1;
+            run.commit = "c".repeat(40);
         }
     }
-    let out = super::format_rounds("ab", &cells, None);
+    let out = super::format_rounds("ab", &cells);
     let both = format!(
         "osmium, at {} (build 2), {} (build 3)",
         short("b"),
@@ -1352,6 +1388,64 @@ fn an_invocation_holds_its_runs_to_their_invocation_and_build() {
         out.contains(&format!("competitor 1: pbfhogg, at {}\n", short("a"))),
         "{out}"
     );
+}
+
+/// Runs of one invocation are held to one plan by what the plans say: two
+/// spellings of it are one plan, a plan of its own is refused, and a slot
+/// the plan has no place for is too. The first contradiction met is the one
+/// named. A cell ranks on its measured call.
+#[test]
+fn an_invocation_holds_its_runs_to_one_plan() {
+    let path = scratch("rounds_plans");
+    let mut runs = rounds_runs();
+    for (run, wall) in runs.iter_mut().zip([10, 40, 60, 20, 90]) {
+        run.iterations[0].children[0].measured = true;
+        run.iterations[0].children[0].wall_us = wall;
+    }
+    publish(&path, &runs);
+    let summary = || {
+        let cells = reader(&path).invocation("ab", None).unwrap();
+        super::format_rounds("ab", &cells)
+    };
+    let same = summary();
+    assert!(
+        same.contains("median 0.020 ms of 3") && same.contains("median 0.050 ms of 2"),
+        "{same}"
+    );
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "INSERT INTO plans (text) SELECT json_set(json_remove(text, '$.axis'),
+             '$.axis', json_extract(text, '$.axis')) FROM plans;
+         UPDATE runs SET plan = 2 WHERE id = 3;",
+    )
+    .unwrap();
+    assert_eq!(summary(), same);
+
+    conn.execute_batch("UPDATE plans SET text = json_set(text, '$.rounds', 4) WHERE id = 2")
+        .unwrap();
+    let out = summary();
+    assert!(out.contains("its runs disagree on the plan"), "{out}");
+    // Read newest first, so runs 5 and 4 in one slot are met before run 3.
+    conn.execute_batch(
+        "CREATE TEMP TABLE kept AS SELECT schedule FROM runs WHERE id = 4;
+         UPDATE runs SET schedule = (SELECT schedule FROM runs WHERE id = 5) WHERE id = 4;",
+    )
+    .unwrap();
+    let out = summary();
+    assert!(out.contains("one slot is stored twice"), "{out}");
+    conn.execute_batch("UPDATE runs SET schedule = (SELECT schedule FROM kept) WHERE id = 4")
+        .unwrap();
+
+    conn.execute_batch(
+        "UPDATE runs SET plan = 1;
+         UPDATE runs SET schedule = json_set(schedule, '$.slot.round', 3, '$.slot.position', 0)
+             WHERE id = 3;",
+    )
+    .unwrap();
+    drop(conn);
+    let out = summary();
+    assert!(out.contains("lies outside the plan"), "{out}");
 }
 
 /// Trimmed cells compare with each other and never with untrimmed ones.
@@ -1365,15 +1459,15 @@ fn an_invocation_compares_no_trimmed_cell_with_an_untrimmed_one() {
         }
     }
     publish(&trimmed, &runs);
-    let mixed = reader(&trimmed).invocation("ab").unwrap();
     runs[3].iterations[0].reset = Some(trimmed_reset());
     let all = scratch("rounds_all_trim");
     publish(&all, &runs);
-    let uniform = reader(&all).invocation("ab").unwrap();
     for metric in [None, Some("bytes")] {
-        let out = super::format_rounds("ab", &mixed, metric);
+        let summary =
+            |path| super::format_rounds("ab", &reader(path).invocation("ab", metric).unwrap());
+        let out = summary(&trimmed);
         assert!(out.contains("none are compared"), "{out}");
-        let out = super::format_rounds("ab", &uniform, metric);
+        let out = summary(&all);
         assert!(out.contains("osmium against pbfhogg"), "{out}");
     }
 }
