@@ -894,6 +894,7 @@ The Arrows block (`U+2190..=21FF`) and the box-drawing and geometric shapes
 tree or table rendering use them legitimately.
 
 `--fix-gremlins` applies built-in replacements in place before the scan.
+Background script checks wait for repairs to succeed before they start.
 Keep editors from writing the same files during repair. If a write fails,
 brokkr tries to restore the original bytes.
 

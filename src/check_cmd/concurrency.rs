@@ -6,10 +6,10 @@
 //! them would turn a timing limit into a load-dependent verdict.
 //!
 //! - Background script checks (`stage = "background"`): started with the
-//!   convention phases, joined before the prepare phase lists anything (or at
-//!   the end of the run when nothing is listed). Opt-in per entry, because an
-//!   opaque command's independence from what the run reads and writes cannot be
-//!   inferred.
+//!   convention scans after any gremlin repairs, joined before the prepare
+//!   phase lists anything (or at the end of the run when nothing is listed).
+//!   Each entry opts in because brokkr cannot infer what a command reads
+//!   and writes.
 //! - Target-dir groups: the cargo invocations of clippy, rustdoc and the
 //!   prepare phase's builds, grouped by the directory they write. Inside a group
 //!   the work stays serial in configured order - cargo would serialise on the
@@ -284,6 +284,7 @@ fn attempted_jobs<T>(
 }
 
 /// The background script checks of one run.
+#[derive(Default)]
 pub(super) struct BackgroundScripts {
     // Both joins and teardown are on the foreground thread. Workers own
     // their entries and have no access to this state.
@@ -292,8 +293,10 @@ pub(super) struct BackgroundScripts {
 
 type BackgroundWorker = std::thread::JoinHandle<Result<crate::script_check::Outcome, DevError>>;
 
+#[derive(Default)]
 enum BackgroundState {
     /// Nothing to join: no background entry, or the stage was skipped.
+    #[default]
     Inert,
     Running(Vec<(ScriptCheck, std::io::Result<BackgroundWorker>)>),
     /// Joined and reported; the verdict a second join returns.
@@ -314,9 +317,7 @@ impl BackgroundScripts {
             .filter(|c| c.stage == Stage::Background)
             .collect();
         if skipped || entries.is_empty() {
-            return Self {
-                state: std::cell::RefCell::new(BackgroundState::Inert),
-            };
+            return Self::default();
         }
         // Background entries may coordinate with one another. Queuing them
         // behind a concurrency cap can prevent a peer from ever starting.

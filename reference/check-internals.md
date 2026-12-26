@@ -61,7 +61,9 @@ exist. These rules keep the view exact:
 
 Scanning before the edits are applied can't replace the view. Planning
 queries Cargo before the first scan, and background script checks can run
-Cargo beside all of them.
+Cargo beside all of them. Background scripts read the live tree, so brokkr
+starts them only after any gremlin repairs succeed. Otherwise Cargo could
+read a manifest while it still has the repair marker.
 
 Repairs write in place to preserve hard links, so an interruption can leave
 a file half written. `scope::tree::repair` makes that state recognizable:

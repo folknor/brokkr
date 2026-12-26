@@ -126,14 +126,25 @@ pub(crate) fn cmd_check(
     // `sweeps` list. Policy coverage never reads this - it reads the plan.
     let mut ledger = ReachLedger::default();
 
-    // Run every phase behind one closure so a failure from *any* of them
-    // (not just the test phase) still funnels through the summary line below,
-    // reporting the same total wall time a passing run does.
-    let background = BackgroundScripts::start(
+    let (background, conventions) = run_convention_phases(
         console,
-        project_root,
-        &plan.owed_scripts,
-        plan.schedule.skips(Phase::ScriptCheck),
+        &ConventionPhaseArgs {
+            project_root,
+            tree: &tree,
+            gremlins_cfg,
+            header_cfg,
+            textlint_rules,
+            manifest_cfg,
+            benches,
+            script_checks: &plan.owed_scripts,
+            dependency_rules,
+            check_entries,
+            lint_sweeps,
+            fix_gremlins,
+            commands,
+        },
+        &plan.schedule,
+        run,
     );
     let build_args = BuildPhaseArgs {
         project,
@@ -145,27 +156,9 @@ pub(crate) fn cmd_check(
         commands,
         background: &background,
     };
-    let mut run_phases = || -> Result<(), CheckFailure> {
-        run_convention_phases(
-            console,
-            &ConventionPhaseArgs {
-                project_root,
-                tree: &tree,
-                gremlins_cfg,
-                header_cfg,
-                textlint_rules,
-                manifest_cfg,
-                benches,
-                script_checks: &plan.owed_scripts,
-                dependency_rules,
-                check_entries,
-                lint_sweeps,
-                fix_gremlins,
-                commands,
-            },
-            &plan.schedule,
-            run,
-        )?;
+    // Funnel every phase failure through the same join and verdict.
+    let run_phases = || -> Result<(), CheckFailure> {
+        conventions?;
 
         // The conventions have run the only writers this far that brokkr
         // starts itself. Nothing has been built, so the run takes the lanes
@@ -520,14 +513,22 @@ fn run_convention_phases(
     a: &ConventionPhaseArgs<'_>,
     schedule: &PhaseSchedule,
     run: &CheckRun,
-) -> Result<(), CheckFailure> {
+) -> (BackgroundScripts, Result<(), CheckFailure>) {
     // The convention phases share one green line: each is seconds at most
     // and "ok" plus its counts is all a pass has to say.
     let started = std::time::Instant::now();
     conventions_open(console);
-    let result = run_convention_phases_inner(console, a, schedule, run);
+    let mut background = BackgroundScripts::default();
+    let result = run_convention_phases_inner(console, a, schedule, run, || {
+        background = BackgroundScripts::start(
+            console,
+            a.project_root,
+            a.script_checks,
+            schedule.skips(Phase::ScriptCheck),
+        );
+    });
     conventions_close(console, result.is_ok(), started.elapsed());
-    result
+    (background, result)
 }
 
 fn run_convention_phases_inner(
@@ -535,10 +536,19 @@ fn run_convention_phases_inner(
     a: &ConventionPhaseArgs<'_>,
     schedule: &PhaseSchedule,
     run: &CheckRun,
+    start_background: impl FnOnce(),
 ) -> Result<(), CheckFailure> {
-    if !schedule.skips(Phase::Gremlins) {
+    if schedule.skips(Phase::Gremlins) {
+        start_background();
+    } else {
         convention(run, console, Phase::Gremlins, || {
-            run_gremlins(console, a.tree, a.gremlins_cfg, a.fix_gremlins)
+            run_gremlins(
+                console,
+                a.tree,
+                a.gremlins_cfg,
+                a.fix_gremlins,
+                start_background,
+            )
         })?;
         if a.fix_gremlins {
             // A repair can touch any manifest in the scan.

@@ -46,10 +46,12 @@ pub(super) fn run_gremlins(
     tree: &LazyTree<'_>,
     config: Option<&GremlinsConfig>,
     fix: bool,
+    start_background: impl FnOnce(),
 ) -> Result<(), DevError> {
     // `[gremlins] disable = true` skips the whole phase - both the scan and
     // `--fix-gremlins`.
     if config.is_some_and(|c| c.disable) {
+        start_background();
         phase_ok(
             console,
             Phase::Gremlins.label(),
@@ -58,8 +60,8 @@ pub(super) fn run_gremlins(
         return Ok(());
     }
 
-    let tree = tree.get(console)?;
     if fix {
+        let tree = tree.get(console)?;
         let mut fixed = Vec::new();
         let result = gremlins::fix(tree, config, &mut fixed);
         let total: usize = fixed.iter().map(|f| f.count).sum();
@@ -78,6 +80,10 @@ pub(super) fn run_gremlins(
         result?;
     }
 
+    // Background Cargo reads the live tree. Only launch it once every
+    // in-place repair has removed its temporary NUL marker.
+    start_background();
+    let tree = tree.get(console)?;
     let scan = gremlins::scan_report(tree, config)?;
     let found = scan.violations;
 
@@ -1116,6 +1122,36 @@ mod gremlins_scope_tests {
     fn findings(files: &[&str], cfg: &GremlinsConfig) -> Vec<String> {
         let files: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
         gremlins_scope(&files, cfg)
+    }
+
+    #[test]
+    fn background_launch_sees_completed_repairs() {
+        let console = &ConsoleSession::new();
+        let root = scope::test_git_tree(console, "gremlins", "background_launch");
+        let path = root.join("Cargo.toml");
+        std::fs::write(&path, "# a \u{2014} b\n").unwrap();
+        let mut observed = None;
+        run_gremlins(console, &LazyTree::new(&root), None, true, || {
+            observed = Some(std::fs::read_to_string(&path).unwrap());
+        })
+        .unwrap();
+        assert_eq!(observed.as_deref(), Some("# a - b\n"));
+    }
+
+    #[test]
+    fn failed_repair_keeps_background_scripts_idle() {
+        let console = &ConsoleSession::new();
+        let root = scope::test_git_tree(console, "gremlins", "background_failure");
+        let path = root.join("lib.rs");
+        std::fs::write(&path, "// source").unwrap();
+        let tree = LazyTree::new(&root);
+        tree.get(console).unwrap();
+        // Replace a selected file after inventory so the repair read fails.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let mut started = false;
+        assert!(run_gremlins(console, &tree, None, true, || started = true).is_err());
+        assert!(!started);
     }
 
     #[test]

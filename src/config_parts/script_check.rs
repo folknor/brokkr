@@ -59,7 +59,7 @@ pub enum Stage {
     /// test phase failed - the tests fail fast, so a post-test gate would be
     /// judging a half-run tree.
     PostTest,
-    /// Started with the convention phases and run concurrently with them, with
+    /// Started after any gremlin repairs and run alongside convention scans,
     /// clippy, rustdoc and the prepare phase's builds, and with every other
     /// background entry; joined before any test binary is listed or run. For a
     /// slow gate that reads nothing the run writes and writes nothing the run

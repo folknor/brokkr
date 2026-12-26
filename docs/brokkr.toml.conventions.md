@@ -798,7 +798,7 @@ runs, once:
 | `pre-clippy` (default) | With the other convention phases, before clippy builds anything | Cheap source-level gates, which fail before the run spends time compiling |
 | `pre-test` | After clippy, before the test phase | Gates that want a clippy-clean tree but shouldn't wait on the suite |
 | `post-test` | After the test phase and the coverage audit | Gates that need built binaries or test output |
-| `background` | Started with the convention phases, concurrently with everything up to the prepare phase's builds; joined before any test binary is listed | Slow gates, such as one that drives its own cargo, that should not hold the pipeline up |
+| `background` | Starts with the convention scans after any gremlin repairs, concurrently with everything up to the prepare phase's builds; joined before any test binary is listed | Slow gates, such as one that drives its own cargo, that should not hold the pipeline up |
 
 Entries at the same stage run in declaration order. Every entry at a stage
 runs even when an earlier one failed, so a run surfaces all broken gates at
@@ -809,13 +809,17 @@ A script that edits a manifest can change which lanes the run owes. Put it at
 it. `brokkr man check invocation-selection` says what happens at each stage.
 
 `background` entries are the exception to ordering. Each runs on its own,
-concurrently with the other background entries, the convention phases,
+concurrently with the other background entries, the convention scans,
 clippy, rustdoc and the prepare phase's builds. brokkr joins them after those
 builds and before anything is listed, and prints their one
 `script-check: ok (N background checks)` line or failure block then. So a
 background `cargo` never runs beside a listing or a test, both of which run
 under wall-clock limits. A run with no listing joins them before its verdict,
 and every run joins them before it ends.
+
+With `--fix-gremlins`, brokkr starts background entries once all repairs
+succeed, before scanning for remaining gremlins. If a repair fails, brokkr
+starts no background entries.
 
 Each background entry gets the script_check ceiling, measured from its own
 start. A background failure takes precedence over ordinary foreground
@@ -826,8 +830,8 @@ The `background` stage is opt-in because brokkr can't tell from a command
 what it reads and writes. A `background` command must write nothing that the
 convention phases, clippy or the build read: sources, generated inputs, and
 the target dirs the run builds into. It must not depend on anything they
-write either. A script that runs `cargo` should give it a target dir of its
-own.
+write, except for the gremlin repairs brokkr completes before launch.
+A script that runs `cargo` should give it a target dir of its own.
 
 brokkr skips `post-test` entries **entirely when the test phase failed**. The
 test phase fails fast, so its later lanes never ran. A script check has no
