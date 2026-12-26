@@ -1569,7 +1569,7 @@ fn retire_ended(
     dir: &Path,
     root: &Path,
     name: &str,
-) -> Result<(), DevError> {
+) -> Result<Vec<Outstanding>, DevError> {
     let entries = registry::entries(dir).map_err(io("cannot read the serve registry"))?;
     let selected = entries.into_iter().filter(|entry| {
         entry
@@ -1577,8 +1577,7 @@ fn retire_ended(
             .as_ref()
             .is_some_and(|intent| same_identity(intent, root, name))
     });
-    reconcile(console, dir, selected)?;
-    Ok(())
+    reconcile(console, dir, selected)
 }
 
 /// Every outstanding generation of identity (`root`, `name`), roots
@@ -2130,8 +2129,11 @@ mod tests {
             let old = fixture(&root);
             std::fs::create_dir_all(old.generation()).unwrap();
             drop(registry::publish(console, &dir, &old, None).unwrap());
-            retire_ended(console, &dir, &root, "srv").unwrap();
-            assert!(registry::read_entry(&dir, &old.token).unwrap().is_none());
+            let kept = retire_ended(console, &dir, &root, "srv").unwrap();
+            assert!(
+                registry::read_entry(&dir, &old.token).unwrap().is_none(),
+                "ended generation still registered, outstanding at retirement: {kept:?}"
+            );
             assert!(registry::read_entry(&dir, &other.token).unwrap().is_some());
         }
     }

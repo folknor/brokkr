@@ -278,6 +278,17 @@ mod tests {
             Scan::Unknown(why) if why.contains("/101/stat")
         ));
 
+        // A process reaped during the stat read leaves no gap.
+        std::fs::write(
+            &stat,
+            b"101 (srv) X 0 -1 -1 0 -1 0 0 0 0 0 0 0 0 0 0 0 1 0 5 0 0",
+        )
+        .unwrap();
+        assert_eq!(
+            scan_at(&procfs, SERVE_ENV, "abc", Exempt::Nothing),
+            Scan::Known(Vec::new())
+        );
+
         // A valid row can have a non-UTF-8 command name.
         std::fs::write(
             &stat,

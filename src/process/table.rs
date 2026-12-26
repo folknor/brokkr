@@ -34,6 +34,11 @@ pub struct ProcStat {
     rss_pages: Option<u64>,
 }
 
+enum StatRow {
+    Present(ProcStat),
+    Reaped(Pid),
+}
+
 impl ProcStat {
     /// Read and parse one process row.
     pub fn read(pid: Pid) -> io::Result<Self> {
@@ -42,14 +47,7 @@ impl ProcStat {
 
     pub(crate) fn read_at(procfs: &Path, pid: Pid) -> io::Result<Self> {
         let path = procfs.join(format!("{}/stat", pid.get()));
-        let row = Self::read_path(path)?;
-        if row.identity.pid() != pid {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "proc stat PID did not match requested PID",
-            ));
-        }
-        Ok(row)
+        Self::read_checked(path, Some(pid))
     }
 
     /// Read this process through procfs's `/proc/self` alias.
@@ -58,9 +56,27 @@ impl ProcStat {
     }
 
     pub(crate) fn read_path(path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::read_checked(path, None)
+    }
+
+    fn read_checked(path: impl AsRef<Path>, expected: Option<Pid>) -> io::Result<Self> {
         let bytes = std::fs::read(path)?;
-        Self::parse_bytes(&bytes)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid /proc stat row"))
+        let row = Self::parse_row(&bytes)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid /proc stat row"))?;
+        let pid = match &row {
+            StatRow::Present(stat) => stat.identity.pid(),
+            StatRow::Reaped(pid) => *pid,
+        };
+        if expected.is_some_and(|requested| requested != pid) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "proc stat PID did not match requested PID",
+            ));
+        }
+        match row {
+            StatRow::Present(stat) => Ok(stat),
+            StatRow::Reaped(_) => Err(io::Error::from_raw_os_error(libc::ESRCH)),
+        }
     }
 
     /// A row can disappear between reads during ordinary process exit.
@@ -73,10 +89,17 @@ impl ProcStat {
         Self::parse_bytes(text.as_bytes())
     }
 
+    pub(super) fn parse_bytes(bytes: &[u8]) -> Option<Self> {
+        match Self::parse_row(bytes)? {
+            StatRow::Present(stat) => Some(stat),
+            StatRow::Reaped(_) => None,
+        }
+    }
+
     /// The command field can contain arbitrary bytes, including spaces and
     /// parentheses. Decode only that field lossily for display. Its final
     /// `)` marks the start of the fixed fields, which must be valid text.
-    pub(super) fn parse_bytes(bytes: &[u8]) -> Option<Self> {
+    fn parse_row(bytes: &[u8]) -> Option<StatRow> {
         let open = bytes.iter().position(|b| *b == b'(')?;
         let close = bytes.iter().rposition(|b| *b == b')')?;
         let pid = std::str::from_utf8(&bytes[..open])
@@ -99,7 +122,6 @@ impl ProcStat {
         // Only a genuine zero marks the end of a parent chain. A malformed
         // field is a failed row, so ancestry checks cannot treat it as a root.
         let parent = Pid::new(fields.get(1)?.parse::<u32>().ok()?);
-        let group = Pid::new(fields.get(2)?.parse::<u32>().ok()?);
         let user_ticks = fields.get(11)?.parse().ok()?;
         let system_ticks = fields.get(12)?.parse().ok()?;
         let minor_faults = fields.get(7)?.parse().ok()?;
@@ -108,7 +130,14 @@ impl ProcStat {
         let start = StartTicks::new(fields.get(19)?.parse().ok()?);
         let virtual_bytes = fields.get(20)?.parse().ok()?;
         let rss_pages = fields.get(21).and_then(|v| v.parse().ok());
-        Some(Self {
+        // Linux can finish a stat read during reap with a detached process
+        // group. Validate every required field before counting this as exit.
+        let group = *fields.get(2)?;
+        if state == 'X' && group == "-1" {
+            return Some(StatRow::Reaped(pid));
+        }
+        let group = Pid::new(group.parse::<u32>().ok()?);
+        Some(StatRow::Present(Self {
             identity: ProcIdentity::new(pid, start),
             comm,
             state,
@@ -121,7 +150,7 @@ impl ProcStat {
             num_threads,
             virtual_bytes,
             rss_pages,
-        })
+        }))
     }
 
     pub const fn identity(&self) -> ProcIdentity {
@@ -335,6 +364,30 @@ mod tests {
         assert_eq!(stat.rss_pages(), None);
         let malformed = "101 (worker) S bad 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 5 0 0";
         assert!(ProcStat::parse(malformed).is_none());
+    }
+
+    #[test]
+    fn snapshot_skips_reaped_rows_but_reports_malformed_ones() {
+        let procfs = crate::test_scratch::SCRATCH.dir("process_table", "reap");
+        let process = procfs.join("101");
+        std::fs::create_dir(&process).expect("create process");
+        let snapshot = |row: &str| {
+            std::fs::write(process.join("stat"), row).expect("write stat");
+            ProcTable::snapshot_at(&procfs).expect("read snapshot")
+        };
+        let reaped = "101 (worker) X 0 -1 -1 0 -1 0 0 0 0 0 0 0 0 0 0 0 1 0 5 0 0";
+        let table = snapshot(reaped);
+        assert!(table.incomplete().is_none());
+        assert_eq!(table.iter().count(), 0);
+        for invalid in [
+            reaped.replace("101", "102"),
+            reaped.replace("X 0", "S 0"),
+            reaped.replace("X 0", "X bad"),
+            reaped.replace("0 -1 -1", "0 -2 -1"),
+            reaped.replace("5 0 0", "bad 0 0"),
+        ] {
+            assert!(snapshot(&invalid).incomplete().is_some(), "{invalid}");
+        }
     }
 
     #[test]
